@@ -33,9 +33,9 @@ async function setup(options: {
 } = {}) {
   const wsADir = tempDir('pp-ws-a-')
   const wsBDir = tempDir('pp-ws-b-')
-  const workspaces = new Map<WorkspaceId, { id: WorkspaceId; path: string }>([
-    [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir }],
-    [wsId('ws-b'), { id: wsId('ws-b'), path: wsBDir }],
+  const workspaces = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+    [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [] }],
+    [wsId('ws-b'), { id: wsId('ws-b'), path: wsBDir, sessionIds: [] }],
   ])
 
   const ctx = new Context()
@@ -125,12 +125,12 @@ describe('PermissionPresetService expiring scoped grants', () => {
 
     // Removing ws-a and re-adding the same directory under a new WorkspaceId denies the old workspace grant.
     workspaces.delete(wsId('ws-a'))
-    workspaces.set(wsId('ws-a-2'), { id: wsId('ws-a-2'), path: wsADir })
+    workspaces.set(wsId('ws-a-2'), { id: wsId('ws-a-2'), path: wsADir, sessionIds: [] })
     expect(ctx.sandboxPolicy.resolve({ session: sessionA1, capability: 'command' }).mode).toBe('read-only')
     expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
 
     // Restore ws-a and verify expiry.
-    workspaces.set(wsId('ws-a'), { id: wsId('ws-a'), path: wsADir })
+    workspaces.set(wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [] })
     expect(ctx.sandboxPolicy.resolve({ session: sessionA1, capability: 'command' }).mode).toBe('workspace-write')
     now = 105_000
     expect(ctx.sandboxPolicy.resolve({ session: sessionA1, capability: 'command' }).mode).toBe('read-only')

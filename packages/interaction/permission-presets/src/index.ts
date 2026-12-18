@@ -26,6 +26,7 @@ import { SandboxUnavailableError, type SandboxMode } from '@deepseek-ai/dsh-sand
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-fs'
 import {
+  isDelegatedSubagentSession,
   SANDBOX_MODES,
   safeRealpathSync,
   setSandboxMode,
@@ -589,6 +590,23 @@ export class PermissionPresetService extends TypertRemoteService {
       throw new Error(`permission: workspace "${request.workspaceId}" directory is unavailable`)
     }
 
+    const sandboxPolicy = this.ctx.get('sandboxPolicy')
+    const assertSessionMatchesWorkspace = (session: Session): void => {
+      if (isDelegatedSubagentSession(session)) {
+        throw new Error(`permission: cannot issue post-spawn scoped grant to delegated subagent session "${session.id}"`)
+      }
+      const boundWorkspaceId = sandboxPolicy?.boundWorkspaceOf(session)
+      if (boundWorkspaceId !== undefined && boundWorkspaceId !== request.workspaceId) {
+        throw new Error(
+          `permission: session "${session.id}" is bound to workspace "${boundWorkspaceId}", not "${request.workspaceId}"`,
+        )
+      }
+      const sessionCwd = safeRealpathSync(session.header.cwd)
+      if (sessionCwd !== workspacePath) {
+        throw new Error(`permission: session "${session.id}" does not belong to workspace "${request.workspaceId}"`)
+      }
+    }
+
     let targetSession: Session | undefined
     if (request.scope === 'task') {
       if (request.sessionId === undefined || request.sessionId.trim().length === 0) {
@@ -598,14 +616,11 @@ export class PermissionPresetService extends TypertRemoteService {
       if (targetSession === undefined) {
         throw new Error(`permission: session "${request.sessionId}" is not live`)
       }
-      const sessionCwd = safeRealpathSync(targetSession.header.cwd)
-      if (sessionCwd !== workspacePath) {
-        throw new Error(`permission: session "${request.sessionId}" does not belong to workspace "${request.workspaceId}"`)
-      }
+      assertSessionMatchesWorkspace(targetSession)
     } else if (request.sessionId !== undefined) {
       targetSession = this.ctx.sessions.get(request.sessionId)
-      if (targetSession !== undefined && safeRealpathSync(targetSession.header.cwd) !== workspacePath) {
-        throw new Error(`permission: session "${request.sessionId}" does not belong to workspace "${request.workspaceId}"`)
+      if (targetSession !== undefined) {
+        assertSessionMatchesWorkspace(targetSession)
       }
     }
 
@@ -649,6 +664,9 @@ export class PermissionPresetService extends TypertRemoteService {
       const existing = this.activeWorkspaceGrants(workspace.id, now)
       this.workspaceGrants.set(workspace.id, [...existing, grant])
       for (const session of this.ctx.sessions.list()) {
+        if (isDelegatedSubagentSession(session)) continue
+        const boundWorkspaceId = sandboxPolicy?.boundWorkspaceOf(session)
+        if (boundWorkspaceId !== undefined && boundWorkspaceId !== workspace.id) continue
         if (safeRealpathSync(session.header.cwd) === workspacePath) {
           const current = this.activeSessionGrants(session, now)
           setScopedPermissionGrants(session, [...current, grant])

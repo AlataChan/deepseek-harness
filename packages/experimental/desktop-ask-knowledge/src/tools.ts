@@ -305,6 +305,66 @@ export function registerAskKnowledgeTools(
     }
     return candidate
   }
+  const boundMultiLibraryPayload = <
+    TItem extends { readonly text: string },
+    TPayload extends Record<string, unknown>,
+  >(
+    items: readonly TItem[],
+    warnings: readonly { readonly ruleId: string; readonly message: string }[],
+    rawTokenEstimate: number,
+    build: (
+      boundedItems: TItem[],
+      boundedWarnings: { ruleId: string; message: string }[],
+      estimate: number,
+    ) => TPayload,
+  ): TPayload => {
+    const truncNotice = { ruleId: 'result-truncated', message: 'retrieve result exceeded the payload bound' }
+    let truncated = items.length > bounds.maxItems || warnings.length > bounds.maxItems
+    const baseWarnings = warnings.slice(0, bounds.maxItems).map(w => ({ ruleId: w.ruleId, message: w.message }))
+    let kept: TItem[] = items.slice(0, bounds.maxItems).map(item => ({ ...item }))
+    const makeWarnings = (isTruncated: boolean): { ruleId: string; message: string }[] => (
+      isTruncated ? [...baseWarnings, truncNotice] : baseWarnings
+    )
+    const totalCharsOf = (list: readonly TItem[]): number => (
+      list.reduce((sum, item) => sum + Array.from(item.text).length, 0)
+    )
+
+    const initialPayload = build(kept, makeWarnings(truncated), rawTokenEstimate)
+    if (totalCharsOf(kept) <= bounds.maxChars && knowledgeResultBytes(initialPayload) <= maxSerializedBytes) {
+      return initialPayload
+    }
+
+    truncated = true
+    const finalWarnings = makeWarnings(true)
+    const fitsAt = (candidate: TItem[]): boolean => (
+      totalCharsOf(candidate) <= bounds.maxChars
+      && knowledgeResultBytes(build(candidate, finalWarnings, maxSerializedBytes)) <= maxSerializedBytes
+    )
+
+    while (kept.length > 0 && !fitsAt(kept.map(item => ({ ...item, text: '' })))) {
+      kept.pop()
+    }
+    if (kept.length > 0) {
+      const codePoints = kept.map(item => Array.from(item.text))
+      let low = 0
+      let high = Math.max(...codePoints.map(chars => chars.length))
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2)
+        const candidate = kept.map((item, idx) => ({
+          ...item,
+          text: (codePoints[idx] ?? []).slice(0, mid).join(''),
+        }))
+        if (fitsAt(candidate)) low = mid
+        else high = mid - 1
+      }
+      kept = kept.map((item, idx) => ({
+        ...item,
+        text: (codePoints[idx] ?? []).slice(0, low).join(''),
+      }))
+    }
+    const measured = knowledgeResultBytes(build(kept, finalWarnings, maxSerializedBytes))
+    return build(kept, finalWarnings, Math.min(measured, maxSerializedBytes))
+  }
   const cloneNavigation = (nav: AskKnowledgeNavigation) => ({
     ...nav.indexEntries ? { indexEntries: [...nav.indexEntries] } : {},
     ...nav.wikiPages ? {
@@ -592,14 +652,19 @@ export function registerAskKnowledgeTools(
               })
             }
           }
-          return {
-            items: combinedItems,
-            warnings: combinedWarnings,
+          return boundMultiLibraryPayload(
+            combinedItems,
+            combinedWarnings,
             tokenEstimate,
-            totalMatches,
-            match,
-            ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
-          }
+            (boundedItems, boundedWarnings, estimate) => ({
+              items: boundedItems,
+              warnings: boundedWarnings,
+              tokenEstimate: estimate,
+              totalMatches,
+              match,
+              ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
+            }),
+          )
         }
 
         // mode === 'wiki'
@@ -727,16 +792,21 @@ export function registerAskKnowledgeTools(
         if (primaryAttempt === undefined) {
           throw new Error('ask_knowledge_retrieve: expected at least one wiki attempt')
         }
-        return dropOptionalToFit({
-          wikiAttemptId: primaryAttempt.attemptId,
-          wikiAttempt: primaryAttempt,
-          wikiAttempts,
-          items: combinedItems,
-          warnings: combinedWarnings,
+        return boundMultiLibraryPayload(
+          combinedItems,
+          combinedWarnings,
           tokenEstimate,
-          totalMatches,
-          match,
-        }, ['wikiAttempts'])
+          (boundedItems, boundedWarnings, estimate) => ({
+            wikiAttemptId: primaryAttempt.attemptId,
+            wikiAttempt: primaryAttempt,
+            wikiAttempts,
+            items: boundedItems,
+            warnings: boundedWarnings,
+            tokenEstimate: estimate,
+            totalMatches,
+            match,
+          }),
+        )
       }
 
       const foldFallback = (value: string): string => value.normalize('NFKC').toLowerCase().replace(/ß/g, 'ss')
@@ -780,6 +850,19 @@ export function registerAskKnowledgeTools(
       }
       if (allItems.length === 0) {
         throw new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit')
+      }
+      if (targetLibraries.length > 1) {
+        return boundMultiLibraryPayload(
+          allItems,
+          allWarnings,
+          totalTokenEstimate,
+          (boundedItems, boundedWarnings, estimate) => ({
+            items: boundedItems,
+            warnings: boundedWarnings,
+            tokenEstimate: estimate,
+            match,
+          }),
+        )
       }
       return {
         items: allItems.slice(0, bounds.maxItems),

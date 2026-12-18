@@ -137,6 +137,8 @@ export function PersistentComposer({
   const [quickCapCmd, setQuickCapCmd] = useState(false)
   const [quickTtlMin, setQuickTtlMin] = useState('15')
 
+  const selectedSession = overview.sessions.find(session => session.sessionId === targetSessionId)
+  const effectivePrivate = selectedSession !== undefined ? selectedSession.isPrivate : isPrivate
   const parsedMentionTokens = useMemo(() => extractCanonicalPreviewTokens(draft), [draft])
   const query = activeMentionQuery(draft)
   const showSuggestions = query !== null && dismissedAt !== draft
@@ -374,7 +376,8 @@ export function PersistentComposer({
           <label className={css.checkboxLabel}>
             <input
               type="checkbox"
-              checked={isPrivate}
+              checked={effectivePrivate}
+              disabled={selectedSession !== undefined}
               onChange={(event) => { onPrivateChange(event.target.checked) }}
             />
             <span>{t('composer.privateTask')}</span>

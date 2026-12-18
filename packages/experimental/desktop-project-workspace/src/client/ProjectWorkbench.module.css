@@ -28,6 +28,7 @@
 
 .headerLeft {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -35,13 +36,14 @@
 
 .headerRight {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
 .workspaceSelect {
-  min-width: 200px;
-  max-width: 320px;
+  min-width: 150px;
+  max-width: 280px;
   padding: 6px 10px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 6px;
@@ -63,6 +65,7 @@
 
 .navBar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 8px 16px;
@@ -97,6 +100,7 @@
 .mainPane {
   flex: 1 1 auto;
   min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 16px;
   display: flex;
@@ -105,8 +109,10 @@
 }
 
 .rail {
-  width: 320px;
-  flex: 0 0 320px;
+  width: clamp(240px, 26vw, 312px);
+  flex: 0 1 clamp(240px, 26vw, 312px);
+  min-width: 220px;
+  max-width: 320px;
   border-left: 1px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-layer-1);
   display: flex;
@@ -217,6 +223,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .sectionHeader {
@@ -324,6 +331,12 @@
   color: var(--dsw-alias-brand-primary);
 }
 
+.tableWrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
 .table {
   width: 100%;
   border-collapse: collapse;
@@ -345,8 +358,9 @@
 
 .kanbanGrid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
   gap: 10px;
+  min-width: 0;
 }
 
 .kanbanColumn {
@@ -357,6 +371,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   min-height: 140px;
 }
 
@@ -377,6 +392,8 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .emptyState {
@@ -395,6 +412,8 @@
 
 .composerDock {
   position: relative;
+  flex: 0 0 auto;
+  min-width: 0;
   border-top: 1px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-layer-1);
   padding: 10px 16px;

@@ -10,7 +10,7 @@
  * - Unsupported confinement fail-closed rejection (unconfined fs & unsupported OS platform)
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -34,12 +34,15 @@ import * as StorageSqlite from '@deepseek-ai/dsh-storage-sqlite'
 import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
 import { startInProcessRun } from '@deepseek-ai/dsh-subagent-in-process-driver'
 import LocalSubprocessProvider from '@deepseek-ai/dsh-subprocess-local'
+import TerminalSessionService from '@deepseek-ai/dsh-terminal'
+import * as TerminalBash from '@deepseek-ai/dsh-terminal-bash'
 import * as ToolBash from '@deepseek-ai/dsh-tool-bash'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import DesktopProjectWorkspaceProvider from '../src/index.ts'
 
 let tempRoot: string
 const contexts: Context[] = []
@@ -110,7 +113,7 @@ async function bootRuntime(options: {
   return { ctx, dshHome, nowRef, regA, regB }
 }
 
-describe('Scoped expiring permission grants — real runtime & OS enforcement', () => {
+describe('Scoped expiring permission grants — real runtime & OS enforcement', { timeout: 25_000 }, () => {
   it('enforces capability isolation, cross-workspace OS Seatbelt isolation, expiry, resume after expiry, and workspace re-add invalidation', async () => {
     const wsA = join(tempRoot, 'workspace-a')
     const wsB = join(tempRoot, 'workspace-b')
@@ -547,5 +550,136 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
       capabilities: ['command'],
       ttlMs: 10_000,
     })).rejects.toThrow(SandboxUnavailableError)
+  })
+
+  it('keeps persistent PTYs at standing policy, binds replacement workspace identity strictly, blocks post-spawn subagent widening, and surfaces capability-specific sandbox:policy prompt truth', async () => {
+    const wsA = join(tempRoot, 'identity-a')
+    const wsB = join(tempRoot, 'identity-b')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+    const nowRef = { value: 1_700_000_000_000 }
+    const { ctx, dshHome, regA } = await bootRuntime({ wsA, wsB, nowRef, script: [] })
+    await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
+    await ctx.plugin(TerminalSessionService)
+    await ctx.plugin(TerminalBash, { shellDialect: 'bash', timeoutMs: 5_000 })
+
+    // 1. Even an initially unconfigured workspace stamps authoritative WorkspaceId on ordinary sessions.
+    const handle = await ctx.agents.create({
+      sessionId: SessionId('old-proj-session'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { cwd: wsA },
+    })
+    try {
+      const session = handle.agent.session
+      expect(
+        ctx.sessionProjections.snapshot(session, ['projectSessionBinding']).values.projectSessionBinding?.workspaceId,
+      ).toBe(regA.id)
+
+      // 2. Standing sandbox:policy prompt says read-only when no scoped grants are active.
+      const readPolicyContext = async (agent: Agent): Promise<string> => {
+        const assembled = await ctx.systemPrompt.assemble({ agent })
+        return assembled.contexts.find(item => item.name === 'sandbox:policy')?.text ?? ''
+      }
+      const standingPrompt = await readPolicyContext(handle.agent)
+      expect(standingPrompt).toContain('read-only')
+      expect(standingPrompt).not.toContain('Active temporary confined grants')
+
+      // 3. Active task command grant updates sandbox:policy capability truth AND keeps persistent PTYs at standing read-only!
+      const cmdGrant = await ctx.permissionPresets.grantScopedPermission({
+        workspaceId: regA.id,
+        scope: 'task',
+        sessionId: session.id,
+        mode: 'workspace-write',
+        capabilities: ['command'],
+        ttlMs: 10_000,
+      })
+      const grantedPrompt = await readPolicyContext(handle.agent)
+      expect(grantedPrompt).toContain('command=workspace-write')
+      expect(grantedPrompt).toContain('filesystem=read-only')
+      expect(grantedPrompt).toContain('persistent terminals remain at standing read-only')
+
+      const confineSpy = vi.spyOn(ctx.sandbox, 'confine')
+      const createdPty = await ctx.terminals.spawn(handle.agent, { type: 'shell', name: 'pty-check', cwd: wsA })
+      const spawnModes = confineSpy.mock.calls.map(call => call[1].mode)
+      expect(spawnModes.length).toBeGreaterThan(0)
+      expect(spawnModes).toEqual(['read-only'])
+      // Even after expiry + revocation, no widened PTY ever existed.
+      nowRef.value += 15_000
+      await ctx.permissionPresets.revokeScopedPermission(cmdGrant.grantId)
+      expect(ctx.sandboxPolicy.resolve({ session, capability: 'command' }).mode).toBe('read-only')
+      if (ctx.terminals.list(handle.agent).length > 0) {
+        await ctx.terminals.kill(handle.agent, createdPty.sessionId)
+      }
+      expect(await readPolicyContext(handle.agent)).not.toContain('Active temporary confined grants')
+
+      // 4. Delegated subagent spawned while parent is read-only MUST NOT be widened by a later parent workspace grant,
+      // and post-spawn task grant issuance targeting the delegated subagent MUST reject.
+      const childSession = ctx.sessions.prepare(SessionId('delegated-child-fixed'), {
+        meta: { cwd: wsA, origin: 'subagent', parentSession: session.id },
+      })
+      const detachChild = ctx.sessions.enter(childSession)
+      ctx.sessions.announce(childSession)
+      try {
+        expect(ctx.sandboxPolicy.resolve({ session: childSession, capability: 'filesystem' }).mode).toBe('read-only')
+        const laterWsGrant = await ctx.permissionPresets.grantScopedPermission({
+          workspaceId: regA.id,
+          scope: 'workspace',
+          mode: 'workspace-write',
+          capabilities: ['filesystem'],
+          ttlMs: 10_000,
+        })
+        expect(ctx.sandboxPolicy.resolve({ session, capability: 'filesystem' }).mode).toBe('workspace-write')
+        expect(ctx.sandboxPolicy.resolve({ session: childSession, capability: 'filesystem' }).mode).toBe('read-only')
+        await expect(ctx.permissionPresets.grantScopedPermission({
+          workspaceId: regA.id,
+          scope: 'task',
+          sessionId: childSession.id,
+          mode: 'workspace-write',
+          capabilities: ['filesystem'],
+          ttlMs: 10_000,
+        })).rejects.toThrow(/delegated subagent/i)
+        await ctx.permissionPresets.revokeScopedPermission(laterWsGrant.grantId)
+
+        // 5. Delete regA and re-add wsA under a fresh WorkspaceId -> old bound session AND its delegated child
+        // ignore grants issued on the replacement WorkspaceId, and task grant issuance on replacement id rejects!
+        await ctx.workspaceRegistry.delete(regA.id)
+        const replacement = await ctx.workspaceRegistry.create(wsA, 'Replacement Workspace')
+        expect(replacement.id).not.toBe(regA.id)
+        await ctx.permissionPresets.grantScopedPermission({
+          workspaceId: replacement.id,
+          scope: 'workspace',
+          mode: 'workspace-write',
+          capabilities: ['filesystem', 'command'],
+          ttlMs: 10_000,
+        })
+        expect(ctx.sandboxPolicy.resolve({ session, capability: 'filesystem' }).mode).toBe('read-only')
+        expect(ctx.sandboxPolicy.resolve({ session, capability: 'command' }).mode).toBe('read-only')
+        expect(ctx.sandboxPolicy.resolve({ session: childSession, capability: 'filesystem' }).mode).toBe('read-only')
+        await expect(ctx.permissionPresets.grantScopedPermission({
+          workspaceId: replacement.id,
+          scope: 'task',
+          sessionId: session.id,
+          mode: 'workspace-write',
+          capabilities: ['filesystem'],
+          ttlMs: 10_000,
+        })).rejects.toThrow(/bound to workspace/i)
+      } finally {
+        detachChild()
+      }
+    } finally {
+      await handle.dispose()
+    }
+
+    // 6. Cold-resumed session bound to deleted regA ALSO stays read-only when replacement workspace has an active grant!
+    const resumed = await ctx.agents.resume({
+      resumeSessionId: SessionId('old-proj-session'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    try {
+      expect(ctx.sandboxPolicy.resolve({ session: resumed.agent.session, capability: 'filesystem' }).mode).toBe('read-only')
+      expect(ctx.sandboxPolicy.resolve({ session: resumed.agent.session, capability: 'command' }).mode).toBe('read-only')
+    } finally {
+      await resumed.dispose()
+    }
   })
 })

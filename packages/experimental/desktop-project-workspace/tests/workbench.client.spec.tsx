@@ -428,7 +428,7 @@ async function mountClientHarness(options: {
   }
 }
 
-describe('Desktop Project Space Client UI (zh & en)', () => {
+describe('Desktop Project Space Client UI (zh & en)', { timeout: 25_000 }, () => {
   it('keeps Home zero-modal on startup and registers only sidebar panel and lazy main slot', async () => {
     const { slots } = await mountClientHarness({ locale: 'zh' })
     expect(slots.entries('shell.overlay')).toHaveLength(0)

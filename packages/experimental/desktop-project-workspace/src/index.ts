@@ -8,8 +8,9 @@
 
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -18,9 +19,11 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { AskKnowledgeAttachLease, AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
 import type { GrantScopedPermissionRequest } from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -80,6 +83,7 @@ import { registerProjectPlanTools } from './tools.ts'
 export {
   PROJECT_WORKSPACE_SCHEMA_VERSION,
   ProjectWorkspaceSqliteStore,
+  type ExportedCardBaseline,
   type ReconciledCardEdit,
   type ResolvedWorkspaceMeta,
 } from './sqlite-store.ts'
@@ -183,9 +187,22 @@ async function readSafeWorkspaceFile(
   if (targetRel.startsWith('..') || isAbsolute(targetRel)) {
     throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset realpath "${relPath}" escapes workspace root`)
   }
-  const buf = await readFile(targetReal)
-  const truncated = buf.byteLength > maxBytes
-  const text = (truncated ? buf.subarray(0, maxBytes) : buf).toString('utf8')
+  const handle = await open(targetReal, 'r')
+  const buf = Buffer.allocUnsafe(maxBytes + 1)
+  let totalRead = 0
+  try {
+    while (totalRead < buf.length) {
+      const { bytesRead } = await handle.read(buf, totalRead, buf.length - totalRead, totalRead)
+      if (bytesRead === 0) break
+      totalRead += bytesRead
+    }
+  } finally {
+    await handle.close()
+  }
+  const truncated = totalRead > maxBytes
+  const text = truncated
+    ? new StringDecoder('utf8').write(buf.subarray(0, maxBytes))
+    : buf.subarray(0, totalRead).toString('utf8')
   return {
     relativePath: targetRel.replaceAll('\\', '/'),
     content: truncated ? `${text}\n[... truncated at ${maxBytes} bytes]` : text,
@@ -237,6 +254,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private mentionsProjection: ProjectionHandle<readonly ResolvedProjectMention[]> | undefined
   private readonly composerOwnedSessions = new Set<SessionId>()
   private readonly pendingAutoBinds = new Map<SessionId, Promise<void>>()
+  private readonly pendingBindWorkspaceIds = new Map<SessionId, WorkspaceId>()
 
   /**
    * @param ctx - Host Cordis context.
@@ -315,7 +333,21 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     }), 'desktop-project-workspace.mentions-context')
 
     ctx.inject(['tools'], (toolsCtx) => {
-      toolsCtx.effect(() => registerProjectPlanTools(toolsCtx, this), 'desktop-project-workspace.plan-tools')
+      toolsCtx.effect(
+        () => registerProjectPlanTools(toolsCtx, this, {
+          awaitSessionBind: sessionId => this.awaitPendingAutoBind(sessionId),
+        }),
+        'desktop-project-workspace.plan-tools',
+      )
+    })
+
+    ctx.inject(['sandboxPolicy'], (policyCtx) => {
+      policyCtx.effect(
+        () => policyCtx.sandboxPolicy.registerSessionWorkspaceResolver(
+          session => this.bindingProjection?.stateOf(session)?.workspaceId ?? this.pendingBindWorkspaceIds.get(session.id),
+        ),
+        'desktop-project-workspace.sandbox-workspace-resolver',
+      )
     })
 
     ctx.plugin(DesktopProjectWorkspaceRemote, { provider: this })
@@ -447,8 +479,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       mode: request.mode ?? 'safe',
       readSharedBoard: () => this.store.queryPlan(meta, 'shared'),
       applyReconciledEdits: edits => this.store.reconcilePlanCardEdits(meta, edits),
-      recordExport: (digest, boardRevision, reconciled) => {
-        this.store.recordPlanExport(meta, digest, boardRevision, reconciled)
+      recordExport: (digest, boardRevision, reconciled, exportedCards) => {
+        this.store.recordPlanExport(meta, digest, boardRevision, reconciled, exportedCards)
       },
     })
   }
@@ -516,31 +548,78 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     const bundle = this.store.getBundle(meta)
     const isPrivate = request.isPrivate ?? true
 
-    // Validate existing target session membership and immutable binding BEFORE
-    // any mention resolution, session mutation, or agent dispatch.
+    // Validate existing target session membership, identity, visibility, and
+    // immutable binding BEFORE mention resolution, cold resume, or dispatch.
     if (request.sessionId !== undefined) {
-      const existing = this.ctx.sessions.get(request.sessionId)
-      if (existing === undefined) {
-        throw new ProjectWorkspaceError('INVALID_INPUT', `session "${request.sessionId}" is not live`)
-      }
-      await this.awaitPendingAutoBind(existing.id)
       const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
-      const canonicalSessionCwd = safeRealpathSyncLocal(existing.header.cwd)
-      if (!workspace.sessionIds.includes(existing.id) || canonicalSessionCwd !== canonicalWorkspacePath) {
+      const recordedSession = this.store.listProjectSessions(meta, 'local-owner')
+        .find(item => item.sessionId === request.sessionId)
+      const controller = this.ctx.get('sessionController')
+      let existing = this.ctx.sessions.get(request.sessionId)
+      let existingAgent = this.ctx.get('agents')?.get(request.sessionId)
+      let existingBinding: ProjectSessionBinding | null = null
+      let inspectedCwd: string | undefined
+      let isSubagentOwned = false
+
+      if (existing !== undefined) {
+        await this.awaitPendingAutoBind(existing.id)
+        existingBinding = this.bindingProjection?.stateOf(existing) ?? null
+        inspectedCwd = existing.header.cwd
+        isSubagentOwned = existing.header.origin === 'subagent' || existing.header.parentSession !== undefined
+      } else {
+        if (controller === undefined) {
+          throw new ProjectWorkspaceError('INVALID_INPUT', `session "${request.sessionId}" is not live`)
+        }
+        let inspected: Awaited<ReturnType<typeof controller.inspect>>
+        try {
+          inspected = await controller.inspect(request.sessionId)
+        } catch (error: unknown) {
+          throw new ProjectWorkspaceError(
+            'INVALID_INPUT',
+            error instanceof Error ? error.message : `session "${request.sessionId}" not found`,
+          )
+        }
+        if (inspected.meta.id !== request.sessionId) {
+          throw new ProjectWorkspaceError('INVALID_INPUT', `session "${request.sessionId}" identity mismatch`)
+        }
+        inspectedCwd = inspected.meta.cwd
+        isSubagentOwned = inspected.meta.origin === 'subagent' || inspected.meta.parentSession !== undefined
+        const boundEvent = inspected.events.find(
+          (event): event is Extract<typeof inspected.events[number], { type: 'project/session-bound' }> =>
+            event.type === 'project/session-bound',
+        )
+        existingBinding = boundEvent?.data ?? null
+      }
+
+      if (isSubagentOwned) {
         throw new ProjectWorkspaceError(
           'INVALID_INPUT',
-          `session "${request.sessionId}" does not belong to workspace "${workspace.id}"`,
+          `session "${request.sessionId}" is owned by subagent routing`,
         )
       }
-      const existingBinding = this.bindingProjection?.stateOf(existing) ?? null
       if (existingBinding !== null && existingBinding.workspaceId !== workspace.id) {
         throw new ProjectWorkspaceError(
           'INVALID_INPUT',
           `session "${request.sessionId}" is immutably bound to workspace "${existingBinding.workspaceId}", not "${workspace.id}"`,
         )
       }
-      const existingAgent = this.ctx.get('agents')?.get(existing.id)
-      if (prompt.length > 0 && existingAgent === undefined) {
+      const canonicalSessionCwd = safeRealpathSyncLocal(inspectedCwd)
+      if (!workspace.sessionIds.includes(request.sessionId) || canonicalSessionCwd !== canonicalWorkspacePath) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" does not belong to workspace "${workspace.id}"`,
+        )
+      }
+      const persistedPrivate = existingBinding !== null ? existingBinding.isPrivate : recordedSession?.isPrivate
+      if (request.isPrivate !== undefined && persistedPrivate !== undefined && request.isPrivate !== persistedPrivate) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" visibility is immutable and cannot be changed`,
+        )
+      }
+      const effectivePrivate = persistedPrivate ?? isPrivate
+
+      if (prompt.length > 0 && existingAgent === undefined && controller === undefined) {
         throw new ProjectWorkspaceError(
           'INVALID_INPUT',
           `session "${request.sessionId}" has no live agent available to dispatch the prompt`,
@@ -551,14 +630,38 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         workspaceId: workspace.id,
         text: prompt,
         ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
-        audience: 'local-owner',
+        audience: effectivePrivate ? 'local-owner' : 'shared',
       })
+
+      if (existing === undefined || (prompt.length > 0 && existingAgent === undefined)) {
+        if (controller === undefined) {
+          throw new ProjectWorkspaceError(
+            'INVALID_INPUT',
+            `session "${request.sessionId}" has no live agent available to dispatch the prompt`,
+          )
+        }
+        const resolved = await controller.resolveAgent(request.sessionId)
+        if ('error' in resolved) {
+          throw new ProjectWorkspaceError('INVALID_INPUT', resolved.error.message)
+        }
+        existingAgent = resolved.agent
+        existing = resolved.agent.session
+        await this.awaitPendingAutoBind(existing.id)
+        const liveBinding = this.bindingProjection?.stateOf(existing) ?? null
+        if (liveBinding !== null && liveBinding.workspaceId !== workspace.id) {
+          throw new ProjectWorkspaceError(
+            'INVALID_INPUT',
+            `session "${request.sessionId}" is immutably bound to workspace "${liveBinding.workspaceId}", not "${workspace.id}"`,
+          )
+        }
+        existingBinding = liveBinding ?? existingBinding
+      }
 
       let binding: ProjectSessionBinding
       if (existingBinding !== null) {
         binding = existingBinding
       } else {
-        binding = await this.buildImmutableSessionBinding(meta, bundle, isPrivate)
+        binding = await this.buildImmutableSessionBinding(meta, bundle, effectivePrivate)
         const leases = await this.attachOrderedLibraries(existing.id, binding.knowledgeLibraries)
         try {
           existing.append('project/session-bound', binding)
@@ -566,6 +669,15 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           await rollbackKnowledgeLeases(leases)
           throw error
         }
+        const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
+        this.store.recordProjectSession(meta, {
+          sessionId: existing.id,
+          workspaceId: meta.workspaceId,
+          title: sessionTitle,
+          isPrivate: effectivePrivate,
+          bundleRevision: bundle.revision,
+          createdAt: binding.boundAt,
+        })
       }
 
       if (resolvedMentions.length > 0) {
@@ -599,7 +711,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       workspaceId: workspace.id,
       text: prompt,
       ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
-      audience: 'local-owner',
+      audience: isPrivate ? 'local-owner' : 'shared',
     })
     const binding = await this.buildImmutableSessionBinding(meta, bundle, isPrivate)
 
@@ -866,6 +978,37 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     if (this.composerOwnedSessions.has(session.id)) return
     if (this.pendingAutoBinds.has(session.id)) return
     if (this.bindingProjection?.stateOf(session) != null) return
+
+    // Delegated subagents inherit their parent's exact workspace binding and
+    // visibility instead of re-resolving by cwd (preventing redirection onto a
+    // replacement workspace after the original workspace is removed).
+    if (session.header.parentSession !== undefined) {
+      const parent = this.ctx.sessions.get(session.header.parentSession)
+      const parentBinding = parent === undefined ? null : (this.bindingProjection?.stateOf(parent) ?? null)
+      if (parentBinding !== null) {
+        session.append('project/session-bound', { ...parentBinding, boundAt: Date.now() })
+        return
+      }
+      const parentPending = this.pendingAutoBinds.get(session.header.parentSession)
+      if (parent !== undefined && parentPending !== undefined) {
+        const pendingWsId = this.pendingBindWorkspaceIds.get(parent.id)
+        if (pendingWsId !== undefined) this.pendingBindWorkspaceIds.set(session.id, pendingWsId)
+        const inheritTask = (async () => {
+          await parentPending
+          if (this.bindingProjection?.stateOf(session) != null) return
+          const resolvedParent = this.bindingProjection?.stateOf(parent) ?? null
+          if (resolvedParent !== null) {
+            session.append('project/session-bound', { ...resolvedParent, boundAt: Date.now() })
+          }
+        })().finally(() => {
+          this.pendingAutoBinds.delete(session.id)
+          this.pendingBindWorkspaceIds.delete(session.id)
+        })
+        this.pendingAutoBinds.set(session.id, inheritTask)
+      }
+      return
+    }
+
     const canonicalCwd = safeRealpathSyncLocal(session.header.cwd)
     if (canonicalCwd === undefined) return
     const workspace = this.ctx.workspaceRegistry.list().find(
@@ -880,24 +1023,60 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     }
     // Capture the immutable project bundle synchronously at session creation
     // so later project edits never leak into this session's initial binding.
+    // Every ordinary session in a registered workspace is stamped with its
+    // authoritative WorkspaceId (even when the bundle has no overrides yet) and
+    // defaults to private (local-owner) visibility.
     const bundle = this.store.getBundle(meta)
-    const hasConfiguredProject = bundle.instructions.trim().length > 0
-      || bundle.knowledgeLibraryIds.length > 0
+    const needsAsyncMetadata = bundle.knowledgeLibraryIds.length > 0
       || bundle.standingTeamId !== null
       || bundle.skillNames.length > 0
-      || bundle.credentialRefs.length > 0
-    if (!hasConfiguredProject) return
+    const sessionTitle = meta.title
 
+    if (!needsAsyncMetadata) {
+      const boundAt = Date.now()
+      const binding: ProjectSessionBinding = {
+        workspaceId: meta.workspaceId,
+        projectTitle: meta.title,
+        bundleRevision: bundle.revision,
+        instructions: bundle.instructions,
+        knowledgeLibraries: [],
+        skills: [],
+        approvedCredentialRefs: bundle.credentialRefs.map(ref => ({ ...ref })),
+        isPrivate: true,
+        boundAt,
+      }
+      session.append('project/session-bound', binding)
+      this.store.recordProjectSession(meta, {
+        sessionId: session.id,
+        workspaceId: meta.workspaceId,
+        title: sessionTitle,
+        isPrivate: true,
+        bundleRevision: bundle.revision,
+        createdAt: boundAt,
+      })
+      return
+    }
+
+    this.pendingBindWorkspaceIds.set(session.id, workspace.id)
     const task = (async () => {
       if (this.bindingProjection?.stateOf(session) != null) return
-      const binding = await this.buildImmutableSessionBinding(meta, bundle, false)
+      const binding = await this.buildImmutableSessionBinding(meta, bundle, true)
       if (this.bindingProjection?.stateOf(session) != null) return
       session.append('project/session-bound', binding)
       await this.attachOrderedLibraries(session.id, binding.knowledgeLibraries)
+      this.store.recordProjectSession(meta, {
+        sessionId: session.id,
+        workspaceId: meta.workspaceId,
+        title: sessionTitle,
+        isPrivate: true,
+        bundleRevision: bundle.revision,
+        createdAt: binding.boundAt,
+      })
     })().catch((error: unknown) => {
       this.ctx.logger.warn(`desktop-project-workspace: auto-bind failed for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
     }).finally(() => {
       this.pendingAutoBinds.delete(session.id)
+      this.pendingBindWorkspaceIds.delete(session.id)
     })
     this.pendingAutoBinds.set(session.id, task)
   }

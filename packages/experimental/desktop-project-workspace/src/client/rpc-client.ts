@@ -118,6 +118,9 @@ export interface ProjectWorkbenchOps {
 }
 
 function readProjectErrorCode(details: object): string | undefined {
+  if ('code' in details && typeof details.code === 'string') {
+    return details.code
+  }
   if ('projectCode' in details && typeof details.projectCode === 'string') {
     return details.projectCode
   }

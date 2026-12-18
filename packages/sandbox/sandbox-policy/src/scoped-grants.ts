@@ -54,6 +54,19 @@ export interface LiveWorkspaceIdentity {
 /** Lookup function resolving a live workspace by its durable `WorkspaceId`. */
 export type WorkspaceIdentityResolver = (workspaceId: WorkspaceId) => LiveWorkspaceIdentity | undefined
 
+/** Authoritative bound workspace identity lookup for a session (independent of cwd). */
+export type SessionWorkspaceResolver = (session: Session) => WorkspaceId | undefined
+
+/**
+ * Return `true` when `session` is a delegated subagent whose permission scope
+ * was fixed at spawn time and must never be widened dynamically post-spawn.
+ * @param session - Session to classify.
+ * @returns `true` for delegated subagent sessions.
+ */
+export function isDelegatedSubagentSession(session: Session): boolean {
+  return session.header.origin === 'subagent' || (session.header.delegationDepth ?? 0) > 0
+}
+
 /** Runtime provider supplying workspace-scoped grants, durable revocation, and confinement checks. */
 export interface ScopedGrantRuntimeProvider {
   listWorkspaceGrants(workspaceId: WorkspaceId): readonly ScopedPermissionGrant[]
@@ -201,6 +214,7 @@ export function isScopedGrantActiveForSession(
   options: {
     readonly sessionId: SessionId
     readonly sessionCanonicalCwd: string | undefined
+    readonly boundWorkspaceId?: WorkspaceId
     readonly now: number
     readonly capability?: SandboxCapabilityKind
     readonly resolveWorkspace: WorkspaceIdentityResolver
@@ -212,6 +226,9 @@ export function isScopedGrantActiveForSession(
   if (options.isRevoked(grant.grantId)) return false
   if (!Number.isFinite(grant.expiresAt) || options.now >= grant.expiresAt) return false
   if (options.capability !== undefined && !grant.capabilities.includes(options.capability)) {
+    return false
+  }
+  if (options.boundWorkspaceId !== undefined && grant.workspaceId !== options.boundWorkspaceId) {
     return false
   }
   if (grant.scope === 'task' && grant.sessionId !== options.sessionId) {

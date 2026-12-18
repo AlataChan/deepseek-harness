@@ -142,22 +142,21 @@ export function parseProjectMentions(text: string): readonly ParsedProjectMentio
  * @returns Rendered prompt text, or empty string when nothing is configured.
  */
 export function formatProjectSessionPrompt(binding: ProjectSessionBinding): string {
-  const sections: string[] = []
-  sections.push(`# Project Workspace: ${binding.projectTitle} (bundle revision ${binding.bundleRevision})`)
+  const bodySections: string[] = []
   if (binding.instructions.trim().length > 0) {
-    sections.push(`## Project Instructions\n${binding.instructions.trim()}`)
+    bodySections.push(`## Project Instructions\n${binding.instructions.trim()}`)
   }
   if (binding.standingTeamId !== undefined) {
     const teamLabel = binding.standingTeamName !== undefined && binding.standingTeamName.length > 0
       ? `${binding.standingTeamName} (${binding.standingTeamId})`
       : binding.standingTeamId
-    sections.push(`## Default Standing Team\n${teamLabel}`)
+    bodySections.push(`## Default Standing Team\n${teamLabel}`)
   }
   if (binding.knowledgeLibraries.length > 0) {
     const list = binding.knowledgeLibraries
       .map((lib, index) => `${index + 1}. ${lib.displayName} (${lib.libraryId})`)
       .join('\n')
-    sections.push(`## Bound Knowledge Libraries (search order)\n${list}`)
+    bodySections.push(`## Bound Knowledge Libraries (search order)\n${list}`)
   }
   if (binding.skills.length > 0) {
     const renderedSkills = binding.skills.map((skill) => {
@@ -166,15 +165,19 @@ export function formatProjectSessionPrompt(binding: ProjectSessionBinding): stri
         : `### Skill: ${skill.name}`
       return `${header}\n${skill.body}`
     }).join('\n\n')
-    sections.push(`## Project Skills\n${renderedSkills}`)
+    bodySections.push(`## Project Skills\n${renderedSkills}`)
   }
   if (binding.approvedCredentialRefs.length > 0) {
     const refs = binding.approvedCredentialRefs
       .map(ref => `- [${ref.kind}] ${ref.identifier}`)
       .join('\n')
-    sections.push(`## Declared Credential References (names only; secrets stay outside prompts)\n${refs}`)
+    bodySections.push(`## Declared Credential References (names only; secrets stay outside prompts)\n${refs}`)
   }
-  return sections.join('\n\n')
+  if (bodySections.length === 0) return ''
+  return [
+    `# Project Workspace: ${binding.projectTitle} (bundle revision ${binding.bundleRevision})`,
+    ...bodySections,
+  ].join('\n\n')
 }
 
 /**

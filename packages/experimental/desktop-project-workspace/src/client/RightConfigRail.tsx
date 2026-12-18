@@ -21,7 +21,6 @@ export interface RightConfigRailProps {
   readonly activeTab: ConfigRailTab
   readonly busy: boolean
   readonly onSelectTab: (tab: ConfigRailTab) => void
-  readonly onClose: () => void
   readonly onSaveBundle: (patch: {
     readonly instructions?: string
     readonly standingTeamId?: string | null
@@ -60,7 +59,6 @@ export function RightConfigRail({
   activeTab,
   busy,
   onSelectTab,
-  onClose,
   onSaveBundle,
   onConfirmCredential,
   onInsertMention,
@@ -162,12 +160,9 @@ export function RightConfigRail({
   ]
 
   return (
-    <aside className={css.rail} aria-label={t('rail.title')} data-testid="project-config-rail">
+    <aside id="project-config-rail" className={css.rail} aria-label={t('rail.title')} data-testid="project-config-rail">
       <div className={css.railHeader}>
         <h3 className={css.railTitle}>{t('rail.title')}</h3>
-        <button type="button" className={css.btn} onClick={onClose}>
-          {t('closeConfigRail')}
-        </button>
       </div>
       <div className={css.railTabs} role="tablist" aria-label={t('rail.title')}>
         {tabs.map(tab => (

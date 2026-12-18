@@ -504,4 +504,131 @@ describe('ask-knowledge multi-library binding and isolation', () => {
     await replayedCtx.fiber.dispose()
     await ctx.fiber.dispose()
   })
+
+  it.each([1900, 2150, 2250, 2350, 2400, 2450, 2500, 2550, 2600, 2800, 3000])(
+    'bounds two %i-byte multi-library wiki and source hits under default allowance without dropping wikiAttempts or starving library #2',
+    async (bytes) => {
+      const ctx = new Context()
+      ctx.provide('systemPrompt', {
+        getSectionOrder: () => 0,
+        section: () => () => {},
+        tools: () => () => {},
+        assemble: async () => ({ sections: [] }),
+      } as never)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(ToolRuntime)
+      await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+      await ctx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
+      ctx.provide('askKnowledge', {} as never)
+
+      const libA = AskKnowledgeLibraryId('lib-alpha')
+      const libB = AskKnowledgeLibraryId('lib-beta')
+
+      const passages: AskKnowledgeToolPassages = {
+        async search(req) {
+          const isA = req.libraryId === libA
+          return {
+            items: [{
+              path: req.layer === 'wiki' ? 'wiki/policy.md' : 'raw/policy.md',
+              title: isA ? 'Alpha Policy' : 'Beta Policy',
+              text: `${isA ? 'Alpha' : 'Beta'} policy `.padEnd(bytes, 'x'),
+              kind: req.layer === 'wiki' ? 'concept' : 'raw',
+              passageId: isA ? (req.layer === 'wiki' ? 'p-a-1' : 'r-a-1') : (req.layer === 'wiki' ? 'p-b-1' : 'r-b-1'),
+            }],
+            warnings: [],
+            tokenEstimate: bytes,
+            totalMatches: 1,
+            generationId: 'gen-1',
+            cursor: null,
+            match: req.match ?? 'any',
+          }
+        },
+        async read(req) {
+          return {
+            items: [{
+              path: 'raw/policy.md',
+              title: req.libraryId === libA ? 'Alpha Raw' : 'Beta Raw',
+              text: `Verified raw passage for ${req.libraryId}`,
+              kind: 'raw',
+              passageId: req.passageId,
+            }],
+            warnings: [],
+            tokenEstimate: 20,
+            totalMatches: 1,
+            generationId: 'gen-1',
+            cursor: null,
+          }
+        },
+        async lookup(req) {
+          return { term: req.term, warnings: [] }
+        },
+      }
+
+      const attempts = new WikiAttemptStore()
+      const disposeTools = registerAskKnowledgeTools(ctx, passages, attempts)
+      cleanups.push(disposeTools)
+
+      const session = liveSession(ctx, `session-bound-${bytes}`)
+      session.append('turn/start', { turn: 1 })
+      session.append('ask-knowledge/binding-appended', {
+        library: { libraryId: libA, displayName: 'Alpha' },
+        bindings: [{ libraryId: libA, displayName: 'Alpha' }],
+      })
+      session.append('ask-knowledge/binding-appended', {
+        library: { libraryId: libB, displayName: 'Beta' },
+        bindings: [
+          { libraryId: libA, displayName: 'Alpha' },
+          { libraryId: libB, displayName: 'Beta' },
+        ],
+      })
+
+      const runTool = (name: string, args: Record<string, unknown>, callId: string) =>
+        ctx.tools.execute({
+          callId: ToolCallId(callId),
+          name,
+          arguments: args,
+          agent: { session } as never,
+          signal: new AbortController().signal,
+        })
+
+      const wikiRes = await runTool('ask_knowledge_retrieve', { terms: ['policy'] }, `call-wiki-${bytes}`)
+      expect(wikiRes.isError).toBe(false)
+      const wikiValue = wikiRes.value as Record<string, unknown> & {
+        items: Array<{ libraryId: string; text: string }>
+        wikiAttempts: Array<{ attemptId: string; libraryId: string }>
+        warnings: Array<{ ruleId: string }>
+      }
+      expect(wikiValue.items.map(i => i.libraryId)).toEqual([libA, libB])
+      expect(wikiValue.items[0]?.text.length ?? 0).toBeGreaterThan(0)
+      expect(wikiValue.items[1]?.text.length ?? 0).toBeGreaterThan(0)
+      expect(wikiValue.wikiAttempts.map(a => a.libraryId)).toEqual([libA, libB])
+      expect(Buffer.byteLength(JSON.stringify(wikiValue))).toBeLessThanOrEqual(6000)
+
+      // Persist the exact tool/result into the session log and prove library #2
+      // receipt remains readable for same-turn ask_knowledge_read and source retrieve.
+      logToolAttempt(session, 1, `call-wiki-${bytes}`, { terms: ['policy'] }, wikiValue)
+      const attemptB = wikiValue.wikiAttempts.find(a => a.libraryId === libB)
+      expect(attemptB).toBeDefined()
+
+      const readB = await runTool(
+        'ask_knowledge_read',
+        { passageId: 'r-b-1', libraryId: libB, wikiAttemptId: attemptB?.attemptId },
+        `call-read-b-${bytes}`,
+      )
+      expect(readB.isError).toBe(false)
+
+      const sourceRes = await runTool(
+        'ask_knowledge_retrieve',
+        { terms: ['policy'], mode: 'source' },
+        `call-source-${bytes}`,
+      )
+      expect(sourceRes.isError).toBe(false)
+      const sourceValue = sourceRes.value as { items: Array<{ libraryId: string; text: string }> }
+      expect(sourceValue.items.map(i => i.libraryId)).toEqual([libA, libB])
+      expect(Buffer.byteLength(JSON.stringify(sourceValue))).toBeLessThanOrEqual(6000)
+
+      await ctx.fiber.dispose()
+    },
+  )
 })

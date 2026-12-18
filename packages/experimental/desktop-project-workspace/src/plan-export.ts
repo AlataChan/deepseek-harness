@@ -17,7 +17,7 @@ import {
   type ProjectPlanPriority,
   type ProjectPlanStatus,
 } from '@deepseek-ai/dsh-experimental-project-workspace'
-import type { ReconciledCardEdit } from './sqlite-store.ts'
+import type { ExportedCardBaseline, ReconciledCardEdit } from './sqlite-store.ts'
 
 /** Canonical filename exported into the workspace root when opted in. */
 export const PROJECT_PLAN_FILENAME = 'PROJECT_PLAN.md'
@@ -79,10 +79,14 @@ export function renderProjectPlanMarkdown(title: string, board: ProjectPlanBoard
     }
     for (const card of columnCards) {
       const box = status === 'done' ? 'x' : ' '
-      const assignee = card.assigneeLabel ? ` (@${escapeSingleLine(card.assigneeLabel)})` : ''
-      lines.push(`- [${box}] [${card.priority}] ${escapeSingleLine(card.title)}${assignee} <!-- dsh-card:${card.cardId} rev:${card.revision} -->`)
-      if (card.description.trim().length > 0) {
-        lines.push(`  > ${escapeSingleLine(card.description)}`)
+      lines.push(`- [${box}] [${card.priority}] ${escapeSingleLine(card.title)} <!-- dsh-card:${card.cardId} rev:${card.revision} -->`)
+      if (card.assigneeLabel !== null && card.assigneeLabel.trim().length > 0) {
+        lines.push(`  - Assignee: ${escapeSingleLine(card.assigneeLabel)}`)
+      }
+      if (card.description.length > 0) {
+        for (const descLine of card.description.replaceAll('\r\n', '\n').split('\n')) {
+          lines.push(`  > ${descLine}`)
+        }
       }
     }
     lines.push('')
@@ -93,34 +97,41 @@ export function renderProjectPlanMarkdown(title: string, board: ProjectPlanBoard
 
 const SECTION_HEADING_RE = /^##\s+(.+?)\s*$/
 const CARD_LINE_RE = /^-\s+\[([ xX])\]\s+(?:\[(low|medium|high)\]\s+)?(.+?)\s*<!--\s*dsh-card:([^\s]+)\s+rev:(\d+)\s*-->\s*$/
+const BULLET_TASK_RE = /^-\s+\[/
+const ASSIGNEE_META_RE = /^\s{2}-\s+Assignee:\s+/
 const DESC_LINE_RE = /^\s{2}>\s?(.*)$/
 
 /**
  * Parse structured edits to existing cards from an externally edited
- * `PROJECT_PLAN.md` file.
+ * `PROJECT_PLAN.md` file. Preserves full card titles (including `(@...)`),
+ * multi-line blockquotes, and explicit description deletion (`""`), and rejects
+ * malformed card rows without mutating either SQLite or the file.
  * @param markdown - Raw UTF-8 Markdown content read from disk.
  * @returns Structured card edits keyed by stable `ProjectPlanCardId`.
  */
 export function parseProjectPlanMarkdown(markdown: string): readonly ReconciledCardEdit[] {
   const lines = markdown.replaceAll('\r\n', '\n').split('\n')
   const edits: ReconciledCardEdit[] = []
+  const seenIds = new Set<string>()
   let currentSectionStatus: ProjectPlanStatus | undefined
   let activeEdit: {
     cardId: ProjectPlanCardId
+    baseRevision: number
     title: string
     status: ProjectPlanStatus
     priority?: ProjectPlanPriority
-    description?: string
+    descriptionLines: string[]
   } | undefined
 
   const flushActive = (): void => {
     if (activeEdit !== undefined) {
       edits.push({
         cardId: activeEdit.cardId,
+        baseRevision: activeEdit.baseRevision,
         title: activeEdit.title,
         status: activeEdit.status,
         ...activeEdit.priority === undefined ? {} : { priority: activeEdit.priority },
-        ...activeEdit.description === undefined ? {} : { description: activeEdit.description },
+        description: activeEdit.descriptionLines.join('\n'),
       })
       activeEdit = undefined
     }
@@ -134,28 +145,45 @@ export function parseProjectPlanMarkdown(markdown: string): readonly ReconciledC
       currentSectionStatus = HEADING_TO_STATUS[heading]
       continue
     }
-    const cardMatch = CARD_LINE_RE.exec(line)
-    if (cardMatch !== null) {
+    if (BULLET_TASK_RE.test(line)) {
+      const cardMatch = CARD_LINE_RE.exec(line)
+      if (cardMatch === null) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `malformed card entry in PROJECT_PLAN.md: ${line.trim()}`,
+        )
+      }
       flushActive()
       const checked = (cardMatch[1] ?? '').toLowerCase() === 'x'
       const priority = cardMatch[2] as ProjectPlanPriority | undefined
-      const rawTitle = (cardMatch[3] ?? '').replace(/\s+\(@[^)]+\)\s*$/, '').trim()
+      const rawTitle = (cardMatch[3] ?? '').trim()
       const cardId = ProjectPlanCardId(cardMatch[4] ?? '')
+      const baseRevision = Number(cardMatch[5])
+      if (seenIds.has(cardId)) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `duplicate card entry "${cardId}" in PROJECT_PLAN.md`,
+        )
+      }
+      seenIds.add(cardId)
       const status: ProjectPlanStatus = checked
         ? 'done'
         : (currentSectionStatus === 'done' ? 'todo' : (currentSectionStatus ?? 'todo'))
       activeEdit = {
         cardId,
+        baseRevision,
         title: rawTitle,
         status,
         ...priority === undefined ? {} : { priority },
+        descriptionLines: [],
       }
       continue
     }
     if (activeEdit !== undefined) {
+      if (ASSIGNEE_META_RE.test(line)) continue
       const descMatch = DESC_LINE_RE.exec(line)
       if (descMatch !== null) {
-        activeEdit.description = (descMatch[1] ?? '').trim()
+        activeEdit.descriptionLines.push(descMatch[1] ?? '')
       } else if (line.trim().length > 0) {
         flushActive()
       }
@@ -293,7 +321,12 @@ export async function runProjectPlanExport(input: {
     readonly updatedCardIds: readonly ProjectPlanCardId[]
     readonly boardRevision: number
   }
-  readonly recordExport: (digest: string, boardRevision: number, reconciled: boolean) => void
+  readonly recordExport: (
+    digest: string,
+    boardRevision: number,
+    reconciled: boolean,
+    exportedCards: Readonly<Record<string, ExportedCardBaseline>>,
+  ) => void
 }): Promise<ProjectPlanExportResult> {
   const initialBoard = input.readSharedBoard()
   if (!initialBoard.planExportEnabled) {
@@ -332,8 +365,18 @@ export async function runProjectPlanExport(input: {
   const finalBoard = input.readSharedBoard()
   const rendered = renderProjectPlanMarkdown(input.title, finalBoard)
   const digest = digestPlanMarkdown(rendered)
+  const exportedCards: Record<string, ExportedCardBaseline> = {}
+  for (const card of filterSharedPlanCards(finalBoard.cards)) {
+    exportedCards[card.cardId] = {
+      revision: card.revision,
+      title: escapeSingleLine(card.title),
+      description: card.description.replaceAll('\r\n', '\n'),
+      status: card.status,
+      priority: card.priority,
+    }
+  }
   await atomicWritePlanMarkdown(canonicalRoot, targetPath, rendered)
-  input.recordExport(digest, finalBoard.boardRevision, reconciled)
+  input.recordExport(digest, finalBoard.boardRevision, reconciled, exportedCards)
 
   return {
     status: reconciled ? 'reconciled' : 'exported',

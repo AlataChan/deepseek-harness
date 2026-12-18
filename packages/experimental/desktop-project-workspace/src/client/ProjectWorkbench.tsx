@@ -509,9 +509,8 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     try {
       const result = await ops.submitComposer({
         workspaceId: wsId,
-        ...sessionTarget.length > 0 ? { sessionId: sessionTarget } : {},
+        ...sessionTarget.length > 0 ? { sessionId: sessionTarget } : { isPrivate: isPrivateTask },
         prompt: promptToSend,
-        isPrivate: isPrivateTask,
       })
       if (activeWorkspaceRef.current !== wsId) return
       if (!result.dispatched) {
@@ -597,6 +596,9 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
           <button
             type="button"
             className={css.btn}
+            aria-expanded={railOpen}
+            aria-controls="project-config-rail"
+            data-testid="toggle-config-rail"
             onClick={() => { setRailOpen(open => !open) }}
           >
             {railOpen ? t('closeConfigRail') : t('toggleConfigRail')}
@@ -864,77 +866,79 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                       {visiblePlan.cards.length === 0 ? (
                         <div className={css.muted}>{t('plan.empty')}</div>
                       ) : planLayout === 'table' ? (
-                        <table className={css.table} data-testid="project-plan-table">
-                          <thead>
-                            <tr>
-                              <th>{t('plan.colTitle')}</th>
-                              <th>{t('plan.colStatus')}</th>
-                              <th>{t('plan.colPriority')}</th>
-                              <th>{t('plan.colVisibility')}</th>
-                              <th>{t('plan.colActions')}</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {visiblePlan.cards.map(card => (
-                              <tr key={card.cardId}>
-                                <td>
-                                  <div>{card.title}</div>
-                                  {card.description.length > 0 && (
-                                    <div className={css.muted}>{card.description}</div>
-                                  )}
-                                </td>
-                                <td>
-                                  <select
-                                    className={css.select}
-                                    value={card.status}
-                                    disabled={busy}
-                                    aria-label={card.title}
-                                    onChange={(event) => {
-                                      void handleMoveCard(card, event.target.value as ProjectPlanStatus)
-                                    }}
-                                  >
-                                    {PLAN_STATUSES.map(status => (
-                                      <option key={status} value={status}>{t(statusKey(status))}</option>
-                                    ))}
-                                  </select>
-                                </td>
-                                <td>{t(priorityKey(card.priority))}</td>
-                                <td>
-                                  <span className={clsx(css.badge, card.isPrivate && css.badgePrivate)}>
-                                    {card.isPrivate ? t('plan.visibilityLocal') : t('plan.visibilityShared')}
-                                  </span>
-                                </td>
-                                <td>
-                                  <div className={css.row}>
-                                    <button
-                                      type="button"
-                                      className={css.btn}
-                                      onClick={() => { insertMention('todo', card.cardId) }}
-                                    >
-                                      {t('plan.insertMention')}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className={css.btn}
-                                      disabled={busy}
-                                      onClick={() => { void handleToggleCardPrivacy(card) }}
-                                    >
-                                      {t('plan.togglePrivacy')}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className={clsx(css.btn, css.btnDanger)}
-                                      disabled={busy}
-                                      onClick={() => { void handleDeleteCard(card) }}
-                                    >
-                                      {t('plan.deleteCard')}
-                                    </button>
-                                  </div>
-                                </td>
+                        <div className={css.tableWrap}>
+                          <table className={css.table} data-testid="project-plan-table">
+                            <thead>
+                              <tr>
+                                <th>{t('plan.colTitle')}</th>
+                                <th>{t('plan.colStatus')}</th>
+                                <th>{t('plan.colPriority')}</th>
+                                <th>{t('plan.colVisibility')}</th>
+                                <th>{t('plan.colActions')}</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody>
+                              {visiblePlan.cards.map(card => (
+                                <tr key={card.cardId}>
+                                  <td>
+                                    <div>{card.title}</div>
+                                    {card.description.length > 0 && (
+                                      <div className={css.muted}>{card.description}</div>
+                                    )}
+                                  </td>
+                                  <td>
+                                    <select
+                                      className={css.select}
+                                      value={card.status}
+                                      disabled={busy}
+                                      aria-label={card.title}
+                                      onChange={(event) => {
+                                        void handleMoveCard(card, event.target.value as ProjectPlanStatus)
+                                      }}
+                                    >
+                                      {PLAN_STATUSES.map(status => (
+                                        <option key={status} value={status}>{t(statusKey(status))}</option>
+                                      ))}
+                                    </select>
+                                  </td>
+                                  <td>{t(priorityKey(card.priority))}</td>
+                                  <td>
+                                    <span className={clsx(css.badge, card.isPrivate && css.badgePrivate)}>
+                                      {card.isPrivate ? t('plan.visibilityLocal') : t('plan.visibilityShared')}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <div className={css.row}>
+                                      <button
+                                        type="button"
+                                        className={css.btn}
+                                        onClick={() => { insertMention('todo', card.cardId) }}
+                                      >
+                                        {t('plan.insertMention')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={css.btn}
+                                        disabled={busy}
+                                        onClick={() => { void handleToggleCardPrivacy(card) }}
+                                      >
+                                        {t('plan.togglePrivacy')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={clsx(css.btn, css.btnDanger)}
+                                        disabled={busy}
+                                        onClick={() => { void handleDeleteCard(card) }}
+                                      >
+                                        {t('plan.deleteCard')}
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
                       ) : (
                         <div className={css.kanbanGrid} data-testid="project-plan-kanban">
                           {PLAN_STATUSES.map((status) => {
@@ -1269,7 +1273,6 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                 activeTab={railTab}
                 busy={busy}
                 onSelectTab={setRailTab}
-                onClose={() => { setRailOpen(false) }}
                 onSaveBundle={handleSaveBundle}
                 onConfirmCredential={handleConfirmCredential}
                 onInsertMention={insertMention}

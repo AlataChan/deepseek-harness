@@ -48,9 +48,19 @@ export interface ResolvedWorkspaceMeta {
   readonly workspacePath: string
 }
 
+/** Snapshot of one shared card captured at the last `PROJECT_PLAN.md` export. */
+export interface ExportedCardBaseline {
+  readonly revision: number
+  readonly title: string
+  readonly description: string
+  readonly status: ProjectPlanStatus
+  readonly priority: ProjectPlanPriority
+}
+
 /** One structured card update produced during `PROJECT_PLAN.md` reconciliation. */
 export interface ReconciledCardEdit {
   readonly cardId: ProjectPlanCardId
+  readonly baseRevision?: number
   readonly title?: string
   readonly status?: ProjectPlanStatus
   readonly priority?: ProjectPlanPriority
@@ -125,6 +135,42 @@ function parseJsonCredentialArray(raw: unknown): ProjectCredentialBinding[] {
     // Corrupted JSON falls back to empty list rather than crashing bundle read.
     void error
     return []
+  }
+}
+
+function parseExportedCardBaselineMap(raw: unknown): Record<string, ExportedCardBaseline> {
+  if (typeof raw !== 'string') return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    const out: Record<string, ExportedCardBaseline> = {}
+    for (const [cardId, value] of Object.entries(parsed)) {
+      if (typeof value !== 'object' || value === null) continue
+      const rec = value as Record<string, unknown>
+      if (
+        typeof rec.revision !== 'number'
+        || typeof rec.title !== 'string'
+        || typeof rec.description !== 'string'
+        || typeof rec.status !== 'string'
+        || typeof rec.priority !== 'string'
+        || !VALID_STATUSES.includes(rec.status as ProjectPlanStatus)
+        || !VALID_PRIORITIES.includes(rec.priority as ProjectPlanPriority)
+      ) {
+        continue
+      }
+      out[cardId] = {
+        revision: rec.revision,
+        title: rec.title,
+        description: rec.description,
+        status: rec.status as ProjectPlanStatus,
+        priority: rec.priority as ProjectPlanPriority,
+      }
+    }
+    return out
+  } catch (error: unknown) {
+    // Corrupted baseline JSON is treated as empty so reconciliation fails closed.
+    void error
+    return {}
   }
 }
 
@@ -210,6 +256,7 @@ export class ProjectWorkspaceSqliteStore {
           plan_export_enabled INTEGER NOT NULL,
           plan_export_digest TEXT,
           plan_export_revision INTEGER NOT NULL,
+          plan_export_cards_json TEXT NOT NULL DEFAULT '{}',
           updated_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS plan_cards (
@@ -265,8 +312,8 @@ export class ProjectWorkspaceSqliteStore {
           workspace_id, revision, board_revision, instructions,
           knowledge_library_ids_json, standing_team_id, skill_names_json,
           credential_refs_json, plan_export_enabled, plan_export_digest,
-          plan_export_revision, updated_at
-        ) VALUES (?, 0, 0, '', '[]', NULL, '[]', '[]', 0, NULL, 0, ?)
+          plan_export_revision, plan_export_cards_json, updated_at
+        ) VALUES (?, 0, 0, '', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', ?)
       `).run(key, now)
       db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
         String(PROJECT_WORKSPACE_SCHEMA_VERSION),
@@ -612,11 +659,7 @@ export class ProjectWorkspaceSqliteStore {
         isPrivate,
         createdAt: now,
       })
-      const created = this.getPlanCard(meta, cardId, 'local-owner')
-      if (created === undefined) {
-        throw new ProjectWorkspaceError('INVALID_INPUT', `failed to read newly created card ${cardId}`)
-      }
-      return { card: created, boardRevision: nextBoardRev }
+      return { card: this.readCardById(db, meta.workspaceId, cardId), boardRevision: nextBoardRev }
     })
   }
 
@@ -692,6 +735,9 @@ export class ProjectWorkspaceSqliteStore {
         request.cardId,
       )
       db.prepare('UPDATE project_bundle SET board_revision = ?, updated_at = ? WHERE workspace_id = ?').run(nextBoardRev, now, key)
+      if (nextPrivate) {
+        db.prepare('UPDATE project_activity SET is_private = 1 WHERE workspace_id = ? AND entity_id = ?').run(key, request.cardId)
+      }
       this.insertActivity(db, meta.workspaceId, {
         kind: 'plan_card_updated',
         summary: nextPrivate ? 'Updated private plan card' : `Updated plan card "${nextTitle}"`,
@@ -700,11 +746,7 @@ export class ProjectWorkspaceSqliteStore {
         isPrivate: nextPrivate,
         createdAt: now,
       })
-      const updated = this.getPlanCard(meta, request.cardId, 'local-owner')
-      if (updated === undefined) {
-        throw new ProjectWorkspaceError('CARD_NOT_FOUND', `failed to read updated card ${request.cardId}`)
-      }
-      return { card: updated, boardRevision: nextBoardRev }
+      return { card: this.readCardById(db, meta.workspaceId, request.cardId), boardRevision: nextBoardRev }
     })
   }
 
@@ -764,11 +806,7 @@ export class ProjectWorkspaceSqliteStore {
         isPrivate,
         createdAt: now,
       })
-      const moved = this.getPlanCard(meta, request.cardId, 'local-owner')
-      if (moved === undefined) {
-        throw new ProjectWorkspaceError('CARD_NOT_FOUND', `failed to read moved card ${request.cardId}`)
-      }
-      return { card: moved, boardRevision: nextBoardRev }
+      return { card: this.readCardById(db, meta.workspaceId, request.cardId), boardRevision: nextBoardRev }
     })
   }
 
@@ -803,10 +841,9 @@ export class ProjectWorkspaceSqliteStore {
       const nextBoardRev = actualBoardRev + 1
       db.prepare('UPDATE project_bundle SET board_revision = ?, updated_at = ? WHERE workspace_id = ?').run(nextBoardRev, now, key)
       const isPrivate = existingRow.is_private === 1
-      const existingTitle = typeof existingRow.title === 'string' ? existingRow.title : ''
       this.insertActivity(db, meta.workspaceId, {
         kind: 'plan_card_deleted',
-        summary: isPrivate ? 'Deleted private plan card' : `Deleted plan card "${existingTitle}"`,
+        summary: isPrivate ? 'Deleted private plan card' : `Deleted plan card "${existingRow.title}"`,
         actor: request.actor ?? 'local-owner',
         entityId: request.cardId,
         isPrivate,
@@ -817,8 +854,11 @@ export class ProjectWorkspaceSqliteStore {
   }
 
   /**
-   * Apply structured external edits parsed from `PROJECT_PLAN.md` onto non-private
-   * cards in a single transaction, leaving private cards untouched.
+   * Apply structured external edits parsed from `PROJECT_PLAN.md` using a
+   * transactional 3-way merge against the last exported card baselines.
+   * Non-overlapping SQLite edits on untouched cards are preserved, while
+   * overlapping concurrent edits, deleted/reclassified cards, unknown cards, or
+   * external removals reject atomically with `REVISION_CONFLICT`.
    * @param meta - Live resolved workspace metadata.
    * @param edits - Structured card edits parsed from Markdown.
    * @returns Updated card ids and resulting board revision.
@@ -831,30 +871,116 @@ export class ProjectWorkspaceSqliteStore {
     const key = String(meta.workspaceId)
     const now = this.clock()
     return this.runTransaction(db, () => {
-      const updatedCardIds: ProjectPlanCardId[] = []
-      let boardRev = this.readBoardRevision(db, key)
+      const bundleRow = db.prepare(`
+        SELECT board_revision, plan_export_digest, plan_export_cards_json
+        FROM project_bundle WHERE workspace_id = ?
+      `).get(key) as Record<string, unknown>
+      let boardRev = Number(bundleRow.board_revision)
+      if (typeof bundleRow.plan_export_digest !== 'string') {
+        throw new ProjectWorkspaceError(
+          'REVISION_CONFLICT',
+          'cannot reconcile PROJECT_PLAN.md without a prior exported baseline; use explicit overwrite mode instead',
+          { actualRevision: boardRev },
+        )
+      }
+      const baselineMap = parseExportedCardBaselineMap(bundleRow.plan_export_cards_json)
+      const currentRows = db.prepare('SELECT * FROM plan_cards WHERE workspace_id = ?').all(key) as Array<Record<string, unknown>>
+      const rowsById = new Map<string, Record<string, unknown>>()
+      for (const row of currentRows) {
+        rowsById.set(String(row.card_id), row)
+      }
+
+      const seenEditIds = new Set<string>()
+      const conflicts: string[] = []
+      const pendingUpdates: Array<{
+        readonly cardId: ProjectPlanCardId
+        readonly title: string
+        readonly description: string
+        readonly status: ProjectPlanStatus
+        readonly priority: ProjectPlanPriority
+      }> = []
+
       for (const edit of edits) {
-        const existingRow = db.prepare('SELECT * FROM plan_cards WHERE workspace_id = ? AND card_id = ? AND is_private = 0').get(key, edit.cardId) as Record<string, unknown> | undefined
-        if (existingRow === undefined) continue
-        const nextTitle = edit.title !== undefined && edit.title.trim().length > 0 ? edit.title.trim() : String(existingRow.title)
-        const nextStatus = edit.status !== undefined && VALID_STATUSES.includes(edit.status)
-          ? edit.status
-          : (existingRow.status as ProjectPlanStatus)
-        const nextPriority = edit.priority !== undefined && VALID_PRIORITIES.includes(edit.priority)
-          ? edit.priority
-          : (existingRow.priority as ProjectPlanPriority)
-        const nextDescription = edit.description !== undefined ? edit.description : String(existingRow.description)
-        const changed = nextTitle !== String(existingRow.title)
-          || nextStatus !== String(existingRow.status)
-          || nextPriority !== String(existingRow.priority)
-          || nextDescription !== String(existingRow.description)
-        if (!changed) continue
+        seenEditIds.add(edit.cardId)
+        const base = baselineMap[edit.cardId]
+        const dbRow = rowsById.get(edit.cardId)
+        if (base === undefined) {
+          conflicts.push(`${edit.cardId}:not-in-export-baseline`)
+          continue
+        }
+        if (edit.baseRevision !== undefined && edit.baseRevision !== base.revision) {
+          conflicts.push(`${edit.cardId}:stale-file-revision`)
+          continue
+        }
+        const editTitle = edit.title !== undefined ? edit.title.trim() : base.title
+        if (editTitle.length === 0) {
+          conflicts.push(`${edit.cardId}:empty-title`)
+          continue
+        }
+        const editStatus = edit.status ?? base.status
+        if (!VALID_STATUSES.includes(editStatus)) {
+          conflicts.push(`${edit.cardId}:invalid-status`)
+          continue
+        }
+        const editPriority = edit.priority ?? base.priority
+        if (!VALID_PRIORITIES.includes(editPriority)) {
+          conflicts.push(`${edit.cardId}:invalid-priority`)
+          continue
+        }
+        const editDescription = edit.description !== undefined
+          ? edit.description.replaceAll('\r\n', '\n')
+          : base.description
+        const fileChanged = editTitle !== base.title
+          || editStatus !== base.status
+          || editPriority !== base.priority
+          || editDescription !== base.description
+        if (!fileChanged) continue
+
+        if (dbRow === undefined) {
+          conflicts.push(`${edit.cardId}:deleted-in-store`)
+          continue
+        }
+        if (Number(dbRow.is_private) === 1) {
+          conflicts.push(`${edit.cardId}:reclassified-private`)
+          continue
+        }
+        if (Number(dbRow.revision) !== base.revision) {
+          conflicts.push(`${edit.cardId}:concurrent-edit`)
+          continue
+        }
+        pendingUpdates.push({
+          cardId: edit.cardId,
+          title: editTitle,
+          description: editDescription,
+          status: editStatus,
+          priority: editPriority,
+        })
+      }
+
+      for (const cardId of Object.keys(baselineMap)) {
+        if (seenEditIds.has(cardId)) continue
+        const dbRow = rowsById.get(cardId)
+        if (dbRow !== undefined && Number(dbRow.is_private) === 0) {
+          conflicts.push(`${cardId}:removed-in-file`)
+        }
+      }
+
+      if (conflicts.length > 0) {
+        throw new ProjectWorkspaceError(
+          'REVISION_CONFLICT',
+          `PROJECT_PLAN.md reconciliation conflict (${conflicts.join(', ')})`,
+          { actualRevision: boardRev },
+        )
+      }
+
+      const updatedCardIds: ProjectPlanCardId[] = []
+      for (const update of pendingUpdates) {
         db.prepare(`
           UPDATE plan_cards
           SET revision = revision + 1, title = ?, description = ?, status = ?, priority = ?, updated_at = ?
           WHERE workspace_id = ? AND card_id = ?
-        `).run(nextTitle, nextDescription, nextStatus, nextPriority, now, key, edit.cardId)
-        updatedCardIds.push(edit.cardId)
+        `).run(update.title, update.description, update.status, update.priority, now, key, update.cardId)
+        updatedCardIds.push(update.cardId)
       }
       if (updatedCardIds.length > 0) {
         boardRev += 1
@@ -872,17 +998,20 @@ export class ProjectWorkspaceSqliteStore {
   }
 
   /**
-   * Record the latest exported `PROJECT_PLAN.md` content digest and board revision.
+   * Record the latest exported `PROJECT_PLAN.md` content digest, board
+   * revision, and per-card baselines for future 3-way reconciliation.
    * @param meta - Live resolved workspace metadata.
    * @param digest - SHA-256 digest of the written file.
    * @param boardRevision - Board revision exported.
    * @param reconciled - Whether reconciliation ran during this export.
+   * @param exportedCards - Shared card snapshots written into the file.
    */
   recordPlanExport(
     meta: ResolvedWorkspaceMeta,
     digest: string,
     boardRevision: number,
     reconciled: boolean,
+    exportedCards: Readonly<Record<string, ExportedCardBaseline>> = {},
   ): void {
     const db = this.openDb(meta)
     const key = String(meta.workspaceId)
@@ -890,9 +1019,9 @@ export class ProjectWorkspaceSqliteStore {
     this.runTransaction(db, () => {
       db.prepare(`
         UPDATE project_bundle
-        SET plan_export_digest = ?, plan_export_revision = ?, updated_at = ?
+        SET plan_export_digest = ?, plan_export_revision = ?, plan_export_cards_json = ?, updated_at = ?
         WHERE workspace_id = ?
-      `).run(digest, boardRevision, now, key)
+      `).run(digest, boardRevision, JSON.stringify(exportedCards), now, key)
       this.insertActivity(db, meta.workspaceId, {
         kind: reconciled ? 'plan_reconciled' : 'plan_exported',
         summary: reconciled
@@ -980,7 +1109,16 @@ export class ProjectWorkspaceSqliteStore {
     const key = String(meta.workspaceId)
     const bounded = Math.max(1, Math.min(500, Math.floor(limit)))
     const rows = audience === 'shared'
-      ? db.prepare('SELECT * FROM project_activity WHERE workspace_id = ? AND is_private = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?').all(key, bounded) as Array<Record<string, unknown>>
+      ? db.prepare(`
+          SELECT * FROM project_activity
+          WHERE workspace_id = ?
+            AND is_private = 0
+            AND (entity_id IS NULL OR (
+              entity_id NOT IN (SELECT card_id FROM plan_cards WHERE workspace_id = ? AND is_private = 1)
+              AND entity_id NOT IN (SELECT session_id FROM project_sessions WHERE workspace_id = ? AND is_private = 1)
+            ))
+          ORDER BY created_at DESC, rowid DESC LIMIT ?
+        `).all(key, key, key, bounded) as Array<Record<string, unknown>>
       : db.prepare('SELECT * FROM project_activity WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(key, bounded) as Array<Record<string, unknown>>
     return rows.map(row => ({
       activityId: ProjectActivityId(String(row.activity_id)),
@@ -995,8 +1133,21 @@ export class ProjectWorkspaceSqliteStore {
   }
 
   private readBoardRevision(db: DatabaseSync, workspaceKey: string): number {
-    const row = db.prepare('SELECT board_revision FROM project_bundle WHERE workspace_id = ?').get(workspaceKey) as { board_revision?: number } | undefined
-    return row?.board_revision ?? 0
+    const row = db.prepare('SELECT board_revision FROM project_bundle WHERE workspace_id = ?').get(workspaceKey) as { board_revision: number }
+    return row.board_revision
+  }
+
+  private readCardById(db: DatabaseSync, workspaceId: WorkspaceId, cardId: ProjectPlanCardId): ProjectPlanCard {
+    const key = String(workspaceId)
+    const row = db.prepare('SELECT * FROM plan_cards WHERE workspace_id = ? AND card_id = ?').get(key, cardId) as Record<string, unknown>
+    const sessionsById = new Map<string, { title: string; isPrivate: boolean }>()
+    if (typeof row.linked_session_id === 'string' && row.linked_session_id.length > 0) {
+      const s = db.prepare('SELECT title, is_private FROM project_sessions WHERE workspace_id = ? AND session_id = ?').get(key, row.linked_session_id) as { title: string; is_private: number } | undefined
+      if (s !== undefined) {
+        sessionsById.set(row.linked_session_id, { title: s.title, isPrivate: s.is_private === 1 })
+      }
+    }
+    return this.rowToCard(workspaceId, row, sessionsById, 'local-owner')
   }
 
   private insertActivity(
@@ -1055,13 +1206,13 @@ export class ProjectWorkspaceSqliteStore {
       ? (row.linked_session_id as SessionId)
       : undefined
     const linkedInfo = rawLinked !== undefined ? sessionsById.get(rawLinked) : undefined
-    const hidePrivateLink = audience === 'shared' && linkedInfo?.isPrivate === true
+    const hidePrivateLink = audience === 'shared' && (linkedInfo === undefined || linkedInfo.isPrivate)
     return {
       cardId: ProjectPlanCardId(String(row.card_id)),
       workspaceId,
       revision: Number(row.revision),
       title: String(row.title),
-      description: typeof row.description === 'string' ? row.description : '',
+      description: String(row.description),
       status: row.status as ProjectPlanStatus,
       priority: row.priority as ProjectPlanPriority,
       position: Number(row.position),

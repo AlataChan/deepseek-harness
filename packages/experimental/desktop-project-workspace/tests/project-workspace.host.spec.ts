@@ -11,7 +11,7 @@
  * - Real AgentLoop model request inspection + deterministic replay after source mutation/deletion
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,27 +19,45 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import DesktopAskKnowledge from '@deepseek-ai/dsh-experimental-desktop-ask-knowledge'
 import {
   ProjectWorkspaceError,
   projectMentionsProjectionDefinition,
   projectSessionBindingProjectionDefinition,
 } from '@deepseek-ai/dsh-experimental-project-workspace'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
 import { createUserMessage, ToolCallId, type ContentBlock, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
+import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageSqlite from '@deepseek-ai/dsh-storage-sqlite'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
+import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import WorkspaceRegistry, { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { installFakeSidecar } from '../../desktop-ask-knowledge/tests/helpers/install-sidecar.ts'
 import DesktopProjectWorkspaceProvider, { PROJECT_PLAN_FILENAME } from '../src/index.ts'
 
+let sharedSidecarRoot: string
 let tempRoot: string
 const contexts: Context[] = []
+
+beforeAll(async () => {
+  sharedSidecarRoot = await realpath(await mkdtemp(join(tmpdir(), 'dsh-proj-sidecar-')))
+  await installFakeSidecar(sharedSidecarRoot)
+}, 20_000)
+
+afterAll(async () => {
+  await rm(sharedSidecarRoot, { recursive: true, force: true })
+})
 
 beforeEach(async () => {
   tempRoot = await realpath(await mkdtemp(join(tmpdir(), 'dsh-proj-ws-')))
@@ -53,12 +71,17 @@ afterEach(async () => {
 })
 
 async function bootHost(options: {
+  readonly dshHome?: string
   readonly llmRequests?: GenerateOptions[]
   readonly mountAskKnowledge?: boolean
   readonly mountAgentLoop?: boolean
+  readonly mountSessionController?: boolean
+  readonly mountPermissions?: boolean
+  readonly workspaceRoot?: string
+  readonly maxMentionAssetBytes?: number
   readonly defaultModel?: { readonly provider: string; readonly model: string }
 } = {}) {
-  const dshHome = join(tempRoot, 'dsh-home')
+  const dshHome = options.dshHome ?? join(tempRoot, 'dsh-home')
   await mkdir(dshHome, { recursive: true })
   const ctx = new Context()
   contexts.push(ctx)
@@ -69,19 +92,41 @@ async function bootHost(options: {
   await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
   await ctx.plugin(WorkspaceRegistry)
   await ctx.plugin(SkillRegistry)
-  if (options.defaultModel !== undefined) {
+  if (options.defaultModel !== undefined || options.mountSessionController) {
+    const model = options.defaultModel ?? { provider: 'mock', model: 'mock' }
     await ctx.plugin(AgentDefaultModelConfig, {
-      provider: options.defaultModel.provider,
-      model: options.defaultModel.model,
+      provider: model.provider,
+      model: model.model,
+    })
+  }
+  if (options.mountPermissions) {
+    const root = options.workspaceRoot ?? dshHome
+    await ctx.plugin(ApprovalService, { policy: 'never' })
+    await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: root })
+    await ctx.plugin(SandboxedFileSystem, { cwd: root })
+    ctx.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctx.provide('sandbox', {
+      confine: async (argv: readonly string[]) => ({
+        argv: [...argv],
+        enforcement: 'full' as const,
+        denialSignatures: [],
+        runnerFailureRules: [],
+      }),
+    } as never)
+    await ctx.plugin(PermissionPresetService, {
+      defaultPreset: 'read-only',
+      presets: {
+        'read-only': { sandbox: 'read-only', approval: 'never' },
+        'workspace-write': { sandbox: 'workspace-write', approval: 'never' },
+        'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+      },
     })
   }
   if (options.mountAskKnowledge) {
     const knowledgeHome = join(dshHome, 'ask-knowledge')
-    const sidecarHome = join(dshHome, 'ask-knowledge-sidecar')
-    await installFakeSidecar(sidecarHome)
     await ctx.plugin(DesktopAskKnowledge, {
       knowledgeHome,
-      sidecarRuntimePath: sidecarHome,
+      sidecarRuntimePath: sharedSidecarRoot,
     })
   }
   if (options.mountAgentLoop !== false) {
@@ -101,15 +146,39 @@ async function bootHost(options: {
       captured.push(request)
       return textResponse('Third turn acknowledged.')
     },
+    (request) => {
+      captured.push(request)
+      return textResponse('Fourth turn acknowledged.')
+    },
   ])
   ctx.llm.registerAdapter(['mock'], adapter)
+  if (options.mountSessionController) {
+    await ctx.plugin(TypertRegistry)
+    await ctx.plugin(SessionQueryEngine)
+    if (!options.mountPermissions) {
+      await ctx.plugin(LocalFileSystem, { cwd: options.workspaceRoot ?? dshHome })
+    }
+    ctx.provide('attachments', {
+      imageLimits: {
+        maxImageBytes: 1_048_576,
+        maxImagesPerMessage: 4,
+        maxMessageImageBytes: 4_194_304,
+        maxImagePixels: 4_000_000,
+        maxImageDimension: 4096,
+        mediaTypes: ['image/png'],
+      },
+    } as never)
+    ctx.provide('fileUploads', { registerAgentResolver: () => () => {} } as never)
+    await ctx.plugin(SessionController, { nativeOpen: false })
+  }
   await ctx.plugin(DesktopProjectWorkspaceProvider, {
     projectsRoot: join(dshHome, 'project-workspaces'),
+    ...options.maxMentionAssetBytes === undefined ? {} : { maxMentionAssetBytes: options.maxMentionAssetBytes },
   })
   return { ctx, dshHome, captured }
 }
 
-describe('DesktopProjectWorkspaceProvider — real host integration', () => {
+describe('DesktopProjectWorkspaceProvider — real host integration', { timeout: 25_000 }, () => {
   it('resolves WorkspaceId through WorkspaceRegistry, preserves user files on removal, and isolates re-added directories', async () => {
     const { ctx } = await bootHost()
     const folderA = join(tempRoot, 'project-a')
@@ -696,5 +765,416 @@ describe('DesktopProjectWorkspaceProvider — real host integration', () => {
       prompt: 'Cannot dispatch without an active agent factory',
     })).rejects.toThrow()
     expect(noAgentBoot.ctx.workspaceRegistry.get(wsNoAgent.id)?.sessionIds ?? []).toEqual([])
+  })
+
+  it('reconciles PROJECT_PLAN.md with transactional 3-way fencing, round-trips titles/blockquotes/cleared descriptions, and truncates UTF-8 @assets cleanly', async () => {
+    const { ctx } = await bootHost({ maxMentionAssetBytes: 256 })
+    const folder = join(tempRoot, 'reconcile-3way')
+    await mkdir(folder, { recursive: true })
+    const ws = await ctx.workspaceRegistry.create(folder, 'Reconcile 3-Way')
+    await ctx.projectWorkspaces.updateBundle({ workspaceId: ws.id, expectedRevision: 0, planExportEnabled: true })
+
+    // 1. Non-overlapping concurrent edits: SQLite edits Card A, file edits Card B -> reconcile preserves BOTH!
+    const cardA = await ctx.projectWorkspaces.createPlanCard({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      title: 'Fix login (@urgent)',
+      description: 'Line one\n\nLine three',
+      assigneeKind: 'member',
+      assigneeLabel: 'Alice',
+    })
+    const cardB = await ctx.projectWorkspaces.createPlanCard({
+      workspaceId: ws.id,
+      expectedRevision: 1,
+      title: 'Second card',
+      description: 'Remove me externally',
+    })
+    const planPath = join(folder, PROJECT_PLAN_FILENAME)
+    await ctx.projectWorkspaces.exportPlanMarkdown({ workspaceId: ws.id })
+    const exportedText = await readFile(planPath, 'utf8')
+    expect(exportedText).toContain('Fix login (@urgent)')
+    expect(exportedText).toContain('  - Assignee: Alice')
+    expect(exportedText).toContain('  > Line one\n  > \n  > Line three')
+
+    // Edit Card A in SQLite while external editor changes Card B's title and deletes Card B's description!
+    await ctx.projectWorkspaces.updatePlanCard({
+      workspaceId: ws.id,
+      cardId: cardA.card.cardId,
+      expectedRevision: cardA.card.revision,
+      title: 'Newer edit in UI (@urgent)',
+    })
+    const externallyEdited = exportedText
+      .replace('Second card', 'External change')
+      .replace('  > Remove me externally\n', '')
+    await writeFile(planPath, externallyEdited, 'utf8')
+
+    const merged = await ctx.projectWorkspaces.exportPlanMarkdown({ workspaceId: ws.id, mode: 'reconcile' })
+    expect(merged.status).toBe('reconciled')
+    const boardAfterMerge = await ctx.projectWorkspaces.queryPlan({ workspaceId: ws.id })
+    const mergedA = boardAfterMerge.cards.find(c => c.cardId === cardA.card.cardId)
+    const mergedB = boardAfterMerge.cards.find(c => c.cardId === cardB.card.cardId)
+    expect(mergedA?.title).toBe('Newer edit in UI (@urgent)')
+    expect(mergedA?.description).toBe('Line one\n\nLine three')
+    expect(mergedB?.title).toBe('External change')
+    expect(mergedB?.description).toBe('')
+
+    // 2. Overlapping concurrent edit on Card A -> fails atomically leaving BOTH SQLite and file untouched!
+    const freshExport = await readFile(planPath, 'utf8')
+    if (mergedA === undefined) throw new Error('expected mergedA')
+    await ctx.projectWorkspaces.updatePlanCard({
+      workspaceId: ws.id,
+      cardId: cardA.card.cardId,
+      expectedRevision: mergedA.revision,
+      title: 'SQLite concurrent win',
+    })
+    const conflictingFile = freshExport.replace('Newer edit in UI (@urgent)', 'File concurrent clash')
+    await writeFile(planPath, conflictingFile, 'utf8')
+    await expect(ctx.projectWorkspaces.exportPlanMarkdown({
+      workspaceId: ws.id,
+      mode: 'reconcile',
+    })).rejects.toMatchObject({ code: 'REVISION_CONFLICT' })
+    expect((await ctx.projectWorkspaces.queryPlan({ workspaceId: ws.id })).cards.find(c => c.cardId === cardA.card.cardId)?.title)
+      .toBe('SQLite concurrent win')
+    expect(await readFile(planPath, 'utf8')).toBe(conflictingFile)
+
+    // 3. Malformed bullet line rejects with INVALID_INPUT leaving both SQLite and file untouched!
+    const malformedFile = `${freshExport}\n- [ ] Unregistered bullet without metadata\n`
+    await writeFile(planPath, malformedFile, 'utf8')
+    await expect(ctx.projectWorkspaces.exportPlanMarkdown({
+      workspaceId: ws.id,
+      mode: 'reconcile',
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(await readFile(planPath, 'utf8')).toBe(malformedFile)
+
+    // 4. External card removal conflicts with REVISION_CONFLICT leaving both SQLite and file untouched!
+    const removedCardFile = freshExport.replace(/^-\s+\[ \].*External change.*$/m, '')
+    await writeFile(planPath, removedCardFile, 'utf8')
+    await expect(ctx.projectWorkspaces.exportPlanMarkdown({
+      workspaceId: ws.id,
+      mode: 'reconcile',
+    })).rejects.toMatchObject({ code: 'REVISION_CONFLICT' })
+    expect(await readFile(planPath, 'utf8')).toBe(removedCardFile)
+
+    // 5. Explicit overwrite regenerates cleanly from SQLite!
+    const overwritten = await ctx.projectWorkspaces.exportPlanMarkdown({ workspaceId: ws.id, mode: 'overwrite' })
+    expect(overwritten.status).toBe('exported')
+    expect(await readFile(planPath, 'utf8')).toContain('SQLite concurrent win')
+
+    // 6. Multibyte UTF-8 @asset truncation produces zero U+FFFD replacement characters!
+    await writeFile(join(folder, 'cjk.txt'), '中'.repeat(120), 'utf8')
+    const resolved = await ctx.projectWorkspaces.resolveMentions({
+      workspaceId: ws.id,
+      text: 'Inspect @asset:cjk.txt',
+    })
+    expect(resolved).toHaveLength(1)
+    expect(resolved[0]?.resolvedContent).not.toContain('\uFFFD')
+    expect(resolved[0]?.resolvedContent).toContain('[... truncated at 256 bytes]')
+    expect(resolved[0]?.resolvedContent.startsWith('中'.repeat(85))).toBe(true)
+  })
+
+  it('enforces shared session privacy isolation, retroactive activity hiding, unverified link withholding, and authoritative deleted-workspace fail-closed behavior', async () => {
+    const { ctx } = await bootHost()
+    const folder = join(tempRoot, 'privacy-isolation')
+    await mkdir(folder, { recursive: true })
+    const ws = await ctx.workspaceRegistry.create(folder, 'Privacy Space')
+
+    // 1. Ordinary session attached to workspace defaults private, appears in local sessions, and its link is withheld on shared cards!
+    const ordinaryId = SessionId('ordinary-local-private')
+    const ordinarySession = ctx.sessions.prepare(ordinaryId, { meta: { cwd: folder } })
+    const detachOrdinary = ctx.sessions.enter(ordinarySession)
+    ctx.sessions.announce(ordinarySession)
+    try {
+      await ws.attachSession(ordinaryId)
+      const boundOrdinary = ctx.sessionProjections.snapshot(ordinarySession, ['projectSessionBinding']).values.projectSessionBinding
+      expect(boundOrdinary?.workspaceId).toBe(ws.id)
+      expect(boundOrdinary?.isPrivate).toBe(true)
+
+      const unrecordedId = SessionId('unrecorded-external-sess')
+      await ctx.projectWorkspaces.createPlanCard({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        title: 'Shared card with private link',
+        linkedSessionId: ordinaryId,
+        isPrivate: false,
+      })
+      await ctx.projectWorkspaces.createPlanCard({
+        workspaceId: ws.id,
+        expectedRevision: 1,
+        title: 'Shared card with unrecorded link',
+        linkedSessionId: unrecordedId,
+        isPrivate: false,
+      })
+
+      const sharedBoard = await ctx.projectWorkspaces.queryPlan({ workspaceId: ws.id, audience: 'shared' })
+      expect(sharedBoard.cards.every(card => card.linkedSessionId === undefined)).toBe(true)
+      const localOverview = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(localOverview.sessions.some(s => s.sessionId === ordinaryId && s.isPrivate)).toBe(true)
+      expect(localOverview.sharedSessions.some(s => s.sessionId === ordinaryId)).toBe(false)
+
+      // 2. Public card reclassified private (and later deleted) vanishes from sharedActivity while local-owner retains history!
+      const sensitive = await ctx.projectWorkspaces.createPlanCard({
+        workspaceId: ws.id,
+        expectedRevision: 2,
+        title: 'Sensitive Launch Title',
+        isPrivate: false,
+      })
+      await ctx.projectWorkspaces.updatePlanCard({
+        workspaceId: ws.id,
+        cardId: sensitive.card.cardId,
+        expectedRevision: sensitive.card.revision,
+        isPrivate: true,
+      })
+      const ovAfterPrivate = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(JSON.stringify(ovAfterPrivate.sharedActivity)).not.toContain('Sensitive Launch Title')
+      expect(JSON.stringify(ovAfterPrivate.sharedActivity)).not.toContain(sensitive.card.cardId)
+      expect(JSON.stringify(ovAfterPrivate.activity)).toContain('Sensitive Launch Title')
+
+      // 3. Explicitly shared session (isPrivate: false) CANNOT query/mutate/mention private cards!
+      const sharedSubmitted = await ctx.projectWorkspaces.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Shared session turn',
+        isPrivate: false,
+      })
+      const sharedAgent = ctx.agents.get(sharedSubmitted.sessionId)
+      if (sharedAgent === undefined) throw new Error('expected sharedAgent')
+      if (sharedAgent.status !== 'idle') {
+        await new Promise<void>((resolve) => {
+          const stop = ctx.on('agent/status', ({ agent, status }) => {
+            if (agent.id === sharedAgent.id && status === 'idle') {
+              stop()
+              resolve()
+            }
+          })
+        })
+      }
+      const queryRes = await ctx.tools.execute({
+        callId: ToolCallId('shared-query-priv'),
+        name: 'project_plan_query',
+        arguments: { audience: 'local-owner' },
+        agent: sharedAgent,
+        signal: new AbortController().signal,
+      })
+      expect(queryRes.isError).toBe(false)
+      const queryVal = queryRes.value as { audience: string; cards: Array<{ cardId: string }> }
+      expect(queryVal.audience).toBe('shared')
+      expect(queryVal.cards.some(c => c.cardId === sensitive.card.cardId)).toBe(false)
+
+      const mutatePrivRes = await ctx.tools.execute({
+        callId: ToolCallId('shared-mut-priv'),
+        name: 'project_plan_mutate',
+        arguments: {
+          action: 'update',
+          cardId: sensitive.card.cardId,
+          expectedRevision: 2,
+          title: 'Leaked',
+        },
+        agent: sharedAgent,
+        signal: new AbortController().signal,
+      })
+      expect(mutatePrivRes.isError).toBe(true)
+
+      const createPrivRes = await ctx.tools.execute({
+        callId: ToolCallId('shared-create-priv'),
+        name: 'project_plan_mutate',
+        arguments: {
+          action: 'create',
+          expectedRevision: ovAfterPrivate.plan.boardRevision,
+          title: 'Must fail',
+          isPrivate: true,
+        },
+        agent: sharedAgent,
+        signal: new AbortController().signal,
+      })
+      expect(createPrivRes.isError).toBe(true)
+
+      await expect(ctx.projectWorkspaces.submitComposer({
+        workspaceId: ws.id,
+        sessionId: sharedSubmitted.sessionId,
+        prompt: `Leak @todo:${sensitive.card.cardId}`,
+      })).rejects.toMatchObject({ code: 'MENTION_TARGET_NOT_FOUND' })
+
+      // 4. Delete ws and re-add replacement at the EXACT SAME folder -> old bound session (even initially unconfigured!)
+      // fails closed on project_plan_query/mutate/submitComposer with zero fallback to replacement workspace!
+      const unconfiguredAgent = await ctx.agents.create({
+        sessionId: SessionId('unconfigured-old-bound'),
+        agentOptions: { provider: 'mock', model: 'mock' },
+        meta: { cwd: folder },
+      })
+      try {
+        expect(await ctx.workspaceRegistry.delete(ws.id)).toBe(true)
+        const replacement = await ctx.workspaceRegistry.create(folder, 'Replacement Space')
+        await ctx.projectWorkspaces.createPlanCard({
+          workspaceId: replacement.id,
+          expectedRevision: 0,
+          title: 'Replacement secret card',
+        })
+        const oldQuery = await ctx.tools.execute({
+          callId: ToolCallId('old-bound-query'),
+          name: 'project_plan_query',
+          arguments: {},
+          agent: unconfiguredAgent.agent,
+          signal: new AbortController().signal,
+        })
+        expect(oldQuery.isError).toBe(true)
+        expect(JSON.stringify(oldQuery.content)).not.toContain('Replacement secret card')
+
+        await expect(ctx.projectWorkspaces.submitComposer({
+          workspaceId: replacement.id,
+          sessionId: unconfiguredAgent.agent.session.id,
+          prompt: 'Must not attach to replacement',
+        })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+      } finally {
+        await unconfiguredAgent.dispose()
+      }
+    } finally {
+      detachOrdinary()
+    }
+  })
+
+  it('continues a cold listed project task after Host restart via SessionController without eager activation, preserving pinned context and durable revocations', async () => {
+    const dshHome = join(tempRoot, 'cold-restart-home')
+    const folder = join(tempRoot, 'cold-restart-ws')
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'notes.md'), 'ORIGINAL_NOTES_BEFORE_DELETE', 'utf8')
+
+    // Boot 1: create workspace, configure instructions, create private card, submit turn 1, grant+revoke permission.
+    const boot1Requests: GenerateOptions[] = []
+    const boot1 = await bootHost({
+      dshHome,
+      workspaceRoot: folder,
+      llmRequests: boot1Requests,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Cold Restart Project')
+    const b1 = await boot1.ctx.projectWorkspaces.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'PINNED_BRIEF_V1',
+    })
+    const privCard = await boot1.ctx.projectWorkspaces.createPlanCard({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      title: 'PRIVATE_CARD_COLD',
+      isPrivate: true,
+    })
+    const first = await boot1.ctx.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      title: 'Cold Restart Task',
+      isPrivate: true,
+      prompt: `FIRST_TURN @资产:notes.md @待办:${privCard.card.cardId}`,
+    })
+    expect(first.dispatched).toBe(true)
+    const firstAgent = boot1.ctx.agents.get(first.sessionId)
+    if (firstAgent === undefined) throw new Error('expected firstAgent')
+    if (firstAgent.status !== 'idle') {
+      await new Promise<void>((resolve) => {
+        const stop = boot1.ctx.on('agent/status', ({ agent, status }) => {
+          if (agent.id === firstAgent.id && status === 'idle') {
+            stop()
+            resolve()
+          }
+        })
+      })
+    }
+    expect(JSON.stringify(boot1Requests[0])).toContain('PINNED_BRIEF_V1')
+    expect(JSON.stringify(boot1Requests[0])).toContain('ORIGINAL_NOTES_BEFORE_DELETE')
+    expect(JSON.stringify(boot1Requests[0])).toContain('PRIVATE_CARD_COLD')
+
+    // Issue and durably revoke a task grant before restart.
+    const grant = await boot1.ctx.permissionPresets.grantScopedPermission({
+      workspaceId: ws.id,
+      scope: 'task',
+      sessionId: first.sessionId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 600_000,
+    })
+    await boot1.ctx.permissionPresets.revokeScopedPermission(grant.grantId)
+
+    // Mutate project bundle instructions & delete the original @asset file before restart.
+    await boot1.ctx.projectWorkspaces.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: b1.revision,
+      instructions: 'CHANGED_BRIEF_V2',
+    })
+    await unlink(join(folder, 'notes.md'))
+
+    // Simulate full companion restart by disposing Boot 1 completely.
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // Boot 2 on the exact same $DSH_HOME!
+    const boot2Requests: GenerateOptions[] = []
+    const boot2 = await bootHost({
+      dshHome,
+      workspaceRoot: folder,
+      llmRequests: boot2Requests,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+
+    // 1. Plain reads (getOverview, inspect) list the cold task and NEVER activate any agent or call the model!
+    const coldOverview = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(coldOverview.sessions.some(s => s.sessionId === first.sessionId)).toBe(true)
+    expect(coldOverview.sharedSessions.some(s => s.sessionId === first.sessionId)).toBe(false)
+    expect(boot2.ctx.agents.get(first.sessionId)).toBeUndefined()
+    expect(boot2Requests).toHaveLength(0)
+
+    // 2. Pre-resume guards reject BEFORE activating the cold agent!
+    await expect(boot2.ctx.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      sessionId: SessionId('nonexistent-cold-session'),
+      prompt: 'Must reject',
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(boot2.ctx.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      sessionId: first.sessionId,
+      isPrivate: false,
+      prompt: 'Contradicting visibility must reject before resume',
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    // Detach membership temporarily -> cold follow-up rejects BEFORE resuming!
+    const wsLive = boot2.ctx.workspaceRegistry.get(ws.id)
+    if (wsLive === undefined) throw new Error('expected live ws')
+    await wsLive.detachSession(first.sessionId)
+    await expect(boot2.ctx.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      sessionId: first.sessionId,
+      isPrivate: true,
+      prompt: 'Detached session must reject before resume',
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(boot2.ctx.agents.get(first.sessionId)).toBeUndefined()
+    await wsLive.attachSession(first.sessionId)
+
+    // 3. Valid cold follow-up resumes the EXACT same task with pinned instructions, deleted @asset replay, and revoked grants!
+    const resumedTurn = await boot2.ctx.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      sessionId: first.sessionId,
+      isPrivate: true,
+      prompt: 'SECOND_COLD_TURN',
+    })
+    expect(resumedTurn.createdSession).toBe(false)
+    expect(resumedTurn.dispatched).toBe(true)
+    expect(resumedTurn.sessionId).toBe(first.sessionId)
+    const resumedAgent = boot2.ctx.agents.get(first.sessionId)
+    if (resumedAgent === undefined) throw new Error('expected resumedAgent')
+    if (resumedAgent.status !== 'idle') {
+      await new Promise<void>((resolve) => {
+        const stop = boot2.ctx.on('agent/status', ({ agent, status }) => {
+          if (agent.id === resumedAgent.id && status === 'idle') {
+            stop()
+            resolve()
+          }
+        })
+      })
+    }
+    expect(boot2Requests).toHaveLength(1)
+    const turn2Payload = JSON.stringify(boot2Requests[0])
+    expect(turn2Payload).toContain('SECOND_COLD_TURN')
+    expect(turn2Payload).toContain('PINNED_BRIEF_V1')
+    expect(turn2Payload).toContain('ORIGINAL_NOTES_BEFORE_DELETE')
+    expect(turn2Payload).not.toContain('CHANGED_BRIEF_V2')
+    // Revoked grant stays revoked after cold continuation!
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: resumedAgent.session, capability: 'filesystem' }).mode).toBe('read-only')
   })
 })

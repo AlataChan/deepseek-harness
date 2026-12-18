@@ -32,6 +32,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {} from '@deepseek-ai/dsh-workspace'
 import {
+  isDelegatedSubagentSession,
   isScopedGrantActiveForSession,
   safeRealpathSync,
   scopedGrantsProjectionDefinition,
@@ -40,11 +41,13 @@ import {
   type SandboxCapabilityKind,
   type ScopedGrantRuntimeProvider,
   type ScopedPermissionGrant,
+  type SessionWorkspaceResolver,
   type WorkspaceIdentityResolver,
 } from './scoped-grants.ts'
 
 export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'
 export {
+  isDelegatedSubagentSession,
   isScopedGrantActiveForSession,
   safeRealpathSync,
   scopedGrantsProjectionDefinition,
@@ -59,6 +62,7 @@ export type {
   ScopedGrantRuntimeProvider,
   ScopedGrantScope,
   ScopedPermissionGrant,
+  SessionWorkspaceResolver,
   WorkspaceIdentityResolver,
 } from './scoped-grants.ts'
 
@@ -66,6 +70,27 @@ export type {
 function resolveWorkspaceRoot(path: string): string {
   if (!isAbsolute(path)) throw new Error('sandbox-policy: workspace root must be an absolute execution-world path')
   return path
+}
+
+/** Render capability-specific runtime context when active scoped grants widen standing policy. */
+function renderScopedPolicyContext(
+  standing: SandboxExecutionPolicy,
+  filesystemMode: SandboxMode,
+  commandMode: SandboxMode,
+): string {
+  const details: string[] = []
+  if (filesystemMode !== standing.mode) {
+    details.push(`filesystem=${filesystemMode}`)
+  }
+  if (commandMode !== standing.mode) {
+    details.push(`command=${commandMode}`)
+  }
+  return [
+    `Standing DSH file policy: ${standing.mode}.`,
+    `Active temporary confined grants inside session workspace ${JSON.stringify(standing.workspaceRoot)}: ${details.join(', ')}.`,
+    `Effective per-capability policy right now: filesystem=${filesystemMode}, command=${commandMode} (persistent terminals remain at standing ${standing.mode}).`,
+    'Temporary grants are strictly confined to this workspace and rechecked on every call until they expire or are revoked.',
+  ].join(' ')
 }
 
 /** Render the policy without claiming which capabilities are mounted. */
@@ -158,6 +183,7 @@ export class SandboxPolicyService extends Service {
   private scopedGrants: ProjectionHandle<readonly ScopedPermissionGrant[]> | undefined
   private clock: () => number = () => Date.now()
   private readonly workspaceResolvers = new Set<WorkspaceIdentityResolver>()
+  private readonly sessionWorkspaceResolvers = new Set<SessionWorkspaceResolver>()
   private readonly grantProviders = new Set<ScopedGrantRuntimeProvider>()
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sandboxPolicy')
@@ -173,9 +199,14 @@ export class SandboxPolicyService extends Service {
         order: scope.systemPrompt.getContextOrder('SANDBOX_POLICY'),
         text: (context) => {
           const session = context.agent?.session
-          return session === undefined
-            ? ''
-            : renderPolicyContext(this.resolve({ session }))
+          if (session === undefined) return ''
+          const standing = this.resolve({ session })
+          const fsMode = this.effectiveModeFor(standing.mode, this.activeScopedGrants(session, 'filesystem'))
+          const cmdMode = this.effectiveModeFor(standing.mode, this.activeScopedGrants(session, 'command'))
+          if (fsMode === standing.mode && cmdMode === standing.mode) {
+            return renderPolicyContext(standing)
+          }
+          return renderScopedPolicyContext(standing, fsMode, cmdMode)
         },
       })
     })
@@ -229,6 +260,47 @@ export class SandboxPolicyService extends Service {
     return () => {
       this.workspaceResolvers.delete(resolver)
     }
+  }
+
+  /**
+   * Register a session-to-workspace identity resolver (for example durable
+   * project session bindings). When a resolver reports a bound `WorkspaceId`,
+   * grant lookup and issuance require an exact `WorkspaceId` match and never
+   * fall back to path matching onto a replacement workspace.
+   * @param resolver - Function returning the session's authoritative `WorkspaceId`, if bound.
+   * @returns Disposer removing the resolver.
+   */
+  registerSessionWorkspaceResolver(resolver: SessionWorkspaceResolver): () => void {
+    this.sessionWorkspaceResolvers.add(resolver)
+    return () => {
+      this.sessionWorkspaceResolvers.delete(resolver)
+    }
+  }
+
+  /**
+   * Resolve the authoritative `WorkspaceId` bound to `session`, if any.
+   * Checks explicit session-workspace resolvers first (including deleted
+   * workspace ids recorded in durable session logs), then live workspace
+   * session membership.
+   * @param session - Session to inspect.
+   * @returns Bound `WorkspaceId`, or `undefined` when unbound.
+   */
+  boundWorkspaceOf(session: Session): WorkspaceId | undefined {
+    for (const resolver of this.sessionWorkspaceResolvers) {
+      const bound = resolver(session)
+      if (bound !== undefined) return bound
+    }
+    const registry = this.ctx.get('workspaceRegistry')
+    if (registry !== undefined) {
+      for (const item of registry.list()) {
+        if (item.sessionIds.includes(session.id)) return item.id
+      }
+    }
+    const loggedGrants = this.scopedGrants?.stateOf(session)
+    if (loggedGrants !== undefined && loggedGrants.length > 0) {
+      return loggedGrants[0]?.workspaceId
+    }
+    return undefined
   }
 
   /**
@@ -298,6 +370,8 @@ export class SandboxPolicyService extends Service {
     capability?: SandboxCapabilityKind,
   ): readonly ScopedPermissionGrant[] {
     const sessionCanonicalCwd = safeRealpathSync(session.header.cwd)
+    const boundWorkspaceId = this.boundWorkspaceOf(session)
+    const delegated = isDelegatedSubagentSession(session)
     const now = this.clock()
     const resolveWorkspace: WorkspaceIdentityResolver = id => this.resolveLiveWorkspace(id)
     const isRevoked = (grantId: string): boolean => {
@@ -317,13 +391,19 @@ export class SandboxPolicyService extends Service {
       }
     }
 
-    const liveWorkspaceId = this.findLiveWorkspaceIdByPath(sessionCanonicalCwd)
-    if (liveWorkspaceId !== undefined) {
-      for (const provider of this.grantProviders) {
-        for (const grant of provider.listWorkspaceGrants(liveWorkspaceId)) {
-          if (!seen.has(grant.grantId)) {
-            seen.add(grant.grantId)
-            candidates.push(grant)
+    // Delegated subagents have fixed spawn-time authority and never pick up
+    // later workspace grants dynamically. Bound sessions only query their own
+    // authoritative WorkspaceId (never falling back to path lookup on a
+    // replacement workspace).
+    if (!delegated) {
+      const targetWorkspaceId = boundWorkspaceId ?? this.findLiveWorkspaceIdByPath(sessionCanonicalCwd)
+      if (targetWorkspaceId !== undefined) {
+        for (const provider of this.grantProviders) {
+          for (const grant of provider.listWorkspaceGrants(targetWorkspaceId)) {
+            if (!seen.has(grant.grantId)) {
+              seen.add(grant.grantId)
+              candidates.push(grant)
+            }
           }
         }
       }
@@ -332,11 +412,20 @@ export class SandboxPolicyService extends Service {
     return candidates.filter(grant => isScopedGrantActiveForSession(grant, {
       sessionId: session.id,
       sessionCanonicalCwd,
+      ...boundWorkspaceId === undefined ? {} : { boundWorkspaceId },
       now,
       ...capability === undefined ? {} : { capability },
       resolveWorkspace,
       isRevoked,
     }))
+  }
+
+  private effectiveModeFor(baseMode: SandboxMode, grants: readonly ScopedPermissionGrant[]): SandboxMode {
+    let mode = baseMode
+    for (const grant of grants) {
+      mode = widerSandboxMode(mode, grant.mode)
+    }
+    return mode
   }
 
   /**
