@@ -43,6 +43,15 @@
     },
     {
       "path": "../../settings/settings"
+    },
+    {
+      "path": "../../fs/fs"
+    },
+    {
+      "path": "../../storage/storage-domain"
+    },
+    {
+      "path": "../../workspace/workspace"
     }
   ]
 }

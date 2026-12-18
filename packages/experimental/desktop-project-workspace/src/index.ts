@@ -1,0 +1,1514 @@
+/**
+ * Octopus local Project Workbench Provider (`ctx.projectWorkspaces`), RPC
+ * gateway (`ctx.desktopProjectWorkspace`), immutable session binding + exact
+ * mention replay prompt sections, and transactional Plan tools.
+ * Works completely offline with zero cloud services required.
+ * @module @deepseek-ai/dsh-experimental-desktop-project-workspace
+ */
+
+import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { Service, type Context } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type {} from '@deepseek-ai/dsh-experimental-assistant-registry'
+import type { AskKnowledgeAttachLease, AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
+import type { GrantScopedPermissionRequest } from '@deepseek-ai/dsh-permission-presets'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import type {} from '@deepseek-ai/dsh-skill'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-tools'
+import { WorkspaceId, type Workspace } from '@deepseek-ai/dsh-workspace'
+import {
+  ProjectPlanCardId,
+  ProjectWorkspaceError,
+  ProjectWorkspaceService,
+  canonicalizeMentionToken,
+  formatProjectMentionsContext,
+  formatProjectSessionPrompt,
+  parseProjectMentions,
+  projectMentionsProjectionDefinition,
+  projectSessionBindingProjectionDefinition,
+  type CreateProjectPlanCardRequest,
+  type DeleteProjectPlanCardRequest,
+  type MoveProjectPlanCardRequest,
+  type ParsedProjectMention,
+  type ProjectActivityEntry,
+  type ProjectBundle,
+  type ProjectCredentialBinding,
+  type ProjectKnowledgeLibraryRef,
+  type ProjectMentionKind,
+  type ProjectPlanBoard,
+  type ProjectPlanCard,
+  type ProjectPlanExportResult,
+  type ProjectPlanPriority,
+  type ProjectPlanStatus,
+  type ProjectProjectionAudience,
+  type ProjectResolvedSkill,
+  type ProjectSessionBinding,
+  type ProjectSessionSummary,
+  type ProjectSnapshot,
+  type ResolvedProjectMention,
+  type SubmitProjectComposerRequest,
+  type SubmitProjectComposerResult,
+  type UpdateProjectBundleRequest,
+  type UpdateProjectPlanCardRequest,
+} from '@deepseek-ai/dsh-experimental-project-workspace'
+import { runProjectPlanExport } from './plan-export.ts'
+import type {
+  ProjectAssetFileItem,
+  ProjectLibraryOption,
+  ProjectScopedGrantItem,
+  ProjectSkillOption,
+  ProjectTeamOption,
+  ProjectWorkspaceOverview,
+} from './remote-types.ts'
+import {
+  ProjectWorkspaceSqliteStore,
+  type ResolvedWorkspaceMeta,
+} from './sqlite-store.ts'
+import { registerProjectPlanTools } from './tools.ts'
+
+export {
+  PROJECT_WORKSPACE_SCHEMA_VERSION,
+  ProjectWorkspaceSqliteStore,
+  type ReconciledCardEdit,
+  type ResolvedWorkspaceMeta,
+} from './sqlite-store.ts'
+export {
+  PROJECT_PLAN_FILENAME,
+  assertSafeExportPath,
+  atomicWritePlanMarkdown,
+  digestPlanMarkdown,
+  filterSharedPlanCards,
+  parseProjectPlanMarkdown,
+  renderProjectPlanMarkdown,
+  runProjectPlanExport,
+} from './plan-export.ts'
+export { registerProjectPlanTools } from './tools.ts'
+export type * from './remote-types.ts'
+
+/** Default built-in standing institution squads available offline in P0. */
+const BUILTIN_STANDING_TEAMS: readonly ProjectTeamOption[] = [
+  { id: 'document', name: '公文与材料班子', description: 'Standing documentation and drafting squad (document).' },
+  { id: 'case', name: '项目与案例班子', description: 'Standing case research and analysis squad (case).' },
+  { id: 'comms', name: '传播与对外班子', description: 'Standing communications and outreach squad (comms).' },
+]
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    /** Domain failure surfaced from the Desktop Project Workspace RPC gateway. */
+    'desktopProjectWorkspace/failed': {
+      readonly code: string
+      readonly expectedRevision?: number
+      readonly actualRevision?: number
+      readonly expectedDigest?: string | null
+      readonly externalDigest?: string
+    }
+  }
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    desktopProjectWorkspace: DesktopProjectWorkspaceRemote
+  }
+}
+
+/** Validated configuration for {@link DesktopProjectWorkspaceProvider}. */
+export interface Config {
+  /** Absolute directory under `$DSH_HOME` storing per-workspace `.sqlite` files; empty selects `<dshHome>/project-workspaces`. */
+  readonly projectsRoot?: string
+  /** Maximum UTF-8 bytes read when resolving one `@asset` workspace file mention into model-visible context. */
+  readonly maxMentionAssetBytes?: number
+}
+
+function mapProjectError(error: unknown): never {
+  if (error instanceof RemoteError) throw error
+  if (error instanceof ProjectWorkspaceError) {
+    throw new RemoteError('desktopProjectWorkspace/failed', error.message, {
+      code: error.code,
+      ...error.details.expectedRevision === undefined ? {} : { expectedRevision: error.details.expectedRevision },
+      ...error.details.actualRevision === undefined ? {} : { actualRevision: error.details.actualRevision },
+      ...error.details.expectedDigest === undefined ? {} : { expectedDigest: error.details.expectedDigest },
+      ...error.details.externalDigest === undefined ? {} : { externalDigest: error.details.externalDigest },
+    })
+  }
+  throw new RemoteError(
+    'desktopProjectWorkspace/failed',
+    error instanceof Error ? error.message : String(error),
+    { code: 'INTERNAL' },
+  )
+}
+
+function resolveProjectsRoot(configured?: string): string {
+  const trimmed = configured?.trim() ?? ''
+  return trimmed.length > 0 ? trimmed : dshHomePath('project-workspaces')
+}
+
+async function readSafeWorkspaceFile(
+  workspacePath: string,
+  relPath: string,
+  maxBytes: number,
+): Promise<{ readonly relativePath: string; readonly content: string }> {
+  const cleaned = relPath.trim().replaceAll('\\', '/')
+  if (cleaned.length === 0 || isAbsolute(cleaned) || cleaned.startsWith('/')) {
+    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" must be workspace-relative`)
+  }
+  const canonicalRoot = await realpath(workspacePath)
+  const candidate = resolve(canonicalRoot, cleaned)
+  const rel = relative(canonicalRoot, candidate)
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" escapes workspace root`)
+  }
+  // Walk each component from canonicalRoot to reject symlinks inside the workspace.
+  const segments = rel.split(sep).filter(Boolean)
+  let current = canonicalRoot
+  for (const segment of segments) {
+    current = join(current, segment)
+    const info = await lstat(current)
+    if (info.isSymbolicLink()) {
+      throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `refusing to read symlinked asset "${relPath}"`)
+    }
+  }
+  const targetReal = await realpath(candidate)
+  const targetRel = relative(canonicalRoot, targetReal)
+  if (targetRel.startsWith('..') || isAbsolute(targetRel)) {
+    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset realpath "${relPath}" escapes workspace root`)
+  }
+  const buf = await readFile(targetReal)
+  const truncated = buf.byteLength > maxBytes
+  const text = (truncated ? buf.subarray(0, maxBytes) : buf).toString('utf8')
+  return {
+    relativePath: targetRel.replaceAll('\\', '/'),
+    content: truncated ? `${text}\n[... truncated at ${maxBytes} bytes]` : text,
+  }
+}
+
+async function listWorkspaceFiles(workspacePath: string, limit = 80): Promise<readonly ProjectAssetFileItem[]> {
+  try {
+    const canonicalRoot = await realpath(workspacePath)
+    const entries = await readdir(canonicalRoot, { withFileTypes: true })
+    const items: ProjectAssetFileItem[] = []
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name.startsWith('.PROJECT_PLAN.')) continue
+      if (entry.isSymbolicLink()) continue
+      if (entry.isFile() || entry.isDirectory()) {
+        items.push({
+          relativePath: entry.name,
+          name: entry.name,
+          kind: entry.isDirectory() ? 'directory' : 'file',
+        })
+      }
+      if (items.length >= limit) break
+    }
+    return items.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'directory' ? -1 : 1))
+  } catch (error: unknown) {
+    // Missing or unreadable directory returns empty asset list cleanly.
+    void error
+    return []
+  }
+}
+
+/**
+ * Local offline implementation of `ctx.projectWorkspaces`.
+ * Owns SQLite persistence under `$DSH_HOME`, immutable session inheritance,
+ * canonical `@` mention resolution, opt-in `PROJECT_PLAN.md` export, Plan
+ * tools, and the Desktop RPC gateway.
+ */
+export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceService {
+  static inject = ['workspaceRegistry', 'sessions', 'sessionProjections', 'systemPrompt']
+
+  static Config: z<Config> = z.object({
+    projectsRoot: z.string().default(''),
+    maxMentionAssetBytes: z.natural().min(256).max(262_144).default(16_384),
+  })
+
+  private readonly store: ProjectWorkspaceSqliteStore
+  private readonly maxMentionAssetBytes: number
+  private bindingProjection: ProjectionHandle<ProjectSessionBinding | null> | undefined
+  private mentionsProjection: ProjectionHandle<readonly ResolvedProjectMention[]> | undefined
+  private readonly composerOwnedSessions = new Set<SessionId>()
+  private readonly pendingAutoBinds = new Map<SessionId, Promise<void>>()
+
+  /**
+   * @param ctx - Host Cordis context.
+   * @param config - Validated plugin configuration.
+   */
+  constructor(ctx: Context, config: Config = {}) {
+    super(ctx)
+    this.store = new ProjectWorkspaceSqliteStore(resolveProjectsRoot(config.projectsRoot))
+    this.maxMentionAssetBytes = config.maxMentionAssetBytes ?? 16_384
+
+    ctx.effect(() => () => {
+      this.store.close()
+    }, 'desktop-project-workspace.sqlite-close')
+
+    // Ordinary new sessions created in a registered workspace inherit its
+    // immutable project bundle and ordered Ask Knowledge bindings automatically.
+    ctx.on('session/created', (session) => {
+      this.scheduleOrdinarySessionBind(session)
+    })
+
+    // Serial agent/created hook ensures ordinary new agents finish binding
+    // before ctx.agents.create() resolves or the first turn starts.
+    ctx.on('agent/created', async ({ agent, source }) => {
+      if (source === 'resume' || source === 'compact') return undefined
+      this.scheduleOrdinarySessionBind(agent.session)
+      await this.awaitPendingAutoBind(agent.session.id)
+      return undefined
+    })
+
+    ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const session = context.agent?.session
+      if (session !== undefined) {
+        await this.awaitPendingAutoBind(session.id)
+        const binding = this.bindingProjection?.stateOf(session) ?? null
+        if (binding !== null) {
+          const rendered = formatProjectSessionPrompt(binding)
+          if (rendered.length > 0) {
+            const existingIdx = assembly.sections.findIndex(s => s.name === 'project-workspace:bundle')
+            const existingSection = existingIdx >= 0 ? assembly.sections[existingIdx] : undefined
+            if (existingSection !== undefined) {
+              if (existingSection.text.length === 0) {
+                assembly.sections[existingIdx] = { ...existingSection, text: rendered }
+              }
+            } else {
+              assembly.sections.push({ name: 'project-workspace:bundle', text: rendered })
+            }
+          }
+        }
+      }
+      return next()
+    })
+
+    ctx.effect(() => ctx.systemPrompt.section({
+      name: 'project-workspace:bundle',
+      order: 88,
+      interpolate: false,
+      text: (context) => {
+        const session = context.agent?.session
+        if (session === undefined || this.bindingProjection === undefined) return ''
+        const binding = this.bindingProjection.stateOf(session)
+        return binding === null ? '' : formatProjectSessionPrompt(binding)
+      },
+    }), 'desktop-project-workspace.bundle-prompt')
+
+    ctx.effect(() => ctx.systemPrompt.context({
+      name: 'project-workspace:mentions',
+      order: 92,
+      interpolate: false,
+      required: true,
+      text: (context) => {
+        const session = context.agent?.session
+        if (session === undefined || this.mentionsProjection === undefined) return ''
+        const mentions = this.mentionsProjection.stateOf(session)
+        return formatProjectMentionsContext(mentions)
+      },
+    }), 'desktop-project-workspace.mentions-context')
+
+    ctx.inject(['tools'], (toolsCtx) => {
+      toolsCtx.effect(() => registerProjectPlanTools(toolsCtx, this), 'desktop-project-workspace.plan-tools')
+    })
+
+    ctx.plugin(DesktopProjectWorkspaceRemote, { provider: this })
+  }
+
+  /** Register durable Session projections with automatic disposal on unload. */
+  protected async [Service.init](): Promise<void> {
+    const [bindingHandle, mentionsHandle] = await Promise.all([
+      this.ctx.sessionProjections.register(projectSessionBindingProjectionDefinition),
+      this.ctx.sessionProjections.register(projectMentionsProjectionDefinition),
+    ])
+    this.bindingProjection = bindingHandle
+    this.mentionsProjection = mentionsHandle
+    this.ctx.effect(() => async () => {
+      await mentionsHandle.dispose()
+      await bindingHandle.dispose()
+    }, 'desktop-project-workspace.projections')
+  }
+
+  private resolveWorkspace(workspaceId: WorkspaceId): { workspace: Workspace; meta: ResolvedWorkspaceMeta } {
+    const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (workspace === undefined) {
+      throw new ProjectWorkspaceError(
+        'WORKSPACE_NOT_FOUND',
+        `workspace "${workspaceId}" is not registered`,
+      )
+    }
+    return {
+      workspace,
+      meta: {
+        workspaceId: workspace.id,
+        title: workspace.title,
+        workspacePath: workspace.path,
+      },
+    }
+  }
+
+  override getBundle(workspaceId: WorkspaceId): Promise<ProjectBundle> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(workspaceId)
+      return this.store.getBundle(meta)
+    })
+  }
+
+  override updateBundle(request: UpdateProjectBundleRequest): Promise<ProjectBundle> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.updateBundle(meta, request)
+    })
+  }
+
+  override confirmCredentialBinding(request: {
+    readonly workspaceId: WorkspaceId
+    readonly kind: 'ref' | 'key'
+    readonly identifier: string
+    readonly label?: string
+  }): Promise<ProjectCredentialBinding> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.confirmCredentialBinding(meta, request)
+    })
+  }
+
+  override exportSnapshot(workspaceId: WorkspaceId): Promise<ProjectSnapshot> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(workspaceId)
+      return this.store.exportSnapshot(meta)
+    })
+  }
+
+  override queryPlan(request: {
+    readonly workspaceId: WorkspaceId
+    readonly audience?: ProjectProjectionAudience
+    readonly status?: ProjectPlanStatus
+  }): Promise<ProjectPlanBoard> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.queryPlan(meta, request.audience ?? 'local-owner', request.status)
+    })
+  }
+
+  override createPlanCard(request: CreateProjectPlanCardRequest): Promise<{
+    readonly card: ProjectPlanCard
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.createPlanCard(meta, request)
+    })
+  }
+
+  override updatePlanCard(request: UpdateProjectPlanCardRequest): Promise<{
+    readonly card: ProjectPlanCard
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.updatePlanCard(meta, request)
+    })
+  }
+
+  override movePlanCard(request: MoveProjectPlanCardRequest): Promise<{
+    readonly card: ProjectPlanCard
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.movePlanCard(meta, request)
+    })
+  }
+
+  override deletePlanCard(request: DeleteProjectPlanCardRequest): Promise<{
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.deletePlanCard(meta, request)
+    })
+  }
+
+  override async exportPlanMarkdown(request: {
+    readonly workspaceId: WorkspaceId
+    readonly mode?: 'safe' | 'reconcile' | 'overwrite'
+  }): Promise<ProjectPlanExportResult> {
+    const { meta } = this.resolveWorkspace(request.workspaceId)
+    return await runProjectPlanExport({
+      workspacePath: meta.workspacePath,
+      title: meta.title,
+      mode: request.mode ?? 'safe',
+      readSharedBoard: () => this.store.queryPlan(meta, 'shared'),
+      applyReconciledEdits: edits => this.store.reconcilePlanCardEdits(meta, edits),
+      recordExport: (digest, boardRevision, reconciled) => {
+        this.store.recordPlanExport(meta, digest, boardRevision, reconciled)
+      },
+    })
+  }
+
+  override listActivity(request: {
+    readonly workspaceId: WorkspaceId
+    readonly audience?: ProjectProjectionAudience
+    readonly limit?: number
+  }): Promise<readonly ProjectActivityEntry[]> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.listActivity(meta, request.audience ?? 'local-owner', request.limit)
+    })
+  }
+
+  override listProjectSessions(request: {
+    readonly workspaceId: WorkspaceId
+    readonly audience?: ProjectProjectionAudience
+  }): Promise<readonly ProjectSessionSummary[]> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.listProjectSessions(meta, request.audience ?? 'local-owner')
+    })
+  }
+
+  override async resolveMentions(request: {
+    readonly workspaceId: WorkspaceId
+    readonly text: string
+    readonly explicitMentions?: readonly { readonly kind: ProjectMentionKind; readonly target: string }[]
+    readonly audience?: ProjectProjectionAudience
+  }): Promise<readonly ResolvedProjectMention[]> {
+    const { meta } = this.resolveWorkspace(request.workspaceId)
+    const parsedFromText = parseProjectMentions(request.text)
+    const merged: ParsedProjectMention[] = [...parsedFromText]
+    const seen = new Set(parsedFromText.map(item => item.canonicalToken))
+    for (const explicit of request.explicitMentions ?? []) {
+      const target = explicit.target.trim()
+      if (target.length === 0) continue
+      const canonicalToken = canonicalizeMentionToken(explicit.kind, target)
+      if (seen.has(canonicalToken)) continue
+      seen.add(canonicalToken)
+      merged.push({
+        kind: explicit.kind,
+        canonicalToken,
+        inputToken: canonicalToken,
+        alias: explicit.kind,
+        target,
+      })
+    }
+
+    const audience = request.audience ?? 'local-owner'
+    const resolved: ResolvedProjectMention[] = []
+    for (const item of merged) {
+      resolved.push(await this.resolveSingleMention(meta, item, audience))
+    }
+    return resolved
+  }
+
+  override async submitComposer(request: SubmitProjectComposerRequest): Promise<SubmitProjectComposerResult> {
+    const prompt = request.prompt.trim()
+    if (prompt.length === 0 && (request.explicitMentions === undefined || request.explicitMentions.length === 0)) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'composer prompt must not be empty')
+    }
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    const bundle = this.store.getBundle(meta)
+    const isPrivate = request.isPrivate ?? true
+
+    // Validate existing target session membership and immutable binding BEFORE
+    // any mention resolution, session mutation, or agent dispatch.
+    if (request.sessionId !== undefined) {
+      const existing = this.ctx.sessions.get(request.sessionId)
+      if (existing === undefined) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `session "${request.sessionId}" is not live`)
+      }
+      await this.awaitPendingAutoBind(existing.id)
+      const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
+      const canonicalSessionCwd = safeRealpathSyncLocal(existing.header.cwd)
+      if (!workspace.sessionIds.includes(existing.id) || canonicalSessionCwd !== canonicalWorkspacePath) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" does not belong to workspace "${workspace.id}"`,
+        )
+      }
+      const existingBinding = this.bindingProjection?.stateOf(existing) ?? null
+      if (existingBinding !== null && existingBinding.workspaceId !== workspace.id) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" is immutably bound to workspace "${existingBinding.workspaceId}", not "${workspace.id}"`,
+        )
+      }
+      const existingAgent = this.ctx.get('agents')?.get(existing.id)
+      if (prompt.length > 0 && existingAgent === undefined) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" has no live agent available to dispatch the prompt`,
+        )
+      }
+
+      const resolvedMentions = await this.resolveMentions({
+        workspaceId: workspace.id,
+        text: prompt,
+        ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
+        audience: 'local-owner',
+      })
+
+      let binding: ProjectSessionBinding
+      if (existingBinding !== null) {
+        binding = existingBinding
+      } else {
+        binding = await this.buildImmutableSessionBinding(meta, bundle, isPrivate)
+        const leases = await this.attachOrderedLibraries(existing.id, binding.knowledgeLibraries)
+        try {
+          existing.append('project/session-bound', binding)
+        } catch (error: unknown) {
+          await rollbackKnowledgeLeases(leases)
+          throw error
+        }
+      }
+
+      if (resolvedMentions.length > 0) {
+        existing.append('project/mentions', {
+          workspaceId: meta.workspaceId,
+          mentions: resolvedMentions,
+        })
+      }
+
+      let dispatched = false
+      if (existingAgent !== undefined && prompt.length > 0) {
+        existingAgent.followup(createUserMessage({
+          content: [{ type: 'text', text: prompt }],
+          source: { kind: 'user' },
+        }))
+        dispatched = true
+      }
+
+      return {
+        sessionId: existing.id,
+        createdSession: false,
+        binding,
+        resolvedMentions,
+        dispatched,
+      }
+    }
+
+    // New project session: resolve mentions and immutable binding BEFORE
+    // creating live resources so failures leave zero orphaned sessions.
+    const resolvedMentions = await this.resolveMentions({
+      workspaceId: workspace.id,
+      text: prompt,
+      ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
+      audience: 'local-owner',
+    })
+    const binding = await this.buildImmutableSessionBinding(meta, bundle, isPrivate)
+
+    const sessionId = SessionId(`session-${randomUUID()}`)
+    this.composerOwnedSessions.add(sessionId)
+    let createdHandle: AgentHandle | undefined
+    let detachSessionOnly: (() => void) | undefined
+    let attachedToWorkspace = false
+    let knowledgeLeases: readonly AskKnowledgeAttachLease[] = []
+
+    try {
+      const created = await this.createWorkspaceSession(sessionId, meta.workspacePath, prompt.length > 0)
+      createdHandle = created.handle
+      detachSessionOnly = created.detachSession
+      const session = created.session
+      const liveAgent = created.agent
+
+      await workspace.attachSession(sessionId)
+      attachedToWorkspace = true
+
+      session.append('project/session-bound', binding)
+      knowledgeLeases = await this.attachOrderedLibraries(sessionId, binding.knowledgeLibraries)
+
+      const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
+      this.store.recordProjectSession(meta, {
+        sessionId,
+        workspaceId: meta.workspaceId,
+        title: sessionTitle,
+        isPrivate,
+        bundleRevision: bundle.revision,
+        createdAt: binding.boundAt,
+      })
+
+      if (resolvedMentions.length > 0) {
+        session.append('project/mentions', {
+          workspaceId: meta.workspaceId,
+          mentions: resolvedMentions,
+        })
+      }
+
+      let dispatched = false
+      if (prompt.length > 0) {
+        if (liveAgent === undefined) {
+          throw new ProjectWorkspaceError('INVALID_INPUT', 'no live agent available to dispatch composer prompt')
+        }
+        liveAgent.followup(createUserMessage({
+          content: [{ type: 'text', text: prompt }],
+          source: { kind: 'user' },
+        }))
+        dispatched = true
+      }
+
+      if (createdHandle !== undefined) {
+        const handleToDispose = createdHandle
+        this.ctx.effect(() => () => handleToDispose.dispose(), `desktop-project-workspace.agent.${sessionId}`)
+      } else if (detachSessionOnly !== undefined) {
+        const detachFn = detachSessionOnly
+        this.ctx.effect(() => detachFn, `desktop-project-workspace.session.${sessionId}`)
+      }
+
+      return {
+        sessionId,
+        createdSession: true,
+        binding,
+        resolvedMentions,
+        dispatched,
+      }
+    } catch (error: unknown) {
+      await rollbackKnowledgeLeases(knowledgeLeases)
+      if (attachedToWorkspace) {
+        try {
+          await workspace.detachSession(sessionId)
+        } catch (detachError: unknown) {
+          // Best-effort compensation on failed setup.
+          void detachError
+        }
+      }
+      if (createdHandle !== undefined) {
+        try {
+          await createdHandle.dispose()
+        } catch (disposeError: unknown) {
+          // Best-effort compensation on failed setup.
+          void disposeError
+        }
+      } else if (detachSessionOnly !== undefined) {
+        detachSessionOnly()
+      }
+      throw error
+    } finally {
+      this.composerOwnedSessions.delete(sessionId)
+    }
+  }
+
+  /**
+   * Build the complete read model rendered by the Desktop four-view workbench.
+   * @param workspaceId - Registered workspace identity.
+   * @returns Complete overview payload.
+   */
+  async getOverview(workspaceId: WorkspaceId): Promise<ProjectWorkspaceOverview> {
+    const { meta } = this.resolveWorkspace(workspaceId)
+    const bundle = this.store.getBundle(meta)
+    const plan = this.store.queryPlan(meta, 'local-owner')
+    const sharedPlan = this.store.queryPlan(meta, 'shared')
+    const activity = this.store.listActivity(meta, 'local-owner', 100)
+    const sharedActivity = this.store.listActivity(meta, 'shared', 100)
+    const sessions = this.store.listProjectSessions(meta, 'local-owner')
+    const sharedSessions = this.store.listProjectSessions(meta, 'shared')
+    const [workspaceFiles, availableLibraries, availableTeams, availableSkills] = await Promise.all([
+      listWorkspaceFiles(meta.workspacePath),
+      this.listAvailableLibraries(),
+      this.listAvailableTeams(),
+      this.listAvailableSkills(meta.workspacePath),
+    ])
+    const activeGrants = this.listScopedGrantsForWorkspace(meta.workspaceId)
+    return {
+      bundle,
+      plan,
+      sharedPlan,
+      activity,
+      sharedActivity,
+      sessions,
+      sharedSessions,
+      workspaceFiles,
+      availableLibraries,
+      availableTeams,
+      availableSkills,
+      activeGrants,
+    }
+  }
+
+  /**
+   * List currently available Ask Knowledge libraries from `ctx.askKnowledge`.
+   * @returns Available libraries (empty when Ask Knowledge is unmounted).
+   */
+  async listAvailableLibraries(): Promise<readonly ProjectLibraryOption[]> {
+    const ak = this.ctx.get('askKnowledge')
+    if (ak === undefined) return []
+    const rows = await ak.listLibraries()
+    return rows.filter(row => !row.deleting).map(row => ({
+      id: row.id,
+      displayName: row.displayName,
+      ...row.documentCount === undefined ? {} : { documentCount: row.documentCount },
+    }))
+  }
+
+  /**
+   * List available standing teams (built-in squads plus any live assistant registry teams).
+   * @returns Standing team options.
+   */
+  async listAvailableTeams(): Promise<readonly ProjectTeamOption[]> {
+    const byId = new Map<string, ProjectTeamOption>(BUILTIN_STANDING_TEAMS.map(t => [t.id, t]))
+    const assistants = this.ctx.get('assistants')
+    if (assistants !== undefined) {
+      try {
+        const listed = await assistants.listTeams()
+        for (const team of listed) {
+          byId.set(team.id, {
+            id: team.id,
+            name: team.name,
+            description: team.description ?? '',
+          })
+        }
+      } catch (error: unknown) {
+        // Optional assistant registry failure falls back cleanly to built-in squads.
+        void error
+      }
+    }
+    return [...byId.values()]
+  }
+
+  /**
+   * List available skills from `ctx.skills` plus workspace `.agents/skills`.
+   * @param workspacePath - Canonical workspace path.
+   * @returns Available skill summaries.
+   */
+  async listAvailableSkills(workspacePath: string): Promise<readonly ProjectSkillOption[]> {
+    const byName = new Map<string, ProjectSkillOption>()
+    const skills = this.ctx.get('skills')
+    if (skills !== undefined) {
+      try {
+        for (const item of await skills.list()) {
+          byName.set(item.name, { name: item.name, description: item.description })
+        }
+      } catch (error: unknown) {
+        // Skill listing error falls back to workspace skills directory scan.
+        void error
+      }
+    }
+    try {
+      const localSkillsDir = join(workspacePath, '.agents', 'skills')
+      const entries = await readdir(localSkillsDir, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || byName.has(entry.name)) continue
+        byName.set(entry.name, { name: entry.name, description: '' })
+      }
+    } catch (error: unknown) {
+      // Missing local skills folder is normal for ordinary workspaces.
+      void error
+    }
+    return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  /**
+   * List active scoped permission grants for `workspaceId` via `ctx.permissionPresets`.
+   * @param workspaceId - Registered workspace identity.
+   * @returns Currently active unexpired grants.
+   */
+  listScopedGrantsForWorkspace(workspaceId: WorkspaceId): readonly ProjectScopedGrantItem[] {
+    const presets = this.ctx.get('permissionPresets')
+    if (presets === undefined) return []
+    return presets.listScopedPermissions({ workspaceId }).map(grant => ({
+      grantId: grant.grantId,
+      scope: grant.scope,
+      mode: grant.mode,
+      capabilities: [...grant.capabilities],
+      workspaceId: grant.workspaceId,
+      ...grant.sessionId === undefined ? {} : { sessionId: grant.sessionId },
+      grantedAt: grant.grantedAt,
+      expiresAt: grant.expiresAt,
+    }))
+  }
+
+  /**
+   * Delegate expiring scoped grant issuance to `ctx.permissionPresets`.
+   * @param request - Scoped grant request.
+   * @returns Created grant view.
+   */
+  async grantScopedPermission(request: GrantScopedPermissionRequest): Promise<ProjectScopedGrantItem> {
+    const presets = this.ctx.get('permissionPresets')
+    if (presets === undefined) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'permissionPresets service is unavailable')
+    }
+    if ((request.mode as string) !== 'workspace-write') {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'scoped grants must remain confined ("workspace-write" only)')
+    }
+    // Verify workspace registration before issuing.
+    this.resolveWorkspace(request.workspaceId)
+    const grant = await presets.grantScopedPermission(request)
+    return {
+      grantId: grant.grantId,
+      scope: grant.scope,
+      mode: grant.mode,
+      capabilities: [...grant.capabilities],
+      workspaceId: grant.workspaceId,
+      ...grant.sessionId === undefined ? {} : { sessionId: grant.sessionId },
+      grantedAt: grant.grantedAt,
+      expiresAt: grant.expiresAt,
+    }
+  }
+
+  /**
+   * Delegate durable scoped grant revocation to `ctx.permissionPresets`.
+   * @param grantId - Grant id to revoke immediately and durably.
+   */
+  async revokeScopedPermission(grantId: string): Promise<void> {
+    const presets = this.ctx.get('permissionPresets')
+    if (presets !== undefined) {
+      await presets.revokeScopedPermission(grantId)
+    }
+  }
+
+  private scheduleOrdinarySessionBind(session: Session): void {
+    if (session.header.isSeeded) return
+    if (this.composerOwnedSessions.has(session.id)) return
+    if (this.pendingAutoBinds.has(session.id)) return
+    if (this.bindingProjection?.stateOf(session) != null) return
+    const canonicalCwd = safeRealpathSyncLocal(session.header.cwd)
+    if (canonicalCwd === undefined) return
+    const workspace = this.ctx.workspaceRegistry.list().find(
+      item => safeRealpathSyncLocal(item.path) === canonicalCwd,
+    )
+    if (workspace === undefined) return
+
+    const meta: ResolvedWorkspaceMeta = {
+      workspaceId: workspace.id,
+      title: workspace.title,
+      workspacePath: workspace.path,
+    }
+    // Capture the immutable project bundle synchronously at session creation
+    // so later project edits never leak into this session's initial binding.
+    const bundle = this.store.getBundle(meta)
+    const hasConfiguredProject = bundle.instructions.trim().length > 0
+      || bundle.knowledgeLibraryIds.length > 0
+      || bundle.standingTeamId !== null
+      || bundle.skillNames.length > 0
+      || bundle.credentialRefs.length > 0
+    if (!hasConfiguredProject) return
+
+    const task = (async () => {
+      if (this.bindingProjection?.stateOf(session) != null) return
+      const binding = await this.buildImmutableSessionBinding(meta, bundle, false)
+      if (this.bindingProjection?.stateOf(session) != null) return
+      session.append('project/session-bound', binding)
+      await this.attachOrderedLibraries(session.id, binding.knowledgeLibraries)
+    })().catch((error: unknown) => {
+      this.ctx.logger.warn(`desktop-project-workspace: auto-bind failed for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
+    }).finally(() => {
+      this.pendingAutoBinds.delete(session.id)
+    })
+    this.pendingAutoBinds.set(session.id, task)
+  }
+
+  private async awaitPendingAutoBind(sessionId: SessionId): Promise<void> {
+    const pending = this.pendingAutoBinds.get(sessionId)
+    if (pending !== undefined) {
+      await pending
+    }
+  }
+
+  private async buildImmutableSessionBinding(
+    meta: ResolvedWorkspaceMeta,
+    bundle: ProjectBundle,
+    isPrivate: boolean,
+  ): Promise<ProjectSessionBinding> {
+    const availableLibraries = await this.listAvailableLibraries()
+    const libNames = new Map(availableLibraries.map(l => [l.id, l.displayName]))
+    const knowledgeLibraries: ProjectKnowledgeLibraryRef[] = bundle.knowledgeLibraryIds.map(id => ({
+      libraryId: id,
+      displayName: libNames.get(id) ?? id,
+    }))
+
+    const availableTeams = await this.listAvailableTeams()
+    const team = bundle.standingTeamId === null
+      ? undefined
+      : availableTeams.find(item => item.id === bundle.standingTeamId)
+
+    const skills: ProjectResolvedSkill[] = []
+    for (const skillName of bundle.skillNames) {
+      const resolved = await this.loadSkillBody(meta.workspacePath, skillName)
+      if (resolved !== undefined) skills.push(resolved)
+    }
+
+    return {
+      workspaceId: meta.workspaceId,
+      projectTitle: meta.title,
+      bundleRevision: bundle.revision,
+      instructions: bundle.instructions,
+      knowledgeLibraries,
+      ...bundle.standingTeamId === null ? {} : { standingTeamId: bundle.standingTeamId },
+      ...team === undefined ? {} : { standingTeamName: team.name },
+      skills,
+      approvedCredentialRefs: bundle.credentialRefs.map(ref => ({ ...ref })),
+      isPrivate,
+      boundAt: Date.now(),
+    }
+  }
+
+  private async attachOrderedLibraries(
+    sessionId: SessionId,
+    libraries: readonly ProjectKnowledgeLibraryRef[],
+  ): Promise<readonly AskKnowledgeAttachLease[]> {
+    const ak = this.ctx.get('askKnowledge')
+    if (ak === undefined || libraries.length === 0) return []
+    const leases: AskKnowledgeAttachLease[] = []
+    try {
+      for (const lib of libraries) {
+        const lease = await ak.attach({
+          libraryId: brandString<AskKnowledgeLibraryId>(lib.libraryId),
+          sessionId,
+          mode: 'append',
+        })
+        leases.push(lease)
+      }
+      return leases
+    } catch (error: unknown) {
+      await rollbackKnowledgeLeases(leases)
+      throw error
+    }
+  }
+
+  private async resolveDefaultModelSelection(): Promise<{ readonly provider: string; readonly model: string } | undefined> {
+    const defaultModel = this.ctx.get('agentDefaultModel')
+    if (defaultModel !== undefined) {
+      const current = defaultModel.currentSelection()
+      return { provider: current.provider, model: current.model }
+    }
+    const llm = this.ctx.get('llm')
+    if (llm === undefined) return undefined
+    const provider = llm.listProviders()[0]
+    if (provider === undefined) return undefined
+    try {
+      const models = await llm.listModels(provider.id)
+      const firstModel = models[0]?.id
+      if (firstModel !== undefined) {
+        return { provider: provider.id, model: firstModel }
+      }
+    } catch (error: unknown) {
+      // Minimal test adapters without listModels fall through cleanly.
+      void error
+    }
+    return { provider: provider.id, model: provider.id }
+  }
+
+  private async createWorkspaceSession(
+    sessionId: SessionId,
+    workspacePath: string,
+    requireAgent: boolean,
+  ): Promise<{
+    readonly session: Session
+    readonly agent?: Agent
+    readonly handle?: AgentHandle
+    readonly detachSession?: () => void
+  }> {
+    const agents = this.ctx.get('agents')
+    if (agents !== undefined) {
+      const selection = await this.resolveDefaultModelSelection()
+      try {
+        const handle = await agents.create({
+          sessionId,
+          ...selection === undefined ? {} : { agentOptions: { provider: selection.provider, model: selection.model } },
+          meta: { cwd: workspacePath },
+        })
+        return { session: handle.agent.session, agent: handle.agent, handle }
+      } catch (error: unknown) {
+        if (requireAgent || !(error instanceof Error && /no agent factory/i.test(error.message))) {
+          throw error
+        }
+      }
+    } else if (requireAgent) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'agents service is unavailable to dispatch composer prompt')
+    }
+    const session = this.ctx.sessions.prepare(sessionId, { meta: { cwd: workspacePath } })
+    const detachSession = this.ctx.sessions.enter(session)
+    this.ctx.sessions.announce(session)
+    return { session, detachSession }
+  }
+
+  private async loadSkillBody(workspacePath: string, skillName: string): Promise<ProjectResolvedSkill | undefined> {
+    const registry = this.ctx.get('skills')
+    if (registry !== undefined) {
+      try {
+        const def = await registry.get(skillName, { cwd: workspacePath })
+        if (def !== undefined) {
+          return {
+            name: def.name,
+            description: def.description,
+            body: def.content,
+          }
+        }
+      } catch (error: unknown) {
+        // Fall through to workspace-local skill file lookup.
+        void error
+      }
+    }
+    const rel = `.agents/skills/${skillName}/SKILL.md`
+    try {
+      const file = await readSafeWorkspaceFile(workspacePath, rel, this.maxMentionAssetBytes)
+      return {
+        name: skillName,
+        body: file.content,
+      }
+    } catch (error: unknown) {
+      if (error instanceof ProjectWorkspaceError) throw error
+      return undefined
+    }
+  }
+
+  private async resolveSingleMention(
+    meta: ResolvedWorkspaceMeta,
+    mention: ParsedProjectMention,
+    audience: ProjectProjectionAudience,
+  ): Promise<ResolvedProjectMention> {
+    switch (mention.kind) {
+      case 'asset': {
+        // Support `kb:<libraryId>` or workspace-relative file path.
+        if (mention.target.startsWith('kb:')) {
+          const libId = mention.target.slice(3).trim()
+          const ak = this.ctx.get('askKnowledge')
+          if (ak === undefined) {
+            throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `knowledge library "${libId}" is unavailable`)
+          }
+          const libs = await ak.listLibraries()
+          const found = libs.find(item => item.id === libId)
+          if (found === undefined) {
+            throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `knowledge library "${libId}" not found`)
+          }
+          const docs = await ak.listLibraryDocuments({ libraryId: found.id })
+          return {
+            kind: 'asset',
+            canonicalToken: mention.canonicalToken,
+            inputToken: mention.inputToken,
+            targetId: found.id,
+            label: found.displayName,
+            resolvedContent: `Knowledge Library: ${found.displayName} (${found.id})\nDocuments:\n${docs.length > 0 ? docs.map(d => `- ${d}`).join('\n') : '(empty)'}`,
+          }
+        }
+        try {
+          const file = await readSafeWorkspaceFile(meta.workspacePath, mention.target, this.maxMentionAssetBytes)
+          return {
+            kind: 'asset',
+            canonicalToken: mention.canonicalToken,
+            inputToken: mention.inputToken,
+            targetId: file.relativePath,
+            label: file.relativePath,
+            resolvedContent: file.content,
+          }
+        } catch (error: unknown) {
+          if (error instanceof ProjectWorkspaceError) throw error
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `workspace asset "${mention.target}" not found`)
+        }
+      }
+      case 'todo': {
+        const board = this.store.queryPlan(meta, audience)
+        const card = board.cards.find(item =>
+          item.cardId === mention.target || item.title.toLowerCase() === mention.target.toLowerCase(),
+        )
+        if (card === undefined) {
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `plan card "${mention.target}" not found`)
+        }
+        const lines = [
+          `Card ID: ${card.cardId}`,
+          `Title: ${card.title}`,
+          `Status: ${card.status}`,
+          `Priority: ${card.priority}`,
+          ...card.assigneeLabel ? [`Assignee: ${card.assigneeLabel}`] : [],
+          ...card.description.trim().length > 0 ? [`Description:\n${card.description.trim()}`] : [],
+        ]
+        return {
+          kind: 'todo',
+          canonicalToken: mention.canonicalToken,
+          inputToken: mention.inputToken,
+          targetId: card.cardId,
+          label: card.title,
+          resolvedContent: lines.join('\n'),
+          ...card.isPrivate ? { isPrivate: true } : {},
+        }
+      }
+      case 'expert': {
+        const teams = await this.listAvailableTeams()
+        const team = teams.find(item =>
+          item.id.toLowerCase() === mention.target.toLowerCase()
+          || item.name.toLowerCase() === mention.target.toLowerCase(),
+        )
+        if (team === undefined) {
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `expert or standing team "${mention.target}" not found`)
+        }
+        return {
+          kind: 'expert',
+          canonicalToken: mention.canonicalToken,
+          inputToken: mention.inputToken,
+          targetId: team.id,
+          label: team.name,
+          resolvedContent: `Standing Team / Expert: ${team.name} (${team.id})\n${team.description}`,
+        }
+      }
+      case 'skill': {
+        const skill = await this.loadSkillBody(meta.workspacePath, mention.target)
+        if (skill === undefined) {
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `skill "${mention.target}" not found`)
+        }
+        const header = skill.description !== undefined && skill.description.length > 0
+          ? `Skill: ${skill.name} — ${skill.description}`
+          : `Skill: ${skill.name}`
+        return {
+          kind: 'skill',
+          canonicalToken: mention.canonicalToken,
+          inputToken: mention.inputToken,
+          targetId: skill.name,
+          label: skill.name,
+          resolvedContent: `${header}\n\n${skill.body}`,
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Thin Typert RPC gateway exposing local Project Workspace operations to the
+ * Desktop Client UI under the `desktopProjectWorkspace/*` namespace.
+ */
+export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
+  private readonly provider: DesktopProjectWorkspaceProvider
+
+  /**
+   * @param ctx - Host context.
+   * @param config - Owning local provider instance.
+   */
+  constructor(ctx: Context, config: { readonly provider: DesktopProjectWorkspaceProvider }) {
+    super(ctx, 'desktopProjectWorkspace')
+    this.provider = config.provider
+  }
+
+  /**
+   * Fetch the complete read model for one registered workspace.
+   * @param input - Target workspace identity.
+   * @returns Complete project overview.
+   */
+  @Remote
+  async getOverview(input: { readonly workspaceId: string }): Promise<ProjectWorkspaceOverview> {
+    try {
+      return await this.provider.getOverview(WorkspaceId(input.workspaceId))
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Update a project's declarative bundle under optimistic `expectedRevision`.
+   * @param input - Bundle update payload and expected revision.
+   * @returns Updated project bundle.
+   */
+  @Remote
+  async updateBundle(input: {
+    readonly workspaceId: string
+    readonly expectedRevision: number
+    readonly instructions?: string
+    readonly knowledgeLibraryIds?: readonly string[]
+    readonly standingTeamId?: string | null
+    readonly skillNames?: readonly string[]
+    readonly credentialRefs?: readonly {
+      readonly kind: 'ref' | 'key'
+      readonly identifier: string
+      readonly label?: string
+      readonly confirmLocalUser?: boolean
+    }[]
+    readonly planExportEnabled?: boolean
+  }): Promise<ProjectBundle> {
+    try {
+      return await this.provider.updateBundle({
+        ...input,
+        workspaceId: WorkspaceId(input.workspaceId),
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Confirm a local credential reference explicitly for one project.
+   * @param input - Workspace and non-secret credential reference identity.
+   * @returns Recorded confirmation metadata.
+   */
+  @Remote
+  async confirmCredentialBinding(input: {
+    readonly workspaceId: string
+    readonly kind: 'ref' | 'key'
+    readonly identifier: string
+    readonly label?: string
+  }): Promise<ProjectCredentialBinding> {
+    try {
+      return await this.provider.confirmCredentialBinding({
+        ...input,
+        workspaceId: WorkspaceId(input.workspaceId),
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Return a sanitized project snapshot excluding credentials, grants, and private items.
+   * @param input - Target workspace identity.
+   * @returns Sanitized project snapshot.
+   */
+  @Remote
+  async exportSnapshot(input: { readonly workspaceId: string }): Promise<ProjectSnapshot> {
+    try {
+      return await this.provider.exportSnapshot(WorkspaceId(input.workspaceId))
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Create a Plan card under optimistic `expectedRevision`.
+   * @param input - Card creation payload and expected board revision.
+   * @returns Created card and board revision.
+   */
+  @Remote
+  async createPlanCard(input: {
+    readonly workspaceId: string
+    readonly expectedRevision: number
+    readonly title: string
+    readonly description?: string
+    readonly status?: ProjectPlanStatus
+    readonly priority?: ProjectPlanPriority
+    readonly assigneeKind?: 'unassigned' | 'member' | 'team'
+    readonly assigneeId?: string | null
+    readonly assigneeLabel?: string | null
+    readonly linkedSessionId?: string
+    readonly isPrivate?: boolean
+  }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
+    try {
+      return await this.provider.createPlanCard({
+        workspaceId: WorkspaceId(input.workspaceId),
+        expectedRevision: input.expectedRevision,
+        title: input.title,
+        ...input.description === undefined ? {} : { description: input.description },
+        ...input.status === undefined ? {} : { status: input.status },
+        ...input.priority === undefined ? {} : { priority: input.priority },
+        ...input.assigneeKind === undefined ? {} : { assigneeKind: input.assigneeKind },
+        ...input.assigneeId === undefined ? {} : { assigneeId: input.assigneeId },
+        ...input.assigneeLabel === undefined ? {} : { assigneeLabel: input.assigneeLabel },
+        ...input.isPrivate === undefined ? {} : { isPrivate: input.isPrivate },
+        ...input.linkedSessionId === undefined ? {} : { linkedSessionId: brandString<SessionId>(input.linkedSessionId) },
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Update a Plan card under optimistic `expectedRevision`.
+   * @param input - Card mutation payload and expected card revision.
+   * @returns Updated card and board revision.
+   */
+  @Remote
+  async updatePlanCard(input: {
+    readonly workspaceId: string
+    readonly cardId: string
+    readonly expectedRevision: number
+    readonly title?: string
+    readonly description?: string
+    readonly status?: ProjectPlanStatus
+    readonly priority?: ProjectPlanPriority
+    readonly assigneeKind?: 'unassigned' | 'member' | 'team'
+    readonly assigneeId?: string | null
+    readonly assigneeLabel?: string | null
+    readonly linkedSessionId?: string | null
+    readonly isPrivate?: boolean
+  }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
+    try {
+      return await this.provider.updatePlanCard({
+        workspaceId: WorkspaceId(input.workspaceId),
+        cardId: ProjectPlanCardId(input.cardId),
+        expectedRevision: input.expectedRevision,
+        ...input.title === undefined ? {} : { title: input.title },
+        ...input.description === undefined ? {} : { description: input.description },
+        ...input.status === undefined ? {} : { status: input.status },
+        ...input.priority === undefined ? {} : { priority: input.priority },
+        ...input.assigneeKind === undefined ? {} : { assigneeKind: input.assigneeKind },
+        ...input.assigneeId === undefined ? {} : { assigneeId: input.assigneeId },
+        ...input.assigneeLabel === undefined ? {} : { assigneeLabel: input.assigneeLabel },
+        ...input.isPrivate === undefined ? {} : { isPrivate: input.isPrivate },
+        ...input.linkedSessionId === undefined
+          ? {}
+          : { linkedSessionId: input.linkedSessionId === null ? null : brandString<SessionId>(input.linkedSessionId) },
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Move a Plan card across columns or positions under optimistic `expectedRevision`.
+   * @param input - Move target and expected board revision.
+   * @returns Moved card and board revision.
+   */
+  @Remote
+  async movePlanCard(input: {
+    readonly workspaceId: string
+    readonly cardId: string
+    readonly expectedRevision: number
+    readonly status: ProjectPlanStatus
+    readonly position?: number
+  }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
+    try {
+      return await this.provider.movePlanCard({
+        ...input,
+        workspaceId: WorkspaceId(input.workspaceId),
+        cardId: ProjectPlanCardId(input.cardId),
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Delete a Plan card under optimistic `expectedRevision`.
+   * @param input - Card identity and expected board revision.
+   * @returns Updated board revision.
+   */
+  @Remote
+  async deletePlanCard(input: {
+    readonly workspaceId: string
+    readonly cardId: string
+    readonly expectedRevision: number
+  }): Promise<{ readonly boardRevision: number }> {
+    try {
+      return await this.provider.deletePlanCard({
+        workspaceId: WorkspaceId(input.workspaceId),
+        cardId: ProjectPlanCardId(input.cardId),
+        expectedRevision: input.expectedRevision,
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Export or reconcile opt-in path-safe `PROJECT_PLAN.md`.
+   * @param input - Workspace identity and reconciliation mode.
+   * @returns Export or reconciliation status and digest.
+   */
+  @Remote
+  async exportPlanMarkdown(input: {
+    readonly workspaceId: string
+    readonly mode?: 'safe' | 'reconcile' | 'overwrite'
+  }): Promise<ProjectPlanExportResult> {
+    try {
+      return await this.provider.exportPlanMarkdown({
+        workspaceId: WorkspaceId(input.workspaceId),
+        ...input.mode === undefined ? {} : { mode: input.mode },
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Submit a prompt with canonical `@` mentions from the persistent composer.
+   * @param input - Composer submission payload.
+   * @returns Session identity, immutable binding, and resolved mentions.
+   */
+  @Remote
+  async submitComposer(input: {
+    readonly workspaceId: string
+    readonly sessionId?: string
+    readonly prompt: string
+    readonly explicitMentions?: readonly { readonly kind: ProjectMentionKind; readonly target: string }[]
+    readonly isPrivate?: boolean
+    readonly title?: string
+  }): Promise<SubmitProjectComposerResult> {
+    try {
+      return await this.provider.submitComposer({
+        workspaceId: WorkspaceId(input.workspaceId),
+        ...input.sessionId === undefined ? {} : { sessionId: brandString<SessionId>(input.sessionId) },
+        prompt: input.prompt,
+        ...input.explicitMentions === undefined ? {} : { explicitMentions: input.explicitMentions },
+        ...input.isPrivate === undefined ? {} : { isPrivate: input.isPrivate },
+        ...input.title === undefined ? {} : { title: input.title },
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Issue a confined expiring task- or workspace-scoped permission grant.
+   * @param input - Scoped grant request parameters.
+   * @returns Issued grant summary.
+   */
+  @Remote
+  async grantScopedPermission(input: {
+    readonly scope: 'task' | 'workspace'
+    readonly mode: 'workspace-write'
+    readonly capabilities: readonly ('filesystem' | 'command')[]
+    readonly workspaceId: string
+    readonly sessionId?: string
+    readonly ttlMs: number
+  }): Promise<ProjectScopedGrantItem> {
+    try {
+      return await this.provider.grantScopedPermission({
+        scope: input.scope,
+        mode: input.mode,
+        capabilities: input.capabilities,
+        workspaceId: WorkspaceId(input.workspaceId),
+        ...input.sessionId === undefined ? {} : { sessionId: brandString<SessionId>(input.sessionId) },
+        ttlMs: input.ttlMs,
+      })
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Revoke an active scoped permission grant immediately and durably.
+   * @param input - Target grant identity.
+   * @returns Revocation confirmation.
+   */
+  @Remote
+  async revokeScopedPermission(input: { readonly grantId: string }): Promise<{ readonly revoked: true }> {
+    try {
+      await this.provider.revokeScopedPermission(input.grantId)
+      return { revoked: true }
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+}
+
+function safeRealpathSyncLocal(path: string | undefined): string | undefined {
+  if (path === undefined || path.trim().length === 0) return undefined
+  try {
+    return realpathSync(path)
+  } catch (error: unknown) {
+    // Unreadable or absent paths cannot match a live workspace.
+    void error
+    return undefined
+  }
+}
+
+function resolveSync<T>(fn: () => T): Promise<T> {
+  try {
+    return Promise.resolve(fn())
+  } catch (error: unknown) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+  }
+}
+
+async function rollbackKnowledgeLeases(leases: readonly AskKnowledgeAttachLease[]): Promise<void> {
+  for (let i = leases.length - 1; i >= 0; i -= 1) {
+    const lease = leases[i]
+    if (lease === undefined) continue
+    try {
+      await lease.rollback()
+    } catch (error: unknown) {
+      // Best-effort lease rollback on failed session setup.
+      void error
+    }
+  }
+}

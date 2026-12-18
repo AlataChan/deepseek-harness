@@ -79,6 +79,8 @@ const FORK_BUNDLED_EXPERIMENTAL = new Set([
   '@deepseek-ai/dsh-experimental-im-feishu',
   '@deepseek-ai/dsh-experimental-agent-flow',
   '@deepseek-ai/dsh-experimental-desktop-im',
+  '@deepseek-ai/dsh-experimental-desktop-project-workspace',
+  '@deepseek-ai/dsh-experimental-project-workspace',
   '@deepseek-ai/dsh-experimental-im-dingtalk',
   '@deepseek-ai/dsh-experimental-session-inspector',
 ])

@@ -57,6 +57,8 @@
     "@deepseek-ai/dsh-experimental-client-ui-forge": "workspace:*",
     "@deepseek-ai/dsh-experimental-desktop-browser": "workspace:*",
     "@deepseek-ai/dsh-experimental-desktop-operation": "workspace:*",
+    "@deepseek-ai/dsh-experimental-desktop-project-workspace": "workspace:*",
+    "@deepseek-ai/dsh-experimental-project-workspace": "workspace:*",
     "@deepseek-ai/dsh-experimental-inspector-profile": "workspace:*",
     "@deepseek-ai/dsh-experimental-session-decisions": "workspace:*",
     "@deepseek-ai/dsh-experimental-tool-agent-team": "workspace:*",

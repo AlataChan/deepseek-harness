@@ -1055,6 +1055,7 @@ export interface SessionAttachAskKnowledgeRequest {
   readonly libraryId: string
   readonly sessionId?: SessionId
   readonly workspaceId?: WorkspaceId
+  readonly mode?: 'replace' | 'append'
 }
 
 /** Identity of the Session that now carries the library bind. */
@@ -1062,9 +1063,16 @@ export interface SessionAttachAskKnowledgeValue {
   readonly sessionId: SessionId
 }
 
-/** Clear the library bind on one live Session. */
+/** Clear all library binds on one live Session, or detach a single `libraryId`. */
 export interface SessionDetachAskKnowledgeRequest {
   readonly sessionId: SessionId
+  readonly libraryId?: string
+}
+
+/** Explicitly reorder the bound knowledge libraries on one live Session. */
+export interface SessionReorderAskKnowledgeBindingsRequest {
+  readonly sessionId: SessionId
+  readonly libraryIds: readonly string[]
 }
 
 /** Open an ingest upload. */
@@ -1123,10 +1131,12 @@ export interface SessionAskKnowledgeExtractResult {
 export interface SessionAskKnowledgeRetrieveRequest {
   readonly sessionId: SessionId
   readonly terms: string[]
+  readonly libraryId?: string
 }
 
 /** One retrieved page after sidecar body load. */
 export interface SessionAskKnowledgeBundleItem {
+  readonly libraryId?: string
   readonly path: string
   readonly title: string
   readonly reason: string
@@ -1145,10 +1155,12 @@ export interface SessionAskKnowledgeBundle {
 export interface SessionAskKnowledgeLookupRequest {
   readonly sessionId: SessionId
   readonly term: string
+  readonly libraryId?: string
 }
 
 /** Lookup payload with sidecar-supplied body. */
 export interface SessionAskKnowledgeLookup {
+  readonly libraryId?: string
   readonly term: string
   readonly canonicalPath?: string
   readonly text?: string

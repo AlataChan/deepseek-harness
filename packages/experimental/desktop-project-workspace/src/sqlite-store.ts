@@ -1,0 +1,1078 @@
+/**
+ * Local transactional SQLite store for Project Workspaces, rooted strictly
+ * under `$DSH_HOME` and keyed by durable `WorkspaceId` (never beside arbitrary
+ * user folders). Enforces monotonic `PROJECT_WORKSPACE_SCHEMA_VERSION`,
+ * optimistic `expectedRevision` checks, explicit local confirmation of
+ * credential references, and strict private-task projection isolation.
+ * @module @deepseek-ai/dsh-experimental-desktop-project-workspace/sqlite-store
+ */
+
+import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { credentialRef, parseCredentialKey } from '@deepseek-ai/dsh-credentials'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import {
+  ProjectActivityId,
+  ProjectPlanCardId,
+  ProjectWorkspaceError,
+  type CreateProjectPlanCardRequest,
+  type DeleteProjectPlanCardRequest,
+  type MoveProjectPlanCardRequest,
+  type ProjectActivityEntry,
+  type ProjectBundle,
+  type ProjectCredentialBinding,
+  type ProjectPlanBoard,
+  type ProjectPlanCard,
+  type ProjectPlanPriority,
+  type ProjectPlanStatus,
+  type ProjectProjectionAudience,
+  type ProjectSessionSummary,
+  type ProjectSnapshot,
+  type UpdateProjectBundleRequest,
+  type UpdateProjectPlanCardRequest,
+} from '@deepseek-ai/dsh-experimental-project-workspace'
+
+/** Monotonic schema version stored in SQLite `PRAGMA user_version`. */
+export const PROJECT_WORKSPACE_SCHEMA_VERSION = 1
+
+const VALID_STATUSES: readonly ProjectPlanStatus[] = ['todo', 'in_progress', 'review', 'done']
+const VALID_PRIORITIES: readonly ProjectPlanPriority[] = ['low', 'medium', 'high']
+
+/** Live workspace metadata resolved through `ctx.workspaceRegistry`. */
+export interface ResolvedWorkspaceMeta {
+  readonly workspaceId: WorkspaceId
+  readonly title: string
+  readonly workspacePath: string
+}
+
+/** One structured card update produced during `PROJECT_PLAN.md` reconciliation. */
+export interface ReconciledCardEdit {
+  readonly cardId: ProjectPlanCardId
+  readonly title?: string
+  readonly status?: ProjectPlanStatus
+  readonly priority?: ProjectPlanPriority
+  readonly description?: string
+}
+
+function safeDatabaseFilename(workspaceId: WorkspaceId): string {
+  const raw = String(workspaceId).trim()
+  if (raw.length === 0 || !/^[A-Za-z0-9._-]+$/.test(raw)) {
+    throw new ProjectWorkspaceError('INVALID_INPUT', `invalid workspaceId "${raw}"`)
+  }
+  return `${raw}.sqlite`
+}
+
+function validateCredentialIdentifier(kind: 'ref' | 'key', identifier: string): string {
+  try {
+    return kind === 'ref' ? String(credentialRef(identifier)) : String(parseCredentialKey(identifier))
+  } catch (error: unknown) {
+    throw new ProjectWorkspaceError(
+      'INVALID_CREDENTIAL',
+      error instanceof Error ? error.message : `invalid credential ${kind}: ${identifier}`,
+    )
+  }
+}
+
+function dedupeStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of values) {
+    const trimmed = item.trim()
+    if (trimmed.length === 0 || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
+function parseJsonStringArray(raw: unknown): string[] {
+  if (typeof raw !== 'string') return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is string => typeof item === 'string')
+  } catch (error: unknown) {
+    // Corrupted JSON falls back to empty array rather than throwing on read.
+    void error
+    return []
+  }
+}
+
+function parseJsonCredentialArray(raw: unknown): ProjectCredentialBinding[] {
+  if (typeof raw !== 'string') return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: ProjectCredentialBinding[] = []
+    for (const item of parsed) {
+      if (typeof item !== 'object' || item === null) continue
+      const rec = item as Record<string, unknown>
+      if ((rec.kind !== 'ref' && rec.kind !== 'key') || typeof rec.identifier !== 'string' || typeof rec.confirmedAt !== 'number') {
+        continue
+      }
+      out.push({
+        kind: rec.kind,
+        identifier: rec.identifier,
+        ...typeof rec.label === 'string' && rec.label.length > 0 ? { label: rec.label } : {},
+        confirmedAt: rec.confirmedAt,
+      })
+    }
+    return out
+  } catch (error: unknown) {
+    // Corrupted JSON falls back to empty list rather than crashing bundle read.
+    void error
+    return []
+  }
+}
+
+/**
+ * Owns per-`WorkspaceId` SQLite databases under `projectsRoot`.
+ * One source of truth shared by UI RPCs and model-facing Plan tools.
+ */
+export class ProjectWorkspaceSqliteStore {
+  private readonly databases = new Map<string, DatabaseSync>()
+  private clock: () => number
+
+  /**
+   * @param projectsRoot - Absolute directory under `$DSH_HOME` for per-workspace `.sqlite` files.
+   * @param clock - Optional millisecond clock override for deterministic tests.
+   */
+  constructor(
+    private readonly projectsRoot: string,
+    clock: () => number = () => Date.now(),
+  ) {
+    this.clock = clock
+  }
+
+  /**
+   * Return the absolute SQLite file path for a workspace id.
+   * @param workspaceId - Registered workspace identity.
+   * @returns Absolute `.sqlite` path inside `projectsRoot`.
+   */
+  databasePathFor(workspaceId: WorkspaceId): string {
+    return join(this.projectsRoot, safeDatabaseFilename(workspaceId))
+  }
+
+  /** Close every open SQLite database cleanly. */
+  close(): void {
+    for (const db of this.databases.values()) {
+      try {
+        db.close()
+      } catch (error: unknown) {
+        // Best-effort close on teardown; individual close errors must not leak remaining handles.
+        void error
+      }
+    }
+    this.databases.clear()
+  }
+
+  /**
+   * Ensure the workspace's SQLite database exists, has a compatible monotonic
+   * `SCHEMA_VERSION`, and contains an initialized `project_bundle` row.
+   */
+  private openDb(meta: ResolvedWorkspaceMeta): DatabaseSync {
+    const key = String(meta.workspaceId)
+    const existing = this.databases.get(key)
+    if (existing !== undefined) return existing
+
+    mkdirSync(this.projectsRoot, { recursive: true, mode: 0o700 })
+    const dbPath = this.databasePathFor(meta.workspaceId)
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('PRAGMA journal_mode = WAL')
+      db.exec('PRAGMA foreign_keys = ON')
+      db.exec('PRAGMA busy_timeout = 5000')
+      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined
+      const onDisk = typeof versionRow?.user_version === 'number' ? versionRow.user_version : 0
+      if (onDisk !== 0 && onDisk !== PROJECT_WORKSPACE_SCHEMA_VERSION) {
+        throw new ProjectWorkspaceError(
+          'SCHEMA_INCOMPATIBLE',
+          `project workspace database "${dbPath}" has schema version ${onDisk}; expected ${PROJECT_WORKSPACE_SCHEMA_VERSION}`,
+        )
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS project_bundle (
+          workspace_id TEXT PRIMARY KEY,
+          revision INTEGER NOT NULL,
+          board_revision INTEGER NOT NULL,
+          instructions TEXT NOT NULL,
+          knowledge_library_ids_json TEXT NOT NULL,
+          standing_team_id TEXT,
+          skill_names_json TEXT NOT NULL,
+          credential_refs_json TEXT NOT NULL,
+          plan_export_enabled INTEGER NOT NULL,
+          plan_export_digest TEXT,
+          plan_export_revision INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS plan_cards (
+          card_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          status TEXT NOT NULL,
+          priority TEXT NOT NULL,
+          position INTEGER NOT NULL,
+          assignee_kind TEXT NOT NULL,
+          assignee_id TEXT,
+          assignee_label TEXT,
+          linked_session_id TEXT,
+          is_private INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS project_activity (
+          activity_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          actor TEXT NOT NULL,
+          entity_id TEXT,
+          is_private INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS project_sessions (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_private INTEGER NOT NULL,
+          bundle_revision INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS confirmed_credentials (
+          workspace_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          identifier TEXT NOT NULL,
+          label TEXT,
+          confirmed_at INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, kind, identifier)
+        );
+      `)
+      if (onDisk === 0) {
+        db.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION}`)
+      }
+      const now = this.clock()
+      db.prepare(`
+        INSERT OR IGNORE INTO project_bundle (
+          workspace_id, revision, board_revision, instructions,
+          knowledge_library_ids_json, standing_team_id, skill_names_json,
+          credential_refs_json, plan_export_enabled, plan_export_digest,
+          plan_export_revision, updated_at
+        ) VALUES (?, 0, 0, '', '[]', NULL, '[]', '[]', 0, NULL, 0, ?)
+      `).run(key, now)
+      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
+        String(PROJECT_WORKSPACE_SCHEMA_VERSION),
+      )
+      this.databases.set(key, db)
+      return db
+    } catch (error) {
+      db.close()
+      throw error
+    }
+  }
+
+  private runTransaction<T>(db: DatabaseSync, fn: () => T): T {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = fn()
+      db.exec('COMMIT')
+      return value
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch (rollbackError: unknown) {
+        // Preserve original transaction failure if rollback itself reports inactive transaction.
+        void rollbackError
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Read the current declarative bundle for a registered workspace.
+   * @param meta - Live resolved workspace metadata.
+   * @returns Current {@link ProjectBundle}.
+   */
+  getBundle(meta: ResolvedWorkspaceMeta): ProjectBundle {
+    const db = this.openDb(meta)
+    const row = db.prepare('SELECT * FROM project_bundle WHERE workspace_id = ?').get(String(meta.workspaceId)) as Record<string, unknown>
+    return this.rowToBundle(meta, row)
+  }
+
+  /**
+   * Record explicit local-user confirmation for a `CredentialRef` or `CredentialKey`.
+   * @param meta - Live resolved workspace metadata.
+   * @param input - Credential reference metadata (never a secret value).
+   * @returns Confirmed {@link ProjectCredentialBinding}.
+   */
+  confirmCredentialBinding(
+    meta: ResolvedWorkspaceMeta,
+    input: { readonly kind: 'ref' | 'key'; readonly identifier: string; readonly label?: string },
+  ): ProjectCredentialBinding {
+    const normalizedId = validateCredentialIdentifier(input.kind, input.identifier)
+    const db = this.openDb(meta)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      db.prepare(`
+        INSERT OR REPLACE INTO confirmed_credentials (workspace_id, kind, identifier, label, confirmed_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(String(meta.workspaceId), input.kind, normalizedId, input.label ?? null, now)
+      this.insertActivity(db, meta.workspaceId, {
+        kind: 'credential_confirmed',
+        summary: `Confirmed credential reference ${input.kind}:${normalizedId}`,
+        actor: 'local-owner',
+        entityId: `${input.kind}:${normalizedId}`,
+        isPrivate: true,
+        createdAt: now,
+      })
+      return {
+        kind: input.kind,
+        identifier: normalizedId,
+        ...input.label !== undefined && input.label.trim().length > 0 ? { label: input.label.trim() } : {},
+        confirmedAt: now,
+      }
+    })
+  }
+
+  /**
+   * Update the project bundle transactionally under optimistic `expectedRevision`.
+   * Rejects any local credential reference lacking explicit local confirmation.
+   * @param meta - Live resolved workspace metadata.
+   * @param request - Bundle mutations and expected revision.
+   * @returns Updated {@link ProjectBundle}.
+   */
+  updateBundle(meta: ResolvedWorkspaceMeta, request: UpdateProjectBundleRequest): ProjectBundle {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      const currentRow = db.prepare('SELECT * FROM project_bundle WHERE workspace_id = ?').get(key) as Record<string, unknown>
+      const actualRevision = Number(currentRow.revision)
+      if (actualRevision !== request.expectedRevision) {
+        throw new ProjectWorkspaceError(
+          'REVISION_CONFLICT',
+          `project bundle revision conflict: expected ${request.expectedRevision}, actual ${actualRevision}`,
+          { expectedRevision: request.expectedRevision, actualRevision },
+        )
+      }
+      const current = this.rowToBundle(meta, currentRow)
+      const instructions = request.instructions !== undefined ? request.instructions : current.instructions
+      const knowledgeLibraryIds = request.knowledgeLibraryIds !== undefined
+        ? dedupeStrings(request.knowledgeLibraryIds)
+        : [...current.knowledgeLibraryIds]
+      const standingTeamId = request.standingTeamId !== undefined
+        ? (request.standingTeamId === null || request.standingTeamId.trim().length === 0 ? null : request.standingTeamId.trim())
+        : current.standingTeamId
+      const skillNames = request.skillNames !== undefined
+        ? dedupeStrings(request.skillNames)
+        : [...current.skillNames]
+      const planExportEnabled = request.planExportEnabled !== undefined
+        ? request.planExportEnabled
+        : current.planExportEnabled
+
+      let credentialRefs: ProjectCredentialBinding[] = [...current.credentialRefs]
+      if (request.credentialRefs !== undefined) {
+        const nextCreds: ProjectCredentialBinding[] = []
+        const seenCreds = new Set<string>()
+        for (const item of request.credentialRefs) {
+          const normalizedId = validateCredentialIdentifier(item.kind, item.identifier)
+          const dedupeKey = `${item.kind}:${normalizedId}`
+          if (seenCreds.has(dedupeKey)) continue
+          seenCreds.add(dedupeKey)
+          const confirmedRow = db.prepare(`
+            SELECT confirmed_at, label FROM confirmed_credentials
+            WHERE workspace_id = ? AND kind = ? AND identifier = ?
+          `).get(key, item.kind, normalizedId) as { confirmed_at?: number; label?: string | null } | undefined
+          if (confirmedRow === undefined) {
+            if (item.confirmLocalUser !== true) {
+              throw new ProjectWorkspaceError(
+                'UNAPPROVED_CREDENTIAL',
+                `credential ${item.kind} "${normalizedId}" requires explicit local user confirmation before binding to project configuration`,
+              )
+            }
+            db.prepare(`
+              INSERT OR REPLACE INTO confirmed_credentials (workspace_id, kind, identifier, label, confirmed_at)
+              VALUES (?, ?, ?, ?, ?)
+            `).run(key, item.kind, normalizedId, item.label ?? null, now)
+          }
+          const confirmedAt = confirmedRow?.confirmed_at ?? now
+          const label = item.label?.trim() || confirmedRow?.label || undefined
+          nextCreds.push({
+            kind: item.kind,
+            identifier: normalizedId,
+            ...label !== undefined ? { label } : {},
+            confirmedAt,
+          })
+        }
+        credentialRefs = nextCreds
+      }
+
+      const nextRevision = actualRevision + 1
+      db.prepare(`
+        UPDATE project_bundle
+        SET revision = ?,
+            instructions = ?,
+            knowledge_library_ids_json = ?,
+            standing_team_id = ?,
+            skill_names_json = ?,
+            credential_refs_json = ?,
+            plan_export_enabled = ?,
+            updated_at = ?
+        WHERE workspace_id = ?
+      `).run(
+        nextRevision,
+        instructions,
+        JSON.stringify(knowledgeLibraryIds),
+        standingTeamId,
+        JSON.stringify(skillNames),
+        JSON.stringify(credentialRefs),
+        planExportEnabled ? 1 : 0,
+        now,
+        key,
+      )
+      this.insertActivity(db, meta.workspaceId, {
+        kind: 'bundle_updated',
+        summary: `Updated project configuration (rev ${nextRevision})`,
+        actor: 'local-owner',
+        isPrivate: false,
+        createdAt: now,
+      })
+      const updatedRow = db.prepare('SELECT * FROM project_bundle WHERE workspace_id = ?').get(key) as Record<string, unknown>
+      return this.rowToBundle(meta, updatedRow)
+    })
+  }
+
+  /**
+   * Build a sanitized project snapshot that strictly excludes credentials,
+   * permission grants, and private cards/session links.
+   * @param meta - Live resolved workspace metadata.
+   * @returns Sanitized {@link ProjectSnapshot}.
+   */
+  exportSnapshot(meta: ResolvedWorkspaceMeta): ProjectSnapshot {
+    const bundle = this.getBundle(meta)
+    const sharedPlan = this.queryPlan(meta, 'shared')
+    return {
+      workspaceId: bundle.workspaceId,
+      title: bundle.title,
+      revision: bundle.revision,
+      instructions: bundle.instructions,
+      knowledgeLibraryIds: [...bundle.knowledgeLibraryIds],
+      standingTeamId: bundle.standingTeamId,
+      skillNames: [...bundle.skillNames],
+      planCards: sharedPlan.cards,
+    }
+  }
+
+  /**
+   * Query the Plan board for `audience`. Under `'shared'`, private cards are
+   * omitted and links to private sessions are stripped so private task titles
+   * and links never leak.
+   * @param meta - Live resolved workspace metadata.
+   * @param audience - Target audience (`'shared'` or `'local-owner'`).
+   * @param statusFilter - Optional status column filter.
+   * @returns Transactional {@link ProjectPlanBoard}.
+   */
+  queryPlan(
+    meta: ResolvedWorkspaceMeta,
+    audience: ProjectProjectionAudience = 'local-owner',
+    statusFilter?: ProjectPlanStatus,
+  ): ProjectPlanBoard {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const bundleRow = db.prepare(`
+      SELECT board_revision, plan_export_enabled, plan_export_digest, plan_export_revision
+      FROM project_bundle WHERE workspace_id = ?
+    `).get(key) as Record<string, unknown>
+
+    const sessionRows = db.prepare('SELECT session_id, title, is_private FROM project_sessions WHERE workspace_id = ?').all(key) as Array<Record<string, unknown>>
+    const sessionsById = new Map<string, { title: string; isPrivate: boolean }>()
+    for (const s of sessionRows) {
+      sessionsById.set(String(s.session_id), { title: String(s.title), isPrivate: Number(s.is_private) === 1 })
+    }
+
+    const cardRows = statusFilter !== undefined
+      ? db.prepare(`
+          SELECT * FROM plan_cards WHERE workspace_id = ? AND status = ?
+          ORDER BY position ASC, created_at ASC, card_id ASC
+        `).all(key, statusFilter) as Array<Record<string, unknown>>
+      : db.prepare(`
+          SELECT * FROM plan_cards WHERE workspace_id = ?
+          ORDER BY position ASC, created_at ASC, card_id ASC
+        `).all(key) as Array<Record<string, unknown>>
+
+    const cards: ProjectPlanCard[] = []
+    for (const row of cardRows) {
+      const card = this.rowToCard(meta.workspaceId, row, sessionsById, audience)
+      if (audience === 'shared' && card.isPrivate) continue
+      cards.push(card)
+    }
+
+    return {
+      workspaceId: meta.workspaceId,
+      boardRevision: Number(bundleRow.board_revision),
+      audience,
+      cards,
+      planExportEnabled: Number(bundleRow.plan_export_enabled) === 1,
+      planExportDigest: typeof bundleRow.plan_export_digest === 'string' ? bundleRow.plan_export_digest : null,
+      planExportRevision: Number(bundleRow.plan_export_revision),
+    }
+  }
+
+  /**
+   * Read one Plan card by id, honoring audience visibility rules.
+   * @param meta - Live resolved workspace metadata.
+   * @param cardId - Target card id.
+   * @param audience - Target audience.
+   * @returns Matching card or `undefined` when absent/hidden.
+   */
+  getPlanCard(
+    meta: ResolvedWorkspaceMeta,
+    cardId: ProjectPlanCardId,
+    audience: ProjectProjectionAudience = 'local-owner',
+  ): ProjectPlanCard | undefined {
+    const board = this.queryPlan(meta, audience)
+    return board.cards.find(card => card.cardId === cardId)
+  }
+
+  /**
+   * Create one transactional Plan card under optimistic `expectedRevision`.
+   * @param meta - Live resolved workspace metadata.
+   * @param request - Card fields and expected board revision.
+   * @returns Created card and incremented board revision.
+   */
+  createPlanCard(
+    meta: ResolvedWorkspaceMeta,
+    request: CreateProjectPlanCardRequest,
+  ): { readonly card: ProjectPlanCard; readonly boardRevision: number } {
+    const title = request.title.trim()
+    if (title.length === 0) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'plan card title must be non-empty')
+    }
+    const status = request.status ?? 'todo'
+    if (!VALID_STATUSES.includes(status)) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', `invalid plan card status "${status}"`)
+    }
+    const priority = request.priority ?? 'medium'
+    if (!VALID_PRIORITIES.includes(priority)) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', `invalid plan card priority "${priority}"`)
+    }
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      const actualBoardRev = this.readBoardRevision(db, key)
+      if (actualBoardRev !== request.expectedRevision) {
+        throw new ProjectWorkspaceError(
+          'REVISION_CONFLICT',
+          `plan board revision conflict: expected ${request.expectedRevision}, actual ${actualBoardRev}`,
+          { expectedRevision: request.expectedRevision, actualRevision: actualBoardRev },
+        )
+      }
+      const posRow = db.prepare('SELECT COALESCE(MAX(position), -1) AS max_pos FROM plan_cards WHERE workspace_id = ? AND status = ?').get(key, status) as { max_pos?: number } | undefined
+      const position = (posRow?.max_pos ?? -1) + 1
+      const cardId = ProjectPlanCardId(`card-${randomUUID()}`)
+      const isPrivate = request.isPrivate === true
+      db.prepare(`
+        INSERT INTO plan_cards (
+          card_id, workspace_id, revision, title, description, status, priority,
+          position, assignee_kind, assignee_id, assignee_label, linked_session_id,
+          is_private, created_at, updated_at
+        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        cardId,
+        key,
+        title,
+        request.description ?? '',
+        status,
+        priority,
+        position,
+        request.assigneeKind ?? 'unassigned',
+        request.assigneeId ?? null,
+        request.assigneeLabel ?? null,
+        request.linkedSessionId ?? null,
+        isPrivate ? 1 : 0,
+        now,
+        now,
+      )
+      const nextBoardRev = actualBoardRev + 1
+      db.prepare('UPDATE project_bundle SET board_revision = ?, updated_at = ? WHERE workspace_id = ?').run(nextBoardRev, now, key)
+      this.insertActivity(db, meta.workspaceId, {
+        kind: 'plan_card_created',
+        summary: isPrivate ? 'Created private plan card' : `Created plan card "${title}"`,
+        actor: request.actor ?? 'local-owner',
+        entityId: cardId,
+        isPrivate,
+        createdAt: now,
+      })
+      const created = this.getPlanCard(meta, cardId, 'local-owner')
+      if (created === undefined) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `failed to read newly created card ${cardId}`)
+      }
+      return { card: created, boardRevision: nextBoardRev }
+    })
+  }
+
+  /**
+   * Update one Plan card transactionally under optimistic `expectedRevision`
+   * (checked against the card's current revision).
+   * @param meta - Live resolved workspace metadata.
+   * @param request - Card mutations and expected card revision.
+   * @returns Updated card and board revision.
+   */
+  updatePlanCard(
+    meta: ResolvedWorkspaceMeta,
+    request: UpdateProjectPlanCardRequest,
+  ): { readonly card: ProjectPlanCard; readonly boardRevision: number } {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      const existingRow = db.prepare('SELECT * FROM plan_cards WHERE workspace_id = ? AND card_id = ?').get(key, request.cardId) as Record<string, unknown> | undefined
+      if (existingRow === undefined) {
+        throw new ProjectWorkspaceError('CARD_NOT_FOUND', `plan card "${request.cardId}" not found`)
+      }
+      const actualCardRev = Number(existingRow.revision)
+      if (actualCardRev !== request.expectedRevision) {
+        throw new ProjectWorkspaceError(
+          'REVISION_CONFLICT',
+          `plan card "${request.cardId}" revision conflict: expected ${request.expectedRevision}, actual ${actualCardRev}`,
+          { expectedRevision: request.expectedRevision, actualRevision: actualCardRev },
+        )
+      }
+      const nextTitle = request.title !== undefined ? request.title.trim() : String(existingRow.title)
+      if (nextTitle.length === 0) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', 'plan card title must be non-empty')
+      }
+      const nextStatus = request.status ?? (existingRow.status as ProjectPlanStatus)
+      if (!VALID_STATUSES.includes(nextStatus)) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `invalid plan card status "${nextStatus}"`)
+      }
+      const nextPriority = request.priority ?? (existingRow.priority as ProjectPlanPriority)
+      if (!VALID_PRIORITIES.includes(nextPriority)) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `invalid plan card priority "${nextPriority}"`)
+      }
+      const nextDescription = request.description !== undefined ? request.description : String(existingRow.description)
+      const nextAssigneeKind = request.assigneeKind ?? (existingRow.assignee_kind as 'unassigned' | 'member' | 'team')
+      const nextAssigneeId = request.assigneeId !== undefined ? request.assigneeId : (existingRow.assignee_id as string | null)
+      const nextAssigneeLabel = request.assigneeLabel !== undefined ? request.assigneeLabel : (existingRow.assignee_label as string | null)
+      const nextLinkedSessionId = request.linkedSessionId !== undefined
+        ? request.linkedSessionId
+        : (existingRow.linked_session_id as string | null)
+      const nextPrivate = request.isPrivate !== undefined ? request.isPrivate : Number(existingRow.is_private) === 1
+      const nextCardRev = actualCardRev + 1
+      const nextBoardRev = this.readBoardRevision(db, key) + 1
+
+      db.prepare(`
+        UPDATE plan_cards
+        SET revision = ?, title = ?, description = ?, status = ?, priority = ?,
+            assignee_kind = ?, assignee_id = ?, assignee_label = ?,
+            linked_session_id = ?, is_private = ?, updated_at = ?
+        WHERE workspace_id = ? AND card_id = ?
+      `).run(
+        nextCardRev,
+        nextTitle,
+        nextDescription,
+        nextStatus,
+        nextPriority,
+        nextAssigneeKind,
+        nextAssigneeId,
+        nextAssigneeLabel,
+        nextLinkedSessionId,
+        nextPrivate ? 1 : 0,
+        now,
+        key,
+        request.cardId,
+      )
+      db.prepare('UPDATE project_bundle SET board_revision = ?, updated_at = ? WHERE workspace_id = ?').run(nextBoardRev, now, key)
+      this.insertActivity(db, meta.workspaceId, {
+        kind: 'plan_card_updated',
+        summary: nextPrivate ? 'Updated private plan card' : `Updated plan card "${nextTitle}"`,
+        actor: request.actor ?? 'local-owner',
+        entityId: request.cardId,
+        isPrivate: nextPrivate,
+        createdAt: now,
+      })
+      const updated = this.getPlanCard(meta, request.cardId, 'local-owner')
+      if (updated === undefined) {
+        throw new ProjectWorkspaceError('CARD_NOT_FOUND', `failed to read updated card ${request.cardId}`)
+      }
+      return { card: updated, boardRevision: nextBoardRev }
+    })
+  }
+
+  /**
+   * Move one Plan card to a target status column and position under optimistic
+   * `expectedRevision` (checked against board revision).
+   * @param meta - Live resolved workspace metadata.
+   * @param request - Move parameters and expected board revision.
+   * @returns Moved card and updated board revision.
+   */
+  movePlanCard(
+    meta: ResolvedWorkspaceMeta,
+    request: MoveProjectPlanCardRequest,
+  ): { readonly card: ProjectPlanCard; readonly boardRevision: number } {
+    if (!VALID_STATUSES.includes(request.status)) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', `invalid plan card status "${request.status}"`)
+    }
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      const actualBoardRev = this.readBoardRevision(db, key)
+      if (actualBoardRev !== request.expectedRevision) {
+        throw new ProjectWorkspaceError(
+          'REVISION_CONFLICT',
+          `plan board revision conflict: expected ${request.expectedRevision}, actual ${actualBoardRev}`,
+          { expectedRevision: request.expectedRevision, actualRevision: actualBoardRev },
+        )
+      }
+      const existingRow = db.prepare('SELECT * FROM plan_cards WHERE workspace_id = ? AND card_id = ?').get(key, request.cardId) as Record<string, unknown> | undefined
+      if (existingRow === undefined) {
+        throw new ProjectWorkspaceError('CARD_NOT_FOUND', `plan card "${request.cardId}" not found`)
+      }
+      const siblings = db.prepare(`
+        SELECT card_id FROM plan_cards
+        WHERE workspace_id = ? AND status = ? AND card_id != ?
+        ORDER BY position ASC, created_at ASC, card_id ASC
+      `).all(key, request.status, request.cardId) as Array<{ card_id: string }>
+      const targetIndex = request.position === undefined
+        ? siblings.length
+        : Math.max(0, Math.min(request.position, siblings.length))
+      const orderedIds = siblings.map(s => s.card_id)
+      orderedIds.splice(targetIndex, 0, request.cardId)
+      const nextCardRev = Number(existingRow.revision) + 1
+      db.prepare('UPDATE plan_cards SET status = ?, revision = ?, updated_at = ? WHERE workspace_id = ? AND card_id = ?')
+        .run(request.status, nextCardRev, now, key, request.cardId)
+      const updatePos = db.prepare('UPDATE plan_cards SET position = ? WHERE workspace_id = ? AND card_id = ?')
+      orderedIds.forEach((id, index) => { updatePos.run(index, key, id) })
+      const nextBoardRev = actualBoardRev + 1
+      db.prepare('UPDATE project_bundle SET board_revision = ?, updated_at = ? WHERE workspace_id = ?').run(nextBoardRev, now, key)
+      const isPrivate = existingRow.is_private === 1
+      this.insertActivity(db, meta.workspaceId, {
+        kind: 'plan_card_moved',
+        summary: isPrivate ? 'Moved private plan card' : `Moved "${String(existingRow.title)}" to ${request.status}`,
+        actor: request.actor ?? 'local-owner',
+        entityId: request.cardId,
+        isPrivate,
+        createdAt: now,
+      })
+      const moved = this.getPlanCard(meta, request.cardId, 'local-owner')
+      if (moved === undefined) {
+        throw new ProjectWorkspaceError('CARD_NOT_FOUND', `failed to read moved card ${request.cardId}`)
+      }
+      return { card: moved, boardRevision: nextBoardRev }
+    })
+  }
+
+  /**
+   * Delete one Plan card transactionally under optimistic `expectedRevision`
+   * (checked against board revision).
+   * @param meta - Live resolved workspace metadata.
+   * @param request - Target card id and expected board revision.
+   * @returns Updated board revision.
+   */
+  deletePlanCard(
+    meta: ResolvedWorkspaceMeta,
+    request: DeleteProjectPlanCardRequest,
+  ): { readonly boardRevision: number } {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      const actualBoardRev = this.readBoardRevision(db, key)
+      if (actualBoardRev !== request.expectedRevision) {
+        throw new ProjectWorkspaceError(
+          'REVISION_CONFLICT',
+          `plan board revision conflict: expected ${request.expectedRevision}, actual ${actualBoardRev}`,
+          { expectedRevision: request.expectedRevision, actualRevision: actualBoardRev },
+        )
+      }
+      const existingRow = db.prepare('SELECT title, is_private FROM plan_cards WHERE workspace_id = ? AND card_id = ?').get(key, request.cardId) as { title: string; is_private: number } | undefined
+      if (existingRow === undefined) {
+        throw new ProjectWorkspaceError('CARD_NOT_FOUND', `plan card "${request.cardId}" not found`)
+      }
+      db.prepare('DELETE FROM plan_cards WHERE workspace_id = ? AND card_id = ?').run(key, request.cardId)
+      const nextBoardRev = actualBoardRev + 1
+      db.prepare('UPDATE project_bundle SET board_revision = ?, updated_at = ? WHERE workspace_id = ?').run(nextBoardRev, now, key)
+      const isPrivate = existingRow.is_private === 1
+      const existingTitle = typeof existingRow.title === 'string' ? existingRow.title : ''
+      this.insertActivity(db, meta.workspaceId, {
+        kind: 'plan_card_deleted',
+        summary: isPrivate ? 'Deleted private plan card' : `Deleted plan card "${existingTitle}"`,
+        actor: request.actor ?? 'local-owner',
+        entityId: request.cardId,
+        isPrivate,
+        createdAt: now,
+      })
+      return { boardRevision: nextBoardRev }
+    })
+  }
+
+  /**
+   * Apply structured external edits parsed from `PROJECT_PLAN.md` onto non-private
+   * cards in a single transaction, leaving private cards untouched.
+   * @param meta - Live resolved workspace metadata.
+   * @param edits - Structured card edits parsed from Markdown.
+   * @returns Updated card ids and resulting board revision.
+   */
+  reconcilePlanCardEdits(
+    meta: ResolvedWorkspaceMeta,
+    edits: readonly ReconciledCardEdit[],
+  ): { readonly updatedCardIds: readonly ProjectPlanCardId[]; readonly boardRevision: number } {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      const updatedCardIds: ProjectPlanCardId[] = []
+      let boardRev = this.readBoardRevision(db, key)
+      for (const edit of edits) {
+        const existingRow = db.prepare('SELECT * FROM plan_cards WHERE workspace_id = ? AND card_id = ? AND is_private = 0').get(key, edit.cardId) as Record<string, unknown> | undefined
+        if (existingRow === undefined) continue
+        const nextTitle = edit.title !== undefined && edit.title.trim().length > 0 ? edit.title.trim() : String(existingRow.title)
+        const nextStatus = edit.status !== undefined && VALID_STATUSES.includes(edit.status)
+          ? edit.status
+          : (existingRow.status as ProjectPlanStatus)
+        const nextPriority = edit.priority !== undefined && VALID_PRIORITIES.includes(edit.priority)
+          ? edit.priority
+          : (existingRow.priority as ProjectPlanPriority)
+        const nextDescription = edit.description !== undefined ? edit.description : String(existingRow.description)
+        const changed = nextTitle !== String(existingRow.title)
+          || nextStatus !== String(existingRow.status)
+          || nextPriority !== String(existingRow.priority)
+          || nextDescription !== String(existingRow.description)
+        if (!changed) continue
+        db.prepare(`
+          UPDATE plan_cards
+          SET revision = revision + 1, title = ?, description = ?, status = ?, priority = ?, updated_at = ?
+          WHERE workspace_id = ? AND card_id = ?
+        `).run(nextTitle, nextDescription, nextStatus, nextPriority, now, key, edit.cardId)
+        updatedCardIds.push(edit.cardId)
+      }
+      if (updatedCardIds.length > 0) {
+        boardRev += 1
+        db.prepare('UPDATE project_bundle SET board_revision = ?, updated_at = ? WHERE workspace_id = ?').run(boardRev, now, key)
+        this.insertActivity(db, meta.workspaceId, {
+          kind: 'plan_reconciled',
+          summary: `Reconciled ${updatedCardIds.length} external edit(s) from PROJECT_PLAN.md`,
+          actor: 'local-owner',
+          isPrivate: false,
+          createdAt: now,
+        })
+      }
+      return { updatedCardIds, boardRevision: boardRev }
+    })
+  }
+
+  /**
+   * Record the latest exported `PROJECT_PLAN.md` content digest and board revision.
+   * @param meta - Live resolved workspace metadata.
+   * @param digest - SHA-256 digest of the written file.
+   * @param boardRevision - Board revision exported.
+   * @param reconciled - Whether reconciliation ran during this export.
+   */
+  recordPlanExport(
+    meta: ResolvedWorkspaceMeta,
+    digest: string,
+    boardRevision: number,
+    reconciled: boolean,
+  ): void {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    this.runTransaction(db, () => {
+      db.prepare(`
+        UPDATE project_bundle
+        SET plan_export_digest = ?, plan_export_revision = ?, updated_at = ?
+        WHERE workspace_id = ?
+      `).run(digest, boardRevision, now, key)
+      this.insertActivity(db, meta.workspaceId, {
+        kind: reconciled ? 'plan_reconciled' : 'plan_exported',
+        summary: reconciled
+          ? `Reconciled and exported PROJECT_PLAN.md (board rev ${boardRevision})`
+          : `Exported PROJECT_PLAN.md (board rev ${boardRevision})`,
+        actor: 'local-owner',
+        isPrivate: false,
+        createdAt: now,
+      })
+    })
+  }
+
+  /**
+   * Record a project-bound session and safe activity entry.
+   * @param meta - Live resolved workspace metadata.
+   * @param record - Session summary metadata.
+   */
+  recordProjectSession(meta: ResolvedWorkspaceMeta, record: ProjectSessionSummary): void {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    this.runTransaction(db, () => {
+      db.prepare(`
+        INSERT OR REPLACE INTO project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        record.sessionId,
+        key,
+        record.title,
+        record.isPrivate ? 1 : 0,
+        record.bundleRevision,
+        record.createdAt,
+      )
+      this.insertActivity(db, meta.workspaceId, {
+        kind: 'session_created',
+        summary: record.isPrivate ? 'Started private session' : `Started project session "${record.title}"`,
+        actor: 'local-owner',
+        entityId: record.sessionId,
+        isPrivate: record.isPrivate,
+        createdAt: record.createdAt,
+      })
+    })
+  }
+
+  /**
+   * List project-bound sessions for `audience`. Private session titles and ids
+   * never appear in `'shared'` projections.
+   * @param meta - Live resolved workspace metadata.
+   * @param audience - Target audience.
+   * @returns Ordered session summaries (newest first).
+   */
+  listProjectSessions(
+    meta: ResolvedWorkspaceMeta,
+    audience: ProjectProjectionAudience = 'local-owner',
+  ): readonly ProjectSessionSummary[] {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const rows = audience === 'shared'
+      ? db.prepare('SELECT * FROM project_sessions WHERE workspace_id = ? AND is_private = 0 ORDER BY created_at DESC').all(key) as Array<Record<string, unknown>>
+      : db.prepare('SELECT * FROM project_sessions WHERE workspace_id = ? ORDER BY created_at DESC').all(key) as Array<Record<string, unknown>>
+    return rows.map(row => ({
+      sessionId: String(row.session_id) as SessionId,
+      workspaceId: meta.workspaceId,
+      title: String(row.title),
+      isPrivate: Number(row.is_private) === 1,
+      bundleRevision: Number(row.bundle_revision),
+      createdAt: Number(row.created_at),
+    }))
+  }
+
+  /**
+   * List chronological Activity entries for `audience`. Private entries are
+   * omitted from `'shared'` projections.
+   * @param meta - Live resolved workspace metadata.
+   * @param audience - Target audience.
+   * @param limit - Maximum entries returned (default 100).
+   * @returns Activity entries (newest first).
+   */
+  listActivity(
+    meta: ResolvedWorkspaceMeta,
+    audience: ProjectProjectionAudience = 'local-owner',
+    limit = 100,
+  ): readonly ProjectActivityEntry[] {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)))
+    const rows = audience === 'shared'
+      ? db.prepare('SELECT * FROM project_activity WHERE workspace_id = ? AND is_private = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?').all(key, bounded) as Array<Record<string, unknown>>
+      : db.prepare('SELECT * FROM project_activity WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(key, bounded) as Array<Record<string, unknown>>
+    return rows.map(row => ({
+      activityId: ProjectActivityId(String(row.activity_id)),
+      workspaceId: meta.workspaceId,
+      kind: row.kind as ProjectActivityEntry['kind'],
+      summary: String(row.summary),
+      actor: String(row.actor),
+      ...typeof row.entity_id === 'string' && row.entity_id.length > 0 ? { entityId: row.entity_id } : {},
+      isPrivate: Number(row.is_private) === 1,
+      createdAt: Number(row.created_at),
+    }))
+  }
+
+  private readBoardRevision(db: DatabaseSync, workspaceKey: string): number {
+    const row = db.prepare('SELECT board_revision FROM project_bundle WHERE workspace_id = ?').get(workspaceKey) as { board_revision?: number } | undefined
+    return row?.board_revision ?? 0
+  }
+
+  private insertActivity(
+    db: DatabaseSync,
+    workspaceId: WorkspaceId,
+    entry: {
+      readonly kind: ProjectActivityEntry['kind']
+      readonly summary: string
+      readonly actor: string
+      readonly entityId?: string
+      readonly isPrivate: boolean
+      readonly createdAt: number
+    },
+  ): void {
+    db.prepare(`
+      INSERT INTO project_activity (
+        activity_id, workspace_id, kind, summary, actor, entity_id, is_private, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      ProjectActivityId(`act-${randomUUID()}`),
+      String(workspaceId),
+      entry.kind,
+      entry.summary,
+      entry.actor,
+      entry.entityId ?? null,
+      entry.isPrivate ? 1 : 0,
+      entry.createdAt,
+    )
+  }
+
+  private rowToBundle(meta: ResolvedWorkspaceMeta, row: Record<string, unknown>): ProjectBundle {
+    return {
+      workspaceId: meta.workspaceId,
+      title: meta.title,
+      workspacePath: meta.workspacePath,
+      revision: Number(row.revision),
+      instructions: typeof row.instructions === 'string' ? row.instructions : '',
+      knowledgeLibraryIds: parseJsonStringArray(row.knowledge_library_ids_json),
+      standingTeamId: typeof row.standing_team_id === 'string' && row.standing_team_id.length > 0 ? row.standing_team_id : null,
+      skillNames: parseJsonStringArray(row.skill_names_json),
+      credentialRefs: parseJsonCredentialArray(row.credential_refs_json),
+      planExportEnabled: Number(row.plan_export_enabled) === 1,
+      planExportDigest: typeof row.plan_export_digest === 'string' ? row.plan_export_digest : null,
+      planExportRevision: Number(row.plan_export_revision ?? 0),
+      updatedAt: Number(row.updated_at ?? 0),
+    }
+  }
+
+  private rowToCard(
+    workspaceId: WorkspaceId,
+    row: Record<string, unknown>,
+    sessionsById: ReadonlyMap<string, { title: string; isPrivate: boolean }>,
+    audience: ProjectProjectionAudience,
+  ): ProjectPlanCard {
+    const rawLinked = typeof row.linked_session_id === 'string' && row.linked_session_id.length > 0
+      ? (row.linked_session_id as SessionId)
+      : undefined
+    const linkedInfo = rawLinked !== undefined ? sessionsById.get(rawLinked) : undefined
+    const hidePrivateLink = audience === 'shared' && linkedInfo?.isPrivate === true
+    return {
+      cardId: ProjectPlanCardId(String(row.card_id)),
+      workspaceId,
+      revision: Number(row.revision),
+      title: String(row.title),
+      description: typeof row.description === 'string' ? row.description : '',
+      status: row.status as ProjectPlanStatus,
+      priority: row.priority as ProjectPlanPriority,
+      position: Number(row.position),
+      assigneeKind: row.assignee_kind as 'unassigned' | 'member' | 'team',
+      assigneeId: typeof row.assignee_id === 'string' ? row.assignee_id : null,
+      assigneeLabel: typeof row.assignee_label === 'string' ? row.assignee_label : null,
+      ...rawLinked !== undefined && !hidePrivateLink ? { linkedSessionId: rawLinked } : {},
+      ...linkedInfo !== undefined && !hidePrivateLink ? { linkedSessionTitle: linkedInfo.title } : {},
+      isPrivate: Number(row.is_private) === 1,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }
+  }
+}

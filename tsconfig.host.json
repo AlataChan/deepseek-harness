@@ -510,6 +510,8 @@
     { "path": "./packages/host/commerce" },
     { "path": "./packages/experimental/desktop-ask-knowledge" },
     { "path": "./packages/experimental/desktop-im/tsconfig.host.json" },
+    { "path": "./packages/experimental/project-workspace" },
+    { "path": "./packages/experimental/desktop-project-workspace/tsconfig.host.json" },
     { "path": "./packages/experimental/desktop-media" },
     { "path": "./packages/experimental/assistant-registry" },
     { "path": "./packages/experimental/desktop-speech-transcribe" },

@@ -1,0 +1,551 @@
+/**
+ * Real runtime & OS-confinement tests for expiring task/workspace permission
+ * grants:
+ * - Real WorkspaceRegistry + SandboxPolicyService + PermissionPresetService
+ * - Real SandboxedFileSystem + ToolFs AND real macOS Seatbelt LocalSandboxProvider + SandboxBashExecutor + ToolBash
+ * - Capability isolation (filesystem vs command), cross-workspace denial (Workspace A vs B)
+ * - Expiry denial + session resume after expiry
+ * - Workspace removal + re-add (fresh WorkspaceId) invalidation
+ * - Delegated subagent inheritance (real startInProcessRun), expiry, and revocation
+ * - Unsupported confinement fail-closed rejection (unconfined fs & unsupported OS platform)
+ */
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SandboxBashExecutor from '@deepseek-ai/dsh-bash-sandbox'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
+import { SandboxProvider, SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox'
+import LocalSandboxProvider from '@deepseek-ai/dsh-sandbox-local'
+import SandboxPolicyService, { type ScopedPermissionGrant } from '@deepseek-ai/dsh-sandbox-policy'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as ShellEnvService from '@deepseek-ai/dsh-shell-env'
+import Storage from '@deepseek-ai/dsh-storage'
+import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
+import * as StorageSqlite from '@deepseek-ai/dsh-storage-sqlite'
+import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
+import { startInProcessRun } from '@deepseek-ai/dsh-subagent-in-process-driver'
+import LocalSubprocessProvider from '@deepseek-ai/dsh-subprocess-local'
+import * as ToolBash from '@deepseek-ai/dsh-tool-bash'
+import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
+import ApprovalService from '@deepseek-ai/dsh-user-approval'
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
+import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+
+let tempRoot: string
+const contexts: Context[] = []
+
+beforeEach(async () => {
+  // Place workspaces outside os.tmpdir() so macOS Seatbelt / Linux writableRoots
+  // temp allowances do not mask cross-workspace write confinement.
+  const cacheBase = join(process.cwd(), 'node_modules', '.cache')
+  await mkdir(cacheBase, { recursive: true })
+  tempRoot = await realpath(await mkdtemp(join(cacheBase, 'dsh-scoped-perm-')))
+})
+
+afterEach(async () => {
+  for (const ctx of contexts.splice(0).reverse()) {
+    await ctx.fiber.dispose()
+  }
+  await rm(tempRoot, { recursive: true, force: true })
+})
+
+async function bootRuntime(options: {
+  readonly wsA: string
+  readonly wsB: string
+  readonly dshHome?: string
+  readonly script?: ConstructorParameters<typeof MockAdapter>[0]
+  readonly nowRef?: { value: number }
+}) {
+  const nowRef = options.nowRef ?? { value: 1_700_000_000_000 }
+  const dshHome = options.dshHome ?? join(tempRoot, 'dsh-home')
+  await mkdir(dshHome, { recursive: true })
+  const ctx = new Context()
+  contexts.push(ctx)
+  await mountAgentLoopTestDependencies(ctx)
+  await ctx.plugin(Storage)
+  await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+  await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+  await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
+  await ctx.plugin(WorkspaceRegistry)
+  await ctx.plugin(ApprovalService, { policy: 'never' })
+  await ctx.plugin(WorkingDirectory)
+  await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: options.wsA })
+  await ctx.plugin(SandboxedFileSystem, { cwd: options.wsA })
+  await ctx.plugin(LocalSubprocessProvider)
+  await ctx.plugin(LocalSandboxProvider)
+  await ctx.plugin(ShellEnvService)
+  await ctx.plugin(SandboxBashExecutor)
+  await ctx.plugin(PermissionPresetService, {
+    defaultPreset: 'read-only',
+    presets: {
+      'read-only': { sandbox: 'read-only', approval: 'never' },
+      'workspace-write': { sandbox: 'workspace-write', approval: 'never' },
+      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+    },
+  })
+  await ctx.plugin(ToolFs)
+  await ctx.plugin(ToolBash)
+  await ctx.plugin(AgentLoop, { agents: [] })
+
+  const clock = () => nowRef.value
+  ctx.sandboxPolicy.setClock(clock)
+  ctx.permissionPresets.setClock(clock)
+
+  if (options.script !== undefined) {
+    ctx.llm.registerAdapter(['mock'], new MockAdapter(options.script))
+  }
+  const existing = ctx.workspaceRegistry.list()
+  const regA = existing.find(item => item.path === options.wsA) ?? await ctx.workspaceRegistry.create(options.wsA, 'Workspace A')
+  const regB = existing.find(item => item.path === options.wsB) ?? await ctx.workspaceRegistry.create(options.wsB, 'Workspace B')
+  return { ctx, dshHome, nowRef, regA, regB }
+}
+
+describe('Scoped expiring permission grants — real runtime & OS enforcement', () => {
+  it('enforces capability isolation, cross-workspace OS Seatbelt isolation, expiry, resume after expiry, and workspace re-add invalidation', async () => {
+    const wsA = join(tempRoot, 'workspace-a')
+    const wsB = join(tempRoot, 'workspace-b')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+    const { ctx, nowRef, regA } = await bootRuntime({ wsA, wsB, script: [] })
+
+    const agentA = await ctx.agentLoop.create(
+      SessionId('sess-a'),
+      { provider: 'mock', model: 'mock' },
+      { cwd: wsA },
+    )
+    const agentB = await ctx.agentLoop.create(
+      SessionId('sess-b'),
+      { provider: 'mock', model: 'mock' },
+      { cwd: wsB },
+    )
+    const sessionA = agentA.session
+    let callSeq = 0
+    const runTool = (name: string, args: Record<string, unknown>, agent: Agent) =>
+      ctx.tools.execute({
+        callId: ToolCallId(`call-${++callSeq}`),
+        name,
+        arguments: args,
+        agent,
+        signal: new AbortController().signal,
+      })
+
+    // 1. Baseline read-only denies write via both ToolFs and OS-sandboxed ToolBash.
+    const baseFs = await runTool('write', {
+      file_path: join(wsA, 'blocked.txt'),
+      content: 'should fail',
+    }, agentA)
+    expect(baseFs.isError).toBe(true)
+
+    const baseCmd = await runTool('bash', {
+      command: `printf blocked > "${join(wsA, 'bash-blocked.txt')}"`,
+      description: 'attempt write under baseline read-only sandbox',
+    }, agentA)
+    expect(JSON.stringify(baseCmd.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+    await expect(readFile(join(wsA, 'bash-blocked.txt'), 'utf8')).rejects.toThrow()
+
+    // 2. Reject non-confined danger-full-access scoped grants outright.
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: regA.id,
+      mode: 'danger-full-access' as ScopedPermissionGrant['mode'],
+      capabilities: ['filesystem'],
+      ttlMs: 30_000,
+    })).rejects.toThrow(/confined/)
+
+    // Grant filesystem-only expiring workspace permission on Workspace A.
+    const fsGrant = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: regA.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 30_000,
+    })
+    // Unspecified capability MUST stay read-only!
+    expect(ctx.sandboxPolicy.resolve({ session: agentA.session }).mode).toBe('read-only')
+
+    // ToolFs succeeds inside Workspace A...
+    const okFsA = await runTool('write', {
+      file_path: join(wsA, 'allowed.txt'),
+      content: 'written under fs grant',
+    }, agentA)
+    expect(okFsA.isError, JSON.stringify(okFsA.content)).toBe(false)
+    expect(await readFile(join(wsA, 'allowed.txt'), 'utf8')).toBe('written under fs grant')
+
+    // ...but ToolBash is STILL denied (capability isolation: filesystem-only grant does NOT unlock command)!
+    const deniedCmd = await runTool('bash', {
+      command: `printf nope > "${join(wsA, 'cmd-still-blocked.txt')}"`,
+      description: 'attempt bash write with filesystem-only grant',
+    }, agentA)
+    expect(JSON.stringify(deniedCmd.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+    await expect(readFile(join(wsA, 'cmd-still-blocked.txt'), 'utf8')).rejects.toThrow()
+
+    // ...and Workspace B is STILL denied (workspace isolation)!
+    const deniedFsB = await runTool('write', {
+      file_path: join(wsB, 'cross-ws.txt'),
+      content: 'must not write to B',
+    }, agentB)
+    expect(deniedFsB.isError).toBe(true)
+
+    // 3. Grant command capability on Workspace A -> OS sandbox allows write inside wsA, blocks write outside into wsB!
+    const cmdGrant = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: regA.id,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 30_000,
+    })
+    const okCmdA = await runTool('bash', {
+      command: `printf cmd-ok > "${join(wsA, 'cmd-ok.txt')}"`,
+      description: 'write inside workspace A under command grant',
+    }, agentA)
+    expect(okCmdA.isError, JSON.stringify(okCmdA.content)).toBe(false)
+    expect(await readFile(join(wsA, 'cmd-ok.txt'), 'utf8')).toBe('cmd-ok')
+
+    const escapeCmd = await runTool('bash', {
+      command: `printf escape > "${join(wsB, 'escaped.txt')}"`,
+      description: 'attempt cross-workspace escape into workspace B',
+    }, agentA)
+    expect(JSON.stringify(escapeCmd.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+    await expect(readFile(join(wsB, 'escaped.txt'), 'utf8')).rejects.toThrow()
+
+    // Agent in Workspace B must also remain denied for bash commands.
+    const deniedCmdB = await runTool('bash', {
+      command: `printf nope-b > "${join(wsB, 'cmd-b.txt')}"`,
+      description: 'attempt bash write in Workspace B without grant',
+    }, agentB)
+    expect(JSON.stringify(deniedCmdB.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+    await expect(readFile(join(wsB, 'cmd-b.txt'), 'utf8')).rejects.toThrow()
+
+    // 4. Advance clock past expiry -> BOTH filesystem and command grants fail closed immediately!
+    nowRef.value += 31_000
+    const expiredFs = await runTool('write', {
+      file_path: join(wsA, 'after-expiry.txt'),
+      content: 'expired',
+    }, agentA)
+    expect(expiredFs.isError).toBe(true)
+    expect(JSON.stringify(expiredFs.content)).toMatch(/sandbox|read-only|denied/i)
+
+    const expiredCmd = await runTool('bash', {
+      command: `printf expired > "${join(wsA, 'cmd-expired.txt')}"`,
+      description: 'attempt bash write after grant expired',
+    }, agentA)
+    expect(JSON.stringify(expiredCmd.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+    await expect(readFile(join(wsA, 'cmd-expired.txt'), 'utf8')).rejects.toThrow()
+
+    // 5. Resume session from durable log after expiry -> expired task grant MUST stay denied.
+    await ctx.permissionPresets.revokeScopedPermission(fsGrant.grantId)
+    await ctx.permissionPresets.revokeScopedPermission(cmdGrant.grantId)
+    await ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: regA.id,
+      sessionId: sessionA.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 10_000,
+    })
+    nowRef.value += 15_000
+    const resumedEvents: readonly SessionEvent[] = sessionA.snapshotEvents()
+    const resumedHandle = await ctx.agents.create({
+      sessionId: SessionId('sess-a-resumed'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { cwd: wsA },
+      seed: resumedEvents,
+    })
+    try {
+      const resumedWrite = await runTool('write', {
+        file_path: join(wsA, 'resumed-expired.txt'),
+        content: 'must stay denied',
+      }, resumedHandle.agent)
+      expect(resumedWrite.isError).toBe(true)
+    } finally {
+      await resumedHandle.dispose()
+    }
+
+    // 6. Workspace removal + re-add same directory invalidates grant bound to old WorkspaceId!
+    await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: regA.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 60_000,
+    })
+    await ctx.workspaceRegistry.delete(regA.id)
+    const readded = await ctx.workspaceRegistry.create(wsA, 'Workspace A Readded')
+    expect(readded.id).not.toBe(regA.id)
+    const afterReadd = await runTool('write', {
+      file_path: join(wsA, 'after-readd.txt'),
+      content: 'stale workspace id must not unlock',
+    }, agentA)
+    expect(afterReadd.isError).toBe(true)
+  })
+
+  it('propagates expiring task grants into delegated child subagents without baking permanent sandbox/mode and enforces expiry and revocation', async () => {
+    const wsA = join(tempRoot, 'delegated-a')
+    const wsB = join(tempRoot, 'delegated-b')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+
+    const nowRef = { value: 1_700_000_000_000 }
+    const childFileActive = join(wsA, 'child-active.txt')
+    const childFileExpired = join(wsA, 'child-expired.txt')
+    const childFileRevoked = join(wsA, 'child-revoked.txt')
+
+    const { ctx, regA } = await bootRuntime({
+      wsA,
+      wsB,
+      nowRef,
+      script: [
+        // Child 1: writes while grant is active
+        toolCallResponse('call-1', 'write', { file_path: childFileActive, content: 'child ok' }),
+        textResponse('child 1 done'),
+        // Child 2: attempts write after grant expired
+        toolCallResponse('call-2', 'write', { file_path: childFileExpired, content: 'child expired' }),
+        textResponse('child 2 done'),
+        // Child 3: attempts write after parent grant revoked
+        toolCallResponse('call-3', 'write', { file_path: childFileRevoked, content: 'child revoked' }),
+        textResponse('child 3 done'),
+      ],
+    })
+
+    const parent = await ctx.agentLoop.create(
+      SessionId('parent-delegator'),
+      { provider: 'mock', model: 'mock' },
+      { cwd: wsA },
+    )
+    const grant = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: regA.id,
+      sessionId: parent.session.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 30_000,
+    })
+
+    const makeSpawn = (label: string) => ({
+      label,
+      prompt: [{ type: 'text' as const, text: label }],
+      parent,
+      signal: new AbortController().signal,
+      descriptor: snapshotSubagentDescriptor({
+        mode: 'one-shot',
+        provider: 'spawn',
+        label,
+      }),
+    })
+
+    // Child 1 inherits the active expiring grant (NOT permanent sandbox/mode!) and succeeds.
+    const run1 = await startInProcessRun(makeSpawn('child-1'), {})
+    try {
+      await run1.result
+      expect(await readFile(childFileActive, 'utf8')).toBe('child ok')
+      // Verify child did NOT receive a permanent sandbox/mode: workspace-write override!
+      const child1 = run1.localAgent as Agent
+      const modeEvents = child1.session.snapshotEvents().filter(e => e.type === 'sandbox/mode')
+      expect(modeEvents.every(e => e.data.mode === 'read-only')).toBe(true)
+      expect(child1.session.snapshotEvents().some(e => e.type === 'permission/scoped-grants')).toBe(true)
+    } finally {
+      await run1.dispose()
+    }
+
+    // Advance clock past expiry -> Child 2 fails closed!
+    const grant2 = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: regA.id,
+      sessionId: parent.session.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 30_000,
+    })
+    nowRef.value += 31_000
+    const run2 = await startInProcessRun(makeSpawn('child-2'), {})
+    try {
+      await run2.result
+      await expect(readFile(childFileExpired, 'utf8')).rejects.toThrow()
+    } finally {
+      await run2.dispose()
+    }
+
+    // Grant fresh permission, revoke immediately -> Child 3 fails closed!
+    await ctx.permissionPresets.revokeScopedPermission(grant.grantId)
+    await ctx.permissionPresets.revokeScopedPermission(grant2.grantId)
+    const grant3 = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: regA.id,
+      sessionId: parent.session.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 60_000,
+    })
+    await ctx.permissionPresets.revokeScopedPermission(grant3.grantId)
+    const run3 = await startInProcessRun(makeSpawn('child-3'), {})
+    try {
+      await run3.result
+      await expect(readFile(childFileRevoked, 'utf8')).rejects.toThrow()
+    } finally {
+      await run3.dispose()
+    }
+  })
+
+  it('persists grant revocations durably across cold restart for both reopened parent and delegated child sessions', async () => {
+    const wsA = join(tempRoot, 'durable-rev-a')
+    const wsB = join(tempRoot, 'durable-rev-b')
+    const dshHome = join(tempRoot, 'durable-rev-home')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+
+    const nowRef = { value: 1_700_000_000_000 }
+    const childFileBefore = join(wsA, 'child-before-restart.txt')
+    const boot1 = await bootRuntime({
+      wsA,
+      wsB,
+      dshHome,
+      nowRef,
+      script: [
+        toolCallResponse('call-before', 'write', { file_path: childFileBefore, content: 'before revoke' }),
+        textResponse('child before restart done'),
+      ],
+    })
+
+    const parentId = SessionId('parent-durable-revoke')
+    const parent1 = await boot1.ctx.agentLoop.create(
+      parentId,
+      { provider: 'mock', model: 'mock' },
+      { cwd: wsA },
+    )
+    const grant = await boot1.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: boot1.regA.id,
+      sessionId: parentId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+
+    let childSessionId: SessionId
+    const run1 = await startInProcessRun({
+      label: 'child-before-restart',
+      prompt: [{ type: 'text', text: 'write file' }],
+      parent: parent1,
+      signal: new AbortController().signal,
+      descriptor: snapshotSubagentDescriptor({
+        mode: 'one-shot',
+        provider: 'spawn',
+        label: 'child-before-restart',
+      }),
+    }, {})
+    try {
+      await run1.result
+      expect(await readFile(childFileBefore, 'utf8')).toBe('before revoke')
+      childSessionId = (run1.localAgent as Agent).session.id
+    } finally {
+      await run1.dispose()
+    }
+
+    // Revoke durably while still well before expiresAt, then tear down the entire runtime!
+    await boot1.ctx.permissionPresets.revokeScopedPermission(grant.grantId)
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // Cold boot a brand-new Context on the EXACT same storage.sqlite + JSONL sessions!
+    const boot2 = await bootRuntime({ wsA, wsB, dshHome, nowRef, script: [] })
+    const coldParent = await boot2.ctx.agents.resume({
+      resumeSessionId: parentId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const coldChild = await boot2.ctx.agents.resume({
+      resumeSessionId: childSessionId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    try {
+      expect(boot2.ctx.sandboxPolicy.resolve({ session: coldParent.agent.session, capability: 'filesystem' }).mode).toBe('read-only')
+      expect(boot2.ctx.sandboxPolicy.resolve({ session: coldChild.agent.session, capability: 'filesystem' }).mode).toBe('read-only')
+
+      const parentWrite = await boot2.ctx.tools.execute({
+        callId: ToolCallId('cold-parent-write'),
+        name: 'write',
+        arguments: { file_path: join(wsA, 'cold-parent-blocked.txt'), content: 'must stay denied' },
+        agent: coldParent.agent,
+        signal: new AbortController().signal,
+      })
+      expect(parentWrite.isError).toBe(true)
+      await expect(readFile(join(wsA, 'cold-parent-blocked.txt'), 'utf8')).rejects.toThrow()
+
+      const childWrite = await boot2.ctx.tools.execute({
+        callId: ToolCallId('cold-child-write'),
+        name: 'write',
+        arguments: { file_path: join(wsA, 'cold-child-blocked.txt'), content: 'must stay denied' },
+        agent: coldChild.agent,
+        signal: new AbortController().signal,
+      })
+      expect(childWrite.isError).toBe(true)
+      await expect(readFile(join(wsA, 'cold-child-blocked.txt'), 'utf8')).rejects.toThrow()
+    } finally {
+      await coldParent.dispose()
+      await coldChild.dispose()
+    }
+  })
+
+  it('fails closed when OS or filesystem confinement is unavailable', async () => {
+    const ws = join(tempRoot, 'unconfined-ws')
+    const dshHome = join(tempRoot, 'unconfined-home')
+    await mkdir(ws, { recursive: true })
+    await mkdir(dshHome, { recursive: true })
+    const ctx = new Context()
+    contexts.push(ctx)
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(Storage)
+    await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+    await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+    await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
+    await ctx.plugin(WorkspaceRegistry)
+    await ctx.plugin(ApprovalService, { policy: 'never' })
+    await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: ws })
+    // Unconfined LocalFileSystem (no sandboxMode) + unsupported platform SandboxProvider!
+    await ctx.plugin(LocalFileSystem, { cwd: ws })
+    await ctx.plugin(LocalSubprocessProvider)
+    class UnsupportedPlatformSandbox extends SandboxProvider {
+      override async confine(): Promise<never> {
+        throw new SandboxUnavailableError('workspace-write', 'platform confinement unsupported')
+      }
+    }
+    await ctx.plugin(UnsupportedPlatformSandbox)
+    await ctx.plugin(ShellEnvService)
+    await ctx.plugin(SandboxBashExecutor)
+    await ctx.plugin(PermissionPresetService, {
+      defaultPreset: 'read-only',
+      presets: {
+        'read-only': { sandbox: 'read-only', approval: 'never' },
+        'workspace-write': { sandbox: 'workspace-write', approval: 'never' },
+        'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+      },
+    })
+
+    const reg = await ctx.workspaceRegistry.create(ws, 'Unconfined')
+
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: reg.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 10_000,
+    })).rejects.toThrow(SandboxUnavailableError)
+
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: reg.id,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 10_000,
+    })).rejects.toThrow(SandboxUnavailableError)
+  })
+})

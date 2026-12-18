@@ -11,6 +11,7 @@
  *
  * @module dsh-permission-presets
  */
+import { randomUUID } from 'node:crypto'
 import type {} from '@deepseek-ai/dsh-settings'
 
 import type { Volatile } from '@deepseek-ai/cordis'
@@ -20,20 +21,60 @@ import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import { SANDBOX_MODES, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SandboxUnavailableError, type SandboxMode } from '@deepseek-ai/dsh-sandbox'
+import type {} from '@deepseek-ai/dsh-sandbox'
+import type {} from '@deepseek-ai/dsh-fs'
+import {
+  SANDBOX_MODES,
+  safeRealpathSync,
+  setSandboxMode,
+  setScopedPermissionGrants,
+  type SandboxCapabilityKind,
+  type ScopedPermissionGrant,
+} from '@deepseek-ai/dsh-sandbox-policy'
 // Side-effect type import: declaration-merges `ctx.shell` (the capability fact
 // `sandboxMode` this service reads), without a value dependency on the seam.
 import type {} from '@deepseek-ai/dsh-shell'
+import type { Domain, DomainSpec } from '@deepseek-ai/dsh-storage-domain'
+import type {} from '@deepseek-ai/dsh-storage-domain'
 import type { ApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { APPROVAL_POLICIES, setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import type {} from '@deepseek-ai/dsh-workspace'
 // Type-only: resolves the required projection service and optional settings/command children.
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-commands'
-import type { PermissionCatalog, PermissionSelection, PresetOption } from './types.ts'
+import type { GrantScopedPermissionRequest, PermissionCatalog, PermissionSelection, PresetOption } from './types.ts'
 
 export type * from './types.ts'
+export type { ScopedPermissionGrant } from '@deepseek-ai/dsh-sandbox-policy'
+
+interface RevocationTableHandle {
+  keys(): Iterable<string>
+  put(key: string, value: { readonly revokedAt: number }): Promise<void>
+}
+
+interface RevocationDomainHandle {
+  table(name: 'revocations'): RevocationTableHandle
+  close(): Promise<void>
+}
+
+async function openRevocationDomain(
+  storageDomain: { open<S extends DomainSpec>(spec: S): Promise<Domain<S>> },
+): Promise<RevocationDomainHandle> {
+  const { defineDomain, domainTable } = await import('@deepseek-ai/dsh-storage-domain')
+  const spec = defineDomain({
+    name: 'permission_scoped_grants',
+    version: 1,
+    tables: {
+      revocations: domainTable<string, { readonly revokedAt: number }>(
+        zod.object({ revokedAt: zod.number() }),
+      ),
+    },
+  })
+  return await storageDomain.open(spec)
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -204,6 +245,10 @@ export class PermissionPresetService extends TypertRemoteService {
   private permissionProjection: ProjectionHandle<PermissionProjectionState> | undefined
   private autoAdmit: (() => void) | undefined
   private defaultSettings: () => PermissionSettings
+  private readonly workspaceGrants = new Map<WorkspaceId, ScopedPermissionGrant[]>()
+  private readonly revokedGrantIds = new Set<string>()
+  private revocationDomain: RevocationDomainHandle | undefined
+  private clock: () => number = () => Date.now()
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'permissionPresets')
@@ -235,6 +280,14 @@ export class PermissionPresetService extends TypertRemoteService {
     ctx.on('session/created', (session) => {
       if (this.permissionProjection === undefined) return
       this.pinInitialPermission(session)
+    })
+
+    ctx.inject(['sandboxPolicy'], (policyCtx) => {
+      policyCtx.effect(() => policyCtx.sandboxPolicy.registerScopedGrantProvider({
+        listWorkspaceGrants: workspaceId => this.activeWorkspaceGrants(workspaceId),
+        isRevoked: grantId => this.revokedGrantIds.has(grantId),
+        isConfinementSupported: capability => this.isConfinementSupported(capability),
+      }), 'permissionPresets.scopedGrantProvider')
     })
 
     // The /permission command: the one write path a web client uses (the
@@ -269,16 +322,33 @@ export class PermissionPresetService extends TypertRemoteService {
     const selectionSchema = zod.object({
       currentValue: zod.string().min(1),
     }) as zod.ZodType<PermissionSelection>
-    const handle = await this.ctx.sessionProjections.register({
-      key: 'permissions',
-      stateVersion: 2,
-      stateSchema: permissionStateSchema,
-      init: () => ({ ...EMPTY_KNOBS, seeded: false }),
-      apply: applyPermissionEvent,
-      wire: { viewSchema: selectionSchema, view: state => ({ currentValue: this.derive(state) }) },
-    })
-    if (this.ctx.fiber.uid === null || this.ctx.fiber.state === FiberState.UNLOADING) return
+    const storageDomain = this.ctx.get('storageDomain')
+    const [handle, openedDomain] = await Promise.all([
+      this.ctx.sessionProjections.register({
+        key: 'permissions',
+        stateVersion: 2,
+        stateSchema: permissionStateSchema,
+        init: () => ({ ...EMPTY_KNOBS, seeded: false }),
+        apply: applyPermissionEvent,
+        wire: { viewSchema: selectionSchema, view: state => ({ currentValue: this.derive(state) }) },
+      }),
+      storageDomain === undefined ? Promise.resolve(undefined) : openRevocationDomain(storageDomain),
+    ])
+    if (this.ctx.fiber.uid === null || this.ctx.fiber.state === FiberState.UNLOADING) {
+      await openedDomain?.close()
+      return
+    }
     this.permissionProjection = handle
+    if (openedDomain !== undefined) {
+      this.revocationDomain = openedDomain
+      for (const grantId of openedDomain.table('revocations').keys()) {
+        this.revokedGrantIds.add(grantId)
+      }
+      this.ctx.effect(() => async () => {
+        this.revocationDomain = undefined
+        await openedDomain.close()
+      }, 'permissionPresets.revocationDomain')
+    }
     for (const session of this.ctx.sessions.list()) this.pinInitialPermission(session)
   }
 
@@ -475,6 +545,208 @@ export class PermissionPresetService extends TypertRemoteService {
         this.ctx.logger.warn(`permission: catalog-changed listener failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+  }
+
+  /**
+   * Override the wall clock used when issuing and listing scoped grants.
+   * @param clock - Millisecond timestamp supplier; omit to restore `Date.now`.
+   * @returns Disposer restoring the previous clock.
+   */
+  setClock(clock?: () => number): () => void {
+    const previous = this.clock
+    this.clock = clock ?? (() => Date.now())
+    return () => {
+      this.clock = previous
+    }
+  }
+
+  /**
+   * Issue a time-bounded task- or workspace-scoped elevated permission grant.
+   * Resolves `workspaceId` through the live workspace registry, validates
+   * session cwd ownership when applicable, and verifies confinement support
+   * fail-closed before recording the grant.
+   * @param request - Scoped grant request parameters.
+   * @returns The issued {@link ScopedPermissionGrant}.
+   */
+  async grantScopedPermission(request: GrantScopedPermissionRequest): Promise<ScopedPermissionGrant> {
+    if ((request.mode as string) !== 'workspace-write') {
+      throw new Error('permission: scoped grants must remain confined ("workspace-write" only; "danger-full-access" is forbidden)')
+    }
+    if (!Number.isFinite(request.ttlMs) || request.ttlMs <= 0) {
+      throw new Error('permission: scoped grant ttlMs must be a positive finite number')
+    }
+    if (request.capabilities.length === 0) {
+      throw new Error('permission: scoped grant requires at least one capability ("filesystem" or "command")')
+    }
+    const uniqueCapabilities = [...new Set(request.capabilities)]
+    const registry = this.ctx.get('workspaceRegistry')
+    const workspace = registry?.get(request.workspaceId)
+    if (workspace === undefined) {
+      throw new Error(`permission: workspace "${request.workspaceId}" is not registered`)
+    }
+    const workspacePath = safeRealpathSync(workspace.path)
+    if (workspacePath === undefined) {
+      throw new Error(`permission: workspace "${request.workspaceId}" directory is unavailable`)
+    }
+
+    let targetSession: Session | undefined
+    if (request.scope === 'task') {
+      if (request.sessionId === undefined || request.sessionId.trim().length === 0) {
+        throw new Error('permission: task-scoped grant requires sessionId')
+      }
+      targetSession = this.ctx.sessions.get(request.sessionId)
+      if (targetSession === undefined) {
+        throw new Error(`permission: session "${request.sessionId}" is not live`)
+      }
+      const sessionCwd = safeRealpathSync(targetSession.header.cwd)
+      if (sessionCwd !== workspacePath) {
+        throw new Error(`permission: session "${request.sessionId}" does not belong to workspace "${request.workspaceId}"`)
+      }
+    } else if (request.sessionId !== undefined) {
+      targetSession = this.ctx.sessions.get(request.sessionId)
+      if (targetSession !== undefined && safeRealpathSync(targetSession.header.cwd) !== workspacePath) {
+        throw new Error(`permission: session "${request.sessionId}" does not belong to workspace "${request.workspaceId}"`)
+      }
+    }
+
+    // Fail closed whenever confinement is unsupported for a requested capability.
+    for (const capability of uniqueCapabilities) {
+      if (!this.isConfinementSupported(capability)) {
+        throw new SandboxUnavailableError(
+          'workspace-write',
+          `cannot issue scoped ${capability} grant: host confinement is unavailable`,
+        )
+      }
+    }
+    if (uniqueCapabilities.includes('command')) {
+      const sandbox = this.ctx.get('sandbox')
+      if (sandbox === undefined) {
+        throw new SandboxUnavailableError(
+          'workspace-write',
+          'cannot issue scoped command grant: ctx.sandbox is not mounted',
+        )
+      }
+      await sandbox.confine(['true'], { mode: 'read-only', workspaceRoot: workspacePath })
+    }
+
+    const now = this.nowMs()
+    const grant: ScopedPermissionGrant = {
+      grantId: `grant-${randomUUID()}`,
+      scope: request.scope,
+      mode: 'workspace-write',
+      capabilities: uniqueCapabilities,
+      workspaceId: workspace.id,
+      workspacePath,
+      ...request.scope === 'task' && targetSession !== undefined ? { sessionId: targetSession.id } : {},
+      grantedAt: now,
+      expiresAt: now + Math.floor(request.ttlMs),
+    }
+
+    if (request.scope === 'task' && targetSession !== undefined) {
+      const existing = this.activeSessionGrants(targetSession, now)
+      setScopedPermissionGrants(targetSession, [...existing, grant])
+    } else {
+      const existing = this.activeWorkspaceGrants(workspace.id, now)
+      this.workspaceGrants.set(workspace.id, [...existing, grant])
+      for (const session of this.ctx.sessions.list()) {
+        if (safeRealpathSync(session.header.cwd) === workspacePath) {
+          const current = this.activeSessionGrants(session, now)
+          setScopedPermissionGrants(session, [...current, grant])
+        }
+      }
+    }
+    return grant
+  }
+
+  /**
+   * Revoke a previously issued scoped grant immediately and durably across
+   * workspace state, every live session (including delegated children), and
+   * cold reopened sessions/children when `ctx.storageDomain` is mounted.
+   * @param grantId - Stable grant identifier.
+   */
+  async revokeScopedPermission(grantId: string): Promise<void> {
+    this.revokedGrantIds.add(grantId)
+    for (const [workspaceId, list] of this.workspaceGrants.entries()) {
+      const next = list.filter(item => item.grantId !== grantId)
+      if (next.length === 0) this.workspaceGrants.delete(workspaceId)
+      else if (next.length !== list.length) this.workspaceGrants.set(workspaceId, next)
+    }
+    for (const session of this.ctx.sessions.list()) {
+      const current = this.loggedSessionGrants(session)
+      if (current.some(item => item.grantId === grantId)) {
+        setScopedPermissionGrants(session, current.filter(item => item.grantId !== grantId))
+      }
+    }
+    if (this.revocationDomain !== undefined) {
+      await this.revocationDomain.table('revocations').put(grantId, { revokedAt: this.nowMs() })
+    }
+  }
+
+  /**
+   * List currently active, unrevoked, unexpired scoped grants verified against
+   * live workspace registration.
+   * @param filter - Optional workspace or session filter.
+   * @returns Active scoped grants.
+   */
+  listScopedPermissions(filter?: {
+    readonly workspaceId?: WorkspaceId
+    readonly sessionId?: SessionId
+  }): readonly ScopedPermissionGrant[] {
+    const now = this.nowMs()
+    const registry = this.ctx.get('workspaceRegistry')
+    const result: ScopedPermissionGrant[] = []
+    const seen = new Set<string>()
+    const pushIfValid = (grant: ScopedPermissionGrant): void => {
+      if (seen.has(grant.grantId) || this.revokedGrantIds.has(grant.grantId) || now >= grant.expiresAt) return
+      const liveWs = registry?.get(grant.workspaceId)
+      if (liveWs === undefined || safeRealpathSync(liveWs.path) !== safeRealpathSync(grant.workspacePath)) return
+      if (filter?.workspaceId !== undefined && grant.workspaceId !== filter.workspaceId) return
+      if (filter?.sessionId !== undefined && grant.scope === 'task' && grant.sessionId !== filter.sessionId) return
+      seen.add(grant.grantId)
+      result.push(grant)
+    }
+    for (const grants of this.workspaceGrants.values()) {
+      for (const grant of grants) pushIfValid(grant)
+    }
+    for (const session of this.ctx.sessions.list()) {
+      if (filter?.sessionId !== undefined && session.id !== filter.sessionId) continue
+      for (const grant of this.loggedSessionGrants(session)) pushIfValid(grant)
+    }
+    return result
+  }
+
+  private nowMs(): number {
+    const policy = this.ctx.get('sandboxPolicy')
+    return policy !== undefined ? policy.now() : this.clock()
+  }
+
+  private isConfinementSupported(capability: SandboxCapabilityKind): boolean {
+    if (capability === 'command') {
+      return this.ctx.shell.sandboxMode !== undefined && this.ctx.get('sandbox') !== undefined
+    }
+    const fs = this.ctx.get('fs')
+    return fs?.sandboxMode !== undefined
+  }
+
+  private activeWorkspaceGrants(workspaceId: WorkspaceId, now = this.nowMs()): ScopedPermissionGrant[] {
+    const current = this.workspaceGrants.get(workspaceId) ?? []
+    const active = current.filter(item => !this.revokedGrantIds.has(item.grantId) && now < item.expiresAt)
+    if (active.length !== current.length) {
+      if (active.length === 0) this.workspaceGrants.delete(workspaceId)
+      else this.workspaceGrants.set(workspaceId, active)
+    }
+    return active
+  }
+
+  private loggedSessionGrants(session: Session): readonly ScopedPermissionGrant[] {
+    const snap = this.ctx.sessionProjections.snapshot(session, ['scopedGrants']).values.scopedGrants
+    return Array.isArray(snap) ? snap : []
+  }
+
+  private activeSessionGrants(session: Session, now: number): ScopedPermissionGrant[] {
+    return this.loggedSessionGrants(session).filter(
+      item => !this.revokedGrantIds.has(item.grantId) && now < item.expiresAt,
+    )
   }
 
   /** Resolve one configured or currently live fixed preset without throwing. */

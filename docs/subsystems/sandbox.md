@@ -73,6 +73,8 @@ interface SandboxPolicyRequest {
   session?: Session
   /** Explicit approved mode override, which outranks session policy. */
   mode?: SandboxMode
+  /** Capability surface resolving policy; matches capability-scoped grants. */
+  capability?: SandboxCapabilityKind
 }
 ```
 

@@ -135,7 +135,7 @@ describe('ask-knowledge retrieve tools', () => {
     const result = await execute(started.ctx, 'ask_knowledge_lookup', { term: '报销' }, agentWith(session))
     expect(result.isError).toBe(false)
     if (result.isError) throw new Error('expected lookup success')
-    expect(result.value).toEqual({ term: '报销', warnings: [] })
+    expect(result.value).toEqual({ libraryId: library.id, term: '报销', warnings: [] })
     lookup.mockRestore()
   })
 

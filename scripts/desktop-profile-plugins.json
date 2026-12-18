@@ -125,6 +125,12 @@
       "path": "packages/experimental/desktop-product-library"
     },
     {
+      "name": "@deepseek-ai/dsh-experimental-desktop-project-workspace",
+      "version": "0.2.1-alpha.1",
+      "source": "workspace",
+      "path": "packages/experimental/desktop-project-workspace"
+    },
+    {
       "name": "dsh-open-artifact",
       "version": "0.17.0",
       "defaultEnabled": false

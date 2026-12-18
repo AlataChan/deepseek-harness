@@ -10,7 +10,11 @@ import type {
   AskKnowledgeAttachLease, AskKnowledgeBundle, AskKnowledgeExtractResult, AskKnowledgeIngestResult,
   AskKnowledgeLibrary, AskKnowledgeLookup, AskKnowledgeStatus,
 } from '../src/index.ts'
-import { askKnowledgeBindingProjectionDefinition } from '../src/session.ts'
+import {
+  askKnowledgeBindingProjectionDefinition,
+  askKnowledgeBindingsProjectionDefinition,
+  foldAskKnowledgeBindings,
+} from '../src/session.ts'
 import '../src/client.ts'
 
 class StubAskKnowledge extends AskKnowledge {
@@ -65,8 +69,15 @@ class StubAskKnowledge extends AskKnowledge {
     })
   }
 
-  override detach(_request: { sessionId: SessionId }): Promise<void> {
+  override detach(_request: { sessionId: SessionId; libraryId?: AskKnowledgeLibraryId }): Promise<void> {
     return Promise.resolve()
+  }
+
+  override reorderBindings(_request: {
+    sessionId: SessionId
+    libraryIds: readonly AskKnowledgeLibraryId[]
+  }): Promise<readonly { readonly libraryId: string; readonly displayName: string }[]> {
+    return Promise.resolve([])
   }
 
   override beginIngest(): Promise<AskKnowledgeIngestHandle> {
@@ -171,6 +182,35 @@ describe('AskKnowledge seam', () => {
     } as never)).toEqual(bound)
     expect(askKnowledgeBindingProjectionDefinition.wire.view(bound)).toEqual(bound)
     expect(askKnowledgeBindingProjectionDefinition.key).toBe('askKnowledgeBinding')
-    expect(askKnowledgeBindingProjectionDefinition.stateVersion).toBe(1)
+    expect(askKnowledgeBindingProjectionDefinition.stateVersion).toBe(2)
+  })
+
+  it('folds mixed legacy and ordered multi-library events with deterministic primary projection', () => {
+    const a = { libraryId: 'lib-a', displayName: 'A' }
+    const b = { libraryId: 'lib-b', displayName: 'B' }
+    const c = { libraryId: 'lib-c', displayName: 'C' }
+    const events = [
+      { type: 'ask-knowledge/bound', data: a },
+      { type: 'ask-knowledge/bound', data: b },
+      { type: 'ask-knowledge/binding-appended', data: { library: c, bindings: [b, c] } },
+      { type: 'ask-knowledge/binding-appended', data: { library: b, bindings: [b, c] } },
+      { type: 'ask-knowledge/bindings-reordered', data: { libraryIds: ['lib-c', 'lib-b'], bindings: [c, b] } },
+      { type: 'ask-knowledge/binding-removed', data: { libraryId: 'lib-c', bindings: [b] } },
+    ]
+    expect(foldAskKnowledgeBindings(events)).toEqual([b])
+
+    let ordered = askKnowledgeBindingsProjectionDefinition.init()
+    let primary: ReturnType<typeof askKnowledgeBindingProjectionDefinition.apply> = askKnowledgeBindingProjectionDefinition.init()
+    for (const event of events) {
+      ordered = askKnowledgeBindingsProjectionDefinition.apply(ordered, event as never)
+      primary = askKnowledgeBindingProjectionDefinition.apply(primary, event as never)
+    }
+    expect(ordered).toEqual([b])
+    expect(primary).toEqual(b)
+
+    // Legacy unbound clears everything
+    const clearEvent = { type: 'ask-knowledge/unbound', data: { libraryId: 'lib-b' } } as never
+    expect(askKnowledgeBindingsProjectionDefinition.apply(ordered, clearEvent)).toEqual([])
+    expect(askKnowledgeBindingProjectionDefinition.apply(primary, clearEvent)).toBeNull()
   })
 })

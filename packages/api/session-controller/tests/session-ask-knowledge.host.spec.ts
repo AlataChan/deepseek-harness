@@ -9,12 +9,20 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentFactory } from '@deepseek-ai/dsh-agent'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { AskKnowledge, AskKnowledgeError, AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
-import type {
-  AskKnowledgeAttachLease, AskKnowledgeBundle, AskKnowledgeExtractResult, AskKnowledgeIngestHandle,
-  AskKnowledgeIngestResult, AskKnowledgeLibrary, AskKnowledgeLookup, AskKnowledgeStatus,
+import {
+  AskKnowledge,
+  AskKnowledgeError,
+  AskKnowledgeLibraryId,
+  appendAskKnowledgeBinding,
+  askKnowledgeBindingProjectionDefinition,
+  askKnowledgeBindingsProjectionDefinition,
+  removeAskKnowledgeBinding,
+  reorderAskKnowledgeBindings,
 } from '@deepseek-ai/dsh-host-ask-knowledge'
-import { askKnowledgeBindingProjectionDefinition } from '@deepseek-ai/dsh-host-ask-knowledge'
+import type {
+  AskKnowledgeAttachLease, AskKnowledgeBinding, AskKnowledgeBundle, AskKnowledgeExtractResult,
+  AskKnowledgeIngestHandle, AskKnowledgeIngestResult, AskKnowledgeLibrary, AskKnowledgeLookup, AskKnowledgeStatus,
+} from '@deepseek-ai/dsh-host-ask-knowledge'
 import { askDataBindingProjectionDefinition } from '@deepseek-ai/dsh-host-ask-data'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -23,6 +31,7 @@ import { ASK_KNOWLEDGE_MAX_CHUNK_BYTES } from '../src/types.ts'
 import type { SessionRequestId } from '../src/types.ts'
 
 class StubAskKnowledge extends AskKnowledge {
+  static inject = ['sessions', 'sessionProjections']
   libraries: AskKnowledgeLibrary[] = []
   lastAttach: { libraryId: string; sessionId: string } | undefined
   attachImpl: () => Promise<AskKnowledgeAttachLease> = async () => ({
@@ -39,15 +48,16 @@ class StubAskKnowledge extends AskKnowledge {
   }
 
   override createLibrary(request: { displayName: string }): Promise<AskKnowledgeLibrary> {
+    const id = AskKnowledgeLibraryId(`lib-${this.libraries.length + 1}`)
     const row: AskKnowledgeLibrary = {
-      id: AskKnowledgeLibraryId('lib-1'),
+      id,
       displayName: request.displayName,
       createdAt: '2026-08-31T00:00:00.000Z',
       lastUsedAt: '2026-08-31T00:00:00.000Z',
       missing: false,
       deleting: false,
     }
-    this.libraries = [row]
+    this.libraries = [...this.libraries, row]
     return Promise.resolve(row)
   }
 
@@ -70,13 +80,47 @@ class StubAskKnowledge extends AskKnowledge {
   override async attach(request: {
     libraryId: AskKnowledgeLibrary['id']
     sessionId: SessionId
+    mode?: 'replace' | 'append'
   }): Promise<AskKnowledgeAttachLease> {
     this.lastAttach = { libraryId: request.libraryId, sessionId: request.sessionId }
+    const session = this.ctx.sessions.get(request.sessionId)
+    const lib = this.libraries.find(item => item.id === request.libraryId)
+    if (session !== undefined && lib !== undefined && request.mode === 'append') {
+      const binding: AskKnowledgeBinding = { libraryId: lib.id, displayName: lib.displayName }
+      const current = this.ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings']).values.askKnowledgeBindings ?? []
+      const next = appendAskKnowledgeBinding(current, binding)
+      session.append('ask-knowledge/binding-appended', { library: binding, bindings: next })
+    }
     return this.attachImpl()
   }
 
-  override detach(): Promise<void> {
+  override detach(request: { sessionId: SessionId; libraryId?: AskKnowledgeLibrary['id'] }): Promise<void> {
+    const session = this.ctx.sessions.get(request.sessionId)
+    if (session !== undefined) {
+      if (request.libraryId !== undefined) {
+        const current = this.ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings']).values.askKnowledgeBindings ?? []
+        const next = removeAskKnowledgeBinding(current, request.libraryId)
+        session.append('ask-knowledge/binding-removed', { libraryId: request.libraryId, bindings: next })
+      } else {
+        session.append('ask-knowledge/unbound', { libraryId: '' })
+      }
+    }
     return Promise.resolve()
+  }
+
+  override reorderBindings(request: {
+    sessionId: SessionId
+    libraryIds: readonly AskKnowledgeLibrary['id'][]
+  }): Promise<readonly AskKnowledgeBinding[]> {
+    const session = this.ctx.sessions.get(request.sessionId)
+    if (session === undefined) return Promise.resolve([])
+    const current = this.ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings']).values.askKnowledgeBindings ?? []
+    const next = reorderAskKnowledgeBindings(current, request.libraryIds)
+    session.append('ask-knowledge/bindings-reordered', {
+      libraryIds: next.map(item => item.libraryId),
+      bindings: next,
+    })
+    return Promise.resolve(next)
   }
 
   override beginIngest(): Promise<AskKnowledgeIngestHandle> {
@@ -149,6 +193,7 @@ async function harness(options: {
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+  await ctx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
   await ctx.sessionProjections.register(askDataBindingProjectionDefinition)
   const presetProjection = await ctx.sessionProjections.register(agentPresetProjectionDefinition)
   const selects: string[] = []
@@ -421,6 +466,57 @@ describe('session ask-knowledge remotes', () => {
     })).resolves.toMatchObject({
       ok: false,
       error: { code: 'session/ask-knowledge-unbound' },
+    })
+  })
+
+  it('appends, reorders, queries, and single-detaches ordered multi-library bindings through remotes', async () => {
+    const { remote } = await harness()
+    const libA = await remote.createAskKnowledgeLibrary({ displayName: '制度A' })
+    const libB = await remote.createAskKnowledgeLibrary({ displayName: '制度B' })
+    expect(libA.ok && libB.ok).toBe(true)
+    if (!libA.ok || !libB.ok) throw new Error('library create failed')
+    const session = await remote.create({ cwd: '/tmp/ak-multi' })
+    expect(session.ok).toBe(true)
+    if (!session.ok) throw new Error('create failed')
+
+    await expect(remote.attachAskKnowledge({
+      sessionId: session.value.sessionId,
+      libraryId: libA.value.id,
+      mode: 'append',
+    })).resolves.toMatchObject({ ok: true })
+    await expect(remote.attachAskKnowledge({
+      sessionId: session.value.sessionId,
+      libraryId: libB.value.id,
+      mode: 'append',
+    })).resolves.toMatchObject({ ok: true })
+
+    await expect(remote.askKnowledgeBindings({ sessionId: session.value.sessionId })).resolves.toMatchObject({
+      ok: true,
+      value: [
+        { libraryId: libA.value.id, displayName: '制度A' },
+        { libraryId: libB.value.id, displayName: '制度B' },
+      ],
+    })
+
+    await expect(remote.reorderAskKnowledgeBindings({
+      sessionId: session.value.sessionId,
+      libraryIds: [libB.value.id, libA.value.id],
+    })).resolves.toMatchObject({
+      ok: true,
+      value: [
+        { libraryId: libB.value.id, displayName: '制度B' },
+        { libraryId: libA.value.id, displayName: '制度A' },
+      ],
+    })
+
+    await expect(remote.detachAskKnowledge({
+      sessionId: session.value.sessionId,
+      libraryId: libB.value.id,
+    })).resolves.toMatchObject({ ok: true })
+
+    await expect(remote.askKnowledgeBindings({ sessionId: session.value.sessionId })).resolves.toMatchObject({
+      ok: true,
+      value: [{ libraryId: libA.value.id, displayName: '制度A' }],
     })
   })
 })

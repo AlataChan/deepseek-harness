@@ -208,6 +208,7 @@ Every package below exports a Cordis plugin that a bundle patch can name in a Lo
 | `@deepseek-ai/dsh-experimental-desktop-ngo` | no | octopus_DSH public-service project assistant preset, installed as a fork-owned profile plugin |
 | `@deepseek-ai/dsh-experimental-desktop-operation` | yes | Desktop-operation preset that owns one shared local desktop session through pinned agent-desktop or cua-driver |
 | `@deepseek-ai/dsh-experimental-desktop-product-library` | yes | octopus_DSH desktop Product Library bridge: named productLibrary Remote operations over the pinned Open Artifact Host routes |
+| `@deepseek-ai/dsh-experimental-desktop-project-workspace` | yes | Octopus local Project Workbench: WorkspaceId-keyed SQLite plan store, opt-in PROJECT_PLAN.md export, persistent @ composer, and four-view Desktop UI |
 | `@deepseek-ai/dsh-experimental-desktop-speech-transcribe` | yes | octopus_DSH long-recording transcription overlay: a speech_transcribe Host tool over the speech-to-text seam |
 | `@deepseek-ai/dsh-experimental-inspector` | yes | Experimental cross-realm CDP hub for Host debugging and Client Runtime inspection |
 | `@deepseek-ai/dsh-experimental-ptc-runtime-python` | yes | CPython subprocess implementation of the DeepSeek Harness PTC execution seam |

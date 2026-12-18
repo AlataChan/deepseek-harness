@@ -101,6 +101,7 @@ import type {
   SessionFinishAskKnowledgeIngestRequest,
   SessionRemoveAskKnowledgeLibraryRequest,
   SessionRenameAskKnowledgeLibraryRequest,
+  SessionReorderAskKnowledgeBindingsRequest,
   SessionImportMediaBytesRequest,
   SessionListMediaWorksRequest,
   SessionMediaRuntimeStatus,
@@ -227,6 +228,13 @@ export interface TestSessionRemote {
   askKnowledgeBinding(
     request: SessionAskKnowledgeBindingRequest,
   ): Promise<RemoteResult<SessionAskKnowledgeBinding | null>>
+  askKnowledgeBindings(
+    request: SessionAskKnowledgeBindingRequest,
+  ): Promise<RemoteResult<readonly SessionAskKnowledgeBinding[]>>
+  reorderAskKnowledgeBindings(
+    request: SessionReorderAskKnowledgeBindingsRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<readonly SessionAskKnowledgeBinding[]>>
   listMediaWorks(
     request: SessionListMediaWorksRequest,
     signal?: AbortSignal,
@@ -646,6 +654,11 @@ export function createSessionTestRemote(
       signal,
     ),
     askKnowledgeBinding: request => remoteResult(() => direct.askKnowledgeBinding(request)),
+    askKnowledgeBindings: request => remoteResult(() => direct.askKnowledgeBindings(request)),
+    reorderAskKnowledgeBindings: (request, signal = new AbortController().signal) => remoteResult(
+      () => direct.reorderAskKnowledgeBindings(request, signal),
+      signal,
+    ),
     listMediaWorks: (request, signal = new AbortController().signal) => remoteResult(
       () => direct.listMediaWorks(request, signal),
       signal,

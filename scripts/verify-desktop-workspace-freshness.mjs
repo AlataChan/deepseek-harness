@@ -20,6 +20,7 @@ const DEFAULT_PIN_PATH = 'scripts/desktop-profile-plugins.json'
 export const DEFAULT_EXTRA_DESKTOP_PACKAGES = Object.freeze([
   'packages/experimental/agent-team',
   'packages/experimental/assistant-registry',
+  'packages/experimental/project-workspace',
   'packages/experimental/tool-agent-team',
   'apps/cli',
 ])

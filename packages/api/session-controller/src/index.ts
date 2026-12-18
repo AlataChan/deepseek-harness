@@ -114,6 +114,7 @@ import type {
   SessionFinishAskKnowledgeIngestRequest,
   SessionRemoveAskKnowledgeLibraryRequest,
   SessionRenameAskKnowledgeLibraryRequest,
+  SessionReorderAskKnowledgeBindingsRequest,
   SessionImportMediaBytesRequest,
   SessionImportTranscriptAudioRequest,
   SessionImportTranscriptAudioValue,
@@ -1094,6 +1095,20 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Reorder a live Session's bound knowledge libraries explicitly.
+   * @param request - Session identity and ordered library ids.
+   * @param signal - caller lifetime; abort stops the reorder.
+   * @returns updated ordered bindings.
+   */
+  @Remote('reorderAskKnowledgeBindings')
+  reorderAskKnowledgeBindings(
+    request: SessionReorderAskKnowledgeBindingsRequest,
+    signal: AbortSignal,
+  ): Promise<readonly SessionAskKnowledgeBinding[]> {
+    return this.askKnowledge.reorderBindings(request, signal)
+  }
+
+  /**
    * Read the current ask-knowledge bind of a live Session.
    * @param request - Session identity.
    * @returns the bind, or null before one.
@@ -1101,6 +1116,16 @@ export class SessionController extends TypertRemoteService {
   @Remote('askKnowledgeBinding')
   askKnowledgeBinding(request: SessionAskKnowledgeBindingRequest): SessionAskKnowledgeBinding | null {
     return this.askKnowledge.askKnowledgeBinding(request.sessionId)
+  }
+
+  /**
+   * Read the ordered multi-library ask-knowledge bindings of a live Session.
+   * @param request - Session identity.
+   * @returns ordered bindings, empty when unbound.
+   */
+  @Remote('askKnowledgeBindings')
+  askKnowledgeBindings(request: SessionAskKnowledgeBindingRequest): readonly SessionAskKnowledgeBinding[] {
+    return this.askKnowledge.askKnowledgeBindings(request.sessionId)
   }
 
   /**
