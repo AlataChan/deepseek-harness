@@ -1,0 +1,34 @@
+# Bilingual-pair consistency record for 2026-12-14-octopus-cloud-project-workspace.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-14-octopus-cloud-project-workspace.md
+/octopus-dual-habitat-cloud-project-workspace-plan:
+  en: 66deb15147fa685d
+  zh: 6377d9e7fcc63d0f
+/octopus-dual-habitat-cloud-project-workspace-plan/outcome-and-operating-model:
+  en: ed9eb3c1915f8aac
+  zh: 9422bc9114dcb08d
+/octopus-dual-habitat-cloud-project-workspace-plan/capability-inventory-and-stage-map:
+  en: 497c73f8d2ded50a
+  zh: b59c398d2f862052
+/octopus-dual-habitat-cloud-project-workspace-plan/authorization-roles-manifest-versioning-and-revocation:
+  en: 5a3ff74923eb86ba
+  zh: 2c4bb5f10c0786bc
+/octopus-dual-habitat-cloud-project-workspace-plan/architecture-and-reuse-across-desktop-and-linux:
+  en: 42413cf992ceaf2c
+  zh: f12f12360df07c11
+/octopus-dual-habitat-cloud-project-workspace-plan/architecture-and-reuse-across-desktop-and-linux/workspace-seam-state-hub-and-confined-linux-asset-vault:
+  en: 6ba06ac29acc91d3
+  zh: 4440d42bea526d99
+/octopus-dual-habitat-cloud-project-workspace-plan/architecture-and-reuse-across-desktop-and-linux/dual-habitat-admission-unified-disclosure-and-credential-gates:
+  en: dbe7cddaf31a9080
+  zh: 9b41d22fa588ac85
+/octopus-dual-habitat-cloud-project-workspace-plan/architecture-and-reuse-across-desktop-and-linux/replay-reconstruction-persistence-and-desktop-packaging:
+  en: b9866c977d62756e
+  zh: e7a8e753d5bf1f41
+/octopus-dual-habitat-cloud-project-workspace-plan/phased-delivery-and-negative-case-verification:
+  en: 95a0e996c6198417
+  zh: 3662775f3e0bdd90
+/octopus-dual-habitat-cloud-project-workspace-plan/review-implementation-and-handoff:
+  en: 400dbc5ba9108e7b
+  zh: 88e13ce91cbdd3a9
