@@ -31,8 +31,10 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ProjectWorkspaceOverview } from '../src/remote-types.ts'
 import {
   COMPOSER_MENTION_ALIASES,
+  PersistentComposer,
   parseDraftMentions,
 } from '../src/client/PersistentComposer.tsx'
+import { nextGrantClockDelayMs } from '../src/client/grant-expiry.ts'
 import { RightConfigRail } from '../src/client/RightConfigRail.tsx'
 import {
   apply as applyProjectWorkspaceClient,
@@ -218,8 +220,8 @@ function makeRichOverview(workspaceId: string, overrides?: Partial<ProjectWorksp
         mode: 'workspace-write',
         capabilities: ['filesystem'],
         workspaceId: wsId,
-        grantedAt: 1_700_000_000_000,
-        expiresAt: 1_700_000_900_000,
+        grantedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 900_000,
       },
       {
         grantId: 'grant-task',
@@ -228,8 +230,8 @@ function makeRichOverview(workspaceId: string, overrides?: Partial<ProjectWorksp
         capabilities: ['command'],
         workspaceId: wsId,
         sessionId: SessionId('sess-shared'),
-        grantedAt: 1_700_000_000_000,
-        expiresAt: 1_700_000_900_000,
+        grantedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 900_000,
       },
     ],
     ...overrides,
@@ -1157,4 +1159,200 @@ describe('RightConfigRail, PersistentComposer, and ProjectWorkbench full UI inte
     )
     expect(directBox.value).toBe('WS3 direct')
   })
+
+  it.each(['zh', 'en'] as const)(
+    'reactively counts down and expires grants across Tasks view and composer popover without reload, preserves drafts across workspace switches, respects privacy filtering, and leaks zero timers (%s)',
+    async (locale) => {
+      const copy = locale === 'zh' ? zh : en
+      vi.useFakeTimers()
+      try {
+        const baseNow = 1_800_000_000_000
+        vi.setSystemTime(baseNow)
+
+        const ws1Id = brandString<WorkspaceId>('ws-exp-1')
+        const ws1Base = makeRichOverview('ws-exp-1')
+        const ws2Base = makeRichOverview('ws-exp-2')
+
+        const ws1Overview: ProjectWorkspaceOverview = {
+          ...ws1Base,
+          activeGrants: [
+            {
+              grantId: 'g-short-9500',
+              scope: 'workspace',
+              mode: 'workspace-write',
+              capabilities: ['filesystem'],
+              workspaceId: ws1Id,
+              grantedAt: baseNow,
+              expiresAt: baseNow + 9_500,
+            },
+            {
+              grantId: 'g-priv-125s',
+              scope: 'task',
+              mode: 'workspace-write',
+              capabilities: ['command'],
+              workspaceId: ws1Id,
+              sessionId: SessionId('sess-private'),
+              grantedAt: baseNow,
+              expiresAt: baseNow + 125_000,
+            },
+          ],
+        }
+        const ws2Overview: ProjectWorkspaceOverview = {
+          ...ws2Base,
+          activeGrants: [],
+        }
+
+        const getOverview = vi.fn(async (workspaceId: string) =>
+          workspaceId === 'ws-exp-2' ? ws2Overview : ws1Overview,
+        )
+        const { slots } = mountClient({
+          locale,
+          workspaces: [
+            makeWs('ws-exp-1', 'Expiry WS 1', '/tmp/ws-exp-1'),
+            makeWs('ws-exp-2', 'Expiry WS 2', '/tmp/ws-exp-2'),
+          ],
+          ops: { getOverview },
+        })
+
+        const view = render(slots.renderSlot('root', {}) as ReactElement)
+        await act(async () => {
+          await Promise.resolve()
+          await Promise.resolve()
+        })
+        expect(screen.getByTestId('project-workbench')).toBeTruthy()
+        expect(getOverview).toHaveBeenCalledTimes(1)
+
+        // While Plan view is active and composer grants popover is closed (summary-only mode),
+        // only a single expiry timeout is scheduled (no 1-second polling ticks!).
+        expect(nextGrantClockDelayMs(ws1Overview.activeGrants, baseNow, false)).toBe(9_515)
+        expect(nextGrantClockDelayMs(ws1Overview.activeGrants, baseNow, true)).toBe(515)
+        expect(nextGrantClockDelayMs([{ ...ws1Overview.activeGrants[1]!, expiresAt: baseNow + 125_000 }], baseNow, true)).toBe(5_015)
+        expect(nextGrantClockDelayMs([], baseNow, true)).toBeNull()
+        expect(screen.getByTestId('composer-grants-toggle').textContent)
+          .toBe(copy['composer.grantsToggle'].replace('{count}', '2'))
+
+        // Save a composer draft on ws-exp-1 so we verify draft retention across timers & workspace switches.
+        const composerInput = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+        fireEvent.change(composerInput, { target: { value: 'Keep this draft across expiry' } })
+
+        // Open Tasks view AND inline composer grants popover simultaneously.
+        fireEvent.click(screen.getByRole('tab', { name: copy['nav.tasks'] }))
+        fireEvent.click(screen.getByTestId('composer-grants-toggle'))
+
+        const tasksSection = screen.getByTestId('project-scoped-grants')
+        const popover = screen.getByTestId('project-composer-grants-popover')
+        // 9.5s grant displays accurate seconds (10s), NOT "~1 min left" / "约剩 1 分钟"!
+        const expected10s = locale === 'zh' ? '剩余 10 秒' : '10s left'
+        const expected3m = locale === 'zh' ? '约剩 3 分钟' : '~3 min left'
+        expect(tasksSection.textContent).toContain(expected10s)
+        expect(popover.textContent).toContain(expected10s)
+        expect(tasksSection.textContent).toContain(expected3m)
+        expect(within(popover).getByTestId('composer-revoke-g-short-9500')).toBeTruthy()
+
+        // Privacy filtering in Shared Preview hides the private task grant in BOTH surfaces!
+        fireEvent.click(screen.getByRole('button', { name: copy['audience.shared'] }))
+        expect(screen.getByTestId('composer-grants-toggle').textContent)
+          .toBe(copy['composer.grantsToggle'].replace('{count}', '1'))
+        expect(within(popover).queryByTestId('composer-revoke-g-priv-125s')).toBeNull()
+        expect(within(tasksSection).queryByText('Private Session')).toBeNull()
+
+        // Advance 4.6s -> seconds countdown updates reactively (now ~5s left).
+        await act(async () => {
+          vi.advanceTimersByTime(4_600)
+        })
+        const expected5s = locale === 'zh' ? '剩余 5 秒' : '5s left'
+        expect(tasksSection.textContent).toContain(expected5s)
+        expect(popover.textContent).toContain(expected5s)
+
+        // Advance past the 9.5s deadline (+ 2.5s = 12s total) with ZERO Reload clicks!
+        await act(async () => {
+          vi.advanceTimersByTime(7_400)
+        })
+        // Both Tasks view and inline composer popover clear the expired 9.5s grant reactively; no extra getOverview RPC!
+        expect(getOverview).toHaveBeenCalledTimes(1)
+        expect(screen.getByTestId('composer-grants-toggle').textContent)
+          .toBe(copy['composer.grantsToggle'].replace('{count}', '0'))
+        expect(within(tasksSection).queryAllByRole('button', { name: copy['tasks.grantRevoke'] })).toHaveLength(0)
+        expect(within(popover).queryByTestId('composer-revoke-g-short-9500')).toBeNull()
+        expect(tasksSection.textContent).toContain(copy['tasks.grantsEmpty'])
+        expect(popover.textContent).toContain(copy['tasks.grantsEmpty'])
+        expect(composerInput.value).toBe('Keep this draft across expiry')
+
+        // Switch back to Local view: the 125s grant is still active (~2 min left), then ordinary rerender after
+        // advancing system time past 125s drops it immediately!
+        fireEvent.click(screen.getByRole('button', { name: copy['audience.local'] }))
+        expect(screen.getByTestId('composer-grants-toggle').textContent)
+          .toBe(copy['composer.grantsToggle'].replace('{count}', '1'))
+        vi.setSystemTime(baseNow + 126_000)
+        fireEvent.change(composerInput, { target: { value: 'Keep this draft across expiry!' } })
+        expect(screen.getByTestId('composer-grants-toggle').textContent)
+          .toBe(copy['composer.grantsToggle'].replace('{count}', '0'))
+        expect(within(popover).queryByTestId('composer-revoke-g-priv-125s')).toBeNull()
+
+        // Switch back to an active grant on ws-exp-1, then switch workspace to ws-exp-2 (0 grants):
+        // ws-exp-1 timers cancel cleanly (0 timers on ws-exp-2!), drafts remain isolated, and unmount leaves 0 timers!
+        vi.setSystemTime(baseNow)
+        const wsSelect = screen.getByLabelText<HTMLSelectElement>(copy.workspaceLabel)
+        fireEvent.change(wsSelect, { target: { value: 'ws-exp-2' } })
+        await act(async () => {
+          await Promise.resolve()
+          await Promise.resolve()
+        })
+        expect(vi.getTimerCount()).toBe(0)
+        expect(screen.getByTestId<HTMLTextAreaElement>('project-composer-input').value).toBe('')
+
+        // Switch back to ws-exp-1 -> draft survived and timer re-arms, then unmount -> 0 leaked timers!
+        fireEvent.change(wsSelect, { target: { value: 'ws-exp-1' } })
+        await act(async () => {
+          await Promise.resolve()
+          await Promise.resolve()
+        })
+        expect(screen.getByTestId<HTMLTextAreaElement>('project-composer-input').value)
+          .toBe('Keep this draft across expiry!')
+        expect(vi.getTimerCount()).toBeGreaterThan(0)
+        view.unmount()
+        expect(vi.getTimerCount()).toBe(0)
+
+        // Standalone PersistentComposer (without parent-supplied `now` or `grantsOpen`) also expires reactively!
+        const tStandalone = ((key: keyof typeof copy, params?: Record<string, string>) => {
+          let text: string = copy[key]
+          for (const [k, v] of Object.entries(params ?? {})) {
+            text = text.replaceAll(`{${k}}`, v)
+          }
+          return text
+        }) as Parameters<typeof PersistentComposer>[0]['t']
+        const standalone = render(
+          <PersistentComposer
+            overview={ws1Overview}
+            audience="shared"
+            locale={locale}
+            t={tStandalone}
+            draft=""
+            isPrivate={false}
+            targetSessionId=""
+            sending={false}
+            busy={false}
+            lastSessionId={null}
+            onDraftChange={() => {}}
+            onPrivateChange={() => {}}
+            onTargetSessionChange={() => {}}
+            onSubmit={async () => {}}
+            onOpenSession={() => {}}
+            onQuickGrant={async () => {}}
+            onRevokeGrant={async () => {}}
+          />,
+        )
+        fireEvent.click(screen.getByTestId('composer-grants-toggle'))
+        expect(screen.getByTestId('composer-revoke-g-short-9500')).toBeTruthy()
+        await act(async () => {
+          vi.advanceTimersByTime(10_000)
+        })
+        expect(screen.queryByTestId('composer-revoke-g-short-9500')).toBeNull()
+        standalone.unmount()
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
 })

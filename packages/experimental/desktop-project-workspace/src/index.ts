@@ -811,6 +811,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       this.listAvailableTeams(),
       this.listAvailableSkills(meta.workspacePath),
     ])
+    const presets = this.ctx.get('permissionPresets')
+    if (presets !== undefined) {
+      await presets.whenStorageReady()
+    }
     const activeGrants = this.listScopedGrantsForWorkspace(meta.workspaceId)
     return {
       bundle,

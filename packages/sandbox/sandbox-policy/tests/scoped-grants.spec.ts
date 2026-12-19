@@ -50,6 +50,11 @@ describe('SandboxPolicyService scoped expiring grants', () => {
       const found = liveWorkspaces.get(id)
       return found === undefined ? undefined : { workspaceId: found.id, canonicalPath: found.path }
     })
+    const disposeProvider = ctx.sandboxPolicy.registerScopedGrantProvider({
+      listWorkspaceGrants: () => [],
+      isRevoked: () => false,
+      isConfinementSupported: () => true,
+    })
 
     const sessionA = ctx.sessions.create(SessionId('sess-a'), { meta: { cwd: wsADir } })
     const sessionB = ctx.sessions.create(SessionId('sess-b'), { meta: { cwd: wsBDir } })
@@ -93,6 +98,12 @@ describe('SandboxPolicyService scoped expiring grants', () => {
       seed: sessionA.snapshotEvents(),
     })
     expect(ctx.sandboxPolicy.resolve({ session: resumed, capability: 'filesystem' }).mode).toBe('read-only')
+
+    // Disposing the sole grant provider fails closed immediately even for unexpired logged grants.
+    now = 11_000
+    expect(ctx.sandboxPolicy.resolve({ session: sessionA, capability: 'filesystem' }).mode).toBe('workspace-write')
+    disposeProvider()
+    expect(ctx.sandboxPolicy.resolve({ session: sessionA, capability: 'filesystem' }).mode).toBe('read-only')
   })
 
   it('ignores non-confined danger-full-access grants even if forged in session events and fails closed when confinement is unsupported', async () => {
@@ -166,6 +177,11 @@ describe('SandboxPolicyService scoped expiring grants', () => {
       list: () => liveList,
       get: (id: WorkspaceId) => liveList.find(item => item.id === id),
     } as never)
+    ctx.sandboxPolicy.registerScopedGrantProvider({
+      listWorkspaceGrants: () => [],
+      isRevoked: () => false,
+      isConfinementSupported: () => true,
+    })
 
     const sessionA = ctx.sessions.create(SessionId('sess-deny-a'), { meta: { cwd: wsADir } })
     setScopedPermissionGrants(sessionA, [{
@@ -202,6 +218,11 @@ describe('SandboxPolicyService scoped expiring grants', () => {
       list: () => liveList,
       get: (id: WorkspaceId) => liveList.find(item => item.id === id),
     } as never)
+    standingCtx.sandboxPolicy.registerScopedGrantProvider({
+      listWorkspaceGrants: () => [],
+      isRevoked: () => false,
+      isConfinementSupported: () => true,
+    })
     const ordinarySession = standingCtx.sessions.create(SessionId('sess-ordinary'), { meta: { cwd: wsADir } })
     setScopedPermissionGrants(ordinarySession, [{
       grantId: 'g-noop',
@@ -306,5 +327,76 @@ describe('SandboxPolicyService scoped expiring grants', () => {
     }])
     expect(section!.text({ agent: { session } })).toContain('filesystem=workspace-write, command=workspace-write')
     disposeResolver()
+  })
+
+  it('fails closed when no provider is registered or when isGrantActive rejects unwitnessed logged grants', async () => {
+    const wsADir = tempDir('sp-witness-')
+    const now = 50_000
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+    cleanups.push(() => ctx.fiber.dispose())
+
+    ctx.sandboxPolicy.setClock(() => now)
+    ctx.sandboxPolicy.registerWorkspaceResolver(id =>
+      id === wsId('ws-a') ? { workspaceId: wsId('ws-a'), canonicalPath: wsADir } : undefined,
+    )
+
+    const session = ctx.sessions.create(SessionId('sess-witness'), { meta: { cwd: wsADir } })
+    const unwitnessed: ScopedPermissionGrant = {
+      grantId: 'g-unwitnessed',
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      workspacePath: wsADir,
+      sessionId: session.id,
+      grantedAt: now,
+      expiresAt: now + 60_000,
+    }
+    const witnessed: ScopedPermissionGrant = {
+      grantId: 'g-witnessed',
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      workspacePath: wsADir,
+      sessionId: session.id,
+      grantedAt: now,
+      expiresAt: now + 60_000,
+    }
+    setScopedPermissionGrants(session, [unwitnessed, witnessed])
+
+    // Without any provider mounted, logged grants never elevate.
+    expect(ctx.sandboxPolicy.resolve({ session, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session, capability: 'command' }).mode).toBe('read-only')
+
+    // With a witness-checking provider, only committed grants elevate; unwitnessed and revoked logged entries stay denied.
+    const committedIds = new Set<string>(['g-witnessed'])
+    const revokedIds = new Set<string>()
+    const dispose = ctx.sandboxPolicy.registerScopedGrantProvider({
+      listWorkspaceGrants: () => [],
+      isRevoked: id => revokedIds.has(id),
+      isGrantActive: grant => committedIds.has(grant.grantId),
+      isConfinementSupported: () => true,
+    })
+    expect(ctx.sandboxPolicy.resolve({ session, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session, capability: 'command' }).mode).toBe('workspace-write')
+
+    // Explicitly revoked grant is rejected through isRevoked even if witnessed.
+    revokedIds.add('g-witnessed')
+    expect(ctx.sandboxPolicy.resolve({ session, capability: 'command' }).mode).toBe('read-only')
+    revokedIds.delete('g-witnessed')
+
+    // Session with missing cwd or no workspaceRegistry resolves cleanly without throwing.
+    const noCwdSession = ctx.sessions.create(SessionId('sess-no-cwd'), { meta: {} })
+    expect(ctx.sandboxPolicy.activeScopedGrants(noCwdSession, 'filesystem')).toEqual([])
+    const unboundSession = ctx.sessions.create(SessionId('sess-no-reg'), { meta: { cwd: wsADir } })
+    expect(ctx.sandboxPolicy.activeScopedGrants(unboundSession, 'filesystem')).toEqual([])
+
+    // Disposing the provider drops witnessed elevation immediately.
+    dispose()
+    expect(ctx.sandboxPolicy.resolve({ session, capability: 'command' }).mode).toBe('read-only')
   })
 })

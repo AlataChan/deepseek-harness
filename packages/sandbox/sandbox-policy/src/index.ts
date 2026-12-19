@@ -375,6 +375,11 @@ export class SandboxPolicyService extends Service {
     session: Session,
     capability?: SandboxCapabilityKind,
   ): readonly ScopedPermissionGrant[] {
+    // Fail closed when no live grant provider is mounted: persisted session
+    // logs cannot self-authorize without an authoritative revocation, witness,
+    // and confinement provider.
+    if (this.grantProviders.size === 0) return []
+
     const sessionCanonicalCwd = safeRealpathSync(session.header.cwd)
     const boundWorkspaceId = this.boundWorkspaceOf(session)
     const delegated = isDelegatedSubagentSession(session)
@@ -386,12 +391,21 @@ export class SandboxPolicyService extends Service {
       }
       return false
     }
+    const isWitnessedByProviders = (grant: ScopedPermissionGrant): boolean => {
+      for (const provider of this.grantProviders) {
+        if (provider.isGrantActive !== undefined && !provider.isGrantActive(grant)) {
+          return false
+        }
+      }
+      return true
+    }
 
     const candidates: ScopedPermissionGrant[] = []
     const seen = new Set<string>()
+    /* v8 ignore next -- scopedGrants projection is registered before Service.init resolves. */
     const logged = this.scopedGrants?.stateOf(session) ?? []
     for (const grant of logged) {
-      if (!seen.has(grant.grantId)) {
+      if (!seen.has(grant.grantId) && isWitnessedByProviders(grant)) {
         seen.add(grant.grantId)
         candidates.push(grant)
       }
@@ -406,7 +420,7 @@ export class SandboxPolicyService extends Service {
       if (targetWorkspaceId !== undefined) {
         for (const provider of this.grantProviders) {
           for (const grant of provider.listWorkspaceGrants(targetWorkspaceId)) {
-            if (!seen.has(grant.grantId)) {
+            if (!seen.has(grant.grantId) && isWitnessedByProviders(grant)) {
               seen.add(grant.grantId)
               candidates.push(grant)
             }

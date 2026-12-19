@@ -71,6 +71,12 @@ export function isDelegatedSubagentSession(session: Session): boolean {
 export interface ScopedGrantRuntimeProvider {
   listWorkspaceGrants(workspaceId: WorkspaceId): readonly ScopedPermissionGrant[]
   isRevoked(grantId: string): boolean
+  /**
+   * Authoritative witness check for a logged `permission/scoped-grants` entry.
+   * When implemented, a logged grant elevates privileges only while this
+   * returns `true` (committed, discoverable, unrevoked, and hydrated).
+   */
+  isGrantActive?(grant: ScopedPermissionGrant): boolean
   isConfinementSupported?(capability: SandboxCapabilityKind): boolean
 }
 

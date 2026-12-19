@@ -881,7 +881,7 @@ Source: [`packages/core/agent/src/types.ts:144`](../packages/core/agent/src/type
 'permission/preset': { preset: string }
 ```
 
-Source: [`packages/interaction/permission-presets/src/index.ts:118`](../packages/interaction/permission-presets/src/index.ts)
+Source: [`packages/interaction/permission-presets/src/index.ts:162`](../packages/interaction/permission-presets/src/index.ts)
 
 <a id="permissionscoped-grants--log-only"></a>
 
@@ -899,7 +899,7 @@ Source: [`packages/interaction/permission-presets/src/index.ts:118`](../packages
 }
 ```
 
-Source: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:84`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+Source: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 ### `plan/*`
 
@@ -7513,7 +7513,7 @@ Sources: [`packages/llm/llm/src/types.ts:161`](../packages/llm/llm/src/types.ts)
 
 SHA-256: `5c3426a9235b14c0735ef0d56ae91a69df7aa5aeb300c93cad4c09c93191aab9`
 
-Sources: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:84`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+Sources: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9044,7 +9044,7 @@ Sources: [`packages/interaction/user-approval/src/index.ts:40`](../packages/inte
 
 SHA-256: `8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad`
 
-Sources: [`packages/interaction/permission-presets/src/index.ts:118`](../packages/interaction/permission-presets/src/index.ts)
+Sources: [`packages/interaction/permission-presets/src/index.ts:162`](../packages/interaction/permission-presets/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|

@@ -65,7 +65,7 @@ kind: "package-reference"
 
 ### 定时范围授权
 
-`grantScopedPermission`、`revokeScopedPermission` 与 `listScopedPermissions` 管理按 `workspace` 或 `task` 范围签发的限时提权，仅允许受限的 `workspace-write` 模式（拒绝 `danger-full-access`），并按 `filesystem`／`command` 能力独立隔离。签发前会核验实时 `WorkspaceId` 注册、会话 cwd 与项目绑定归属，拒绝向委派子会话追加创建后授权，并在宿主文件系统或操作系统命令沙箱不可用时直接失败关闭（`SandboxUnavailableError`）。挂载 `ctx.storageDomain` 时，生效授权与持久撤销记录写入 `permission_scoped_grants` 域，使重启后在发送下一轮消息前即可查看并管理未过期的工作区与任务授权。对冷存储会话签发任务授权时，会通过 `ctx.sessionPersistence` 直接追加 `permission/scoped-grants` 事件，不激活 Agent 也不触发模型调用。已撤销、已过期或工作区被移除重加的授权绝不会在重载或恢复后静默复活。
+`grantScopedPermission`、`revokeScopedPermission` 与 `listScopedPermissions` 管理按 `workspace` 或 `task` 范围签发的限时提权，仅允许受限的 `workspace-write` 模式（拒绝 `danger-full-access`），并按 `filesystem`／`command` 能力独立隔离。签发前会核验实时 `WorkspaceId` 注册、会话 cwd 与项目绑定归属，拒绝向委派子会话追加创建后授权，并在宿主文件系统或操作系统命令沙箱不可用时直接失败关闭（`SandboxUnavailableError`）。当 `ctx.storageDomain` 挂载或热重载时，服务会响应式挂载并水合 `permission_scoped_grants` 域（`grants`、`revocations` 与 `staging` 表），在初始化、卸载或重载期间拒绝依据未见证持久化事件提权（`whenStorageReady()` 可等待水合完成）。所有签发与撤销写入均保证崩溃一致：工作区授权先持久化再发布到内存，实时任务授权在 `staging` 暂存并经由 `ctx.sessions.flush` 持久刷盘后才返回成功且在刷盘失败时回滚，冷任务授权在 `staging` 暂存直到 JSONL 追加／刷盘／关闭完成，撤销先写入 `revocations` 再清理索引行，使失败写入或进程异常中断绝不会留下不可发现的生效权限、丢失已确认授权或在恢复后静默复活。对冷存储会话签发任务授权时，会通过 `ctx.sessionPersistence` 直接追加 `permission/scoped-grants` 事件，不激活 Agent 也不触发模型调用。已撤销、已过期、未提交或工作区被移除重加的授权绝不会在重载或恢复后静默复活。
 
 -----
 

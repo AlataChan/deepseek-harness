@@ -883,7 +883,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'permission/preset': { preset: string }
 ```
 
-来源：[`packages/interaction/permission-presets/src/index.ts:118`](../packages/interaction/permission-presets/src/index.ts)
+来源：[`packages/interaction/permission-presets/src/index.ts:162`](../packages/interaction/permission-presets/src/index.ts)
 
 <a id="permissionscoped-grants--log-only"></a>
 
@@ -901,7 +901,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:84`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 ### `plan/*`
 
@@ -7515,7 +7515,7 @@ SHA-256: `693f4952fb5565da96c06bace8924b098ac2fbc915fde0ff8019701183abc057`
 
 SHA-256: `5c3426a9235b14c0735ef0d56ae91a69df7aa5aeb300c93cad4c09c93191aab9`
 
-来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:84`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -9046,7 +9046,7 @@ SHA-256: `11f70b595aa76897fc4e25a352bfa718c659f44b799e5aa14e84e5a38fe72912`
 
 SHA-256: `8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad`
 
-来源：[`packages/interaction/permission-presets/src/index.ts:118`](../packages/interaction/permission-presets/src/index.ts)
+来源：[`packages/interaction/permission-presets/src/index.ts:162`](../packages/interaction/permission-presets/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

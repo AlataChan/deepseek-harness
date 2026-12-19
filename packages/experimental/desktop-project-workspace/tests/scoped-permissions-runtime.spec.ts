@@ -11,9 +11,14 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
+import SessionStore, { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SystemPromptService from '@deepseek-ai/dsh-system-prompt'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -25,7 +30,6 @@ import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import { SandboxProvider, SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox'
 import LocalSandboxProvider from '@deepseek-ai/dsh-sandbox-local'
 import SandboxPolicyService, { type ScopedPermissionGrant } from '@deepseek-ai/dsh-sandbox-policy'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import * as ShellEnvService from '@deepseek-ai/dsh-shell-env'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -831,5 +835,398 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
     } finally {
       await rm(tmpBase, { recursive: true, force: true })
     }
+  })
+
+  it('enforces crash-consistent grant issuance/revocation across full Agent reopen, ToolFs writes, partial writes, retry, and delegation', async () => {
+    const wsA = join(tempRoot, 'agent-crash-a')
+    const wsB = join(tempRoot, 'agent-crash-b')
+    const dshHome = join(tempRoot, 'agent-crash-home')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+
+    const nowRef = { value: 1_700_000_000_000 }
+    const boot1 = await bootRuntime({ wsA, wsB, dshHome, nowRef, script: [] })
+    const parentId = SessionId('agent-crash-parent')
+    const parent1 = await boot1.ctx.agentLoop.create(
+      parentId,
+      { provider: 'mock', model: 'mock' },
+      { cwd: wsA },
+    )
+    await boot1.regA.attachSession(parent1.session.id)
+
+    // Unrelated valid workspace grant on wsB and valid command grant on parent1 stay intact across failed filesystem writes.
+    const priorWsBGrant = await boot1.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: boot1.regB.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+    await boot1.ctx.sessionPersistence.flush()
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // Boot 2: parentId is cold on disk. Inject JSONL flush AND close failures for filesystem task grant.
+    for (const stage of ['flush', 'close'] as const) {
+      const bootFail = await bootRuntime({ wsA, wsB, dshHome, nowRef, script: [] })
+      const origOpen = bootFail.ctx.sessionPersistence.open.bind(bootFail.ctx.sessionPersistence)
+      let tripped = false
+      bootFail.ctx.sessionPersistence.open = async (sid, access, opts) => {
+        const handle = await origOpen(sid, access, opts)
+        if (sid === parentId && access === 'write' && !tripped) {
+          const orig = handle[stage].bind(handle)
+          const patched = async (...args: unknown[]) => {
+            if (!tripped) {
+              tripped = true
+              if (stage === 'close') await (orig as (...a: unknown[]) => Promise<void>)(...args)
+              throw new Error(`agent cold ${stage} fail`)
+            }
+            return (orig as (...a: unknown[]) => Promise<void>)(...args)
+          }
+          Object.assign(handle, { [stage]: patched })
+        }
+        return handle
+      }
+      await expect(bootFail.ctx.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        workspaceId: bootFail.regA.id,
+        sessionId: parentId,
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        ttlMs: 300_000,
+      })).rejects.toThrow(`agent cold ${stage} fail`)
+      expect(bootFail.ctx.permissionPresets.listScopedPermissions({ workspaceId: bootFail.regA.id })).toEqual([])
+      expect(bootFail.ctx.permissionPresets.listScopedPermissions({ workspaceId: bootFail.regB.id }).map(g => g.grantId))
+        .toEqual([priorWsBGrant.grantId])
+      await bootFail.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(bootFail.ctx), 1)
+
+      // Full Agent reopen after failed flush/close MUST deny real ToolFs writes on disk!
+      const bootReopen = await bootRuntime({ wsA, wsB, dshHome, nowRef, script: [] })
+      const reopened = await bootReopen.ctx.agents.resume({
+        resumeSessionId: parentId,
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      try {
+        expect(bootReopen.ctx.sandboxPolicy.resolve({ session: reopened.agent.session, capability: 'filesystem' }).mode)
+          .toBe('read-only')
+        const deniedWrite = await bootReopen.ctx.tools.execute({
+          callId: ToolCallId(`denied-${stage}`),
+          name: 'write',
+          arguments: { file_path: join(wsA, `must-not-exist-${stage}.txt`), content: 'nope' },
+          agent: reopened.agent,
+          signal: new AbortController().signal,
+        })
+        expect(deniedWrite.isError).toBe(true)
+        await expect(readFile(join(wsA, `must-not-exist-${stage}.txt`), 'utf8')).rejects.toThrow()
+      } finally {
+        await reopened.dispose()
+      }
+      await bootReopen.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(bootReopen.ctx), 1)
+    }
+
+    // Boot 3: Retry cold task grant cleanly, reopen Agent, delegate child, verify real write succeeds for both,
+    // fail SQLite revocation (still discoverable), then retry revocation and verify both parent and child are denied on reopen!
+    const bootRetry = await bootRuntime({
+      wsA,
+      wsB,
+      dshHome,
+      nowRef,
+      script: [
+        toolCallResponse('call-del-ok', 'write', { file_path: join(wsA, 'delegated-ok.txt'), content: 'delegated ok' }),
+        textResponse('done'),
+      ],
+    })
+    const committedGrant = await bootRetry.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: bootRetry.regA.id,
+      sessionId: parentId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+    const reopenedParent = await bootRetry.ctx.agents.resume({
+      resumeSessionId: parentId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    let childId: SessionId
+    try {
+      const parentWriteOk = await bootRetry.ctx.tools.execute({
+        callId: ToolCallId('parent-retry-ok'),
+        name: 'write',
+        arguments: { file_path: join(wsA, 'parent-retry-ok.txt'), content: 'parent ok' },
+        agent: reopenedParent.agent,
+        signal: new AbortController().signal,
+      })
+      expect(parentWriteOk.isError, JSON.stringify(parentWriteOk.content)).toBe(false)
+      expect(await readFile(join(wsA, 'parent-retry-ok.txt'), 'utf8')).toBe('parent ok')
+
+      const childRun = await startInProcessRun({
+        label: 'delegated-after-retry',
+        prompt: [{ type: 'text', text: 'write delegated file' }],
+        parent: reopenedParent.agent,
+        signal: new AbortController().signal,
+        descriptor: snapshotSubagentDescriptor({
+          mode: 'one-shot',
+          provider: 'spawn',
+          label: 'delegated-after-retry',
+        }),
+      }, {})
+      try {
+        await childRun.result
+        expect(await readFile(join(wsA, 'delegated-ok.txt'), 'utf8')).toBe('delegated ok')
+        childId = (childRun.localAgent as Agent).session.id
+      } finally {
+        await childRun.dispose()
+      }
+    } finally {
+      await reopenedParent.dispose()
+    }
+
+    // Block SQLite revocations temporarily -> failed revoke leaves grant visible so user can retry cleanly!
+    const db = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      db.exec("CREATE TRIGGER test_block_rev BEFORE INSERT ON u_permission_scoped_grants_revocations BEGIN SELECT RAISE(ABORT, 'rev quota'); END")
+    } finally {
+      db.close()
+    }
+    await expect(bootRetry.ctx.permissionPresets.revokeScopedPermission(committedGrant.grantId)).rejects.toThrow(/rev quota/)
+    expect(bootRetry.ctx.permissionPresets.listScopedPermissions({ workspaceId: bootRetry.regA.id }).map(g => g.grantId))
+      .toEqual([committedGrant.grantId])
+
+    const dbUnblock = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      dbUnblock.exec('DROP TRIGGER test_block_rev')
+    } finally {
+      dbUnblock.close()
+    }
+    await bootRetry.ctx.permissionPresets.revokeScopedPermission(committedGrant.grantId)
+    await bootRetry.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(bootRetry.ctx), 1)
+
+    // Cold full Agent reopen of both parent and child after durable revocation denies disk writes for both!
+    const bootFinal = await bootRuntime({ wsA, wsB, dshHome, nowRef, script: [] })
+    const finalParent = await bootFinal.ctx.agents.resume({
+      resumeSessionId: parentId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const finalChild = await bootFinal.ctx.agents.resume({
+      resumeSessionId: childId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    try {
+      const denyP = await bootFinal.ctx.tools.execute({
+        callId: ToolCallId('final-deny-p'),
+        name: 'write',
+        arguments: { file_path: join(wsA, 'final-p.txt'), content: 'nope' },
+        agent: finalParent.agent,
+        signal: new AbortController().signal,
+      })
+      const denyC = await bootFinal.ctx.tools.execute({
+        callId: ToolCallId('final-deny-c'),
+        name: 'write',
+        arguments: { file_path: join(wsA, 'final-c.txt'), content: 'nope' },
+        agent: finalChild.agent,
+        signal: new AbortController().signal,
+      })
+      expect(denyP.isError).toBe(true)
+      expect(denyC.isError).toBe(true)
+      expect(bootFinal.ctx.permissionPresets.listScopedPermissions({ workspaceId: bootFinal.regB.id }).map(g => g.grantId))
+        .toEqual([priorWsBGrant.grantId])
+    } finally {
+      await finalParent.dispose()
+      await finalChild.dispose()
+    }
+  })
+
+  it('flushes live-task grants durably before acknowledgement so abrupt termination preserves both visibility and write authorization on reopen', async () => {
+    const wsA = join(tempRoot, 'abrupt-live-a')
+    const wsB = join(tempRoot, 'abrupt-live-b')
+    const dshHome = join(tempRoot, 'abrupt-live-home')
+    const crashedHomeCopy = join(tempRoot, 'abrupt-live-crash-copy')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+
+    const nowRef = { value: 1_700_000_000_000 }
+    const boot1 = await bootRuntime({ wsA, wsB, dshHome, nowRef, script: [] })
+    const liveId = SessionId('abrupt-live-task')
+    const liveAgent = await boot1.ctx.agentLoop.create(
+      liveId,
+      { provider: 'mock', model: 'mock' },
+      { cwd: wsA },
+    )
+    await boot1.regA.attachSession(liveAgent.session.id)
+
+    // Issue a LIVE task grant; do NOT call sessionPersistence.flush() or dispose boot1 first!
+    const liveGrant = await boot1.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: boot1.regA.id,
+      sessionId: liveId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+
+    // Immediately snapshot disk state BEFORE boot1 flushes on teardown — simulating SIGKILL
+    // right after RPC acknowledgement (Codex abrupt-interruption finding).
+    await cp(dshHome, crashedHomeCopy, { recursive: true })
+    // Release stale lock file in the copied crash directory (as OS releases flock on SIGKILL).
+    await rm(join(crashedHomeCopy, 'sessions'), { recursive: true, force: true })
+    await cp(join(dshHome, 'sessions'), join(crashedHomeCopy, 'sessions'), {
+      recursive: true,
+      filter: src => !src.endsWith('.lock'),
+    })
+
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // Boot a brand-new runtime from the exact pre-teardown crashed snapshot!
+    const bootRecovered = await bootRuntime({ wsA, wsB, dshHome: crashedHomeCopy, nowRef, script: [] })
+    expect(bootRecovered.ctx.permissionPresets.listScopedPermissions({ workspaceId: bootRecovered.regA.id }).map(g => g.grantId))
+      .toEqual([liveGrant.grantId])
+    const reopened = await bootRecovered.ctx.agents.resume({
+      resumeSessionId: liveId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    try {
+      expect(bootRecovered.ctx.sandboxPolicy.resolve({ session: reopened.agent.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+      const writeAfterCrash = await bootRecovered.ctx.tools.execute({
+        callId: ToolCallId('abrupt-live-write'),
+        name: 'write',
+        arguments: { file_path: join(wsA, 'restart_live.txt'), content: 'survived abrupt kill' },
+        agent: reopened.agent,
+        signal: new AbortController().signal,
+      })
+      expect(writeAfterCrash.isError, JSON.stringify(writeAfterCrash.content)).toBe(false)
+      expect(await readFile(join(wsA, 'restart_live.txt'), 'utf8')).toBe('survived abrupt kill')
+    } finally {
+      await reopened.dispose()
+    }
+  })
+
+  it('opens permission_scoped_grants under concurrent Cordis Loader startup, persists cold grants without sleep, and blocks revoked cold task grants', async () => {
+    const loaderHome = join(tempRoot, 'loader-home')
+    const loaderWs = join(tempRoot, 'loader-ws')
+    await mkdir(loaderHome, { recursive: true })
+    await mkdir(loaderWs, { recursive: true })
+
+    const bootLoader = async () => {
+      const ctx = new Context()
+      contexts.push(ctx)
+      ctx.provide('shell', { sandboxMode: 'read-only' } as never)
+      ctx.provide('fs', { sandboxMode: 'read-only' } as never)
+      ctx.provide('sandbox', {
+        confine: async (argv: readonly string[]) => ({
+          argv: [...argv],
+          enforcement: 'full' as const,
+          denialSignatures: [],
+          runnerFailureRules: [],
+        }),
+      } as never)
+      await ctx.plugin(Loader)
+      ctx.loader.builtins['dsh-sessions'] = SessionStore
+      ctx.loader.builtins['dsh-session-persistence'] = JsonlSessionPersistence
+      ctx.loader.builtins['dsh-projections'] = SessionProjectionRegistry
+      ctx.loader.builtins['dsh-system-prompt'] = SystemPromptService
+      ctx.loader.builtins['dsh-storage'] = Storage
+      ctx.loader.builtins['dsh-storage-sqlite'] = StorageSqlite
+      ctx.loader.builtins['dsh-storage-domain'] = StorageDomain
+      ctx.loader.builtins['dsh-workspace'] = WorkspaceRegistry
+      ctx.loader.builtins['dsh-approval'] = ApprovalService
+      ctx.loader.builtins['dsh-sandbox-policy'] = SandboxPolicyService
+      ctx.loader.builtins['dsh-permission'] = PermissionPresetService
+      ctx.loader.builtins['dsh-desktop-project-workspace'] = DesktopProjectWorkspaceProvider
+
+      await ctx.loader.root.update([
+        { id: 'sessions', name: 'cordis:dsh-sessions' },
+        { id: 'session-persistence', name: 'cordis:dsh-session-persistence', config: { root: join(loaderHome, 'sessions') } },
+        { id: 'projections', name: 'cordis:dsh-projections' },
+        { id: 'system-prompt', name: 'cordis:dsh-system-prompt' },
+        { id: 'storage', name: 'cordis:dsh-storage' },
+        { id: 'storage-sqlite', name: 'cordis:dsh-storage-sqlite', config: { path: join(loaderHome, 'storage.sqlite') } },
+        { id: 'storage-domain', name: 'cordis:dsh-storage-domain', config: { backend: 'sqlite', routes: {} } },
+        { id: 'workspace', name: 'cordis:dsh-workspace' },
+        { id: 'approval', name: 'cordis:dsh-approval', config: { policy: 'ask' } },
+        { id: 'sandbox-policy', name: 'cordis:dsh-sandbox-policy', config: { mode: 'read-only', workspaceRoot: loaderWs } },
+        {
+          id: 'permission',
+          name: 'cordis:dsh-permission',
+          config: {
+            presets: {
+              'read-only': { sandbox: 'read-only', approval: 'ask' },
+              'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+            },
+            defaultPreset: 'read-only',
+          },
+        },
+        {
+          id: 'desktop-project-workspace',
+          name: 'cordis:dsh-desktop-project-workspace',
+          config: { projectsRoot: join(loaderHome, 'projects') },
+        },
+      ])
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => { reject(new Error('Loader services failed to initialize')) }, 15_000)
+        ctx.inject(
+          ['workspaceRegistry', 'permissionPresets', 'storageDomain', 'desktopProjectWorkspace', 'sandboxPolicy', 'sessionPersistence'],
+          () => {
+            clearTimeout(timer)
+            resolve()
+          },
+        )
+      })
+      return ctx
+    }
+
+    const b1 = await bootLoader()
+    const ws = await b1.workspaceRegistry.create(loaderWs, 'Loader Project')
+    const coldSess = b1.sessions.prepare(SessionId('loader-cold-1'), { meta: { cwd: loaderWs } })
+    const handle = await b1.sessionPersistence.create(coldSess.header)
+    await handle.flush()
+    await handle.close()
+    await ws.attachSession(coldSess.id)
+
+    const wsGrant = await b1.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: ws.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 600_000,
+    })
+    const taskGrant = await b1.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      sessionId: coldSess.id,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 600_000,
+    })
+    await b1.desktopProjectWorkspace.revokeScopedPermission({ grantId: taskGrant.grantId })
+    expect(b1.storageDomain.get('permission_scoped_grants')).toBeDefined()
+    expect((await b1.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })).activeGrants.map(g => g.grantId))
+      .toEqual([wsGrant.grantId])
+
+    await b1.fiber.dispose()
+    contexts.splice(contexts.indexOf(b1), 1)
+
+    // Boot 2: call getOverview IMMEDIATELY without any sleep!
+    const b2 = await bootLoader()
+    const ov2 = await b2.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(b2.storageDomain.get('permission_scoped_grants')).toBeDefined()
+    expect(ov2.activeGrants.map(g => g.grantId)).toEqual([wsGrant.grantId])
+
+    const readHandle = await b2.sessionPersistence.open(coldSess.id, 'read')
+    const { events } = await readHandle.read(0)
+    await readHandle.close()
+    const resumed = b2.sessions.create(coldSess.id, { meta: { cwd: loaderWs }, seed: events })
+    expect(b2.sandboxPolicy.boundWorkspaceOf(resumed)).toBe(ws.id)
+    const unboundDir = join(tempRoot, 'loader-unregistered-ws')
+    await mkdir(unboundDir, { recursive: true })
+    const unboundSess = b2.sessions.create(SessionId('loader-unbound-1'), { meta: { cwd: unboundDir } })
+    expect(b2.sandboxPolicy.boundWorkspaceOf(unboundSess)).toBeUndefined()
+    expect(b2.sandboxPolicy.resolve({ session: resumed, capability: 'command' }).mode).toBe('read-only')
+    expect(b2.sandboxPolicy.resolve({ session: resumed, capability: 'filesystem' }).mode).toBe('workspace-write')
   })
 })

@@ -1496,4 +1496,61 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     expect(readdedOverview.activeGrants).toEqual([])
     expect(boot2.ctx.sandboxPolicy.resolve({ session: resumedAgent.session, capability: 'filesystem' }).mode).toBe('read-only')
   })
+
+  it('resolves all punctuated filenames and card titles end-to-end across localized zh and en mention serialization', async () => {
+    const { ctx } = await bootHost()
+    const folder = join(tempRoot, 'punct-assets-ws')
+    await mkdir(folder, { recursive: true })
+    const filenames = [
+      '项目计划（初稿）.md',
+      'report(v2).md',
+      'notes[1].md',
+      'data,2026.csv',
+      'Goal "Alpha" 1.md',
+      'read me.txt',
+      'quarter;brief.md',
+      '简报【春】.md',
+    ]
+    for (const filename of filenames) {
+      await writeFile(join(folder, filename), `Body of ${filename}\n`, 'utf8')
+    }
+    const ws = await ctx.workspaceRegistry.create(folder, 'Punctuation Assets')
+    const cardCreated = await ctx.desktopProjectWorkspace.createPlanCard({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      title: '里程碑（一）',
+    })
+
+    const { formatLocalizedMentionToken, canonicalizeMentionToken, parseProjectMentions } = await import('@deepseek-ai/dsh-experimental-project-workspace')
+    for (const locale of ['zh-CN', 'en-US'] as const) {
+      for (const filename of filenames) {
+        const inserted = formatLocalizedMentionToken('asset', filename, locale)
+        const expectedCanonical = canonicalizeMentionToken('asset', filename)
+        const parsed = parseProjectMentions(inserted)
+        expect(parsed).toHaveLength(1)
+        expect(parsed[0]?.target).toBe(filename)
+        expect(parsed[0]?.canonicalToken).toBe(expectedCanonical)
+
+        const resolved = await ctx.projectWorkspaces.resolveMentions({
+          workspaceId: ws.id,
+          text: locale === 'zh-CN' ? `请审阅${inserted}。` : `Please review (${inserted}), thanks.`,
+          audience: 'local-owner',
+        })
+        expect(resolved).toHaveLength(1)
+        expect(resolved[0]?.targetId).toBe(filename)
+        expect(resolved[0]?.canonicalToken).toBe(expectedCanonical)
+        expect(resolved[0]?.resolvedContent).toContain(`Body of ${filename}`)
+      }
+
+      const todoToken = formatLocalizedMentionToken('todo', cardCreated.card.title, locale)
+      const todoResolved = await ctx.projectWorkspaces.resolveMentions({
+        workspaceId: ws.id,
+        text: `Check ${todoToken}`,
+        audience: 'local-owner',
+      })
+      expect(todoResolved).toHaveLength(1)
+      expect(todoResolved[0]?.targetId).toBe(cardCreated.card.cardId)
+      expect(todoResolved[0]?.label).toBe('里程碑（一）')
+    }
+  })
 })

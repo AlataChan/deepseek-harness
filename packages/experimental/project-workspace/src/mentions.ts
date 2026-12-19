@@ -21,6 +21,14 @@ export const CANONICAL_MENTION_PREFIXES: Readonly<Record<ProjectMentionKind, str
   skill: '@skill',
 }
 
+/** Localized Chinese prefix token for each mention category. */
+export const LOCALIZED_MENTION_PREFIXES_ZH: Readonly<Record<ProjectMentionKind, string>> = {
+  asset: '@资产',
+  todo: '@待办',
+  expert: '@专家',
+  skill: '@技能',
+}
+
 /**
  * Localized Chinese and English input aliases mapped to each canonical mention
  * kind. All aliases normalize to the exact same canonical `@asset`, `@todo`,
@@ -67,6 +75,29 @@ export const PROJECT_MENTION_ALIASES: Readonly<Record<string, ProjectMentionKind
   技能: 'skill',
 }
 
+const NEEDS_MENTION_QUOTES_RE = /[\s"“”\\,，;；(（)）[\]【】]/
+
+/**
+ * Serialize one mention target so whitespace, quotes, backslashes, brackets,
+ * parentheses, commas, and semicolons round-trip losslessly across Client and
+ * Host parsers.
+ */
+function serializeMentionTarget(target: string): string {
+  const trimmed = target.trim()
+  if (!NEEDS_MENTION_QUOTES_RE.test(trimmed)) return trimmed
+  return `"${trimmed.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+}
+
+/** Unescape `\\` and `\"` inside an ASCII double-quoted mention target in one pass. */
+function unescapeAsciiQuotedTarget(raw: string): string {
+  return raw.replace(/\\(["\\])/g, '$1')
+}
+
+/** Unescape `\\` and `\”` inside a Chinese curly-quoted mention target in one pass. */
+function unescapeCurlyQuotedTarget(raw: string): string {
+  return raw.replace(/\\([”\\])/g, '$1')
+}
+
 /**
  * Resolve one localized or English mention alias to its canonical category.
  * @param alias - Raw alias after `@` (for example `asset`, `资产`, `todo`, `待办`).
@@ -84,13 +115,35 @@ export function resolveMentionAlias(alias: string): ProjectMentionKind | undefin
  * @returns Canonical token string (`@asset:<target>`, `@todo:<target>`, `@expert:<target>`, `@skill:<target>`).
  */
 export function canonicalizeMentionToken(kind: ProjectMentionKind, target: string): string {
-  const trimmed = target.trim()
-  const needsQuotes = /\s/.test(trimmed)
-  const serializedTarget = needsQuotes ? `"${trimmed.replaceAll('"', '\\"')}"` : trimmed
-  return `${CANONICAL_MENTION_PREFIXES[kind]}:${serializedTarget}`
+  return `${CANONICAL_MENTION_PREFIXES[kind]}:${serializeMentionTarget(target)}`
 }
 
-const MENTION_PATTERN = /(^|[\s,，;；(（[【])@([A-Za-z\u4e00-\u9fff]+)[:：](?:"((?:[^"\\]|\\.)*)"|“([^”]*)”|([^\s,，;；)）\]】]+))/g
+/**
+ * Build a localized mention token matching `locale` (`@资产:` / `@待办:` /
+ * `@专家:` / `@技能:` for Chinese locales, canonical ASCII prefixes otherwise)
+ * using the exact same quoting and escaping rules as {@link canonicalizeMentionToken}.
+ * @param kind - Canonical mention kind.
+ * @param target - Target identifier or path.
+ * @param locale - Active BCP-47 locale identifier.
+ * @returns Localized mention token ready to insert into a composer draft.
+ */
+export function formatLocalizedMentionToken(
+  kind: ProjectMentionKind,
+  target: string,
+  locale: string,
+): string {
+  const prefix = locale.toLowerCase().startsWith('zh')
+    ? LOCALIZED_MENTION_PREFIXES_ZH[kind]
+    : CANONICAL_MENTION_PREFIXES[kind]
+  return `${prefix}:${serializeMentionTarget(target)}`
+}
+
+const MENTION_PATTERN = new RegExp(
+  '(^|[\\s,，;；:：、。！？(（[【]|[\\u4e00-\\u9fff])'
+  + '@([A-Za-z\\u4e00-\\u9fff]+)[:：]'
+  + '(?:"((?:[^"\\\\]|\\\\.)*)"|“((?:[^”\\\\]|\\\\.)*)”|([^\\s,，;；)）\\]】]+))',
+  'g',
+)
 
 /**
  * Parse every recognized `@` mention (English or Chinese alias) from user text,
@@ -112,9 +165,9 @@ export function parseProjectMentions(text: string): readonly ParsedProjectMentio
     const quotedAscii = match[3]
     const quotedZh = match[4]
     const rawTarget = quotedAscii !== undefined
-      ? quotedAscii.replaceAll('\\"', '"')
+      ? unescapeAsciiQuotedTarget(quotedAscii)
       : quotedZh !== undefined
-        ? quotedZh
+        ? unescapeCurlyQuotedTarget(quotedZh)
         : (match[5] as string)
     const target = rawTarget.trim()
     if (target.length === 0) continue

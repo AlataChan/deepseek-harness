@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import {
   canonicalizeMentionToken,
+  formatLocalizedMentionToken,
   formatProjectMentionsContext,
   formatProjectSessionPrompt,
   parseProjectMentions,
@@ -199,5 +200,52 @@ describe('project-workspace seam', () => {
       },
     ])
     expect(projectMentionsProjectionDefinition.wire.view(parsedMentions)).toEqual(parsedMentions)
+  })
+
+  it('quotes, escapes, and round-trips filenames and card titles with CJK/ASCII punctuation, commas, brackets, quotes, and backslashes in both locales', () => {
+    const filenames = [
+      '项目计划（初稿）.md',
+      'report(v2).md',
+      'notes[1].md',
+      'data,2026.csv',
+      'Goal "Alpha" 1.md',
+      'read me.txt',
+      'quarter;brief.md',
+      '简报【春】.md',
+      '计划，2026；一.md',
+      '“引用”文件.md',
+      'dir\\sub\\a\\"b.md',
+    ]
+
+    for (const filename of filenames) {
+      for (const locale of ['en-US', 'zh-CN'] as const) {
+        const localized = formatLocalizedMentionToken('asset', filename, locale)
+        const canonical = canonicalizeMentionToken('asset', filename)
+        const parsedLocalized = parseProjectMentions(`请查看${localized}，并对比 (${canonical}).`)
+        expect(parsedLocalized).toHaveLength(1)
+        expect(parsedLocalized[0]?.target).toBe(filename)
+        expect(parsedLocalized[0]?.canonicalToken).toBe(canonical)
+
+        const reparsedCanonical = parseProjectMentions(canonical)
+        expect(reparsedCanonical).toHaveLength(1)
+        expect(reparsedCanonical[0]?.target).toBe(filename)
+        expect(reparsedCanonical[0]?.canonicalToken).toBe(canonical)
+      }
+    }
+
+    // Card titles with Chinese parentheses and embedded quotes round-trip symmetrically.
+    expect(canonicalizeMentionToken('todo', '里程碑（一）')).toBe('@todo:"里程碑（一）"')
+    expect(parseProjectMentions(canonicalizeMentionToken('todo', '里程碑（一）'))[0]?.target).toBe('里程碑（一）')
+    expect(formatLocalizedMentionToken('todo', 'Goal "Alpha" 1', 'en')).toBe('@todo:"Goal \\"Alpha\\" 1"')
+    expect(parseProjectMentions(formatLocalizedMentionToken('todo', 'Goal "Alpha" 1', 'en'))[0]?.target).toBe('Goal "Alpha" 1')
+
+    // Curly quotes with escaped closing quote/backslash and email addresses stay accurate.
+    expect(parseProjectMentions('@资产:“a\\\\b\\”c”')[0]?.target).toBe('a\\b”c')
+    expect(parseProjectMentions('Contact user@asset:topics.md for help')).toEqual([])
+
+    // Plain ASCII identifiers remain unquoted and stable.
+    expect(canonicalizeMentionToken('asset', 'topics.md')).toBe('@asset:topics.md')
+    expect(formatLocalizedMentionToken('asset', 'topics.md', 'zh-CN')).toBe('@资产:topics.md')
+    expect(formatLocalizedMentionToken('todo', 'card-1', 'zh-CN')).toBe('@待办:card-1')
   })
 })

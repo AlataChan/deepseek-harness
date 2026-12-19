@@ -32,8 +32,10 @@ export type * from './types.ts'
 export { ProjectActivityId, ProjectPlanCardId } from './ids.ts'
 export {
   CANONICAL_MENTION_PREFIXES,
+  LOCALIZED_MENTION_PREFIXES_ZH,
   PROJECT_MENTION_ALIASES,
   canonicalizeMentionToken,
+  formatLocalizedMentionToken,
   formatProjectMentionsContext,
   formatProjectSessionPrompt,
   parseProjectMentions,

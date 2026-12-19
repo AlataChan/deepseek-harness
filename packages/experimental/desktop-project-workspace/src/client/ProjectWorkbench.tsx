@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-project-workspace/client/ProjectWorkbench
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -15,6 +15,11 @@ import type {
   ProjectPlanStatus,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import type { ProjectWorkspaceOverview } from '../remote-types.ts'
+import {
+  filterActiveVisibleGrants,
+  formatGrantExpiryLabel,
+  useGrantClock,
+} from './grant-expiry.ts'
 import { PersistentComposer, formatLocalizedMentionToken } from './PersistentComposer.tsx'
 import { RightConfigRail, type ConfigRailTab } from './RightConfigRail.tsx'
 import { ProjectWorkbenchRpcError, type ProjectWorkbenchOps } from './rpc-client.ts'
@@ -58,19 +63,6 @@ function formatGrantCapabilities(
   return capabilities
     .map(cap => (cap === 'filesystem' ? t('tasks.grantCapFs') : t('tasks.grantCapCmd')))
     .join(' / ')
-}
-
-function formatGrantExpiry(
-  expiresAt: number,
-  locale: string,
-  t: ProjectWorkbenchProps['t'],
-): string {
-  const time = new Date(expiresAt).toLocaleTimeString(
-    locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US',
-    { hour: '2-digit', minute: '2-digit', second: '2-digit' },
-  )
-  const minutes = String(Math.max(1, Math.ceil((expiresAt - Date.now()) / 60_000)))
-  return t('tasks.grantExpires', { time, minutes })
 }
 
 function priorityKey(priority: ProjectPlanPriority) {
@@ -119,6 +111,12 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
   const [audience, setAudience] = useState<'local-owner' | 'shared'>('local-owner')
   const [railOpen, setRailOpen] = useState(true)
   const [railTab, setRailTab] = useState<ConfigRailTab>('instructions')
+  const [composerGrantsOpen, setComposerGrantsOpen] = useState(false)
+  const emptyGrants = useMemo(() => [] as const, [])
+  const grantClockNow = useGrantClock(
+    overview?.activeGrants ?? emptyGrants,
+    activeView === 'tasks' || composerGrantsOpen,
+  )
 
   // Persistent composer state stays mounted across all four views AND is
   // strictly partitioned by WorkspaceId so workspace switches never leak drafts
@@ -169,6 +167,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     setSelectedLibraryToAdd('')
     setGrantScope('workspace')
     setGrantSessionId('')
+    setComposerGrantsOpen(false)
     setErrorBanner(null)
     setRevisionConflict(false)
   }, [])
@@ -1079,12 +1078,12 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                         </div>
 
                         {(() => {
-                          const visibleGrants = audience === 'shared'
-                            ? overview.activeGrants.filter(
-                              grant => grant.scope === 'workspace'
-                                || (grant.sessionId !== undefined && visibleSessions.some(s => s.sessionId === grant.sessionId)),
-                            )
-                            : overview.activeGrants
+                          const visibleSessionIds = new Set(visibleSessions.map(session => session.sessionId))
+                          const visibleGrants = filterActiveVisibleGrants(overview.activeGrants, {
+                            now: grantClockNow,
+                            audience,
+                            visibleSessionIds,
+                          })
                           return visibleGrants.length === 0 ? (
                             <div className={css.muted}>{t('tasks.grantsEmpty')}</div>
                           ) : (
@@ -1111,7 +1110,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                         {formatGrantCapabilities(grant.capabilities, t)}
                                       </span>
                                       <span className={css.muted}>
-                                        {formatGrantExpiry(grant.expiresAt, locale, t)}
+                                        {formatGrantExpiryLabel(grant.expiresAt, grantClockNow, locale, t)}
                                       </span>
                                     </div>
                                     <button
@@ -1265,6 +1264,9 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
               audience={audience}
               locale={locale}
               t={t}
+              now={grantClockNow}
+              grantsOpen={composerGrantsOpen}
+              onGrantsOpenChange={setComposerGrantsOpen}
               draft={currentComposer.draft}
               isPrivate={currentComposer.isPrivate}
               targetSessionId={currentComposer.targetSessionId}

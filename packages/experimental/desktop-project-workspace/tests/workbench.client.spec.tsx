@@ -26,7 +26,12 @@ import { createSlotRenderer } from '@deepseek-ai/dsh-client-ui-renderer/src/clie
 import type { PropsRenderSlots, ScopedStandardSourceBinding, SlotScopeAdapter } from '@deepseek-ai/dsh-client-ui-slots'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { ProjectActivityId, ProjectPlanCardId } from '@deepseek-ai/dsh-experimental-project-workspace/client'
+import {
+  ProjectActivityId,
+  ProjectPlanCardId,
+  canonicalizeMentionToken,
+  parseProjectMentions,
+} from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ProjectWorkspaceOverview } from '../src/remote-types.ts'
@@ -202,8 +207,8 @@ function makeOverview(workspaceId: string): ProjectWorkspaceOverview {
         mode: 'workspace-write',
         capabilities: ['filesystem'],
         workspaceId,
-        grantedAt: 1_700_000_000_000,
-        expiresAt: 1_700_000_900_000,
+        grantedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 900_000,
       },
     ],
   }
@@ -804,4 +809,59 @@ describe('Desktop Project Space Client UI (zh & en)', { timeout: 25_000 }, () =>
     expect(grantSessionSelect.value).toBe('sess-private-2')
     expect(sendButton.disabled).toBe(false)
   })
+
+  it.each(['zh', 'en'] as const)(
+    'inserts all eight punctuated asset filenames from Assets view cleanly into composer draft and canonical chips (%s)',
+    async (locale) => {
+      const filenames = [
+        '项目计划（初稿）.md',
+        'report(v2).md',
+        'notes[1].md',
+        'data,2026.csv',
+        'Goal "Alpha" 1.md',
+        'read me.txt',
+        'quarter;brief.md',
+        '简报【春】.md',
+      ]
+      const copy = locale === 'zh' ? zh : en
+      const wsPunct = brandString<WorkspaceId>('ws-punct')
+      const base = makeOverview(wsPunct)
+      const { slots } = await mountClientHarness({
+        locale,
+        workspaces: [makeWorkspaceView(wsPunct, 'Punct Project', '/tmp/punct-ws')],
+        ops: {
+          getOverview: vi.fn(async () => ({
+            ...base,
+            workspaceFiles: filenames.map(name => ({
+              relativePath: name,
+              name,
+              kind: 'file' as const,
+            })),
+          })),
+        },
+      })
+      render(slots.renderSlot('root', {}) as ReactElement)
+      await waitFor(() => { expect(screen.getByTestId('project-workbench')).toBeTruthy() })
+
+      fireEvent.click(screen.getByRole('tab', { name: copy['nav.assets'] }))
+      await waitFor(() => { expect(screen.getByTestId('project-view-assets')).toBeTruthy() })
+
+      const composer = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+      for (const filename of filenames) {
+        fireEvent.change(composer, { target: { value: '' } })
+        const labelNode = screen.getByText(filename)
+        const row = labelNode.parentElement as HTMLElement
+        fireEvent.click(within(row).getByRole('button', { name: copy['assets.fileMention'] }))
+
+        const expectedCanonical = canonicalizeMentionToken('asset', filename)
+        const hostParsed = parseProjectMentions(composer.value)
+        expect(hostParsed).toHaveLength(1)
+        expect(hostParsed[0]?.target).toBe(filename)
+        expect(hostParsed[0]?.canonicalToken).toBe(expectedCanonical)
+
+        const chips = screen.getByTestId('project-canonical-mentions')
+        expect(within(chips).getByText(expectedCanonical)).toBeTruthy()
+      }
+    },
+  )
 })

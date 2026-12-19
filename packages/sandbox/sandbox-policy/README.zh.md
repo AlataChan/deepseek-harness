@@ -69,7 +69,7 @@ kind: "package-reference"
 
 ### 解析优先级
 
-`resolve({ session, mode, capability })` 返回一份完整的逐调用策略：已批准的显式模式优先于生效中且未过期的定时授权（`permission/scoped-grants` 以及经 `capability`、`WorkspaceId`、规范工作区路径、撤销记录与沙箱可用性核验的实时工作区授权），后者优先于会话最后一条 `sandbox/mode` 事件，再优先于部署默认值。省略 `capability` 的调用（如常驻 PTY 终端）保持常驻策略。当定时授权将常驻模式放宽到 `workspace-write` 时，`resolve()` 会把其余所有已注册的实时工作区路径写入 `deniedWritableRoots`，使文件系统与操作系统沙箱即使在平台临时目录下也拒绝写入相邻或嵌套的已注册工作区；普通非项目的常驻 `workspace-write` 不设置 `deniedWritableRoots`。委派子会话只继承创建时记录的授权快照，绝不动态拾取之后新增的工作区授权。会话的不可变 `cwd` 提供工作区根目录；否则使用配置的回退值。执行环境中的绝对路径写法保持不变。执行限制的提供方在自己的文件系统上规范化根目录，因此远端 `symlink/..` 路径绝不会在 Harness 主机上解析。
+`resolve({ session, mode, capability })` 返回一份完整的逐调用策略：已批准的显式模式优先于生效中且未过期的定时授权（`permission/scoped-grants` 以及经 `capability`、`WorkspaceId`、规范工作区路径、撤销记录、权威提供方见证核验与沙箱可用性核验的实时工作区授权），后者优先于会话最后一条 `sandbox/mode` 事件，再优先于部署默认值。未挂载 `ScopedGrantRuntimeProvider` 时，日志中的 `permission/scoped-grants` 条目会失败关闭，绝不提升策略。省略 `capability` 的调用（如常驻 PTY 终端）保持常驻策略。当定时授权将常驻模式放宽到 `workspace-write` 时，`resolve()` 会把其余所有已注册的实时工作区路径写入 `deniedWritableRoots`，使文件系统与操作系统沙箱即使在平台临时目录下也拒绝写入相邻或嵌套的已注册工作区；普通非项目的常驻 `workspace-write` 不设置 `deniedWritableRoots`。委派子会话只继承创建时记录的授权快照，绝不动态拾取之后新增的工作区授权。会话的不可变 `cwd` 提供工作区根目录；否则使用配置的回退值。执行环境中的绝对路径写法保持不变。执行限制的提供方在自己的文件系统上规范化根目录，因此远端 `symlink/..` 路径绝不会在 Harness 主机上解析。
 
 ### 逐会话存储
 

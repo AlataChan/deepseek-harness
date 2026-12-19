@@ -1,13 +1,17 @@
 /** Expiring task and workspace grants through PermissionPresetService with fail-closed confinement checks. */
 
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox'
-import SandboxPolicyService, { type ScopedPermissionGrant } from '@deepseek-ai/dsh-sandbox-policy'
+import SandboxPolicyService, {
+  setScopedPermissionGrants,
+  type ScopedPermissionGrant,
+} from '@deepseek-ai/dsh-sandbox-policy'
 import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -29,6 +33,47 @@ function tempDir(prefix: string): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
   cleanups.push(() => { rmSync(dir, { recursive: true, force: true }) })
   return dir
+}
+
+async function bootSqlitePresetContext(
+  dshHome: string,
+  wsADir: string,
+  wsMap: Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>,
+  now: number,
+) {
+  const ctx = new Context()
+  await ctx.plugin(Storage)
+  await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+  await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
+  await ctx.plugin(SessionProjectionRegistry)
+  ctx.provide('shell', { sandboxMode: 'read-only' } as never)
+  ctx.provide('fs', { sandboxMode: 'read-only' } as never)
+  ctx.provide('sandbox', {
+    confine: async (argv: readonly string[]) => ({
+      argv: [...argv],
+      enforcement: 'full' as const,
+      denialSignatures: [],
+      runnerFailureRules: [],
+    }),
+  } as never)
+  ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+  ctx.provide('workspaceRegistry', {
+    get: (id: WorkspaceId) => wsMap.get(id),
+    list: () => [...wsMap.values()],
+  } as never)
+  await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+  ctx.sandboxPolicy.setClock(() => now)
+  await ctx.plugin(PermissionPresetService, {
+    presets: {
+      'read-only': { sandbox: 'read-only', approval: 'ask' },
+      'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+    },
+    defaultPreset: 'read-only',
+  })
+  cleanups.push(() => ctx.fiber.dispose())
+  return ctx
 }
 
 async function setup(options: {
@@ -706,5 +751,843 @@ describe('PermissionPresetService expiring scoped grants', () => {
       ttlMs: 10_000,
     })
     expect(malformedOk.sessionId).toBe(SessionId('cold-malformed-bound'))
+  })
+
+  it.each(['workspace', 'task', 'saved'] as const)(
+    'crash-consistent issuance: SQLite grants failure never elevates %s grants, preserves unrelated prior grants, and allows clean retry',
+    async (kind) => {
+      const dshHome = tempDir(`pp-issue-${kind}-`)
+      const wsADir = tempDir(`pp-issue-wsa-${kind}-`)
+      const wsBDir = tempDir(`pp-issue-wsb-${kind}-`)
+      const now = 600_000
+      const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+        [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [SessionId('cold-task-1')] }],
+        [wsId('ws-b'), { id: wsId('ws-b'), path: wsBDir, sessionIds: [] }],
+      ])
+
+      const boot = async () => {
+        const ctx = new Context()
+        await ctx.plugin(Storage)
+        await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+        await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+        await ctx.plugin(SessionStore)
+        await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
+        await ctx.plugin(SessionProjectionRegistry)
+        ctx.provide('shell', { sandboxMode: 'read-only' } as never)
+        ctx.provide('fs', { sandboxMode: 'read-only' } as never)
+        ctx.provide('sandbox', {
+          confine: async (argv: readonly string[]) => ({
+            argv: [...argv],
+            enforcement: 'full' as const,
+            denialSignatures: [],
+            runnerFailureRules: [],
+          }),
+        } as never)
+        ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+        ctx.provide('workspaceRegistry', {
+          get: (id: WorkspaceId) => wsMap.get(id),
+          list: () => [...wsMap.values()],
+        } as never)
+        await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+        ctx.sandboxPolicy.setClock(() => now)
+        await ctx.plugin(PermissionPresetService, {
+          presets: {
+            'read-only': { sandbox: 'read-only', approval: 'ask', name: 'Read-only' },
+            'workspace-write': { sandbox: 'workspace-write', approval: 'ask', name: 'Workspace write' },
+          },
+          defaultPreset: 'read-only',
+        })
+        cleanups.push(() => ctx.fiber.dispose())
+        return ctx
+      }
+
+      const ctx1 = await boot()
+      const id = SessionId('cold-task-1')
+      const session = ctx1.sessions.create(id, { meta: { cwd: wsADir } })
+      const f = await ctx1.sessionPersistence.create(session.header)
+      await f.flush()
+      await f.close()
+
+      // Establish an unrelated prior valid grant on ws-b so failed writes never clobber existing authority.
+      const priorUnrelated = await ctx1.permissionPresets.grantScopedPermission({
+        scope: 'workspace',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsId('ws-b'),
+        ttlMs: 60_000,
+      })
+
+      const active = kind === 'saved'
+        ? (await ctx1.fiber.dispose(), cleanups.pop(), await boot())
+        : ctx1
+
+      const db = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+      try {
+        db.exec("CREATE TRIGGER test_no_space BEFORE INSERT ON u_permission_scoped_grants_grants BEGIN SELECT RAISE(ABORT, 'simulated quota reached'); END")
+      } finally {
+        db.close()
+      }
+
+      const req = {
+        mode: 'workspace-write' as const,
+        workspaceId: wsId('ws-a'),
+        capabilities: ['filesystem'] as const,
+        ttlMs: 60_000,
+        ...kind === 'workspace' ? { scope: 'workspace' as const } : { scope: 'task' as const, sessionId: id },
+      }
+      await expect(active.permissionPresets.grantScopedPermission(req)).rejects.toThrow(/simulated quota reached/)
+
+      // Failed issue never elevates live state, never appends to cold session JSONL, and keeps unrelated prior grant intact.
+      expect(active.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+      expect(active.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-b') }).map(g => g.grantId)).toEqual([priorUnrelated.grantId])
+      if (kind !== 'saved') {
+        expect(active.sandboxPolicy.resolve({ session, capability: 'filesystem' }).mode).toBe('read-only')
+      }
+      const readHandle = await active.sessionPersistence.open(id, 'read')
+      const loggedGrants = (await readHandle.read(0)).events.filter(e => e.type === 'permission/scoped-grants' && e.data.grants.length > 0)
+      await readHandle.close()
+      expect(loggedGrants).toHaveLength(0)
+
+      // Cold restart: zero ws-a grants listed, reopened session stays read-only, unrelated ws-b grant intact.
+      await active.fiber.dispose()
+      cleanups.pop()
+      const again = await boot()
+      expect(again.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+      expect(again.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-b') }).map(g => g.grantId)).toEqual([priorUnrelated.grantId])
+      const replay = await again.sessionPersistence.open(id, 'read')
+      const restored = again.sessions.create(id, { meta: { cwd: wsADir }, seed: (await replay.read(0)).events })
+      await replay.close()
+      expect(again.sandboxPolicy.resolve({ session: restored, capability: 'filesystem' }).mode).toBe('read-only')
+
+      // Drop trigger and retry: grant commits cleanly and elevates as expected.
+      const dbDrop = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+      try {
+        dbDrop.exec('DROP TRIGGER test_no_space')
+      } finally {
+        dbDrop.close()
+      }
+      const retried = await again.permissionPresets.grantScopedPermission(req)
+      expect(again.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId)).toEqual([retried.grantId])
+      expect(again.sandboxPolicy.resolve({ session: restored, capability: 'filesystem' }).mode).toBe('workspace-write')
+    },
+  )
+
+  it('crash-consistent revocation: SQLite revocation failure keeps the grant visible and retryable instead of hiding an active grant', async () => {
+    const dshHome = tempDir('pp-revoke-crash-')
+    const wsADir = tempDir('pp-revoke-wsa-')
+    const now = 610_000
+    const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+      [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [SessionId('cold-rev-1')] }],
+    ])
+
+    const boot = () => bootSqlitePresetContext(dshHome, wsADir, wsMap, now)
+
+    const ctx1 = await boot()
+    const id = SessionId('cold-rev-1')
+    const s = ctx1.sessions.create(id, { meta: { cwd: wsADir } })
+    const h = await ctx1.sessionPersistence.create(s.header)
+    await h.flush()
+    await h.close()
+    await ctx1.fiber.dispose()
+    cleanups.pop()
+
+    const active = await boot()
+    const grant = await active.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: id,
+      ttlMs: 60_000,
+    })
+    const db = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      db.exec("CREATE TRIGGER test_no_rev BEFORE INSERT ON u_permission_scoped_grants_revocations BEGIN SELECT RAISE(ABORT, 'simulated quota reached'); END")
+    } finally {
+      db.close()
+    }
+
+    await expect(active.permissionPresets.revokeScopedPermission(grant.grantId)).rejects.toThrow(/simulated quota reached/)
+    // Because revocation failed before retiring the index, the grant stays visible and retryable now AND after restart.
+    expect(active.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId)).toEqual([grant.grantId])
+    await active.fiber.dispose()
+    cleanups.pop()
+
+    const again = await boot()
+    expect(again.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId)).toEqual([grant.grantId])
+
+    // Drop revocation trigger and install a delete trigger to verify durable revocation wins even if index delete fails.
+    const db2 = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      db2.exec('DROP TRIGGER test_no_rev')
+      db2.exec("CREATE TRIGGER test_no_del BEFORE DELETE ON u_permission_scoped_grants_grants BEGIN SELECT RAISE(ABORT, 'simulated delete err'); END")
+    } finally {
+      db2.close()
+    }
+    await again.permissionPresets.revokeScopedPermission(grant.grantId)
+    expect(again.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+    await again.fiber.dispose()
+    cleanups.pop()
+
+    // On restart, durable revocation still blocks the grant and logs cleanly if pruning fails, then prunes once trigger is dropped.
+    const third = await boot()
+    expect(third.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+    const replay = await third.sessionPersistence.open(id, 'read')
+    const restored = third.sessions.create(id, { meta: { cwd: wsADir }, seed: (await replay.read(0)).events })
+    await replay.close()
+    expect(third.sandboxPolicy.resolve({ session: restored, capability: 'filesystem' }).mode).toBe('read-only')
+    await third.fiber.dispose()
+    cleanups.pop()
+
+    const db3 = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      db3.exec('DROP TRIGGER test_no_del')
+    } finally {
+      db3.close()
+    }
+    const fourth = await boot()
+    expect(fourth.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+  })
+
+  it.each(['append', 'flush', 'close'] as const)(
+    'crash-consistent cold session write: %s failure never leaves a hidden active grant on resume, handles double failure, and allows retry',
+    async (stage) => {
+      const dshHome = tempDir(`pp-sess-${stage}-`)
+      const wsADir = tempDir(`pp-sess-wsa-${stage}-`)
+      const now = 620_000
+      const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+        [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [SessionId('cold-sess-1')] }],
+      ])
+
+      const boot = () => bootSqlitePresetContext(dshHome, wsADir, wsMap, now)
+
+      const ctx1 = await boot()
+      const id = SessionId('cold-sess-1')
+      const s = ctx1.sessions.create(id, { meta: { cwd: wsADir } })
+      const h = await ctx1.sessionPersistence.create(s.header)
+      await h.flush()
+      await h.close()
+      await ctx1.fiber.dispose()
+      cleanups.pop()
+
+      const active = await boot()
+      // Unrelated prior valid grant on the same cold session must survive failed follow-up writes.
+      const priorCommandGrant = await active.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['command'],
+        workspaceId: wsId('ws-a'),
+        sessionId: id,
+        ttlMs: 60_000,
+      })
+      const origOpen = active.sessionPersistence.open.bind(active.sessionPersistence)
+      let attempt = 0
+      let observedDuringPartialWindow = -1
+      active.sessionPersistence.open = async (sessionId, access, options) => {
+        const handle = await origOpen(sessionId, access, options)
+        if (sessionId === id && access === 'write' && attempt === 0) {
+          const original = handle[stage].bind(handle)
+          const origClose = handle.close.bind(handle)
+          const patched = async (...args: unknown[]) => {
+            if (attempt++) return (original as (...a: unknown[]) => Promise<void>)(...args)
+            // During the partial write window (after staging + grants.put, before commit),
+            // the staged filesystem grant must NOT appear in listScopedPermissions!
+            observedDuringPartialWindow = active.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).length
+            if (stage === 'close') await (original as (...a: unknown[]) => Promise<void>)(...args)
+            throw new Error(`synthetic session ${stage} failure`)
+          }
+          Object.assign(handle, { [stage]: patched })
+          if (stage === 'flush') {
+            handle.close = async () => {
+              await origClose()
+              throw new Error('secondary close failure')
+            }
+          }
+        }
+        return handle
+      }
+
+      await expect(active.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsId('ws-a'),
+        sessionId: id,
+        ttlMs: 60_000,
+      })).rejects.toThrow(`synthetic session ${stage} failure`)
+      expect(attempt).toBeGreaterThan(0)
+      // Only the unrelated priorCommandGrant was visible during the partial write window and after rejection.
+      expect(observedDuringPartialWindow).toBe(1)
+      expect(active.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+        .toEqual([priorCommandGrant.grantId])
+
+      await active.fiber.dispose()
+      cleanups.pop()
+
+      const again = await boot()
+      expect(again.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+        .toEqual([priorCommandGrant.grantId])
+      const readH = await again.sessionPersistence.open(id, 'read')
+      const seed = (await readH.read(0)).events
+      await readH.close()
+      const restored = again.sessions.create(id, { meta: { cwd: wsADir }, seed })
+      // Failed filesystem grant MUST stay read-only while unrelated priorCommandGrant remains active!
+      expect(again.sandboxPolicy.resolve({ session: restored, capability: 'filesystem' }).mode).toBe('read-only')
+      expect(again.sandboxPolicy.resolve({ session: restored, capability: 'command' }).mode).toBe('workspace-write')
+
+      // Retry succeeds cleanly on a cold restart!
+      await again.fiber.dispose()
+      cleanups.pop()
+      const retryBoot = await boot()
+      const retried = await retryBoot.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsId('ws-a'),
+        sessionId: id,
+        ttlMs: 60_000,
+      })
+      expect(retryBoot.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId).sort())
+        .toEqual([priorCommandGrant.grantId, retried.grantId].sort())
+    },
+  )
+
+  it('recovers crash-interrupted staged grants, handles staging commit/abort failures, supports historical v3 sessions, and reacts to storageDomain reload/detach/failure and provider disposal', async () => {
+    const dshHome = tempDir('pp-lifecycle-home-')
+    const wsADir = tempDir('pp-lifecycle-wsa-')
+    const now = 630_000
+    const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+      [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [SessionId('crash-sess'), SessionId('hist-v3-sess')] }],
+    ])
+
+    const boot = async (options: { readonly attachStorageAfter?: boolean } = {}) => {
+      const ctx = new Context()
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions'), compression: 'none' })
+      await ctx.plugin(SessionProjectionRegistry)
+      ctx.provide('shell', { sandboxMode: 'read-only' } as never)
+      ctx.provide('fs', { sandboxMode: 'read-only' } as never)
+      ctx.provide('sandbox', {
+        confine: async (argv: readonly string[]) => ({
+          argv: [...argv],
+          enforcement: 'full' as const,
+          denialSignatures: [],
+          runnerFailureRules: [],
+        }),
+      } as never)
+      ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+      ctx.provide('workspaceRegistry', {
+        get: (id: WorkspaceId) => wsMap.get(id),
+        list: () => [...wsMap.values()],
+      } as never)
+      await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+      ctx.sandboxPolicy.setClock(() => now)
+      let sdFiber: ReturnType<Context['plugin']> | undefined
+      if (!options.attachStorageAfter) {
+        await ctx.plugin(Storage)
+        await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+        sdFiber = await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+      }
+      const permFiber = await ctx.plugin(PermissionPresetService, {
+        presets: {
+          'read-only': { sandbox: 'read-only', approval: 'ask' },
+          'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+        },
+        defaultPreset: 'read-only',
+      })
+      cleanups.push(() => ctx.fiber.dispose())
+      return { ctx, sdFiber, permFiber }
+    }
+
+    // 1. Pre-storage mount: issue + revoke in memory before StorageDomain attaches, then attach StorageDomain reactively.
+    const late = await boot({ attachStorageAfter: true })
+    const preGrant = await late.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })
+    const preRevoked = await late.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })
+    await late.ctx.permissionPresets.revokeScopedPermission(preRevoked.grantId)
+    await late.ctx.plugin(Storage)
+    await late.ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+    const lateSd = await late.ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+    await late.ctx.permissionPresets.whenStorageReady()
+    expect(late.ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+      .toEqual([preGrant.grantId])
+
+    // Detach StorageDomain -> fails closed on reads, refuses unwitnessed logged grants, rejects writes while detached.
+    const crashSessId = SessionId('crash-sess')
+    const baseSess = late.ctx.sessions.create(crashSessId, { meta: { cwd: wsADir } })
+    const ch = await late.ctx.sessionPersistence.create(baseSess.header)
+    await ch.flush()
+    await ch.close()
+    const detachedLoggedGrant = await late.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: crashSessId,
+      ttlMs: 60_000,
+    })
+    await lateSd.dispose()
+    expect(late.ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+    expect(late.ctx.sandboxPolicy.resolve({ session: baseSess, capability: 'filesystem' }).mode).toBe('read-only')
+    await expect(late.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })).rejects.toThrow(/storageDomain is detached/)
+
+    // 3. Reload StorageDomain -> reopens permission_scoped_grants cleanly and succeeds without DomainError('closed').
+    await late.ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+    await late.ctx.permissionPresets.whenStorageReady()
+    expect(late.ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId).sort())
+      .toEqual([detachedLoggedGrant.grantId, preGrant.grantId].sort())
+    await late.ctx.permissionPresets.revokeScopedPermission(detachedLoggedGrant.grantId)
+    expect(late.ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+      .toEqual([preGrant.grantId])
+    const postReloadGrant = await late.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })
+    expect(late.ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId).sort())
+      .toEqual([preGrant.grantId, postReloadGrant.grantId].sort())
+
+    // 4. Historical v3 session format compatibility: create genuine session.v3.jsonl under wsADir's project directory.
+    const sessionsRoot = join(dshHome, 'sessions')
+    const projectDirName = readdirSync(sessionsRoot)[0] as string
+    const histId = SessionId('hist-v3-sess')
+    const histDir = join(sessionsRoot, projectDirName, histId)
+    mkdirSync(histDir, { recursive: true })
+    writeFileSync(
+      join(histDir, 'session.v3.jsonl'),
+      `${JSON.stringify({ type: 'session', version: 3, id: histId, cwd: wsADir, createdAt: now - 10_000, isSeeded: false, delegationDepth: 0 })}\n`,
+      'utf8',
+    )
+    const histGrant = await late.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      sessionId: histId,
+      ttlMs: 60_000,
+    })
+    const histRead = await late.ctx.sessionPersistence.open(histId, 'read')
+    const histSeed = (await histRead.read(0)).events
+    await histRead.close()
+    const histReopened = late.ctx.sessions.create(histId, { meta: { cwd: wsADir }, seed: histSeed })
+    expect(late.ctx.sandboxPolicy.resolve({ session: histReopened, capability: 'command' }).mode).toBe('workspace-write')
+    await late.ctx.permissionPresets.revokeScopedPermission(histGrant.grantId)
+    expect(late.ctx.sandboxPolicy.resolve({ session: histReopened, capability: 'command' }).mode).toBe('read-only')
+
+    // 5. Disposing PermissionPresetService after revocation keeps reopened session read-only (never fails open).
+    await late.permFiber.dispose()
+    expect(late.ctx.sandboxPolicy.resolve({ session: histReopened, capability: 'command' }).mode).toBe('read-only')
+    expect(late.ctx.sandboxPolicy.resolve({ session: histReopened, capability: 'filesystem' }).mode).toBe('read-only')
+    await late.ctx.fiber.dispose()
+    cleanups.pop()
+
+    // 6. Simulate crash in partial write window (staging commit delete fails + double-fail abort keeps staging row on disk!).
+    const dbCrash = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      dbCrash.exec("CREATE TRIGGER test_no_stage_del BEFORE DELETE ON u_permission_scoped_grants_staging BEGIN SELECT RAISE(ABORT, 'simulated stage delete err'); END")
+      dbCrash.exec("CREATE TRIGGER test_no_rev_double BEFORE INSERT ON u_permission_scoped_grants_revocations BEGIN SELECT RAISE(ABORT, 'simulated double fail rev'); END")
+    } finally {
+      dbCrash.close()
+    }
+    const crashBoot = await boot()
+    await expect(crashBoot.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: crashSessId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/simulated stage delete err/)
+    // Staging row remained on disk after double failure; verify cold restart NEVER revives the staged grant!
+    await crashBoot.ctx.fiber.dispose()
+    cleanups.pop()
+
+    const dbRecover = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      dbRecover.exec('DROP TRIGGER test_no_stage_del')
+      dbRecover.exec('DROP TRIGGER test_no_rev_double')
+    } finally {
+      dbRecover.close()
+    }
+    const recoverBoot = await boot()
+    const crashH = await recoverBoot.ctx.sessionPersistence.open(crashSessId, 'read')
+    const crashSeed = (await crashH.read(0)).events
+    await crashH.close()
+    const crashResumed = recoverBoot.ctx.sessions.create(crashSessId, { meta: { cwd: wsADir }, seed: crashSeed })
+    // Even though crashSessId's JSONL had the uncommitted grant, recovery revoked it and preGrant/postReloadGrant remain intact!
+    expect(recoverBoot.ctx.permissionPresets.listScopedPermissions({ sessionId: crashSessId, workspaceId: wsId('ws-a') })
+      .every(g => g.scope === 'workspace')).toBe(true)
+    await recoverBoot.ctx.permissionPresets.revokeScopedPermission(preGrant.grantId)
+    await recoverBoot.ctx.permissionPresets.revokeScopedPermission(postReloadGrant.grantId)
+    expect(recoverBoot.ctx.sandboxPolicy.resolve({ session: crashResumed, capability: 'filesystem' }).mode).toBe('read-only')
+
+    // 7. Forged/uncommitted and tampered logged grant fields fail authoritative witness checks.
+    const validTask = await recoverBoot.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: crashSessId,
+      ttlMs: 60_000,
+    })
+    const tamperSess = recoverBoot.ctx.sessions.create(SessionId('tamper-sess'), { meta: { cwd: wsADir } })
+    setScopedPermissionGrants(tamperSess, [
+      { ...validTask, grantId: 'grant-forged-never-committed', sessionId: tamperSess.id },
+      { ...validTask, sessionId: tamperSess.id },
+      { ...validTask, sessionId: tamperSess.id, expiresAt: validTask.expiresAt + 10_000 },
+      { ...validTask, sessionId: tamperSess.id, capabilities: ['filesystem', 'command'] },
+    ])
+    expect(recoverBoot.ctx.sandboxPolicy.resolve({ session: tamperSess, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(recoverBoot.ctx.sandboxPolicy.resolve({ session: tamperSess, capability: 'command' }).mode).toBe('read-only')
+    await recoverBoot.ctx.fiber.dispose()
+    cleanups.pop()
+
+    // Pre-mount grant already revoked on disk is skipped during late StorageDomain hydration.
+    const ctxPreRevOverlap = await boot({ attachStorageAfter: true })
+    const overlapGrant = await ctxPreRevOverlap.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })
+    const dbPreRev = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      dbPreRev.prepare('INSERT OR REPLACE INTO u_permission_scoped_grants_revocations (key, value) VALUES (?, ?)')
+        .run(overlapGrant.grantId, JSON.stringify({ revokedAt: now }))
+    } finally {
+      dbPreRev.close()
+    }
+    await ctxPreRevOverlap.ctx.plugin(Storage)
+    await ctxPreRevOverlap.ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+    await ctxPreRevOverlap.ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+    await ctxPreRevOverlap.ctx.permissionPresets.whenStorageReady()
+    expect(ctxPreRevOverlap.ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+      .not.toContain(overlapGrant.grantId)
+    await ctxPreRevOverlap.ctx.fiber.dispose()
+    cleanups.pop()
+
+    // 8. Storage-free cold session failure (no storageDomain) + broken storageDomain open/hydrate fail closed.
+    const ctxMem = new Context()
+    await ctxMem.plugin(SessionStore)
+    await ctxMem.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions-mem'), compression: 'none' })
+    await ctxMem.plugin(SessionProjectionRegistry)
+    ctxMem.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctxMem.provide('fs', { sandboxMode: 'read-only' } as never)
+    ctxMem.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+    ctxMem.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => wsMap.get(id),
+      list: () => [...wsMap.values()],
+    } as never)
+    await ctxMem.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+    ctxMem.sandboxPolicy.setClock(() => now)
+    await ctxMem.plugin(PermissionPresetService, {
+      presets: { 'read-only': { sandbox: 'read-only', approval: 'ask' } },
+      defaultPreset: 'read-only',
+    })
+    cleanups.push(() => ctxMem.fiber.dispose())
+    const memSess = ctxMem.sessions.prepare(SessionId('mem-cold'), { meta: { cwd: wsADir } })
+    const mh = await ctxMem.sessionPersistence.create(memSess.header)
+    await mh.flush()
+    await mh.close()
+    const origMemOpen = ctxMem.sessionPersistence.open.bind(ctxMem.sessionPersistence)
+    let failMemFlush = true
+    ctxMem.sessionPersistence.open = async (sid, access, opts) => {
+      const h = await origMemOpen(sid, access, opts)
+      if (sid === memSess.id && access === 'write' && failMemFlush) {
+        h.flush = async () => { throw new Error('mem flush fail') }
+      }
+      return h
+    }
+    await expect(ctxMem.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: memSess.id,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/mem flush fail/)
+    // Storage-free cold grant succeeds once flush recovers, and a pre-mount non-Error open failure wraps cleanly.
+    failMemFlush = false
+    const memColdOk = await ctxMem.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: memSess.id,
+      ttlMs: 60_000,
+    })
+    expect(memColdOk.sessionId).toBe(memSess.id)
+    const mRead = await origMemOpen(memSess.id, 'read')
+    const mRestored = ctxMem.sessions.create(memSess.id, { meta: { cwd: wsADir }, seed: (await mRead.read(0)).events })
+    await mRead.close()
+    expect(ctxMem.sandboxPolicy.resolve({ session: mRestored, capability: 'filesystem' }).mode).toBe('workspace-write')
+    await ctxMem.permissionPresets.revokeScopedPermission(memColdOk.grantId)
+    expect(ctxMem.sandboxPolicy.resolve({ session: mRestored, capability: 'filesystem' }).mode).toBe('read-only')
+
+    // Broken storageDomain.open (including non-Error rejection) fails closed cleanly.
+    const ctxBroken = new Context()
+    await ctxBroken.plugin(SessionStore)
+    await ctxBroken.plugin(SessionProjectionRegistry)
+    ctxBroken.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctxBroken.provide('fs', { sandboxMode: 'read-only' } as never)
+    ctxBroken.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+    ctxBroken.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => wsMap.get(id),
+      list: () => [...wsMap.values()],
+    } as never)
+    ctxBroken.provide('storageDomain', {
+      // oxlint-disable-next-line typescript/prefer-promise-reject-errors
+      open: async () => Promise.reject('domain open string boom'),
+    } as never)
+    await ctxBroken.plugin(PermissionPresetService, {
+      presets: { 'read-only': { sandbox: 'read-only', approval: 'ask' } },
+      defaultPreset: 'read-only',
+    })
+    cleanups.push(() => ctxBroken.fiber.dispose())
+    await expect(ctxBroken.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })).rejects.toThrow(/domain open string boom/)
+
+    // Hydration failure (e.g. flushing pre-mount revocation fails) transitions to failed state and fails closed.
+    const ctxHydrateFail = new Context()
+    await ctxHydrateFail.plugin(SessionStore)
+    await ctxHydrateFail.plugin(SessionProjectionRegistry)
+    ctxHydrateFail.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctxHydrateFail.provide('fs', { sandboxMode: 'read-only' } as never)
+    ctxHydrateFail.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+    ctxHydrateFail.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => wsMap.get(id),
+      list: () => [...wsMap.values()],
+    } as never)
+    await ctxHydrateFail.plugin(PermissionPresetService, {
+      presets: { 'read-only': { sandbox: 'read-only', approval: 'ask' } },
+      defaultPreset: 'read-only',
+    })
+    cleanups.push(() => ctxHydrateFail.fiber.dispose())
+    await ctxHydrateFail.permissionPresets.revokeScopedPermission('pre-rev-fail')
+    ctxHydrateFail.provide('storageDomain', {
+      open: async () => ({
+        table: (name: string) => ({
+          keys: () => [],
+          entries: () => [],
+          put: async () => {
+            if (name === 'revocations') throw new Error('hydrate put boom')
+          },
+          delete: async () => false,
+        }),
+        close: async () => {},
+      }),
+    } as never)
+    await ctxHydrateFail.permissionPresets.whenStorageReady()
+    await expect(ctxHydrateFail.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })).rejects.toThrow(/hydrate put boom/)
+
+    // Stale open settling after fiber disposal closes its leaked domain cleanly without clobbering state.
+    const ctxRace = new Context()
+    await ctxRace.plugin(SessionStore)
+    await ctxRace.plugin(SessionProjectionRegistry)
+    ctxRace.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctxRace.provide('fs', { sandboxMode: 'read-only' } as never)
+    ctxRace.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+    let resolveSlowOpen: ((domain: unknown) => void) | undefined
+    let notifyOpenStarted: (() => void) | undefined
+    const openStarted = new Promise<void>((resolve) => { notifyOpenStarted = resolve })
+    let closedStale = false
+    const slowProvider = ctxRace.plugin((child) => {
+      child.provide('storageDomain', {
+        open: () => {
+          notifyOpenStarted?.()
+          return new Promise((resolve) => { resolveSlowOpen = resolve })
+        },
+      } as never)
+    })
+    await slowProvider
+    const racePermFiber = ctxRace.plugin(PermissionPresetService, {
+      presets: { 'read-only': { sandbox: 'read-only', approval: 'ask' } },
+      defaultPreset: 'read-only',
+    })
+    await openStarted
+    const disposeSlow = slowProvider.dispose()
+    resolveSlowOpen?.({
+      table: () => ({ keys: () => [], entries: () => [], put: async () => {}, delete: async () => false }),
+      close: async () => { closedStale = true },
+    })
+    await disposeSlow
+    await racePermFiber
+    expect(closedStale).toBe(true)
+    await ctxRace.fiber.dispose()
+  })
+
+  it('flushes live task grants durably before returning and rolls back cleanly on live session/flush or commit failures', async () => {
+    const dshHome = tempDir('pp-live-flush-')
+    const wsADir = tempDir('pp-live-flush-wsa-')
+    const now = 640_000
+    const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+      [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [SessionId('live-durable-1')] }],
+    ])
+
+    const boot = async () => {
+      const ctx = new Context()
+      await ctx.plugin(Storage)
+      await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+      await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions'), compression: 'none' })
+      await ctx.plugin(SessionProjectionRegistry)
+      ctx.provide('shell', { sandboxMode: 'read-only' } as never)
+      ctx.provide('fs', { sandboxMode: 'read-only' } as never)
+      ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+      ctx.provide('workspaceRegistry', {
+        get: (id: WorkspaceId) => wsMap.get(id),
+        list: () => [...wsMap.values()],
+      } as never)
+      await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+      ctx.sandboxPolicy.setClock(() => now)
+      await ctx.plugin(PermissionPresetService, {
+        presets: {
+          'read-only': { sandbox: 'read-only', approval: 'ask' },
+          'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+        },
+        defaultPreset: 'read-only',
+      })
+      cleanups.push(() => ctx.fiber.dispose())
+      return ctx
+    }
+
+    const ctx1 = await boot()
+    const id = SessionId('live-durable-1')
+    const liveSess = ctx1.sessions.create(id, { meta: { cwd: wsADir } })
+    // Attach a real active write handle seeded with the creation-time pinned events (as AgentLoop does).
+    const liveWriteHandle = await ctx1.sessionPersistence.create(liveSess.header)
+    await liveWriteHandle.append(liveSess.snapshotEvents())
+    await liveWriteHandle.flush()
+
+    // 1. Live session/flush failure observes staged denial mid-flight and rolls back live session & SQLite without elevating!
+    let failFlush = true
+    let modeDuringStagedFlush: string | undefined
+    const offFailFlush = ctx1.on('session/flush', (s) => {
+      if (s.id === id && failFlush) {
+        modeDuringStagedFlush = ctx1.sandboxPolicy.resolve({ session: liveSess, capability: 'filesystem' }).mode
+        return Promise.reject(new Error('live session flush disk full'))
+      }
+      return undefined
+    })
+    await expect(ctx1.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: id,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/live session flush disk full/)
+    expect(modeDuringStagedFlush).toBe('read-only')
+    expect(ctx1.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+    expect(ctx1.sandboxPolicy.resolve({ session: liveSess, capability: 'filesystem' }).mode).toBe('read-only')
+    failFlush = false
+    offFailFlush()
+
+    // Live session detached mid-flush skips live rollback append safely while still aborting durable grant.
+    const detachSess = ctx1.sessions.prepare(SessionId('live-detach-mid-flush'), { meta: { cwd: wsADir } })
+    const detachLive = ctx1.sessions.enter(detachSess)
+    ctx1.sessions.announce(detachSess)
+    const offDetachFlush = ctx1.on('session/flush', (s) => {
+      if (s.id === detachSess.id) {
+        detachLive()
+        return Promise.reject(new Error('detached mid-flush'))
+      }
+      return undefined
+    })
+    await expect(ctx1.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: detachSess.id,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/detached mid-flush/)
+    offDetachFlush()
+
+    // 2. Live staging commit delete failure rolls back live session & SQLite without elevating!
+    const dbBlock = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      dbBlock.exec("CREATE TRIGGER test_live_stage_del BEFORE DELETE ON u_permission_scoped_grants_staging BEGIN SELECT RAISE(ABORT, 'live commit delete fail'); END")
+    } finally {
+      dbBlock.close()
+    }
+    await expect(ctx1.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: id,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/live commit delete fail/)
+    expect(ctx1.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+    expect(ctx1.sandboxPolicy.resolve({ session: liveSess, capability: 'filesystem' }).mode).toBe('read-only')
+
+    const dbUnblock = new DatabaseSync(join(dshHome, 'storage.sqlite'))
+    try {
+      dbUnblock.exec('DROP TRIGGER test_live_stage_del')
+    } finally {
+      dbUnblock.close()
+    }
+
+    // 3. Successful live grant MUST ALREADY be flushed to JSONL on disk BEFORE grantScopedPermission returns!
+    const liveGrant = await ctx1.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: id,
+      ttlMs: 60_000,
+    })
+    // Immediately read the JSONL artifact BEFORE closing/flushing liveWriteHandle (simulates abrupt SIGKILL!).
+    const immediateRead = await ctx1.sessionPersistence.open(id, 'read')
+    const immediateEvents = (await immediateRead.read(0)).events
+    await immediateRead.close()
+    const lastGrantEv = [...immediateEvents].reverse().find(e => e.type === 'permission/scoped-grants')
+    expect(lastGrantEv?.type === 'permission/scoped-grants' && lastGrantEv.data.grants.some(g => g.grantId === liveGrant.grantId)).toBe(true)
+
+    // Cold boot on the exact persisted state confirms both visibility and workspace-write authorization.
+    await liveWriteHandle.close()
+    await ctx1.fiber.dispose()
+    cleanups.pop()
+
+    const ctx2 = await boot()
+    expect(ctx2.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+      .toEqual([liveGrant.grantId])
+    const replayH = await ctx2.sessionPersistence.open(id, 'read')
+    const reopened = ctx2.sessions.create(id, { meta: { cwd: wsADir }, seed: (await replayH.read(0)).events })
+    await replayH.close()
+    expect(ctx2.sandboxPolicy.resolve({ session: reopened, capability: 'filesystem' }).mode).toBe('workspace-write')
   })
 })

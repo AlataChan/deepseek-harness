@@ -13,7 +13,17 @@ import type {
   ProjectMentionKind,
   ProjectProjectionAudience,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
+import {
+  PROJECT_MENTION_ALIASES,
+  formatLocalizedMentionToken as formatSharedLocalizedMentionToken,
+  parseProjectMentions,
+} from '@deepseek-ai/dsh-experimental-project-workspace/mentions'
 import type { ProjectWorkspaceOverview } from '../remote-types.ts'
+import {
+  filterActiveVisibleGrants,
+  formatGrantExpiryLabel,
+  useGrantClock,
+} from './grant-expiry.ts'
 import css from './ProjectWorkbench.module.css'
 
 /** One autocomplete suggestion item surfaced when typing `@` in the composer. */
@@ -29,6 +39,9 @@ export interface PersistentComposerProps {
   readonly audience: ProjectProjectionAudience
   readonly locale: string
   readonly t: TranslateNS<'desktop-project-workspace'>
+  readonly now?: number
+  readonly grantsOpen?: boolean
+  readonly onGrantsOpenChange?: (open: boolean) => void
   readonly draft: string
   readonly isPrivate: boolean
   readonly targetSessionId: string
@@ -49,23 +62,10 @@ export interface PersistentComposerProps {
   readonly onRevokeGrant: (grantId: string) => Promise<void>
 }
 
-const ZH_PREFIX: Record<ProjectMentionKind, string> = {
-  asset: '@资产:',
-  todo: '@待办:',
-  expert: '@专家:',
-  skill: '@技能:',
-}
-
-const EN_PREFIX: Record<ProjectMentionKind, string> = {
-  asset: '@asset:',
-  todo: '@todo:',
-  expert: '@expert:',
-  skill: '@skill:',
-}
-
 /**
  * Format an input mention token matching the active locale (Chinese or English).
- * Both aliases canonicalize to identical `@asset` / `@todo` / `@expert` / `@skill` tokens.
+ * Delegates directly to the shared Host/Client mention serializer so punctuation,
+ * brackets, commas, quotes, and backslashes round-trip identically everywhere.
  * @param kind - Canonical mention entity kind.
  * @param target - Entity identifier or path.
  * @param locale - Active BCP-47 locale identifier.
@@ -76,58 +76,15 @@ export function formatLocalizedMentionToken(
   target: string,
   locale: string,
 ): string {
-  const prefix = locale.toLowerCase().startsWith('zh') ? ZH_PREFIX[kind] : EN_PREFIX[kind]
-  const safeTarget = /\s/.test(target) ? `"${target}"` : target
-  return `${prefix}${safeTarget}`
+  return formatSharedLocalizedMentionToken(kind, target, locale)
 }
 
-/** Bilingual mention aliases mirrored from `PROJECT_MENTION_ALIASES` for client-pure live preview. */
-export const COMPOSER_MENTION_ALIASES: Readonly<Record<string, ProjectMentionKind>> = {
-  // @asset
-  asset: 'asset',
-  assets: 'asset',
-  file: 'asset',
-  files: 'asset',
-  doc: 'asset',
-  kb: 'asset',
-  资产: 'asset',
-  文件: 'asset',
-  资料: 'asset',
-  文档: 'asset',
-  知识: 'asset',
-  // @todo
-  todo: 'todo',
-  todos: 'todo',
-  task: 'todo',
-  tasks: 'todo',
-  plan: 'todo',
-  card: 'todo',
-  待办: 'todo',
-  任务: 'todo',
-  计划: 'todo',
-  卡片: 'todo',
-  // @expert
-  expert: 'expert',
-  experts: 'expert',
-  team: 'expert',
-  agent: 'expert',
-  member: 'expert',
-  专家: 'expert',
-  团队: 'expert',
-  常设团队: 'expert',
-  员工: 'expert',
-  助手: 'expert',
-  // @skill
-  skill: 'skill',
-  skills: 'skill',
-  技能: 'skill',
-}
-
-const DRAFT_MENTION_RE = /(^|[\s,，;；(（[【])@([A-Za-z\u4e00-\u9fff]+)[:：](?:"((?:[^"\\]|\\.)*)"|“([^”]*)”|([^\s,，;；)）\]】]+))/g
+/** Shared bilingual mention alias map sourced from `@deepseek-ai/dsh-experimental-project-workspace/mentions`. */
+export const COMPOSER_MENTION_ALIASES: Readonly<Record<string, ProjectMentionKind>> = PROJECT_MENTION_ALIASES
 
 /**
- * Parse every recognized bilingual `@` mention in a composer draft, supporting
- * all localized aliases as well as ASCII (`"..."`) and Chinese curly (`“...”`) quotes.
+ * Parse every recognized bilingual `@` mention in a composer draft through the
+ * single canonical mention parser shared with the Host service.
  * @param text - Raw composer draft text.
  * @returns Deduplicated canonical mentions in first-occurrence order.
  */
@@ -136,30 +93,11 @@ export function parseDraftMentions(text: string): ReadonlyArray<{
   readonly target: string
   readonly canonicalToken: string
 }> {
-  const results: Array<{ kind: ProjectMentionKind; target: string; canonicalToken: string }> = []
-  const seen = new Set<string>()
-  const matcher = new RegExp(DRAFT_MENTION_RE.source, 'g')
-  let match: RegExpExecArray | null
-  while ((match = matcher.exec(text)) !== null) {
-    const rawKind = (match[2] as string).trim().toLowerCase()
-    const kind = COMPOSER_MENTION_ALIASES[rawKind]
-    if (kind === undefined) continue
-    const quotedAscii = match[3]
-    const quotedZh = match[4]
-    const rawTarget = quotedAscii !== undefined
-      ? quotedAscii.replaceAll('\\"', '"')
-      : quotedZh !== undefined
-        ? quotedZh
-        : (match[5] as string)
-    const target = rawTarget.trim()
-    if (target.length === 0) continue
-    const serializedTarget = /\s/.test(target) ? `"${target.replaceAll('"', '\\"')}"` : target
-    const canonicalToken = `@${kind}:${serializedTarget}`
-    if (seen.has(canonicalToken)) continue
-    seen.add(canonicalToken)
-    results.push({ kind, target, canonicalToken })
-  }
-  return results
+  return parseProjectMentions(text).map(({ kind, target, canonicalToken }) => ({
+    kind,
+    target,
+    canonicalToken,
+  }))
 }
 
 function activeMentionQuery(draft: string): string | null {
@@ -178,6 +116,9 @@ export function PersistentComposer({
   audience,
   locale,
   t,
+  now: sharedNow,
+  grantsOpen: controlledGrantsOpen,
+  onGrantsOpenChange,
   draft,
   isPrivate,
   targetSessionId,
@@ -193,7 +134,15 @@ export function PersistentComposer({
   onRevokeGrant,
 }: PersistentComposerProps) {
   const [dismissedAt, setDismissedAt] = useState<string | null>(null)
-  const [grantsOpen, setGrantsOpen] = useState(false)
+  const [uncontrolledGrantsOpen, setUncontrolledGrantsOpen] = useState(false)
+  const grantsOpen = controlledGrantsOpen ?? uncontrolledGrantsOpen
+  const toggleGrantsOpen = () => {
+    const next = !grantsOpen
+    if (onGrantsOpenChange !== undefined) onGrantsOpenChange(next)
+    else setUncontrolledGrantsOpen(next)
+  }
+  const ownNow = useGrantClock(overview.activeGrants, grantsOpen, sharedNow === undefined)
+  const now = sharedNow ?? ownNow
   const [quickScope, setQuickScope] = useState<'workspace' | 'task'>('workspace')
   const [quickCapFs, setQuickCapFs] = useState(true)
   const [quickCapCmd, setQuickCapCmd] = useState(false)
@@ -312,24 +261,20 @@ export function PersistentComposer({
     })
   }
 
-  const visibleGrants = audience === 'shared'
-    ? overview.activeGrants.filter(
-      grant => grant.scope === 'workspace'
-        || (grant.sessionId !== undefined && visibleSessions.some(s => s.sessionId === grant.sessionId)),
-    )
-    : overview.activeGrants
+  const visibleSessionIds = useMemo(
+    () => new Set(visibleSessions.map(session => session.sessionId)),
+    [visibleSessions],
+  )
+  const visibleGrants = filterActiveVisibleGrants(overview.activeGrants, {
+    now,
+    audience,
+    visibleSessionIds,
+  })
 
   const formatGrantCaps = (caps: readonly ('filesystem' | 'command')[]): string =>
     caps.map(cap => (cap === 'filesystem' ? t('tasks.grantCapFs') : t('tasks.grantCapCmd'))).join(' / ')
 
-  const formatGrantExp = (expiresAt: number): string => {
-    const time = new Date(expiresAt).toLocaleTimeString(
-      locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US',
-      { hour: '2-digit', minute: '2-digit', second: '2-digit' },
-    )
-    const minutes = String(Math.max(1, Math.ceil((expiresAt - Date.now()) / 60_000)))
-    return t('tasks.grantExpires', { time, minutes })
-  }
+  const formatGrantExp = (expiresAt: number): string => formatGrantExpiryLabel(expiresAt, now, locale, t)
 
   return (
     <section className={css.composerDock} data-testid="project-persistent-composer">
@@ -516,7 +461,7 @@ export function PersistentComposer({
             type="button"
             className={css.btn}
             data-testid="composer-grants-toggle"
-            onClick={() => { setGrantsOpen(open => !open) }}
+            onClick={toggleGrantsOpen}
           >
             {t('composer.grantsToggle', { count: String(visibleGrants.length) })}
           </button>
