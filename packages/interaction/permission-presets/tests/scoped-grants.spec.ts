@@ -1082,7 +1082,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
       } as never)
       await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
       ctx.sandboxPolicy.setClock(() => now)
-      let sdFiber: ReturnType<Context['plugin']> | undefined
+      let sdFiber: Awaited<ReturnType<Context['plugin']>> | undefined
       if (!options.attachStorageAfter) {
         await ctx.plugin(Storage)
         await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
