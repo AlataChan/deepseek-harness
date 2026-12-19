@@ -137,6 +137,8 @@ export const en = {
   'composer.grantsToggle': 'Scoped Grants ({count})',
   'composer.openLatestSession': 'Open Session',
   'composer.dismissSuggestions': 'Close',
+  'composer.hiddenPrivateTarget': 'Private session hidden in Shared Preview',
+  'composer.privateMentionBlocked': 'This draft references a private card. Switch to a private task in Local view or remove the reference before sending.',
   'error.generic': 'Action failed: {message}',
 } as const
 
@@ -273,5 +275,7 @@ export const zh: Record<ProjectWorkspaceKey, string> = {
   'composer.grantsToggle': '定时权限 ({count})',
   'composer.openLatestSession': '打开会话',
   'composer.dismissSuggestions': '关闭',
+  'composer.hiddenPrivateTarget': '私密会话已在共享预览中隐藏',
+  'composer.privateMentionBlocked': '草稿包含私密卡片引用。请切回本地私密任务，或移除该引用后再发送。',
   'error.generic': '操作失败：{message}',
 }

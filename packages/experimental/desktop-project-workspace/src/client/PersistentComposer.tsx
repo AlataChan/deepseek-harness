@@ -9,33 +9,12 @@
 import { useMemo, useState, type KeyboardEvent } from 'react'
 import clsx from 'clsx'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
-import type { ProjectMentionKind } from '@deepseek-ai/dsh-experimental-project-workspace/client'
+import type {
+  ProjectMentionKind,
+  ProjectProjectionAudience,
+} from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import type { ProjectWorkspaceOverview } from '../remote-types.ts'
 import css from './ProjectWorkbench.module.css'
-
-const PREVIEW_ALIAS_TO_KIND: ReadonlyMap<string, ProjectMentionKind> = new Map([
-  ...(['asset', 'assets', 'file', 'files', 'doc', 'kb', '资产', '文件', '资料', '文档', '知识'] as const).map(k => [k, 'asset'] as const),
-  ...(['todo', 'todos', 'task', 'tasks', 'plan', 'card', '待办', '任务', '计划', '卡片'] as const).map(k => [k, 'todo'] as const),
-  ...(['expert', 'experts', 'team', 'agent', 'member', '专家', '团队', '常设团队', '员工', '助手'] as const).map(k => [k, 'expert'] as const),
-  ...(['skill', 'skills', '技能'] as const).map(k => [k, 'skill'] as const),
-])
-
-function extractCanonicalPreviewTokens(draft: string): readonly string[] {
-  const tokens: string[] = []
-  const seen = new Set<string>()
-  for (const hit of draft.matchAll(/(?:^|[\s,，;；(（[【])@([A-Za-z\u4e00-\u9fff]+)[:：](?:"((?:[^"\\]|\\.)+)"|“([^”]+)”|([^\s,，;；)）\]】]+))/g)) {
-    const kind = PREVIEW_ALIAS_TO_KIND.get((hit[1] ?? '').toLowerCase())
-    if (kind === undefined) continue
-    const raw = (hit[2]?.replaceAll('\\"', '"') ?? hit[3] ?? hit[4] ?? '').trim()
-    if (raw.length === 0) continue
-    const canonical = `@${kind}:${/\s/.test(raw) ? `"${raw.replaceAll('"', '\\"')}"` : raw}`
-    if (!seen.has(canonical)) {
-      seen.add(canonical)
-      tokens.push(canonical)
-    }
-  }
-  return tokens
-}
 
 /** One autocomplete suggestion item surfaced when typing `@` in the composer. */
 export interface MentionSuggestion {
@@ -47,6 +26,7 @@ export interface MentionSuggestion {
 /** Props accepted by {@link PersistentComposer}. */
 export interface PersistentComposerProps {
   readonly overview: ProjectWorkspaceOverview
+  readonly audience: ProjectProjectionAudience
   readonly locale: string
   readonly t: TranslateNS<'desktop-project-workspace'>
   readonly draft: string
@@ -101,6 +81,41 @@ export function formatLocalizedMentionToken(
   return `${prefix}${safeTarget}`
 }
 
+const MENTION_KIND_MAP: Record<string, ProjectMentionKind> = {
+  asset: 'asset',
+  资产: 'asset',
+  todo: 'todo',
+  待办: 'todo',
+  expert: 'expert',
+  专家: 'expert',
+  skill: 'skill',
+  技能: 'skill',
+}
+
+const DRAFT_MENTION_RE = new RegExp(
+  '(?:^|[\\s([{"\'「【（,，;；])@(asset|资产|todo|待办|expert|专家|skill|技能)[:：](?:"([^"\\r\\n]+)"|([^\\s,，;；)\\]}\'"」】）]+))',
+  'giu',
+)
+
+function parseDraftMentions(text: string): ReadonlyArray<{
+  readonly kind: ProjectMentionKind
+  readonly target: string
+  readonly canonicalToken: string
+}> {
+  const results: Array<{ kind: ProjectMentionKind; target: string; canonicalToken: string }> = []
+  const seen = new Set<string>()
+  for (const match of text.matchAll(DRAFT_MENTION_RE)) {
+    const rawKind = String(match[1]).toLowerCase()
+    const kind = MENTION_KIND_MAP[rawKind] as ProjectMentionKind
+    const target = String(match[2] ?? match[3]).trim()
+    const canonicalToken = `@${kind}:${target}`
+    if (seen.has(canonicalToken)) continue
+    seen.add(canonicalToken)
+    results.push({ kind, target, canonicalToken })
+  }
+  return results
+}
+
 function activeMentionQuery(draft: string): string | null {
   const match = /(?:^|\s)@([^\s]*)$/.exec(draft)
   return match?.[1] ?? null
@@ -114,6 +129,7 @@ function activeMentionQuery(draft: string): string | null {
  */
 export function PersistentComposer({
   overview,
+  audience,
   locale,
   t,
   draft,
@@ -137,15 +153,48 @@ export function PersistentComposer({
   const [quickCapCmd, setQuickCapCmd] = useState(false)
   const [quickTtlMin, setQuickTtlMin] = useState('15')
 
-  const selectedSession = overview.sessions.find(session => session.sessionId === targetSessionId)
-  const effectivePrivate = selectedSession !== undefined ? selectedSession.isPrivate : isPrivate
-  const parsedMentionTokens = useMemo(() => extractCanonicalPreviewTokens(draft), [draft])
+  const visibleSessions = audience === 'shared' ? overview.sharedSessions : overview.sessions
+  const hiddenPrivateTarget = audience === 'shared'
+    && targetSessionId.length > 0
+    && !visibleSessions.some(session => session.sessionId === targetSessionId)
+  const selectedSession = visibleSessions.find(session => session.sessionId === targetSessionId)
+  const effectivePrivate = audience === 'shared'
+    ? false
+    : (selectedSession !== undefined ? selectedSession.isPrivate : isPrivate)
+  const allowPrivateReferences = audience === 'local-owner' && effectivePrivate
+  const parsedMentions = useMemo(() => parseDraftMentions(draft), [draft])
+  const privateCardKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const card of overview.plan.cards) {
+      if (!card.isPrivate) continue
+      keys.add(card.cardId.toLowerCase())
+      keys.add(card.title.toLowerCase())
+    }
+    return keys
+  }, [overview.plan.cards])
+  const hasPrivateCardInDraft = useMemo(
+    () => parsedMentions.some(item => item.kind === 'todo' && privateCardKeys.has(item.target.toLowerCase())),
+    [parsedMentions, privateCardKeys],
+  )
+  const privateDraftBlocked = hasPrivateCardInDraft && !allowPrivateReferences
+  const parsedMentionTokens = useMemo(
+    () => parsedMentions
+      .filter(item => !(audience === 'shared' && item.kind === 'todo' && privateCardKeys.has(item.target.toLowerCase())))
+      .map(item => item.canonicalToken),
+    [audience, parsedMentions, privateCardKeys],
+  )
+  const sendDisabled = sending || draft.trim().length === 0 || hiddenPrivateTarget || privateDraftBlocked
+  const visibleLastSessionId = lastSessionId !== null
+    && (audience === 'local-owner' || visibleSessions.some(session => session.sessionId === lastSessionId))
+    ? lastSessionId
+    : null
   const query = activeMentionQuery(draft)
   const showSuggestions = query !== null && dismissedAt !== draft
 
   const suggestions = useMemo<readonly MentionSuggestion[]>(() => {
     if (query === null) return []
     const needle = query.toLowerCase()
+    const suggestionCards = allowPrivateReferences ? overview.plan.cards : overview.sharedPlan.cards
     const all: MentionSuggestion[] = [
       ...overview.workspaceFiles
         .filter(item => item.kind === 'file')
@@ -155,7 +204,7 @@ export function PersistentComposer({
         const match = overview.availableLibraries.find(lib => lib.id === id)
         return { kind: 'asset' as const, target: `kb:${id}`, label: match?.displayName ?? id }
       }),
-      ...overview.plan.cards.slice(0, 12).map(card => ({
+      ...suggestionCards.slice(0, 12).map(card => ({
         kind: 'todo' as const,
         target: card.cardId,
         label: card.title,
@@ -182,7 +231,7 @@ export function PersistentComposer({
           || item.target.toLowerCase().includes(needle)
       })
       .slice(0, 12)
-  }, [overview, query])
+  }, [allowPrivateReferences, overview, query])
 
   const applySuggestion = (item: MentionSuggestion) => {
     const token = formatLocalizedMentionToken(item.kind, item.target, locale)
@@ -197,7 +246,7 @@ export function PersistentComposer({
       setDismissedAt(draft)
       return
     }
-    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !sending && draft.trim().length > 0) {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !sendDisabled) {
       event.preventDefault()
       void onSubmit()
     }
@@ -208,12 +257,10 @@ export function PersistentComposer({
     if (quickCapFs) capabilities.push('filesystem')
     if (quickCapCmd) capabilities.push('command')
     const minutes = Number(quickTtlMin)
-    if (capabilities.length === 0 || !Number.isFinite(minutes) || minutes <= 0) return
-    const effectiveSessionId = quickScope === 'task' ? (targetSessionId || undefined) : undefined
-    if (quickScope === 'task' && effectiveSessionId === undefined) return
+    if (!Number.isFinite(minutes) || minutes <= 0) return
     await onQuickGrant({
       scope: quickScope,
-      ...effectiveSessionId === undefined ? {} : { sessionId: effectiveSessionId },
+      ...quickScope === 'task' ? { sessionId: targetSessionId } : {},
       capabilities,
       ttlMs: Math.round(minutes * 60_000),
     })
@@ -264,7 +311,7 @@ export function PersistentComposer({
             <button
               type="button"
               className={clsx(css.btn, css.btnPrimary)}
-              disabled={busy || (!quickCapFs && !quickCapCmd) || (quickScope === 'task' && targetSessionId.length === 0)}
+              disabled={busy || (!quickCapFs && !quickCapCmd) || (quickScope === 'task' && (targetSessionId.length === 0 || hiddenPrivateTarget))}
               data-testid="composer-grant-submit"
               onClick={() => { void handleComposerGrant() }}
             >
@@ -332,6 +379,12 @@ export function PersistentComposer({
         </div>
       )}
 
+      {privateDraftBlocked && (
+        <div className={css.noticeWarn} role="status" data-testid="composer-private-mention-notice">
+          <span>{t('composer.privateMentionBlocked')}</span>
+        </div>
+      )}
+
       {parsedMentionTokens.length > 0 && (
         <div className={css.row} aria-label={t('composer.mentionsLabel')} data-testid="project-canonical-mentions">
           <span className={css.muted}>{t('composer.mentionsLabel')}</span>
@@ -362,12 +415,15 @@ export function PersistentComposer({
           <select
             className={css.select}
             style={{ width: 'auto' }}
-            value={targetSessionId}
+            value={hiddenPrivateTarget ? '__hidden_private__' : targetSessionId}
             aria-label={t('composer.targetSession')}
             onChange={(event) => { onTargetSessionChange(event.target.value) }}
           >
             <option value="">{t('composer.newSession')}</option>
-            {overview.sessions.map(session => (
+            {hiddenPrivateTarget && (
+              <option value="__hidden_private__" disabled>{t('composer.hiddenPrivateTarget')}</option>
+            )}
+            {visibleSessions.map(session => (
               <option key={session.sessionId} value={session.sessionId}>
                 {session.title}
               </option>
@@ -377,7 +433,7 @@ export function PersistentComposer({
             <input
               type="checkbox"
               checked={effectivePrivate}
-              disabled={selectedSession !== undefined}
+              disabled={audience === 'shared' || selectedSession !== undefined}
               onChange={(event) => { onPrivateChange(event.target.checked) }}
             />
             <span>{t('composer.privateTask')}</span>
@@ -392,11 +448,11 @@ export function PersistentComposer({
           </button>
         </div>
         <div className={css.row}>
-          {lastSessionId !== null && (
+          {visibleLastSessionId !== null && (
             <button
               type="button"
               className={css.btn}
-              onClick={() => { onOpenSession(lastSessionId) }}
+              onClick={() => { onOpenSession(visibleLastSessionId) }}
             >
               {t('composer.openLatestSession')}
             </button>
@@ -404,7 +460,7 @@ export function PersistentComposer({
           <button
             type="button"
             className={clsx(css.btn, css.btnPrimary)}
-            disabled={sending || draft.trim().length === 0}
+            disabled={sendDisabled}
             data-testid="project-composer-send"
             onClick={() => { void onSubmit() }}
           >

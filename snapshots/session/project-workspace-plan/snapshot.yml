@@ -1,0 +1,11 @@
+version: 1
+scenario: project-workspace-plan
+profile: headless
+composition: project-workspace
+recording: authored
+permission: read-only
+header:
+  class: project-workspace
+  pin: true
+replay:
+  override: true

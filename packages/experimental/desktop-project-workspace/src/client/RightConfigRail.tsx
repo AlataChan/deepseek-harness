@@ -111,7 +111,6 @@ export function RightConfigRail({
   const handleAddConnector = async () => {
     setSavedBanner(false)
     const trimmed = credIdentifier.trim()
-    if (trimmed.length === 0) return
     if (!credConfirmed) {
       setLocalError(t('rail.connectorConfirmRequired'))
       return

@@ -1,0 +1,904 @@
+/**
+ * Focused behavioral and negative-path unit tests for the local Project
+ * Workspace SQLite store, opt-in `PROJECT_PLAN.md` exporter/reconciler, and
+ * model-facing `project_plan_query` / `project_plan_mutate` tools.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import {
+  ProjectPlanCardId,
+  ProjectWorkspaceError,
+  projectSessionBindingProjectionDefinition,
+  type ProjectPlanBoard,
+  type ProjectPlanCard,
+  type ProjectPlanPriority,
+  type ProjectPlanStatus,
+  type ProjectWorkspaceService,
+} from '@deepseek-ai/dsh-experimental-project-workspace'
+import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SystemPromptService from '@deepseek-ai/dsh-system-prompt'
+import ToolRegistry from '@deepseek-ai/dsh-tools'
+import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import {
+  assertSafeExportPath,
+  atomicWritePlanMarkdown,
+  digestPlanMarkdown,
+  filterSharedPlanCards,
+  parseProjectPlanMarkdown,
+  PROJECT_PLAN_FILENAME,
+  PROJECT_WORKSPACE_SCHEMA_VERSION,
+  ProjectWorkspaceSqliteStore,
+  registerProjectPlanTools,
+  renderProjectPlanMarkdown,
+  runProjectPlanExport,
+  type ResolvedWorkspaceMeta,
+} from '../src/index.ts'
+
+let tempRoot: string
+
+beforeEach(async () => {
+  tempRoot = await realpath(await mkdtemp(join(tmpdir(), 'dsh-proj-unit-')))
+})
+
+afterEach(async () => {
+  await rm(tempRoot, { recursive: true, force: true })
+})
+
+function makeMeta(workspaceId: string, workspacePath: string, title = 'Unit Project'): ResolvedWorkspaceMeta {
+  return {
+    workspaceId: WorkspaceId(workspaceId),
+    title,
+    workspacePath,
+  }
+}
+
+function makeCard(overrides: Partial<ProjectPlanCard> & { readonly cardId: ProjectPlanCardId }): ProjectPlanCard {
+  return {
+    workspaceId: WorkspaceId('ws-1'),
+    revision: 1,
+    title: 'Default Title',
+    description: '',
+    status: 'todo',
+    priority: 'medium',
+    position: 0,
+    assigneeKind: 'unassigned',
+    assigneeId: null,
+    assigneeLabel: null,
+    isPrivate: false,
+    createdAt: 100,
+    updatedAt: 100,
+    ...overrides,
+  }
+}
+
+describe('plan-export behavioral & negative paths', () => {
+  it('renders deterministic Markdown with tie-breaking, assignees, multiline blockquotes, and parses optional/malformed/duplicate lines', () => {
+    const wsId = WorkspaceId('ws-export')
+    const board: ProjectPlanBoard = {
+      workspaceId: wsId,
+      boardRevision: 4,
+      audience: 'shared',
+      planExportEnabled: true,
+      planExportDigest: null,
+      planExportRevision: 0,
+      cards: [
+        makeCard({
+          cardId: ProjectPlanCardId('card-b'),
+          workspaceId: wsId,
+          title: 'Second lexically',
+          position: 0,
+          createdAt: 100,
+          assigneeLabel: 'Alice',
+          description: 'Line 1\nLine 2',
+        }),
+        makeCard({
+          cardId: ProjectPlanCardId('card-a'),
+          workspaceId: wsId,
+          title: 'First lexically',
+          position: 0,
+          createdAt: 100,
+        }),
+        makeCard({
+          cardId: ProjectPlanCardId('card-earlier'),
+          workspaceId: wsId,
+          title: 'Earlier timestamp',
+          position: 0,
+          createdAt: 50,
+          status: 'todo',
+        }),
+        makeCard({
+          cardId: ProjectPlanCardId('card-done'),
+          workspaceId: wsId,
+          title: 'Done card',
+          status: 'done',
+          priority: 'high',
+        }),
+        makeCard({
+          cardId: ProjectPlanCardId('card-secret'),
+          workspaceId: wsId,
+          title: 'Secret card',
+          isPrivate: true,
+        }),
+      ],
+    }
+
+    expect(filterSharedPlanCards(board.cards).map(c => c.cardId)).not.toContain(ProjectPlanCardId('card-secret'))
+    const md = renderProjectPlanMarkdown('Demo\nTitle', board)
+    expect(md).toContain('# Demo Title — Project Plan')
+    expect(md).not.toContain('Secret card')
+    expect(md).toContain('  - Assignee: Alice')
+    expect(md).toContain('  > Line 1\n  > Line 2')
+    const idxEarlier = md.indexOf('card-earlier')
+    const idxA = md.indexOf('card-a')
+    const idxB = md.indexOf('card-b')
+    expect(idxEarlier).toBeLessThan(idxA)
+    expect(idxA).toBeLessThan(idxB)
+
+    // Parse card before any heading, card without priority tag, unchecked card in Done section, and trailing non-blockquote text.
+    const parsed = parseProjectPlanMarkdown([
+      '- [ ] No heading no priority <!-- dsh-card:card-orphan rev:1 -->',
+      '  - Assignee: Bob',
+      '  > Desc line',
+      'Plain paragraph flushes active card',
+      '## Done',
+      '- [ ] Reopened from done <!-- dsh-card:card-reopen rev:2 -->',
+      '- [x] [high] Completed task <!-- dsh-card:card-done rev:3 -->',
+    ].join('\n'))
+    expect(parsed).toEqual([
+      {
+        cardId: ProjectPlanCardId('card-orphan'),
+        baseRevision: 1,
+        title: 'No heading no priority',
+        status: 'todo',
+        description: 'Desc line',
+      },
+      {
+        cardId: ProjectPlanCardId('card-reopen'),
+        baseRevision: 2,
+        title: 'Reopened from done',
+        status: 'todo',
+        description: '',
+      },
+      {
+        cardId: ProjectPlanCardId('card-done'),
+        baseRevision: 3,
+        title: 'Completed task',
+        status: 'done',
+        priority: 'high',
+        description: '',
+      },
+    ])
+
+    // Duplicate cardId and malformed task bullet reject loudly.
+    expect(() => parseProjectPlanMarkdown([
+      '## Todo',
+      '- [ ] One <!-- dsh-card:dup-1 rev:1 -->',
+      '- [ ] Two <!-- dsh-card:dup-1 rev:1 -->',
+    ].join('\n'))).toThrow(ProjectWorkspaceError)
+    expect(() => parseProjectPlanMarkdown('- [ ] Missing marker')).toThrow(ProjectWorkspaceError)
+  })
+
+  it('rejects missing workspaces, non-file targets, symlinks, and non-ENOENT errors on export and atomic write', async () => {
+    await expect(assertSafeExportPath(join(tempRoot, 'does-not-exist'))).rejects.toMatchObject({
+      code: 'UNSAFE_EXPORT_PATH',
+    })
+
+    const wsDir = join(tempRoot, 'ws-dir')
+    await mkdir(wsDir, { recursive: true })
+
+    // Directory occupying PROJECT_PLAN.md is rejected by both assertSafeExportPath and atomicWritePlanMarkdown.
+    const planPath = join(wsDir, PROJECT_PLAN_FILENAME)
+    await mkdir(planPath)
+    await expect(assertSafeExportPath(wsDir)).rejects.toMatchObject({ code: 'UNSAFE_EXPORT_PATH' })
+    await expect(atomicWritePlanMarkdown(wsDir, planPath, '# hi\n')).rejects.toMatchObject({
+      code: 'UNSAFE_EXPORT_PATH',
+    })
+    await rm(planPath, { recursive: true, force: true })
+
+    // Symlink occupying PROJECT_PLAN.md is rejected by both.
+    const outside = join(tempRoot, 'outside.md')
+    await writeFile(outside, 'outside', 'utf8')
+    await symlink(outside, planPath)
+    await expect(assertSafeExportPath(wsDir)).rejects.toMatchObject({ code: 'UNSAFE_EXPORT_PATH' })
+    await expect(atomicWritePlanMarkdown(wsDir, planPath, '# hi\n')).rejects.toMatchObject({
+      code: 'UNSAFE_EXPORT_PATH',
+    })
+    await rm(planPath, { force: true })
+
+    // Non-ENOENT error (ENOTDIR) propagates cleanly and cleans up temp file.
+    const blockerFile = join(wsDir, 'not-a-dir')
+    await writeFile(blockerFile, 'x', 'utf8')
+    await expect(atomicWritePlanMarkdown(wsDir, join(blockerFile, 'PROJECT_PLAN.md'), '# hi\n')).rejects.toThrow()
+
+    // Non-ENOENT read error in assertSafeExportPath propagates cleanly.
+    await writeFile(planPath, 'unreadable', 'utf8')
+    await chmod(planPath, 0o000)
+    try {
+      await expect(assertSafeExportPath(wsDir)).rejects.toThrow()
+    } finally {
+      await chmod(planPath, 0o600)
+      await rm(planPath, { force: true })
+    }
+
+    // Disabled export rejects with EXPORT_DISABLED; overwrite replaces unmanaged file.
+    const board: ProjectPlanBoard = {
+      workspaceId: WorkspaceId('ws-1'),
+      boardRevision: 1,
+      audience: 'shared',
+      planExportEnabled: false,
+      planExportDigest: null,
+      planExportRevision: 0,
+      cards: [],
+    }
+    await expect(runProjectPlanExport({
+      workspacePath: wsDir,
+      title: 'Demo',
+      mode: 'safe',
+      readSharedBoard: () => board,
+      applyReconciledEdits: () => ({ updatedCardIds: [], boardRevision: 1 }),
+      recordExport: () => {},
+    })).rejects.toMatchObject({ code: 'EXPORT_DISABLED' })
+
+    await writeFile(planPath, 'unmanaged content\n', 'utf8')
+    const enabledBoard: ProjectPlanBoard = { ...board, planExportEnabled: true }
+    const detected = await runProjectPlanExport({
+      workspacePath: wsDir,
+      title: 'Demo',
+      mode: 'safe',
+      readSharedBoard: () => enabledBoard,
+      applyReconciledEdits: () => ({ updatedCardIds: [], boardRevision: 1 }),
+      recordExport: () => {},
+    })
+    expect(detected.status).toBe('external-edit-detected')
+    expect(detected.externalDigest).toBe(digestPlanMarkdown('unmanaged content\n'))
+
+    const overwritten = await runProjectPlanExport({
+      workspacePath: wsDir,
+      title: 'Demo',
+      mode: 'overwrite',
+      readSharedBoard: () => enabledBoard,
+      applyReconciledEdits: () => ({ updatedCardIds: [], boardRevision: 1 }),
+      recordExport: () => {},
+    })
+    expect(overwritten.status).toBe('exported')
+  })
+})
+
+describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
+  it('validates workspaceId, schema version, corrupted JSON rows, credentials, and optimistic revisions', async () => {
+    const projectsRoot = join(tempRoot, 'projects')
+    const wsPath = join(tempRoot, 'folder')
+    await mkdir(wsPath, { recursive: true })
+    // Exercise default Date.now clock constructor.
+    const defaultClockStore = new ProjectWorkspaceSqliteStore(projectsRoot)
+    try {
+      expect(() => defaultClockStore.databasePathFor(WorkspaceId('../escape'))).toThrow(ProjectWorkspaceError)
+      const meta = makeMeta('ws-store-1', wsPath)
+      const b0 = defaultClockStore.getBundle(meta)
+      expect(b0.revision).toBe(0)
+      expect(b0.updatedAt).toBeGreaterThan(0)
+
+      // Credential confirmation with and without label + invalid credential identifier.
+      const keyBinding = defaultClockStore.confirmCredentialBinding(meta, {
+        kind: 'key',
+        identifier: 'openai/default',
+      })
+      expect(keyBinding.label).toBeUndefined()
+      const refBinding = defaultClockStore.confirmCredentialBinding(meta, {
+        kind: 'ref',
+        identifier: 'GITHUB_TOKEN',
+        label: 'GitHub',
+      })
+      expect(refBinding.label).toBe('GitHub')
+      expect(() => defaultClockStore.confirmCredentialBinding(meta, {
+        kind: 'ref',
+        identifier: 'not valid ref!!',
+      })).toThrow(ProjectWorkspaceError)
+
+      // Bundle update: revision conflict, dedupe, inline confirmLocalUser (with/without label), standingTeamId trim/null.
+      expect(() => defaultClockStore.updateBundle(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: 99,
+        instructions: 'stale',
+      })).toThrow(ProjectWorkspaceError)
+
+      const b1 = defaultClockStore.updateBundle(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: 0,
+        knowledgeLibraryIds: ['lib-a', '  ', 'lib-a', 'lib-b'],
+        standingTeamId: '  team-1  ',
+        skillNames: ['s1', '', 's1'],
+        credentialRefs: [
+          { kind: 'ref', identifier: 'GITHUB_TOKEN' },
+          { kind: 'ref', identifier: 'GITHUB_TOKEN' },
+          { kind: 'key', identifier: 'anthropic/work', confirmLocalUser: true },
+          { kind: 'ref', identifier: 'SLACK_TOKEN', label: 'Slack', confirmLocalUser: true },
+        ],
+      })
+      expect(b1.knowledgeLibraryIds).toEqual(['lib-a', 'lib-b'])
+      expect(b1.standingTeamId).toBe('team-1')
+      expect(b1.credentialRefs).toHaveLength(3)
+      expect(b1.credentialRefs.find(c => c.identifier === 'GITHUB_TOKEN')?.label).toBe('GitHub')
+      expect(b1.credentialRefs.find(c => c.identifier === 'anthropic/work')?.label).toBeUndefined()
+
+      // Clear standingTeamId with blank string and verify unapproved credential fails.
+      const b2 = defaultClockStore.updateBundle(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: 1,
+        standingTeamId: '   ',
+      })
+      expect(b2.standingTeamId).toBeNull()
+      expect(() => defaultClockStore.updateBundle(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: 2,
+        credentialRefs: [{ kind: 'ref', identifier: 'UNCONFIRMED_VAR' }],
+      })).toThrow(ProjectWorkspaceError)
+    } finally {
+      defaultClockStore.close()
+    }
+
+    // Corrupt JSON fields on disk and confirm graceful fallback reads.
+    const dbPath = join(projectsRoot, 'ws-store-1.sqlite')
+    const rawDb = new DatabaseSync(dbPath)
+    rawDb.exec(`
+      UPDATE project_bundle
+      SET knowledge_library_ids_json = 'not-json',
+          skill_names_json = '{"not":"array"}',
+          credential_refs_json = '[null, {"kind":"bad"}, {"kind":"ref","identifier":"OK_REF","confirmedAt":123}]',
+          plan_export_cards_json = 'not-json'
+      WHERE workspace_id = 'ws-store-1';
+    `)
+    rawDb.close()
+
+    const reloadStore = new ProjectWorkspaceSqliteStore(projectsRoot, () => 2000)
+    try {
+      const meta = makeMeta('ws-store-1', wsPath)
+      const corrupted = reloadStore.getBundle(meta)
+      expect(corrupted.knowledgeLibraryIds).toEqual([])
+      expect(corrupted.skillNames).toEqual([])
+      expect(corrupted.credentialRefs).toEqual([{ kind: 'ref', identifier: 'OK_REF', confirmedAt: 123 }])
+    } finally {
+      reloadStore.close()
+    }
+
+    // Also test non-array credential_refs_json and invalid JSON credential_refs_json.
+    const rawDb2 = new DatabaseSync(dbPath)
+    rawDb2.exec('UPDATE project_bundle SET credential_refs_json = \'{"bad":1}\' WHERE workspace_id = \'ws-store-1\'')
+    rawDb2.close()
+    const reloadStore2 = new ProjectWorkspaceSqliteStore(projectsRoot, () => 2000)
+    expect(reloadStore2.getBundle(makeMeta('ws-store-1', wsPath)).credentialRefs).toEqual([])
+    reloadStore2.close()
+
+    const rawDb3 = new DatabaseSync(dbPath)
+    rawDb3.exec('UPDATE project_bundle SET credential_refs_json = \'{broken\' WHERE workspace_id = \'ws-store-1\'')
+    rawDb3.close()
+    const reloadStore3 = new ProjectWorkspaceSqliteStore(projectsRoot, () => 2000)
+    expect(reloadStore3.getBundle(makeMeta('ws-store-1', wsPath)).credentialRefs).toEqual([])
+    reloadStore3.close()
+
+    // Incompatible schema version rejects loudly and closes database handle.
+    const badSchemaDb = new DatabaseSync(join(projectsRoot, 'ws-future.sqlite'))
+    badSchemaDb.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION + 5}`)
+    badSchemaDb.close()
+    const schemaStore = new ProjectWorkspaceSqliteStore(projectsRoot, () => 3000)
+    try {
+      expect(() => schemaStore.getBundle(makeMeta('ws-future', wsPath))).toThrow(ProjectWorkspaceError)
+    } finally {
+      schemaStore.close()
+    }
+  })
+
+  it('covers card CRUD validation, move ordering, private delete/move, and every 3-way reconcile conflict branch', async () => {
+    const projectsRoot = join(tempRoot, 'projects-cards')
+    const wsPath = join(tempRoot, 'folder-cards')
+    await mkdir(wsPath, { recursive: true })
+    let now = 10_000
+    const store = new ProjectWorkspaceSqliteStore(projectsRoot, () => {
+      now += 1
+      return now
+    })
+    const meta = makeMeta('ws-cards', wsPath)
+
+    try {
+      // Create validation errors.
+      expect(() => store.createPlanCard(meta, { workspaceId: meta.workspaceId, expectedRevision: 0, title: '   ' })).toThrow(ProjectWorkspaceError)
+      expect(() => store.createPlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: 0,
+        title: 'Bad status',
+        status: 'bogus' as ProjectPlanStatus,
+      })).toThrow(ProjectWorkspaceError)
+      expect(() => store.createPlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: 0,
+        title: 'Bad priority',
+        priority: 'urgent' as ProjectPlanPriority,
+      })).toThrow(ProjectWorkspaceError)
+
+      const c1 = store.createPlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: 0,
+        title: 'Card 1',
+        assigneeKind: 'member',
+        assigneeId: 'u-1',
+        assigneeLabel: 'Alice',
+      })
+      const c2 = store.createPlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: c1.boardRevision,
+        title: 'Card 2',
+        status: 'in_progress',
+      })
+      const cPriv = store.createPlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        expectedRevision: c2.boardRevision,
+        title: 'Private Card',
+        isPrivate: true,
+      })
+
+      // Status-filtered queryPlan & default audience calls.
+      expect(store.queryPlan(meta).cards).toHaveLength(3)
+      expect(store.queryPlan(meta, 'local-owner', 'in_progress').cards.map(c => c.cardId)).toEqual([c2.card.cardId])
+      expect(store.listProjectSessions(meta)).toEqual([])
+      expect(store.listActivity(meta).length).toBeGreaterThan(0)
+
+      // Update validation errors + full optional fields.
+      expect(() => store.updatePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: ProjectPlanCardId('missing'),
+        expectedRevision: 1,
+        title: 'x',
+      })).toThrow(ProjectWorkspaceError)
+      expect(() => store.updatePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: 99,
+        title: 'x',
+      })).toThrow(ProjectWorkspaceError)
+      expect(() => store.updatePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: 1,
+        title: '   ',
+      })).toThrow(ProjectWorkspaceError)
+      expect(() => store.updatePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: 1,
+        status: 'bad' as ProjectPlanStatus,
+      })).toThrow(ProjectWorkspaceError)
+      expect(() => store.updatePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: 1,
+        priority: 'bad' as ProjectPlanPriority,
+      })).toThrow(ProjectWorkspaceError)
+
+      const u1 = store.updatePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: 1,
+        description: 'Updated desc',
+        assigneeId: 'u-2',
+        assigneeLabel: 'Bob',
+        linkedSessionId: null,
+      })
+      expect(u1.card.assigneeId).toBe('u-2')
+
+      // Move validation errors + explicit position with existing siblings + private card move.
+      expect(() => store.movePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: u1.boardRevision,
+        status: 'invalid' as ProjectPlanStatus,
+      })).toThrow(ProjectWorkspaceError)
+      expect(() => store.movePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: ProjectPlanCardId('missing'),
+        expectedRevision: u1.boardRevision,
+        status: 'in_progress',
+      })).toThrow(ProjectWorkspaceError)
+
+      const m1 = store.movePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: u1.boardRevision,
+        status: 'in_progress',
+        position: 0,
+      })
+      expect(m1.card.position).toBe(0)
+      const mPriv = store.movePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: cPriv.card.cardId,
+        expectedRevision: m1.boardRevision,
+        status: 'review',
+      })
+      expect(mPriv.card.status).toBe('review')
+
+      // Delete validation errors + private card delete.
+      expect(() => store.deletePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: cPriv.card.cardId,
+        expectedRevision: 999,
+      })).toThrow(ProjectWorkspaceError)
+      expect(() => store.deletePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: ProjectPlanCardId('missing'),
+        expectedRevision: mPriv.boardRevision,
+      })).toThrow(ProjectWorkspaceError)
+      const dPriv = store.deletePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: cPriv.card.cardId,
+        expectedRevision: mPriv.boardRevision,
+      })
+
+      // Reconcile without prior export baseline fails closed.
+      expect(() => store.reconcilePlanCardEdits(meta, [])).toThrow(ProjectWorkspaceError)
+
+      // Record export baseline for c1 and c2, then test every conflict reason & zero-change reconcile.
+      store.recordPlanExport(meta, 'sha256:base', dPriv.boardRevision, false, {
+        [c1.card.cardId]: {
+          revision: m1.card.revision,
+          title: m1.card.title,
+          description: m1.card.description,
+          status: m1.card.status,
+          priority: m1.card.priority,
+        },
+        [c2.card.cardId]: {
+          revision: c2.card.revision,
+          title: c2.card.title,
+          description: c2.card.description,
+          status: c2.card.status,
+          priority: c2.card.priority,
+        },
+      })
+
+      // Zero-change reconcile with omitted optional fields returns 0 updates cleanly.
+      const noop = store.reconcilePlanCardEdits(meta, [
+        { cardId: c1.card.cardId },
+        { cardId: c2.card.cardId },
+      ])
+      expect(noop.updatedCardIds).toEqual([])
+
+      // Unknown card, stale baseRevision, empty title, invalid status, invalid priority.
+      expect(() => store.reconcilePlanCardEdits(meta, [
+        { cardId: ProjectPlanCardId('unknown'), title: 'x' },
+        { cardId: c1.card.cardId, baseRevision: 999, title: 'x' },
+        { cardId: c2.card.cardId, title: '   ' },
+      ])).toThrow(/not-in-export-baseline.*stale-file-revision.*empty-title/)
+
+      expect(() => store.reconcilePlanCardEdits(meta, [
+        { cardId: c1.card.cardId, status: 'bad' as ProjectPlanStatus },
+        { cardId: c2.card.cardId, priority: 'bad' as ProjectPlanPriority },
+      ])).toThrow(/invalid-status.*invalid-priority/)
+
+      // Delete c2 in store and reclassify c1 private -> edits fail with deleted-in-store & reclassified-private!
+      const delC2 = store.deletePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c2.card.cardId,
+        expectedRevision: dPriv.boardRevision,
+      })
+      store.updatePlanCard(meta, {
+        workspaceId: meta.workspaceId,
+        cardId: c1.card.cardId,
+        expectedRevision: m1.card.revision,
+        isPrivate: true,
+      })
+      expect(() => store.reconcilePlanCardEdits(meta, [
+        { cardId: c2.card.cardId, title: 'Edited deleted card' },
+        { cardId: c1.card.cardId, title: 'Edited now-private card' },
+      ])).toThrow(/deleted-in-store.*reclassified-private/)
+
+      // Omitting already-deleted or already-private cards from file does NOT trigger removed-in-file.
+      const omitted = store.reconcilePlanCardEdits(meta, [])
+      expect(omitted.updatedCardIds).toEqual([])
+      expect(delC2.boardRevision).toBeGreaterThan(0)
+
+      // Exercise recordPlanExport default exportedCards parameter and reading back planExportDigest.
+      store.recordPlanExport(meta, 'sha256:empty', delC2.boardRevision, false)
+      expect(store.getBundle(meta).planExportDigest).toBe('sha256:empty')
+    } finally {
+      store.close()
+    }
+
+    // Corrupt baseline JSON with non-object / malformed / invalid syntax entries -> ignored cleanly.
+    const rawDb = new DatabaseSync(join(projectsRoot, 'ws-cards.sqlite'))
+    rawDb.exec(`
+      UPDATE project_bundle
+      SET plan_export_cards_json = '[]'
+      WHERE workspace_id = 'ws-cards';
+    `)
+    rawDb.close()
+    const store2 = new ProjectWorkspaceSqliteStore(projectsRoot, () => 20_000)
+    expect(store2.reconcilePlanCardEdits(meta, []).updatedCardIds).toEqual([])
+    store2.close()
+
+    const rawDb2 = new DatabaseSync(join(projectsRoot, 'ws-cards.sqlite'))
+    rawDb2.exec(`
+      UPDATE project_bundle
+      SET plan_export_cards_json = '{"bad1":null,"bad2":{"revision":"no"},"good":{"revision":1,"title":"ok","description":"","status":"todo","priority":"low"}}'
+      WHERE workspace_id = 'ws-cards';
+    `)
+    rawDb2.close()
+    const store3 = new ProjectWorkspaceSqliteStore(projectsRoot, () => 20_001)
+    expect(store3.reconcilePlanCardEdits(meta, []).updatedCardIds).toEqual([])
+    store3.close()
+
+    const rawDb3 = new DatabaseSync(join(projectsRoot, 'ws-cards.sqlite'))
+    rawDb3.exec('UPDATE project_bundle SET plan_export_cards_json = \'{broken\' WHERE workspace_id = \'ws-cards\'')
+    rawDb3.close()
+    const store4 = new ProjectWorkspaceSqliteStore(projectsRoot, () => 20_002)
+    expect(store4.reconcilePlanCardEdits(meta, []).updatedCardIds).toEqual([])
+    store4.close()
+  })
+})
+
+describe('registerProjectPlanTools behavioral & negative paths', () => {
+  it('handles missing tools service, session scope resolution branches, presenters, and every mutate action & guard', async () => {
+    const emptyCtx = new Context()
+    const stubService = {} as ProjectWorkspaceService
+    const noopDispose = registerProjectPlanTools(emptyCtx, stubService)
+    noopDispose()
+
+    const wsDir = join(tempRoot, 'tool-ws')
+    await mkdir(wsDir, { recursive: true })
+    const store = new ProjectWorkspaceSqliteStore(join(tempRoot, 'tool-projects'), () => 5000)
+    const wsId = WorkspaceId('ws-tools')
+    const meta = makeMeta(wsId, wsDir)
+
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SystemPromptService)
+    await ctx.plugin(ToolRegistry)
+
+    const fakeService: Pick<
+      ProjectWorkspaceService,
+      'queryPlan' | 'listProjectSessions' | 'createPlanCard' | 'updatePlanCard' | 'movePlanCard' | 'deletePlanCard'
+    > = {
+      queryPlan: async req => store.queryPlan(meta, req.audience ?? 'local-owner', req.status),
+      listProjectSessions: async req => store.listProjectSessions(meta, req.audience ?? 'local-owner'),
+      createPlanCard: async req => store.createPlanCard(meta, req),
+      updatePlanCard: async req => store.updatePlanCard(meta, req),
+      movePlanCard: async req => store.movePlanCard(meta, req),
+      deletePlanCard: async req => store.deletePlanCard(meta, req),
+    }
+
+    const dispose = registerProjectPlanTools(ctx, fakeService as ProjectWorkspaceService)
+    const queryTool = ctx.tools.get('project_plan_query')
+    const mutateTool = ctx.tools.get('project_plan_mutate')
+    expect(queryTool).toBeDefined()
+    expect(mutateTool).toBeDefined()
+    if (queryTool === undefined || mutateTool === undefined) return
+
+    // Exercise presenters & output renderers with valid schema-typed arguments.
+    expect(queryTool.presentCall?.({})).toEqual({ card: 'generic', title: 'project_plan_query' })
+    expect(queryTool.presentResult?.(
+      {},
+      { content: [{ type: 'text', text: '{}' }], isError: false },
+    )).toEqual({ card: 'generic' })
+    expect(mutateTool.presentCall?.({ action: 'create', expectedRevision: 0 })).toEqual({
+      card: 'generic',
+      title: 'project_plan_mutate',
+    })
+    expect(mutateTool.presentResult?.(
+      { action: 'create', expectedRevision: 0 },
+      { content: [{ type: 'text', text: '{}' }], isError: false },
+    )).toEqual({ card: 'generic' })
+
+    const execFor = (session?: Session) => ({
+      signal: new AbortController().signal,
+      ...session === undefined ? {} : { agent: { session } },
+    } as never)
+
+    // Missing session & missing workspaceRegistry fail loud.
+    await expect(queryTool.execute({}, execFor())).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    const sAttached = ctx.sessions.prepare(SessionId('sess-attached'), { meta: { cwd: join(tempRoot, 'nonexistent-dir') } })
+    await expect(queryTool.execute({}, execFor(sAttached))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+
+    // Provide workspaceRegistry without sessionProjections: resolve by sessionIds, then by cwd, then reject unknown.
+    const workspaceList = [
+      { id: WorkspaceId('ws-other'), path: join(tempRoot, 'missing-ws'), title: 'Missing', sessionIds: [] },
+      { id: wsId, path: wsDir, title: 'Tools WS', sessionIds: [sAttached.id] },
+    ]
+    ctx.provide('workspaceRegistry', {
+      list: () => workspaceList,
+      get: (id: WorkspaceId) => workspaceList.find(w => w.id === id),
+    } as never)
+
+    // Record one shared session so shared-link check passes for it and rejects private/unknown sessions.
+    const sharedSessId = SessionId('sess-shared-1')
+    store.recordProjectSession(meta, {
+      sessionId: sharedSessId,
+      workspaceId: wsId,
+      title: 'Shared Task',
+      isPrivate: false,
+      bundleRevision: 0,
+      createdAt: 5000,
+    })
+
+    // Query via sessionIds fallback (no projections installed).
+    const q1 = await queryTool.execute({ status: 'todo', audience: 'local-owner' }, execFor(sAttached)) as {
+      cards: unknown[]
+      boardRevision: number
+    }
+    expect(q1.boardRevision).toBe(0)
+
+    // Query via canonical cwd fallback (unattached session).
+    const sCwd = ctx.sessions.prepare(SessionId('sess-cwd'), { meta: { cwd: wsDir } })
+    await expect(queryTool.execute({}, execFor(sCwd))).resolves.toMatchObject({ workspaceId: wsId })
+
+    // Session with absent or nonexistent cwd not in any workspace fails loud.
+    const sNoCwd = ctx.sessions.prepare(SessionId('sess-no-cwd'))
+    await expect(queryTool.execute({}, execFor(sNoCwd))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    const sOutside = ctx.sessions.prepare(SessionId('sess-outside'), { meta: { cwd: join(tempRoot, 'missing-path') } })
+    await expect(queryTool.execute({}, execFor(sOutside))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+
+    // Mutate validation errors: negative expectedRevision, missing cardId, missing move status, unsupported action.
+    await expect(mutateTool.execute({ action: 'create', expectedRevision: -1 }, execFor(sAttached))).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+    })
+    await expect(mutateTool.execute({ action: 'update', expectedRevision: 0 }, execFor(sAttached))).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+    })
+
+    // Create minimal card, then create full-fields card, then query them back (hits every optional card spread).
+    const createdMin = await mutateTool.execute(
+      { action: 'create', expectedRevision: 0, title: 'Minimal Card' },
+      execFor(sAttached),
+    ) as { cardId: string; boardRevision: number }
+    const createdFull = await mutateTool.execute(
+      {
+        action: 'create',
+        expectedRevision: createdMin.boardRevision,
+        title: 'Full Card',
+        description: 'Desc',
+        status: 'todo',
+        priority: 'high',
+        assigneeKind: 'member',
+        assigneeId: 'member-1',
+        assigneeLabel: 'Alice',
+        linkedSessionId: sharedSessId,
+        isPrivate: false,
+      },
+      execFor(sAttached),
+    ) as { cardId: string; boardRevision: number; cardRevision: number }
+
+    const qWithCards = await queryTool.execute({ audience: 'local-owner' }, execFor(sAttached)) as {
+      cards: Array<{ cardId: string; assigneeLabel?: string; linkedSessionTitle?: string }>
+    }
+    expect(qWithCards.cards.find(c => c.cardId === createdFull.cardId)?.linkedSessionTitle).toBe('Shared Task')
+
+    // Update minimal & full fields.
+    const updMin = await mutateTool.execute(
+      { action: 'update', expectedRevision: 1, cardId: createdMin.cardId },
+      execFor(sAttached),
+    ) as { cardRevision: number; boardRevision: number }
+    expect(updMin.cardRevision).toBe(2)
+
+    const updFull = await mutateTool.execute(
+      {
+        action: 'update',
+        expectedRevision: createdFull.cardRevision,
+        cardId: createdFull.cardId,
+        title: 'Full Card v2',
+        description: 'Desc 2',
+        status: 'in_progress',
+        priority: 'low',
+        assigneeKind: 'team',
+        assigneeId: 'team-1',
+        assigneeLabel: 'Squad',
+        linkedSessionId: sharedSessId,
+        isPrivate: false,
+      },
+      execFor(sAttached),
+    ) as { boardRevision: number }
+
+    // Move without status -> INVALID_INPUT; move with position & without position; delete; unsupported action.
+    await expect(mutateTool.execute(
+      { action: 'move', expectedRevision: updFull.boardRevision, cardId: createdMin.cardId },
+      execFor(sAttached),
+    )).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+    const moved = await mutateTool.execute(
+      { action: 'move', expectedRevision: updFull.boardRevision, cardId: createdMin.cardId, status: 'in_progress', position: 0 },
+      execFor(sAttached),
+    ) as { boardRevision: number }
+    const deleted = await mutateTool.execute(
+      { action: 'delete', expectedRevision: moved.boardRevision, cardId: createdMin.cardId },
+      execFor(sAttached),
+    ) as { boardRevision: number }
+    await expect(mutateTool.execute(
+      { action: 'unknown', expectedRevision: deleted.boardRevision, cardId: createdFull.cardId },
+      execFor(sAttached),
+    )).rejects.toMatchObject({ code: 'INVALID_ARGS' })
+
+    // Now install SessionProjectionRegistry to exercise shared-session tool guards (create/update private & link checks).
+    await ctx.plugin(SessionProjectionRegistry)
+    const bindingHandle = await ctx.sessionProjections.register(projectSessionBindingProjectionDefinition)
+    const sharedSession = ctx.sessions.prepare(sharedSessId, { meta: { cwd: wsDir } })
+    sharedSession.append('project/session-bound', {
+      workspaceId: wsId,
+      projectTitle: 'Tools WS',
+      bundleRevision: 0,
+      instructions: '',
+      knowledgeLibraries: [],
+      skills: [],
+      approvedCredentialRefs: [],
+      isPrivate: false,
+      boundAt: 5000,
+    })
+
+    // Shared session can link an explicitly shared session, but cannot link an unshared session or mark private.
+    const sharedCreate = await mutateTool.execute(
+      {
+        action: 'create',
+        expectedRevision: deleted.boardRevision,
+        title: 'Shared Created',
+        linkedSessionId: sharedSessId,
+      },
+      execFor(sharedSession),
+    ) as { cardId: string; cardRevision: number; boardRevision: number }
+    await expect(mutateTool.execute(
+      {
+        action: 'create',
+        expectedRevision: sharedCreate.boardRevision,
+        title: 'Bad Link',
+        linkedSessionId: 'sess-private-unknown',
+      },
+      execFor(sharedSession),
+    )).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(mutateTool.execute(
+      {
+        action: 'create',
+        expectedRevision: sharedCreate.boardRevision,
+      },
+      execFor(sharedSession),
+    )).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(mutateTool.execute(
+      {
+        action: 'update',
+        expectedRevision: sharedCreate.cardRevision,
+        cardId: sharedCreate.cardId,
+        isPrivate: true,
+      },
+      execFor(sharedSession),
+    )).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    // Shared session update on visible shared card succeeds (assertSharedCardTargetAllowed pass branch).
+    await expect(mutateTool.execute(
+      {
+        action: 'update',
+        expectedRevision: sharedCreate.cardRevision,
+        cardId: sharedCreate.cardId,
+        title: 'Shared Created v2',
+      },
+      execFor(sharedSession),
+    )).resolves.toMatchObject({ action: 'update' })
+
+    // Unbound session when sessionProjections IS registered falls through to cwd check.
+    const unboundSession = ctx.sessions.prepare(SessionId('sess-unbound'), { meta: { cwd: wsDir } })
+    await expect(queryTool.execute({}, execFor(unboundSession))).resolves.toMatchObject({ workspaceId: wsId })
+
+    // Re-register with awaitSessionBind spy to confirm both tools await it.
+    dispose()
+    const awaitSpy = vi.fn(async () => {})
+    const dispose2 = registerProjectPlanTools(ctx, fakeService as ProjectWorkspaceService, {
+      awaitSessionBind: awaitSpy,
+    })
+    const qTool2 = ctx.tools.get('project_plan_query')
+    const mTool2 = ctx.tools.get('project_plan_mutate')
+    await qTool2?.execute({}, execFor(unboundSession))
+    await mTool2?.execute({ action: 'create', expectedRevision: sharedCreate.boardRevision + 1, title: 'With await' }, execFor(unboundSession))
+    expect(awaitSpy).toHaveBeenCalledTimes(2)
+
+    dispose2()
+    await bindingHandle.dispose()
+    await ctx.fiber.dispose()
+    store.close()
+  })
+})

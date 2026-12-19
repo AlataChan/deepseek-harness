@@ -154,7 +154,16 @@ async function bootHost(options: {
   ctx.llm.registerAdapter(['mock'], adapter)
   if (options.mountSessionController) {
     await ctx.plugin(TypertRegistry)
-    await ctx.plugin(SessionQueryEngine)
+    class TestSessionQuery extends SessionQueryEngine {
+      override searchSessions(): Promise<never> {
+        return Promise.reject(new Error('session search is not configured in this test'))
+      }
+
+      override searchEvents(): Promise<never> {
+        return Promise.reject(new Error('event search is not configured in this test'))
+      }
+    }
+    new TestSessionQuery(ctx)
     if (!options.mountPermissions) {
       await ctx.plugin(LocalFileSystem, { cwd: options.workspaceRoot ?? dshHome })
     }

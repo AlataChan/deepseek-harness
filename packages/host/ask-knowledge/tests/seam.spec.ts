@@ -11,9 +11,13 @@ import type {
   AskKnowledgeLibrary, AskKnowledgeLookup, AskKnowledgeStatus,
 } from '../src/index.ts'
 import {
+  appendAskKnowledgeBinding,
+  applyAskKnowledgeBindingsEvent,
   askKnowledgeBindingProjectionDefinition,
   askKnowledgeBindingsProjectionDefinition,
   foldAskKnowledgeBindings,
+  removeAskKnowledgeBinding,
+  reorderAskKnowledgeBindings,
 } from '../src/session.ts'
 import '../src/client.ts'
 
@@ -212,5 +216,29 @@ describe('AskKnowledge seam', () => {
     const clearEvent = { type: 'ask-knowledge/unbound', data: { libraryId: 'lib-b' } } as never
     expect(askKnowledgeBindingsProjectionDefinition.apply(ordered, clearEvent)).toEqual([])
     expect(askKnowledgeBindingProjectionDefinition.apply(primary, clearEvent)).toBeNull()
+  })
+
+  it('handles displayName updates, no-op transitions, partial/duplicate reorders, and malformed events cleanly', () => {
+    const a = { libraryId: 'lib-a', displayName: 'A' }
+    const b = { libraryId: 'lib-b', displayName: 'B' }
+    const c = { libraryId: 'lib-c', displayName: 'C' }
+
+    const renamed = appendAskKnowledgeBinding([a, b], { libraryId: 'lib-a', displayName: 'A2' })
+    expect(renamed).toEqual([{ libraryId: 'lib-a', displayName: 'A2' }, b])
+    expect(removeAskKnowledgeBinding(renamed, 'missing')).toBe(renamed)
+    expect(reorderAskKnowledgeBindings([a], ['lib-a'])).toEqual([a])
+    expect(reorderAskKnowledgeBindings([a, b, c], ['lib-b', 'lib-b', 'unknown'])).toEqual([b, a, c])
+    const sameRef = [a, b] as const
+    expect(reorderAskKnowledgeBindings(sameRef, ['lib-a', 'lib-b'])).toBe(sameRef)
+
+    expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/bound', data: a })).toEqual([a])
+    expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/bound', data: { libraryId: 'lib-a', displayName: 'A2' } }))
+      .toEqual([{ libraryId: 'lib-a', displayName: 'A2' }])
+    expect(applyAskKnowledgeBindingsEvent([], { type: 'ask-knowledge/unbound', data: {} })).toEqual([])
+    expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/bound', data: null })).toEqual([a])
+    expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/binding-appended', data: null })).toEqual([a])
+    expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/binding-removed', data: {} })).toEqual([a])
+    expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/bindings-reordered', data: {} })).toEqual([a])
+    expect(askKnowledgeBindingsProjectionDefinition.wire.view([a])).toEqual([a])
   })
 })

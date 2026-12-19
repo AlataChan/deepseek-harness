@@ -12,14 +12,12 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import {
   ProjectPlanCardId,
   ProjectWorkspaceError,
-  type ProjectPlanPriority,
-  type ProjectPlanStatus,
   type ProjectProjectionAudience,
   type ProjectWorkspaceService,
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 
 function safeRealpath(path: string | undefined): string | undefined {
-  if (path === undefined || path.trim().length === 0) return undefined
+  if (path === undefined) return undefined
   try {
     return realpathSync(path)
   } catch (error: unknown) {
@@ -31,6 +29,7 @@ function safeRealpath(path: string | undefined): string | undefined {
 
 interface ResolvedSessionScope {
   readonly workspaceId: WorkspaceId
+  readonly sessionId: SessionId
   readonly isSharedSession: boolean
 }
 
@@ -55,20 +54,21 @@ function resolveSessionScope(ctx: Context, session: Session | undefined): Resolv
       }
       return {
         workspaceId: binding.workspaceId,
+        sessionId: session.id,
         isSharedSession: !binding.isPrivate,
       }
     }
   }
   for (const workspace of registry.list()) {
     if (workspace.sessionIds.includes(session.id)) {
-      return { workspaceId: workspace.id, isSharedSession: false }
+      return { workspaceId: workspace.id, sessionId: session.id, isSharedSession: false }
     }
   }
   const canonicalCwd = safeRealpath(session.header.cwd)
   if (canonicalCwd !== undefined) {
     for (const workspace of registry.list()) {
       if (safeRealpath(workspace.path) === canonicalCwd) {
-        return { workspaceId: workspace.id, isSharedSession: false }
+        return { workspaceId: workspace.id, sessionId: session.id, isSharedSession: false }
       }
     }
   }
@@ -148,20 +148,18 @@ export function registerProjectPlanTools(
     presentCall: () => ({ card: 'generic', title: 'project_plan_query' }),
     presentResult: () => ({ card: 'generic' }),
     async execute(args, exec) {
-      const raw = args as Record<string, unknown>
       if (exec.agent?.session !== undefined && options?.awaitSessionBind !== undefined) {
         await options.awaitSessionBind(exec.agent.session.id)
       }
       const { workspaceId, isSharedSession } = resolveSessionScope(ctx, exec.agent?.session)
-      const status = typeof raw.status === 'string' ? raw.status as ProjectPlanStatus : undefined
       // Shared sessions are strictly clamped to `'shared'` and can never read private cards or private links.
       const audience: ProjectProjectionAudience = isSharedSession
         ? 'shared'
-        : (raw.audience === 'local-owner' ? 'local-owner' : 'shared')
+        : (args.audience === 'local-owner' ? 'local-owner' : 'shared')
       const board = await service.queryPlan({
         workspaceId,
         audience,
-        ...status === undefined ? {} : { status },
+        ...args.status === undefined ? {} : { status: args.status },
       })
       return {
         workspaceId: board.workspaceId,
@@ -269,17 +267,15 @@ export function registerProjectPlanTools(
     presentCall: () => ({ card: 'generic', title: 'project_plan_mutate' }),
     presentResult: () => ({ card: 'generic' }),
     async execute(args, exec) {
-      const raw = args as Record<string, unknown>
       if (exec.agent?.session !== undefined && options?.awaitSessionBind !== undefined) {
         await options.awaitSessionBind(exec.agent.session.id)
       }
-      const { workspaceId, isSharedSession } = resolveSessionScope(ctx, exec.agent?.session)
-      const action = raw.action
-      const expectedRevision = typeof raw.expectedRevision === 'number' ? raw.expectedRevision : Number.NaN
-      if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
+      const { workspaceId, sessionId, isSharedSession } = resolveSessionScope(ctx, exec.agent?.session)
+      const expectedRevision = args.expectedRevision
+      if (expectedRevision < 0) {
         throw new ProjectWorkspaceError('INVALID_INPUT', 'expectedRevision must be a non-negative integer')
       }
-      const actor = exec.agent !== undefined ? `session:${exec.agent.session.id}` : 'tool'
+      const actor = `session:${sessionId}`
 
       const assertSharedLinkAllowed = async (linkedSessionId: SessionId | undefined): Promise<void> => {
         if (!isSharedSession || linkedSessionId === undefined) return
@@ -297,25 +293,25 @@ export function registerProjectPlanTools(
         }
       }
 
-      if (action === 'create') {
-        if (isSharedSession && raw.isPrivate === true) {
+      const linkedSessionId = args.linkedSessionId === undefined ? undefined : args.linkedSessionId as SessionId
+
+      if (args.action === 'create') {
+        if (isSharedSession && args.isPrivate === true) {
           throw new ProjectWorkspaceError('INVALID_INPUT', 'shared sessions cannot create private plan cards')
         }
-        const linkedSessionId = typeof raw.linkedSessionId === 'string' ? raw.linkedSessionId as SessionId : undefined
         await assertSharedLinkAllowed(linkedSessionId)
-        const title = typeof raw.title === 'string' ? raw.title : ''
         const created = await service.createPlanCard({
           workspaceId,
           expectedRevision,
-          title,
-          ...typeof raw.description === 'string' ? { description: raw.description } : {},
-          ...typeof raw.status === 'string' ? { status: raw.status as ProjectPlanStatus } : {},
-          ...typeof raw.priority === 'string' ? { priority: raw.priority as ProjectPlanPriority } : {},
-          ...typeof raw.assigneeKind === 'string' ? { assigneeKind: raw.assigneeKind as 'unassigned' | 'member' | 'team' } : {},
-          ...typeof raw.assigneeId === 'string' ? { assigneeId: raw.assigneeId } : {},
-          ...typeof raw.assigneeLabel === 'string' ? { assigneeLabel: raw.assigneeLabel } : {},
+          title: args.title ?? '',
+          ...args.description === undefined ? {} : { description: args.description },
+          ...args.status === undefined ? {} : { status: args.status },
+          ...args.priority === undefined ? {} : { priority: args.priority },
+          ...args.assigneeKind === undefined ? {} : { assigneeKind: args.assigneeKind },
+          ...args.assigneeId === undefined ? {} : { assigneeId: args.assigneeId },
+          ...args.assigneeLabel === undefined ? {} : { assigneeLabel: args.assigneeLabel },
           ...linkedSessionId === undefined ? {} : { linkedSessionId },
-          ...typeof raw.isPrivate === 'boolean' ? { isPrivate: raw.isPrivate } : {},
+          ...args.isPrivate === undefined ? {} : { isPrivate: args.isPrivate },
           actor,
         })
         return {
@@ -328,82 +324,79 @@ export function registerProjectPlanTools(
         }
       }
 
-      const rawCardId = typeof raw.cardId === 'string' ? raw.cardId.trim() : ''
+      const rawCardId = args.cardId?.trim() ?? ''
       if (rawCardId.length === 0) {
-        throw new ProjectWorkspaceError('INVALID_INPUT', `cardId is required for action "${String(action)}"`)
+        throw new ProjectWorkspaceError('INVALID_INPUT', `cardId is required for action "${args.action}"`)
       }
       const cardId = ProjectPlanCardId(rawCardId)
       await assertSharedCardTargetAllowed(cardId)
 
-      if (action === 'update') {
-        if (isSharedSession && raw.isPrivate === true) {
-          throw new ProjectWorkspaceError('INVALID_INPUT', 'shared sessions cannot mark plan cards private')
+      switch (args.action) {
+        case 'update': {
+          if (isSharedSession && args.isPrivate === true) {
+            throw new ProjectWorkspaceError('INVALID_INPUT', 'shared sessions cannot mark plan cards private')
+          }
+          await assertSharedLinkAllowed(linkedSessionId)
+          const updated = await service.updatePlanCard({
+            workspaceId,
+            cardId,
+            expectedRevision,
+            ...args.title === undefined ? {} : { title: args.title },
+            ...args.description === undefined ? {} : { description: args.description },
+            ...args.status === undefined ? {} : { status: args.status },
+            ...args.priority === undefined ? {} : { priority: args.priority },
+            ...args.assigneeKind === undefined ? {} : { assigneeKind: args.assigneeKind },
+            ...args.assigneeId === undefined ? {} : { assigneeId: args.assigneeId },
+            ...args.assigneeLabel === undefined ? {} : { assigneeLabel: args.assigneeLabel },
+            ...linkedSessionId === undefined ? {} : { linkedSessionId },
+            ...args.isPrivate === undefined ? {} : { isPrivate: args.isPrivate },
+            actor,
+          })
+          return {
+            action: 'update',
+            workspaceId,
+            boardRevision: updated.boardRevision,
+            cardId: updated.card.cardId,
+            cardRevision: updated.card.revision,
+            status: updated.card.status,
+          }
         }
-        const linkedSessionId = typeof raw.linkedSessionId === 'string' ? raw.linkedSessionId as SessionId : undefined
-        await assertSharedLinkAllowed(linkedSessionId)
-        const updated = await service.updatePlanCard({
-          workspaceId,
-          cardId,
-          expectedRevision,
-          ...typeof raw.title === 'string' ? { title: raw.title } : {},
-          ...typeof raw.description === 'string' ? { description: raw.description } : {},
-          ...typeof raw.status === 'string' ? { status: raw.status as ProjectPlanStatus } : {},
-          ...typeof raw.priority === 'string' ? { priority: raw.priority as ProjectPlanPriority } : {},
-          ...typeof raw.assigneeKind === 'string' ? { assigneeKind: raw.assigneeKind as 'unassigned' | 'member' | 'team' } : {},
-          ...typeof raw.assigneeId === 'string' ? { assigneeId: raw.assigneeId } : {},
-          ...typeof raw.assigneeLabel === 'string' ? { assigneeLabel: raw.assigneeLabel } : {},
-          ...linkedSessionId === undefined ? {} : { linkedSessionId },
-          ...typeof raw.isPrivate === 'boolean' ? { isPrivate: raw.isPrivate } : {},
-          actor,
-        })
-        return {
-          action: 'update',
-          workspaceId,
-          boardRevision: updated.boardRevision,
-          cardId: updated.card.cardId,
-          cardRevision: updated.card.revision,
-          status: updated.card.status,
+        case 'move': {
+          if (args.status === undefined) {
+            throw new ProjectWorkspaceError('INVALID_INPUT', 'status is required for action "move"')
+          }
+          const moved = await service.movePlanCard({
+            workspaceId,
+            cardId,
+            expectedRevision,
+            status: args.status,
+            ...args.position === undefined ? {} : { position: args.position },
+            actor,
+          })
+          return {
+            action: 'move',
+            workspaceId,
+            boardRevision: moved.boardRevision,
+            cardId: moved.card.cardId,
+            cardRevision: moved.card.revision,
+            status: moved.card.status,
+          }
+        }
+        case 'delete': {
+          const deleted = await service.deletePlanCard({
+            workspaceId,
+            cardId,
+            expectedRevision,
+            actor,
+          })
+          return {
+            action: 'delete',
+            workspaceId,
+            boardRevision: deleted.boardRevision,
+            cardId,
+          }
         }
       }
-
-      if (action === 'move') {
-        if (typeof raw.status !== 'string') {
-          throw new ProjectWorkspaceError('INVALID_INPUT', 'status is required for action "move"')
-        }
-        const moved = await service.movePlanCard({
-          workspaceId,
-          cardId,
-          expectedRevision,
-          status: raw.status as ProjectPlanStatus,
-          ...typeof raw.position === 'number' ? { position: raw.position } : {},
-          actor,
-        })
-        return {
-          action: 'move',
-          workspaceId,
-          boardRevision: moved.boardRevision,
-          cardId: moved.card.cardId,
-          cardRevision: moved.card.revision,
-          status: moved.card.status,
-        }
-      }
-
-      if (action === 'delete') {
-        const deleted = await service.deletePlanCard({
-          workspaceId,
-          cardId,
-          expectedRevision,
-          actor,
-        })
-        return {
-          action: 'delete',
-          workspaceId,
-          boardRevision: deleted.boardRevision,
-          cardId,
-        }
-      }
-
-      throw new ProjectWorkspaceError('INVALID_INPUT', `unsupported plan mutation action "${String(action)}"`)
     },
   }))
 

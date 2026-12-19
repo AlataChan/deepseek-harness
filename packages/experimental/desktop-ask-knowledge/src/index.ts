@@ -288,9 +288,8 @@ export default class DesktopAskKnowledge extends AskKnowledge {
   }
 
   private currentBindingsOf(session: Session): readonly AskKnowledgeBinding[] {
-    if (this.askKnowledgeBindings !== undefined) {
-      return this.askKnowledgeBindings.stateOf(session)
-    }
+    const ordered: readonly AskKnowledgeBinding[] | undefined = this.askKnowledgeBindings?.stateOf(session)
+    if (Array.isArray(ordered)) return [...(ordered as readonly AskKnowledgeBinding[])]
     const legacy = this.askKnowledgeBinding?.stateOf(session)
     return legacy == null ? [] : [legacy]
   }
@@ -526,17 +525,15 @@ export default class DesktopAskKnowledge extends AskKnowledge {
             if (alreadySingleSame) return Promise.resolve()
             const live = this.ctx.get('sessions')?.get(request.sessionId)
             if (live !== undefined) {
-              if (previousBindings.length === 0) {
+              const first = previousBindings[0]
+              if (first === undefined) {
                 live.append('ask-knowledge/unbound', { libraryId: request.libraryId })
               } else {
-                const first = previousBindings[0]
-                if (first !== undefined) {
-                  live.append('ask-knowledge/bound', first)
-                  let prefix: readonly AskKnowledgeBinding[] = [first]
-                  for (const item of previousBindings.slice(1)) {
-                    prefix = appendAskKnowledgeBinding(prefix, item)
-                    live.append('ask-knowledge/binding-appended', { library: item, bindings: prefix })
-                  }
+                live.append('ask-knowledge/bound', first)
+                let prefix: readonly AskKnowledgeBinding[] = [first]
+                for (const item of previousBindings.slice(1)) {
+                  prefix = appendAskKnowledgeBinding(prefix, item)
+                  live.append('ask-knowledge/binding-appended', { library: item, bindings: prefix })
                 }
               }
             }

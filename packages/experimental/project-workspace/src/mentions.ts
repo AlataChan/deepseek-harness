@@ -105,18 +105,17 @@ export function parseProjectMentions(text: string): readonly ParsedProjectMentio
   const matcher = new RegExp(MENTION_PATTERN.source, 'g')
   let match: RegExpExecArray | null
   while ((match = matcher.exec(text)) !== null) {
-    const leading = match[1] ?? ''
-    const alias = match[2] ?? ''
+    const leading = match[1] as string
+    const alias = match[2] as string
     const kind = resolveMentionAlias(alias)
     if (kind === undefined) continue
     const quotedAscii = match[3]
     const quotedZh = match[4]
-    const bare = match[5]
     const rawTarget = quotedAscii !== undefined
       ? quotedAscii.replaceAll('\\"', '"')
       : quotedZh !== undefined
         ? quotedZh
-        : (bare ?? '')
+        : (match[5] as string)
     const target = rawTarget.trim()
     if (target.length === 0) continue
     const canonicalToken = canonicalizeMentionToken(kind, target)

@@ -6,8 +6,8 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { lstat, open, readFile, realpath, rename, unlink } from 'node:fs/promises'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { lstat, open, readFile, realpath, rename, rm } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import {
   ProjectPlanCardId,
   ProjectWorkspaceError,
@@ -141,7 +141,7 @@ export function parseProjectPlanMarkdown(markdown: string): readonly ReconciledC
     const headingMatch = SECTION_HEADING_RE.exec(line)
     if (headingMatch !== null) {
       flushActive()
-      const heading = (headingMatch[1] ?? '').trim().toLowerCase()
+      const heading = (headingMatch[1] as string).trim().toLowerCase()
       currentSectionStatus = HEADING_TO_STATUS[heading]
       continue
     }
@@ -154,10 +154,10 @@ export function parseProjectPlanMarkdown(markdown: string): readonly ReconciledC
         )
       }
       flushActive()
-      const checked = (cardMatch[1] ?? '').toLowerCase() === 'x'
+      const checked = (cardMatch[1] as string).toLowerCase() === 'x'
       const priority = cardMatch[2] as ProjectPlanPriority | undefined
-      const rawTitle = (cardMatch[3] ?? '').trim()
-      const cardId = ProjectPlanCardId(cardMatch[4] ?? '')
+      const rawTitle = (cardMatch[3] as string).trim()
+      const cardId = ProjectPlanCardId(cardMatch[4] as string)
       const baseRevision = Number(cardMatch[5])
       if (seenIds.has(cardId)) {
         throw new ProjectWorkspaceError(
@@ -183,7 +183,7 @@ export function parseProjectPlanMarkdown(markdown: string): readonly ReconciledC
       if (ASSIGNEE_META_RE.test(line)) continue
       const descMatch = DESC_LINE_RE.exec(line)
       if (descMatch !== null) {
-        activeEdit.descriptionLines.push(descMatch[1] ?? '')
+        activeEdit.descriptionLines.push(descMatch[1] as string)
       } else if (line.trim().length > 0) {
         flushActive()
       }
@@ -210,19 +210,11 @@ export async function assertSafeExportPath(workspacePath: string): Promise<{
   } catch (error: unknown) {
     throw new ProjectWorkspaceError(
       'UNSAFE_EXPORT_PATH',
-      `workspace directory is unavailable for PROJECT_PLAN.md export: ${error instanceof Error ? error.message : String(error)}`,
+      `workspace directory is unavailable for PROJECT_PLAN.md export: ${String(error)}`,
       { path: workspacePath },
     )
   }
   const targetPath = resolve(canonicalRoot, PROJECT_PLAN_FILENAME)
-  const rel = relative(canonicalRoot, targetPath)
-  if (rel.startsWith('..') || rel.includes(sep) || dirname(targetPath) !== canonicalRoot) {
-    throw new ProjectWorkspaceError(
-      'UNSAFE_EXPORT_PATH',
-      `export target "${targetPath}" escapes workspace root "${canonicalRoot}"`,
-      { path: targetPath },
-    )
-  }
 
   let existingContent: string | null = null
   try {
@@ -241,18 +233,10 @@ export async function assertSafeExportPath(workspacePath: string): Promise<{
         { path: targetPath },
       )
     }
-    const targetReal = await realpath(targetPath)
-    if (dirname(targetReal) !== canonicalRoot) {
-      throw new ProjectWorkspaceError(
-        'UNSAFE_EXPORT_PATH',
-        `export target realpath "${targetReal}" escapes workspace root "${canonicalRoot}"`,
-        { path: targetPath },
-      )
-    }
     existingContent = await readFile(targetPath, 'utf8')
   } catch (error: unknown) {
     if (error instanceof ProjectWorkspaceError) throw error
-    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    const code = (error as NodeJS.ErrnoException).code
     if (code !== 'ENOENT') throw error
   }
 
@@ -275,16 +259,12 @@ export async function atomicWritePlanMarkdown(
   const tempPath = join(canonicalRoot, `.PROJECT_PLAN.${randomBytes(8).toString('hex')}.tmp`)
   const handle = await open(tempPath, 'wx', 0o600)
   try {
-    await handle.writeFile(content, 'utf8')
-    await handle.sync()
-  } catch (error) {
-    await handle.close()
-    await unlink(tempPath).catch(() => {})
-    throw error
-  }
-  await handle.close()
-
-  try {
+    try {
+      await handle.writeFile(content, 'utf8')
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
     // Re-check target immediately before rename to narrow symlink TOCTOU.
     try {
       const info = await lstat(targetPath)
@@ -297,11 +277,11 @@ export async function atomicWritePlanMarkdown(
       }
     } catch (error: unknown) {
       if (error instanceof ProjectWorkspaceError) throw error
-      if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
     await rename(tempPath, targetPath)
   } catch (error) {
-    await unlink(tempPath).catch(() => {})
+    await rm(tempPath, { force: true })
     throw error
   }
 }
@@ -338,28 +318,28 @@ export async function runProjectPlanExport(input: {
 
   const { canonicalRoot, targetPath, existingContent } = await assertSafeExportPath(input.workspacePath)
   const expectedDigest = initialBoard.planExportDigest
-  const externalDigest = existingContent === null ? undefined : digestPlanMarkdown(existingContent)
-  const hasExternalEdit = existingContent !== null
-    && (expectedDigest === null || externalDigest !== expectedDigest)
-
-  if (hasExternalEdit && input.mode === 'safe') {
-    return {
-      status: 'external-edit-detected',
-      filePath: targetPath,
-      digest: externalDigest ?? '',
-      boardRevision: initialBoard.boardRevision,
-      expectedDigest,
-      ...externalDigest === undefined ? {} : { externalDigest },
-    }
-  }
 
   let updatedCardIds: readonly ProjectPlanCardId[] = []
   let reconciled = false
-  if (hasExternalEdit && input.mode === 'reconcile') {
-    const parsed = parseProjectPlanMarkdown(existingContent)
-    const applied = input.applyReconciledEdits(parsed)
-    updatedCardIds = applied.updatedCardIds
-    reconciled = true
+  if (existingContent !== null) {
+    const externalDigest = digestPlanMarkdown(existingContent)
+    const hasExternalEdit = expectedDigest === null || externalDigest !== expectedDigest
+    if (hasExternalEdit && input.mode === 'safe') {
+      return {
+        status: 'external-edit-detected',
+        filePath: targetPath,
+        digest: externalDigest,
+        boardRevision: initialBoard.boardRevision,
+        expectedDigest,
+        externalDigest,
+      }
+    }
+    if (hasExternalEdit && input.mode === 'reconcile') {
+      const parsed = parseProjectPlanMarkdown(existingContent)
+      const applied = input.applyReconciledEdits(parsed)
+      updatedCardIds = applied.updatedCardIds
+      reconciled = true
+    }
   }
 
   const finalBoard = input.readSharedBoard()

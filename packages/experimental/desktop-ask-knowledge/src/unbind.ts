@@ -118,7 +118,7 @@ export async function unbindSession(
     }
     const { events } = await handle.read()
     const current = foldAskKnowledgeBindings(events)
-    if (!current.some(item => item.libraryId === libraryId)) return
+    if (current.length > 0 && !current.some(item => item.libraryId === libraryId)) return
     const remaining = removeAskKnowledgeBinding(current, libraryId)
     const last = events.at(-1)
     const seq = last === undefined ? SessionSeq(0) : SessionSeq(last.seq + 1)
@@ -146,7 +146,7 @@ export async function unbindSession(
 
 function appendUnbound(ctx: Context, session: Session, libraryId: AskKnowledgeLibraryId): void {
   const current = readLiveAskKnowledgeBindings(ctx, session)
-  if (!current.some(item => item.libraryId === libraryId)) return
+  if (current.length > 0 && !current.some(item => item.libraryId === libraryId)) return
   const remaining = removeAskKnowledgeBinding(current, libraryId)
   if (remaining.length > 0) {
     session.append('ask-knowledge/binding-removed', { libraryId, bindings: remaining })

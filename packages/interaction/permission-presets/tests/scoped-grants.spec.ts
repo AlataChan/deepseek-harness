@@ -193,5 +193,167 @@ describe('PermissionPresetService expiring scoped grants', () => {
       workspaceId: wsId('ws-a'),
       ttlMs: 0,
     })).rejects.toThrow(/positive finite/)
+
+    await expect(valid.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: [],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 5_000,
+    })).rejects.toThrow(/at least one capability/)
+
+    valid.workspaces.set(wsId('ws-dead-dir'), { id: wsId('ws-dead-dir'), path: join(valid.wsADir, 'missing-dir'), sessionIds: [] })
+    await expect(valid.ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-dead-dir'),
+      ttlMs: 5_000,
+    })).rejects.toThrow(/directory is unavailable/)
+
+    await expect(valid.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 5_000,
+    })).rejects.toThrow(/requires sessionId/)
+
+    await expect(valid.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: SessionId('not-live-session'),
+      ttlMs: 5_000,
+    })).rejects.toThrow(/is not live/)
+  })
+
+  it('handles multiple workspace grants, partial expiry/revocation, filtered listing, clock reset, and mid-init disposal', async () => {
+    const { ctx, wsADir, wsBDir, workspaces } = await setup()
+    let now = 200_000
+    const restoreSandboxClock = ctx.sandboxPolicy.setClock(() => now)
+    const restorePresetClock = ctx.permissionPresets.setClock(() => now)
+    restorePresetClock()
+    const resetDefaultClock = ctx.permissionPresets.setClock()
+    resetDefaultClock()
+
+    const sA = ctx.sessions.create(SessionId('multi-a'), { meta: { cwd: wsADir } })
+    const sB = ctx.sessions.create(SessionId('multi-b'), { meta: { cwd: wsBDir } })
+    const gShort = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 1_000,
+    })
+    const gLong = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 10_000,
+    })
+    const gOtherWs = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-b'),
+      ttlMs: 10_000,
+    })
+    const gTaskA = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: sA.id,
+      ttlMs: 10_000,
+    })
+
+    // Filtered listing exercises workspaceId mismatch and sessionId match/mismatch branches.
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-b') }).map(g => g.grantId)).toEqual([gOtherWs.grantId])
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: sB.id }).map(g => g.grantId)).not.toContain(gTaskA.grantId)
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: sA.id }).map(g => g.grantId)).toContain(gTaskA.grantId)
+
+    // Revoking gShort leaves gLong intact on ws-a and leaves ws-b untouched.
+    await ctx.permissionPresets.revokeScopedPermission(gShort.grantId)
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId)).toContain(gLong.grantId)
+
+    // Issue another short grant, expire it while gLong remains -> prunes expired while keeping gLong.
+    await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 500,
+    })
+    now += 600
+    expect(ctx.sandboxPolicy.resolve({ session: sA, capability: 'command' }).mode).toBe('workspace-write')
+
+    // Stale workspace path mismatch filters grant out on list.
+    workspaces.set(wsId('ws-b'), { id: wsId('ws-b'), path: wsADir, sessionIds: [] })
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-b') })).toEqual([])
+    restoreSandboxClock()
+
+    // Standalone permissionPresets without sandboxPolicy uses its own clock and falls back safely when scopedGrants projection is absent.
+    const ctxNoPolicy = new Context()
+    await ctxNoPolicy.plugin(SessionStore)
+    await ctxNoPolicy.plugin(SessionProjectionRegistry)
+    ctxNoPolicy.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctxNoPolicy.provide('fs', { sandboxMode: 'read-only' } as never)
+    ctxNoPolicy.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+    await ctxNoPolicy.plugin(PermissionPresetService, {
+      presets: { 'read-only': { sandbox: 'read-only', approval: 'ask', name: 'Read-only' } },
+      defaultPreset: 'read-only',
+    })
+    ctxNoPolicy.sessions.create(SessionId('no-policy-sess'), { meta: { cwd: wsADir } })
+    const restoreNoPolicyClock = ctxNoPolicy.permissionPresets.setClock()
+    expect(ctxNoPolicy.permissionPresets.listScopedPermissions()).toEqual([])
+    restoreNoPolicyClock()
+    await ctxNoPolicy.fiber.dispose()
+
+    // Foreign task grant logged on another session is filtered out by listScopedPermissions({ sessionId }).
+    const foreignSetup = await setup()
+    const foreignOwner = foreignSetup.ctx.sessions.create(SessionId('foreign-owner'), { meta: { cwd: foreignSetup.wsADir } })
+    const foreignOther = foreignSetup.ctx.sessions.create(SessionId('foreign-other'), { meta: { cwd: foreignSetup.wsADir } })
+    const foreignGrant = await foreignSetup.ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: foreignOwner.id,
+      ttlMs: 10_000,
+    })
+    foreignOther.append('permission/scoped-grants', { grants: [foreignGrant], source: 'delegation' })
+    expect(foreignSetup.ctx.permissionPresets.listScopedPermissions({ sessionId: foreignOther.id })).toEqual([])
+
+    // Mid-init disposal + early session/created + pre-init current() guard.
+    const ctxEarly = new Context()
+    await ctxEarly.plugin(SessionStore)
+    let resolveRegister: (() => void) | undefined
+    ctxEarly.provide('sessionProjections', {
+      register: () => new Promise<never>((resolve) => {
+        resolveRegister = () => {
+          resolve({
+            stateOf: () => ({ sandbox: null, approval: null, lastPreset: null, seeded: false }),
+            dispose: async () => {},
+          } as never)
+        }
+      }),
+      snapshot: () => ({ values: {} }),
+    } as never)
+    ctxEarly.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctxEarly.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+    const fiber = ctxEarly.plugin(PermissionPresetService, {
+      presets: { 'read-only': { sandbox: 'read-only', approval: 'ask', name: 'Read-only' } },
+      defaultPreset: 'read-only',
+    })
+    await Promise.resolve()
+    const earlySession = ctxEarly.sessions.create(SessionId('early-sess'), { meta: { cwd: wsADir } })
+    expect(() => ctxEarly.permissionPresets.current(earlySession)).toThrow(/not registered/)
+    const disposePromise = fiber.dispose()
+    resolveRegister?.()
+    await disposePromise
+    await ctxEarly.fiber.dispose()
   })
 })

@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
-import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   ProjectMentionKind,
@@ -159,21 +159,15 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
       return
     }
     if (!workspaces.some(item => item.workspaceId === selectedWorkspaceId)) {
-      const firstWs = workspaces[0]
-      if (firstWs !== undefined) {
-        resetTransientWorkspaceState()
-        setOverview(null)
-        setSelectedWorkspaceId(firstWs.workspaceId)
-      }
+      const firstWs = workspaces[0] as WorkspaceView
+      resetTransientWorkspaceState()
+      setOverview(null)
+      setSelectedWorkspaceId(firstWs.workspaceId)
     }
   }, [workspaces, selectedWorkspaceId, resetTransientWorkspaceState])
 
   const loadOverview = useCallback(async (workspaceId: string, signal?: AbortSignal) => {
     const seq = ++loadSeqRef.current
-    if (workspaceId.length === 0) {
-      setOverview(null)
-      return
-    }
     setLoading(true)
     setErrorBanner(null)
     setRevisionConflict(false)
@@ -217,7 +211,6 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
 
   const insertMention = useCallback((kind: ProjectMentionKind, target: string) => {
     const wsId = activeWorkspaceRef.current
-    if (wsId.length === 0) return
     const token = formatLocalizedMentionToken(kind, target, locale)
     updateCurrentComposer(wsId, prev => ({
       ...prev,
@@ -240,32 +233,19 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     }
   }
 
-  const handleSaveBundle = async (patch: {
-    readonly instructions?: string
-    readonly knowledgeLibraryIds?: readonly string[]
-    readonly standingTeamId?: string | null
-    readonly skillNames?: readonly string[]
-    readonly credentialRefs?: readonly {
-      readonly kind: 'ref' | 'key'
-      readonly identifier: string
-      readonly label?: string
-      readonly confirmLocalUser?: boolean
-    }[]
-    readonly planExportEnabled?: boolean
-  }): Promise<boolean> => {
-    if (overview === null) return false
-    const wsId = overview.bundle.workspaceId
+  const runWorkspaceOp = async (
+    cur: ProjectWorkspaceOverview,
+    work: (wsId: string) => Promise<{ readonly reload: boolean; readonly onCommit?: () => void }>,
+  ): Promise<boolean> => {
+    const wsId = cur.bundle.workspaceId
     setBusy(true)
     setErrorBanner(null)
     setRevisionConflict(false)
     try {
-      await ops.updateBundle({
-        workspaceId: wsId,
-        expectedRevision: overview.bundle.revision,
-        ...patch,
-      })
+      const outcome = await work(wsId)
       if (activeWorkspaceRef.current !== wsId) return false
-      await loadOverview(wsId)
+      outcome.onCommit?.()
+      if (outcome.reload) await loadOverview(wsId)
       return true
     } catch (error: unknown) {
       handleError(wsId, error)
@@ -275,235 +255,173 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     }
   }
 
-  const handleConfirmCredential = async (input: {
-    readonly kind: 'ref' | 'key'
-    readonly identifier: string
-    readonly label?: string
-  }): Promise<boolean> => {
-    if (overview === null) return false
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    try {
-      await ops.confirmCredentialBinding({
-        workspaceId: wsId,
-        ...input,
-      })
-      return activeWorkspaceRef.current === wsId
-    } catch (error: unknown) {
-      handleError(wsId, error)
-      return false
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
-  }
+  const handleSaveBundle = (
+    cur: ProjectWorkspaceOverview,
+    patch: {
+      readonly instructions?: string
+      readonly knowledgeLibraryIds?: readonly string[]
+      readonly standingTeamId?: string | null
+      readonly skillNames?: readonly string[]
+      readonly credentialRefs?: readonly {
+        readonly kind: 'ref' | 'key'
+        readonly identifier: string
+        readonly label?: string
+        readonly confirmLocalUser?: boolean
+      }[]
+      readonly planExportEnabled?: boolean
+    },
+  ): Promise<boolean> => runWorkspaceOp(cur, async (wsId) => {
+    await ops.updateBundle({
+      workspaceId: wsId,
+      expectedRevision: cur.bundle.revision,
+      ...patch,
+    })
+    return { reload: true }
+  })
 
-  const handleCreateCard = async () => {
-    if (overview === null || newCardTitle.trim().length === 0) return
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    setRevisionConflict(false)
-    try {
-      await ops.createPlanCard({
-        workspaceId: wsId,
-        expectedRevision: overview.plan.boardRevision,
-        title: newCardTitle.trim(),
-        description: newCardDescription.trim(),
-        status: newCardStatus,
-        priority: newCardPriority,
-        isPrivate: newCardPrivate,
-      })
-      if (activeWorkspaceRef.current !== wsId) return
-      setNewCardTitle('')
-      setNewCardDescription('')
-      setNewCardPrivate(false)
-      await loadOverview(wsId)
-    } catch (error: unknown) {
-      handleError(wsId, error)
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
-  }
+  const handleConfirmCredential = (
+    cur: ProjectWorkspaceOverview,
+    input: {
+      readonly kind: 'ref' | 'key'
+      readonly identifier: string
+      readonly label?: string
+    },
+  ): Promise<boolean> => runWorkspaceOp(cur, async (wsId) => {
+    await ops.confirmCredentialBinding({
+      workspaceId: wsId,
+      ...input,
+    })
+    return { reload: false }
+  })
 
-  const handleMoveCard = async (card: ProjectPlanCard, status: ProjectPlanStatus) => {
-    if (overview === null || card.status === status) return
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    setRevisionConflict(false)
-    try {
+  const handleCreateCard = (cur: ProjectWorkspaceOverview) => runWorkspaceOp(cur, async (wsId) => {
+    await ops.createPlanCard({
+      workspaceId: wsId,
+      expectedRevision: cur.plan.boardRevision,
+      title: newCardTitle.trim(),
+      description: newCardDescription.trim(),
+      status: newCardStatus,
+      priority: newCardPriority,
+      isPrivate: newCardPrivate,
+    })
+    return {
+      reload: true,
+      onCommit: () => {
+        setNewCardTitle('')
+        setNewCardDescription('')
+        setNewCardPrivate(false)
+      },
+    }
+  })
+
+  const handleMoveCard = (cur: ProjectWorkspaceOverview, card: ProjectPlanCard, status: ProjectPlanStatus) => {
+    if (card.status === status) return Promise.resolve(false)
+    return runWorkspaceOp(cur, async (wsId) => {
       await ops.movePlanCard({
         workspaceId: wsId,
         cardId: card.cardId,
-        expectedRevision: overview.plan.boardRevision,
+        expectedRevision: cur.plan.boardRevision,
         status,
       })
-      if (activeWorkspaceRef.current !== wsId) return
-      await loadOverview(wsId)
-    } catch (error: unknown) {
-      handleError(wsId, error)
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
+      return { reload: true }
+    })
   }
 
-  const handleToggleCardPrivacy = async (card: ProjectPlanCard) => {
-    if (overview === null) return
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    setRevisionConflict(false)
-    try {
+  const handleToggleCardPrivacy = (cur: ProjectWorkspaceOverview, card: ProjectPlanCard) =>
+    runWorkspaceOp(cur, async (wsId) => {
       await ops.updatePlanCard({
         workspaceId: wsId,
         cardId: card.cardId,
         expectedRevision: card.revision,
         isPrivate: !card.isPrivate,
       })
-      if (activeWorkspaceRef.current !== wsId) return
-      await loadOverview(wsId)
-    } catch (error: unknown) {
-      handleError(wsId, error)
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
-  }
+      return { reload: true }
+    })
 
-  const handleDeleteCard = async (card: ProjectPlanCard) => {
-    if (overview === null) return
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    setRevisionConflict(false)
-    try {
+  const handleDeleteCard = (cur: ProjectWorkspaceOverview, card: ProjectPlanCard) =>
+    runWorkspaceOp(cur, async (wsId) => {
       await ops.deletePlanCard({
         workspaceId: wsId,
         cardId: card.cardId,
-        expectedRevision: overview.plan.boardRevision,
+        expectedRevision: cur.plan.boardRevision,
       })
-      if (activeWorkspaceRef.current !== wsId) return
-      await loadOverview(wsId)
-    } catch (error: unknown) {
-      handleError(wsId, error)
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
-  }
+      return { reload: true }
+    })
 
-  const handleExportMarkdown = async (mode: 'safe' | 'reconcile' | 'overwrite') => {
-    if (overview === null) return
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    try {
-      const result = await ops.exportPlanMarkdown({
-        workspaceId: wsId,
-        mode,
-      })
-      if (activeWorkspaceRef.current !== wsId) return
+  const handleExportMarkdown = (cur: ProjectWorkspaceOverview, mode: 'safe' | 'reconcile' | 'overwrite') =>
+    runWorkspaceOp(cur, async (wsId) => {
+      const result = await ops.exportPlanMarkdown({ workspaceId: wsId, mode })
       if (result.status === 'external-edit-detected') {
-        setExportStatusBanner('conflict')
-      } else {
-        setExportStatusBanner(result.status)
-        await loadOverview(wsId)
+        return { reload: false, onCommit: () => { setExportStatusBanner('conflict') } }
       }
-    } catch (error: unknown) {
-      handleError(wsId, error)
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
-  }
+      const nextStatus = result.status
+      return { reload: true, onCommit: () => { setExportStatusBanner(nextStatus) } }
+    })
 
-  const handleBindLibrary = async () => {
-    if (overview === null || selectedLibraryToAdd.length === 0) return
-    const current = overview.bundle.knowledgeLibraryIds
-    if (current.includes(selectedLibraryToAdd)) return
-    const ok = await handleSaveBundle({ knowledgeLibraryIds: [...current, selectedLibraryToAdd] })
+  const handleBindLibrary = async (cur: ProjectWorkspaceOverview) => {
+    const ok = await handleSaveBundle(cur, {
+      knowledgeLibraryIds: [...cur.bundle.knowledgeLibraryIds, selectedLibraryToAdd],
+    })
     if (ok) setSelectedLibraryToAdd('')
   }
 
-  const handleMoveLibrary = async (index: number, delta: -1 | 1) => {
-    if (overview === null) return
-    const next = [...overview.bundle.knowledgeLibraryIds]
-    const target = index + delta
-    if (target < 0 || target >= next.length) return
+  const handleMoveLibrary = (cur: ProjectWorkspaceOverview, index: number, delta: -1 | 1) => {
+    const next = [...cur.bundle.knowledgeLibraryIds]
     const [moved] = next.splice(index, 1)
-    if (moved === undefined) return
-    next.splice(target, 0, moved)
-    await handleSaveBundle({ knowledgeLibraryIds: next })
+    next.splice(index + delta, 0, moved as string)
+    return handleSaveBundle(cur, { knowledgeLibraryIds: next })
   }
 
-  const handleDetachLibrary = async (libraryId: string) => {
-    if (overview === null) return
-    const next = overview.bundle.knowledgeLibraryIds.filter(id => id !== libraryId)
-    await handleSaveBundle({ knowledgeLibraryIds: next })
-  }
+  const handleDetachLibrary = (cur: ProjectWorkspaceOverview, libraryId: string) =>
+    handleSaveBundle(cur, {
+      knowledgeLibraryIds: cur.bundle.knowledgeLibraryIds.filter(id => id !== libraryId),
+    })
 
-  const issueConfinedGrant = async (input: {
-    readonly scope: 'task' | 'workspace'
-    readonly sessionId?: string
-    readonly capabilities: readonly ('filesystem' | 'command')[]
-    readonly ttlMs: number
-  }) => {
-    if (overview === null) return
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    try {
-      await ops.grantScopedPermission({
-        scope: input.scope,
-        workspaceId: wsId,
-        ...input.sessionId === undefined ? {} : { sessionId: input.sessionId },
-        mode: 'workspace-write',
-        capabilities: input.capabilities,
-        ttlMs: input.ttlMs,
-      })
-      if (activeWorkspaceRef.current !== wsId) return
-      await loadOverview(wsId)
-    } catch (error: unknown) {
-      handleError(wsId, error)
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
-  }
+  const issueConfinedGrant = (
+    cur: ProjectWorkspaceOverview,
+    input: {
+      readonly scope: 'task' | 'workspace'
+      readonly sessionId?: string
+      readonly capabilities: readonly ('filesystem' | 'command')[]
+      readonly ttlMs: number
+    },
+  ) => runWorkspaceOp(cur, async (wsId) => {
+    await ops.grantScopedPermission({
+      scope: input.scope,
+      workspaceId: wsId,
+      ...input.sessionId === undefined ? {} : { sessionId: input.sessionId },
+      mode: 'workspace-write',
+      capabilities: input.capabilities,
+      ttlMs: input.ttlMs,
+    })
+    return { reload: true }
+  })
 
-  const handleGrantPermission = async () => {
+  const handleGrantPermission = async (cur: ProjectWorkspaceOverview) => {
     const capabilities: ('filesystem' | 'command')[] = []
     if (grantCapFs) capabilities.push('filesystem')
     if (grantCapCmd) capabilities.push('command')
     const minutes = Number(grantTtlMinutes)
-    if (capabilities.length === 0 || !Number.isFinite(minutes) || minutes <= 0) return
-    await issueConfinedGrant({
+    if (!Number.isFinite(minutes) || minutes <= 0) return
+    await issueConfinedGrant(cur, {
       scope: grantScope,
-      ...grantScope === 'task' && grantSessionId.length > 0 ? { sessionId: grantSessionId } : {},
+      ...grantScope === 'task' ? { sessionId: grantSessionId } : {},
       capabilities,
       ttlMs: Math.round(minutes * 60_000),
     })
   }
 
-  const handleRevokeGrant = async (grantId: string) => {
-    if (overview === null) return
-    const wsId = overview.bundle.workspaceId
-    setBusy(true)
-    setErrorBanner(null)
-    try {
+  const handleRevokeGrant = (cur: ProjectWorkspaceOverview, grantId: string) =>
+    runWorkspaceOp(cur, async () => {
       await ops.revokeScopedPermission(grantId)
-      if (activeWorkspaceRef.current !== wsId) return
-      await loadOverview(wsId)
-    } catch (error: unknown) {
-      handleError(wsId, error)
-    } finally {
-      if (activeWorkspaceRef.current === wsId) setBusy(false)
-    }
-  }
+      return { reload: true }
+    })
 
-  const handleSubmitComposer = async () => {
-    if (overview === null || currentComposer.draft.trim().length === 0) return
-    const wsId = overview.bundle.workspaceId
+  const handleSubmitComposer = async (cur: ProjectWorkspaceOverview) => {
+    const wsId = cur.bundle.workspaceId
     const promptToSend = currentComposer.draft
     const sessionTarget = currentComposer.targetSessionId
-    const isPrivateTask = currentComposer.isPrivate
+    const isPrivateTask = audience === 'shared' ? false : currentComposer.isPrivate
     setSending(true)
     setErrorBanner(null)
     try {
@@ -608,6 +526,11 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
 
       {workspaces.length === 0 ? (
         <div className={css.emptyState}>
+          {errorBanner !== null && (
+            <div className={css.noticeError} role="alert">
+              <span>{errorBanner}</span>
+            </div>
+          )}
           <h2 className={css.sectionTitle}>{t('noWorkspacesTitle')}</h2>
           <p className={css.muted}>{t('noWorkspacesBody')}</p>
           <button
@@ -759,7 +682,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                             disabled={busy}
                             onChange={(event) => {
                               setExportStatusBanner(null)
-                              void handleSaveBundle({ planExportEnabled: event.target.checked })
+                              void handleSaveBundle(overview, { planExportEnabled: event.target.checked })
                             }}
                           />
                           <span>{t('plan.exportToggle')}</span>
@@ -769,7 +692,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                             type="button"
                             className={css.btn}
                             disabled={busy}
-                            onClick={() => { void handleExportMarkdown('safe') }}
+                            onClick={() => { void handleExportMarkdown(overview, 'safe') }}
                           >
                             {t('plan.exportRun')}
                           </button>
@@ -790,7 +713,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                               type="button"
                               className={clsx(css.btn, css.btnPrimary)}
                               disabled={busy}
-                              onClick={() => { void handleExportMarkdown('reconcile') }}
+                              onClick={() => { void handleExportMarkdown(overview, 'reconcile') }}
                             >
                               {t('plan.exportReconcile')}
                             </button>
@@ -798,7 +721,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                               type="button"
                               className={css.btn}
                               disabled={busy}
-                              onClick={() => { void handleExportMarkdown('overwrite') }}
+                              onClick={() => { void handleExportMarkdown(overview, 'overwrite') }}
                             >
                               {t('plan.exportOverwrite')}
                             </button>
@@ -857,7 +780,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                           type="button"
                           className={clsx(css.btn, css.btnPrimary)}
                           disabled={busy || newCardTitle.trim().length === 0}
-                          onClick={() => { void handleCreateCard() }}
+                          onClick={() => { void handleCreateCard(overview) }}
                         >
                           {t('plan.addCard')}
                         </button>
@@ -893,7 +816,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                       disabled={busy}
                                       aria-label={card.title}
                                       onChange={(event) => {
-                                        void handleMoveCard(card, event.target.value as ProjectPlanStatus)
+                                        void handleMoveCard(overview, card, event.target.value as ProjectPlanStatus)
                                       }}
                                     >
                                       {PLAN_STATUSES.map(status => (
@@ -920,7 +843,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                         type="button"
                                         className={css.btn}
                                         disabled={busy}
-                                        onClick={() => { void handleToggleCardPrivacy(card) }}
+                                        onClick={() => { void handleToggleCardPrivacy(overview, card) }}
                                       >
                                         {t('plan.togglePrivacy')}
                                       </button>
@@ -928,7 +851,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                         type="button"
                                         className={clsx(css.btn, css.btnDanger)}
                                         disabled={busy}
-                                        onClick={() => { void handleDeleteCard(card) }}
+                                        onClick={() => { void handleDeleteCard(overview, card) }}
                                       >
                                         {t('plan.deleteCard')}
                                       </button>
@@ -970,7 +893,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                         disabled={busy}
                                         aria-label={card.title}
                                         onChange={(event) => {
-                                          void handleMoveCard(card, event.target.value as ProjectPlanStatus)
+                                          void handleMoveCard(overview, card, event.target.value as ProjectPlanStatus)
                                         }}
                                       >
                                         {PLAN_STATUSES.map(nextStatus => (
@@ -1069,12 +992,23 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                             <select
                               className={css.select}
                               style={{ width: 'auto' }}
-                              value={grantSessionId}
+                              value={
+                                audience === 'shared'
+                                && grantSessionId.length > 0
+                                && !visibleSessions.some(s => s.sessionId === grantSessionId)
+                                  ? '__hidden_private__'
+                                  : grantSessionId
+                              }
                               aria-label={t('tasks.grantSession')}
                               onChange={(event) => { setGrantSessionId(event.target.value) }}
                             >
                               <option value="">{t('tasks.grantSession')}</option>
-                              {overview.sessions.map(session => (
+                              {audience === 'shared'
+                                && grantSessionId.length > 0
+                                && !visibleSessions.some(s => s.sessionId === grantSessionId) && (
+                                <option value="__hidden_private__" disabled>{t('composer.hiddenPrivateTarget')}</option>
+                              )}
+                              {visibleSessions.map(session => (
                                 <option key={session.sessionId} value={session.sessionId}>
                                   {session.title}
                                 </option>
@@ -1111,8 +1045,12 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                           <button
                             type="button"
                             className={clsx(css.btn, css.btnPrimary)}
-                            disabled={busy || (!grantCapFs && !grantCapCmd) || (grantScope === 'task' && grantSessionId.length === 0)}
-                            onClick={() => { void handleGrantPermission() }}
+                            disabled={
+                              busy
+                              || (!grantCapFs && !grantCapCmd)
+                              || (grantScope === 'task' && (grantSessionId.length === 0 || !visibleSessions.some(s => s.sessionId === grantSessionId)))
+                            }
+                            onClick={() => { void handleGrantPermission(overview) }}
                           >
                             {t('tasks.grantSubmit')}
                           </button>
@@ -1142,7 +1080,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                   type="button"
                                   className={clsx(css.btn, css.btnDanger)}
                                   disabled={busy}
-                                  onClick={() => { void handleRevokeGrant(grant.grantId) }}
+                                  onClick={() => { void handleRevokeGrant(overview, grant.grantId) }}
                                 >
                                   {t('tasks.grantRevoke')}
                                 </button>
@@ -1175,7 +1113,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                             type="button"
                             className={clsx(css.btn, css.btnPrimary)}
                             disabled={busy || selectedLibraryToAdd.length === 0}
-                            onClick={() => { void handleBindLibrary() }}
+                            onClick={() => { void handleBindLibrary(overview) }}
                           >
                             {t('assets.libraryBind')}
                           </button>
@@ -1201,7 +1139,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                       type="button"
                                       className={css.btn}
                                       disabled={busy || index === 0}
-                                      onClick={() => { void handleMoveLibrary(index, -1) }}
+                                      onClick={() => { void handleMoveLibrary(overview, index, -1) }}
                                     >
                                       {t('assets.libraryMoveUp')}
                                     </button>
@@ -1209,7 +1147,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                       type="button"
                                       className={css.btn}
                                       disabled={busy || index === overview.bundle.knowledgeLibraryIds.length - 1}
-                                      onClick={() => { void handleMoveLibrary(index, 1) }}
+                                      onClick={() => { void handleMoveLibrary(overview, index, 1) }}
                                     >
                                       {t('assets.libraryMoveDown')}
                                     </button>
@@ -1224,7 +1162,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                       type="button"
                                       className={clsx(css.btn, css.btnDanger)}
                                       disabled={busy}
-                                      onClick={() => { void handleDetachLibrary(libraryId) }}
+                                      onClick={() => { void handleDetachLibrary(overview, libraryId) }}
                                     >
                                       {t('assets.libraryDetach')}
                                     </button>
@@ -1273,8 +1211,8 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                 activeTab={railTab}
                 busy={busy}
                 onSelectTab={setRailTab}
-                onSaveBundle={handleSaveBundle}
-                onConfirmCredential={handleConfirmCredential}
+                onSaveBundle={patch => handleSaveBundle(overview, patch)}
+                onConfirmCredential={input => handleConfirmCredential(overview, input)}
                 onInsertMention={insertMention}
               />
             )}
@@ -1284,6 +1222,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
             <PersistentComposer
               key={selectedWorkspaceId}
               overview={overview}
+              audience={audience}
               locale={locale}
               t={t}
               draft={currentComposer.draft}
@@ -1301,10 +1240,10 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
               onTargetSessionChange={(sessionId) => {
                 updateCurrentComposer(selectedWorkspaceId, prev => ({ ...prev, targetSessionId: sessionId }))
               }}
-              onSubmit={handleSubmitComposer}
+              onSubmit={() => handleSubmitComposer(overview)}
               onOpenSession={onOpenSession}
-              onQuickGrant={issueConfinedGrant}
-              onRevokeGrant={handleRevokeGrant}
+              onQuickGrant={async (input) => { await issueConfinedGrant(overview, input) }}
+              onRevokeGrant={async (grantId) => { await handleRevokeGrant(overview, grantId) }}
             />
           )}
         </>

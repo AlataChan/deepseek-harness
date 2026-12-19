@@ -8,13 +8,9 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import type { ReactElement } from 'react'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Context } from '@deepseek-ai/cordis'
-import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import type { IWorkspaces, WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -23,46 +19,23 @@ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { createSlotRenderer } from '@deepseek-ai/dsh-client-ui-renderer/src/client/scoped-slots.tsx'
 import type { PropsRenderSlots, ScopedStandardSourceBinding, SlotScopeAdapter } from '@deepseek-ai/dsh-client-ui-slots'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
-import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
-import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
-import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import SessionStore from '@deepseek-ai/dsh-session'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import Storage from '@deepseek-ai/dsh-storage'
-import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
-import * as StorageSqlite from '@deepseek-ai/dsh-storage-sqlite'
-import SystemPromptService from '@deepseek-ai/dsh-system-prompt'
-import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
-import ApprovalService from '@deepseek-ai/dsh-user-approval'
-import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
-import DesktopProjectWorkspaceProvider, { PROJECT_PLAN_FILENAME } from '../src/index.ts'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import {
   apply as applyProjectWorkspaceClient,
   createProjectWorkbenchOps,
   PROJECT_WORKSPACE_PANEL_ID,
   ProjectWorkbenchRpcError,
 } from '../src/client/index.ts'
+import { bootWiredProjectHost } from './fixtures/wired-host-bridge.ts'
 
-const hostContexts: Context[] = []
-const tempDirs: string[] = []
+const disposers: Array<() => Promise<void>> = []
 
 afterEach(async () => {
   cleanup()
-  for (const ctx of hostContexts.splice(0).reverse()) {
-    await ctx.fiber.dispose()
-  }
-  for (const dir of tempDirs.splice(0).reverse()) {
-    await rm(dir, { recursive: true, force: true })
+  for (const dispose of disposers.splice(0).reverse()) {
+    await dispose()
   }
 })
-
-type RpcDispatch = (
-  endpoint: string,
-  payload: unknown,
-  signal: AbortSignal,
-  peer: unknown,
-) => Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string; details: object } }>
 
 type FrameSlots = PropsRenderSlots<'main' | 'sidebar.panellist' | 'shell.overlay'>
 
@@ -74,81 +47,12 @@ function PanelHost({ renderSlot }: FrameSlots) {
   )
 }
 
-async function bootWiredStack() {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-wired-workbench-')))
-  tempDirs.push(root)
-  const dshHome = join(root, 'dsh-home')
-  const folder = join(root, 'project-folder')
-  await mkdir(dshHome, { recursive: true })
-  await mkdir(folder, { recursive: true })
-  await writeFile(join(folder, 'README.md'), '# Wired Project\n', 'utf8')
-
-  const hostCtx = new Context()
-  hostContexts.push(hostCtx)
-  await hostCtx.plugin(Storage)
-  await hostCtx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
-  await hostCtx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
-  await hostCtx.plugin(SessionStore)
-  await hostCtx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
-  await hostCtx.plugin(SessionProjectionRegistry)
-  await hostCtx.plugin(SystemPromptService)
-  await hostCtx.plugin(WorkspaceRegistry)
-  await hostCtx.plugin(ApprovalService, { policy: 'never' })
-  await hostCtx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: folder })
-  await hostCtx.plugin(SandboxedFileSystem, { cwd: folder })
-  hostCtx.provide('shell', { sandboxMode: 'read-only' } as never)
-  hostCtx.provide('sandbox', {
-    confine: async (argv: readonly string[]) => ({
-      argv: [...argv],
-      enforcement: 'full' as const,
-      denialSignatures: [],
-      runnerFailureRules: [],
-    }),
-  } as never)
-  await hostCtx.plugin(PermissionPresetService, {
-    defaultPreset: 'read-only',
-    presets: {
-      'read-only': { sandbox: 'read-only', approval: 'never' },
-      'workspace-write': { sandbox: 'workspace-write', approval: 'never' },
-      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
-    },
-  })
-
-  // Capture the real /api interceptor registered by TypertGatewayService.
-  let gatewayDispatch: RpcDispatch | undefined
-  const operatorPeer = { id: 'operator', role: 'operator' }
-  hostCtx.provide('connection', {
-    operator: operatorPeer,
-    rpc: {
-      intercept: (_path: string, _claims: (endpoint: string) => boolean, dispatch: RpcDispatch) => {
-        gatewayDispatch = dispatch
-        return () => { gatewayDispatch = undefined }
-      },
-    },
-  } as never)
-  await hostCtx.plugin(TypertRegistry)
-  await hostCtx.plugin(TypertGatewayService, {})
-  await hostCtx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
-
-  const ws = await hostCtx.workspaceRegistry.create(folder, 'Wired Local Project')
-  if (gatewayDispatch === undefined) {
-    throw new Error('TypertGatewayService did not register /api RPC interceptor')
-  }
-  const dispatch = gatewayDispatch
-
-  const connection = {
-    rpc: {
-      call: async (_path: string, endpoint: string, payload: unknown, signal?: AbortSignal) =>
-        dispatch(endpoint, payload, signal ?? new AbortController().signal, operatorPeer),
-    },
-  } as Pick<ConnectionHandle, 'rpc'> as ConnectionHandle
-
-  return { hostCtx, folder, ws, connection }
-}
-
-function mountWiredClient(connection: ConnectionHandle, ws: { id: string; title: string; path: string }) {
+function mountWiredClient(
+  connection: ConnectionHandle,
+  ws: { readonly id: WorkspaceId; readonly title: string; readonly path: string },
+) {
   const ctx = new Context()
-  hostContexts.push(ctx)
+  disposers.push(() => ctx.fiber.dispose())
   const locale = new LocaleRuntime(ctx)
   locale.setLocale('zh')
   ctx.provide('locale', locale)
@@ -174,7 +78,7 @@ function mountWiredClient(connection: ConnectionHandle, ws: { id: string; title:
     workspaceId: ws.id,
     title: ws.title,
     path: ws.path,
-    createdAt: 1,
+    createdAt: new Date(1).toISOString(),
     sessionIds: [],
   }
   const wsStore = createSnapshotStore<WorkspaceSnapshot>({
@@ -224,7 +128,15 @@ function mountWiredClient(connection: ConnectionHandle, ws: { id: string; title:
 
 describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> ProjectWorkbench', { timeout: 25_000 }, () => {
   it('propagates real wire REVISION_CONFLICT details.code into ProjectWorkbenchRpcError and UI conflict banner without losing cards, and renders a single config toggle', async () => {
-    const { hostCtx, folder, ws, connection } = await bootWiredStack()
+    const host = await bootWiredProjectHost()
+    disposers.push(() => host.dispose())
+    const ws = host.workspace
+    const connection = {
+      rpc: {
+        call: async (_path: string, endpoint: string, payload: unknown, signal?: AbortSignal) =>
+          host.callRpc(endpoint, payload, signal),
+      },
+    } as Pick<ConnectionHandle, 'rpc'> as ConnectionHandle
 
     // 1. Direct real-wire RPC check: stale expectedRevision surfaces exact ProjectWorkbenchRpcError.projectCode === 'REVISION_CONFLICT'!
     const ops = createProjectWorkbenchOps(connection)
@@ -263,11 +175,7 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
     })
 
     // Advance board revision behind the UI's back via Host store -> UI add card triggers REAL wire REVISION_CONFLICT!
-    await hostCtx.projectWorkspaces.createPlanCard({
-      workspaceId: ws.id,
-      expectedRevision: 1,
-      title: 'Concurrent Backend Card',
-    })
+    await host.createConcurrentCard(1, 'Concurrent Backend Card')
 
     const titleInput = screen.getByPlaceholderText('输入新的计划卡片标题...')
     fireEvent.change(titleInput, { target: { value: 'Stale UI Attempt' } })
@@ -288,9 +196,8 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
     expect(refreshedBundle.planExportEnabled).toBe(true)
     const exported = await ops.exportPlanMarkdown({ workspaceId: ws.id, mode: 'safe' })
     expect(exported.status).toBe('exported')
-    const diskPath = join(folder, PROJECT_PLAN_FILENAME)
-    const diskText = await readFile(diskPath, 'utf8')
-    await writeFile(diskPath, diskText.replace('Wired Card 1', 'Wired Card 1 External'), 'utf8')
+    const diskText = await host.readExportedPlan()
+    await host.writeExportedPlan(diskText.replace('Wired Card 1', 'Wired Card 1 External'))
     const detected = await ops.exportPlanMarkdown({ workspaceId: ws.id, mode: 'safe' })
     expect(detected.status).toBe('external-edit-detected')
     const reconciled = await ops.exportPlanMarkdown({ workspaceId: ws.id, mode: 'reconcile' })

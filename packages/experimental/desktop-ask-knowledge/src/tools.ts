@@ -146,8 +146,7 @@ const loggedAttemptEnvelopeSchema = z.object({
   wikiAttempts: z.array(loggedAttemptRecordSchema).optional(),
 })
 
-function collectLoggedWikiAttempts(session: Session | undefined): readonly LoggedAttemptRecord[] {
-  if (session === undefined) return []
+function collectLoggedWikiAttempts(session: Session): readonly LoggedAttemptRecord[] {
   const records: LoggedAttemptRecord[] = []
   // oxlint-disable-next-line typescript/no-deprecated -- Receipt validation reads logged results; migration deferred.
   for (const event of session.snapshotEvents()) {
@@ -165,10 +164,12 @@ function collectLoggedWikiAttempts(session: Session | undefined): readonly Logge
       const suffix = '\n</external-data>'
       const text = block.text.startsWith(prefix) && block.text.endsWith(suffix)
         ? block.text.slice(prefix.length, -suffix.length) : block.text
-      try { body = JSON.parse(text) } catch (error) {
-        // Legacy or failed tool output contains no reusable wiki receipt.
-        if (error instanceof SyntaxError) continue
-        throw error
+      try {
+        body = JSON.parse(text)
+      } catch (error) {
+        // Malformed JSON tool output contains no reusable wiki receipt.
+        void error
+        continue
       }
       const parsed = loggedAttemptEnvelopeSchema.safeParse(body)
       if (!parsed.success) continue
@@ -181,32 +182,44 @@ function collectLoggedWikiAttempts(session: Session | undefined): readonly Logge
   return records
 }
 
-function requireLoggedWikiAttempt(session: Session | undefined, libraryId: string, turn: number, attemptId?: string): LoggedAttemptRecord {
-  const attempts = collectLoggedWikiAttempts(session)
-  if (session !== undefined) {
-    const exact = attempts.find(receipt =>
-      receipt.sessionId === session.id
-      && receipt.libraryId === libraryId
-      && receipt.turn === turn
-      && (attemptId === undefined || receipt.attemptId === attemptId),
+function validateLoggedAttemptScope(
+  receipt: LoggedAttemptRecord,
+  session: Session,
+  turn: number,
+  expectedLibraryId?: string,
+  allowedLibraryIds?: readonly ReturnType<typeof AskKnowledgeLibraryId>[],
+): LoggedAttemptRecord {
+  if (receipt.sessionId !== session.id) {
+    throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to another session.')
+  }
+  if (expectedLibraryId !== undefined && receipt.libraryId !== expectedLibraryId) {
+    throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to another library.')
+  }
+  if (receipt.turn !== turn) {
+    throw new WikiAttemptError(
+      'wiki-attempt-stale',
+      'Wiki attempt receipt is from a previous turn; a new wiki attempt is required in each turn.',
     )
-    if (exact !== undefined) return exact
-    if (attemptId !== undefined) {
-      const matchedById = attempts.find(receipt => receipt.attemptId === attemptId)
-      if (matchedById !== undefined) {
-        if (matchedById.sessionId !== session.id) {
-          throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to another session.')
-        }
-        if (matchedById.libraryId !== libraryId) {
-          throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to another library.')
-        }
-        if (matchedById.turn !== turn) {
-          throw new WikiAttemptError(
-            'wiki-attempt-stale',
-            'Wiki attempt receipt is from a previous turn; a new wiki attempt is required in each turn.',
-          )
-        }
-      }
+  }
+  if (allowedLibraryIds !== undefined && !allowedLibraryIds.includes(AskKnowledgeLibraryId(receipt.libraryId))) {
+    throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to an unbound library.')
+  }
+  return receipt
+}
+
+function requireLoggedWikiAttempt(session: Session, libraryId: string, turn: number, attemptId?: string): LoggedAttemptRecord {
+  const attempts = collectLoggedWikiAttempts(session)
+  const exact = attempts.find(receipt =>
+    receipt.sessionId === session.id
+    && receipt.libraryId === libraryId
+    && receipt.turn === turn
+    && (attemptId === undefined || receipt.attemptId === attemptId),
+  )
+  if (exact !== undefined) return exact
+  if (attemptId !== undefined) {
+    const matchedById = attempts.find(receipt => receipt.attemptId === attemptId)
+    if (matchedById !== undefined) {
+      return validateLoggedAttemptScope(matchedById, session, turn, libraryId)
     }
   }
   throw new WikiAttemptError(attemptId ? 'wiki-attempt-invalid' : 'wiki-attempt-required',
@@ -214,29 +227,14 @@ function requireLoggedWikiAttempt(session: Session | undefined, libraryId: strin
 }
 
 function resolveLoggedWikiAttemptForSession(
-  session: Session | undefined,
+  session: Session,
   turn: number,
   attemptId: string,
   allowedLibraryIds: readonly ReturnType<typeof AskKnowledgeLibraryId>[],
 ): LoggedAttemptRecord {
-  const attempts = collectLoggedWikiAttempts(session)
-  if (session !== undefined) {
-    const matched = attempts.find(receipt => receipt.attemptId === attemptId)
-    if (matched !== undefined) {
-      if (matched.sessionId !== session.id) {
-        throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to another session.')
-      }
-      if (matched.turn !== turn) {
-        throw new WikiAttemptError(
-          'wiki-attempt-stale',
-          'Wiki attempt receipt is from a previous turn; a new wiki attempt is required in each turn.',
-        )
-      }
-      if (!allowedLibraryIds.includes(AskKnowledgeLibraryId(matched.libraryId))) {
-        throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to an unbound library.')
-      }
-      return matched
-    }
+  const matched = collectLoggedWikiAttempts(session).find(receipt => receipt.attemptId === attemptId)
+  if (matched !== undefined) {
+    return validateLoggedAttemptScope(matched, session, turn, undefined, allowedLibraryIds)
   }
   throw new WikiAttemptError(
     'wiki-attempt-invalid',
@@ -345,21 +343,21 @@ export function registerAskKnowledgeTools(
       kept.pop()
     }
     if (kept.length > 0) {
-      const codePoints = kept.map(item => Array.from(item.text))
+      const entries = kept.map(item => ({ item, chars: Array.from(item.text) }))
       let low = 0
-      let high = Math.max(...codePoints.map(chars => chars.length))
+      let high = Math.max(...entries.map(entry => entry.chars.length))
       while (low < high) {
         const mid = Math.ceil((low + high) / 2)
-        const candidate = kept.map((item, idx) => ({
-          ...item,
-          text: (codePoints[idx] ?? []).slice(0, mid).join(''),
+        const candidate = entries.map(entry => ({
+          ...entry.item,
+          text: entry.chars.slice(0, mid).join(''),
         }))
         if (fitsAt(candidate)) low = mid
         else high = mid - 1
       }
-      kept = kept.map((item, idx) => ({
-        ...item,
-        text: (codePoints[idx] ?? []).slice(0, low).join(''),
+      kept = entries.map(entry => ({
+        ...entry.item,
+        text: entry.chars.slice(0, low).join(''),
       }))
     }
     const measured = knowledgeResultBytes(build(kept, finalWarnings, maxSerializedBytes))
@@ -550,32 +548,31 @@ export function registerAskKnowledgeTools(
     async execute(args, exec) {
       const terms = parseTermsOrThrow(args)
       const capability = requireCapability(ctx)
-      const rawArgs = (typeof args === 'object') ? (args as Record<string, unknown>) : {}
+      const rawArgs: Record<string, unknown> = args
       const requestedLibraryId = typeof rawArgs.libraryId === 'string' && rawArgs.libraryId.trim().length > 0
         ? rawArgs.libraryId.trim()
         : undefined
-      const targetLibraries = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
-      const sessionId = exec.agent?.session.id ?? ''
-      const currentTurn = currentTurnOf(ctx, exec.agent?.session)
+      const { session, libraryIds: targetLibraries } = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
+      const sessionId = session.id
+      const currentTurn = currentTurnOf(ctx, session)
       const mode = rawArgs.mode === 'source' ? 'source' : 'wiki'
       const match: 'all' | 'any' = rawArgs.match === 'all' ? 'all' : 'any'
 
       if (passages !== undefined) {
         if (mode === 'source') {
           const attemptId = typeof rawArgs.wikiAttemptId === 'string' ? rawArgs.wikiAttemptId : undefined
-          let sourceTargets = targetLibraries
+          let sourceTargets: NonEmptyLibraryIds = targetLibraries
           if (requestedLibraryId === undefined && targetLibraries.length > 1 && attemptId !== undefined) {
-            const matched = resolveLoggedWikiAttemptForSession(exec.agent?.session, currentTurn, attemptId, targetLibraries)
+            const matched = resolveLoggedWikiAttemptForSession(session, currentTurn, attemptId, targetLibraries)
             sourceTargets = [AskKnowledgeLibraryId(matched.libraryId)]
           }
           for (const targetLib of sourceTargets) {
             if (attemptId && attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, targetLib, currentTurn)
-            requireLoggedWikiAttempt(exec.agent?.session, targetLib, currentTurn, attemptId)
+            requireLoggedWikiAttempt(session, targetLib, currentTurn, attemptId)
           }
 
-          const singleSourceTarget = sourceTargets.length === 1 ? sourceTargets[0] : undefined
-          if (singleSourceTarget !== undefined) {
-            const libraryId = singleSourceTarget
+          if (sourceTargets.length === 1) {
+            const libraryId = sourceTargets[0]
             const result = await passages.search({
               libraryId,
               queries: terms,
@@ -668,9 +665,8 @@ export function registerAskKnowledgeTools(
         }
 
         // mode === 'wiki'
-        const singleWikiTarget = targetLibraries.length === 1 ? targetLibraries[0] : undefined
-        if (singleWikiTarget !== undefined) {
-          const libraryId = singleWikiTarget
+        if (targetLibraries.length === 1) {
+          const libraryId = targetLibraries[0]
           const result = await passages.search({
             libraryId,
             queries: terms,
@@ -743,7 +739,7 @@ export function registerAskKnowledgeTools(
         const combinedWarnings: Array<{ ruleId: string; message: string }> = []
         let totalMatches = 0
         let tokenEstimate = 0
-        for (const libraryId of targetLibraries) {
+        const runMultiWikiLibrary = async (libraryId: ReturnType<typeof AskKnowledgeLibraryId>) => {
           const result = await passages.search({
             libraryId,
             queries: terms,
@@ -753,7 +749,7 @@ export function registerAskKnowledgeTools(
           }, exec.signal)
           const isWikiUnavailable = result.warnings.some(w => w.ruleId === 'wiki_unavailable')
           const attemptId = `wka-${randomUUID()}`
-          const receiptStatus = result.items.length > 0 ? 'hit' : (isWikiUnavailable ? 'unavailable' : 'no-hit')
+          const receiptStatus: 'hit' | 'no-hit' | 'unavailable' = result.items.length > 0 ? 'hit' : (isWikiUnavailable ? 'unavailable' : 'no-hit')
           attemptStore.record({
             attemptId,
             libraryId,
@@ -763,7 +759,8 @@ export function registerAskKnowledgeTools(
             status: receiptStatus,
             query: terms,
           })
-          wikiAttempts.push({ attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus })
+          const attempt = { attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus }
+          wikiAttempts.push(attempt)
           totalMatches += result.totalMatches
           tokenEstimate += result.tokenEstimate
           combinedWarnings.push(
@@ -787,10 +784,12 @@ export function registerAskKnowledgeTools(
               ...item.coverageStatus ? { coverageStatus: item.coverageStatus } : {},
             })
           }
+          return attempt
         }
-        const primaryAttempt = wikiAttempts[0]
-        if (primaryAttempt === undefined) {
-          throw new Error('ask_knowledge_retrieve: expected at least one wiki attempt')
+        const [firstWikiLib, ...restWikiLibs] = targetLibraries
+        const primaryAttempt = await runMultiWikiLibrary(firstWikiLib)
+        for (const libraryId of restWikiLibs) {
+          await runMultiWikiLibrary(libraryId)
         }
         return boundMultiLibraryPayload(
           combinedItems,
@@ -932,20 +931,22 @@ export function registerAskKnowledgeTools(
     presentResult: () => ({ card: 'generic' }),
     async execute(args, exec) {
       const term = parseLookupOrThrow(args)
-      const rawArgs = (typeof args === 'object') ? (args as Record<string, unknown>) : {}
+      const rawArgs: Record<string, unknown> = args
       const requestedLibraryId = typeof rawArgs.libraryId === 'string' && rawArgs.libraryId.trim().length > 0
         ? rawArgs.libraryId.trim()
         : undefined
-      let targetLibraries = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
-      const sessionId = exec.agent?.session.id ?? ''
-      const currentTurn = currentTurnOf(ctx, exec.agent?.session)
+      const resolved = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
+      const session = resolved.session
+      let targetLibraries: NonEmptyLibraryIds = resolved.libraryIds
+      const sessionId = session.id
+      const currentTurn = currentTurnOf(ctx, session)
       const attemptId = typeof rawArgs.wikiAttemptId === 'string' ? rawArgs.wikiAttemptId : undefined
       if (attemptId !== undefined) {
         if (requestedLibraryId !== undefined) {
           if (attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, requestedLibraryId, currentTurn)
-          requireLoggedWikiAttempt(exec.agent?.session, requestedLibraryId, currentTurn, attemptId)
+          requireLoggedWikiAttempt(session, requestedLibraryId, currentTurn, attemptId)
         } else {
-          const matched = resolveLoggedWikiAttemptForSession(exec.agent?.session, currentTurn, attemptId, targetLibraries)
+          const matched = resolveLoggedWikiAttemptForSession(session, currentTurn, attemptId, targetLibraries)
           if (attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, matched.libraryId, currentTurn)
           targetLibraries = [AskKnowledgeLibraryId(matched.libraryId)]
         }
@@ -1051,32 +1052,28 @@ export function registerAskKnowledgeTools(
     presentCall: () => ({ card: 'generic', title: 'ask_knowledge_read' }),
     presentResult: () => ({ card: 'generic' }),
     async execute(args, exec) {
-      const rawArgs = (typeof args === 'object') ? (args as Record<string, unknown>) : {}
+      const rawArgs: Record<string, unknown> = args
       const passageId = z.string().parse(rawArgs.passageId ?? '')
       const requestedLibraryId = typeof rawArgs.libraryId === 'string' && rawArgs.libraryId.trim().length > 0
         ? rawArgs.libraryId.trim()
         : undefined
-      const targetLibraries = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
-      const sessionId = exec.agent?.session.id ?? ''
-      const currentTurn = currentTurnOf(ctx, exec.agent?.session)
+      const { session, libraryIds: targetLibraries } = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
+      const sessionId = session.id
+      const currentTurn = currentTurnOf(ctx, session)
       const attemptId = typeof rawArgs.wikiAttemptId === 'string' ? rawArgs.wikiAttemptId : undefined
 
       let libraryId: ReturnType<typeof AskKnowledgeLibraryId>
       if (requestedLibraryId !== undefined) {
         libraryId = AskKnowledgeLibraryId(requestedLibraryId)
       } else if (attemptId !== undefined) {
-        const matched = resolveLoggedWikiAttemptForSession(exec.agent?.session, currentTurn, attemptId, targetLibraries)
+        const matched = resolveLoggedWikiAttemptForSession(session, currentTurn, attemptId, targetLibraries)
         libraryId = AskKnowledgeLibraryId(matched.libraryId)
       } else {
-        const firstTarget = targetLibraries[0]
-        if (firstTarget === undefined) {
-          throw new Error('ask_knowledge_lookup: no bound library available')
-        }
-        libraryId = firstTarget
+        libraryId = targetLibraries[0]
       }
 
       if (attemptId && attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, libraryId, currentTurn)
-      requireLoggedWikiAttempt(exec.agent?.session, libraryId, currentTurn, attemptId)
+      requireLoggedWikiAttempt(session, libraryId, currentTurn, attemptId)
 
       const result = await passages.read({
         libraryId,
@@ -1270,29 +1267,35 @@ function isBoundRow(value: unknown): value is AskKnowledgeBinding {
     && typeof value.displayName === 'string'
 }
 
-function readBoundLibraries(ctx: Context, session: { id: string } | undefined): readonly AskKnowledgeBinding[] {
-  if (session === undefined) return []
-  const live = ctx.get('sessions')?.get(session.id as never)
-  if (live === undefined) return []
-  const snapshot = ctx.sessionProjections.snapshot(live, ['askKnowledgeBindings', 'askKnowledgeBinding']).values
+type NonEmptyLibraryIds = readonly [
+  ReturnType<typeof AskKnowledgeLibraryId>,
+  ...ReturnType<typeof AskKnowledgeLibraryId>[],
+]
+
+function readBoundLibraries(ctx: Context, session: Session): readonly AskKnowledgeBinding[] {
+  const snapshot = ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings', 'askKnowledgeBinding']).values
   if (Array.isArray(snapshot.askKnowledgeBindings) && snapshot.askKnowledgeBindings.every(isBoundRow)) {
-    if (snapshot.askKnowledgeBindings.length > 0) return snapshot.askKnowledgeBindings
-    // Fall back to legacy projection if only legacy unit was registered in a harness.
-    if (isBoundRow(snapshot.askKnowledgeBinding)) return [snapshot.askKnowledgeBinding]
-    return []
+    return snapshot.askKnowledgeBindings.length > 0
+      ? snapshot.askKnowledgeBindings
+      : (isBoundRow(snapshot.askKnowledgeBinding) ? [snapshot.askKnowledgeBinding] : [])
   }
   if (isBoundRow(snapshot.askKnowledgeBinding)) return [snapshot.askKnowledgeBinding]
   // oxlint-disable-next-line typescript/no-deprecated -- Fallback when projection handles are not registered.
-  return foldAskKnowledgeBindings(live.snapshotEvents())
+  return foldAskKnowledgeBindings(session.snapshotEvents())
 }
 
 function resolveBoundLibraryIds(
   ctx: Context,
   session: { id: string } | undefined,
   requestedLibraryId?: string,
-): readonly ReturnType<typeof AskKnowledgeLibraryId>[] {
-  const bindings = readBoundLibraries(ctx, session)
-  if (bindings.length === 0) {
+): {
+  readonly session: Session
+  readonly libraryIds: readonly [ReturnType<typeof AskKnowledgeLibraryId>, ...ReturnType<typeof AskKnowledgeLibraryId>[]]
+} {
+  const live = session === undefined ? undefined : ctx.get('sessions')?.get(session.id as never)
+  const bindings = live === undefined ? [] : readBoundLibraries(ctx, live)
+  const firstBinding = bindings[0]
+  if (live === undefined || firstBinding === undefined) {
     throw Object.assign(new Error(UNBOUND_ERROR), { code: 'ask-knowledge/unbound' })
   }
   if (requestedLibraryId !== undefined) {
@@ -1303,7 +1306,8 @@ function resolveBoundLibraryIds(
         { code: 'ask-knowledge/unbound' },
       )
     }
-    return [AskKnowledgeLibraryId(matched.libraryId)]
+    return { session: live, libraryIds: [AskKnowledgeLibraryId(matched.libraryId)] }
   }
-  return bindings.map(item => AskKnowledgeLibraryId(item.libraryId))
+  const rest = bindings.slice(1).map(item => AskKnowledgeLibraryId(item.libraryId))
+  return { session: live, libraryIds: [AskKnowledgeLibraryId(firstBinding.libraryId), ...rest] }
 }

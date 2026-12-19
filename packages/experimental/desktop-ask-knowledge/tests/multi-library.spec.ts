@@ -7,7 +7,7 @@
  * source modification or deletion.
  */
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createToolResultMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -19,6 +19,7 @@ import {
   askKnowledgeBindingsProjectionDefinition,
 } from '@deepseek-ai/dsh-host-ask-knowledge'
 import { registerAskKnowledgeTools, WikiAttemptStore, type AskKnowledgeToolPassages } from '../src/tools.ts'
+import { readLiveAskKnowledgeBindings, unbindSession } from '../src/unbind.ts'
 import { bootOverlay } from './helpers/boot.ts'
 
 const cleanups: Array<() => Promise<void> | void> = []
@@ -403,7 +404,8 @@ describe('ask-knowledge multi-library binding and isolation', () => {
     expect(multiResult.wikiAttempts).toHaveLength(2)
 
     // Log ONLY library A's wiki attempt in session 1 turn 1.
-    const attemptA = multiResult.wikiAttempts[0]!
+    const attemptA = multiResult.wikiAttempts[0]
+    if (attemptA === undefined) throw new Error('expected wiki attempt for library A')
     logToolAttempt(session1, 1, 'call-wiki-a', { terms: ['Policy'], libraryId: libA }, {
       wikiAttempt: attemptA,
       items: [multiResult.items[0]],
@@ -631,4 +633,565 @@ describe('ask-knowledge multi-library binding and isolation', () => {
       await ctx.fiber.dispose()
     },
   )
+
+  it('covers unbind no-op guards, multi-library attach/detach/reorder edge paths, and fallback retrieveBundle multi-library bounding', async () => {
+    const started = await bootOverlay({ sessions: true })
+    cleanups.push(() => started.fiber.dispose())
+    const { ctx } = started
+
+    const libA = await ctx.askKnowledge.createLibrary({ displayName: 'Alpha' })
+    const libB = await ctx.askKnowledge.createLibrary({ displayName: 'Beta' })
+    const session = liveSession(ctx, 'edge-multi-1')
+
+    // Live session bound to libA: unbinding unrelated libB preserves libA without appending.
+    const leaseA = await ctx.askKnowledge.attach({ libraryId: libA.id, sessionId: session.id, mode: 'append' })
+    const beforeCount = session.snapshotEvents().length
+    await unbindSession(ctx, session.id, libB.id)
+    expect(session.snapshotEvents().length).toBe(beforeCount)
+
+    // Detaching an unbound libraryId is a clean no-op.
+    await ctx.askKnowledge.detach({ sessionId: session.id, libraryId: libB.id })
+    expect(session.snapshotEvents().length).toBe(beforeCount)
+
+    // Duplicate append rollback is a clean no-op (!changed).
+    const dupLease = await ctx.askKnowledge.attach({ libraryId: libA.id, sessionId: session.id, mode: 'append' })
+    await dupLease.rollback()
+    expect(leaseA.binding.libraryId).toBe(libA.id)
+
+    // Renaming libA and re-appending exercises priorEntry rollback restoration.
+    await ctx.askKnowledge.renameLibrary({ libraryId: libA.id, displayName: 'Alpha Renamed' })
+    const renamedLease = await ctx.askKnowledge.attach({ libraryId: libA.id, sessionId: session.id, mode: 'append' })
+    expect(renamedLease.bindings?.[0]?.displayName).toBe('Alpha Renamed')
+    await renamedLease.rollback()
+    // Second rollback is a clean no-op when binding already matches priorEntry.
+    await renamedLease.rollback()
+    expect(
+      ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings']).values.askKnowledgeBindings?.[0]?.displayName,
+    ).toBe('Alpha')
+
+    // Reorder when already in same order is a no-op; reorder on non-live session throws session-busy.
+    await ctx.askKnowledge.reorderBindings({ sessionId: session.id, libraryIds: [libA.id] })
+    await expect(ctx.askKnowledge.reorderBindings({
+      sessionId: SessionId('not-live-session'),
+      libraryIds: [libA.id],
+    })).rejects.toMatchObject({ code: 'session-busy' })
+
+    // Rollback after session is no longer live is a clean no-op.
+    const leaseB = await ctx.askKnowledge.attach({ libraryId: libB.id, sessionId: session.id, mode: 'append' })
+    const tempSess = ctx.sessions.prepare(SessionId('temp-rollback-gone'))
+    const detachTemp = ctx.sessions.enter(tempSess)
+    ctx.sessions.announce(tempSess)
+    const goneLease = await ctx.askKnowledge.attach({ libraryId: libA.id, sessionId: tempSess.id, mode: 'append' })
+    detachTemp()
+    await goneLease.rollback()
+    await leaseB.rollback()
+    // Second rollback is a clean no-op after library was already removed.
+    await leaseB.rollback()
+
+    // Cold session bound to libA: unbinding unrelated libB leaves persistence untouched.
+    const coldCtx = new Context()
+    const coldAppend = vi.fn()
+    coldCtx.provide('sessionPersistence', {
+      list: async () => [],
+      open: async () => ({
+        read: async () => ({
+          events: [{ type: 'ask-knowledge/bound', seq: 0, data: { libraryId: libA.id, displayName: 'Alpha' } }],
+        }),
+        append: coldAppend,
+        flush: async () => {},
+        close: async () => {},
+      }),
+    })
+    await unbindSession(coldCtx, SessionId('cold-other'), libB.id)
+    expect(coldAppend).not.toHaveBeenCalled()
+
+    // readLiveAskKnowledgeBindings fallback when projection snapshot returns non-array and null legacy binding.
+    const fallbackCtx = new Context()
+    fallbackCtx.provide('sessionProjections', {
+      snapshot: () => ({ values: { askKnowledgeBindings: null, askKnowledgeBinding: null } }),
+    })
+    expect(readLiveAskKnowledgeBindings(fallbackCtx, session).map(b => b.libraryId)).toEqual([libA.id])
+
+    // Fallback retrieveBundle (no passages service) multi-library path:
+    // no-hit skip on libA, hit on libB, match=all, and boundMultiLibraryPayload trimming.
+    const fbCtx = new Context()
+    fbCtx.provide('systemPrompt', {
+      getSectionOrder: () => 0,
+      section: () => () => {},
+      tools: () => () => {},
+      assemble: async () => ({ sections: [] }),
+    } as never)
+    await fbCtx.plugin(SessionStore)
+    await fbCtx.plugin(SessionProjectionRegistry)
+    await fbCtx.plugin(ToolRuntime)
+    const h1 = await fbCtx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+    const h2 = await fbCtx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
+    cleanups.push(() => h2.dispose())
+    cleanups.push(() => h1.dispose())
+    let fbMode: 'normal' | 'small' | 'all-no-hit' | 'fatal' = 'normal'
+    fbCtx.provide('askKnowledge', {
+      bounds: () => ({ maxItems: 2, maxChars: 60, maxSerializedBytes: 600 }),
+      retrieveBundle: async ({ libraryId }: { libraryId: AskKnowledgeLibraryId }) => {
+        if (fbMode === 'fatal') throw new Error('storage error')
+        if (fbMode === 'all-no-hit' || libraryId === libA.id) {
+          const { AskKnowledgeError } = await import('@deepseek-ai/dsh-host-ask-knowledge')
+          throw new AskKnowledgeError('no-hit', 'no-hit')
+        }
+        if (fbMode === 'small') {
+          return {
+            items: [{ path: 'a.md', title: 'Alpha', reason: 'summary', text: 'Alpha', kind: 'concept' as const }],
+            warnings: [],
+            tokenEstimate: 8,
+          }
+        }
+        return {
+          items: [
+            { path: 'a.md', title: 'Alpha Beta', reason: 'summary', text: 'Alpha Beta '.repeat(20), kind: 'concept' as const },
+            { path: 'b.md', title: 'Only Alpha', reason: 'summary', text: 'Only Alpha', kind: 'concept' as const },
+            { path: 'c.md', title: 'Term match', reason: 'term_match', text: 'X'.repeat(500), kind: 'raw' as const },
+          ],
+          warnings: [{ ruleId: 'w1', message: 'warn1' }],
+          tokenEstimate: 999,
+        }
+      },
+    } as never)
+    const disposeFb = registerAskKnowledgeTools(fbCtx, undefined, new WikiAttemptStore(), {
+      maxResultTokens: 600,
+      maxResultChars: 60,
+      maxResultItems: 2,
+    })
+    cleanups.push(disposeFb)
+    const fbSess = liveSession(fbCtx, 'fb-multi')
+    fbSess.append('ask-knowledge/binding-appended', {
+      library: { libraryId: libA.id, displayName: 'Alpha' },
+      bindings: [{ libraryId: libA.id, displayName: 'Alpha' }],
+    })
+    fbSess.append('ask-knowledge/binding-appended', {
+      library: { libraryId: libB.id, displayName: 'Beta' },
+      bindings: [{ libraryId: libA.id, displayName: 'Alpha' }, { libraryId: libB.id, displayName: 'Beta' }],
+    })
+    const fbRes = await fbCtx.tools.execute({
+      callId: ToolCallId('fb-1'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['alpha', 'beta'], match: 'all' },
+      agent: { session: fbSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(fbRes.isError).toBe(false)
+    expect(Buffer.byteLength(JSON.stringify(fbRes.value))).toBeLessThanOrEqual(600)
+
+    fbMode = 'all-no-hit'
+    const noHitRes = await fbCtx.tools.execute({
+      callId: ToolCallId('fb-2'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['alpha'] },
+      agent: { session: fbSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(noHitRes.isError).toBe(true)
+
+    fbMode = 'fatal'
+    const fatalRes = await fbCtx.tools.execute({
+      callId: ToolCallId('fb-3'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['alpha'] },
+      agent: { session: fbSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(fatalRes.isError).toBe(true)
+
+    // Single-library fallback with single-term match=any hits non-multi return & non-match=all branch.
+    fbMode = 'small'
+    const singleFbRes = await fbCtx.tools.execute({
+      callId: ToolCallId('fb-4'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['alpha'], libraryId: libB.id },
+      agent: { session: fbSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(singleFbRes.isError).toBe(false)
+    await fbCtx.fiber.dispose()
+  })
+
+  it('covers multi-library receipt validation errors, wiki/source/lookup/read options, tight budget item dropping, and projection fallbacks', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    ctx.provide('systemPrompt', {
+      getSectionOrder: () => 0,
+      section: () => () => {},
+      tools: () => () => {},
+      assemble: async () => ({ sections: [] }),
+    } as never)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(ToolRuntime)
+    const h1 = await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+    const h2 = await ctx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
+    cleanups.push(() => h2.dispose())
+    cleanups.push(() => h1.dispose())
+    ctx.provide('askKnowledge', {} as never)
+
+    const libA = AskKnowledgeLibraryId('lib-a-edge')
+    const libB = AskKnowledgeLibraryId('lib-b-edge')
+    const validRev = `sha256:${'a'.repeat(64)}`
+    let wikiScenario: 'rich' | 'unavailable-and-nohit' = 'rich'
+    let lookupScenario: 'rich' | 'non-wiki' | 'empty-then-hit' | 'all-empty' | 'all-nohit' | 'nohit-then-hit' = 'rich'
+
+    const passages: AskKnowledgeToolPassages = {
+      async search(req) {
+        if (req.layer === 'wiki') {
+          if (wikiScenario === 'unavailable-and-nohit') {
+            return {
+              items: [],
+              warnings: req.libraryId === libA ? [{ ruleId: 'wiki_unavailable', message: 'no wiki' }] : [],
+              tokenEstimate: 2,
+              totalMatches: 0,
+              generationId: 'g-u',
+              cursor: null,
+            }
+          }
+          return {
+            items: [
+              {
+                path: 'wiki/one.md',
+                title: 'One',
+                text: 'W'.repeat(40),
+                kind: 'concept',
+                passageId: `${req.libraryId}-w1`,
+                citations: ['src/a.md'],
+                relatedLinks: ['wiki/two.md'],
+                coverageStatus: 'covered',
+              },
+              {
+                path: 'wiki/two.md',
+                title: 'Two',
+                text: 'W'.repeat(40),
+                kind: 'concept',
+                passageId: `${req.libraryId}-w2`,
+              },
+            ],
+            warnings: [],
+            tokenEstimate: 10,
+            totalMatches: 2,
+            generationId: 'g-w',
+            cursor: null,
+          }
+        }
+        return {
+          items: [
+            {
+              path: 'raw/doc.md',
+              title: 'Raw Doc',
+              text: 'exact',
+              kind: 'raw',
+              passageId: `${req.libraryId}-r1`,
+              sourceRevision: validRev,
+              sourceStart: 0,
+              sourceEnd: 5,
+              citations: ['raw/doc.md#0-5'],
+            },
+            {
+              path: 'raw/doc2.md',
+              title: 'Raw Doc 2',
+              text: 'unverified',
+              kind: 'raw',
+              passageId: `${req.libraryId}-r2`,
+            },
+          ],
+          warnings: [],
+          tokenEstimate: 12,
+          totalMatches: 2,
+          generationId: 'g-r',
+          cursor: 'next-cursor',
+          navigation: { indexEntries: ['idx'] },
+        }
+      },
+      async read(req) {
+        return {
+          items: [{
+            path: 'raw/doc.md',
+            title: 'Raw Doc',
+            text: 'exact',
+            kind: 'raw',
+            passageId: req.passageId,
+            sourceRevision: validRev,
+            sourceStart: 0,
+            sourceEnd: 5,
+          }],
+          warnings: [],
+          tokenEstimate: 4,
+          totalMatches: 1,
+          generationId: 'g-read',
+          cursor: null,
+        }
+      },
+      async lookup(req) {
+        const { AskKnowledgeError } = await import('@deepseek-ai/dsh-host-ask-knowledge')
+        if (lookupScenario === 'non-wiki') {
+          return { term: req.term, canonicalPath: 'raw/doc.md', text: 'raw', warnings: [] }
+        }
+        if (lookupScenario === 'all-empty') {
+          return { term: req.term, warnings: [] }
+        }
+        if (lookupScenario === 'all-nohit') {
+          throw new AskKnowledgeError('no-hit', 'no-hit')
+        }
+        if (lookupScenario === 'empty-then-hit') {
+          return req.libraryId === libA
+            ? { term: req.term, warnings: [] }
+            : { term: req.term, canonicalPath: 'wiki/b.md', text: 'B page', warnings: [] }
+        }
+        if (lookupScenario === 'nohit-then-hit') {
+          if (req.libraryId === libA) throw new AskKnowledgeError('no-hit', 'no-hit')
+          return { term: req.term, canonicalPath: 'wiki/b.md', text: 'B page', warnings: [] }
+        }
+        return {
+          term: req.term,
+          canonicalPath: 'wiki/rich.md',
+          text: 'Rich wiki page',
+          cursor: 'l-cur',
+          citations: ['raw/doc.md'],
+          relatedLinks: ['wiki/other.md'],
+          coverageStatus: 'covered',
+          neighbors: { outbound: ['wiki/other.md'], inbound: ['wiki/home.md'] },
+          navigation: { indexEntries: ['wiki/rich.md'] },
+          warnings: [],
+        }
+      },
+    }
+
+    const attempts = new WikiAttemptStore()
+    const dispose = registerAskKnowledgeTools(ctx, passages, attempts, {
+      maxResultItems: 2,
+      maxResultChars: 800,
+      maxResultTokens: 2000,
+    })
+    cleanups.push(dispose)
+
+    const session = liveSession(ctx, 'edge-s1')
+    session.append('turn/start', { turn: 1 })
+    session.append('ask-knowledge/binding-appended', {
+      library: { libraryId: libA, displayName: 'A' },
+      bindings: [{ libraryId: libA, displayName: 'A' }],
+    })
+    session.append('ask-knowledge/binding-appended', {
+      library: { libraryId: libB, displayName: 'B' },
+      bindings: [{ libraryId: libA, displayName: 'A' }, { libraryId: libB, displayName: 'B' }],
+    })
+    const run = (name: string, args: Record<string, unknown>) => ctx.tools.execute({
+      callId: ToolCallId(`e-${Math.random().toString(36).slice(2)}`),
+      name,
+      arguments: args,
+      agent: { session } as never,
+      signal: new AbortController().signal,
+    })
+
+    // Seed non-text, malformed JSON, and non-receipt JSON tool results to prove collectLoggedWikiAttempts ignores them safely.
+    const junkCallSeq = session.append('tool/call', {
+      turn: 1,
+      step: 0,
+      callId: ToolCallId('junk-1'),
+      name: 'ask_knowledge_retrieve',
+      arguments: '{}',
+    }).seq
+    session.append('tool/result', {
+      turn: 1,
+      step: 0,
+      message: createToolResultMessage({
+        callId: ToolCallId('junk-1'),
+        content: [
+          { type: 'image', mediaType: 'image/png', data: 'AA==' } as never,
+          { type: 'text', text: '{not-valid-json' },
+          { type: 'text', text: JSON.stringify({ wikiAttempt: 'wrong-type' }) },
+        ],
+        isError: false,
+      }),
+    }, { surfaceOp: 'append', sourceEventSeqs: [junkCallSeq] })
+
+    // Multi-library wiki with rich metadata + maxResultItems cap + documentFilter.
+    const wRich = await run('ask_knowledge_retrieve', { terms: ['one'], documentFilter: 'wiki/' })
+    expect(wRich.isError).toBe(false)
+    const richVal = wRich.value as {
+      wikiAttempts: Array<{ attemptId: string; libraryId: string; sessionId: string; turn: number; status: string }>
+    }
+    const attemptA = richVal.wikiAttempts[0]
+    const attemptB = richVal.wikiAttempts[1]
+    if (attemptA === undefined || attemptB === undefined) throw new Error('expected two wiki attempts')
+    logToolAttempt(session, 1, 'w-rich', { terms: ['one'] }, { wikiAttempts: [attemptA, attemptB] })
+
+    // Multi-library wiki unavailable + no-hit branch.
+    wikiScenario = 'unavailable-and-nohit'
+    const wUnavail = await run('ask_knowledge_retrieve', { terms: ['missing'] })
+    expect(wUnavail.isError).toBe(false)
+    wikiScenario = 'rich'
+
+    // Single-target source via wikiAttemptId (omitting libraryId!) + cursor + documentFilter + fallbackReason.
+    const sRouted = await run('ask_knowledge_retrieve', {
+      terms: ['raw'],
+      mode: 'source',
+      wikiAttemptId: attemptB.attemptId,
+      cursor: 'c1',
+      documentFilter: 'raw/',
+      fallbackReason: 'verify quote',
+    })
+    expect(sRouted.isError).toBe(false)
+    expect((sRouted.value as { items: Array<{ libraryId: string }> }).items[0]?.libraryId).toBe(libB)
+
+    // Multi-library source omitting libraryId & wikiAttemptId across both libraries with documentFilter + fallbackReason + maxItems cap.
+    const sMulti = await run('ask_knowledge_retrieve', {
+      terms: ['raw'],
+      mode: 'source',
+      documentFilter: 'raw/',
+      fallbackReason: 'compare both',
+    })
+    expect(sMulti.isError).toBe(false)
+    expect((sMulti.value as { items: unknown[] }).items).toHaveLength(2)
+
+    // ask_knowledge_lookup with wikiAttemptId (with and without libraryId), rich fields, non-wiki rejection, fallbacks.
+    expect((await run('ask_knowledge_lookup', { term: 'One', libraryId: libA, wikiAttemptId: attemptA.attemptId, cursor: 'c1' })).isError).toBe(false)
+    expect((await run('ask_knowledge_lookup', { term: 'One', wikiAttemptId: attemptB.attemptId })).isError).toBe(false)
+    lookupScenario = 'non-wiki'
+    expect((await run('ask_knowledge_lookup', { term: 'Raw', libraryId: libA })).isError).toBe(true)
+    lookupScenario = 'empty-then-hit'
+    expect((await run('ask_knowledge_lookup', { term: 'B' })).isError).toBe(false)
+    lookupScenario = 'nohit-then-hit'
+    expect((await run('ask_knowledge_lookup', { term: 'B' })).isError).toBe(false)
+    lookupScenario = 'all-empty'
+    expect((await run('ask_knowledge_lookup', { term: 'None' })).isError).toBe(false)
+    lookupScenario = 'all-nohit'
+    expect((await run('ask_knowledge_lookup', { term: 'None' })).isError).toBe(true)
+    lookupScenario = 'rich'
+
+    // ask_knowledge_read omitting BOTH libraryId and wikiAttemptId defaults to primary library (libA).
+    const readPrimary = await run('ask_knowledge_read', { passageId: `${libA}-r1` })
+    expect(readPrimary.isError).toBe(false)
+    expect((readPrimary.value as { libraryId: string }).libraryId).toBe(libA)
+
+    // Receipt validation negative paths (logged-only receipts simulating post-restart replay without in-memory attemptStore):
+    // wrong session, wrong library, stale turn, unbound library, unknown id, plus post-restart lookup with logged-only receipt.
+    logToolAttempt(session, 1, 'bad-sess', { terms: ['x'] }, {
+      wikiAttempt: { attemptId: 'wka-other-sess', libraryId: libA, sessionId: 'other-session', turn: 1, status: 'hit' },
+    })
+    logToolAttempt(session, 1, 'logged-only-b', { terms: ['x'] }, {
+      wikiAttempt: { attemptId: 'wka-logged-b', libraryId: libB, sessionId: session.id, turn: 1, status: 'hit' },
+    })
+    logToolAttempt(session, 1, 'bad-unbound', { terms: ['x'] }, {
+      wikiAttempt: { attemptId: 'wka-unbound-lib', libraryId: 'lib-detached', sessionId: session.id, turn: 1, status: 'hit' },
+    })
+    expect((await run('ask_knowledge_lookup', { term: 'One', libraryId: libB, wikiAttemptId: 'wka-logged-b' })).isError).toBe(false)
+    expect((await run('ask_knowledge_lookup', { term: 'One', wikiAttemptId: 'wka-logged-b' })).isError).toBe(false)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', libraryId: libA, wikiAttemptId: 'wka-other-sess' })).isError).toBe(true)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', libraryId: libA, wikiAttemptId: 'wka-logged-b' })).isError).toBe(true)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', wikiAttemptId: 'wka-other-sess' })).isError).toBe(true)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', wikiAttemptId: 'wka-unbound-lib' })).isError).toBe(true)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', wikiAttemptId: 'wka-unknown-id' })).isError).toBe(true)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', libraryId: libA, wikiAttemptId: 'wka-unknown-id' })).isError).toBe(true)
+
+    // Advance to turn 2 -> turn-1 logged-only receipts are rejected as stale across both explicit library and session-resolved paths.
+    session.append('turn/start', { turn: 2 })
+    expect((await run('ask_knowledge_read', { passageId: 'p1', libraryId: libB, wikiAttemptId: 'wka-logged-b' })).isError).toBe(true)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', wikiAttemptId: 'wka-logged-b' })).isError).toBe(true)
+    expect((await run('ask_knowledge_read', { passageId: 'p1', libraryId: libA })).isError).toBe(true)
+
+    // Tight budget forces boundMultiLibraryPayload to drop all items cleanly (`kept.pop()` until 0).
+    const tightCtx = new Context()
+    cleanups.push(() => tightCtx.fiber.dispose())
+    tightCtx.provide('systemPrompt', {
+      getSectionOrder: () => 0,
+      section: () => () => {},
+      tools: () => () => {},
+      assemble: async () => ({ sections: [] }),
+    } as never)
+    await tightCtx.plugin(SessionStore)
+    await tightCtx.plugin(SessionProjectionRegistry)
+    await tightCtx.plugin(ToolRuntime)
+    tightCtx.provide('askKnowledge', {} as never)
+    // Intentionally do NOT register askKnowledgeBindings -> tests fallback to event folding!
+    cleanups.push(registerAskKnowledgeTools(tightCtx, passages, new WikiAttemptStore(), {
+      maxResultItems: 4,
+      maxResultChars: 500,
+      maxResultTokens: 320,
+    }))
+    const tightSess = liveSession(tightCtx, 'tight-s')
+    tightSess.append('ask-knowledge/binding-appended', {
+      library: { libraryId: libA, displayName: 'A' },
+      bindings: [{ libraryId: libA, displayName: 'A' }],
+    })
+    tightSess.append('ask-knowledge/binding-appended', {
+      library: { libraryId: libB, displayName: 'B' },
+      bindings: [{ libraryId: libA, displayName: 'A' }, { libraryId: libB, displayName: 'B' }],
+    })
+    const tightRes = await tightCtx.tools.execute({
+      callId: ToolCallId('tight-1'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['one'] },
+      agent: { session: tightSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(tightRes.isError).toBe(true)
+
+    // Legacy projection only (no askKnowledgeBindings registered).
+    const legacyOnlyCtx = new Context()
+    cleanups.push(() => legacyOnlyCtx.fiber.dispose())
+    legacyOnlyCtx.provide('systemPrompt', {
+      getSectionOrder: () => 0,
+      section: () => () => {},
+      tools: () => () => {},
+      assemble: async () => ({ sections: [] }),
+    } as never)
+    await legacyOnlyCtx.plugin(SessionStore)
+    await legacyOnlyCtx.plugin(SessionProjectionRegistry)
+    await legacyOnlyCtx.plugin(ToolRuntime)
+    const legacyH = await legacyOnlyCtx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+    cleanups.push(() => legacyH.dispose())
+    legacyOnlyCtx.provide('askKnowledge', {} as never)
+    cleanups.push(registerAskKnowledgeTools(legacyOnlyCtx, passages, new WikiAttemptStore()))
+    const legacySess = liveSession(legacyOnlyCtx, 'legacy-only-s')
+    legacySess.append('ask-knowledge/bound', { libraryId: libA, displayName: 'A' })
+    const legRes = await legacyOnlyCtx.tools.execute({
+      callId: ToolCallId('leg-1'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['one'] },
+      agent: { session: legacySess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(legRes.isError).toBe(false)
+
+    // Mock projection returning empty ordered array alongside populated legacy binding (harness compat fallback).
+    const mixedProjCtx = new Context()
+    cleanups.push(() => mixedProjCtx.fiber.dispose())
+    mixedProjCtx.provide('systemPrompt', {
+      getSectionOrder: () => 0,
+      section: () => () => {},
+      tools: () => () => {},
+      assemble: async () => ({ sections: [] }),
+    } as never)
+    await mixedProjCtx.plugin(SessionStore)
+    mixedProjCtx.provide('sessionProjections', {
+      snapshot: () => ({ values: { askKnowledgeBindings: [], askKnowledgeBinding: { libraryId: libA, displayName: 'A' } } }),
+    } as never)
+    await mixedProjCtx.plugin(ToolRuntime)
+    mixedProjCtx.provide('askKnowledge', {} as never)
+    cleanups.push(registerAskKnowledgeTools(mixedProjCtx, passages, new WikiAttemptStore()))
+    const mixedSess = liveSession(mixedProjCtx, 'mixed-proj-s')
+    const mixedRes = await mixedProjCtx.tools.execute({
+      callId: ToolCallId('mix-1'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['one'] },
+      agent: { session: mixedSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(mixedRes.isError).toBe(false)
+
+    // Unbound session (both projections empty/null) fails closed with ask-knowledge/unbound.
+    const unboundSess = liveSession(ctx, 'unbound-edge-s')
+    const unboundRes = await ctx.tools.execute({
+      callId: ToolCallId('unbound-1'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['one'] },
+      agent: { session: unboundSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(unboundRes.isError).toBe(true)
+  })
 })

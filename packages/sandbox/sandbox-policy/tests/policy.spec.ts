@@ -4,16 +4,26 @@
  * override kit (fold + write path) every enforcing capability reads.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
-import SandboxPolicyService, { SANDBOX_MODES, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
+import SandboxPolicyService, {
+  isScopedGrantActiveForSession,
+  SANDBOX_MODES,
+  scopedPermissionGrantSchema,
+  setSandboxMode,
+  setScopedPermissionGrants,
+  widerSandboxMode,
+  type ScopedPermissionGrant,
+} from '@deepseek-ai/dsh-sandbox-policy'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt, { renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
 async function mounted(config: { mode?: 'read-only' | 'workspace-write' | 'danger-full-access'; workspaceRoot?: string } = {}) {
   const ctx = new Context()
@@ -249,5 +259,108 @@ describe('the sandbox/mode session kit', () => {
     const modeEvents = session.snapshotEvents().filter(e => e.type === 'sandbox/mode')
     expect(modeEvents).toHaveLength(1)
     expect(modeEvents[0]?.data).toEqual({ mode: 'danger-full-access' })
+  })
+
+  it('enforces scoped grant schema, workspace resolvers, deduplication, and fail-closed checks', async () => {
+    const dirA = realpathSync(mkdtempSync(join(tmpdir(), 'sb-policy-a-')))
+    const dirB = realpathSync(mkdtempSync(join(tmpdir(), 'sb-policy-b-')))
+    const dirMissing = join(dirA, 'does-not-exist')
+    try {
+      const wsA = brandString<WorkspaceId>('ws-a')
+      const wsB = brandString<WorkspaceId>('ws-b')
+      const s1 = session('sess-scoped-1', dirA)
+      const sUnmatched = session('sess-scoped-unmatched', dirB)
+
+      // Schema parses delegatedFromSessionId and source: 'delegation'; widerSandboxMode preserves wider left operand.
+      const parsedDelegated = scopedPermissionGrantSchema.parse({
+        grantId: 'g-del',
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsA,
+        workspacePath: dirA,
+        sessionId: s1.id,
+        delegatedFromSessionId: SessionId('parent-1'),
+        grantedAt: 10,
+        expiresAt: 100,
+        source: 'delegation',
+      })
+      expect(parsedDelegated.delegatedFromSessionId).toBe('parent-1')
+      expect(parsedDelegated.source).toBe('delegation')
+      expect(widerSandboxMode('danger-full-access', 'read-only')).toBe('danger-full-access')
+      setScopedPermissionGrants(s1, [parsedDelegated, parsedDelegated], 'delegation')
+
+      const resolveWs = (id: WorkspaceId) => (id === wsA ? { workspaceId: wsA, canonicalPath: dirA } : undefined)
+      const baseOpts = {
+        sessionId: s1.id,
+        sessionCanonicalCwd: dirA,
+        now: 50,
+        capability: 'filesystem' as const,
+        resolveWorkspace: resolveWs,
+        isRevoked: () => false,
+      }
+      expect(isScopedGrantActiveForSession({ ...parsedDelegated, mode: 'danger-full-access' as ScopedPermissionGrant['mode'] }, baseOpts)).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedDelegated, { ...baseOpts, boundWorkspaceId: wsB })).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedDelegated, { ...baseOpts, sessionCanonicalCwd: undefined })).toBe(false)
+      expect(isScopedGrantActiveForSession({ ...parsedDelegated, workspacePath: dirMissing }, baseOpts)).toBe(false)
+      expect(isScopedGrantActiveForSession({ ...parsedDelegated, workspacePath: dirB }, baseOpts)).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedDelegated, { ...baseOpts, sessionCanonicalCwd: dirB })).toBe(false)
+
+      const ctx = await mounted({ mode: 'read-only', workspaceRoot: dirA })
+      const restoreClock = ctx.sandboxPolicy.setClock(() => 50)
+      restoreClock()
+      const resetDefaultClock = ctx.sandboxPolicy.setClock()
+      expect(ctx.sandboxPolicy.now()).toBeGreaterThan(0)
+      resetDefaultClock()
+      ctx.sandboxPolicy.setClock(() => 50)
+
+      // Without workspaceRegistry, findLiveWorkspaceIdByPath returns undefined cleanly.
+      expect(ctx.sandboxPolicy.activeScopedGrants(sUnmatched, 'filesystem')).toEqual([])
+
+      // Register workspace resolver + disposer, session workspace resolver, and dynamic workspace grant provider.
+      const disposeWsResolver = ctx.sandboxPolicy.registerWorkspaceResolver(resolveWs)
+      const wsGrant: ScopedPermissionGrant = {
+        grantId: 'g-ws-dyn',
+        scope: 'workspace',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsA,
+        workspacePath: dirA,
+        grantedAt: 10,
+        expiresAt: 100,
+      }
+      ctx.sandboxPolicy.registerScopedGrantProvider({
+        listWorkspaceGrants: id => (id === wsA ? [wsGrant] : []),
+        isRevoked: () => false,
+      })
+      ctx.provide('workspaceRegistry', {
+        get: (id: WorkspaceId) => (id === wsA ? { id: wsA, path: dirA, sessionIds: [s1.id] } : undefined),
+        list: () => [{ id: wsA, path: dirA, sessionIds: [s1.id] }],
+      } as never)
+      const disposeSessResolver = ctx.sandboxPolicy.registerSessionWorkspaceResolver(() => undefined)
+
+      // Deduplicates duplicate logged grants AND merges dynamic workspace grants; boundWorkspaceOf finds registry membership.
+      const active = ctx.sandboxPolicy.activeScopedGrants(s1, 'filesystem')
+      expect(active.map(g => g.grantId)).toEqual(['g-del', 'g-ws-dyn'])
+      expect(ctx.sandboxPolicy.boundWorkspaceOf(s1)).toBe(wsA)
+      // Unmatched cwd scans workspaceRegistry.list() and returns empty cleanly.
+      expect(ctx.sandboxPolicy.activeScopedGrants(sUnmatched, 'filesystem')).toEqual([])
+      // Unbound session (no resolver match, no workspace.sessionIds, no logged grants)
+      // still resolves dynamic workspace grant by canonical cwd.
+      const sUnbound = session('sess-unbound-cwd', dirA)
+      expect(ctx.sandboxPolicy.activeScopedGrants(sUnbound, 'filesystem').map(g => g.grantId)).toEqual(['g-ws-dyn'])
+
+      // Direct pre-init activeScopedGrants returns empty safely when scopedGrants projection handle is not yet attached.
+      const preInitCtx = new Context()
+      const preInitPolicy = new SandboxPolicyService(preInitCtx, SandboxPolicyService.Config({ mode: 'read-only', workspaceRoot: dirA }))
+      expect(preInitPolicy.activeScopedGrants(sUnbound, 'filesystem')).toEqual([])
+
+      disposeSessResolver()
+      disposeWsResolver()
+      await ctx.fiber.dispose()
+    } finally {
+      rmSync(dirA, { recursive: true, force: true })
+      rmSync(dirB, { recursive: true, force: true })
+    }
   })
 })

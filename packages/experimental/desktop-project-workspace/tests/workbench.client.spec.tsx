@@ -731,4 +731,77 @@ describe('Desktop Project Space Client UI (zh & en)', { timeout: 25_000 }, () =>
     })
     expect(screen.getByTestId<HTMLTextAreaElement>('project-composer-input').value).toBe('Keep my draft')
   })
+
+  it('filters private cards and sessions consistently across composer suggestions, target selectors, and task grants under Shared Preview and unchecked Private Task, preserving owner state on return', async () => {
+    const { slots, spies } = await mountClientHarness({ locale: 'en' })
+    render(slots.renderSlot('root', {}) as ReactElement)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('project-composer-input')).toBeTruthy()
+    })
+
+    const composerInput = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+    const targetSelect = screen.getByLabelText<HTMLSelectElement>(en['composer.targetSession'])
+    const privateCheckbox = screen.getByLabelText<HTMLInputElement>(en['composer.privateTask'])
+    const sendButton = screen.getByTestId<HTMLButtonElement>('project-composer-send')
+
+    // 1. In Local view with Private Task checked, @todo: suggests BOTH public and private cards.
+    fireEvent.change(composerInput, { target: { value: '@todo:' } })
+    const localSuggestions = screen.getByTestId('project-mention-suggestions')
+    expect(localSuggestions.textContent).toContain('Ship offline workbench')
+    expect(localSuggestions.textContent).toContain('Private personal draft')
+    expect(localSuggestions.textContent).toContain('card-private-2')
+
+    // 2. Uncheck Private Task -> private card title and ID disappear immediately from @todo: suggestions!
+    fireEvent.click(privateCheckbox)
+    expect(privateCheckbox.checked).toBe(false)
+    const nonPrivateSuggestions = screen.getByTestId('project-mention-suggestions')
+    expect(nonPrivateSuggestions.textContent).toContain('Ship offline workbench')
+    expect(nonPrivateSuggestions.textContent).not.toContain('Private personal draft')
+    expect(nonPrivateSuggestions.textContent).not.toContain('card-private-2')
+
+    // 3. Re-check Private Task, select the private session, draft a private @todo reference, and switch to Tasks grant selector.
+    fireEvent.click(privateCheckbox)
+    fireEvent.change(targetSelect, { target: { value: 'sess-private-2' } })
+    expect(targetSelect.value).toBe('sess-private-2')
+    fireEvent.change(composerInput, { target: { value: 'Check @todo:card-private-2 carefully' } })
+    expect(sendButton.disabled).toBe(false)
+
+    // Switch to Tasks tab and select task-scope grant targeting the private session.
+    fireEvent.click(screen.getByRole('tab', { name: en['nav.tasks'] }))
+    const grantsSection = screen.getByTestId('project-scoped-grants')
+    const grantScopeSelect = within(grantsSection).getByLabelText<HTMLSelectElement>(en['tasks.grantScope'])
+    fireEvent.change(grantScopeSelect, { target: { value: 'task' } })
+    const grantSessionSelect = within(grantsSection).getByLabelText<HTMLSelectElement>(en['tasks.grantSession'])
+    fireEvent.change(grantSessionSelect, { target: { value: 'sess-private-2' } })
+    expect(grantSessionSelect.value).toBe('sess-private-2')
+
+    // 4. Switch to Shared Preview -> private session and private card are hidden from composer selector,
+    // task grant selector, and canonical preview badges; Send and Task Grant are disabled without silently retargeting!
+    fireEvent.click(screen.getByRole('button', { name: en['audience.shared'] }))
+    expect(targetSelect.textContent).not.toContain('Private scratchpad')
+    expect(targetSelect.textContent).not.toContain('sess-private-2')
+    expect(targetSelect.value).toBe('__hidden_private__')
+    expect(grantSessionSelect.textContent).not.toContain('Private scratchpad')
+    expect(grantSessionSelect.value).toBe('__hidden_private__')
+    expect(within(grantsSection).getByRole<HTMLButtonElement>('button', { name: en['tasks.grantSubmit'] }).disabled).toBe(true)
+    expect(screen.getByTestId('composer-private-mention-notice')).toBeTruthy()
+    expect(sendButton.disabled).toBe(true)
+    // Ctrl+Enter must NOT bypass sendDisabled.
+    fireEvent.keyDown(composerInput, { key: 'Enter', ctrlKey: true })
+    expect(spies.submitComposer).not.toHaveBeenCalled()
+
+    // Typing @todo: in Shared Preview also excludes private cards.
+    fireEvent.change(composerInput, { target: { value: 'Check @todo:card-private-2 @todo:' } })
+    const sharedSuggestions = screen.getByTestId('project-mention-suggestions')
+    expect(sharedSuggestions.textContent).toContain('Ship offline workbench')
+    expect(sharedSuggestions.textContent).not.toContain('Private personal draft')
+    expect(sharedSuggestions.textContent).not.toContain('card-private-2')
+
+    // 5. Return to Local (Full) -> owner's private session selection, grant target, and draft are preserved and sendable!
+    fireEvent.click(screen.getByRole('button', { name: en['audience.local'] }))
+    expect(targetSelect.value).toBe('sess-private-2')
+    expect(grantSessionSelect.value).toBe('sess-private-2')
+    expect(sendButton.disabled).toBe(false)
+  })
 })

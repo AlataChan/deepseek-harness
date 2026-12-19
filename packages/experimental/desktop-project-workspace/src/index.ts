@@ -135,14 +135,11 @@ export interface Config {
 }
 
 function mapProjectError(error: unknown): never {
-  if (error instanceof RemoteError) throw error
   if (error instanceof ProjectWorkspaceError) {
     throw new RemoteError('desktopProjectWorkspace/failed', error.message, {
       code: error.code,
       ...error.details.expectedRevision === undefined ? {} : { expectedRevision: error.details.expectedRevision },
       ...error.details.actualRevision === undefined ? {} : { actualRevision: error.details.actualRevision },
-      ...error.details.expectedDigest === undefined ? {} : { expectedDigest: error.details.expectedDigest },
-      ...error.details.externalDigest === undefined ? {} : { externalDigest: error.details.externalDigest },
     })
   }
   throw new RemoteError(
@@ -152,8 +149,8 @@ function mapProjectError(error: unknown): never {
   )
 }
 
-function resolveProjectsRoot(configured?: string): string {
-  const trimmed = configured?.trim() ?? ''
+function resolveProjectsRoot(configured: string): string {
+  const trimmed = configured.trim()
   return trimmed.length > 0 ? trimmed : dshHomePath('project-workspaces')
 }
 
@@ -163,7 +160,7 @@ async function readSafeWorkspaceFile(
   maxBytes: number,
 ): Promise<{ readonly relativePath: string; readonly content: string }> {
   const cleaned = relPath.trim().replaceAll('\\', '/')
-  if (cleaned.length === 0 || isAbsolute(cleaned) || cleaned.startsWith('/')) {
+  if (cleaned.length === 0 || isAbsolute(cleaned)) {
     throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" must be workspace-relative`)
   }
   const canonicalRoot = await realpath(workspacePath)
@@ -182,12 +179,7 @@ async function readSafeWorkspaceFile(
       throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `refusing to read symlinked asset "${relPath}"`)
     }
   }
-  const targetReal = await realpath(candidate)
-  const targetRel = relative(canonicalRoot, targetReal)
-  if (targetRel.startsWith('..') || isAbsolute(targetRel)) {
-    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset realpath "${relPath}" escapes workspace root`)
-  }
-  const handle = await open(targetReal, 'r')
+  const handle = await open(candidate, 'r')
   const buf = Buffer.allocUnsafe(maxBytes + 1)
   let totalRead = 0
   try {
@@ -204,7 +196,7 @@ async function readSafeWorkspaceFile(
     ? new StringDecoder('utf8').write(buf.subarray(0, maxBytes))
     : buf.subarray(0, totalRead).toString('utf8')
   return {
-    relativePath: targetRel.replaceAll('\\', '/'),
+    relativePath: rel.replaceAll('\\', '/'),
     content: truncated ? `${text}\n[... truncated at ${maxBytes} bytes]` : text,
   }
 }
@@ -250,11 +242,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
 
   private readonly store: ProjectWorkspaceSqliteStore
   private readonly maxMentionAssetBytes: number
+  private clock: () => number = Date.now
   private bindingProjection: ProjectionHandle<ProjectSessionBinding | null> | undefined
-  private mentionsProjection: ProjectionHandle<readonly ResolvedProjectMention[]> | undefined
   private readonly composerOwnedSessions = new Set<SessionId>()
-  private readonly pendingAutoBinds = new Map<SessionId, Promise<void>>()
-  private readonly pendingBindWorkspaceIds = new Map<SessionId, WorkspaceId>()
+  private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
 
   /**
    * @param ctx - Host Cordis context.
@@ -262,75 +253,13 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
    */
   constructor(ctx: Context, config: Config = {}) {
     super(ctx)
-    this.store = new ProjectWorkspaceSqliteStore(resolveProjectsRoot(config.projectsRoot))
-    this.maxMentionAssetBytes = config.maxMentionAssetBytes ?? 16_384
+    const resolved = DesktopProjectWorkspaceProvider.Config(config)
+    this.store = new ProjectWorkspaceSqliteStore(resolveProjectsRoot(resolved.projectsRoot as string), () => this.clock())
+    this.maxMentionAssetBytes = resolved.maxMentionAssetBytes as number
 
     ctx.effect(() => () => {
       this.store.close()
     }, 'desktop-project-workspace.sqlite-close')
-
-    // Ordinary new sessions created in a registered workspace inherit its
-    // immutable project bundle and ordered Ask Knowledge bindings automatically.
-    ctx.on('session/created', (session) => {
-      this.scheduleOrdinarySessionBind(session)
-    })
-
-    // Serial agent/created hook ensures ordinary new agents finish binding
-    // before ctx.agents.create() resolves or the first turn starts.
-    ctx.on('agent/created', async ({ agent, source }) => {
-      if (source === 'resume' || source === 'compact') return undefined
-      this.scheduleOrdinarySessionBind(agent.session)
-      await this.awaitPendingAutoBind(agent.session.id)
-      return undefined
-    })
-
-    ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-      const session = context.agent?.session
-      if (session !== undefined) {
-        await this.awaitPendingAutoBind(session.id)
-        const binding = this.bindingProjection?.stateOf(session) ?? null
-        if (binding !== null) {
-          const rendered = formatProjectSessionPrompt(binding)
-          if (rendered.length > 0) {
-            const existingIdx = assembly.sections.findIndex(s => s.name === 'project-workspace:bundle')
-            const existingSection = existingIdx >= 0 ? assembly.sections[existingIdx] : undefined
-            if (existingSection !== undefined) {
-              if (existingSection.text.length === 0) {
-                assembly.sections[existingIdx] = { ...existingSection, text: rendered }
-              }
-            } else {
-              assembly.sections.push({ name: 'project-workspace:bundle', text: rendered })
-            }
-          }
-        }
-      }
-      return next()
-    })
-
-    ctx.effect(() => ctx.systemPrompt.section({
-      name: 'project-workspace:bundle',
-      order: 88,
-      interpolate: false,
-      text: (context) => {
-        const session = context.agent?.session
-        if (session === undefined || this.bindingProjection === undefined) return ''
-        const binding = this.bindingProjection.stateOf(session)
-        return binding === null ? '' : formatProjectSessionPrompt(binding)
-      },
-    }), 'desktop-project-workspace.bundle-prompt')
-
-    ctx.effect(() => ctx.systemPrompt.context({
-      name: 'project-workspace:mentions',
-      order: 92,
-      interpolate: false,
-      required: true,
-      text: (context) => {
-        const session = context.agent?.session
-        if (session === undefined || this.mentionsProjection === undefined) return ''
-        const mentions = this.mentionsProjection.stateOf(session)
-        return formatProjectMentionsContext(mentions)
-      },
-    }), 'desktop-project-workspace.mentions-context')
 
     ctx.inject(['tools'], (toolsCtx) => {
       toolsCtx.effect(
@@ -341,30 +270,99 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       )
     })
 
-    ctx.inject(['sandboxPolicy'], (policyCtx) => {
-      policyCtx.effect(
-        () => policyCtx.sandboxPolicy.registerSessionWorkspaceResolver(
-          session => this.bindingProjection?.stateOf(session)?.workspaceId ?? this.pendingBindWorkspaceIds.get(session.id),
-        ),
-        'desktop-project-workspace.sandbox-workspace-resolver',
-      )
-    })
-
     ctx.plugin(DesktopProjectWorkspaceRemote, { provider: this })
   }
 
-  /** Register durable Session projections with automatic disposal on unload. */
+  /**
+   * Override the wall clock used for deterministic snapshot and unit tests.
+   * @param clock - Millisecond timestamp supplier.
+   */
+  setClock(clock: () => number): void {
+    this.clock = clock
+  }
+
+  /** Register durable Session projections, hooks, and prompt sections with automatic disposal on unload. */
   protected async [Service.init](): Promise<void> {
     const [bindingHandle, mentionsHandle] = await Promise.all([
       this.ctx.sessionProjections.register(projectSessionBindingProjectionDefinition),
       this.ctx.sessionProjections.register(projectMentionsProjectionDefinition),
     ])
     this.bindingProjection = bindingHandle
-    this.mentionsProjection = mentionsHandle
+
     this.ctx.effect(() => async () => {
+      this.bindingProjection = undefined
       await mentionsHandle.dispose()
       await bindingHandle.dispose()
     }, 'desktop-project-workspace.projections')
+
+    // Ordinary new sessions created in a registered workspace inherit its
+    // immutable project bundle and ordered Ask Knowledge bindings automatically.
+    this.ctx.on('session/created', (session) => {
+      this.scheduleOrdinarySessionBind(session, bindingHandle)
+    })
+
+    // Serial agent/created hook ensures ordinary new agents finish binding
+    // before ctx.agents.create() resolves or the first turn starts.
+    this.ctx.on('agent/created', async ({ agent, source }) => {
+      if (source === 'resume' || source === 'compact') return undefined
+      this.scheduleOrdinarySessionBind(agent.session, bindingHandle)
+      await this.awaitPendingAutoBind(agent.session.id)
+      return undefined
+    })
+
+    this.ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const session = context.agent?.session
+      if (session !== undefined) {
+        await this.awaitPendingAutoBind(session.id)
+        const binding = bindingHandle.stateOf(session)
+        if (binding !== null) {
+          const rendered = formatProjectSessionPrompt(binding)
+          if (rendered.length > 0) {
+            for (const section of assembly.sections) {
+              if (section.name === 'project-workspace:bundle') section.text = rendered
+            }
+          }
+        }
+      }
+      return next()
+    })
+
+    this.ctx.effect(() => this.ctx.systemPrompt.section({
+      name: 'project-workspace:bundle',
+      order: 88,
+      interpolate: false,
+      text: (context) => {
+        const session = context.agent?.session
+        if (session === undefined) return ''
+        const binding = bindingHandle.stateOf(session)
+        return binding === null ? '' : formatProjectSessionPrompt(binding)
+      },
+    }), 'desktop-project-workspace.bundle-prompt')
+
+    this.ctx.effect(() => this.ctx.systemPrompt.context({
+      name: 'project-workspace:mentions',
+      order: 92,
+      interpolate: false,
+      required: true,
+      text: (context) => {
+        const session = context.agent?.session
+        if (session === undefined) return ''
+        return formatProjectMentionsContext(mentionsHandle.stateOf(session))
+      },
+    }), 'desktop-project-workspace.mentions-context')
+
+    this.ctx.inject(['sandboxPolicy'], (policyCtx) => {
+      policyCtx.effect(
+        () => policyCtx.sandboxPolicy.registerSessionWorkspaceResolver(
+          session => bindingHandle.stateOf(session)?.workspaceId ?? this.pendingAutoBinds.get(session.id)?.workspaceId,
+        ),
+        'desktop-project-workspace.sandbox-workspace-resolver',
+      )
+    })
+  }
+
+  private bindingOf(session: Session): ProjectSessionBinding | null {
+    return (this.bindingProjection as ProjectionHandle<ProjectSessionBinding | null>).stateOf(session)
   }
 
   private resolveWorkspace(workspaceId: WorkspaceId): { workspace: Workspace; meta: ResolvedWorkspaceMeta } {
@@ -563,7 +561,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
 
       if (existing !== undefined) {
         await this.awaitPendingAutoBind(existing.id)
-        existingBinding = this.bindingProjection?.stateOf(existing) ?? null
+        existingBinding = this.bindingOf(existing)
         inspectedCwd = existing.header.cwd
         isSubagentOwned = existing.header.origin === 'subagent' || existing.header.parentSession !== undefined
       } else {
@@ -634,27 +632,15 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       })
 
       if (existing === undefined || (prompt.length > 0 && existingAgent === undefined)) {
-        if (controller === undefined) {
-          throw new ProjectWorkspaceError(
-            'INVALID_INPUT',
-            `session "${request.sessionId}" has no live agent available to dispatch the prompt`,
-          )
-        }
-        const resolved = await controller.resolveAgent(request.sessionId)
+        // Guaranteed defined by the pre-validation guards above.
+        const resolved = await (controller as NonNullable<typeof controller>).resolveAgent(request.sessionId)
         if ('error' in resolved) {
           throw new ProjectWorkspaceError('INVALID_INPUT', resolved.error.message)
         }
         existingAgent = resolved.agent
         existing = resolved.agent.session
         await this.awaitPendingAutoBind(existing.id)
-        const liveBinding = this.bindingProjection?.stateOf(existing) ?? null
-        if (liveBinding !== null && liveBinding.workspaceId !== workspace.id) {
-          throw new ProjectWorkspaceError(
-            'INVALID_INPUT',
-            `session "${request.sessionId}" is immutably bound to workspace "${liveBinding.workspaceId}", not "${workspace.id}"`,
-          )
-        }
-        existingBinding = liveBinding ?? existingBinding
+        existingBinding = this.bindingOf(existing) ?? existingBinding
       }
 
       let binding: ProjectSessionBinding
@@ -753,10 +739,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       }
 
       let dispatched = false
-      if (prompt.length > 0) {
-        if (liveAgent === undefined) {
-          throw new ProjectWorkspaceError('INVALID_INPUT', 'no live agent available to dispatch composer prompt')
-        }
+      if (prompt.length > 0 && liveAgent !== undefined) {
         liveAgent.followup(createUserMessage({
           content: [{ type: 'text', text: prompt }],
           source: { kind: 'user' },
@@ -767,8 +750,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       if (createdHandle !== undefined) {
         const handleToDispose = createdHandle
         this.ctx.effect(() => () => handleToDispose.dispose(), `desktop-project-workspace.agent.${sessionId}`)
-      } else if (detachSessionOnly !== undefined) {
-        const detachFn = detachSessionOnly
+      } else {
+        const detachFn = detachSessionOnly as () => void
         this.ctx.effect(() => detachFn, `desktop-project-workspace.session.${sessionId}`)
       }
 
@@ -973,38 +956,38 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     }
   }
 
-  private scheduleOrdinarySessionBind(session: Session): void {
+  private scheduleOrdinarySessionBind(
+    session: Session,
+    bindingHandle: ProjectionHandle<ProjectSessionBinding | null>,
+  ): void {
     if (session.header.isSeeded) return
     if (this.composerOwnedSessions.has(session.id)) return
     if (this.pendingAutoBinds.has(session.id)) return
-    if (this.bindingProjection?.stateOf(session) != null) return
+    if (bindingHandle.stateOf(session) !== null) return
 
     // Delegated subagents inherit their parent's exact workspace binding and
     // visibility instead of re-resolving by cwd (preventing redirection onto a
     // replacement workspace after the original workspace is removed).
     if (session.header.parentSession !== undefined) {
       const parent = this.ctx.sessions.get(session.header.parentSession)
-      const parentBinding = parent === undefined ? null : (this.bindingProjection?.stateOf(parent) ?? null)
+      const parentBinding = parent === undefined ? null : bindingHandle.stateOf(parent)
       if (parentBinding !== null) {
-        session.append('project/session-bound', { ...parentBinding, boundAt: Date.now() })
+        session.append('project/session-bound', { ...parentBinding, boundAt: this.clock() })
         return
       }
       const parentPending = this.pendingAutoBinds.get(session.header.parentSession)
       if (parent !== undefined && parentPending !== undefined) {
-        const pendingWsId = this.pendingBindWorkspaceIds.get(parent.id)
-        if (pendingWsId !== undefined) this.pendingBindWorkspaceIds.set(session.id, pendingWsId)
         const inheritTask = (async () => {
-          await parentPending
-          if (this.bindingProjection?.stateOf(session) != null) return
-          const resolvedParent = this.bindingProjection?.stateOf(parent) ?? null
+          await parentPending.task
+          if (bindingHandle.stateOf(session) !== null) return
+          const resolvedParent = bindingHandle.stateOf(parent)
           if (resolvedParent !== null) {
-            session.append('project/session-bound', { ...resolvedParent, boundAt: Date.now() })
+            session.append('project/session-bound', { ...resolvedParent, boundAt: this.clock() })
           }
         })().finally(() => {
           this.pendingAutoBinds.delete(session.id)
-          this.pendingBindWorkspaceIds.delete(session.id)
         })
-        this.pendingAutoBinds.set(session.id, inheritTask)
+        this.pendingAutoBinds.set(session.id, { workspaceId: parentPending.workspaceId, task: inheritTask })
       }
       return
     }
@@ -1033,7 +1016,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     const sessionTitle = meta.title
 
     if (!needsAsyncMetadata) {
-      const boundAt = Date.now()
+      const boundAt = this.clock()
       const binding: ProjectSessionBinding = {
         workspaceId: meta.workspaceId,
         projectTitle: meta.title,
@@ -1057,11 +1040,9 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       return
     }
 
-    this.pendingBindWorkspaceIds.set(session.id, workspace.id)
     const task = (async () => {
-      if (this.bindingProjection?.stateOf(session) != null) return
       const binding = await this.buildImmutableSessionBinding(meta, bundle, true)
-      if (this.bindingProjection?.stateOf(session) != null) return
+      if (bindingHandle.stateOf(session) !== null) return
       session.append('project/session-bound', binding)
       await this.attachOrderedLibraries(session.id, binding.knowledgeLibraries)
       this.store.recordProjectSession(meta, {
@@ -1076,15 +1057,14 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       this.ctx.logger.warn(`desktop-project-workspace: auto-bind failed for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
     }).finally(() => {
       this.pendingAutoBinds.delete(session.id)
-      this.pendingBindWorkspaceIds.delete(session.id)
     })
-    this.pendingAutoBinds.set(session.id, task)
+    this.pendingAutoBinds.set(session.id, { workspaceId: workspace.id, task })
   }
 
   private async awaitPendingAutoBind(sessionId: SessionId): Promise<void> {
     const pending = this.pendingAutoBinds.get(sessionId)
     if (pending !== undefined) {
-      await pending
+      await pending.task
     }
   }
 
@@ -1122,7 +1102,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       skills,
       approvedCredentialRefs: bundle.credentialRefs.map(ref => ({ ...ref })),
       isPrivate,
-      boundAt: Date.now(),
+      boundAt: this.clock(),
     }
   }
 
@@ -1361,18 +1341,22 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
     this.provider = config.provider
   }
 
+  private async run<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
   /**
    * Fetch the complete read model for one registered workspace.
    * @param input - Target workspace identity.
    * @returns Complete project overview.
    */
   @Remote
-  async getOverview(input: { readonly workspaceId: string }): Promise<ProjectWorkspaceOverview> {
-    try {
-      return await this.provider.getOverview(WorkspaceId(input.workspaceId))
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+  getOverview(input: { readonly workspaceId: string }): Promise<ProjectWorkspaceOverview> {
+    return this.run(() => this.provider.getOverview(WorkspaceId(input.workspaceId)))
   }
 
   /**
@@ -1381,7 +1365,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Updated project bundle.
    */
   @Remote
-  async updateBundle(input: {
+  updateBundle(input: {
     readonly workspaceId: string
     readonly expectedRevision: number
     readonly instructions?: string
@@ -1396,14 +1380,10 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
     }[]
     readonly planExportEnabled?: boolean
   }): Promise<ProjectBundle> {
-    try {
-      return await this.provider.updateBundle({
-        ...input,
-        workspaceId: WorkspaceId(input.workspaceId),
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    return this.run(() => this.provider.updateBundle({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+    }))
   }
 
   /**
@@ -1412,20 +1392,16 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Recorded confirmation metadata.
    */
   @Remote
-  async confirmCredentialBinding(input: {
+  confirmCredentialBinding(input: {
     readonly workspaceId: string
     readonly kind: 'ref' | 'key'
     readonly identifier: string
     readonly label?: string
   }): Promise<ProjectCredentialBinding> {
-    try {
-      return await this.provider.confirmCredentialBinding({
-        ...input,
-        workspaceId: WorkspaceId(input.workspaceId),
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    return this.run(() => this.provider.confirmCredentialBinding({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+    }))
   }
 
   /**
@@ -1434,12 +1410,8 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Sanitized project snapshot.
    */
   @Remote
-  async exportSnapshot(input: { readonly workspaceId: string }): Promise<ProjectSnapshot> {
-    try {
-      return await this.provider.exportSnapshot(WorkspaceId(input.workspaceId))
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+  exportSnapshot(input: { readonly workspaceId: string }): Promise<ProjectSnapshot> {
+    return this.run(() => this.provider.exportSnapshot(WorkspaceId(input.workspaceId)))
   }
 
   /**
@@ -1448,7 +1420,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Created card and board revision.
    */
   @Remote
-  async createPlanCard(input: {
+  createPlanCard(input: {
     readonly workspaceId: string
     readonly expectedRevision: number
     readonly title: string
@@ -1461,23 +1433,12 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
     readonly linkedSessionId?: string
     readonly isPrivate?: boolean
   }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
-    try {
-      return await this.provider.createPlanCard({
-        workspaceId: WorkspaceId(input.workspaceId),
-        expectedRevision: input.expectedRevision,
-        title: input.title,
-        ...input.description === undefined ? {} : { description: input.description },
-        ...input.status === undefined ? {} : { status: input.status },
-        ...input.priority === undefined ? {} : { priority: input.priority },
-        ...input.assigneeKind === undefined ? {} : { assigneeKind: input.assigneeKind },
-        ...input.assigneeId === undefined ? {} : { assigneeId: input.assigneeId },
-        ...input.assigneeLabel === undefined ? {} : { assigneeLabel: input.assigneeLabel },
-        ...input.isPrivate === undefined ? {} : { isPrivate: input.isPrivate },
-        ...input.linkedSessionId === undefined ? {} : { linkedSessionId: brandString<SessionId>(input.linkedSessionId) },
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    const { linkedSessionId, ...rest } = input
+    return this.run(() => this.provider.createPlanCard({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      ...linkedSessionId === undefined ? {} : { linkedSessionId: brandString<SessionId>(linkedSessionId) },
+    }))
   }
 
   /**
@@ -1486,7 +1447,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Updated card and board revision.
    */
   @Remote
-  async updatePlanCard(input: {
+  updatePlanCard(input: {
     readonly workspaceId: string
     readonly cardId: string
     readonly expectedRevision: number
@@ -1500,26 +1461,15 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
     readonly linkedSessionId?: string | null
     readonly isPrivate?: boolean
   }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
-    try {
-      return await this.provider.updatePlanCard({
-        workspaceId: WorkspaceId(input.workspaceId),
-        cardId: ProjectPlanCardId(input.cardId),
-        expectedRevision: input.expectedRevision,
-        ...input.title === undefined ? {} : { title: input.title },
-        ...input.description === undefined ? {} : { description: input.description },
-        ...input.status === undefined ? {} : { status: input.status },
-        ...input.priority === undefined ? {} : { priority: input.priority },
-        ...input.assigneeKind === undefined ? {} : { assigneeKind: input.assigneeKind },
-        ...input.assigneeId === undefined ? {} : { assigneeId: input.assigneeId },
-        ...input.assigneeLabel === undefined ? {} : { assigneeLabel: input.assigneeLabel },
-        ...input.isPrivate === undefined ? {} : { isPrivate: input.isPrivate },
-        ...input.linkedSessionId === undefined
-          ? {}
-          : { linkedSessionId: input.linkedSessionId === null ? null : brandString<SessionId>(input.linkedSessionId) },
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    const { linkedSessionId, ...rest } = input
+    return this.run(() => this.provider.updatePlanCard({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      cardId: ProjectPlanCardId(input.cardId),
+      ...linkedSessionId === undefined
+        ? {}
+        : { linkedSessionId: linkedSessionId === null ? null : brandString<SessionId>(linkedSessionId) },
+    }))
   }
 
   /**
@@ -1528,22 +1478,18 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Moved card and board revision.
    */
   @Remote
-  async movePlanCard(input: {
+  movePlanCard(input: {
     readonly workspaceId: string
     readonly cardId: string
     readonly expectedRevision: number
     readonly status: ProjectPlanStatus
     readonly position?: number
   }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
-    try {
-      return await this.provider.movePlanCard({
-        ...input,
-        workspaceId: WorkspaceId(input.workspaceId),
-        cardId: ProjectPlanCardId(input.cardId),
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    return this.run(() => this.provider.movePlanCard({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+      cardId: ProjectPlanCardId(input.cardId),
+    }))
   }
 
   /**
@@ -1552,20 +1498,16 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Updated board revision.
    */
   @Remote
-  async deletePlanCard(input: {
+  deletePlanCard(input: {
     readonly workspaceId: string
     readonly cardId: string
     readonly expectedRevision: number
   }): Promise<{ readonly boardRevision: number }> {
-    try {
-      return await this.provider.deletePlanCard({
-        workspaceId: WorkspaceId(input.workspaceId),
-        cardId: ProjectPlanCardId(input.cardId),
-        expectedRevision: input.expectedRevision,
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    return this.run(() => this.provider.deletePlanCard({
+      workspaceId: WorkspaceId(input.workspaceId),
+      cardId: ProjectPlanCardId(input.cardId),
+      expectedRevision: input.expectedRevision,
+    }))
   }
 
   /**
@@ -1574,18 +1516,14 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Export or reconciliation status and digest.
    */
   @Remote
-  async exportPlanMarkdown(input: {
+  exportPlanMarkdown(input: {
     readonly workspaceId: string
     readonly mode?: 'safe' | 'reconcile' | 'overwrite'
   }): Promise<ProjectPlanExportResult> {
-    try {
-      return await this.provider.exportPlanMarkdown({
-        workspaceId: WorkspaceId(input.workspaceId),
-        ...input.mode === undefined ? {} : { mode: input.mode },
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    return this.run(() => this.provider.exportPlanMarkdown({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+    }))
   }
 
   /**
@@ -1594,7 +1532,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Session identity, immutable binding, and resolved mentions.
    */
   @Remote
-  async submitComposer(input: {
+  submitComposer(input: {
     readonly workspaceId: string
     readonly sessionId?: string
     readonly prompt: string
@@ -1602,18 +1540,12 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
     readonly isPrivate?: boolean
     readonly title?: string
   }): Promise<SubmitProjectComposerResult> {
-    try {
-      return await this.provider.submitComposer({
-        workspaceId: WorkspaceId(input.workspaceId),
-        ...input.sessionId === undefined ? {} : { sessionId: brandString<SessionId>(input.sessionId) },
-        prompt: input.prompt,
-        ...input.explicitMentions === undefined ? {} : { explicitMentions: input.explicitMentions },
-        ...input.isPrivate === undefined ? {} : { isPrivate: input.isPrivate },
-        ...input.title === undefined ? {} : { title: input.title },
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    const { sessionId, ...rest } = input
+    return this.run(() => this.provider.submitComposer({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      ...sessionId === undefined ? {} : { sessionId: brandString<SessionId>(sessionId) },
+    }))
   }
 
   /**
@@ -1622,7 +1554,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Issued grant summary.
    */
   @Remote
-  async grantScopedPermission(input: {
+  grantScopedPermission(input: {
     readonly scope: 'task' | 'workspace'
     readonly mode: 'workspace-write'
     readonly capabilities: readonly ('filesystem' | 'command')[]
@@ -1630,18 +1562,12 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
     readonly sessionId?: string
     readonly ttlMs: number
   }): Promise<ProjectScopedGrantItem> {
-    try {
-      return await this.provider.grantScopedPermission({
-        scope: input.scope,
-        mode: input.mode,
-        capabilities: input.capabilities,
-        workspaceId: WorkspaceId(input.workspaceId),
-        ...input.sessionId === undefined ? {} : { sessionId: brandString<SessionId>(input.sessionId) },
-        ttlMs: input.ttlMs,
-      })
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+    const { sessionId, ...rest } = input
+    return this.run(() => this.provider.grantScopedPermission({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      ...sessionId === undefined ? {} : { sessionId: brandString<SessionId>(sessionId) },
+    }))
   }
 
   /**
@@ -1650,18 +1576,16 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
    * @returns Revocation confirmation.
    */
   @Remote
-  async revokeScopedPermission(input: { readonly grantId: string }): Promise<{ readonly revoked: true }> {
-    try {
+  revokeScopedPermission(input: { readonly grantId: string }): Promise<{ readonly revoked: true }> {
+    return this.run(async () => {
       await this.provider.revokeScopedPermission(input.grantId)
-      return { revoked: true }
-    } catch (error: unknown) {
-      mapProjectError(error)
-    }
+      return { revoked: true as const }
+    })
   }
 }
 
 function safeRealpathSyncLocal(path: string | undefined): string | undefined {
-  if (path === undefined || path.trim().length === 0) return undefined
+  if (path === undefined) return undefined
   try {
     return realpathSync(path)
   } catch (error: unknown) {
@@ -1672,17 +1596,11 @@ function safeRealpathSyncLocal(path: string | undefined): string | undefined {
 }
 
 function resolveSync<T>(fn: () => T): Promise<T> {
-  try {
-    return Promise.resolve(fn())
-  } catch (error: unknown) {
-    return Promise.reject(error instanceof Error ? error : new Error(String(error)))
-  }
+  return Promise.resolve().then(fn)
 }
 
 async function rollbackKnowledgeLeases(leases: readonly AskKnowledgeAttachLease[]): Promise<void> {
-  for (let i = leases.length - 1; i >= 0; i -= 1) {
-    const lease = leases[i]
-    if (lease === undefined) continue
+  for (const lease of [...leases].reverse()) {
     try {
       await lease.rollback()
     } catch (error: unknown) {

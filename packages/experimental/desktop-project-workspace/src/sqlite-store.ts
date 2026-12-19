@@ -79,10 +79,7 @@ function validateCredentialIdentifier(kind: 'ref' | 'key', identifier: string): 
   try {
     return kind === 'ref' ? String(credentialRef(identifier)) : String(parseCredentialKey(identifier))
   } catch (error: unknown) {
-    throw new ProjectWorkspaceError(
-      'INVALID_CREDENTIAL',
-      error instanceof Error ? error.message : `invalid credential ${kind}: ${identifier}`,
-    )
+    throw new ProjectWorkspaceError('INVALID_CREDENTIAL', String(error))
   }
 }
 
@@ -98,8 +95,7 @@ function dedupeStrings(values: readonly string[]): string[] {
   return result
 }
 
-function parseJsonStringArray(raw: unknown): string[] {
-  if (typeof raw !== 'string') return []
+function parseJsonStringArray(raw: string): string[] {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
@@ -111,8 +107,7 @@ function parseJsonStringArray(raw: unknown): string[] {
   }
 }
 
-function parseJsonCredentialArray(raw: unknown): ProjectCredentialBinding[] {
-  if (typeof raw !== 'string') return []
+function parseJsonCredentialArray(raw: string): ProjectCredentialBinding[] {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
@@ -138,8 +133,7 @@ function parseJsonCredentialArray(raw: unknown): ProjectCredentialBinding[] {
   }
 }
 
-function parseExportedCardBaselineMap(raw: unknown): Record<string, ExportedCardBaseline> {
-  if (typeof raw !== 'string') return {}
+function parseExportedCardBaselineMap(raw: string): Record<string, ExportedCardBaseline> {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
@@ -188,7 +182,7 @@ export class ProjectWorkspaceSqliteStore {
    */
   constructor(
     private readonly projectsRoot: string,
-    clock: () => number = () => Date.now(),
+    clock: () => number = Date.now,
   ) {
     this.clock = clock
   }
@@ -205,12 +199,7 @@ export class ProjectWorkspaceSqliteStore {
   /** Close every open SQLite database cleanly. */
   close(): void {
     for (const db of this.databases.values()) {
-      try {
-        db.close()
-      } catch (error: unknown) {
-        // Best-effort close on teardown; individual close errors must not leak remaining handles.
-        void error
-      }
+      db.close()
     }
     this.databases.clear()
   }
@@ -231,8 +220,8 @@ export class ProjectWorkspaceSqliteStore {
       db.exec('PRAGMA journal_mode = WAL')
       db.exec('PRAGMA foreign_keys = ON')
       db.exec('PRAGMA busy_timeout = 5000')
-      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined
-      const onDisk = typeof versionRow?.user_version === 'number' ? versionRow.user_version : 0
+      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number }
+      const onDisk = versionRow.user_version
       if (onDisk !== 0 && onDisk !== PROJECT_WORKSPACE_SCHEMA_VERSION) {
         throw new ProjectWorkspaceError(
           'SCHEMA_INCOMPATIBLE',
@@ -333,12 +322,7 @@ export class ProjectWorkspaceSqliteStore {
       db.exec('COMMIT')
       return value
     } catch (error) {
-      try {
-        db.exec('ROLLBACK')
-      } catch (rollbackError: unknown) {
-        // Preserve original transaction failure if rollback itself reports inactive transaction.
-        void rollbackError
-      }
+      db.exec('ROLLBACK')
       throw error
     }
   }
@@ -574,22 +558,6 @@ export class ProjectWorkspaceSqliteStore {
   }
 
   /**
-   * Read one Plan card by id, honoring audience visibility rules.
-   * @param meta - Live resolved workspace metadata.
-   * @param cardId - Target card id.
-   * @param audience - Target audience.
-   * @returns Matching card or `undefined` when absent/hidden.
-   */
-  getPlanCard(
-    meta: ResolvedWorkspaceMeta,
-    cardId: ProjectPlanCardId,
-    audience: ProjectProjectionAudience = 'local-owner',
-  ): ProjectPlanCard | undefined {
-    const board = this.queryPlan(meta, audience)
-    return board.cards.find(card => card.cardId === cardId)
-  }
-
-  /**
    * Create one transactional Plan card under optimistic `expectedRevision`.
    * @param meta - Live resolved workspace metadata.
    * @param request - Card fields and expected board revision.
@@ -623,8 +591,8 @@ export class ProjectWorkspaceSqliteStore {
           { expectedRevision: request.expectedRevision, actualRevision: actualBoardRev },
         )
       }
-      const posRow = db.prepare('SELECT COALESCE(MAX(position), -1) AS max_pos FROM plan_cards WHERE workspace_id = ? AND status = ?').get(key, status) as { max_pos?: number } | undefined
-      const position = (posRow?.max_pos ?? -1) + 1
+      const posRow = db.prepare('SELECT COALESCE(MAX(position), -1) AS max_pos FROM plan_cards WHERE workspace_id = ? AND status = ?').get(key, status) as { max_pos: number }
+      const position = posRow.max_pos + 1
       const cardId = ProjectPlanCardId(`card-${randomUUID()}`)
       const isPrivate = request.isPrivate === true
       db.prepare(`
@@ -883,7 +851,7 @@ export class ProjectWorkspaceSqliteStore {
           { actualRevision: boardRev },
         )
       }
-      const baselineMap = parseExportedCardBaselineMap(bundleRow.plan_export_cards_json)
+      const baselineMap = parseExportedCardBaselineMap(String(bundleRow.plan_export_cards_json))
       const currentRows = db.prepare('SELECT * FROM plan_cards WHERE workspace_id = ?').all(key) as Array<Record<string, unknown>>
       const rowsById = new Map<string, Record<string, unknown>>()
       for (const row of currentRows) {
@@ -1184,15 +1152,15 @@ export class ProjectWorkspaceSqliteStore {
       title: meta.title,
       workspacePath: meta.workspacePath,
       revision: Number(row.revision),
-      instructions: typeof row.instructions === 'string' ? row.instructions : '',
-      knowledgeLibraryIds: parseJsonStringArray(row.knowledge_library_ids_json),
+      instructions: String(row.instructions),
+      knowledgeLibraryIds: parseJsonStringArray(String(row.knowledge_library_ids_json)),
       standingTeamId: typeof row.standing_team_id === 'string' && row.standing_team_id.length > 0 ? row.standing_team_id : null,
-      skillNames: parseJsonStringArray(row.skill_names_json),
-      credentialRefs: parseJsonCredentialArray(row.credential_refs_json),
+      skillNames: parseJsonStringArray(String(row.skill_names_json)),
+      credentialRefs: parseJsonCredentialArray(String(row.credential_refs_json)),
       planExportEnabled: Number(row.plan_export_enabled) === 1,
       planExportDigest: typeof row.plan_export_digest === 'string' ? row.plan_export_digest : null,
-      planExportRevision: Number(row.plan_export_revision ?? 0),
-      updatedAt: Number(row.updated_at ?? 0),
+      planExportRevision: Number(row.plan_export_revision),
+      updatedAt: Number(row.updated_at),
     }
   }
 

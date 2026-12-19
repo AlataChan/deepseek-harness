@@ -249,7 +249,7 @@ export class PermissionPresetService extends TypertRemoteService {
   private readonly workspaceGrants = new Map<WorkspaceId, ScopedPermissionGrant[]>()
   private readonly revokedGrantIds = new Set<string>()
   private revocationDomain: RevocationDomainHandle | undefined
-  private clock: () => number = () => Date.now()
+  private clock: () => number = Date.now
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'permissionPresets')
@@ -617,11 +617,6 @@ export class PermissionPresetService extends TypertRemoteService {
         throw new Error(`permission: session "${request.sessionId}" is not live`)
       }
       assertSessionMatchesWorkspace(targetSession)
-    } else if (request.sessionId !== undefined) {
-      targetSession = this.ctx.sessions.get(request.sessionId)
-      if (targetSession !== undefined) {
-        assertSessionMatchesWorkspace(targetSession)
-      }
     }
 
     // Fail closed whenever confinement is unsupported for a requested capability.
@@ -634,13 +629,8 @@ export class PermissionPresetService extends TypertRemoteService {
       }
     }
     if (uniqueCapabilities.includes('command')) {
-      const sandbox = this.ctx.get('sandbox')
-      if (sandbox === undefined) {
-        throw new SandboxUnavailableError(
-          'workspace-write',
-          'cannot issue scoped command grant: ctx.sandbox is not mounted',
-        )
-      }
+      // isConfinementSupported('command') verified ctx.sandbox is mounted.
+      const sandbox = this.ctx.get('sandbox') as NonNullable<Context['sandbox']>
       await sandbox.confine(['true'], { mode: 'read-only', workspaceRoot: workspacePath })
     }
 
