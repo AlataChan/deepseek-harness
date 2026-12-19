@@ -60,7 +60,7 @@ export interface ExportedCardBaseline {
 /** Compensating rollback receipt returned by {@link ProjectWorkspaceSqliteStore.recordProjectSession}. */
 export interface RecordedProjectSessionReceipt {
   readonly sessionId: SessionId
-  readonly activityId: ProjectActivityId
+  readonly activityId: ProjectActivityId | null
   readonly previousSession: ProjectSessionSummary | null
 }
 
@@ -1045,14 +1045,19 @@ export class ProjectWorkspaceSqliteStore {
         record.bundleRevision,
         record.createdAt,
       )
-      const activityId = this.insertActivity(db, meta.workspaceId, {
-        kind: 'session_created',
-        summary: record.isPrivate ? 'Started private session' : `Started project session "${record.title}"`,
-        actor: 'local-owner',
-        entityId: record.sessionId,
-        isPrivate: record.isPrivate,
-        createdAt: record.createdAt,
-      })
+      const existingActivity = db.prepare(
+        'SELECT activity_id FROM project_activity WHERE workspace_id = ? AND kind = \'session_created\' AND entity_id = ? LIMIT 1',
+      ).get(key, record.sessionId) as { activity_id: string } | undefined
+      const activityId = existingActivity === undefined
+        ? this.insertActivity(db, meta.workspaceId, {
+          kind: 'session_created',
+          summary: record.isPrivate ? 'Started private session' : `Started project session "${record.title}"`,
+          actor: 'local-owner',
+          entityId: record.sessionId,
+          isPrivate: record.isPrivate,
+          createdAt: record.createdAt,
+        })
+        : null
       return {
         sessionId: record.sessionId,
         activityId,
@@ -1064,7 +1069,7 @@ export class ProjectWorkspaceSqliteStore {
   /**
    * Compensate a prior {@link recordProjectSession} call when downstream durable
    * session log commit fails, restoring the exact prior `project_sessions` state
-   * and removing the paired activity entry.
+   * and removing any newly inserted activity entry.
    * @param meta - Live resolved workspace metadata.
    * @param receipt - Receipt returned by {@link recordProjectSession}.
    */
@@ -1072,9 +1077,11 @@ export class ProjectWorkspaceSqliteStore {
     const db = this.openDb(meta)
     const key = String(meta.workspaceId)
     this.runTransaction(db, () => {
-      db.prepare(
-        'DELETE FROM project_activity WHERE workspace_id = ? AND activity_id = ?',
-      ).run(key, receipt.activityId)
+      if (receipt.activityId !== null) {
+        db.prepare(
+          'DELETE FROM project_activity WHERE workspace_id = ? AND activity_id = ?',
+        ).run(key, receipt.activityId)
+      }
       if (receipt.previousSession === null) {
         db.prepare(
           'DELETE FROM project_sessions WHERE workspace_id = ? AND session_id = ?',

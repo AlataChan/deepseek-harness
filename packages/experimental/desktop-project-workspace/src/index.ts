@@ -293,7 +293,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private readonly composerOwnedSessions = new Set<SessionId>()
   private readonly composerSessionLocks = new Map<SessionId, Promise<void>>()
   private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
-  private readonly uncommittedProjectSessions = new Map<SessionId, ProjectActivityId>()
+  private readonly uncommittedProjectSessions = new Map<SessionId, ProjectActivityId | null>()
 
   /**
    * @param ctx - Host Cordis context.

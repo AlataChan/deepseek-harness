@@ -428,6 +428,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
         bundleRevision: 2,
         createdAt: 4003,
       })
+      expect(overwriteReceipt.activityId).toBeNull()
       expect(overwriteReceipt.previousSession).toEqual({
         sessionId: SessionId('rb-sess-2'),
         workspaceId: rbMeta.workspaceId,
@@ -436,10 +437,11 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
         bundleRevision: 1,
         createdAt: 4002,
       })
+      expect(rbStore.listActivity(rbMeta).filter(a => a.kind === 'session_created' && a.entityId === SessionId('rb-sess-2')))
+        .toHaveLength(1)
       rbStore.rollbackProjectSession(rbMeta, overwriteReceipt)
       expect(rbStore.listProjectSessions(rbMeta)).toEqual([overwriteReceipt.previousSession])
       expect(rbStore.listActivity(rbMeta).some(a => a.activityId === baseReceipt.activityId)).toBe(true)
-      expect(rbStore.listActivity(rbMeta).some(a => a.activityId === overwriteReceipt.activityId)).toBe(false)
 
       // Also restore a private prior row on overwrite rollback.
       rbStore.recordProjectSession(rbMeta, {
