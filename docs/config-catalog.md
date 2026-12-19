@@ -1470,7 +1470,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-project-workspace`
 
 - `inject`: `workspaceRegistry` · `sessions` · `sessionProjections` · `systemPrompt`
-- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:131`](../packages/experimental/desktop-project-workspace/src/index.ts)
+- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:132`](../packages/experimental/desktop-project-workspace/src/index.ts)
 
 ```ts config-catalog
 /** Validated configuration for {@link DesktopProjectWorkspaceProvider}. */
@@ -2743,7 +2743,7 @@ export interface Config {
 
 - `inject`: `shell` · `approval` · `sessions` · `sessionProjections`
 - `refs`: [`ApprovalPolicy`](subsystems/approval.md) · [`SandboxMode`](subsystems/sandbox.md) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/interaction/permission-presets/src/index.ts:262`](../packages/interaction/permission-presets/src/index.ts)
+- `source`: [`packages/interaction/permission-presets/src/index.ts:273`](../packages/interaction/permission-presets/src/index.ts)
 
 ```ts config-catalog
 /** The {@link PermissionPresetService} config: preset table and composition default. */
