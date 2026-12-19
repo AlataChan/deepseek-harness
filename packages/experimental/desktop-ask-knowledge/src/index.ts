@@ -116,6 +116,7 @@ export { boundRetrieveResult, resolveResultBounds, tokenEstimate, clipItemText }
 export { parseAskKnowledgeTerms, parseAskKnowledgeLookupTerm } from '@deepseek-ai/dsh-host-ask-knowledge'
 export { withSessionLock, withLibraryLock, withCatalogLock, withSessionLocks } from './library-lock.ts'
 export { renderAskKnowledgeRetrievePrompt } from './prompt-retrieve.ts'
+export { registerAskKnowledgeTools } from './tools.ts'
 export {
   searchLibraryPassages,
   readLibraryPassage,

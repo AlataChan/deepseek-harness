@@ -1,6 +1,164 @@
 {
   "initial": [
     {
+      "name": "ask_knowledge_attachment_read",
+      "description": "Search or read documents attached directly to the current session (e.g. PDF, DOCX, TXT), even when no knowledge library is bound. Supports action=\"read\" (with continuation cursor and page locators) and action=\"search\" (keyword query across document passages).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Action to perform: \"read\" to read document text in bounded pages/chunks with locators, or \"search\" to find relevant passages.",
+            "enum": [
+              "read",
+              "search"
+            ]
+          },
+          "filename": {
+            "type": "string",
+            "description": "Optional filename of the session attachment (e.g. policy.pdf, manual.docx)."
+          },
+          "digest": {
+            "type": "string",
+            "description": "Optional SHA-256 digest of the session attachment."
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query terms when action is \"search\"."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Opaque continuation cursor from an earlier read or search of this document."
+          },
+          "page": {
+            "type": "integer",
+            "description": "Optional 1-based page number to read directly."
+          }
+        }
+      }
+    },
+    {
+      "name": "ask_knowledge_lookup",
+      "description": "Look up one name, wiki page, or \"INDEX\" directory in the hung knowledge library and return its page body, neighbors, and continuation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "term": {
+            "type": "string",
+            "description": "One name, wiki page title, or \"INDEX\" for the library directory and document outlines. No sentence punctuation."
+          },
+          "libraryId": {
+            "type": "string",
+            "description": "Optional bound library ID; omit to look up across bound libraries in order."
+          },
+          "wikiAttemptId": {
+            "type": "string",
+            "description": "Optional same-turn wiki attempt receipt ID validated against (libraryId, sessionId, turn)."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Opaque continuation returned by an earlier lookup of this page."
+          }
+        },
+        "required": [
+          "term"
+        ]
+      }
+    },
+    {
+      "name": "ask_knowledge_retrieve",
+      "description": "Search the hung knowledge library. Pass 1 to 6 names in terms, not a sentence. Searches Wiki first; source fallback requires a same-turn wiki attempt.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string",
+            "description": "Opaque continuation returned by this search; keep terms, match, and documentFilter unchanged."
+          },
+          "documentFilter": {
+            "type": "string",
+            "description": "Optional raw path from an earlier result or navigation outline."
+          },
+          "libraryId": {
+            "type": "string",
+            "description": "Optional bound library ID; omit to search all bound libraries in order."
+          },
+          "match": {
+            "type": "string",
+            "description": "Optional multi-term matching mode: \"any\" (default, ranks passages matching more terms first) or \"all\" (every term must match in the same passage; never falls back to any).",
+            "enum": [
+              "all",
+              "any"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "description": "Optional search mode: \"wiki\" (default) searches wiki concepts, entities, and index first. \"source\" searches raw source documents as fallback and requires wikiAttemptId.",
+            "enum": [
+              "wiki",
+              "source"
+            ]
+          },
+          "wikiAttemptId": {
+            "type": "string",
+            "description": "Receipt ID from an earlier same-turn wiki attempt; required when mode is \"source\"."
+          },
+          "fallbackReason": {
+            "type": "string",
+            "description": "Optional model explanation for source fallback (e.g. citation verification, contradiction, or explicit user request)."
+          },
+          "terms": {
+            "type": "array",
+            "description": "One to six names. No sentence punctuation.",
+            "items": {
+              "type": "string",
+              "description": "One name."
+            }
+          }
+        },
+        "required": [
+          "terms"
+        ]
+      }
+    },
+    {
+      "name": "ask_knowledge_session_document",
+      "description": "Search or read documents attached directly to the current session (e.g. PDF, DOCX, TXT), even when no knowledge library is bound. Supports action=\"read\" (with continuation cursor and page locators) and action=\"search\" (keyword query across document passages).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Action to perform: \"read\" to read document text in bounded pages/chunks with locators, or \"search\" to find relevant passages.",
+            "enum": [
+              "read",
+              "search"
+            ]
+          },
+          "filename": {
+            "type": "string",
+            "description": "Optional filename of the session attachment (e.g. policy.pdf, manual.docx)."
+          },
+          "digest": {
+            "type": "string",
+            "description": "Optional SHA-256 digest of the session attachment."
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query terms when action is \"search\"."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Opaque continuation cursor from an earlier read or search of this document."
+          },
+          "page": {
+            "type": "integer",
+            "description": "Optional 1-based page number to read directly."
+          }
+        }
+      }
+    },
+    {
       "name": "bash",
       "description": "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Managed `$DSH_*` variables expose current harness environment facts. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way.",
       "parameters": {

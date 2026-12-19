@@ -800,7 +800,18 @@ describe('ask-knowledge multi-library binding and isolation', () => {
     })
     expect(fatalRes.isError).toBe(true)
 
-    // Single-library fallback with single-term match=any hits non-multi return & non-match=all branch.
+    // Single-library fallback with large body (and small body) enforces serialized payload bounds uniformly.
+    fbMode = 'normal'
+    const singleLargeFbRes = await fbCtx.tools.execute({
+      callId: ToolCallId('fb-4-large'),
+      name: 'ask_knowledge_retrieve',
+      arguments: { terms: ['alpha'], libraryId: libB.id },
+      agent: { session: fbSess } as never,
+      signal: new AbortController().signal,
+    })
+    expect(singleLargeFbRes.isError).toBe(false)
+    expect(Buffer.byteLength(JSON.stringify(singleLargeFbRes.value), 'utf8')).toBeLessThanOrEqual(600)
+
     fbMode = 'small'
     const singleFbRes = await fbCtx.tools.execute({
       callId: ToolCallId('fb-4'),
@@ -1194,4 +1205,115 @@ describe('ask-knowledge multi-library binding and isolation', () => {
     })
     expect(unboundRes.isError).toBe(true)
   })
+
+  it.each(['all', 'explicit', 'single'] as const)(
+    'bounds large 4.4 KB wiki and source retrieval payloads cleanly under default allowance for %s mode while preserving follow-up receipts',
+    async (mode) => {
+      const ctx = new Context()
+      cleanups.push(() => ctx.fiber.dispose())
+      ctx.provide('systemPrompt', {
+        getSectionOrder: () => 0,
+        section: () => () => {},
+        tools: () => () => {},
+        assemble: async () => ({ sections: [] }),
+      } as never)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(ToolRuntime)
+      await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+      await ctx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
+      ctx.provide('askKnowledge', {} as never)
+
+      const libA = AskKnowledgeLibraryId('lib-large-a')
+      const libB = AskKnowledgeLibraryId('lib-large-b')
+      const bodyText = 'Policy'.padEnd(550, 'x')
+      const largePassages: AskKnowledgeToolPassages = {
+        async search(req) {
+          return {
+            items: Array.from({ length: 8 }, (_, idx) => ({
+              path: `${req.layer}/policy-${idx}.md`,
+              title: `${req.libraryId} Policy ${idx}`,
+              text: bodyText,
+              kind: req.layer === 'wiki' ? 'concept' : 'raw',
+              passageId: `${req.layer}-${req.libraryId}-${idx}`,
+            })),
+            warnings: [],
+            tokenEstimate: 5000,
+            totalMatches: 8,
+            generationId: 'gen-large',
+            cursor: req.cursor === 'page-1' ? 'page-2' : null,
+            match: req.match ?? 'any',
+          }
+        },
+        async read() {
+          return { items: [], warnings: [], tokenEstimate: 0, totalMatches: 0, generationId: 'gen-large', cursor: null }
+        },
+        async lookup(req) {
+          return { term: req.term, canonicalPath: 'wiki/policy.md', text: bodyText, warnings: [] }
+        },
+      }
+
+      cleanups.push(registerAskKnowledgeTools(ctx, largePassages, new WikiAttemptStore()))
+      const multiSession = liveSession(ctx, `large-multi-${mode}`)
+      const singleSession = liveSession(ctx, `large-single-${mode}`)
+      multiSession.append('turn/start', { turn: 1 })
+      singleSession.append('turn/start', { turn: 1 })
+      multiSession.append('ask-knowledge/binding-appended', {
+        library: { libraryId: libA, displayName: 'Alpha' },
+        bindings: [{ libraryId: libA, displayName: 'Alpha' }],
+      })
+      multiSession.append('ask-knowledge/binding-appended', {
+        library: { libraryId: libB, displayName: 'Beta' },
+        bindings: [
+          { libraryId: libA, displayName: 'Alpha' },
+          { libraryId: libB, displayName: 'Beta' },
+        ],
+      })
+      singleSession.append('ask-knowledge/bound', { libraryId: libA, displayName: 'Alpha' })
+
+      const targetSession = mode === 'single' ? singleSession : multiSession
+      const wikiArgs = mode === 'explicit'
+        ? { terms: ['Policy'], libraryId: libA, cursor: 'page-1', documentFilter: 'policy-0.md' }
+        : { terms: ['Policy'] }
+      const wikiOut = await ctx.tools.execute({
+        callId: ToolCallId(`large-wiki-${mode}`),
+        name: 'ask_knowledge_retrieve',
+        arguments: wikiArgs,
+        agent: { session: targetSession } as never,
+        signal: new AbortController().signal,
+      })
+      expect(wikiOut.isError, JSON.stringify(wikiOut.content)).toBe(false)
+      const wikiPayload = wikiOut.value as {
+        wikiAttemptId: string
+        wikiAttempt: { attemptId: string; libraryId: string; sessionId: string; turn: number; status: string }
+        items: Array<{ libraryId: string; text: string }>
+        warnings: Array<{ ruleId: string }>
+        cursor?: string
+      }
+      expect(wikiPayload.wikiAttemptId).toMatch(/^wka-/)
+      if (mode === 'explicit') expect(wikiPayload.cursor).toBe('page-2')
+      expect(wikiPayload.warnings.some(w => w.ruleId === 'result-truncated')).toBe(true)
+      expect(Buffer.byteLength(JSON.stringify(wikiPayload), 'utf8')).toBeLessThanOrEqual(6000)
+
+      // Log the wiki receipt and verify large 4.4 KB source fallback ALSO stays within serialized bounds!
+      logToolAttempt(targetSession, 1, `log-wiki-${mode}`, wikiArgs, wikiPayload)
+      const sourceArgs = {
+        terms: ['Policy'],
+        mode: 'source',
+        wikiAttemptId: wikiPayload.wikiAttemptId,
+        ...mode === 'explicit' ? { libraryId: libA } : {},
+      }
+      const sourceOut = await ctx.tools.execute({
+        callId: ToolCallId(`large-source-${mode}`),
+        name: 'ask_knowledge_retrieve',
+        arguments: sourceArgs,
+        agent: { session: targetSession } as never,
+        signal: new AbortController().signal,
+      })
+      expect(sourceOut.isError, JSON.stringify(sourceOut.content)).toBe(false)
+      const sourcePayload = sourceOut.value as { warnings: Array<{ ruleId: string }> }
+      expect(sourcePayload.warnings.some(w => w.ruleId === 'result-truncated')).toBe(true)
+      expect(Buffer.byteLength(JSON.stringify(sourcePayload), 'utf8')).toBeLessThanOrEqual(6000)
+    },
+  )
 })

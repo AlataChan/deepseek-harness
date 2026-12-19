@@ -38,6 +38,9 @@ class StubAskKnowledge extends AskKnowledge {
     binding: { libraryId: 'lib-1', displayName: '制度' },
     rollback: async () => undefined,
   })
+  retrieveBundleImpl: ((request: { libraryId: AskKnowledgeLibrary['id']; terms: readonly string[] }) => Promise<AskKnowledgeBundle>) | undefined
+  lookupImpl: ((request: { libraryId: AskKnowledgeLibrary['id']; term: string }) => Promise<AskKnowledgeLookup>) | undefined
+  reorderImpl: ((request: { sessionId: SessionId; libraryIds: readonly AskKnowledgeLibrary['id'][] }) => Promise<readonly AskKnowledgeBinding[]>) | undefined
 
   override listLibraries(): Promise<AskKnowledgeLibrary[]> {
     return Promise.resolve(this.libraries)
@@ -112,6 +115,7 @@ class StubAskKnowledge extends AskKnowledge {
     sessionId: SessionId
     libraryIds: readonly AskKnowledgeLibrary['id'][]
   }): Promise<readonly AskKnowledgeBinding[]> {
+    if (this.reorderImpl !== undefined) return this.reorderImpl(request)
     const session = this.ctx.sessions.get(request.sessionId)
     if (session === undefined) return Promise.resolve([])
     const current = this.ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings']).values.askKnowledgeBindings ?? []
@@ -151,7 +155,8 @@ class StubAskKnowledge extends AskKnowledge {
     return Promise.resolve({ library: this.libraries[0]!, pendingAuditCount: 0 })
   }
 
-  override retrieveBundle(): Promise<AskKnowledgeBundle> {
+  override retrieveBundle(request: { libraryId: AskKnowledgeLibrary['id']; terms: readonly string[] }): Promise<AskKnowledgeBundle> {
+    if (this.retrieveBundleImpl !== undefined) return this.retrieveBundleImpl(request)
     return Promise.resolve({
       items: [{ path: 'wiki/报销.md', title: '报销', reason: '', text: '正文', kind: 'raw' }],
       warnings: [],
@@ -159,7 +164,8 @@ class StubAskKnowledge extends AskKnowledge {
     })
   }
 
-  override lookup(): Promise<AskKnowledgeLookup> {
+  override lookup(request: { libraryId: AskKnowledgeLibrary['id']; term: string }): Promise<AskKnowledgeLookup> {
+    if (this.lookupImpl !== undefined) return this.lookupImpl(request)
     return Promise.resolve({ term: '报销', canonicalPath: 'wiki/报销.md', text: '正文', warnings: [] })
   }
 
@@ -518,5 +524,223 @@ describe('session ask-knowledge remotes', () => {
       ok: true,
       value: [{ libraryId: libA.value.id, displayName: '制度A' }],
     })
+  })
+
+  it('exercises multi-library retrieve and lookup remotes across ordering, explicit selection, misses, error mapping, legacy fallbacks, and createOwnedSession', async () => {
+    const { ctx, remote } = await harness()
+    const ak = ctx.askKnowledge as StubAskKnowledge
+    const libA = await remote.createAskKnowledgeLibrary({ displayName: '制度A' })
+    const libB = await remote.createAskKnowledgeLibrary({ displayName: '制度B' })
+    expect(libA.ok && libB.ok).toBe(true)
+    if (!libA.ok || !libB.ok) throw new Error('library create failed')
+
+    // 1. attachCreate with mode: 'append' + createOwnedSession direct Host API.
+    const createdViaAttach = await remote.attachAskKnowledge({
+      libraryId: libA.value.id,
+      mode: 'append',
+    })
+    expect(createdViaAttach.ok).toBe(true)
+    const owned = await ctx.sessionController.createOwnedSession(SessionId('owned-direct-1'), '/tmp/ak-owned')
+    expect(owned.agent.session.id).toBe(SessionId('owned-direct-1'))
+    await owned.handle.dispose()
+
+    // 2. Bind [libA, libB] on one session for ordered retrieve/lookup tests.
+    const created = await remote.create({ cwd: '/tmp/ak-multi-retrieve' })
+    expect(created.ok).toBe(true)
+    if (!created.ok) throw new Error('create failed')
+    const sid = created.value.sessionId
+    await remote.attachAskKnowledge({ sessionId: sid, libraryId: libA.value.id, mode: 'append' })
+    await remote.attachAskKnowledge({ sessionId: sid, libraryId: libB.value.id, mode: 'append' })
+
+    // Multi-library retrieve merges items in binding order, tagging missing item.libraryId and summing tokenEstimate/warnings.
+    const retrieveOrder: string[] = []
+    ak.retrieveBundleImpl = async ({ libraryId }) => {
+      retrieveOrder.push(libraryId)
+      return {
+        items: [{
+          path: `wiki/${libraryId}.md`,
+          title: `Title ${libraryId}`,
+          reason: 'match',
+          text: `Body ${libraryId}`,
+          kind: 'concept',
+          ...libraryId === libB.value.id ? { libraryId } : {},
+        }],
+        warnings: [{ ruleId: `warn-${libraryId}`, message: 'note' }],
+        tokenEstimate: 12,
+      }
+    }
+    const merged = await remote.askKnowledgeRetrieve({ sessionId: sid, terms: ['policy'] })
+    expect(merged.ok).toBe(true)
+    if (!merged.ok) throw new Error('expected ok')
+    expect(retrieveOrder).toEqual([libA.value.id, libB.value.id])
+    expect(merged.value.items.map(i => i.libraryId)).toEqual([libA.value.id, libB.value.id])
+    expect(merged.value.tokenEstimate).toBe(24)
+    expect(merged.value.warnings).toHaveLength(2)
+
+    // Reorder to [libB, libA] -> search order flips!
+    await remote.reorderAskKnowledgeBindings({ sessionId: sid, libraryIds: [libB.value.id, libA.value.id] })
+    retrieveOrder.length = 0
+    const mergedReordered = await remote.askKnowledgeRetrieve({ sessionId: sid, terms: ['policy'] })
+    expect(mergedReordered.ok).toBe(true)
+    expect(retrieveOrder).toEqual([libB.value.id, libA.value.id])
+
+    // Explicit libraryId targets ONLY that bound library (single-target path) and maps errors cleanly.
+    retrieveOrder.length = 0
+    const explicitHit = await remote.askKnowledgeRetrieve({ sessionId: sid, libraryId: libA.value.id, terms: ['policy'] })
+    expect(explicitHit.ok).toBe(true)
+    expect(retrieveOrder).toEqual([libA.value.id])
+    if (explicitHit.ok) expect(explicitHit.value.items[0]?.libraryId).toBe(libA.value.id)
+
+    ak.retrieveBundleImpl = async () => { throw new AskKnowledgeError('no-hit', 'no hit single') }
+    await expect(remote.askKnowledgeRetrieve({
+      sessionId: sid,
+      libraryId: libA.value.id,
+      terms: ['miss'],
+    })).resolves.toMatchObject({ ok: false, error: { code: 'session/ask-knowledge-failed', details: { code: 'no-hit' } } })
+
+    // Multi-library partial no-hit continues to next library; all no-hit returns no-hit; non-no-hit maps immediately.
+    ak.retrieveBundleImpl = async ({ libraryId }) => {
+      if (libraryId === libB.value.id) throw new AskKnowledgeError('no-hit', 'miss B')
+      return {
+        items: [{ path: 'wiki/a.md', title: 'A', reason: 'match', text: 'Only A', kind: 'concept' }],
+        warnings: [],
+        tokenEstimate: 5,
+      }
+    }
+    const partialHit = await remote.askKnowledgeRetrieve({ sessionId: sid, terms: ['only-a'] })
+    expect(partialHit.ok).toBe(true)
+    if (partialHit.ok) expect(partialHit.value.items.map(i => i.libraryId)).toEqual([libA.value.id])
+
+    ak.retrieveBundleImpl = async () => { throw new AskKnowledgeError('no-hit', 'all miss') }
+    await expect(remote.askKnowledgeRetrieve({ sessionId: sid, terms: ['none'] })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-knowledge-failed', details: { code: 'no-hit' } },
+    })
+
+    ak.retrieveBundleImpl = async () => { throw new AskKnowledgeError('library-missing', 'removed') }
+    await expect(remote.askKnowledgeRetrieve({ sessionId: sid, terms: ['err'] })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-knowledge-failed', details: { code: 'library-missing' } },
+    })
+
+    // Unbound explicit libraryId rejects with session/ask-knowledge-unbound on retrieve and lookup.
+    await expect(remote.askKnowledgeRetrieve({
+      sessionId: sid,
+      libraryId: 'lib-unknown',
+      terms: ['policy'],
+    })).resolves.toMatchObject({ ok: false, error: { code: 'session/ask-knowledge-unbound' } })
+    await expect(remote.askKnowledgeLookup({
+      sessionId: sid,
+      libraryId: 'lib-unknown',
+      term: 'Policy',
+    })).resolves.toMatchObject({ ok: false, error: { code: 'session/ask-knowledge-unbound' } })
+
+    // 3. Multi-library & explicit lookup: fallthrough on empty result, all-empty
+    // returns lastLookup, no-hit fallthrough, all no-hit, fatal error, single-target miss & error.
+    ak.lookupImpl = async ({ libraryId, term }) => {
+      if (libraryId === libB.value.id) return { term, warnings: [] }
+      return { term, canonicalPath: 'wiki/a.md', text: 'Found in A', warnings: [] }
+    }
+    const lookupFallthrough = await remote.askKnowledgeLookup({ sessionId: sid, term: 'Alpha' })
+    expect(lookupFallthrough.ok).toBe(true)
+    if (lookupFallthrough.ok) {
+      expect(lookupFallthrough.value.libraryId).toBe(libA.value.id)
+      expect(lookupFallthrough.value.text).toBe('Found in A')
+    }
+
+    ak.lookupImpl = async ({ term }) => ({ term, warnings: [] })
+    const lookupAllEmpty = await remote.askKnowledgeLookup({ sessionId: sid, term: 'Empty' })
+    expect(lookupAllEmpty.ok).toBe(true)
+    if (lookupAllEmpty.ok) expect(lookupAllEmpty.value.libraryId).toBe(libA.value.id)
+
+    ak.lookupImpl = async ({ libraryId, term }) => {
+      if (libraryId === libB.value.id) throw new AskKnowledgeError('no-hit', 'miss B')
+      return { term, canonicalPath: 'wiki/a.md', text: 'After no-hit', warnings: [] }
+    }
+    const lookupAfterNoHit = await remote.askKnowledgeLookup({ sessionId: sid, term: 'Beta' })
+    expect(lookupAfterNoHit.ok).toBe(true)
+    if (lookupAfterNoHit.ok) expect(lookupAfterNoHit.value.text).toBe('After no-hit')
+
+    ak.lookupImpl = async () => { throw new AskKnowledgeError('no-hit', 'all no-hit') }
+    await expect(remote.askKnowledgeLookup({ sessionId: sid, term: 'None' })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-knowledge-failed', details: { code: 'no-hit' } },
+    })
+
+    ak.lookupImpl = async () => { throw new AskKnowledgeError('library-missing', 'removed lookup') }
+    await expect(remote.askKnowledgeLookup({ sessionId: sid, term: 'Boom' })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-knowledge-failed', details: { code: 'library-missing' } },
+    })
+
+    // Explicit single-target lookup miss returns empty lookup directly without failing.
+    ak.lookupImpl = async ({ term }) => ({ term, warnings: [] })
+    const explicitMiss = await remote.askKnowledgeLookup({ sessionId: sid, libraryId: libB.value.id, term: 'Missing' })
+    expect(explicitMiss.ok).toBe(true)
+    if (explicitMiss.ok) expect(explicitMiss.value.libraryId).toBe(libB.value.id)
+
+    // 4. reorderBindings & detach (single-library + error mapping + clear-all),
+    // askKnowledgeBindings not-found, unbound, and legacy projection fallback!
+    ak.reorderImpl = async () => { throw new AskKnowledgeError('library-missing', 'bad order') }
+    await expect(remote.reorderAskKnowledgeBindings({
+      sessionId: sid,
+      libraryIds: [libA.value.id],
+    })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-knowledge-failed', details: { code: 'library-missing' } },
+    })
+    ak.reorderImpl = undefined
+
+    // Single-library detach leaves the remaining library bound; missing-library error propagates.
+    const detachSingle = await remote.detachAskKnowledge({ sessionId: sid, libraryId: libB.value.id })
+    expect(detachSingle.ok).toBe(true)
+    const afterSingleDetach = await remote.askKnowledgeBindings({ sessionId: sid })
+    expect(afterSingleDetach.ok).toBe(true)
+    if (afterSingleDetach.ok) expect(afterSingleDetach.value.map(b => b.libraryId)).toEqual([libA.value.id])
+    const origDetach = ak.detach.bind(ak)
+    ak.detach = async () => { throw new AskKnowledgeError('library-missing', 'detach failed') }
+    await expect(remote.detachAskKnowledge({ sessionId: sid })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-knowledge-failed', details: { code: 'library-missing' } },
+    })
+    ak.detach = origDetach
+    expect((await remote.detachAskKnowledge({ sessionId: sid })).ok).toBe(true)
+
+    await expect(remote.askKnowledgeBindings({ sessionId: SessionId('missing-sess') })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/not-found' },
+    })
+    const unboundSess = await remote.create({ cwd: '/tmp/ak-unbound-list' })
+    expect(unboundSess.ok).toBe(true)
+    if (unboundSess.ok) {
+      await expect(remote.askKnowledgeBindings({ sessionId: unboundSess.value.sessionId })).resolves.toMatchObject({
+        ok: true,
+        value: [],
+      })
+      // Simulate a legacy-only projection snapshot (askKnowledgeBindings absent or invalid, askKnowledgeBinding valid).
+      const liveUnbound = ctx.sessions.get(unboundSess.value.sessionId)!
+      const origSnap = ctx.sessionProjections.snapshot.bind(ctx.sessionProjections)
+      let mode: 'invalid-ordered' | 'no-ordered' = 'invalid-ordered'
+      ctx.sessionProjections.snapshot = ((session: Session, keys: readonly string[]) => {
+        if (session.id === liveUnbound.id && keys.includes('askKnowledgeBindings')) {
+          return {
+            values: mode === 'invalid-ordered'
+              ? { askKnowledgeBindings: [{ bad: true }], askKnowledgeBinding: { libraryId: libA.value.id, displayName: '制度A' } }
+              : { askKnowledgeBinding: null },
+          }
+        }
+        return origSnap(session, keys as never)
+      }) as typeof ctx.sessionProjections.snapshot
+      await expect(remote.askKnowledgeBindings({ sessionId: liveUnbound.id })).resolves.toMatchObject({
+        ok: true,
+        value: [{ libraryId: libA.value.id, displayName: '制度A' }],
+      })
+      mode = 'no-ordered'
+      await expect(remote.askKnowledgeBindings({ sessionId: liveUnbound.id })).resolves.toMatchObject({
+        ok: true,
+        value: [],
+      })
+      ctx.sessionProjections.snapshot = origSnap
+    }
   })
 })

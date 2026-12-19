@@ -25,7 +25,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { z as zod } from 'zod'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent'
-import { SandboxUnavailableError, type SandboxExecutionPolicy, type SandboxMode } from '@deepseek-ai/dsh-sandbox'
+import { SandboxUnavailableError, canonicalPath, type SandboxExecutionPolicy, type SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -338,6 +338,7 @@ export class SandboxPolicyService extends Service {
     }
     const active = this.activeScopedGrants(session, request.capability)
     let mode: SandboxMode = baseMode
+    let deniedWritableRoots: string[] | undefined
     if (active.length > 0) {
       for (const provider of this.grantProviders) {
         if (provider.isConfinementSupported !== undefined && !provider.isConfinementSupported(request.capability)) {
@@ -350,11 +351,16 @@ export class SandboxPolicyService extends Service {
       for (const grant of active) {
         mode = widerSandboxMode(mode, grant.mode)
       }
+      if (mode !== baseMode) {
+        const denied = this.otherRegisteredWorkspaceRoots(workspaceRoot)
+        if (denied.length > 0) deniedWritableRoots = denied
+      }
     }
     return {
       mode,
       workspaceRoot,
       sessionId: session.id,
+      ...deniedWritableRoots === undefined ? {} : { deniedWritableRoots },
     }
   }
 
@@ -456,6 +462,20 @@ export class SandboxPolicyService extends Service {
       if (safeRealpathSync(item.path) === canonicalCwd) return item.id
     }
     return undefined
+  }
+
+  private otherRegisteredWorkspaceRoots(workspaceRoot: string): string[] {
+    const registry = this.ctx.get('workspaceRegistry')
+    if (registry === undefined) return []
+    const canonicalRoot = canonicalPath(workspaceRoot)
+    const denied = new Set<string>()
+    for (const item of registry.list()) {
+      const canonicalItem = canonicalPath(item.path)
+      if (canonicalItem !== canonicalRoot) {
+        denied.add(canonicalItem)
+      }
+    }
+    return [...denied]
   }
 }
 

@@ -5,6 +5,8 @@
  * `RightConfigRail`, `PersistentComposer`, and `ProjectWorkbench`).
  */
 
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ReactElement } from 'react'
@@ -18,14 +20,25 @@ import { createSlotRenderer } from '@deepseek-ai/dsh-client-ui-renderer/src/clie
 import type { PropsRenderSlots, ScopedStandardSourceBinding, SlotScopeAdapter } from '@deepseek-ai/dsh-client-ui-slots'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { ProjectActivityId, ProjectPlanCardId } from '@deepseek-ai/dsh-experimental-project-workspace/client'
+import {
+  PROJECT_MENTION_ALIASES,
+  ProjectActivityId,
+  ProjectPlanCardId,
+  parseProjectMentions,
+} from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ProjectWorkspaceOverview } from '../src/remote-types.ts'
 import {
+  COMPOSER_MENTION_ALIASES,
+  parseDraftMentions,
+} from '../src/client/PersistentComposer.tsx'
+import { RightConfigRail } from '../src/client/RightConfigRail.tsx'
+import {
   apply as applyProjectWorkspaceClient,
   createProjectWorkbenchOps,
   en,
+  zh,
   formatLocalizedMentionToken,
   PROJECT_WORKSPACE_PANEL_ID,
   ProjectPanelIcon,
@@ -234,6 +247,7 @@ function HostFrame({ renderSlot }: FrameSlots) {
 }
 
 function mountClient(options: {
+  readonly locale?: 'en' | 'zh'
   readonly workspaces?: WorkspaceView[]
   readonly ops?: Partial<ProjectWorkbenchOps>
   readonly pickDirectory?: () => Promise<string | null>
@@ -242,7 +256,7 @@ function mountClient(options: {
 } = {}) {
   const ctx = new Context()
   const locale = new LocaleRuntime(ctx)
-  locale.setLocale('en')
+  locale.setLocale(options.locale ?? 'en')
   ctx.provide('locale', locale)
   const slots = new SlotRegistry(ctx)
   slots.installLocale(locale)
@@ -932,5 +946,215 @@ describe('RightConfigRail, PersistentComposer, and ProjectWorkbench full UI inte
       rejectAbortedLoad?.(new Error('aborted load'))
       await Promise.resolve()
     })
+  })
+
+  it('preserves dirty RightConfigRail drafts across REVISION_CONFLICT reload, parses all 34 bilingual aliases and curly quotes, localizes grants, and exposes darwin frame clearance', async () => {
+    // 1. P2-NEW-2: 100% parity between PersistentComposer aliases/parser and PROJECT_MENTION_ALIASES / parseProjectMentions.
+    expect(COMPOSER_MENTION_ALIASES).toEqual(PROJECT_MENTION_ALIASES)
+    const sample = '@file:notes.md @文件:spec.md @task:card-1 @任务:card-2 @team:document @团队:comms @资产:“topics.md” @待办:“Private Card” @asset:"escaped \\"doc\\".md" @unknown:skip @asset:""'
+    expect(parseDraftMentions(sample).map(m => ({
+      kind: m.kind,
+      target: m.target,
+      canonicalToken: m.canonicalToken,
+    }))).toEqual(parseProjectMentions(sample).map(m => ({
+      kind: m.kind,
+      target: m.target,
+      canonicalToken: m.canonicalToken,
+    })))
+    expect(parseDraftMentions('@资产:“topics.md”')[0]).toEqual({
+      kind: 'asset',
+      target: 'topics.md',
+      canonicalToken: '@asset:topics.md',
+    })
+
+    // 2. P2-NEW-3: CSS uses box-sizing, --dsh-frame-top-clearance, --dsh-frame-leading-clearance, and narrow responsive stacking.
+    const cssSource = readFileSync(
+      resolve(process.cwd(), 'packages/experimental/desktop-project-workspace/src/client/ProjectWorkbench.module.css'),
+      'utf8',
+    )
+    expect(cssSource).toContain('box-sizing: border-box;')
+    expect(cssSource).toContain('var(--dsh-frame-top-clearance')
+    expect(cssSource).toContain('var(--dsh-frame-leading-clearance')
+    expect(cssSource).toContain('@media (max-width: 760px)')
+
+    // 3. P2-NEW-1 + localized zh grants + private task grant hiding in Shared Preview.
+    let currentRev = 1
+    let serverInstructions = 'Server v1 instructions'
+    const makeOverview = (rev: number, instructions: string): ProjectWorkspaceOverview => {
+      const base = makeRichOverview('ws-1')
+      return {
+        ...base,
+        bundle: {
+          ...base.bundle,
+          revision: rev,
+          instructions,
+        },
+        activeGrants: [
+          {
+            grantId: 'g-ws-zh',
+            scope: 'workspace',
+            mode: 'workspace-write',
+            capabilities: ['filesystem', 'command'],
+            workspaceId: brandString<WorkspaceId>('ws-1'),
+            grantedAt: Date.now() - 10_000,
+            expiresAt: Date.now() + 15 * 60_000,
+          },
+          {
+            grantId: 'g-task-priv',
+            scope: 'task',
+            mode: 'workspace-write',
+            capabilities: ['filesystem'],
+            workspaceId: brandString<WorkspaceId>('ws-1'),
+            sessionId: SessionId('sess-private'),
+            grantedAt: Date.now() - 10_000,
+            expiresAt: Date.now() + 20 * 60_000,
+          },
+          {
+            grantId: 'g-task-orphan',
+            scope: 'task',
+            mode: 'workspace-write',
+            capabilities: ['command'],
+            workspaceId: brandString<WorkspaceId>('ws-1'),
+            sessionId: SessionId('sess-unlisted'),
+            grantedAt: Date.now() - 10_000,
+            expiresAt: Date.now() + 25 * 60_000,
+          },
+        ],
+      }
+    }
+    const getOverview = vi.fn(async () => makeOverview(currentRev, serverInstructions))
+    const updateBundle = vi.fn(async (input: { expectedRevision: number; instructions?: string }) => {
+      if (input.expectedRevision < currentRev) {
+        throw new ProjectWorkbenchRpcError('conflict', 'RPC', 'REVISION_CONFLICT')
+      }
+      currentRev += 1
+      if (input.instructions !== undefined) serverInstructions = input.instructions
+      return makeOverview(currentRev, serverInstructions).bundle
+    })
+
+    const { slots } = mountClient({
+      locale: 'zh',
+      workspaces: [
+        makeWs('ws-1', '测试项目', '/tmp/ws-zh'),
+        makeWs('ws-2', '第二个项目', '/tmp/ws-zh-2'),
+      ],
+      ops: {
+        getOverview: vi.fn(async (workspaceId: string) => {
+          if (workspaceId === 'ws-2') {
+            const ov = makeOverview(1, 'Workspace 2 instructions')
+            return {
+              ...ov,
+              bundle: { ...ov.bundle, workspaceId: brandString<WorkspaceId>('ws-2'), standingTeamId: 'team-b' },
+            }
+          }
+          return getOverview()
+        }),
+        updateBundle,
+      },
+    })
+    render(slots.renderSlot('root', {}) as ReactElement)
+    await waitFor(() => { expect(screen.getByTestId('project-workbench')).toBeTruthy() })
+
+    // Header carries data-window-drag for native macOS drag behavior.
+    const headerEl = screen.getByTestId('project-workbench').querySelector('header')
+    expect(headerEl?.hasAttribute('data-window-drag')).toBe(true)
+
+    // Edit instructions draft while server advances concurrently -> conflict -> click Reload -> unsaved draft MUST survive!
+    const rail = screen.getByTestId('project-config-rail')
+    const instructionsBox = within(rail).getByLabelText<HTMLTextAreaElement>(zh['rail.tabInstructions'])
+    fireEvent.change(instructionsBox, { target: { value: 'Unsaved local draft v2' } })
+    currentRev = 2
+    serverInstructions = 'Concurrent remote edit'
+    fireEvent.click(within(rail).getByRole('button', { name: zh['rail.save'] }))
+    await waitFor(() => { expect(screen.getByTestId('project-revision-conflict')).toBeTruthy() })
+    fireEvent.click(within(screen.getByTestId('project-revision-conflict')).getByRole('button', { name: zh.reload }))
+    await waitFor(() => { expect(screen.queryByTestId('project-revision-conflict')).toBeNull() })
+    // Unsaved draft survived reload!
+    expect(instructionsBox.value).toBe('Unsaved local draft v2')
+    // Retry Save succeeds against the reloaded revision (2 -> 3)!
+    fireEvent.click(within(rail).getByRole('button', { name: zh['rail.save'] }))
+    await waitFor(() => { expect(within(rail).getByText(zh['rail.saved'])).toBeTruthy() })
+    expect(serverInstructions).toBe('Unsaved local draft v2')
+
+    // Composer live preview recognizes @file: and Chinese curly quotes @资产:“topics.md”, and skips empty quoted targets.
+    const composer = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+    fireEvent.change(composer, { target: { value: '@file:README.md @资产:“topics.md” @asset:"" @资产:“   ”' } })
+    expect(screen.getByText('@asset:README.md')).toBeTruthy()
+    expect(screen.getByText('@asset:topics.md')).toBeTruthy()
+    expect(parseDraftMentions('@asset:"" @资产:“   ”')).toEqual([])
+
+    // Tasks view & Composer popover render localized Chinese capability labels & expiry, and hide private task grant in Shared Preview.
+    fireEvent.click(screen.getByRole('tab', { name: zh['nav.tasks'] }))
+    const grantsSection = screen.getByTestId('project-scoped-grants')
+    expect(within(grantsSection).getByText(`${zh['tasks.grantCapFs']} / ${zh['tasks.grantCapCmd']}`)).toBeTruthy()
+    expect(within(grantsSection).getByText('Private Session')).toBeTruthy()
+    expect(within(grantsSection).getByText('sess-unlisted')).toBeTruthy()
+    expect(grantsSection.textContent).toContain('约剩')
+    expect(grantsSection.textContent).not.toContain('filesystem')
+    // Open composer popover in local-owner view -> switch to Shared Preview -> hides private task grants!
+    fireEvent.click(screen.getByTestId('composer-grants-toggle'))
+    const composerPop = screen.getByTestId('project-composer-grants-popover')
+    expect(composerPop.textContent).toContain('约剩')
+    expect(within(composerPop).getByText('Private Session')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: zh['audience.shared'] }))
+    expect(within(grantsSection).queryByText('Private Session')).toBeNull()
+    expect(within(composerPop).queryByText('Private Session')).toBeNull()
+
+    // Switching workspaces clears unsaved rail drafts so edits never leak across projects.
+    const wsSelect = screen.getByLabelText<HTMLSelectElement>(zh.workspaceLabel)
+    fireEvent.change(instructionsBox, { target: { value: 'Dirty ws-1 draft' } })
+    fireEvent.change(wsSelect, { target: { value: 'ws-2' } })
+    await waitFor(() => {
+      const nextRail = screen.getByTestId('project-config-rail')
+      expect(within(nextRail).getByLabelText<HTMLTextAreaElement>(zh['rail.tabInstructions']).value).toBe('Workspace 2 instructions')
+    })
+
+    // Direct RightConfigRail workspace swap without unmounting also resets dirty drafts and handles null/non-null standingTeamId.
+    cleanup()
+    const baseOverview = makeRichOverview('ws-1')
+    const railHandlers = {
+      t: ((key: keyof typeof zh) => zh[key]) as Parameters<typeof RightConfigRail>[0]['t'],
+      activeTab: 'instructions' as const,
+      busy: false,
+      onSelectTab: vi.fn(),
+      onSaveBundle: vi.fn(async () => true),
+      onConfirmCredential: vi.fn(async () => true),
+      onInsertMention: vi.fn(),
+    }
+    const { rerender: rerenderRail } = render(
+      <RightConfigRail overview={baseOverview} {...railHandlers} />,
+    )
+    const directBox = screen.getByLabelText<HTMLTextAreaElement>(zh['rail.tabInstructions'])
+    fireEvent.change(directBox, { target: { value: 'Unsaved direct draft' } })
+    rerenderRail(
+      <RightConfigRail
+        overview={{
+          ...baseOverview,
+          bundle: {
+            ...baseOverview.bundle,
+            workspaceId: brandString<WorkspaceId>('ws-2'),
+            instructions: 'WS2 direct',
+            standingTeamId: 'document',
+          },
+        }}
+        {...railHandlers}
+      />,
+    )
+    expect(directBox.value).toBe('WS2 direct')
+    rerenderRail(
+      <RightConfigRail
+        overview={{
+          ...baseOverview,
+          bundle: {
+            ...baseOverview.bundle,
+            workspaceId: brandString<WorkspaceId>('ws-3'),
+            instructions: 'WS3 direct',
+            standingTeamId: null,
+          },
+        }}
+        {...railHandlers}
+      />,
+    )
+    expect(directBox.value).toBe('WS3 direct')
   })
 })

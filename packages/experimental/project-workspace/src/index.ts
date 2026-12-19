@@ -28,7 +28,8 @@ import type {
   SubmitProjectComposerResult,
 } from './types.ts'
 
-export * from './types.ts'
+export type * from './types.ts'
+export { ProjectActivityId, ProjectPlanCardId } from './ids.ts'
 export {
   CANONICAL_MENTION_PREFIXES,
   PROJECT_MENTION_ALIASES,

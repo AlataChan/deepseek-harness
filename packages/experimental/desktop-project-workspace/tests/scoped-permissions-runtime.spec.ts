@@ -397,6 +397,55 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
     } finally {
       await run3.dispose()
     }
+
+    // Grant an active WORKSPACE-scoped permission before spawning Child 4 -> child inherits workspace grant at spawn
+    // and immediately loses write authority once that workspace grant is revoked or expires!
+    const wsGrantForChild = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: regA.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 20_000,
+    })
+    const childWsFile = join(wsA, 'child-ws-grant.txt')
+    const runWsChild = await startInProcessRun({
+      label: 'child-ws-grant',
+      prompt: [{ type: 'text', text: 'check workspace grant inheritance' }],
+      parent,
+      signal: new AbortController().signal,
+      descriptor: snapshotSubagentDescriptor({
+        mode: 'one-shot',
+        provider: 'spawn',
+        label: 'child-ws-grant',
+      }),
+    }, {})
+    try {
+      const wsChildAgent = runWsChild.localAgent as Agent
+      expect(ctx.sandboxPolicy.resolve({ session: wsChildAgent.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+      const writeOk = await ctx.tools.execute({
+        callId: ToolCallId('child-ws-write-ok'),
+        name: 'write',
+        arguments: { file_path: childWsFile, content: 'ws-grant-child-ok' },
+        agent: wsChildAgent,
+        signal: new AbortController().signal,
+      })
+      expect(writeOk.isError, JSON.stringify(writeOk.content)).toBe(false)
+      expect(await readFile(childWsFile, 'utf8')).toBe('ws-grant-child-ok')
+
+      // Revoking the workspace grant denies the live child immediately on its next call!
+      await ctx.permissionPresets.revokeScopedPermission(wsGrantForChild.grantId)
+      expect(ctx.sandboxPolicy.resolve({ session: wsChildAgent.session, capability: 'filesystem' }).mode).toBe('read-only')
+      const writeDenied = await ctx.tools.execute({
+        callId: ToolCallId('child-ws-write-revoked'),
+        name: 'write',
+        arguments: { file_path: join(wsA, 'child-ws-after-revoke.txt'), content: 'nope' },
+        agent: wsChildAgent,
+        signal: new AbortController().signal,
+      })
+      expect(writeDenied.isError).toBe(true)
+    } finally {
+      await runWsChild.dispose()
+    }
   })
 
   it('persists grant revocations durably across cold restart for both reopened parent and delegated child sessions', async () => {
@@ -680,6 +729,107 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
       expect(ctx.sandboxPolicy.resolve({ session: resumed.agent.session, capability: 'command' }).mode).toBe('read-only')
     } finally {
       await resumed.dispose()
+    }
+  })
+
+  it('confines temporary workspace grants across sibling /tmp workspaces, nested workspaces, and live workspace registrations at both FS and OS layers', async () => {
+    // Explicitly place disposable workspaces directly beneath canonical /tmp
+    // (the exact failure mode when a host checkout or project lives under /private/tmp).
+    const canonicalTmp = await realpath('/tmp')
+    const tmpBase = await realpath(await mkdtemp(join(canonicalTmp, 'dsh-tmp-ws-confine-')))
+    const wsA = join(tmpBase, 'ws-a')
+    const wsB = join(tmpBase, 'ws-b')
+    const wsC = join(tmpBase, 'ws-c')
+    const wsNested = join(wsA, 'nested-ws')
+    await mkdir(wsNested, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+    await mkdir(wsC, { recursive: true })
+    try {
+      const { ctx, nowRef } = await bootRuntime({ wsA, wsB })
+      const regA = await ctx.workspaceRegistry.create(wsA, 'Tmp Workspace A')
+      await ctx.workspaceRegistry.create(wsB, 'Tmp Workspace B')
+      await ctx.workspaceRegistry.create(wsNested, 'Nested Protected Workspace')
+
+      const handleA = await ctx.agents.create({
+        sessionId: SessionId('tmp-sess-a'),
+        agentOptions: { provider: 'mock', model: 'mock' },
+        meta: { cwd: wsA },
+      })
+      try {
+        const agentA = handleA.agent
+        await ctx.permissionPresets.grantScopedPermission({
+          scope: 'workspace',
+          workspaceId: regA.id,
+          mode: 'workspace-write',
+          capabilities: ['filesystem', 'command'],
+          ttlMs: 30_000,
+        })
+
+        const runTool = (name: string, args: Record<string, unknown>) =>
+          ctx.tools.execute({
+            callId: ToolCallId(`tmp-${name}-${Math.random().toString(36).slice(2)}`),
+            name,
+            arguments: args,
+            agent: agentA,
+            signal: new AbortController().signal,
+          })
+
+        // 1. Writes inside wsA succeed via both ToolFs and OS-confined ToolBash.
+        const okFs = await runTool('write', { file_path: join(wsA, 'ok-fs.txt'), content: 'ok-fs' })
+        expect(okFs.isError, JSON.stringify(okFs.content)).toBe(false)
+        const okBash = await runTool('bash', {
+          command: `printf ok-bash > "${join(wsA, 'ok-bash.txt')}"`,
+          description: 'write inside tmp workspace A',
+        })
+        expect(okBash.isError, JSON.stringify(okBash.content)).toBe(false)
+        expect(await readFile(join(wsA, 'ok-bash.txt'), 'utf8')).toBe('ok-bash')
+
+        // 2. Sibling registered workspace B under /private/tmp is DENIED at BOTH ToolFs AND OS ToolBash!
+        const denyFsB = await runTool('write', { file_path: join(wsB, 'escape-fs.txt'), content: 'nope' })
+        expect(denyFsB.isError).toBe(true)
+        await expect(readFile(join(wsB, 'escape-fs.txt'), 'utf8')).rejects.toThrow()
+
+        const denyBashB = await runTool('bash', {
+          command: `printf escape > "${join(wsB, 'escape-bash.txt')}"`,
+          description: 'attempt OS write into sibling /tmp workspace B',
+        })
+        expect(JSON.stringify(denyBashB.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+        await expect(readFile(join(wsB, 'escape-bash.txt'), 'utf8')).rejects.toThrow()
+
+        // 3. Nested registered workspace inside wsA is DENIED at BOTH ToolFs AND OS ToolBash!
+        const denyFsNested = await runTool('write', { file_path: join(wsNested, 'escape-nested-fs.txt'), content: 'nope' })
+        expect(denyFsNested.isError).toBe(true)
+        await expect(readFile(join(wsNested, 'escape-nested-fs.txt'), 'utf8')).rejects.toThrow()
+
+        const denyBashNested = await runTool('bash', {
+          command: `printf escape > "${join(wsNested, 'escape-nested-bash.txt')}"`,
+          description: 'attempt OS write into nested registered workspace',
+        })
+        expect(JSON.stringify(denyBashNested.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+        await expect(readFile(join(wsNested, 'escape-nested-bash.txt'), 'utf8')).rejects.toThrow()
+
+        // 4. Registering workspace C live under /private/tmp IMMEDIATELY blocks writes into wsC on the next call!
+        await ctx.workspaceRegistry.create(wsC, 'Live Added Tmp Workspace C')
+        const denyFsC = await runTool('write', { file_path: join(wsC, 'escape-c-fs.txt'), content: 'nope' })
+        expect(denyFsC.isError).toBe(true)
+        await expect(readFile(join(wsC, 'escape-c-fs.txt'), 'utf8')).rejects.toThrow()
+
+        const denyBashC = await runTool('bash', {
+          command: `printf escape > "${join(wsC, 'escape-c-bash.txt')}"`,
+          description: 'attempt OS write into newly registered /tmp workspace C',
+        })
+        expect(JSON.stringify(denyBashC.content)).toMatch(/sandbox|Operation not permitted|Read-only|denied/i)
+        await expect(readFile(join(wsC, 'escape-c-bash.txt'), 'utf8')).rejects.toThrow()
+
+        // 5. After expiry, even writes inside wsA fail closed again.
+        nowRef.value += 31_000
+        const expiredFs = await runTool('write', { file_path: join(wsA, 'expired.txt'), content: 'nope' })
+        expect(expiredFs.isError).toBe(true)
+      } finally {
+        await handleA.dispose()
+      }
+    } finally {
+      await rm(tmpBase, { recursive: true, force: true })
     }
   })
 })

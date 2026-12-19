@@ -1,0 +1,11 @@
+version: 1
+scenario: project-workspace-events
+profile: sdk
+composition: sdk-project-workspace
+recording: authored
+permission: read-only
+header:
+  class: sdk-project-workspace
+  pin: true
+replay:
+  override: true

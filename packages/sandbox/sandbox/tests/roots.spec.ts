@@ -8,7 +8,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { canonicalPath, writableRoots } from '@deepseek-ai/dsh-sandbox'
+import { canonicalPath, deniedWritableRoots, isSubpathOf, writableRoots } from '@deepseek-ai/dsh-sandbox'
 
 /** Every temp root created by this file, removed after each test. */
 const roots: string[] = []
@@ -42,5 +42,34 @@ describe('writableRoots', () => {
     expect(writable).toContain(realpathSync.native(tmpdir()))
     // Deduplicated after canonicalization (/tmp and os.tmpdir() may coincide).
     expect(new Set(writable).size).toBe(writable.length)
+  })
+})
+
+describe('isSubpathOf and deniedWritableRoots', () => {
+  it('checks canonical containment with boundary and case-sensitivity handling', () => {
+    expect(isSubpathOf('/tmp/ws', '/tmp/ws', true)).toBe(true)
+    expect(isSubpathOf('/tmp/ws/file.txt', '/tmp/ws', true)).toBe(true)
+    expect(isSubpathOf('/tmp/ws-other/file.txt', '/tmp/ws', true)).toBe(false)
+    expect(isSubpathOf('/tmp/ws', '/', true)).toBe(true)
+    expect(isSubpathOf('/TMP/WS/file.txt', '/tmp/ws', false)).toBe(true)
+    expect(isSubpathOf('/TMP/WS/file.txt', '/tmp/ws', true)).toBe(false)
+  })
+
+  it('returns empty deniedWritableRoots outside workspace-write or when unset/empty', () => {
+    expect(deniedWritableRoots({ mode: 'read-only', workspaceRoot: '/tmp/a', deniedWritableRoots: ['/tmp/b'] })).toEqual([])
+    expect(deniedWritableRoots({ mode: 'workspace-write', workspaceRoot: '/tmp/a' })).toEqual([])
+    expect(deniedWritableRoots({ mode: 'workspace-write', workspaceRoot: '/tmp/a', deniedWritableRoots: [] })).toEqual([])
+  })
+
+  it('canonicalizes, deduplicates, and never self-denies the active workspaceRoot', () => {
+    const wsA = mkdtempSync(join(tmpdir(), 'dsh-deny-a-'))
+    const wsB = mkdtempSync(join(tmpdir(), 'dsh-deny-b-'))
+    roots.push(wsA, wsB)
+    const denied = deniedWritableRoots({
+      mode: 'workspace-write',
+      workspaceRoot: wsA,
+      deniedWritableRoots: [wsA, wsB, wsB],
+    })
+    expect(denied).toEqual([realpathSync.native(wsB)])
   })
 })

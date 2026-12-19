@@ -2,7 +2,7 @@
 
 import { hostname } from 'node:os'
 import { resolve } from 'node:path'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-fs'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -369,6 +369,22 @@ export class SessionController extends TypertRemoteService {
    */
   resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult> {
     return this.agents.resolveAgent(sessionId)
+  }
+
+  /**
+   * Create one new ordinary Session owned by the caller for compensation,
+   * using SessionController's preset composition and model-selection policy.
+   * @param sessionId - New Session identity.
+   * @param cwd - Directory the Session owns.
+   * @param presetId - Agent preset to compose, or the deployment default when omitted.
+   * @returns The live Agent and its compensation handle.
+   */
+  createOwnedSession(
+    sessionId: SessionId,
+    cwd: string,
+    presetId?: string,
+  ): Promise<{ readonly agent: Agent; readonly handle: AgentHandle }> {
+    return this.agents.createOwnedSession(sessionId, cwd, presetId)
   }
 
   /**

@@ -31,7 +31,7 @@ import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
 import type { Config as LocalConfig } from '@deepseek-ai/dsh-fs-local'
 import { FsError } from '@deepseek-ai/dsh-fs'
 import type { FsDeleteOutcome, FsEditOutcome, FsEditRequest, FsMoveOutcome, FsTarget, FsVersion, FsWriteIntent, FsWriteOutcome } from '@deepseek-ai/dsh-fs'
-import { writableRoots } from '@deepseek-ai/dsh-sandbox'
+import { deniedWritableRoots, writableRoots } from '@deepseek-ai/dsh-sandbox'
 import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { isPathUnder } from './containment.ts'
@@ -171,15 +171,26 @@ export class SandboxedFileSystem extends LocalFileSystem {
     // symlink ancestor swapped since the tool resolved this target), and the
     // mutation delegates with THIS fresh target — never the stale one.
     const fresh = await this.resolve(target.displayPath)
-    let contained = false
+    let bestAllowLength = -1
     for (const root of writableRoots(policy)) {
       if (await isPathUnder(fresh.targetKey, root)) {
-        contained = true
-        break
+        bestAllowLength = Math.max(bestAllowLength, root.length)
       }
     }
-    if (!contained) {
+    if (bestAllowLength < 0) {
       throw new FsError(`cannot write "${target.displayPath}": file access denied under workspace-write mode`, 'FS_SANDBOX_DENIED')
+    }
+    let bestDenyLength = -1
+    for (const denied of deniedWritableRoots(policy)) {
+      if (await isPathUnder(fresh.targetKey, denied)) {
+        bestDenyLength = Math.max(bestDenyLength, denied.length)
+      }
+    }
+    if (bestDenyLength >= bestAllowLength) {
+      throw new FsError(
+        `cannot write "${target.displayPath}": file access denied under workspace-write mode (protected workspace)`,
+        'FS_SANDBOX_DENIED',
+      )
     }
     return fresh
   }

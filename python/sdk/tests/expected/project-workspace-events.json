@@ -1,0 +1,40 @@
+{
+  "final_response": "DONE",
+  "finish_reason": "completed",
+  "persisted_p0_event_types": [
+    "project/session-bound",
+    "ask-knowledge/binding-appended",
+    "ask-knowledge/binding-appended",
+    "ask-knowledge/binding-appended",
+    "ask-knowledge/bindings-reordered",
+    "ask-knowledge/binding-removed",
+    "permission/scoped-grants",
+    "project/mentions"
+  ],
+  "streamed_p0_event_types": [
+    "ask-knowledge/binding-appended",
+    "ask-knowledge/bindings-reordered",
+    "ask-knowledge/binding-removed",
+    "permission/scoped-grants",
+    "project/mentions"
+  ],
+  "final_library_order": [
+    "lib-beta",
+    "lib-alpha"
+  ],
+  "retrieved_libraries": [
+    "lib-beta",
+    "lib-alpha"
+  ],
+  "scoped_grant_capabilities": [
+    "filesystem"
+  ],
+  "mention_tokens": [
+    "@asset:brief.md"
+  ],
+  "conflict_is_error": true,
+  "conflict_text": "Error: plan board revision conflict: expected 1, actual 2",
+  "shared_plan_titles": [
+    "Shared Milestone"
+  ]
+}

@@ -14,4 +14,4 @@
 
 - insert:
     - id: project-workspace-snapshot-seed
-      name: '../../../packages/experimental/desktop-project-workspace/tests/fixtures/project-workspace-snapshot-seed.ts'
+      name: '../../../packages/experimental/desktop-project-workspace/tests/fixtures/project-workspace-snapshot-seed.mjs'

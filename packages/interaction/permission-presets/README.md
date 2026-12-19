@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Offer named permission modes that set sandbox and approval together while each enforcement service keeps its own value. Configured presets supply future-session defaults; an explicitly loaded Auto review integration can add one current-session-only option. Clients read selectable entries from a process catalog and the current choice from the Session projection. Unmatched knob combinations appear as `custom`, which users can leave but cannot select. This package owns selection and defaults; the sandbox, approval, and Auto integration own execution.
+Offer named permission modes that set sandbox and approval together while each enforcement service keeps its own value, plus expiring confined scoped grants (`workspace-write` only) for `filesystem` and `command` capabilities bound to one live workspace or task session. Configured presets supply future-session defaults; an explicitly loaded Auto review integration can add one current-session-only option. Clients read selectable entries from a process catalog and the current choice from the Session projection. Unmatched knob combinations appear as `custom`, which users can leave but cannot select. This package owns selection, defaults, and scoped grant issuance/revocation; the sandbox, approval, and Auto integration own execution.
 
 ## Table of Contents
 
@@ -63,6 +63,10 @@ Clients render selectable entries from the process catalog: configured presets i
 
 The `permission` settings namespace holds `defaultPreset` for future sessions and accepts configured presets only. Session creation reads it, applies it to the sandbox mode and approval policy, and records the applied preset as a `permission/preset` selection. Later settings changes never alter an existing session. A resumed seed, including an explicitly empty one marked by `session/end-seed`, preserves its effective permission and receives only missing durable facts rather than the latest user default; a persisted `auto` identity requires the live Auto registration and its admission before publication.
 
+### Expiring scoped grants
+
+`grantScopedPermission`, `revokeScopedPermission`, and `listScopedPermissions` manage time-bounded temporary elevations confined strictly to `workspace-write` (`danger-full-access` is rejected) for `filesystem` and/or `command` capabilities under either `workspace` or `task` scope. Issuance validates live `WorkspaceId` registration, session cwd and binding ownership, refuses post-spawn grants to delegated subagents, and fails closed (`SandboxUnavailableError`) when host filesystem or OS command confinement is unavailable. When `ctx.storageDomain` is mounted, active grants and durable revocations persist in the `permission_scoped_grants` domain so unexpired workspace and task grants remain visible and revocable across restarts before any follow-up turn. Task grants against saved cold sessions append `permission/scoped-grants` directly through `ctx.sessionPersistence` without activating an Agent or calling a model. Revoked, expired, or removed-workspace grants never silently revive on reload or resume.
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -79,8 +83,8 @@ The observable behavior is covered in [Use this package](#use-this-package); thi
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | `PermissionPresetService`: configured table, fixed Auto registration, write path, settings namespace, session pinning, children |
-| [`src/types.ts`](src/types.ts) | Process catalog, catalog-change event, and `permissions` current-selection types |
+| [`src/index.ts`](src/index.ts) | `PermissionPresetService`: configured table, fixed Auto registration, write path, settings namespace, session pinning, scoped grants & durable revocations |
+| [`src/types.ts`](src/types.ts) | Process catalog, catalog-change event, scoped grant request types, and `permissions` current-selection types |
 
 ### Write path
 

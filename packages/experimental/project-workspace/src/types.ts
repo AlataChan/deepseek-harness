@@ -4,33 +4,15 @@
  * @module @deepseek-ai/dsh-experimental-project-workspace/types
  */
 
-import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
+import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
 /** Stable identifier of one transactional project Plan card. */
 export type ProjectPlanCardId = Branded<'ProjectPlanCardId'>
 
-/**
- * Brand a raw string as a {@link ProjectPlanCardId}.
- * @param id - Raw plan card identifier.
- * @returns Branded card identifier.
- */
-export function ProjectPlanCardId(id: string): ProjectPlanCardId {
-  return brandString<ProjectPlanCardId>(id)
-}
-
 /** Stable identifier of one project Activity entry. */
 export type ProjectActivityId = Branded<'ProjectActivityId'>
-
-/**
- * Brand a raw string as a {@link ProjectActivityId}.
- * @param id - Raw activity entry identifier.
- * @returns Branded activity identifier.
- */
-export function ProjectActivityId(id: string): ProjectActivityId {
-  return brandString<ProjectActivityId>(id)
-}
 
 /** Workflow columns shared by Table and Kanban Plan views. */
 export type ProjectPlanStatus = 'todo' | 'in_progress' | 'review' | 'done'

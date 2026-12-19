@@ -318,6 +318,7 @@ const emittedTreeFiles: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-experimental-desktop-ask-knowledge': ['lib/types/types.js'],
   '@deepseek-ai/dsh-experimental-desktop-browser': ['lib/types/types.js'],
   '@deepseek-ai/dsh-experimental-desktop-im': ['lib/types/types.js'],
+  '@deepseek-ai/dsh-experimental-desktop-project-workspace': ['lib/types/remote-types.js'],
 }
 
 /**

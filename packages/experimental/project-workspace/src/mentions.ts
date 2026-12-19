@@ -90,7 +90,7 @@ export function canonicalizeMentionToken(kind: ProjectMentionKind, target: strin
   return `${CANONICAL_MENTION_PREFIXES[kind]}:${serializedTarget}`
 }
 
-const MENTION_PATTERN = /(^|[\s,，;；(（[【])@([A-Za-z\u4e00-\u9fff]+)[:：](?:"((?:[^"\\]|\\.)+)"|“([^”]+)”|([^\s,，;；)）\]】]+))/g
+const MENTION_PATTERN = /(^|[\s,，;；(（[【])@([A-Za-z\u4e00-\u9fff]+)[:：](?:"((?:[^"\\]|\\.)*)"|“([^”]*)”|([^\s,，;；)）\]】]+))/g
 
 /**
  * Parse every recognized `@` mention (English or Chinese alias) from user text,

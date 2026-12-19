@@ -1226,7 +1226,7 @@ export type BrandMarkId = typeof BRAND_MARK_IDS[number]
 ## `@deepseek-ai/dsh-experimental-desktop-ask-knowledge`
 
 - `inject`: `sessionProjections` · `systemPrompt`
-- `source`: [`packages/experimental/desktop-ask-knowledge/src/index.ts:134`](../packages/experimental/desktop-ask-knowledge/src/index.ts)
+- `source`: [`packages/experimental/desktop-ask-knowledge/src/index.ts:135`](../packages/experimental/desktop-ask-knowledge/src/index.ts)
 
 ```ts config-catalog
 /** Validated plugin configuration. */
@@ -1470,7 +1470,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-project-workspace`
 
 - `inject`: `workspaceRegistry` · `sessions` · `sessionProjections` · `systemPrompt`
-- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:130`](../packages/experimental/desktop-project-workspace/src/index.ts)
+- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:131`](../packages/experimental/desktop-project-workspace/src/index.ts)
 
 ```ts config-catalog
 /** Validated configuration for {@link DesktopProjectWorkspaceProvider}. */
@@ -2743,7 +2743,7 @@ export interface Config {
 
 - `inject`: `shell` · `approval` · `sessions` · `sessionProjections`
 - `refs`: [`ApprovalPolicy`](subsystems/approval.md) · [`SandboxMode`](subsystems/sandbox.md) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/interaction/permission-presets/src/index.ts:201`](../packages/interaction/permission-presets/src/index.ts)
+- `source`: [`packages/interaction/permission-presets/src/index.ts:218`](../packages/interaction/permission-presets/src/index.ts)
 
 ```ts config-catalog
 /** The {@link PermissionPresetService} config: preset table and composition default. */

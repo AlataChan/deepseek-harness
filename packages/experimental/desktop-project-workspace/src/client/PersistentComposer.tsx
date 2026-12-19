@@ -81,34 +81,80 @@ export function formatLocalizedMentionToken(
   return `${prefix}${safeTarget}`
 }
 
-const MENTION_KIND_MAP: Record<string, ProjectMentionKind> = {
+/** Bilingual mention aliases mirrored from `PROJECT_MENTION_ALIASES` for client-pure live preview. */
+export const COMPOSER_MENTION_ALIASES: Readonly<Record<string, ProjectMentionKind>> = {
+  // @asset
   asset: 'asset',
+  assets: 'asset',
+  file: 'asset',
+  files: 'asset',
+  doc: 'asset',
+  kb: 'asset',
   资产: 'asset',
+  文件: 'asset',
+  资料: 'asset',
+  文档: 'asset',
+  知识: 'asset',
+  // @todo
   todo: 'todo',
+  todos: 'todo',
+  task: 'todo',
+  tasks: 'todo',
+  plan: 'todo',
+  card: 'todo',
   待办: 'todo',
+  任务: 'todo',
+  计划: 'todo',
+  卡片: 'todo',
+  // @expert
   expert: 'expert',
+  experts: 'expert',
+  team: 'expert',
+  agent: 'expert',
+  member: 'expert',
   专家: 'expert',
+  团队: 'expert',
+  常设团队: 'expert',
+  员工: 'expert',
+  助手: 'expert',
+  // @skill
   skill: 'skill',
+  skills: 'skill',
   技能: 'skill',
 }
 
-const DRAFT_MENTION_RE = new RegExp(
-  '(?:^|[\\s([{"\'「【（,，;；])@(asset|资产|todo|待办|expert|专家|skill|技能)[:：](?:"([^"\\r\\n]+)"|([^\\s,，;；)\\]}\'"」】）]+))',
-  'giu',
-)
+const DRAFT_MENTION_RE = /(^|[\s,，;；(（[【])@([A-Za-z\u4e00-\u9fff]+)[:：](?:"((?:[^"\\]|\\.)*)"|“([^”]*)”|([^\s,，;；)）\]】]+))/g
 
-function parseDraftMentions(text: string): ReadonlyArray<{
+/**
+ * Parse every recognized bilingual `@` mention in a composer draft, supporting
+ * all localized aliases as well as ASCII (`"..."`) and Chinese curly (`“...”`) quotes.
+ * @param text - Raw composer draft text.
+ * @returns Deduplicated canonical mentions in first-occurrence order.
+ */
+export function parseDraftMentions(text: string): ReadonlyArray<{
   readonly kind: ProjectMentionKind
   readonly target: string
   readonly canonicalToken: string
 }> {
   const results: Array<{ kind: ProjectMentionKind; target: string; canonicalToken: string }> = []
   const seen = new Set<string>()
-  for (const match of text.matchAll(DRAFT_MENTION_RE)) {
-    const rawKind = String(match[1]).toLowerCase()
-    const kind = MENTION_KIND_MAP[rawKind] as ProjectMentionKind
-    const target = String(match[2] ?? match[3]).trim()
-    const canonicalToken = `@${kind}:${target}`
+  const matcher = new RegExp(DRAFT_MENTION_RE.source, 'g')
+  let match: RegExpExecArray | null
+  while ((match = matcher.exec(text)) !== null) {
+    const rawKind = (match[2] as string).trim().toLowerCase()
+    const kind = COMPOSER_MENTION_ALIASES[rawKind]
+    if (kind === undefined) continue
+    const quotedAscii = match[3]
+    const quotedZh = match[4]
+    const rawTarget = quotedAscii !== undefined
+      ? quotedAscii.replaceAll('\\"', '"')
+      : quotedZh !== undefined
+        ? quotedZh
+        : (match[5] as string)
+    const target = rawTarget.trim()
+    if (target.length === 0) continue
+    const serializedTarget = /\s/.test(target) ? `"${target.replaceAll('"', '\\"')}"` : target
+    const canonicalToken = `@${kind}:${serializedTarget}`
     if (seen.has(canonicalToken)) continue
     seen.add(canonicalToken)
     results.push({ kind, target, canonicalToken })
@@ -266,6 +312,25 @@ export function PersistentComposer({
     })
   }
 
+  const visibleGrants = audience === 'shared'
+    ? overview.activeGrants.filter(
+      grant => grant.scope === 'workspace'
+        || (grant.sessionId !== undefined && visibleSessions.some(s => s.sessionId === grant.sessionId)),
+    )
+    : overview.activeGrants
+
+  const formatGrantCaps = (caps: readonly ('filesystem' | 'command')[]): string =>
+    caps.map(cap => (cap === 'filesystem' ? t('tasks.grantCapFs') : t('tasks.grantCapCmd'))).join(' / ')
+
+  const formatGrantExp = (expiresAt: number): string => {
+    const time = new Date(expiresAt).toLocaleTimeString(
+      locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US',
+      { hour: '2-digit', minute: '2-digit', second: '2-digit' },
+    )
+    const minutes = String(Math.max(1, Math.ceil((expiresAt - Date.now()) / 60_000)))
+    return t('tasks.grantExpires', { time, minutes })
+  }
+
   return (
     <section className={css.composerDock} data-testid="project-persistent-composer">
       {grantsOpen && (
@@ -318,29 +383,38 @@ export function PersistentComposer({
               {t('tasks.grantSubmit')}
             </button>
           </div>
-          {overview.activeGrants.length === 0 ? (
+          {visibleGrants.length === 0 ? (
             <div className={css.muted}>{t('tasks.grantsEmpty')}</div>
           ) : (
             <div className={css.list}>
-              {overview.activeGrants.map(grant => (
-                <div key={grant.grantId} className={css.listItem}>
-                  <div className={css.row}>
-                    <span className={css.badge}>
-                      {grant.scope === 'workspace' ? t('tasks.grantScopeWorkspace') : t('tasks.grantScopeTask')}
-                    </span>
-                    <span className={css.muted}>{grant.capabilities.join(', ')}</span>
+              {visibleGrants.map((grant) => {
+                const grantSession = grant.sessionId === undefined
+                  ? undefined
+                  : visibleSessions.find(s => s.sessionId === grant.sessionId)
+                return (
+                  <div key={grant.grantId} className={css.listItem}>
+                    <div className={css.row}>
+                      <span className={css.badge}>
+                        {grant.scope === 'workspace' ? t('tasks.grantScopeWorkspace') : t('tasks.grantScopeTask')}
+                      </span>
+                      {grant.scope === 'task' && grant.sessionId !== undefined && (
+                        <span className={css.badge}>{grantSession?.title ?? grant.sessionId}</span>
+                      )}
+                      <span className={css.muted}>{formatGrantCaps(grant.capabilities)}</span>
+                      <span className={css.muted}>{formatGrantExp(grant.expiresAt)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className={clsx(css.btn, css.btnDanger)}
+                      disabled={busy}
+                      data-testid={`composer-revoke-${grant.grantId}`}
+                      onClick={() => { void onRevokeGrant(grant.grantId) }}
+                    >
+                      {t('tasks.grantRevoke')}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className={clsx(css.btn, css.btnDanger)}
-                    disabled={busy}
-                    data-testid={`composer-revoke-${grant.grantId}`}
-                    onClick={() => { void onRevokeGrant(grant.grantId) }}
-                  >
-                    {t('tasks.grantRevoke')}
-                  </button>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>
@@ -444,7 +518,7 @@ export function PersistentComposer({
             data-testid="composer-grants-toggle"
             onClick={() => { setGrantsOpen(open => !open) }}
           >
-            {t('composer.grantsToggle', { count: String(overview.activeGrants.length) })}
+            {t('composer.grantsToggle', { count: String(visibleGrants.length) })}
           </button>
         </div>
         <div className={css.row}>

@@ -577,6 +577,14 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/client/ui-settings-models/src/client/index.ts', klass: 'A', reason: 'Never-merge policy: the product-analytics wiring is stripped from settings models.' },
   { path: 'packages/client/ui-sidebar/package.json', klass: 'A', reason: 'Never-merge policy: the product-analytics consumer dependency is stripped.' },
   { path: 'packages/client/ui-workspace/package.json', klass: 'A', reason: 'Never-merge policy: the product-analytics consumer dependency is stripped.' },
+  { path: 'packages/fs/tool-fs/src/sandbox.ts', klass: 'A', reason: 'Resolves per-call filesystem confinement through capability-aware sandboxPolicy so task- and workspace-scoped filesystem grants apply to filesystem tools without lifting standing command mode.' },
+  { path: 'packages/interaction/permission-presets/package.json', klass: 'A', reason: 'Adds optional session-persistence peer and test dependencies so task- and workspace-scoped grants persist and can be managed across cold restarts without activating agents.' },
+  { path: 'packages/interaction/permission-presets/src/types.ts', klass: 'A', reason: 'Declares PermissionGrantCapability, PermissionGrantScope, PermissionScopedGrant, and grant/revoke/list inputs for P0 scoped project permissions.' },
+  { path: 'packages/sandbox/sandbox/src/index.ts', klass: 'A', reason: 'Adds optional deniedWritableRoots to SandboxExecutionPolicy so temporary project-scoped workspace-write grants exclude sibling and nested registered workspaces even under the host temp directory.' },
+  { path: 'packages/sandbox/sandbox/src/roots.ts', klass: 'A', reason: 'Exports isSubpathOf and deniedWritableRoots canonical path helpers shared by local sandbox backends and the in-process filesystem fence.' },
+  { path: 'packages/sandbox/sandbox-local/src/index.ts', klass: 'A', reason: 'Forwards policy.deniedWritableRoots through Seatbelt, Bubblewrap, Landlock, and Windows ACL confinement runners, failing closed when a backend cannot enforce nested exclusions.' },
+  { path: 'packages/sandbox/sandbox-local/src/profiles.ts', klass: 'A', reason: 'Emits ordered Seatbelt and Bubblewrap deny/read-only rules and Landlock/Windows fail-closed checks for deniedWritableRoots while leaving policies without exclusions byte-identical.' },
+  { path: 'packages/sandbox/sandbox-policy/package.json', klass: 'A', reason: 'Adds optional workspace-registry peer dependency so temporary scoped grants resolve live registered workspaces and populate deniedWritableRoots.' },
   { path: 'packages/client/ui-workspace/src/client/index.ts', klass: 'A', reason: 'Never-merge policy: the product-analytics analytics call is stripped from workspace.' },
 ]
 

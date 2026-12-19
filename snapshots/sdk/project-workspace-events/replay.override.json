@@ -1,0 +1,52 @@
+[
+  {
+    "kind": "chunks",
+    "chunks": [
+      { "type": "block-start", "index": 0, "blockType": "tool-call" },
+      { "type": "tool-call-delta", "index": 0, "id": "call_kb_retrieve", "name": "ask_knowledge_retrieve", "argumentsDelta": "{\"terms\":[\"Policy\"]}" },
+      { "type": "block-end", "index": 0, "block": { "type": "tool-call", "id": "call_kb_retrieve", "name": "ask_knowledge_retrieve", "arguments": "{\"terms\":[\"Policy\"]}" } },
+      { "type": "usage", "usage": { "inputTokens": 20, "outputTokens": 8 } },
+      { "type": "finish", "reason": { "kind": "tool-calls" } }
+    ]
+  },
+  {
+    "kind": "chunks",
+    "chunks": [
+      { "type": "block-start", "index": 0, "blockType": "tool-call" },
+      { "type": "tool-call-delta", "index": 0, "id": "call_plan_create", "name": "project_plan_mutate", "argumentsDelta": "{\"action\":\"create\",\"expectedRevision\":1,\"title\":\"Shared Milestone\",\"priority\":\"high\"}" },
+      { "type": "block-end", "index": 0, "block": { "type": "tool-call", "id": "call_plan_create", "name": "project_plan_mutate", "arguments": "{\"action\":\"create\",\"expectedRevision\":1,\"title\":\"Shared Milestone\",\"priority\":\"high\"}" } },
+      { "type": "usage", "usage": { "inputTokens": 20, "outputTokens": 10 } },
+      { "type": "finish", "reason": { "kind": "tool-calls" } }
+    ]
+  },
+  {
+    "kind": "chunks",
+    "chunks": [
+      { "type": "block-start", "index": 0, "blockType": "tool-call" },
+      { "type": "tool-call-delta", "index": 0, "id": "call_plan_conflict", "name": "project_plan_mutate", "argumentsDelta": "{\"action\":\"create\",\"expectedRevision\":1,\"title\":\"Stale Conflict\"}" },
+      { "type": "block-end", "index": 0, "block": { "type": "tool-call", "id": "call_plan_conflict", "name": "project_plan_mutate", "arguments": "{\"action\":\"create\",\"expectedRevision\":1,\"title\":\"Stale Conflict\"}" } },
+      { "type": "usage", "usage": { "inputTokens": 20, "outputTokens": 10 } },
+      { "type": "finish", "reason": { "kind": "tool-calls" } }
+    ]
+  },
+  {
+    "kind": "chunks",
+    "chunks": [
+      { "type": "block-start", "index": 0, "blockType": "tool-call" },
+      { "type": "tool-call-delta", "index": 0, "id": "call_plan_query", "name": "project_plan_query", "argumentsDelta": "{\"audience\":\"shared\"}" },
+      { "type": "block-end", "index": 0, "block": { "type": "tool-call", "id": "call_plan_query", "name": "project_plan_query", "arguments": "{\"audience\":\"shared\"}" } },
+      { "type": "usage", "usage": { "inputTokens": 20, "outputTokens": 8 } },
+      { "type": "finish", "reason": { "kind": "tool-calls" } }
+    ]
+  },
+  {
+    "kind": "chunks",
+    "chunks": [
+      { "type": "block-start", "index": 0, "blockType": "text" },
+      { "type": "text-delta", "index": 0, "text": "DONE" },
+      { "type": "block-end", "index": 0, "block": { "type": "text", "text": "DONE" } },
+      { "type": "usage", "usage": { "inputTokens": 20, "outputTokens": 2 } },
+      { "type": "finish", "reason": { "kind": "stop" } }
+    ]
+  }
+]

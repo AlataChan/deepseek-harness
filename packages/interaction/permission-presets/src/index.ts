@@ -21,7 +21,8 @@ import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-persistence'
 import { SandboxUnavailableError, type SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-fs'
@@ -29,6 +30,7 @@ import {
   isDelegatedSubagentSession,
   SANDBOX_MODES,
   safeRealpathSync,
+  scopedPermissionGrantSchema,
   setSandboxMode,
   setScopedPermissionGrants,
   type SandboxCapabilityKind,
@@ -56,14 +58,23 @@ interface RevocationTableHandle {
   put(key: string, value: { readonly revokedAt: number }): Promise<void>
 }
 
-interface RevocationDomainHandle {
-  table(name: 'revocations'): RevocationTableHandle
+interface GrantsTableHandle {
+  entries(): Iterable<[string, ScopedPermissionGrant]>
+  put(key: string, value: ScopedPermissionGrant): Promise<void>
+  delete(key: string): Promise<boolean>
+}
+
+interface ScopedGrantDomainHandle {
+  readonly revocations: RevocationTableHandle
+  readonly grants: GrantsTableHandle
   close(): Promise<void>
 }
 
-async function openRevocationDomain(
+const boundWorkspacePayloadSchema = zod.object({ workspaceId: zod.string().min(1) })
+
+async function openScopedGrantDomain(
   storageDomain: { open<S extends DomainSpec>(spec: S): Promise<Domain<S>> },
-): Promise<RevocationDomainHandle> {
+): Promise<ScopedGrantDomainHandle> {
   const { defineDomain, domainTable } = await import('@deepseek-ai/dsh-storage-domain')
   const spec = defineDomain({
     name: 'permission_scoped_grants',
@@ -72,9 +83,15 @@ async function openRevocationDomain(
       revocations: domainTable<string, { readonly revokedAt: number }>(
         zod.object({ revokedAt: zod.number() }),
       ),
+      grants: domainTable<string, ScopedPermissionGrant>(scopedPermissionGrantSchema),
     },
   })
-  return await storageDomain.open(spec)
+  const domain = await storageDomain.open(spec)
+  return {
+    revocations: domain.table('revocations'),
+    grants: domain.table('grants'),
+    close: () => domain.close(),
+  }
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -247,8 +264,9 @@ export class PermissionPresetService extends TypertRemoteService {
   private autoAdmit: (() => void) | undefined
   private defaultSettings: () => PermissionSettings
   private readonly workspaceGrants = new Map<WorkspaceId, ScopedPermissionGrant[]>()
+  private readonly persistedTaskGrants = new Map<string, ScopedPermissionGrant>()
   private readonly revokedGrantIds = new Set<string>()
-  private revocationDomain: RevocationDomainHandle | undefined
+  private grantDomain: ScopedGrantDomainHandle | undefined
   private clock: () => number = Date.now
 
   constructor(ctx: Context, config: Config) {
@@ -333,7 +351,7 @@ export class PermissionPresetService extends TypertRemoteService {
         apply: applyPermissionEvent,
         wire: { viewSchema: selectionSchema, view: state => ({ currentValue: this.derive(state) }) },
       }),
-      storageDomain === undefined ? Promise.resolve(undefined) : openRevocationDomain(storageDomain),
+      storageDomain === undefined ? Promise.resolve(undefined) : openScopedGrantDomain(storageDomain),
     ])
     if (this.ctx.fiber.uid === null || this.ctx.fiber.state === FiberState.UNLOADING) {
       await openedDomain?.close()
@@ -341,14 +359,23 @@ export class PermissionPresetService extends TypertRemoteService {
     }
     this.permissionProjection = handle
     if (openedDomain !== undefined) {
-      this.revocationDomain = openedDomain
-      for (const grantId of openedDomain.table('revocations').keys()) {
+      this.grantDomain = openedDomain
+      for (const grantId of openedDomain.revocations.keys()) {
         this.revokedGrantIds.add(grantId)
       }
+      for (const [, grant] of openedDomain.grants.entries()) {
+        if (grant.scope === 'workspace') {
+          const list = this.workspaceGrants.get(grant.workspaceId) ?? []
+          list.push(grant)
+          this.workspaceGrants.set(grant.workspaceId, list)
+        } else {
+          this.persistedTaskGrants.set(grant.grantId, grant)
+        }
+      }
       this.ctx.effect(() => async () => {
-        this.revocationDomain = undefined
+        this.grantDomain = undefined
         await openedDomain.close()
-      }, 'permissionPresets.revocationDomain')
+      }, 'permissionPresets.grantDomain')
     }
     for (const session of this.ctx.sessions.list()) this.pinInitialPermission(session)
   }
@@ -608,15 +635,17 @@ export class PermissionPresetService extends TypertRemoteService {
     }
 
     let targetSession: Session | undefined
+    let coldSessionId: SessionId | undefined
     if (request.scope === 'task') {
       if (request.sessionId === undefined || request.sessionId.trim().length === 0) {
         throw new Error('permission: task-scoped grant requires sessionId')
       }
       targetSession = this.ctx.sessions.get(request.sessionId)
-      if (targetSession === undefined) {
-        throw new Error(`permission: session "${request.sessionId}" is not live`)
+      if (targetSession !== undefined) {
+        assertSessionMatchesWorkspace(targetSession)
+      } else {
+        coldSessionId = request.sessionId
       }
-      assertSessionMatchesWorkspace(targetSession)
     }
 
     // Fail closed whenever confinement is unsupported for a requested capability.
@@ -642,38 +671,47 @@ export class PermissionPresetService extends TypertRemoteService {
       capabilities: uniqueCapabilities,
       workspaceId: workspace.id,
       workspacePath,
-      ...request.scope === 'task' && targetSession !== undefined ? { sessionId: targetSession.id } : {},
+      ...request.scope === 'task' && request.sessionId !== undefined ? { sessionId: request.sessionId } : {},
       grantedAt: now,
       expiresAt: now + Math.floor(request.ttlMs),
     }
 
-    if (request.scope === 'task' && targetSession !== undefined) {
-      const existing = this.activeSessionGrants(targetSession, now)
-      setScopedPermissionGrants(targetSession, [...existing, grant])
+    if (request.scope === 'task') {
+      const liveNow = targetSession ?? this.ctx.sessions.get(coldSessionId as SessionId)
+      if (liveNow !== undefined) {
+        if (targetSession === undefined) assertSessionMatchesWorkspace(liveNow)
+        const existing = this.activeSessionGrants(liveNow, now)
+        setScopedPermissionGrants(liveNow, [...existing, grant])
+      } else {
+        await this.appendGrantToColdSession(
+          coldSessionId as SessionId,
+          registry as NonNullable<Context['workspaceRegistry']>,
+          workspace.id,
+          workspacePath,
+          grant,
+          now,
+        )
+      }
+      this.persistedTaskGrants.set(grant.grantId, grant)
+      await this.grantDomain?.grants.put(grant.grantId, grant)
     } else {
       const existing = this.activeWorkspaceGrants(workspace.id, now)
       this.workspaceGrants.set(workspace.id, [...existing, grant])
-      for (const session of this.ctx.sessions.list()) {
-        if (isDelegatedSubagentSession(session)) continue
-        const boundWorkspaceId = sandboxPolicy?.boundWorkspaceOf(session)
-        if (boundWorkspaceId !== undefined && boundWorkspaceId !== workspace.id) continue
-        if (safeRealpathSync(session.header.cwd) === workspacePath) {
-          const current = this.activeSessionGrants(session, now)
-          setScopedPermissionGrants(session, [...current, grant])
-        }
-      }
+      await this.grantDomain?.grants.put(grant.grantId, grant)
     }
     return grant
   }
 
   /**
    * Revoke a previously issued scoped grant immediately and durably across
-   * workspace state, every live session (including delegated children), and
-   * cold reopened sessions/children when `ctx.storageDomain` is mounted.
+   * workspace state, persisted cold-task grants, every live session (including
+   * delegated children), and cold reopened sessions/children when
+   * `ctx.storageDomain` is mounted.
    * @param grantId - Stable grant identifier.
    */
   async revokeScopedPermission(grantId: string): Promise<void> {
     this.revokedGrantIds.add(grantId)
+    this.persistedTaskGrants.delete(grantId)
     for (const [workspaceId, list] of this.workspaceGrants.entries()) {
       const next = list.filter(item => item.grantId !== grantId)
       if (next.length === 0) this.workspaceGrants.delete(workspaceId)
@@ -685,14 +723,16 @@ export class PermissionPresetService extends TypertRemoteService {
         setScopedPermissionGrants(session, current.filter(item => item.grantId !== grantId))
       }
     }
-    if (this.revocationDomain !== undefined) {
-      await this.revocationDomain.table('revocations').put(grantId, { revokedAt: this.nowMs() })
+    if (this.grantDomain !== undefined) {
+      await this.grantDomain.grants.delete(grantId)
+      await this.grantDomain.revocations.put(grantId, { revokedAt: this.nowMs() })
     }
   }
 
   /**
    * List currently active, unrevoked, unexpired scoped grants verified against
-   * live workspace registration.
+   * live workspace registration (including persisted workspace grants and cold
+   * task grants before their session is resumed).
    * @param filter - Optional workspace or session filter.
    * @returns Active scoped grants.
    */
@@ -716,11 +756,88 @@ export class PermissionPresetService extends TypertRemoteService {
     for (const grants of this.workspaceGrants.values()) {
       for (const grant of grants) pushIfValid(grant)
     }
+    for (const [grantId, grant] of this.persistedTaskGrants.entries()) {
+      if (this.revokedGrantIds.has(grantId) || now >= grant.expiresAt) {
+        this.persistedTaskGrants.delete(grantId)
+        continue
+      }
+      pushIfValid(grant)
+    }
     for (const session of this.ctx.sessions.list()) {
       if (filter?.sessionId !== undefined && session.id !== filter.sessionId) continue
       for (const grant of this.loggedSessionGrants(session)) pushIfValid(grant)
     }
     return result
+  }
+
+  /**
+   * Append a validated task-scoped grant directly to a persisted cold session's
+   * log without activating an Agent or triggering any model request.
+   */
+  private async appendGrantToColdSession(
+    sessionId: SessionId,
+    registry: NonNullable<Context['workspaceRegistry']>,
+    workspaceId: WorkspaceId,
+    workspacePath: string,
+    grant: ScopedPermissionGrant,
+    now: number,
+  ): Promise<void> {
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence === undefined) {
+      throw new Error(`permission: session "${sessionId}" is not live`)
+    }
+    let handle
+    try {
+      handle = await persistence.open(sessionId, 'write')
+    } catch (error: unknown) {
+      if (error instanceof Error && error.name === 'SessionPersistenceNotFoundError') {
+        throw new Error(`permission: session "${sessionId}" is not live`, { cause: error })
+      }
+      throw error
+    }
+    try {
+      if (handle.header.origin === 'subagent' || handle.header.parentSession !== undefined) {
+        throw new Error(`permission: cannot issue post-spawn scoped grant to delegated subagent session "${handle.id}"`)
+      }
+      if (safeRealpathSync(handle.header.cwd) !== workspacePath) {
+        throw new Error(`permission: session "${handle.id}" does not belong to workspace "${workspaceId}"`)
+      }
+      for (const item of registry.list()) {
+        if (item.id !== workspaceId && item.sessionIds.includes(handle.id)) {
+          throw new Error(`permission: session "${handle.id}" is bound to workspace "${item.id}", not "${workspaceId}"`)
+        }
+      }
+      const { events } = await handle.read(0)
+      let boundWorkspaceId: string | undefined
+      let existingLogged: readonly ScopedPermissionGrant[] = []
+      for (const event of events) {
+        const raw: { readonly type: string; readonly data?: unknown } = event
+        if (raw.type === 'project/session-bound') {
+          const parsed = boundWorkspacePayloadSchema.safeParse(raw.data)
+          if (parsed.success) boundWorkspaceId = parsed.data.workspaceId
+        } else if (event.type === 'permission/scoped-grants') {
+          existingLogged = event.data.grants
+        }
+      }
+      if (boundWorkspaceId !== undefined && boundWorkspaceId !== workspaceId) {
+        throw new Error(
+          `permission: session "${handle.id}" is bound to workspace "${boundWorkspaceId}", not "${workspaceId}"`,
+        )
+      }
+      const existingActive = existingLogged.filter(
+        item => !this.revokedGrantIds.has(item.grantId) && now < item.expiresAt,
+      )
+      const nextEvent: SessionEvent = {
+        type: 'permission/scoped-grants',
+        seq: SessionSeq(events.length),
+        time: now,
+        data: { grants: [...existingActive, grant] },
+      }
+      await handle.append([nextEvent])
+      await handle.flush()
+    } finally {
+      await handle.close()
+    }
   }
 
   private nowMs(): number {

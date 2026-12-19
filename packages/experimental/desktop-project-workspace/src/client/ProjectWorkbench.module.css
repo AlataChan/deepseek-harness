@@ -5,6 +5,7 @@
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  box-sizing: border-box;
   background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
@@ -12,7 +13,11 @@
 }
 
 :global([data-platform='darwin']) .root {
-  padding-top: 28px;
+  padding-top: var(--dsh-frame-top-clearance, 48px);
+}
+
+:global([data-platform='darwin']) .header {
+  padding-inline-start: max(16px, var(--dsh-frame-leading-clearance, 16px));
 }
 
 .header {
@@ -460,4 +465,26 @@
   gap: 6px;
   font-size: 12px;
   cursor: pointer;
+}
+
+@media (max-width: 760px) {
+  .body {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .mainPane {
+    flex: 1 0 auto;
+    overflow-y: visible;
+  }
+
+  .rail {
+    width: 100%;
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: none;
+    border-left: none;
+    border-top: 1px solid var(--dsw-alias-border-l3);
+    overflow: visible;
+  }
 }

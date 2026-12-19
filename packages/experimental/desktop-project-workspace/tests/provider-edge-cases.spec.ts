@@ -11,6 +11,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { ProjectWorkspaceError } from '@deepseek-ai/dsh-experimental-project-workspace'
 import { AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
@@ -855,5 +856,91 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
       message: 'string-boom',
       details: { code: 'INTERNAL' },
     })
+
+    // P3-NEW-1b: mapProjectError forwards expectedDigest and externalDigest on ProjectWorkspaceError.
+    vi.spyOn(provider, 'exportPlanMarkdown').mockRejectedValueOnce(
+      new ProjectWorkspaceError('EXTERNAL_EDIT_CONFLICT', 'external edit conflict', {
+        expectedDigest: 'sha256:expected',
+        externalDigest: 'sha256:external',
+      }),
+    )
+    await expect(remote.exportPlanMarkdown({ workspaceId: ws.id })).rejects.toMatchObject({
+      code: 'desktopProjectWorkspace/failed',
+      details: {
+        code: 'EXTERNAL_EDIT_CONFLICT',
+        expectedDigest: 'sha256:expected',
+        externalDigest: 'sha256:external',
+      },
+    })
+  })
+
+  it('mounts agentPresets directly when sessionController is absent and binds seeded subagent_fork children to their parent workspace', async () => {
+    const mountedPresets: string[] = []
+    let capturedMeta: Record<string, unknown> | undefined
+    const { ctx, provider } = await bootMinimalHost({
+      beforeProvider: (c) => {
+        c.provide('agentPresets', {
+          resolve: async () => ({ id: 'standard' }),
+          mount: async (_agentCtx: Context, id?: string) => {
+            mountedPresets.push(id ?? 'missing')
+          },
+        } as never)
+        c.provide('agents', {
+          get: () => undefined,
+          create: async (opts: {
+            sessionId: SessionId
+            meta?: Record<string, unknown>
+            setup?: (agentCtx: Context, agent: unknown) => Promise<void>
+          }) => {
+            capturedMeta = opts.meta
+            const session = c.sessions.prepare(opts.sessionId, { meta: opts.meta as never })
+            const detach = c.sessions.enter(session)
+            c.sessions.announce(session)
+            const agent = { id: session.id, session, followup: () => {} }
+            await opts.setup?.(c, agent)
+            return { agent, dispose: async () => { detach() } }
+          },
+        } as never)
+      },
+    })
+
+    const wsDir = join(tempRoot, 'direct-preset-ws')
+    await mkdir(wsDir, { recursive: true })
+    const ws = await ctx.workspaceRegistry.create(wsDir, 'Direct Preset Project')
+
+    // 1. Direct agents + agentPresets fallback without sessionController sets agentPreset and calls mount().
+    const created = await provider.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'Run with direct preset mount',
+    })
+    expect(created.createdSession).toBe(true)
+    expect(capturedMeta?.agentPreset).toBe('standard')
+    expect(mountedPresets).toEqual(['standard'])
+
+    // 2. P3-NEW-1c: A seeded subagent_fork child (isSeeded === true + parentSession !== undefined)
+    // still inherits its parent's exact project/session-bound projection.
+    const parentSession = ctx.sessions.get(created.sessionId)
+    expect(parentSession).toBeDefined()
+    const forkedChild = ctx.sessions.prepare(SessionId('seeded-subagent-fork'), {
+      seed: [{ type: 'turn/start', seq: 0 as never, time: 1, data: { turn: 1 } }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: {
+        version: SESSION_FORMAT_VERSION,
+        id: SessionId('seeded-subagent-fork'),
+        createdAt: 2,
+        cwd: wsDir,
+        isSeeded: true,
+        origin: 'subagent',
+        parentSession: created.sessionId,
+        delegationDepth: 1,
+      },
+    })
+    ctx.sessions.enter(forkedChild)
+    ctx.sessions.announce(forkedChild)
+    const childBinding = ctx.sessionProjections.snapshot(
+      forkedChild,
+      ['projectSessionBinding'],
+    ).values.projectSessionBinding
+    expect(childBinding?.workspaceId).toBe(ws.id)
   })
 })

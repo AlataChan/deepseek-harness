@@ -250,6 +250,51 @@ describe('the per-call policy override (escalation)', () => {
     await fs.writeText(await target(path), 'full', undefined, undefined, { mode: 'danger-full-access', workspaceRoot: workspace })
     expect(await readFile(path, 'utf8')).toBe('full')
   })
+
+  it('enforces deniedWritableRoots with longest-prefix-wins across temp siblings, nested workspaces, and parent workspaces', async () => {
+    await boot('read-only')
+    const siblingUnderTmp = join(tmpdir(), `dsh-fs-deny-sib-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+    const nestedUnderWs = join(workspace, 'nested-ws')
+    const childUnderParent = join(workspace, 'child-ws')
+    await mkdir(siblingUnderTmp, { recursive: true })
+    await mkdir(nestedUnderWs, { recursive: true })
+    await mkdir(childUnderParent, { recursive: true })
+    try {
+      const policy = {
+        mode: 'workspace-write' as const,
+        workspaceRoot: workspace,
+        deniedWritableRoots: [siblingUnderTmp, nestedUnderWs],
+      }
+      // Sibling under tmpdir() is denied even though tmpdir() is in writableRoots.
+      await expect(fs.writeText(await target(join(siblingUnderTmp, 'blocked.txt')), 'nope', undefined, undefined, policy))
+        .rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' })
+      // Nested registered workspace inside active workspace is denied.
+      await expect(fs.writeText(await target(join(nestedUnderWs, 'blocked.txt')), 'nope', undefined, undefined, policy))
+        .rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' })
+      // Active workspace itself remains writable.
+      await fs.writeText(await target(join(workspace, 'allowed.txt')), 'ok', undefined, undefined, policy)
+      expect(await readFile(join(workspace, 'allowed.txt'), 'utf8')).toBe('ok')
+      // Child workspace allowed even when its parent workspace is listed in deniedWritableRoots.
+      const childPolicy = {
+        mode: 'workspace-write' as const,
+        workspaceRoot: childUnderParent,
+        deniedWritableRoots: [workspace],
+      }
+      await fs.writeText(await target(join(childUnderParent, 'child-ok.txt')), 'ok-child', undefined, undefined, childPolicy)
+      expect(await readFile(join(childUnderParent, 'child-ok.txt'), 'utf8')).toBe('ok-child')
+      await expect(fs.writeText(await target(join(workspace, 'parent-blocked.txt')), 'nope', undefined, undefined, childPolicy))
+        .rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' })
+      // Ordinary standing workspace-write without deniedWritableRoots still allows tmpdir().
+      const ordinaryTmpFile = join(siblingUnderTmp, 'ordinary-ok.txt')
+      await fs.writeText(await target(ordinaryTmpFile), 'ordinary', undefined, undefined, {
+        mode: 'workspace-write',
+        workspaceRoot: workspace,
+      })
+      expect(await readFile(ordinaryTmpFile, 'utf8')).toBe('ordinary')
+    } finally {
+      await rm(siblingUnderTmp, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('registration and HMR safety', () => {

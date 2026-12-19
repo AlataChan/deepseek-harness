@@ -19,6 +19,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { AskKnowledgeAttachLease, AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
@@ -140,6 +141,8 @@ function mapProjectError(error: unknown): never {
       code: error.code,
       ...error.details.expectedRevision === undefined ? {} : { expectedRevision: error.details.expectedRevision },
       ...error.details.actualRevision === undefined ? {} : { actualRevision: error.details.actualRevision },
+      ...error.details.expectedDigest === undefined ? {} : { expectedDigest: error.details.expectedDigest },
+      ...error.details.externalDigest === undefined ? {} : { externalDigest: error.details.externalDigest },
     })
   }
   throw new RemoteError(
@@ -960,14 +963,13 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     session: Session,
     bindingHandle: ProjectionHandle<ProjectSessionBinding | null>,
   ): void {
-    if (session.header.isSeeded) return
     if (this.composerOwnedSessions.has(session.id)) return
     if (this.pendingAutoBinds.has(session.id)) return
     if (bindingHandle.stateOf(session) !== null) return
 
-    // Delegated subagents inherit their parent's exact workspace binding and
-    // visibility instead of re-resolving by cwd (preventing redirection onto a
-    // replacement workspace after the original workspace is removed).
+    // Delegated subagents and late-bound forks inherit their parent's exact
+    // workspace binding and visibility instead of re-resolving by cwd
+    // (preventing redirection onto a replacement workspace after removal).
     if (session.header.parentSession !== undefined) {
       const parent = this.ctx.sessions.get(session.header.parentSession)
       const parentBinding = parent === undefined ? null : bindingHandle.stateOf(parent)
@@ -991,6 +993,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       }
       return
     }
+
+    if (session.header.isSeeded) return
 
     const canonicalCwd = safeRealpathSyncLocal(session.header.cwd)
     if (canonicalCwd === undefined) return
@@ -1162,14 +1166,36 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     readonly handle?: AgentHandle
     readonly detachSession?: () => void
   }> {
+    const controller = this.ctx.get('sessionController')
+    if (controller !== undefined && typeof controller.createOwnedSession === 'function') {
+      const created = await controller.createOwnedSession(sessionId, workspacePath)
+      return { session: created.agent.session, agent: created.agent, handle: created.handle }
+    }
     const agents = this.ctx.get('agents')
     if (agents !== undefined) {
       const selection = await this.resolveDefaultModelSelection()
+      const presets = this.ctx.get('agentPresets')
+      const presetComposition = presets === undefined
+        ? undefined
+        : {
+          id: (await presets.resolve(undefined)).id,
+          presets,
+        }
       try {
         const handle = await agents.create({
           sessionId,
           ...selection === undefined ? {} : { agentOptions: { provider: selection.provider, model: selection.model } },
-          meta: { cwd: workspacePath },
+          meta: {
+            cwd: workspacePath,
+            ...presetComposition === undefined ? {} : { agentPreset: presetComposition.id },
+          },
+          ...presetComposition === undefined
+            ? {}
+            : {
+              setup: async (agentCtx) => {
+                await presetComposition.presets.mount(agentCtx, presetComposition.id)
+              },
+            },
         })
         return { session: handle.agent.session, agent: handle.agent, handle }
       } catch (error: unknown) {

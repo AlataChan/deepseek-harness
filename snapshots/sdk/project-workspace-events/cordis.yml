@@ -1,0 +1,31 @@
+# TypeScript & Python SDK snapshot patch over `dsh --profile sdk` for P0
+# Project Workspace, ordered multi-library Ask Knowledge, and scoped grants.
+
+- id: skill-filesystem
+  name: '@deepseek-ai/dsh-skill-filesystem'
+  config:
+    includeDefaultRoots: false
+
+- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: read-only
+
+- id: session-persistence-jsonl
+  name: '@deepseek-ai/dsh-session-persistence-jsonl'
+  config:
+    root: !!js dshHomePath('sessions')
+    compression: !!js "process.env.DSH_SNAPSHOT === undefined ? 'zstd' : 'none'"
+
+- id: tool-subagent
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: subagent
+    backgroundMode: one-shot
+    enableRunInBackground: false
+    maxDepth: 1
+
+- insert:
+    - id: project-workspace-snapshot-seed
+      name: '../../../packages/experimental/desktop-project-workspace/tests/fixtures/project-workspace-snapshot-seed.mjs'

@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-提供具名权限模式，同时设置沙箱与审批，但各执行服务仍保留自己的值。配置预设提供未来会话默认值；显式加载的 Auto review integration 可以增加一个仅限当前会话的选项。客户端从进程目录读取可选项，从 Session 投影读取当前选择。不匹配任何预设的旋钮组合显示为 `custom`，用户可以离开该状态，但不能选择它。本包拥有选择与默认值；沙箱、审批和 Auto integration 拥有执行行为。
+提供具名权限模式，同时设置沙箱与审批，但各执行服务仍保留自己的值；同时提供严格限定在 `workspace-write` 模式下的定时能力授权（`filesystem`、`command`），绑定到单个实时工作区或单个任务会话。配置预设提供未来会话默认值；显式加载的 Auto review integration 可以增加一个仅限当前会话的选项。客户端从进程目录读取可选项，从 Session 投影读取当前选择。不匹配任何预设的旋钮组合显示为 `custom`，用户可以离开该状态，但不能选择它。本包拥有选择、默认值以及定时授权的签发与撤销；沙箱、审批和 Auto integration 拥有执行行为。
 
 ## 目录
 
@@ -63,6 +63,10 @@ kind: "package-reference"
 
 `permission` 设置命名空间为未来会话持有 `defaultPreset`，且只接受配置预设。创建会话时读取它，将其应用于沙箱模式与审批策略，并把应用的预设记录为一次 `permission/preset` 选择。之后的设置变更绝不会改变现有会话。恢复的 seed（包括由 `session/end-seed` 明确标记的空 seed）会保留其有效权限，并只接收缺失的持久事实，而不会接收最新用户默认值；持久化的 `auto` 身份在发布前必须存在 live Auto 注册并通过准入。
 
+### 定时范围授权
+
+`grantScopedPermission`、`revokeScopedPermission` 与 `listScopedPermissions` 管理按 `workspace` 或 `task` 范围签发的限时提权，仅允许受限的 `workspace-write` 模式（拒绝 `danger-full-access`），并按 `filesystem`／`command` 能力独立隔离。签发前会核验实时 `WorkspaceId` 注册、会话 cwd 与项目绑定归属，拒绝向委派子会话追加创建后授权，并在宿主文件系统或操作系统命令沙箱不可用时直接失败关闭（`SandboxUnavailableError`）。挂载 `ctx.storageDomain` 时，生效授权与持久撤销记录写入 `permission_scoped_grants` 域，使重启后在发送下一轮消息前即可查看并管理未过期的工作区与任务授权。对冷存储会话签发任务授权时，会通过 `ctx.sessionPersistence` 直接追加 `permission/scoped-grants` 事件，不激活 Agent 也不触发模型调用。已撤销、已过期或工作区被移除重加的授权绝不会在重载或恢复后静默复活。
+
 -----
 
 <a id="understand-the-implementation"></a>
@@ -79,8 +83,8 @@ kind: "package-reference"
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | `PermissionPresetService`：配置表、固定 Auto 注册、写入路径、设置命名空间、会话固定、子功能 |
-| [`src/types.ts`](src/types.ts) | 进程级目录、目录变化事件与 `permissions` 当前选择类型 |
+| [`src/index.ts`](src/index.ts) | `PermissionPresetService`：配置表、固定 Auto 注册、写入路径、设置命名空间、会话固定、定时授权与持久撤销 |
+| [`src/types.ts`](src/types.ts) | 进程级目录、目录变化事件、定时授权请求类型与 `permissions` 当前选择类型 |
 
 ### 写入路径
 

@@ -51,6 +51,28 @@ function statusKey(status: ProjectPlanStatus) {
   }
 }
 
+function formatGrantCapabilities(
+  capabilities: readonly ('filesystem' | 'command')[],
+  t: ProjectWorkbenchProps['t'],
+): string {
+  return capabilities
+    .map(cap => (cap === 'filesystem' ? t('tasks.grantCapFs') : t('tasks.grantCapCmd')))
+    .join(' / ')
+}
+
+function formatGrantExpiry(
+  expiresAt: number,
+  locale: string,
+  t: ProjectWorkbenchProps['t'],
+): string {
+  const time = new Date(expiresAt).toLocaleTimeString(
+    locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US',
+    { hour: '2-digit', minute: '2-digit', second: '2-digit' },
+  )
+  const minutes = String(Math.max(1, Math.ceil((expiresAt - Date.now()) / 60_000)))
+  return t('tasks.grantExpires', { time, minutes })
+}
+
 function priorityKey(priority: ProjectPlanPriority) {
   switch (priority) {
     case 'low': return 'plan.priority.low' as const
@@ -471,7 +493,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
 
   return (
     <div className={css.root} data-testid="project-workbench">
-      <header className={css.header}>
+      <header className={css.header} data-window-drag>
         <div className={css.headerLeft}>
           <select
             className={css.workspaceSelect}
@@ -1056,38 +1078,56 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                           </button>
                         </div>
 
-                        {overview.activeGrants.length === 0 ? (
-                          <div className={css.muted}>{t('tasks.grantsEmpty')}</div>
-                        ) : (
-                          <div className={css.list}>
-                            {overview.activeGrants.map(grant => (
-                              <div key={grant.grantId} className={css.listItem}>
-                                <div className={css.row}>
-                                  <span className={css.badge}>
-                                    {grant.scope === 'workspace' ? t('tasks.grantScopeWorkspace') : t('tasks.grantScopeTask')}
-                                  </span>
-                                  <span className={css.badge}>
-                                    {t('tasks.grantModeWrite')}
-                                  </span>
-                                  <span className={css.muted}>
-                                    {grant.capabilities.join(', ')}
-                                  </span>
-                                  <span className={css.muted}>
-                                    {t('tasks.grantExpires', { time: new Date(grant.expiresAt).toLocaleTimeString() })}
-                                  </span>
-                                </div>
-                                <button
-                                  type="button"
-                                  className={clsx(css.btn, css.btnDanger)}
-                                  disabled={busy}
-                                  onClick={() => { void handleRevokeGrant(overview, grant.grantId) }}
-                                >
-                                  {t('tasks.grantRevoke')}
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
+                        {(() => {
+                          const visibleGrants = audience === 'shared'
+                            ? overview.activeGrants.filter(
+                              grant => grant.scope === 'workspace'
+                                || (grant.sessionId !== undefined && visibleSessions.some(s => s.sessionId === grant.sessionId)),
+                            )
+                            : overview.activeGrants
+                          return visibleGrants.length === 0 ? (
+                            <div className={css.muted}>{t('tasks.grantsEmpty')}</div>
+                          ) : (
+                            <div className={css.list}>
+                              {visibleGrants.map((grant) => {
+                                const grantSession = grant.sessionId === undefined
+                                  ? undefined
+                                  : visibleSessions.find(s => s.sessionId === grant.sessionId)
+                                return (
+                                  <div key={grant.grantId} className={css.listItem}>
+                                    <div className={css.row}>
+                                      <span className={css.badge}>
+                                        {grant.scope === 'workspace' ? t('tasks.grantScopeWorkspace') : t('tasks.grantScopeTask')}
+                                      </span>
+                                      {grant.scope === 'task' && grant.sessionId !== undefined && (
+                                        <span className={css.badge}>
+                                          {grantSession?.title ?? grant.sessionId}
+                                        </span>
+                                      )}
+                                      <span className={css.badge}>
+                                        {t('tasks.grantModeWrite')}
+                                      </span>
+                                      <span className={css.muted}>
+                                        {formatGrantCapabilities(grant.capabilities, t)}
+                                      </span>
+                                      <span className={css.muted}>
+                                        {formatGrantExpiry(grant.expiresAt, locale, t)}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className={clsx(css.btn, css.btnDanger)}
+                                      disabled={busy}
+                                      onClick={() => { void handleRevokeGrant(overview, grant.grantId) }}
+                                    >
+                                      {t('tasks.grantRevoke')}
+                                    </button>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          )
+                        })()}
                       </section>
                     </>
                   )}

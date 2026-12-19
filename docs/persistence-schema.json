@@ -27697,7 +27697,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectResolvedSkill"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:66"
+        "packages/experimental/project-workspace/src/types.ts:48"
       ]
     },
     {
@@ -27891,7 +27891,7 @@
         "packages/experimental/project-workspace/src/types.ts#ResolvedProjectMention"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:181"
+        "packages/experimental/project-workspace/src/types.ts:163"
       ]
     },
     {
@@ -29157,7 +29157,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectSessionBinding"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:198"
+        "packages/experimental/project-workspace/src/types.ts:180"
       ]
     },
     {
@@ -29496,7 +29496,7 @@
         "packages/host/ask-knowledge/src/types.ts#AskKnowledgeBinding"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:60",
+        "packages/experimental/project-workspace/src/types.ts:42",
         "packages/host/ask-knowledge/src/types.ts:10"
       ]
     },
@@ -29703,7 +29703,7 @@
       "digest": "8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad",
       "names": [],
       "sources": [
-        "packages/interaction/permission-presets/src/index.ts:101"
+        "packages/interaction/permission-presets/src/index.ts:118"
       ]
     },
     {
@@ -29746,7 +29746,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectMentionKind"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:45"
+        "packages/experimental/project-workspace/src/types.ts:27"
       ]
     },
     {
@@ -30231,7 +30231,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectCredentialBinding"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:48"
+        "packages/experimental/project-workspace/src/types.ts:30"
       ]
     },
     {
@@ -30432,7 +30432,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectMentionsEventData"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:219"
+        "packages/experimental/project-workspace/src/types.ts:201"
       ]
     },
     {

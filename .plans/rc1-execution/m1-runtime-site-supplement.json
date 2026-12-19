@@ -39,6 +39,30 @@
       "key": "teamMemberExecution",
       "file": "packages/experimental/agent-team/src/index.ts",
       "role": "reviewed-current"
+    },
+    {
+      "id": "p0-ask-knowledge-bindings",
+      "key": "askKnowledgeBindings",
+      "file": "packages/experimental/desktop-ask-knowledge/src/index.ts",
+      "role": "reviewed-current"
+    },
+    {
+      "id": "p0-project-session-binding",
+      "key": "projectSessionBinding",
+      "file": "packages/experimental/desktop-project-workspace/src/index.ts",
+      "role": "reviewed-current"
+    },
+    {
+      "id": "p0-project-mentions",
+      "key": "projectMentions",
+      "file": "packages/experimental/desktop-project-workspace/src/index.ts",
+      "role": "reviewed-current"
+    },
+    {
+      "id": "p0-scoped-grants",
+      "key": "scopedGrants",
+      "file": "packages/sandbox/sandbox-policy/src/index.ts",
+      "role": "reviewed-current"
     }
   ],
   "readers": [
@@ -53,6 +77,12 @@
       "file": "packages/api/session-controller/src/ask-knowledge.ts",
       "method": "snapshot",
       "key": "askKnowledgeBinding"
+    },
+    {
+      "id": "binding-view-ask-knowledge-askKnowledgeBindings",
+      "file": "packages/api/session-controller/src/ask-knowledge.ts",
+      "method": "snapshot",
+      "key": "askKnowledgeBindings"
     },
     {
       "id": "binding-view-ask-knowledge-askDataBinding",
@@ -79,10 +109,34 @@
       "key": "askKnowledgeBinding"
     },
     {
+      "id": "p0-desktop-ask-knowledge-tools-bindings",
+      "file": "packages/experimental/desktop-ask-knowledge/src/tools.ts",
+      "method": "snapshot",
+      "key": "askKnowledgeBindings"
+    },
+    {
       "id": "C37-view",
       "file": "packages/experimental/desktop-ask-knowledge/src/unbind.ts",
       "method": "snapshot",
       "key": "askKnowledgeBinding"
+    },
+    {
+      "id": "p0-desktop-ask-knowledge-unbind-bindings",
+      "file": "packages/experimental/desktop-ask-knowledge/src/unbind.ts",
+      "method": "snapshot",
+      "key": "askKnowledgeBindings"
+    },
+    {
+      "id": "p0-desktop-project-workspace-tools-binding",
+      "file": "packages/experimental/desktop-project-workspace/src/tools.ts",
+      "method": "snapshot",
+      "key": "projectSessionBinding"
+    },
+    {
+      "id": "p0-permission-presets-scoped-grants",
+      "file": "packages/interaction/permission-presets/src/index.ts",
+      "method": "snapshot",
+      "key": "scopedGrants"
     }
   ],
   "listeners": []

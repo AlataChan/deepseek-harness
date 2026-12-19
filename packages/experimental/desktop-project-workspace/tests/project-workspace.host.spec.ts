@@ -16,10 +16,12 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } fr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import SessionController from '@deepseek-ai/dsh-api-session-controller'
+import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
+import SessionController, { type SessionRequestId } from '@deepseek-ai/dsh-api-session-controller'
 import DesktopAskKnowledge from '@deepseek-ai/dsh-experimental-desktop-ask-knowledge'
 import {
   ProjectWorkspaceError,
@@ -1184,6 +1186,314 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     expect(turn2Payload).toContain('ORIGINAL_NOTES_BEFORE_DELETE')
     expect(turn2Payload).not.toContain('CHANGED_BRIEF_V2')
     // Revoked grant stays revoked after cold continuation!
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: resumedAgent.session, capability: 'filesystem' }).mode).toBe('read-only')
+  })
+
+  it('mounts the default AgentPresetRegistry preset on project-created sessions with full tool parity, model routing, and cold-restart parity', async () => {
+    const dshHome = join(tempRoot, 'preset-parity-home')
+    const folder = join(tempRoot, 'preset-parity-ws')
+    await mkdir(folder, { recursive: true })
+
+    async function bootPresetHost(requests: GenerateOptions[]) {
+      const ctx = new Context()
+      contexts.push(ctx)
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(Loader)
+      // Scoped preset plugin contributing three preset-only tools and a prompt section.
+      ctx.loader.builtins.standardPresetTools = {
+        inject: ['tools', 'systemPrompt'],
+        apply(child: Context) {
+          for (const toolName of ['preset_read', 'preset_bash', 'preset_search']) {
+            child.effect(() => child.tools.register({
+              name: toolName,
+              description: `Standard preset tool ${toolName}`,
+              parameters: { type: 'object', properties: {}, additionalProperties: false },
+              output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] },
+              execute: async () => toolName,
+            }))
+          }
+          child.effect(() => child.systemPrompt.section({
+            name: 'preset:standard',
+            order: 15,
+            text: 'STANDARD_PRESET_MARKER',
+          }))
+        },
+      }
+      await ctx.plugin(Storage)
+      await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+      await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+      await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
+      await ctx.plugin(WorkspaceRegistry)
+      await ctx.plugin(SkillRegistry)
+      await ctx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock-a' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentPresetRegistry, { default: 'standard' })
+      await ctx.agentPresets.register({
+        id: 'standard',
+        name: 'Standard',
+        plugins: [{ id: 'std-tools', name: 'cordis:standardPresetTools' }],
+      })
+      const adapter = new MockAdapter([
+        (req) => { requests.push(req); return textResponse('ok-1') },
+        (req) => { requests.push(req); return textResponse('ok-2') },
+        (req) => { requests.push(req); return textResponse('ok-3') },
+        (req) => { requests.push(req); return textResponse('ok-4') },
+      ])
+      adapter.listModels = async () => [
+        { provider: 'mock', id: 'mock-a', name: 'Mock A' },
+        { provider: 'mock', id: 'mock-b', name: 'Mock B' },
+      ]
+      ctx.llm.registerAdapter(['mock'], adapter)
+      await ctx.plugin(TypertRegistry)
+      class LocalSessionQuery extends SessionQueryEngine {
+        override searchSessions(): Promise<never> { return Promise.reject(new Error('unused')) }
+        override searchEvents(): Promise<never> { return Promise.reject(new Error('unused')) }
+      }
+      new LocalSessionQuery(ctx)
+      await ctx.plugin(LocalFileSystem, { cwd: folder })
+      ctx.provide('attachments', {
+        admitPromptContent: async (content: unknown) => content,
+        imageLimits: {
+          maxImageBytes: 1_048_576,
+          maxImagesPerMessage: 4,
+          maxMessageImageBytes: 4_194_304,
+          maxImagePixels: 4_000_000,
+          maxImageDimension: 4096,
+          mediaTypes: ['image/png'],
+        },
+      } as never)
+      ctx.provide('fileUploads', {
+        registerAgentResolver: () => () => {},
+        resolve: () => undefined,
+        bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
+        retirePrompt: () => {},
+      } as never)
+      await ctx.plugin(SessionController, { nativeOpen: false })
+      await ctx.plugin(DesktopProjectWorkspaceProvider, {
+        projectsRoot: join(dshHome, 'project-workspaces'),
+      })
+      return ctx
+    }
+
+    const waitIdle = async (ctx: Context, sessionId: SessionId) => {
+      const agent = ctx.agents.get(sessionId)
+      if (agent === undefined) throw new Error(`missing agent for ${sessionId}`)
+      if (agent.status === 'idle') return agent
+      await new Promise<void>((resolve) => {
+        const stop = ctx.on('agent/status', ({ agent: a, status }) => {
+          if (a.id === agent.id && status === 'idle') {
+            stop()
+            resolve()
+          }
+        })
+      })
+      return agent
+    }
+
+    const toolNamesOf = (req: GenerateOptions): string[] =>
+      (req.tools ?? []).map(t => t.name).sort()
+
+    // Boot 1: ordinary SessionController session vs project submitComposer session.
+    const boot1Reqs: GenerateOptions[] = []
+    const ctx1 = await bootPresetHost(boot1Reqs)
+    const ws = await ctx1.workspaceRegistry.create(folder, 'Preset Parity Project')
+    await ctx1.projectWorkspaces.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'PRESET_PARITY_BRIEF',
+    })
+
+    // 1. Ordinary session created via SessionController.create + prompt.
+    const ordinaryId = SessionId('ordinary-preset-session')
+    const createdOrdinary = await ctx1.sessionController.create({ sessionId: ordinaryId, cwd: folder })
+    expect(createdOrdinary.sessionId).toBe(ordinaryId)
+    await ctx1.sessionController.prompt(
+      {
+        sessionId: ordinaryId,
+        requestId: 'req-ordinary-1' as SessionRequestId,
+        mode: 'queue',
+        content: [{ type: 'text', text: 'ORDINARY_TURN' }],
+      },
+      new AbortController().signal,
+    )
+    await waitIdle(ctx1, ordinaryId)
+    expect(boot1Reqs).toHaveLength(1)
+    const ordinaryTools = toolNamesOf(boot1Reqs[0]!)
+    expect(ordinaryTools).toContain('preset_read')
+    expect(ordinaryTools).toContain('preset_bash')
+    expect(ordinaryTools).toContain('preset_search')
+    expect(ordinaryTools).toContain('project_plan_query')
+
+    // 2. Project session created via submitComposer MUST have exact tool parity on Turn 1!
+    const projectTurn1 = await ctx1.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'PROJECT_TURN_1',
+      title: 'Preset Parity Task',
+    })
+    expect(projectTurn1.createdSession).toBe(true)
+    expect(projectTurn1.dispatched).toBe(true)
+    const projectAgent1 = await waitIdle(ctx1, projectTurn1.sessionId)
+    expect(projectAgent1.session.header.agentPreset).toBe('standard')
+    expect(boot1Reqs).toHaveLength(2)
+    const projectTurn1Tools = toolNamesOf(boot1Reqs[1]!)
+    expect(projectTurn1Tools).toEqual(ordinaryTools)
+    expect(JSON.stringify(boot1Reqs[1])).toContain('STANDARD_PRESET_MARKER')
+    expect(JSON.stringify(boot1Reqs[1])).toContain('PRESET_PARITY_BRIEF')
+
+    // 3. Model routing via SessionController.selectModel works on the project-created session!
+    await ctx1.sessionController.selectModel({
+      sessionId: projectTurn1.sessionId,
+      provider: 'mock',
+      model: 'mock-b',
+    })
+    await ctx1.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      sessionId: projectTurn1.sessionId,
+      prompt: 'PROJECT_TURN_2_MODEL_B',
+    })
+    await waitIdle(ctx1, projectTurn1.sessionId)
+    expect(boot1Reqs).toHaveLength(3)
+    expect(boot1Reqs[2]!.model).toBe('mock-b')
+    expect(toolNamesOf(boot1Reqs[2]!)).toEqual(ordinaryTools)
+
+    // 4. Restart Host and continue cold -> exact same preset tool parity and model routing!
+    await ctx1.fiber.dispose()
+    contexts.splice(contexts.indexOf(ctx1), 1)
+    const boot2Reqs: GenerateOptions[] = []
+    const ctx2 = await bootPresetHost(boot2Reqs)
+    await ctx2.projectWorkspaces.submitComposer({
+      workspaceId: ws.id,
+      sessionId: projectTurn1.sessionId,
+      prompt: 'PROJECT_TURN_3_AFTER_RESTART',
+    })
+    const projectAgent2 = await waitIdle(ctx2, projectTurn1.sessionId)
+    expect(projectAgent2.session.header.agentPreset).toBe('standard')
+    expect(boot2Reqs).toHaveLength(1)
+    expect(boot2Reqs[0]!.model).toBe('mock-b')
+    expect(toolNamesOf(boot2Reqs[0]!)).toEqual(ordinaryTools)
+    expect(JSON.stringify(boot2Reqs[0])).toContain('STANDARD_PRESET_MARKER')
+  })
+
+  it('surfaces unexpired workspace and task grants across restart before any follow-up and allows cold task granting and revocation via real DesktopProjectWorkspaceRemote', async () => {
+    const dshHome = join(tempRoot, 'cold-grants-remote-home')
+    const folder = join(tempRoot, 'cold-grants-remote-ws')
+    await mkdir(folder, { recursive: true })
+    const now = 1_700_200_000_000
+
+    // Boot 1: create project task, issue BOTH a task grant (filesystem) and workspace grant (command).
+    const boot1Reqs: GenerateOptions[] = []
+    const boot1 = await bootHost({
+      dshHome,
+      workspaceRoot: folder,
+      llmRequests: boot1Reqs,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    boot1.ctx.sandboxPolicy.setClock(() => now)
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Cold Grants Remote Project')
+    const submitted = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      title: 'Cold Grant Task',
+      isPrivate: true,
+      prompt: 'FIRST_TURN_COLD_GRANT',
+    })
+    const a1 = boot1.ctx.agents.get(submitted.sessionId)
+    if (a1 !== undefined && a1.status !== 'idle') {
+      await new Promise<void>((resolve) => {
+        const stop = boot1.ctx.on('agent/status', ({ agent, status }) => {
+          if (agent.id === a1.id && status === 'idle') {
+            stop()
+            resolve()
+          }
+        })
+      })
+    }
+
+    const taskGrant = await boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+      workspaceId: ws.id,
+      scope: 'task',
+      sessionId: submitted.sessionId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 600_000,
+    })
+    const wsGrant = await boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+      workspaceId: ws.id,
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 600_000,
+    })
+
+    // Full Host restart on the exact same $DSH_HOME.
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    const boot2Reqs: GenerateOptions[] = []
+    const boot2 = await bootHost({
+      dshHome,
+      workspaceRoot: folder,
+      llmRequests: boot2Reqs,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    boot2.ctx.sandboxPolicy.setClock(() => now)
+
+    // 1. BEFORE any follow-up: getOverview lists BOTH unexpired grants with ZERO model calls and ZERO agent activation!
+    const preSendOverview = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(preSendOverview.activeGrants.map(g => g.grantId).sort()).toEqual([taskGrant.grantId, wsGrant.grantId].sort())
+    expect(boot2.ctx.agents.get(submitted.sessionId)).toBeUndefined()
+    expect(boot2Reqs).toHaveLength(0)
+
+    // 2. Granting a NEW task permission on the cold listed task succeeds BEFORE any follow-up with ZERO model calls!
+    const coldTaskGrant = await boot2.ctx.desktopProjectWorkspace.grantScopedPermission({
+      workspaceId: ws.id,
+      scope: 'task',
+      sessionId: submitted.sessionId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+    expect(boot2.ctx.agents.get(submitted.sessionId)).toBeUndefined()
+    expect(boot2Reqs).toHaveLength(0)
+
+    // 3. Revoking the earlier task grant AND workspace grant while cold immediately removes them and prevents revival!
+    await boot2.ctx.desktopProjectWorkspace.revokeScopedPermission({ grantId: taskGrant.grantId })
+    await boot2.ctx.desktopProjectWorkspace.revokeScopedPermission({ grantId: wsGrant.grantId })
+    const afterRevokeOverview = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterRevokeOverview.activeGrants.map(g => g.grantId)).toEqual([coldTaskGrant.grantId])
+    expect(boot2Reqs).toHaveLength(0)
+
+    // 4. Now send first follow-up -> resumes cold task: ONLY coldTaskGrant (filesystem) applies; revoked wsGrant (command) stays read-only!
+    await boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: submitted.sessionId,
+      isPrivate: true,
+      prompt: 'FOLLOWUP_AFTER_COLD_GRANT',
+    })
+    const resumedAgent = boot2.ctx.agents.get(submitted.sessionId)
+    if (resumedAgent === undefined) throw new Error('expected resumedAgent')
+    if (resumedAgent.status !== 'idle') {
+      await new Promise<void>((resolve) => {
+        const stop = boot2.ctx.on('agent/status', ({ agent, status }) => {
+          if (agent.id === resumedAgent.id && status === 'idle') {
+            stop()
+            resolve()
+          }
+        })
+      })
+    }
+    expect(boot2Reqs).toHaveLength(1)
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: resumedAgent.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: resumedAgent.session, capability: 'command' }).mode).toBe('read-only')
+    const postSendOverview = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(postSendOverview.activeGrants.map(g => g.grantId)).toEqual([coldTaskGrant.grantId])
+
+    // 5. Removing and re-adding the workspace at the same path immediately clears old grants before and after reload!
+    await boot2.ctx.workspaceRegistry.delete(ws.id)
+    const replacementWs = await boot2.ctx.workspaceRegistry.create(folder, 'Readded Folder')
+    const readdedOverview = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: replacementWs.id })
+    expect(readdedOverview.activeGrants).toEqual([])
     expect(boot2.ctx.sandboxPolicy.resolve({ session: resumedAgent.session, capability: 'filesystem' }).mode).toBe('read-only')
   })
 })

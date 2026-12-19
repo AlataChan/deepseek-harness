@@ -19,6 +19,7 @@
     { "path": "../project-workspace" },
     { "path": "../../core/agent" },
     { "path": "../../core/agent-default-model" },
+    { "path": "../../preset/agent-preset-registry" },
     { "path": "../../core/session" },
     { "path": "../../core/system-prompt" },
     { "path": "../../core/tools" },

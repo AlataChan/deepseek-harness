@@ -303,7 +303,7 @@ export function registerAskKnowledgeTools(
     }
     return candidate
   }
-  const boundMultiLibraryPayload = <
+  const boundRetrievePayload = <
     TItem extends { readonly text: string },
     TPayload extends Record<string, unknown>,
   >(
@@ -315,6 +315,7 @@ export function registerAskKnowledgeTools(
       boundedWarnings: { ruleId: string; message: string }[],
       estimate: number,
     ) => TPayload,
+    optionalKeys: readonly (keyof TPayload)[] = [],
   ): TPayload => {
     const truncNotice = { ruleId: 'result-truncated', message: 'retrieve result exceeded the payload bound' }
     let truncated = items.length > bounds.maxItems || warnings.length > bounds.maxItems
@@ -326,8 +327,13 @@ export function registerAskKnowledgeTools(
     const totalCharsOf = (list: readonly TItem[]): number => (
       list.reduce((sum, item) => sum + Array.from(item.text).length, 0)
     )
+    const buildFitted = (
+      boundedItems: TItem[],
+      boundedWarnings: { ruleId: string; message: string }[],
+      estimate: number,
+    ): TPayload => dropOptionalToFit(build(boundedItems, boundedWarnings, estimate), optionalKeys)
 
-    const initialPayload = build(kept, makeWarnings(truncated), rawTokenEstimate)
+    const initialPayload = buildFitted(kept, makeWarnings(truncated), rawTokenEstimate)
     if (totalCharsOf(kept) <= bounds.maxChars && knowledgeResultBytes(initialPayload) <= maxSerializedBytes) {
       return initialPayload
     }
@@ -336,7 +342,7 @@ export function registerAskKnowledgeTools(
     const finalWarnings = makeWarnings(true)
     const fitsAt = (candidate: TItem[]): boolean => (
       totalCharsOf(candidate) <= bounds.maxChars
-      && knowledgeResultBytes(build(candidate, finalWarnings, maxSerializedBytes)) <= maxSerializedBytes
+      && knowledgeResultBytes(buildFitted(candidate, finalWarnings, maxSerializedBytes)) <= maxSerializedBytes
     )
 
     while (kept.length > 0 && !fitsAt(kept.map(item => ({ ...item, text: '' })))) {
@@ -360,8 +366,8 @@ export function registerAskKnowledgeTools(
         text: entry.chars.slice(0, low).join(''),
       }))
     }
-    const measured = knowledgeResultBytes(build(kept, finalWarnings, maxSerializedBytes))
-    return build(kept, finalWarnings, Math.min(measured, maxSerializedBytes))
+    const measured = knowledgeResultBytes(buildFitted(kept, finalWarnings, maxSerializedBytes))
+    return buildFitted(kept, finalWarnings, Math.min(measured, maxSerializedBytes))
   }
   const cloneNavigation = (nav: AskKnowledgeNavigation) => ({
     ...nav.indexEntries ? { indexEntries: [...nav.indexEntries] } : {},
@@ -581,28 +587,35 @@ export function registerAskKnowledgeTools(
               ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
               ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
             }, exec.signal)
-            return dropOptionalToFit({
-              items: result.items.map(item => ({
-                libraryId,
-                path: item.path,
-                title: item.title,
-                text: item.text,
-                kind: item.kind,
-                passageId: item.passageId,
-                reason: 'source fallback',
-                verification: sourceEvidence(item) ? 'source-verified' : 'unverified-source-excerpt',
-                ...sourceEvidence(item),
-                ...item.citations ? { citations: [...item.citations] } : {},
-              })),
-              warnings: [...result.warnings],
-              tokenEstimate: result.tokenEstimate,
-              totalMatches: result.totalMatches,
-              generationId: result.generationId,
-              match: result.match ?? match,
-              ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
-              ...result.cursor === null ? {} : { cursor: result.cursor },
-              ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
-            }, ['navigation'])
+            const singleSourceItems = result.items.map(item => ({
+              libraryId,
+              path: item.path,
+              title: item.title,
+              text: item.text,
+              kind: item.kind,
+              passageId: item.passageId,
+              reason: 'source fallback',
+              verification: sourceEvidence(item) ? 'source-verified' : 'unverified-source-excerpt',
+              ...sourceEvidence(item),
+              ...item.citations ? { citations: [...item.citations] } : {},
+            }))
+            return boundRetrievePayload(
+              singleSourceItems,
+              result.warnings,
+              result.tokenEstimate,
+              (boundedItems, boundedWarnings, estimate) => ({
+                items: boundedItems,
+                warnings: boundedWarnings,
+                tokenEstimate: estimate,
+                totalMatches: result.totalMatches,
+                generationId: result.generationId,
+                match: result.match ?? match,
+                ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
+                ...result.cursor === null ? {} : { cursor: result.cursor },
+                ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
+              }),
+              ['navigation'],
+            )
           }
 
           const combinedItems: Array<{
@@ -649,7 +662,7 @@ export function registerAskKnowledgeTools(
               })
             }
           }
-          return boundMultiLibraryPayload(
+          return boundRetrievePayload(
             combinedItems,
             combinedWarnings,
             tokenEstimate,
@@ -689,31 +702,42 @@ export function registerAskKnowledgeTools(
             query: terms,
           })
 
-          return dropOptionalToFit({
-            wikiAttemptId: attemptId,
-            wikiAttempt: { attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus },
-            items: result.items.map(item => ({
-              libraryId,
-              path: item.path,
-              title: item.title,
-              text: item.text,
-              kind: item.kind,
-              passageId: item.passageId,
-              reason: 'wiki match',
-              verification: 'unverified-wiki-summary',
-              ...item.citations ? { citations: [...item.citations] } : {},
-              ...item.relatedLinks ? { relatedLinks: [...item.relatedLinks] } : {},
-              ...item.coverageStatus ? { coverageStatus: item.coverageStatus } : {},
-            })),
-            warnings: [...result.warnings, ...isWikiUnavailable ? [{ ruleId: 'wiki_unavailable',
-              message: 'Wiki unavailable; read sources with this receipt after the wiki result is logged.' }] : []],
-            tokenEstimate: result.tokenEstimate,
-            totalMatches: result.totalMatches,
-            generationId: result.generationId,
-            match: result.match ?? match,
-            ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
-            ...result.cursor === null ? {} : { cursor: result.cursor },
-          }, ['navigation'])
+          const singleWikiItems = result.items.map(item => ({
+            libraryId,
+            path: item.path,
+            title: item.title,
+            text: item.text,
+            kind: item.kind,
+            passageId: item.passageId,
+            reason: 'wiki match',
+            verification: 'unverified-wiki-summary',
+            ...item.citations ? { citations: [...item.citations] } : {},
+            ...item.relatedLinks ? { relatedLinks: [...item.relatedLinks] } : {},
+            ...item.coverageStatus ? { coverageStatus: item.coverageStatus } : {},
+          }))
+          const singleWikiWarnings = [
+            ...result.warnings,
+            ...isWikiUnavailable ? [{ ruleId: 'wiki_unavailable',
+              message: 'Wiki unavailable; read sources with this receipt after the wiki result is logged.' }] : [],
+          ]
+          return boundRetrievePayload(
+            singleWikiItems,
+            singleWikiWarnings,
+            result.tokenEstimate,
+            (boundedItems, boundedWarnings, estimate) => ({
+              wikiAttemptId: attemptId,
+              wikiAttempt: { attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus },
+              items: boundedItems,
+              warnings: boundedWarnings,
+              tokenEstimate: estimate,
+              totalMatches: result.totalMatches,
+              generationId: result.generationId,
+              match: result.match ?? match,
+              ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
+              ...result.cursor === null ? {} : { cursor: result.cursor },
+            }),
+            ['navigation'],
+          )
         }
 
         const wikiAttempts: Array<{
@@ -791,7 +815,7 @@ export function registerAskKnowledgeTools(
         for (const libraryId of restWikiLibs) {
           await runMultiWikiLibrary(libraryId)
         }
-        return boundMultiLibraryPayload(
+        return boundRetrievePayload(
           combinedItems,
           combinedWarnings,
           tokenEstimate,
@@ -850,25 +874,17 @@ export function registerAskKnowledgeTools(
       if (allItems.length === 0) {
         throw new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit')
       }
-      if (targetLibraries.length > 1) {
-        return boundMultiLibraryPayload(
-          allItems,
-          allWarnings,
-          totalTokenEstimate,
-          (boundedItems, boundedWarnings, estimate) => ({
-            items: boundedItems,
-            warnings: boundedWarnings,
-            tokenEstimate: estimate,
-            match,
-          }),
-        )
-      }
-      return {
-        items: allItems.slice(0, bounds.maxItems),
-        warnings: allWarnings,
-        tokenEstimate: totalTokenEstimate,
-        match,
-      }
+      return boundRetrievePayload(
+        allItems,
+        allWarnings,
+        totalTokenEstimate,
+        (boundedItems, boundedWarnings, estimate) => ({
+          items: boundedItems,
+          warnings: boundedWarnings,
+          tokenEstimate: estimate,
+          match,
+        }),
+      )
     },
   }))
 

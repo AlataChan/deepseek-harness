@@ -145,4 +145,166 @@ describe('SandboxPolicyService scoped expiring grants', () => {
     expect(() => ctx.sandboxPolicy.resolve({ session: sessionA, capability: 'command' }))
       .toThrow(SandboxUnavailableError)
   })
+
+  it('populates deniedWritableRoots dynamically for widened scoped grants while leaving standing workspace-write unchanged', async () => {
+    const wsADir = tempDir('sp-deny-a-')
+    const wsBDir = tempDir('sp-deny-b-')
+    const wsCDir = tempDir('sp-deny-c-')
+    const now = 30_000
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+    cleanups.push(() => ctx.fiber.dispose())
+
+    ctx.sandboxPolicy.setClock(() => now)
+    const liveList: Array<{ id: WorkspaceId; path: string; sessionIds: readonly SessionId[] }> = [
+      { id: wsId('ws-a'), path: wsADir, sessionIds: [] },
+      { id: wsId('ws-b'), path: wsBDir, sessionIds: [] },
+    ]
+    ctx.provide('workspaceRegistry', {
+      list: () => liveList,
+      get: (id: WorkspaceId) => liveList.find(item => item.id === id),
+    } as never)
+
+    const sessionA = ctx.sessions.create(SessionId('sess-deny-a'), { meta: { cwd: wsADir } })
+    setScopedPermissionGrants(sessionA, [{
+      grantId: 'g-a',
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem', 'command'],
+      workspaceId: wsId('ws-a'),
+      workspacePath: wsADir,
+      sessionId: sessionA.id,
+      grantedAt: now,
+      expiresAt: now + 60_000,
+    }])
+
+    // Widened from standing read-only -> excludes live registered wsB.
+    const resolved1 = ctx.sandboxPolicy.resolve({ session: sessionA, capability: 'command' })
+    expect(resolved1.mode).toBe('workspace-write')
+    expect(resolved1.deniedWritableRoots).toEqual([wsBDir])
+
+    // Live registration of wsC immediately appears in deniedWritableRoots; removing wsB drops it.
+    liveList.push({ id: wsId('ws-c'), path: wsCDir, sessionIds: [] })
+    expect(ctx.sandboxPolicy.resolve({ session: sessionA, capability: 'filesystem' }).deniedWritableRoots).toEqual([wsBDir, wsCDir])
+    liveList.splice(1, 1)
+    expect(ctx.sandboxPolicy.resolve({ session: sessionA, capability: 'filesystem' }).deniedWritableRoots).toEqual([wsCDir])
+
+    // Ordinary standing workspace-write omits deniedWritableRoots completely.
+    const standingCtx = new Context()
+    await standingCtx.plugin(SessionStore)
+    await standingCtx.plugin(SessionProjectionRegistry)
+    await standingCtx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: wsADir })
+    cleanups.push(() => standingCtx.fiber.dispose())
+    standingCtx.sandboxPolicy.setClock(() => now)
+    standingCtx.provide('workspaceRegistry', {
+      list: () => liveList,
+      get: (id: WorkspaceId) => liveList.find(item => item.id === id),
+    } as never)
+    const ordinarySession = standingCtx.sessions.create(SessionId('sess-ordinary'), { meta: { cwd: wsADir } })
+    setScopedPermissionGrants(ordinarySession, [{
+      grantId: 'g-noop',
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      workspacePath: wsADir,
+      sessionId: ordinarySession.id,
+      grantedAt: now,
+      expiresAt: now + 60_000,
+    }])
+    const ordinaryPolicy = standingCtx.sandboxPolicy.resolve({ session: ordinarySession, capability: 'command' })
+    expect(ordinaryPolicy.mode).toBe('workspace-write')
+    expect(ordinaryPolicy.deniedWritableRoots).toBeUndefined()
+  })
+
+  it('renders capability-specific sandbox:policy context, honors session-workspace resolvers, skips workspace grants on subagents, and dedupes logged grants', async () => {
+    const wsADir = tempDir('sp-prompt-a-')
+    const now = 40_000
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    type ContextSection = {
+      name: string
+      text: (input: { agent?: { session: ReturnType<typeof ctx.sessions.create> } }) => string
+    }
+    const contextSections: ContextSection[] = []
+    ctx.provide('systemPrompt', {
+      getContextOrder: () => 20,
+      context: (section: ContextSection) => {
+        contextSections.push(section)
+        return () => {}
+      },
+    } as never)
+    await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+    cleanups.push(() => ctx.fiber.dispose())
+
+    ctx.sandboxPolicy.setClock(() => now)
+    ctx.sandboxPolicy.registerWorkspaceResolver(id =>
+      id === wsId('ws-a') ? { workspaceId: wsId('ws-a'), canonicalPath: wsADir } : undefined,
+    )
+    const disposeResolver = ctx.sandboxPolicy.registerSessionWorkspaceResolver(
+      session => (session.id === SessionId('sess-prompt') ? wsId('ws-a') : undefined),
+    )
+    const wsGrant: ScopedPermissionGrant = {
+      grantId: 'g-ws-dup',
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      workspacePath: wsADir,
+      grantedAt: now,
+      expiresAt: now + 60_000,
+    }
+    ctx.sandboxPolicy.registerScopedGrantProvider({
+      listWorkspaceGrants: id => (id === wsId('ws-a') ? [wsGrant] : []),
+      isRevoked: () => false,
+      isConfinementSupported: () => true,
+    })
+
+    const session = ctx.sessions.create(SessionId('sess-prompt'), { meta: { cwd: wsADir } })
+    const section = contextSections.find(item => item.name === 'sandbox:policy')
+    expect(section).toBeDefined()
+
+    // Workspace filesystem grant + duplicate in session log -> deduped cleanly, prompt lists filesystem only.
+    setScopedPermissionGrants(session, [wsGrant])
+    expect(ctx.sandboxPolicy.activeScopedGrants(session)).toHaveLength(1)
+    expect(section!.text({ agent: { session } })).toContain('filesystem=workspace-write')
+    expect(section!.text({ agent: { session } })).toContain('command=read-only')
+
+    // Command-only grant (workspace grant excluded on subagent session).
+    const subagent = ctx.sessions.create(SessionId('sess-sub'), {
+      meta: { cwd: wsADir, origin: 'subagent', delegationDepth: 1 },
+    })
+    setScopedPermissionGrants(subagent, [{
+      grantId: 'g-cmd-only',
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      workspacePath: wsADir,
+      sessionId: subagent.id,
+      grantedAt: now,
+      expiresAt: now + 60_000,
+    }])
+    expect(ctx.sandboxPolicy.activeScopedGrants(subagent).map(g => g.grantId)).toEqual(['g-cmd-only'])
+    expect(section!.text({ agent: { session: subagent } })).toContain('command=workspace-write')
+    expect(section!.text({ agent: { session: subagent } })).toContain('filesystem=read-only')
+
+    // Both capabilities active.
+    setScopedPermissionGrants(session, [wsGrant, {
+      grantId: 'g-cmd-both',
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      workspacePath: wsADir,
+      sessionId: session.id,
+      grantedAt: now,
+      expiresAt: now + 60_000,
+    }])
+    expect(section!.text({ agent: { session } })).toContain('filesystem=workspace-write, command=workspace-write')
+    disposeResolver()
+  })
 })

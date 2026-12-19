@@ -489,4 +489,79 @@ describe('the windows-acl probe (runner invocation contract)', () => {
     const confined = await sandbox.confine(['true'], RO)
     expect(confined.argv.slice(0, 2)).toEqual([process.execPath, builtEntry])
   })
+
+  it('enforces deniedWritableRoots across Seatbelt, bwrap, Landlock, and windows-acl (failing closed on unsupported exclusions)', async () => {
+    const wsRoot = '/work/project-a'
+    const nested = '/work/project-a/nested-b'
+    const outerTmp = '/tmp/project-c'
+    const outerOther = '/other/project-d'
+
+    // Seatbelt: outer denies + re-allow workspaceRoot + nested denies.
+    const sbOuterAndNested = seatbeltProfileArgs({
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [outerTmp, nested],
+    })
+    expect(sbOuterAndNested[1]).toContain('(deny file-write* (subpath ')
+    expect(sbOuterAndNested[1]).toContain(`(allow file-write* (subpath "${wsRoot}"))`)
+    expect(sbOuterAndNested[1]).toContain(`(deny file-write* (subpath "${nested}"))`)
+
+    const sbNestedOnly = seatbeltProfileArgs({
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [nested],
+    })
+    expect(sbNestedOnly[1]).toContain(`(deny file-write* (subpath "${nested}"))`)
+
+    // bwrap: read-only bind for nested denied roots.
+    const bwrapArgs = bwrapProfileArgs({
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [outerTmp, nested],
+    })
+    expect(bwrapArgs).toContain('--ro-bind')
+    const nestedIdx = bwrapArgs.indexOf(nested)
+    expect(nestedIdx).toBeGreaterThan(0)
+    expect(bwrapArgs[nestedIdx - 1]).toBe('--ro-bind')
+
+    // Landlock: omits /tmp when an outer denied root sits under /tmp; keeps /tmp otherwise; fails closed on nested denied roots.
+    const llWithTmpDenied = landlockProfileArgs({
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [outerTmp],
+    })
+    expect(llWithTmpDenied).not.toContain('/tmp')
+    expect(llWithTmpDenied).toContain(wsRoot)
+
+    const llOutsideTmp = landlockProfileArgs({
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [outerOther],
+    })
+    expect(llOutsideTmp).toContain('/tmp')
+
+    expect(() => landlockProfileArgs({
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [nested],
+    })).toThrow(SandboxUnavailableError)
+
+    // windows-acl: fails closed on nested denied roots; allows sibling denied roots because temp is private.
+    const { sandbox: winSandbox } = await setup({}, {
+      platform: 'win32',
+      windowsAclRunnerArgs: ['fake-acl-runner'],
+    })
+    await expect(winSandbox.confine(['cmd'], {
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [nested],
+    })).rejects.toThrow(SandboxUnavailableError)
+
+    const winSibling = await winSandbox.confine(['cmd'], {
+      mode: 'workspace-write',
+      workspaceRoot: wsRoot,
+      deniedWritableRoots: [outerTmp],
+    })
+    expect(winSibling.argv[0]).toBe('fake-acl-runner')
+  })
 })

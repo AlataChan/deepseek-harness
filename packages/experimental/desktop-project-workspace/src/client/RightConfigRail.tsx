@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-project-workspace/client/RightConfigRail
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 import type { ProjectBundle, ProjectMentionKind } from '@deepseek-ai/dsh-experimental-project-workspace/client'
@@ -67,24 +67,55 @@ export function RightConfigRail({
   const [instructions, setInstructions] = useState(bundle.instructions)
   const [standingTeamId, setStandingTeamId] = useState<string>(bundle.standingTeamId ?? '')
   const [selectedSkills, setSelectedSkills] = useState<readonly string[]>(bundle.skillNames)
+  const [instructionsDirty, setInstructionsDirty] = useState(false)
+  const [teamDirty, setTeamDirty] = useState(false)
+  const [skillsDirty, setSkillsDirty] = useState(false)
   const [credKind, setCredKind] = useState<'ref' | 'key'>('ref')
   const [credIdentifier, setCredIdentifier] = useState('')
   const [credLabel, setCredLabel] = useState('')
   const [credConfirmed, setCredConfirmed] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
   const [savedBanner, setSavedBanner] = useState(false)
+  const prevWorkspaceIdRef = useRef(bundle.workspaceId)
 
   useEffect(() => {
-    setInstructions(bundle.instructions)
-    setStandingTeamId(bundle.standingTeamId ?? '')
-    setSelectedSkills(bundle.skillNames)
-  }, [bundle.workspaceId, bundle.revision, bundle.instructions, bundle.standingTeamId, bundle.skillNames])
+    if (prevWorkspaceIdRef.current !== bundle.workspaceId) {
+      prevWorkspaceIdRef.current = bundle.workspaceId
+      setInstructions(bundle.instructions)
+      setStandingTeamId(bundle.standingTeamId ?? '')
+      setSelectedSkills(bundle.skillNames)
+      setInstructionsDirty(false)
+      setTeamDirty(false)
+      setSkillsDirty(false)
+      setCredIdentifier('')
+      setCredLabel('')
+      setCredConfirmed(false)
+      setLocalError(null)
+      setSavedBanner(false)
+      return
+    }
+    if (!instructionsDirty) setInstructions(bundle.instructions)
+    if (!teamDirty) setStandingTeamId(bundle.standingTeamId ?? '')
+    if (!skillsDirty) setSelectedSkills(bundle.skillNames)
+  }, [
+    bundle.workspaceId,
+    bundle.revision,
+    bundle.instructions,
+    bundle.standingTeamId,
+    bundle.skillNames,
+    instructionsDirty,
+    teamDirty,
+    skillsDirty,
+  ])
 
   const handleSaveInstructions = async () => {
     setLocalError(null)
     setSavedBanner(false)
     const ok = await onSaveBundle({ instructions })
-    if (ok) setSavedBanner(true)
+    if (ok) {
+      setInstructionsDirty(false)
+      setSavedBanner(true)
+    }
   }
 
   const handleSaveTeam = async () => {
@@ -93,11 +124,15 @@ export function RightConfigRail({
     const ok = await onSaveBundle({
       standingTeamId: standingTeamId.trim().length > 0 ? standingTeamId : null,
     })
-    if (ok) setSavedBanner(true)
+    if (ok) {
+      setTeamDirty(false)
+      setSavedBanner(true)
+    }
   }
 
   const handleToggleSkill = (name: string) => {
     setSavedBanner(false)
+    setSkillsDirty(true)
     setSelectedSkills(prev => prev.includes(name) ? prev.filter(item => item !== name) : [...prev, name])
   }
 
@@ -105,7 +140,10 @@ export function RightConfigRail({
     setLocalError(null)
     setSavedBanner(false)
     const ok = await onSaveBundle({ skillNames: selectedSkills })
-    if (ok) setSavedBanner(true)
+    if (ok) {
+      setSkillsDirty(false)
+      setSavedBanner(true)
+    }
   }
 
   const handleAddConnector = async () => {
@@ -200,6 +238,7 @@ export function RightConfigRail({
               aria-label={t('rail.tabInstructions')}
               onChange={(event) => {
                 setSavedBanner(false)
+                setInstructionsDirty(true)
                 setInstructions(event.target.value)
               }}
             />
@@ -300,6 +339,7 @@ export function RightConfigRail({
               aria-label={t('rail.tabTeams')}
               onChange={(event) => {
                 setSavedBanner(false)
+                setTeamDirty(true)
                 setStandingTeamId(event.target.value)
               }}
             >
