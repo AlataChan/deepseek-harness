@@ -9,8 +9,8 @@
   en: e7c80d1de4d328b4
   zh: d9f368c27fd9f998
 /session-persistence-event-catalog/persistence-type-fingerprints:
-  en: ac11b701bbafb652
-  zh: 5228d15b5f160486
+  en: 5e43fc7e583fe494
+  zh: 5631659820cf2114
 /session-persistence-event-catalog/event-envelope:
   en: 7ebb1a2e0dd1f916
   zh: 8946f415dda5c1b8
@@ -189,8 +189,8 @@
   en: 19917bc5438e60af
   zh: 19917bc5438e60af
 /session-persistence-event-catalog/events/permission/permission-preset-log-only:
-  en: 965fa1c639117ab1
-  zh: e7299aaec3e0ee17
+  en: 317ef7386568d925
+  zh: 0a8405092cf3de8d
 /session-persistence-event-catalog/events/permission/permission-scoped-grants-log-only:
   en: c4edae8dbfae2af7
   zh: c07c527782219f2d
@@ -204,11 +204,11 @@
   en: ab4d1765036de11e
   zh: ab4d1765036de11e
 /session-persistence-event-catalog/events/project/project-mentions-log-only:
-  en: 3a0280324dab40a2
-  zh: 45ca8127e324d7fa
+  en: 8e23f80f9db0999d
+  zh: 3efc7ffdfae4326d
 /session-persistence-event-catalog/events/project/project-session-bound-log-only:
-  en: 214bc1c6caa5bbb9
-  zh: 4f487d9a9903091d
+  en: 38ac915260bf2e8b
+  zh: e2761f234dacfc22
 /session-persistence-event-catalog/events/request:
   en: a8df82440ebdf5f8
   zh: a8df82440ebdf5f8
@@ -1392,11 +1392,11 @@
   en: 2166c303923c6b05
   zh: 952981a01c281376
 /session-persistence-event-catalog/resolved-persistence-types/projectmentionkind:
-  en: cc4d9ad6dcdbf3e2
-  zh: f648ad6bb59b4985
+  en: dd46b7ad1e423d08
+  zh: 4994baa767a8272f
 /session-persistence-event-catalog/resolved-persistence-types/projectmentionseventdata:
-  en: 63adad699f58d4a1
-  zh: d1eac3f320faf24c
+  en: e17f0ace10ba9715
+  zh: d75b19c65dd2f286
 /session-persistence-event-catalog/resolved-persistence-types/projectresolvedskill:
   en: b1a13d4257d2cf9a
   zh: 74a0bf540e66d6f1
@@ -2202,8 +2202,8 @@
   en: 00f1d435f82d2753
   zh: c2ab108ad2748a6c
 /session-persistence-event-catalog/resolved-persistence-types/preset:
-  en: f98122989665b600
-  zh: fcb0c8eaf30b6e9e
+  en: d5c5437c98ee3032
+  zh: a86e051cafb4d140
 /session-persistence-event-catalog/resolved-persistence-types/providertaskid-requestid-version:
   en: 88bdc05b24a6c56b
   zh: 6c8dfa647968175c
@@ -2379,11 +2379,11 @@
   en: bb3a1d0b92a47ba0
   zh: 16e6df4f9adb1a61
 /session-persistence-event-catalog/resolved-persistence-types/type-plan-mode:
-  en: 684f87affa12fee8
-  zh: 754c7bc62f579184
+  en: 9bbccefc7ce00c28
+  zh: c8192e1cd63e29ef
 /session-persistence-event-catalog/resolved-persistence-types/type-project-mentions:
-  en: 61fe9471ca175f12
-  zh: 009518ede3e46f41
+  en: c18d788a6949723c
+  zh: aeff864a65ecad0c
 /session-persistence-event-catalog/resolved-persistence-types/type-project-session-bound:
   en: bc32fc0d09a252e3
   zh: 2b87fc4e9771d126

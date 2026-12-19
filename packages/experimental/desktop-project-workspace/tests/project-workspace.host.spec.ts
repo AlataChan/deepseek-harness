@@ -1566,12 +1566,8 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     await symlink(outsideFile, join(folder, 'escape-link.txt'))
 
     // Create an Ask Knowledge library whose id collides with a workspace file named `kb:<id>`.
-    const kbSeedDir = join(tempRoot, 'kb-collision-seed')
-    await mkdir(kbSeedDir, { recursive: true })
-    await writeFile(join(kbSeedDir, 'policy.md'), '# Policy Handbook\nLIBRARY_CONTENT\n', 'utf8')
     const createdLib = await ctx.askKnowledge.createLibrary({
       displayName: 'Collision Library',
-      sourcePaths: [kbSeedDir],
     })
     const collidingFilename = `kb:${createdLib.id}`
 
@@ -1732,5 +1728,282 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     expect(secondTurnText).toContain('SELECTED_LITERAL_BACKSLASH')
     expect(secondTurnText).toContain('SELECTED_KB_COLLIDING_FILE')
     expect(secondTurnText).not.toContain('MUTATED_AFTER_TURN_1')
+  })
+
+  it('flushes submitComposer and auto-bind durably before SQLite commit, blocks model calls on flush failure, coordinates cold grant/resume, resolves Chinese prose punctuation, and accepts valid connector placeholder examples', async () => {
+    const captured: GenerateOptions[] = []
+    const { ctx } = await bootHost({ mountAskKnowledge: true, llmRequests: captured })
+    const folder = join(tempRoot, 'durable-composer-ws')
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'notes.md'), 'NOTES_BODY', 'utf8')
+    await writeFile(join(folder, 'second.md'), 'SECOND_BODY', 'utf8')
+    await writeFile(join(folder, 'a.md'), 'FILE_A_BODY', 'utf8')
+    await writeFile(join(folder, 'b.md'), 'FILE_B_BODY', 'utf8')
+    await writeFile(join(folder, '一、总则.md'), 'ZH_ENUM_BODY', 'utf8')
+    await writeFile(join(folder, '阶段一：调研.md'), 'ZH_COLON_BODY', 'utf8')
+
+    const ws = await ctx.workspaceRegistry.create(folder, 'Durable Composer WS')
+    const lib = await ctx.askKnowledge.createLibrary({ displayName: 'Durability Lib' })
+    await ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'Survive abrupt stop',
+      knowledgeLibraryIds: [lib.id],
+    })
+
+    // 1. Both localized connector placeholder examples (`GITHUB_TOKEN` Ref and `github/pat` Key) pass real validation & bundle binding.
+    const { en, zh } = await import('../src/client/locales.ts')
+    expect(en['rail.connectorIdPlaceholder']).toContain('GITHUB_TOKEN')
+    expect(en['rail.connectorIdPlaceholder']).toContain('github/pat')
+    expect(zh['rail.connectorIdPlaceholder']).toContain('GITHUB_TOKEN')
+    expect(zh['rail.connectorIdPlaceholder']).toContain('github/pat')
+    const confirmedRef = await ctx.desktopProjectWorkspace.confirmCredentialBinding({
+      workspaceId: ws.id,
+      kind: 'ref',
+      identifier: 'GITHUB_TOKEN',
+    })
+    const confirmedKey = await ctx.desktopProjectWorkspace.confirmCredentialBinding({
+      workspaceId: ws.id,
+      kind: 'key',
+      identifier: 'github/pat',
+    })
+    expect(confirmedRef.identifier).toBe('GITHUB_TOKEN')
+    expect(confirmedKey.identifier).toBe('github/pat')
+    const updatedWithCreds = await ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 1,
+      credentialRefs: [
+        { kind: 'ref', identifier: 'GITHUB_TOKEN' },
+        { kind: 'key', identifier: 'github/pat' },
+      ],
+    })
+    expect(updatedWithCreds.credentialRefs.map(r => `${r.kind}:${r.identifier}`)).toEqual([
+      'ref:GITHUB_TOKEN',
+      'key:github/pat',
+    ])
+
+    // 2. Full-width Chinese prose punctuation boundaries & quoted Chinese punctuation filenames resolve end-to-end.
+    const proseResolved = await ctx.projectWorkspaces.resolveMentions({
+      workspaceId: ws.id,
+      text: '请对比 @资产:a.md、@资产:b.md！参考 @资产:notes.md：以及 @资产:"一、总则.md"、@资产:"阶段一：调研.md"？',
+      audience: 'local-owner',
+    })
+    expect(proseResolved.map(m => [m.targetId, m.resolvedContent])).toEqual([
+      ['a.md', 'FILE_A_BODY'],
+      ['b.md', 'FILE_B_BODY'],
+      ['notes.md', 'NOTES_BODY'],
+      ['一、总则.md', 'ZH_ENUM_BODY'],
+      ['阶段一：调研.md', 'ZH_COLON_BODY'],
+    ])
+
+    // 3. New-session submitComposer flush failure: rejects cleanly with zero
+    //    model calls, zero orphaned project_sessions, and no workspace attachment.
+    let failNewFlush = true
+    const offFailNew = ctx.on('session/flush', () => {
+      if (failNewFlush) return Promise.reject(new Error('synthetic new-session flush fail'))
+      return undefined
+    })
+    await expect(ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'Must fail before model @资产:notes.md',
+      isPrivate: true,
+      title: 'Failed New Task',
+    })).rejects.toThrow(/synthetic new-session flush fail/)
+    offFailNew()
+    failNewFlush = false
+    expect(captured).toHaveLength(0)
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws.id, audience: 'local-owner' })).toEqual([])
+    expect(ctx.workspaceRegistry.get(ws.id)?.sessionIds).toEqual([])
+
+    // 4. Successful new-session submitComposer durably persists both
+    //    project/session-bound and project/mentions before returning.
+    const created = await ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'Turn 1 @资产:notes.md。',
+      isPrivate: true,
+      title: 'Durable Task',
+    })
+    // Read JSONL directly from disk right away (without closing write handles) to verify immediate durability!
+    const readNew = await ctx.sessionPersistence.open(created.sessionId, 'read')
+    const newDiskEvents = (await readNew.read(0)).events
+    await readNew.close()
+    expect(newDiskEvents.some(e => e.type === 'project/session-bound')).toBe(true)
+    expect(newDiskEvents.some(e => e.type === 'project/mentions' && e.data.mentions.some(m => m.targetId === 'notes.md'))).toBe(true)
+    const agent = ctx.agents.get(created.sessionId) as Agent
+    if (agent.status !== 'idle') {
+      await new Promise<void>((resolve) => {
+        const stop = ctx.on('agent/status', ({ agent: a, status }) => {
+          if (a.id === agent.id && status === 'idle') { stop(); resolve() }
+        })
+      })
+    }
+    expect(captured).toHaveLength(1)
+
+    // 5a. Existing-session pre-append flush failure: rejects BEFORE appending mentions with ZERO extra model calls!
+    let failFollowupFlush = true
+    const offFailFollowup = ctx.on('session/flush', (s) => {
+      if (s.id === created.sessionId && failFollowupFlush) {
+        return Promise.reject(new Error('synthetic followup flush fail'))
+      }
+      return undefined
+    })
+    await expect(ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: created.sessionId,
+      prompt: 'Followup fails pre-append flush @资产:second.md',
+      isPrivate: true,
+    })).rejects.toThrow(/synthetic followup flush fail/)
+    offFailFollowup()
+    failFollowupFlush = false
+    expect(captured).toHaveLength(1)
+
+    // 5b. Existing-session POST-append flush failure: fails on the 2nd flush call (after append),
+    // rolls back `project/mentions` via `replace: true`, makes ZERO model calls, and ensures a later
+    // retry WITHOUT mentions NEVER leaks `SECOND_BODY` into the model request or replay projection!
+    let postAppendFlushCalls = 0
+    const offPostAppendFail = ctx.on('session/flush', (s) => {
+      if (s.id === created.sessionId) {
+        postAppendFlushCalls++
+        if (postAppendFlushCalls === 2) {
+          return Promise.reject(new Error('synthetic post-append flush fail'))
+        }
+      }
+      return undefined
+    })
+    await expect(ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: created.sessionId,
+      prompt: 'Followup fails post-append flush @资产:second.md',
+      isPrivate: true,
+    })).rejects.toThrow(/synthetic post-append flush fail/)
+    offPostAppendFail()
+    expect(postAppendFlushCalls).toBe(2)
+    expect(captured).toHaveLength(1)
+
+    // Retry with a clean follow-up (no mentions): model must ONLY see Turn 1's NOTES_BODY, NEVER SECOND_BODY!
+    await ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: created.sessionId,
+      prompt: 'Clean retry without failed mention',
+      isPrivate: true,
+    })
+    if (agent.status !== 'idle') {
+      await new Promise<void>((resolve) => {
+        const stop = ctx.on('agent/status', ({ agent: a, status }) => {
+          if (a.id === agent.id && status === 'idle') { stop(); resolve() }
+        })
+      })
+    }
+    expect(captured).toHaveLength(2)
+    const retryPayload = JSON.stringify(captured[1])
+    expect(retryPayload).toContain('NOTES_BODY')
+    expect(retryPayload).not.toContain('SECOND_BODY')
+
+    // Replaying disk events through projectMentionsProjectionDefinition ALSO preserves only notes.md!
+    const readAfterRollback = await ctx.sessionPersistence.open(created.sessionId, 'read')
+    const rollbackDiskEvents = (await readAfterRollback.read(0)).events
+    await readAfterRollback.close()
+    let replayedMentions = projectMentionsProjectionDefinition.init()
+    for (const ev of rollbackDiskEvents) {
+      replayedMentions = projectMentionsProjectionDefinition.apply(replayedMentions, ev)
+    }
+    expect(replayedMentions.map(m => m.targetId)).toEqual(['notes.md'])
+
+    // 5c. Successful follow-up flushes project/mentions immediately before returning!
+    await ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: created.sessionId,
+      prompt: 'Followup succeeds @资产:second.md！',
+      isPrivate: true,
+    })
+    const readFollowup = await ctx.sessionPersistence.open(created.sessionId, 'read')
+    const followupDiskEvents = (await readFollowup.read(0)).events
+    await readFollowup.close()
+    let finalReplayed = projectMentionsProjectionDefinition.init()
+    for (const ev of followupDiskEvents) {
+      finalReplayed = projectMentionsProjectionDefinition.apply(finalReplayed, ev)
+    }
+    expect(finalReplayed.map(m => m.targetId)).toEqual(['notes.md', 'second.md'])
+
+    // 6. Existing unbound session lazy-bind flush failure rolls back knowledge leases, skips SQLite record, and makes ZERO model calls!
+    const unboundId = SessionId('lazy-unbound-flush-fail')
+    const unboundAgent = await ctx.agentLoop.create(unboundId, { provider: 'mock', model: 'mock' }, { cwd: folder })
+    await ws.attachSession(unboundId)
+    // Test a session without project/session-bound using an existing session
+    // created before the workspace existed.
+    const folder2 = join(tempRoot, 'lazy-unbound-ws2')
+    await mkdir(folder2, { recursive: true })
+    await writeFile(join(folder2, 'doc.md'), 'DOC2', 'utf8')
+    const preSessId = SessionId('pre-ws-sess')
+    const preAgent = await ctx.agentLoop.create(preSessId, { provider: 'mock', model: 'mock' }, { cwd: folder2 })
+    const ws2 = await ctx.workspaceRegistry.create(folder2, 'Lazy Bind WS2')
+    await ws2.attachSession(preSessId)
+    await ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws2.id,
+      expectedRevision: 0,
+      instructions: 'Lazy bind rule',
+      knowledgeLibraryIds: [lib.id],
+    })
+    const preCalls = captured.length
+    const offLazyFail = ctx.on('session/flush', (s) => {
+      if (s.id === preSessId) return Promise.reject(new Error('lazy bind flush boom'))
+      return undefined
+    })
+    await expect(ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws2.id,
+      sessionId: preSessId,
+      prompt: 'Lazy bind @资产:doc.md',
+      isPrivate: true,
+    })).rejects.toThrow(/lazy bind flush boom/)
+    offLazyFail()
+    expect(captured).toHaveLength(preCalls)
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'local-owner' })).toEqual([])
+    expect(preAgent.session.id).toBe(preSessId)
+    expect(unboundAgent.session.id).toBe(unboundId)
+
+    // Also cover lazy-bind POST-append flush failure (rolls back bound knowledge leases cleanly).
+    let lazyPostCalls = 0
+    const offLazyPostFail = ctx.on('session/flush', (s) => {
+      if (s.id === preSessId) {
+        lazyPostCalls++
+        if (lazyPostCalls === 2) return Promise.reject(new Error('lazy post-append flush boom'))
+      }
+      return undefined
+    })
+    await expect(ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws2.id,
+      sessionId: preSessId,
+      prompt: 'Lazy bind post-append without mentions',
+      isPrivate: true,
+    })).rejects.toThrow(/lazy post-append flush boom/)
+    offLazyPostFail()
+    expect(lazyPostCalls).toBe(2)
+    expect(captured).toHaveLength(preCalls)
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'local-owner' })).toEqual([])
+
+    // 7. Auto-bind flush failures (both simple bundle and async-metadata bundle) never insert orphaned project_sessions!
+    const folder3 = join(tempRoot, 'autobind-flush-ws3')
+    await mkdir(folder3, { recursive: true })
+    const ws3 = await ctx.workspaceRegistry.create(folder3, 'AutoBind Simple WS3')
+    const offSimpleFail = ctx.on('session/flush', (s) => {
+      if (s.id === SessionId('ab-simple-fail')) return Promise.reject(new Error('autobind simple flush fail'))
+      return undefined
+    })
+    await ctx.agentLoop.create(SessionId('ab-simple-fail'), { provider: 'mock', model: 'mock' }, { cwd: folder3 })
+    offSimpleFail()
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws3.id, audience: 'local-owner' })).toEqual([])
+
+    await ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws3.id,
+      expectedRevision: 0,
+      knowledgeLibraryIds: [lib.id],
+    })
+    const offAsyncFail = ctx.on('session/flush', (s) => {
+      if (s.id === SessionId('ab-async-fail')) return Promise.reject(new Error('autobind async flush fail'))
+      return undefined
+    })
+    await ctx.agentLoop.create(SessionId('ab-async-fail'), { provider: 'mock', model: 'mock' }, { cwd: folder3 })
+    offAsyncFail()
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws3.id, audience: 'local-owner' })).toEqual([])
   })
 })

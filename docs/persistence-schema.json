@@ -15483,7 +15483,7 @@
       "kind": "event",
       "event": "project/mentions",
       "surface": false,
-      "digest": "8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981",
+      "digest": "00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88",
       "schema": {
         "root": 0,
         "nodes": [
@@ -15529,6 +15529,11 @@
               {
                 "name": "messageId",
                 "type": 4,
+                "optional": true
+              },
+              {
+                "name": "replace",
+                "type": 5,
                 "optional": true
               },
               {
@@ -27234,6 +27239,11 @@
   ],
   "types": [
     {
+      "digest": "00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "0116b1f89c05221d56b0ba35c83d302bf4857bc7277d247e9bbaf74b27d2c66e",
       "names": [],
       "sources": []
@@ -27509,6 +27519,15 @@
       "digest": "1033093edd0db80ff410e00830b523405e00bb0c7684948e531ff65095799625",
       "names": [],
       "sources": []
+    },
+    {
+      "digest": "10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5",
+      "names": [
+        "packages/experimental/project-workspace/src/types.ts#ProjectMentionsEventData"
+      ],
+      "sources": [
+        "packages/experimental/project-workspace/src/types.ts:201"
+      ]
     },
     {
       "digest": "10e386801903f9d424602c31d3ff837a94aef623c8b391376d8d9e253525fabe",
@@ -29703,7 +29722,7 @@
       "digest": "8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad",
       "names": [],
       "sources": [
-        "packages/interaction/permission-presets/src/index.ts:162"
+        "packages/interaction/permission-presets/src/index.ts:173"
       ]
     },
     {
@@ -29800,11 +29819,6 @@
       "sources": [
         "packages/core/tools/src/index.ts:44"
       ]
-    },
-    {
-      "digest": "8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981",
-      "names": [],
-      "sources": []
     },
     {
       "digest": "904bf499d98be4a3a5f836fcac533b6c4899569b018071e6604e1d32657d00fd",
@@ -30425,15 +30439,6 @@
       "digest": "b1664fa89f8eab49a14e7e3168d8bc4da4aa9fd76332f6c4a053d839e5276ae7",
       "names": [],
       "sources": []
-    },
-    {
-      "digest": "b192c75b2e18457dbd3b97dccc14b0802f6a8e4102b010be47214a7924fcd3a5",
-      "names": [
-        "packages/experimental/project-workspace/src/types.ts#ProjectMentionsEventData"
-      ],
-      "sources": [
-        "packages/experimental/project-workspace/src/types.ts:201"
-      ]
     },
     {
       "digest": "b1b4ae5a17c22d9732dbf5a694ae5df357a42b21c8d382784f2959e1f5d7ef41",

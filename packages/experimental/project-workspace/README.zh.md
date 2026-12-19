@@ -37,4 +37,4 @@ kind: "package-reference"
 <a id="dev-note"></a>
 ### 开发备注
 
-`ProjectWorkspaceService` 注册在 `ctx.projectWorkspaces`；提供方负责注册 `projectSessionBindingProjectionDefinition`（首次绑定后不可变折叠）和 `projectMentionsProjectionDefinition`（按规范化令牌累积折叠）。`project/session-bound` 与 `project/mentions` 均为读取必需事件，携带完整渲染正文，以确保脱离可变本地文件或计划表记录后仍可确定性回放。共享引用序列化完整保留确切 POSIX 文件名（含首尾空格、字面反斜杠与标点），且 `formatWorkspaceFileAssetTarget` 会为 `kb:` 开头的工作区文件路径添加 `./` 前缀，使文件选择与 `@asset:kb:<libraryId>` 资料库引用保持无歧义隔离。
+`ProjectWorkspaceService` 注册在 `ctx.projectWorkspaces`；提供方负责注册 `projectSessionBindingProjectionDefinition`（首次绑定后不可变折叠）和 `projectMentionsProjectionDefinition`（按规范化令牌累积折叠，并在刷盘回滚时支持 `replace: true` 整表恢复）。`project/session-bound` 与 `project/mentions` 均为读取必需事件，携带完整渲染正文，以确保脱离可变本地文件或计划表记录后仍可确定性回放。共享引用序列化完整保留确切 POSIX 文件名（含首尾空格、字面反斜杠及英文或全角中文标点 `、。！？：`），在正文标点处终止未加引号的标记，且 `formatWorkspaceFileAssetTarget` 会为 `kb:` 开头的工作区文件路径添加 `./` 前缀，使文件选择与 `@asset:kb:<libraryId>` 资料库引用保持无歧义隔离。

@@ -299,6 +299,63 @@ describe('ApiSession Agent lookup and recovery', () => {
       'Agent activation requires a projected Session observation',
     )
   })
+
+  it('coordinates pre-resume waiters before publishing activeResumeOf and cleans up on settle', async () => {
+    const { ctx, agents } = await harness()
+    const meta = header('pre-resume-coordinated')
+    const resumed = unpublishedAgent(ctx, meta)
+    providePersistence(ctx, {
+      list: () => Promise.resolve([meta]),
+      inspect: () => Promise.resolve({ meta, events: [] }),
+    })
+
+    const releaseFirst = Promise.withResolvers<undefined>()
+    const releaseSecond = Promise.withResolvers<undefined>()
+    const releaseResume = Promise.withResolvers<undefined>()
+    const resumeStarted = Promise.withResolvers<undefined>()
+    let waiterRound = 0
+    const offIdle = agents.registerPreResumeWaiter(() => undefined)
+    const offActive = agents.registerPreResumeWaiter((id) => {
+      if (id !== meta.id) return undefined
+      waiterRound++
+      if (waiterRound === 1) return releaseFirst.promise
+      if (waiterRound === 2) return releaseSecond.promise
+      return undefined
+    })
+
+    vi.spyOn(ctx.agents, 'resume').mockImplementation(async () => {
+      resumeStarted.resolve(undefined)
+      await releaseResume.promise
+      return { agent: resumed, dispose: vi.fn() }
+    })
+
+    expect(agents.activeResumeOf(meta.id)).toBeUndefined()
+    const pending = agents.resolveAgent(meta.id)
+    await Promise.resolve()
+    // Pre-resume waiter is still holding the resume, so activeResumeOf is still undefined.
+    expect(agents.activeResumeOf(meta.id)).toBeUndefined()
+    releaseFirst.resolve(undefined)
+    await Promise.resolve()
+    expect(agents.activeResumeOf(meta.id)).toBeUndefined()
+    releaseSecond.resolve(undefined)
+    await resumeStarted.promise
+
+    const active = agents.activeResumeOf(meta.id)
+    expect(active).toBeDefined()
+    let activeSettled = false
+    void active?.then(() => { activeSettled = true })
+    await Promise.resolve()
+    expect(activeSettled).toBe(false)
+
+    releaseResume.resolve(undefined)
+    await expect(pending).resolves.toEqual({ agent: resumed })
+    await active
+    expect(activeSettled).toBe(true)
+    expect(agents.activeResumeOf(meta.id)).toBeUndefined()
+
+    offIdle()
+    offActive()
+  })
 })
 
 describe('ApiSession model selection', () => {

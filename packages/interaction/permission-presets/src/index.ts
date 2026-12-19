@@ -70,6 +70,17 @@ interface StagingTableHandle {
   delete(key: string): Promise<boolean>
 }
 
+interface SessionResumeCoordinatorSeam {
+  registerPreResumeWaiter(waiter: (sessionId: SessionId) => Promise<void> | undefined): () => void
+  activeResumeOf(sessionId: SessionId): Promise<void> | undefined
+}
+
+function isSessionResumeCoordinator(value: unknown): value is SessionResumeCoordinatorSeam {
+  if (typeof value !== 'object' || value === null) return false
+  return typeof (value as Partial<SessionResumeCoordinatorSeam>).registerPreResumeWaiter === 'function'
+    && typeof (value as Partial<SessionResumeCoordinatorSeam>).activeResumeOf === 'function'
+}
+
 interface ScopedGrantDomainHandle {
   readonly revocations: RevocationTableHandle
   readonly grants: GrantsTableHandle
@@ -313,6 +324,7 @@ export class PermissionPresetService extends TypertRemoteService {
   private readonly revokedGrantIds = new Set<string>()
   private readonly stagedGrantIds = new Set<string>()
   private readonly taskGrantLocks = new Map<SessionId, Promise<void>>()
+  private readonly sessionResumeWaiters = new Set<(sessionId: SessionId) => Promise<void> | undefined>()
   private storageState: StorageLifecycleState = { kind: 'unconfigured' }
   private storageGeneration = 0
   private readonly storageFiber: Fiber & PromiseLike<Fiber>
@@ -360,6 +372,21 @@ export class PermissionPresetService extends TypertRemoteService {
     })
 
     this.storageFiber = ctx.inject(['storageDomain'], domainCtx => this.attachStorageDomain(domainCtx))
+
+    // Coordinate cold task-grant writes with SessionController resumes without
+    // introducing a hard package dependency between interaction and api layers.
+    ctx.inject(['sessionController'], (controllerCtx) => {
+      const controller: unknown = controllerCtx.get('sessionController')
+      if (!isSessionResumeCoordinator(controller)) return
+      controllerCtx.effect(
+        () => controller.registerPreResumeWaiter(sessionId => this.pendingTaskGrant(sessionId)),
+        'permissionPresets.preResumeWaiter',
+      )
+      controllerCtx.effect(
+        () => this.registerSessionResumeWaiter(sessionId => controller.activeResumeOf(sessionId)),
+        'permissionPresets.sessionResumeWaiter',
+      )
+    })
 
     // The /permission command: the one write path a web client uses (the
     // popup contribution submits the picked preset as this line). The child
@@ -419,6 +446,45 @@ export class PermissionPresetService extends TypertRemoteService {
   async whenStorageReady(): Promise<void> {
     if (this.ctx.get('storageDomain') !== undefined) {
       await this.storageFiber
+    }
+  }
+
+  /**
+   * Return the active serialization promise for in-flight task-scoped grant or
+   * revocation mutations on `sessionId`, or `undefined` when idle.
+   * @param sessionId - Target task session identifier.
+   * @returns Active serialization promise, or `undefined` when idle.
+   */
+  pendingTaskGrant(sessionId: SessionId): Promise<void> | undefined {
+    return this.taskGrantLocks.get(sessionId)
+  }
+
+  /**
+   * Wait until any in-flight task-scoped grant or revocation queued for
+   * `sessionId` finishes committing or rolling back so callers inspecting or
+   * resuming a cold session observe settled state without contending on its
+   * exclusive persistence write lease.
+   * @param sessionId - Target task session identifier.
+   * @returns Resolves once currently queued task grant mutations settle.
+   */
+  async whenTaskIdle(sessionId: SessionId): Promise<void> {
+    const pending = this.pendingTaskGrant(sessionId)
+    if (pending !== undefined) {
+      await pending
+    }
+  }
+
+  /**
+   * Register an optional waiter invoked before opening a cold session's
+   * persistence write lease so an overlapping session resume finishes
+   * publishing the live session instead of colliding on the write lock.
+   * @param waiter - Returns a promise settling when an in-flight resume for `sessionId` finishes, or `undefined` when idle.
+   * @returns Disposer removing the waiter.
+   */
+  registerSessionResumeWaiter(waiter: (sessionId: SessionId) => Promise<void> | undefined): () => void {
+    this.sessionResumeWaiters.add(waiter)
+    return () => {
+      this.sessionResumeWaiters.delete(waiter)
     }
   }
 
@@ -747,22 +813,38 @@ export class PermissionPresetService extends TypertRemoteService {
     }
 
     if (taskSessionId !== undefined) {
+      if (this.ctx.sessions.get(taskSessionId) === undefined) {
+        await this.awaitSessionResumes(taskSessionId)
+        this.assertStorageGeneration(generation)
+        this.resolveStableWorkspace(request.workspaceId, initialWorkspace.path)
+      }
       const liveNow = this.ctx.sessions.get(taskSessionId)
       if (liveNow !== undefined) {
         assertSessionMatchesWorkspace(liveNow, stableWorkspace.path)
         await this.commitLiveSessionTaskGrant(liveNow, grant, now, domain, generation, stableWorkspace.path)
       } else {
         const registry = this.ctx.get('workspaceRegistry') as NonNullable<Context['workspaceRegistry']>
-        await this.commitColdSessionTaskGrant(
-          taskSessionId,
-          registry,
-          stableWorkspace.id,
-          stableWorkspace.path,
-          grant,
-          now,
-          domain,
-          generation,
-        )
+        try {
+          await this.commitColdSessionTaskGrant(
+            taskSessionId,
+            registry,
+            stableWorkspace.id,
+            stableWorkspace.path,
+            grant,
+            now,
+            domain,
+            generation,
+          )
+        } catch (error: unknown) {
+          // If a concurrent session resume acquired the persistence write lease
+          // and already published the live session, retry atomically on the live session.
+          const resumedLive = error instanceof Error && error.name === 'SessionAlreadyOwnedError'
+            ? this.ctx.sessions.get(taskSessionId)
+            : undefined
+          if (resumedLive === undefined) throw error
+          assertSessionMatchesWorkspace(resumedLive, stableWorkspace.path)
+          await this.commitLiveSessionTaskGrant(resumedLive, grant, now, domain, generation, stableWorkspace.path)
+        }
       }
       return grant
     }
@@ -850,6 +932,17 @@ export class PermissionPresetService extends TypertRemoteService {
       for (const grant of this.loggedSessionGrants(session)) pushIfValid(grant)
     }
     return result
+  }
+
+  private async awaitSessionResumes(sessionId: SessionId): Promise<void> {
+    const pending: Promise<void>[] = []
+    for (const waiter of this.sessionResumeWaiters) {
+      const promise = waiter(sessionId)
+      if (promise !== undefined) pending.push(promise)
+    }
+    if (pending.length > 0) {
+      await Promise.allSettled(pending)
+    }
   }
 
   private async withTaskGrantLock<T>(sessionId: SessionId, work: () => Promise<T>): Promise<T> {

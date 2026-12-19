@@ -9,7 +9,7 @@ English | [中文](2026-12-17-octopus-project-workspace-p0.zh.md)
 
 ## Summary
 
-Adds six required Session events for Octopus P0 Project Workspaces: ordered multi-library Ask Knowledge binding events (`ask-knowledge/binding-appended`, `ask-knowledge/binding-removed`, `ask-knowledge/bindings-reordered`), expiring scoped permission grants (`permission/scoped-grants`), immutable resolved project session bindings (`project/session-bound`), and resolved canonical `@` mentions (`project/mentions`).
+Adds six required Session events for Octopus P0 Project Workspaces: ordered multi-library Ask Knowledge binding events (`ask-knowledge/binding-appended`, `ask-knowledge/binding-removed`, `ask-knowledge/bindings-reordered`), expiring scoped permission grants (`permission/scoped-grants`), immutable resolved project session bindings (`project/session-bound`), and resolved canonical `@` mentions (`project/mentions`, with optional `replace` for rollback restoration).
 
 ## Table of Contents
 
@@ -44,7 +44,7 @@ changes:
     decision: same-version
   - root: "event:project/mentions"
     previous: null
-    after: "8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981"
+    after: "00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88"
     decision: same-version
   - root: "event:project/session-bound"
     previous: null
@@ -55,12 +55,12 @@ changes:
 <a id="compatibility"></a>
 ## Compatibility
 
-Existing Session logs remain valid without migration. Legacy `ask-knowledge/bound` and `ask-knowledge/unbound` replay as whole-list replacement and clear, while `askKnowledgeBinding` deterministically projects the first remaining library. The six new event types are required-on-read (not `ignorable`) because they govern model-visible prompt/mention context, knowledge search order, and sandbox confinement enforcement; older readers that do not know these events fail closed on logs containing them.
+Existing Session logs remain valid without migration. Legacy `ask-knowledge/bound` and `ask-knowledge/unbound` replay as whole-list replacement and clear, while `askKnowledgeBinding` deterministically projects the first remaining library. In `project/mentions`, omitting `replace` preserves incremental merge-by-canonical-token behavior and `replace: true` replaces the projected mention list in full so rollback events restore prior mentions deterministically. The six new event types are required-on-read (not `ignorable`) because they govern model-visible prompt/mention context, knowledge search order, and sandbox confinement enforcement; older readers that do not know these events fail closed on logs containing them.
 
 <a id="verification"></a>
 ## Verification
 
-Verified with focused Vitest suites covering mixed legacy/ordered Ask Knowledge replay (`packages/host/ask-knowledge/tests/seam.spec.ts`, `packages/experimental/desktop-ask-knowledge/tests/multi-library.spec.ts`, `packages/api/session-controller/tests/session-ask-knowledge.host.spec.ts`), scoped expiring grants and OS confinement (`packages/sandbox/sandbox-policy/tests/scoped-grants.spec.ts`, `packages/interaction/permission-presets/tests/scoped-grants.spec.ts`, `packages/experimental/desktop-project-workspace/tests/scoped-permissions-runtime.spec.ts`), and immutable project session bindings and deterministic mention replay (`packages/experimental/project-workspace/tests/seam.spec.ts`, `packages/experimental/desktop-project-workspace/tests/project-workspace.host.spec.ts`).
+Verified with focused Vitest suites covering mixed legacy/ordered Ask Knowledge replay (`packages/host/ask-knowledge/tests/seam.spec.ts`, `packages/experimental/desktop-ask-knowledge/tests/multi-library.spec.ts`, `packages/api/session-controller/tests/session-ask-knowledge.host.spec.ts`), scoped expiring grants and OS confinement (`packages/sandbox/sandbox-policy/tests/scoped-grants.spec.ts`, `packages/interaction/permission-presets/tests/scoped-grants.spec.ts`, `packages/experimental/desktop-project-workspace/tests/scoped-permissions-runtime.spec.ts`), and immutable project session bindings and deterministic mention replay including `replace: true` rollback (`packages/experimental/project-workspace/tests/seam.spec.ts`, `packages/experimental/desktop-project-workspace/tests/project-workspace.host.spec.ts`).
 
 <a id="dev-note"></a>
 ## Dev Note

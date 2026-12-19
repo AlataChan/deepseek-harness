@@ -881,6 +881,8 @@ describe('Desktop Project Space Client UI (zh & en)', { timeout: 25_000 }, () =>
         'kb:lib-collision',
         'kb:  spaced\\doc (1).txt ',
         'price$1.txt',
+        '一、总则.md',
+        '阶段一：调研.md',
       ]
       const { slots } = await mountClientHarness({
         locale,
@@ -951,6 +953,14 @@ describe('Desktop Project Space Client UI (zh & en)', { timeout: 25_000 }, () =>
       fireEvent.click(within(priceBox).getByRole('option'))
       expect(composer.value).toContain('price$1.txt')
       expect(parseProjectMentions(composer.value)[0]?.target).toBe('price$1.txt')
+
+      // 4. Connector tab placeholder shows valid non-secret Ref (`GITHUB_TOKEN`) and Key (`github/pat`) examples in both locales.
+      fireEvent.click(screen.getByRole('tab', { name: copy['rail.tabConnectors'] }))
+      const connectorInput = screen.getByPlaceholderText(copy['rail.connectorIdPlaceholder'])
+      expect(connectorInput.getAttribute('placeholder')).toContain('GITHUB_TOKEN')
+      expect(connectorInput.getAttribute('placeholder')).toContain('github/pat')
+      expect(connectorInput.getAttribute('placeholder')).not.toContain('github-pat')
+      expect(connectorInput.getAttribute('placeholder')).not.toContain('env:GITHUB_TOKEN')
     },
   )
 })

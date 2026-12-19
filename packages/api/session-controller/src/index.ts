@@ -372,6 +372,25 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Register a waiter consulted before a cold resume opens the Session writer.
+   * @param waiter - Callback returning a pending promise for `sessionId` when active, or undefined.
+   * @returns Idempotent disposer that unregisters the waiter.
+   */
+  registerPreResumeWaiter(waiter: (sessionId: SessionId) => Promise<void> | undefined): () => void {
+    return this.agents.registerPreResumeWaiter(waiter)
+  }
+
+  /**
+   * Return the active cold resume promise for `sessionId` once pre-resume
+   * coordination has passed and the Session writer is being acquired.
+   * @param sessionId - Session identity to inspect.
+   * @returns Settling promise for the active cold resume, or undefined when idle.
+   */
+  activeResumeOf(sessionId: SessionId): Promise<void> | undefined {
+    return this.agents.activeResumeOf(sessionId)
+  }
+
+  /**
    * Create one new ordinary Session owned by the caller for compensation,
    * using SessionController's preset composition and model-selection policy.
    * @param sessionId - New Session identity.

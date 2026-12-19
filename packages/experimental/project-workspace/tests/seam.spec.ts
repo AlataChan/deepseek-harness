@@ -114,6 +114,29 @@ describe('project-workspace seam', () => {
     expect(m2).toHaveLength(1)
     expect(m2[0]?.resolvedContent).toBe('Exact body v2')
 
+    const mReplaced = projectMentionsProjectionDefinition.apply(m2, {
+      type: 'project/mentions',
+      data: {
+        workspaceId: wsId,
+        mentions: [{
+          kind: 'asset',
+          canonicalToken: '@asset:README.md',
+          inputToken: '@资产:README.md',
+          targetId: 'README.md',
+          label: 'README.md',
+          resolvedContent: 'Exact body v1',
+        }],
+        replace: true,
+      },
+    } as never)
+    expect(mReplaced).toHaveLength(1)
+    expect(mReplaced[0]?.resolvedContent).toBe('Exact body v1')
+    const mCleared = projectMentionsProjectionDefinition.apply(mReplaced, {
+      type: 'project/mentions',
+      data: { workspaceId: wsId, mentions: [], replace: true },
+    } as never)
+    expect(mCleared).toEqual([])
+
     const renderedPrompt = formatProjectSessionPrompt(first)
     expect(renderedPrompt).toContain('Always cite sources.')
     expect(renderedPrompt).toContain('Check every link.')
@@ -295,5 +318,26 @@ describe('project-workspace seam', () => {
       'kb:lib-1',
       './kb:lib-1',
     ])
+
+    // Full-width Chinese sentence and enumeration punctuation terminates unquoted mentions cleanly
+    // while targets that literally contain those punctuation marks are quoted and round-trip losslessly.
+    expect(parseProjectMentions('请总结 @资产:notes.md。').map(m => m.target)).toEqual(['notes.md'])
+    expect(parseProjectMentions('请检查 @资产:notes.md！').map(m => m.target)).toEqual(['notes.md'])
+    expect(parseProjectMentions('这是什么 @资产:notes.md？').map(m => m.target)).toEqual(['notes.md'])
+    expect(parseProjectMentions('对比 @资产:a.md、@资产:b.md').map(m => m.target)).toEqual(['a.md', 'b.md'])
+    expect(parseProjectMentions('参考 @资产:notes.md：重点看第一段').map(m => m.target)).toEqual(['notes.md'])
+    expect(parseProjectMentions('对比 @资产:kb:lib-1、@资产:./kb:overview.txt、@待办:card-1。').map(m => m.target))
+      .toEqual(['kb:lib-1', './kb:overview.txt', 'card-1'])
+
+    for (const zhPunctName of ['一、总则.md', '阶段一：调研.md', '注意！疑问？句号。.md']) {
+      for (const locale of ['en-US', 'zh-CN'] as const) {
+        const localized = formatLocalizedMentionToken('asset', zhPunctName, locale)
+        const canonical = canonicalizeMentionToken('asset', zhPunctName)
+        expect(localized).toContain('"')
+        expect(parseProjectMentions(`请查看${localized}、并核对${canonical}！`).map(m => m.target)).toEqual([zhPunctName])
+      }
+    }
+    expect(formatLocalizedMentionToken('todo', '阶段一：调研', 'zh-CN')).toBe('@待办:"阶段一：调研"')
+    expect(parseProjectMentions('确认@待办:"阶段一：调研"！')[0]?.target).toBe('阶段一：调研')
   })
 })

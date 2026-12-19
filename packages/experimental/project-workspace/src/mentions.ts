@@ -81,7 +81,7 @@ export const KNOWLEDGE_LIBRARY_ASSET_PREFIX = 'kb:'
 /** Prefix distinguishing explicit workspace-relative file mentions from `kb:<libraryId>` libraries. */
 export const WORKSPACE_FILE_ASSET_PREFIX = './'
 
-const NEEDS_MENTION_QUOTES_RE = /[\s"“”\\,，;；(（)）[\]【】]/
+const NEEDS_MENTION_QUOTES_RE = /[\s"“”\\,，;；、。！？：(（)）[\]【】]/
 
 /**
  * Return the unambiguous `@asset` target string for one workspace-relative file
@@ -162,7 +162,7 @@ export function formatLocalizedMentionToken(
 const MENTION_PATTERN = new RegExp(
   '(^|[\\s,，;；:：、。！？(（[【]|[\\u4e00-\\u9fff])'
   + '@([A-Za-z\\u4e00-\\u9fff]+)[:：]'
-  + '(?:"((?:[^"\\\\]|\\\\.)*)"|“((?:[^”\\\\]|\\\\.)*)”|([^\\s,，;；)）\\]】]+))',
+  + '(?:"((?:[^"\\\\]|\\\\.)*)"|“((?:[^”\\\\]|\\\\.)*)”|([^\\s,，;；、。！？：)）\\]】]+))',
   'g',
 )
 

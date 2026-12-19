@@ -1939,5 +1939,156 @@ describe('PermissionPresetService expiring scoped grants', () => {
     }
     await ctxReload.permissionPresets.revokeScopedPermission('grant-detach-during-revoke')
     expect(ctxReload.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+
+    // 7. Overlapping cold grant vs write-lease contention (`SessionAlreadyOwnedError`) & `whenTaskIdle`:
+    //    - If session remains cold while another writer holds the lease -> clean rejection with zero staged/committed state.
+    //    - If concurrent resume publishes the live session just as open('write') throws SessionAlreadyOwnedError,
+    //      retry onto the live session cleanly.
+    const leaseHome = tempDir('pp-lease-home-')
+    const leaseWs = tempDir('pp-lease-ws-')
+    const leaseId1 = SessionId('lease-held-cold')
+    const leaseId2 = SessionId('lease-raced-live')
+    const leaseWsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+      [wsId('ws-lease'), { id: wsId('ws-lease'), path: leaseWs, sessionIds: [leaseId1, leaseId2] }],
+    ])
+    const leaseCtx = await bootSqlitePresetContext(leaseHome, leaseWs, leaseWsMap, now)
+    for (const sid of [leaseId1, leaseId2]) {
+      const prep = leaseCtx.sessions.prepare(sid, { meta: { cwd: leaseWs } })
+      const h = await leaseCtx.sessionPersistence.create(prep.header)
+      await h.flush()
+      await h.close()
+    }
+
+    // whenTaskIdle resolves immediately when no mutation is queued and waits while a cold grant is in-flight.
+    await leaseCtx.permissionPresets.whenTaskIdle(leaseId1)
+    let releaseSlowOpen: (() => void) | undefined
+    let openEntered: (() => void) | undefined
+    const openEnteredPromise = new Promise<void>((resolve) => { openEntered = resolve })
+    const origLeaseOpen = leaseCtx.sessionPersistence.open.bind(leaseCtx.sessionPersistence)
+    let slowOnce = true
+    leaseCtx.sessionPersistence.open = async (sid, access, opts) => {
+      if (sid === leaseId1 && access === 'write' && slowOnce) {
+        slowOnce = false
+        openEntered?.()
+        await new Promise<void>((resolve) => { releaseSlowOpen = resolve })
+      }
+      return origLeaseOpen(sid, access, opts)
+    }
+    const inFlightGrant = leaseCtx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-lease'),
+      sessionId: leaseId1,
+      ttlMs: 60_000,
+    })
+    await openEnteredPromise
+    let idleResolved = false
+    const idleWaiter = leaseCtx.permissionPresets.whenTaskIdle(leaseId1).then(() => { idleResolved = true })
+    await Promise.resolve()
+    expect(idleResolved).toBe(false)
+    releaseSlowOpen?.()
+    const slowGrant = await inFlightGrant
+    await idleWaiter
+    expect(idleResolved).toBe(true)
+    leaseCtx.sessionPersistence.open = origLeaseOpen
+
+    // External writer holds write lease on cold session -> rejects SessionAlreadyOwnedError with zero staged/new grants!
+    const heldHandle = await leaseCtx.sessionPersistence.open(leaseId1, 'write')
+    await expect(leaseCtx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-lease'),
+      sessionId: leaseId1,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/already owned/)
+    expect(leaseCtx.permissionPresets.listScopedPermissions({ sessionId: leaseId1 }).map(g => g.grantId))
+      .toEqual([slowGrant.grantId])
+    await heldHandle.close()
+
+    // Concurrent resume acquires write lease and publishes session right when
+    // open('write') rejects SessionAlreadyOwnedError -> commits on live session.
+    const lease2Writer = await leaseCtx.sessionPersistence.open(leaseId2, 'write')
+    let live2: ReturnType<typeof leaseCtx.sessions.create> | undefined
+    leaseCtx.sessionPersistence.open = async (sid, access, opts) => {
+      if (sid === leaseId2 && access === 'write') {
+        live2 = leaseCtx.sessions.create(leaseId2, { meta: { cwd: leaseWs } })
+      }
+      return origLeaseOpen(sid, access, opts)
+    }
+    const racedResumeGrant = await leaseCtx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-lease'),
+      sessionId: leaseId2,
+      ttlMs: 60_000,
+    })
+    leaseCtx.sessionPersistence.open = origLeaseOpen
+    expect(live2).toBeDefined()
+    expect(leaseCtx.sandboxPolicy.activeScopedGrants(live2!).map(g => g.grantId)).toEqual([racedResumeGrant.grantId])
+    await lease2Writer.close()
+
+    // 8. registerSessionResumeWaiter, pendingTaskGrant, and optional sessionController coordination wiring.
+    expect(leaseCtx.permissionPresets.pendingTaskGrant(leaseId1)).toBeUndefined()
+    // Non-coordinator or partial sessionController services are ignored safely.
+    const badCtrlFiber = await leaseCtx.plugin((c) => {
+      c.provide('sessionController', null as never)
+    })
+    await badCtrlFiber.dispose()
+    const partialCtrlFiber = await leaseCtx.plugin((c) => {
+      c.provide('sessionController', { registerPreResumeWaiter: () => () => {} } as never)
+    })
+    await partialCtrlFiber.dispose()
+
+    let registeredPreResume: ((sid: SessionId) => Promise<void> | undefined) | undefined
+    let preResumeDisposed = false
+    let releaseSimulatedResume: (() => void) | undefined
+    let simulatedResumePromise: Promise<void> | undefined
+    const coordCtrlFiber = await leaseCtx.plugin((c) => {
+      c.provide('sessionController', {
+        registerPreResumeWaiter(waiter: (sid: SessionId) => Promise<void> | undefined) {
+          registeredPreResume = waiter
+          return () => { preResumeDisposed = true }
+        },
+        activeResumeOf(sid: SessionId) {
+          return sid === leaseId1 ? simulatedResumePromise : undefined
+        },
+      } as never)
+    })
+    expect(registeredPreResume).toBeTypeOf('function')
+    expect(registeredPreResume?.(leaseId1)).toBeUndefined()
+
+    // While simulated resume is active, a cold task grant waits for activeResumeOf before opening the writer.
+    simulatedResumePromise = new Promise<void>((resolve) => { releaseSimulatedResume = resolve })
+    let openCalledDuringResume = false
+    leaseCtx.sessionPersistence.open = async (sid, access, opts) => {
+      if (sid === leaseId1 && access === 'write') openCalledDuringResume = true
+      return origLeaseOpen(sid, access, opts)
+    }
+    const offIdleResumeWaiter = leaseCtx.permissionPresets.registerSessionResumeWaiter(() => undefined)
+    const waitedGrant = leaseCtx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-lease'),
+      sessionId: leaseId1,
+      ttlMs: 60_000,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(leaseCtx.permissionPresets.pendingTaskGrant(leaseId1)).toBeDefined()
+    expect(registeredPreResume?.(leaseId1)).toBeDefined()
+    expect(openCalledDuringResume).toBe(false)
+    simulatedResumePromise = undefined
+    releaseSimulatedResume?.()
+    const afterResumeGrant = await waitedGrant
+    expect(openCalledDuringResume).toBe(true)
+    expect(afterResumeGrant.capabilities).toEqual(['command'])
+    leaseCtx.sessionPersistence.open = origLeaseOpen
+    offIdleResumeWaiter()
+    await coordCtrlFiber.dispose()
+    expect(preResumeDisposed).toBe(true)
   })
 })

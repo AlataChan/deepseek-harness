@@ -61,7 +61,7 @@ The [format references](persistence-changes/historical-formats/README.md) cover 
 | `event:permission/preset` | event | `5c45bf4c544a7211dcd8ba6ba7e5f1bc39b49e7a9df9d5cbdc8e87c22771b37b` | [`{ type: "permission/preset" }`](#persistence-type-sha256-5c45bf4c544a7211dcd8ba6ba7e5f1bc39b49e7a9df9d5cbdc8e87c22771b37b) |
 | `event:permission/scoped-grants` | event | `93ff0252a1baea93a1f8c7f40aa63e29c6cb1e1dc6e7cda9e6a3211547a3f2e2` | [`{ type: "permission/scoped-grants" }`](#persistence-type-sha256-93ff0252a1baea93a1f8c7f40aa63e29c6cb1e1dc6e7cda9e6a3211547a3f2e2) |
 | `event:plan/mode` | event | `a7cf43ce7c2a4c038feed1885cd7a00d5c6ee2d90a7e0d56b46f78a3e1ca327f` | [`{ type: "plan/mode" }`](#persistence-type-sha256-a7cf43ce7c2a4c038feed1885cd7a00d5c6ee2d90a7e0d56b46f78a3e1ca327f) |
-| `event:project/mentions` | event | `8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981` | [`{ type: "project/mentions" }`](#persistence-type-sha256-8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981) |
+| `event:project/mentions` | event | `00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88` | [`{ type: "project/mentions" }`](#persistence-type-sha256-00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88) |
 | `event:project/session-bound` | event | `d493da6876c77b602320f53daf55b7059e49fe14e66019c1f1d8ff33972eda1b` | [`{ type: "project/session-bound" }`](#persistence-type-sha256-d493da6876c77b602320f53daf55b7059e49fe14e66019c1f1d8ff33972eda1b) |
 | `event:request/context` | event | `37cbc9cf06d494cfe5c67f078af1605eacb8e4c2c853e9e26455b73de0ee7ccf` | [`{ type: "request/context" }`](#persistence-type-sha256-37cbc9cf06d494cfe5c67f078af1605eacb8e4c2c853e9e26455b73de0ee7ccf) |
 | `event:request/header` | event | `4208123b50df5006b181481ab45fcf1cde807b88d3fd4d340090bc2e202fac41` | [`{ type: "request/header" }`](#persistence-type-sha256-4208123b50df5006b181481ab45fcf1cde807b88d3fd4d340090bc2e202fac41) |
@@ -881,7 +881,7 @@ Source: [`packages/core/agent/src/types.ts:144`](../packages/core/agent/src/type
 'permission/preset': { preset: string }
 ```
 
-Source: [`packages/interaction/permission-presets/src/index.ts:162`](../packages/interaction/permission-presets/src/index.ts)
+Source: [`packages/interaction/permission-presets/src/index.ts:173`](../packages/interaction/permission-presets/src/index.ts)
 
 <a id="permissionscoped-grants--log-only"></a>
 
@@ -933,7 +933,7 @@ Source: [`packages/plan/plan-mode/src/index.ts:52`](../packages/plan/plan-mode/s
 'project/mentions': ProjectMentionsEventData
 ```
 
-Source: [`packages/experimental/project-workspace/src/types.ts:255`](../packages/experimental/project-workspace/src/types.ts)
+Source: [`packages/experimental/project-workspace/src/types.ts:257`](../packages/experimental/project-workspace/src/types.ts)
 
 <a id="projectsession-bound--log-only"></a>
 
@@ -949,7 +949,7 @@ Source: [`packages/experimental/project-workspace/src/types.ts:255`](../packages
 'project/session-bound': ProjectSessionBinding
 ```
 
-Source: [`packages/experimental/project-workspace/src/types.ts:249`](../packages/experimental/project-workspace/src/types.ts)
+Source: [`packages/experimental/project-workspace/src/types.ts:251`](../packages/experimental/project-workspace/src/types.ts)
 
 ### `request/*`
 
@@ -5246,7 +5246,7 @@ One of:
 - `"skill"`
 - `"todo"`
 
-<a id="persistence-type-sha256-b192c75b2e18457dbd3b97dccc14b0802f6a8e4102b010be47214a7924fcd3a5"></a>
+<a id="persistence-type-sha256-10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5"></a>
 
 <a id="persistence-type-packagesexperimentalproject-workspacesrctypestsprojectmentionseventdata"></a>
 
@@ -5254,7 +5254,7 @@ One of:
 
 ### `ProjectMentionsEventData`
 
-SHA-256: `b192c75b2e18457dbd3b97dccc14b0802f6a8e4102b010be47214a7924fcd3a5`
+SHA-256: `10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5`
 
 Sources: [`packages/experimental/project-workspace/src/types.ts:201`](../packages/experimental/project-workspace/src/types.ts)
 
@@ -5262,6 +5262,7 @@ Sources: [`packages/experimental/project-workspace/src/types.ts:201`](../package
 |---|---|---|
 | `mentions` | required | [`ResolvedProjectMention[]`](#persistence-type-sha256-f9e9bd9f9b2830b22c7e73cdff723ee8249bee567d7af0d6bde207cd44222217) |
 | `messageId` | optional | `string` |
+| `replace` | optional | `boolean` |
 | `workspaceId` | required | `string` |
 
 <a id="persistence-type-sha256-1b1cdfc1f2ef44a3838578e7b9a7f5f4937f7f3d69c834dfed075717e42f6bc4"></a>
@@ -9044,7 +9045,7 @@ Sources: [`packages/interaction/user-approval/src/index.ts:40`](../packages/inte
 
 SHA-256: `8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad`
 
-Sources: [`packages/interaction/permission-presets/src/index.ts:162`](../packages/interaction/permission-presets/src/index.ts)
+Sources: [`packages/interaction/permission-presets/src/index.ts:173`](../packages/interaction/permission-presets/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9948,17 +9949,17 @@ SHA-256: `a7cf43ce7c2a4c038feed1885cd7a00d5c6ee2d90a7e0d56b46f78a3e1ca327f`
 | `time` | required | `number` |
 | `type` | required | `"plan/mode"` |
 
-<a id="persistence-type-sha256-8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981"></a>
+<a id="persistence-type-sha256-00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88"></a>
 
 <a id="persistence-type-eventprojectmentions"></a>
 
 ### `{ type: "project/mentions" }`
 
-SHA-256: `8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981`
+SHA-256: `00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88`
 
 | Property | Presence | Type |
 |---|---|---|
-| `data` | required | [`ProjectMentionsEventData`](#persistence-type-sha256-b192c75b2e18457dbd3b97dccc14b0802f6a8e4102b010be47214a7924fcd3a5) |
+| `data` | required | [`ProjectMentionsEventData`](#persistence-type-sha256-10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5) |
 | `ignorable` | optional | `true` |
 | `seq` | required | `number` |
 | `time` | required | `number` |

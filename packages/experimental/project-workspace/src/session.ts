@@ -125,6 +125,7 @@ export const projectMentionsProjectionDefinition = {
     event: SessionEvent,
   ): ResolvedProjectMention[] => {
     if (event.type !== 'project/mentions') return state
+    if (event.data.replace === true) return [...event.data.mentions]
     const next = [...state]
     for (const incoming of event.data.mentions) {
       const idx = next.findIndex(item => item.canonicalToken === incoming.canonicalToken)

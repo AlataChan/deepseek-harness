@@ -138,6 +138,8 @@ export async function inspectApiSession(
 /** Owns every operation that may create, resume, or configure a Web Agent. */
 export class ApiSessionAgentController {
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
+  private readonly activeResumes = new Map<SessionId, Promise<void>>()
+  private readonly preResumeWaiters = new Set<(sessionId: SessionId) => Promise<void> | undefined>()
   private readonly creations = new Map<SessionId, Promise<Agent>>()
   private readonly selections = new WeakMap<Agent, InstalledSelection>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
@@ -417,17 +419,66 @@ export class ApiSessionAgentController {
       : { agent }
   }
 
+  /**
+   * Register a waiter consulted before a cold resume acquires the Session writer.
+   * Waiters must resolve once their cold write completes so resume observes the committed log.
+   * @param waiter - Callback returning a pending promise for `sessionId` when active, or undefined.
+   * @returns Idempotent disposer that unregisters the waiter.
+   */
+  registerPreResumeWaiter(waiter: (sessionId: SessionId) => Promise<void> | undefined): () => void {
+    this.preResumeWaiters.add(waiter)
+    return () => {
+      this.preResumeWaiters.delete(waiter)
+    }
+  }
+
+  /**
+   * Return the in-flight cold resume promise for `sessionId` once pre-resume
+   * waiters have settled and the Session writer is being acquired.
+   * @param sessionId - Target Session identity.
+   * @returns Settling promise for the active cold resume, or undefined when idle.
+   */
+  activeResumeOf(sessionId: SessionId): Promise<void> | undefined {
+    return this.activeResumes.get(sessionId)
+  }
+
+  private collectPreResumeWaiters(sessionId: SessionId): Promise<void>[] {
+    const pending: Promise<void>[] = []
+    for (const waiter of this.preResumeWaiters) {
+      const work = waiter(sessionId)
+      if (work !== undefined) pending.push(work)
+    }
+    return pending
+  }
+
   private async resume(sessionId: SessionId, supplied?: SessionObservation): Promise<Agent> {
-    if (supplied !== undefined) return this.resumeObserved(sessionId, supplied)
+    // Collect synchronously before the first await so an idle resume publishes
+    // activeResumes in the same turn and prevents mutual wait cycles.
+    let pending = this.collectPreResumeWaiters(sessionId)
+    while (pending.length > 0) {
+      await Promise.allSettled(pending)
+      pending = this.collectPreResumeWaiters(sessionId)
+    }
+    let releaseActive!: () => void
+    const activeMarker = new Promise<void>((resolve) => {
+      releaseActive = resolve
+    })
+    this.activeResumes.set(sessionId, activeMarker)
     try {
-      using observation = await this.ctx.sessionQuery.observeSession(sessionId)
-      return await this.resumeObserved(sessionId, observation)
-    } catch (error: unknown) {
-      if (error instanceof SessionQueryError
-        && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
-        throw new ApiSessionNotFound(`session "${sessionId}" not found`)
+      if (supplied !== undefined) return await this.resumeObserved(sessionId, supplied)
+      try {
+        using observation = await this.ctx.sessionQuery.observeSession(sessionId)
+        return await this.resumeObserved(sessionId, observation)
+      } catch (error: unknown) {
+        if (error instanceof SessionQueryError
+          && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+          throw new ApiSessionNotFound(`session "${sessionId}" not found`)
+        }
+        throw error
       }
-      throw error
+    } finally {
+      releaseActive()
+      this.activeResumes.delete(sessionId)
     }
   }
 

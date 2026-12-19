@@ -42,6 +42,8 @@ The Session object reserves local submission identities privately through `sessi
 
 Prompt request ids are reserved before Agent resolution and attachment admission. Concurrent retries share one admission result; failed attempts can retry. An accepted user message remains in its inbox or log when a duplicate receipt arrives.
 
+Cold Session activation exposes `registerPreResumeWaiter` and `activeResumeOf` so peer Host services writing to cold Session logs (such as scoped permission grant commits) serialize cleanly with concurrent `resolveAgent` resumes without `SessionAlreadyOwnedError` write-lease contention.
+
 <a id="session-media-references"></a>
 
 ## Session media references

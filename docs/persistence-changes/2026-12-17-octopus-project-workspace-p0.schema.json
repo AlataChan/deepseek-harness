@@ -477,7 +477,7 @@
       "kind": "event",
       "event": "project/mentions",
       "surface": false,
-      "digest": "8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981",
+      "digest": "00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88",
       "schema": {
         "root": 0,
         "nodes": [
@@ -523,6 +523,11 @@
               {
                 "name": "messageId",
                 "type": 4,
+                "optional": true
+              },
+              {
+                "name": "replace",
+                "type": 5,
                 "optional": true
               },
               {

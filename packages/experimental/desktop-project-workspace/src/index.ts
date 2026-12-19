@@ -274,6 +274,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private readonly maxMentionAssetBytes: number
   private clock: () => number = Date.now
   private bindingProjection: ProjectionHandle<ProjectSessionBinding | null> | undefined
+  private mentionsProjection: ProjectionHandle<ResolvedProjectMention[]> | undefined
   private readonly composerOwnedSessions = new Set<SessionId>()
   private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
 
@@ -318,9 +319,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       this.ctx.sessionProjections.register(projectMentionsProjectionDefinition),
     ])
     this.bindingProjection = bindingHandle
+    this.mentionsProjection = mentionsHandle
 
     this.ctx.effect(() => async () => {
       this.bindingProjection = undefined
+      this.mentionsProjection = undefined
       await mentionsHandle.dispose()
       await bindingHandle.dispose()
     }, 'desktop-project-workspace.projections')
@@ -598,6 +601,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         if (controller === undefined) {
           throw new ProjectWorkspaceError('INVALID_INPUT', `session "${request.sessionId}" is not live`)
         }
+        await this.ctx.get('permissionPresets')?.whenTaskIdle(request.sessionId)
         let inspected: Awaited<ReturnType<typeof controller.inspect>>
         try {
           inspected = await controller.inspect(request.sessionId)
@@ -673,18 +677,57 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         existingBinding = this.bindingOf(existing) ?? existingBinding
       }
 
+      // Verify persistence health and flush any pending rollback events before
+      // appending or dispatching a follow-up turn.
+      await this.ctx.sessions.flush(existing)
+
+      const priorMentions = resolvedMentions.length > 0
+        ? [...(this.mentionsProjection as ProjectionHandle<ResolvedProjectMention[]>).stateOf(existing)]
+        : []
+
       let binding: ProjectSessionBinding
+      let newlyBound = false
+      let boundLeases: readonly AskKnowledgeAttachLease[] = []
       if (existingBinding !== null) {
         binding = existingBinding
       } else {
         binding = await this.buildImmutableSessionBinding(meta, bundle, effectivePrivate)
-        const leases = await this.attachOrderedLibraries(existing.id, binding.knowledgeLibraries)
+        boundLeases = await this.attachOrderedLibraries(existing.id, binding.knowledgeLibraries)
         try {
           existing.append('project/session-bound', binding)
         } catch (error: unknown) {
-          await rollbackKnowledgeLeases(leases)
+          await rollbackKnowledgeLeases(boundLeases)
           throw error
         }
+        newlyBound = true
+      }
+
+      if (resolvedMentions.length > 0) {
+        existing.append('project/mentions', {
+          workspaceId: meta.workspaceId,
+          mentions: resolvedMentions,
+        })
+      }
+
+      if (newlyBound || resolvedMentions.length > 0) {
+        try {
+          await this.ctx.sessions.flush(existing)
+        } catch (flushError: unknown) {
+          if (resolvedMentions.length > 0) {
+            existing.append('project/mentions', {
+              workspaceId: meta.workspaceId,
+              mentions: priorMentions,
+              replace: true,
+            })
+          }
+          if (newlyBound) {
+            await rollbackKnowledgeLeases(boundLeases)
+          }
+          throw flushError
+        }
+      }
+
+      if (newlyBound) {
         const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
         this.store.recordProjectSession(meta, {
           sessionId: existing.id,
@@ -693,13 +736,6 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           isPrivate: effectivePrivate,
           bundleRevision: bundle.revision,
           createdAt: binding.boundAt,
-        })
-      }
-
-      if (resolvedMentions.length > 0) {
-        existing.append('project/mentions', {
-          workspaceId: meta.workspaceId,
-          mentions: resolvedMentions,
         })
       }
 
@@ -745,11 +781,22 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const session = created.session
       const liveAgent = created.agent
 
-      await workspace.attachSession(sessionId)
-      attachedToWorkspace = true
-
       session.append('project/session-bound', binding)
       knowledgeLeases = await this.attachOrderedLibraries(sessionId, binding.knowledgeLibraries)
+
+      if (resolvedMentions.length > 0) {
+        session.append('project/mentions', {
+          workspaceId: meta.workspaceId,
+          mentions: resolvedMentions,
+        })
+      }
+
+      // Durably materialize and flush session log events BEFORE publishing
+      // workspace attachment, SQLite project_sessions rows, or model dispatch.
+      await this.ctx.sessions.flush(session)
+
+      await workspace.attachSession(sessionId)
+      attachedToWorkspace = true
 
       const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
       this.store.recordProjectSession(meta, {
@@ -760,13 +807,6 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         bundleRevision: bundle.revision,
         createdAt: binding.boundAt,
       })
-
-      if (resolvedMentions.length > 0) {
-        session.append('project/mentions', {
-          workspaceId: meta.workspaceId,
-          mentions: resolvedMentions,
-        })
-      }
 
       let dispatched = false
       if (prompt.length > 0 && liveAgent !== undefined) {
@@ -1064,14 +1104,22 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         boundAt,
       }
       session.append('project/session-bound', binding)
-      this.store.recordProjectSession(meta, {
-        sessionId: session.id,
-        workspaceId: meta.workspaceId,
-        title: sessionTitle,
-        isPrivate: true,
-        bundleRevision: bundle.revision,
-        createdAt: boundAt,
+      const flushTask = (async () => {
+        await this.ctx.sessions.flush(session)
+        this.store.recordProjectSession(meta, {
+          sessionId: session.id,
+          workspaceId: meta.workspaceId,
+          title: sessionTitle,
+          isPrivate: true,
+          bundleRevision: bundle.revision,
+          createdAt: boundAt,
+        })
+      })().catch((error: unknown) => {
+        this.ctx.logger.warn(`desktop-project-workspace: auto-bind flush failed for session ${session.id}: ${String(error)}`)
+      }).finally(() => {
+        this.pendingAutoBinds.delete(session.id)
       })
+      this.pendingAutoBinds.set(session.id, { workspaceId: workspace.id, task: flushTask })
       return
     }
 
@@ -1079,7 +1127,13 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const binding = await this.buildImmutableSessionBinding(meta, bundle, true)
       if (bindingHandle.stateOf(session) !== null) return
       session.append('project/session-bound', binding)
-      await this.attachOrderedLibraries(session.id, binding.knowledgeLibraries)
+      const leases = await this.attachOrderedLibraries(session.id, binding.knowledgeLibraries)
+      try {
+        await this.ctx.sessions.flush(session)
+      } catch (flushError: unknown) {
+        await rollbackKnowledgeLeases(leases)
+        throw flushError
+      }
       this.store.recordProjectSession(meta, {
         sessionId: session.id,
         workspaceId: meta.workspaceId,

@@ -20,8 +20,11 @@ import SessionStore, { SessionId, type SessionEvent } from '@deepseek-ai/dsh-ses
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPromptService from '@deepseek-ai/dsh-system-prompt'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
+import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import SandboxBashExecutor from '@deepseek-ai/dsh-bash-sandbox'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
@@ -31,6 +34,7 @@ import { SandboxProvider, SandboxUnavailableError } from '@deepseek-ai/dsh-sandb
 import LocalSandboxProvider from '@deepseek-ai/dsh-sandbox-local'
 import SandboxPolicyService, { type ScopedPermissionGrant } from '@deepseek-ai/dsh-sandbox-policy'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import * as ShellEnvService from '@deepseek-ai/dsh-shell-env'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
@@ -42,6 +46,7 @@ import TerminalSessionService from '@deepseek-ai/dsh-terminal'
 import * as TerminalBash from '@deepseek-ai/dsh-terminal-bash'
 import * as ToolBash from '@deepseek-ai/dsh-tool-bash'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
@@ -1403,6 +1408,115 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
       expect(await readFile(outPath, 'utf8')).toBe('cold-ok')
     } finally {
       await reopened.dispose()
+    }
+  })
+
+  it('coordinates overlapping cold task grants with real SessionController resume and submitComposer in both orders', async () => {
+    const wsA = join(tempRoot, 'coord-real-a')
+    const wsB = join(tempRoot, 'coord-real-b')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+
+    async function bootWithController(dshHome: string) {
+      const booted = await bootRuntime({
+        wsA,
+        wsB,
+        dshHome,
+        script: Array.from({ length: 10 }, () => () => textResponse('Ack.')),
+      })
+      const { ctx } = booted
+      await ctx.plugin(Loader)
+      await ctx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock' })
+      await ctx.plugin(AgentPresetRegistry, { default: 'standard' })
+      await ctx.agentPresets.register({ id: 'standard', name: 'Standard', plugins: [] })
+      await ctx.plugin(TypertRegistry)
+      class LocalQuery extends SessionQueryEngine {
+        override searchSessions(): Promise<never> { return Promise.reject(new Error('unused')) }
+        override searchEvents(): Promise<never> { return Promise.reject(new Error('unused')) }
+      }
+      new LocalQuery(ctx)
+      ctx.provide('attachments', {
+        admitPromptContent: async (content: unknown) => content,
+        imageLimits: {
+          maxImageBytes: 1_048_576,
+          maxImagesPerMessage: 4,
+          maxMessageImageBytes: 4_194_304,
+          maxImagePixels: 4_000_000,
+          maxImageDimension: 4096,
+          mediaTypes: ['image/png'],
+        },
+      } as never)
+      ctx.provide('fileUploads', {
+        registerAgentResolver: () => () => {},
+        resolve: () => undefined,
+        bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
+        retirePrompt: () => {},
+      } as never)
+      await ctx.plugin(SessionController, { nativeOpen: false })
+      await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
+      return booted
+    }
+
+    for (const order of ['cold-resume', 'resume-cold', 'cold-send', 'send-cold'] as const) {
+      const home = join(tempRoot, `coord-home-${order}`)
+      const first = await bootWithController(home)
+      const created = await first.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: first.regA.id,
+        prompt: 'Seed session',
+      })
+      const firstAgent = first.ctx.agents.get(created.sessionId)
+      if (firstAgent && firstAgent.status !== 'idle') {
+        await new Promise<void>((resolve) => {
+          const stop = first.ctx.on('agent/status', ({ agent: a, status }) => {
+            if (a.id === firstAgent.id && status === 'idle') { stop(); resolve() }
+          })
+        })
+      }
+      const workspaceId = first.regA.id
+      const sessionId = created.sessionId
+      await first.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(first.ctx), 1)
+
+      const second = await bootWithController(home)
+      const runGrant = () => second.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId,
+        sessionId,
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        ttlMs: 300_000,
+      })
+      const runOther = () => (order.includes('resume')
+        ? second.ctx.sessionController.resolveAgent(sessionId)
+        : second.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId,
+          sessionId,
+          prompt: `Overlap ${order}`,
+        }))
+
+      const [firstRes, secondRes] = order.startsWith('cold-')
+        ? await Promise.all([runGrant(), runOther()])
+        : await Promise.all([runOther(), runGrant()])
+
+      const grant = (order.startsWith('cold-') ? firstRes : secondRes) as { grantId: string }
+      const other = order.startsWith('cold-') ? secondRes : firstRes
+      expect('error' in (other as Record<string, unknown>)).toBe(false)
+
+      const live = second.ctx.agents.get(sessionId)
+      expect(live).toBeDefined()
+      if (live && live.status !== 'idle') {
+        await new Promise<void>((resolve) => {
+          const stop = second.ctx.on('agent/status', ({ agent: a, status }) => {
+            if (a.id === live.id && status === 'idle') { stop(); resolve() }
+          })
+        })
+      }
+      expect(second.ctx.sandboxPolicy.activeScopedGrants(live!.session).map(g => g.grantId))
+        .toContain(grant.grantId)
+      expect(second.ctx.sandboxPolicy.resolve({ session: live!.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+      await second.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(second.ctx), 1)
     }
   })
 })

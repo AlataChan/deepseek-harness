@@ -244,4 +244,19 @@ describe('SessionController facade', () => {
     await disposal
     await expect(waiting).resolves.toMatchObject({ done: true })
   })
+
+  it('forwards registerPreResumeWaiter and activeResumeOf to its agent controller', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const sessionId = SessionId('controller-resume-hooks')
+    const controller = createSessionTestController(ctx, defaults)
+    const release = Promise.withResolvers<undefined>()
+    const off = controller.registerPreResumeWaiter(id => (id === sessionId ? release.promise : undefined))
+    expect(controller.activeResumeOf(sessionId)).toBeUndefined()
+    off()
+    release.resolve(undefined)
+    await ctx.fiber.dispose()
+  })
 })

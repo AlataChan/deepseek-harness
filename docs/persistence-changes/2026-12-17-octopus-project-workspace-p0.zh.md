@@ -9,7 +9,7 @@ kind: persistence-change
 
 ## 概述
 
-为 Octopus P0 项目工作区新增六个必需的 Session 事件：有序多知识库绑定事件（`ask-knowledge/binding-appended`、`ask-knowledge/binding-removed`、`ask-knowledge/bindings-reordered`）、定时权限授权事件（`permission/scoped-grants`）、不可变的已解析项目会话绑定（`project/session-bound`）以及规范化的 `@` 引用解析事件（`project/mentions`）。
+为 Octopus P0 项目工作区新增六个必需的 Session 事件：有序多知识库绑定事件（`ask-knowledge/binding-appended`、`ask-knowledge/binding-removed`、`ask-knowledge/bindings-reordered`）、定时权限授权事件（`permission/scoped-grants`）、不可变的已解析项目会话绑定（`project/session-bound`）以及规范化的 `@` 引用解析事件（`project/mentions`，支持用于回滚恢复的可选 `replace` 字段）。
 
 ## 目录
 
@@ -44,7 +44,7 @@ changes:
     decision: same-version
   - root: "event:project/mentions"
     previous: null
-    after: "8fdc0e6d646179a6f8489ccaa18df42a9d6c68e7f609aeba5a8f4c8fcf68e981"
+    after: "00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88"
     decision: same-version
   - root: "event:project/session-bound"
     previous: null
@@ -55,12 +55,12 @@ changes:
 <a id="compatibility"></a>
 ## 兼容性
 
-既有 Session 日志无需迁移即可继续读取。旧事件 `ask-knowledge/bound` 与 `ask-knowledge/unbound` 分别按整表替换与清空语义回放，旧投影 `askKnowledgeBinding` 确定性地投影首个剩余知识库。新增的六类事件均影响模型可见输入、知识检索顺序或沙箱隔离执行，因此默认为读取必需事件（不设 `ignorable`），不认识这些事件的旧版读取器会按安全闭合原则拒绝包含新事件的日志。
+既有 Session 日志无需迁移即可继续读取。旧事件 `ask-knowledge/bound` 与 `ask-knowledge/unbound` 分别按整表替换与清空语义回放，旧投影 `askKnowledgeBinding` 确定性地投影首个剩余知识库。在 `project/mentions` 中，省略 `replace` 时保持按规范标记增量合并的语义，设置 `replace: true` 时整表替换投影中的引用列表，从而让回滚事件确定性地恢复既有引用。新增的六类事件均影响模型可见输入、知识检索顺序或沙箱隔离执行，因此默认为读取必需事件（不设 `ignorable`），不认识这些事件的旧版读取器会按安全闭合原则拒绝包含新事件的日志。
 
 <a id="verification"></a>
 ## 验证
 
-已通过针对性 Vitest 测试验证：旧版与多库混合历史回放（`packages/host/ask-knowledge/tests/seam.spec.ts`、`packages/experimental/desktop-ask-knowledge/tests/multi-library.spec.ts`、`packages/api/session-controller/tests/session-ask-knowledge.host.spec.ts`）、定时作用域授权与真实操作系统沙箱执行（`packages/sandbox/sandbox-policy/tests/scoped-grants.spec.ts`、`packages/interaction/permission-presets/tests/scoped-grants.spec.ts`、`packages/experimental/desktop-project-workspace/tests/scoped-permissions-runtime.spec.ts`），以及不可变项目绑定与确定性 `@` 引用回放（`packages/experimental/project-workspace/tests/seam.spec.ts`、`packages/experimental/desktop-project-workspace/tests/project-workspace.host.spec.ts`）。
+已通过针对性 Vitest 测试验证：旧版与多库混合历史回放（`packages/host/ask-knowledge/tests/seam.spec.ts`、`packages/experimental/desktop-ask-knowledge/tests/multi-library.spec.ts`、`packages/api/session-controller/tests/session-ask-knowledge.host.spec.ts`）、定时作用域授权与真实操作系统沙箱执行（`packages/sandbox/sandbox-policy/tests/scoped-grants.spec.ts`、`packages/interaction/permission-presets/tests/scoped-grants.spec.ts`、`packages/experimental/desktop-project-workspace/tests/scoped-permissions-runtime.spec.ts`），以及不可变项目绑定与确定性 `@` 引用回放含 `replace: true` 回滚（`packages/experimental/project-workspace/tests/seam.spec.ts`、`packages/experimental/desktop-project-workspace/tests/project-workspace.host.spec.ts`）。
 
 <a id="dev-note"></a>
 ## 开发备注

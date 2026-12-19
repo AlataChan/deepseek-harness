@@ -202,6 +202,8 @@ export interface ProjectMentionsEventData {
   readonly workspaceId: WorkspaceId
   readonly messageId?: string
   readonly mentions: readonly ResolvedProjectMention[]
+  /** When `true`, replaces the folded mention list rather than merging (used to roll back an uncommitted follow-up flush failure). */
+  readonly replace?: boolean
 }
 
 /** Result of exporting or reconciling `PROJECT_PLAN.md`. */
