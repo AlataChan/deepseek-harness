@@ -15,6 +15,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
@@ -22,6 +23,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
 import SessionController, { type SessionRequestId } from '@deepseek-ai/dsh-api-session-controller'
+import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import DesktopAskKnowledge from '@deepseek-ai/dsh-experimental-desktop-ask-knowledge'
 import {
   ProjectWorkspaceError,
@@ -35,12 +37,15 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import * as SessionLogDeepseek from '@deepseek-ai/dsh-session-log-deepseek'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageSqlite from '@deepseek-ai/dsh-storage-sqlite'
+import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
+import { startInProcessRun } from '@deepseek-ai/dsh-subagent-in-process-driver'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import WorkspaceRegistry, { WorkspaceId } from '@deepseek-ai/dsh-workspace'
@@ -1988,7 +1993,7 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     expect(captured).toHaveLength(preCalls)
     expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'local-owner' })).toEqual([])
 
-    // 7. Auto-bind flush failures (both simple bundle and async-metadata bundle) never insert orphaned project_sessions!
+    // 7. Auto-bind flush failures (simple and async-metadata bundles) fail closed, roll back, and leave zero rows!
     const folder3 = join(tempRoot, 'autobind-flush-ws3')
     await mkdir(folder3, { recursive: true })
     const ws3 = await ctx.workspaceRegistry.create(folder3, 'AutoBind Simple WS3')
@@ -1996,8 +2001,11 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       if (s.id === SessionId('ab-simple-fail')) return Promise.reject(new Error('autobind simple flush fail'))
       return undefined
     })
-    await ctx.agentLoop.create(SessionId('ab-simple-fail'), { provider: 'mock', model: 'mock' }, { cwd: folder3 })
+    await expect(
+      ctx.agentLoop.create(SessionId('ab-simple-fail'), { provider: 'mock', model: 'mock' }, { cwd: folder3 }),
+    ).rejects.toThrow(/autobind simple flush fail/)
     offSimpleFail()
+    expect(ctx.agents.get(SessionId('ab-simple-fail'))).toBeUndefined()
     expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws3.id, audience: 'local-owner' })).toEqual([])
 
     await ctx.desktopProjectWorkspace.updateBundle({
@@ -2009,8 +2017,11 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       if (s.id === SessionId('ab-async-fail')) return Promise.reject(new Error('autobind async flush fail'))
       return undefined
     })
-    await ctx.agentLoop.create(SessionId('ab-async-fail'), { provider: 'mock', model: 'mock' }, { cwd: folder3 })
+    await expect(
+      ctx.agentLoop.create(SessionId('ab-async-fail'), { provider: 'mock', model: 'mock' }, { cwd: folder3 }),
+    ).rejects.toThrow(/autobind async flush fail/)
     offAsyncFail()
+    expect(ctx.agents.get(SessionId('ab-async-fail'))).toBeUndefined()
     expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws3.id, audience: 'local-owner' })).toEqual([])
   })
 
@@ -2819,5 +2830,706 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     })
     expect(ws2Followup.dispatched).toBe(true)
     await waitAgentIdle(boot4.ctx, ws2NewId)
+  })
+
+  it('converges ordinary auto-bind with deleted libraries and unwritable storage, lazy-bind failures, isolated spawned subagent KB inheritance, and live/cold user forks', async () => {
+    // 1. Deleted Ask Knowledge library in bundle: ordinary session creation omits the missing library cleanly,
+    // keeps legitimate libraries in exact order on both project/session-bound and askKnowledgeBindings, and succeeds.
+    {
+      const home = join(tempRoot, 'm4-deleted-kb-home')
+      const folder = join(tempRoot, 'm4-deleted-kb-folder')
+      await mkdir(folder, { recursive: true })
+      const reqs: GenerateOptions[] = []
+      const boot = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: reqs,
+        mountAskKnowledge: true,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const lib1 = await boot.ctx.askKnowledge.createLibrary({ displayName: 'Healthy Lib 1' })
+      const lib2 = await boot.ctx.askKnowledge.createLibrary({ displayName: 'Deleted Lib 2' })
+      const lib3 = await boot.ctx.askKnowledge.createLibrary({ displayName: 'Concurrent Vanish 3' })
+      const ws = await boot.ctx.workspaceRegistry.create(folder, 'Deleted KB WS')
+      await boot.ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'ORDINARY_KB_RULE',
+        knowledgeLibraryIds: [lib1.id, lib2.id, lib3.id],
+      })
+      await boot.ctx.askKnowledge.removeLibrary({ libraryId: lib2.id })
+
+      // Simulate lib3 vanishing AFTER listLibraries (between buildImmutableSessionBinding and attachOrderedLibraries).
+      const origAttach = boot.ctx.askKnowledge.attach.bind(boot.ctx.askKnowledge)
+      let vanishLib3Once = true
+      boot.ctx.askKnowledge.attach = async (args) => {
+        if (vanishLib3Once && args.libraryId === lib3.id) {
+          vanishLib3Once = false
+          const missingErr = Object.assign(new Error('vanished concurrently'), { code: 'library-missing' })
+          throw missingErr
+        }
+        return origAttach(args)
+      }
+
+      const ord = await boot.ctx.sessionController.create({ workspaceId: ws.id })
+      boot.ctx.askKnowledge.attach = origAttach
+      const ordSess = boot.ctx.sessions.get(ord.sessionId)!
+      const snap = boot.ctx.sessionProjections.snapshot(ordSess, ['projectSessionBinding', 'askKnowledgeBindings']).values
+      expect(snap.projectSessionBinding?.knowledgeLibraries).toEqual([
+        { libraryId: lib1.id, displayName: 'Healthy Lib 1' },
+      ])
+      expect(snap.askKnowledgeBindings).toEqual([
+        { libraryId: lib1.id, displayName: 'Healthy Lib 1' },
+      ])
+      const ov = await boot.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ov.sessions.some(s => s.sessionId === ord.sessionId)).toBe(true)
+
+      // Unwritable sessions directory during ordinary sessionController.create fails closed with zero leaked sessions.
+      const offFailCreate = boot.ctx.on('session/flush', () => Promise.reject(new Error('SYNTH_CREATE_DISK_FAIL')))
+      const sessionsBefore = boot.ctx.sessions.list().map(s => s.id)
+      await expect(boot.ctx.sessionController.create({ workspaceId: ws.id })).rejects.toThrow(/SYNTH_CREATE_DISK_FAIL/)
+      offFailCreate()
+      expect(boot.ctx.sessions.list().map(s => s.id)).toEqual(sessionsBefore)
+
+      await boot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot.ctx), 1)
+    }
+
+    // 2. Lazy-bind failure convergence: rejected flush leaves project/session-bound unpublished so unrelated prompts
+    // never see uncommitted instructions, and retrying after heal attaches libraries and records project_sessions.
+    {
+      const home = join(tempRoot, 'm4-lazy-bind-home')
+      const folder = join(tempRoot, 'm4-lazy-bind-folder')
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'doc.md'), 'LAZY_BIND_DOC_777', 'utf8')
+      const reqs: GenerateOptions[] = []
+      const boot = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: reqs,
+        mountAskKnowledge: true,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const lib = await boot.ctx.askKnowledge.createLibrary({ displayName: 'Lazy Recovery Lib' })
+      const pre = await boot.ctx.sessionController.create({ cwd: folder })
+      await boot.ctx.sessions.flush(boot.ctx.sessions.get(pre.sessionId)!)
+      const ws = await boot.ctx.workspaceRegistry.create(folder, 'Lazy Recovery WS')
+      await ws.attachSession(pre.sessionId)
+      await boot.ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'LAZY_UNCOMMITTED_RULE_777',
+        knowledgeLibraryIds: [lib.id],
+      })
+
+      let lazyFlush = 0
+      const offLazyFail = boot.ctx.on('session/flush', (s) => {
+        if (s.id === pre.sessionId && ++lazyFlush === 2) {
+          return Promise.reject(new Error('LAZY_FLUSH_REJECTED'))
+        }
+        return undefined
+      })
+      await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: pre.sessionId,
+        prompt: 'Lazy bind fail @asset:doc.md',
+      })).rejects.toThrow(/LAZY_FLUSH_REJECTED/)
+      offLazyFail()
+
+      // Unrelated Conversation prompt MUST NOT see uncommitted instructions or doc mention!
+      await boot.ctx.sessionController.prompt({
+        sessionId: pre.sessionId,
+        requestId: 'lazy-unrelated',
+        content: [{ type: 'text', text: 'Ordinary follow-up after failed lazy bind' }],
+      }, new AbortController().signal)
+      await waitAgentIdle(boot.ctx, pre.sessionId)
+      expect(reqs).toHaveLength(1)
+      expect(JSON.stringify(reqs[0])).not.toContain('LAZY_UNCOMMITTED_RULE_777')
+      expect(JSON.stringify(reqs[0])).not.toContain('LAZY_BIND_DOC_777')
+
+      // Retrying submitComposer after heal binds cleanly, attaches library, and records project_sessions!
+      const retried = await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: pre.sessionId,
+        prompt: 'Retry lazy bind after heal',
+      })
+      expect(retried.dispatched).toBe(true)
+      await waitAgentIdle(boot.ctx, pre.sessionId)
+      const snap = boot.ctx.sessionProjections.snapshot(
+        boot.ctx.sessions.get(pre.sessionId)!,
+        ['projectSessionBinding', 'askKnowledgeBindings'],
+      ).values
+      expect(snap.projectSessionBinding?.knowledgeLibraries).toEqual([
+        { libraryId: lib.id, displayName: 'Lazy Recovery Lib' },
+      ])
+      expect(snap.askKnowledgeBindings).toEqual([
+        { libraryId: lib.id, displayName: 'Lazy Recovery Lib' },
+      ])
+      const ov = await boot.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ov.sessions.some(s => s.sessionId === pre.sessionId)).toBe(true)
+
+      await boot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot.ctx), 1)
+    }
+
+    // 3. True spawned in-process subagent inherits ordered Ask Knowledge libraries into its own isolated session,
+    // succeeds with ask_knowledge_retrieve, keeps parent/child bindings isolated, and strips libraries when unmounted.
+    {
+      const home = join(tempRoot, 'm4-spawn-kb-home')
+      const folder = join(tempRoot, 'm4-spawn-kb-folder')
+      await mkdir(folder, { recursive: true })
+      const reqs: GenerateOptions[] = []
+      const boot = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: reqs,
+        mountAskKnowledge: true,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const libA = await boot.ctx.askKnowledge.createLibrary({ displayName: 'Spawn KB Alpha' })
+      const libB = await boot.ctx.askKnowledge.createLibrary({ displayName: 'Spawn KB Beta' })
+      const ws = await boot.ctx.workspaceRegistry.create(folder, 'Spawn KB WS')
+      await boot.ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'SPAWN_KB_POLICY',
+        knowledgeLibraryIds: [libA.id, libB.id],
+      })
+      const parentRes = await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Seed parent session',
+      })
+      await waitAgentIdle(boot.ctx, parentRes.sessionId)
+      const parentAgent = boot.ctx.agents.get(parentRes.sessionId)!
+      reqs.length = 0
+
+      const childRun = await startInProcessRun({
+        label: 'kb-child-worker',
+        prompt: [{ type: 'text', text: 'Check inherited libraries' }],
+        parent: parentAgent,
+        signal: new AbortController().signal,
+        descriptor: snapshotSubagentDescriptor({ mode: 'one-shot', provider: 'spawn', label: 'kb-child-worker' }),
+      }, {})
+      const childAgent = childRun.localAgent as Agent
+      await childRun.result
+
+      // Child prompt advertises both libraries AND child's own askKnowledgeBindings has both in order.
+      expect(JSON.stringify(reqs[0])).toContain('Spawn KB Alpha')
+      expect(JSON.stringify(reqs[0])).toContain('Spawn KB Beta')
+      const childSnap = boot.ctx.sessionProjections.snapshot(
+        childAgent.session,
+        ['projectSessionBinding', 'askKnowledgeBindings'],
+      ).values
+      expect(childSnap.askKnowledgeBindings).toEqual([
+        { libraryId: libA.id, displayName: 'Spawn KB Alpha' },
+        { libraryId: libB.id, displayName: 'Spawn KB Beta' },
+      ])
+      expect(childSnap.projectSessionBinding?.knowledgeLibraries).toEqual([
+        { libraryId: libA.id, displayName: 'Spawn KB Alpha' },
+        { libraryId: libB.id, displayName: 'Spawn KB Beta' },
+      ])
+
+      // Mutating child's Ask Knowledge bindings MUST NOT mutate the parent's bindings!
+      await boot.ctx.askKnowledge.detach({ sessionId: childAgent.session.id, libraryId: libB.id })
+      expect(boot.ctx.sessionProjections.snapshot(childAgent.session, ['askKnowledgeBindings']).values.askKnowledgeBindings)
+        .toEqual([{ libraryId: libA.id, displayName: 'Spawn KB Alpha' }])
+      expect(boot.ctx.sessionProjections.snapshot(parentAgent.session, ['askKnowledgeBindings']).values.askKnowledgeBindings)
+        .toEqual([
+          { libraryId: libA.id, displayName: 'Spawn KB Alpha' },
+          { libraryId: libB.id, displayName: 'Spawn KB Beta' },
+        ])
+
+      // Delegated child is never added to workspace.sessionIds or project_sessions, and composer rejects it!
+      expect(boot.ctx.workspaceRegistry.get(ws.id)!.sessionIds).not.toContain(childAgent.session.id)
+      const ov = await boot.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ov.sessions.some(s => s.sessionId === childAgent.session.id)).toBe(false)
+      await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: childAgent.session.id,
+        prompt: 'Must reject delegated child',
+      })).rejects.toThrow(/subagent/)
+
+      // Child appendDurable failure rolls back inherited child leases cleanly.
+      const origAppendDurable = boot.ctx.sessions.appendDurable.bind(boot.ctx.sessions)
+      let failChildDurableOnce = true
+      boot.ctx.sessions.appendDurable = async (session, entries) => {
+        if (failChildDurableOnce && session.header.origin === 'subagent') {
+          failChildDurableOnce = false
+          throw new Error('CHILD_DURABLE_FAIL')
+        }
+        return origAppendDurable(session, entries)
+      }
+      await expect(startInProcessRun({
+        label: 'kb-child-fail',
+        prompt: [{ type: 'text', text: 'Should fail cleanly' }],
+        parent: parentAgent,
+        signal: new AbortController().signal,
+        descriptor: snapshotSubagentDescriptor({ mode: 'one-shot', provider: 'spawn', label: 'kb-child-fail' }),
+      }, {})).rejects.toThrow(/CHILD_DURABLE_FAIL/)
+      boot.ctx.sessions.appendDurable = origAppendDurable
+
+      // Ordinary session auto-bind rolls back attached Ask Knowledge leases when appendDurable fails.
+      let failOrdinaryDurableOnce = true
+      boot.ctx.sessions.appendDurable = async (session, entries) => {
+        if (failOrdinaryDurableOnce && session.header.parentSession === undefined) {
+          failOrdinaryDurableOnce = false
+          throw new Error('ORDINARY_DURABLE_FAIL')
+        }
+        return origAppendDurable(session, entries)
+      }
+      await expect(boot.ctx.sessionController.create({ cwd: folder })).rejects.toThrow(/ORDINARY_DURABLE_FAIL/)
+      boot.ctx.sessions.appendDurable = origAppendDurable
+
+      await childRun.dispose()
+      await boot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot.ctx), 1)
+
+      // When Ask Knowledge is unmounted, unseeded spawned child strips knowledgeLibraries so prompt never lies.
+      const noAkHome = join(tempRoot, 'm4-spawn-no-ak-home')
+      const noAkFolder = join(tempRoot, 'm4-spawn-no-ak-folder')
+      await mkdir(noAkFolder, { recursive: true })
+      const noAkBoot = await bootHost({
+        dshHome: noAkHome,
+        workspaceRoot: noAkFolder,
+        mountAskKnowledge: false,
+        mountSessionController: true,
+      })
+      const noAkWs = await noAkBoot.ctx.workspaceRegistry.create(noAkFolder, 'No AK WS')
+      await noAkBoot.ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: noAkWs.id,
+        expectedRevision: 0,
+        knowledgeLibraryIds: ['phantom-lib'],
+      })
+      const noAkParent = await noAkBoot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: noAkWs.id,
+        prompt: 'Seed no-AK parent',
+      })
+      await waitAgentIdle(noAkBoot.ctx, noAkParent.sessionId)
+      const noAkOrdinary = await noAkBoot.ctx.sessionController.create({ cwd: noAkFolder })
+      expect(
+        noAkBoot.ctx.sessionProjections.snapshot(
+          noAkBoot.ctx.sessions.get(noAkOrdinary.sessionId)!,
+          ['projectSessionBinding'],
+        ).values.projectSessionBinding?.workspaceId,
+      ).toBe(noAkWs.id)
+      const noAkRun = await startInProcessRun({
+        label: 'no-ak-child',
+        prompt: [{ type: 'text', text: 'No AK child' }],
+        parent: noAkBoot.ctx.agents.get(noAkParent.sessionId)!,
+        signal: new AbortController().signal,
+        descriptor: snapshotSubagentDescriptor({ mode: 'one-shot', provider: 'spawn', label: 'no-ak-child' }),
+      }, {})
+      const noAkChild = noAkRun.localAgent as Agent
+      await noAkRun.result
+      const noAkBinding = noAkBoot.ctx.sessionProjections.snapshot(
+        noAkChild.session,
+        ['projectSessionBinding'],
+      ).values.projectSessionBinding
+      expect(noAkBinding?.knowledgeLibraries).toEqual([])
+      await noAkRun.dispose()
+      await noAkBoot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(noAkBoot.ctx), 1)
+    }
+
+    // 4. Ordinary user forks (`sessionController.fork`) work in live & cold submitComposer and live & cold task grants,
+    // appear in Project Space overview, and do not reattach to a replacement workspace after removal.
+    {
+      const home = join(tempRoot, 'm4-user-fork-home')
+      const folder = join(tempRoot, 'm4-user-fork-folder')
+      await mkdir(folder, { recursive: true })
+      const boot1Reqs: GenerateOptions[] = []
+      const boot1 = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: boot1Reqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const ws = await boot1.ctx.workspaceRegistry.create(folder, 'User Fork WS')
+      await boot1.ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'FORK_RULE_42',
+      })
+      const parent = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Parent turn 1',
+      })
+      await waitAgentIdle(boot1.ctx, parent.sessionId)
+
+      const forked = await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      const ov1 = await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ov1.sessions.some(s => s.sessionId === forked.sessionId)).toBe(true)
+
+      // Live composer and live task grant accept the user-forked session!
+      const liveForkRes = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: forked.sessionId,
+        prompt: 'Live follow-up on user fork',
+      })
+      expect(liveForkRes.dispatched).toBe(true)
+      await waitAgentIdle(boot1.ctx, forked.sessionId)
+      const liveGrant = await boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId: ws.id,
+        sessionId: forked.sessionId,
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        ttlMs: 300_000,
+      })
+      expect(liveGrant.sessionId).toBe(forked.sessionId)
+      await boot1.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+      // Cold reboot: cold task grant AND cold composer submit both succeed on the user-forked session!
+      const boot2 = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const coldGrant = await boot2.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId: ws.id,
+        sessionId: forked.sessionId,
+        mode: 'workspace-write',
+        capabilities: ['command'],
+        ttlMs: 300_000,
+      })
+      expect(coldGrant.sessionId).toBe(forked.sessionId)
+      const coldForkRes = await boot2.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: forked.sessionId,
+        prompt: 'Cold follow-up on user fork',
+      })
+      expect(coldForkRes.dispatched).toBe(true)
+      await waitAgentIdle(boot2.ctx, forked.sessionId)
+      expect(boot2.ctx.sandboxPolicy.resolve({
+        session: boot2.ctx.sessions.get(forked.sessionId)!,
+        capability: 'command',
+      }).mode).toBe('workspace-write')
+
+      // Removing the workspace and re-adding the directory does NOT record a fork of the old session in the new workspace!
+      await boot2.ctx.workspaceRegistry.delete(ws.id)
+      const wsReplacement = await boot2.ctx.workspaceRegistry.create(folder, 'Replacement Fork WS')
+      const forkOfRemoved = await boot2.ctx.sessionController.fork({ sessionId: forked.sessionId })
+      expect((await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: wsReplacement.id })).sessions)
+        .toEqual([])
+      expect(wsReplacement.sessionIds).not.toContain(forkOfRemoved.sessionId)
+      await boot2.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot2.ctx), 1)
+    }
+  })
+
+  const findWorkspaceSqlitePath = async (home: string): Promise<string> => {
+    const dir = join(home, 'project-workspaces')
+    const files = (await readdir(dir)).filter(name => name.endsWith('.sqlite'))
+    expect(files).toHaveLength(1)
+    return join(dir, files[0]!)
+  }
+
+  it('prevents SQLite contention and write failures from exposing rejected binding/mentions on lazy, fresh, and ordinary creation while never holding a write lock across awaits', async () => {
+    // 1. Real SQLite BEGIN IMMEDIATE contention on lazy first binding, fresh creation, and ordinary create.
+    for (const kind of ['lazy-contention', 'fresh-contention'] as const) {
+      const home = join(tempRoot, `sqlite-${kind}-home`)
+      const folder = join(tempRoot, `sqlite-${kind}-folder`)
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'notes.md'), 'ONLY_APPROVED_MATERIAL_SQLITE', 'utf8')
+      const llmReqs: GenerateOptions[] = []
+      const { ctx } = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: llmReqs,
+        mountAskKnowledge: true,
+        mountSessionController: true,
+      })
+      const lazy = kind === 'lazy-contention'
+      const pre = lazy ? await ctx.sessionController.create({ cwd: folder }) : undefined
+      if (pre !== undefined) await ctx.sessions.flush(ctx.sessions.get(pre.sessionId)!)
+      const ws = await ctx.workspaceRegistry.create(folder, `SQLite ${kind}`)
+      if (pre !== undefined) await ws.attachSession(pre.sessionId)
+      const lib = await ctx.askKnowledge.createLibrary({ displayName: 'Contention Lib' })
+      await ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'PROJECT_RULE_SQLITE',
+        knowledgeLibraryIds: [lib.id],
+      })
+      const sqlitePath = await findWorkspaceSqlitePath(home)
+      const externalDb = new DatabaseSync(sqlitePath)
+      externalDb.exec('BEGIN IMMEDIATE')
+      try {
+        await expect(ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          ...pre !== undefined ? { sessionId: pre.sessionId } : {},
+          prompt: 'Please use @asset:notes.md',
+        })).rejects.toThrow(/database is locked/)
+      } finally {
+        externalDb.exec('ROLLBACK')
+        externalDb.close()
+      }
+
+      // Zero model calls, zero project listing, and for fresh creation zero persisted orphan session.
+      expect(llmReqs).toHaveLength(0)
+      const savedIds = (await ctx.sessionPersistence.list()).map(item => item.header.id)
+      const overview = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(overview.sessions).toEqual([])
+      if (!lazy) {
+        expect(savedIds).toEqual([])
+        // Retry after contention clears succeeds cleanly and lists the session.
+        const freshRetry = await ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          prompt: 'Fresh retry after lock release @asset:notes.md',
+        })
+        expect(freshRetry.dispatched).toBe(true)
+        await waitAgentIdle(ctx, freshRetry.sessionId)
+        expect((await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })).sessions.some(
+          s => s.sessionId === freshRetry.sessionId,
+        )).toBe(true)
+      } else {
+        const sid = pre!.sessionId
+        const inspected = await ctx.sessionController.inspect(sid)
+        expect(JSON.stringify(inspected.events)).not.toContain('PROJECT_RULE_SQLITE')
+        expect(JSON.stringify(inspected.events)).not.toContain('ONLY_APPROVED_MATERIAL_SQLITE')
+        expect(ctx.sessionProjections.snapshot(ctx.sessions.get(sid)!, ['askKnowledgeBindings']).values.askKnowledgeBindings)
+          .toEqual([])
+
+        // Later ordinary prompt sees ZERO rejected instructions or mentions in model requests or dsh_session_log!
+        await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
+        await ctx.plugin(SessionLogDeepseek, { enabled: true })
+        const ord = await ctx.sessionController.prompt({
+          sessionId: sid,
+          requestId: 'sqlite-ord-1' as SessionRequestId,
+          mode: 'queue',
+          content: [{ type: 'text', text: 'Ordinary follow-up after SQLite lock' }],
+        }, new AbortController().signal)
+        expect(ord.accepted).toBe(true)
+        await waitAgentIdle(ctx, sid)
+        expect(JSON.stringify(llmReqs)).not.toContain('PROJECT_RULE_SQLITE')
+        expect(JSON.stringify(llmReqs)).not.toContain('ONLY_APPROVED_MATERIAL_SQLITE')
+        const wire = await ctx.deepseekLlmApiExtensions.prepare({
+          sessionId: sid,
+          signal: new AbortController().signal,
+          body: { messages: [{ role: 'user', content: 'continue' }] },
+        })
+        expect(JSON.stringify(wire.fields.dsh_session_log?.events ?? [])).not.toContain('PROJECT_RULE_SQLITE')
+        expect(JSON.stringify(wire.fields.dsh_session_log?.events ?? [])).not.toContain('ONLY_APPROVED_MATERIAL_SQLITE')
+
+        // Lazy retry after contention clears binds, lists, and dispatches cleanly!
+        const retried = await ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: sid,
+          prompt: 'Retry after lock release',
+        })
+        expect(retried.dispatched).toBe(true)
+        await waitAgentIdle(ctx, sid)
+        expect((await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })).sessions.some(
+          s => s.sessionId === sid,
+        )).toBe(true)
+      }
+
+      await ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(ctx), 1)
+    }
+  })
+
+  it('handles ordinary creation contention, read-only DB failure, non-blocking appendDurable, and compensating rollback', async () => {
+    // 1. Equivalent DB write failure (read-only .sqlite file opened after restart) fails closed with zero JSONL leak, then retries cleanly.
+    const roHome = join(tempRoot, 'sqlite-readonly-home')
+    const roFolder = join(tempRoot, 'sqlite-readonly-folder')
+    await mkdir(roFolder, { recursive: true })
+    await writeFile(join(roFolder, 'notes.md'), 'READONLY_ASSET_99', 'utf8')
+    const roBoot1 = await bootHost({ dshHome: roHome, workspaceRoot: roFolder, mountSessionController: true })
+    const roPre = await roBoot1.ctx.sessionController.create({ cwd: roFolder })
+    await roBoot1.ctx.sessions.flush(roBoot1.ctx.sessions.get(roPre.sessionId)!)
+    const roWs = await roBoot1.ctx.workspaceRegistry.create(roFolder, 'Readonly SQLite WS')
+    await roWs.attachSession(roPre.sessionId)
+    await roBoot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: roWs.id,
+      expectedRevision: 0,
+      instructions: 'READONLY_RULE_99',
+    })
+    const roSqlitePath = await findWorkspaceSqlitePath(roHome)
+    await roBoot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(roBoot1.ctx), 1)
+
+    const roProjectsDir = join(roHome, 'project-workspaces')
+    const roFiles = await readdir(roProjectsDir)
+    for (const name of roFiles) {
+      await chmod(join(roProjectsDir, name), 0o444)
+    }
+    await chmod(roProjectsDir, 0o555)
+    const roBoot2 = await bootHost({ dshHome: roHome, workspaceRoot: roFolder, mountSessionController: true })
+    try {
+      await expect(roBoot2.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: roWs.id,
+        sessionId: roPre.sessionId,
+        prompt: 'Read-only DB @asset:notes.md',
+      })).rejects.toThrow(/readonly|read-only|attempt to write|unable to open/i)
+      expect(JSON.stringify((await roBoot2.ctx.sessionController.inspect(roPre.sessionId)).events))
+        .not.toContain('READONLY_RULE_99')
+      expect(JSON.stringify((await roBoot2.ctx.sessionController.inspect(roPre.sessionId)).events))
+        .not.toContain('READONLY_ASSET_99')
+    } finally {
+      await chmod(roProjectsDir, 0o755)
+      for (const name of roFiles) {
+        await chmod(join(roProjectsDir, name), 0o644)
+      }
+      await roBoot2.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(roBoot2.ctx), 1)
+    }
+    const roBoot3 = await bootHost({ dshHome: roHome, workspaceRoot: roFolder, mountSessionController: true })
+    const roRetry = await roBoot3.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: roWs.id,
+      sessionId: roPre.sessionId,
+      prompt: 'Retry after DB writable @asset:notes.md',
+    })
+    expect(roRetry.dispatched).toBe(true)
+    await waitAgentIdle(roBoot3.ctx, roPre.sessionId)
+    expect((await roBoot3.ctx.desktopProjectWorkspace.getOverview({ workspaceId: roWs.id })).sessions.some(
+      s => s.sessionId === roPre.sessionId,
+    )).toBe(true)
+    expect(roSqlitePath).toContain('.sqlite')
+    await roBoot3.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(roBoot3.ctx), 1)
+
+    // 2. Non-blocking appendDurable (zero SQLite lock across await), hidden uncommitted rows,
+    // ordinary create contention, compensating SQLite rollback, and archive mid-appendDurable.
+    const home = join(tempRoot, 'sqlite-nonblocking-home')
+    const folder = join(tempRoot, 'sqlite-nonblocking-folder')
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'notes.md'), 'NONBLOCKING_ASSET_88', 'utf8')
+    const { ctx } = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountAskKnowledge: true,
+      mountSessionController: true,
+    })
+    const pre = await ctx.sessionController.create({ cwd: folder })
+    await ctx.sessions.flush(ctx.sessions.get(pre.sessionId)!)
+    const ws = await ctx.workspaceRegistry.create(folder, 'Nonblocking SQLite WS')
+    await ws.attachSession(pre.sessionId)
+    const lib = await ctx.askKnowledge.createLibrary({ displayName: 'Nonblocking Lib' })
+    await ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'NONBLOCKING_RULE_88',
+      knowledgeLibraryIds: [lib.id],
+    })
+    const sqlitePath = await findWorkspaceSqlitePath(home)
+
+    // 2a. Ordinary sessionController.create({ cwd }) under SQLite contention fails closed and rolls back attachment + KB.
+    const beforeWsMembers = [...ws.sessionIds]
+    const lockDb2 = new DatabaseSync(sqlitePath)
+    lockDb2.exec('BEGIN IMMEDIATE')
+    try {
+      await expect(ctx.sessionController.create({ cwd: folder })).rejects.toThrow(/database is locked/)
+    } finally {
+      lockDb2.exec('ROLLBACK')
+      lockDb2.close()
+    }
+    expect(ws.sessionIds).toEqual(beforeWsMembers)
+
+    // 2b. Pause appendDurable mid-flight on lazy binding: prove ZERO SQLite write lock is held
+    // across awaited work AND uncommitted session/activity stay hidden until appendDurable resolves.
+    const origAppendDurable = ctx.sessions.appendDurable.bind(ctx.sessions)
+    let enteredAppend!: () => void
+    const appendEntered = new Promise<void>((resolve) => { enteredAppend = resolve })
+    let releaseAppend!: () => void
+    const appendGate = new Promise<void>((resolve) => { releaseAppend = resolve })
+    let holdOnce = true
+    ctx.sessions.appendDurable = async (session, entries) => {
+      if (holdOnce && session.id === pre.sessionId) {
+        holdOnce = false
+        enteredAppend()
+        await appendGate
+      }
+      return origAppendDurable(session, entries)
+    }
+    const inFlightLazy = ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: pre.sessionId,
+      prompt: 'Paused during appendDurable @asset:notes.md',
+    })
+    await appendEntered
+
+    // Independent SQLite connection acquires BEGIN IMMEDIATE immediately (zero lock held across await!),
+    // and concurrent createPlanCard commits cleanly while appendDurable is paused!
+    const probeDb = new DatabaseSync(sqlitePath)
+    probeDb.exec('BEGIN IMMEDIATE')
+    probeDb.exec('ROLLBACK')
+    probeDb.close()
+    const cardWhilePaused = await ctx.desktopProjectWorkspace.createPlanCard({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      title: 'Concurrent Card During Append',
+    })
+    expect(cardWhilePaused.card.title).toBe('Concurrent Card During Append')
+
+    // Uncommitted session and its paired session_created activity remain hidden while paused!
+    const ovPaused = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(ovPaused.sessions.some(s => s.sessionId === pre.sessionId)).toBe(false)
+    expect(ovPaused.activity.some(a => a.entityId === pre.sessionId)).toBe(false)
+    expect((await ctx.projectWorkspaces.listActivity({ workspaceId: ws.id })).some(a => a.entityId === pre.sessionId)).toBe(false)
+
+    releaseAppend()
+    ctx.sessions.appendDurable = origAppendDurable
+    const finishedLazy = await inFlightLazy
+    expect(finishedLazy.dispatched).toBe(true)
+    await waitAgentIdle(ctx, pre.sessionId)
+    const ovDone = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(ovDone.sessions.some(s => s.sessionId === pre.sessionId)).toBe(true)
+    expect(ovDone.activity.some(a => a.entityId === pre.sessionId)).toBe(true)
+
+    // 2c. Downstream appendDurable failure after SQLite recordProjectSession rolls back project_sessions + activity,
+    // and when secondary rollback also hits a SQLite lock, the primary appendDurable error still propagates cleanly.
+    const pre2 = await ctx.sessionController.create({ cwd: folder })
+    await ctx.sessions.flush(ctx.sessions.get(pre2.sessionId)!)
+    ctx.sessions.appendDurable = async () => {
+      throw new Error('DOWNSTREAM_APPEND_BOOM')
+    }
+    await expect(ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'Fresh fails at appendDurable',
+    })).rejects.toThrow(/DOWNSTREAM_APPEND_BOOM/)
+    const afterFreshFail = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterFreshFail.sessions.map(s => s.sessionId).sort()).toEqual([pre.sessionId, pre2.sessionId].sort())
+
+    // Secondary rollback failure under SQLite lock does NOT mask primary appendDurable error!
+    let lockDuringRollback: DatabaseSync | undefined
+    ctx.sessions.appendDurable = async () => {
+      lockDuringRollback = new DatabaseSync(sqlitePath)
+      lockDuringRollback.exec('BEGIN IMMEDIATE')
+      throw new Error('PRIMARY_APPEND_ERROR')
+    }
+    try {
+      await expect(ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Fresh fails while rollback locked',
+      })).rejects.toThrow(/PRIMARY_APPEND_ERROR/)
+    } finally {
+      lockDuringRollback?.exec('ROLLBACK')
+      lockDuringRollback?.close()
+      ctx.sessions.appendDurable = origAppendDurable
+    }
+
+    // 2d. Session archived mid-appendDurable during ordinary create rolls back SQLite + workspace attachment.
+    ctx.sessions.appendDurable = async (session, entries) => {
+      const committed = await origAppendDurable(session, entries)
+      await ctx.workspaceRegistry.archiveSession(session.id)
+      return committed
+    }
+    const archivedMidCreate = await ctx.sessionController.create({ cwd: folder })
+    ctx.sessions.appendDurable = origAppendDurable
+    expect((await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })).sessions.some(
+      s => s.sessionId === archivedMidCreate.sessionId,
+    )).toBe(false)
+    expect(ws.sessionIds).not.toContain(archivedMidCreate.sessionId)
+
+    await ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(ctx), 1)
   })
 })

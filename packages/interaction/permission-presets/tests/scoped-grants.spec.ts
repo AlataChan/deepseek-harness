@@ -12,7 +12,7 @@ import SandboxPolicyService, {
   setScopedPermissionGrants,
   type ScopedPermissionGrant,
 } from '@deepseek-ai/dsh-sandbox-policy'
-import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -2046,6 +2046,8 @@ describe('PermissionPresetService expiring scoped grants', () => {
     let preResumeDisposed = false
     let releaseSimulatedResume: (() => void) | undefined
     let simulatedResumePromise: Promise<void> | undefined
+    let resolveResumeChecked: (() => void) | undefined
+    const resumeChecked = new Promise<void>((resolve) => { resolveResumeChecked = resolve })
     const coordCtrlFiber = await leaseCtx.plugin((c) => {
       c.provide('sessionController', {
         registerPreResumeWaiter(waiter: (sid: SessionId) => Promise<void> | undefined) {
@@ -2053,7 +2055,11 @@ describe('PermissionPresetService expiring scoped grants', () => {
           return () => { preResumeDisposed = true }
         },
         activeResumeOf(sid: SessionId) {
-          return sid === leaseId1 ? simulatedResumePromise : undefined
+          if (sid === leaseId1 && simulatedResumePromise !== undefined) {
+            resolveResumeChecked?.()
+            return simulatedResumePromise
+          }
+          return undefined
         },
       } as never)
     })
@@ -2076,8 +2082,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
       sessionId: leaseId1,
       ttlMs: 60_000,
     })
-    await Promise.resolve()
-    await Promise.resolve()
+    await resumeChecked
     expect(leaseCtx.permissionPresets.pendingTaskGrant(leaseId1)).toBeDefined()
     expect(registeredPreResume?.(leaseId1)).toBeDefined()
     expect(openCalledDuringResume).toBe(false)
@@ -2090,5 +2095,98 @@ describe('PermissionPresetService expiring scoped grants', () => {
     offIdleResumeWaiter()
     await coordCtrlFiber.dispose()
     expect(preResumeDisposed).toBe(true)
+
+    // 9. Cold task grants distinguish ordinary user forks (parentSession set, origin/delegationDepth unset)
+    // from delegated subagents (origin === 'subagent' or delegationDepth > 0).
+    const forkId = SessionId('cold-user-fork')
+    const forkSession = leaseCtx.sessions.create(forkId, {
+      meta: { cwd: leaseWs, parentSession: leaseId1, isSeeded: true },
+      seed: [{ type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } }],
+      inheritedEventCount: SessionLogOffset(1),
+    })
+    const forkWriter = await leaseCtx.sessionPersistence.create(forkSession.header, {
+      inheritedEventCount: SessionLogOffset(1),
+    })
+    await forkWriter.append(forkSession.snapshotEvents())
+    await forkWriter.close()
+    // Ensure forkSession is cold by running against a fresh store context over the same persistence root.
+    const forkOnlyCtx = new Context()
+    cleanups.push(() => forkOnlyCtx.fiber.dispose())
+    await forkOnlyCtx.plugin(SessionStore)
+    await forkOnlyCtx.plugin(SessionProjectionRegistry)
+    await forkOnlyCtx.plugin(JsonlSessionPersistence, { root: join(leaseHome, 'sessions') })
+    await forkOnlyCtx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: leaseWs })
+    forkOnlyCtx.provide('approval', { config: { policy: 'never' }, setPolicy: () => {} } as never)
+    forkOnlyCtx.provide('shell', { sandboxMode: 'read-only' } as never)
+    forkOnlyCtx.provide('fs', { sandboxMode: 'read-only' } as never)
+    forkOnlyCtx.provide('sandbox', {
+      confine: async (argv: readonly string[]) => ({
+        argv: [...argv],
+        enforcement: 'full' as const,
+        denialSignatures: [],
+        runnerFailureRules: [],
+      }),
+    } as never)
+    forkOnlyCtx.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => (id === wsId('ws-lease') ? { id, path: leaseWs, sessionIds: [forkId] } : undefined),
+      list: () => [{ id: wsId('ws-lease'), path: leaseWs, sessionIds: [forkId] }],
+    } as never)
+    await forkOnlyCtx.plugin(PermissionPresetService, {
+      defaultPreset: 'read-only',
+      presets: {
+        'read-only': { sandbox: 'read-only', approval: 'never' },
+        'workspace-write': { sandbox: 'workspace-write', approval: 'never' },
+      },
+    })
+    const coldForkGrant = await forkOnlyCtx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-lease'),
+      sessionId: forkId,
+      ttlMs: 60_000,
+    })
+    expect(coldForkGrant.sessionId).toBe(forkId)
+
+    // Cold delegated subagent identified by delegationDepth > 0 OR origin === 'subagent' MUST still reject.
+    const depthChildId = SessionId('cold-depth-subagent')
+    const depthHandle = await forkOnlyCtx.sessionPersistence.create({
+      version: SESSION_FORMAT_VERSION,
+      id: depthChildId,
+      createdAt: 1,
+      cwd: leaseWs,
+      isSeeded: false,
+      delegationDepth: 1,
+    })
+    await depthHandle.flush()
+    await depthHandle.close()
+    await expect(forkOnlyCtx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-lease'),
+      sessionId: depthChildId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/delegated subagent/)
+
+    const originChildId = SessionId('cold-origin-subagent')
+    const originHandle = await forkOnlyCtx.sessionPersistence.create({
+      version: SESSION_FORMAT_VERSION,
+      id: originChildId,
+      createdAt: 1,
+      cwd: leaseWs,
+      isSeeded: false,
+      origin: 'subagent',
+    })
+    await originHandle.flush()
+    await originHandle.close()
+    await expect(forkOnlyCtx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-lease'),
+      sessionId: originChildId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/delegated subagent/)
   })
 })

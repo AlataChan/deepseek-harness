@@ -1112,7 +1112,7 @@ export class PermissionPresetService extends TypertRemoteService {
     try {
       this.assertStorageGeneration(generation)
       this.resolveStableWorkspace(workspaceId, workspacePath)
-      if (handle.header.origin === 'subagent' || handle.header.parentSession !== undefined) {
+      if (handle.header.origin === 'subagent' || Number(handle.header.delegationDepth) > 0) {
         throw new Error(`permission: cannot issue post-spawn scoped grant to delegated subagent session "${handle.id}"`)
       }
       if (safeRealpathSync(handle.header.cwd) !== workspacePath) {

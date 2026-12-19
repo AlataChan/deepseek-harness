@@ -112,9 +112,11 @@ export function parseDraftMentions(text: string): ReadonlyArray<{
   }))
 }
 
+const ACTIVE_MENTION_TRIGGER_RE = /(^|[\s,，;；:：、。！？(（[【]|[\u4e00-\u9fff])@([^\s]*)$/
+
 function activeMentionQuery(draft: string): string | null {
-  const match = /(?:^|\s)@([^\s]*)$/.exec(draft)
-  return match?.[1] ?? null
+  const match = ACTIVE_MENTION_TRIGGER_RE.exec(draft)
+  return match?.[2] ?? null
 }
 
 /**
@@ -245,7 +247,7 @@ export function PersistentComposer({
 
   const applySuggestion = (item: MentionSuggestion) => {
     const token = formatLocalizedMentionToken(item.kind, item.target, locale)
-    const replaced = draft.replace(/(^|\s)@[^\s]*$/, (_match, leading: string) => `${leading}${token} `)
+    const replaced = draft.replace(ACTIVE_MENTION_TRIGGER_RE, (_match, leading: string) => `${leading}${token} `)
     onDraftChange(replaced)
     setDismissedAt(null)
   }

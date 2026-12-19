@@ -431,6 +431,7 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     let resolveTeamGate: (() => void) | undefined
     let throwTeamOnce = false
     let listLibrariesImpl: () => Promise<unknown[]> = async () => []
+    let attachHook: ((req: { readonly libraryId: string; readonly sessionId: SessionId }) => Promise<void>) | undefined
     const { ctx, provider } = await bootMinimalHost({
       beforeProvider: async (c) => {
         await c.plugin(SandboxPolicyService)
@@ -454,6 +455,10 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
         } as never)
         c.provide('askKnowledge', {
           listLibraries: () => listLibrariesImpl(),
+          attach: async (req: { readonly libraryId: string; readonly sessionId: SessionId }) => {
+            await attachHook?.(req)
+            return { rollback: async () => undefined }
+          },
         } as never)
       },
     })
@@ -518,6 +523,93 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     expect(boundManual.createdSession).toBe(false)
     expect(boundManual.dispatched).toBe(false)
     expect(boundManual.resolvedMentions).toHaveLength(1)
+
+    // Unseeded child announced under a bound parent when askKnowledge is mounted
+    // without an askKnowledgeBindings projection falls back to parentBinding.knowledgeLibraries,
+    // and standalone child auto-bind failure logs a warning without throwing.
+    const fbParent = ctx.sessions.prepare(SessionId('fallback-kb-parent'), { meta: { cwd: wsDir } })
+    ctx.sessions.enter(fbParent)
+    fbParent.append('project/session-bound', {
+      workspaceId: ws.id,
+      projectTitle: ws.title,
+      bundleRevision: 0,
+      instructions: '',
+      knowledgeLibraries: [{ libraryId: 'lib-fallback', displayName: 'Fallback Lib' }],
+      skills: [],
+      approvedCredentialRefs: [],
+      isPrivate: true,
+      boundAt: 1,
+    })
+    const fbChild = ctx.sessions.prepare(SessionId('fallback-kb-child'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: fbParent.id, delegationDepth: 1 },
+    })
+    ctx.sessions.enter(fbChild)
+    ctx.sessions.announce(fbChild)
+    await provider.listProjectSessions({ workspaceId: ws.id })
+    expect(
+      ctx.sessionProjections.snapshot(fbChild, ['projectSessionBinding']).values.projectSessionBinding?.knowledgeLibraries,
+    ).toEqual([{ libraryId: 'lib-fallback', displayName: 'Fallback Lib' }])
+
+    const origAppendDurable3 = ctx.sessions.appendDurable.bind(ctx.sessions)
+    ctx.sessions.appendDurable = async (target, entries) => {
+      if (target.id === SessionId('fallback-kb-child-fail')) {
+        throw new Error('standalone child appendDurable boom')
+      }
+      return origAppendDurable3(target, entries)
+    }
+    const fbChildFail = ctx.sessions.prepare(SessionId('fallback-kb-child-fail'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: fbParent.id, delegationDepth: 1 },
+    })
+    ctx.sessions.enter(fbChildFail)
+    ctx.sessions.announce(fbChildFail)
+    await provider.listProjectSessions({ workspaceId: ws.id })
+
+    // Standalone root auto-bind failure (attachWorkspace === false) rolls back SQLite cleanly,
+    // and archiving a session during askKnowledge.attach rolls back leases without binding.
+    const rootFail = ctx.sessions.prepare(SessionId('standalone-root-durable-fail'), { meta: { cwd: wsDir } })
+    ctx.sessions.appendDurable = async (target, entries) => {
+      if (target.id === rootFail.id) {
+        throw new Error('standalone root appendDurable boom')
+      }
+      return origAppendDurable3(target, entries)
+    }
+    ctx.sessions.enter(rootFail)
+    ctx.sessions.announce(rootFail)
+    await provider.listProjectSessions({ workspaceId: ws.id })
+    ctx.sessions.appendDurable = origAppendDurable3
+    expect(
+      ctx.sessionProjections.snapshot(rootFail, ['projectSessionBinding']).values.projectSessionBinding,
+    ).toBeNull()
+
+    const wsDirMidAttach = join(tempRoot, 'composer-ws-mid-attach')
+    await mkdir(wsDirMidAttach, { recursive: true })
+    const wsMidAttach = await ctx.workspaceRegistry.create(wsDirMidAttach, 'Mid-Attach Project')
+    await provider.updateBundle({
+      workspaceId: wsMidAttach.id,
+      expectedRevision: 0,
+      knowledgeLibraryIds: ['lib-mid-attach'],
+    })
+    listLibrariesImpl = async () => [{ id: 'lib-mid-attach', displayName: 'Mid Attach Lib' }]
+    const midAttachSession = ctx.sessions.prepare(SessionId('standalone-archived-during-attach'), {
+      meta: { cwd: wsDirMidAttach },
+    })
+    attachHook = async (req) => {
+      if (req.sessionId === midAttachSession.id) {
+        await ctx.workspaceRegistry.archiveSession(midAttachSession.id)
+      }
+    }
+    ctx.sessions.enter(midAttachSession)
+    ctx.sessions.announce(midAttachSession)
+    await provider.listProjectSessions({ workspaceId: wsMidAttach.id })
+    attachHook = undefined
+    listLibrariesImpl = async () => []
+    expect(
+      ctx.sessionProjections.snapshot(midAttachSession, ['projectSessionBinding']).values.projectSessionBinding,
+    ).toBeNull()
+
+    expect(
+      ctx.sessionProjections.snapshot(fbChildFail, ['projectSessionBinding']).values.projectSessionBinding,
+    ).toBeNull()
 
     // Cold sessionController error paths: inspect throws Error/non-Error,
     // identity mismatch, and resolveAgent returns { error }.
@@ -747,6 +839,7 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     const syncCredSess = ctx.sessions.prepare(SessionId('sync-cred-sess'), { meta: { cwd: wsDir } })
     ctx.sessions.enter(syncCredSess)
     ctx.sessions.announce(syncCredSess)
+    await provider.listProjectSessions({ workspaceId: ws.id })
     expect(ctx.sessionProjections.snapshot(syncCredSess, ['projectSessionBinding']).values.projectSessionBinding?.approvedCredentialRefs).toHaveLength(1)
   })
 
@@ -983,5 +1076,62 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     resolveReleaseFlush()
     offHold()
     await expect(listWs2Promise).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+
+    // Deleting a workspace while appendDurable is in-flight prevents commitRegisteredSession from recording it.
+    const wsDir3 = join(tempRoot, 'direct-preset-ws-3')
+    await mkdir(wsDir3, { recursive: true })
+    const ws3 = await ctx.workspaceRegistry.create(wsDir3, 'Third Direct Project')
+    const deletedDuringCommitId = SessionId('deleted-ws-during-commit')
+    const origAppendDurable5 = ctx.sessions.appendDurable.bind(ctx.sessions)
+    ctx.sessions.appendDurable = async (target, entries) => {
+      const committed = await origAppendDurable5(target, entries)
+      if (target.id === deletedDuringCommitId) {
+        await ctx.workspaceRegistry.delete(ws3.id)
+      }
+      return committed
+    }
+    const dyingCommitSess = ctx.sessions.prepare(deletedDuringCommitId, { meta: { cwd: wsDir3 } })
+    ctx.sessions.enter(dyingCommitSess)
+    ctx.sessions.announce(dyingCommitSess)
+    await expect(provider.listProjectSessions({ workspaceId: ws3.id })).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    ctx.sessions.appendDurable = origAppendDurable5
+
+    // A seeded child announced while its parent's auto-bind is still flushing waits for
+    // the parent bind to settle and commits inherited project/session-bound durably.
+    let resolveParentPending!: () => void
+    const parentPendingStarted = new Promise<void>((resolve) => { resolveParentPending = resolve })
+    let releaseParentPending!: () => void
+    const parentPendingGate = new Promise<void>((resolve) => { releaseParentPending = resolve })
+    const slowParentId = SessionId('slow-parent-for-seeded-child')
+    const offSlowParent = ctx.on('session/flush', async (s) => {
+      if (s.id === slowParentId) {
+        resolveParentPending()
+        await parentPendingGate
+      }
+    })
+    const slowParent = ctx.sessions.prepare(slowParentId, { meta: { cwd: wsDir } })
+    ctx.sessions.enter(slowParent)
+    ctx.sessions.announce(slowParent)
+    await parentPendingStarted
+    const seededWaitingChild = ctx.sessions.prepare(SessionId('seeded-child-awaiting-parent'), {
+      seed: [{ type: 'turn/start', seq: 0 as never, time: 1, data: { turn: 1 } }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: {
+        version: SESSION_FORMAT_VERSION,
+        id: SessionId('seeded-child-awaiting-parent'),
+        createdAt: 3,
+        cwd: wsDir,
+        isSeeded: true,
+        parentSession: slowParentId,
+      },
+    })
+    ctx.sessions.enter(seededWaitingChild)
+    ctx.sessions.announce(seededWaitingChild)
+    releaseParentPending()
+    offSlowParent()
+    await provider.listProjectSessions({ workspaceId: ws.id })
+    expect(
+      ctx.sessionProjections.snapshot(seededWaitingChild, ['projectSessionBinding']).values.projectSessionBinding?.workspaceId,
+    ).toBe(ws.id)
   })
 })

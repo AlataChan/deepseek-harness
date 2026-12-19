@@ -392,6 +392,77 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
     } finally {
       schemaStore.close()
     }
+
+    // recordProjectSession + rollbackProjectSession deletes fresh rows and restores prior rows on overwrite.
+    const rbStore = new ProjectWorkspaceSqliteStore(join(tempRoot, 'projects-rb'), () => 4000)
+    try {
+      const rbMeta = makeMeta('ws-rb', wsPath)
+      const freshReceipt = rbStore.recordProjectSession(rbMeta, {
+        sessionId: SessionId('rb-sess-1'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Fresh Row',
+        isPrivate: true,
+        bundleRevision: 0,
+        createdAt: 4001,
+      })
+      expect(freshReceipt.previousSession).toBeNull()
+      expect(rbStore.listProjectSessions(rbMeta)).toHaveLength(1)
+      expect(rbStore.listActivity(rbMeta).some(a => a.activityId === freshReceipt.activityId)).toBe(true)
+      rbStore.rollbackProjectSession(rbMeta, freshReceipt)
+      expect(rbStore.listProjectSessions(rbMeta)).toEqual([])
+      expect(rbStore.listActivity(rbMeta).some(a => a.activityId === freshReceipt.activityId)).toBe(false)
+
+      const baseReceipt = rbStore.recordProjectSession(rbMeta, {
+        sessionId: SessionId('rb-sess-2'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Original Shared Row',
+        isPrivate: false,
+        bundleRevision: 1,
+        createdAt: 4002,
+      })
+      const overwriteReceipt = rbStore.recordProjectSession(rbMeta, {
+        sessionId: SessionId('rb-sess-2'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Overwritten Private Row',
+        isPrivate: true,
+        bundleRevision: 2,
+        createdAt: 4003,
+      })
+      expect(overwriteReceipt.previousSession).toEqual({
+        sessionId: SessionId('rb-sess-2'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Original Shared Row',
+        isPrivate: false,
+        bundleRevision: 1,
+        createdAt: 4002,
+      })
+      rbStore.rollbackProjectSession(rbMeta, overwriteReceipt)
+      expect(rbStore.listProjectSessions(rbMeta)).toEqual([overwriteReceipt.previousSession])
+      expect(rbStore.listActivity(rbMeta).some(a => a.activityId === baseReceipt.activityId)).toBe(true)
+      expect(rbStore.listActivity(rbMeta).some(a => a.activityId === overwriteReceipt.activityId)).toBe(false)
+
+      // Also restore a private prior row on overwrite rollback.
+      rbStore.recordProjectSession(rbMeta, {
+        sessionId: SessionId('rb-sess-3'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Original Private Row',
+        isPrivate: true,
+        bundleRevision: 1,
+        createdAt: 4004,
+      })
+      const privateOverwriteReceipt = rbStore.recordProjectSession(rbMeta, {
+        sessionId: SessionId('rb-sess-3'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Overwritten Shared Row',
+        isPrivate: false,
+        bundleRevision: 2,
+        createdAt: 4005,
+      })
+      rbStore.rollbackProjectSession(rbMeta, privateOverwriteReceipt)
+      expect(rbStore.listProjectSessions(rbMeta).find(s => s.sessionId === SessionId('rb-sess-3'))?.isPrivate).toBe(true)
+    } finally {
+      rbStore.close()
+    }
   })
 
   it('covers card CRUD validation, move ordering, private delete/move, and every 3-way reconcile conflict branch', async () => {

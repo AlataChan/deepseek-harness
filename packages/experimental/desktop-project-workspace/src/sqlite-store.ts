@@ -57,6 +57,13 @@ export interface ExportedCardBaseline {
   readonly priority: ProjectPlanPriority
 }
 
+/** Compensating rollback receipt returned by {@link ProjectWorkspaceSqliteStore.recordProjectSession}. */
+export interface RecordedProjectSessionReceipt {
+  readonly sessionId: SessionId
+  readonly activityId: ProjectActivityId
+  readonly previousSession: ProjectSessionSummary | null
+}
+
 /** One structured card update produced during `PROJECT_PLAN.md` reconciliation. */
 export interface ReconciledCardEdit {
   readonly cardId: ProjectPlanCardId
@@ -1003,14 +1010,29 @@ export class ProjectWorkspaceSqliteStore {
   }
 
   /**
-   * Record a project-bound session and safe activity entry.
+   * Record a project-bound session and safe activity entry inside one
+   * synchronous transaction, returning a compensating rollback receipt.
    * @param meta - Live resolved workspace metadata.
    * @param record - Session summary metadata.
+   * @returns Receipt enabling exact compensating rollback if durable session commit fails.
    */
-  recordProjectSession(meta: ResolvedWorkspaceMeta, record: ProjectSessionSummary): void {
+  recordProjectSession(meta: ResolvedWorkspaceMeta, record: ProjectSessionSummary): RecordedProjectSessionReceipt {
     const db = this.openDb(meta)
     const key = String(meta.workspaceId)
-    this.runTransaction(db, () => {
+    return this.runTransaction(db, () => {
+      const prior = db.prepare(
+        'SELECT * FROM project_sessions WHERE workspace_id = ? AND session_id = ?',
+      ).get(key, record.sessionId) as Record<string, unknown> | undefined
+      const previousSession: ProjectSessionSummary | null = prior === undefined
+        ? null
+        : {
+          sessionId: String(prior.session_id) as SessionId,
+          workspaceId: meta.workspaceId,
+          title: String(prior.title),
+          isPrivate: Number(prior.is_private) === 1,
+          bundleRevision: Number(prior.bundle_revision),
+          createdAt: Number(prior.created_at),
+        }
       db.prepare(`
         INSERT OR REPLACE INTO project_sessions (
           session_id, workspace_id, title, is_private, bundle_revision, created_at
@@ -1023,7 +1045,7 @@ export class ProjectWorkspaceSqliteStore {
         record.bundleRevision,
         record.createdAt,
       )
-      this.insertActivity(db, meta.workspaceId, {
+      const activityId = this.insertActivity(db, meta.workspaceId, {
         kind: 'session_created',
         summary: record.isPrivate ? 'Started private session' : `Started project session "${record.title}"`,
         actor: 'local-owner',
@@ -1031,6 +1053,46 @@ export class ProjectWorkspaceSqliteStore {
         isPrivate: record.isPrivate,
         createdAt: record.createdAt,
       })
+      return {
+        sessionId: record.sessionId,
+        activityId,
+        previousSession,
+      }
+    })
+  }
+
+  /**
+   * Compensate a prior {@link recordProjectSession} call when downstream durable
+   * session log commit fails, restoring the exact prior `project_sessions` state
+   * and removing the paired activity entry.
+   * @param meta - Live resolved workspace metadata.
+   * @param receipt - Receipt returned by {@link recordProjectSession}.
+   */
+  rollbackProjectSession(meta: ResolvedWorkspaceMeta, receipt: RecordedProjectSessionReceipt): void {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    this.runTransaction(db, () => {
+      db.prepare(
+        'DELETE FROM project_activity WHERE workspace_id = ? AND activity_id = ?',
+      ).run(key, receipt.activityId)
+      if (receipt.previousSession === null) {
+        db.prepare(
+          'DELETE FROM project_sessions WHERE workspace_id = ? AND session_id = ?',
+        ).run(key, receipt.sessionId)
+      } else {
+        db.prepare(`
+          INSERT OR REPLACE INTO project_sessions (
+            session_id, workspace_id, title, is_private, bundle_revision, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `).run(
+          receipt.previousSession.sessionId,
+          key,
+          receipt.previousSession.title,
+          receipt.previousSession.isPrivate ? 1 : 0,
+          receipt.previousSession.bundleRevision,
+          receipt.previousSession.createdAt,
+        )
+      }
     })
   }
 
@@ -1129,13 +1191,14 @@ export class ProjectWorkspaceSqliteStore {
       readonly isPrivate: boolean
       readonly createdAt: number
     },
-  ): void {
+  ): ProjectActivityId {
+    const activityId = ProjectActivityId(`act-${randomUUID()}`)
     db.prepare(`
       INSERT INTO project_activity (
         activity_id, workspace_id, kind, summary, actor, entity_id, is_private, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      ProjectActivityId(`act-${randomUUID()}`),
+      activityId,
       String(workspaceId),
       entry.kind,
       entry.summary,
@@ -1144,6 +1207,7 @@ export class ProjectWorkspaceSqliteStore {
       entry.isPrivate ? 1 : 0,
       entry.createdAt,
     )
+    return activityId
   }
 
   private rowToBundle(meta: ResolvedWorkspaceMeta, row: Record<string, unknown>): ProjectBundle {

@@ -829,6 +829,14 @@ describe('RightConfigRail, PersistentComposer, and ProjectWorkbench full UI inte
     fireEvent.click(must(within(screen.getByTestId('project-mention-suggestions')).getAllByRole('option')[0]))
     expect(composerInput.value).toContain('@asset:README.md ')
 
+    // CJK-adjacent and full-width punctuation prefixes also open the suggestion popup and preserve leading text;
+    // ordinary ASCII email tokens do not open suggestions.
+    fireEvent.change(composerInput, { target: { value: 'user@README' } })
+    expect(screen.queryByTestId('project-mention-suggestions')).toBeNull()
+    fireEvent.change(composerInput, { target: { value: '请看@README' } })
+    fireEvent.click(must(within(screen.getByTestId('project-mention-suggestions')).getAllByRole('option')[0]))
+    expect(composerInput.value).toBe('请看@asset:README.md ')
+
     // Select sess-shared, submit via Ctrl+Enter, click Open latest session, then switch to Shared Preview & submit new shared task!
     const targetSelect = screen.getByLabelText<HTMLSelectElement>(en['composer.targetSession'])
     fireEvent.change(targetSelect, { target: { value: 'sess-shared' } })

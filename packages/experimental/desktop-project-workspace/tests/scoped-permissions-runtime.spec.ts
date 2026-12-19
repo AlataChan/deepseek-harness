@@ -1457,7 +1457,7 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
       return booted
     }
 
-    for (const order of ['cold-resume', 'resume-cold', 'cold-send', 'send-cold'] as const) {
+    for (const order of ['cold-resume', 'resume-cold', 'cold-send', 'send-cold', 'cold-adopt', 'adopt-cold'] as const) {
       const home = join(tempRoot, `coord-home-${order}`)
       const first = await bootWithController(home)
       const created = await first.ctx.desktopProjectWorkspace.submitComposer({
@@ -1486,13 +1486,15 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
         capabilities: ['filesystem'],
         ttlMs: 300_000,
       })
-      const runOther = () => (order.includes('resume')
-        ? second.ctx.sessionController.resolveAgent(sessionId)
-        : second.ctx.desktopProjectWorkspace.submitComposer({
+      const runOther = () => {
+        if (order.includes('resume')) return second.ctx.sessionController.resolveAgent(sessionId)
+        if (order.includes('adopt')) return second.ctx.sessionController.create({ sessionId, workspaceId })
+        return second.ctx.desktopProjectWorkspace.submitComposer({
           workspaceId,
           sessionId,
           prompt: `Overlap ${order}`,
-        }))
+        })
+      }
 
       const [firstRes, secondRes] = order.startsWith('cold-')
         ? await Promise.all([runGrant(), runOther()])

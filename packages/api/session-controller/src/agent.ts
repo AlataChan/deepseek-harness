@@ -192,11 +192,7 @@ export class ApiSessionAgentController {
       return { error: apiSessionSubagentOwnershipError(sessionId) }
     }
 
-    let resume = this.resumes.get(sessionId)
-    if (resume === undefined) {
-      resume = this.resume(sessionId, observation).finally(() => { this.resumes.delete(sessionId) })
-      this.resumes.set(sessionId, resume)
-    }
+    const resume = this.joinOrStartResume(sessionId, observation)
     try {
       const agent = await resume
       // A shared resume can publish an identity that subagent routing adopts
@@ -451,6 +447,15 @@ export class ApiSessionAgentController {
     return pending
   }
 
+  private joinOrStartResume(sessionId: SessionId, observation?: SessionObservation): Promise<Agent> {
+    let resume = this.resumes.get(sessionId)
+    if (resume === undefined) {
+      resume = this.resume(sessionId, observation).finally(() => { this.resumes.delete(sessionId) })
+      this.resumes.set(sessionId, resume)
+    }
+    return resume
+  }
+
   private async resume(sessionId: SessionId, supplied?: SessionObservation): Promise<Agent> {
     // Collect synchronously before the first await so an idle resume publishes
     // activeResumes in the same turn and prevents mutual wait cycles.
@@ -529,12 +534,7 @@ export class ApiSessionAgentController {
         }
         const storedPreset = this.presetForObservation(observation)
         this.assertPresetUnchanged(sessionId, presetId, storedPreset)
-        const composition = await this.composeAgent(storedPreset)
-        return (await this.ctx.agents.resume({
-          resumeSessionId: sessionId,
-          agentOptions: this.agentOptions(),
-          setup: composition.setup,
-        })).agent
+        return await this.joinOrStartResume(sessionId, observation)
       } catch (error: unknown) {
         if (!(error instanceof SessionQueryError)
           || error.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error

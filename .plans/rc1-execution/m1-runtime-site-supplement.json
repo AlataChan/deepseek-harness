@@ -127,6 +127,12 @@
       "key": "askKnowledgeBindings"
     },
     {
+      "id": "p0-desktop-project-workspace-index-ask-knowledge-bindings",
+      "file": "packages/experimental/desktop-project-workspace/src/index.ts",
+      "method": "snapshot",
+      "key": "askKnowledgeBindings"
+    },
+    {
       "id": "p0-desktop-project-workspace-tools-binding",
       "file": "packages/experimental/desktop-project-workspace/src/tools.ts",
       "method": "snapshot",
