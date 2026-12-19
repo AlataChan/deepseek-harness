@@ -361,13 +361,13 @@ describe('official DeepSeek provider + dsh_session_log atomic mention isolation'
         await followUpAndAssert(`${compression}_flush_live`, forbidden, expected)
       }
 
-      // 2. Real POSIX read-only disk EACCES (single failed mention save + overlapping double-fault)
-      // reproducing bf5c5a8dd8-single.mjs through the official DeepSeek HTTP wire payload.
+      // 2. Real POSIX read-only disk EACCES (single failed mention save and overlapping double-fault)
+      // verified against the official DeepSeek HTTP wire payload.
       if (process.platform !== 'win32' && process.getuid?.() !== 0) {
         const logPath = await findSessionLogFile(join(modeHome, 'sessions'), sessionId)
         const origMode = (await stat(logPath)).mode & 0o777
 
-        // 2a. Single failed save (exact bf5c5a8dd8-single.mjs reproduction).
+        // 2a. Single failed mention save on read-only log.
         const singleSecret = `TASK_SINGLE_${compression}_96311`
         forbidden.push(singleSecret)
         const ovSingle = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
