@@ -30,6 +30,7 @@ export { ProjectPanelIcon } from './ProjectPanelIcon.tsx'
 export {
   PersistentComposer,
   formatLocalizedMentionToken,
+  formatWorkspaceFileAssetTarget,
   type MentionSuggestion,
   type PersistentComposerProps,
 } from './PersistentComposer.tsx'

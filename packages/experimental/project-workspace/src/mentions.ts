@@ -75,17 +75,38 @@ export const PROJECT_MENTION_ALIASES: Readonly<Record<string, ProjectMentionKind
   技能: 'skill',
 }
 
+/** Prefix identifying Ask Knowledge library mentions under `@asset`. */
+export const KNOWLEDGE_LIBRARY_ASSET_PREFIX = 'kb:'
+
+/** Prefix distinguishing explicit workspace-relative file mentions from `kb:<libraryId>` libraries. */
+export const WORKSPACE_FILE_ASSET_PREFIX = './'
+
 const NEEDS_MENTION_QUOTES_RE = /[\s"“”\\,，;；(（)）[\]【】]/
 
 /**
- * Serialize one mention target so whitespace, quotes, backslashes, brackets,
- * parentheses, commas, and semicolons round-trip losslessly across Client and
- * Host parsers.
+ * Return the unambiguous `@asset` target string for one workspace-relative file
+ * path. Paths starting with `kb:` are prefixed with `./` so picking a workspace
+ * file never collides with `@asset:kb:<libraryId>` library syntax; all other
+ * paths are preserved verbatim including leading/trailing spaces, literal
+ * backslashes, and punctuation.
+ * @param relativePath - Exact workspace-relative file path.
+ * @returns Unambiguous `@asset` target string for serialization or `explicitMentions`.
+ */
+export function formatWorkspaceFileAssetTarget(relativePath: string): string {
+  if (relativePath.startsWith(KNOWLEDGE_LIBRARY_ASSET_PREFIX)) {
+    return `${WORKSPACE_FILE_ASSET_PREFIX}${relativePath}`
+  }
+  return relativePath
+}
+
+/**
+ * Serialize one mention target so outer spaces, internal whitespace, quotes,
+ * backslashes, brackets, parentheses, commas, and semicolons round-trip
+ * losslessly across Client and Host parsers.
  */
 function serializeMentionTarget(target: string): string {
-  const trimmed = target.trim()
-  if (!NEEDS_MENTION_QUOTES_RE.test(trimmed)) return trimmed
-  return `"${trimmed.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+  if (!NEEDS_MENTION_QUOTES_RE.test(target)) return target
+  return `"${target.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
 }
 
 /** Unescape `\\` and `\"` inside an ASCII double-quoted mention target in one pass. */
@@ -169,8 +190,8 @@ export function parseProjectMentions(text: string): readonly ParsedProjectMentio
       : quotedZh !== undefined
         ? unescapeCurlyQuotedTarget(quotedZh)
         : (match[5] as string)
-    const target = rawTarget.trim()
-    if (target.length === 0) continue
+    if (rawTarget.trim().length === 0) continue
+    const target = rawTarget
     const canonicalToken = canonicalizeMentionToken(kind, target)
     if (seen.has(canonicalToken)) continue
     seen.add(canonicalToken)

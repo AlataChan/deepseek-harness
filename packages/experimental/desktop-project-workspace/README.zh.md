@@ -37,4 +37,4 @@ kind: "package-bundle"
 <a id="dev-note"></a>
 ### 开发备注
 
-所有工作区身份均通过 `ctx.workspaceRegistry` 解析；移除工作区不会删除用户本地文件，重新添加同一目录会分配全新的 `WorkspaceId` 并隔离项目状态。私密卡片、私密会话与私密链接均会从 `'shared'` 投影、导出快照与 `PROJECT_PLAN.md` 中严格剔除。浏览器界面通过 `/api`（`desktopProjectWorkspace/*`）调用 `DesktopProjectWorkspaceRemote`，不在首页弹出任何启动模态框。
+所有工作区身份均通过 `ctx.workspaceRegistry` 解析；移除工作区不会删除用户本地文件，重新添加同一目录会分配全新的 `WorkspaceId` 并隔离项目状态。私密卡片、私密会话与私密链接均会从 `'shared'` 投影、导出快照与 `PROJECT_PLAN.md` 中严格剔除。工作区 `@asset` 选择在严格目录隔离内完整保留确切 POSIX 文件名（含首尾空格、字面反斜杠与标点），并将 `kb:` 开头的文件显式编码为 `./kb:...` 路径，而 `@asset:kb:<libraryId>` 严格保留给问知识资料库引用。浏览器界面通过 `/api`（`desktopProjectWorkspace/*`）调用 `DesktopProjectWorkspaceRemote`，不在首页弹出任何启动模态框。

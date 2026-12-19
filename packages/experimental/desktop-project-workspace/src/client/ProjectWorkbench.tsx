@@ -20,7 +20,11 @@ import {
   formatGrantExpiryLabel,
   useGrantClock,
 } from './grant-expiry.ts'
-import { PersistentComposer, formatLocalizedMentionToken } from './PersistentComposer.tsx'
+import {
+  PersistentComposer,
+  formatLocalizedMentionToken,
+  formatWorkspaceFileAssetTarget,
+} from './PersistentComposer.tsx'
 import { RightConfigRail, type ConfigRailTab } from './RightConfigRail.tsx'
 import { ProjectWorkbenchRpcError, type ProjectWorkbenchOps } from './rpc-client.ts'
 import css from './ProjectWorkbench.module.css'
@@ -1226,7 +1230,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                   <button
                                     type="button"
                                     className={css.btn}
-                                    onClick={() => { insertMention('asset', file.relativePath) }}
+                                    onClick={() => { insertMention('asset', formatWorkspaceFileAssetTarget(file.relativePath)) }}
                                   >
                                     {t('assets.fileMention')}
                                   </button>

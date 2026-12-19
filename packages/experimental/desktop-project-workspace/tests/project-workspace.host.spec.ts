@@ -1553,4 +1553,184 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       expect(todoResolved[0]?.label).toBe('里程碑（一）')
     }
   })
+
+  it('preserves exact POSIX file identity (outer spaces, literal backslash, kb: collision disambiguation), enforces containment, and replays exact bytes after mutation/deletion', async () => {
+    const captured: GenerateOptions[] = []
+    const { ctx } = await bootHost({ mountAskKnowledge: true, llmRequests: captured })
+    const folder = join(tempRoot, 'exact-asset-identity-ws')
+    const outsideFile = join(tempRoot, 'outside-secret.txt')
+    await mkdir(join(folder, 'draft'), { recursive: true })
+    await writeFile(outsideFile, 'OUTSIDE_SECRET', 'utf8')
+    await writeFile(join(folder, 'overview.txt'), 'UNSELECTED_PLAIN_OVERVIEW', 'utf8')
+    await writeFile(join(folder, 'draft', 'overview.txt'), 'UNSELECTED_NESTED_DRAFT_OVERVIEW', 'utf8')
+    await symlink(outsideFile, join(folder, 'escape-link.txt'))
+
+    // Create an Ask Knowledge library whose id collides with a workspace file named `kb:<id>`.
+    const kbSeedDir = join(tempRoot, 'kb-collision-seed')
+    await mkdir(kbSeedDir, { recursive: true })
+    await writeFile(join(kbSeedDir, 'policy.md'), '# Policy Handbook\nLIBRARY_CONTENT\n', 'utf8')
+    const createdLib = await ctx.askKnowledge.createLibrary({
+      displayName: 'Collision Library',
+      sourcePaths: [kbSeedDir],
+    })
+    const collidingFilename = `kb:${createdLib.id}`
+
+    const targetFiles = [
+      { name: '  overview.txt', body: 'SELECTED_LEADING_SPACES' },
+      { name: 'overview.txt ', body: 'SELECTED_TRAILING_SPACE' },
+      { name: 'draft\\overview.txt', body: 'SELECTED_LITERAL_BACKSLASH' },
+      { name: 'brief:one.txt', body: 'SELECTED_PLAIN_COLON' },
+      { name: 'kb:overview.txt', body: 'SELECTED_KB_PREFIX_FILE' },
+      { name: collidingFilename, body: 'SELECTED_KB_COLLIDING_FILE' },
+      { name: 'kb:  draft\\item (1).txt ', body: 'SELECTED_KB_SPACES_BACKSLASH_PUNCT' },
+      { name: '..notes.txt', body: 'SELECTED_LEADING_DOUBLE_DOT' },
+      { name: 'report(v2).md', body: 'SELECTED_PARENS' },
+      { name: 'notes[1].md', body: 'SELECTED_BRACKETS' },
+      { name: 'Goal "Alpha" 1.md', body: 'SELECTED_QUOTES' },
+      { name: '项目计划（初稿）.md', body: 'SELECTED_CJK_PARENS' },
+    ]
+    for (const file of targetFiles) {
+      await writeFile(join(folder, file.name), file.body, 'utf8')
+    }
+
+    const ws = await ctx.workspaceRegistry.create(folder, 'Exact Asset Identity')
+    const overview = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    const {
+      formatLocalizedMentionToken,
+      formatWorkspaceFileAssetTarget,
+      canonicalizeMentionToken,
+    } = await import('@deepseek-ai/dsh-experimental-project-workspace')
+
+    for (const file of targetFiles) {
+      expect(overview.workspaceFiles.find(item => item.relativePath === file.name)?.relativePath).toBe(file.name)
+      const pickerTarget = formatWorkspaceFileAssetTarget(file.name)
+      for (const mode of ['zh-CN', 'en-US', 'explicit'] as const) {
+        const token = mode === 'explicit'
+          ? canonicalizeMentionToken('asset', pickerTarget)
+          : formatLocalizedMentionToken('asset', pickerTarget, mode)
+        const resolved = await ctx.projectWorkspaces.resolveMentions({
+          workspaceId: ws.id,
+          ...(mode === 'explicit'
+            ? { text: 'Inspect.', explicitMentions: [{ kind: 'asset' as const, target: pickerTarget }] }
+            : { text: `Inspect ${token}` }),
+          audience: 'local-owner',
+        })
+        expect(resolved).toHaveLength(1)
+        expect(resolved[0]?.targetId).toBe(file.name)
+        expect(resolved[0]?.label).toBe(file.name)
+        expect(resolved[0]?.resolvedContent).toBe(file.body)
+      }
+    }
+
+    // Selecting nested `draft/overview.txt` reads ONLY the nested file, never literal `draft\overview.txt`.
+    const nestedResolved = await ctx.projectWorkspaces.resolveMentions({
+      workspaceId: ws.id,
+      text: 'Read @asset:draft/overview.txt',
+      audience: 'local-owner',
+    })
+    expect(nestedResolved[0]?.targetId).toBe('draft/overview.txt')
+    expect(nestedResolved[0]?.resolvedContent).toBe('UNSELECTED_NESTED_DRAFT_OVERVIEW')
+
+    // Raw `@asset:kb:overview.txt` stays strictly library syntax and NEVER silently falls back to reading file `kb:overview.txt`.
+    await expect(ctx.projectWorkspaces.resolveMentions({
+      workspaceId: ws.id,
+      text: 'Read @asset:kb:overview.txt',
+      audience: 'local-owner',
+    })).rejects.toMatchObject({ code: 'MENTION_TARGET_NOT_FOUND' })
+
+    // Legitimate `@asset:kb:<id>` still resolves the Ask Knowledge library even when file `kb:<id>` exists!
+    const libOnly = await ctx.projectWorkspaces.resolveMentions({
+      workspaceId: ws.id,
+      text: `Read @资产:kb:${createdLib.id}`,
+      audience: 'local-owner',
+    })
+    expect(libOnly).toHaveLength(1)
+    expect(libOnly[0]?.targetId).toBe(createdLib.id)
+    expect(libOnly[0]?.resolvedContent).toContain(`Knowledge Library: Collision Library (${createdLib.id})`)
+    expect(libOnly[0]?.resolvedContent).not.toContain('SELECTED_KB_COLLIDING_FILE')
+
+    // Containment and invalid path guards reject traversal, symlinks, directories, empty segments, and NUL bytes.
+    for (const unsafe of ['../outside-secret.txt', 'draft/../overview.txt', '/etc/passwd', './', '.', 'draft//overview.txt', 'escape-link.txt', 'foo\0bar.txt']) {
+      await expect(ctx.projectWorkspaces.resolveMentions({
+        workspaceId: ws.id,
+        text: '',
+        explicitMentions: [{ kind: 'asset', target: unsafe }],
+      })).rejects.toMatchObject({ code: 'UNSAFE_EXPORT_PATH' })
+    }
+    await expect(ctx.projectWorkspaces.resolveMentions({
+      workspaceId: ws.id,
+      text: '',
+      explicitMentions: [{ kind: 'asset', target: 'draft' }],
+    })).rejects.toMatchObject({ code: 'MENTION_TARGET_NOT_FOUND' })
+
+    // Submit real composer prompt referencing outer-space file, literal-backslash file, `kb:` file, AND colliding `kb:` library together!
+    const prompt = [
+      'Review',
+      formatLocalizedMentionToken('asset', formatWorkspaceFileAssetTarget('  overview.txt'), 'zh-CN'),
+      formatLocalizedMentionToken('asset', formatWorkspaceFileAssetTarget('overview.txt '), 'en-US'),
+      formatLocalizedMentionToken('asset', formatWorkspaceFileAssetTarget('draft\\overview.txt'), 'zh-CN'),
+      formatLocalizedMentionToken('asset', formatWorkspaceFileAssetTarget(collidingFilename), 'zh-CN'),
+      formatLocalizedMentionToken('asset', `kb:${createdLib.id}`, 'en-US'),
+    ].join(' ')
+    const submitted = await ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt,
+      isPrivate: true,
+    })
+    expect(submitted.dispatched).toBe(true)
+    expect(submitted.resolvedMentions.map(m => m.targetId)).toEqual([
+      '  overview.txt',
+      'overview.txt ',
+      'draft\\overview.txt',
+      collidingFilename,
+      createdLib.id,
+    ])
+    const agent = ctx.agents.get(submitted.sessionId) as Agent
+    const waitForIdle = async (subject: Agent) => {
+      if (subject.status === 'idle') return
+      await new Promise<void>((resolve) => {
+        const stop = ctx.on('agent/status', ({ agent: target, status }) => {
+          if (target.id === subject.id && status === 'idle') {
+            stop()
+            resolve()
+          }
+        })
+      })
+    }
+    await waitForIdle(agent)
+    expect(captured).toHaveLength(1)
+    const firstTurnText = JSON.stringify(captured[0])
+    expect(firstTurnText).toContain('SELECTED_LEADING_SPACES')
+    expect(firstTurnText).toContain('SELECTED_TRAILING_SPACE')
+    expect(firstTurnText).toContain('SELECTED_LITERAL_BACKSLASH')
+    expect(firstTurnText).toContain('SELECTED_KB_COLLIDING_FILE')
+    expect(firstTurnText).toContain(`Knowledge Library: Collision Library (${createdLib.id})`)
+    expect(firstTurnText).not.toContain('UNSELECTED_PLAIN_OVERVIEW')
+    expect(firstTurnText).not.toContain('UNSELECTED_NESTED_DRAFT_OVERVIEW')
+
+    // Mutate and delete the source workspace files; second turn + cold session log replay preserve the EXACT resolved bytes!
+    await writeFile(join(folder, '  overview.txt'), 'MUTATED_AFTER_TURN_1', 'utf8')
+    await unlink(join(folder, 'draft\\overview.txt'))
+    await unlink(join(folder, collidingFilename))
+    const savedEvents = agent.session.snapshotEvents()
+    const replayedMentions = savedEvents.reduce(
+      (state, event) => projectMentionsProjectionDefinition.apply(state, event),
+      projectMentionsProjectionDefinition.init(),
+    )
+    expect(replayedMentions.map(m => [m.targetId, m.resolvedContent])).toEqual([
+      ['  overview.txt', 'SELECTED_LEADING_SPACES'],
+      ['overview.txt ', 'SELECTED_TRAILING_SPACE'],
+      ['draft\\overview.txt', 'SELECTED_LITERAL_BACKSLASH'],
+      [collidingFilename, 'SELECTED_KB_COLLIDING_FILE'],
+      [createdLib.id, expect.stringContaining(`Knowledge Library: Collision Library (${createdLib.id})`)],
+    ])
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Continue with prior context.' }], source: { kind: 'user' } }))
+    await waitForIdle(agent)
+    expect(captured).toHaveLength(2)
+    const secondTurnText = JSON.stringify(captured[1])
+    expect(secondTurnText).toContain('SELECTED_LEADING_SPACES')
+    expect(secondTurnText).toContain('SELECTED_LITERAL_BACKSLASH')
+    expect(secondTurnText).toContain('SELECTED_KB_COLLIDING_FILE')
+    expect(secondTurnText).not.toContain('MUTATED_AFTER_TURN_1')
+  })
 })

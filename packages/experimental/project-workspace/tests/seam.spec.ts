@@ -7,6 +7,8 @@ import {
   formatLocalizedMentionToken,
   formatProjectMentionsContext,
   formatProjectSessionPrompt,
+  formatWorkspaceFileAssetTarget,
+  KNOWLEDGE_LIBRARY_ASSET_PREFIX,
   parseProjectMentions,
   ProjectActivityId,
   ProjectPlanCardId,
@@ -14,6 +16,7 @@ import {
   projectMentionsProjectionDefinition,
   projectSessionBindingProjectionDefinition,
   resolveMentionAlias,
+  WORKSPACE_FILE_ASSET_PREFIX,
   type ProjectSessionBinding,
 } from '../src/index.ts'
 import '../src/client.ts'
@@ -247,5 +250,50 @@ describe('project-workspace seam', () => {
     expect(canonicalizeMentionToken('asset', 'topics.md')).toBe('@asset:topics.md')
     expect(formatLocalizedMentionToken('asset', 'topics.md', 'zh-CN')).toBe('@资产:topics.md')
     expect(formatLocalizedMentionToken('todo', 'card-1', 'zh-CN')).toBe('@待办:card-1')
+
+    // Outer spaces, literal backslashes, and kb:-prefixed workspace file disambiguation stay exact and distinct.
+    expect(KNOWLEDGE_LIBRARY_ASSET_PREFIX).toBe('kb:')
+    expect(WORKSPACE_FILE_ASSET_PREFIX).toBe('./')
+    expect(formatWorkspaceFileAssetTarget('overview.txt')).toBe('overview.txt')
+    expect(formatWorkspaceFileAssetTarget('  overview.txt')).toBe('  overview.txt')
+    expect(formatWorkspaceFileAssetTarget('overview.txt ')).toBe('overview.txt ')
+    expect(formatWorkspaceFileAssetTarget('draft\\overview.txt')).toBe('draft\\overview.txt')
+    expect(formatWorkspaceFileAssetTarget('brief:one.txt')).toBe('brief:one.txt')
+    expect(formatWorkspaceFileAssetTarget('  kb:leading-space.txt')).toBe('  kb:leading-space.txt')
+    expect(formatWorkspaceFileAssetTarget('kb:overview.txt')).toBe('./kb:overview.txt')
+    expect(formatWorkspaceFileAssetTarget('kb:  spaced\\name (1).txt ')).toBe('./kb:  spaced\\name (1).txt ')
+
+    const outerAndBackslash = [
+      '  overview.txt',
+      'overview.txt ',
+      '  both spaces  .txt ',
+      'draft\\overview.txt',
+      'trailing\\',
+      './kb:overview.txt',
+      './kb:  spaced\\name (1).txt ',
+    ]
+    for (const target of outerAndBackslash) {
+      for (const locale of ['en-US', 'zh-CN'] as const) {
+        const localized = formatLocalizedMentionToken('asset', target, locale)
+        const canonical = canonicalizeMentionToken('asset', target)
+        const parsed = parseProjectMentions(`Compare ${localized} and ${canonical}`)
+        expect(parsed).toHaveLength(1)
+        expect(parsed[0]?.target).toBe(target)
+        expect(parsed[0]?.canonicalToken).toBe(canonical)
+      }
+    }
+    expect(parseProjectMentions('@资产:“  overview.txt ”')[0]?.target).toBe('  overview.txt ')
+    const distinctTokens = parseProjectMentions(
+      '@asset:overview.txt @asset:"  overview.txt" @asset:"overview.txt " @asset:"draft\\\\overview.txt" @asset:draft/overview.txt @asset:kb:lib-1 @asset:./kb:lib-1',
+    )
+    expect(distinctTokens.map(m => m.target)).toEqual([
+      'overview.txt',
+      '  overview.txt',
+      'overview.txt ',
+      'draft\\overview.txt',
+      'draft/overview.txt',
+      'kb:lib-1',
+      './kb:lib-1',
+    ])
   })
 })

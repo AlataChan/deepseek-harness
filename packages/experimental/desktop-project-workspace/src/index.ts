@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -32,6 +32,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import { WorkspaceId, type Workspace } from '@deepseek-ai/dsh-workspace'
 import {
+  KNOWLEDGE_LIBRARY_ASSET_PREFIX,
   ProjectPlanCardId,
   ProjectWorkspaceError,
   ProjectWorkspaceService,
@@ -157,32 +158,58 @@ function resolveProjectsRoot(configured: string): string {
   return trimmed.length > 0 ? trimmed : dshHomePath('project-workspaces')
 }
 
+function splitRelativeAssetSegments(rawPath: string): readonly string[] | null {
+  if (rawPath.length === 0 || rawPath.trim().length === 0 || rawPath.includes('\0') || isAbsolute(rawPath)) {
+    return null
+  }
+  // On POSIX only `/` separates path components so literal `\` remains an exact
+  // filename character; on Windows both `/` and `\` act as path separators.
+  let parts: readonly string[]
+  /* v8 ignore if -- Windows path separator; POSIX preserves literal backslashes in filenames. */
+  if (sep === '\\') {
+    parts = rawPath.split(/[\\/]/)
+  } else {
+    parts = rawPath.split('/')
+  }
+  const segments: string[] = []
+  for (const part of parts) {
+    if (part === '..' || part.length === 0) return null
+    if (part === '.') continue
+    segments.push(part)
+  }
+  return segments.length > 0 ? segments : null
+}
+
 async function readSafeWorkspaceFile(
   workspacePath: string,
   relPath: string,
   maxBytes: number,
 ): Promise<{ readonly relativePath: string; readonly content: string }> {
-  const cleaned = relPath.trim().replaceAll('\\', '/')
-  if (cleaned.length === 0 || isAbsolute(cleaned)) {
+  const segments = splitRelativeAssetSegments(relPath)
+  if (segments === null) {
     throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" must be workspace-relative`)
   }
   const canonicalRoot = await realpath(workspacePath)
-  const candidate = resolve(canonicalRoot, cleaned)
-  const rel = relative(canonicalRoot, candidate)
-  if (rel.startsWith('..') || isAbsolute(rel)) {
-    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" escapes workspace root`)
-  }
-  // Walk each component from canonicalRoot to reject symlinks inside the workspace.
-  const segments = rel.split(sep).filter(Boolean)
+  // Walk each exact component from canonicalRoot to reject symlinks inside the workspace.
   let current = canonicalRoot
+  let finalIsFile = false
   for (const segment of segments) {
     current = join(current, segment)
     const info = await lstat(current)
     if (info.isSymbolicLink()) {
       throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `refusing to read symlinked asset "${relPath}"`)
     }
+    finalIsFile = info.isFile()
   }
-  const handle = await open(candidate, 'r')
+  const rel = relative(canonicalRoot, current)
+  /* v8 ignore next 3 -- splitRelativeAssetSegments rejects empty, `..`, and absolute components. */
+  if (rel.length === 0 || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" escapes workspace root`)
+  }
+  if (!finalIsFile) {
+    throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `workspace asset "${relPath}" is not a regular file`)
+  }
+  const handle = await open(current, 'r')
   const buf = Buffer.allocUnsafe(maxBytes + 1)
   let totalRead = 0
   try {
@@ -199,7 +226,7 @@ async function readSafeWorkspaceFile(
     ? new StringDecoder('utf8').write(buf.subarray(0, maxBytes))
     : buf.subarray(0, totalRead).toString('utf8')
   return {
-    relativePath: rel.replaceAll('\\', '/'),
+    relativePath: segments.join('/'),
     content: truncated ? `${text}\n[... truncated at ${maxBytes} bytes]` : text,
   }
 }
@@ -518,8 +545,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     const merged: ParsedProjectMention[] = [...parsedFromText]
     const seen = new Set(parsedFromText.map(item => item.canonicalToken))
     for (const explicit of request.explicitMentions ?? []) {
-      const target = explicit.target.trim()
-      if (target.length === 0) continue
+      if (explicit.target.trim().length === 0) continue
+      const target = explicit.kind === 'asset' ? explicit.target : explicit.target.trim()
       const canonicalToken = canonicalizeMentionToken(explicit.kind, target)
       if (seen.has(canonicalToken)) continue
       seen.add(canonicalToken)
@@ -1253,9 +1280,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   ): Promise<ResolvedProjectMention> {
     switch (mention.kind) {
       case 'asset': {
-        // Support `kb:<libraryId>` or workspace-relative file path.
-        if (mention.target.startsWith('kb:')) {
-          const libId = mention.target.slice(3).trim()
+        // Explicit `./` paths always target workspace files (disambiguating
+        // filenames starting with `kb:` from `@asset:kb:<libraryId>` libraries).
+        if (mention.target.startsWith(KNOWLEDGE_LIBRARY_ASSET_PREFIX)) {
+          const libId = mention.target.slice(KNOWLEDGE_LIBRARY_ASSET_PREFIX.length).trim()
           const ak = this.ctx.get('askKnowledge')
           if (ak === undefined) {
             throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `knowledge library "${libId}" is unavailable`)

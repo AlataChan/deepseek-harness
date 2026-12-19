@@ -16,6 +16,7 @@ import type {
 import {
   PROJECT_MENTION_ALIASES,
   formatLocalizedMentionToken as formatSharedLocalizedMentionToken,
+  formatWorkspaceFileAssetTarget as formatSharedWorkspaceFileAssetTarget,
   parseProjectMentions,
 } from '@deepseek-ai/dsh-experimental-project-workspace/mentions'
 import type { ProjectWorkspaceOverview } from '../remote-types.ts'
@@ -77,6 +78,17 @@ export function formatLocalizedMentionToken(
   locale: string,
 ): string {
   return formatSharedLocalizedMentionToken(kind, target, locale)
+}
+
+/**
+ * Format an unambiguous `@asset` target for one workspace-relative file path.
+ * Delegates to the shared mention helper so `kb:`-prefixed filenames use the
+ * explicit `./` workspace-relative form while ordinary paths stay exact.
+ * @param relativePath - Exact workspace-relative file path.
+ * @returns Unambiguous `@asset` target string.
+ */
+export function formatWorkspaceFileAssetTarget(relativePath: string): string {
+  return formatSharedWorkspaceFileAssetTarget(relativePath)
 }
 
 /** Shared bilingual mention alias map sourced from `@deepseek-ai/dsh-experimental-project-workspace/mentions`. */
@@ -193,8 +205,11 @@ export function PersistentComposer({
     const all: MentionSuggestion[] = [
       ...overview.workspaceFiles
         .filter(item => item.kind === 'file')
-        .slice(0, 12)
-        .map(file => ({ kind: 'asset' as const, target: file.relativePath, label: file.relativePath })),
+        .map(file => ({
+          kind: 'asset' as const,
+          target: formatWorkspaceFileAssetTarget(file.relativePath),
+          label: file.relativePath,
+        })),
       ...overview.bundle.knowledgeLibraryIds.map((id) => {
         const match = overview.availableLibraries.find(lib => lib.id === id)
         return { kind: 'asset' as const, target: `kb:${id}`, label: match?.displayName ?? id }
@@ -230,7 +245,7 @@ export function PersistentComposer({
 
   const applySuggestion = (item: MentionSuggestion) => {
     const token = formatLocalizedMentionToken(item.kind, item.target, locale)
-    const replaced = draft.replace(/(^|\s)@[^\s]*$/, `$1${token} `)
+    const replaced = draft.replace(/(^|\s)@[^\s]*$/, (_match, leading: string) => `${leading}${token} `)
     onDraftChange(replaced)
     setDismissedAt(null)
   }

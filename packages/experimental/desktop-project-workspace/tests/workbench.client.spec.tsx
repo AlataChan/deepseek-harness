@@ -30,6 +30,7 @@ import {
   ProjectActivityId,
   ProjectPlanCardId,
   canonicalizeMentionToken,
+  formatWorkspaceFileAssetTarget,
   parseProjectMentions,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -862,6 +863,94 @@ describe('Desktop Project Space Client UI (zh & en)', { timeout: 25_000 }, () =>
         const chips = screen.getByTestId('project-canonical-mentions')
         expect(within(chips).getByText(expectedCanonical)).toBeTruthy()
       }
+    },
+  )
+
+  it.each(['en', 'zh'] as const)(
+    'preserves outer spaces, literal backslash, $-patterns, and kb: file vs library disambiguation in both Assets picker and @ autocomplete (%s)',
+    async (locale) => {
+      const copy = locale === 'zh' ? zh : en
+      const wsExact = brandString<WorkspaceId>('ws-exact-assets')
+      const base = makeOverview(wsExact)
+      const filenames = [
+        'overview.txt',
+        '  overview.txt',
+        'overview.txt ',
+        'draft\\overview.txt',
+        'kb:overview.txt',
+        'kb:lib-collision',
+        'kb:  spaced\\doc (1).txt ',
+        'price$1.txt',
+      ]
+      const { slots } = await mountClientHarness({
+        locale,
+        workspaces: [makeWorkspaceView(wsExact, 'Exact Assets', '/tmp/exact-assets')],
+        ops: {
+          getOverview: vi.fn(async () => ({
+            ...base,
+            bundle: {
+              ...base.bundle,
+              knowledgeLibraryIds: ['lib-collision'],
+            },
+            availableLibraries: [{ id: 'lib-collision', displayName: 'Collision Library', documentCount: 2 }],
+            workspaceFiles: filenames.map(name => ({
+              relativePath: name,
+              name,
+              kind: 'file' as const,
+            })),
+          })),
+        },
+      })
+      render(slots.renderSlot('root', {}) as ReactElement)
+      await waitFor(() => { expect(screen.getByTestId('project-workbench')).toBeTruthy() })
+
+      fireEvent.click(screen.getByRole('tab', { name: copy['nav.assets'] }))
+      await waitFor(() => { expect(screen.getByTestId('project-view-assets')).toBeTruthy() })
+
+      const composer = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+      // 1. Assets view file picker preserves exact names and disambiguates kb:-prefixed files via `./`.
+      for (const filename of filenames) {
+        fireEvent.change(composer, { target: { value: '' } })
+        const labelNode = screen.getByText((_, node) => node?.tagName === 'SPAN' && node.textContent === filename)
+        const row = labelNode.parentElement as HTMLElement
+        fireEvent.click(within(row).getByRole('button', { name: copy['assets.fileMention'] }))
+
+        const expectedTarget = formatWorkspaceFileAssetTarget(filename)
+        const expectedCanonical = canonicalizeMentionToken('asset', expectedTarget)
+        const hostParsed = parseProjectMentions(composer.value)
+        expect(hostParsed).toHaveLength(1)
+        expect(hostParsed[0]?.target).toBe(expectedTarget)
+        expect(hostParsed[0]?.canonicalToken).toBe(expectedCanonical)
+
+        const chips = screen.getByTestId('project-canonical-mentions')
+        expect(within(chips).getByText((_, node) => node?.tagName === 'SPAN' && node.textContent === expectedCanonical)).toBeTruthy()
+      }
+
+      // 2. Bound Ask Knowledge library button still inserts canonical `@asset:kb:lib-collision` (distinct from file `./kb:lib-collision`).
+      fireEvent.change(composer, { target: { value: '' } })
+      const libLabel = screen.getByText('Collision Library')
+      const libRow = libLabel.parentElement?.parentElement as HTMLElement
+      fireEvent.click(within(libRow).getByRole('button', { name: copy['assets.libraryMention'] }))
+      expect(parseProjectMentions(composer.value)[0]?.target).toBe('kb:lib-collision')
+      expect(parseProjectMentions(composer.value)[0]?.canonicalToken).toBe('@asset:kb:lib-collision')
+
+      // 3. PersistentComposer `@` autocomplete distinguishes file `./kb:lib-collision` from library `kb:lib-collision` and preserves `$1`.
+      fireEvent.change(composer, { target: { value: '@kb:lib-collision' } })
+      const suggestionsBox = await screen.findByTestId('project-mention-suggestions')
+      const options = within(suggestionsBox).getAllByRole('option')
+      expect(options.length).toBeGreaterThanOrEqual(2)
+      const fileOption = options.find(btn => btn.textContent?.includes('./kb:lib-collision')) as HTMLElement
+      const libOption = options.find(btn => !btn.textContent?.includes('./kb:lib-collision') && btn.textContent?.includes('kb:lib-collision')) as HTMLElement
+      expect(fileOption).toBeTruthy()
+      expect(libOption).toBeTruthy()
+      fireEvent.click(fileOption)
+      expect(parseProjectMentions(composer.value)[0]?.target).toBe('./kb:lib-collision')
+
+      fireEvent.change(composer, { target: { value: 'Check @price' } })
+      const priceBox = await screen.findByTestId('project-mention-suggestions')
+      fireEvent.click(within(priceBox).getByRole('option'))
+      expect(composer.value).toContain('price$1.txt')
+      expect(parseProjectMentions(composer.value)[0]?.target).toBe('price$1.txt')
     },
   )
 })
