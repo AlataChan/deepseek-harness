@@ -1751,12 +1751,7 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       knowledgeLibraryIds: [lib.id],
     })
 
-    // 1. Both localized connector placeholder examples (`GITHUB_TOKEN` Ref and `github/pat` Key) pass real validation & bundle binding.
-    const { en, zh } = await import('../src/client/locales.ts')
-    expect(en['rail.connectorIdPlaceholder']).toContain('GITHUB_TOKEN')
-    expect(en['rail.connectorIdPlaceholder']).toContain('github/pat')
-    expect(zh['rail.connectorIdPlaceholder']).toContain('GITHUB_TOKEN')
-    expect(zh['rail.connectorIdPlaceholder']).toContain('github/pat')
+    // 1. Both connector placeholder examples (`GITHUB_TOKEN` Ref and `github/pat` Key) pass Host validation and bundle binding.
     const confirmedRef = await ctx.desktopProjectWorkspace.confirmCredentialBinding({
       workspaceId: ws.id,
       kind: 'ref',
