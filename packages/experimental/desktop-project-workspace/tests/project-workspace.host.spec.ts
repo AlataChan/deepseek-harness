@@ -1872,8 +1872,19 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       isPrivate: true,
     })).rejects.toThrow(/synthetic post-append flush fail/)
     offPostAppendFail()
-    expect(postAppendFlushCalls).toBe(2)
+    // 1: pre-append flush, 2: failed post-append flush, 3: best-effort immediate rollback flush.
+    expect(postAppendFlushCalls).toBe(3)
     expect(captured).toHaveLength(1)
+
+    // Rollback record is already durable on disk BEFORE any retry or graceful close!
+    const readImmediateRollback = await ctx.sessionPersistence.open(created.sessionId, 'read')
+    const immediateRollbackEvents = (await readImmediateRollback.read(0)).events
+    await readImmediateRollback.close()
+    let immediateReplayed = projectMentionsProjectionDefinition.init()
+    for (const ev of immediateRollbackEvents) {
+      immediateReplayed = projectMentionsProjectionDefinition.apply(immediateReplayed, ev)
+    }
+    expect(immediateReplayed.map(m => m.targetId)).toEqual(['notes.md'])
 
     // Retry with a clean follow-up (no mentions): model must ONLY see Turn 1's NOTES_BODY, NEVER SECOND_BODY!
     await ctx.desktopProjectWorkspace.submitComposer({

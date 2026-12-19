@@ -276,6 +276,9 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private bindingProjection: ProjectionHandle<ProjectSessionBinding | null> | undefined
   private mentionsProjection: ProjectionHandle<ResolvedProjectMention[]> | undefined
   private readonly composerOwnedSessions = new Set<SessionId>()
+  private readonly composerSessionLocks = new Map<SessionId, Promise<void>>()
+  private readonly committedMentionsOverride = new Map<SessionId, readonly ResolvedProjectMention[]>()
+  private readonly committedBindingOverride = new Map<SessionId, ProjectSessionBinding | null>()
   private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
 
   /**
@@ -324,6 +327,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     this.ctx.effect(() => async () => {
       this.bindingProjection = undefined
       this.mentionsProjection = undefined
+      this.committedMentionsOverride.clear()
+      this.committedBindingOverride.clear()
       await mentionsHandle.dispose()
       await bindingHandle.dispose()
     }, 'desktop-project-workspace.projections')
@@ -347,7 +352,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const session = context.agent?.session
       if (session !== undefined) {
         await this.awaitPendingAutoBind(session.id)
-        const binding = bindingHandle.stateOf(session)
+        const binding = this.visibleBindingOf(session)
         if (binding !== null) {
           const rendered = formatProjectSessionPrompt(binding)
           if (rendered.length > 0) {
@@ -367,7 +372,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       text: (context) => {
         const session = context.agent?.session
         if (session === undefined) return ''
-        const binding = bindingHandle.stateOf(session)
+        const binding = this.visibleBindingOf(session)
         return binding === null ? '' : formatProjectSessionPrompt(binding)
       },
     }), 'desktop-project-workspace.bundle-prompt')
@@ -380,7 +385,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       text: (context) => {
         const session = context.agent?.session
         if (session === undefined) return ''
-        return formatProjectMentionsContext(mentionsHandle.stateOf(session))
+        return formatProjectMentionsContext(this.visibleMentionsOf(session))
       },
     }), 'desktop-project-workspace.mentions-context')
 
@@ -396,6 +401,66 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
 
   private bindingOf(session: Session): ProjectSessionBinding | null {
     return (this.bindingProjection as ProjectionHandle<ProjectSessionBinding | null>).stateOf(session)
+  }
+
+  private visibleBindingOf(session: Session): ProjectSessionBinding | null {
+    if (this.committedBindingOverride.has(session.id)) {
+      return this.committedBindingOverride.get(session.id) ?? null
+    }
+    return this.bindingOf(session)
+  }
+
+  private visibleMentionsOf(session: Session): readonly ResolvedProjectMention[] {
+    return this.committedMentionsOverride.get(session.id)
+      ?? (this.mentionsProjection as ProjectionHandle<ResolvedProjectMention[]>).stateOf(session)
+  }
+
+  private async withComposerSessionLock<T>(sessionId: SessionId, work: () => Promise<T>): Promise<T> {
+    const previous = this.composerSessionLocks.get(sessionId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = previous.then(() => gate)
+    this.composerSessionLocks.set(sessionId, tail)
+    await previous
+    try {
+      return await work()
+    } finally {
+      release()
+      if (this.composerSessionLocks.get(sessionId) === tail) {
+        this.composerSessionLocks.delete(sessionId)
+      }
+    }
+  }
+
+  private assertSessionWorkspaceOwnership(
+    workspaceId: WorkspaceId,
+    canonicalWorkspacePath: string | undefined,
+    sessionId: SessionId,
+    sessionCwd: string | undefined,
+    expectedLiveSession?: Session,
+  ): void {
+    const { workspace } = this.resolveWorkspace(workspaceId)
+    if (expectedLiveSession !== undefined && this.ctx.sessions.get(sessionId) !== expectedLiveSession) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', `session "${sessionId}" is no longer live`)
+    }
+    if (this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${sessionId}" is archived and cannot accept composer submissions`,
+      )
+    }
+    if (
+      !workspace.sessionIds.includes(sessionId)
+      || safeRealpathSyncLocal(workspace.path) !== canonicalWorkspacePath
+      || safeRealpathSyncLocal(sessionCwd) !== canonicalWorkspacePath
+    ) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${sessionId}" does not belong to workspace "${workspace.id}"`,
+      )
+    }
   }
 
   private resolveWorkspace(workspaceId: WorkspaceId): { workspace: Workspace; meta: ResolvedWorkspaceMeta } {
@@ -575,187 +640,247 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     if (prompt.length === 0 && (request.explicitMentions === undefined || request.explicitMentions.length === 0)) {
       throw new ProjectWorkspaceError('INVALID_INPUT', 'composer prompt must not be empty')
     }
+    if (request.sessionId !== undefined) {
+      const targetSessionId = request.sessionId
+      return await this.withComposerSessionLock(targetSessionId, () =>
+        this.submitExistingComposerSession(request, targetSessionId, prompt),
+      )
+    }
+    return await this.submitNewComposerSession(request, prompt)
+  }
+
+  private async submitExistingComposerSession(
+    request: SubmitProjectComposerRequest,
+    targetSessionId: SessionId,
+    prompt: string,
+  ): Promise<SubmitProjectComposerResult> {
     const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
     const bundle = this.store.getBundle(meta)
     const isPrivate = request.isPrivate ?? true
 
-    // Validate existing target session membership, identity, visibility, and
-    // immutable binding BEFORE mention resolution, cold resume, or dispatch.
-    if (request.sessionId !== undefined) {
-      const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
-      const recordedSession = this.store.listProjectSessions(meta, 'local-owner')
-        .find(item => item.sessionId === request.sessionId)
-      const controller = this.ctx.get('sessionController')
-      let existing = this.ctx.sessions.get(request.sessionId)
-      let existingAgent = this.ctx.get('agents')?.get(request.sessionId)
-      let existingBinding: ProjectSessionBinding | null = null
-      let inspectedCwd: string | undefined
-      let isSubagentOwned = false
-
-      if (existing !== undefined) {
-        await this.awaitPendingAutoBind(existing.id)
-        existingBinding = this.bindingOf(existing)
-        inspectedCwd = existing.header.cwd
-        isSubagentOwned = existing.header.origin === 'subagent' || existing.header.parentSession !== undefined
-      } else {
-        if (controller === undefined) {
-          throw new ProjectWorkspaceError('INVALID_INPUT', `session "${request.sessionId}" is not live`)
-        }
-        await this.ctx.get('permissionPresets')?.whenTaskIdle(request.sessionId)
-        let inspected: Awaited<ReturnType<typeof controller.inspect>>
-        try {
-          inspected = await controller.inspect(request.sessionId)
-        } catch (error: unknown) {
-          throw new ProjectWorkspaceError(
-            'INVALID_INPUT',
-            error instanceof Error ? error.message : `session "${request.sessionId}" not found`,
-          )
-        }
-        if (inspected.meta.id !== request.sessionId) {
-          throw new ProjectWorkspaceError('INVALID_INPUT', `session "${request.sessionId}" identity mismatch`)
-        }
-        inspectedCwd = inspected.meta.cwd
-        isSubagentOwned = inspected.meta.origin === 'subagent' || inspected.meta.parentSession !== undefined
-        const boundEvent = inspected.events.find(
-          (event): event is Extract<typeof inspected.events[number], { type: 'project/session-bound' }> =>
-            event.type === 'project/session-bound',
-        )
-        existingBinding = boundEvent?.data ?? null
+    // Validate existing target session membership, identity, archive state,
+    // visibility, and immutable binding BEFORE mention resolution, cold resume,
+    // or dispatch.
+    const recordedSession = this.store.listProjectSessions(meta, 'local-owner')
+      .find(item => item.sessionId === targetSessionId)
+    const controller = this.ctx.get('sessionController')
+    await this.awaitPendingAutoBind(targetSessionId)
+    let existing = this.ctx.sessions.get(targetSessionId)
+    if (existing === undefined) {
+      if (controller === undefined) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `session "${targetSessionId}" is not live`)
       }
+      await this.ctx.get('permissionPresets')?.whenTaskIdle(targetSessionId)
+      existing = this.ctx.sessions.get(targetSessionId)
+    }
+    let existingAgent = this.ctx.get('agents')?.get(targetSessionId)
+    let existingBinding: ProjectSessionBinding | null = null
+    let inspectedCwd: string | undefined
+    let isSubagentOwned = false
 
-      if (isSubagentOwned) {
+    if (existing !== undefined) {
+      await this.awaitPendingAutoBind(existing.id)
+      existingBinding = this.bindingOf(existing)
+      inspectedCwd = existing.header.cwd
+      isSubagentOwned = existing.header.origin === 'subagent' || existing.header.parentSession !== undefined
+    } else {
+      // Guaranteed defined by the pre-validation check above when `existing` is absent.
+      const coldController = controller as NonNullable<typeof controller>
+      let inspected: Awaited<ReturnType<typeof coldController.inspect>>
+      try {
+        inspected = await coldController.inspect(targetSessionId)
+      } catch (error: unknown) {
         throw new ProjectWorkspaceError(
           'INVALID_INPUT',
-          `session "${request.sessionId}" is owned by subagent routing`,
+          error instanceof Error ? error.message : `session "${targetSessionId}" not found`,
         )
       }
-      if (existingBinding !== null && existingBinding.workspaceId !== workspace.id) {
-        throw new ProjectWorkspaceError(
-          'INVALID_INPUT',
-          `session "${request.sessionId}" is immutably bound to workspace "${existingBinding.workspaceId}", not "${workspace.id}"`,
-        )
+      if (inspected.meta.id !== targetSessionId) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `session "${targetSessionId}" identity mismatch`)
       }
-      const canonicalSessionCwd = safeRealpathSyncLocal(inspectedCwd)
-      if (!workspace.sessionIds.includes(request.sessionId) || canonicalSessionCwd !== canonicalWorkspacePath) {
-        throw new ProjectWorkspaceError(
-          'INVALID_INPUT',
-          `session "${request.sessionId}" does not belong to workspace "${workspace.id}"`,
-        )
+      inspectedCwd = inspected.meta.cwd
+      isSubagentOwned = inspected.meta.origin === 'subagent' || inspected.meta.parentSession !== undefined
+      const boundEvent = inspected.events.find(
+        (event): event is Extract<typeof inspected.events[number], { type: 'project/session-bound' }> =>
+          event.type === 'project/session-bound',
+      )
+      existingBinding = boundEvent?.data ?? null
+    }
+
+    if (isSubagentOwned) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" is owned by subagent routing`,
+      )
+    }
+    if (existingBinding !== null && existingBinding.workspaceId !== workspace.id) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" is immutably bound to workspace "${existingBinding.workspaceId}", not "${workspace.id}"`,
+      )
+    }
+    this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, targetSessionId, inspectedCwd, existing)
+    const persistedPrivate = existingBinding !== null ? existingBinding.isPrivate : recordedSession?.isPrivate
+    if (request.isPrivate !== undefined && persistedPrivate !== undefined && request.isPrivate !== persistedPrivate) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" visibility is immutable and cannot be changed`,
+      )
+    }
+    const effectivePrivate = persistedPrivate ?? isPrivate
+
+    if (prompt.length > 0 && existingAgent === undefined && controller === undefined) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" has no live agent available to dispatch the prompt`,
+      )
+    }
+
+    const resolvedMentions = await this.resolveMentions({
+      workspaceId: workspace.id,
+      text: prompt,
+      ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
+      audience: effectivePrivate ? 'local-owner' : 'shared',
+    })
+
+    // Re-verify ownership and archive state after async mention resolution
+    // before activating a cold agent or touching session state.
+    this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, targetSessionId, inspectedCwd, existing)
+
+    if (existing === undefined || (prompt.length > 0 && existingAgent === undefined)) {
+      // Guaranteed defined by the pre-validation guards above.
+      const resolved = await (controller as NonNullable<typeof controller>).resolveAgent(targetSessionId)
+      if ('error' in resolved) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', resolved.error.message)
       }
-      const persistedPrivate = existingBinding !== null ? existingBinding.isPrivate : recordedSession?.isPrivate
-      if (request.isPrivate !== undefined && persistedPrivate !== undefined && request.isPrivate !== persistedPrivate) {
-        throw new ProjectWorkspaceError(
-          'INVALID_INPUT',
-          `session "${request.sessionId}" visibility is immutable and cannot be changed`,
-        )
+      existingAgent = resolved.agent
+      existing = resolved.agent.session
+      await this.awaitPendingAutoBind(existing.id)
+      existingBinding = this.bindingOf(existing) ?? existingBinding
+    }
+
+    // Verify persistence health and flush any pending rollback events BEFORE
+    // capturing the committed mention snapshot or appending tentative events.
+    await this.ctx.sessions.flush(existing)
+    this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+
+    const priorMentions: readonly ResolvedProjectMention[] = resolvedMentions.length > 0
+      ? [...(this.mentionsProjection as ProjectionHandle<ResolvedProjectMention[]>).stateOf(existing)]
+      : []
+
+    let binding: ProjectSessionBinding
+    let newlyBound = false
+    let boundLeases: readonly AskKnowledgeAttachLease[] = []
+    if (existingBinding !== null) {
+      binding = existingBinding
+    } else {
+      binding = await this.buildImmutableSessionBinding(meta, bundle, effectivePrivate)
+      this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+      boundLeases = await this.attachOrderedLibraries(existing.id, binding.knowledgeLibraries)
+      newlyBound = true
+    }
+
+    // Isolate tentative uncommitted appends from any already-running turn on
+    // this session until post-append durability succeeds or rollback completes.
+    if (resolvedMentions.length > 0) {
+      this.committedMentionsOverride.set(existing.id, priorMentions)
+    }
+    if (newlyBound) {
+      this.committedBindingOverride.set(existing.id, null)
+    }
+
+    let appendedMentions = false
+    try {
+      if (newlyBound) {
+        existing.append('project/session-bound', binding)
       }
-      const effectivePrivate = persistedPrivate ?? isPrivate
-
-      if (prompt.length > 0 && existingAgent === undefined && controller === undefined) {
-        throw new ProjectWorkspaceError(
-          'INVALID_INPUT',
-          `session "${request.sessionId}" has no live agent available to dispatch the prompt`,
-        )
-      }
-
-      const resolvedMentions = await this.resolveMentions({
-        workspaceId: workspace.id,
-        text: prompt,
-        ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
-        audience: effectivePrivate ? 'local-owner' : 'shared',
-      })
-
-      if (existing === undefined || (prompt.length > 0 && existingAgent === undefined)) {
-        // Guaranteed defined by the pre-validation guards above.
-        const resolved = await (controller as NonNullable<typeof controller>).resolveAgent(request.sessionId)
-        if ('error' in resolved) {
-          throw new ProjectWorkspaceError('INVALID_INPUT', resolved.error.message)
-        }
-        existingAgent = resolved.agent
-        existing = resolved.agent.session
-        await this.awaitPendingAutoBind(existing.id)
-        existingBinding = this.bindingOf(existing) ?? existingBinding
-      }
-
-      // Verify persistence health and flush any pending rollback events before
-      // appending or dispatching a follow-up turn.
-      await this.ctx.sessions.flush(existing)
-
-      const priorMentions = resolvedMentions.length > 0
-        ? [...(this.mentionsProjection as ProjectionHandle<ResolvedProjectMention[]>).stateOf(existing)]
-        : []
-
-      let binding: ProjectSessionBinding
-      let newlyBound = false
-      let boundLeases: readonly AskKnowledgeAttachLease[] = []
-      if (existingBinding !== null) {
-        binding = existingBinding
-      } else {
-        binding = await this.buildImmutableSessionBinding(meta, bundle, effectivePrivate)
-        boundLeases = await this.attachOrderedLibraries(existing.id, binding.knowledgeLibraries)
-        try {
-          existing.append('project/session-bound', binding)
-        } catch (error: unknown) {
-          await rollbackKnowledgeLeases(boundLeases)
-          throw error
-        }
-        newlyBound = true
-      }
-
       if (resolvedMentions.length > 0) {
         existing.append('project/mentions', {
           workspaceId: meta.workspaceId,
           mentions: resolvedMentions,
         })
+        appendedMentions = true
       }
 
-      if (newlyBound || resolvedMentions.length > 0) {
-        try {
-          await this.ctx.sessions.flush(existing)
-        } catch (flushError: unknown) {
-          if (resolvedMentions.length > 0) {
-            existing.append('project/mentions', {
-              workspaceId: meta.workspaceId,
-              mentions: priorMentions,
-              replace: true,
-            })
-          }
-          if (newlyBound) {
-            await rollbackKnowledgeLeases(boundLeases)
-          }
-          throw flushError
-        }
+      if (newlyBound || appendedMentions) {
+        await this.ctx.sessions.flush(existing)
       }
 
-      if (newlyBound) {
-        const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
-        this.store.recordProjectSession(meta, {
-          sessionId: existing.id,
+      this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+      const liveAgents = this.ctx.get('agents')
+      if (prompt.length > 0 && existingAgent !== undefined && liveAgents !== undefined && liveAgents.get(existing.id) !== existingAgent) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `session "${existing.id}" agent is no longer active`)
+      }
+
+      this.committedMentionsOverride.delete(existing.id)
+      this.committedBindingOverride.delete(existing.id)
+    } catch (commitError: unknown) {
+      const stillLive = this.ctx.sessions.get(existing.id) === existing
+      if (appendedMentions && stillLive) {
+        existing.append('project/mentions', {
           workspaceId: meta.workspaceId,
-          title: sessionTitle,
-          isPrivate: effectivePrivate,
-          bundleRevision: bundle.revision,
-          createdAt: binding.boundAt,
+          mentions: priorMentions,
+          replace: true,
         })
       }
-
-      let dispatched = false
-      if (existingAgent !== undefined && prompt.length > 0) {
-        existingAgent.followup(createUserMessage({
-          content: [{ type: 'text', text: prompt }],
-          source: { kind: 'user' },
-        }))
-        dispatched = true
+      // Clear overrides AFTER rollback append so model reads see restored
+      // `priorMentions` with zero window where tentative mentions are visible.
+      this.committedMentionsOverride.delete(existing.id)
+      this.committedBindingOverride.delete(existing.id)
+      if (appendedMentions && stillLive) {
+        // Persist rollback immediately on transient flush failures (where a
+        // prior listener already wrote the tentative event to disk). If storage
+        // is still failing, the rollback stays buffered in exact seq order.
+        try {
+          await this.ctx.sessions.flush(existing)
+        } catch (rollbackFlushError: unknown) {
+          void rollbackFlushError
+        }
       }
-
-      return {
-        sessionId: existing.id,
-        createdSession: false,
-        binding,
-        resolvedMentions,
-        dispatched,
+      if (newlyBound) {
+        await rollbackKnowledgeLeases(boundLeases)
       }
+      throw commitError
     }
+
+    if (newlyBound) {
+      const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
+      this.store.recordProjectSession(meta, {
+        sessionId: existing.id,
+        workspaceId: meta.workspaceId,
+        title: sessionTitle,
+        isPrivate: effectivePrivate,
+        bundleRevision: bundle.revision,
+        createdAt: binding.boundAt,
+      })
+    }
+
+    let dispatched = false
+    if (existingAgent !== undefined && prompt.length > 0) {
+      existingAgent.followup(createUserMessage({
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'user' },
+      }))
+      dispatched = true
+    }
+
+    return {
+      sessionId: existing.id,
+      createdSession: false,
+      binding,
+      resolvedMentions,
+      dispatched,
+    }
+  }
+
+  private async submitNewComposerSession(
+    request: SubmitProjectComposerRequest,
+    prompt: string,
+  ): Promise<SubmitProjectComposerResult> {
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    const bundle = this.store.getBundle(meta)
+    const isPrivate = request.isPrivate ?? true
 
     // New project session: resolve mentions and immutable binding BEFORE
     // creating live resources so failures leave zero orphaned sessions.
