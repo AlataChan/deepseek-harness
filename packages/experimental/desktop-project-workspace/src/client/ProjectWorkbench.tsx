@@ -203,6 +203,13 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
         return
       }
       setOverview(next)
+      const ownedIds = new Set(next.sessions.map(item => item.sessionId))
+      updateCurrentComposer(workspaceId, prev => (
+        prev.targetSessionId.length > 0 && !ownedIds.has(prev.targetSessionId)
+          ? { ...prev, targetSessionId: '' }
+          : prev
+      ))
+      setGrantSessionId(prev => (prev.length > 0 && !ownedIds.has(prev) ? '' : prev))
     } catch (error: unknown) {
       if (signal?.aborted || activeWorkspaceRef.current !== workspaceId || loadSeqRef.current !== seq) {
         return
@@ -214,7 +221,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
         setLoading(false)
       }
     }
-  }, [ops, t])
+  }, [ops, t, updateCurrentComposer])
 
   useEffect(() => {
     if (selectedWorkspaceId.length === 0) return

@@ -333,17 +333,22 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       await bindingHandle.dispose()
     }, 'desktop-project-workspace.projections')
 
-    // Ordinary new sessions created in a registered workspace inherit its
-    // immutable project bundle and ordered Ask Knowledge bindings automatically.
+    // Standalone Sessions (without a lifecycle-owning Agent) inherit the
+    // workspace bundle automatically without mutating workspace membership.
+    // Agent-backed Sessions defer to `agent/created`, which carries the
+    // authoritative startup vs resume source so resumed, detached, or
+    // removed-workspace Sessions are never rebound or reattached.
     this.ctx.on('session/created', (session) => {
-      this.scheduleOrdinarySessionBind(session, bindingHandle)
+      if (this.ctx.get('agents')?.get(session.id) !== undefined) return
+      this.scheduleOrdinarySessionBind(session, bindingHandle, { attachWorkspace: false })
     })
 
-    // Serial agent/created hook ensures ordinary new agents finish binding
-    // before ctx.agents.create() resolves or the first turn starts.
+    // Serial agent/created hook runs verified project binding and workspace
+    // membership registration ONLY for brand-new startup Agents before
+    // `agents.create()` / `sessionController.create()` resolves.
     this.ctx.on('agent/created', async ({ agent, source }) => {
       if (source === 'resume' || source === 'compact') return undefined
-      this.scheduleOrdinarySessionBind(agent.session, bindingHandle)
+      this.scheduleOrdinarySessionBind(agent.session, bindingHandle, { attachWorkspace: true })
       await this.awaitPendingAutoBind(agent.session.id)
       return undefined
     })
@@ -392,7 +397,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     this.ctx.inject(['sandboxPolicy'], (policyCtx) => {
       policyCtx.effect(
         () => policyCtx.sandboxPolicy.registerSessionWorkspaceResolver(
-          session => bindingHandle.stateOf(session)?.workspaceId ?? this.pendingAutoBinds.get(session.id)?.workspaceId,
+          session => this.visibleBindingOf(session)?.workspaceId ?? this.pendingAutoBinds.get(session.id)?.workspaceId,
         ),
         'desktop-project-workspace.sandbox-workspace-resolver',
       )
@@ -592,14 +597,16 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     })
   }
 
-  override listProjectSessions(request: {
+  override async listProjectSessions(request: {
     readonly workspaceId: WorkspaceId
     readonly audience?: ProjectProjectionAudience
   }): Promise<readonly ProjectSessionSummary[]> {
-    return resolveSync(() => {
-      const { meta } = this.resolveWorkspace(request.workspaceId)
-      return this.store.listProjectSessions(meta, request.audience ?? 'local-owner')
-    })
+    await this.awaitPendingAutoBindsForWorkspace(request.workspaceId)
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    return this.filterOwnedActiveProjectSessions(
+      workspace,
+      this.store.listProjectSessions(meta, request.audience ?? 'local-owner'),
+    )
   }
 
   override async resolveMentions(request: {
@@ -989,14 +996,21 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
    * @returns Complete overview payload.
    */
   async getOverview(workspaceId: WorkspaceId): Promise<ProjectWorkspaceOverview> {
-    const { meta } = this.resolveWorkspace(workspaceId)
+    await this.awaitPendingAutoBindsForWorkspace(workspaceId)
+    const { workspace, meta } = this.resolveWorkspace(workspaceId)
     const bundle = this.store.getBundle(meta)
     const plan = this.store.queryPlan(meta, 'local-owner')
     const sharedPlan = this.store.queryPlan(meta, 'shared')
     const activity = this.store.listActivity(meta, 'local-owner', 100)
     const sharedActivity = this.store.listActivity(meta, 'shared', 100)
-    const sessions = this.store.listProjectSessions(meta, 'local-owner')
-    const sharedSessions = this.store.listProjectSessions(meta, 'shared')
+    const sessions = this.filterOwnedActiveProjectSessions(
+      workspace,
+      this.store.listProjectSessions(meta, 'local-owner'),
+    )
+    const sharedSessions = this.filterOwnedActiveProjectSessions(
+      workspace,
+      this.store.listProjectSessions(meta, 'shared'),
+    )
     const [workspaceFiles, availableLibraries, availableTeams, availableSkills] = await Promise.all([
       listWorkspaceFiles(meta.workspacePath),
       this.listAvailableLibraries(),
@@ -1155,9 +1169,19 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     }
   }
 
+  private filterOwnedActiveProjectSessions(
+    workspace: Workspace,
+    sessions: readonly ProjectSessionSummary[],
+  ): readonly ProjectSessionSummary[] {
+    const memberIds = new Set(workspace.sessionIds)
+    const archivedIds = new Set(this.ctx.workspaceRegistry.archivedSessionIds)
+    return sessions.filter(item => memberIds.has(item.sessionId) && !archivedIds.has(item.sessionId))
+  }
+
   private scheduleOrdinarySessionBind(
     session: Session,
     bindingHandle: ProjectionHandle<ProjectSessionBinding | null>,
+    options: { readonly attachWorkspace: boolean },
   ): void {
     if (this.composerOwnedSessions.has(session.id)) return
     if (this.pendingAutoBinds.has(session.id)) return
@@ -1190,7 +1214,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       return
     }
 
-    if (session.header.isSeeded) return
+    if (session.header.origin === 'subagent' || session.header.isSeeded) return
+    if (this.ctx.workspaceRegistry.archivedSessionIds.includes(session.id)) return
 
     const canonicalCwd = safeRealpathSyncLocal(session.header.cwd)
     if (canonicalCwd === undefined) return
@@ -1215,6 +1240,28 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       || bundle.skillNames.length > 0
     const sessionTitle = meta.title
 
+    const commitRegisteredSession = async (boundAt: number): Promise<void> => {
+      const liveWorkspace = this.ctx.workspaceRegistry.get(workspace.id)
+      if (
+        liveWorkspace === undefined
+        || this.ctx.sessions.get(session.id) !== session
+        || this.ctx.workspaceRegistry.archivedSessionIds.includes(session.id)
+      ) {
+        return
+      }
+      if (options.attachWorkspace) {
+        await liveWorkspace.attachSession(session.id)
+      }
+      this.store.recordProjectSession(meta, {
+        sessionId: session.id,
+        workspaceId: meta.workspaceId,
+        title: sessionTitle,
+        isPrivate: true,
+        bundleRevision: bundle.revision,
+        createdAt: boundAt,
+      })
+    }
+
     if (!needsAsyncMetadata) {
       const boundAt = this.clock()
       const binding: ProjectSessionBinding = {
@@ -1231,14 +1278,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       session.append('project/session-bound', binding)
       const flushTask = (async () => {
         await this.ctx.sessions.flush(session)
-        this.store.recordProjectSession(meta, {
-          sessionId: session.id,
-          workspaceId: meta.workspaceId,
-          title: sessionTitle,
-          isPrivate: true,
-          bundleRevision: bundle.revision,
-          createdAt: boundAt,
-        })
+        await commitRegisteredSession(boundAt)
       })().catch((error: unknown) => {
         this.ctx.logger.warn(`desktop-project-workspace: auto-bind flush failed for session ${session.id}: ${String(error)}`)
       }).finally(() => {
@@ -1255,18 +1295,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const leases = await this.attachOrderedLibraries(session.id, binding.knowledgeLibraries)
       try {
         await this.ctx.sessions.flush(session)
-      } catch (flushError: unknown) {
+        await commitRegisteredSession(binding.boundAt)
+      } catch (commitError: unknown) {
         await rollbackKnowledgeLeases(leases)
-        throw flushError
+        throw commitError
       }
-      this.store.recordProjectSession(meta, {
-        sessionId: session.id,
-        workspaceId: meta.workspaceId,
-        title: sessionTitle,
-        isPrivate: true,
-        bundleRevision: bundle.revision,
-        createdAt: binding.boundAt,
-      })
     })().catch((error: unknown) => {
       this.ctx.logger.warn(`desktop-project-workspace: auto-bind failed for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
     }).finally(() => {
@@ -1279,6 +1312,16 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     const pending = this.pendingAutoBinds.get(sessionId)
     if (pending !== undefined) {
       await pending.task
+    }
+  }
+
+  private async awaitPendingAutoBindsForWorkspace(workspaceId: WorkspaceId): Promise<void> {
+    const tasks: Promise<void>[] = []
+    for (const pending of this.pendingAutoBinds.values()) {
+      if (pending.workspaceId === workspaceId) tasks.push(pending.task)
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks)
     }
   }
 
