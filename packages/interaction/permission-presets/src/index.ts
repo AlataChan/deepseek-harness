@@ -312,6 +312,7 @@ export class PermissionPresetService extends TypertRemoteService {
   private readonly committedGrants = new Map<string, ScopedPermissionGrant>()
   private readonly revokedGrantIds = new Set<string>()
   private readonly stagedGrantIds = new Set<string>()
+  private readonly taskGrantLocks = new Map<SessionId, Promise<void>>()
   private storageState: StorageLifecycleState = { kind: 'unconfigured' }
   private storageGeneration = 0
   private readonly storageFiber: Fiber & PromiseLike<Fiber>
@@ -632,8 +633,10 @@ export class PermissionPresetService extends TypertRemoteService {
   /**
    * Issue a time-bounded task- or workspace-scoped elevated permission grant.
    * Resolves `workspaceId` through the live workspace registry, validates
-   * session cwd ownership when applicable, and verifies confinement support
-   * fail-closed before recording the grant.
+   * session cwd ownership when applicable, serializes per-task mutations so
+   * concurrent grants on the same session never overwrite one another, and
+   * re-verifies domain generation and workspace identity across awaits before
+   * committing.
    * @param request - Scoped grant request parameters.
    * @returns The issued {@link ScopedPermissionGrant}.
    */
@@ -648,18 +651,49 @@ export class PermissionPresetService extends TypertRemoteService {
       throw new Error('permission: scoped grant requires at least one capability ("filesystem" or "command")')
     }
     const uniqueCapabilities = [...new Set(request.capabilities)]
-    const registry = this.ctx.get('workspaceRegistry')
-    const workspace = registry?.get(request.workspaceId)
-    if (workspace === undefined) {
-      throw new Error(`permission: workspace "${request.workspaceId}" is not registered`)
+    if (request.scope === 'task') {
+      if (request.sessionId === undefined || request.sessionId.trim().length === 0) {
+        throw new Error('permission: task-scoped grant requires sessionId')
+      }
+      const sessionId = request.sessionId
+      return await this.withTaskGrantLock(sessionId, () =>
+        this.executeScopedGrant(request, uniqueCapabilities, sessionId),
+      )
     }
-    const workspacePath = safeRealpathSync(workspace.path)
-    if (workspacePath === undefined) {
-      throw new Error(`permission: workspace "${request.workspaceId}" directory is unavailable`)
-    }
+    return await this.executeScopedGrant(request, uniqueCapabilities, undefined)
+  }
 
+  /**
+   * Revoke a previously issued scoped grant immediately and durably across
+   * workspace state, persisted cold-task grants, every live session (including
+   * delegated children), and cold reopened sessions/children when
+   * `ctx.storageDomain` is mounted. Persists the durable revocation record
+   * before retiring active index entries so a storage failure never creates an
+   * undiscoverable grant that revives on resume, and serializes task-grant
+   * revocations with concurrent grants on the same session.
+   * @param grantId - Stable grant identifier.
+   */
+  async revokeScopedPermission(grantId: string): Promise<void> {
+    if (this.storageState.kind === 'loading') {
+      await this.whenStorageReady()
+    }
+    const committed = this.committedGrants.get(grantId)
+    const taskSessionId = committed?.scope === 'task' ? committed.sessionId : undefined
+    if (taskSessionId !== undefined) {
+      await this.withTaskGrantLock(taskSessionId, () => this.executeRevokeScopedPermission(grantId))
+      return
+    }
+    await this.executeRevokeScopedPermission(grantId)
+  }
+
+  private async executeScopedGrant(
+    request: GrantScopedPermissionRequest,
+    uniqueCapabilities: readonly SandboxCapabilityKind[],
+    taskSessionId: SessionId | undefined,
+  ): Promise<ScopedPermissionGrant> {
+    const initialWorkspace = this.resolveStableWorkspace(request.workspaceId)
     const sandboxPolicy = this.ctx.get('sandboxPolicy')
-    const assertSessionMatchesWorkspace = (session: Session): void => {
+    const assertSessionMatchesWorkspace = (session: Session, workspacePath: string): void => {
       if (isDelegatedSubagentSession(session)) {
         throw new Error(`permission: cannot issue post-spawn scoped grant to delegated subagent session "${session.id}"`)
       }
@@ -675,17 +709,10 @@ export class PermissionPresetService extends TypertRemoteService {
       }
     }
 
-    let targetSession: Session | undefined
-    let coldSessionId: SessionId | undefined
-    if (request.scope === 'task') {
-      if (request.sessionId === undefined || request.sessionId.trim().length === 0) {
-        throw new Error('permission: task-scoped grant requires sessionId')
-      }
-      targetSession = this.ctx.sessions.get(request.sessionId)
-      if (targetSession !== undefined) {
-        assertSessionMatchesWorkspace(targetSession)
-      } else {
-        coldSessionId = request.sessionId
+    if (taskSessionId !== undefined) {
+      const liveBeforeProbe = this.ctx.sessions.get(taskSessionId)
+      if (liveBeforeProbe !== undefined) {
+        assertSessionMatchesWorkspace(liveBeforeProbe, initialWorkspace.path)
       }
     }
 
@@ -701,80 +728,76 @@ export class PermissionPresetService extends TypertRemoteService {
     if (uniqueCapabilities.includes('command')) {
       // isConfinementSupported('command') verified ctx.sandbox is mounted.
       const sandbox = this.ctx.get('sandbox') as NonNullable<Context['sandbox']>
-      await sandbox.confine(['true'], { mode: 'read-only', workspaceRoot: workspacePath })
+      await sandbox.confine(['true'], { mode: 'read-only', workspaceRoot: initialWorkspace.path })
     }
 
-    const domain = await this.requireStorageDomain()
+    const { domain, generation } = await this.requireStorageDomainState()
+    const stableWorkspace = this.resolveStableWorkspace(request.workspaceId, initialWorkspace.path)
     const now = this.nowMs()
     const grant: ScopedPermissionGrant = {
       grantId: `grant-${randomUUID()}`,
       scope: request.scope,
       mode: 'workspace-write',
       capabilities: uniqueCapabilities,
-      workspaceId: workspace.id,
-      workspacePath,
-      ...request.scope === 'task' && request.sessionId !== undefined ? { sessionId: request.sessionId } : {},
+      workspaceId: stableWorkspace.id,
+      workspacePath: stableWorkspace.path,
+      ...taskSessionId === undefined ? {} : { sessionId: taskSessionId },
       grantedAt: now,
       expiresAt: now + Math.floor(request.ttlMs),
     }
 
-    if (request.scope === 'task') {
-      const liveNow = targetSession ?? this.ctx.sessions.get(coldSessionId as SessionId)
+    if (taskSessionId !== undefined) {
+      const liveNow = this.ctx.sessions.get(taskSessionId)
       if (liveNow !== undefined) {
-        if (targetSession === undefined) assertSessionMatchesWorkspace(liveNow)
-        await this.commitLiveSessionTaskGrant(liveNow, grant, now, domain)
-        this.storeCommittedGrant(grant)
+        assertSessionMatchesWorkspace(liveNow, stableWorkspace.path)
+        await this.commitLiveSessionTaskGrant(liveNow, grant, now, domain, generation, stableWorkspace.path)
       } else {
+        const registry = this.ctx.get('workspaceRegistry') as NonNullable<Context['workspaceRegistry']>
         await this.commitColdSessionTaskGrant(
-          coldSessionId as SessionId,
-          registry as NonNullable<Context['workspaceRegistry']>,
-          workspace.id,
-          workspacePath,
+          taskSessionId,
+          registry,
+          stableWorkspace.id,
+          stableWorkspace.path,
           grant,
           now,
           domain,
+          generation,
         )
-        this.storeCommittedGrant(grant)
       }
-    } else {
-      if (domain !== undefined) {
-        await domain.grants.put(grant.grantId, grant)
-      }
-      this.storeCommittedGrant(grant)
+      return grant
     }
+
+    await this.commitWorkspaceGrant(grant, now, domain, generation, stableWorkspace.path)
     return grant
   }
 
-  /**
-   * Revoke a previously issued scoped grant immediately and durably across
-   * workspace state, persisted cold-task grants, every live session (including
-   * delegated children), and cold reopened sessions/children when
-   * `ctx.storageDomain` is mounted. Persists the durable revocation record
-   * before retiring active index entries so a storage failure never creates an
-   * undiscoverable grant that revives on resume.
-   * @param grantId - Stable grant identifier.
-   */
-  async revokeScopedPermission(grantId: string): Promise<void> {
-    const domain = await this.requireStorageDomain()
+  private async executeRevokeScopedPermission(grantId: string): Promise<void> {
+    const { domain, generation } = await this.requireStorageDomainState()
     if (domain !== undefined) {
       await domain.revocations.put(grantId, { revokedAt: this.nowMs() })
     }
-    this.revokedGrantIds.add(grantId)
-    this.stagedGrantIds.delete(grantId)
-    this.committedGrants.delete(grantId)
-    this.persistedTaskGrants.delete(grantId)
-    for (const [workspaceId, list] of this.workspaceGrants.entries()) {
-      const next = list.filter(item => item.grantId !== grantId)
-      if (next.length === 0) this.workspaceGrants.delete(workspaceId)
-      else if (next.length !== list.length) this.workspaceGrants.set(workspaceId, next)
+    if (this.storageState.kind !== 'detached') {
+      this.revokedGrantIds.add(grantId)
+      this.stagedGrantIds.delete(grantId)
+      this.committedGrants.delete(grantId)
+      this.persistedTaskGrants.delete(grantId)
+      for (const [workspaceId, list] of this.workspaceGrants.entries()) {
+        const next = list.filter(item => item.grantId !== grantId)
+        if (next.length === 0) this.workspaceGrants.delete(workspaceId)
+        else if (next.length !== list.length) this.workspaceGrants.set(workspaceId, next)
+      }
     }
     for (const session of this.ctx.sessions.list()) {
       const current = this.loggedSessionGrants(session)
       if (current.some(item => item.grantId === grantId)) {
-        setScopedPermissionGrants(session, current.filter(item => item.grantId !== grantId))
+        setScopedPermissionGrants(
+          session,
+          current.filter(item => item.grantId !== grantId),
+          isDelegatedSubagentSession(session) ? 'delegation' : undefined,
+        )
       }
     }
-    if (domain !== undefined) {
+    if (domain !== undefined && generation === this.storageGeneration) {
       try {
         await domain.grants.delete(grantId)
       } catch (error: unknown) {
@@ -829,62 +852,144 @@ export class PermissionPresetService extends TypertRemoteService {
     return result
   }
 
+  private async withTaskGrantLock<T>(sessionId: SessionId, work: () => Promise<T>): Promise<T> {
+    const previous = this.taskGrantLocks.get(sessionId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = previous.then(() => gate)
+    this.taskGrantLocks.set(sessionId, tail)
+    await previous
+    try {
+      return await work()
+    } finally {
+      release()
+      if (this.taskGrantLocks.get(sessionId) === tail) {
+        this.taskGrantLocks.delete(sessionId)
+      }
+    }
+  }
+
+  private resolveStableWorkspace(
+    workspaceId: WorkspaceId,
+    expectedPath?: string,
+  ): { readonly id: WorkspaceId; readonly path: string } {
+    const registry = this.ctx.get('workspaceRegistry')
+    const workspace = registry?.get(workspaceId)
+    if (workspace === undefined) {
+      throw new Error(`permission: workspace "${workspaceId}" is not registered`)
+    }
+    const workspacePath = safeRealpathSync(workspace.path)
+    if (workspacePath === undefined) {
+      throw new Error(`permission: workspace "${workspaceId}" directory is unavailable`)
+    }
+    if (expectedPath !== undefined && workspacePath !== expectedPath) {
+      throw new Error(`permission: workspace "${workspaceId}" path changed across scoped grant commit`)
+    }
+    return { id: workspace.id, path: workspacePath }
+  }
+
+  private assertStorageGeneration(generation: number): void {
+    if (generation !== this.storageGeneration) {
+      throw new Error('permission: storageDomain changed during scoped permission operation')
+    }
+  }
+
+  /**
+   * Stage, verify domain and workspace stability, and commit a workspace-scoped
+   * grant durably before publishing it in memory.
+   */
+  private async commitWorkspaceGrant(
+    grant: ScopedPermissionGrant,
+    now: number,
+    domain: ScopedGrantDomainHandle | undefined,
+    generation: number,
+    expectedWorkspacePath: string,
+  ): Promise<void> {
+    if (domain !== undefined) {
+      this.stagedGrantIds.add(grant.grantId)
+      try {
+        await domain.staging.put(grant.grantId, { startedAt: now })
+        await domain.grants.put(grant.grantId, grant)
+        this.assertStorageGeneration(generation)
+        this.resolveStableWorkspace(grant.workspaceId, expectedWorkspacePath)
+        await domain.staging.delete(grant.grantId)
+      } catch (error: unknown) {
+        await this.abortStagedGrant(domain, grant.grantId, generation)
+        throw error
+      }
+      /* v8 ignore next -- commit already persisted durably before any concurrent detach/reload. */
+      if (generation !== this.storageGeneration) return
+      this.stagedGrantIds.delete(grant.grantId)
+    }
+    this.storeCommittedGrant(grant)
+  }
+
   /**
    * Stage, append, durably flush (`ctx.sessions.flush`), and atomically commit
-   * a task-scoped grant on a live session so abrupt process termination right
-   * after acknowledgement cannot lose the session log event while leaving the
-   * grant indexed, and any storage or flush error never elevates access.
+   * a task-scoped grant on a live session while holding the per-task lock so
+   * concurrent commits never drop earlier grants, abrupt termination right
+   * after acknowledgement cannot lose the session event, and any storage,
+   * flush, domain-change, or workspace-drift failure rolls back cleanly.
    */
   private async commitLiveSessionTaskGrant(
     session: Session,
     grant: ScopedPermissionGrant,
     now: number,
     domain: ScopedGrantDomainHandle | undefined,
+    generation: number,
+    expectedWorkspacePath: string,
   ): Promise<void> {
-    const existing = this.activeSessionGrants(session, now)
     this.stagedGrantIds.add(grant.grantId)
     if (domain !== undefined) {
       try {
         await domain.staging.put(grant.grantId, { startedAt: now })
         await domain.grants.put(grant.grantId, grant)
+        this.assertStorageGeneration(generation)
+        this.resolveStableWorkspace(grant.workspaceId, expectedWorkspacePath)
+        if (this.ctx.sessions.get(session.id) !== session) {
+          throw new Error(`permission: session "${session.id}" closed during scoped grant commit`)
+        }
       } catch (stageError: unknown) {
-        await this.abortStagedGrant(domain, grant.grantId)
+        await this.abortStagedGrant(domain, grant.grantId, generation)
         throw stageError
       }
     }
 
     const rollbackLive = async (): Promise<void> => {
-      await this.abortStagedGrant(domain, grant.grantId)
+      await this.abortStagedGrant(domain, grant.grantId, generation)
       if (this.ctx.sessions.get(session.id) === session) {
         const remaining = this.loggedSessionGrants(session).filter(item => item.grantId !== grant.grantId)
         setScopedPermissionGrants(session, remaining)
       }
     }
 
+    const existing = this.activeSessionGrants(session, now)
     setScopedPermissionGrants(session, [...existing, grant])
     try {
       await this.ctx.sessions.flush(session)
-    } catch (flushError: unknown) {
-      await rollbackLive()
-      throw flushError
-    }
-
-    if (domain !== undefined) {
-      try {
+      this.assertStorageGeneration(generation)
+      this.resolveStableWorkspace(grant.workspaceId, expectedWorkspacePath)
+      if (domain !== undefined) {
         await domain.staging.delete(grant.grantId)
-      } catch (commitError: unknown) {
-        await rollbackLive()
-        throw commitError
       }
+    } catch (commitError: unknown) {
+      await rollbackLive()
+      throw commitError
     }
+    /* v8 ignore next -- commit already persisted durably before any concurrent detach/reload. */
+    if (generation !== this.storageGeneration) return
     this.stagedGrantIds.delete(grant.grantId)
+    this.storeCommittedGrant(grant)
   }
 
   /**
    * Stage, append, flush, close, and atomically commit a cold task grant on a
-   * persisted session without activating an Agent or calling a model. Any
-   * storage or session-persistence failure leaves the grant permanently
-   * inactive across restarts.
+   * persisted session under the per-task lock without activating an Agent or
+   * calling a model. Any storage, session-persistence, domain-change, or
+   * workspace-drift failure leaves the grant permanently inactive across
+   * restarts.
    */
   private async commitColdSessionTaskGrant(
     sessionId: SessionId,
@@ -894,6 +999,7 @@ export class PermissionPresetService extends TypertRemoteService {
     grant: ScopedPermissionGrant,
     now: number,
     domain: ScopedGrantDomainHandle | undefined,
+    generation: number,
   ): Promise<void> {
     const persistence = this.ctx.get('sessionPersistence')
     if (persistence === undefined) {
@@ -911,6 +1017,8 @@ export class PermissionPresetService extends TypertRemoteService {
 
     let nextEvent: SessionEvent
     try {
+      this.assertStorageGeneration(generation)
+      this.resolveStableWorkspace(workspaceId, workspacePath)
       if (handle.header.origin === 'subagent' || handle.header.parentSession !== undefined) {
         throw new Error(`permission: cannot issue post-spawn scoped grant to delegated subagent session "${handle.id}"`)
       }
@@ -923,6 +1031,8 @@ export class PermissionPresetService extends TypertRemoteService {
         }
       }
       const { events } = await handle.read(0)
+      this.assertStorageGeneration(generation)
+      this.resolveStableWorkspace(workspaceId, workspacePath)
       let boundWorkspaceId: string | undefined
       let existingLogged: readonly ScopedPermissionGrant[] = []
       for (const event of events) {
@@ -958,9 +1068,11 @@ export class PermissionPresetService extends TypertRemoteService {
       try {
         await domain.staging.put(grant.grantId, { startedAt: now })
         await domain.grants.put(grant.grantId, grant)
+        this.assertStorageGeneration(generation)
+        this.resolveStableWorkspace(workspaceId, workspacePath)
       } catch (stageError: unknown) {
         await handle.close()
-        await this.abortStagedGrant(domain, grant.grantId)
+        await this.abortStagedGrant(domain, grant.grantId, generation)
         throw stageError
       }
     }
@@ -980,19 +1092,24 @@ export class PermissionPresetService extends TypertRemoteService {
           void closeError
         }
       }
-      await this.abortStagedGrant(domain, grant.grantId)
+      await this.abortStagedGrant(domain, grant.grantId, generation)
       throw sessionError
     }
 
-    if (domain !== undefined) {
-      try {
+    try {
+      this.assertStorageGeneration(generation)
+      this.resolveStableWorkspace(workspaceId, workspacePath)
+      if (domain !== undefined) {
         await domain.staging.delete(grant.grantId)
-      } catch (commitError: unknown) {
-        await this.abortStagedGrant(domain, grant.grantId)
-        throw commitError
       }
-      this.stagedGrantIds.delete(grant.grantId)
+    } catch (commitError: unknown) {
+      await this.abortStagedGrant(domain, grant.grantId, generation)
+      throw commitError
     }
+    /* v8 ignore next -- commit already persisted durably before any concurrent detach/reload. */
+    if (generation !== this.storageGeneration) return
+    this.stagedGrantIds.delete(grant.grantId)
+    this.storeCommittedGrant(grant)
   }
 
   private attachStorageDomain(domainCtx: Context): Promise<void> {
@@ -1068,7 +1185,7 @@ export class PermissionPresetService extends TypertRemoteService {
     }
     for (const stagedId of domain.staging.keys()) {
       this.stagedGrantIds.add(stagedId)
-      await this.abortStagedGrant(domain, stagedId)
+      await this.abortStagedGrant(domain, stagedId, generation)
     }
     for (const [grantId, grant] of domain.grants.entries()) {
       if (this.revokedGrantIds.has(grantId) || this.stagedGrantIds.has(grantId)) {
@@ -1096,11 +1213,14 @@ export class PermissionPresetService extends TypertRemoteService {
   private async abortStagedGrant(
     domain: ScopedGrantDomainHandle | undefined,
     grantId: string,
+    generation: number,
   ): Promise<void> {
-    this.revokedGrantIds.add(grantId)
-    this.committedGrants.delete(grantId)
-    this.persistedTaskGrants.delete(grantId)
-    if (domain === undefined) {
+    if (generation === this.storageGeneration) {
+      this.revokedGrantIds.add(grantId)
+      this.committedGrants.delete(grantId)
+      this.persistedTaskGrants.delete(grantId)
+    }
+    if (domain === undefined || generation !== this.storageGeneration) {
       this.stagedGrantIds.delete(grantId)
       return
     }
@@ -1118,20 +1238,23 @@ export class PermissionPresetService extends TypertRemoteService {
     }
   }
 
-  private async requireStorageDomain(): Promise<ScopedGrantDomainHandle | undefined> {
+  private async requireStorageDomainState(): Promise<{
+    readonly domain: ScopedGrantDomainHandle | undefined
+    readonly generation: number
+  }> {
     await this.whenStorageReady()
     switch (this.storageState.kind) {
       case 'ready':
-        return this.storageState.domain
+        return { domain: this.storageState.domain, generation: this.storageGeneration }
       case 'unconfigured':
-        return undefined
+        return { domain: undefined, generation: this.storageGeneration }
       case 'detached':
         throw new Error('permission: storageDomain is detached; cannot persist scoped permission change')
       case 'failed':
         throw this.storageState.error
       /* v8 ignore next 2 -- whenStorageReady loops until storageState leaves 'loading'. */
       case 'loading':
-        return this.requireStorageDomain()
+        return this.requireStorageDomainState()
     }
   }
 

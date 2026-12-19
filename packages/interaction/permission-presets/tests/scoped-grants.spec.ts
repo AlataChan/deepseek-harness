@@ -1590,4 +1590,354 @@ describe('PermissionPresetService expiring scoped grants', () => {
     await replayH.close()
     expect(ctx2.sandboxPolicy.resolve({ session: reopened, capability: 'filesystem' }).mode).toBe('workspace-write')
   })
+
+  it.each([
+    { label: 'filesystem-then-command', first: 'filesystem' as const, second: 'command' as const },
+    { label: 'command-then-filesystem', first: 'command' as const, second: 'filesystem' as const },
+    { label: 'same-filesystem', first: 'filesystem' as const, second: 'filesystem' as const },
+    { label: 'same-command', first: 'command' as const, second: 'command' as const },
+  ])('serializes concurrent live and cold task grant commits ($label), preserving both listed and effective grants across restart and partial revoke', async ({ first, second }) => {
+    const dshHome = tempDir('pp-conc-home-')
+    const wsADir = tempDir('pp-conc-wsa-')
+    const now = 650_000
+    const liveId = SessionId('conc-live-1')
+    const coldId = SessionId('conc-cold-1')
+    const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+      [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [liveId, coldId] }],
+    ])
+
+    const boot = () => bootSqlitePresetContext(dshHome, wsADir, wsMap, now)
+    const ctx1 = await boot()
+
+    // Initialize live session with durable writer and cold session closed on disk.
+    const liveSess = ctx1.sessions.create(liveId, { meta: { cwd: wsADir } })
+    const liveHandle = await ctx1.sessionPersistence.create(liveSess.header)
+    await liveHandle.append(liveSess.snapshotEvents())
+    await liveHandle.flush()
+
+    const coldPrep = ctx1.sessions.prepare(coldId, { meta: { cwd: wsADir } })
+    const coldHandle = await ctx1.sessionPersistence.create(coldPrep.header)
+    await coldHandle.flush()
+    await coldHandle.close()
+
+    const issue = (sessionId: SessionId, capability: 'filesystem' | 'command') =>
+      ctx1.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: [capability],
+        workspaceId: wsId('ws-a'),
+        sessionId,
+        ttlMs: 60_000,
+      })
+
+    const [liveG1, liveG2] = await Promise.all([issue(liveId, first), issue(liveId, second)])
+    const [coldG1, coldG2] = await Promise.all([issue(coldId, first), issue(coldId, second)])
+
+    const expectedLive = [liveG1.grantId, liveG2.grantId].sort()
+    const expectedCold = [coldG1.grantId, coldG2.grantId].sort()
+    expect(ctx1.permissionPresets.listScopedPermissions({ sessionId: liveId }).map(g => g.grantId).sort()).toEqual(expectedLive)
+    expect(ctx1.sandboxPolicy.activeScopedGrants(liveSess).map(g => g.grantId).sort()).toEqual(expectedLive)
+    expect(ctx1.permissionPresets.listScopedPermissions({ sessionId: coldId }).map(g => g.grantId).sort()).toEqual(expectedCold)
+
+    await ctx1.sessions.flush(liveSess)
+    await liveHandle.close()
+    await ctx1.fiber.dispose()
+    cleanups.pop()
+
+    const ctx2 = await boot()
+    const reopen = async (sid: SessionId) => {
+      const h = await ctx2.sessionPersistence.open(sid, 'read')
+      const seed = (await h.read(0)).events
+      await h.close()
+      return ctx2.sessions.create(sid, { meta: { cwd: wsADir }, seed })
+    }
+    const reopenedLive = await reopen(liveId)
+    const reopenedCold = await reopen(coldId)
+
+    expect(ctx2.sandboxPolicy.activeScopedGrants(reopenedLive).map(g => g.grantId).sort()).toEqual(expectedLive)
+    expect(ctx2.sandboxPolicy.activeScopedGrants(reopenedCold).map(g => g.grantId).sort()).toEqual(expectedCold)
+    expect(ctx2.sandboxPolicy.resolve({ session: reopenedLive, capability: first }).mode).toBe('workspace-write')
+    expect(ctx2.sandboxPolicy.resolve({ session: reopenedLive, capability: second }).mode).toBe('workspace-write')
+    expect(ctx2.sandboxPolicy.resolve({ session: reopenedCold, capability: first }).mode).toBe('workspace-write')
+    expect(ctx2.sandboxPolicy.resolve({ session: reopenedCold, capability: second }).mode).toBe('workspace-write')
+
+    // Revoking the second grant leaves the first grant both listed and effective on both sessions.
+    await ctx2.permissionPresets.revokeScopedPermission(liveG2.grantId)
+    await ctx2.permissionPresets.revokeScopedPermission(coldG2.grantId)
+    expect(ctx2.sandboxPolicy.activeScopedGrants(reopenedLive).map(g => g.grantId)).toEqual([liveG1.grantId])
+    expect(ctx2.sandboxPolicy.resolve({ session: reopenedLive, capability: first }).mode).toBe('workspace-write')
+    expect(ctx2.sandboxPolicy.activeScopedGrants(reopenedCold).map(g => g.grantId)).toEqual([coldG1.grantId])
+    expect(ctx2.sandboxPolicy.resolve({ session: reopenedCold, capability: first }).mode).toBe('workspace-write')
+  })
+
+  it('handles concurrent success/failure, grant/revoke races, delegated inheritance, and domain/workspace drift across awaits', async () => {
+    const dshHome = tempDir('pp-races-home-')
+    const wsADir = tempDir('pp-races-wsa-')
+    const wsAltDir = tempDir('pp-races-alt-')
+    const now = 660_000
+    const liveId = SessionId('race-live-1')
+    const wsEntry = { id: wsId('ws-a'), path: wsADir, sessionIds: [liveId] }
+    const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+      [wsId('ws-a'), wsEntry],
+    ])
+
+    const ctx = await bootSqlitePresetContext(dshHome, wsADir, wsMap, now)
+    const liveSess = ctx.sessions.create(liveId, { meta: { cwd: wsADir } })
+    const liveHandle = await ctx.sessionPersistence.create(liveSess.header)
+    await liveHandle.append(liveSess.snapshotEvents())
+    await liveHandle.flush()
+
+    // 1. Concurrent grant + failed grant (both orders): failing grant never drops or corrupts the succeeding grant.
+    let failFirstFlush = true
+    const offFailOnce = ctx.on('session/flush', (s) => {
+      if (s.id === liveId && failFirstFlush) {
+        failFirstFlush = false
+        return Promise.reject(new Error('transient flush error'))
+      }
+      return undefined
+    })
+    const [r1, r2] = await Promise.allSettled([
+      ctx.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsId('ws-a'),
+        sessionId: liveId,
+        ttlMs: 60_000,
+      }),
+      ctx.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['command'],
+        workspaceId: wsId('ws-a'),
+        sessionId: liveId,
+        ttlMs: 60_000,
+      }),
+    ])
+    offFailOnce()
+    expect(r1.status).toBe('rejected')
+    expect(r2.status).toBe('fulfilled')
+    const keptCmd = (r2 as PromiseFulfilledResult<ScopedPermissionGrant>).value
+    expect(ctx.sandboxPolicy.activeScopedGrants(liveSess).map(g => g.grantId)).toEqual([keptCmd.grantId])
+    expect(ctx.sandboxPolicy.resolve({ session: liveSess, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: liveSess, capability: 'command' }).mode).toBe('workspace-write')
+
+    // Opposite order: first grant succeeds, second grant fails on flush; both prior and new succeeding grants survive!
+    let flushCount = 0
+    const offFailSecond = ctx.on('session/flush', (s) => {
+      if (s.id === liveId) {
+        flushCount += 1
+        if (flushCount === 2) return Promise.reject(new Error('second flush error'))
+      }
+      return undefined
+    })
+    const [r3, r4] = await Promise.allSettled([
+      ctx.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsId('ws-a'),
+        sessionId: liveId,
+        ttlMs: 60_000,
+      }),
+      ctx.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsId('ws-a'),
+        sessionId: liveId,
+        ttlMs: 60_000,
+      }),
+    ])
+    offFailSecond()
+    expect(r3.status).toBe('fulfilled')
+    expect(r4.status).toBe('rejected')
+    const keptFs = (r3 as PromiseFulfilledResult<ScopedPermissionGrant>).value
+    expect(ctx.sandboxPolicy.activeScopedGrants(liveSess).map(g => g.grantId).sort())
+      .toEqual([keptCmd.grantId, keptFs.grantId].sort())
+
+    // 2. Concurrent grant + revoke on the same task (both orders) stay serialized and accurate.
+    const [revokedThenGrantedRev, revokedThenGrantedNew] = await Promise.all([
+      ctx.permissionPresets.revokeScopedPermission(keptCmd.grantId),
+      ctx.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['command'],
+        workspaceId: wsId('ws-a'),
+        sessionId: liveId,
+        ttlMs: 60_000,
+      }),
+    ])
+    expect(revokedThenGrantedRev).toBeUndefined()
+    expect(ctx.sandboxPolicy.activeScopedGrants(liveSess).map(g => g.grantId).sort())
+      .toEqual([keptFs.grantId, revokedThenGrantedNew.grantId].sort())
+
+    const [grantedThenRevokedNew] = await Promise.all([
+      ctx.permissionPresets.grantScopedPermission({
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsId('ws-a'),
+        sessionId: liveId,
+        ttlMs: 60_000,
+      }),
+      ctx.permissionPresets.revokeScopedPermission(keptFs.grantId),
+    ])
+    expect(ctx.sandboxPolicy.activeScopedGrants(liveSess).map(g => g.grantId).sort())
+      .toEqual([revokedThenGrantedNew.grantId, grantedThenRevokedNew.grantId].sort())
+
+    // 3. Delegated child inherits both active task grants; revoking one preserves the other on child & parent!
+    const childSess = ctx.sessions.create(SessionId('delegated-child-1'), {
+      meta: { cwd: wsADir, origin: 'subagent', parentSession: liveId, delegationDepth: 1 },
+    })
+    setScopedPermissionGrants(
+      childSess,
+      [revokedThenGrantedNew, grantedThenRevokedNew].map(g => ({
+        ...g,
+        sessionId: childSess.id,
+        delegatedFromSessionId: liveId,
+        source: 'delegation' as const,
+      })),
+      'delegation',
+    )
+    expect(ctx.sandboxPolicy.activeScopedGrants(childSess).map(g => g.grantId).sort())
+      .toEqual([revokedThenGrantedNew.grantId, grantedThenRevokedNew.grantId].sort())
+    await ctx.permissionPresets.revokeScopedPermission(revokedThenGrantedNew.grantId)
+    expect(ctx.sandboxPolicy.activeScopedGrants(childSess).map(g => g.grantId)).toEqual([grantedThenRevokedNew.grantId])
+    expect(ctx.sandboxPolicy.resolve({ session: childSess, capability: 'filesystem' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: childSess, capability: 'command' }).mode).toBe('read-only')
+
+    // 4. Workspace path drift across sandbox.confine await rejects without committing.
+    const origConfine = ctx.sandbox.confine.bind(ctx.sandbox)
+    ctx.sandbox.confine = async (argv, opts) => {
+      wsEntry.path = wsAltDir
+      return origConfine(argv, opts)
+    }
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })).rejects.toThrow(/path changed across scoped grant commit/)
+    wsEntry.path = wsADir
+    ctx.sandbox.confine = origConfine
+
+    // 5. Live session closed during staging aborts durably without elevating.
+    const closingId = SessionId('closing-mid-stage')
+    const closingSess = ctx.sessions.prepare(closingId, { meta: { cwd: wsADir } })
+    const detachClosing = ctx.sessions.enter(closingSess)
+    ctx.sessions.announce(closingSess)
+    const sdDomain = ctx.storageDomain.get('permission_scoped_grants')
+    if (sdDomain === undefined) throw new Error('expected permission_scoped_grants domain')
+    const stagingTable = sdDomain.table('staging')
+    const origStagePut = stagingTable.put.bind(stagingTable)
+    let detachOnStage = true
+    stagingTable.put = async (key, value) => {
+      await origStagePut(key, value)
+      if (detachOnStage) {
+        detachOnStage = false
+        detachClosing()
+      }
+    }
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: closingId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/closed during scoped grant commit/)
+    stagingTable.put = origStagePut
+
+    await liveHandle.close()
+    await ctx.fiber.dispose()
+    cleanups.pop()
+
+    // 6. StorageDomain reload & detach mid-operation: loading wait, generation mismatch, and detach during revoke!
+    const ctxReload = new Context()
+    await ctxReload.plugin(SessionStore)
+    await ctxReload.plugin(SessionProjectionRegistry)
+    ctxReload.provide('shell', { sandboxMode: 'read-only' } as never)
+    ctxReload.provide('fs', { sandboxMode: 'read-only' } as never)
+    ctxReload.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
+    ctxReload.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => wsMap.get(id),
+      list: () => [...wsMap.values()],
+    } as never)
+    await ctxReload.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
+    ctxReload.sandboxPolicy.setClock(() => now)
+    let resolveReloadOpen: ((domain: unknown) => void) | undefined
+    let openCalls = 0
+    let onPutTrigger: (() => Promise<void>) | undefined
+    const makeFakeDomain = () => ({
+      table: (name: string) => ({
+        keys: () => [],
+        entries: () => [],
+        put: async () => {
+          if (name === 'grants' || name === 'revocations') {
+            await onPutTrigger?.()
+          }
+        },
+        delete: async () => true,
+      }),
+      close: async () => {},
+    })
+    let currentSdFiber = await ctxReload.plugin((child) => {
+      child.provide('storageDomain', {
+        open: () => {
+          openCalls += 1
+          if (openCalls === 1) return Promise.resolve(makeFakeDomain())
+          return new Promise((resolve) => { resolveReloadOpen = resolve })
+        },
+      } as never)
+    })
+    await ctxReload.plugin(PermissionPresetService, {
+      presets: {
+        'read-only': { sandbox: 'read-only', approval: 'ask' },
+        'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+      },
+      defaultPreset: 'read-only',
+    })
+    cleanups.push(() => ctxReload.fiber.dispose())
+
+    // Detaching StorageDomain during grants.put triggers assertStorageGeneration + abortStagedGrant generation mismatch.
+    onPutTrigger = async () => {
+      onPutTrigger = undefined
+      await currentSdFiber.dispose()
+    }
+    await expect(ctxReload.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })).rejects.toThrow(/storageDomain changed/)
+
+    // Re-mounting StorageDomain into 'loading' state: whenStorageReady() and revokeScopedPermission() await reload!
+    let notifyReloadOpenStarted: (() => void) | undefined
+    const reloadOpenStarted = new Promise<void>((resolve) => { notifyReloadOpenStarted = resolve })
+    const reloadSdFiber = ctxReload.plugin((child) => {
+      child.provide('storageDomain', {
+        open: () => {
+          notifyReloadOpenStarted?.()
+          return new Promise((resolve) => { resolveReloadOpen = resolve })
+        },
+      } as never)
+    })
+    await reloadOpenStarted
+    const readyDuringReload = ctxReload.permissionPresets.whenStorageReady()
+    const revokeDuringReload = ctxReload.permissionPresets.revokeScopedPermission('grant-while-loading')
+    resolveReloadOpen?.(makeFakeDomain())
+    await Promise.all([reloadSdFiber, readyDuringReload, revokeDuringReload])
+    currentSdFiber = await reloadSdFiber
+
+    // Detaching StorageDomain during revocations.put completes cleanly without mutating detached state or closing twice.
+    onPutTrigger = async () => {
+      onPutTrigger = undefined
+      await currentSdFiber.dispose()
+    }
+    await ctxReload.permissionPresets.revokeScopedPermission('grant-detach-during-revoke')
+    expect(ctxReload.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') })).toEqual([])
+  })
 })

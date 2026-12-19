@@ -1229,4 +1229,180 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
     expect(b2.sandboxPolicy.resolve({ session: resumed, capability: 'command' }).mode).toBe('read-only')
     expect(b2.sandboxPolicy.resolve({ session: resumed, capability: 'filesystem' }).mode).toBe('workspace-write')
   })
+
+  it.each([
+    { label: 'fs-then-cmd', first: 'filesystem' as const, second: 'command' as const, revokeIdx: 1 },
+    { label: 'cmd-then-fs', first: 'command' as const, second: 'filesystem' as const, revokeIdx: 0 },
+    { label: 'same-fs', first: 'filesystem' as const, second: 'filesystem' as const, revokeIdx: 1 },
+  ])('keeps concurrent live task grants listed, effective, inherited by delegated subagents, and intact across full Agent reopen and partial revoke ($label)', async ({ first, second, revokeIdx }) => {
+    const wsA = join(tempRoot, `conc-rt-a-${first}-${second}`)
+    const wsB = join(tempRoot, `conc-rt-b-${first}-${second}`)
+    const dshHome = join(tempRoot, `conc-rt-home-${first}-${second}`)
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+
+    const boot1 = await bootRuntime({ wsA, wsB, dshHome, script: [] })
+    await boot1.ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
+    const taskId = SessionId(`conc-rt-task-${first}-${second}`)
+    const agent = await boot1.ctx.agentLoop.create(taskId, { provider: 'mock', model: 'mock' }, { cwd: wsA })
+    await boot1.regA.attachSession(taskId)
+    const workspaceId = boot1.regA.id
+
+    const issue = (cap: 'filesystem' | 'command') =>
+      boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId,
+        sessionId: taskId,
+        mode: 'workspace-write',
+        capabilities: [cap],
+        ttlMs: 300_000,
+      })
+
+    const issued = await Promise.all([issue(first), issue(second)])
+    const expectedIds = issued.map(g => g.grantId).sort()
+    const keptGrant = issued[1 - revokeIdx] as (typeof issued)[number]
+    const removedGrant = issued[revokeIdx] as (typeof issued)[number]
+
+    const verifyAgentWrite = async (
+      c: Context,
+      subject: Agent,
+      phase: string,
+      expectedActiveIds: readonly string[],
+    ) => {
+      const overview = await c.desktopProjectWorkspace.getOverview({ workspaceId })
+      const listed = overview.activeGrants.filter(g => g.sessionId === taskId).map(g => g.grantId).sort()
+      const active = c.sandboxPolicy.activeScopedGrants(subject.session).map(g => g.grantId).sort()
+      expect(listed).toEqual([...expectedActiveIds].sort())
+      expect(active).toEqual([...expectedActiveIds].sort())
+      expect(c.sandboxPolicy.resolve({ session: subject.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+      const outPath = join(wsA, `${phase}-proof.txt`)
+      const writeRes = await c.tools.execute({
+        callId: ToolCallId(`write-${phase}`),
+        name: 'write',
+        arguments: { file_path: outPath, content: `ok-${phase}` },
+        agent: subject,
+        signal: new AbortController().signal,
+      })
+      expect(writeRes.isError, JSON.stringify(writeRes.content)).toBe(false)
+      expect(await readFile(outPath, 'utf8')).toBe(`ok-${phase}`)
+    }
+
+    // 1. Live active Agent sees both grants listed and effective; delegated child inherits BOTH!
+    await verifyAgentWrite(boot1.ctx, agent, 'live', expectedIds)
+    if (first !== second) {
+      expect(boot1.ctx.sandboxPolicy.resolve({ session: agent.session, capability: 'command' }).mode).toBe('workspace-write')
+    }
+    const childRun = await startInProcessRun({
+      label: 'conc-delegated-child',
+      prompt: [{ type: 'text', text: 'noop' }],
+      parent: agent,
+      signal: new AbortController().signal,
+      descriptor: snapshotSubagentDescriptor({
+        mode: 'one-shot',
+        provider: 'spawn',
+        label: 'conc-delegated-child',
+      }),
+    }, {})
+    try {
+      const childAgent = childRun.localAgent as Agent
+      expect(boot1.ctx.sandboxPolicy.activeScopedGrants(childAgent.session).map(g => g.grantId).sort())
+        .toEqual(expectedIds)
+      // Concurrent direct post-spawn grant attempt on delegated child is rejected without disturbing parent grants.
+      await expect(boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId,
+        sessionId: childAgent.session.id,
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        ttlMs: 60_000,
+      })).rejects.toThrow(/delegated subagent/)
+      expect(boot1.ctx.sandboxPolicy.activeScopedGrants(agent.session).map(g => g.grantId).sort()).toEqual(expectedIds)
+    } finally {
+      await childRun.dispose()
+    }
+
+    // 2. Full disposal + cold AgentLoop resume preserves both grants listed and effective.
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    const boot2 = await bootRuntime({ wsA, wsB, dshHome, script: [] })
+    await boot2.ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
+    const reopened = await boot2.ctx.agents.resume({
+      resumeSessionId: taskId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    try {
+      await verifyAgentWrite(boot2.ctx, reopened.agent, 'reopened', expectedIds)
+      // 3. Revoking one grant keeps the remaining filesystem grant listed and effective!
+      await boot2.ctx.desktopProjectWorkspace.revokeScopedPermission({ grantId: removedGrant.grantId })
+      await verifyAgentWrite(boot2.ctx, reopened.agent, 'after-revoke', [keptGrant.grantId])
+      if (first !== second) {
+        expect(boot2.ctx.sandboxPolicy.resolve({ session: reopened.agent.session, capability: 'command' }).mode).toBe('read-only')
+      }
+    } finally {
+      await reopened.dispose()
+    }
+  })
+
+  it('serializes concurrent cold task grants on a closed Agent and preserves both grants on full Agent reopen', async () => {
+    const wsA = join(tempRoot, 'conc-cold-rt-a')
+    const wsB = join(tempRoot, 'conc-cold-rt-b')
+    const dshHome = join(tempRoot, 'conc-cold-rt-home')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+
+    const boot1 = await bootRuntime({ wsA, wsB, dshHome, script: [] })
+    await boot1.ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
+    const taskId = SessionId('conc-cold-rt-task')
+    await boot1.ctx.agentLoop.create(taskId, { provider: 'mock', model: 'mock' }, { cwd: wsA })
+    await boot1.regA.attachSession(taskId)
+    const workspaceId = boot1.regA.id
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // Boot 2: Agent is closed (not active); issue concurrent filesystem + command grants against saved session.
+    const boot2 = await bootRuntime({ wsA, wsB, dshHome, script: [] })
+    await boot2.ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
+    const [gCmd, gFs] = await Promise.all([
+      boot2.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId,
+        sessionId: taskId,
+        mode: 'workspace-write',
+        capabilities: ['command'],
+        ttlMs: 300_000,
+      }),
+      boot2.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId,
+        sessionId: taskId,
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        ttlMs: 300_000,
+      }),
+    ])
+    const expectedIds = [gCmd.grantId, gFs.grantId].sort()
+    const reopened = await boot2.ctx.agents.resume({
+      resumeSessionId: taskId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    try {
+      expect(boot2.ctx.sandboxPolicy.activeScopedGrants(reopened.agent.session).map(g => g.grantId).sort())
+        .toEqual(expectedIds)
+      expect(boot2.ctx.sandboxPolicy.resolve({ session: reopened.agent.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+      expect(boot2.ctx.sandboxPolicy.resolve({ session: reopened.agent.session, capability: 'command' }).mode).toBe('workspace-write')
+      const outPath = join(wsA, 'cold-concurrent-proof.txt')
+      const writeRes = await boot2.ctx.tools.execute({
+        callId: ToolCallId('cold-conc-write'),
+        name: 'write',
+        arguments: { file_path: outPath, content: 'cold-ok' },
+        agent: reopened.agent,
+        signal: new AbortController().signal,
+      })
+      expect(writeRes.isError, JSON.stringify(writeRes.content)).toBe(false)
+      expect(await readFile(outPath, 'utf8')).toBe('cold-ok')
+    } finally {
+      await reopened.dispose()
+    }
+  })
 })
