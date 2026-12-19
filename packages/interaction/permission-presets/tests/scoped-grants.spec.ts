@@ -35,11 +35,26 @@ function tempDir(prefix: string): string {
   return dir
 }
 
+function provideMockWorkspaceRegistry(
+  ctx: Context,
+  wsMap: Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>,
+  archivedSessionIds: SessionId[] = [],
+): void {
+  ctx.provide('workspaceRegistry', {
+    get: (id: WorkspaceId) => wsMap.get(id),
+    list: () => [...wsMap.values()],
+    get archivedSessionIds() {
+      return archivedSessionIds
+    },
+  } as never)
+}
+
 async function bootSqlitePresetContext(
   dshHome: string,
   wsADir: string,
   wsMap: Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>,
   now: number,
+  archivedSessionIds: SessionId[] = [],
 ) {
   const ctx = new Context()
   await ctx.plugin(Storage)
@@ -59,10 +74,7 @@ async function bootSqlitePresetContext(
     }),
   } as never)
   ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-  ctx.provide('workspaceRegistry', {
-    get: (id: WorkspaceId) => wsMap.get(id),
-    list: () => [...wsMap.values()],
-  } as never)
+  provideMockWorkspaceRegistry(ctx, wsMap, archivedSessionIds)
   await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
   ctx.sandboxPolicy.setClock(() => now)
   await ctx.plugin(PermissionPresetService, {
@@ -86,6 +98,7 @@ async function setup(options: {
     [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [] }],
     [wsId('ws-b'), { id: wsId('ws-b'), path: wsBDir, sessionIds: [] }],
   ])
+  const archivedSessionIds: SessionId[] = []
 
   const ctx = new Context()
   await ctx.plugin(SessionStore)
@@ -109,10 +122,7 @@ async function setup(options: {
     } as never)
   }
   ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-  ctx.provide('workspaceRegistry', {
-    get: (id: WorkspaceId) => workspaces.get(id),
-    list: () => [...workspaces.values()],
-  } as never)
+  provideMockWorkspaceRegistry(ctx, workspaces, archivedSessionIds)
 
   await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
   await ctx.plugin(PermissionPresetService, {
@@ -124,7 +134,7 @@ async function setup(options: {
     defaultPreset: 'read-only',
   })
   cleanups.push(() => ctx.fiber.dispose())
-  return { ctx, wsADir, wsBDir, workspaces }
+  return { ctx, wsADir, wsBDir, workspaces, archivedSessionIds }
 }
 
 describe('PermissionPresetService expiring scoped grants', () => {
@@ -136,6 +146,8 @@ describe('PermissionPresetService expiring scoped grants', () => {
     const sessionA1 = ctx.sessions.create(SessionId('a-1'), { meta: { cwd: wsADir } })
     const sessionA2 = ctx.sessions.create(SessionId('a-2'), { meta: { cwd: wsADir } })
     const sessionB1 = ctx.sessions.create(SessionId('b-1'), { meta: { cwd: wsBDir } })
+    workspaces.get(wsId('ws-a'))!.sessionIds.push(sessionA1.id, sessionA2.id)
+    workspaces.get(wsId('ws-b'))!.sessionIds.push(sessionB1.id)
 
     // Task grant binds only sessionA1 in ws-a.
     const taskGrant = await ctx.permissionPresets.grantScopedPermission({
@@ -180,7 +192,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
 
     // Restore ws-a and verify expiry.
     workspaces.delete(wsId('ws-a-2'))
-    workspaces.set(wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [] })
+    workspaces.set(wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [sessionA1.id, sessionA2.id] })
     expect(ctx.sandboxPolicy.resolve({ session: sessionA1, capability: 'command' }).mode).toBe('workspace-write')
     now = 105_000
     expect(ctx.sandboxPolicy.resolve({ session: sessionA1, capability: 'command' }).mode).toBe('read-only')
@@ -190,6 +202,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
   it('rejects danger-full-access, unsupported confinement, unknown workspaces, mismatched session cwd, and invalid ttl', async () => {
     const unconfinedFs = await setup({ fsConfines: false })
     const s1 = unconfinedFs.ctx.sessions.create(SessionId('s-fs'), { meta: { cwd: unconfinedFs.wsADir } })
+    unconfinedFs.workspaces.get(wsId('ws-a'))!.sessionIds.push(s1.id)
     await expect(unconfinedFs.ctx.permissionPresets.grantScopedPermission({
       scope: 'task',
       mode: 'workspace-write',
@@ -201,6 +214,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
 
     const brokenSandbox = await setup({ sandboxAvailable: false })
     const s2 = brokenSandbox.ctx.sessions.create(SessionId('s-cmd'), { meta: { cwd: brokenSandbox.wsADir } })
+    brokenSandbox.workspaces.get(wsId('ws-a'))!.sessionIds.push(s2.id)
     await expect(brokenSandbox.ctx.permissionPresets.grantScopedPermission({
       scope: 'task',
       mode: 'workspace-write',
@@ -290,6 +304,8 @@ describe('PermissionPresetService expiring scoped grants', () => {
 
     const sA = ctx.sessions.create(SessionId('multi-a'), { meta: { cwd: wsADir } })
     const sB = ctx.sessions.create(SessionId('multi-b'), { meta: { cwd: wsBDir } })
+    workspaces.get(wsId('ws-a'))!.sessionIds.push(sA.id)
+    workspaces.get(wsId('ws-b'))!.sessionIds.push(sB.id)
     const gShort = await ctx.permissionPresets.grantScopedPermission({
       scope: 'workspace',
       mode: 'workspace-write',
@@ -359,6 +375,8 @@ describe('PermissionPresetService expiring scoped grants', () => {
     ctxNoPolicy.sessions.create(SessionId('no-policy-sess'), { meta: { cwd: wsADir } })
     const restoreNoPolicyClock = ctxNoPolicy.permissionPresets.setClock()
     expect(ctxNoPolicy.permissionPresets.listScopedPermissions()).toEqual([])
+    provideMockWorkspaceRegistry(ctxNoPolicy, new Map([[wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [SessionId('no-policy-sess')] }]]))
+    expect(ctxNoPolicy.permissionPresets.listScopedPermissions()).toEqual([])
     restoreNoPolicyClock()
     await ctxNoPolicy.fiber.dispose()
 
@@ -366,6 +384,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
     const foreignSetup = await setup()
     const foreignOwner = foreignSetup.ctx.sessions.create(SessionId('foreign-owner'), { meta: { cwd: foreignSetup.wsADir } })
     const foreignOther = foreignSetup.ctx.sessions.create(SessionId('foreign-other'), { meta: { cwd: foreignSetup.wsADir } })
+    foreignSetup.workspaces.get(wsId('ws-a'))!.sessionIds.push(foreignOwner.id, foreignOther.id)
     const foreignGrant = await foreignSetup.ctx.permissionPresets.grantScopedPermission({
       scope: 'task',
       mode: 'workspace-write',
@@ -440,10 +459,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
         },
       } as never)
       ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-      ctx.provide('workspaceRegistry', {
-        get: (id: WorkspaceId) => wsMap.get(id),
-        list: () => [...wsMap.values()],
-      } as never)
+      provideMockWorkspaceRegistry(ctx, wsMap)
       await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
       ctx.sandboxPolicy.setClock(() => now)
       await ctx.plugin(PermissionPresetService, {
@@ -465,7 +481,11 @@ describe('PermissionPresetService expiring scoped grants', () => {
     }
 
     const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
-      [wsId('ws-a'), { id: wsId('ws-a'), path: wsADir, sessionIds: [SessionId('cold-task-1')] }],
+      [wsId('ws-a'), {
+        id: wsId('ws-a'),
+        path: wsADir,
+        sessionIds: [SessionId('cold-task-1'), SessionId('raced-live-sess'), SessionId('cold-malformed-bound')],
+      }],
       [wsId('ws-b'), { id: wsId('ws-b'), path: wsBDir, sessionIds: [SessionId('other-ws-sess')] }],
     ])
 
@@ -784,10 +804,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
           }),
         } as never)
         ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-        ctx.provide('workspaceRegistry', {
-          get: (id: WorkspaceId) => wsMap.get(id),
-          list: () => [...wsMap.values()],
-        } as never)
+        provideMockWorkspaceRegistry(ctx, wsMap)
         await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
         ctx.sandboxPolicy.setClock(() => now)
         await ctx.plugin(PermissionPresetService, {
@@ -1076,10 +1093,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
         }),
       } as never)
       ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-      ctx.provide('workspaceRegistry', {
-        get: (id: WorkspaceId) => wsMap.get(id),
-        list: () => [...wsMap.values()],
-      } as never)
+      provideMockWorkspaceRegistry(ctx, wsMap)
       await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
       ctx.sandboxPolicy.setClock(() => now)
       let sdFiber: Awaited<ReturnType<Context['plugin']>> | undefined
@@ -1294,10 +1308,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
     ctxMem.provide('shell', { sandboxMode: 'read-only' } as never)
     ctxMem.provide('fs', { sandboxMode: 'read-only' } as never)
     ctxMem.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-    ctxMem.provide('workspaceRegistry', {
-      get: (id: WorkspaceId) => wsMap.get(id),
-      list: () => [...wsMap.values()],
-    } as never)
+    provideMockWorkspaceRegistry(ctxMem, wsMap)
     await ctxMem.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
     ctxMem.sandboxPolicy.setClock(() => now)
     await ctxMem.plugin(PermissionPresetService, {
@@ -1306,6 +1317,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
     })
     cleanups.push(() => ctxMem.fiber.dispose())
     const memSess = ctxMem.sessions.prepare(SessionId('mem-cold'), { meta: { cwd: wsADir } })
+    wsMap.get(wsId('ws-a'))!.sessionIds.push(memSess.id)
     const mh = await ctxMem.sessionPersistence.create(memSess.header)
     await mh.flush()
     await mh.close()
@@ -1351,10 +1363,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
     ctxBroken.provide('shell', { sandboxMode: 'read-only' } as never)
     ctxBroken.provide('fs', { sandboxMode: 'read-only' } as never)
     ctxBroken.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-    ctxBroken.provide('workspaceRegistry', {
-      get: (id: WorkspaceId) => wsMap.get(id),
-      list: () => [...wsMap.values()],
-    } as never)
+    provideMockWorkspaceRegistry(ctxBroken, wsMap)
     ctxBroken.provide('storageDomain', {
       // oxlint-disable-next-line typescript/prefer-promise-reject-errors
       open: async () => Promise.reject('domain open string boom'),
@@ -1379,10 +1388,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
     ctxHydrateFail.provide('shell', { sandboxMode: 'read-only' } as never)
     ctxHydrateFail.provide('fs', { sandboxMode: 'read-only' } as never)
     ctxHydrateFail.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-    ctxHydrateFail.provide('workspaceRegistry', {
-      get: (id: WorkspaceId) => wsMap.get(id),
-      list: () => [...wsMap.values()],
-    } as never)
+    provideMockWorkspaceRegistry(ctxHydrateFail, wsMap)
     await ctxHydrateFail.plugin(PermissionPresetService, {
       presets: { 'read-only': { sandbox: 'read-only', approval: 'ask' } },
       defaultPreset: 'read-only',
@@ -1466,10 +1472,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
       ctx.provide('shell', { sandboxMode: 'read-only' } as never)
       ctx.provide('fs', { sandboxMode: 'read-only' } as never)
       ctx.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-      ctx.provide('workspaceRegistry', {
-        get: (id: WorkspaceId) => wsMap.get(id),
-        list: () => [...wsMap.values()],
-      } as never)
+      provideMockWorkspaceRegistry(ctx, wsMap)
       await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
       ctx.sandboxPolicy.setClock(() => now)
       await ctx.plugin(PermissionPresetService, {
@@ -1517,6 +1520,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
 
     // Live session detached mid-flush skips live rollback append safely while still aborting durable grant.
     const detachSess = ctx1.sessions.prepare(SessionId('live-detach-mid-flush'), { meta: { cwd: wsADir } })
+    wsMap.get(wsId('ws-a'))!.sessionIds.push(detachSess.id)
     const detachLive = ctx1.sessions.enter(detachSess)
     ctx1.sessions.announce(detachSess)
     const offDetachFlush = ctx1.on('session/flush', (s) => {
@@ -1825,6 +1829,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
 
     // 5. Live session closed during staging aborts durably without elevating.
     const closingId = SessionId('closing-mid-stage')
+    wsEntry.sessionIds.push(closingId)
     const closingSess = ctx.sessions.prepare(closingId, { meta: { cwd: wsADir } })
     const detachClosing = ctx.sessions.enter(closingSess)
     ctx.sessions.announce(closingSess)
@@ -1861,10 +1866,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
     ctxReload.provide('shell', { sandboxMode: 'read-only' } as never)
     ctxReload.provide('fs', { sandboxMode: 'read-only' } as never)
     ctxReload.provide('approval', { config: { policy: 'ask' }, setPolicy: () => {} } as never)
-    ctxReload.provide('workspaceRegistry', {
-      get: (id: WorkspaceId) => wsMap.get(id),
-      list: () => [...wsMap.values()],
-    } as never)
+    provideMockWorkspaceRegistry(ctxReload, wsMap)
     await ctxReload.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsADir })
     ctxReload.sandboxPolicy.setClock(() => now)
     let resolveReloadOpen: ((domain: unknown) => void) | undefined
@@ -2130,6 +2132,7 @@ describe('PermissionPresetService expiring scoped grants', () => {
     forkOnlyCtx.provide('workspaceRegistry', {
       get: (id: WorkspaceId) => (id === wsId('ws-lease') ? { id, path: leaseWs, sessionIds: [forkId] } : undefined),
       list: () => [{ id: wsId('ws-lease'), path: leaseWs, sessionIds: [forkId] }],
+      archivedSessionIds: [],
     } as never)
     await forkOnlyCtx.plugin(PermissionPresetService, {
       defaultPreset: 'read-only',
@@ -2188,5 +2191,190 @@ describe('PermissionPresetService expiring scoped grants', () => {
       sessionId: originChildId,
       ttlMs: 60_000,
     })).rejects.toThrow(/delegated subagent/)
+  })
+
+  it('enforces authoritative active workspace membership across detach, archive, unattached pre-workspace sessions, delegated children, user forks, and restore/reattach', async () => {
+    const dshHome = tempDir('pp-member-home-')
+    const wsADir = tempDir('pp-member-wsa-')
+    const wsBDir = tempDir('pp-member-wsb-')
+    const now = 670_000
+    const activeId = SessionId('member-active')
+    const unattachedId = SessionId('member-unattached')
+    const coldDetachedId = SessionId('member-cold-detached')
+    const coldArchivedId = SessionId('member-cold-archived')
+    const forkId = SessionId('member-user-fork')
+    const wsAEntry = { id: wsId('ws-a'), path: wsADir, sessionIds: [activeId, coldDetachedId, coldArchivedId, forkId] as SessionId[] }
+    const wsBEntry = { id: wsId('ws-b'), path: wsBDir, sessionIds: [] as SessionId[] }
+    const wsMap = new Map<WorkspaceId, { id: WorkspaceId; path: string; sessionIds: SessionId[] }>([
+      [wsId('ws-a'), wsAEntry],
+      [wsId('ws-b'), wsBEntry],
+    ])
+    const archived: SessionId[] = []
+
+    const ctx = await bootSqlitePresetContext(dshHome, wsADir, wsMap, now, archived)
+    const activeSess = ctx.sessions.create(activeId, { meta: { cwd: wsADir } })
+    const activeH = await ctx.sessionPersistence.create(activeSess.header)
+    await activeH.append(activeSess.snapshotEvents())
+    await activeH.flush()
+
+    const unattachedSess = ctx.sessions.create(unattachedId, { meta: { cwd: wsADir } })
+    const forkSess = ctx.sessions.create(forkId, {
+      meta: { cwd: wsADir, parentSession: activeId, isSeeded: true },
+      seed: [{ type: 'turn/start', seq: SessionSeq(0), time: now, data: { turn: 1 } }],
+      inheritedEventCount: SessionLogOffset(1),
+    })
+
+    for (const cid of [coldDetachedId, coldArchivedId]) {
+      const prep = ctx.sessions.prepare(cid, { meta: { cwd: wsADir } })
+      const h = await ctx.sessionPersistence.create(prep.header)
+      await h.flush()
+      await h.close()
+    }
+
+    // Issue workspace grant + active task grant + delegated child inheriting both.
+    const wsGrant = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      ttlMs: 60_000,
+    })
+    const taskGrant = await ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      workspaceId: wsId('ws-a'),
+      sessionId: activeId,
+      ttlMs: 60_000,
+    })
+    const delegatedChild = ctx.sessions.create(SessionId('member-subagent'), {
+      meta: { cwd: wsADir, origin: 'subagent', parentSession: activeId, delegationDepth: 1 },
+    })
+    setScopedPermissionGrants(delegatedChild, [
+      { ...wsGrant, source: 'delegation' },
+      { ...taskGrant, sessionId: delegatedChild.id, delegatedFromSessionId: activeId, source: 'delegation' },
+    ], 'delegation')
+
+    // Active owner, delegated child, and user fork work as expected; unattached directory-only session stays read-only.
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'filesystem' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'command' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'filesystem' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'command' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: forkSess, capability: 'filesystem' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: forkSess, capability: 'command' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: unattachedSess, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: unattachedId })).toEqual([])
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: delegatedChild.id })).toEqual([])
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: activeId }).map(g => g.grantId).sort())
+      .toEqual([taskGrant.grantId, wsGrant.grantId].sort())
+
+    // Unattached live session cannot receive a task grant.
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: unattachedId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/not an active member/)
+
+    // Detaching activeSess revokes its grants AND its delegated child's grants, while user fork keeps workspace grant!
+    wsAEntry.sessionIds = wsAEntry.sessionIds.filter(id => id !== activeId)
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'command' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'command' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: forkSess, capability: 'filesystem' }).mode).toBe('workspace-write')
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+      .toEqual([wsGrant.grantId])
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: activeId })).toEqual([])
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: activeId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/not an active member/)
+
+    // Reattaching activeSess restores unexpired unrevoked grants and listing for owner and delegated child.
+    wsAEntry.sessionIds.push(activeId)
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'command' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'command' }).mode).toBe('workspace-write')
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId).sort())
+      .toEqual([taskGrant.grantId, wsGrant.grantId].sort())
+
+    // Archiving activeSess immediately drops owner + delegated child grants while keeping fork active.
+    archived.push(activeId)
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'command' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'filesystem' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'command' }).mode).toBe('read-only')
+    expect(ctx.sandboxPolicy.resolve({ session: forkSess, capability: 'filesystem' }).mode).toBe('workspace-write')
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+      .toEqual([wsGrant.grantId])
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: activeId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/archived/)
+
+    // Unarchiving activeSess restores unexpired unrevoked grants cleanly.
+    archived.splice(0, archived.length)
+    expect(ctx.sandboxPolicy.resolve({ session: activeSess, capability: 'command' }).mode).toBe('workspace-write')
+    expect(ctx.sandboxPolicy.resolve({ session: delegatedChild, capability: 'command' }).mode).toBe('workspace-write')
+
+    // Cold detached and cold archived sessions reject new task grants without mutating disk.
+    wsAEntry.sessionIds = wsAEntry.sessionIds.filter(id => id !== coldDetachedId)
+    archived.push(coldArchivedId)
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: coldDetachedId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/not an active member/)
+    await expect(ctx.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-a'),
+      sessionId: coldArchivedId,
+      ttlMs: 60_000,
+    })).rejects.toThrow(/archived/)
+
+    // Live-owner consistency checks in listScopedPermissions: delegated, mismatched cwd, and bound mismatch.
+    wsAEntry.sessionIds.push(delegatedChild.id)
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: delegatedChild.id })).toEqual([])
+    const badCwdId = SessionId('member-bad-cwd')
+    ctx.sessions.create(badCwdId, { meta: { cwd: wsBDir } })
+    wsAEntry.sessionIds.push(badCwdId)
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: badCwdId })).toEqual([])
+    const disposeForeignBound = ctx.sandboxPolicy.registerSessionWorkspaceResolver(
+      sess => (sess.id === activeId ? wsId('ws-b') : undefined),
+    )
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-a') }).map(g => g.grantId))
+      .toEqual([wsGrant.grantId])
+    expect(ctx.permissionPresets.listScopedPermissions({ sessionId: activeId })).toEqual([])
+    disposeForeignBound()
+
+    // Deleting workspace directory causes grantCanonical check to filter grants cleanly.
+    const tmpDir = tempDir('pp-gone-ws-')
+    wsMap.set(wsId('ws-gone'), { id: wsId('ws-gone'), path: tmpDir, sessionIds: [] })
+    await ctx.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      workspaceId: wsId('ws-gone'),
+      ttlMs: 60_000,
+    })
+    rmSync(tmpDir, { recursive: true, force: true })
+    expect(ctx.permissionPresets.listScopedPermissions({ workspaceId: wsId('ws-gone') })).toEqual([])
+
+    await activeH.close()
   })
 })

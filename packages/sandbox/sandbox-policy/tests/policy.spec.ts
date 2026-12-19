@@ -11,9 +11,14 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
 import SandboxPolicyService, {
+  findActiveWorkspaceForOwner,
+  isDelegatedSubagentHeader,
+  isDelegatedSubagentSession,
   isScopedGrantActiveForSession,
+  resolveActiveWorkspaceForOwner,
+  resolveOriginatingSessionOwner,
   SANDBOX_MODES,
   scopedPermissionGrantSchema,
   setSandboxMode,
@@ -272,6 +277,28 @@ describe('the sandbox/mode session kit', () => {
       const sUnmatched = session('sess-scoped-unmatched', dirB)
 
       // Schema parses delegatedFromSessionId and source: 'delegation'; widerSandboxMode preserves wider left operand.
+      const parsedWs = scopedPermissionGrantSchema.parse({
+        grantId: 'g-ws-schema',
+        scope: 'workspace',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsA,
+        workspacePath: dirA,
+        grantedAt: 10,
+        expiresAt: 100,
+      })
+      expect(parsedWs.sessionId).toBeUndefined()
+      const parsedTask = scopedPermissionGrantSchema.parse({
+        grantId: 'g-task',
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsA,
+        workspacePath: dirA,
+        sessionId: s1.id,
+        grantedAt: 10,
+        expiresAt: 100,
+      })
       const parsedDelegated = scopedPermissionGrantSchema.parse({
         grantId: 'g-del',
         scope: 'task',
@@ -279,18 +306,26 @@ describe('the sandbox/mode session kit', () => {
         capabilities: ['filesystem'],
         workspaceId: wsA,
         workspacePath: dirA,
-        sessionId: s1.id,
-        delegatedFromSessionId: SessionId('parent-1'),
+        sessionId: SessionId('child-1'),
+        delegatedFromSessionId: s1.id,
         grantedAt: 10,
         expiresAt: 100,
         source: 'delegation',
       })
-      expect(parsedDelegated.delegatedFromSessionId).toBe('parent-1')
+      expect(parsedDelegated.delegatedFromSessionId).toBe(s1.id)
       expect(parsedDelegated.source).toBe('delegation')
       expect(widerSandboxMode('danger-full-access', 'read-only')).toBe('danger-full-access')
-      setScopedPermissionGrants(s1, [parsedDelegated, parsedDelegated], 'delegation')
+      expect(isDelegatedSubagentHeader({ origin: 'subagent' })).toBe(true)
+      expect(isDelegatedSubagentHeader({ delegationDepth: 1 })).toBe(true)
+      expect(isDelegatedSubagentHeader({})).toBe(false)
+      expect(isDelegatedSubagentSession(s1)).toBe(false)
+      setScopedPermissionGrants(s1, [parsedTask, parsedTask])
 
-      const resolveWs = (id: WorkspaceId) => (id === wsA ? { workspaceId: wsA, canonicalPath: dirA } : undefined)
+      const resolveWs = (id: WorkspaceId) => (
+        id === wsA
+          ? { workspaceId: wsA, canonicalPath: dirA, sessionIds: [s1.id], archivedSessionIds: [] }
+          : undefined
+      )
       const baseOpts = {
         sessionId: s1.id,
         sessionCanonicalCwd: dirA,
@@ -299,14 +334,75 @@ describe('the sandbox/mode session kit', () => {
         resolveWorkspace: resolveWs,
         isRevoked: () => false,
       }
-      expect(isScopedGrantActiveForSession({ ...parsedDelegated, mode: 'danger-full-access' as ScopedPermissionGrant['mode'] }, baseOpts)).toBe(false)
-      expect(isScopedGrantActiveForSession(parsedDelegated, { ...baseOpts, boundWorkspaceId: wsB })).toBe(false)
-      expect(isScopedGrantActiveForSession(parsedDelegated, { ...baseOpts, sessionCanonicalCwd: undefined })).toBe(false)
-      expect(isScopedGrantActiveForSession({ ...parsedDelegated, workspacePath: dirMissing }, baseOpts)).toBe(false)
-      expect(isScopedGrantActiveForSession({ ...parsedDelegated, workspacePath: dirB }, baseOpts)).toBe(false)
-      expect(isScopedGrantActiveForSession(parsedDelegated, { ...baseOpts, sessionCanonicalCwd: dirB })).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedTask, baseOpts)).toBe(true)
+      expect(isScopedGrantActiveForSession({ ...parsedTask, mode: 'danger-full-access' as ScopedPermissionGrant['mode'] }, baseOpts)).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedTask, { ...baseOpts, boundWorkspaceId: wsB })).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedTask, { ...baseOpts, sessionCanonicalCwd: undefined })).toBe(false)
+      expect(isScopedGrantActiveForSession({ ...parsedTask, workspacePath: dirMissing }, baseOpts)).toBe(false)
+      expect(isScopedGrantActiveForSession({ ...parsedTask, workspacePath: dirB }, baseOpts)).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedTask, { ...baseOpts, sessionCanonicalCwd: dirB })).toBe(false)
+      // Non-delegated session cannot elevate from a delegation-sourced grant; delegated grant requires matching owner.
+      expect(isScopedGrantActiveForSession({ ...parsedDelegated, sessionId: s1.id }, baseOpts)).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedDelegated, {
+        ...baseOpts,
+        sessionId: SessionId('child-1'),
+        delegated: true,
+      })).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedDelegated, {
+        ...baseOpts,
+        sessionId: SessionId('child-1'),
+        delegated: true,
+        ownerSessionId: SessionId('other-owner'),
+      })).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedDelegated, {
+        ...baseOpts,
+        sessionId: SessionId('child-1'),
+        delegated: true,
+        ownerSessionId: s1.id,
+      })).toBe(true)
+      // Archived or detached owner denies active grant immediately.
+      expect(isScopedGrantActiveForSession(parsedDelegated, {
+        ...baseOpts,
+        sessionId: SessionId('child-1'),
+        delegated: true,
+        ownerSessionId: s1.id,
+        resolveWorkspace: () => ({ workspaceId: wsA, canonicalPath: dirA, sessionIds: [s1.id], archivedSessionIds: [s1.id] }),
+      })).toBe(false)
+      expect(isScopedGrantActiveForSession(parsedDelegated, {
+        ...baseOpts,
+        sessionId: SessionId('child-1'),
+        delegated: true,
+        ownerSessionId: s1.id,
+        resolveWorkspace: () => ({ workspaceId: wsA, canonicalPath: dirA, sessionIds: [], archivedSessionIds: [] }),
+      })).toBe(false)
+
+      // Shared membership helpers validate live path, archive set, and active sessionIds.
+      const mockRegistry = {
+        get: (id: WorkspaceId) => (
+          id === wsA
+            ? { id: wsA, path: dirA, sessionIds: [s1.id] }
+            : id === wsB
+              ? { id: wsB, path: dirMissing, sessionIds: [sUnmatched.id] }
+              : undefined
+        ),
+        list: () => [
+          { id: wsA, path: dirA, sessionIds: [s1.id] },
+          { id: wsB, path: dirMissing, sessionIds: [sUnmatched.id] },
+        ],
+        archivedSessionIds: [SessionId('archived-owner')],
+      }
+      expect(resolveActiveWorkspaceForOwner(mockRegistry, wsA, s1.id)?.workspaceId).toBe(wsA)
+      expect(resolveActiveWorkspaceForOwner(mockRegistry, brandString<WorkspaceId>('ws-missing'), s1.id)).toBeUndefined()
+      expect(resolveActiveWorkspaceForOwner(mockRegistry, wsB, sUnmatched.id)).toBeUndefined()
+      expect(resolveActiveWorkspaceForOwner(mockRegistry, wsA, SessionId('archived-owner'))).toBeUndefined()
+      expect(resolveActiveWorkspaceForOwner(mockRegistry, wsA, sUnmatched.id)).toBeUndefined()
+      expect(findActiveWorkspaceForOwner(mockRegistry, s1.id)?.workspaceId).toBe(wsA)
+      expect(findActiveWorkspaceForOwner(mockRegistry, SessionId('archived-owner'))).toBeUndefined()
+      expect(findActiveWorkspaceForOwner(mockRegistry, sUnmatched.id)).toBeUndefined()
+      expect(findActiveWorkspaceForOwner(mockRegistry, SessionId('not-attached'))).toBeUndefined()
 
       const ctx = await mounted({ mode: 'read-only', workspaceRoot: dirA })
+      await ctx.plugin(SessionStore)
       const restoreClock = ctx.sandboxPolicy.setClock(() => 50)
       restoreClock()
       const resetDefaultClock = ctx.sandboxPolicy.setClock()
@@ -314,7 +410,7 @@ describe('the sandbox/mode session kit', () => {
       resetDefaultClock()
       ctx.sandboxPolicy.setClock(() => 50)
 
-      // Without workspaceRegistry, findLiveWorkspaceIdByPath returns undefined cleanly.
+      // Without workspaceRegistry, unattached session resolves no active grants.
       expect(ctx.sandboxPolicy.activeScopedGrants(sUnmatched, 'filesystem')).toEqual([])
 
       // Register workspace resolver + disposer, session workspace resolver, and dynamic workspace grant provider.
@@ -333,22 +429,84 @@ describe('the sandbox/mode session kit', () => {
         listWorkspaceGrants: id => (id === wsA ? [wsGrant] : []),
         isRevoked: () => false,
       })
+      const archivedIds: SessionId[] = []
+      const wsAMembers: SessionId[] = [s1.id]
       ctx.provide('workspaceRegistry', {
-        get: (id: WorkspaceId) => (id === wsA ? { id: wsA, path: dirA, sessionIds: [s1.id] } : undefined),
-        list: () => [{ id: wsA, path: dirA, sessionIds: [s1.id] }],
+        get: (id: WorkspaceId) => (id === wsA ? { id: wsA, path: dirA, sessionIds: wsAMembers } : undefined),
+        list: () => [{ id: wsA, path: dirA, sessionIds: wsAMembers }],
+        get archivedSessionIds() {
+          return archivedIds
+        },
       } as never)
       const disposeSessResolver = ctx.sandboxPolicy.registerSessionWorkspaceResolver(() => undefined)
 
       // Deduplicates duplicate logged grants AND merges dynamic workspace grants; boundWorkspaceOf finds registry membership.
       const active = ctx.sandboxPolicy.activeScopedGrants(s1, 'filesystem')
-      expect(active.map(g => g.grantId)).toEqual(['g-del', 'g-ws-dyn'])
+      expect(active.map(g => g.grantId)).toEqual(['g-task', 'g-ws-dyn'])
+      expect(ctx.sessionProjections.snapshot(s1, ['scopedGrants']).values.scopedGrants).toHaveLength(2)
       expect(ctx.sandboxPolicy.boundWorkspaceOf(s1)).toBe(wsA)
-      // Unmatched cwd scans workspaceRegistry.list() and returns empty cleanly.
+      // Unmatched cwd returns empty cleanly.
       expect(ctx.sandboxPolicy.activeScopedGrants(sUnmatched, 'filesystem')).toEqual([])
-      // Unbound session (no resolver match, no workspace.sessionIds, no logged grants)
-      // still resolves dynamic workspace grant by canonical cwd.
+      // Unattached directory-only session (not in workspace.sessionIds) receives ZERO workspace grants!
       const sUnbound = session('sess-unbound-cwd', dirA)
-      expect(ctx.sandboxPolicy.activeScopedGrants(sUnbound, 'filesystem').map(g => g.grantId)).toEqual(['g-ws-dyn'])
+      expect(ctx.sandboxPolicy.activeScopedGrants(sUnbound, 'filesystem')).toEqual([])
+
+      // resolveOriginatingSessionOwner handles non-delegated, depth-1 live/cold, depth-2 live/cold, missing parent, and cycles.
+      const liveParent = ctx.sessions.create(SessionId('owner-live'), { meta: { cwd: dirA } })
+      const liveChild1 = ctx.sessions.create(SessionId('child-d1'), {
+        meta: { cwd: dirA, origin: 'subagent', parentSession: liveParent.id, delegationDepth: 1 },
+      })
+      const liveChild2 = ctx.sessions.create(SessionId('child-d2'), {
+        meta: { cwd: dirA, origin: 'subagent', parentSession: liveChild1.id, delegationDepth: 2 },
+      })
+      const coldParentChild = ctx.sessions.create(SessionId('child-cold-parent'), {
+        meta: { cwd: dirA, origin: 'subagent', parentSession: SessionId('cold-owner') },
+      })
+      const coldD2Child = ctx.sessions.create(SessionId('child-cold-d2'), {
+        meta: { cwd: dirA, origin: 'subagent', parentSession: SessionId('cold-mid'), delegationDepth: 2 },
+      })
+      const orphanChild = ctx.sessions.create(SessionId('child-orphan'), {
+        meta: { cwd: dirA, origin: 'subagent', delegationDepth: 1 },
+      })
+      const cyclicA = ctx.sessions.create(SessionId('cyc-a'), {
+        meta: { cwd: dirA, origin: 'subagent', parentSession: SessionId('cyc-b'), delegationDepth: 1 },
+      })
+      ctx.sessions.create(SessionId('cyc-b'), {
+        meta: { cwd: dirA, origin: 'subagent', parentSession: SessionId('cyc-a'), delegationDepth: 1 },
+      })
+      const lookup = (id: SessionId) => ctx.sessions.get(id)
+      expect(resolveOriginatingSessionOwner(liveParent, lookup)).toMatchObject({
+        ownerSessionId: liveParent.id,
+        delegated: false,
+        lineageSessionIds: [liveParent.id],
+      })
+      expect(resolveOriginatingSessionOwner(liveChild2, lookup)).toMatchObject({
+        ownerSessionId: liveParent.id,
+        delegated: true,
+        lineageSessionIds: [liveChild2.id, liveChild1.id, liveParent.id],
+      })
+      expect(resolveOriginatingSessionOwner(coldParentChild, lookup)).toMatchObject({
+        ownerSessionId: SessionId('cold-owner'),
+        delegated: true,
+        lineageSessionIds: [coldParentChild.id, SessionId('cold-owner')],
+      })
+      expect(resolveOriginatingSessionOwner(coldD2Child, lookup)).toBeUndefined()
+      expect(resolveOriginatingSessionOwner(orphanChild, lookup)).toBeUndefined()
+      expect(resolveOriginatingSessionOwner(cyclicA, lookup)).toBeUndefined()
+      expect(ctx.sandboxPolicy.activeScopedGrants(orphanChild, 'filesystem')).toEqual([])
+
+      // Child whose bound workspace or cwd disagrees with its live originating owner fails closed.
+      const wrongCwdChild = ctx.sessions.create(SessionId('child-wrong-cwd'), {
+        meta: { cwd: dirB, origin: 'subagent', parentSession: liveParent.id, delegationDepth: 1 },
+      })
+      expect(ctx.sandboxPolicy.activeScopedGrants(wrongCwdChild, 'filesystem')).toEqual([])
+      const disposeMismatch = ctx.sandboxPolicy.registerSessionWorkspaceResolver((sess) => {
+        if (sess.id === liveChild1.id) return wsB
+        if (sess.id === liveParent.id) return wsA
+        return undefined
+      })
+      expect(ctx.sandboxPolicy.activeScopedGrants(liveChild1, 'filesystem')).toEqual([])
+      disposeMismatch()
 
       // Direct pre-init activeScopedGrants returns empty safely when scopedGrants projection handle is not yet attached.
       const preInitCtx = new Context()

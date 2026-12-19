@@ -169,13 +169,18 @@ describe('SandboxPolicyService scoped expiring grants', () => {
     cleanups.push(() => ctx.fiber.dispose())
 
     ctx.sandboxPolicy.setClock(() => now)
-    const liveList: Array<{ id: WorkspaceId; path: string; sessionIds: readonly SessionId[] }> = [
-      { id: wsId('ws-a'), path: wsADir, sessionIds: [] },
+    const sessionA = ctx.sessions.create(SessionId('sess-deny-a'), { meta: { cwd: wsADir } })
+    const archivedIds: SessionId[] = []
+    const liveList: Array<{ id: WorkspaceId; path: string; sessionIds: SessionId[] }> = [
+      { id: wsId('ws-a'), path: wsADir, sessionIds: [sessionA.id] },
       { id: wsId('ws-b'), path: wsBDir, sessionIds: [] },
     ]
     ctx.provide('workspaceRegistry', {
       list: () => liveList,
       get: (id: WorkspaceId) => liveList.find(item => item.id === id),
+      get archivedSessionIds() {
+        return archivedIds
+      },
     } as never)
     ctx.sandboxPolicy.registerScopedGrantProvider({
       listWorkspaceGrants: () => [],
@@ -183,7 +188,6 @@ describe('SandboxPolicyService scoped expiring grants', () => {
       isConfinementSupported: () => true,
     })
 
-    const sessionA = ctx.sessions.create(SessionId('sess-deny-a'), { meta: { cwd: wsADir } })
     setScopedPermissionGrants(sessionA, [{
       grantId: 'g-a',
       scope: 'task',
@@ -214,16 +218,20 @@ describe('SandboxPolicyService scoped expiring grants', () => {
     await standingCtx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: wsADir })
     cleanups.push(() => standingCtx.fiber.dispose())
     standingCtx.sandboxPolicy.setClock(() => now)
+    const ordinarySession = standingCtx.sessions.create(SessionId('sess-ordinary'), { meta: { cwd: wsADir } })
+    liveList[0]!.sessionIds.push(ordinarySession.id)
     standingCtx.provide('workspaceRegistry', {
       list: () => liveList,
       get: (id: WorkspaceId) => liveList.find(item => item.id === id),
+      get archivedSessionIds() {
+        return archivedIds
+      },
     } as never)
     standingCtx.sandboxPolicy.registerScopedGrantProvider({
       listWorkspaceGrants: () => [],
       isRevoked: () => false,
       isConfinementSupported: () => true,
     })
-    const ordinarySession = standingCtx.sessions.create(SessionId('sess-ordinary'), { meta: { cwd: wsADir } })
     setScopedPermissionGrants(ordinarySession, [{
       grantId: 'g-noop',
       scope: 'task',
@@ -294,9 +302,9 @@ describe('SandboxPolicyService scoped expiring grants', () => {
     expect(section!.text({ agent: { session } })).toContain('filesystem=workspace-write')
     expect(section!.text({ agent: { session } })).toContain('command=read-only')
 
-    // Command-only grant (workspace grant excluded on subagent session).
+    // Command-only grant (workspace grant excluded on subagent session; delegated child resolves active parent owner).
     const subagent = ctx.sessions.create(SessionId('sess-sub'), {
-      meta: { cwd: wsADir, origin: 'subagent', delegationDepth: 1 },
+      meta: { cwd: wsADir, origin: 'subagent', parentSession: session.id, delegationDepth: 1 },
     })
     setScopedPermissionGrants(subagent, [{
       grantId: 'g-cmd-only',
@@ -306,9 +314,11 @@ describe('SandboxPolicyService scoped expiring grants', () => {
       workspaceId: wsId('ws-a'),
       workspacePath: wsADir,
       sessionId: subagent.id,
+      delegatedFromSessionId: session.id,
       grantedAt: now,
       expiresAt: now + 60_000,
-    }])
+      source: 'delegation',
+    }], 'delegation')
     expect(ctx.sandboxPolicy.activeScopedGrants(subagent).map(g => g.grantId)).toEqual(['g-cmd-only'])
     expect(section!.text({ agent: { session: subagent } })).toContain('command=workspace-write')
     expect(section!.text({ agent: { session: subagent } })).toContain('filesystem=read-only')

@@ -34,6 +34,7 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import {
   isDelegatedSubagentSession,
   isScopedGrantActiveForSession,
+  resolveOriginatingSessionOwner,
   safeRealpathSync,
   scopedGrantsProjectionDefinition,
   widerSandboxMode,
@@ -47,8 +48,12 @@ import {
 
 export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'
 export {
+  findActiveWorkspaceForOwner,
+  isDelegatedSubagentHeader,
   isDelegatedSubagentSession,
   isScopedGrantActiveForSession,
+  resolveActiveWorkspaceForOwner,
+  resolveOriginatingSessionOwner,
   safeRealpathSync,
   scopedGrantsProjectionDefinition,
   scopedPermissionGrantSchema,
@@ -58,12 +63,14 @@ export {
 export type {
   ConfinedScopedGrantMode,
   LiveWorkspaceIdentity,
+  OriginatingSessionOwner,
   SandboxCapabilityKind,
   ScopedGrantRuntimeProvider,
   ScopedGrantScope,
   ScopedPermissionGrant,
   SessionWorkspaceResolver,
   WorkspaceIdentityResolver,
+  WorkspaceMembershipRegistry,
 } from './scoped-grants.ts'
 
 /** Preserve execution-world spelling; enforcing providers resolve filesystem identity on their host. */
@@ -181,7 +188,7 @@ export class SandboxPolicyService extends Service {
   readonly workspaceRoot: string
   private sandboxMode: ProjectionHandle<SandboxModeState> | undefined
   private scopedGrants: ProjectionHandle<readonly ScopedPermissionGrant[]> | undefined
-  private clock: () => number = () => Date.now()
+  private clock: () => number = Date.now
   private readonly workspaceResolvers = new Set<WorkspaceIdentityResolver>()
   private readonly sessionWorkspaceResolvers = new Set<SessionWorkspaceResolver>()
   private readonly grantProviders = new Set<ScopedGrantRuntimeProvider>()
@@ -291,7 +298,7 @@ export class SandboxPolicyService extends Service {
       if (bound !== undefined) return bound
     }
     const registry = this.ctx.get('workspaceRegistry')
-    if (registry !== undefined) {
+    if (registry !== undefined && !isDelegatedSubagentSession(session)) {
       for (const item of registry.list()) {
         if (item.sessionIds.includes(session.id)) return item.id
       }
@@ -381,8 +388,29 @@ export class SandboxPolicyService extends Service {
     if (this.grantProviders.size === 0) return []
 
     const sessionCanonicalCwd = safeRealpathSync(session.header.cwd)
+    const sessions = this.ctx.get('sessions')
+    const origin = resolveOriginatingSessionOwner(session, id => sessions?.get(id))
+    if (origin === undefined) return []
+    const delegated = origin.delegated
     const boundWorkspaceId = this.boundWorkspaceOf(session)
-    const delegated = isDelegatedSubagentSession(session)
+    const ownerBoundWorkspaceId = origin.ownerSession !== undefined && origin.ownerSession !== session
+      ? this.boundWorkspaceOf(origin.ownerSession)
+      : undefined
+    if (
+      boundWorkspaceId !== undefined
+      && ownerBoundWorkspaceId !== undefined
+      && boundWorkspaceId !== ownerBoundWorkspaceId
+    ) {
+      return []
+    }
+    if (
+      origin.ownerSession !== undefined
+      && origin.ownerSession !== session
+      && safeRealpathSync(origin.ownerSession.header.cwd) !== sessionCanonicalCwd
+    ) {
+      return []
+    }
+    const effectiveBoundWorkspaceId = boundWorkspaceId ?? ownerBoundWorkspaceId
     const now = this.clock()
     const resolveWorkspace: WorkspaceIdentityResolver = id => this.resolveLiveWorkspace(id)
     const isRevoked = (grantId: string): boolean => {
@@ -412,18 +440,15 @@ export class SandboxPolicyService extends Service {
     }
 
     // Delegated subagents have fixed spawn-time authority and never pick up
-    // later workspace grants dynamically. Bound sessions only query their own
-    // authoritative WorkspaceId (never falling back to path lookup on a
-    // replacement workspace).
-    if (!delegated) {
-      const targetWorkspaceId = boundWorkspaceId ?? this.findLiveWorkspaceIdByPath(sessionCanonicalCwd)
-      if (targetWorkspaceId !== undefined) {
-        for (const provider of this.grantProviders) {
-          for (const grant of provider.listWorkspaceGrants(targetWorkspaceId)) {
-            if (!seen.has(grant.grantId) && isWitnessedByProviders(grant)) {
-              seen.add(grant.grantId)
-              candidates.push(grant)
-            }
+    // later workspace grants dynamically. Non-delegated sessions only query
+    // their authoritative workspace membership (never falling back to cwd
+    // directory matching on an unattached or replacement workspace).
+    if (!delegated && effectiveBoundWorkspaceId !== undefined) {
+      for (const provider of this.grantProviders) {
+        for (const grant of provider.listWorkspaceGrants(effectiveBoundWorkspaceId)) {
+          if (!seen.has(grant.grantId) && isWitnessedByProviders(grant)) {
+            seen.add(grant.grantId)
+            candidates.push(grant)
           }
         }
       }
@@ -432,7 +457,10 @@ export class SandboxPolicyService extends Service {
     return candidates.filter(grant => isScopedGrantActiveForSession(grant, {
       sessionId: session.id,
       sessionCanonicalCwd,
-      ...boundWorkspaceId === undefined ? {} : { boundWorkspaceId },
+      boundWorkspaceId: effectiveBoundWorkspaceId,
+      ownerSessionId: origin.ownerSessionId,
+      lineageSessionIds: origin.lineageSessionIds,
+      delegated,
       now,
       ...capability === undefined ? {} : { capability },
       resolveWorkspace,
@@ -465,17 +493,12 @@ export class SandboxPolicyService extends Service {
     const registry = this.ctx.get('workspaceRegistry')
     const found = registry?.get(workspaceId)
     if (found === undefined) return undefined
-    return { workspaceId: found.id, canonicalPath: found.path }
-  }
-
-  private findLiveWorkspaceIdByPath(canonicalCwd: string | undefined): WorkspaceId | undefined {
-    if (canonicalCwd === undefined) return undefined
-    const registry = this.ctx.get('workspaceRegistry')
-    if (registry === undefined) return undefined
-    for (const item of registry.list()) {
-      if (safeRealpathSync(item.path) === canonicalCwd) return item.id
+    return {
+      workspaceId: found.id,
+      canonicalPath: found.path,
+      sessionIds: found.sessionIds,
+      archivedSessionIds: registry.archivedSessionIds,
     }
-    return undefined
   }
 
   private otherRegisteredWorkspaceRoots(workspaceRoot: string): string[] {

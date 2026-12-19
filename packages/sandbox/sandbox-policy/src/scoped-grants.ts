@@ -49,6 +49,17 @@ export interface ScopedPermissionGrant {
 export interface LiveWorkspaceIdentity {
   readonly workspaceId: WorkspaceId
   readonly canonicalPath: string
+  /** Active top-level session ids accounted on this workspace when backed by a registry. */
+  readonly sessionIds?: readonly SessionId[]
+  /** Registry-global archived session ids when backed by a registry. */
+  readonly archivedSessionIds?: readonly SessionId[]
+}
+
+/** Minimal read surface of `WorkspaceRegistry` used for authoritative active membership checks. */
+export interface WorkspaceMembershipRegistry {
+  get(id: WorkspaceId): { readonly id: WorkspaceId; readonly path: string; readonly sessionIds: readonly SessionId[] } | undefined
+  list(): readonly { readonly id: WorkspaceId; readonly path: string; readonly sessionIds: readonly SessionId[] }[]
+  readonly archivedSessionIds: readonly SessionId[]
 }
 
 /** Lookup function resolving a live workspace by its durable `WorkspaceId`. */
@@ -57,6 +68,27 @@ export type WorkspaceIdentityResolver = (workspaceId: WorkspaceId) => LiveWorksp
 /** Authoritative bound workspace identity lookup for a session (independent of cwd). */
 export type SessionWorkspaceResolver = (session: Session) => WorkspaceId | undefined
 
+/** Resolved originating top-level owner and full delegation lineage for a session. */
+export interface OriginatingSessionOwner {
+  readonly ownerSessionId: SessionId
+  readonly ownerSession?: Session
+  readonly lineageSessionIds: readonly SessionId[]
+  readonly delegated: boolean
+}
+
+/**
+ * Return `true` when `header` identifies a delegated subagent rather than an
+ * ordinary top-level session or user fork.
+ * @param header - Session creation header fields.
+ * @returns `true` for delegated subagent headers.
+ */
+export function isDelegatedSubagentHeader(header: {
+  readonly origin?: string
+  readonly delegationDepth?: number
+}): boolean {
+  return header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0
+}
+
 /**
  * Return `true` when `session` is a delegated subagent whose permission scope
  * was fixed at spawn time and must never be widened dynamically post-spawn.
@@ -64,7 +96,120 @@ export type SessionWorkspaceResolver = (session: Session) => WorkspaceId | undef
  * @returns `true` for delegated subagent sessions.
  */
 export function isDelegatedSubagentSession(session: Session): boolean {
-  return session.header.origin === 'subagent' || (session.header.delegationDepth ?? 0) > 0
+  return isDelegatedSubagentHeader(session.header)
+}
+
+/**
+ * Resolve the originating top-level non-delegated owner of `session` plus all
+ * session ids along its delegation lineage. Non-delegated sessions (including
+ * user forks) own themselves; delegated children follow immutable
+ * `header.parentSession` links and fail closed (`undefined`) when the lineage
+ * is missing, cyclic, or missing an intermediate live subagent ancestor.
+ * @param session - Session to inspect.
+ * @param getSession - Live session lookup by id.
+ * @returns Resolved owner and lineage, or `undefined` when unresolvable.
+ */
+export function resolveOriginatingSessionOwner(
+  session: Session,
+  getSession: (id: SessionId) => Session | undefined,
+): OriginatingSessionOwner | undefined {
+  if (!isDelegatedSubagentSession(session)) {
+    return {
+      ownerSessionId: session.id,
+      ownerSession: session,
+      lineageSessionIds: [session.id],
+      delegated: false,
+    }
+  }
+  const lineage: SessionId[] = [session.id]
+  const visited = new Set<SessionId>([session.id])
+  let header = session.header
+  while (isDelegatedSubagentHeader(header)) {
+    const parentId = header.parentSession
+    if (parentId === undefined || visited.has(parentId)) return undefined
+    visited.add(parentId)
+    lineage.push(parentId)
+    const parent = getSession(parentId)
+    if (parent === undefined) {
+      if ((header.delegationDepth ?? 1) <= 1) {
+        return {
+          ownerSessionId: parentId,
+          lineageSessionIds: lineage,
+          delegated: true,
+        }
+      }
+      return undefined
+    }
+    if (!isDelegatedSubagentSession(parent)) {
+      return {
+        ownerSessionId: parent.id,
+        ownerSession: parent,
+        lineageSessionIds: lineage,
+        delegated: true,
+      }
+    }
+    header = parent.header
+  }
+  /* v8 ignore next -- loop only exits when a non-delegated owner returns above. */
+  return undefined
+}
+
+/**
+ * Verify that `ownerSessionId` (and every session id in `lineageSessionIds`) is
+ * an active, non-archived member of `workspaceId` in `registry` with a valid
+ * canonical workspace directory path.
+ * @param registry - Authoritative workspace registry.
+ * @param workspaceId - Target workspace identity.
+ * @param ownerSessionId - Originating top-level session id.
+ * @param lineageSessionIds - Full delegation lineage checked against `archivedSessionIds`.
+ * @returns Verified live workspace identity, or `undefined` when inactive or unknown.
+ */
+export function resolveActiveWorkspaceForOwner(
+  registry: WorkspaceMembershipRegistry,
+  workspaceId: WorkspaceId,
+  ownerSessionId: SessionId,
+  lineageSessionIds: readonly SessionId[] = [ownerSessionId],
+): LiveWorkspaceIdentity | undefined {
+  const workspace = registry.get(workspaceId)
+  if (workspace === undefined) return undefined
+  const canonicalPath = safeRealpathSync(workspace.path)
+  if (canonicalPath === undefined) return undefined
+  if (lineageSessionIds.some(id => registry.archivedSessionIds.includes(id))) return undefined
+  if (!workspace.sessionIds.includes(ownerSessionId)) return undefined
+  return {
+    workspaceId: workspace.id,
+    canonicalPath,
+    sessionIds: workspace.sessionIds,
+    archivedSessionIds: registry.archivedSessionIds,
+  }
+}
+
+/**
+ * Find the active registered workspace that currently accounts `ownerSessionId`
+ * when neither `ownerSessionId` nor any id in `lineageSessionIds` is archived.
+ * @param registry - Authoritative workspace registry.
+ * @param ownerSessionId - Originating top-level session id.
+ * @param lineageSessionIds - Full delegation lineage checked against `archivedSessionIds`.
+ * @returns Active workspace identity, or `undefined` when unattached or archived.
+ */
+export function findActiveWorkspaceForOwner(
+  registry: WorkspaceMembershipRegistry,
+  ownerSessionId: SessionId,
+  lineageSessionIds: readonly SessionId[] = [ownerSessionId],
+): LiveWorkspaceIdentity | undefined {
+  if (lineageSessionIds.some(id => registry.archivedSessionIds.includes(id))) return undefined
+  for (const workspace of registry.list()) {
+    if (!workspace.sessionIds.includes(ownerSessionId)) continue
+    const canonicalPath = safeRealpathSync(workspace.path)
+    if (canonicalPath === undefined) return undefined
+    return {
+      workspaceId: workspace.id,
+      canonicalPath,
+      sessionIds: workspace.sessionIds,
+      archivedSessionIds: registry.archivedSessionIds,
+    }
+  }
+  return undefined
 }
 
 /** Runtime provider supplying workspace-scoped grants, durable revocation, and confinement checks. */
@@ -221,6 +366,9 @@ export function isScopedGrantActiveForSession(
     readonly sessionId: SessionId
     readonly sessionCanonicalCwd: string | undefined
     readonly boundWorkspaceId?: WorkspaceId
+    readonly ownerSessionId?: SessionId
+    readonly lineageSessionIds?: readonly SessionId[]
+    readonly delegated?: boolean
     readonly now: number
     readonly capability?: SandboxCapabilityKind
     readonly resolveWorkspace: WorkspaceIdentityResolver
@@ -240,6 +388,15 @@ export function isScopedGrantActiveForSession(
   if (grant.scope === 'task' && grant.sessionId !== options.sessionId) {
     return false
   }
+  const delegated = options.delegated === true
+  if (!delegated && grant.source === 'delegation') {
+    return false
+  }
+  const ownerSessionId = delegated ? options.ownerSessionId : (options.ownerSessionId ?? options.sessionId)
+  if (ownerSessionId === undefined) return false
+  if (delegated && grant.scope === 'task' && grant.delegatedFromSessionId !== undefined && grant.delegatedFromSessionId !== ownerSessionId) {
+    return false
+  }
   if (options.sessionCanonicalCwd === undefined) return false
   const live = options.resolveWorkspace(grant.workspaceId)
   if (live === undefined) return false
@@ -248,5 +405,18 @@ export function isScopedGrantActiveForSession(
   if (liveCanonical === undefined || grantCanonical === undefined) return false
   if (liveCanonical !== grantCanonical) return false
   if (liveCanonical !== options.sessionCanonicalCwd) return false
+  const lineage = options.lineageSessionIds ?? (
+    ownerSessionId !== options.sessionId
+      ? [options.sessionId, ownerSessionId]
+      : [options.sessionId]
+  )
+  const archivedSessionIds = live.archivedSessionIds
+  if (archivedSessionIds !== undefined && lineage.some(id => archivedSessionIds.includes(id))) {
+    return false
+  }
+  const memberSessionIds = live.sessionIds
+  if (memberSessionIds !== undefined && !memberSessionIds.includes(ownerSessionId)) {
+    return false
+  }
   return true
 }

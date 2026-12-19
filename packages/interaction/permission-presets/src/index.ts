@@ -27,7 +27,9 @@ import { SandboxUnavailableError, type SandboxMode } from '@deepseek-ai/dsh-sand
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-fs'
 import {
+  isDelegatedSubagentHeader,
   isDelegatedSubagentSession,
+  resolveActiveWorkspaceForOwner,
   SANDBOX_MODES,
   safeRealpathSync,
   scopedPermissionGrantSchema,
@@ -773,6 +775,7 @@ export class PermissionPresetService extends TypertRemoteService {
       if (sessionCwd !== workspacePath) {
         throw new Error(`permission: session "${session.id}" does not belong to workspace "${request.workspaceId}"`)
       }
+      this.assertActiveWorkspaceMember(request.workspaceId, session.id, workspacePath)
     }
 
     if (taskSessionId !== undefined) {
@@ -906,14 +909,44 @@ export class PermissionPresetService extends TypertRemoteService {
     if (!this.isStorageReadable()) return []
     const now = this.nowMs()
     const registry = this.ctx.get('workspaceRegistry')
+    if (registry === undefined) return []
+    const sandboxPolicy = this.ctx.get('sandboxPolicy')
     const result: ScopedPermissionGrant[] = []
     const seen = new Set<string>()
+    const isLiveOwnerConsistent = (
+      sessionId: SessionId,
+      workspaceId: WorkspaceId,
+      workspacePath: string,
+    ): boolean => {
+      const liveSession = this.ctx.sessions.get(sessionId)
+      if (liveSession === undefined) return true
+      if (isDelegatedSubagentSession(liveSession)) return false
+      if (safeRealpathSync(liveSession.header.cwd) !== workspacePath) return false
+      const bound = sandboxPolicy?.boundWorkspaceOf(liveSession)
+      return bound === undefined || bound === workspaceId
+    }
     const pushIfValid = (grant: ScopedPermissionGrant): void => {
       if (seen.has(grant.grantId) || !this.isGrantActive(grant) || now >= grant.expiresAt) return
-      const liveWs = registry?.get(grant.workspaceId)
-      if (liveWs === undefined || safeRealpathSync(liveWs.path) !== safeRealpathSync(grant.workspacePath)) return
+      if (grant.source === 'delegation') return
       if (filter?.workspaceId !== undefined && grant.workspaceId !== filter.workspaceId) return
-      if (filter?.sessionId !== undefined && grant.scope === 'task' && grant.sessionId !== filter.sessionId) return
+      const grantCanonical = safeRealpathSync(grant.workspacePath)
+      if (grantCanonical === undefined) return
+      if (grant.scope === 'task') {
+        const ownerId = grant.sessionId
+        /* v8 ignore next -- committed non-delegated task grants always carry sessionId. */
+        if (ownerId === undefined) return
+        if (filter?.sessionId !== undefined && ownerId !== filter.sessionId) return
+        const activeWs = resolveActiveWorkspaceForOwner(registry, grant.workspaceId, ownerId)
+        if (activeWs === undefined || activeWs.canonicalPath !== grantCanonical) return
+        if (!isLiveOwnerConsistent(ownerId, grant.workspaceId, activeWs.canonicalPath)) return
+      } else if (filter?.sessionId !== undefined) {
+        const activeWs = resolveActiveWorkspaceForOwner(registry, grant.workspaceId, filter.sessionId)
+        if (activeWs === undefined || activeWs.canonicalPath !== grantCanonical) return
+        if (!isLiveOwnerConsistent(filter.sessionId, grant.workspaceId, activeWs.canonicalPath)) return
+      } else {
+        const liveWs = registry.get(grant.workspaceId)
+        if (liveWs === undefined || safeRealpathSync(liveWs.path) !== grantCanonical) return
+      }
       seen.add(grant.grantId)
       result.push(grant)
     }
@@ -983,6 +1016,23 @@ export class PermissionPresetService extends TypertRemoteService {
     return { id: workspace.id, path: workspacePath }
   }
 
+  private assertActiveWorkspaceMember(
+    workspaceId: WorkspaceId,
+    sessionId: SessionId,
+    expectedPath?: string,
+  ): { readonly id: WorkspaceId; readonly path: string } {
+    const stable = this.resolveStableWorkspace(workspaceId, expectedPath)
+    const registry = this.ctx.get('workspaceRegistry') as NonNullable<Context['workspaceRegistry']>
+    if (registry.archivedSessionIds.includes(sessionId)) {
+      throw new Error(`permission: session "${sessionId}" is archived and cannot receive scoped grants`)
+    }
+    const workspace = registry.get(workspaceId) as NonNullable<ReturnType<NonNullable<Context['workspaceRegistry']>['get']>>
+    if (!workspace.sessionIds.includes(sessionId)) {
+      throw new Error(`permission: session "${sessionId}" is not an active member of workspace "${workspaceId}"`)
+    }
+    return stable
+  }
+
   private assertStorageGeneration(generation: number): void {
     if (generation !== this.storageGeneration) {
       throw new Error('permission: storageDomain changed during scoped permission operation')
@@ -1040,7 +1090,7 @@ export class PermissionPresetService extends TypertRemoteService {
         await domain.staging.put(grant.grantId, { startedAt: now })
         await domain.grants.put(grant.grantId, grant)
         this.assertStorageGeneration(generation)
-        this.resolveStableWorkspace(grant.workspaceId, expectedWorkspacePath)
+        this.assertActiveWorkspaceMember(grant.workspaceId, session.id, expectedWorkspacePath)
         if (this.ctx.sessions.get(session.id) !== session) {
           throw new Error(`permission: session "${session.id}" closed during scoped grant commit`)
         }
@@ -1063,7 +1113,7 @@ export class PermissionPresetService extends TypertRemoteService {
     try {
       await this.ctx.sessions.flush(session)
       this.assertStorageGeneration(generation)
-      this.resolveStableWorkspace(grant.workspaceId, expectedWorkspacePath)
+      this.assertActiveWorkspaceMember(grant.workspaceId, session.id, expectedWorkspacePath)
       if (domain !== undefined) {
         await domain.staging.delete(grant.grantId)
       }
@@ -1112,7 +1162,7 @@ export class PermissionPresetService extends TypertRemoteService {
     try {
       this.assertStorageGeneration(generation)
       this.resolveStableWorkspace(workspaceId, workspacePath)
-      if (handle.header.origin === 'subagent' || Number(handle.header.delegationDepth) > 0) {
+      if (isDelegatedSubagentHeader(handle.header)) {
         throw new Error(`permission: cannot issue post-spawn scoped grant to delegated subagent session "${handle.id}"`)
       }
       if (safeRealpathSync(handle.header.cwd) !== workspacePath) {
@@ -1142,6 +1192,7 @@ export class PermissionPresetService extends TypertRemoteService {
           `permission: session "${handle.id}" is bound to workspace "${boundWorkspaceId}", not "${workspaceId}"`,
         )
       }
+      this.assertActiveWorkspaceMember(workspaceId, handle.id, workspacePath)
       const existingActive = existingLogged.filter(
         item => this.isGrantActive(item) && now < item.expiresAt,
       )
@@ -1162,7 +1213,7 @@ export class PermissionPresetService extends TypertRemoteService {
         await domain.staging.put(grant.grantId, { startedAt: now })
         await domain.grants.put(grant.grantId, grant)
         this.assertStorageGeneration(generation)
-        this.resolveStableWorkspace(workspaceId, workspacePath)
+        this.assertActiveWorkspaceMember(workspaceId, handle.id, workspacePath)
       } catch (stageError: unknown) {
         await handle.close()
         await this.abortStagedGrant(domain, grant.grantId, generation)
@@ -1191,7 +1242,7 @@ export class PermissionPresetService extends TypertRemoteService {
 
     try {
       this.assertStorageGeneration(generation)
-      this.resolveStableWorkspace(workspaceId, workspacePath)
+      this.assertActiveWorkspaceMember(workspaceId, handle.id, workspacePath)
       if (domain !== undefined) {
         await domain.staging.delete(grant.grantId)
       }
