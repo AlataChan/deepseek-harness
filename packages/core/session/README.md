@@ -71,7 +71,7 @@ The logical `SessionHeader.isSeeded` field reports whether fork history exists w
 
 ### Flush durable state
 
-`ctx.sessions.flush(session)` dispatches the awaited durability checkpoint: every persistence listener flushes and the call settles after all of them. A producer that needs an immediate durability barrier awaits it instead of assuming the write-behind drained.
+`ctx.sessions.flush(session)` dispatches the awaited durability checkpoint: every persistence listener flushes and the call settles after all of them. A producer that needs an immediate durability barrier awaits it instead of assuming the write-behind drained. For non-surface event batches that must never appear in live history or provider log uploads unless persisted, `ctx.sessions.appendDurable(session, entries)` delegates to an owning committer registered via `ctx.sessions.registerDurableCommitter()` so disk writes finish before live-log publication, falling back to `append` plus `flush` when no committer owns the session.
 
 -----
 

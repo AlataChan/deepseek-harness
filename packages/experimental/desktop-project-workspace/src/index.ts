@@ -25,7 +25,7 @@ import type {} from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { AskKnowledgeAttachLease, AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
 import type { GrantScopedPermissionRequest } from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
-import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import { SessionId, type DurableSessionEventInput, type Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -277,8 +277,6 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private mentionsProjection: ProjectionHandle<ResolvedProjectMention[]> | undefined
   private readonly composerOwnedSessions = new Set<SessionId>()
   private readonly composerSessionLocks = new Map<SessionId, Promise<void>>()
-  private readonly committedMentionsOverride = new Map<SessionId, readonly ResolvedProjectMention[]>()
-  private readonly committedBindingOverride = new Map<SessionId, ProjectSessionBinding | null>()
   private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
 
   /**
@@ -327,8 +325,6 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     this.ctx.effect(() => async () => {
       this.bindingProjection = undefined
       this.mentionsProjection = undefined
-      this.committedMentionsOverride.clear()
-      this.committedBindingOverride.clear()
       await mentionsHandle.dispose()
       await bindingHandle.dispose()
     }, 'desktop-project-workspace.projections')
@@ -357,7 +353,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const session = context.agent?.session
       if (session !== undefined) {
         await this.awaitPendingAutoBind(session.id)
-        const binding = this.visibleBindingOf(session)
+        const binding = bindingHandle.stateOf(session)
         if (binding !== null) {
           const rendered = formatProjectSessionPrompt(binding)
           if (rendered.length > 0) {
@@ -377,7 +373,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       text: (context) => {
         const session = context.agent?.session
         if (session === undefined) return ''
-        const binding = this.visibleBindingOf(session)
+        const binding = bindingHandle.stateOf(session)
         return binding === null ? '' : formatProjectSessionPrompt(binding)
       },
     }), 'desktop-project-workspace.bundle-prompt')
@@ -390,14 +386,14 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       text: (context) => {
         const session = context.agent?.session
         if (session === undefined) return ''
-        return formatProjectMentionsContext(this.visibleMentionsOf(session))
+        return formatProjectMentionsContext(mentionsHandle.stateOf(session))
       },
     }), 'desktop-project-workspace.mentions-context')
 
     this.ctx.inject(['sandboxPolicy'], (policyCtx) => {
       policyCtx.effect(
         () => policyCtx.sandboxPolicy.registerSessionWorkspaceResolver(
-          session => this.visibleBindingOf(session)?.workspaceId ?? this.pendingAutoBinds.get(session.id)?.workspaceId,
+          session => bindingHandle.stateOf(session)?.workspaceId ?? this.pendingAutoBinds.get(session.id)?.workspaceId,
         ),
         'desktop-project-workspace.sandbox-workspace-resolver',
       )
@@ -406,18 +402,6 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
 
   private bindingOf(session: Session): ProjectSessionBinding | null {
     return (this.bindingProjection as ProjectionHandle<ProjectSessionBinding | null>).stateOf(session)
-  }
-
-  private visibleBindingOf(session: Session): ProjectSessionBinding | null {
-    if (this.committedBindingOverride.has(session.id)) {
-      return this.committedBindingOverride.get(session.id) ?? null
-    }
-    return this.bindingOf(session)
-  }
-
-  private visibleMentionsOf(session: Session): readonly ResolvedProjectMention[] {
-    return this.committedMentionsOverride.get(session.id)
-      ?? (this.mentionsProjection as ProjectionHandle<ResolvedProjectMention[]>).stateOf(session)
   }
 
   private async withComposerSessionLock<T>(sessionId: SessionId, work: () => Promise<T>): Promise<T> {
@@ -767,14 +751,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       existingBinding = this.bindingOf(existing) ?? existingBinding
     }
 
-    // Verify persistence health and flush any pending rollback events BEFORE
-    // capturing the committed mention snapshot or appending tentative events.
+    // Verify persistence health and drain any prior buffered events BEFORE
+    // preparing durable events for this submission.
     await this.ctx.sessions.flush(existing)
     this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
-
-    const priorMentions: readonly ResolvedProjectMention[] = resolvedMentions.length > 0
-      ? [...(this.mentionsProjection as ProjectionHandle<ResolvedProjectMention[]>).stateOf(existing)]
-      : []
 
     let binding: ProjectSessionBinding
     let newlyBound = false
@@ -788,67 +768,44 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       newlyBound = true
     }
 
-    // Isolate tentative uncommitted appends from any already-running turn on
-    // this session until post-append durability succeeds or rollback completes.
-    if (resolvedMentions.length > 0) {
-      this.committedMentionsOverride.set(existing.id, priorMentions)
-    }
+    const entries: DurableSessionEventInput[] = []
     if (newlyBound) {
-      this.committedBindingOverride.set(existing.id, null)
+      entries.push({ type: 'project/session-bound', data: binding })
     }
-
-    let appendedMentions = false
-    try {
-      if (newlyBound) {
-        existing.append('project/session-bound', binding)
-      }
-      if (resolvedMentions.length > 0) {
-        existing.append('project/mentions', {
+    if (resolvedMentions.length > 0) {
+      entries.push({
+        type: 'project/mentions',
+        data: {
           workspaceId: meta.workspaceId,
           mentions: resolvedMentions,
-        })
-        appendedMentions = true
-      }
+        },
+      })
+    }
 
-      if (newlyBound || appendedMentions) {
+    if (entries.length > 0) {
+      try {
+        // Run the session/flush durability barrier BEFORE mutating the live log
+        // and commit atomically through the owning persistence path so rejected
+        // submissions never enter pending history, runtime-context, or wire
+        // `dsh_session_log` uploads.
         await this.ctx.sessions.flush(existing)
+        this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+        const liveAgents = this.ctx.get('agents')
+        if (prompt.length > 0 && existingAgent !== undefined && liveAgents !== undefined && liveAgents.get(existing.id) !== existingAgent) {
+          throw new ProjectWorkspaceError('INVALID_INPUT', `session "${existing.id}" agent is no longer active`)
+        }
+        await this.ctx.sessions.appendDurable(existing, entries)
+      } catch (commitError: unknown) {
+        if (newlyBound) {
+          await rollbackKnowledgeLeases(boundLeases)
+        }
+        throw commitError
       }
-
-      this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+    } else {
       const liveAgents = this.ctx.get('agents')
       if (prompt.length > 0 && existingAgent !== undefined && liveAgents !== undefined && liveAgents.get(existing.id) !== existingAgent) {
         throw new ProjectWorkspaceError('INVALID_INPUT', `session "${existing.id}" agent is no longer active`)
       }
-
-      this.committedMentionsOverride.delete(existing.id)
-      this.committedBindingOverride.delete(existing.id)
-    } catch (commitError: unknown) {
-      const stillLive = this.ctx.sessions.get(existing.id) === existing
-      if (appendedMentions && stillLive) {
-        existing.append('project/mentions', {
-          workspaceId: meta.workspaceId,
-          mentions: priorMentions,
-          replace: true,
-        })
-      }
-      // Clear overrides AFTER rollback append so model reads see restored
-      // `priorMentions` with zero window where tentative mentions are visible.
-      this.committedMentionsOverride.delete(existing.id)
-      this.committedBindingOverride.delete(existing.id)
-      if (appendedMentions && stillLive) {
-        // Persist rollback immediately on transient flush failures (where a
-        // prior listener already wrote the tentative event to disk). If storage
-        // is still failing, the rollback stays buffered in exact seq order.
-        try {
-          await this.ctx.sessions.flush(existing)
-        } catch (rollbackFlushError: unknown) {
-          void rollbackFlushError
-        }
-      }
-      if (newlyBound) {
-        await rollbackKnowledgeLeases(boundLeases)
-      }
-      throw commitError
     }
 
     if (newlyBound) {

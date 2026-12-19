@@ -9,7 +9,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReactElement } from 'react'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Context } from '@deepseek-ai/cordis'
 import type { IWorkspaces, WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
@@ -215,5 +215,107 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
     expect((await ops.getOverview(ws.id)).activeGrants.some(g => g.grantId === granted.grantId)).toBe(true)
     await ops.revokeScopedPermission(granted.grantId)
     expect((await ops.getOverview(ws.id)).activeGrants).toEqual([])
+  })
+
+  it('reuses ordinary sessionController.create({ cwd }) tasks through the real UI Task selector warm and cold, and clears detached/archived selections on reload', async () => {
+    let activeHost = await bootWiredProjectHost({ mountSessionController: true })
+    const rootDir = activeHost.rootDir
+    disposers.push(async () => {
+      await activeHost.dispose()
+    })
+
+    const connection = {
+      rpc: {
+        call: async (_path: string, endpoint: string, payload: unknown, signal?: AbortSignal) =>
+          activeHost.callRpc(endpoint, payload, signal),
+      },
+    } as Pick<ConnectionHandle, 'rpc'> as ConnectionHandle
+
+    // 1. Create an ordinary task by directory cwd (without passing workspaceId).
+    const ordinaryId = await activeHost.createOrdinarySessionByCwd()
+
+    // 2. Mount real ProjectWorkbench wired over TypertGatewayService -> Task selector lists the ordinary task!
+    const { slots } = mountWiredClient(connection, activeHost.workspace)
+    render(slots.renderSlot('root', {}) as ReactElement)
+
+    await waitFor(() => {
+      const targetSelect = screen.getByLabelText<HTMLSelectElement>('目标会话')
+      expect(Array.from(targetSelect.options).some(opt => opt.value === ordinaryId)).toBe(true)
+    })
+
+    // Select the ordinary task in the Composer Task selector and submit a warm prompt over real RPC!
+    const targetSelect = screen.getByLabelText<HTMLSelectElement>('目标会话')
+    fireEvent.change(targetSelect, { target: { value: ordinaryId } })
+    expect(targetSelect.value).toBe(ordinaryId)
+    const composerInput = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+    fireEvent.change(composerInput, { target: { value: '请检查 @资产:README.md' } })
+    fireEvent.click(screen.getByTestId('project-composer-send'))
+
+    await waitFor(() => {
+      expect(composerInput.value).toBe('')
+    })
+    await activeHost.waitAgentIdle(ordinaryId)
+    expect(activeHost.capturedModelRequests()).toHaveLength(1)
+    expect(activeHost.capturedModelRequests()[0]).toContain('# Wired Project')
+
+    const reloadOverview = async (): Promise<void> => {
+      const reloadBtn = screen.getByRole<HTMLButtonElement>('button', { name: '刷新' })
+      await waitFor(() => {
+        expect(reloadBtn.disabled).toBe(false)
+      })
+      fireEvent.click(reloadBtn)
+      await waitFor(() => {
+        expect(reloadBtn.disabled).toBe(false)
+      })
+    }
+
+    // 3. Cold Host reboot on the exact same storage root: Task selector still lists and legally reuses the task!
+    await activeHost.dispose({ keepFiles: true })
+    activeHost = await bootWiredProjectHost({ existingRoot: rootDir, mountSessionController: true })
+
+    await reloadOverview()
+    await waitFor(() => {
+      expect(Array.from(screen.getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === ordinaryId)).toBe(true)
+    })
+    fireEvent.change(screen.getByLabelText<HTMLSelectElement>('目标会话'), { target: { value: ordinaryId } })
+    fireEvent.change(screen.getByTestId('project-composer-input'), { target: { value: '重启后继续提问' } })
+    fireEvent.click(screen.getByTestId('project-composer-send'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLTextAreaElement>('project-composer-input').value).toBe('')
+    })
+    await activeHost.waitAgentIdle(ordinaryId)
+    expect(activeHost.capturedModelRequests()).toHaveLength(1)
+    expect(activeHost.capturedModelRequests()[0]).toContain('# Wired Project')
+
+    // 4. Select ordinaryId in Tasks view grant-session selector too, then archive -> Reload clears both stale selectors!
+    fireEvent.click(screen.getByRole('tab', { name: '任务' }))
+    const grantsSection = screen.getByTestId('project-scoped-grants')
+    const composerDock = screen.getByTestId('project-persistent-composer')
+    fireEvent.change(within(grantsSection).getByLabelText('作用范围'), { target: { value: 'task' } })
+    const grantSessionSelect = within(grantsSection).getByLabelText<HTMLSelectElement>('目标会话')
+    fireEvent.change(grantSessionSelect, { target: { value: ordinaryId } })
+    expect(grantSessionSelect.value).toBe(ordinaryId)
+
+    await activeHost.archiveSession(ordinaryId)
+    await reloadOverview()
+    await waitFor(() => {
+      expect(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').value).toBe('')
+      expect(within(screen.getByTestId('project-scoped-grants')).getByLabelText<HTMLSelectElement>('目标会话').value).toBe('')
+    })
+    expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === ordinaryId)).toBe(false)
+
+    // 5. Unarchive -> reappears; explicit detach -> permanently omitted from Task selector!
+    await activeHost.unarchiveSession(ordinaryId)
+    await reloadOverview()
+    await waitFor(() => {
+      expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === ordinaryId)).toBe(true)
+    })
+
+    await activeHost.detachWorkspaceSession(ordinaryId)
+    await reloadOverview()
+    await waitFor(() => {
+      expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === ordinaryId)).toBe(false)
+    })
   })
 })

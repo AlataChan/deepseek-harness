@@ -12,7 +12,7 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -135,24 +135,12 @@ async function bootHost(options: {
     await ctx.plugin(AgentLoop, { agents: [] })
   }
   const captured = options.llmRequests ?? []
-  const adapter = new MockAdapter([
-    (request) => {
+  const adapter = new MockAdapter(
+    Array.from({ length: 20 }, (_, idx) => (request: GenerateOptions) => {
       captured.push(request)
-      return textResponse('Acknowledged project context.')
-    },
-    (request) => {
-      captured.push(request)
-      return textResponse('Second turn acknowledged.')
-    },
-    (request) => {
-      captured.push(request)
-      return textResponse('Third turn acknowledged.')
-    },
-    (request) => {
-      captured.push(request)
-      return textResponse('Fourth turn acknowledged.')
-    },
-  ])
+      return textResponse(`Acknowledged turn ${idx + 1}.`)
+    }),
+  )
   ctx.llm.registerAdapter(['mock'], adapter)
   if (options.mountSessionController) {
     await ctx.plugin(TypertRegistry)
@@ -170,6 +158,7 @@ async function bootHost(options: {
       await ctx.plugin(LocalFileSystem, { cwd: options.workspaceRoot ?? dshHome })
     }
     ctx.provide('attachments', {
+      admitPromptContent: async (content: unknown) => content,
       imageLimits: {
         maxImageBytes: 1_048_576,
         maxImagesPerMessage: 4,
@@ -179,7 +168,12 @@ async function bootHost(options: {
         mediaTypes: ['image/png'],
       },
     } as never)
-    ctx.provide('fileUploads', { registerAgentResolver: () => () => {} } as never)
+    ctx.provide('fileUploads', {
+      registerAgentResolver: () => () => {},
+      resolve: () => undefined,
+      bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
+      retirePrompt: () => {},
+    } as never)
     await ctx.plugin(SessionController, { nativeOpen: false })
   }
   await ctx.plugin(DesktopProjectWorkspaceProvider, {
@@ -1872,14 +1866,21 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       isPrivate: true,
     })).rejects.toThrow(/synthetic post-append flush fail/)
     offPostAppendFail()
-    // 1: pre-append flush, 2: failed post-append flush, 3: best-effort immediate rollback flush.
-    expect(postAppendFlushCalls).toBe(3)
+    // 1: pre-commit flush, 2: failed durability-barrier flush before atomic appendDurable.
+    expect(postAppendFlushCalls).toBe(2)
     expect(captured).toHaveLength(1)
 
-    // Rollback record is already durable on disk BEFORE any retry or graceful close!
+    // Rejected mention NEVER entered in-memory session history OR disk persistence!
+    const liveEventsAfterFail = ctx.sessions.get(created.sessionId)!.snapshotEvents(0)
+    expect(JSON.stringify(liveEventsAfterFail)).not.toContain('SECOND_BODY')
+    expect(JSON.stringify(liveEventsAfterFail)).not.toContain('second.md')
+
+    // Committed prior references remain intact on disk BEFORE any retry or graceful close!
     const readImmediateRollback = await ctx.sessionPersistence.open(created.sessionId, 'read')
     const immediateRollbackEvents = (await readImmediateRollback.read(0)).events
     await readImmediateRollback.close()
+    expect(JSON.stringify(immediateRollbackEvents)).not.toContain('SECOND_BODY')
+    expect(JSON.stringify(immediateRollbackEvents)).not.toContain('second.md')
     let immediateReplayed = projectMentionsProjectionDefinition.init()
     for (const ev of immediateRollbackEvents) {
       immediateReplayed = projectMentionsProjectionDefinition.apply(immediateReplayed, ev)
@@ -2011,5 +2012,812 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     await ctx.agentLoop.create(SessionId('ab-async-fail'), { provider: 'mock', model: 'mock' }, { cwd: folder3 })
     offAsyncFail()
     expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws3.id, audience: 'local-owner' })).toEqual([])
+  })
+
+  it('isolates overlapping follow-up commits across read-only disk EACCES, mixed flush failures, same-token rollback, concurrent queue/steer prompts, cold grant/resume, and mid-flush lifecycle changes', async () => {
+    const waitIdle = async (c: Context, sid: SessionId): Promise<void> => {
+      const agent = c.agents.get(sid)
+      if (!agent || agent.status === 'idle') return
+      await new Promise<void>((resolve) => {
+        const off = c.on('agent/status', ({ agent: a, status }) => {
+          if (a.id === agent.id && status === 'idle') {
+            off()
+            resolve()
+          }
+        })
+      })
+    }
+
+    // 1. Overlapping submissions on read-only session log (real disk EACCES on POSIX non-root,
+    // plus cross-platform persistent flush rejection for all platforms).
+    for (const mode of ['serial-writable', 'overlapping-writable', 'overlapping-fault', 'overlapping-prompt-fault'] as const) {
+      const home = join(tempRoot, `disk-${mode}-home`)
+      const folder = join(tempRoot, `disk-${mode}-folder`)
+      await mkdir(folder, { recursive: true })
+      const liveReqs: GenerateOptions[] = []
+      const boot = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: liveReqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const ws = await boot.ctx.workspaceRegistry.create(folder, `Disk ${mode}`)
+      const { sessionId } = await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Start disk isolation check',
+      })
+      await waitIdle(boot.ctx, sessionId)
+      await boot.ctx.sessions.flush(boot.ctx.sessions.get(sessionId)!)
+      liveReqs.length = 0
+
+      const cardA = (await boot.ctx.desktopProjectWorkspace.createPlanCard({
+        workspaceId: ws.id,
+        title: 'ALPHA_CARD_TITLE',
+        description: 'ALPHA_REJECTED_SECRET_41833',
+        expectedRevision: 0,
+      })).card
+      const cardB = (await boot.ctx.desktopProjectWorkspace.createPlanCard({
+        workspaceId: ws.id,
+        title: 'BETA_CARD_TITLE',
+        description: 'BETA_REJECTED_SECRET_37810',
+        expectedRevision: 1,
+      })).card
+
+      const fault = mode.endsWith('-fault')
+      const canUseChmodFault = process.platform !== 'win32' && (process.getuid?.() ?? 1) !== 0
+      let restoreFault: () => Promise<void> = async () => {}
+      if (fault) {
+        if (canUseChmodFault) {
+          const sessionsDir = join(home, 'sessions')
+          const entries = await readdir(sessionsDir, { recursive: true })
+          const logRel = entries.find(item => item.endsWith('.jsonl') || item.endsWith('.jsonl.zstd'))
+          expect(logRel).toBeDefined()
+          const logFile = join(sessionsDir, logRel!)
+          const prevMode = (await lstat(logFile)).mode & 0o777
+          await chmod(logFile, 0o400)
+          restoreFault = async () => { await chmod(logFile, prevMode) }
+        } else {
+          const off = boot.ctx.on('session/flush', (s) => {
+            if (s.id === sessionId) return Promise.reject(new Error('EACCES: simulated read-only log'))
+            return undefined
+          })
+          restoreFault = async () => { off() }
+        }
+      }
+
+      const sendCard = (cardId: string) =>
+        boot.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId,
+          ...mode.includes('prompt')
+            ? { prompt: `Read @todo:${cardId}` }
+            : { prompt: '', explicitMentions: [{ kind: 'todo', target: cardId }] },
+        })
+
+      let settled: readonly PromiseSettledResult<unknown>[]
+      try {
+        settled = mode.startsWith('serial')
+          ? [...(await Promise.allSettled([sendCard(cardA.cardId)])), ...(await Promise.allSettled([sendCard(cardB.cardId)]))]
+          : await Promise.allSettled([sendCard(cardA.cardId), sendCard(cardB.cardId)])
+      } finally {
+        await restoreFault()
+      }
+
+      await waitIdle(boot.ctx, sessionId)
+      expect(liveReqs).toHaveLength(0)
+      for (const outcome of settled) {
+        if (fault) {
+          expect(outcome.status).toBe('rejected')
+          expect(String(outcome.reason)).toMatch(/EACCES/)
+        } else {
+          expect(outcome.status).toBe('fulfilled')
+        }
+      }
+
+      const nextAck = await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: 'Ordinary follow-up after disk test',
+      })
+      expect(nextAck.dispatched).toBe(true)
+      await waitIdle(boot.ctx, sessionId)
+      expect(liveReqs).toHaveLength(1)
+      const liveText = JSON.stringify(liveReqs[0])
+      expect(liveText.includes('ALPHA_REJECTED_SECRET_41833')).toBe(!fault)
+      expect(liveText.includes('BETA_REJECTED_SECRET_37810')).toBe(!fault)
+
+      await boot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot.ctx), 1)
+
+      const coldReqs: GenerateOptions[] = []
+      const cold = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: coldReqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const inspected = await cold.ctx.sessionController.inspect(sessionId)
+      let folded = projectMentionsProjectionDefinition.init()
+      for (const ev of inspected.events) {
+        folded = projectMentionsProjectionDefinition.apply(folded, ev)
+      }
+      expect(folded.map(m => m.label)).toEqual(fault ? [] : ['ALPHA_CARD_TITLE', 'BETA_CARD_TITLE'])
+
+      await cold.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: 'Cold follow-up after restart',
+      })
+      await waitIdle(cold.ctx, sessionId)
+      expect(coldReqs).toHaveLength(1)
+      const coldText = JSON.stringify(coldReqs[0])
+      expect(coldText.includes('ALPHA_REJECTED_SECRET_41833')).toBe(!fault)
+      expect(coldText.includes('BETA_REJECTED_SECRET_37810')).toBe(!fault)
+      await cold.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(cold.ctx), 1)
+    }
+
+    // 2. Mixed-success overlapping follow-ups (first fails post-append flush, second succeeds with prompt or explicit mention)
+    // AND same-token overwrite rollback restoring exact prior content.
+    for (const explicitSecond of [false, true] as const) {
+      const home = join(tempRoot, `mixed-${String(explicitSecond)}-home`)
+      const folder = join(tempRoot, `mixed-${String(explicitSecond)}-folder`)
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'first.md'), 'FIRST_COMMITTED_V1', 'utf8')
+      await writeFile(join(folder, 'second.md'), 'SECOND_REJECTED_CONTENT', 'utf8')
+      await writeFile(join(folder, 'third.md'), 'THIRD_ACCEPTED_CONTENT', 'utf8')
+      const liveReqs: GenerateOptions[] = []
+      const boot = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: liveReqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const ws = await boot.ctx.workspaceRegistry.create(folder, `Mixed ${String(explicitSecond)}`)
+      const { sessionId } = await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Read @asset:first.md',
+      })
+      await waitIdle(boot.ctx, sessionId)
+      await boot.ctx.sessions.flush(boot.ctx.sessions.get(sessionId)!)
+      liveReqs.length = 0
+
+      let flushCount = 0
+      let resolveObserved!: () => void
+      const observed = new Promise<void>((resolve) => { resolveObserved = resolve })
+      let resolveRelease!: () => void
+      const release = new Promise<void>((resolve) => { resolveRelease = resolve })
+      const offFlush = boot.ctx.on('session/flush', async (s) => {
+        if (s.id !== sessionId) return
+        if (++flushCount === 2) {
+          resolveObserved()
+          await release
+          throw new Error('MIXED_FIRST_FLUSH_FAILED')
+        }
+      })
+
+      const firstOp = boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: '',
+        explicitMentions: [{ kind: 'asset', target: 'second.md' }],
+      })
+      await observed
+      const secondOp = boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        ...explicitSecond
+          ? { prompt: '', explicitMentions: [{ kind: 'asset', target: 'third.md' }] }
+          : { prompt: 'Read @asset:third.md' },
+      })
+      resolveRelease()
+      const [firstRes, secondRes] = await Promise.allSettled([firstOp, secondOp])
+      offFlush()
+      expect(firstRes.status).toBe('rejected')
+      expect(secondRes.status).toBe('fulfilled')
+      await waitIdle(boot.ctx, sessionId)
+
+      const checkFlags = (req: GenerateOptions) => {
+        const serialized = JSON.stringify(req)
+        return [
+          serialized.includes('FIRST_COMMITTED_V1'),
+          serialized.includes('SECOND_REJECTED_CONTENT'),
+          serialized.includes('THIRD_ACCEPTED_CONTENT'),
+        ]
+      }
+      if (!explicitSecond) {
+        expect(liveReqs).toHaveLength(1)
+        expect(checkFlags(liveReqs[0]!)).toEqual([true, false, true])
+      } else {
+        expect(liveReqs).toHaveLength(0)
+      }
+
+      // Same-token overwrite failure restores exact V1 content (never V2!).
+      await writeFile(join(folder, 'first.md'), 'FIRST_REJECTED_V2', 'utf8')
+      let overwriteFlushes = 0
+      const offOverwrite = boot.ctx.on('session/flush', (s) => {
+        if (s.id === sessionId && ++overwriteFlushes === 2) {
+          return Promise.reject(new Error('OVERWRITE_FLUSH_FAIL'))
+        }
+        return undefined
+      })
+      await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: '',
+        explicitMentions: [{ kind: 'asset', target: 'first.md' }],
+      })).rejects.toThrow(/OVERWRITE_FLUSH_FAIL/)
+      offOverwrite()
+
+      liveReqs.length = 0
+      await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: 'Verify committed live mentions',
+      })
+      await waitIdle(boot.ctx, sessionId)
+      expect(liveReqs).toHaveLength(1)
+      expect(checkFlags(liveReqs[0]!)).toEqual([true, false, true])
+      expect(JSON.stringify(liveReqs[0])).not.toContain('FIRST_REJECTED_V2')
+
+      await boot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot.ctx), 1)
+
+      const coldReqs: GenerateOptions[] = []
+      const cold = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: coldReqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      await cold.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: 'Verify committed cold mentions',
+      })
+      await waitIdle(cold.ctx, sessionId)
+      expect(coldReqs).toHaveLength(1)
+      expect(checkFlags(coldReqs[0]!)).toEqual([true, false, true])
+      expect(JSON.stringify(coldReqs[0])).not.toContain('FIRST_REJECTED_V2')
+      await cold.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(cold.ctx), 1)
+    }
+
+    // 3. Concurrent Conversation `sessionController.prompt` (mode: queue & steer) while a Project
+    // composer mention save is pending flush: ordinary turns run without blocking on the pending save
+    // AND never observe or log provisional uncommitted mentions into runtime-context or later requests.
+    for (const scenario of [
+      { mode: 'queue' as const, mustFail: true },
+      { mode: 'steer' as const, mustFail: true },
+      { mode: 'queue' as const, mustFail: false },
+    ]) {
+      const home = join(tempRoot, `conv-${scenario.mode}-${String(scenario.mustFail)}-home`)
+      const folder = join(tempRoot, `conv-${scenario.mode}-${String(scenario.mustFail)}-folder`)
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'first.md'), 'CONV_FIRST_ACCEPTED', 'utf8')
+      await writeFile(join(folder, 'second.md'), 'CONV_PROVISIONAL_SECOND', 'utf8')
+      const liveReqs: GenerateOptions[] = []
+      const boot = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: liveReqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const ws = await boot.ctx.workspaceRegistry.create(folder, 'Conversation Overlap')
+      const { sessionId } = await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Read @asset:first.md',
+      })
+      await waitIdle(boot.ctx, sessionId)
+      await boot.ctx.sessions.flush(boot.ctx.sessions.get(sessionId)!)
+      liveReqs.length = 0
+
+      let flushCalls = 0
+      let resolveObserved!: () => void
+      const observed = new Promise<void>((resolve) => { resolveObserved = resolve })
+      let resolveRelease!: () => void
+      const release = new Promise<void>((resolve) => { resolveRelease = resolve })
+      const off = boot.ctx.on('session/flush', async (s) => {
+        if (s.id !== sessionId) return
+        if (++flushCalls === 2) {
+          resolveObserved()
+          await release
+          if (scenario.mustFail) throw new Error('CONV_SECOND_DRAIN_FAILED')
+        }
+      })
+
+      const pendingSave = boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: '',
+        explicitMentions: [{ kind: 'asset', target: 'second.md' }],
+      })
+      await observed
+
+      // Ordinary Conversation prompt runs to completion WHILE pendingSave is held mid-flush!
+      const promptAck = await boot.ctx.sessionController.prompt(
+        {
+          sessionId,
+          requestId: `conv-req-${scenario.mode}`,
+          mode: scenario.mode,
+          content: [{ type: 'text', text: 'Ordinary conversation prompt during save' }],
+        },
+        new AbortController().signal,
+      )
+      expect(promptAck.accepted).toBe(true)
+      await waitIdle(boot.ctx, sessionId)
+      expect(liveReqs).toHaveLength(1)
+      const duringJson = JSON.stringify(liveReqs[0])
+      expect(duringJson).toContain('CONV_FIRST_ACCEPTED')
+      expect(duringJson).not.toContain('CONV_PROVISIONAL_SECOND')
+
+      resolveRelease()
+      const saveResult = await Promise.allSettled([pendingSave])
+      off()
+      expect(saveResult[0].status).toBe(scenario.mustFail ? 'rejected' : 'fulfilled')
+
+      liveReqs.length = 0
+      await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: 'Follow-up after conversation overlap',
+      })
+      await waitIdle(boot.ctx, sessionId)
+      expect(liveReqs).toHaveLength(1)
+      const afterLiveJson = JSON.stringify(liveReqs[0])
+      expect(afterLiveJson).toContain('CONV_FIRST_ACCEPTED')
+      expect(afterLiveJson.includes('CONV_PROVISIONAL_SECOND')).toBe(!scenario.mustFail)
+
+      await boot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot.ctx), 1)
+
+      const coldReqs: GenerateOptions[] = []
+      const cold = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: coldReqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      await cold.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: 'Cold follow-up after conversation overlap',
+      })
+      await waitIdle(cold.ctx, sessionId)
+      expect(coldReqs).toHaveLength(1)
+      const afterColdJson = JSON.stringify(coldReqs[0])
+      expect(afterColdJson).toContain('CONV_FIRST_ACCEPTED')
+      expect(afterColdJson.includes('CONV_PROVISIONAL_SECOND')).toBe(!scenario.mustFail)
+      await cold.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(cold.ctx), 1)
+    }
+
+    // 4. Overlapping cold target follow-ups + concurrent cold task grant/resume interaction:
+    // zero deadlocks, zero SessionAlreadyOwnedError, both mentions and projected permissions persist across restart.
+    {
+      const home = join(tempRoot, 'cold-overlap-grant-home')
+      const folder = join(tempRoot, 'cold-overlap-grant-folder')
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'a.md'), 'COLD_A_BODY', 'utf8')
+      await writeFile(join(folder, 'b.md'), 'COLD_B_BODY', 'utf8')
+      const boot1 = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Cold Grant Overlap')
+      const { sessionId } = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Seed cold task',
+      })
+      await waitIdle(boot1.ctx, sessionId)
+      await boot1.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+      const boot2Reqs: GenerateOptions[] = []
+      const boot2 = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: boot2Reqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const [grantRes, sendA, sendB] = await Promise.all([
+        boot2.ctx.desktopProjectWorkspace.grantScopedPermission({
+          scope: 'task',
+          workspaceId: ws.id,
+          sessionId,
+          mode: 'workspace-write',
+          capabilities: ['filesystem'],
+          ttlMs: 300_000,
+        }),
+        boot2.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId,
+          prompt: '',
+          explicitMentions: [{ kind: 'asset', target: 'a.md' }],
+        }),
+        boot2.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId,
+          prompt: 'Continue cold with @asset:b.md',
+        }),
+      ])
+      expect(grantRes.grantId).toMatch(/^grant-/)
+      expect(sendA.sessionId).toBe(sessionId)
+      expect(sendB.dispatched).toBe(true)
+      await waitIdle(boot2.ctx, sessionId)
+      expect(boot2.ctx.sandboxPolicy.resolve({
+        session: boot2.ctx.sessions.get(sessionId)!,
+        capability: 'filesystem',
+      }).mode).toBe('workspace-write')
+      await boot2.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot2.ctx), 1)
+
+      const boot3Reqs: GenerateOptions[] = []
+      const boot3 = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: boot3Reqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      await boot3.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId,
+        prompt: 'Post-restart verification',
+      })
+      await waitIdle(boot3.ctx, sessionId)
+      expect(boot3Reqs).toHaveLength(1)
+      expect(JSON.stringify(boot3Reqs[0])).toContain('COLD_A_BODY')
+      expect(JSON.stringify(boot3Reqs[0])).toContain('COLD_B_BODY')
+      expect(boot3.ctx.sandboxPolicy.resolve({
+        session: boot3.ctx.sessions.get(sessionId)!,
+        capability: 'filesystem',
+      }).mode).toBe('workspace-write')
+      await boot3.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot3.ctx), 1)
+    }
+
+    // 5. Mid-flush lazy-bind isolation (uncommitted binding hidden from concurrent systemPrompt + sandboxPolicy)
+    // AND mid-flush agent disposal / session close refusing late dispatch with clean rollback!
+    {
+      const home = join(tempRoot, 'midflush-lifecycle-home')
+      const folder = join(tempRoot, 'midflush-lifecycle-folder')
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'doc.md'), 'MIDFLUSH_DOC', 'utf8')
+      const reqs: GenerateOptions[] = []
+      const boot = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        llmRequests: reqs,
+        mountSessionController: true,
+        mountPermissions: true,
+      })
+      const preId = SessionId('pre-ws-uncommitted')
+      const preAgent = await boot.ctx.agentLoop.create(preId, { provider: 'mock', model: 'mock' }, { cwd: folder })
+      const ws = await boot.ctx.workspaceRegistry.create(folder, 'Midflush WS')
+      await ws.attachSession(preId)
+      await boot.ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'UNCOMMITTED_LAZY_RULE',
+      })
+
+      let lazyCount = 0
+      let resolveObservedLazy!: () => void
+      const observedLazy = new Promise<void>((resolve) => { resolveObservedLazy = resolve })
+      let resolveReleaseLazy!: () => void
+      const releaseLazy = new Promise<void>((resolve) => { resolveReleaseLazy = resolve })
+      const offLazy = boot.ctx.on('session/flush', async (s) => {
+        if (s.id === preId && ++lazyCount === 2) {
+          resolveObservedLazy()
+          await releaseLazy
+        }
+      })
+      const lazySubmit = boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: preId,
+        prompt: '',
+        explicitMentions: [{ kind: 'asset', target: 'doc.md' }],
+      })
+      await observedLazy
+      // While tentative lazy project/session-bound is mid-flush, prompt assembly must NOT expose it!
+      const midAssembly = await boot.ctx.systemPrompt.assemble({ agent: preAgent })
+      expect(midAssembly.sections.map(s => s.text).join('\n')).not.toContain('UNCOMMITTED_LAZY_RULE')
+      resolveReleaseLazy()
+      await lazySubmit
+      offLazy()
+
+      // Mid-flush session close refuses late dispatch and leaves zero model calls.
+      const { sessionId: closeTargetId } = await boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        prompt: 'Seed close target',
+      })
+      await waitIdle(boot.ctx, closeTargetId)
+      reqs.length = 0
+      const closeTargetSession = boot.ctx.sessions.get(closeTargetId)!
+      let closeFlushCount = 0
+      const offCloseMidFlush = boot.ctx.on('session/flush', async (s) => {
+        if (s.id === closeTargetId && ++closeFlushCount === 2) {
+          // Simulate session leaving the live store while post-append flush is in flight.
+          const origGet = boot.ctx.sessions.get.bind(boot.ctx.sessions)
+          boot.ctx.sessions.get = (id: SessionId) => (id === closeTargetId ? undefined : origGet(id))
+          setTimeout(() => { boot.ctx.sessions.get = origGet }, 50)
+        }
+      })
+      await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: closeTargetId,
+        prompt: 'Must not late-dispatch after session close @asset:doc.md',
+      })).rejects.toThrow(/no longer live/)
+      offCloseMidFlush()
+      expect(reqs).toHaveLength(0)
+      expect(closeTargetSession.id).toBe(closeTargetId)
+
+      // Mid-flush agent replacement/disposal refuses late dispatch and rolls back tentative mention!
+      await new Promise(resolve => setTimeout(resolve, 60))
+      let agentSwapFlush = 0
+      const origAgentsGet = boot.ctx.agents.get.bind(boot.ctx.agents)
+      const offAgentSwap = boot.ctx.on('session/flush', (s) => {
+        if (s.id === closeTargetId && ++agentSwapFlush === 2) {
+          boot.ctx.agents.get = (id: SessionId) => (id === closeTargetId ? undefined : origAgentsGet(id))
+        }
+        return undefined
+      })
+      try {
+        await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: closeTargetId,
+          prompt: 'Must not late-dispatch after agent stops @asset:doc.md',
+        })).rejects.toThrow(/agent is no longer active/)
+      } finally {
+        offAgentSwap()
+        boot.ctx.agents.get = origAgentsGet
+      }
+      expect(reqs).toHaveLength(0)
+
+      // Mid-flush agent stop on a prompt-only follow-up (no mentions) also refuses late dispatch.
+      let promptOnlyAgentSwapFlush = 0
+      const offPromptOnlyAgentSwap = boot.ctx.on('session/flush', (s) => {
+        if (s.id === closeTargetId && ++promptOnlyAgentSwapFlush === 1) {
+          boot.ctx.agents.get = (id: SessionId) => (id === closeTargetId ? undefined : origAgentsGet(id))
+        }
+        return undefined
+      })
+      try {
+        await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: closeTargetId,
+          prompt: 'Prompt-only must not late-dispatch after agent stops',
+        })).rejects.toThrow(/agent is no longer active/)
+      } finally {
+        offPromptOnlyAgentSwap()
+        boot.ctx.agents.get = origAgentsGet
+      }
+      expect(reqs).toHaveLength(0)
+      await boot.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot.ctx), 1)
+    }
+  })
+
+  const waitAgentIdle = async (c: Context, sid: SessionId): Promise<void> => {
+    const target = c.agents.get(sid)
+    if (!target || target.status === 'idle') return
+    await new Promise<void>((resolve) => {
+      const stop = c.on('agent/status', ({ agent: a, status }) => {
+        if (a.id === target.id && status === 'idle') {
+          stop()
+          resolve()
+        }
+      })
+    })
+  }
+
+  it('aligns ordinary sessionController.create({ cwd }) ownership with strict listing, warm/cold composer reuse, grants, and rejects detached, archived, or removed/re-added sessions without reassignment', async () => {
+
+    const home = join(tempRoot, 'ordinary-ownership-home')
+    const folder = join(tempRoot, 'ordinary-ownership-folder')
+    const symlinkFolder = join(tempRoot, 'ordinary-ownership-link')
+    await mkdir(folder, { recursive: true })
+    await symlink(folder, symlinkFolder)
+    await writeFile(join(folder, 'brief.md'), 'ORDINARY_OWNED_BRIEF', 'utf8')
+
+    // 1. Both direct cwd and symlink cwd under a registered folder register verified membership,
+    // inherit immutable bundle privately, appear in local overview (not shared), and accept warm/cold follow-ups + grants.
+    const boot1Reqs: GenerateOptions[] = []
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      llmRequests: boot1Reqs,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws1 = await boot1.ctx.workspaceRegistry.create(folder, 'Ordinary Project')
+    await boot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws1.id,
+      expectedRevision: 0,
+      instructions: 'ORDINARY_PROJECT_GUIDELINE',
+    })
+
+    const { sessionId: cwdSessionId } = await boot1.ctx.sessionController.create({ cwd: folder })
+    const { sessionId: symlinkSessionId } = await boot1.ctx.sessionController.create({ cwd: symlinkFolder })
+
+    expect(boot1.ctx.workspaceRegistry.get(ws1.id)!.sessionIds).toContain(cwdSessionId)
+    expect(boot1.ctx.workspaceRegistry.get(ws1.id)!.sessionIds).toContain(symlinkSessionId)
+    const ovLive = await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws1.id })
+    expect(ovLive.sessions.some(s => s.sessionId === cwdSessionId && s.isPrivate)).toBe(true)
+    expect(ovLive.sessions.some(s => s.sessionId === symlinkSessionId && s.isPrivate)).toBe(true)
+    expect(ovLive.sharedSessions).toEqual([])
+
+    // Warm Project Space follow-up succeeds on both cwd and symlink ordinary sessions!
+    const warmCwd = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws1.id,
+      sessionId: cwdSessionId,
+      prompt: 'Warm follow-up on cwd task @asset:brief.md',
+    })
+    expect(warmCwd.dispatched).toBe(true)
+    await waitAgentIdle(boot1.ctx, cwdSessionId)
+    expect(JSON.stringify(boot1Reqs[0])).toContain('ORDINARY_PROJECT_GUIDELINE')
+    expect(JSON.stringify(boot1Reqs[0])).toContain('ORDINARY_OWNED_BRIEF')
+
+    const warmLink = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws1.id,
+      sessionId: symlinkSessionId,
+      prompt: 'Warm follow-up on symlink task',
+    })
+    expect(warmLink.dispatched).toBe(true)
+    await waitAgentIdle(boot1.ctx, symlinkSessionId)
+
+    // Task-scoped grant works on ordinary cwd session and persists across restart!
+    const taskGrant = await boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws1.id,
+      sessionId: cwdSessionId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+    expect(taskGrant.sessionId).toBe(cwdSessionId)
+
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // 2. Cold boot: listed, member, cold follow-up succeeds, and grant remains active!
+    const boot2Reqs: GenerateOptions[] = []
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      llmRequests: boot2Reqs,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws1Cold = boot2.ctx.workspaceRegistry.get(ws1.id)!
+    expect(ws1Cold.sessionIds).toContain(cwdSessionId)
+    expect(ws1Cold.sessionIds).toContain(symlinkSessionId)
+    const ovCold = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws1.id })
+    expect(ovCold.sessions.some(s => s.sessionId === cwdSessionId && s.isPrivate)).toBe(true)
+    expect(ovCold.sessions.some(s => s.sessionId === symlinkSessionId && s.isPrivate)).toBe(true)
+
+    const coldCwd = await boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws1.id,
+      sessionId: cwdSessionId,
+      prompt: 'Cold follow-up on cwd task',
+    })
+    expect(coldCwd.dispatched).toBe(true)
+    await waitAgentIdle(boot2.ctx, cwdSessionId)
+    expect(boot2Reqs).toHaveLength(1)
+    expect(boot2.ctx.sandboxPolicy.resolve({
+      session: boot2.ctx.sessions.get(cwdSessionId)!,
+      capability: 'filesystem',
+    }).mode).toBe('workspace-write')
+
+    // 3. Explicit detach: omitted from listing, rejected by composer, and never reattached on cold resume!
+    await ws1Cold.detachSession(symlinkSessionId)
+    expect(ws1Cold.sessionIds).not.toContain(symlinkSessionId)
+    const afterDetachOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws1.id })
+    expect(afterDetachOv.sessions.some(s => s.sessionId === symlinkSessionId)).toBe(false)
+    const afterDetachList = await boot2.ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws1.id })
+    expect(afterDetachList.some(s => s.sessionId === symlinkSessionId)).toBe(false)
+    await expect(boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws1.id,
+      sessionId: symlinkSessionId,
+      prompt: 'Detached task must reject',
+    })).rejects.toThrow(/does not belong to workspace/)
+
+    // Resuming or adopting the detached session MUST NOT reattach it!
+    const adoptedDetached = await boot2.ctx.sessionController.create({ sessionId: symlinkSessionId, cwd: symlinkFolder })
+    expect(adoptedDetached.sessionId).toBe(symlinkSessionId)
+    expect(ws1Cold.sessionIds).not.toContain(symlinkSessionId)
+    const afterAdoptOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws1.id })
+    expect(afterAdoptOv.sessions.some(s => s.sessionId === symlinkSessionId)).toBe(false)
+
+    // 4. Archive / unarchive: archived session is hidden and rejected (live & cold), then restored on unarchive!
+    await boot2.ctx.workspaceRegistry.archiveSession(cwdSessionId)
+    const afterArchiveOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws1.id })
+    expect(afterArchiveOv.sessions.some(s => s.sessionId === cwdSessionId)).toBe(false)
+    await expect(boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws1.id,
+      sessionId: cwdSessionId,
+      prompt: 'Archived live task must reject',
+    })).rejects.toThrow(/archived/)
+
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+
+    const boot3 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const coldArchiveOv = await boot3.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws1.id })
+    expect(coldArchiveOv.sessions.some(s => s.sessionId === cwdSessionId)).toBe(false)
+    await expect(boot3.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws1.id,
+      sessionId: cwdSessionId,
+      prompt: 'Archived cold task must reject before resume',
+    })).rejects.toThrow(/archived/)
+    expect(boot3.ctx.agents.get(cwdSessionId)).toBeUndefined()
+
+    await boot3.ctx.workspaceRegistry.unarchiveSession(cwdSessionId)
+    const unarchivedOv = await boot3.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws1.id })
+    expect(unarchivedOv.sessions.some(s => s.sessionId === cwdSessionId)).toBe(true)
+    const afterUnarchive = await boot3.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws1.id,
+      sessionId: cwdSessionId,
+      prompt: 'Unarchived task works again',
+    })
+    expect(afterUnarchive.dispatched).toBe(true)
+    await waitAgentIdle(boot3.ctx, cwdSessionId)
+
+    // 5. Removed & re-added workspace: fresh WorkspaceId never inherits or reattaches old sessions even on resume;
+    // brand-new ordinary session binds cleanly to the new WorkspaceId.
+    await boot3.ctx.workspaceRegistry.delete(ws1.id)
+    const ws2 = await boot3.ctx.workspaceRegistry.create(folder, 'Re-added Project')
+    expect(ws2.id).not.toBe(ws1.id)
+    expect(ws2.sessionIds).toEqual([])
+    expect((await boot3.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws2.id })).sessions).toEqual([])
+    await expect(boot3.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws2.id,
+      sessionId: cwdSessionId,
+      prompt: 'Old workspace task must reject on re-added workspace',
+    })).rejects.toThrow(/immutably bound/)
+
+    await boot3.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot3.ctx), 1)
+
+    const boot4 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws2Cold = boot4.ctx.workspaceRegistry.get(ws2.id)!
+    // Resuming old ws1 session on cold boot MUST NOT reassign it to ws2!
+    const resumedOld = await boot4.ctx.sessionController.resolveAgent(cwdSessionId)
+    expect('error' in resumedOld).toBe(false)
+    expect(ws2Cold.sessionIds).not.toContain(cwdSessionId)
+    expect((await boot4.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws2.id })).sessions).toEqual([])
+
+    // Brand-new ordinary session created under ws2 joins ws2 cleanly!
+    const { sessionId: ws2NewId } = await boot4.ctx.sessionController.create({ cwd: folder })
+    expect(ws2Cold.sessionIds).toContain(ws2NewId)
+    const ws2Ov = await boot4.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws2.id })
+    expect(ws2Ov.sessions.map(s => s.sessionId)).toEqual([ws2NewId])
+    const ws2Followup = await boot4.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws2.id,
+      sessionId: ws2NewId,
+      prompt: 'New session on re-added workspace works',
+    })
+    expect(ws2Followup.dispatched).toBe(true)
+    await waitAgentIdle(boot4.ctx, ws2NewId)
   })
 })

@@ -71,7 +71,7 @@ session.deriveMessages()         // the derived model history
 
 ### 刷新持久状态
 
-`ctx.sessions.flush(session)` 分发需等待完成的持久性检查点：每个持久化监听器都会刷新，调用在所有监听器结算后完成。需要立即持久性屏障的生产方应等待它，而不是假定延后写入已经排空。
+`ctx.sessions.flush(session)` 分发需等待完成的持久性检查点：每个持久化监听器都会刷新，调用在所有监听器结算后完成。需要立即持久性屏障的生产方应等待它，而不是假定延后写入已经排空。对于未落盘便不得进入实时历史或提供方日志上传的非表层事件批次，`ctx.sessions.appendDurable(session, entries)` 会委派给通过 `ctx.sessions.registerDurableCommitter()` 注册的归属提交器，在磁盘写入完成后再发布到实时日志；若无归属提交器则回退为 `append` 加 `flush`。
 
 -----
 

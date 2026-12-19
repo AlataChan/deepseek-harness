@@ -942,5 +942,46 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
       ['projectSessionBinding'],
     ).values.projectSessionBinding
     expect(childBinding?.workspaceId).toBe(ws.id)
+
+    // 3. Standalone session/created skips archived sessions; auto-bind skips
+    // committing when its workspace is deleted mid-flush; listProjectSessions
+    // awaits pending auto-binds matching the requested workspace only.
+    const wsDir2 = join(tempRoot, 'direct-preset-ws-2')
+    await mkdir(wsDir2, { recursive: true })
+    const ws2 = await ctx.workspaceRegistry.create(wsDir2, 'Second Direct Project')
+    const archivedSeed = ctx.sessions.prepare(SessionId('archived-standalone'), { meta: { cwd: wsDir } })
+    const detachArch = ctx.sessions.enter(archivedSeed)
+    await ctx.workspaceRegistry.archiveSession(archivedSeed.id)
+    detachArch()
+    const reenteredArch = ctx.sessions.prepare(archivedSeed.id, { meta: { cwd: wsDir } })
+    ctx.sessions.enter(reenteredArch)
+    ctx.sessions.announce(reenteredArch)
+    expect(ctx.sessionProjections.snapshot(reenteredArch, ['projectSessionBinding']).values.projectSessionBinding).toBeNull()
+
+    let resolveFlushStarted!: () => void
+    const flushStarted = new Promise<void>((resolve) => { resolveFlushStarted = resolve })
+    let resolveReleaseFlush!: () => void
+    const releaseFlush = new Promise<void>((resolve) => { resolveReleaseFlush = resolve })
+    const deletedDuringBindId = SessionId('deleted-ws-during-bind')
+    const offHold = ctx.on('session/flush', async (s) => {
+      if (s.id === deletedDuringBindId) {
+        resolveFlushStarted()
+        await releaseFlush
+      }
+    })
+    const dyingSess = ctx.sessions.prepare(deletedDuringBindId, { meta: { cwd: wsDir2 } })
+    ctx.sessions.enter(dyingSess)
+    ctx.sessions.announce(dyingSess)
+    await flushStarted
+    // Querying unrelated ws does not block on ws2's pending auto-bind.
+    expect(await provider.listProjectSessions({ workspaceId: ws.id })).toEqual([
+      expect.objectContaining({ sessionId: created.sessionId }),
+    ])
+    // Querying ws2 awaits its pending auto-bind; deleting ws2 mid-flush prevents commit!
+    const listWs2Promise = provider.listProjectSessions({ workspaceId: ws2.id })
+    await ctx.workspaceRegistry.delete(ws2.id)
+    resolveReleaseFlush()
+    offHold()
+    await expect(listWs2Promise).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
   })
 })

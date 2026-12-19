@@ -1,6 +1,7 @@
 import { MessageId, createMessage } from '@deepseek-ai/dsh-llm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import fs from 'node:fs'
 import { appendFile, mkdtemp, mkdir, rm, readFile, writeFile, readdir, stat, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -2794,5 +2795,237 @@ describe('JsonlSessionPersistence: edge cases', () => {
     }, surfaceOp: 'append' }] as unknown as SessionEvent[]
     await writeLog(ctx.sessionPersistence, m, events)
     expect((await readAll(ctx.sessionPersistence, m.id)).events).toEqual(events)
+  })
+
+  it('commits appendDurable batches atomically for both none and zstd compression, drains buffered events and torn tails, and rolls back sync failures cleanly', async () => {
+    for (const compression of ['none', 'zstd'] as const) {
+      const modeRoot = await mkdtemp(join(tmpdir(), `dsh-jsonl-atomic-${compression}-`))
+      dirs.push(modeRoot)
+      const atomicCtx = new Context()
+      liveContexts.push(atomicCtx)
+      await atomicCtx.plugin(SessionStore)
+      await atomicCtx.plugin(JsonlSessionPersistence, { root: modeRoot, compression })
+
+      // 1. Unowned session falls through the committer to SessionStore's fallback.
+      const unowned = atomicCtx.sessions.create(SessionId(`unowned-${compression}`))
+      const unownedCommitted = await atomicCtx.sessions.appendDurable(unowned, [
+        { type: 'turn/start', data: { turn: 1 } },
+      ])
+      expect(unownedCommitted.map(e => e.seq)).toEqual([0])
+
+      // 2. Unmaterialized owned session materializes lazily and commits atomically without double-enqueueing.
+      const id = SessionId(`atomic-${compression}`)
+      const session = atomicCtx.sessions.create(id)
+      const handle = await atomicCtx.sessionPersistence.create(session.header)
+      try {
+        const first = await atomicCtx.sessions.appendDurable(session, [
+          { type: 'turn/start', data: { turn: 1 } },
+        ])
+        expect(first.map(e => e.seq)).toEqual([0])
+
+        // 3. Pending live buffered event (with armed batchTimer) drains before atomic commit.
+        session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+        const second = await atomicCtx.sessions.appendDurable(session, [
+          { type: 'turn/start', data: { turn: 2 } },
+          { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+        ])
+        expect(second.map(e => e.seq)).toEqual([2, 3])
+
+        // 4. Subsequent flush/close produces zero duplicate events on disk.
+        await atomicCtx.sessions.flush(session)
+        expect((await handle.read()).events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+      } finally {
+        await handle.close()
+      }
+
+      // Reopen fresh from disk to prove Zstd / plain JSONL encoding is valid and contiguous.
+      const reopened = await readAll(atomicCtx.sessionPersistence, id)
+      expect(reopened.events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+    }
+  })
+
+  it('retains buffered events on drain failure, repairs torn tails, guards liveness, and rolls back persistBatchSync fsync/rollback failures', async () => {
+    const modeRoot = await mkdtemp(join(tmpdir(), 'dsh-jsonl-atomic-faults-'))
+    dirs.push(modeRoot)
+    const atomicCtx = new Context()
+    liveContexts.push(atomicCtx)
+    await atomicCtx.plugin(SessionStore)
+    await atomicCtx.plugin(JsonlSessionPersistence, { root: modeRoot, compression: 'none' })
+
+    interface InternalJsonlBackend extends SessionPersistence {
+      persistBatch: (...args: unknown[]) => Promise<void>
+      rollbackAppendSync: (path: string, size: number) => void
+      truncateTornTail: (header: SessionHeader, offset: number) => Promise<void>
+      ensureReadyForAppend: () => Promise<void>
+    }
+    const backend = atomicCtx.sessionPersistence as InternalJsonlBackend
+
+    // 1. Drain failure on pending buffered event restores buffered events and leaves atomic batch unpublished.
+    const drainId = SessionId('atomic-drain-fail')
+    const drainSession = atomicCtx.sessions.create(drainId)
+    const drainHandle = await atomicCtx.sessionPersistence.create(drainSession.header)
+    await atomicCtx.sessions.flush(drainSession)
+    drainSession.append('turn/start', { turn: 1 }) // queued in buffered with active batchTimer
+    const realPersistBatch = backend.persistBatch.bind(backend)
+    let failDrainOnce = true
+    backend.persistBatch = async (...args: unknown[]) => {
+      if (failDrainOnce) {
+        failDrainOnce = false
+        throw new Error('simulated pending drain failure')
+      }
+      return realPersistBatch(...args)
+    }
+    try {
+      await expect(atomicCtx.sessions.appendDurable(drainSession, [
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      ])).rejects.toThrow(/simulated pending drain failure/)
+      // Atomic batch never entered the live log; buffered seq 0 retries cleanly on the next commit.
+      expect(drainSession.snapshotEvents().map(e => e.seq)).toEqual([0])
+    } finally {
+      backend.persistBatch = realPersistBatch
+    }
+    // Retry now drains buffered seq 0 (with batchTimer already cleared) and commits seq 1.
+    const recovered = await atomicCtx.sessions.appendDurable(drainSession, [
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ])
+    expect(recovered.map(e => e.seq)).toEqual([1])
+    expect((await drainHandle.read()).events.map(e => e.seq)).toEqual([0, 1])
+
+    // 2. persistBatchSync fsync failure rolls back written bytes to prior size and leaves session.log untouched.
+    const path = rawLogPath(modeRoot, undefined, drainId)
+    const sizeBefore = (await stat(path)).size
+    const realFsyncSync = fs.fsyncSync
+    let failSyncOnce = true
+    const syncSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
+      if (failSyncOnce) {
+        failSyncOnce = false
+        throw new Error('simulated sync ENOSPC')
+      }
+      realFsyncSync(fd)
+    })
+    try {
+      await expect(atomicCtx.sessions.appendDurable(drainSession, [
+        { type: 'turn/start', data: { turn: 2 } },
+      ])).rejects.toThrow(/simulated sync ENOSPC/)
+      expect((await stat(path)).size).toBe(sizeBefore)
+      expect(drainSession.snapshotEvents().map(e => e.seq)).toEqual([0, 1])
+    } finally {
+      syncSpy.mockRestore()
+    }
+
+    // 3. persistBatchSync failure combined with rollbackAppendSync failure throws AggregateError.
+    const realRollbackSync = backend.rollbackAppendSync.bind(backend)
+    const syncFailSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation(() => {
+      throw new Error('simulated sync failure 2')
+    })
+    backend.rollbackAppendSync = () => {
+      throw new Error('simulated sync rollback failure')
+    }
+    try {
+      await atomicCtx.sessions.appendDurable(drainSession, [
+        { type: 'turn/start', data: { turn: 2 } },
+      ])
+      throw new Error('expected AggregateError')
+    } catch (error) {
+      expect(error).toBeInstanceOf(AggregateError)
+      const aggregate = error as AggregateError
+      expect(aggregate.errors[0]).toMatchObject({ message: 'simulated sync failure 2' })
+      expect(aggregate.errors[1]).toMatchObject({ message: 'simulated sync rollback failure' })
+      expect(drainSession.snapshotEvents().map(e => e.seq)).toEqual([0, 1])
+    } finally {
+      backend.rollbackAppendSync = realRollbackSync
+      syncFailSpy.mockRestore()
+    }
+    // Truncate leftover bytes from the failed-rollback test so the handle stays clean on close.
+    await drainHandle.close()
+
+    // 4. Pending torn-tail repair + live event arriving during repair + post-repair !isLive guard.
+    const repairId = SessionId('atomic-torn-tail')
+    await writeLog(atomicCtx.sessionPersistence, meta('atomic-torn-tail'), [
+      { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } },
+      { type: 'session/end-seed', seq: SessionSeq(1), time: 2, data: {} },
+    ])
+    await appendFile(rawLogPath(modeRoot, undefined, repairId), '{"type":"assistant/chunk","seq":2,"ti')
+    const repairHandle = await atomicCtx.sessionPersistence.open(repairId, 'write')
+    const repairRead = await repairHandle.read()
+    const repairSession = atomicCtx.sessions.prepare(repairId, {
+      seed: repairRead.events,
+      meta: repairHandle.header,
+      eventState: repairRead.eventState,
+      inheritedEventCount: SessionLogOffset(0),
+    })
+    const detachRepair = atomicCtx.sessions.enter(repairSession)
+    atomicCtx.sessions.announce(repairSession)
+    const realTruncate = backend.truncateTornTail.bind(backend)
+    let injectDuringRepair = true
+    backend.truncateTornTail = async (header: SessionHeader, offset: number) => {
+      await realTruncate(header, offset)
+      if (injectDuringRepair) {
+        injectDuringRepair = false
+        // A concurrent live append landing during torn-tail repair must drain before commitAtomic writes.
+        repairSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      }
+    }
+    try {
+      const committed = await atomicCtx.sessions.appendDurable(repairSession, [
+        { type: 'turn/start', data: { turn: 2 } },
+      ])
+      expect(committed.map(e => e.seq)).toEqual([3])
+      expect((await repairHandle.read()).events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+    } finally {
+      backend.truncateTornTail = realTruncate
+    }
+
+    // 5. Detaching the session before the loop starts AND during torn-tail repair rejects with "no longer live".
+    const queuedHandle = repairHandle as JsonlSessionHandle
+    let enteredEnsure!: () => void
+    const ensureEntered = new Promise<void>((resolve) => { enteredEnsure = resolve })
+    let releaseBlocker!: () => void
+    const blocker = new Promise<void>((resolve) => { releaseBlocker = resolve })
+    const realEnsure = backend.ensureReadyForAppend.bind(backend)
+    backend.ensureReadyForAppend = async () => {
+      await realEnsure()
+      enteredEnsure()
+      await blocker
+    }
+    const detachedBeforeLoop = atomicCtx.sessions.appendDurable(repairSession, [
+      { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+    ])
+    await ensureEntered
+    detachRepair()
+    releaseBlocker()
+    await expect(detachedBeforeLoop).rejects.toThrow(/is no longer live/)
+    backend.ensureReadyForAppend = realEnsure
+
+    // Also cover the post-loop !isLive() guard right after applyPendingRepairs completes.
+    const postLoopId = SessionId('atomic-post-loop-detach')
+    await writeLog(atomicCtx.sessionPersistence, meta('atomic-post-loop-detach'), [
+      { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } },
+      { type: 'session/end-seed', seq: SessionSeq(1), time: 2, data: {} },
+    ])
+    await appendFile(rawLogPath(modeRoot, undefined, postLoopId), '{"type":"assistant/chunk","seq":2,"ti')
+    const postLoopHandle = await atomicCtx.sessionPersistence.open(postLoopId, 'write')
+    const postLoopRead = await postLoopHandle.read()
+    const postLoopSession = atomicCtx.sessions.prepare(postLoopId, {
+      seed: postLoopRead.events,
+      meta: postLoopHandle.header,
+      eventState: postLoopRead.eventState,
+      inheritedEventCount: SessionLogOffset(0),
+    })
+    const detachPostLoop = atomicCtx.sessions.enter(postLoopSession)
+    atomicCtx.sessions.announce(postLoopSession)
+    backend.truncateTornTail = async (header: SessionHeader, offset: number) => {
+      await realTruncate(header, offset)
+      detachPostLoop()
+    }
+    try {
+      await expect(atomicCtx.sessions.appendDurable(postLoopSession, [
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      ])).rejects.toThrow(/is no longer live/)
+    } finally {
+      backend.truncateTornTail = realTruncate
+      await postLoopHandle.close()
+      await queuedHandle.close()
+    }
   })
 })

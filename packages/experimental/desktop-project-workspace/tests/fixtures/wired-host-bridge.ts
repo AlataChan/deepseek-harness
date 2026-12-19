@@ -9,13 +9,21 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
+import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
+import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageSqlite from '@deepseek-ai/dsh-storage-sqlite'
@@ -23,6 +31,7 @@ import SystemPromptService from '@deepseek-ai/dsh-system-prompt'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import WorkspaceRegistry, { type WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { MockAdapter, textResponse } from '../../../../core/agent-loop/tests/mock-adapter.ts'
 import DesktopProjectWorkspaceProvider, { PROJECT_PLAN_FILENAME } from '../../src/index.ts'
 
 type RpcResult =
@@ -43,33 +52,53 @@ export interface WiredProjectHostHandle {
     readonly title: string
     readonly path: string
   }
+  readonly rootDir: string
   readonly callRpc: (endpoint: string, payload: unknown, signal?: AbortSignal) => Promise<RpcResult>
   readonly createConcurrentCard: (expectedRevision: number, title: string) => Promise<void>
+  readonly createOrdinarySessionByCwd: () => Promise<SessionId>
+  readonly detachWorkspaceSession: (sessionId: SessionId) => Promise<void>
+  readonly archiveSession: (sessionId: SessionId) => Promise<void>
+  readonly unarchiveSession: (sessionId: SessionId) => Promise<void>
+  readonly waitAgentIdle: (sessionId: SessionId) => Promise<void>
+  readonly capturedModelRequests: () => readonly string[]
   readonly readExportedPlan: () => Promise<string>
   readonly writeExportedPlan: (text: string) => Promise<void>
-  readonly dispose: () => Promise<void>
+  readonly dispose: (options?: { readonly keepFiles?: boolean }) => Promise<void>
 }
 
 /**
- * Boot an isolated real Host stack with `TypertGatewayService` + `DesktopProjectWorkspaceProvider`.
+ * Boot an isolated real Host stack with `TypertGatewayService` + `DesktopProjectWorkspaceProvider`
+ * (optionally with real `SessionController` + `AgentLoop` and reusable storage root for cold reboots).
+ * @param options - Optional storage reuse and full agent/controller wiring flags.
  * @returns Handle exposing wire RPC dispatch and isolated filesystem test actions.
  */
-export async function bootWiredProjectHost(): Promise<WiredProjectHostHandle> {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-wired-workbench-')))
+export async function bootWiredProjectHost(options: {
+  readonly existingRoot?: string
+  readonly mountSessionController?: boolean
+} = {}): Promise<WiredProjectHostHandle> {
+  const root = options.existingRoot ?? await realpath(await mkdtemp(join(tmpdir(), 'dsh-wired-workbench-')))
   const dshHome = join(root, 'dsh-home')
   const folder = join(root, 'project-folder')
   await mkdir(dshHome, { recursive: true })
   await mkdir(folder, { recursive: true })
-  await writeFile(join(folder, 'README.md'), '# Wired Project\n', 'utf8')
+  if (options.existingRoot === undefined) {
+    await writeFile(join(folder, 'README.md'), '# Wired Project\n', 'utf8')
+  }
 
   const hostCtx = new Context()
+  const modelRequests: string[] = []
+  if (options.mountSessionController) {
+    await mountAgentLoopTestDependencies(hostCtx)
+  }
   await hostCtx.plugin(Storage)
   await hostCtx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
   await hostCtx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
-  await hostCtx.plugin(SessionStore)
+  if (!options.mountSessionController) {
+    await hostCtx.plugin(SessionStore)
+    await hostCtx.plugin(SessionProjectionRegistry)
+    await hostCtx.plugin(SystemPromptService)
+  }
   await hostCtx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
-  await hostCtx.plugin(SessionProjectionRegistry)
-  await hostCtx.plugin(SystemPromptService)
   await hostCtx.plugin(WorkspaceRegistry)
   await hostCtx.plugin(ApprovalService, { policy: 'never' })
   await hostCtx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: folder })
@@ -106,12 +135,54 @@ export async function bootWiredProjectHost(): Promise<WiredProjectHostHandle> {
   } as never)
   await hostCtx.plugin(TypertRegistry)
   await hostCtx.plugin(TypertGatewayService, {})
+
+  if (options.mountSessionController) {
+    await hostCtx.plugin(Loader)
+    await hostCtx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock-a' })
+    await hostCtx.plugin(AgentLoop, { agents: [] })
+    await hostCtx.plugin(AgentPresetRegistry, { default: 'standard' })
+    await hostCtx.agentPresets.register({ id: 'standard', name: 'Standard', plugins: [] })
+    const adapter = new MockAdapter(
+      Array.from({ length: 12 }, (_, idx) => (req: GenerateOptions) => {
+        modelRequests.push(JSON.stringify(req))
+        return textResponse(`Wired ack ${idx + 1}.`)
+      }),
+    )
+    adapter.listModels = async () => [{ provider: 'mock', id: 'mock-a', name: 'Mock A' }]
+    hostCtx.llm.registerAdapter(['mock'], adapter)
+    class WiredSessionQuery extends SessionQueryEngine {
+      override searchSessions(): Promise<never> { return Promise.reject(new Error('unused')) }
+      override searchEvents(): Promise<never> { return Promise.reject(new Error('unused')) }
+    }
+    new WiredSessionQuery(hostCtx)
+    hostCtx.provide('attachments', {
+      admitPromptContent: async (content: unknown) => content,
+      imageLimits: {
+        maxImageBytes: 1_048_576,
+        maxImagesPerMessage: 4,
+        maxMessageImageBytes: 4_194_304,
+        maxImagePixels: 4_000_000,
+        maxImageDimension: 4096,
+        mediaTypes: ['image/png'],
+      },
+    } as never)
+    hostCtx.provide('fileUploads', {
+      registerAgentResolver: () => () => {},
+      resolve: () => undefined,
+      bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
+      retirePrompt: () => {},
+    } as never)
+    await hostCtx.plugin(SessionController, { nativeOpen: false })
+  }
+
   await hostCtx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
 
   const ws = await hostCtx.workspaceRegistry.create(folder, 'Wired Local Project')
   if (gatewayDispatch === undefined) {
     await hostCtx.fiber.dispose()
-    await rm(root, { recursive: true, force: true })
+    if (options.existingRoot === undefined) {
+      await rm(root, { recursive: true, force: true })
+    }
     throw new Error('TypertGatewayService did not register /api RPC interceptor')
   }
   const dispatch = gatewayDispatch
@@ -119,6 +190,7 @@ export async function bootWiredProjectHost(): Promise<WiredProjectHostHandle> {
 
   return {
     workspace: { id: ws.id, title: ws.title, path: ws.path },
+    rootDir: root,
     callRpc: (endpoint, payload, signal) =>
       dispatch(endpoint, payload, signal ?? new AbortController().signal, operatorPeer),
     createConcurrentCard: async (expectedRevision, title) => {
@@ -128,11 +200,39 @@ export async function bootWiredProjectHost(): Promise<WiredProjectHostHandle> {
         title,
       })
     },
+    createOrdinarySessionByCwd: async () => {
+      const created = await hostCtx.sessionController.create({ cwd: folder })
+      return created.sessionId
+    },
+    detachWorkspaceSession: async (sessionId) => {
+      await ws.detachSession(sessionId)
+    },
+    archiveSession: async (sessionId) => {
+      await hostCtx.workspaceRegistry.archiveSession(sessionId)
+    },
+    unarchiveSession: async (sessionId) => {
+      await hostCtx.workspaceRegistry.unarchiveSession(sessionId)
+    },
+    waitAgentIdle: async (sessionId) => {
+      const agent = hostCtx.agents.get(sessionId)
+      if (!agent || agent.status === 'idle') return
+      await new Promise<void>((resolve) => {
+        const off = hostCtx.on('agent/status', ({ agent: a, status }) => {
+          if (a.id === agent.id && status === 'idle') {
+            off()
+            resolve()
+          }
+        })
+      })
+    },
+    capturedModelRequests: () => [...modelRequests],
     readExportedPlan: () => readFile(diskPath, 'utf8'),
     writeExportedPlan: text => writeFile(diskPath, text, 'utf8'),
-    dispose: async () => {
+    dispose: async (disposeOptions = {}) => {
       await hostCtx.fiber.dispose()
-      await rm(root, { recursive: true, force: true })
+      if (disposeOptions.keepFiles !== true) {
+        await rm(root, { recursive: true, force: true })
+      }
     },
   }
 }

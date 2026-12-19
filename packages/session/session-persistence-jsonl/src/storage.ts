@@ -44,6 +44,10 @@ export interface JsonlHandleStorage {
     isMaterialized: boolean,
     inheritedEventCount: SessionLogOffset,
   ): Promise<void>
+  /** Ensure backend root encoding prerequisites are settled before a sync append. */
+  ensureReadyForAppend(): Promise<void>
+  /** Synchronously append and fsync one batch onto an already-materialized artifact. */
+  persistBatchSync(header: SessionHeader, events: readonly SessionEvent[]): void
   /** Materialize the header-only artifact for an explicitly flushed empty session. */
   persistHeader(header: SessionHeader, inheritedEventCount: SessionLogOffset): Promise<void>
   /** Truncate a torn physical tail before the first new append lands. */
@@ -92,6 +96,8 @@ export class JsonlSessionHandle implements SessionHandle {
   /** Set when a drain failed; the automatic timer stays quiet until the next drain. */
   private drainPaused = false
   private draining: Promise<void> | undefined
+  /** True only during the synchronous live-log publish immediately after persistBatchSync. */
+  private committingAtomic = false
 
   constructor(
     private readonly storage: JsonlHandleStorage,
@@ -272,12 +278,75 @@ export class JsonlSessionHandle implements SessionHandle {
    *   (the events stay buffered; the next {@link drainLive} retries loudly).
    */
   enqueueLive(event: SessionEvent, reportBackgroundFailure: (error: unknown) => void): void {
+    if (this.committingAtomic) return
     this.buffered.push(structuredClone(event))
     if (this.batchTimer !== undefined || this.drainPaused) return
     this.batchTimer = setTimeout(() => {
       this.batchTimer = undefined
       this.drainLive().catch(reportBackgroundFailure)
     }, LIVE_WRITE_BATCH_MAX_DELAY_MS)
+  }
+
+  /**
+   * Atomically drain pending routed events, persist a freshly prepared batch
+   * synchronously to disk, and publish that batch into the live Session log in
+   * the same synchronous turn so storage failures never enter pending history.
+   * @param isLive - Predicate checking that the live Session is still attached.
+   * @param currentSeq - Supplier of the live Session's exact next sequence offset.
+   * @param prepareBatch - Synchronous factory producing frozen events at `startSeq`.
+   * @param publishBatch - Synchronous publisher committing the persisted batch to `Session`.
+   * @returns The durably committed frozen batch.
+   */
+  commitAtomic(
+    isLive: () => boolean,
+    currentSeq: () => SessionLogOffset,
+    prepareBatch: (startSeq: SessionLogOffset) => readonly SessionEvent[],
+    publishBatch: (batch: readonly SessionEvent[]) => void,
+  ): Promise<readonly SessionEvent[]> {
+    return this.run('commitAtomic', async () => {
+      await this.ensureLease()
+      await this.storage.ensureReadyForAppend()
+      if (!this.state.materialized) {
+        await this.storage.persistHeader(this.header, this.state.inheritedEventCount)
+        this.state.materialized = true
+      }
+      for (;;) {
+        if (!isLive()) throw new Error(`session "${this.id}" is no longer live`)
+        if (this.buffered.length > 0) {
+          if (this.batchTimer !== undefined) {
+            clearTimeout(this.batchTimer)
+            this.batchTimer = undefined
+          }
+          this.drainPaused = false
+          const pending = this.buffered.splice(0)
+          try {
+            await this.persistContiguous(materializeAppendBatch(pending))
+          } catch (error: unknown) {
+            this.buffered = pending.concat(this.buffered)
+            this.drainPaused = true
+            throw error
+          }
+          continue
+        }
+        await this.applyPendingRepairs()
+        if (this.buffered.length === 0) break
+      }
+      if (!isLive()) throw new Error(`session "${this.id}" is no longer live`)
+      const batch = prepareBatch(currentSeq())
+      const validated = materializeAppendBatch(batch)
+      assertContiguous(this.id, validated, this.state.cursor)
+      this.storage.persistBatchSync(this.header, validated)
+      this.state.cursor += validated.length
+      this.state.primed = undefined
+      this.observedLength = this.state.cursor
+      this.committingAtomic = true
+      try {
+        publishBatch(batch)
+      } finally {
+        this.committingAtomic = false
+      }
+      return batch
+    })
   }
 
   /**
@@ -315,12 +384,7 @@ export class JsonlSessionHandle implements SessionHandle {
     }
   }
 
-  /** The shared durable-append body: contiguity, ownership, torn-tail repair, storage write, state advance. */
-  private async persistContiguous(batch: readonly SessionEvent[]): Promise<void> {
-    if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'append')
-    if (batch.length === 0) return
-    await this.ensureLease()
-    assertContiguous(this.id, batch, this.state.cursor)
+  private async applyPendingRepairs(): Promise<void> {
     // Commit any pending torn-tail repair first, clearing each step's state
     // only once it lands so a failed step retries on the next mutation:
     // truncate the torn bytes, then durably rewrite the complete events
@@ -335,6 +399,15 @@ export class JsonlSessionHandle implements SessionHandle {
       }
       this.state.recoveredTail = undefined
     }
+  }
+
+  /** The shared durable-append body: contiguity, ownership, torn-tail repair, storage write, state advance. */
+  private async persistContiguous(batch: readonly SessionEvent[]): Promise<void> {
+    if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'append')
+    if (batch.length === 0) return
+    await this.ensureLease()
+    assertContiguous(this.id, batch, this.state.cursor)
+    await this.applyPendingRepairs()
     await this.storage.persistBatch(this.header, batch, this.state.materialized, this.state.inheritedEventCount)
     this.state.materialized = true
     this.state.cursor += batch.length
@@ -354,14 +427,14 @@ export class JsonlSessionHandle implements SessionHandle {
   }
 
   /** Serialize one operation onto the chain without the closed-handle refusal (drain-from-close). */
-  private enqueueChain(op: () => Promise<void>): Promise<void> {
+  private enqueueChain<T = void>(op: () => Promise<T>): Promise<T> {
     const next = this.chain.then(op)
     this.chain = next.catch(() => {})
     return next
   }
 
   /** Serialize one public mutating operation onto this handle's chain. */
-  private async run(operation: string, op: () => Promise<void>): Promise<void> {
+  private async run<T = void>(operation: string, op: () => Promise<T>): Promise<T> {
     this.assertOpen(operation)
     return this.enqueueChain(async () => {
       this.assertOpen(operation)
@@ -544,6 +617,16 @@ export class JsonlBackendTracker {
         await writer.drainLive()
         await writer.flush()
       })()
+    })
+    ctx.inject(['sessions'], (sessionCtx) => {
+      sessionCtx.effect(
+        () => sessionCtx.sessions.registerDurableCommitter((session, isLive, prepareBatch, publishBatch) => {
+          const writer = this.writers.get(session.id)
+          if (!writer) return Promise.resolve(undefined)
+          return writer.commitAtomic(isLive, () => session.seq, prepareBatch, publishBatch)
+        }),
+        `${this.name} durable committer`,
+      )
     })
     ctx.on('session/disposed', (session: Session) => {
       const writer = this.writers.get(session.id)
