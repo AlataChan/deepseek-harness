@@ -57,11 +57,16 @@ export interface ExportedCardBaseline {
   readonly priority: ProjectPlanPriority
 }
 
+/** Committed project session row stored in SQLite (`bundleRevision` is non-null). */
+export interface CommittedProjectSessionRecord extends ProjectSessionSummary {
+  readonly bundleRevision: number
+}
+
 /** Compensating rollback receipt returned by {@link ProjectWorkspaceSqliteStore.recordProjectSession}. */
 export interface RecordedProjectSessionReceipt {
   readonly sessionId: SessionId
   readonly activityId: ProjectActivityId | null
-  readonly previousSession: ProjectSessionSummary | null
+  readonly previousSession: CommittedProjectSessionRecord | null
 }
 
 /** One structured card update produced during `PROJECT_PLAN.md` reconciliation. */
@@ -332,6 +337,18 @@ export class ProjectWorkspaceSqliteStore {
       db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  /**
+   * Verify that this workspace's SQLite database can acquire an immediate write
+   * transaction without modifying any rows. Used as a fail-fast guard before
+   * creating new persisted session files so lock contention or read-only
+   * databases reject cleanly with zero orphaned session state.
+   * @param meta - Live resolved workspace metadata.
+   */
+  assertWritable(meta: ResolvedWorkspaceMeta): void {
+    const db = this.openDb(meta)
+    this.runTransaction(db, () => {})
   }
 
   /**
@@ -1016,14 +1033,14 @@ export class ProjectWorkspaceSqliteStore {
    * @param record - Session summary metadata.
    * @returns Receipt enabling exact compensating rollback if durable session commit fails.
    */
-  recordProjectSession(meta: ResolvedWorkspaceMeta, record: ProjectSessionSummary): RecordedProjectSessionReceipt {
+  recordProjectSession(meta: ResolvedWorkspaceMeta, record: CommittedProjectSessionRecord): RecordedProjectSessionReceipt {
     const db = this.openDb(meta)
     const key = String(meta.workspaceId)
     return this.runTransaction(db, () => {
       const prior = db.prepare(
         'SELECT * FROM project_sessions WHERE workspace_id = ? AND session_id = ?',
       ).get(key, record.sessionId) as Record<string, unknown> | undefined
-      const previousSession: ProjectSessionSummary | null = prior === undefined
+      const previousSession: CommittedProjectSessionRecord | null = prior === undefined
         ? null
         : {
           sessionId: String(prior.session_id) as SessionId,
@@ -1113,7 +1130,7 @@ export class ProjectWorkspaceSqliteStore {
   listProjectSessions(
     meta: ResolvedWorkspaceMeta,
     audience: ProjectProjectionAudience = 'local-owner',
-  ): readonly ProjectSessionSummary[] {
+  ): readonly CommittedProjectSessionRecord[] {
     const db = this.openDb(meta)
     const key = String(meta.workspaceId)
     const rows = audience === 'shared'

@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { ProjectWorkspaceError } from '@deepseek-ai/dsh-experimental-project-workspace'
 import { AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -311,6 +312,12 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     const wsDir = join(tempRoot, 'kb-ws')
     await mkdir(wsDir, { recursive: true })
     const ws = await ctx.workspaceRegistry.create(wsDir, 'KB Project')
+    const s1 = ctx.sessions.prepare(SessionId('s-1'), { meta: { cwd: wsDir } })
+    ctx.sessions.enter(s1)
+    await ws.attachSession(s1.id)
+    const sGrant = ctx.sessions.prepare(SessionId('sess-g'), { meta: { cwd: wsDir } })
+    ctx.sessions.enter(sGrant)
+    await ws.attachSession(sGrant.id)
 
     // Optional service failure fallbacks & deleting library filtering.
     const libs = await provider.listAvailableLibraries()
@@ -319,8 +326,9 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     expect((await provider.listAvailableTeams()).length).toBeGreaterThanOrEqual(3)
     expect(await provider.listAvailableSkills(wsDir)).toEqual([])
     expect(provider.listScopedGrantsForWorkspace(ws.id)[0]?.sessionId).toBe('s-1')
+    expect(provider.listScopedGrantsForWorkspace(WorkspaceId('ws-unregistered'))).toEqual([])
 
-    // Reject non-confined mode on grantScopedPermission, allow valid task grant with sessionId.
+    // Reject non-confined mode, missing sessionId, delegated subagent, archived, and detached sessions on grantScopedPermission.
     await expect(provider.grantScopedPermission({
       scope: 'workspace',
       workspaceId: ws.id,
@@ -328,10 +336,48 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
       capabilities: ['filesystem'],
       ttlMs: 1000,
     })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(provider.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 1000,
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    const subLive = ctx.sessions.prepare(SessionId('sess-sub-live'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: sGrant.id, delegationDepth: 1 },
+    })
+    ctx.sessions.enter(subLive)
+    await expect(provider.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      sessionId: subLive.id,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 1000,
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(provider.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      sessionId: SessionId('sess-unattached'),
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 1000,
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await ctx.workspaceRegistry.archiveSession(s1.id)
+    expect(provider.listScopedGrantsForWorkspace(ws.id)).toEqual([])
+    await expect(provider.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      sessionId: s1.id,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 1000,
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await ctx.workspaceRegistry.unarchiveSession(s1.id)
     const taskGrant = await provider.grantScopedPermission({
       scope: 'task',
       workspaceId: ws.id,
-      sessionId: SessionId('sess-g'),
+      sessionId: sGrant.id,
       mode: 'workspace-write',
       capabilities: ['command'],
       ttlMs: 1000,
@@ -1133,5 +1179,412 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     expect(
       ctx.sessionProjections.snapshot(seededWaitingChild, ['projectSessionBinding']).values.projectSessionBinding?.workspaceId,
     ).toBe(ws.id)
+  })
+
+  it('covers adopted session inspection edge cases (cold read fallbacks, title folding, live/cold foreign bindings, deleted workspace dir, and delegated fork lineage)', async () => {
+    const wsDir = join(tempRoot, 'adopted-edge-ws')
+    const otherDir = join(tempRoot, 'adopted-edge-other')
+    await mkdir(wsDir, { recursive: true })
+    await mkdir(otherDir, { recursive: true })
+
+    // 1. Live & cold edge cases with sessionPersistence mocked for open/close errors,
+    // foreign bindings, delegated subagent headers, title folding, and equal createdAt sort tie-breaker.
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPromptService)
+    const wsId = WorkspaceId('ws-adopted-edges')
+    const foreignWsId = WorkspaceId('ws-foreign-adopted')
+    const memberIds: SessionId[] = []
+    const archivedIds: SessionId[] = []
+    ctx.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => id === wsId
+        ? {
+          id: wsId,
+          title: 'Edge Project',
+          path: wsDir,
+          sessionIds: memberIds,
+          attachSession: async (sid: SessionId) => { if (!memberIds.includes(sid)) memberIds.push(sid) },
+          detachSession: async (sid: SessionId) => {
+            const idx = memberIds.indexOf(sid)
+            if (idx >= 0) memberIds.splice(idx, 1)
+          },
+        }
+        : undefined,
+      list: () => [{
+        id: wsId,
+        title: 'Edge Project',
+        path: wsDir,
+        sessionIds: memberIds,
+        attachSession: async (sid: SessionId) => { if (!memberIds.includes(sid)) memberIds.push(sid) },
+        detachSession: async (sid: SessionId) => {
+          const idx = memberIds.indexOf(sid)
+          if (idx >= 0) memberIds.splice(idx, 1)
+        },
+      }],
+      archivedSessionIds: archivedIds,
+    } as never)
+
+    const coldMatchingBoundId = SessionId('cold-matching-bound')
+    const coldForeignBoundId = SessionId('cold-foreign-bound')
+    const coldDelegatedId = SessionId('cold-delegated')
+    const coldWrongCwdId = SessionId('cold-wrong-cwd')
+    const coldOpenFailId = SessionId('cold-open-fail')
+    const coldCloseFailId = SessionId('cold-close-fail')
+    const coldTieA = SessionId('cold-tie-a')
+    const coldTieB = SessionId('cold-tie-b')
+    const coldInvalidPayloadId = SessionId('cold-invalid-payload')
+
+    ctx.provide('sessionPersistence', {
+      open: async (id: SessionId) => {
+        if (id === coldOpenFailId) throw new Error('READ_FAIL')
+        if (id === coldDelegatedId) {
+          return {
+            header: { id, cwd: wsDir, origin: 'subagent', createdAt: 100 },
+            read: async () => ({ events: [] }),
+            close: async () => {},
+          }
+        }
+        if (id === coldWrongCwdId) {
+          return {
+            header: { id, cwd: otherDir, createdAt: 100 },
+            read: async () => ({ events: [] }),
+            close: async () => {},
+          }
+        }
+        if (id === coldMatchingBoundId) {
+          return {
+            header: { id, cwd: wsDir, createdAt: 100 },
+            read: async () => ({
+              events: [
+                {
+                  type: 'project/session-bound',
+                  seq: 0,
+                  time: 100,
+                  data: {
+                    workspaceId: wsId,
+                    projectTitle: 'Edge Project',
+                    isPrivate: false,
+                    bundleRevision: 3,
+                    boundAt: 500,
+                  },
+                },
+              ],
+            }),
+            close: async () => {},
+          }
+        }
+        if (id === coldForeignBoundId) {
+          return {
+            header: { id, cwd: wsDir, createdAt: 100 },
+            read: async () => ({
+              events: [
+                {
+                  type: 'project/session-bound',
+                  seq: 0,
+                  time: 100,
+                  data: {
+                    workspaceId: foreignWsId,
+                    projectTitle: 'Foreign Project',
+                    isPrivate: true,
+                    bundleRevision: 1,
+                    boundAt: 500,
+                  },
+                },
+              ],
+            }),
+            close: async () => {},
+          }
+        }
+        if (id === coldCloseFailId) {
+          return {
+            header: { id, cwd: wsDir, createdAt: 200 },
+            read: async () => ({
+              events: [
+                { type: 'session/title', seq: 0, time: 200, data: { title: 'Duplicate Title' } },
+                { type: 'session/title', seq: 1, time: 201, data: { title: 'Duplicate Title' } },
+                { type: 'session/title', seq: 2, time: { bad: true } },
+              ],
+            }),
+            close: async () => { throw new Error('CLOSE_FAIL') },
+          }
+        }
+        if (id === coldInvalidPayloadId) {
+          return {
+            header: { id, cwd: wsDir, createdAt: 150 },
+            read: async () => ({
+              events: [
+                {
+                  type: 'user/message',
+                  seq: 0,
+                  time: 150,
+                  data: {
+                    role: 'user',
+                    id: 'u1',
+                    source: { kind: 'user' },
+                    content: [{ type: 'image', source: { type: 'url', url: 'https://example.invalid/a.png' } }, { type: 'text', text: '   ' }],
+                  },
+                },
+                {
+                  type: 'project/session-bound',
+                  seq: 1,
+                  time: 151,
+                  data: { workspaceId: '' },
+                },
+              ],
+            }),
+            close: async () => {},
+          }
+        }
+        return {
+          header: { id, cwd: wsDir, createdAt: 300 },
+          read: async () => ({ events: [] }),
+          close: async () => {},
+        }
+      },
+    } as never)
+
+    await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(tempRoot, 'adopted-edge-projects') })
+    const provider = ctx.projectWorkspaces
+
+    // Live sessions: delegated, wrong cwd, foreign binding, and matching binding.
+    const liveDelegated = ctx.sessions.prepare(SessionId('live-delegated'), {
+      meta: { id: SessionId('live-delegated'), cwd: wsDir, origin: 'subagent', createdAt: 10 },
+    })
+    ctx.sessions.enter(liveDelegated)
+    const liveWrongCwd = ctx.sessions.prepare(SessionId('live-wrong-cwd'), {
+      meta: { id: SessionId('live-wrong-cwd'), cwd: otherDir, createdAt: 11 },
+    })
+    ctx.sessions.enter(liveWrongCwd)
+    const liveForeignBound = ctx.sessions.prepare(SessionId('live-foreign-bound'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 12,
+        data: {
+          workspaceId: foreignWsId,
+          projectTitle: 'Foreign',
+          bundleRevision: 1,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 12,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('live-foreign-bound'), cwd: wsDir, isSeeded: true, createdAt: 12 },
+    })
+    ctx.sessions.enter(liveForeignBound)
+    const liveMatchingBound = ctx.sessions.prepare(SessionId('live-matching-bound'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 13,
+        data: {
+          workspaceId: wsId,
+          projectTitle: 'Edge Project',
+          bundleRevision: 2,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 400,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('live-matching-bound'), cwd: wsDir, isSeeded: true, createdAt: 13 },
+    })
+    ctx.sessions.enter(liveMatchingBound)
+    liveMatchingBound.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Unflushed live prompt title' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    memberIds.push(
+      liveDelegated.id,
+      liveWrongCwd.id,
+      liveForeignBound.id,
+      liveMatchingBound.id,
+      coldMatchingBoundId,
+      coldForeignBoundId,
+      coldDelegatedId,
+      coldWrongCwdId,
+      coldOpenFailId,
+      coldCloseFailId,
+      coldTieB,
+      coldTieA,
+      coldInvalidPayloadId,
+    )
+
+    const listed = await provider.listProjectSessions({ workspaceId: wsId })
+    expect(listed.map(item => item.sessionId)).toEqual([
+      coldMatchingBoundId,
+      liveMatchingBound.id,
+      coldTieA,
+      coldTieB,
+      coldCloseFailId,
+      coldInvalidPayloadId,
+    ])
+    expect(listed.find(item => item.sessionId === coldMatchingBoundId)?.bundleRevision).toBe(3)
+    expect(listed.find(item => item.sessionId === liveMatchingBound.id)?.bundleRevision).toBe(2)
+    expect(listed.find(item => item.sessionId === liveMatchingBound.id)?.title).toBe('Unflushed live prompt title')
+    expect(listed.find(item => item.sessionId === coldCloseFailId)?.title).toBe('Duplicate Title')
+    expect(listed.find(item => item.sessionId === coldInvalidPayloadId)?.title).toBe('Edge Project')
+
+    // Delegated subagent chain + cycle protection during seeded user fork on agent/created.
+    const rootOwner = ctx.sessions.prepare(SessionId('fork-chain-root'), {
+      meta: { id: SessionId('fork-chain-root'), cwd: wsDir, createdAt: 1 },
+    })
+    ctx.sessions.enter(rootOwner)
+    memberIds.push(rootOwner.id)
+    const middleSub = ctx.sessions.prepare(SessionId('fork-chain-sub'), {
+      meta: { id: SessionId('fork-chain-sub'), cwd: wsDir, origin: 'subagent', parentSession: rootOwner.id, createdAt: 2 },
+    })
+    ctx.sessions.enter(middleSub)
+    const forkFromSub = ctx.sessions.prepare(SessionId('fork-from-sub'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 3,
+        data: {
+          workspaceId: wsId,
+          projectTitle: 'Edge Project',
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 3,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-from-sub'), cwd: wsDir, isSeeded: true, parentSession: middleSub.id, createdAt: 3 },
+    })
+    ctx.sessions.enter(forkFromSub)
+    await ctx.serial('agent/created', { agent: { session: forkFromSub } as never, source: 'startup' })
+    expect((await provider.listProjectSessions({ workspaceId: wsId })).some(s => s.sessionId === forkFromSub.id)).toBe(false)
+    memberIds.push(forkFromSub.id)
+    expect((await provider.listProjectSessions({ workspaceId: wsId })).some(s => s.sessionId === forkFromSub.id)).toBe(true)
+
+    const cyclicSub = ctx.sessions.prepare(SessionId('fork-cycle-sub'), {
+      meta: { id: SessionId('fork-cycle-sub'), cwd: wsDir, origin: 'subagent', parentSession: SessionId('fork-cycle-sub'), createdAt: 4 },
+    })
+    ctx.sessions.enter(cyclicSub)
+    const forkFromCycle = ctx.sessions.prepare(SessionId('fork-from-cycle'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 5,
+        data: {
+          workspaceId: wsId,
+          projectTitle: 'Edge Project',
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 5,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-from-cycle'), cwd: wsDir, isSeeded: true, parentSession: cyclicSub.id, createdAt: 5 },
+    })
+    ctx.sessions.enter(forkFromCycle)
+    await ctx.serial('agent/created', { agent: { session: forkFromCycle } as never, source: 'startup' })
+
+    // Seeded session inheriting project/session-bound without parentSession (e.g., compacted/imported root).
+    const seededNoParent = ctx.sessions.prepare(SessionId('seeded-no-parent'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 6,
+        data: {
+          workspaceId: wsId,
+          projectTitle: 'Edge Project',
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 6,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('seeded-no-parent'), cwd: wsDir, isSeeded: true, createdAt: 6 },
+    })
+    ctx.sessions.enter(seededNoParent)
+    await ctx.serial('agent/created', { agent: { session: seededNoParent } as never, source: 'startup' })
+
+    // Deleting a workspace while appendDurable is in-flight during an attached agent/created triggers
+    // tryRollbackProjectSession's deleted-workspace guard cleanly without writing back to SQLite.
+    let workspacePresent = true
+    const origGet = ctx.workspaceRegistry.get.bind(ctx.workspaceRegistry)
+    ctx.workspaceRegistry.get = (id: WorkspaceId) => (workspacePresent ? origGet(id) : undefined)
+    const origAppendForRollback = ctx.sessions.appendDurable.bind(ctx.sessions)
+    const deletedDuringAgentCreate = ctx.sessions.prepare(SessionId('deleted-ws-agent-rollback'), {
+      meta: { id: SessionId('deleted-ws-agent-rollback'), cwd: wsDir, createdAt: 7 },
+    })
+    ctx.sessions.enter(deletedDuringAgentCreate)
+    ctx.sessions.appendDurable = async (target, entries) => {
+      const committed = await origAppendForRollback(target, entries)
+      if (target.id === deletedDuringAgentCreate.id) {
+        workspacePresent = false
+      }
+      return committed
+    }
+    await ctx.serial('agent/created', { agent: { session: deletedDuringAgentCreate } as never, source: 'startup' })
+    ctx.sessions.appendDurable = origAppendForRollback
+    workspacePresent = true
+    ctx.workspaceRegistry.get = origGet
+
+    // Deleted workspace directory on disk -> collectAdoptedSessions returns [].
+    await rm(wsDir, { recursive: true, force: true })
+    expect(await provider.listProjectSessions({ workspaceId: wsId })).toEqual([
+      expect.objectContaining({ sessionId: forkFromSub.id }),
+    ])
+
+    // 2. Fallback to sessionController.inspect when sessionPersistence is unmounted,
+    // and clean empty result when neither is mounted.
+    const wsDir2 = join(tempRoot, 'adopted-inspect-fallback')
+    await mkdir(wsDir2, { recursive: true })
+    for (const mountController of [true, false] as const) {
+      const ctx2 = new Context()
+      contexts.push(ctx2)
+      await ctx2.plugin(SessionStore)
+      await ctx2.plugin(SessionProjectionRegistry)
+      await ctx2.plugin(SystemPromptService)
+      const ws2Id = WorkspaceId(`ws-fallback-${String(mountController)}`)
+      const okId = SessionId(`inspect-ok-${String(mountController)}`)
+      const failId = SessionId(`inspect-fail-${String(mountController)}`)
+      ctx2.provide('workspaceRegistry', {
+        get: (id: WorkspaceId) => id === ws2Id
+          ? { id: ws2Id, title: 'Fallback Project', path: wsDir2, sessionIds: [okId, failId] }
+          : undefined,
+        list: () => [{ id: ws2Id, title: 'Fallback Project', path: wsDir2, sessionIds: [okId, failId] }],
+        archivedSessionIds: [],
+      } as never)
+      if (mountController) {
+        ctx2.provide('sessionController', {
+          inspect: async (id: SessionId) => {
+            if (id === failId) throw new Error('INSPECT_FAIL')
+            return { meta: { id, cwd: wsDir2, createdAt: 99 }, events: [] }
+          },
+        } as never)
+      }
+      await ctx2.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(tempRoot, `fallback-projects-${String(mountController)}`) })
+      const sessions = await ctx2.projectWorkspaces.listProjectSessions({ workspaceId: ws2Id })
+      if (mountController) {
+        expect(sessions).toEqual([expect.objectContaining({ sessionId: okId, bundleRevision: null, isPrivate: true })])
+      } else {
+        expect(sessions).toEqual([])
+      }
+    }
   })
 })

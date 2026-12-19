@@ -53,9 +53,11 @@ export interface WiredProjectHostHandle {
     readonly path: string
   }
   readonly rootDir: string
+  readonly preWorkspaceSessionId?: SessionId
   readonly callRpc: (endpoint: string, payload: unknown, signal?: AbortSignal) => Promise<RpcResult>
   readonly createConcurrentCard: (expectedRevision: number, title: string) => Promise<void>
   readonly createOrdinarySessionByCwd: () => Promise<SessionId>
+  readonly attachWorkspaceSession: (sessionId: SessionId) => Promise<void>
   readonly detachWorkspaceSession: (sessionId: SessionId) => Promise<void>
   readonly archiveSession: (sessionId: SessionId) => Promise<void>
   readonly unarchiveSession: (sessionId: SessionId) => Promise<void>
@@ -75,6 +77,7 @@ export interface WiredProjectHostHandle {
 export async function bootWiredProjectHost(options: {
   readonly existingRoot?: string
   readonly mountSessionController?: boolean
+  readonly createPreWorkspaceSession?: boolean
 } = {}): Promise<WiredProjectHostHandle> {
   const root = options.existingRoot ?? await realpath(await mkdtemp(join(tmpdir(), 'dsh-wired-workbench-')))
   const dshHome = join(root, 'dsh-home')
@@ -177,6 +180,12 @@ export async function bootWiredProjectHost(options: {
 
   await hostCtx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHome, 'projects') })
 
+  let preWorkspaceSessionId: SessionId | undefined
+  if (options.createPreWorkspaceSession && options.mountSessionController) {
+    const preCreated = await hostCtx.sessionController.create({ cwd: folder })
+    preWorkspaceSessionId = preCreated.sessionId
+  }
+
   const ws = await hostCtx.workspaceRegistry.create(folder, 'Wired Local Project')
   if (gatewayDispatch === undefined) {
     await hostCtx.fiber.dispose()
@@ -191,6 +200,7 @@ export async function bootWiredProjectHost(options: {
   return {
     workspace: { id: ws.id, title: ws.title, path: ws.path },
     rootDir: root,
+    ...preWorkspaceSessionId === undefined ? {} : { preWorkspaceSessionId },
     callRpc: (endpoint, payload, signal) =>
       dispatch(endpoint, payload, signal ?? new AbortController().signal, operatorPeer),
     createConcurrentCard: async (expectedRevision, title) => {
@@ -203,6 +213,9 @@ export async function bootWiredProjectHost(options: {
     createOrdinarySessionByCwd: async () => {
       const created = await hostCtx.sessionController.create({ cwd: folder })
       return created.sessionId
+    },
+    attachWorkspaceSession: async (sessionId) => {
+      await ws.attachSession(sessionId)
     },
     detachWorkspaceSession: async (sessionId) => {
       await ws.detachSession(sessionId)

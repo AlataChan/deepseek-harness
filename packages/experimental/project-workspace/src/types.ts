@@ -142,7 +142,8 @@ export interface ProjectSessionSummary {
   readonly workspaceId: WorkspaceId
   readonly title: string
   readonly isPrivate: boolean
-  readonly bundleRevision: number
+  /** Committed project bundle revision, or `null` for an adopted unbound workspace session. */
+  readonly bundleRevision: number | null
   readonly createdAt: number
 }
 

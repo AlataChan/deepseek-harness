@@ -984,7 +984,9 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                                   <div>{session.title}</div>
                                   <div className={css.row}>
                                     <span className={css.badge}>
-                                      {t('tasks.bundleRev', { rev: String(session.bundleRevision) })}
+                                      {session.bundleRevision === null
+                                        ? t('tasks.unboundBadge')
+                                        : t('tasks.bundleRev', { rev: String(session.bundleRevision) })}
                                     </span>
                                     <span className={clsx(css.badge, session.isPrivate && css.badgePrivate)}>
                                       {session.isPrivate ? t('tasks.privateBadge') : t('tasks.sharedBadge')}

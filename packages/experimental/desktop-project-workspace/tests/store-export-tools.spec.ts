@@ -771,21 +771,26 @@ describe('registerProjectPlanTools behavioral & negative paths', () => {
 
     // Missing session & missing workspaceRegistry fail loud.
     await expect(queryTool.execute({}, execFor())).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
-    const sAttached = ctx.sessions.prepare(SessionId('sess-attached'), { meta: { cwd: join(tempRoot, 'nonexistent-dir') } })
+    const sAttached = ctx.sessions.prepare(SessionId('sess-attached'), { meta: { cwd: wsDir } })
     await expect(queryTool.execute({}, execFor(sAttached))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
 
-    // Provide workspaceRegistry without sessionProjections: resolve by sessionIds, then by cwd, then reject unknown.
+    // Provide workspaceRegistry without sessionProjections: require active non-archived membership and matching canonical cwd.
+    const archivedSessionIds: SessionId[] = []
     const workspaceList = [
-      { id: WorkspaceId('ws-other'), path: join(tempRoot, 'missing-ws'), title: 'Missing', sessionIds: [] },
-      { id: wsId, path: wsDir, title: 'Tools WS', sessionIds: [sAttached.id] },
+      { id: WorkspaceId('ws-other'), path: join(tempRoot, 'missing-ws'), title: 'Missing', sessionIds: [] as SessionId[] },
+      { id: wsId, path: wsDir, title: 'Tools WS', sessionIds: [sAttached.id] as SessionId[] },
     ]
     ctx.provide('workspaceRegistry', {
       list: () => workspaceList,
       get: (id: WorkspaceId) => workspaceList.find(w => w.id === id),
+      get archivedSessionIds() {
+        return archivedSessionIds
+      },
     } as never)
 
     // Record one shared session so shared-link check passes for it and rejects private/unknown sessions.
     const sharedSessId = SessionId('sess-shared-1')
+    workspaceList[1]!.sessionIds.push(sharedSessId)
     store.recordProjectSession(meta, {
       sessionId: sharedSessId,
       workspaceId: wsId,
@@ -795,22 +800,58 @@ describe('registerProjectPlanTools behavioral & negative paths', () => {
       createdAt: 5000,
     })
 
-    // Query via sessionIds fallback (no projections installed).
+    // Query via active workspace sessionIds membership (no projections installed).
     const q1 = await queryTool.execute({ status: 'todo', audience: 'local-owner' }, execFor(sAttached)) as {
       cards: unknown[]
       boardRevision: number
     }
     expect(q1.boardRevision).toBe(0)
 
-    // Query via canonical cwd fallback (unattached session).
+    // Unattached directory-only session MUST reject (same cwd alone cannot access workspace Plan tools).
     const sCwd = ctx.sessions.prepare(SessionId('sess-cwd'), { meta: { cwd: wsDir } })
-    await expect(queryTool.execute({}, execFor(sCwd))).resolves.toMatchObject({ workspaceId: wsId })
+    await expect(queryTool.execute({}, execFor(sCwd))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
 
-    // Session with absent or nonexistent cwd not in any workspace fails loud.
+    // Archived session, detached session, absent cwd, and inaccessible cwd all reject loudly.
+    archivedSessionIds.push(sAttached.id)
+    await expect(queryTool.execute({}, execFor(sAttached))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    archivedSessionIds.pop()
     const sNoCwd = ctx.sessions.prepare(SessionId('sess-no-cwd'))
     await expect(queryTool.execute({}, execFor(sNoCwd))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
     const sOutside = ctx.sessions.prepare(SessionId('sess-outside'), { meta: { cwd: join(tempRoot, 'missing-path') } })
     await expect(queryTool.execute({}, execFor(sOutside))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    // Delegated child with active originating owner succeeds; orphan, cyclic,
+    // cold depth>1, wrong-cwd, and detached-owner children fail closed.
+    ctx.sessions.enter(sAttached)
+    const childD1 = ctx.sessions.prepare(SessionId('sess-child-d1'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: sAttached.id, delegationDepth: 1 },
+    })
+    ctx.sessions.enter(childD1)
+    const childD2 = ctx.sessions.prepare(SessionId('sess-child-d2'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: childD1.id, delegationDepth: 2 },
+    })
+    await expect(queryTool.execute({}, execFor(childD2))).resolves.toMatchObject({ workspaceId: wsId })
+    const childColdOwner = ctx.sessions.prepare(SessionId('sess-child-cold-owner'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: sharedSessId },
+    })
+    await expect(queryTool.execute({}, execFor(childColdOwner))).resolves.toMatchObject({ workspaceId: wsId })
+    const childColdD2 = ctx.sessions.prepare(SessionId('sess-child-cold-d2'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: SessionId('cold-sub-mid'), delegationDepth: 2 },
+    })
+    await expect(queryTool.execute({}, execFor(childColdD2))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    const childOrphan = ctx.sessions.prepare(SessionId('sess-child-orphan'), {
+      meta: { cwd: wsDir, origin: 'subagent', delegationDepth: 1 },
+    })
+    await expect(queryTool.execute({}, execFor(childOrphan))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    const altDir = join(tempRoot, 'alt-cwd-dir')
+    await mkdir(altDir, { recursive: true })
+    const childWrongCwd = ctx.sessions.prepare(SessionId('sess-child-wrong-cwd'), {
+      meta: { cwd: altDir, origin: 'subagent', parentSession: sAttached.id, delegationDepth: 1 },
+    })
+    await expect(queryTool.execute({}, execFor(childWrongCwd))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    const childOfDetached = ctx.sessions.prepare(SessionId('sess-child-detached-parent'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: sCwd.id, delegationDepth: 1 },
+    })
+    await expect(queryTool.execute({}, execFor(childOfDetached))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
 
     // Mutate validation errors: negative expectedRevision, missing cardId, missing move status, unsupported action.
     await expect(mutateTool.execute({ action: 'create', expectedRevision: -1 }, execFor(sAttached))).rejects.toMatchObject({
@@ -953,9 +994,37 @@ describe('registerProjectPlanTools behavioral & negative paths', () => {
       execFor(sharedSession),
     )).resolves.toMatchObject({ action: 'update' })
 
-    // Unbound session when sessionProjections IS registered falls through to cwd check.
+    // Attached unbound session when sessionProjections IS registered resolves via active membership;
+    // unattached session and disagreeing child binding reject loudly.
     const unboundSession = ctx.sessions.prepare(SessionId('sess-unbound'), { meta: { cwd: wsDir } })
+    await expect(queryTool.execute({}, execFor(unboundSession))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+    workspaceList[1]!.sessionIds.push(unboundSession.id)
     await expect(queryTool.execute({}, execFor(unboundSession))).resolves.toMatchObject({ workspaceId: wsId })
+
+    ctx.sessions.enter(sharedSession)
+    const disagreeChild = ctx.sessions.prepare(SessionId('sess-child-disagree'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: sharedSessId, delegationDepth: 1 },
+    })
+    disagreeChild.append('project/session-bound', {
+      workspaceId: WorkspaceId('ws-other'),
+      projectTitle: 'Other WS',
+      bundleRevision: 0,
+      instructions: '',
+      knowledgeLibraries: [],
+      skills: [],
+      approvedCredentialRefs: [],
+      isPrivate: true,
+      boundAt: 5000,
+    })
+    await expect(queryTool.execute({}, execFor(disagreeChild))).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
+
+    const sharedChild = ctx.sessions.prepare(SessionId('sess-child-of-shared'), {
+      meta: { cwd: wsDir, origin: 'subagent', parentSession: sharedSessId, delegationDepth: 1 },
+    })
+    await expect(queryTool.execute({ audience: 'local-owner' }, execFor(sharedChild))).resolves.toMatchObject({
+      workspaceId: wsId,
+      audience: 'shared',
+    })
 
     // Re-register with awaitSessionBind spy to confirm both tools await it.
     dispose()

@@ -881,7 +881,7 @@ Source: [`packages/core/agent/src/types.ts:144`](../packages/core/agent/src/type
 'permission/preset': { preset: string }
 ```
 
-Source: [`packages/interaction/permission-presets/src/index.ts:173`](../packages/interaction/permission-presets/src/index.ts)
+Source: [`packages/interaction/permission-presets/src/index.ts:175`](../packages/interaction/permission-presets/src/index.ts)
 
 <a id="permissionscoped-grants--log-only"></a>
 
@@ -899,7 +899,7 @@ Source: [`packages/interaction/permission-presets/src/index.ts:173`](../packages
 }
 ```
 
-Source: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+Source: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:235`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 ### `plan/*`
 
@@ -933,7 +933,7 @@ Source: [`packages/plan/plan-mode/src/index.ts:52`](../packages/plan/plan-mode/s
 'project/mentions': ProjectMentionsEventData
 ```
 
-Source: [`packages/experimental/project-workspace/src/types.ts:257`](../packages/experimental/project-workspace/src/types.ts)
+Source: [`packages/experimental/project-workspace/src/types.ts:258`](../packages/experimental/project-workspace/src/types.ts)
 
 <a id="projectsession-bound--log-only"></a>
 
@@ -949,7 +949,7 @@ Source: [`packages/experimental/project-workspace/src/types.ts:257`](../packages
 'project/session-bound': ProjectSessionBinding
 ```
 
-Source: [`packages/experimental/project-workspace/src/types.ts:251`](../packages/experimental/project-workspace/src/types.ts)
+Source: [`packages/experimental/project-workspace/src/types.ts:252`](../packages/experimental/project-workspace/src/types.ts)
 
 ### `request/*`
 
@@ -5256,7 +5256,7 @@ One of:
 
 SHA-256: `10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:201`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:202`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5301,7 +5301,7 @@ Array of [`ProjectResolvedSkill`](#persistence-type-sha256-1b1cdfc1f2ef44a383857
 
 SHA-256: `6ce450913a4a6cb1a4cf4c738e82c11044dcb6fb2977c88014640a5d86be96e0`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:180`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:181`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5489,7 +5489,7 @@ Sources: [`packages/llm/llm/src/types.ts:505`](../packages/llm/llm/src/types.ts)
 
 SHA-256: `23a35a3d8510abdedf06404d9fe7ee6b7c03ba7c6de4596e5d99913900aeb0ed`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:163`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:164`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7514,7 +7514,7 @@ Sources: [`packages/llm/llm/src/types.ts:161`](../packages/llm/llm/src/types.ts)
 
 SHA-256: `5c3426a9235b14c0735ef0d56ae91a69df7aa5aeb300c93cad4c09c93191aab9`
 
-Sources: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+Sources: [`packages/sandbox/sandbox-policy/src/scoped-grants.ts:235`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9045,7 +9045,7 @@ Sources: [`packages/interaction/user-approval/src/index.ts:40`](../packages/inte
 
 SHA-256: `8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad`
 
-Sources: [`packages/interaction/permission-presets/src/index.ts:173`](../packages/interaction/permission-presets/src/index.ts)
+Sources: [`packages/interaction/permission-presets/src/index.ts:175`](../packages/interaction/permission-presets/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|

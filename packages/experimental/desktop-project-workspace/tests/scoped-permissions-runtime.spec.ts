@@ -140,6 +140,9 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
       { provider: 'mock', model: 'mock' },
       { cwd: wsB },
     )
+    await regA.attachSession(agentA.session.id)
+    const regB = ctx.workspaceRegistry.list().find(item => item.path === wsB)
+    if (regB !== undefined) await regB.attachSession(agentB.session.id)
     const sessionA = agentA.session
     let callSeq = 0
     const runTool = (name: string, args: Record<string, unknown>, agent: Agent) =>
@@ -334,6 +337,7 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
       { provider: 'mock', model: 'mock' },
       { cwd: wsA },
     )
+    await regA.attachSession(parent.session.id)
     const grant = await ctx.permissionPresets.grantScopedPermission({
       scope: 'task',
       workspaceId: regA.id,
@@ -483,6 +487,7 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
       { provider: 'mock', model: 'mock' },
       { cwd: wsA },
     )
+    await boot1.regA.attachSession(parentId)
     const grant = await boot1.ctx.permissionPresets.grantScopedPermission({
       scope: 'task',
       workspaceId: boot1.regA.id,
@@ -764,6 +769,7 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
         agentOptions: { provider: 'mock', model: 'mock' },
         meta: { cwd: wsA },
       })
+      await regA.attachSession(handleA.agent.session.id)
       try {
         const agentA = handleA.agent
         await ctx.permissionPresets.grantScopedPermission({
@@ -1519,6 +1525,264 @@ describe('Scoped expiring permission grants — real runtime & OS enforcement', 
         .toBe('workspace-write')
       await second.ctx.fiber.dispose()
       contexts.splice(contexts.indexOf(second.ctx), 1)
+    }
+  })
+
+  it('enforces active workspace membership across detach/archive/reattach for delegated children vs independent user forks, Plan tools, and non-project deployments', async () => {
+    const wsA = join(tempRoot, 'member-a')
+    const wsB = join(tempRoot, 'member-b')
+    const dshHomeProject = join(tempRoot, 'member-home-project')
+    const dshHomePlain = join(tempRoot, 'member-home-plain')
+    await mkdir(wsA, { recursive: true })
+    await mkdir(wsB, { recursive: true })
+    await mkdir(dshHomeProject, { recursive: true })
+    await mkdir(dshHomePlain, { recursive: true })
+    const nowRef = { value: 1_750_000_000_000 }
+
+    // Part 1: Non-project deployment profile (WorkspaceRegistry + SessionController + SandboxPolicy + PermissionPresets,
+    // WITHOUT DesktopProjectWorkspaceProvider).
+    const bootPlain = async () => {
+      const ctx = new Context()
+      contexts.push(ctx)
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(Storage)
+      await ctx.plugin(StorageSqlite, { path: join(dshHomePlain, 'storage.sqlite') })
+      await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+      await ctx.plugin(JsonlSessionPersistence, { root: join(dshHomePlain, 'sessions') })
+      await ctx.plugin(WorkspaceRegistry)
+      await ctx.plugin(ApprovalService, { policy: 'never' })
+      await ctx.plugin(WorkingDirectory)
+      await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: wsA })
+      await ctx.plugin(SandboxedFileSystem, { cwd: wsA })
+      await ctx.plugin(LocalSubprocessProvider)
+      await ctx.plugin(LocalSandboxProvider)
+      await ctx.plugin(ShellEnvService)
+      await ctx.plugin(SandboxBashExecutor)
+      await ctx.plugin(ToolFs)
+      await ctx.plugin(PermissionPresetService, {
+        defaultPreset: 'read-only',
+        presets: {
+          'read-only': { sandbox: 'read-only', approval: 'never' },
+          'workspace-write': { sandbox: 'workspace-write', approval: 'never' },
+          'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
+        },
+      })
+      await ctx.plugin(Loader)
+      await ctx.plugin(TypertRegistry)
+      await ctx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentPresetRegistry, { default: 'standard' })
+      await ctx.agentPresets.register({ id: 'standard', name: 'Standard', plugins: [] })
+      const adapter = new MockAdapter([() => textResponse('plain ok')])
+      adapter.listModels = async () => [{ provider: 'mock', id: 'mock', name: 'Mock' }]
+      ctx.llm.registerAdapter(['mock'], adapter)
+      class PlainQuery extends SessionQueryEngine {
+        override searchSessions(): Promise<never> { return Promise.reject(new Error('unused')) }
+        override searchEvents(): Promise<never> { return Promise.reject(new Error('unused')) }
+      }
+      new PlainQuery(ctx)
+      ctx.provide('attachments', {
+        admitPromptContent: async (content: unknown) => content,
+        imageLimits: { maxImageBytes: 1_048_576, maxImagesPerMessage: 4, maxMessageImageBytes: 4_194_304, maxImagePixels: 4_000_000, maxImageDimension: 4096, mediaTypes: ['image/png'] },
+      } as never)
+      ctx.provide('fileUploads', {
+        registerAgentResolver: () => () => {},
+        resolve: () => undefined,
+        bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
+        retirePrompt: () => {},
+      } as never)
+      await ctx.plugin(SessionController, { nativeOpen: false })
+      ctx.sandboxPolicy.setClock(() => nowRef.value)
+      ctx.permissionPresets.setClock(() => nowRef.value)
+      return ctx
+    }
+
+    const plain1 = await bootPlain()
+    const preWsPlain = await plain1.sessionController.create({ cwd: wsA })
+    await plain1.sessions.flush(plain1.sessions.get(preWsPlain.sessionId)!)
+    const plainWs = await plain1.workspaceRegistry.create(wsA, 'Plain Workspace')
+    const normalPlain = await plain1.sessionController.create({ workspaceId: plainWs.id })
+    await plain1.permissionPresets.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: plainWs.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+
+    // Normal workspace session gets first-use write permission; pre-workspace dir-only session stays read-only & rejects task grant!
+    expect(plain1.sandboxPolicy.resolve({ session: plain1.sessions.get(normalPlain.sessionId)!, capability: 'filesystem' }).mode)
+      .toBe('workspace-write')
+    expect(plain1.sandboxPolicy.resolve({ session: plain1.sessions.get(preWsPlain.sessionId)!, capability: 'filesystem' }).mode)
+      .toBe('read-only')
+    await expect(plain1.permissionPresets.grantScopedPermission({
+      scope: 'task',
+      workspaceId: plainWs.id,
+      sessionId: preWsPlain.sessionId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })).rejects.toThrow(/not an active member/i)
+
+    // Detach revokes immediately (live + cold restart); reattach restores.
+    await plainWs.detachSession(normalPlain.sessionId)
+    expect(plain1.sandboxPolicy.resolve({ session: plain1.sessions.get(normalPlain.sessionId)!, capability: 'filesystem' }).mode)
+      .toBe('read-only')
+    await plain1.fiber.dispose()
+    contexts.splice(contexts.indexOf(plain1), 1)
+
+    const plain2 = await bootPlain()
+    const resumedPlain = await plain2.sessionController.resolveAgent(normalPlain.sessionId)
+    expect('agent' in resumedPlain).toBe(true)
+    if (!('agent' in resumedPlain)) throw new Error('expected resumed agent')
+    expect(plain2.sandboxPolicy.resolve({ session: resumedPlain.agent.session, capability: 'filesystem' }).mode)
+      .toBe('read-only')
+    const plainWs2 = plain2.workspaceRegistry.get(plainWs.id)!
+    await plainWs2.attachSession(normalPlain.sessionId)
+    expect(plain2.sandboxPolicy.resolve({ session: resumedPlain.agent.session, capability: 'filesystem' }).mode)
+      .toBe('workspace-write')
+    await plain2.workspaceRegistry.archiveSession(normalPlain.sessionId)
+    expect(plain2.sandboxPolicy.resolve({ session: resumedPlain.agent.session, capability: 'filesystem' }).mode)
+      .toBe('read-only')
+    await plain2.workspaceRegistry.unarchiveSession(normalPlain.sessionId)
+    expect(plain2.sandboxPolicy.resolve({ session: resumedPlain.agent.session, capability: 'filesystem' }).mode)
+      .toBe('workspace-write')
+    await plain2.fiber.dispose()
+    contexts.splice(contexts.indexOf(plain2), 1)
+
+    // Part 2: Project workspace runtime with delegated child vs independent user fork + Plan tools.
+    const proj = await bootRuntime({
+      wsA,
+      wsB,
+      dshHome: dshHomeProject,
+      nowRef,
+      script: [
+        () => textResponse('parent turn'),
+        () => textResponse('child turn'),
+      ],
+    })
+    await proj.ctx.plugin(Loader)
+    await proj.ctx.plugin(TypertRegistry)
+    await proj.ctx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock' })
+    await proj.ctx.plugin(AgentPresetRegistry, { default: 'standard' })
+    await proj.ctx.agentPresets.register({ id: 'standard', name: 'Standard', plugins: [] })
+    class ProjQuery extends SessionQueryEngine {
+      override searchSessions(): Promise<never> { return Promise.reject(new Error('unused')) }
+      override searchEvents(): Promise<never> { return Promise.reject(new Error('unused')) }
+    }
+    new ProjQuery(proj.ctx)
+    proj.ctx.provide('attachments', {
+      admitPromptContent: async (content: unknown) => content,
+      imageLimits: { maxImageBytes: 1_048_576, maxImagesPerMessage: 4, maxMessageImageBytes: 4_194_304, maxImagePixels: 4_000_000, maxImageDimension: 4096, mediaTypes: ['image/png'] },
+    } as never)
+    proj.ctx.provide('fileUploads', {
+      registerAgentResolver: () => () => {},
+      resolve: () => undefined,
+      bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
+      retirePrompt: () => {},
+    } as never)
+    await proj.ctx.plugin(SessionController, { nativeOpen: false })
+    await proj.ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(dshHomeProject, 'projects') })
+
+    await proj.ctx.desktopProjectWorkspace.createPlanCard({
+      workspaceId: proj.regA.id,
+      expectedRevision: 0,
+      title: 'Ownership Card',
+    })
+    const parent = await proj.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: proj.regA.id,
+      prompt: 'Start parent',
+    })
+    const parentAgent = proj.ctx.agents.get(parent.sessionId)!
+    if (parentAgent.status !== 'idle') {
+      await new Promise<void>((resolve) => {
+        const stop = proj.ctx.on('agent/status', ({ agent: a, status }) => {
+          if (a.id === parentAgent.id && status === 'idle') { stop(); resolve() }
+        })
+      })
+    }
+    await proj.ctx.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: proj.regA.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+
+    // User fork (independent top-level session) AND delegated subagent (depends on active parent).
+    const forked = await proj.ctx.sessionController.fork({ sessionId: parent.sessionId })
+    const forkAgent = proj.ctx.agents.get(forked.sessionId)!
+    const childRun = await startInProcessRun({
+      label: 'delegated-ownership-child',
+      prompt: [{ type: 'text', text: 'Inspect ownership' }],
+      parent: parentAgent,
+      signal: new AbortController().signal,
+      descriptor: snapshotSubagentDescriptor({
+        mode: 'one-shot',
+        provider: 'spawn',
+        label: 'delegated-ownership-child',
+      }),
+    }, {})
+    try {
+      await childRun.result
+      const activeChildAgent = childRun.localAgent as Agent
+      // Delegated child cannot be granted directly; both child and fork work while parent is active.
+      await expect(proj.ctx.desktopProjectWorkspace.grantScopedPermission({
+        scope: 'task',
+        workspaceId: proj.regA.id,
+        sessionId: activeChildAgent.session.id,
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        ttlMs: 300_000,
+      })).rejects.toThrow(/delegated subagent/i)
+
+      const queryPlan = (agent: Agent, id: string) => proj.ctx.tools.execute({
+        callId: ToolCallId(id),
+        name: 'project_plan_query',
+        arguments: {},
+        agent,
+        signal: new AbortController().signal,
+      })
+
+      expect(proj.ctx.sandboxPolicy.resolve({ session: activeChildAgent.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+      expect((await queryPlan(activeChildAgent, 'plan-child-active')).isError).toBe(false)
+      expect(proj.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+      expect((await queryPlan(forkAgent, 'plan-fork-active')).isError).toBe(false)
+
+      // Detaching parent IMMEDIATELY revokes delegated child permissions & Plan tools,
+      // while the independent user fork retains full workspace permissions & Plan tools!
+      await proj.regA.detachSession(parent.sessionId)
+      expect(proj.ctx.sandboxPolicy.resolve({ session: parentAgent.session, capability: 'filesystem' }).mode)
+        .toBe('read-only')
+      expect(proj.ctx.sandboxPolicy.resolve({ session: activeChildAgent.session, capability: 'filesystem' }).mode)
+        .toBe('read-only')
+      expect((await queryPlan(parentAgent, 'plan-parent-detached')).isError).toBe(true)
+      expect((await queryPlan(activeChildAgent, 'plan-child-detached')).isError).toBe(true)
+      expect(proj.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+      expect((await queryPlan(forkAgent, 'plan-fork-after-parent-detach')).isError).toBe(false)
+
+      // Reattach parent -> parent & delegated child regain access; archive parent -> both lose access while fork keeps it!
+      await proj.regA.attachSession(parent.sessionId)
+      expect(proj.ctx.sandboxPolicy.resolve({ session: activeChildAgent.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+      expect((await queryPlan(activeChildAgent, 'plan-child-reattached')).isError).toBe(false)
+
+      await proj.ctx.workspaceRegistry.archiveSession(parent.sessionId)
+      expect(proj.ctx.sandboxPolicy.resolve({ session: activeChildAgent.session, capability: 'filesystem' }).mode)
+        .toBe('read-only')
+      expect((await queryPlan(activeChildAgent, 'plan-child-archived')).isError).toBe(true)
+      expect(proj.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+      expect((await queryPlan(forkAgent, 'plan-fork-after-parent-archive')).isError).toBe(false)
+
+      await proj.ctx.workspaceRegistry.unarchiveSession(parent.sessionId)
+      expect(proj.ctx.sandboxPolicy.resolve({ session: activeChildAgent.session, capability: 'filesystem' }).mode)
+        .toBe('workspace-write')
+    } finally {
+      await childRun.dispose()
     }
   })
 })

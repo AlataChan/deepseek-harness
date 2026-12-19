@@ -365,7 +365,7 @@ export function isScopedGrantActiveForSession(
   options: {
     readonly sessionId: SessionId
     readonly sessionCanonicalCwd: string | undefined
-    readonly boundWorkspaceId?: WorkspaceId
+    readonly boundWorkspaceId?: WorkspaceId | undefined
     readonly ownerSessionId?: SessionId
     readonly lineageSessionIds?: readonly SessionId[]
     readonly delegated?: boolean

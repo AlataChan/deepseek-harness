@@ -413,8 +413,7 @@ describe('the sandbox/mode session kit', () => {
       // Without workspaceRegistry, unattached session resolves no active grants.
       expect(ctx.sandboxPolicy.activeScopedGrants(sUnmatched, 'filesystem')).toEqual([])
 
-      // Register workspace resolver + disposer, session workspace resolver, and dynamic workspace grant provider.
-      const disposeWsResolver = ctx.sandboxPolicy.registerWorkspaceResolver(resolveWs)
+      // Register grant provider before workspace resolver / registry so resolveLiveWorkspace fails closed without registry.
       const wsGrant: ScopedPermissionGrant = {
         grantId: 'g-ws-dyn',
         scope: 'workspace',
@@ -429,6 +428,10 @@ describe('the sandbox/mode session kit', () => {
         listWorkspaceGrants: id => (id === wsA ? [wsGrant] : []),
         isRevoked: () => false,
       })
+      expect(ctx.sandboxPolicy.activeScopedGrants(s1, 'filesystem')).toEqual([])
+
+      // Register workspace resolver + disposer, session workspace resolver, and workspaceRegistry.
+      const disposeWsResolver = ctx.sandboxPolicy.registerWorkspaceResolver(resolveWs)
       const archivedIds: SessionId[] = []
       const wsAMembers: SessionId[] = [s1.id]
       ctx.provide('workspaceRegistry', {
@@ -515,6 +518,19 @@ describe('the sandbox/mode session kit', () => {
 
       disposeSessResolver()
       disposeWsResolver()
+      const sMissingWs = session('sess-missing-ws', dirB)
+      setScopedPermissionGrants(sMissingWs, [{
+        grantId: 'g-missing-ws',
+        scope: 'task',
+        mode: 'workspace-write',
+        capabilities: ['filesystem'],
+        workspaceId: wsB,
+        workspacePath: dirB,
+        sessionId: sMissingWs.id,
+        grantedAt: 10,
+        expiresAt: 100,
+      }])
+      expect(ctx.sandboxPolicy.activeScopedGrants(sMissingWs, 'filesystem')).toEqual([])
       await ctx.fiber.dispose()
     } finally {
       rmSync(dirA, { recursive: true, force: true })

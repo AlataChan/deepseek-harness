@@ -883,7 +883,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'permission/preset': { preset: string }
 ```
 
-来源：[`packages/interaction/permission-presets/src/index.ts:173`](../packages/interaction/permission-presets/src/index.ts)
+来源：[`packages/interaction/permission-presets/src/index.ts:175`](../packages/interaction/permission-presets/src/index.ts)
 
 <a id="permissionscoped-grants--log-only"></a>
 
@@ -901,7 +901,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:235`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 ### `plan/*`
 
@@ -935,7 +935,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'project/mentions': ProjectMentionsEventData
 ```
 
-来源：[`packages/experimental/project-workspace/src/types.ts:257`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:258`](../packages/experimental/project-workspace/src/types.ts)
 
 <a id="projectsession-bound--log-only"></a>
 
@@ -951,7 +951,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'project/session-bound': ProjectSessionBinding
 ```
 
-来源：[`packages/experimental/project-workspace/src/types.ts:251`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:252`](../packages/experimental/project-workspace/src/types.ts)
 
 ### `request/*`
 
@@ -5258,7 +5258,7 @@ SHA-256: `8dcab2848ce6b1fe4a0449a6dfa8fbb8fb9d212e97022b71f81c1479d57aa082`
 
 SHA-256: `10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:201`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:202`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5303,7 +5303,7 @@ SHA-256: `ee0a1b07c09a6e0a329d8c2f627b45c5f106195853116f0774db4de2d4397d53`
 
 SHA-256: `6ce450913a4a6cb1a4cf4c738e82c11044dcb6fb2977c88014640a5d86be96e0`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:180`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:181`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5491,7 +5491,7 @@ SHA-256: `34781a31fba38f2732d53fbd976f7981f51edc540d48048a0f84c2446c394cd1`
 
 SHA-256: `23a35a3d8510abdedf06404d9fe7ee6b7c03ba7c6de4596e5d99913900aeb0ed`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:163`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:164`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -7516,7 +7516,7 @@ SHA-256: `693f4952fb5565da96c06bace8924b098ac2fbc915fde0ff8019701183abc057`
 
 SHA-256: `5c3426a9235b14c0735ef0d56ae91a69df7aa5aeb300c93cad4c09c93191aab9`
 
-来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:90`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
+来源：[`packages/sandbox/sandbox-policy/src/scoped-grants.ts:235`](../packages/sandbox/sandbox-policy/src/scoped-grants.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -9047,7 +9047,7 @@ SHA-256: `11f70b595aa76897fc4e25a352bfa718c659f44b799e5aa14e84e5a38fe72912`
 
 SHA-256: `8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad`
 
-来源：[`packages/interaction/permission-presets/src/index.ts:173`](../packages/interaction/permission-presets/src/index.ts)
+来源：[`packages/interaction/permission-presets/src/index.ts:175`](../packages/interaction/permission-presets/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

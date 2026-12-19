@@ -33,6 +33,62 @@ interface ResolvedSessionScope {
   readonly isSharedSession: boolean
 }
 
+function isDelegatedHeader(header: {
+  readonly origin?: string
+  readonly delegationDepth?: number
+}): boolean {
+  return header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0
+}
+
+interface ResolvedToolOwner {
+  readonly ownerSessionId: SessionId
+  readonly ownerSession?: Session
+  readonly lineageSessionIds: readonly SessionId[]
+}
+
+function resolveToolSessionOwner(
+  ctx: Context,
+  session: Session,
+): ResolvedToolOwner | undefined {
+  if (!isDelegatedHeader(session.header)) {
+    return {
+      ownerSessionId: session.id,
+      ownerSession: session,
+      lineageSessionIds: [session.id],
+    }
+  }
+  const sessions = ctx.get('sessions')
+  const lineage: SessionId[] = [session.id]
+  const visited = new Set<SessionId>([session.id])
+  let header = session.header
+  while (isDelegatedHeader(header)) {
+    const parentId = header.parentSession
+    if (parentId === undefined || visited.has(parentId)) return undefined
+    visited.add(parentId)
+    lineage.push(parentId)
+    const parent = sessions?.get(parentId)
+    if (parent === undefined) {
+      if ((header.delegationDepth ?? 1) <= 1) {
+        return {
+          ownerSessionId: parentId,
+          lineageSessionIds: lineage,
+        }
+      }
+      return undefined
+    }
+    if (!isDelegatedHeader(parent.header)) {
+      return {
+        ownerSessionId: parent.id,
+        ownerSession: parent,
+        lineageSessionIds: lineage,
+      }
+    }
+    header = parent.header
+  }
+  /* v8 ignore next -- loop returns upon finding a non-delegated owner or terminating fail-closed. */
+  return undefined
+}
+
 function resolveSessionScope(ctx: Context, session: Session | undefined): ResolvedSessionScope {
   if (session === undefined) {
     throw new ProjectWorkspaceError('WORKSPACE_NOT_FOUND', 'project plan tools require an active workspace session')
@@ -41,40 +97,82 @@ function resolveSessionScope(ctx: Context, session: Session | undefined): Resolv
   if (registry === undefined) {
     throw new ProjectWorkspaceError('WORKSPACE_NOT_FOUND', 'workspaceRegistry is unavailable')
   }
+  const owner = resolveToolSessionOwner(ctx, session)
+  if (owner === undefined) {
+    throw new ProjectWorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `delegated session "${session.id}" has no active workspace owner`,
+    )
+  }
+  if (owner.lineageSessionIds.some(id => registry.archivedSessionIds.includes(id))) {
+    throw new ProjectWorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `session "${session.id}" belongs to an archived workspace session`,
+    )
+  }
+  const sessionCwd = safeRealpath(session.header.cwd)
+  if (sessionCwd === undefined) {
+    throw new ProjectWorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `session "${session.id}" does not have an accessible workspace directory`,
+    )
+  }
+  if (owner.ownerSession !== undefined && owner.ownerSession !== session) {
+    const ownerCwd = safeRealpath(owner.ownerSession.header.cwd)
+    if (ownerCwd !== sessionCwd) {
+      throw new ProjectWorkspaceError(
+        'WORKSPACE_NOT_FOUND',
+        `delegated session "${session.id}" directory does not match its owning session`,
+      )
+    }
+  }
+
   const projections = ctx.get('sessionProjections')
-  if (projections !== undefined) {
-    const binding = projections.snapshot(session, ['projectSessionBinding']).values.projectSessionBinding
-    if (binding != null) {
-      // Bound WorkspaceId is authoritative; never fall back to cwd onto a replacement workspace.
-      if (registry.get(binding.workspaceId) === undefined) {
-        throw new ProjectWorkspaceError(
-          'WORKSPACE_NOT_FOUND',
-          `session "${session.id}" is bound to removed workspace "${binding.workspaceId}"`,
-        )
-      }
-      return {
-        workspaceId: binding.workspaceId,
-        sessionId: session.id,
-        isSharedSession: !binding.isPrivate,
-      }
+  const sessionBinding = projections?.snapshot(session, ['projectSessionBinding']).values.projectSessionBinding ?? null
+  const ownerBinding = owner.ownerSession !== undefined && owner.ownerSession !== session
+    ? (projections?.snapshot(owner.ownerSession, ['projectSessionBinding']).values.projectSessionBinding ?? null)
+    : null
+  if (sessionBinding !== null && ownerBinding !== null && sessionBinding.workspaceId !== ownerBinding.workspaceId) {
+    throw new ProjectWorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `session "${session.id}" workspace binding disagrees with its owning session`,
+    )
+  }
+  const binding = sessionBinding ?? ownerBinding
+  if (binding !== null) {
+    // Bound WorkspaceId is authoritative; require active non-archived membership
+    // on that exact WorkspaceId and canonical path, never falling back by cwd.
+    const workspace = registry.get(binding.workspaceId)
+    if (
+      workspace === undefined
+      || !workspace.sessionIds.includes(owner.ownerSessionId)
+      || safeRealpath(workspace.path) !== sessionCwd
+    ) {
+      throw new ProjectWorkspaceError(
+        'WORKSPACE_NOT_FOUND',
+        `session "${session.id}" is not an active member of bound workspace "${binding.workspaceId}"`,
+      )
+    }
+    const isSharedSession = (sessionBinding !== null && !sessionBinding.isPrivate)
+      || (ownerBinding !== null && !ownerBinding.isPrivate)
+    return {
+      workspaceId: workspace.id,
+      sessionId: session.id,
+      isSharedSession,
     }
   }
+
   for (const workspace of registry.list()) {
-    if (workspace.sessionIds.includes(session.id)) {
+    if (
+      workspace.sessionIds.includes(owner.ownerSessionId)
+      && safeRealpath(workspace.path) === sessionCwd
+    ) {
       return { workspaceId: workspace.id, sessionId: session.id, isSharedSession: false }
-    }
-  }
-  const canonicalCwd = safeRealpath(session.header.cwd)
-  if (canonicalCwd !== undefined) {
-    for (const workspace of registry.list()) {
-      if (safeRealpath(workspace.path) === canonicalCwd) {
-        return { workspaceId: workspace.id, sessionId: session.id, isSharedSession: false }
-      }
     }
   }
   throw new ProjectWorkspaceError(
     'WORKSPACE_NOT_FOUND',
-    `session "${session.id}" is not associated with a registered workspace`,
+    `session "${session.id}" is not an active member of a registered workspace`,
   )
 }
 

@@ -491,7 +491,8 @@ export class SandboxPolicyService extends Service {
       if (resolved !== undefined) return resolved
     }
     const registry = this.ctx.get('workspaceRegistry')
-    const found = registry?.get(workspaceId)
+    if (registry === undefined) return undefined
+    const found = registry.get(workspaceId)
     if (found === undefined) return undefined
     return {
       workspaceId: found.id,

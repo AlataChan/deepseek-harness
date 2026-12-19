@@ -963,4 +963,55 @@ describe('Desktop Project Space Client UI (zh & en)', { timeout: 25_000 }, () =>
       expect(connectorInput.getAttribute('placeholder')).not.toContain('env:GITHUB_TOKEN')
     },
   )
+
+  it.each(['en', 'zh'] as const)(
+    'renders adopted unbound pre-workspace sessions with localized unbound badge, composer/grant selection, and shared-preview exclusion in %s',
+    async (loc) => {
+      const copy = loc === 'zh' ? zh : en
+      const wsAdopted = brandString<WorkspaceId>('ws-adopted-ui')
+      const base = makeOverview(wsAdopted)
+      const adoptedId = SessionId('sess-adopted-pre-ws')
+      const overviewWithAdopted: ProjectWorkspaceOverview = {
+        ...base,
+        sessions: [
+          {
+            sessionId: adoptedId,
+            workspaceId: base.bundle.workspaceId,
+            title: 'Adopted Pre-Workspace Chat',
+            isPrivate: true,
+            bundleRevision: null,
+            createdAt: 1_700_000_000_100,
+          },
+          ...base.sessions,
+        ],
+      }
+      const { slots } = await mountClientHarness({
+        locale: loc,
+        workspaces: [makeWorkspaceView(wsAdopted, 'Adopted Project', '/tmp/adopted-project')],
+        ops: {
+          getOverview: vi.fn(async () => overviewWithAdopted),
+        },
+      })
+      render(slots.renderSlot('root', {}) as ReactElement)
+      await waitFor(() => { expect(screen.getByTestId('project-workbench')).toBeTruthy() })
+
+      fireEvent.click(screen.getByRole('tab', { name: copy['nav.tasks'] }))
+      const tasksView = await screen.findByTestId('project-view-tasks')
+      expect(within(tasksView).getByText('Adopted Pre-Workspace Chat')).toBeTruthy()
+      expect(within(tasksView).getByText(copy['tasks.unboundBadge'])).toBeTruthy()
+
+      const composerDock = screen.getByTestId('project-persistent-composer')
+      const composerSelect = within(composerDock).getByLabelText<HTMLSelectElement>(copy['composer.targetSession'])
+      expect(Array.from(composerSelect.options).some(opt => opt.value === adoptedId)).toBe(true)
+
+      const grantsSection = screen.getByTestId('project-scoped-grants')
+      fireEvent.change(within(grantsSection).getByLabelText(copy['tasks.grantScope']), { target: { value: 'task' } })
+      const grantSessionSelect = within(grantsSection).getByLabelText<HTMLSelectElement>(copy['tasks.grantSession'])
+      expect(Array.from(grantSessionSelect.options).some(opt => opt.value === adoptedId)).toBe(true)
+
+      fireEvent.click(within(tasksView).getByRole('button', { name: copy['audience.shared'] }))
+      expect(within(tasksView).queryByText('Adopted Pre-Workspace Chat')).toBeNull()
+      expect(within(tasksView).queryByText(copy['tasks.unboundBadge'])).toBeNull()
+    },
+  )
 })

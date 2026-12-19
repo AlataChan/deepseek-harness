@@ -126,6 +126,17 @@ function mountWiredClient(
   return { ctx, locale, slots }
 }
 
+async function clickReloadOverview(): Promise<void> {
+  const reloadBtn = screen.getByRole<HTMLButtonElement>('button', { name: '刷新' })
+  await waitFor(() => {
+    expect(reloadBtn.disabled).toBe(false)
+  })
+  fireEvent.click(reloadBtn)
+  await waitFor(() => {
+    expect(reloadBtn.disabled).toBe(false)
+  })
+}
+
 describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> ProjectWorkbench', { timeout: 25_000 }, () => {
   it('propagates real wire REVISION_CONFLICT details.code into ProjectWorkbenchRpcError and UI conflict banner without losing cards, and renders a single config toggle', async () => {
     const host = await bootWiredProjectHost()
@@ -258,22 +269,11 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
     expect(activeHost.capturedModelRequests()).toHaveLength(1)
     expect(activeHost.capturedModelRequests()[0]).toContain('# Wired Project')
 
-    const reloadOverview = async (): Promise<void> => {
-      const reloadBtn = screen.getByRole<HTMLButtonElement>('button', { name: '刷新' })
-      await waitFor(() => {
-        expect(reloadBtn.disabled).toBe(false)
-      })
-      fireEvent.click(reloadBtn)
-      await waitFor(() => {
-        expect(reloadBtn.disabled).toBe(false)
-      })
-    }
-
     // 3. Cold Host reboot on the exact same storage root: Task selector still lists and legally reuses the task!
     await activeHost.dispose({ keepFiles: true })
     activeHost = await bootWiredProjectHost({ existingRoot: rootDir, mountSessionController: true })
 
-    await reloadOverview()
+    await clickReloadOverview()
     await waitFor(() => {
       expect(Array.from(screen.getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === ordinaryId)).toBe(true)
     })
@@ -298,7 +298,7 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
     expect(grantSessionSelect.value).toBe(ordinaryId)
 
     await activeHost.archiveSession(ordinaryId)
-    await reloadOverview()
+    await clickReloadOverview()
     await waitFor(() => {
       expect(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').value).toBe('')
       expect(within(screen.getByTestId('project-scoped-grants')).getByLabelText<HTMLSelectElement>('目标会话').value).toBe('')
@@ -307,15 +307,90 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
 
     // 5. Unarchive -> reappears; explicit detach -> permanently omitted from Task selector!
     await activeHost.unarchiveSession(ordinaryId)
-    await reloadOverview()
+    await clickReloadOverview()
     await waitFor(() => {
       expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === ordinaryId)).toBe(true)
     })
 
     await activeHost.detachWorkspaceSession(ordinaryId)
-    await reloadOverview()
+    await clickReloadOverview()
     await waitFor(() => {
       expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === ordinaryId)).toBe(false)
+    })
+  })
+
+  it('surfaces adopted pre-workspace sessions as unbound private tasks before first composer use, supports pre-submit task grants, binds on submit, and hides on detach', async () => {
+    const host = await bootWiredProjectHost({
+      mountSessionController: true,
+      createPreWorkspaceSession: true,
+    })
+    disposers.push(() => host.dispose())
+    const preWsId = host.preWorkspaceSessionId!
+    const connection = {
+      rpc: {
+        call: async (_path: string, endpoint: string, payload: unknown, signal?: AbortSignal) =>
+          host.callRpc(endpoint, payload, signal),
+      },
+    } as Pick<ConnectionHandle, 'rpc'> as ConnectionHandle
+
+    const { slots } = mountWiredClient(connection, host.workspace)
+    render(slots.renderSlot('root', {}) as ReactElement)
+    await waitFor(() => { expect(screen.getByTestId('project-workbench')).toBeTruthy() })
+
+    // 1. Same directory alone never exposes a pre-workspace session before explicit adoption.
+    const composerDock = await screen.findByTestId('project-persistent-composer')
+    fireEvent.click(screen.getByRole('tab', { name: '任务' }))
+    expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === preWsId)).toBe(false)
+
+    // 2. Explicit adoption exposes it immediately as an unbound private task (not in Shared Preview).
+    await host.attachWorkspaceSession(preWsId)
+    await clickReloadOverview()
+    const tasksView = screen.getByTestId('project-view-tasks')
+    await waitFor(() => {
+      expect(within(tasksView).getByText('待绑定配置')).toBeTruthy()
+      expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === preWsId)).toBe(true)
+    })
+    fireEvent.click(within(tasksView).getByRole('button', { name: '共享预览' }))
+    expect(within(tasksView).queryByText('待绑定配置')).toBeNull()
+    fireEvent.click(within(tasksView).getByRole('button', { name: '本地完整视图' }))
+    expect(within(tasksView).getByText('待绑定配置')).toBeTruthy()
+
+    // 3. Owner can issue a task-scoped grant before initial Project composer submission.
+    const grantsSection = screen.getByTestId('project-scoped-grants')
+    fireEvent.change(within(grantsSection).getByLabelText('作用范围'), { target: { value: 'task' } })
+    fireEvent.change(within(grantsSection).getByLabelText('目标会话'), { target: { value: preWsId } })
+    fireEvent.click(within(grantsSection).getByRole('button', { name: '授予权限' }))
+    await waitFor(() => {
+      expect(within(grantsSection).getByRole('button', { name: '立即撤销' })).toBeTruthy()
+    })
+
+    // 4. First composer submission binds the adopted session and replaces the unbound badge with Bundle r0.
+    fireEvent.change(within(composerDock).getByLabelText('目标会话'), { target: { value: preWsId } })
+    fireEvent.change(screen.getByTestId('project-composer-input'), { target: { value: '绑定这个既有会话' } })
+    fireEvent.click(screen.getByTestId('project-composer-send'))
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLTextAreaElement>('project-composer-input').value).toBe('')
+    })
+    await host.waitAgentIdle(preWsId)
+    await clickReloadOverview()
+    await waitFor(() => {
+      expect(within(tasksView).queryByText('待绑定配置')).toBeNull()
+      expect(within(tasksView).getByText('配置 r0')).toBeTruthy()
+    })
+
+    // 5. Detach removes both the session and its task grant; reattach restores both.
+    await host.detachWorkspaceSession(preWsId)
+    await clickReloadOverview()
+    await waitFor(() => {
+      expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === preWsId)).toBe(false)
+      expect(within(grantsSection).queryByRole('button', { name: '立即撤销' })).toBeNull()
+    })
+
+    await host.attachWorkspaceSession(preWsId)
+    await clickReloadOverview()
+    await waitFor(() => {
+      expect(Array.from(within(composerDock).getByLabelText<HTMLSelectElement>('目标会话').options).some(opt => opt.value === preWsId)).toBe(true)
+      expect(within(grantsSection).getByRole('button', { name: '立即撤销' })).toBeTruthy()
     })
   })
 })

@@ -281,10 +281,11 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       status: 'done',
     })).rejects.toMatchObject({ code: 'REVISION_CONFLICT' })
 
-    // Model-facing tools operate on the exact same SQLite Plan store.
+    // Model-facing tools operate on the exact same SQLite Plan store for active workspace sessions.
     const session = ctx.sessions.prepare(SessionId('plan-tool-session'), { meta: { cwd: folder } })
     const detach = ctx.sessions.enter(session)
     ctx.sessions.announce(session)
+    await ws.attachSession(session.id)
     const fakeAgent = { session } as Agent
     const resultText = (blocks: readonly ContentBlock[]) =>
       blocks.filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text').map(b => b.text).join('')
@@ -1969,7 +1970,13 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     })).rejects.toThrow(/lazy bind flush boom/)
     offLazyFail()
     expect(captured).toHaveLength(preCalls)
-    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'local-owner' })).toEqual([])
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'local-owner' })).toEqual([
+      expect.objectContaining({ sessionId: preSessId, isPrivate: true, bundleRevision: null }),
+    ])
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'shared' })).toEqual([])
+    expect(await ctx.projectWorkspaces.listActivity({ workspaceId: ws2.id })).toEqual([
+      expect.objectContaining({ kind: 'bundle_updated' }),
+    ])
     expect(preAgent.session.id).toBe(preSessId)
     expect(unboundAgent.session.id).toBe(unboundId)
 
@@ -1991,7 +1998,10 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     offLazyPostFail()
     expect(lazyPostCalls).toBe(2)
     expect(captured).toHaveLength(preCalls)
-    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'local-owner' })).toEqual([])
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'local-owner' })).toEqual([
+      expect.objectContaining({ sessionId: preSessId, isPrivate: true, bundleRevision: null }),
+    ])
+    expect(await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws2.id, audience: 'shared' })).toEqual([])
 
     // 7. Auto-bind flush failures (simple and async-metadata bundles) fail closed, roll back, and leave zero rows!
     const folder3 = join(tempRoot, 'autobind-flush-ws3')
@@ -3275,12 +3285,13 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
         externalDb.close()
       }
 
-      // Zero model calls, zero project listing, and for fresh creation zero persisted orphan session.
+      // Zero model calls; fresh creation leaves zero listing/saved orphan,
+      // while adopted pre-workspace lazy contention keeps only the unbound private task.
       expect(llmReqs).toHaveLength(0)
       const savedIds = (await ctx.sessionPersistence.list()).map(item => item.header.id)
       const overview = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
-      expect(overview.sessions).toEqual([])
       if (!lazy) {
+        expect(overview.sessions).toEqual([])
         expect(savedIds).toEqual([])
         // Retry after contention clears succeeds cleanly and lists the session.
         const freshRetry = await ctx.desktopProjectWorkspace.submitComposer({
@@ -3294,6 +3305,11 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
         )).toBe(true)
       } else {
         const sid = pre!.sessionId
+        expect(overview.sessions).toEqual([
+          expect.objectContaining({ sessionId: sid, isPrivate: true, bundleRevision: null }),
+        ])
+        expect(overview.sharedSessions).toEqual([])
+        expect(overview.activity.some(a => a.entityId === sid && a.kind === 'session_created')).toBe(false)
         const inspected = await ctx.sessionController.inspect(sid)
         expect(JSON.stringify(inspected.events)).not.toContain('PROJECT_RULE_SQLITE')
         expect(JSON.stringify(inspected.events)).not.toContain('ONLY_APPROVED_MATERIAL_SQLITE')
@@ -3534,5 +3550,258 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
 
     await ctx.fiber.dispose()
     contexts.splice(contexts.indexOf(ctx), 1)
+  })
+
+  it('surfaces adopted pre-workspace and pre-upgrade cold ordinary conversations cleanly without storage mutation, prevents false pre-attachment activity after crash, and retains historical activity for detached/archived committed sessions', async () => {
+    const home = join(tempRoot, 'adopted-and-activity-home')
+    const folder = join(tempRoot, 'adopted-and-activity-folder')
+    const otherFolder = join(tempRoot, 'adopted-and-activity-other')
+    await mkdir(folder, { recursive: true })
+    await mkdir(otherFolder, { recursive: true })
+
+    // 1. Create pre-workspace / pre-upgrade ordinary conversations BEFORE the workspace exists.
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const preTitle = await boot1.ctx.sessionController.create({ cwd: folder })
+    const prePrompt = await boot1.ctx.sessionController.create({ cwd: folder })
+    const preEmpty = await boot1.ctx.sessionController.create({ cwd: folder })
+    const unattached = await boot1.ctx.sessionController.create({ cwd: folder })
+    const wrongCwd = await boot1.ctx.sessionController.create({ cwd: otherFolder })
+
+    // Give preTitle a legacy ask-knowledge event + explicit session/title + user prompt;
+    // give prePrompt a >60-char prompt (no explicit title); leave preEmpty blank.
+    const sTitle = boot1.ctx.sessions.get(preTitle.sessionId)!
+    const titleUserEvt = sTitle.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '   ' }, { type: 'text', text: 'Ignored after explicit title' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const appendRaw = (
+      target: { append(type: string, data: Record<string, unknown>): unknown },
+      type: string,
+      data: Record<string, unknown>,
+    ): void => {
+      target.append(type, data)
+    }
+    appendRaw(sTitle, 'session/title', {
+      title: 'Pre-Upgrade Research Chat',
+      messageSeqs: [titleUserEvt.seq],
+      source: { kind: 'fallback' },
+    })
+    sTitle.append('ask-knowledge/bound', {
+      libraryId: 'legacy-lib-1',
+      displayName: 'Legacy Library',
+    })
+    sTitle.append('ask-knowledge/unbound', {
+      libraryId: 'legacy-lib-1',
+    })
+    await boot1.ctx.sessions.flush(sTitle)
+
+    const sPrompt = boot1.ctx.sessions.get(prePrompt.sessionId)!
+    const longPrompt = 'Investigate adopted pre-workspace conversation history beyond sixty characters cleanly'
+    sPrompt.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: longPrompt }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    await boot1.ctx.sessions.flush(sPrompt)
+    await boot1.ctx.sessions.flush(boot1.ctx.sessions.get(preEmpty.sessionId)!)
+    await boot1.ctx.sessions.flush(boot1.ctx.sessions.get(unattached.sessionId)!)
+    await boot1.ctx.sessions.flush(boot1.ctx.sessions.get(wrongCwd.sessionId)!)
+
+    // Register workspace AFTER those sessions already existed, then adopt only the three eligible ones
+    // plus wrongCwd (which must still be excluded by canonical cwd mismatch).
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Adopted Workspace')
+    await ws.attachSession(preTitle.sessionId)
+    await ws.attachSession(prePrompt.sessionId)
+    await ws.attachSession(preEmpty.sessionId)
+    await expect(ws.attachSession(wrongCwd.sessionId)).rejects.toThrow(/cwd resolves/)
+
+    // Live check before any Project composer submission:
+    const liveOv = await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(liveOv.sessions.map(s => s.sessionId).sort()).toEqual(
+      [preTitle.sessionId, prePrompt.sessionId, preEmpty.sessionId].sort(),
+    )
+    expect(liveOv.sessions.find(s => s.sessionId === preTitle.sessionId)).toMatchObject({
+      title: 'Pre-Upgrade Research Chat',
+      isPrivate: true,
+      bundleRevision: null,
+    })
+    expect(liveOv.sessions.find(s => s.sessionId === prePrompt.sessionId)).toMatchObject({
+      title: `${longPrompt.slice(0, 57)}...`,
+      isPrivate: true,
+      bundleRevision: null,
+    })
+    expect(liveOv.sessions.find(s => s.sessionId === preEmpty.sessionId)).toMatchObject({
+      title: 'Adopted Workspace',
+      isPrivate: true,
+      bundleRevision: null,
+    })
+    expect(liveOv.sharedSessions).toEqual([])
+    expect(liveOv.activity).toEqual([])
+    expect(liveOv.sharedActivity).toEqual([])
+
+    // Verify ZERO SQLite project_sessions rows and ZERO project/session-bound events were written!
+    const sqlitePath = await findWorkspaceSqlitePath(home)
+    const countSqliteSessions = (): number => {
+      const db = new DatabaseSync(sqlitePath)
+      try {
+        return (db.prepare('SELECT COUNT(*) AS n FROM project_sessions').get() as { n: number }).n
+      } finally {
+        db.close()
+      }
+    }
+    expect(countSqliteSessions()).toBe(0)
+
+    // Snapshot raw JSONL bytes before cold reboot + listing so we prove read-only listing causes ZERO file mutation.
+    const sessionsDir = join(home, 'sessions')
+    const jsonlFiles = (await readdir(sessionsDir)).filter(f => f.endsWith('.jsonl'))
+    const beforeBytes = new Map<string, string>()
+    for (const file of jsonlFiles) {
+      beforeBytes.set(file, await readFile(join(sessionsDir, file), 'utf8'))
+    }
+
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // 2. Cold reboot: all adopted pre-upgrade conversations remain selectable without mutating JSONL or SQLite!
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws2 = boot2.ctx.workspaceRegistry.get(ws.id)!
+    const coldOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(coldOv.sessions.map(s => s.sessionId).sort()).toEqual(
+      [preTitle.sessionId, prePrompt.sessionId, preEmpty.sessionId].sort(),
+    )
+    expect(coldOv.sessions.find(s => s.sessionId === preTitle.sessionId)).toMatchObject({
+      title: 'Pre-Upgrade Research Chat',
+      isPrivate: true,
+      bundleRevision: null,
+    })
+    expect(coldOv.sharedSessions).toEqual([])
+    expect(countSqliteSessions()).toBe(0)
+    for (const [file, content] of beforeBytes) {
+      expect(await readFile(join(sessionsDir, file), 'utf8')).toBe(content)
+    }
+
+    // 3. Cold task grant succeeds before composer submit; detach/archive hide both session and grant;
+    // reattach/unarchive restore them cleanly.
+    const adoptedGrant = await boot2.ctx.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      sessionId: prePrompt.sessionId,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+    expect((await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })).activeGrants.map(g => g.grantId))
+      .toContain(adoptedGrant.grantId)
+
+    await ws2.detachSession(prePrompt.sessionId)
+    const afterDetach = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterDetach.sessions.some(s => s.sessionId === prePrompt.sessionId)).toBe(false)
+    expect(afterDetach.activeGrants.some(g => g.grantId === adoptedGrant.grantId)).toBe(false)
+
+    await ws2.attachSession(prePrompt.sessionId)
+    const afterReattach = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterReattach.sessions.some(s => s.sessionId === prePrompt.sessionId)).toBe(true)
+    expect(afterReattach.activeGrants.some(g => g.grantId === adoptedGrant.grantId)).toBe(true)
+
+    await boot2.ctx.workspaceRegistry.archiveSession(prePrompt.sessionId)
+    const afterArchive = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterArchive.sessions.some(s => s.sessionId === prePrompt.sessionId)).toBe(false)
+    expect(afterArchive.activeGrants.some(g => g.grantId === adoptedGrant.grantId)).toBe(false)
+
+    await boot2.ctx.workspaceRegistry.unarchiveSession(prePrompt.sessionId)
+    expect((await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })).sessions.some(
+      s => s.sessionId === prePrompt.sessionId,
+    )).toBe(true)
+
+    // 4. Failed new composer registration whose detach compensation fails stays hidden (never impersonates adopted session),
+    // AND an abrupt failure BEFORE workspace.attachSession writes ZERO session_created activity!
+    const origAttach = ws2.attachSession.bind(ws2)
+    ws2.attachSession = async () => {
+      throw new Error('CRASH_BEFORE_ATTACH')
+    }
+    await expect(boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'Never attached before crash',
+      isPrivate: false,
+    })).rejects.toThrow(/CRASH_BEFORE_ATTACH/)
+    ws2.attachSession = origAttach
+
+    const afterPreAttachFail = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterPreAttachFail.activity).toEqual([])
+    expect(afterPreAttachFail.sharedActivity).toEqual([])
+    expect(countSqliteSessions()).toBe(0)
+
+    const origAppend = boot2.ctx.sessions.appendDurable.bind(boot2.ctx.sessions)
+    const origDetach = ws2.detachSession.bind(ws2)
+    boot2.ctx.sessions.appendDurable = async () => {
+      throw new Error('APPEND_FAIL_WITH_STUCK_ATTACH')
+    }
+    ws2.detachSession = async () => {
+      throw new Error('DETACH_COMPENSATION_FAIL')
+    }
+    await expect(boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'Failed new registration',
+    })).rejects.toThrow(/APPEND_FAIL_WITH_STUCK_ATTACH/)
+    boot2.ctx.sessions.appendDurable = origAppend
+    ws2.detachSession = origDetach
+
+    const afterFailedNew = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterFailedNew.sessions.map(s => s.sessionId).sort()).toEqual(
+      [preTitle.sessionId, prePrompt.sessionId, preEmpty.sessionId].sort(),
+    )
+    expect(afterFailedNew.activity).toEqual([])
+
+    // 5. Committed shared project session retains its historical session_created activity
+    // when later detached or archived (both live and after restart), while unattached and
+    // forked-from-detached sessions write zero phantom rows.
+    const committed = await boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'Real committed shared task',
+      isPrivate: false,
+    })
+    await waitAgentIdle(boot2.ctx, committed.sessionId)
+    const beforeHistoryDetach = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(beforeHistoryDetach.activity.some(a => a.kind === 'session_created' && a.entityId === committed.sessionId)).toBe(true)
+    expect(beforeHistoryDetach.sharedActivity.some(a => a.kind === 'session_created' && a.entityId === committed.sessionId)).toBe(true)
+
+    // Forking committed session while detached must NOT record the fork in SQLite or workspace!
+    await ws2.detachSession(committed.sessionId)
+    const forkOfDetached = await boot2.ctx.sessionController.fork({ sessionId: committed.sessionId })
+    expect(ws2.sessionIds).not.toContain(forkOfDetached.sessionId)
+
+    const afterCommittedDetachLive = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterCommittedDetachLive.sessions.some(s => s.sessionId === committed.sessionId)).toBe(false)
+    expect(afterCommittedDetachLive.sessions.some(s => s.sessionId === forkOfDetached.sessionId)).toBe(false)
+    expect(afterCommittedDetachLive.activity.some(a => a.kind === 'session_created' && a.entityId === committed.sessionId)).toBe(true)
+    expect(afterCommittedDetachLive.sharedActivity.some(a => a.kind === 'session_created' && a.entityId === committed.sessionId)).toBe(true)
+
+    await boot2.ctx.workspaceRegistry.archiveSession(committed.sessionId)
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+
+    const boot3 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const afterRestartHistory = await boot3.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterRestartHistory.sessions.some(s => s.sessionId === committed.sessionId)).toBe(false)
+    expect(afterRestartHistory.activity.some(a => a.kind === 'session_created' && a.entityId === committed.sessionId)).toBe(true)
+    expect(afterRestartHistory.sharedActivity.some(a => a.kind === 'session_created' && a.entityId === committed.sessionId)).toBe(true)
+    expect(afterRestartHistory.activity.some(a => a.entityId === forkOfDetached.sessionId)).toBe(false)
+
+    await boot3.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot3.ctx), 1)
   })
 })
