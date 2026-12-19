@@ -2,9 +2,9 @@
 {"type":"permission/preset","data":{"preset":"read-only"}}
 {"type":"sandbox/mode","data":{"mode":"read-only"}}
 {"type":"approval/policy","data":{"policy":"ask"}}
-{"type":"project/session-bound","data":{"workspaceId":"{{id:1}}","projectTitle":"Snapshot Project","bundleRevision":1,"instructions":"Project Snapshot Policy: track shared cards concisely and keep private cards local.","knowledgeLibraries":[{"libraryId":"lib-alpha","displayName":"Alpha Policy"},{"libraryId":"lib-beta","displayName":"Beta Reference"}],"skills":[],"approvedCredentialRefs":[],"isPrivate":true,"boundAt":1700000000000}}
 {"type":"ask-knowledge/binding-appended","data":{"library":{"libraryId":"lib-alpha","displayName":"Alpha Policy"},"bindings":[{"libraryId":"lib-alpha","displayName":"Alpha Policy"}]}}
 {"type":"ask-knowledge/binding-appended","data":{"library":{"libraryId":"lib-beta","displayName":"Beta Reference"},"bindings":[{"libraryId":"lib-alpha","displayName":"Alpha Policy"},{"libraryId":"lib-beta","displayName":"Beta Reference"}]}}
+{"type":"project/session-bound","data":{"workspaceId":"{{id:1}}","projectTitle":"Snapshot Project","bundleRevision":1,"instructions":"Project Snapshot Policy: track shared cards concisely and keep private cards local.","knowledgeLibraries":[{"libraryId":"lib-alpha","displayName":"Alpha Policy"},{"libraryId":"lib-beta","displayName":"Beta Reference"}],"skills":[],"approvedCredentialRefs":[],"isPrivate":true,"boundAt":1700000000000}}
 {"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"inserted":[{"content":[{"type":"text","text":"Retrieve ordered Policy knowledge, create Shared Milestone, verify stale revision rejection, query the shared plan board, then reply DONE."}],"source":{"kind":"user"},"role":"user","id":"{{message:1}}"}]}}
 {"type":"turn/start","data":{"turn":1}}
 {"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"removedCount":1,"inserted":[]}}

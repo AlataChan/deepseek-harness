@@ -2,9 +2,9 @@
   "final_response": "DONE",
   "finish_reason": "completed",
   "persisted_p0_event_types": [
+    "ask-knowledge/binding-appended",
+    "ask-knowledge/binding-appended",
     "project/session-bound",
-    "ask-knowledge/binding-appended",
-    "ask-knowledge/binding-appended",
     "ask-knowledge/binding-appended",
     "ask-knowledge/bindings-reordered",
     "ask-knowledge/binding-removed",
