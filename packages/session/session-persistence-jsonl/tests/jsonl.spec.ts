@@ -2949,7 +2949,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
     const repairHandle = await atomicCtx.sessionPersistence.open(repairId, 'write')
     const repairRead = await repairHandle.read()
     const repairSession = atomicCtx.sessions.prepare(repairId, {
-      seed: repairRead.events,
+      seed: [...repairRead.events],
       meta: repairHandle.header,
       eventState: repairRead.eventState,
       inheritedEventCount: SessionLogOffset(0),
@@ -3007,7 +3007,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
     const postLoopHandle = await atomicCtx.sessionPersistence.open(postLoopId, 'write')
     const postLoopRead = await postLoopHandle.read()
     const postLoopSession = atomicCtx.sessions.prepare(postLoopId, {
-      seed: postLoopRead.events,
+      seed: [...postLoopRead.events],
       meta: postLoopHandle.header,
       eventState: postLoopRead.eventState,
       inheritedEventCount: SessionLogOffset(0),

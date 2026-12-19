@@ -1876,7 +1876,7 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     expect(captured).toHaveLength(1)
 
     // Rejected mention NEVER entered in-memory session history OR disk persistence!
-    const liveEventsAfterFail = ctx.sessions.get(created.sessionId)!.snapshotEvents(0)
+    const liveEventsAfterFail = ctx.sessions.get(created.sessionId)!.snapshotEvents()
     expect(JSON.stringify(liveEventsAfterFail)).not.toContain('SECOND_BODY')
     expect(JSON.stringify(liveEventsAfterFail)).not.toContain('second.md')
 
@@ -2120,7 +2120,9 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       for (const outcome of settled) {
         if (fault) {
           expect(outcome.status).toBe('rejected')
-          expect(String(outcome.reason)).toMatch(/EACCES/)
+          if (outcome.status === 'rejected') {
+            expect(String(outcome.reason)).toMatch(/EACCES/)
+          }
         } else {
           expect(outcome.status).toBe('fulfilled')
         }
@@ -2354,7 +2356,7 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       const promptAck = await boot.ctx.sessionController.prompt(
         {
           sessionId,
-          requestId: `conv-req-${scenario.mode}`,
+          requestId: `conv-req-${scenario.mode}` as SessionRequestId,
           mode: scenario.mode,
           content: [{ type: 'text', text: 'Ordinary conversation prompt during save' }],
         },
@@ -2941,7 +2943,8 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       // Unrelated Conversation prompt MUST NOT see uncommitted instructions or doc mention!
       await boot.ctx.sessionController.prompt({
         sessionId: pre.sessionId,
-        requestId: 'lazy-unrelated',
+        requestId: 'lazy-unrelated' as SessionRequestId,
+        mode: 'queue',
         content: [{ type: 'text', text: 'Ordinary follow-up after failed lazy bind' }],
       }, new AbortController().signal)
       await waitAgentIdle(boot.ctx, pre.sessionId)

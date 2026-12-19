@@ -203,7 +203,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
         return
       }
       setOverview(next)
-      const ownedIds = new Set(next.sessions.map(item => item.sessionId))
+      const ownedIds = new Set<string>(next.sessions.map(item => String(item.sessionId)))
       updateCurrentComposer(workspaceId, prev => (
         prev.targetSessionId.length > 0 && !ownedIds.has(prev.targetSessionId)
           ? { ...prev, targetSessionId: '' }

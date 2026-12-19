@@ -356,7 +356,7 @@ describe('official DeepSeek provider + dsh_session_log atomic mention isolation'
         })).rejects.toThrow(/SYNTHETIC_FLUSH_FAIL/)
         offFlush()
         expect(payloads).toHaveLength(beforeCalls)
-        expect(JSON.stringify(ctx.sessions.get(sessionId)!.snapshotEvents(0))).not.toContain(flushSecret)
+        expect(JSON.stringify(ctx.sessions.get(sessionId)!.snapshotEvents())).not.toContain(flushSecret)
 
         await followUpAndAssert(`${compression}_flush_live`, forbidden, expected)
       }
@@ -392,7 +392,7 @@ describe('official DeepSeek provider + dsh_session_log atomic mention isolation'
           await chmod(logPath, origMode)
         }
         expect(payloads).toHaveLength(beforeSingle)
-        const eventsAfterSingle = ctx.sessions.get(sessionId)!.snapshotEvents(0)
+        const eventsAfterSingle = ctx.sessions.get(sessionId)!.snapshotEvents()
         expect(JSON.stringify(eventsAfterSingle)).not.toContain(singleSecret)
         expect(eventsAfterSingle.filter(e => e.type === 'project/mentions')).toHaveLength(1)
 

@@ -673,7 +673,7 @@ describe('dsh-tool-team', () => {
       description: 'Echoes one test value',
       parameters: { value: { type: 'string' } },
       async execute(input) {
-        return [{ type: 'text', text: String((input as { value?: string }).value ?? '') }]
+        return [{ type: 'text', text: input.value ?? '' }]
       },
     }))
 

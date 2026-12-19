@@ -439,7 +439,7 @@ function materializeNonSurfaceEvent<T extends NonSurfaceEventType>(
   type: T,
   seq: SessionSeq,
   time: number,
-  dataSnapshot: JsonValue,
+  dataSnapshot: unknown,
 ): SessionEvent<T> {
   return deepFreeze({
     type,

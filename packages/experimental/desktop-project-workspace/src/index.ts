@@ -290,7 +290,6 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private readonly maxMentionAssetBytes: number
   private clock: () => number = Date.now
   private bindingProjection: ProjectionHandle<ProjectSessionBinding | null> | undefined
-  private mentionsProjection: ProjectionHandle<ResolvedProjectMention[]> | undefined
   private readonly composerOwnedSessions = new Set<SessionId>()
   private readonly composerSessionLocks = new Map<SessionId, Promise<void>>()
   private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
@@ -337,11 +336,9 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       this.ctx.sessionProjections.register(projectMentionsProjectionDefinition),
     ])
     this.bindingProjection = bindingHandle
-    this.mentionsProjection = mentionsHandle
 
     this.ctx.effect(() => async () => {
       this.bindingProjection = undefined
-      this.mentionsProjection = undefined
       await mentionsHandle.dispose()
       await bindingHandle.dispose()
     }, 'desktop-project-workspace.projections')
@@ -1252,10 +1249,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const parentBinding = parent === undefined ? null : bindingHandle.stateOf(parent)
       const parentPending = parent === undefined ? undefined : this.pendingAutoBinds.get(session.header.parentSession)
       if (parent === undefined || (parentBinding === null && parentPending === undefined)) return
-      const needsAsyncChildBind = options.attachWorkspace
-        || parentBinding === null
-        || (!session.header.isSeeded && this.ctx.get('askKnowledge') !== undefined)
-      if (!needsAsyncChildBind && parentBinding !== null) {
+      if (!options.attachWorkspace && parentBinding !== null && (session.header.isSeeded || this.ctx.get('askKnowledge') === undefined)) {
         session.append('project/session-bound', {
           ...parentBinding,
           ...session.header.isSeeded ? {} : { knowledgeLibraries: [] },
