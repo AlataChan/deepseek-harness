@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`@deepseek-ai/dsh-experimental-project-workspace` 定义了 `ctx.projectWorkspaces` 能力接口，涵盖按 `WorkspaceId` 索引的声明式项目配置、本地事务型计划看板、可选 `PROJECT_PLAN.md` 导出、规范化 `@asset`/`@todo`/`@expert`/`@skill` 引用解析（支持中英文别名）以及会话不可变继承。其 `/client` 出口仅暴露浏览器安全类型与引用规范化逻辑，不引入 Node 或 Host 服务。
+`@deepseek-ai/dsh-experimental-project-workspace` 定义了 `ctx.projectWorkspaces` 能力接口，涵盖按 `WorkspaceId` 索引的声明式项目配置、本地事务型计划看板、可选 `PROJECT_PLAN.md` 导出、规范化 `@asset`/`@todo`/`@expert`/`@skill` 引用解析（支持中英文别名）以及会话不可变继承。其 `/client` 与 `/types` 出口仅暴露浏览器安全的本地与云端项目工作区类型（`cloud-types.ts`）以及引用规范化逻辑，不引入 Node 或 Host 服务。
 
 ## 目录
 
@@ -31,7 +31,7 @@ kind: "package-reference"
 <a id="known-limitations-and-deferred-work"></a>
 ## 已知限制与后续工作
 
-- **仅覆盖离线本地 P0 范围** — 云端同步、共享组织工作区与云端日程留待 P0 之后阶段实现。
+- **本地与云端范围分层** — 离线本地项目在无服务器连接时保持完全独立；组织云端项目的计划、资产、动态、知识库、私有派单与交接类型由 `./types` 提供并经由已注册桌面 HTTPS 客户端消费；云端项目定时任务仍延后。
 - **不存储明文密钥** — 项目配置仅保存经用户明确确认的非明文 `CredentialRef` 或 `CredentialKey` 标识，并在导出快照中完全剔除。
 
 <a id="dev-note"></a>

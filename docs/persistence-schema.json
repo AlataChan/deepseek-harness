@@ -27526,7 +27526,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectMentionsEventData"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:202"
+        "packages/experimental/project-workspace/src/types.ts:204"
       ]
     },
     {
@@ -27716,7 +27716,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectResolvedSkill"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:48"
+        "packages/experimental/project-workspace/src/types.ts:50"
       ]
     },
     {
@@ -27910,7 +27910,7 @@
         "packages/experimental/project-workspace/src/types.ts#ResolvedProjectMention"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:164"
+        "packages/experimental/project-workspace/src/types.ts:166"
       ]
     },
     {
@@ -29176,7 +29176,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectSessionBinding"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:181"
+        "packages/experimental/project-workspace/src/types.ts:183"
       ]
     },
     {
@@ -29515,7 +29515,7 @@
         "packages/host/ask-knowledge/src/types.ts#AskKnowledgeBinding"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:42",
+        "packages/experimental/project-workspace/src/types.ts:44",
         "packages/host/ask-knowledge/src/types.ts:10"
       ]
     },
@@ -29765,7 +29765,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectMentionKind"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:27"
+        "packages/experimental/project-workspace/src/types.ts:29"
       ]
     },
     {
@@ -30245,7 +30245,7 @@
         "packages/experimental/project-workspace/src/types.ts#ProjectCredentialBinding"
       ],
       "sources": [
-        "packages/experimental/project-workspace/src/types.ts:30"
+        "packages/experimental/project-workspace/src/types.ts:32"
       ]
     },
     {

@@ -523,7 +523,7 @@ async function waitForInstalledReady(): Promise<{
       }
       if (
         parsed.status === 200
-        && parsed.units.im_cloud_deployment === 5
+        && (parsed.units.im_cloud_deployment ?? 0) >= 5
         && parsed.units.im_cloud_connectors === 1
       ) {
         return parsed
@@ -626,8 +626,11 @@ async function main(): Promise<void> {
     [1, 2, 3, 4, 5].every(v => ready.manifestVersions.includes(v)),
     `Expected manifestVersions including [1,2,3,4,5], got ${JSON.stringify(ready.manifestVersions)}`,
   )
+  requireCondition(
+    (ready.units.im_cloud_deployment ?? 0) >= 5,
+    `Expected SQLite domain im_cloud_deployment >= v5, got ${String(ready.units.im_cloud_deployment)}`,
+  )
   for (const [domain, version] of [
-    ['im_cloud_deployment', 5],
     ['im_cloud_artifacts', 1],
     ['im_cloud_project_publications', 1],
     ['im_cloud_conversations', 1],

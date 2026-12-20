@@ -933,7 +933,7 @@ Source: [`packages/plan/plan-mode/src/index.ts:52`](../packages/plan/plan-mode/s
 'project/mentions': ProjectMentionsEventData
 ```
 
-Source: [`packages/experimental/project-workspace/src/types.ts:258`](../packages/experimental/project-workspace/src/types.ts)
+Source: [`packages/experimental/project-workspace/src/types.ts:260`](../packages/experimental/project-workspace/src/types.ts)
 
 <a id="projectsession-bound--log-only"></a>
 
@@ -949,7 +949,7 @@ Source: [`packages/experimental/project-workspace/src/types.ts:258`](../packages
 'project/session-bound': ProjectSessionBinding
 ```
 
-Source: [`packages/experimental/project-workspace/src/types.ts:252`](../packages/experimental/project-workspace/src/types.ts)
+Source: [`packages/experimental/project-workspace/src/types.ts:254`](../packages/experimental/project-workspace/src/types.ts)
 
 ### `request/*`
 
@@ -5181,7 +5181,7 @@ Array of [`PresentedFile`](#persistence-type-sha256-b8fc636a2121df9d8423c242e03c
 
 SHA-256: `a8e085066376b103f8180954b90675eba5582500940cb4db27f1493031408ee3`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:30`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:32`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5212,7 +5212,7 @@ Array of [`ProjectCredentialBinding`](#persistence-type-sha256-a8e085066376b103f
 
 SHA-256: `8085524dd3661d98e93c7c99bf5ba1d0601c1e11fd3dc22ed2069a71a37e83ed`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:42`](../packages/experimental/project-workspace/src/types.ts) · [`packages/host/ask-knowledge/src/types.ts:10`](../packages/host/ask-knowledge/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:44`](../packages/experimental/project-workspace/src/types.ts) · [`packages/host/ask-knowledge/src/types.ts:10`](../packages/host/ask-knowledge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5237,7 +5237,7 @@ Array of [`ProjectKnowledgeLibraryRef`](#persistence-type-sha256-8085524dd3661d9
 
 SHA-256: `8dcab2848ce6b1fe4a0449a6dfa8fbb8fb9d212e97022b71f81c1479d57aa082`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:27`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:29`](../packages/experimental/project-workspace/src/types.ts)
 
 One of:
 
@@ -5256,7 +5256,7 @@ One of:
 
 SHA-256: `10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:202`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:204`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5275,7 +5275,7 @@ Sources: [`packages/experimental/project-workspace/src/types.ts:202`](../package
 
 SHA-256: `1b1cdfc1f2ef44a3838578e7b9a7f5f4937f7f3d69c834dfed075717e42f6bc4`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:48`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:50`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5301,7 +5301,7 @@ Array of [`ProjectResolvedSkill`](#persistence-type-sha256-1b1cdfc1f2ef44a383857
 
 SHA-256: `6ce450913a4a6cb1a4cf4c738e82c11044dcb6fb2977c88014640a5d86be96e0`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:181`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:183`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5489,7 +5489,7 @@ Sources: [`packages/llm/llm/src/types.ts:505`](../packages/llm/llm/src/types.ts)
 
 SHA-256: `23a35a3d8510abdedf06404d9fe7ee6b7c03ba7c6de4596e5d99913900aeb0ed`
 
-Sources: [`packages/experimental/project-workspace/src/types.ts:164`](../packages/experimental/project-workspace/src/types.ts)
+Sources: [`packages/experimental/project-workspace/src/types.ts:166`](../packages/experimental/project-workspace/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|

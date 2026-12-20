@@ -722,7 +722,7 @@ describe('P1 Commit 1 · Negotiated v6 project grants, v1-v5 interop, and readin
 })
 
 describe('P1 Commit 1 · Independent SQLite v6 migration, downgrade protection, and v6 -> v5 -> v6 rollback recovery', () => {
-  // Strict v5 domain schema mirroring prior 9cca004b0c v5 binary!
+  // Strict v5 domain schema matching the prior v5 deployment binary.
   const strictV5OrgStateSchema = orgStateRecordSchema.omit({
     revokedMemberSequences: true,
     revokedMemberProjectFences: true,

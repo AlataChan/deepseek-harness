@@ -84,6 +84,7 @@ export class MemoryCredentials extends CredentialProvider {
     this.assertCredentialAccess('modifyRecord', key)
     const current = this.records.get(key)
     const next = await mutate(current)
+    this.assertCredentialAccess('modifyRecord', key)
     if (next === undefined) return current
     this.records.set(key, next)
     this.ctx.emit('credentials/record-updated', key)

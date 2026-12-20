@@ -204,11 +204,11 @@
   en: ab4d1765036de11e
   zh: ab4d1765036de11e
 /session-persistence-event-catalog/events/project/project-mentions-log-only:
-  en: 305f4cf4e8fdaf43
-  zh: 35c862f0ebf9f03d
+  en: b9ae7d3c63886dc2
+  zh: 1bdfcb33e12d46a5
 /session-persistence-event-catalog/events/project/project-session-bound-log-only:
-  en: 1e94166c2be03cc3
-  zh: 72877b5cf85beda3
+  en: 7f300bb27e208dbb
+  zh: fa830a8a61869ff2
 /session-persistence-event-catalog/events/request:
   en: a8df82440ebdf5f8
   zh: a8df82440ebdf5f8
@@ -1380,32 +1380,32 @@
   en: bd9bd57e6d9bcb3d
   zh: f1410ffd43db376a
 /session-persistence-event-catalog/resolved-persistence-types/projectcredentialbinding:
-  en: 65a2159b37839af6
-  zh: 327882008778bf88
+  en: a4318d179dd77373
+  zh: d2e3008289e28585
 /session-persistence-event-catalog/resolved-persistence-types/projectcredentialbinding~2:
   en: 07f82753ff845cad
   zh: 451f3da5d0988637
 /session-persistence-event-catalog/resolved-persistence-types/projectknowledgelibraryref:
-  en: f22106b83749f8ef
-  zh: c750419a51b820cb
+  en: a66de6e90c9b28a2
+  zh: 2cd58128e5f5ae4f
 /session-persistence-event-catalog/resolved-persistence-types/projectknowledgelibraryref~2:
   en: 2166c303923c6b05
   zh: 952981a01c281376
 /session-persistence-event-catalog/resolved-persistence-types/projectmentionkind:
-  en: dd46b7ad1e423d08
-  zh: 4994baa767a8272f
+  en: ddd305893f8039a1
+  zh: bfcdc23b8db3e002
 /session-persistence-event-catalog/resolved-persistence-types/projectmentionseventdata:
-  en: 0686850a0654fcd6
-  zh: cffc4cb11f1ba34c
+  en: 056a3f7248a1e3b6
+  zh: dc0848aff86a42bc
 /session-persistence-event-catalog/resolved-persistence-types/projectresolvedskill:
-  en: b1a13d4257d2cf9a
-  zh: 74a0bf540e66d6f1
+  en: cfe344d99589bd7a
+  zh: 8f5a852133ac0c33
 /session-persistence-event-catalog/resolved-persistence-types/projectresolvedskill~2:
   en: c69826d58671055d
   zh: b70a52a002206878
 /session-persistence-event-catalog/resolved-persistence-types/projectsessionbinding:
-  en: b1cd34687c757872
-  zh: dd224511aaaadf41
+  en: 858857bae8974ab6
+  zh: 173f243373e9107c
 /session-persistence-event-catalog/resolved-persistence-types/ptcdispatcheventdata:
   en: 81e66c5a07e17dd6
   zh: 0ecf3cfceba14d2b
@@ -1434,8 +1434,8 @@
   en: 10e4ff9cb1f09a79
   zh: de343ad96e2f0ac5
 /session-persistence-event-catalog/resolved-persistence-types/resolvedprojectmention:
-  en: a54456e95e30ea5c
-  zh: b8d38a637ddf975f
+  en: f0d0de119699a686
+  zh: 076a5c93bd4831f5
 /session-persistence-event-catalog/resolved-persistence-types/resolvedprojectmention~2:
   en: 4b1b0ec08d852022
   zh: 1bb902a584be3dc0

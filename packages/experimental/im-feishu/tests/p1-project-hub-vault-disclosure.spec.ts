@@ -1170,4 +1170,112 @@ else:
       path: comm1.asset.kbRawRelPath!,
     })).rejects.toMatchObject({ statusCode: 403, code: 'KB_SOURCE_REMOVED_DENIED' })
   })
+
+  it('strips declared personal-connector snippets across summary/citations and binds handoff source-removal to exact path identity even with duplicate bytes', async () => {
+    const fx = await createHubHarness()
+    const alice = await fx.enrollFirstAdmin()
+    const adminSession = alice.adminSession.sessionToken
+    const bob = await fx.enrollMember(adminSession, 'bob', 'Bob Author', ['proj-alpha'])
+    const carol = await fx.enrollMember(adminSession, 'carol', 'Carol Manager', ['proj-alpha', 'proj-beta'])
+    const dave = await fx.enrollMember(adminSession, 'dave', 'Dave Recipient', ['proj-beta'])
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-alpha', memberId: 'carol', status: 'active' })
+
+    const identical = Buffer.from('# Shared Report Body\nDuplicate content verification.\n', 'utf8')
+    const dupDigest = sha256Hex(identical)
+    for (const [relPath, opId] of [['notes/approved.md', 'op-dup-1'], ['notes/second.md', 'op-dup-2']] as const) {
+      const up = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        relativePath: relPath,
+        mediaType: 'text/markdown',
+        expectedByteLength: identical.length,
+        expectedSha256: dupDigest,
+        expectedBaseDigest: null,
+      })
+      await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        uploadId: up.uploadId,
+        offset: 0,
+        dataBase64: identical.toString('base64'),
+      })
+      await fx.client.commitProjectAssetUpload(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        uploadId: up.uploadId,
+        expectedBaseDigest: null,
+        operationId: opId,
+      })
+    }
+
+    const marker = 'Personal connector secret 82069'
+    const firstPrev = await fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: `Public summary. ${marker} End.`,
+      rawPersonalConnectorSnippets: [marker],
+      selectedDeliverables: [],
+      permittedCitations: [{ sourcePath: 'notes/approved.md', sourceDigest: dupDigest, excerpt: `Excerpt ${marker}` }],
+    })
+    expect(firstPrev.redactionPreview.strippedPersonalConnectorItems).toBe(1)
+    expect(JSON.stringify(firstPrev)).not.toContain(marker)
+
+    const secondPrev = await fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Second retained document summary',
+      selectedDeliverables: [],
+      permittedCitations: [{ sourcePath: 'notes/second.md', sourceDigest: dupDigest, excerpt: 'Second doc excerpt' }],
+    })
+    const firstSub = await fx.client.submitProjectHandoff(bob.deviceToken, {
+      handoffId: firstPrev.handoffId,
+      expectedExportDigest: firstPrev.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    await fx.client.decideProjectHandoff(carol.deviceToken, {
+      handoffId: firstSub.handoffId,
+      decision: 'approve',
+      expectedExportDigest: firstSub.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    const firstReadBefore = await fx.client.readProjectHandoff(dave.deviceToken, firstSub.handoffId)
+    expect(JSON.stringify(firstReadBefore)).not.toContain(marker)
+
+    // Remove ONLY notes/approved.md while leaving identical-bytes notes/second.md active!
+    await fx.client.removeProjectAsset(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'notes/approved.md',
+      reason: 'Withdrawn original',
+    })
+
+    // Retained notes/second.md continues to submit, approve, and read cleanly!
+    const secondSub = await fx.client.submitProjectHandoff(bob.deviceToken, {
+      handoffId: secondPrev.handoffId,
+      expectedExportDigest: secondPrev.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    await fx.client.decideProjectHandoff(carol.deviceToken, {
+      handoffId: secondSub.handoffId,
+      decision: 'approve',
+      expectedExportDigest: secondSub.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    const secondRead = await fx.client.readProjectHandoff(dave.deviceToken, secondSub.handoffId)
+    expect(secondRead.permittedCitations[0]?.sourcePath).toBe('notes/second.md')
+
+    // Withdrawn notes/approved.md MUST fail closed on BOTH read AND new preview!
+    await expect(fx.client.readProjectHandoff(dave.deviceToken, firstSub.handoffId))
+      .rejects.toMatchObject({ statusCode: 403, code: 'SOURCE_UNAVAILABLE' })
+    await expect(fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Retry withdrawn source',
+      selectedDeliverables: [],
+      permittedCitations: [{ sourcePath: 'notes/approved.md', sourceDigest: dupDigest, excerpt: 'Stale' }],
+    })).rejects.toMatchObject({ statusCode: 403, code: 'SOURCE_UNAVAILABLE' })
+  })
 })

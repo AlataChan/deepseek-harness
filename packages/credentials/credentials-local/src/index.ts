@@ -690,6 +690,10 @@ export class LocalCredentialProvider extends CredentialProvider {
         this.assertCredentialAccess('modifyRecord', key)
         const current = this.records.get(key)
         const next = await mutate(current)
+        // Re-check live credential access after `mutate` settles so a task that
+        // transitioned into collaboration while `mutate` was in flight can
+        // neither commit a refreshed record nor return the prior secret.
+        this.assertCredentialAccess('modifyRecord', key)
         if (next === undefined) return current
         // Admitted before it is rendered: what the read path would refuse is
         // refused here first, so a caller can never persist a document the

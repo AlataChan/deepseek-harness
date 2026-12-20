@@ -1874,27 +1874,41 @@ export class CloudProjectWorkspaceService {
   }
 
   /**
-   * Verify that every deliverable & citation digest in a handoff package is still live and
-   * unremoved in the source project's vault.
+   * Verify that every deliverable & citation in a handoff package matches an exact, active
+   * (non-removed) source asset identity (`relativePath` or `kbRawRelPath`) and version digest
+   * inside the source project's vault — never conflating distinct paths with identical bytes.
    */
   private verifyHandoffSourcesLive(pkg: HandoffExportPackage): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
-    const activeByDigest = new Set<string>()
+    const projectAssetsByPath = new Map<string, CloudProjectAssetRecord>()
+    const projectAssetsByKbRawPath = new Map<string, CloudProjectAssetRecord>()
     for (const asset of tableValues(this.assets)) {
-      if (asset.projectCode === pkg.sourceProjectCode && asset.status === 'active') {
-        activeByDigest.add(asset.currentDigest)
-        for (const v of asset.versions) activeByDigest.add(v.sha256)
+      if (asset.projectCode !== pkg.sourceProjectCode) continue
+      projectAssetsByPath.set(asset.relativePath, asset)
+      if (asset.kbRawRelPath !== null) {
+        projectAssetsByKbRawPath.set(asset.kbRawRelPath, asset)
       }
     }
+    const assetHasDigest = (asset: CloudProjectAssetRecord, digest: string): boolean => (
+      asset.currentDigest === digest
+      || asset.versions.some(v => v.sha256 === digest)
+      || (typeof asset.kbRawDigest === 'string' && asset.kbRawDigest === digest)
+    )
     for (const item of pkg.selectedDeliverables) {
-      if (item.origin === 'project_vault' || item.origin === 'continuation_artifact') {
-        const asset = this.assets.get(assetRecordKey(pkg.sourceProjectCode, item.relativePath))
+      if (item.origin === 'project_vault') {
+        const asset = projectAssetsByPath.get(item.relativePath)
+        if (asset === undefined || asset.status !== 'active' || !assetHasDigest(asset, item.sha256)) {
+          return { ok: false, reason: `Source asset '${item.relativePath}' (${item.sha256.slice(0, 12)}) is unavailable or removed` }
+        }
+      } else if (item.origin === 'continuation_artifact') {
+        const asset = projectAssetsByPath.get(item.relativePath)
         if (asset !== undefined && asset.status !== 'active') {
           return { ok: false, reason: `Source asset '${item.relativePath}' has been removed` }
         }
       }
     }
     for (const cit of pkg.permittedCitations) {
-      if (!activeByDigest.has(cit.sourceDigest)) {
+      const matched = projectAssetsByPath.get(cit.sourcePath) ?? projectAssetsByKbRawPath.get(cit.sourcePath)
+      if (matched === undefined || matched.status !== 'active' || !assetHasDigest(matched, cit.sourceDigest)) {
         return { ok: false, reason: `Cited source '${cit.sourcePath}' (${cit.sourceDigest.slice(0, 12)}) is no longer active` }
       }
     }

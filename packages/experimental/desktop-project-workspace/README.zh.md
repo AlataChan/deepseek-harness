@@ -9,7 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-`@deepseek-ai/dsh-experimental-desktop-project-workspace` 为离线桌面配置实现了 `ctx.projectWorkspaces`。它在 `$DSH_HOME/project-workspaces/` 下按 `WorkspaceId` 维护独立的 SQLite 数据库以持久化项目配置、事务型计划卡片、动态记录和项目会话索引，向 `ctx.tools` 注册 `project_plan_query` 与 `project_plan_mutate`，通过真实 `ctx.askKnowledge` 挂载有序多知识库，并在保持首页零弹窗的前提下向 `sidebar.panellist` 与按需加载的 `main` 槽位挂载四视图项目空间、右侧项目配置栏和跨视图常驻 `@` 输入框。
+`@deepseek-ai/dsh-experimental-desktop-project-workspace` 为桌面配置实现了 `ctx.projectWorkspaces`。它在 `$DSH_HOME/project-workspaces/` 下按 `WorkspaceId` 维护独立的 SQLite 数据库以持久化离线本地项目配置、事务型计划卡片、动态记录和项目会话索引，向 `ctx.tools` 注册 `project_plan_query` 与 `project_plan_mutate`，通过真实 `ctx.askKnowledge` 挂载有序多知识库，并在保持首页零弹窗的前提下向 `sidebar.panellist` 与按需加载的 `main` 槽位挂载四视图项目空间、右侧项目配置栏、已加入云端项目发现、本地/云端常驻 `@` 输入框、按需云端资产、私有派单、摘要绑定交接确认与指定项目审批人审核界面（不对普通成员暴露任何 SSH 入口）。
 
 ## 目录
 
@@ -31,7 +31,7 @@ kind: "package-bundle"
 <a id="known-limitations-and-deferred-work"></a>
 ## 已知限制与后续工作
 
-- **离线 P0 日程状态** — 离线桌面 P0 关闭云端项目日程，本地会话提醒继续由侧边栏“日程”面板管理。
+- **本地与云端日程范围** — 云端项目定时任务在本阶段保持关闭；本地会话提醒继续由侧边栏“日程”面板管理，离线本地工作区在未加入云端组织时保持完整独立运行。
 - **不自动覆写外部编辑** — `PROJECT_PLAN.md` 导出默认关闭，拒绝符号链接与路径逃逸，检测到外部修改时暂停并等待用户明确选择合并或覆盖。
 
 <a id="dev-note"></a>

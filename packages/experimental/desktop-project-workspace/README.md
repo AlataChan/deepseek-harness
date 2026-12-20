@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`@deepseek-ai/dsh-experimental-desktop-project-workspace` implements `ctx.projectWorkspaces` for the offline Desktop profile. It stores project bundles, transactional Plan cards, Activity entries, and project Session metadata in per-`WorkspaceId` SQLite databases under `$DSH_HOME/project-workspaces/`, registers `project_plan_query` and `project_plan_mutate` on `ctx.tools`, attaches ordered Ask Knowledge libraries through `ctx.askKnowledge`, and mounts the zero-modal four-view Project Space (`sidebar.panellist` + lazy `main` slot) with right-rail Project Configuration and a persistent cross-view `@` composer.
+`@deepseek-ai/dsh-experimental-desktop-project-workspace` implements `ctx.projectWorkspaces` for the Desktop profile. It stores offline local project bundles, transactional Plan cards, Activity entries, and project Session metadata in per-`WorkspaceId` SQLite databases under `$DSH_HOME/project-workspaces/`, registers `project_plan_query` and `project_plan_mutate` on `ctx.tools`, attaches ordered Ask Knowledge libraries through `ctx.askKnowledge`, and mounts the zero-modal four-view Project Space (`sidebar.panellist` + lazy `main` slot) with right-rail Project Configuration, joined cloud project discovery, persistent local/cloud `@` composer, on-demand cloud assets, private assignments, digest-bound handoff confirmation, and designated-manager review without exposing SSH controls to ordinary members.
 
 ## Table of Contents
 
@@ -29,7 +29,7 @@ Project instructions and resolved skill bodies are frozen into `project/session-
 
 ## Known Limitations and Deferred Work
 
-- **Offline P0 schedules** — cloud project schedules remain disabled in offline Desktop P0; local session reminders stay in the sidebar Schedules panel.
+- **Local and cloud schedule scope** — cloud project schedules remain disabled in this stage; local session reminders stay in the sidebar Schedules panel, and offline local workspaces continue operating without any cloud enrollment.
 - **No automatic external write** — `PROJECT_PLAN.md` export is opt-in, rejects symlinks or path escapes, and halts for explicit reconcile or overwrite when external edits are detected.
 
 ### Dev Note

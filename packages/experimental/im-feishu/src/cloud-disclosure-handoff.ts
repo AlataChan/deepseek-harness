@@ -385,12 +385,33 @@ export function buildHandoffExportPreview(input: {
     }
   }
 
+  const personalSnippets = (input.rawPersonalConnectorSnippets ?? [])
+    .map(snippet => snippet.trim())
+    .filter(snippet => snippet.length > 0)
+  const stripPersonalSnippets = (text: string): { readonly text: string; readonly stripped: number } => {
+    let current = text
+    let stripped = 0
+    for (const snippet of personalSnippets) {
+      if (current.includes(snippet)) {
+        const parts = current.split(snippet)
+        stripped += parts.length - 1
+        current = parts.join('[REDACTED_PERSONAL_CONNECTOR]')
+      }
+    }
+    return { text: current, stripped }
+  }
+
   const summaryRedaction = redactHandoffText(input.rawSummary)
+  const summaryPersonal = stripPersonalSnippets(summaryRedaction.redacted)
   let strippedCredentialMatches = summaryRedaction.strippedCredentialMatches
   let strippedPrivateLocalPaths = summaryRedaction.strippedPrivateLocalPaths
-  const strippedPersonalConnectorItems = input.rawPersonalConnectorSnippets?.length ?? 0
+  const strippedPersonalConnectorItems = personalSnippets.length
   const redactedFieldLabels: string[] = []
-  if (summaryRedaction.strippedCredentialMatches > 0 || summaryRedaction.strippedPrivateLocalPaths > 0) {
+  if (
+    summaryRedaction.strippedCredentialMatches > 0
+    || summaryRedaction.strippedPrivateLocalPaths > 0
+    || summaryPersonal.stripped > 0
+  ) {
     redactedFieldLabels.push('approvedSummary')
   }
   if (strippedPersonalConnectorItems > 0) {
@@ -400,9 +421,14 @@ export function buildHandoffExportPreview(input: {
   const redactedCitations: HandoffCitationItem[] = []
   for (const cit of input.permittedCitations) {
     const citRed = redactHandoffText(cit.excerpt)
+    const citPersonal = stripPersonalSnippets(citRed.redacted)
     strippedCredentialMatches += citRed.strippedCredentialMatches
     strippedPrivateLocalPaths += citRed.strippedPrivateLocalPaths
-    if (citRed.strippedCredentialMatches > 0 || citRed.strippedPrivateLocalPaths > 0) {
+    if (
+      citRed.strippedCredentialMatches > 0
+      || citRed.strippedPrivateLocalPaths > 0
+      || citPersonal.stripped > 0
+    ) {
       if (!redactedFieldLabels.includes('permittedCitations')) {
         redactedFieldLabels.push('permittedCitations')
       }
@@ -410,7 +436,7 @@ export function buildHandoffExportPreview(input: {
     redactedCitations.push({
       sourcePath: cit.sourcePath,
       sourceDigest: cit.sourceDigest,
-      excerpt: citRed.redacted,
+      excerpt: citPersonal.text,
     })
   }
 
@@ -419,7 +445,7 @@ export function buildHandoffExportPreview(input: {
     sourceProjectCode: input.sourceProjectCode,
     destinationProjectCode: input.destinationProjectCode,
     destinationAudienceScope: input.destinationAudienceScope,
-    approvedSummary: summaryRedaction.redacted,
+    approvedSummary: summaryPersonal.text,
     selectedDeliverables: input.selectedDeliverables,
     permittedCitations: redactedCitations,
   })
@@ -434,7 +460,7 @@ export function buildHandoffExportPreview(input: {
       destinationAudienceScope: input.destinationAudienceScope,
       authorMemberId: input.authorMemberId,
       authorDeviceId: input.authorDeviceId,
-      approvedSummary: summaryRedaction.redacted,
+      approvedSummary: summaryPersonal.text,
       selectedDeliverables: [...input.selectedDeliverables],
       permittedCitations: redactedCitations,
       redactionPreview: {

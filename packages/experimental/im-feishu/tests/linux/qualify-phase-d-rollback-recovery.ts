@@ -554,7 +554,7 @@ async function waitForResidentReady(expectPhaseD: boolean): Promise<{
       const hasV5 = parsed.manifestVersions.includes(5)
       if (
         parsed.status === 200
-        && parsed.units.im_cloud_deployment === 5
+        && (expectPhaseD ? (parsed.units.im_cloud_deployment ?? 0) >= 5 : parsed.units.im_cloud_deployment === 5)
         && (expectPhaseD ? hasV5 && parsed.units.im_cloud_connectors === 1 : !hasV5)
       ) {
         return { manifestVersions: parsed.manifestVersions, units: parsed.units }

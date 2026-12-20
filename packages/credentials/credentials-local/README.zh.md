@@ -148,7 +148,7 @@ records:
 
 `resolve` 与 `describe` 按优先级顺序读取已解析文档快照、继承环境快照与 `.env` 后备层。`set`/`unset` 排入同一条独占操作链：入口检查提前拒绝（已释放、空值），随后在写锁下执行读-改-写、提交，并恰好触发一次 `credentials/reference-updated`。
 
-`modifyRecord` 走同一条链与同一把锁：它重新读取文档、把当前记录交给变更函数、准入其结果——非空的 API 密钥、能经受 JSON 往返的 grant payload——整体渲染该记录并提交，恰好触发一次 `credentials/record-updated`。并非由产品 CLI（命令行界面）启动的组合只有继承环境这一层。
+`modifyRecord` 走同一条链与同一把锁：它重新读取文档、把当前记录交给变更函数，并在 `mutate` 完成后、落盘前再次校验活动任务凭据检查器（当执行期间发生协作切换时拒绝为 `COLLABORATION_TRANSITION_CANCELLED` 且不写入任何更改），随后准入其结果——非空的 API 密钥、能经受 JSON 往返的 grant payload——整体渲染该记录并提交，恰好触发一次 `credentials/record-updated`。并非由产品 CLI（命令行界面）启动的组合只有继承环境这一层。
 
 ### 重载生命周期
 

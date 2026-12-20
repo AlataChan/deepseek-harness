@@ -428,7 +428,7 @@ async function main(): Promise<void> {
         readonly installedTools: readonly string[]
         readonly units: Record<string, number>
       }
-      if (parsed.status === 200 && parsed.units.im_cloud_deployment === 5) {
+      if (parsed.status === 200 && (parsed.units.im_cloud_deployment ?? 0) >= 5) {
         probeRes = parsed
         break
       }
@@ -441,7 +441,7 @@ async function main(): Promise<void> {
     `Installed resident capabilities missing Phase B tools: ${JSON.stringify(probeRes.installedTools)}`,
   )
   requireCondition(
-    probeRes.units.im_cloud_deployment === 5
+    (probeRes.units.im_cloud_deployment ?? 0) >= 5
     && probeRes.units.im_cloud_artifacts === 1
     && probeRes.units.im_cloud_project_publications === 1,
     `Unexpected SQLite schema domains on installed Linux host: ${JSON.stringify(probeRes.units)}`,

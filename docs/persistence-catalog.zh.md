@@ -935,7 +935,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'project/mentions': ProjectMentionsEventData
 ```
 
-来源：[`packages/experimental/project-workspace/src/types.ts:258`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:260`](../packages/experimental/project-workspace/src/types.ts)
 
 <a id="projectsession-bound--log-only"></a>
 
@@ -951,7 +951,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'project/session-bound': ProjectSessionBinding
 ```
 
-来源：[`packages/experimental/project-workspace/src/types.ts:252`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:254`](../packages/experimental/project-workspace/src/types.ts)
 
 ### `request/*`
 
@@ -5183,7 +5183,7 @@ SHA-256: `1d9cb3caa96100b18b1911fa3ff8c751ef6992971a03c5f4d9aefc1a0004a345`
 
 SHA-256: `a8e085066376b103f8180954b90675eba5582500940cb4db27f1493031408ee3`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:30`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:32`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5214,7 +5214,7 @@ SHA-256: `ccc805140c7f14e403b48000c39c801429cc25fd0728c945f4b81f0fb10a1f9f`
 
 SHA-256: `8085524dd3661d98e93c7c99bf5ba1d0601c1e11fd3dc22ed2069a71a37e83ed`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:42`](../packages/experimental/project-workspace/src/types.ts) · [`packages/host/ask-knowledge/src/types.ts:10`](../packages/host/ask-knowledge/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:44`](../packages/experimental/project-workspace/src/types.ts) · [`packages/host/ask-knowledge/src/types.ts:10`](../packages/host/ask-knowledge/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5239,7 +5239,7 @@ SHA-256: `1be5b4c542ecf553fcc494667a6be00a7fda7a3e8da9d9b7a2c08c7475587677`
 
 SHA-256: `8dcab2848ce6b1fe4a0449a6dfa8fbb8fb9d212e97022b71f81c1479d57aa082`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:27`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:29`](../packages/experimental/project-workspace/src/types.ts)
 
 以下类型之一：
 
@@ -5258,7 +5258,7 @@ SHA-256: `8dcab2848ce6b1fe4a0449a6dfa8fbb8fb9d212e97022b71f81c1479d57aa082`
 
 SHA-256: `10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:202`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:204`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5277,7 +5277,7 @@ SHA-256: `10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5`
 
 SHA-256: `1b1cdfc1f2ef44a3838578e7b9a7f5f4937f7f3d69c834dfed075717e42f6bc4`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:48`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:50`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5303,7 +5303,7 @@ SHA-256: `ee0a1b07c09a6e0a329d8c2f627b45c5f106195853116f0774db4de2d4397d53`
 
 SHA-256: `6ce450913a4a6cb1a4cf4c738e82c11044dcb6fb2977c88014640a5d86be96e0`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:181`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:183`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5491,7 +5491,7 @@ SHA-256: `34781a31fba38f2732d53fbd976f7981f51edc540d48048a0f84c2446c394cd1`
 
 SHA-256: `23a35a3d8510abdedf06404d9fe7ee6b7c03ba7c6de4596e5d99913900aeb0ed`
 
-来源：[`packages/experimental/project-workspace/src/types.ts:164`](../packages/experimental/project-workspace/src/types.ts)
+来源：[`packages/experimental/project-workspace/src/types.ts:166`](../packages/experimental/project-workspace/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

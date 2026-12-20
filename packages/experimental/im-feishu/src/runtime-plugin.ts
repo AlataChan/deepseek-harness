@@ -1602,6 +1602,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         )
         : undefined
       let wakeNotificationWorker = (): void => {}
+      const projectWorkspaceRef: { current: CloudProjectWorkspaceService | undefined } = { current: undefined }
       let latestWebReadiness = await inspectResidentWebReadiness(ctx, {
         webSearchProbeStatusPath: adminConfig.webSearchProbeStatusPath,
       })
@@ -1623,6 +1624,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             connectorsQualified: liveConnectorService !== undefined
               && ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined
               && ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
+            projectsQualified: projectWorkspaceRef.current !== undefined,
             ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
           })
         },
@@ -1769,6 +1771,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         ...(adminConfig.projectWorkspace?.limits !== undefined ? { limits: adminConfig.projectWorkspace.limits } : {}),
         ...(resolvedKbWorkerConfig !== undefined ? { kbWorker: resolvedKbWorkerConfig } : {}),
       })
+      projectWorkspaceRef.current = projectWorkspaceService
       registerResidentProjectWorkspaceTools(ctx, service, deploymentStore, projectWorkspaceService)
       deploymentStore.attachProjectReadinessHook(() => {
         const regTools = new Set<string>(OPTIONAL_PROJECT_TOOLS.filter(t => ctx.tools.get(t) !== undefined))

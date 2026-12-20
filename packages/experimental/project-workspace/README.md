@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`@deepseek-ai/dsh-experimental-project-workspace` defines the `ctx.projectWorkspaces` capability seam for workspace-keyed declarative project bundles, transactional local Plan boards, opt-in `PROJECT_PLAN.md` export, canonical `@asset`/`@todo`/`@expert`/`@skill` mention parsing (with Chinese and English aliases), and immutable Session inheritance. Its `/client` outlet exposes browser-safe types and mention canonicalization without pulling in Node or Host services.
+`@deepseek-ai/dsh-experimental-project-workspace` defines the `ctx.projectWorkspaces` capability seam for workspace-keyed declarative project bundles, transactional local Plan boards, opt-in `PROJECT_PLAN.md` export, canonical `@asset`/`@todo`/`@expert`/`@skill` mention parsing (with Chinese and English aliases), and immutable Session inheritance. Its `/client` and `/types` outlets expose browser-safe local and cloud project workspace types (`cloud-types.ts`) plus mention canonicalization without pulling in Node or Host services.
 
 ## Table of Contents
 
@@ -29,7 +29,7 @@ Session-level immutable project bindings remain stable across turns within one S
 
 ## Known Limitations and Deferred Work
 
-- **Local P0 scope only** — cloud synchronization, shared organization workspaces, and cloud schedules are intentionally deferred beyond P0.
+- **Local and cloud scope split** — offline local projects remain fully independent without server connectivity, while organization cloud project Plan, Asset, Activity, KB, assignment, and handoff types are carried by `./types` and served through enrolled Desktop HTTPS consumers; cloud project schedules remain deferred.
 - **No secret material** — project bundles hold only confirmed non-secret `CredentialRef` or `CredentialKey` identifiers and omit them from exported snapshots.
 
 ### Dev Note
