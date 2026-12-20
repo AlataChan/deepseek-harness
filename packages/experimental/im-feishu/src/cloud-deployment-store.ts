@@ -13,6 +13,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
 import {
+  disclosureMetadataSchema,
+  evaluateDisclosurePolicy,
+  type DisclosureDenialCode,
+} from './cloud-disclosure-handoff.ts'
+import {
   availableOptionalWebToolsFromReadiness,
   capabilityAudienceSchema,
   capabilityDisableStateSchema,
@@ -711,6 +716,7 @@ export const cloudDeploymentDomainSpec = defineDomain({
 
 /** Closed error codes thrown by `CloudDeploymentStore`. */
 export type CloudDeploymentErrorCode =
+  | DisclosureDenialCode
   | 'BOOTSTRAP_INVALID'
   | 'BOOTSTRAP_EXPIRED'
   | 'BOOTSTRAP_USED'
@@ -1090,6 +1096,7 @@ export interface AuthenticatedOrgDevice {
 export interface StagedFileInput {
   readonly relativePath: string
   readonly content: Buffer
+  readonly disclosure?: Record<string, unknown> | undefined
 }
 
 /** Optional crash-injection hooks used strictly by Milestone B recovery tests. */
@@ -2596,6 +2603,36 @@ export class CloudDeploymentStore implements AdminControlHandler {
         )
       }
       stagedMap.set(file.relativePath, file.content)
+    }
+
+    // Enforce unified disclosure policy (`employee_attachment`) on every attached release file before staging!
+    const stagedDestinationScope: PublicationAudienceScope = input.manifest.desiredAudience.groupReadable
+      ? 'project_members'
+      : 'narrow'
+    for (const file of input.files) {
+      const fileSha = createHash('sha256').update(file.content).digest('hex')
+      const fileMeta = disclosureMetadataSchema.parse({
+        origin: 'local_authored',
+        ...file.disclosure,
+      })
+      const fileCheck = evaluateDisclosurePolicy({
+        route: 'employee_attachment',
+        contentDigest: fileSha,
+        destinationAudienceScope: stagedDestinationScope,
+        metadata: fileMeta,
+      })
+      if (!fileCheck.allowed) {
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'deployment_stage',
+          tenantId: actor.tenantId,
+          projectCode: input.manifest.projectCode,
+          revisionId: null,
+          outcome: 'denied',
+          detail: `Disclosure policy denied attached file '${file.relativePath}': ${fileCheck.code}`,
+        })
+        throw new CloudDeploymentError(fileCheck.code, 403, fileCheck.reason)
+      }
     }
 
     const validation = validateCloudReleaseManifest(input.manifest, {
@@ -7085,10 +7122,14 @@ export class CloudDeploymentStore implements AdminControlHandler {
    * @param device - Authenticated organization device.
    * @param manifest - Selected local employee configuration.
    * @param files - Reviewed file bytes referenced by the manifest.
+   * @param disclosure - Optional disclosure metadata checked before publication.
    * @returns Online employee entry.
    */
   publishSharedEmployee(
-    device: AuthenticatedOrgDevice, manifest: CloudReleaseManifest, files: readonly StagedFileInput[],
+    device: AuthenticatedOrgDevice,
+    manifest: CloudReleaseManifest,
+    files: readonly StagedFileInput[],
+    disclosure?: Record<string, unknown> | undefined,
   ): Promise<{ employee: SharedEmployee }> {
     return this.mutate(async () => {
       const member = this.requireSharedMember(device)
@@ -7114,6 +7155,36 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const employeeId = deterministicUuid(JSON.stringify([member.tenantId, member.memberId, manifest.target.id]))
       const existing = this.sharedEmployees.get(employeeId)
       const digest = computeCloudReleaseManifestDigest(manifest)
+      // Enforce unified disclosure policy on `direct_publication` AND every attached file (`employee_attachment`)!
+      const directMeta = disclosureMetadataSchema.parse({
+        origin: 'local_authored',
+        ...disclosure,
+      })
+      const directDecision = evaluateDisclosurePolicy({
+        route: 'direct_publication',
+        contentDigest: digest,
+        destinationAudienceScope: 'organization_wide',
+        metadata: directMeta,
+      })
+      if (!directDecision.allowed) {
+        throw new CloudDeploymentError(directDecision.code, 403, directDecision.reason)
+      }
+      for (const file of files) {
+        const fileSha = createHash('sha256').update(file.content).digest('hex')
+        const fileMeta = disclosureMetadataSchema.parse({
+          origin: 'local_authored',
+          ...file.disclosure,
+        })
+        const fileDecision = evaluateDisclosurePolicy({
+          route: 'employee_attachment',
+          contentDigest: fileSha,
+          destinationAudienceScope: 'organization_wide',
+          metadata: fileMeta,
+        })
+        if (!fileDecision.allowed) {
+          throw new CloudDeploymentError(fileDecision.code, 403, fileDecision.reason)
+        }
+      }
       const withdrawnRecord = this.withdrawnSharedPublications.get(employeeId)
       if (withdrawnRecord?.withdrawnManifestDigests.includes(digest)) {
         throw new CloudDeploymentError(

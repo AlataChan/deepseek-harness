@@ -213,12 +213,17 @@ export {
 } from './cloud-project-workspace.ts'
 export {
   disclosureMetadataSchema,
+  evaluateDisclosurePolicy,
   handoffDeliverableItemSchema,
   handoffCitationItemSchema,
   handoffExportPackageSchema,
   handoffAuditEntrySchema,
+  type DisclosureDecision,
+  type DisclosureDenialCode,
+  type DisclosureEvaluationInput,
   type DisclosureMetadata,
   type DisclosureOrigin,
+  type DisclosureRoute,
   type HandoffDeliverableItem,
   type HandoffCitationItem,
   type HandoffExportPackage,

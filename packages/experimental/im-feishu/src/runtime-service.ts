@@ -8,6 +8,7 @@ import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createCredentialTaskScope, type LiveCredentialTaskScope } from '@deepseek-ai/dsh-credentials'
+import { evaluateDisclosurePolicy } from './cloud-disclosure-handoff.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -4056,6 +4057,22 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
         const imageQualified = (await this.isModelRouteImageQualified?.(leadExec.modelRoute)) === true
         for (const ref of request.attachments) {
+          const isPersonalRef = ref.fileName.startsWith('personal_connector:')
+          const attachDisclosure = evaluateDisclosurePolicy({
+            route: 'employee_attachment',
+            contentDigest: ref.sha256,
+            destinationAudienceScope: audience === 'group' ? 'project_members' : 'narrow',
+            metadata: {
+              origin: isPersonalRef ? 'personal_connector' : 'local_authored',
+              containsPersonalConnectorOutput: isPersonalRef,
+              locallyModifiedContinuation: false,
+              sourceDigests: [ref.sha256],
+            },
+          })
+          if (!attachDisclosure.allowed) {
+            await this.attachmentStaging.discardDelivery(request.deliveryKey)
+            throw new TaskAdmissionError('grant-mismatch', attachDisclosure.reason)
+          }
           const stagedPath = this.attachmentStaging.consumeStagedFile(request.deliveryKey, ref)
           if (!stagedPath) {
             throw new TaskAdmissionError('grant-mismatch', `Staged attachment '${ref.attachmentId}' is missing or failed integrity verification`)

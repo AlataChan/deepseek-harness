@@ -37,11 +37,13 @@ import type {
   CloudProjectPlanMutateInput,
   CloudProjectPlanMutateResult,
 } from '@deepseek-ai/dsh-experimental-project-workspace'
-import type {
-  CloudProjectAssetRecord,
-  HandoffExportPackage,
-  PlanMutationOp,
-  RemoteResidentAdminClient,
+import {
+  disclosureMetadataSchema,
+  evaluateDisclosurePolicy,
+  type CloudProjectAssetRecord,
+  type HandoffExportPackage,
+  type PlanMutationOp,
+  type RemoteResidentAdminClient,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 
 /** Enrolled-device connection handle supplied by {@link CloudPublishStore}. */
@@ -257,6 +259,39 @@ export function createCloudProjectHubBridge(
       try {
         const bytes = Buffer.from(input.contentBase64, 'base64')
         const expectedSha256 = createHash('sha256').update(bytes).digest('hex')
+        const destinationAudienceScope = input.destinationAudienceScope ?? 'project_members'
+        const disclosureMeta = disclosureMetadataSchema.parse({
+          origin: input.disclosure?.origin ?? 'local_authored',
+          containsPersonalConnectorOutput: input.disclosure?.containsPersonalConnectorOutput ?? false,
+          locallyModifiedContinuation: input.disclosure?.locallyModifiedContinuation ?? false,
+          ...(input.disclosure?.sourceAudienceScope !== undefined
+            ? { sourceAudienceScope: input.disclosure.sourceAudienceScope }
+            : {}),
+          ...(input.disclosure?.sourceDigests !== undefined ? { sourceDigests: [...input.disclosure.sourceDigests] } : {}),
+          ...(input.disclosure?.renewedReviewApprovalId !== undefined
+            ? {
+              renewedReviewApprovalId: input.disclosure.renewedReviewApprovalId,
+              renewedReviewBoundDigest: input.disclosure.renewedReviewBoundDigest ?? expectedSha256,
+            }
+            : {}),
+          ...(input.disclosure?.explicitReleaseApprovalId !== undefined
+            ? { explicitReleaseApprovalId: input.disclosure.explicitReleaseApprovalId }
+            : {}),
+        })
+        // Local Desktop pre-transfer disclosure gate (fails closed BEFORE sending any bytes to Linux!).
+        // Server still verifies approval IDs live; locally we block unconditional denials (personal connector,
+        // modified continuation missing an approval ID, or audience widening missing an explicit release ID).
+        const preflight = evaluateDisclosurePolicy({
+          route: 'project_asset_push',
+          contentDigest: expectedSha256,
+          destinationAudienceScope,
+          metadata: disclosureMeta,
+          verifyRenewedReviewApproval: id => id.trim().length > 0,
+          verifyExplicitReleaseApproval: id => id.trim().length > 0,
+        })
+        if (!preflight.allowed) {
+          throw createCodedBridgeError(preflight.code, preflight.reason)
+        }
         const begun = await client.beginProjectAssetUpload(deviceToken, {
           projectCode: input.projectCode,
           relativePath: input.relativePath,
@@ -264,6 +299,8 @@ export function createCloudProjectHubBridge(
           expectedByteLength: bytes.byteLength,
           expectedSha256,
           expectedBaseDigest: input.expectedBaseDigest,
+          destinationAudienceScope,
+          ...(input.disclosure !== undefined ? { disclosure: disclosureMeta } : {}),
         })
         for (let offset = 0; offset < bytes.byteLength; offset += DEFAULT_UPLOAD_CHUNK_BYTES) {
           const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + DEFAULT_UPLOAD_CHUNK_BYTES))
@@ -375,6 +412,40 @@ export function createCloudProjectHubBridge(
     async previewHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView> {
       const { client, deviceToken } = await requireEnrolled()
       try {
+        // NEVER transmit private personal-connector snippets or personal-connector deliverables to Linux!
+        if ((input.rawPersonalConnectorSnippets ?? []).some(s => s.trim().length > 0)) {
+          throw createCodedBridgeError(
+            'PERSONAL_CONNECTOR_OUTPUT_BLOCKED',
+            'Personal-connector raw snippets cannot leave the local device or enter handoff exports',
+          )
+        }
+        for (const item of input.deliverables) {
+          const check = evaluateDisclosurePolicy({
+            route: 'handoff_export',
+            contentDigest: item.sha256,
+            destinationAudienceScope: input.destinationAudienceScope,
+            metadata: disclosureMetadataSchema.parse({
+              origin: item.origin,
+              containsPersonalConnectorOutput: item.containsPersonalConnectorOutput ?? false,
+              locallyModifiedContinuation: item.locallyModifiedContinuation ?? false,
+              sourceDigests: [item.sha256],
+              ...(input.renewedReviewApprovalId !== undefined
+                ? {
+                  renewedReviewApprovalId: input.renewedReviewApprovalId,
+                  renewedReviewBoundDigest: item.sha256,
+                }
+                : {}),
+              ...(input.explicitReleaseApprovalId !== undefined
+                ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId }
+                : {}),
+            }),
+            verifyRenewedReviewApproval: id => id.trim().length > 0,
+            verifyExplicitReleaseApproval: id => id.trim().length > 0,
+          })
+          if (!check.allowed) {
+            throw createCodedBridgeError(check.code, check.reason)
+          }
+        }
         const pkg = await client.previewProjectHandoff(deviceToken, {
           sourceProjectCode: input.sourceProjectCode,
           destinationProjectCode: input.destinationProjectCode,
@@ -394,6 +465,8 @@ export function createCloudProjectHubBridge(
             sourceDigest: c.sourceDigest,
             excerpt: c.excerpt,
           })),
+          ...(input.renewedReviewApprovalId !== undefined ? { renewedReviewApprovalId: input.renewedReviewApprovalId } : {}),
+          ...(input.explicitReleaseApprovalId !== undefined ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId } : {}),
         })
         const mapped = mapHandoffPackage(pkg)
         return {
@@ -446,6 +519,16 @@ export function createCloudProjectHubBridge(
         return mapHandoffPackage(pkg)
       } catch (error) {
         throw toBridgeError(error, 'Failed to cancel handoff export')
+      }
+    },
+
+    async readHandoff(handoffId: string): Promise<CloudProjectHandoffPackageView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const pkg = await client.readProjectHandoff(deviceToken, handoffId)
+        return mapHandoffPackage(pkg)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to read approved handoff export')
       }
     },
   }

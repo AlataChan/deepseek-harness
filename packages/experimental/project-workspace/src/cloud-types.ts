@@ -42,6 +42,13 @@ export interface CloudProjectPublishedTarget {
   readonly pinnedAssetDigests: readonly string[]
 }
 
+/** One authorized organization member belonging to a joined cloud project. */
+export interface CloudProjectAuthorizedMember {
+  readonly memberId: string
+  readonly displayName: string
+  readonly isDesignatedManager: boolean
+}
+
 /** Summary of one joined cloud project authorized for the enrolled desktop device. */
 export interface CloudProjectSummary {
   readonly tenantId: string
@@ -55,6 +62,7 @@ export interface CloudProjectSummary {
   readonly standingTeamsQualified: boolean
   readonly supportedStandingTeams: readonly CloudStandingTeamTemplate[]
   readonly targets: readonly CloudProjectPublishedTarget[]
+  readonly authorizedMembers?: readonly CloudProjectAuthorizedMember[] | undefined
 }
 
 /** Result of discovering joined cloud projects on the Desktop Host. */
@@ -214,6 +222,8 @@ export interface CloudProjectAssignmentView {
   readonly resultSummary: string | null
   readonly errorCode: string | null
   readonly errorMessage: string | null
+  readonly sessionId?: string | null | undefined
+  readonly executedTools?: readonly string[] | undefined
   readonly createdAt: string
   readonly admittedAt: string | null
   readonly completedAt: string | null
@@ -274,6 +284,52 @@ export interface CloudProjectOverview {
   readonly handoffs: readonly CloudProjectHandoffPackageView[]
 }
 
+/** Disclosure evidence attached by Desktop or a caller before crossing a sharing route. */
+export interface CloudProjectDisclosureEvidence {
+  readonly origin?: 'project_vault' | 'local_authored' | 'continuation_artifact' | 'personal_connector' | 'published_employee_output' | 'derived_mixed' | undefined
+  readonly containsPersonalConnectorOutput?: boolean | undefined
+  readonly locallyModifiedContinuation?: boolean | undefined
+  readonly sourceAudienceScope?: CloudAudienceScope | undefined
+  readonly sourceDigests?: readonly string[] | undefined
+  readonly renewedReviewApprovalId?: string | undefined
+  readonly renewedReviewBoundDigest?: string | undefined
+  readonly explicitReleaseApprovalId?: string | undefined
+}
+
+/** Local Desktop disclosure evidence inspected before uploading, attaching, or publishing files. */
+export interface LocalDisclosureEvidence {
+  readonly workspacePersonalCredentialTainted: boolean
+  readonly modifiedContinuationFiles: readonly {
+    readonly relativePath: string
+    readonly localPath: string
+    readonly downloadedDigest: string
+    readonly currentDigest: string
+    readonly sourceProjectCode: string
+    readonly sourceAudienceScope: CloudAudienceScope
+  }[]
+  readonly restrictedSourceAudienceScope?: CloudAudienceScope | undefined
+}
+
+/** Result of transitioning an active local project session into multi-member collaboration. */
+export interface ProjectSessionCollaborationTransitionResult {
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly epoch: number
+  readonly transitionedToCollaboration: true
+  readonly cancelledAgentCount: number
+  readonly personalCredentialTainted: boolean
+}
+
+/** Live credential task-scope status for a Desktop project session. */
+export interface ProjectSessionCredentialStatus {
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly mode: 'local_single_user' | 'collaborative' | 'cloud_project'
+  readonly epoch: number
+  readonly transitionedToCollaboration: boolean
+  readonly personalCredentialTainted: boolean
+}
+
 /** Input to upload an asset into a cloud project's immutable vault via chunked transfer. */
 export interface CloudProjectAssetUploadInput {
   readonly projectCode: string
@@ -282,6 +338,10 @@ export interface CloudProjectAssetUploadInput {
   readonly contentBase64: string
   readonly expectedBaseDigest: string | null
   readonly operationId: string
+  readonly destinationAudienceScope?: CloudAudienceScope | undefined
+  readonly disclosure?: CloudProjectDisclosureEvidence | undefined
+  readonly sourceWorkspaceId?: string | undefined
+  readonly sourceLocalPath?: string | undefined
 }
 
 /** Input to download an immutable vault asset to a local directory with atomic verification. */
@@ -375,6 +435,10 @@ export interface CloudProjectHandoffInput {
   readonly summary: string
   readonly deliverables: readonly CloudProjectHandoffDeliverable[]
   readonly citations: readonly CloudProjectHandoffCitation[]
+  readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
+  readonly renewedReviewApprovalId?: string | undefined
+  readonly explicitReleaseApprovalId?: string | undefined
+  readonly sourceWorkspaceId?: string | undefined
 }
 
 /** Input to submit a confirmed digest-bound cloud project handoff for manager review. */
@@ -420,4 +484,5 @@ export interface CloudProjectHubBridge {
   submitHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView>
   decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView>
   cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView>
+  readHandoff(handoffId: string): Promise<CloudProjectHandoffPackageView>
 }

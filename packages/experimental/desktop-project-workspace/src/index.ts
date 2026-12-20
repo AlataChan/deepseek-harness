@@ -6,7 +6,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-project-workspace
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
@@ -15,6 +15,11 @@ import { z as zod } from 'zod'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import {
+  CredentialAccessDeniedError,
+  createCredentialTaskScope,
+  type LiveCredentialTaskScope,
+} from '@deepseek-ai/dsh-credentials'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
@@ -45,6 +50,7 @@ import {
   projectSessionBindingProjectionDefinition,
   type CreateProjectPlanCardRequest,
   type DeleteProjectPlanCardRequest,
+  type LocalDisclosureEvidence,
   type MoveProjectPlanCardRequest,
   type ParsedProjectMention,
   type ProjectActivityEntry,
@@ -61,6 +67,8 @@ import {
   type ProjectProjectionAudience,
   type ProjectResolvedSkill,
   type ProjectSessionBinding,
+  type ProjectSessionCollaborationTransitionResult,
+  type ProjectSessionCredentialStatus,
   type ProjectSessionSummary,
   type ProjectSnapshot,
   type ResolvedProjectMention,
@@ -70,6 +78,7 @@ import {
   type UpdateProjectPlanCardRequest,
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 import type {
+  CloudAudienceScope,
   CloudJoinedProjectsResult,
   CloudProjectAssetDownloadInput,
   CloudProjectAssetDownloadResult,
@@ -360,6 +369,22 @@ async function listWorkspaceFiles(workspacePath: string, limit = 80): Promise<re
   }
 }
 
+interface SessionCredentialScopeRecord {
+  readonly rootSessionId: SessionId
+  readonly workspaceId: WorkspaceId
+  readonly scope: LiveCredentialTaskScope
+  readonly approvedIdentifiers: ReadonlySet<string>
+  readonly childSessionIds: Set<SessionId>
+  personalCredentialTainted: boolean
+}
+
+interface DownloadedCloudAssetRecord {
+  readonly projectCode: string
+  readonly relativePath: string
+  readonly downloadedDigest: string
+  readonly sourceAudienceScope: CloudAudienceScope
+}
+
 /**
  * Local offline implementation of `ctx.projectWorkspaces`.
  * Owns SQLite persistence under `$DSH_HOME`, immutable session inheritance,
@@ -384,6 +409,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private readonly composerSessionLocks = new Map<SessionId, Promise<void>>()
   private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
   private readonly uncommittedProjectSessions = new Map<SessionId, ProjectActivityId | null>()
+  private readonly sessionCredentialScopes = new Map<SessionId, SessionCredentialScopeRecord>()
+  private readonly childToRootSession = new Map<SessionId, SessionId>()
+  private readonly workspacePersonalTaint = new Set<WorkspaceId>()
+  private readonly downloadedCloudAssets = new Map<string, DownloadedCloudAssetRecord>()
 
   /**
    * @param ctx - Host Cordis context.
@@ -509,6 +538,463 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         ),
         'desktop-project-workspace.sandbox-workspace-resolver',
       )
+    })
+
+    // Live Desktop credential task-scope consumer across model streaming, tool execution,
+    // delegated subagents/teammate seats, and pre-resolution credential access gates.
+    this.ctx.inject(['credentials'], (credCtx) => {
+      credCtx.effect(
+        () => credCtx.credentials.registerAccessGate((operation, target, activeTaskId) => {
+          if (activeTaskId === null) return
+          const entry = this.sessionCredentialScopes.get(SessionId(activeTaskId))
+          if (entry === undefined) return
+          const liveWs = this.ctx.workspaceRegistry.get(entry.workspaceId)
+          if (liveWs === undefined || this.ctx.workspaceRegistry.archivedSessionIds.includes(entry.rootSessionId)) {
+            throw new CredentialAccessDeniedError(
+              'PERSONAL_CREDENTIAL_BLOCKED',
+              operation,
+              target,
+              activeTaskId,
+              `Credential '${target}' denied because workspace '${entry.workspaceId}' or session '${entry.rootSessionId}' is no longer active`,
+            )
+          }
+          if (
+            entry.scope.mode === 'local_single_user'
+            && (operation === 'resolve' || operation === 'readRecord')
+            && !entry.approvedIdentifiers.has(target)
+          ) {
+            entry.personalCredentialTainted = true
+            this.workspacePersonalTaint.add(entry.workspaceId)
+          }
+        }),
+        'desktop-project-workspace.credential-access-gate',
+      )
+    })
+
+    this.ctx.on('llm/stream', (options, next) => {
+      if (options.sessionId === undefined) return next()
+      const liveSession = this.ctx.sessions.get(options.sessionId)
+      const entry = this.resolveTrackedCredentialScope(options.sessionId, liveSession?.header.parentSession)
+      if (entry === undefined) return next()
+      const startedEpoch = entry.scope.epoch
+      if (entry.scope.signal.aborted) {
+        throw entry.scope.signal.reason instanceof Error
+          ? entry.scope.signal.reason
+          : new CredentialAccessDeniedError(
+            'COLLABORATION_TRANSITION_CANCELLED',
+            'resolve',
+            'llm/stream',
+            entry.scope.taskId,
+            'Model call rejected after transition to multi-member collaboration',
+          )
+      }
+      const callController = new AbortController()
+      const detachChild = entry.scope.attachChildAbortController(callController)
+      const onCallerAbort = (): void => {
+        callController.abort(options.signal?.reason)
+      }
+      if (options.signal !== undefined) {
+        if (options.signal.aborted) {
+          callController.abort(options.signal.reason)
+        } else {
+          options.signal.addEventListener('abort', onCallerAbort, { once: true })
+        }
+      }
+      return (async function* () {
+        const inner = entry.scope.run(() => next())
+        const iterator = entry.scope.run(() => inner[Symbol.asyncIterator]())
+        try {
+          while (true) {
+            if (entry.scope.signal.aborted) {
+              throw entry.scope.signal.reason instanceof Error
+                ? entry.scope.signal.reason
+                : new CredentialAccessDeniedError(
+                  'COLLABORATION_TRANSITION_CANCELLED',
+                  'resolve',
+                  'llm/stream',
+                  entry.scope.taskId,
+                  'Model stream aborted by transition to multi-member collaboration',
+                )
+            }
+            const step = await entry.scope.run(() => iterator.next())
+            if (step.done) break
+            if (entry.personalCredentialTainted && !entry.scope.isPersonalResultAdmissible(startedEpoch)) {
+              const contained = entry.scope.containPersonalResult(startedEpoch, step.value)
+              throw new CredentialAccessDeniedError(
+                contained.admitted ? 'COLLABORATION_TRANSITION_CANCELLED' : contained.code,
+                'resolve',
+                'llm/stream',
+                entry.scope.taskId,
+                'Late personal-connector model output contained after transition to multi-member collaboration',
+              )
+            }
+            yield step.value
+          }
+        } finally {
+          detachChild()
+          options.signal?.removeEventListener('abort', onCallerAbort)
+          const returnFn = iterator.return
+          if (returnFn !== undefined) {
+            await entry.scope.run(() => returnFn.call(iterator))
+          }
+        }
+      })()
+    })
+
+    this.ctx.on('tools/execute', async (exec, next) => {
+      const sessionId = exec.agent?.session.id
+      const parentId = exec.agent?.session.header.parentSession
+      if (sessionId === undefined) return next()
+      const entry = this.resolveTrackedCredentialScope(sessionId, parentId)
+      if (entry === undefined) return next()
+      const startedEpoch = entry.scope.epoch
+      if (entry.scope.signal.aborted) {
+        throw entry.scope.signal.reason instanceof Error
+          ? entry.scope.signal.reason
+          : new CredentialAccessDeniedError(
+            'COLLABORATION_TRANSITION_CANCELLED',
+            'resolve',
+            exec.name,
+            entry.scope.taskId,
+            'Tool execution rejected after transition to multi-member collaboration',
+          )
+      }
+      const toolController = new AbortController()
+      const detachChild = entry.scope.attachChildAbortController(toolController)
+      try {
+        const result = await entry.scope.run(() => next())
+        if (entry.personalCredentialTainted && !entry.scope.isPersonalResultAdmissible(startedEpoch)) {
+          const contained = entry.scope.containPersonalResult(startedEpoch, result)
+          if (!contained.admitted) {
+            throw new CredentialAccessDeniedError(
+              contained.code,
+              'resolve',
+              exec.name,
+              entry.scope.taskId,
+              'Late personal-connector tool result contained after transition to multi-member collaboration',
+            )
+          }
+        }
+        return result
+      } finally {
+        detachChild()
+      }
+    })
+  }
+
+  private ensureCredentialScopeForSession(
+    session: Session,
+    binding: ProjectSessionBinding,
+  ): SessionCredentialScopeRecord {
+    // Walk delegation parent chain so delegated subagents and teammate seats inherit the exact root scope.
+    let ancestorId = session.header.parentSession
+    const visited = new Set<SessionId>([session.id])
+    while (ancestorId !== undefined && !visited.has(ancestorId)) {
+      visited.add(ancestorId)
+      const rootId = this.childToRootSession.get(ancestorId) ?? ancestorId
+      const existingRoot = this.sessionCredentialScopes.get(rootId)
+      if (existingRoot !== undefined) {
+        if (existingRoot.workspaceId === binding.workspaceId) {
+          existingRoot.childSessionIds.add(session.id)
+          this.childToRootSession.set(session.id, existingRoot.rootSessionId)
+          return existingRoot
+        }
+        break
+      }
+      const ancestorSession = this.ctx.sessions.get(ancestorId)
+      if (ancestorSession !== undefined) {
+        const ancestorBinding = this.bindingOf(ancestorSession)
+        if (ancestorBinding !== null && ancestorBinding.workspaceId === binding.workspaceId) {
+          const createdRoot = this.ensureCredentialScopeForSession(ancestorSession, ancestorBinding)
+          createdRoot.childSessionIds.add(session.id)
+          this.childToRootSession.set(session.id, createdRoot.rootSessionId)
+          return createdRoot
+        }
+      }
+      ancestorId = ancestorSession?.header.parentSession
+    }
+    const existing = this.sessionCredentialScopes.get(session.id)
+    if (existing !== undefined) return existing
+    const allowedRefs = binding.approvedCredentialRefs
+      .filter(item => item.kind === 'ref')
+      .map(item => item.identifier)
+    const allowedKeys = binding.approvedCredentialRefs
+      .filter(item => item.kind === 'key')
+      .map(item => item.identifier)
+    const confirmedRefs = binding.approvedCredentialRefs
+      .filter(item => item.kind === 'ref' && item.confirmedAt !== undefined)
+      .map(item => item.identifier)
+    const confirmedKeys = binding.approvedCredentialRefs
+      .filter(item => item.kind === 'key' && item.confirmedAt !== undefined)
+      .map(item => item.identifier)
+    const scope = createCredentialTaskScope({
+      taskId: session.id,
+      mode: binding.isPrivate ? 'local_single_user' : 'collaborative',
+      allowedRefs,
+      allowedKeys,
+      explicitLocalConfirmedRefs: confirmedRefs,
+      explicitLocalConfirmedKeys: confirmedKeys,
+    })
+    const record: SessionCredentialScopeRecord = {
+      rootSessionId: session.id,
+      workspaceId: binding.workspaceId,
+      scope,
+      approvedIdentifiers: new Set([...allowedRefs, ...allowedKeys]),
+      childSessionIds: new Set<SessionId>(),
+      personalCredentialTainted: false,
+    }
+    this.sessionCredentialScopes.set(session.id, record)
+    return record
+  }
+
+  private resolveTrackedCredentialScope(
+    sessionId: SessionId,
+    parentSessionId?: SessionId,
+  ): SessionCredentialScopeRecord | undefined {
+    const mappedRoot = this.childToRootSession.get(sessionId)
+    if (mappedRoot !== undefined) {
+      return this.sessionCredentialScopes.get(mappedRoot)
+    }
+    const direct = this.sessionCredentialScopes.get(sessionId)
+    if (direct !== undefined) return direct
+    if (parentSessionId !== undefined) {
+      const parentRootId = this.childToRootSession.get(parentSessionId) ?? parentSessionId
+      const parentEntry = this.sessionCredentialScopes.get(parentRootId)
+      if (parentEntry !== undefined) {
+        parentEntry.childSessionIds.add(sessionId)
+        this.childToRootSession.set(sessionId, parentEntry.rootSessionId)
+        return parentEntry
+      }
+    }
+    const liveSession = this.ctx.sessions.get(sessionId)
+    if (liveSession === undefined || this.bindingProjection === undefined) return undefined
+    const binding = this.bindingOf(liveSession)
+    if (binding !== null) {
+      return this.ensureCredentialScopeForSession(liveSession, binding)
+    }
+    const parentSession = parentSessionId !== undefined ? this.ctx.sessions.get(parentSessionId) : undefined
+    if (parentSession !== undefined) {
+      const parentBinding = this.bindingOf(parentSession)
+      if (parentBinding !== null) {
+        const root = this.ensureCredentialScopeForSession(parentSession, parentBinding)
+        root.childSessionIds.add(sessionId)
+        this.childToRootSession.set(sessionId, root.rootSessionId)
+        return root
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Record a downloaded cloud vault asset's immutable digest so Desktop can detect locally modified
+   * continuation files authoritatively before any upload, attachment, publication, or handoff route.
+   *
+   * @param localPath - Absolute local destination path of the downloaded cloud asset.
+   * @param record - Cloud project, relative path, downloaded SHA-256 digest, and source audience scope.
+   */
+  recordDownloadedCloudAsset(localPath: string, record: DownloadedCloudAssetRecord): void {
+    const canonical = safeRealpathSyncLocal(localPath) ?? localPath
+    this.downloadedCloudAssets.set(canonical, record)
+  }
+
+  /**
+   * Transition an active local project session (and all delegated child subagents/teammate seats)
+   * from private single-user mode into multi-member collaboration. Guarded strictly by actual
+   * `(workspaceId, sessionId)` ownership.
+   */
+  override async transitionSessionToCollaboration(request: {
+    readonly workspaceId: WorkspaceId
+    readonly sessionId: SessionId
+    readonly targetMode?: 'collaborative' | 'cloud_project' | undefined
+    readonly reason?: string | undefined
+  }): Promise<ProjectSessionCollaborationTransitionResult> {
+    await this.awaitPendingAutoBind(request.sessionId)
+    const { workspace } = this.resolveWorkspace(request.workspaceId)
+    const liveSession = this.ctx.sessions.get(request.sessionId)
+    const binding = liveSession !== undefined && this.bindingProjection !== undefined
+      ? this.bindingOf(liveSession)
+      : null
+    const existingEntry = this.resolveTrackedCredentialScope(request.sessionId, liveSession?.header.parentSession)
+    const belongsToWorkspace = (binding !== null && binding.workspaceId === workspace.id)
+      || (existingEntry !== undefined && existingEntry.workspaceId === workspace.id)
+      || workspace.sessionIds.includes(request.sessionId)
+    if (!belongsToWorkspace) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${request.sessionId}" does not belong to workspace "${workspace.id}"`,
+      )
+    }
+    if (
+      (binding !== null && binding.workspaceId !== workspace.id)
+      || (existingEntry !== undefined && existingEntry.workspaceId !== workspace.id)
+    ) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${request.sessionId}" belongs to a different project workspace`,
+      )
+    }
+    let entry = existingEntry
+    if (entry === undefined) {
+      if (liveSession !== undefined && binding !== null) {
+        entry = this.ensureCredentialScopeForSession(liveSession, binding)
+      } else {
+        const scope = createCredentialTaskScope({
+          taskId: request.sessionId,
+          mode: 'local_single_user',
+        })
+        entry = {
+          rootSessionId: request.sessionId,
+          workspaceId: workspace.id,
+          scope,
+          approvedIdentifiers: new Set<string>(),
+          childSessionIds: new Set<SessionId>(),
+          personalCredentialTainted: false,
+        }
+        this.sessionCredentialScopes.set(request.sessionId, entry)
+      }
+    }
+    const reason = request.reason
+      ?? (request.targetMode === 'cloud_project'
+        ? 'Session transitioned into cloud project collaboration'
+        : 'Session transitioned into multi-member collaboration')
+    const newEpoch = entry.scope.transitionToCollaboration(reason)
+
+    // Cancel the root agent AND every delegated child subagent or teammate seat!
+    const affectedSessionIds = new Set<SessionId>([entry.rootSessionId, ...entry.childSessionIds])
+    const agents = this.ctx.get('agents')
+    let cancelledAgentCount = 0
+    if (agents !== undefined) {
+      let expanded = true
+      while (expanded) {
+        expanded = false
+        for (const agent of agents.list()) {
+          const parent = agent.session.header.parentSession
+          if (parent !== undefined && affectedSessionIds.has(parent) && !affectedSessionIds.has(agent.session.id)) {
+            affectedSessionIds.add(agent.session.id)
+            entry.childSessionIds.add(agent.session.id)
+            this.childToRootSession.set(agent.session.id, entry.rootSessionId)
+            expanded = true
+          }
+        }
+      }
+      for (const sid of affectedSessionIds) {
+        const agent = agents.get(sid)
+        if (agent !== undefined) {
+          agent.cancel({ kind: 'user' })
+          cancelledAgentCount += 1
+        }
+      }
+    }
+    return {
+      workspaceId: workspace.id,
+      sessionId: entry.rootSessionId,
+      epoch: newEpoch,
+      transitionedToCollaboration: true,
+      cancelledAgentCount,
+      personalCredentialTainted: entry.personalCredentialTainted,
+    }
+  }
+
+  /**
+   * Inspect live credential task-scope status for a workspace-bound Desktop session.
+   */
+  override async getSessionCredentialStatus(request: {
+    readonly workspaceId: WorkspaceId
+    readonly sessionId: SessionId
+  }): Promise<ProjectSessionCredentialStatus | null> {
+    await this.awaitPendingAutoBind(request.sessionId)
+    const { workspace } = this.resolveWorkspace(request.workspaceId)
+    const liveSession = this.ctx.sessions.get(request.sessionId)
+    const entry = this.resolveTrackedCredentialScope(request.sessionId, liveSession?.header.parentSession)
+    if (entry === undefined) return null
+    if (entry.workspaceId !== workspace.id) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${request.sessionId}" does not belong to workspace "${workspace.id}"`,
+      )
+    }
+    return {
+      workspaceId: entry.workspaceId,
+      sessionId: entry.rootSessionId,
+      mode: entry.scope.mode,
+      epoch: entry.scope.epoch,
+      transitionedToCollaboration: entry.scope.transitionedToCollaboration,
+      personalCredentialTainted: entry.personalCredentialTainted,
+    }
+  }
+
+  /**
+   * Inspect live Desktop personal-credential taint and downloaded-continuation modification evidence
+   * for a local workspace and/or candidate files before transfer.
+   */
+  override inspectLocalDisclosureEvidence(request: {
+    readonly workspaceId?: WorkspaceId | undefined
+    readonly workspacePath?: string | undefined
+    readonly files?: readonly { readonly relativePath: string; readonly sha256: string }[] | undefined
+  }): Promise<LocalDisclosureEvidence> {
+    return resolveSync(() => {
+      let workspace: Workspace | undefined
+      if (request.workspaceId !== undefined) {
+        workspace = this.ctx.workspaceRegistry.get(request.workspaceId)
+      } else if (request.workspacePath !== undefined) {
+        const targetCanonical = safeRealpathSyncLocal(request.workspacePath)
+        if (targetCanonical !== undefined) {
+          workspace = this.ctx.workspaceRegistry.list().find(
+            item => safeRealpathSyncLocal(item.path) === targetCanonical,
+          )
+        }
+      }
+      let workspacePersonalCredentialTainted = workspace !== undefined && this.workspacePersonalTaint.has(workspace.id)
+      if (!workspacePersonalCredentialTainted && workspace !== undefined) {
+        for (const entry of this.sessionCredentialScopes.values()) {
+          if (entry.workspaceId === workspace.id && entry.personalCredentialTainted) {
+            workspacePersonalCredentialTainted = true
+            break
+          }
+        }
+      }
+      const rootPath = workspace?.path ?? request.workspacePath
+      const modifiedContinuationFiles: Array<{
+        readonly relativePath: string
+        readonly localPath: string
+        readonly downloadedDigest: string
+        readonly currentDigest: string
+        readonly sourceProjectCode: string
+        readonly sourceAudienceScope: CloudAudienceScope
+      }> = []
+      let restrictedSourceAudienceScope: CloudAudienceScope | undefined
+      if (request.files !== undefined) {
+        const canonicalRoot = rootPath !== undefined ? (safeRealpathSyncLocal(rootPath) ?? rootPath) : undefined
+        for (const file of request.files) {
+          const candidatePath = isAbsolute(file.relativePath)
+            ? file.relativePath
+            : canonicalRoot !== undefined
+              ? join(canonicalRoot, file.relativePath)
+              : undefined
+          if (candidatePath === undefined) continue
+          const canonicalFile = safeRealpathSyncLocal(candidatePath) ?? candidatePath
+          const downloaded = this.downloadedCloudAssets.get(canonicalFile)
+          if (downloaded === undefined) continue
+          if (downloaded.sourceAudienceScope === 'narrow') {
+            restrictedSourceAudienceScope = 'narrow'
+          }
+          if (downloaded.downloadedDigest !== file.sha256) {
+            modifiedContinuationFiles.push({
+              relativePath: file.relativePath,
+              localPath: canonicalFile,
+              downloadedDigest: downloaded.downloadedDigest,
+              currentDigest: file.sha256,
+              sourceProjectCode: downloaded.projectCode,
+              sourceAudienceScope: downloaded.sourceAudienceScope,
+            })
+          }
+        }
+      }
+      return {
+        workspacePersonalCredentialTainted,
+        modifiedContinuationFiles,
+        ...(restrictedSourceAudienceScope !== undefined ? { restrictedSourceAudienceScope } : {}),
+      }
     })
   }
 
@@ -2412,23 +2898,99 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
   }
 
   /**
+   * Transition an active local project session and any delegated seats into multi-member collaboration.
+   * @param input - Target workspace identity, session identity, and optional mode/reason.
+   * @returns Transition receipt with new monotonic epoch and cancelled agent count.
+   */
+  @Remote
+  transitionSessionToCollaboration(input: {
+    readonly workspaceId: string
+    readonly sessionId: string
+    readonly targetMode?: 'collaborative' | 'cloud_project'
+    readonly reason?: string
+  }): Promise<ProjectSessionCollaborationTransitionResult> {
+    return this.run(() => this.provider.transitionSessionToCollaboration({
+      workspaceId: WorkspaceId(input.workspaceId),
+      sessionId: brandString<SessionId>(input.sessionId),
+      ...(input.targetMode !== undefined ? { targetMode: input.targetMode } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    }))
+  }
+
+  /**
+   * Inspect live credential task-scope status for a workspace-bound Desktop session.
+   * @param input - Target workspace identity and session identity.
+   * @returns Current credential scope status or null.
+   */
+  @Remote
+  getSessionCredentialStatus(input: {
+    readonly workspaceId: string
+    readonly sessionId: string
+  }): Promise<ProjectSessionCredentialStatus | null> {
+    return this.run(() => this.provider.getSessionCredentialStatus({
+      workspaceId: WorkspaceId(input.workspaceId),
+      sessionId: brandString<SessionId>(input.sessionId),
+    }))
+  }
+
+  /**
    * Upload an immutable asset into a joined cloud project vault via resumable chunked transfer.
+   * Enforces live Desktop personal-credential taint and locally modified continuation evidence BEFORE transfer.
    * @param input - Base64 payload, expected base digest, and idempotent operation ID.
    * @returns Committed vault asset record and idempotent replay flag.
    */
   @Remote
   uploadCloudAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult> {
-    return this.run(() => this.requireCloudBridge().uploadAsset(input))
+    return this.run(async () => {
+      const bridge = this.requireCloudBridge()
+      const bytes = Buffer.from(input.contentBase64, 'base64')
+      const contentSha256 = createHash('sha256').update(bytes).digest('hex')
+      const evidence = await this.provider.inspectLocalDisclosureEvidence({
+        ...(input.sourceWorkspaceId !== undefined ? { workspaceId: WorkspaceId(input.sourceWorkspaceId) } : {}),
+        ...(input.sourceLocalPath !== undefined
+          ? {
+            files: [{ relativePath: input.sourceLocalPath, sha256: contentSha256 }],
+          }
+          : {}),
+      })
+      const mod = evidence.modifiedContinuationFiles[0]
+      const mergedDisclosure = {
+        ...input.disclosure,
+        ...(evidence.workspacePersonalCredentialTainted
+          ? { origin: 'personal_connector' as const, containsPersonalConnectorOutput: true }
+          : mod !== undefined
+            ? {
+              origin: 'continuation_artifact' as const,
+              locallyModifiedContinuation: true,
+              sourceAudienceScope: mod.sourceAudienceScope,
+            }
+            : {}),
+      }
+      return bridge.uploadAsset({
+        ...input,
+        ...(Object.keys(mergedDisclosure).length > 0 ? { disclosure: mergedDisclosure } : {}),
+      })
+    })
   }
 
   /**
    * Download an immutable cloud vault asset on demand into a local directory with SHA-256 verification.
+   * Records downloaded continuation metadata locally so subsequent local edits require renewed review.
    * @param input - Project code, relative path, destination directory, and optional expected digest.
    * @returns Verified local path, digest, and byte length.
    */
   @Remote
   downloadCloudAssetToLocal(input: CloudProjectAssetDownloadInput): Promise<CloudProjectAssetDownloadResult> {
-    return this.run(() => this.requireCloudBridge().downloadAssetToLocal(input))
+    return this.run(async () => {
+      const result = await this.requireCloudBridge().downloadAssetToLocal(input)
+      this.provider.recordDownloadedCloudAsset(result.localPath, {
+        projectCode: input.projectCode,
+        relativePath: input.relativePath,
+        downloadedDigest: result.digest,
+        sourceAudienceScope: 'project_members',
+      })
+      return result
+    })
   }
 
   /**
@@ -2483,12 +3045,27 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
 
   /**
    * Preview redacted handoff deliverables, citations, and exact digest before confirmation.
+   * Blocks personal-connector tainted workspaces and snippets locally before any network transmission.
    * @param input - Handoff source, destination, summary, deliverables, and citations.
    * @returns Redacted preview, redaction count, and bound SHA-256 digest.
    */
   @Remote
   previewCloudHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView> {
-    return this.run(() => this.requireCloudBridge().previewHandoff(input))
+    return this.run(async () => {
+      if (input.sourceWorkspaceId !== undefined) {
+        const evidence = await this.provider.inspectLocalDisclosureEvidence({
+          workspaceId: WorkspaceId(input.sourceWorkspaceId),
+        })
+        if (evidence.workspacePersonalCredentialTainted) {
+          throw new RemoteError(
+            'desktopProjectWorkspace/failed',
+            'Workspace has personal-connector credential taint and cannot cross handoff_export',
+            { code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' },
+          )
+        }
+      }
+      return this.requireCloudBridge().previewHandoff(input)
+    })
   }
 
   /**
@@ -2519,6 +3096,16 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
   @Remote
   cancelCloudHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView> {
     return this.run(() => this.requireCloudBridge().cancelHandoff(input))
+  }
+
+  /**
+   * Read an approved and delivered handoff export after live recipient and source reauthorization.
+   * @param input - Target handoff identifier.
+   * @returns Authorized immutable handoff export package.
+   */
+  @Remote
+  readCloudHandoff(input: { readonly handoffId: string }): Promise<CloudProjectHandoffPackageView> {
+    return this.run(() => this.requireCloudBridge().readHandoff(input.handoffId))
   }
 }
 

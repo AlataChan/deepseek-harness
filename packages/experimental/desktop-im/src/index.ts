@@ -396,6 +396,13 @@ export default class DesktopIm extends TypertRemoteService {
         const snapshot = await ctx.sessionPersistence.stat(sid)
         return snapshot !== undefined
       },
+      inspectLocalDisclosureEvidence: async (request) => {
+        const pw = this.ctx.get('projectWorkspaces')
+        if (pw === undefined) {
+          return { workspacePersonalCredentialTainted: false, modifiedContinuationFiles: [] }
+        }
+        return pw.inspectLocalDisclosureEvidence(request)
+      },
     })
     this.cloudPublishStore = cloudPublishStore
     const resolveChannelSecret = async (selected: ImChannel, secretRef: string | null): Promise<string | undefined> => {

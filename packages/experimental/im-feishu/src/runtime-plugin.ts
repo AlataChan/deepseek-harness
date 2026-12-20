@@ -1873,6 +1873,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
         assignmentReconciler: assignment => service.reconcileProjectAssignmentExecution(assignment),
         assignmentCanceller: (assignment) => { service.cancelProjectAssignmentExecution(assignment) },
+        handoffReviewInbox: projectPublication,
         ...(adminConfig.projectWorkspace?.limits !== undefined ? { limits: adminConfig.projectWorkspace.limits } : {}),
         ...(resolvedKbWorkerConfig !== undefined ? { kbWorker: resolvedKbWorkerConfig } : {}),
       })
@@ -3259,6 +3260,8 @@ function registerPhaseBResidentTools(
         originAudience: pinned.audience,
         boundGroupChatId: pinned.boundGroupChatId,
         sourceRefs: combinedSourceRefs,
+        hasPrivateAttachments: taskRecord?.hasPrivateAttachments ?? false,
+        sourceAudienceScope: pinned.audienceScope,
       })
       return JSON.stringify({
         artifactId: sealed.artifactId,

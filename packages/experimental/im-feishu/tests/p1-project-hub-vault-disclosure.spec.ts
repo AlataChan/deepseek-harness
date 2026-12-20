@@ -33,7 +33,9 @@ import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import {
+  CloudArtifactStore,
   CloudDeploymentStore,
+  CloudProjectPublicationService,
   CloudProjectWorkspaceService,
   PROJECT_ASSET_PULL_TOOL,
   PROJECT_ASSET_PUSH_TOOL,
@@ -47,7 +49,9 @@ import {
   ResidentAdminTlsServer,
   V6_CLOUD_RELEASE_MANIFEST_VERSIONS,
   assertConfinedProjectPath,
+  cloudArtifactsDomainSpec,
   cloudDeploymentDomainSpec,
+  cloudProjectPublicationsDomainSpec,
   cloudProjectWorkspaceDomainSpec,
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
@@ -752,6 +756,17 @@ describe('P1 Commit 2 · Unified disclosure policy, digest-bound handoff exports
       permittedCitations: [],
     })).rejects.toMatchObject({ statusCode: 403, code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
 
+    // Personal-connector snippets MUST be blocked locally BEFORE transmission to Linux!
+    await expect(fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Summary with raw personal mail snippet',
+      selectedDeliverables: [],
+      permittedCitations: [],
+      rawPersonalConnectorSnippets: ['Raw personal mail snippet must never reach Linux'],
+    })).rejects.toMatchObject({ statusCode: 403, code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
+
     const preview = await fx.client.previewProjectHandoff(bob.deviceToken, {
       sourceProjectCode: 'proj-alpha',
       destinationProjectCode: 'proj-beta',
@@ -771,7 +786,6 @@ describe('P1 Commit 2 · Unified disclosure policy, digest-bound handoff exports
         sourceDigest: modSha,
         excerpt: 'Verified excerpt from /Users/bob/secret.txt with Bearer eyJhbGciOiJIUzI1NiJ9abcdef',
       }],
-      rawPersonalConnectorSnippets: ['Raw personal mail snippet stripped'],
     })
     expect(preview.approvedSummary).not.toContain('sk-secret123456789012')
     expect(preview.approvedSummary).not.toContain('/Users/bob/private/notes.md')
@@ -779,7 +793,7 @@ describe('P1 Commit 2 · Unified disclosure policy, digest-bound handoff exports
     expect(preview.approvedSummary).toContain('[REDACTED_LOCAL_PATH]')
     expect(preview.redactionPreview.strippedCredentialMatches).toBeGreaterThanOrEqual(2)
     expect(preview.redactionPreview.strippedPrivateLocalPaths).toBeGreaterThanOrEqual(2)
-    expect(preview.redactionPreview.strippedPersonalConnectorItems).toBe(1)
+    expect(preview.redactionPreview.strippedPersonalConnectorItems).toBe(0)
 
     // Changed digest or changed destination MUST fail closed on submit!
     await expect(fx.client.submitProjectHandoff(bob.deviceToken, {
@@ -1171,7 +1185,7 @@ else:
     })).rejects.toMatchObject({ statusCode: 403, code: 'KB_SOURCE_REMOVED_DENIED' })
   })
 
-  it('strips declared personal-connector snippets across summary/citations and binds handoff source-removal to exact path identity even with duplicate bytes', async () => {
+  it('blocks personal-connector snippets locally before Linux transmission and binds handoff source-removal to exact path identity even with duplicate bytes', async () => {
     const fx = await createHubHarness()
     const alice = await fx.enrollFirstAdmin()
     const adminSession = alice.adminSession.sessionToken
@@ -1206,7 +1220,9 @@ else:
     }
 
     const marker = 'Personal connector secret 82069'
-    const firstPrev = await fx.client.previewProjectHandoff(bob.deviceToken, {
+    const auditBeforeBlocked = await fx.client.listProjectHandoffAudit(carol.deviceToken, 'proj-alpha')
+    // Client MUST reject personal-connector snippets locally BEFORE transmitting anything to Linux!
+    await expect(fx.client.previewProjectHandoff(bob.deviceToken, {
       sourceProjectCode: 'proj-alpha',
       destinationProjectCode: 'proj-beta',
       destinationAudienceScope: 'project_members',
@@ -1214,8 +1230,30 @@ else:
       rawPersonalConnectorSnippets: [marker],
       selectedDeliverables: [],
       permittedCitations: [{ sourcePath: 'notes/approved.md', sourceDigest: dupDigest, excerpt: `Excerpt ${marker}` }],
+    })).rejects.toMatchObject({ statusCode: 403, code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
+    // Zero audit entries or handoffs were created on Linux because nothing was transmitted!
+    expect(await fx.client.listProjectHandoffAudit(carol.deviceToken, 'proj-alpha')).toHaveLength(auditBeforeBlocked.length)
+
+    // Defense-in-depth: even direct server-side previewHandoffExport rejects rawPersonalConnectorSnippets!
+    const bobAuth = fx.store.authenticateDeviceToken(bob.deviceToken)
+    await expect(fx.projectWorkspace.previewHandoffExport(bobAuth, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: `Direct call ${marker}`,
+      rawPersonalConnectorSnippets: [marker],
+      selectedDeliverables: [],
+      permittedCitations: [{ sourcePath: 'notes/approved.md', sourceDigest: dupDigest, excerpt: 'Clean excerpt' }],
+    })).rejects.toMatchObject({ statusCode: 403, code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
+
+    const firstPrev = await fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Public summary without personal connector text.',
+      selectedDeliverables: [],
+      permittedCitations: [{ sourcePath: 'notes/approved.md', sourceDigest: dupDigest, excerpt: 'Approved excerpt' }],
     })
-    expect(firstPrev.redactionPreview.strippedPersonalConnectorItems).toBe(1)
     expect(JSON.stringify(firstPrev)).not.toContain(marker)
 
     const secondPrev = await fx.client.previewProjectHandoff(bob.deviceToken, {
@@ -1277,5 +1315,280 @@ else:
       selectedDeliverables: [],
       permittedCitations: [{ sourcePath: 'notes/approved.md', sourceDigest: dupDigest, excerpt: 'Stale' }],
     })).rejects.toMatchObject({ statusCode: 403, code: 'SOURCE_UNAVAILABLE' })
+  })
+
+  it('enforces live disclosure policy across all 5 server routes and links handoff review into the single CloudProjectPublicationService inbox', async () => {
+    const fx = await createHubHarness()
+    const alice = await fx.enrollFirstAdmin()
+    const adminSession = alice.adminSession.sessionToken
+    const bob = await fx.enrollMember(adminSession, 'bob', 'Bob Author', ['proj-alpha'])
+    const carol = await fx.enrollMember(adminSession, 'carol', 'Carol Manager', ['proj-alpha', 'proj-beta'])
+    const dave = await fx.enrollMember(adminSession, 'dave', 'Dave Recipient', ['proj-beta'])
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-alpha', memberId: 'carol', status: 'active' })
+
+    // Wire real CloudArtifactStore + CloudProjectPublicationService as the single review inbox!
+    const ctx2 = new Context()
+    await ctx2.plugin(Storage)
+    const sqlite2 = new SqliteStorageBackend({ path: join(fx.root, 'pub-inbox.sqlite'), journalMode: 'wal' })
+    const unreg2 = ctx2.storage.backend.register('sqlite:pub-inbox', sqlite2)
+    const fac2 = new DomainFacility(ctx2, { backend: 'sqlite:pub-inbox', routes: {} })
+    const artifactStore = new CloudArtifactStore(await fac2.open(cloudArtifactsDomainSpec), join(fx.root, 'artifacts'))
+    const pubService = new CloudProjectPublicationService(
+      await fac2.open(cloudProjectPublicationsDomainSpec),
+      fx.store,
+      artifactStore,
+    )
+    cleanups.push(async () => {
+      await fac2.closeAll().catch(() => undefined)
+      await sqlite2.close().catch(() => undefined)
+      unreg2()
+      await ctx2.fiber.dispose().catch(() => undefined)
+    })
+    fx.projectWorkspace.setHandoffReviewInbox(pubService)
+
+    // Route 1 (`project_asset_push`) + server-enforced source audience ceiling:
+    // Upload a narrow-scoped vault asset, then verify caller CANNOT widen it to project_members via push or handoff!
+    const narrowBytes = Buffer.from('# Restricted Narrow Report\n', 'utf8')
+    const narrowSha = sha256Hex(narrowBytes)
+    const upNarrow = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'docs/narrow.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: narrowBytes.length,
+      expectedSha256: narrowSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'narrow',
+      disclosure: { origin: 'local_authored', sourceAudienceScope: 'narrow' },
+    })
+    await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upNarrow.uploadId,
+      offset: 0,
+      dataBase64: narrowBytes.toString('base64'),
+    })
+    await fx.client.commitProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upNarrow.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'op-narrow-1',
+    })
+
+    // Attempting to push derived content citing narrowSha into project_members WITHOUT explicit release fails closed
+    // even if the caller falsely claims sourceAudienceScope: 'project_members'!
+    const derivedBytes = Buffer.from('# Derived from Narrow\n', 'utf8')
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'docs/derived.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: derivedBytes.length,
+      expectedSha256: sha256Hex(derivedBytes),
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'derived_mixed',
+        sourceAudienceScope: 'project_members',
+        sourceDigests: [narrowSha],
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Route 2 (`handoff_export`): handing off narrow.md to project_members WITHOUT explicit release is blocked!
+    await expect(fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Trying to widen narrow source',
+      selectedDeliverables: [],
+      permittedCitations: [{ sourcePath: 'docs/narrow.md', sourceDigest: narrowSha, excerpt: 'Narrow excerpt' }],
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Single review inbox proof: upload an eligible project_members asset and hand it off!
+    const sharedBytes = Buffer.from('# Shared Quarterly Brief\n', 'utf8')
+    const sharedSha = sha256Hex(sharedBytes)
+    const upShared = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'docs/shared.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: sharedBytes.length,
+      expectedSha256: sharedSha,
+      expectedBaseDigest: null,
+    })
+    await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upShared.uploadId,
+      offset: 0,
+      dataBase64: sharedBytes.toString('base64'),
+    })
+    await fx.client.commitProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upShared.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'op-shared-1',
+    })
+    const prev = await fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Shared brief for proj-beta',
+      selectedDeliverables: [{
+        relativePath: 'docs/shared.md',
+        sha256: sharedSha,
+        byteLength: sharedBytes.length,
+        mediaType: 'text/markdown',
+        origin: 'project_vault',
+        containsPersonalConnectorOutput: false,
+        locallyModifiedContinuation: false,
+      }],
+      permittedCitations: [{ sourcePath: 'docs/shared.md', sourceDigest: sharedSha, excerpt: 'Quarterly brief' }],
+    })
+    const submitted = await fx.client.submitProjectHandoff(bob.deviceToken, {
+      handoffId: prev.handoffId,
+      expectedExportDigest: prev.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    // Linked into the EXISTING CloudProjectPublicationService inbox (no duplicate inbox)!
+    expect(submitted.linkedPublicationId).toBeTruthy()
+    const carolAuth = fx.store.authenticateDeviceToken(carol.deviceToken)
+    const aliceAuth = fx.store.authenticateDeviceToken(alice.deviceToken)
+    const carolInboxBefore = pubService.listPublicationsForDevice(carolAuth, { projectCode: 'proj-alpha' })
+    expect(carolInboxBefore.pendingManagerCount).toBe(1)
+    expect(carolInboxBefore.requests.some(r => r.publicationId === submitted.linkedPublicationId && r.state === 'pending_approval')).toBe(true)
+    // Undesignated host admin Alice does NOT see Carol's manager review item and cannot approve it!
+    const aliceInbox = pubService.listPublicationsForDevice(aliceAuth, { projectCode: 'proj-alpha' })
+    expect(aliceInbox.pendingManagerCount).toBe(0)
+    await expect(fx.client.decideProjectHandoff(alice.deviceToken, {
+      handoffId: submitted.handoffId,
+      decision: 'approve',
+      expectedExportDigest: submitted.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })).rejects.toMatchObject({ statusCode: 403 })
+
+    // Carol approves -> single inbox entry syncs to 'sent' and Dave reads cleanly!
+    await fx.client.decideProjectHandoff(carol.deviceToken, {
+      handoffId: submitted.handoffId,
+      decision: 'approve',
+      expectedExportDigest: submitted.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    const carolInboxAfter = pubService.listPublicationsForDevice(carolAuth, { projectCode: 'proj-alpha' })
+    expect(carolInboxAfter.pendingManagerCount).toBe(0)
+    expect(carolInboxAfter.requests.find(r => r.publicationId === submitted.linkedPublicationId)?.state).toBe('sent')
+    const daveRead = await fx.client.readProjectHandoff(dave.deviceToken, submitted.handoffId)
+    expect(daveRead.linkedPublicationId).toBe(submitted.linkedPublicationId)
+
+    // Route 3 (`direct_publication`) & Route 4 (`employee_attachment`):
+    // Enable direct publishing, then verify personal-connector disclosure blocks BOTH direct publish and staged attachments!
+    const adminActor = fx.store.authenticateAdminSessionToken(adminSession)
+    await fx.store.setSharedPublishing(adminActor, true)
+    const wsDir = join(fx.root, 'ws-direct-disclosure')
+    await mkdir(wsDir, { recursive: true })
+    await writeFile(join(wsDir, 'guidelines.md'), '# Direct Employee\n', 'utf8')
+    const derivedDirect = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: {
+          id: 'emp-direct-disc',
+          name: 'Direct Employee',
+          responsibility: 'Share cleanly',
+          defaultModel: ROUTE,
+          capabilities: { allowedTools: [] },
+          revision: 1,
+        },
+      },
+      workspaceDir: wsDir,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fx.inventory,
+    })
+    const rawFiles = Array.from(derivedDirect.files, ([relativePath, content]) => ({ relativePath, content }))
+    const bobDevice = fx.store.authenticateDeviceToken(bob.deviceToken)
+    await expect(fx.store.publishSharedEmployee(
+      bobDevice,
+      derivedDirect.manifest,
+      rawFiles,
+      { origin: 'personal_connector', containsPersonalConnectorOutput: true },
+    )).rejects.toMatchObject({ statusCode: 403, code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
+
+    await expect(fx.store.stageRevision(adminActor, {
+      uploadRequestId: 'stage-personal-att-blocked',
+      manifest: derivedDirect.manifest,
+      files: rawFiles.map(f => ({
+        ...f,
+        disclosure: { origin: 'personal_connector', containsPersonalConnectorOutput: true },
+      })),
+    })).rejects.toMatchObject({ statusCode: 403, code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
+
+    // Route 5 (`derived_content`): personal_connector or widening private attachments to group fails closed!
+    await expect(artifactStore.sealArtifactVersion({
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      taskId: 'task-derived-1',
+      deliveryKey: 'dk-derived-1',
+      employeeId: 'emp-1',
+      revisionId: 'rev-1',
+      generation: 1,
+      snapshotVersion: 'snap-1',
+      kind: 'report',
+      title: 'Tainted Report',
+      fileName: 'tainted.md',
+      mimeType: 'text/markdown',
+      content: Buffer.from('# Tainted\n', 'utf8'),
+      ownerPersonKey: 'person-bob',
+      ownerMemberId: 'bob',
+      originAudience: 'private',
+      boundGroupChatId: null,
+      sourceRefs: ['personal_connector:gmail-msg-1'],
+    })).rejects.toMatchObject({ code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
+
+    await expect(artifactStore.sealArtifactVersion({
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      taskId: 'task-derived-2',
+      deliveryKey: 'dk-derived-2',
+      employeeId: 'emp-1',
+      revisionId: 'rev-1',
+      generation: 1,
+      snapshotVersion: 'snap-1',
+      kind: 'report',
+      title: 'Private Attachment Widened to Group',
+      fileName: 'widened.md',
+      mimeType: 'text/markdown',
+      content: Buffer.from('# Widened\n', 'utf8'),
+      ownerPersonKey: 'person-bob',
+      ownerMemberId: 'bob',
+      originAudience: 'group',
+      boundGroupChatId: 'oc_group_1',
+      sourceRefs: ['guidelines.md'],
+      hasPrivateAttachments: true,
+    })).rejects.toMatchObject({ code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Clean private derived artifact seals cleanly!
+    const cleanSealed = await artifactStore.sealArtifactVersion({
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      taskId: 'task-derived-3',
+      deliveryKey: 'dk-derived-3',
+      employeeId: 'emp-1',
+      revisionId: 'rev-1',
+      generation: 1,
+      snapshotVersion: 'snap-1',
+      kind: 'report',
+      title: 'Clean Report',
+      fileName: 'clean.md',
+      mimeType: 'text/markdown',
+      content: Buffer.from('# Clean Private Report\n', 'utf8'),
+      ownerPersonKey: 'person-bob',
+      ownerMemberId: 'bob',
+      originAudience: 'private',
+      boundGroupChatId: null,
+      sourceRefs: ['guidelines.md'],
+    })
+    expect(cleanSealed.version).toBe(1)
   })
 })

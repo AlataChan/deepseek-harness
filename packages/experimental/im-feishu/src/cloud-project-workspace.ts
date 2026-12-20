@@ -463,6 +463,23 @@ export class CloudProjectWorkspaceError extends Error {
   }
 }
 
+/** Single-inbox handoff review bridge routed through {@link CloudProjectPublicationService}. */
+export interface CloudProjectHandoffReviewInbox {
+  registerHandoffReview(
+    device: AuthenticatedOrgDevice,
+    handoff: HandoffExportPackage,
+  ): Promise<string>
+  syncHandoffReviewDecision(
+    publicationId: string,
+    input: {
+      readonly outcome: 'approved' | 'rejected' | 'cancelled'
+      readonly actorMemberId: string
+      readonly actorPersonKey: string
+      readonly reason?: string | undefined
+    },
+  ): Promise<void>
+}
+
 /** Options for creating {@link CloudProjectWorkspaceService}. */
 export interface CloudProjectWorkspaceServiceOptions {
   readonly domain: Domain<typeof cloudProjectWorkspaceDomainSpec>
@@ -481,6 +498,8 @@ export interface CloudProjectWorkspaceServiceOptions {
   readonly assignmentReconciler?: ProjectAssignmentReconciler | undefined
   /** Optional live agent canceller invoked on owner cancellation, withdrawal, or revocation. */
   readonly assignmentCanceller?: ProjectAssignmentCanceller | undefined
+  /** Optional single-inbox publication service handling handoff review records with no duplicate inbox. */
+  readonly handoffReviewInbox?: CloudProjectHandoffReviewInbox | undefined
   /**
    * Explicitly allow admission-only assignment tests without a mounted execution runner.
    * Production runtimes MUST leave this false so missing execution runners fail loud.
@@ -571,6 +590,7 @@ export class CloudProjectWorkspaceService {
   private assignmentRunner: ProjectAssignmentRunner | undefined
   private assignmentReconciler: ProjectAssignmentReconciler | undefined
   private assignmentCanceller: ProjectAssignmentCanceller | undefined
+  private handoffReviewInbox: CloudProjectHandoffReviewInbox | undefined
   private readonly allowAdmissionOnlyForTest: boolean
   private readonly runningAssignmentControllers = new Map<
     string,
@@ -602,8 +622,56 @@ export class CloudProjectWorkspaceService {
     this.assignmentRunner = options.assignmentRunner
     this.assignmentReconciler = options.assignmentReconciler
     this.assignmentCanceller = options.assignmentCanceller
+    this.handoffReviewInbox = options.handoffReviewInbox
     this.allowAdmissionOnlyForTest = options.allowAdmissionOnlyForTest ?? false
     this.now = options.now ?? (() => new Date())
+  }
+
+  /**
+   * Attach or replace the single-inbox publication service used to register and sync handoff reviews.
+   *
+   * @param inbox - Existing {@link CloudProjectPublicationService} inbox adapter or undefined.
+   */
+  setHandoffReviewInbox(inbox: CloudProjectHandoffReviewInbox | undefined): void {
+    this.handoffReviewInbox = inbox
+  }
+
+  /**
+   * Compute the narrowest server-authoritative source audience scope across referenced vault assets,
+   * paths, and any caller-supplied ceiling (`narrow` < `project_members` < `organization_wide`).
+   */
+  private computeAuthoritativeSourceAudienceScope(
+    projectCode: string,
+    sourceDigests: readonly string[],
+    sourcePaths: readonly string[],
+    claimedScope?: PublicationAudienceScope | undefined,
+  ): PublicationAudienceScope | undefined {
+    const rank: Record<PublicationAudienceScope, number> = {
+      narrow: 1,
+      project_members: 2,
+      organization_wide: 3,
+    }
+    let narrowest: PublicationAudienceScope | undefined = claimedScope
+    const tighten = (candidate: PublicationAudienceScope): void => {
+      if (narrowest === undefined || rank[candidate] < rank[narrowest]) {
+        narrowest = candidate
+      }
+    }
+    const digestSet = new Set(sourceDigests)
+    const pathSet = new Set(sourcePaths)
+    if (digestSet.size === 0 && pathSet.size === 0) return narrowest
+    for (const asset of tableValues(this.assets)) {
+      if (asset.projectCode !== projectCode) continue
+      const pathMatch = pathSet.has(asset.relativePath)
+        || (asset.kbRawRelPath !== null && pathSet.has(asset.kbRawRelPath))
+      const digestMatch = digestSet.has(asset.currentDigest)
+        || asset.versions.some(v => digestSet.has(v.sha256))
+        || (typeof asset.kbRawDigest === 'string' && digestSet.has(asset.kbRawDigest))
+      if (pathMatch || digestMatch) {
+        tighten(asset.sourceAudienceScope)
+      }
+    }
+    return narrowest
   }
 
   /**
@@ -1323,10 +1391,23 @@ export class CloudProjectWorkspaceService {
       }
 
       const destinationAudienceScope: PublicationAudienceScope = input.destinationAudienceScope ?? 'project_members'
-      const disclosure = disclosureMetadataSchema.parse({
+      const parsedDisclosure = disclosureMetadataSchema.parse({
         origin: 'local_authored',
         ...input.disclosure,
       })
+      // Server-side authoritative source audience ceiling across referenced vault digests & base asset.
+      const authoritativeSourceAudience = this.computeAuthoritativeSourceAudienceScope(
+        safeCode,
+        [
+          ...parsedDisclosure.sourceDigests,
+          ...(input.expectedBaseDigest !== null ? [input.expectedBaseDigest] : []),
+        ],
+        [safeRelPath],
+        parsedDisclosure.sourceAudienceScope,
+      )
+      const disclosure = authoritativeSourceAudience !== undefined
+        ? { ...parsedDisclosure, sourceAudienceScope: authoritativeSourceAudience }
+        : parsedDisclosure
       const disclosureDecision = evaluateDisclosurePolicy({
         route: 'project_asset_push',
         contentDigest: input.expectedSha256,
@@ -1337,6 +1418,19 @@ export class CloudProjectWorkspaceService {
       })
       if (!disclosureDecision.allowed) {
         throw new CloudProjectWorkspaceError(disclosureDecision.code, 403, disclosureDecision.reason)
+      }
+      if (disclosure.origin === 'derived_mixed' || disclosure.origin === 'published_employee_output') {
+        const derivedDecision = evaluateDisclosurePolicy({
+          route: 'derived_content',
+          contentDigest: input.expectedSha256,
+          destinationAudienceScope,
+          metadata: disclosure,
+          verifyRenewedReviewApproval: (approvalId, digest) => this.isRenewedApprovalValid(safeCode, approvalId, digest),
+          verifyExplicitReleaseApproval: (approvalId, scope) => this.isExplicitReleaseValid(safeCode, approvalId, scope),
+        })
+        if (!derivedDecision.allowed) {
+          throw new CloudProjectWorkspaceError(derivedDecision.code, 403, derivedDecision.reason)
+        }
       }
 
       const dirs = await this.ensureProjectDirectories(safeCode)
@@ -2038,6 +2132,7 @@ export class CloudProjectWorkspaceService {
       readonly permittedCitations: readonly HandoffCitationItem[]
       readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
       readonly renewedReviewApprovalId?: string | undefined
+      readonly explicitReleaseApprovalId?: string | undefined
     },
   ): Promise<HandoffExportPackage> {
     const srcCode = assertValidProjectCode(input.sourceProjectCode)
@@ -2046,6 +2141,17 @@ export class CloudProjectWorkspaceService {
       this.authorizeDevice(device, srcCode, 'cached_view')
       const parsedDeliverables = input.selectedDeliverables.map(item => handoffDeliverableItemSchema.parse(item))
       const parsedCitations = input.permittedCitations.map(item => handoffCitationItemSchema.parse(item))
+      const authoritativeSourceAudience = this.computeAuthoritativeSourceAudienceScope(
+        srcCode,
+        [
+          ...parsedDeliverables.map(d => d.sha256),
+          ...parsedCitations.map(c => c.sourceDigest),
+        ],
+        [
+          ...parsedDeliverables.map(d => d.relativePath),
+          ...parsedCitations.map(c => c.sourcePath),
+        ],
+      )
       const handoffId = `hnd-${randomUUID().slice(0, 12)}`
       const built = buildHandoffExportPreview({
         handoffId,
@@ -2059,9 +2165,12 @@ export class CloudProjectWorkspaceService {
         selectedDeliverables: parsedDeliverables,
         permittedCitations: parsedCitations,
         rawPersonalConnectorSnippets: input.rawPersonalConnectorSnippets,
+        sourceAudienceScope: authoritativeSourceAudience,
+        explicitReleaseApprovalId: input.explicitReleaseApprovalId,
         nowIso: this.nowIso(),
         renewedReviewApprovalId: input.renewedReviewApprovalId,
         verifyRenewedReviewApproval: (approvalId, digest) => this.isRenewedApprovalValid(srcCode, approvalId, digest),
+        verifyExplicitReleaseApproval: (approvalId, scope) => this.isExplicitReleaseValid(srcCode, approvalId, scope),
       })
       if (!built.ok) {
         throw new CloudProjectWorkspaceError(built.code, 403, built.reason)
@@ -2145,10 +2254,14 @@ export class CloudProjectWorkspaceService {
         throw new CloudProjectWorkspaceError('SOURCE_UNAVAILABLE', 403, liveSources.reason)
       }
       const nowIso = this.nowIso()
+      let linkedPublicationId = input.linkedPublicationId ?? existing.linkedPublicationId
+      if (linkedPublicationId === null && this.handoffReviewInbox !== undefined) {
+        linkedPublicationId = await this.handoffReviewInbox.registerHandoffReview(device, existing)
+      }
       const updated: HandoffExportPackage = {
         ...existing,
         status: 'pending_review',
-        linkedPublicationId: input.linkedPublicationId ?? existing.linkedPublicationId,
+        linkedPublicationId,
         updatedAt: nowIso,
       }
       await this.handoffs.put(existing.handoffId, updated)
@@ -2253,6 +2366,16 @@ export class CloudProjectWorkspaceService {
           updatedAt: nowIso,
         }
         await this.handoffs.put(existing.handoffId, rejected)
+        if (existing.linkedPublicationId !== null && this.handoffReviewInbox !== undefined) {
+          await this.handoffReviewInbox.syncHandoffReviewDecision(existing.linkedPublicationId, {
+            outcome: 'rejected',
+            actorMemberId: managerDevice.memberId,
+            actorPersonKey: managerDevice.feishuPerson !== null
+              ? personKey(managerDevice.feishuPerson)
+              : `member:${managerDevice.memberId}`,
+            reason: input.reason,
+          })
+        }
         await this.appendHandoffAuditLocked({
           handoffId: existing.handoffId,
           tenantId: existing.tenantId,
@@ -2311,6 +2434,16 @@ export class CloudProjectWorkspaceService {
         approvedAt: nowIso,
         status: 'active',
       })
+      if (existing.linkedPublicationId !== null && this.handoffReviewInbox !== undefined) {
+        await this.handoffReviewInbox.syncHandoffReviewDecision(existing.linkedPublicationId, {
+          outcome: 'approved',
+          actorMemberId: managerDevice.memberId,
+          actorPersonKey: managerDevice.feishuPerson !== null
+            ? personKey(managerDevice.feishuPerson)
+            : `member:${managerDevice.memberId}`,
+          reason: input.reason,
+        })
+      }
       await this.appendHandoffAuditLocked({
         handoffId: existing.handoffId,
         tenantId: existing.tenantId,
@@ -2380,6 +2513,16 @@ export class CloudProjectWorkspaceService {
         updatedAt: nowIso,
       }
       await this.handoffs.put(existing.handoffId, cancelled)
+      if (existing.linkedPublicationId !== null && this.handoffReviewInbox !== undefined) {
+        await this.handoffReviewInbox.syncHandoffReviewDecision(existing.linkedPublicationId, {
+          outcome: 'cancelled',
+          actorMemberId: device.memberId,
+          actorPersonKey: device.feishuPerson !== null
+            ? personKey(device.feishuPerson)
+            : `member:${device.memberId}`,
+          reason: input.reason,
+        })
+      }
       await this.appendHandoffAuditLocked({
         handoffId: existing.handoffId,
         tenantId: existing.tenantId,
@@ -2441,7 +2584,7 @@ export class CloudProjectWorkspaceService {
         })
         throw error
       }
-      // Reauthorize live source readability on EVERY read!
+      // Reauthorize live source readability and disclosure policy on EVERY read!
       const liveSources = this.verifyHandoffSourcesLive(existing)
       if (!liveSources.ok) {
         await this.appendHandoffAuditLocked({
@@ -2456,6 +2599,53 @@ export class CloudProjectWorkspaceService {
           reasonCode: 'SOURCE_UNAVAILABLE',
         })
         throw new CloudProjectWorkspaceError('SOURCE_UNAVAILABLE', 403, liveSources.reason)
+      }
+      const readSourceAudience = this.computeAuthoritativeSourceAudienceScope(
+        existing.sourceProjectCode,
+        [
+          ...existing.selectedDeliverables.map(d => d.sha256),
+          ...existing.permittedCitations.map(c => c.sourceDigest),
+        ],
+        [
+          ...existing.selectedDeliverables.map(d => d.relativePath),
+          ...existing.permittedCitations.map(c => c.sourcePath),
+        ],
+      )
+      const readDisclosure = evaluateDisclosurePolicy({
+        route: 'handoff_export',
+        contentDigest: existing.exportDigest,
+        destinationAudienceScope: existing.destinationAudienceScope,
+        metadata: {
+          origin: existing.selectedDeliverables.some(d => d.origin === 'personal_connector' || d.containsPersonalConnectorOutput)
+            ? 'personal_connector'
+            : 'project_vault',
+          containsPersonalConnectorOutput: existing.selectedDeliverables.some(d => d.containsPersonalConnectorOutput),
+          locallyModifiedContinuation: false,
+          ...(readSourceAudience !== undefined ? { sourceAudienceScope: readSourceAudience } : {}),
+          explicitReleaseApprovalId: `hnd-appr-${existing.handoffId}`,
+          sourceDigests: [
+            ...existing.selectedDeliverables.map(d => d.sha256),
+            ...existing.permittedCitations.map(c => c.sourceDigest),
+          ],
+        },
+        verifyExplicitReleaseApproval: (approvalId, scope) => (
+          this.isExplicitReleaseValid(existing.destinationProjectCode, approvalId, scope)
+          || this.isExplicitReleaseValid(existing.sourceProjectCode, approvalId, scope)
+        ),
+      })
+      if (!readDisclosure.allowed) {
+        await this.appendHandoffAuditLocked({
+          handoffId: existing.handoffId,
+          tenantId: existing.tenantId,
+          sourceProjectCode: existing.sourceProjectCode,
+          destinationProjectCode: existing.destinationProjectCode,
+          action: 'read_denied',
+          actorMemberId: device.memberId,
+          exportDigest: existing.exportDigest,
+          outcome: 'denied',
+          reasonCode: readDisclosure.code,
+        })
+        throw new CloudProjectWorkspaceError(readDisclosure.code, 403, readDisclosure.reason)
       }
       await this.appendHandoffAuditLocked({
         handoffId: existing.handoffId,

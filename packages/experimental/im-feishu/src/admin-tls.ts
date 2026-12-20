@@ -259,12 +259,14 @@ const validateBodySchema = z.object({
 const stageFileSchema = z.object({
   relativePath: z.string().min(1).max(512),
   contentBase64: z.string(),
+  disclosure: disclosureMetadataSchema.partial().optional(),
 }).strict()
 
 const stageBodySchema = z.object({
   uploadRequestId: z.string().trim().min(1).max(128),
   manifest: z.unknown(),
   files: z.array(stageFileSchema).max(256),
+  disclosure: disclosureMetadataSchema.partial().optional(),
 }).strict()
 
 const activateBodySchema = z.object({
@@ -909,6 +911,7 @@ const projectHandoffPreviewBodySchema = z.object({
   permittedCitations: z.array(handoffCitationItemSchema).max(128),
   rawPersonalConnectorSnippets: z.array(z.string().max(4000)).max(32).optional(),
   renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
+  explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
 }).strict()
 
 const projectHandoffSubmitBodySchema = z.object({
@@ -1670,10 +1673,12 @@ export class ResidentAdminTlsServer {
             const manifest = parseManifestOrRespond(parsed.data.manifest, res)
             if (!manifest) return
             const files = parsed.data.files.map(file => ({
-              relativePath: file.relativePath, content: Buffer.from(file.contentBase64, 'base64'),
+              relativePath: file.relativePath,
+              content: Buffer.from(file.contentBase64, 'base64'),
+              ...(file.disclosure !== undefined ? { disclosure: file.disclosure } : {}),
             }))
             this.sharedChat?.validatePublication(manifest, files)
-            sendJson(res, 200, await this.store.publishSharedEmployee(device, manifest, files))
+            sendJson(res, 200, await this.store.publishSharedEmployee(device, manifest, files, parsed.data.disclosure))
             return
           }
           case '/v1/org/directory': {
@@ -2806,6 +2811,7 @@ export class ResidentAdminTlsServer {
           const decodedFiles = parsed.data.files.map(file => ({
             relativePath: file.relativePath,
             content: Buffer.from(file.contentBase64, 'base64'),
+            ...(file.disclosure !== undefined ? { disclosure: file.disclosure } : {}),
           }))
           const staged = await this.store.stageRevision(actor, {
             uploadRequestId: parsed.data.uploadRequestId,

@@ -702,6 +702,16 @@ export class RemoteResidentAdminClient {
     readonly destinationAudienceScope?: PublicationAudienceScope | undefined
     readonly disclosure?: Partial<DisclosureMetadata> | undefined
   }): Promise<CloudProjectAssetUploadRecord> {
+    if (
+      input.disclosure?.origin === 'personal_connector'
+      || input.disclosure?.containsPersonalConnectorOutput === true
+    ) {
+      throw new ResidentAdminClientError(
+        403,
+        'PERSONAL_CONNECTOR_OUTPUT_BLOCKED',
+        'Personal-connector output cannot cross \'project_asset_push\' and was blocked locally before transfer',
+      )
+    }
     const response = await this.postJson('/v1/org/projects/assets/upload/begin', input, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Starting project asset upload failed')
@@ -964,8 +974,21 @@ export class RemoteResidentAdminClient {
     readonly permittedCitations: readonly HandoffCitationItem[]
     readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
     readonly renewedReviewApprovalId?: string | undefined
+    readonly explicitReleaseApprovalId?: string | undefined
   }): Promise<HandoffExportPackage> {
-    const response = await this.postJson('/v1/org/projects/handoff/preview', input, `Bearer ${deviceToken}`)
+    const hasPersonalSnippets = (input.rawPersonalConnectorSnippets ?? []).some(s => s.trim().length > 0)
+    const hasPersonalDeliverable = input.selectedDeliverables.some(
+      d => d.origin === 'personal_connector' || d.containsPersonalConnectorOutput === true,
+    )
+    if (hasPersonalSnippets || hasPersonalDeliverable) {
+      throw new ResidentAdminClientError(
+        403,
+        'PERSONAL_CONNECTOR_OUTPUT_BLOCKED',
+        'Personal-connector output cannot cross \'handoff_export\' and was blocked locally before transmission to Linux',
+      )
+    }
+    const { rawPersonalConnectorSnippets: _omitted, ...wirePayload } = input
+    const response = await this.postJson('/v1/org/projects/handoff/preview', wirePayload, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Previewing project handoff failed')
     }

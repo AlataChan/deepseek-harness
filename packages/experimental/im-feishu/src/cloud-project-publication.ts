@@ -43,6 +43,7 @@ import { identifierFamilies, personKey, type VerifiedPerson } from './person-ide
 import { readSnapshotManifest } from './project-publication.ts'
 import type { TextPublicationSendOutcome } from './publication-types.ts'
 import type { CloudConnectorService } from './cloud-connector-service.ts'
+import { evaluateDisclosurePolicy, type HandoffExportPackage } from './cloud-disclosure-handoff.ts'
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
@@ -1226,6 +1227,31 @@ export class CloudProjectPublicationService {
         ok: false,
         code: 'DESTINATION_NOT_GROUP_READABLE',
         reason: `Bound group '${input.destinationChatId}' is not approved for group-readable project material`,
+      }
+    }
+
+    // Unified disclosure policy check for `direct_publication` route before group exposure.
+    const hasPersonalConnectorRef = input.sourceRefs.some(ref => ref.startsWith('personal_connector:'))
+    const exposureDigest = createHash('sha256')
+      .update(JSON.stringify([input.projectCode, input.revisionId, input.destinationChatId, ...input.sourceRefs]))
+      .digest('hex')
+    const disclosureCheck = evaluateDisclosurePolicy({
+      route: 'direct_publication',
+      contentDigest: exposureDigest,
+      destinationAudienceScope: 'project_members',
+      metadata: {
+        origin: hasPersonalConnectorRef ? 'personal_connector' : 'published_employee_output',
+        containsPersonalConnectorOutput: hasPersonalConnectorRef,
+        locallyModifiedContinuation: false,
+        sourceAudienceScope: input.hasPrivateAttachments ? 'narrow' : 'project_members',
+        sourceDigests: [],
+      },
+    })
+    if (!disclosureCheck.allowed) {
+      return {
+        ok: false,
+        code: 'SOURCE_UNREADABLE',
+        reason: disclosureCheck.reason,
       }
     }
 
@@ -2653,6 +2679,178 @@ export class CloudProjectPublicationService {
   }
 
   /**
+   * Register a submitted project handoff package inside this single existing manager review inbox
+   * so handoff approvals share the same durable publication review ledger with zero duplicate inbox.
+   *
+   * @param device - Authenticated enrolled device of the handoff author.
+   * @param handoff - Immutable digest-bound handoff package awaiting manager decision.
+   * @returns Durable `publicationId` stored in `im_cloud_project_publications`.
+   */
+  registerHandoffReview(
+    device: AuthenticatedOrgDevice,
+    handoff: HandoffExportPackage,
+  ): Promise<string> {
+    return this.serialized(async () => {
+      const clientRequestId = `handoff:${handoff.handoffId}`
+      for (const [, existing] of this.publicationsTable.entries()) {
+        if (existing.clientRequestId === clientRequestId) {
+          return existing.publicationId
+        }
+      }
+      const nowIso = this.now().toISOString()
+      const expiresAt = new Date(this.now().getTime() + this.approvalTtlMs).toISOString()
+      const publicationId = randomUUID()
+      const activeManagers = this.deploymentStore.listProjectManagers(handoff.sourceProjectCode)
+        .filter(m => m.status === 'active')
+      const designatedApprovers = activeManagers.length > 0
+        ? activeManagers.map(m => ({
+          personKey: `project-manager:${m.memberId}`,
+          appId: 'project-workspace',
+          tenantId: handoff.tenantId,
+          family: 'open_id' as const,
+          value: m.memberId,
+          resolvedMemberId: m.memberId,
+        }))
+        : [{
+          personKey: `project-manager-pending:${handoff.sourceProjectCode}`,
+          appId: 'project-workspace',
+          tenantId: handoff.tenantId,
+          family: 'open_id' as const,
+          value: handoff.sourceProjectCode,
+          resolvedMemberId: null,
+        }]
+      const sourceRefs = [
+        ...handoff.selectedDeliverables.map(d => d.relativePath),
+        ...handoff.permittedCitations.map(c => c.sourcePath),
+        `handoff:${handoff.handoffId}`,
+      ]
+      const summaryText = handoff.approvedSummary.trim().length > 0
+        ? handoff.approvedSummary.slice(0, this.maxSummaryBytes)
+        : `Project handoff '${handoff.handoffId}' -> '${handoff.destinationProjectCode}'`
+      const record: CloudProjectPublicationRecord = {
+        publicationId,
+        clientRequestId,
+        bindingDigest: handoff.exportDigest,
+        idempotencyKey: `hnd-${handoff.exportDigest.slice(0, 32)}`,
+        tenantId: handoff.tenantId,
+        projectCode: handoff.sourceProjectCode,
+        employeeId: 'project-handoff',
+        taskId: `handoff:${handoff.handoffId}`,
+        deliveryKey: `handoff:${handoff.handoffId}`,
+        revisionId: `handoff-rev:${handoff.handoffId}`,
+        generation: 0,
+        sourceSnapshotVersion: handoff.exportDigest.slice(0, 16),
+        payloadKind: 'text_summary',
+        summaryText,
+        summarySha256: handoff.exportDigest,
+        artifactId: null,
+        artifactVersion: null,
+        artifactFileName: null,
+        artifactSha256: null,
+        artifactBytes: null,
+        artifactKind: null,
+        sourceRefs,
+        destinationChatId: `project:${handoff.destinationProjectCode}`,
+        destinationRouteId: `handoff:${handoff.destinationProjectCode}:${handoff.destinationAudienceScope}`,
+        destinationAppId: 'project-workspace',
+        destinationFeishuTenantId: handoff.tenantId,
+        requesterMemberId: device.memberId,
+        requesterPersonKey: device.feishuPerson !== null ? personKey(device.feishuPerson) : `member:${device.memberId}`,
+        designatedApprovers,
+        state: 'pending_approval',
+        expiresAt,
+        decidedAt: null,
+        decidedByMemberId: null,
+        decidedByPersonKey: null,
+        decisionSurface: null,
+        decisionReason: null,
+        approval: null,
+        feishuCard: null,
+        sendAttempts: 0,
+        lastAttemptAt: null,
+        sentAt: null,
+        platformMessageId: null,
+        denialCode: null,
+        lastError: null,
+        settlement: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }
+      await this.publicationsTable.put(publicationId, record)
+      await this.appendAudit({
+        tenantId: record.tenantId,
+        projectCode: record.projectCode,
+        publicationId,
+        taskId: record.taskId,
+        revisionId: record.revisionId,
+        actorMemberId: device.memberId,
+        actorPersonKey: record.requesterPersonKey,
+        surface: 'desktop_broker',
+        action: 'request',
+        outcome: 'allowed',
+        reasonCode: null,
+        destinationChatId: record.destinationChatId,
+        platformMessageId: null,
+      })
+      return publicationId
+    })
+  }
+
+  /**
+   * Synchronize a handoff decision or cancellation into its linked single-inbox publication record.
+   *
+   * @param publicationId - Linked `publicationId` in `im_cloud_project_publications`.
+   * @param input - Outcome (`approved`, `rejected`, or `cancelled`), actor identity, and optional reason.
+   */
+  syncHandoffReviewDecision(
+    publicationId: string,
+    input: {
+      readonly outcome: 'approved' | 'rejected' | 'cancelled'
+      readonly actorMemberId: string
+      readonly actorPersonKey: string
+      readonly reason?: string | undefined
+    },
+  ): Promise<void> {
+    return this.serialized(async () => {
+      const existing = this.publicationsTable.get(publicationId)
+      if (!existing || !existing.deliveryKey.startsWith('handoff:')) return
+      const nowIso = this.now().toISOString()
+      const nextState: ProjectPublicationState = input.outcome === 'approved'
+        ? 'sent'
+        : input.outcome === 'rejected'
+          ? 'rejected'
+          : 'suppressed'
+      const updated: CloudProjectPublicationRecord = {
+        ...existing,
+        state: nextState,
+        decidedAt: nowIso,
+        decidedByMemberId: input.actorMemberId,
+        decidedByPersonKey: input.actorPersonKey,
+        decisionSurface: 'desktop_broker',
+        decisionReason: input.reason?.slice(0, 512) ?? null,
+        sentAt: input.outcome === 'approved' ? nowIso : existing.sentAt,
+        updatedAt: nowIso,
+      }
+      await this.publicationsTable.put(publicationId, updated)
+      await this.appendAudit({
+        tenantId: existing.tenantId,
+        projectCode: existing.projectCode,
+        publicationId,
+        taskId: existing.taskId,
+        revisionId: existing.revisionId,
+        actorMemberId: input.actorMemberId,
+        actorPersonKey: input.actorPersonKey,
+        surface: 'desktop_broker',
+        action: input.outcome === 'approved' ? 'approve' : input.outcome === 'rejected' ? 'reject' : 'suppress',
+        outcome: 'allowed',
+        reasonCode: input.reason?.slice(0, 128) ?? null,
+        destinationChatId: existing.destinationChatId,
+        platformMessageId: null,
+      })
+    })
+  }
+
+  /**
    * List project publication requests visible to an enrolled member (either as task owner/requester
    * or as a currently designated manager for the request's project and revision).
    * Never exposes host admin privileges and never leaks unrelated members' requests.
@@ -2675,6 +2873,39 @@ export class CloudProjectPublicationService {
     for (const [, raw] of this.publicationsTable.entries()) {
       if (filter.projectCode && raw.projectCode !== filter.projectCode) continue
       const record = this.presentRecord(raw, nowMs)
+
+      if (record.deliveryKey.startsWith('handoff:')) {
+        const member = this.deploymentStore.getOrgMember(device.memberId)
+        if (
+          !member
+          || member.status !== 'active'
+          || member.removedAt !== null
+          || !member.authorizedProjects.includes(record.projectCode)
+          || this.deploymentStore.hasAllDevicesRevoked(device.memberId)
+        ) {
+          continue
+        }
+        const isRequester = record.requesterMemberId === device.memberId
+        const isManager = this.deploymentStore.getAuthorizationResolver().authorizeProjectManager({
+          caller: {
+            kind: 'device',
+            tenantId: device.tenantId,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            verifiedPerson: device.feishuPerson ?? null,
+            isHostAdmin: device.role === 'admin',
+          },
+          projectCode: record.projectCode,
+        }).allowed
+        if (!isRequester && !isManager) continue
+        if (isManager && (record.state === 'pending_approval' || record.state === 'approval_suspended')) {
+          pendingManagerCount += 1
+        }
+        if (filter.status && record.state !== filter.status) continue
+        const viewerRole = isManager && isRequester ? 'both' : isManager ? 'manager' : 'requester'
+        visible.push({ ...record, viewerRole })
+        continue
+      }
 
       const verifiedPersons = this.resolveVerifiedFeishuPersonsForMember(device, record.projectCode)
       if (verifiedPersons.length === 0) continue

@@ -352,13 +352,29 @@ export function buildHandoffExportPreview(input: {
   readonly selectedDeliverables: readonly HandoffDeliverableItem[]
   readonly permittedCitations: readonly HandoffCitationItem[]
   readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
+  readonly sourceAudienceScope?: PublicationAudienceScope | undefined
+  readonly explicitReleaseApprovalId?: string | undefined
   readonly nowIso: string
   readonly verifyRenewedReviewApproval?: (approvalId: string, contentDigest: string) => boolean
+  readonly verifyExplicitReleaseApproval?: (approvalId: string, destinationScope: PublicationAudienceScope) => boolean
   readonly renewedReviewApprovalId?: string | undefined
 }):
   | { readonly ok: true; readonly pkg: HandoffExportPackage }
   | { readonly ok: false; readonly code: DisclosureDenialCode; readonly reason: string } {
-  // Reject ANY personal-connector deliverable or locally modified continuation deliverable lacking renewed review.
+  // Personal-connector raw outputs are unconditionally blocked across handoff exports and must never be transmitted.
+  const personalSnippets = (input.rawPersonalConnectorSnippets ?? [])
+    .map(snippet => snippet.trim())
+    .filter(snippet => snippet.length > 0)
+  if (personalSnippets.length > 0) {
+    return {
+      ok: false,
+      code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED',
+      reason: 'Personal-connector output cannot cross \'handoff_export\' or be transmitted to the Linux resident',
+    }
+  }
+
+  // Reject ANY personal-connector deliverable, locally modified continuation lacking renewed review,
+  // or restricted-source audience widening without explicit release approval.
   for (const item of input.selectedDeliverables) {
     const check = evaluateDisclosurePolicy({
       route: 'handoff_export',
@@ -368,6 +384,8 @@ export function buildHandoffExportPreview(input: {
         origin: item.origin,
         containsPersonalConnectorOutput: item.containsPersonalConnectorOutput,
         locallyModifiedContinuation: item.locallyModifiedContinuation,
+        ...(input.sourceAudienceScope !== undefined ? { sourceAudienceScope: input.sourceAudienceScope } : {}),
+        ...(input.explicitReleaseApprovalId !== undefined ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId } : {}),
         sourceDigests: [item.sha256],
         ...(input.renewedReviewApprovalId !== undefined
           ? {
@@ -379,55 +397,35 @@ export function buildHandoffExportPreview(input: {
       ...(input.verifyRenewedReviewApproval !== undefined
         ? { verifyRenewedReviewApproval: input.verifyRenewedReviewApproval }
         : {}),
+      ...(input.verifyExplicitReleaseApproval !== undefined
+        ? { verifyExplicitReleaseApproval: input.verifyExplicitReleaseApproval }
+        : {}),
     })
     if (!check.allowed) {
       return { ok: false, code: check.code, reason: check.reason }
     }
   }
 
-  const personalSnippets = (input.rawPersonalConnectorSnippets ?? [])
-    .map(snippet => snippet.trim())
-    .filter(snippet => snippet.length > 0)
-  const stripPersonalSnippets = (text: string): { readonly text: string; readonly stripped: number } => {
-    let current = text
-    let stripped = 0
-    for (const snippet of personalSnippets) {
-      if (current.includes(snippet)) {
-        const parts = current.split(snippet)
-        stripped += parts.length - 1
-        current = parts.join('[REDACTED_PERSONAL_CONNECTOR]')
-      }
-    }
-    return { text: current, stripped }
-  }
-
   const summaryRedaction = redactHandoffText(input.rawSummary)
-  const summaryPersonal = stripPersonalSnippets(summaryRedaction.redacted)
   let strippedCredentialMatches = summaryRedaction.strippedCredentialMatches
   let strippedPrivateLocalPaths = summaryRedaction.strippedPrivateLocalPaths
-  const strippedPersonalConnectorItems = personalSnippets.length
+  const strippedPersonalConnectorItems = 0
   const redactedFieldLabels: string[] = []
   if (
     summaryRedaction.strippedCredentialMatches > 0
     || summaryRedaction.strippedPrivateLocalPaths > 0
-    || summaryPersonal.stripped > 0
   ) {
     redactedFieldLabels.push('approvedSummary')
-  }
-  if (strippedPersonalConnectorItems > 0) {
-    redactedFieldLabels.push('personalConnectorRawOutputs')
   }
 
   const redactedCitations: HandoffCitationItem[] = []
   for (const cit of input.permittedCitations) {
     const citRed = redactHandoffText(cit.excerpt)
-    const citPersonal = stripPersonalSnippets(citRed.redacted)
     strippedCredentialMatches += citRed.strippedCredentialMatches
     strippedPrivateLocalPaths += citRed.strippedPrivateLocalPaths
     if (
       citRed.strippedCredentialMatches > 0
       || citRed.strippedPrivateLocalPaths > 0
-      || citPersonal.stripped > 0
     ) {
       if (!redactedFieldLabels.includes('permittedCitations')) {
         redactedFieldLabels.push('permittedCitations')
@@ -436,7 +434,7 @@ export function buildHandoffExportPreview(input: {
     redactedCitations.push({
       sourcePath: cit.sourcePath,
       sourceDigest: cit.sourceDigest,
-      excerpt: citPersonal.text,
+      excerpt: citRed.redacted,
     })
   }
 
@@ -445,10 +443,34 @@ export function buildHandoffExportPreview(input: {
     sourceProjectCode: input.sourceProjectCode,
     destinationProjectCode: input.destinationProjectCode,
     destinationAudienceScope: input.destinationAudienceScope,
-    approvedSummary: summaryPersonal.text,
+    approvedSummary: summaryRedaction.redacted,
     selectedDeliverables: input.selectedDeliverables,
     permittedCitations: redactedCitations,
   })
+
+  // Enforce package-level source audience ceiling across summary + citations + deliverables.
+  const packageCheck = evaluateDisclosurePolicy({
+    route: 'handoff_export',
+    contentDigest: exportDigest,
+    destinationAudienceScope: input.destinationAudienceScope,
+    metadata: {
+      origin: input.selectedDeliverables.length > 0 ? 'derived_mixed' : 'project_vault',
+      containsPersonalConnectorOutput: false,
+      locallyModifiedContinuation: false,
+      ...(input.sourceAudienceScope !== undefined ? { sourceAudienceScope: input.sourceAudienceScope } : {}),
+      ...(input.explicitReleaseApprovalId !== undefined ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId } : {}),
+      sourceDigests: [
+        ...input.selectedDeliverables.map(d => d.sha256),
+        ...input.permittedCitations.map(c => c.sourceDigest),
+      ],
+    },
+    ...(input.verifyExplicitReleaseApproval !== undefined
+      ? { verifyExplicitReleaseApproval: input.verifyExplicitReleaseApproval }
+      : {}),
+  })
+  if (!packageCheck.allowed) {
+    return { ok: false, code: packageCheck.code, reason: packageCheck.reason }
+  }
 
   return {
     ok: true,
@@ -460,7 +482,7 @@ export function buildHandoffExportPreview(input: {
       destinationAudienceScope: input.destinationAudienceScope,
       authorMemberId: input.authorMemberId,
       authorDeviceId: input.authorDeviceId,
-      approvedSummary: summaryPersonal.text,
+      approvedSummary: summaryRedaction.redacted,
       selectedDeliverables: [...input.selectedDeliverables],
       permittedCitations: redactedCitations,
       redactionPreview: {

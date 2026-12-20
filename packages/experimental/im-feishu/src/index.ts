@@ -1422,6 +1422,7 @@ export {
   type ProjectAssignmentRunner,
   type ProjectAssignmentReconciler,
   type ProjectAssignmentCanceller,
+  type CloudProjectHandoffReviewInbox,
   type CloudProjectWorkspaceLimitsInput,
   type CloudProjectWorkspaceLimits,
   type CloudProjectPlanItem,

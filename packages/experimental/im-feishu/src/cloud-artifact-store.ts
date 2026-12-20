@@ -13,6 +13,8 @@ import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename } from '
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
+import { evaluateDisclosurePolicy } from './cloud-disclosure-handoff.ts'
+import type { PublicationAudienceScope } from './cloud-org-schema.ts'
 import { inboundAttachmentKindSchema } from './inbound-attachments.ts'
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
@@ -223,6 +225,10 @@ export type CloudArtifactErrorCode =
   | 'ARTIFACT_PATH_UNSAFE'
   | 'INVALID_CHUNK_RANGE'
   | 'TASK_NOT_FOUND'
+  | 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED'
+  | 'RENEWED_PUBLICATION_REVIEW_REQUIRED'
+  | 'AUDIENCE_ESCALATION_BLOCKED'
+  | 'UNVERIFIABLE_SOURCE_DIGEST'
 
 /** Typed error raised by {@link CloudArtifactStore}. */
 export class CloudArtifactError extends Error {
@@ -612,6 +618,8 @@ export class CloudArtifactStore {
     readonly originAudience: 'private' | 'group'
     readonly boundGroupChatId: string | null
     readonly sourceRefs: readonly string[]
+    readonly hasPrivateAttachments?: boolean | undefined
+    readonly sourceAudienceScope?: PublicationAudienceScope | undefined
     readonly artifactId?: string | undefined
     readonly actorMemberId?: string | null | undefined
   }): Promise<CloudArtifactVersionRecord> {
@@ -623,6 +631,29 @@ export class CloudArtifactStore {
       )
     }
     const sha256 = createHash('sha256').update(input.content).digest('hex')
+    // Enforce unified disclosure policy on `derived_content` BEFORE sealing deliverable bytes!
+    const hasPersonalConnectorRef = input.sourceRefs.some(ref => ref.startsWith('personal_connector:'))
+    const effectiveSourceAudience: PublicationAudienceScope | undefined = input.hasPrivateAttachments
+      ? 'narrow'
+      : input.sourceAudienceScope
+    const destinationAudienceScope: PublicationAudienceScope = input.originAudience === 'group'
+      ? 'project_members'
+      : 'narrow'
+    const disclosureDecision = evaluateDisclosurePolicy({
+      route: 'derived_content',
+      contentDigest: sha256,
+      destinationAudienceScope,
+      metadata: {
+        origin: hasPersonalConnectorRef ? 'personal_connector' : 'derived_mixed',
+        containsPersonalConnectorOutput: hasPersonalConnectorRef,
+        locallyModifiedContinuation: false,
+        ...(effectiveSourceAudience !== undefined ? { sourceAudienceScope: effectiveSourceAudience } : {}),
+        sourceDigests: [],
+      },
+    })
+    if (!disclosureDecision.allowed) {
+      throw new CloudArtifactError(disclosureDecision.code, disclosureDecision.reason)
+    }
     const sameTaskArtifacts = this.listArtifactsForTask(input.taskId)
     const priorForName = input.artifactId !== undefined
       ? sameTaskArtifacts.filter(item => item.artifactId === input.artifactId)

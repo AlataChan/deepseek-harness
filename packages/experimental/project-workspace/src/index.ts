@@ -11,6 +11,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type {
   CloudProjectHubBridge,
+  LocalDisclosureEvidence,
   ProjectActivityEntry,
   ProjectBundle,
   ProjectCredentialBinding,
@@ -22,6 +23,8 @@ import type {
   ProjectPlanPriority,
   ProjectPlanStatus,
   ProjectProjectionAudience,
+  ProjectSessionCollaborationTransitionResult,
+  ProjectSessionCredentialStatus,
   ProjectSessionSummary,
   ProjectSnapshot,
   ProjectWorkspaceErrorCode,
@@ -194,6 +197,57 @@ export abstract class ProjectWorkspaceService extends Service {
    */
   getCloudBridge(): CloudProjectHubBridge | undefined {
     return this.cloudBridge
+  }
+
+  /**
+   * Transition an active local project session (and any delegated subagent or team seats)
+   * from private single-user mode into multi-member collaboration: invalidates personal
+   * credentials ahead of resolution, aborts in-flight calls and seats, and contains late results.
+   *
+   * @param request - Target workspace identity, session identity, and optional transition mode/reason.
+   * @returns Transition receipt with new monotonic epoch and cancelled agent count.
+   */
+  transitionSessionToCollaboration(request: {
+    readonly workspaceId: WorkspaceId
+    readonly sessionId: SessionId
+    readonly targetMode?: 'collaborative' | 'cloud_project' | undefined
+    readonly reason?: string | undefined
+  }): Promise<ProjectSessionCollaborationTransitionResult> {
+    void request
+    return Promise.reject(new ProjectWorkspaceError('INVALID_INPUT', 'Session collaboration transition is not supported by this provider'))
+  }
+
+  /**
+   * Inspect live Desktop credential taint and downloaded-continuation modification evidence for
+   * a workspace or selected files before they cross any upload, attachment, publication, or handoff route.
+   *
+   * @param request - Target workspace identity or workspace root path, plus optional files to inspect.
+   * @returns Local Desktop disclosure evidence.
+   */
+  inspectLocalDisclosureEvidence(request: {
+    readonly workspaceId?: WorkspaceId | undefined
+    readonly workspacePath?: string | undefined
+    readonly files?: readonly { readonly relativePath: string; readonly sha256: string }[] | undefined
+  }): Promise<LocalDisclosureEvidence> {
+    void request
+    return Promise.resolve({
+      workspacePersonalCredentialTainted: false,
+      modifiedContinuationFiles: [],
+    })
+  }
+
+  /**
+   * Inspect live credential task-scope status for a workspace-bound Desktop session.
+   *
+   * @param request - Target workspace identity and session identity.
+   * @returns Current credential task-scope status, or null when no scope is active.
+   */
+  getSessionCredentialStatus(request: {
+    readonly workspaceId: WorkspaceId
+    readonly sessionId: SessionId
+  }): Promise<ProjectSessionCredentialStatus | null> {
+    void request
+    return Promise.resolve(null)
   }
 
   /**
