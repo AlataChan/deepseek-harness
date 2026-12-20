@@ -4474,14 +4474,14 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       db.exec('DELETE FROM project_sessions; DELETE FROM project_activity WHERE kind = \'session_created\';')
       const insertStaged = db.prepare(`
         INSERT OR REPLACE INTO staged_project_sessions (
-          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort, has_explicit_title
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `)
-      insertStaged.run(draftSharedId, ws.id, 'LEAKED_SHARED_DRAFT_TITLE', 0, 1, 9000, 1)
-      insertStaged.run(draftPrivateId, ws.id, 'LEAKED_PRIVATE_DRAFT_TITLE', 1, 1, 9000, 1)
-      insertStaged.run(adoptedAbort.sessionId, ws.id, 'ABORTED_ADOPTED_TITLE', 1, 1, 9000, 0)
-      insertStaged.run(committedSharedId, ws.id, 'COMMITTED_SHARED_TITLE', 0, 1, 9001, 1)
-      insertStaged.run(adoptedCommit.sessionId, ws.id, 'COMMITTED_ADOPTED_TITLE', 1, 1, 9002, 0)
+      insertStaged.run(draftSharedId, ws.id, 'LEAKED_SHARED_DRAFT_TITLE', 0, 1, 9000, 1, 0)
+      insertStaged.run(draftPrivateId, ws.id, 'LEAKED_PRIVATE_DRAFT_TITLE', 1, 1, 9000, 1, 0)
+      insertStaged.run(adoptedAbort.sessionId, ws.id, 'ABORTED_ADOPTED_TITLE', 1, 1, 9000, 0, 0)
+      insertStaged.run(committedSharedId, ws.id, 'COMMITTED_SHARED_TITLE', 0, 1, 9001, 1, 0)
+      insertStaged.run(adoptedCommit.sessionId, ws.id, 'COMMITTED_ADOPTED_TITLE', 1, 1, 9002, 0, 1)
     } finally {
       db.close()
     }
@@ -4725,15 +4725,15 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       plantDb.exec('DELETE FROM project_sessions; DELETE FROM project_activity WHERE kind = \'session_created\';')
       const insert = plantDb.prepare(`
         INSERT OR REPLACE INTO staged_project_sessions (
-          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort, has_explicit_title
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `)
-      insert.run(newPrivateId, ws.id, 'STAGED_PRIV_414', 1, 1, 8001, 1)
-      insert.run(newSharedId, ws.id, 'STAGED_SHARED_414', 0, 1, 8002, 1)
-      insert.run(adoptedCommit.sessionId, ws.id, 'STAGED_ADOPTED_414', 1, 1, 8003, 0)
-      insert.run(draftUncommittedId, ws.id, 'STAGED_UNCOMMITTED_DRAFT_414', 0, 1, 8004, 1)
-      insert.run(adoptedUncommitted.sessionId, ws.id, 'STAGED_UNCOMMITTED_ADOPTED_414', 1, 1, 8005, 0)
-      insert.run(unsupportedFormatId, ws.id, 'STAGED_FUTURE_FORMAT_414', 0, 1, 8006, 1)
+      insert.run(newPrivateId, ws.id, 'STAGED_PRIV_414', 1, 1, 8001, 1, 0)
+      insert.run(newSharedId, ws.id, 'STAGED_SHARED_414', 0, 1, 8002, 1, 0)
+      insert.run(adoptedCommit.sessionId, ws.id, 'STAGED_ADOPTED_414', 1, 1, 8003, 0, 1)
+      insert.run(draftUncommittedId, ws.id, 'STAGED_UNCOMMITTED_DRAFT_414', 0, 1, 8004, 1, 0)
+      insert.run(adoptedUncommitted.sessionId, ws.id, 'STAGED_UNCOMMITTED_ADOPTED_414', 1, 1, 8005, 0, 0)
+      insert.run(unsupportedFormatId, ws.id, 'STAGED_FUTURE_FORMAT_414', 0, 1, 8006, 1, 0)
     } finally {
       plantDb.close()
     }
@@ -6122,5 +6122,472 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     }
     await boot3.ctx.fiber.dispose()
     contexts.splice(contexts.indexOf(boot3.ctx), 1)
+  })
+
+  it('preserves pre-bind renames, explicit title overrides (including matching strings), blank fallback, and prior prompts across locked SQLite stop and cold restart with transient unreadable logs', { timeout: 60_000 }, async () => {
+    const readSessionRowTitle = (dbPath: string, sessionId: SessionId): string | null => {
+      const db = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        const row = db.prepare('SELECT title FROM project_sessions WHERE session_id = ?').get(sessionId) as
+          | { readonly title: string }
+          | undefined
+        return row?.title ?? null
+      } finally {
+        db.close()
+      }
+    }
+
+    const readStagedRow = (
+      dbPath: string,
+      sessionId: SessionId,
+    ): { readonly title: string; readonly has_explicit_title: number } | undefined => {
+      const db = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        return db.prepare('SELECT title, has_explicit_title FROM staged_project_sessions WHERE session_id = ?').get(sessionId) as
+          | { readonly title: string; readonly has_explicit_title: number }
+          | undefined
+      } finally {
+        db.close()
+      }
+    }
+
+    const waitForStagedRow = async (
+      dbPath: string,
+      sessionId: SessionId,
+    ): Promise<{ readonly title: string; readonly has_explicit_title: number }> => {
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline) {
+        const row = readStagedRow(dbPath, sessionId)
+        if (row !== undefined) return row
+        await new Promise<void>(resolve => setTimeout(resolve, 15))
+      }
+      throw new Error(`staged row never appeared for ${sessionId}`)
+    }
+
+    // 1. Run 5 adopted lanes through real Ask Knowledge session lock + real JSONL + real SQLite BEGIN IMMEDIATE:
+    //    - ordinary: unlocked SQLite -> rename wins
+    //    - unlock: locked SQLite, unlocked + getOverview before restart -> rename wins
+    //    - restart: locked SQLite, clean stop before unlock, transient unreadable log on boot2 -> rename wins
+    //    - explicit: explicit request.title differs from prior title -> explicit wins across restart
+    //    - explicitSame: explicit request.title equals prior title string -> explicit STILL wins across restart (no string guessing)
+    const lanes = [
+      {
+        name: 'ordinary',
+        lockSqlite: false,
+        unlockBeforeStop: false,
+        transientUnreadable: false,
+        explicitTitle: undefined,
+        expectedTitle: 'Verified updated title ordinary',
+      },
+      {
+        name: 'unlock',
+        lockSqlite: true,
+        unlockBeforeStop: true,
+        transientUnreadable: false,
+        explicitTitle: undefined,
+        expectedTitle: 'Verified updated title unlock',
+      },
+      {
+        name: 'restart',
+        lockSqlite: true,
+        unlockBeforeStop: false,
+        transientUnreadable: true,
+        explicitTitle: undefined,
+        expectedTitle: 'Verified updated title restart',
+      },
+      {
+        name: 'explicit',
+        lockSqlite: true,
+        unlockBeforeStop: false,
+        transientUnreadable: false,
+        explicitTitle: 'Name specified by composer',
+        expectedTitle: 'Name specified by composer',
+      },
+      {
+        name: 'explicitSame',
+        lockSqlite: true,
+        unlockBeforeStop: false,
+        transientUnreadable: false,
+        explicitTitle: 'Prior working title explicitSame',
+        expectedTitle: 'Prior working title explicitSame',
+      },
+    ] as const
+
+    for (const lane of lanes) {
+      const home = join(tempRoot, `reboot-home-${lane.name}`)
+      const folder = join(tempRoot, `reboot-folder-${lane.name}`)
+      await mkdir(folder, { recursive: true })
+      const priorTitle = `Prior working title ${lane.name}`
+      const renamedTitle = `Verified updated title ${lane.name}`
+
+      // Seed an adopted conversation BEFORE workspace creation with a persisted user title.
+      const pre = await bootHost({ dshHome: home, workspaceRoot: folder, mountSessionController: true, mountProjectWorkspace: false })
+      const created = await pre.ctx.sessionController.create({ cwd: folder })
+      const preSess = pre.ctx.sessions.get(created.sessionId)!
+      preSess.append('session/title', { title: priorTitle, messageSeqs: [], source: { kind: 'user' } })
+      await pre.ctx.sessions.flush(preSess)
+      await pre.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(pre.ctx), 1)
+
+      const boot1 = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Workspace Folder Fallback')
+      await ws.attachSession(created.sessionId)
+      await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      const sqlitePath = await findWorkspaceSqlitePath(home)
+
+      // Acquire the real Ask Knowledge session lock so submitComposer stages SQLite and blocks before appendDurable.
+      let releaseAkLock!: () => void
+      let markAkEntered!: () => void
+      const akEntered = new Promise<void>((resolve) => { markAkEntered = resolve })
+      const akGate = new Promise<void>((resolve) => { releaseAkLock = resolve })
+      const akHolder = boot1.ctx.askKnowledge.withSessionLock!(created.sessionId, async () => {
+        markAkEntered()
+        await akGate
+      })
+      await akEntered
+
+      let writerLock: DatabaseSync | undefined
+      const submitPromise = boot1.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: created.sessionId,
+        ...lane.explicitTitle === undefined ? {} : { title: lane.explicitTitle },
+        prompt: '',
+        explicitMentions: [{ kind: 'expert', target: 'document' }],
+      })
+
+      try {
+        const stagedRow = await waitForStagedRow(sqlitePath, created.sessionId)
+        expect(stagedRow.has_explicit_title).toBe(lane.explicitTitle === undefined ? 0 : 1)
+
+        // Commit the rename BEFORE `project/session-bound` lands.
+        const liveSess = boot1.ctx.sessions.get(created.sessionId)!
+        liveSess.append('session/title', { title: renamedTitle, messageSeqs: [], source: { kind: 'user' } })
+        await boot1.ctx.sessions.flush(liveSess)
+
+        if (lane.lockSqlite) {
+          writerLock = new DatabaseSync(sqlitePath)
+          writerLock.exec('BEGIN IMMEDIATE')
+        }
+        releaseAkLock()
+        await akHolder
+
+        const submitted = await submitPromise
+        expect(submitted.sessionId).toBe(created.sessionId)
+        expect(submitted.dispatched).toBe(false)
+
+        if (lane.unlockBeforeStop && writerLock !== undefined) {
+          writerLock.exec('ROLLBACK')
+          writerLock.close()
+          writerLock = undefined
+          const unlockedOv = await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+          expect(unlockedOv.sessions.find(s => s.sessionId === created.sessionId)?.title).toBe(lane.expectedTitle)
+        }
+
+        // Stop Host cleanly BEFORE releasing the competing SQLite writer in restart/explicit lanes.
+        await boot1.ctx.fiber.dispose()
+        contexts.splice(contexts.indexOf(boot1.ctx), 1)
+      } finally {
+        releaseAkLock()
+        await akHolder.catch(() => undefined)
+        if (writerLock !== undefined) {
+          writerLock.exec('ROLLBACK')
+          writerLock.close()
+        }
+      }
+
+      const boot2 = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+
+      // Verify durable persisted log contains the rename BEFORE `project/session-bound` with exactly one binding.
+      const reader = await boot2.ctx.sessionPersistence.open(created.sessionId, 'read')
+      try {
+        const { events } = await reader.read(0)
+        const renameIdx = events.findIndex(
+          e => e.type === 'session/title' && (e.data as { readonly title?: string }).title === renamedTitle,
+        )
+        const boundIndices = events.flatMap((e, idx) => (e.type === 'project/session-bound' ? [idx] : []))
+        expect(renameIdx).toBeGreaterThan(-1)
+        expect(boundIndices).toHaveLength(1)
+        expect(boundIndices[0]).toBeGreaterThan(renameIdx)
+      } finally {
+        await reader.close()
+      }
+
+      if (lane.transientUnreadable) {
+        await withUnreadableSessionLog(boot2.ctx, home, created.sessionId, async () => {
+          const darkOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+          expect(darkOv.sessions.some(s => s.sessionId === created.sessionId)).toBe(false)
+          expect(darkOv.activity.filter(a => a.kind === 'session_created' && a.entityId === created.sessionId)).toEqual([])
+          expect(boot2.ctx.workspaceRegistry.get(ws.id)!.sessionIds).toContain(created.sessionId)
+          expect(readStagedRow(sqlitePath, created.sessionId)).toBeDefined()
+          expect(readSessionRowTitle(sqlitePath, created.sessionId)).toBeNull()
+        }, 0o000)
+      }
+
+      const ovAfter = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      const ovAfterSecond = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ovAfter.sessions.find(s => s.sessionId === created.sessionId)).toMatchObject({
+        title: lane.expectedTitle,
+        isPrivate: true,
+        bundleRevision: 0,
+      })
+      expect(ovAfter.sharedSessions.some(s => s.sessionId === created.sessionId)).toBe(false)
+      expect(readSessionRowTitle(sqlitePath, created.sessionId)).toBe(lane.expectedTitle)
+      expect(readStagedRow(sqlitePath, created.sessionId)).toBeUndefined()
+      const createdActs = ovAfterSecond.activity.filter(a => a.kind === 'session_created' && a.entityId === created.sessionId)
+      expect(createdActs).toHaveLength(1)
+      expect(createdActs[0]?.summary).toBe('Started private session')
+      expect(ovAfterSecond.sharedActivity.some(a => a.entityId === created.sessionId)).toBe(false)
+      expect(boot2.captured).toHaveLength(0)
+
+      await boot2.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(boot2.ctx), 1)
+    }
+
+    // 2. Cold vs live parity for blank prompt + post-bind fallback title, blank mention-only fallback,
+    //    adopted opening-prompt precedence, and fresh composer session rename before bind across restart.
+    const parityHome = join(tempRoot, 'reboot-parity-home')
+    const parityFolder = join(tempRoot, 'reboot-parity-folder')
+    await mkdir(parityFolder, { recursive: true })
+    const sig = new AbortController().signal
+
+    const preParity = await bootHost({
+      dshHome: parityHome,
+      workspaceRoot: parityFolder,
+      mountSessionController: true,
+      mountProjectWorkspace: false,
+    })
+    const blankPromptAdopted = await preParity.ctx.sessionController.create({ cwd: parityFolder })
+    const blankMentionAdopted = await preParity.ctx.sessionController.create({ cwd: parityFolder })
+    const priorPromptAdopted = await preParity.ctx.sessionController.create({ cwd: parityFolder })
+    await preParity.ctx.sessionController.prompt({
+      sessionId: priorPromptAdopted.sessionId,
+      requestId: 'parity-prior-prompt-1' as SessionRequestId,
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Original adopted prompt preserved' }],
+    }, sig)
+    await waitAgentIdle(preParity.ctx, priorPromptAdopted.sessionId)
+    await preParity.ctx.sessions.flush(preParity.ctx.sessions.get(blankPromptAdopted.sessionId)!)
+    await preParity.ctx.sessions.flush(preParity.ctx.sessions.get(blankMentionAdopted.sessionId)!)
+    await preParity.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(preParity.ctx), 1)
+
+    const initParity = await bootHost({
+      dshHome: parityHome,
+      workspaceRoot: parityFolder,
+      mountSessionController: true,
+      mountAskKnowledge: true,
+    })
+    const parityWs = await initParity.ctx.workspaceRegistry.create(parityFolder, 'Parity Workspace Title')
+    await parityWs.attachSession(blankPromptAdopted.sessionId)
+    await parityWs.attachSession(blankMentionAdopted.sessionId)
+    await parityWs.attachSession(priorPromptAdopted.sessionId)
+    await initParity.ctx.desktopProjectWorkspace.getOverview({ workspaceId: parityWs.id })
+    const paritySqlite = await findWorkspaceSqlitePath(parityHome)
+    await initParity.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(initParity.ctx), 1)
+
+    const runLockedColdRestartCase = async (
+      sid: SessionId,
+      submit: (ctx: Context) => Promise<void>,
+      afterSubmit?: (ctx: Context) => Promise<void>,
+    ): Promise<void> => {
+      const boot = await bootHost({
+        dshHome: parityHome,
+        workspaceRoot: parityFolder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      let releaseLock!: () => void
+      let markEntered!: () => void
+      const entered = new Promise<void>((resolve) => { markEntered = resolve })
+      const gate = new Promise<void>((resolve) => { releaseLock = resolve })
+      const holder = boot.ctx.askKnowledge.withSessionLock!(sid, async () => {
+        markEntered()
+        await gate
+      })
+      await entered
+      const submitP = submit(boot.ctx)
+      const lockDb = new DatabaseSync(paritySqlite)
+      try {
+        await waitForStagedRow(paritySqlite, sid)
+        lockDb.exec('BEGIN IMMEDIATE')
+        releaseLock()
+        await holder
+        await submitP
+        if (afterSubmit !== undefined) {
+          await afterSubmit(boot.ctx)
+        }
+        await boot.ctx.fiber.dispose()
+        contexts.splice(contexts.indexOf(boot.ctx), 1)
+      } finally {
+        releaseLock()
+        await holder.catch(() => undefined)
+        lockDb.exec('ROLLBACK')
+        lockDb.close()
+      }
+      expect(readStagedRow(paritySqlite, sid)).toBeDefined()
+      expect(readSessionRowTitle(paritySqlite, sid)).toBeNull()
+    }
+
+    // 2a. Genuinely blank adopted session with long prompt + post-bind fallback `session/title` held until cold restart.
+    const longPrompt = 'A very long opening composer prompt that exceeds sixty characters easily for cold parity'
+    const expectedSnippet = `${longPrompt.slice(0, 57)}...`
+    await runLockedColdRestartCase(
+      blankPromptAdopted.sessionId,
+      async (ctx) => {
+        const res = await ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: parityWs.id,
+          sessionId: blankPromptAdopted.sessionId,
+          prompt: longPrompt,
+        })
+        expect(res.dispatched).toBe(true)
+      },
+      async (ctx) => {
+        await waitAgentIdle(ctx, blankPromptAdopted.sessionId)
+        const liveBlank = ctx.sessions.get(blankPromptAdopted.sessionId)!
+        const firstUserEvent = liveBlank.snapshotEvents().find(e => e.type === 'user/message')
+        expect(firstUserEvent).toBeDefined()
+        liveBlank.append('session/title', {
+          title: 'A very long opening composer prompt that exceeds',
+          messageSeqs: [firstUserEvent!.seq],
+          source: { kind: 'fallback' },
+        })
+        await ctx.sessions.flush(liveBlank)
+      },
+    )
+    {
+      const verifyA = await bootHost({
+        dshHome: parityHome,
+        workspaceRoot: parityFolder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      const ovA = await verifyA.ctx.desktopProjectWorkspace.getOverview({ workspaceId: parityWs.id })
+      expect(ovA.sessions.find(s => s.sessionId === blankPromptAdopted.sessionId)?.title).toBe(expectedSnippet)
+      expect(readSessionRowTitle(paritySqlite, blankPromptAdopted.sessionId)).toBe(expectedSnippet)
+      await verifyA.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(verifyA.ctx), 1)
+    }
+
+    // 2b. Genuinely blank mention-only adopted session held until cold restart -> workspace fallback preserved.
+    await runLockedColdRestartCase(
+      blankMentionAdopted.sessionId,
+      async (ctx) => {
+        await ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: parityWs.id,
+          sessionId: blankMentionAdopted.sessionId,
+          prompt: '',
+          explicitMentions: [{ kind: 'expert', target: 'document' }],
+        })
+      },
+    )
+    {
+      const verifyB = await bootHost({
+        dshHome: parityHome,
+        workspaceRoot: parityFolder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      const ovB = await verifyB.ctx.desktopProjectWorkspace.getOverview({ workspaceId: parityWs.id })
+      expect(ovB.sessions.find(s => s.sessionId === blankMentionAdopted.sessionId)?.title).toBe('Parity Workspace Title')
+      expect(readSessionRowTitle(paritySqlite, blankMentionAdopted.sessionId)).toBe('Parity Workspace Title')
+      await verifyB.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(verifyB.ctx), 1)
+    }
+
+    // 2c. Adopted session with prior `user/message` (no `session/title`) held until cold restart -> opening prompt preserved.
+    await runLockedColdRestartCase(
+      priorPromptAdopted.sessionId,
+      async (ctx) => {
+        await ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: parityWs.id,
+          sessionId: priorPromptAdopted.sessionId,
+          prompt: '',
+          explicitMentions: [{ kind: 'expert', target: 'document' }],
+        })
+      },
+    )
+    {
+      const verifyC = await bootHost({
+        dshHome: parityHome,
+        workspaceRoot: parityFolder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      const ovC = await verifyC.ctx.desktopProjectWorkspace.getOverview({ workspaceId: parityWs.id })
+      expect(ovC.sessions.find(s => s.sessionId === priorPromptAdopted.sessionId)?.title).toBe('Original adopted prompt preserved')
+      expect(readSessionRowTitle(paritySqlite, priorPromptAdopted.sessionId)).toBe('Original adopted prompt preserved')
+      await verifyC.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(verifyC.ctx), 1)
+    }
+
+    // 2d. Brand-new composer session (no request.title, mention-only) renamed right after staging before bind,
+    //     with SQLite writer held across clean stop -> cold restart promotes renamed title.
+    let newSessionRenamedId: SessionId
+    {
+      const freshBoot = await bootHost({
+        dshHome: parityHome,
+        workspaceRoot: parityFolder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      const holdUntilStop = new DatabaseSync(paritySqlite)
+      const askKnowledge = freshBoot.ctx.askKnowledge
+      const origWithLock = askKnowledge.withSessionLock!.bind(askKnowledge)
+      let lockedNew = false
+      askKnowledge.withSessionLock = async (sid, work) => {
+        if (!lockedNew) {
+          lockedNew = true
+          const createdSess = freshBoot.ctx.sessions.get(sid)!
+          createdSess.append('session/title', {
+            title: 'Fresh Composer Renamed Pre-Bind',
+            messageSeqs: [],
+            source: { kind: 'user' },
+          })
+          await freshBoot.ctx.sessions.flush(createdSess)
+          holdUntilStop.exec('BEGIN IMMEDIATE')
+        }
+        return await origWithLock(sid, work)
+      }
+      try {
+        const freshRes = await freshBoot.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: parityWs.id,
+          prompt: '',
+          explicitMentions: [{ kind: 'expert', target: 'document' }],
+        })
+        newSessionRenamedId = freshRes.sessionId
+        await freshBoot.ctx.fiber.dispose()
+        contexts.splice(contexts.indexOf(freshBoot.ctx), 1)
+      } finally {
+        askKnowledge.withSessionLock = origWithLock
+        holdUntilStop.exec('ROLLBACK')
+        holdUntilStop.close()
+      }
+      expect(readStagedRow(paritySqlite, newSessionRenamedId!)).toBeDefined()
+      expect(readSessionRowTitle(paritySqlite, newSessionRenamedId!)).toBeNull()
+    }
+    {
+      const verifyD = await bootHost({
+        dshHome: parityHome,
+        workspaceRoot: parityFolder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      const ovD = await verifyD.ctx.desktopProjectWorkspace.getOverview({ workspaceId: parityWs.id })
+      expect(ovD.sessions.find(s => s.sessionId === newSessionRenamedId!)?.title).toBe('Fresh Composer Renamed Pre-Bind')
+      expect(readSessionRowTitle(paritySqlite, newSessionRenamedId!)).toBe('Fresh Composer Renamed Pre-Bind')
+      await verifyD.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(verifyD.ctx), 1)
+    }
   })
 })
