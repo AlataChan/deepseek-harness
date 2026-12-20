@@ -37,7 +37,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 
 /** Monotonic schema version stored in SQLite `PRAGMA user_version`. */
-export const PROJECT_WORKSPACE_SCHEMA_VERSION = 3
+export const PROJECT_WORKSPACE_SCHEMA_VERSION = 4
 
 /** Monotonic schema version for the sibling cloud continuation disclosure SQLite database. */
 export const CLOUD_DISCLOSURE_SCHEMA_VERSION = 1
@@ -293,7 +293,13 @@ export class ProjectWorkspaceSqliteStore {
   }
 
   private static assertSupportedSchemaVersion(dbPath: string, version: number): void {
-    if (version !== 0 && version !== 1 && version !== 2 && version !== PROJECT_WORKSPACE_SCHEMA_VERSION) {
+    if (
+      version !== 0
+      && version !== 1
+      && version !== 2
+      && version !== 3
+      && version !== PROJECT_WORKSPACE_SCHEMA_VERSION
+    ) {
       throw new ProjectWorkspaceError(
         'SCHEMA_INCOMPATIBLE',
         `project workspace database "${dbPath}" has schema version ${version}; expected ${PROJECT_WORKSPACE_SCHEMA_VERSION}`,
@@ -351,6 +357,9 @@ export class ProjectWorkspaceSqliteStore {
       this.runTransaction(db, () => {
         const onDisk = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
         ProjectWorkspaceSqliteStore.assertSupportedSchemaVersion(dbPath, onDisk)
+        if (onDisk === PROJECT_WORKSPACE_SCHEMA_VERSION && this.isInitializedCurrentSchema(db, key)) {
+          return
+        }
         db.exec(`
           CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
@@ -449,12 +458,16 @@ export class ProjectWorkspaceSqliteStore {
           );
         `)
         const stagedCols = db.prepare('PRAGMA table_info(staged_project_sessions)').all() as Array<{ readonly name: string }>
-        if (!stagedCols.some(col => col.name === 'has_explicit_title')) {
+        const addedExplicitTitleCol = !stagedCols.some(col => col.name === 'has_explicit_title')
+        if (addedExplicitTitleCol) {
           db.exec('ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0')
         }
-        if (onDisk === 2) {
-          // Schema v2 omitted explicit-title intent on staged rows; mark preexisting
-          // v2 rows to retain their staged title verbatim on promotion.
+        if (onDisk === 2 && addedExplicitTitleCol) {
+          // Schema v2 staged-title databases omitted explicit-title intent on staged rows;
+          // mark preexisting v2 rows to retain their staged title verbatim on promotion.
+          // Schema v2 disclosure-scope databases had no staged_project_sessions table (so
+          // CREATE TABLE created it empty with `has_explicit_title` already present), and
+          // schema v3 databases already recorded exact explicit/implicit intent.
           db.exec('UPDATE staged_project_sessions SET has_explicit_title = 1')
         }
         if (onDisk < PROJECT_WORKSPACE_SCHEMA_VERSION) {

@@ -636,8 +636,8 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       rbStore.close()
     }
 
-    // Legacy v1 SQLite database upgrades seamlessly in place to PROJECT_WORKSPACE_SCHEMA_VERSION (v3).
-    expect(PROJECT_WORKSPACE_SCHEMA_VERSION).toBe(3)
+    // Legacy v1 SQLite database upgrades seamlessly in place to PROJECT_WORKSPACE_SCHEMA_VERSION (v4).
+    expect(PROJECT_WORKSPACE_SCHEMA_VERSION).toBe(4)
     const v1Root = join(tempRoot, 'projects-v1-upgrade')
     await mkdir(v1Root, { recursive: true })
     const v1StagedDbPath = join(v1Root, 'ws-v1.sqlite')
@@ -789,7 +789,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
         }
       }
       const freshCols = readStagedTableInfo(join(tempRoot, 'projects-rb', 'ws-rb.sqlite'))
-      const v1Cols = readStagedTableInfo(v1DbPath)
+      const v1Cols = readStagedTableInfo(v1StagedDbPath)
       const v2Cols = readStagedTableInfo(v2DbPath)
       expect(v1Cols).toEqual(freshCols)
       expect(v2Cols).toEqual(freshCols)
@@ -897,7 +897,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
     const abortSeed = new DatabaseSync(abortDbPath)
     createLegacyV2Schema(abortSeed, 'ws-v2-abort')
     abortSeed.exec(
-      'CREATE TRIGGER fail_meta_v3 BEFORE INSERT ON meta WHEN NEW.key = \'schema_version\' AND NEW.value = \'3\' BEGIN SELECT RAISE(ABORT, \'simulated meta failure\'); END;',
+      `CREATE TRIGGER fail_meta_v4 BEFORE INSERT ON meta WHEN NEW.key = 'schema_version' AND NEW.value = '${PROJECT_WORKSPACE_SCHEMA_VERSION}' BEGIN SELECT RAISE(ABORT, 'simulated meta failure'); END;`,
     )
     abortSeed.close()
 
@@ -915,7 +915,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       expect((inspectAfterAbort.prepare('SELECT COUNT(*) AS n FROM pragma_table_info(\'staged_project_sessions\') WHERE name = \'has_explicit_title\'').get() as { n: number }).n).toBe(0)
       expect((inspectAfterAbort.prepare('SELECT title FROM staged_project_sessions WHERE session_id = \'staged-v2\'').get() as { title: string }).title).toBe('Staged v2 Explicit Title')
       expect((inspectAfterAbort.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check).toBe('ok')
-      inspectAfterAbort.exec('DROP TRIGGER fail_meta_v3')
+      inspectAfterAbort.exec('DROP TRIGGER fail_meta_v4')
     } finally {
       inspectAfterAbort.close()
     }
@@ -969,7 +969,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       INSERT INTO project_bundle VALUES ('ws-v1-rb', 1, 0, 'Keep v1', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', 1000);
       INSERT INTO meta VALUES ('schema_version', '1');
       PRAGMA user_version = 1;
-      CREATE TRIGGER fail_v1_rollback BEFORE INSERT ON meta WHEN NEW.key = 'schema_version' AND NEW.value = '3' BEGIN SELECT RAISE(ROLLBACK, 'simulated v1 rollback'); END;
+      CREATE TRIGGER fail_v1_rollback BEFORE INSERT ON meta WHEN NEW.key = 'schema_version' AND NEW.value = '${PROJECT_WORKSPACE_SCHEMA_VERSION}' BEGIN SELECT RAISE(ROLLBACK, 'simulated v1 rollback'); END;
     `)
     v1Seed.close()
     const v1RollbackStore = new ProjectWorkspaceSqliteStore(v1RollbackRoot, () => 8100)
@@ -987,9 +987,9 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       inspectV1.close()
     }
 
-    // 3. Concurrent v2 -> v3 open: a second opener that observed `user_version = 2` before acquiring
+    // 3. Concurrent v2 -> v4 open: a second opener that observed `user_version = 2` before acquiring
     //    `BEGIN IMMEDIATE` rechecks `user_version` inside the write transaction and does NOT misclassify
-    //    a newly inserted v3 pending row (`has_explicit_title = 0`).
+    //    a newly inserted v4 pending row (`has_explicit_title = 0`).
     const raceRoot = join(tempRoot, 'projects-v2-race')
     await mkdir(raceRoot, { recursive: true })
     const raceDbPath = join(raceRoot, 'ws-v2-race.sqlite')
@@ -1013,11 +1013,14 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
         Atomics.wait(ctrl, 2, 0, 120);
         db.exec('ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0');
         db.exec('UPDATE staged_project_sessions SET has_explicit_title = 1');
-        db.exec('PRAGMA user_version = 3');
-        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run();
+        db.exec("CREATE TABLE IF NOT EXISTS session_credential_scopes (session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, mode TEXT NOT NULL, epoch INTEGER NOT NULL, transitioned_to_collaboration INTEGER NOT NULL, personal_credential_tainted INTEGER NOT NULL, approved_credential_refs_json TEXT NOT NULL DEFAULT '[]', transition_reason TEXT, updated_at INTEGER NOT NULL)");
+        db.exec("CREATE TABLE IF NOT EXISTS session_delegated_children (child_session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, root_session_id TEXT NOT NULL, created_at INTEGER NOT NULL)");
+        db.exec("CREATE TABLE IF NOT EXISTS workspace_disclosure_state (workspace_id TEXT PRIMARY KEY, personal_credential_tainted INTEGER NOT NULL DEFAULT 0, tainted_at INTEGER, updated_at INTEGER NOT NULL)");
+        db.exec('PRAGMA user_version = 4');
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')").run();
         db.prepare(
           'INSERT INTO staged_project_sessions (session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort, has_explicit_title) VALUES (?, ?, ?, 1, 2, 3003, 0, 0)',
-        ).run('v3-concurrent-implicit', 'ws-v2-race', 'Concurrent v3 Implicit');
+        ).run('v4-concurrent-implicit', 'ws-v2-race', 'Concurrent v4 Implicit');
         db.exec('COMMIT');
       } finally {
         if (db.isTransaction) db.exec('ROLLBACK');
@@ -1041,67 +1044,68 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       const rows = raceStore.listStagedProjectSessions(makeMeta('ws-v2-race', wsPath))
       expect(rows.map(r => [r.sessionId, r.hasExplicitTitle])).toEqual([
         [SessionId('staged-v2'), true],
-        [SessionId('v3-concurrent-implicit'), false],
+        [SessionId('v4-concurrent-implicit'), false],
       ])
     } finally {
       raceStore.close()
       await workerDone
     }
 
-    // 4. Incomplete v3 databases (missing table, missing column, stale meta, or missing bundle row)
-    //    fall through the fast path and repair atomically without reclassifying existing v3 rows.
-    const repairRoot = join(tempRoot, 'projects-v3-repair')
+    // 4. Incomplete v4 databases (missing table, missing column, stale meta, or missing bundle row)
+    //    fall through the fast path and repair atomically without reclassifying existing v4 rows.
+    const repairRoot = join(tempRoot, 'projects-v4-repair')
     await mkdir(repairRoot, { recursive: true })
 
-    // 4a. user_version = 3 with missing tables.
-    const emptyV3 = new DatabaseSync(join(repairRoot, 'ws-v3-notables.sqlite'))
-    emptyV3.exec('PRAGMA user_version = 3')
-    emptyV3.close()
+    // 4a. user_version = 4 with missing tables.
+    const emptyV4 = new DatabaseSync(join(repairRoot, 'ws-v4-notables.sqlite'))
+    emptyV4.exec('PRAGMA user_version = 4')
+    emptyV4.close()
     const repairStore = new ProjectWorkspaceSqliteStore(repairRoot, () => 8300)
     try {
-      expect(repairStore.getBundle(makeMeta('ws-v3-notables', wsPath)).revision).toBe(0)
+      expect(repairStore.getBundle(makeMeta('ws-v4-notables', wsPath)).revision).toBe(0)
 
-      // 4b. user_version = 3 with all tables except `has_explicit_title` column.
-      const noColPath = join(repairRoot, 'ws-v3-nocol.sqlite')
+      // 4b. user_version = 4 with all tables except `has_explicit_title` column.
+      const noColPath = join(repairRoot, 'ws-v4-nocol.sqlite')
       const noColDb = new DatabaseSync(noColPath)
-      createLegacyV2Schema(noColDb, 'ws-v3-nocol')
-      noColDb.exec('PRAGMA user_version = 3; INSERT OR REPLACE INTO meta VALUES (\'schema_version\', \'3\');')
+      createLegacyV2Schema(noColDb, 'ws-v4-nocol')
+      noColDb.exec('PRAGMA user_version = 4; INSERT OR REPLACE INTO meta VALUES (\'schema_version\', \'4\');')
       noColDb.close()
-      expect(repairStore.listStagedProjectSessions(makeMeta('ws-v3-nocol', wsPath))).toEqual([
+      expect(repairStore.listStagedProjectSessions(makeMeta('ws-v4-nocol', wsPath))).toEqual([
         expect.objectContaining({ sessionId: SessionId('staged-v2'), hasExplicitTitle: false }),
       ])
 
-      // 4c. user_version = 3 with stale meta.schema_version = '2' and an implicit v3 row.
-      const staleMetaPath = join(repairRoot, 'ws-v3-stalemeta.sqlite')
+      // 4c. user_version = 4 with stale meta.schema_version = '2' and an implicit row.
+      const staleMetaPath = join(repairRoot, 'ws-v4-stalemeta.sqlite')
       const staleMetaDb = new DatabaseSync(staleMetaPath)
-      createLegacyV2Schema(staleMetaDb, 'ws-v3-stalemeta')
+      createLegacyV2Schema(staleMetaDb, 'ws-v4-stalemeta')
       staleMetaDb.exec(`
         ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0;
-        PRAGMA user_version = 3;
+        PRAGMA user_version = 4;
       `)
       staleMetaDb.close()
-      expect(repairStore.listStagedProjectSessions(makeMeta('ws-v3-stalemeta', wsPath))).toEqual([
+      expect(repairStore.listStagedProjectSessions(makeMeta('ws-v4-stalemeta', wsPath))).toEqual([
         expect.objectContaining({ sessionId: SessionId('staged-v2'), hasExplicitTitle: false }),
       ])
       const checkRepairedMeta = new DatabaseSync(staleMetaPath, { readOnly: true })
       try {
-        expect((checkRepairedMeta.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe('3')
+        expect((checkRepairedMeta.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value)
+          .toBe(String(PROJECT_WORKSPACE_SCHEMA_VERSION))
       } finally {
         checkRepairedMeta.close()
       }
 
-      // 4d. user_version = 3, valid meta, missing project_bundle row for workspace.
-      const noBundlePath = join(repairRoot, 'ws-v3-nobundle.sqlite')
+      // 4d. user_version = 4, valid meta, missing project_bundle row for workspace.
+      const noBundlePath = join(repairRoot, 'ws-v4-nobundle.sqlite')
       const noBundleDb = new DatabaseSync(noBundlePath)
-      createLegacyV2Schema(noBundleDb, 'ws-v3-nobundle')
+      createLegacyV2Schema(noBundleDb, 'ws-v4-nobundle')
       noBundleDb.exec(`
         ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0;
         DELETE FROM project_bundle;
-        INSERT OR REPLACE INTO meta VALUES ('schema_version', '3');
-        PRAGMA user_version = 3;
+        INSERT OR REPLACE INTO meta VALUES ('schema_version', '4');
+        PRAGMA user_version = 4;
       `)
       noBundleDb.close()
-      expect(repairStore.getBundle(makeMeta('ws-v3-nobundle', wsPath)).revision).toBe(0)
+      expect(repairStore.getBundle(makeMeta('ws-v4-nobundle', wsPath)).revision).toBe(0)
     } finally {
       repairStore.close()
     }

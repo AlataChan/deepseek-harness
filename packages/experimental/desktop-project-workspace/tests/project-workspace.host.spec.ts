@@ -53,6 +53,7 @@ import WorkspaceRegistry, { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { installFakeSidecar } from '../../desktop-ask-knowledge/tests/helpers/install-sidecar.ts'
 import DesktopProjectWorkspaceProvider, { PROJECT_PLAN_FILENAME } from '../src/index.ts'
+import { PROJECT_WORKSPACE_SCHEMA_VERSION } from '../src/sqlite-store.ts'
 
 let sharedSidecarRoot: string
 let tempRoot: string
@@ -6773,11 +6774,11 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       )
 
       if (lane.injectMetaFailure) {
-        // Inject a deterministic metadata write failure during v2 -> v3 upgrade and verify complete rollback.
+        // Inject a deterministic metadata write failure during v2 -> current-schema upgrade and verify complete rollback.
         const faultDb = new DatabaseSync(sqlitePath)
         try {
           faultDb.exec(
-            'CREATE TRIGGER host_stop_v3_meta BEFORE INSERT ON meta WHEN NEW.key = \'schema_version\' AND NEW.value = \'3\' BEGIN SELECT RAISE(ABORT, \'injected host meta write failure\'); END;',
+            `CREATE TRIGGER host_stop_v3_meta BEFORE INSERT ON meta WHEN NEW.key = 'schema_version' AND NEW.value = '${PROJECT_WORKSPACE_SCHEMA_VERSION}' BEGIN SELECT RAISE(ABORT, 'injected host meta write failure'); END;`,
           )
         } finally {
           faultDb.close()
@@ -6828,14 +6829,14 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       expect(ov.sharedActivity.some(a => a.entityId === created.sessionId)).toBe(false)
       expect(upgraded.captured).toHaveLength(0)
 
-      const inspectV3 = new DatabaseSync(sqlitePath, { readOnly: true })
+      const inspectUpgraded = new DatabaseSync(sqlitePath, { readOnly: true })
       try {
-        expect((inspectV3.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
-        expect((inspectV3.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe('3')
-        expect((inspectV3.prepare('SELECT title FROM project_sessions WHERE session_id = ?').get(created.sessionId) as { title: string }).title).toBe(lane.expectedTitle)
-        expect(inspectV3.prepare('SELECT session_id FROM staged_project_sessions WHERE session_id = ?').get(created.sessionId)).toBeUndefined()
+        expect((inspectUpgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(PROJECT_WORKSPACE_SCHEMA_VERSION)
+        expect((inspectUpgraded.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe(String(PROJECT_WORKSPACE_SCHEMA_VERSION))
+        expect((inspectUpgraded.prepare('SELECT title FROM project_sessions WHERE session_id = ?').get(created.sessionId) as { title: string }).title).toBe(lane.expectedTitle)
+        expect(inspectUpgraded.prepare('SELECT session_id FROM staged_project_sessions WHERE session_id = ?').get(created.sessionId)).toBeUndefined()
       } finally {
-        inspectV3.close()
+        inspectUpgraded.close()
       }
       await upgraded.ctx.fiber.dispose()
       contexts.splice(contexts.indexOf(upgraded.ctx), 1)

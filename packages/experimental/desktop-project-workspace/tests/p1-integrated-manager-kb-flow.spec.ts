@@ -224,8 +224,8 @@ describe('Core P1 integrated Desktop device, single-inbox manager workflow, loop
         res.end()
       })
     })
-    await new Promise<void>((resolveListen) => { sseServer.listen(0, '127.0.0.1', () => resolveListen()) })
-    cleanups.push(() => new Promise<void>((resolveClose) => { sseServer.close(() => resolveClose()) }))
+    await new Promise<void>((resolveListen) => { sseServer.listen(0, '127.0.0.1', () => { resolveListen() }) })
+    cleanups.push(() => new Promise<void>((resolveClose) => { sseServer.close(() => { resolveClose() }) }))
     const ssePort = (sseServer.address() as { port: number }).port
 
     // 2. Boot real Linux Hub with genuine local KB provider (`sidecar.py`) + TLS 1.3 Admin/Org server.
@@ -309,7 +309,7 @@ describe('Core P1 integrated Desktop device, single-inbox manager workflow, loop
       { host: '127.0.0.1', port: 0, certPath: cert.certPath, keyPath: cert.keyPath },
       deploymentStore,
       undefined,
-      artifacts,
+      undefined,
       publications,
       undefined,
       undefined,
@@ -401,7 +401,7 @@ describe('Core P1 integrated Desktop device, single-inbox manager workflow, loop
       verificationCode: carolClaimed.enrollment.verificationCode,
     })
     await carolDesktopStore.completeCloudInvite(carolClaimed.enrollment.enrollmentId)
-    const carolDeviceToken = (await carolOwner.getOrgDeviceToken())!
+    const carolDeviceToken = (await carolOwner.getOrgDeviceToken?.())!
     await rawClient.setProjectManager(adminSession, {
       projectCode: 'proj-alpha',
       memberId: 'carol',

@@ -607,7 +607,7 @@ else:
       settledStatus: current.status,
       pinnedRevisionId: current.pinnedRevisionId,
       publishedRevisionId,
-      executedTools: current.executedTools,
+      executedTools: current.executedTools ?? [],
       resultSummary: current.resultSummary,
       planRevisionAfterRun: planAfterA.revision,
       planItemAdded: planAfterA.items.some(item => item.itemId === 'plan-snapshot-2' && item.status === 'in_progress'),

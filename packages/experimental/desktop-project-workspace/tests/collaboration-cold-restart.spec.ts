@@ -30,9 +30,9 @@ import {
   LlmAdapter,
   ToolCallId,
   createUserMessage,
+  type GenerateOptions,
   type LlmModelInfo,
-  type LlmStreamChunk,
-  type LlmStreamOptions,
+  type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -45,7 +45,7 @@ import SubagentManager from '@deepseek-ai/dsh-subagent'
 import * as SubagentForkInProcess from '@deepseek-ai/dsh-subagent-fork-in-process'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
-import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
+import WorkspaceRegistry, { type WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { CloudProjectHubBridge } from '@deepseek-ai/dsh-experimental-project-workspace'
 import DesktopProjectWorkspaceProvider from '../src/index.ts'
 
@@ -63,7 +63,7 @@ class DeterministicReplyAdapter extends LlmAdapter {
     return [{ id: 'mock-chat', name: 'Mock Chat', provider: 'mock' }]
   }
 
-  override async *stream(_options: LlmStreamOptions): AsyncIterable<LlmStreamChunk> {
+  override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text: 'Synthetic reply' }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Synthetic reply' } }
@@ -149,7 +149,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
     await mkdir(join(dshHome, 'credentials'), { recursive: true })
     await mkdir(wsDir, { recursive: true })
 
-    let workspaceId: string
+    let workspaceId: WorkspaceId
     let collabSessionId: SessionId
     let untouchedSessionId: SessionId
     const childSessionId = SessionId('child-seat-cold-1')
@@ -192,8 +192,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
         ],
       })
 
-      const signal = new AbortController().signal
-      const createdCollab = await ctx.sessionController.create({ workspaceId: ws.id }, signal)
+      const createdCollab = await ctx.sessionController.create({ workspaceId: ws.id })
       collabSessionId = createdCollab.sessionId
       await ctx.desktopProjectWorkspace.submitComposer({
         workspaceId: ws.id,
@@ -203,7 +202,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
       })
       await ctx.agents.get(collabSessionId)?.whenIdle()
 
-      const createdUntouched = await ctx.sessionController.create({ workspaceId: ws.id }, signal)
+      const createdUntouched = await ctx.sessionController.create({ workspaceId: ws.id })
       untouchedSessionId = createdUntouched.sessionId
       await ctx.desktopProjectWorkspace.submitComposer({
         workspaceId: ws.id,
@@ -265,10 +264,9 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
     // === Boot 2 (Cold Restart): resume sessions & delegated child and verify persisted enforcement ===
     ctx = await bootRealHost(dshHome, wsDir)
     try {
-      const signal = new AbortController().signal
-      const resumedCollab = await ctx.sessionController.create({ workspaceId, sessionId: collabSessionId }, signal)
+      const resumedCollab = await ctx.sessionController.create({ workspaceId, sessionId: collabSessionId })
       expect(resumedCollab.sessionId).toBe(collabSessionId)
-      const resumedUntouched = await ctx.sessionController.create({ workspaceId, sessionId: untouchedSessionId }, signal)
+      const resumedUntouched = await ctx.sessionController.create({ workspaceId, sessionId: untouchedSessionId })
       expect(resumedUntouched.sessionId).toBe(untouchedSessionId)
 
       const restoredCollab = await ctx.desktopProjectWorkspace.getSessionCredentialStatus({

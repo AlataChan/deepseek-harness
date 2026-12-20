@@ -1055,7 +1055,7 @@ describe('P1 Milestone 3 · Multi-project active target lifecycle, idempotent as
 
     // 4. Meaningful service timeout behavior: RemoteResidentAdminClient enforces configured timeoutMs
     //    and fails closed with ResidentAdminClientError(code='TIMEOUT') when an endpoint stalls.
-    const stallSockets = new Set<import('node:net').Socket>()
+    const stallSockets = new Set<import('node:stream').Duplex>()
     const certDir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-p1-timeout-cert-')))
     cleanups.push(() => rm(certDir, { recursive: true, force: true }))
     const stallCert = await generateTestCert(certDir)
@@ -1069,10 +1069,10 @@ describe('P1 Milestone 3 · Multi-project active target lifecycle, idempotent as
       stallSockets.add(sock)
       sock.once('close', () => { stallSockets.delete(sock) })
     })
-    await new Promise<void>((resolveListen) => { stallServer.listen(0, '127.0.0.1', () => resolveListen()) })
+    await new Promise<void>((resolveListen) => { stallServer.listen(0, '127.0.0.1', () => { resolveListen() }) })
     cleanups.push(async () => {
       for (const sock of stallSockets) sock.destroy()
-      await new Promise<void>((resolveClose) => { stallServer.close(() => resolveClose()) })
+      await new Promise<void>((resolveClose) => { stallServer.close(() => { resolveClose() }) })
     })
     const stallAddr = stallServer.address() as { port: number }
     const tightClient = new RemoteResidentAdminClient({

@@ -103,7 +103,11 @@ function sha256Hex(buf: Buffer | string): string {
 async function createHubHarness(options?: {
   readonly tenantId?: string
   readonly authorizedProjects?: readonly string[]
-  readonly kbWorker?: { readonly explicitPythonBin: string; readonly explicitSidecarPath: string }
+  readonly kbWorker?: {
+    readonly explicitPythonBin: string
+    readonly explicitSidecarPath: string
+    readonly requireConfinement?: boolean
+  }
 }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-p1-hub-')))
   cleanups.push(() => rm(root, { recursive: true, force: true }))
