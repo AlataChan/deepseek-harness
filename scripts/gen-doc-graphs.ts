@@ -835,6 +835,13 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Owns persistent assistant profiles, saved-team definitions, private conversation bindings, and model route precedence.',
   },
   {
+    key: 'desktopProductLibrary',
+    pkg: 'experimental-desktop-product-library',
+    title: 'Desktop Product Library Remote bridge',
+    mode: 'service',
+    note: 'Exposes named productLibrary Remote operations to the desktop WebView over the in-process Connection /api Fetch handler.',
+  },
+  {
     key: 'claudeCodeMods',
     pkg: 'experimental-claude-code-mods',
     title: 'Claude Code mods bridge',
@@ -872,11 +879,35 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Authorizes and commits incoming platform deliveries into durable storage before ACK, driving bounded dispatch across isolated tenant processes.',
   },
   {
+    key: 'imGateway',
+    pkg: 'experimental-im-feishu',
+    title: 'Single-daemon IM gateway coordinator',
+    mode: 'service',
+    note: 'Coordinates single-daemon Feishu/DingTalk ingress, durable operator bindings, and local route IPC alongside the tenant IM runtime.',
+  },
+  {
     key: 'imRuntime',
     pkg: 'experimental-im-feishu',
     title: 'Isolated tenant IM conversation runtime',
     mode: 'service',
     note: 'Manages durable conversation-to-session mappings, validates operator authorization, and runs isolated tenant Agent sessions with asynchronous reconciliation.',
+  },
+  {
+    key: 'projectWorkspaces',
+    pkg: 'experimental-project-workspace',
+    title: 'Project workspace seam',
+    mode: 'seam',
+    implementations: ['experimental-desktop-project-workspace'],
+    consumers: ['experimental-desktop-project-workspace', 'experimental-desktop-im'],
+    note: 'Owns durable WorkspaceId-keyed project bundles, transactional Plan boards, canonical @ mentions, local disclosure evidence, and the optional CloudProjectHubBridge registration.',
+  },
+  {
+    key: 'desktopProjectWorkspace',
+    pkg: 'experimental-desktop-project-workspace',
+    title: 'Desktop project workspace Remote and SQLite provider',
+    mode: 'service',
+    consumers: ['experimental-desktop-project-workspace'],
+    note: 'Persists local project workspaces in monotonic SQLite schema v4, enforces scoped credential/disclosure transitions, and proxies joined Cloud Project Hub workflows to the Desktop Client.',
   },
   {
     key: 'inspector',
@@ -1163,7 +1194,7 @@ type CallSiteIndex = Map<ts.SignatureDeclaration | ts.JSDocSignature, ts.CallExp
  * must appear here — the prefilter drops non-members before any branch runs,
  * so a branch for an unlisted name is silently dead.
  */
-const EVENT_API_METHODS = new Set(['on', 'once', 'emit', 'parallel', 'serial', 'waterfall', 'dispatch'])
+const EVENT_API_METHODS = new Set(['on', 'once', 'emit', 'bail', 'parallel', 'serial', 'waterfall', 'dispatch'])
 
 /**
  * Collect event dispatch/listener relations from real cross-file receiver types.
@@ -1321,7 +1352,7 @@ export class EventRelationCollector {
             const eventNames = this.eventNamesFromCall(node, receiverKind)
             if (method === 'on' || method === 'once') {
               for (const event of eventNames) this.ensure(event).listeners.add(source.pkg)
-            } else if (method === 'emit' || method === 'parallel' || method === 'serial' || method === 'waterfall') {
+            } else if (method === 'emit' || method === 'bail' || method === 'parallel' || method === 'serial' || method === 'waterfall') {
               for (const event of eventNames) this.addDispatcher(event, source.pkg, method)
             }
           }

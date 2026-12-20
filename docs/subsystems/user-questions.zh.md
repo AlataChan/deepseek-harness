@@ -220,6 +220,13 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 
 ```ts cordis-catalog
 /**
+ * Read all unresolved questions tracked for one Session.
+ * @param session - Live Session to inspect.
+ * @returns Pending open or continued questions, or empty when the projection is unavailable.
+ */
+pendingOf(session: Session): readonly PendingUserQuestion[]
+
+/**
  * Answer a continued question. The reply is steered into the agent as a
  * user message whose source names the call; that message is also the
  * record that closes the question in the projection.
@@ -276,7 +283,7 @@ async askTimed( request: AskUserQuestionRequest & { agent: Agent }, callId: Tool
 async ask(request: AskUserQuestionRequest): Promise<AskUserQuestionAnswer>
 ```
 
-Types: [Agent](core.zh.md) · [ToolCallId](core.zh.md)
+Types: [Agent](core.zh.md) · [Session](session.zh.md) · [ToolCallId](core.zh.md)
 
 Source: [`packages/interaction/user-questions/src/index.ts`](../../packages/interaction/user-questions/src/index.ts)
 

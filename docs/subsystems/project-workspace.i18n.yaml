@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for project-workspace.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/subsystems/project-workspace.md
+/project-workspace-subsystem:
+  en: 2fa2475a130b09bd
+  zh: c2f5ca89893aa59b
+/project-workspace-subsystem/local-project-workspace-seam:
+  en: 3d3cd78893126253
+  zh: 40e397042bcbf23d
+/project-workspace-subsystem/session-binding-mentions-and-durable-events:
+  en: 032b006ad8f05d60
+  zh: ffe053bc4bc8eb29
+/project-workspace-subsystem/scoped-credentials-and-collaboration-disclosure:
+  en: d2995531c705ddae
+  zh: 5cec2fb463bfd660
+/project-workspace-subsystem/joined-cloud-project-workspaces:
+  en: 5f9a5ac42fab19ac
+  zh: 2c788187a8d862e5

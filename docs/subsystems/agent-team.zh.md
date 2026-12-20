@@ -117,6 +117,8 @@ interface TeamTaskSnapshot {
 
 `foldTeam()` 把一个 Root Session 回放成每个 Team 操作所读取的 roster、任务板与 queued-minus-delivered mailbox。它按 `TeamId` 选取记录，因此普通 fork 继承的 event 保留 ancestor id，绝不会进入新 Root 的状态。Session event 的 `seq` 与 `time` 继续负责顺序和时间记录，Team snapshot 不再重复保存它们。roster 与 task 读取以 view 形式到达调用方，而 pending 邮件仅供投递与恢复内部使用。包 [README](../../packages/experimental/agent-team/README.zh.md)负责 operation、authorization、recovery 和限制行为。
 
+`agent-teams/scoped-tools-policy` bail 事件的监听方可返回 `TeamScopedToolsPolicy`，以决定是否为新创建的 Agent 挂载作用域团队工具以及挂载哪些工具。
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -1662,6 +1664,42 @@ Resolve the optional profile appearance for a Team member shown in the client.
 Types: [SessionId](core.zh.md)
 
 Source: [`packages/experimental/agent-team/src/index.ts`](../../packages/experimental/agent-team/src/index.ts)
+
+<a id="agent-teamsscoped-tools-policy--bail"></a>
+
+#### `agent-teams/scoped-tools-policy` — bail
+
+Decide whether and which scoped Team tools may be installed on one Agent.
+
+```ts cordis-catalog
+/**
+ * Decide whether and which scoped Team tools may be installed on one Agent.
+ * @mode bail
+ * @param agent - Newly created Agent candidate.
+ */
+'agent-teams/scoped-tools-policy'(agent: { readonly session: { readonly id: string; readonly header: { readonly parentSession?: string } } }): { readonly enabled: boolean readonly allowedTools?: ReadonlySet<string> | undefined } | undefined
+```
+
+Source: [`packages/experimental/im-feishu/src/runtime-plugin.ts`](../../packages/experimental/im-feishu/src/runtime-plugin.ts)
+
+<a id="agent-teamsscoped-tools-policy--bail"></a>
+
+#### `agent-teams/scoped-tools-policy` — bail
+
+Decide whether and which scoped Team tools may be installed on one Agent.
+
+```ts cordis-catalog
+/**
+ * Decide whether and which scoped Team tools may be installed on one Agent.
+ * @mode bail
+ * @param agent - Newly created Agent candidate.
+ */
+'agent-teams/scoped-tools-policy'(agent: Agent): TeamScopedToolsPolicy | undefined
+```
+
+Types: [Agent](core.zh.md)
+
+Source: [`packages/experimental/tool-agent-team/src/index.ts`](../../packages/experimental/tool-agent-team/src/index.ts)
 <!-- END GENERATED cordis-surface -->
 
 `ComposerPredictionContext` 包含成功完成轮次的事件序号（`asOfSeq`）与最多十段用户或助手文本（`recentTexts`），每段限制为 500 字符。Host 为符合条件的常驻智能体输入栏准备该值；Client 不从草稿修订号推导轮次身份。辅助请求与结果事件保留实际模型输入及去重计费，但不创建会话轮次。

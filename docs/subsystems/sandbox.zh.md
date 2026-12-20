@@ -166,6 +166,10 @@ interface ConfinedArgv {
 
 提供方选择、探测、缓存和后端特定的强制执行报告归[本地提供方](../../packages/sandbox/sandbox-local/README.zh.md)所有。
 
+## 能力作用域授权与工作区解析器
+
+`ctx.sandboxPolicy` 在会话常驻沙箱模式之上叠加临时能力作用域授权（`ScopedPermissionGrant`，按 `SandboxCapabilityKind` 区分 `'filesystem'` 与 `'command'`），且不放宽常驻策略也不跨越同级工作区边界。提供方通过 `registerScopedGrantProvider`（`ScopedGrantRuntimeProvider`）贡献活跃授权，工作区管理器则注册 `WorkspaceIdentityResolver` 与 `SessionWorkspaceResolver` 回调，使 `activeScopedGrants` 与 `resolve` 按工作区实时计算 `deniedWritableRoots` 排除项。
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -206,15 +210,73 @@ The sandbox-policy service (`ctx.sandboxPolicy`). Owns the deployment default mo
 
 ```ts cordis-catalog
 /**
+ * Override the wall clock used for grant-expiry checks (primarily for deterministic testing).
+ * @param clock - Millisecond timestamp supplier; omit to restore `Date.now`.
+ * @returns Disposer restoring the previous clock.
+ */
+setClock(clock?: () => number): () => void
+
+/**
+ * Current timestamp used for grant-expiry evaluation.
+ * @returns Epoch milliseconds.
+ */
+now(): number
+
+/**
+ * Register a live workspace identity resolver consulted before applying any
+ * workspace-bound scoped permission grant.
+ * @param resolver - Function mapping `WorkspaceId` to its live canonical path.
+ * @returns Disposer removing the resolver.
+ */
+registerWorkspaceResolver(resolver: WorkspaceIdentityResolver): () => void
+
+/**
+ * Register a session-to-workspace identity resolver (for example durable
+ * project session bindings). When a resolver reports a bound `WorkspaceId`,
+ * grant lookup and issuance require an exact `WorkspaceId` match and never
+ * fall back to path matching onto a replacement workspace.
+ * @param resolver - Function returning the session's authoritative `WorkspaceId`, if bound.
+ * @returns Disposer removing the resolver.
+ */
+registerSessionWorkspaceResolver(resolver: SessionWorkspaceResolver): () => void
+
+/**
+ * Resolve the authoritative `WorkspaceId` bound to `session`, if any.
+ * Checks explicit session-workspace resolvers first (including deleted
+ * workspace ids recorded in durable session logs), then live workspace
+ * session membership.
+ * @param session - Session to inspect.
+ * @returns Bound `WorkspaceId`, or `undefined` when unbound.
+ */
+boundWorkspaceOf(session: Session): WorkspaceId | undefined
+
+/**
+ * Register a runtime supplier of workspace-scoped grants, revocations, and
+ * confinement availability checks.
+ * @param provider - Runtime grant provider.
+ * @returns Disposer removing the provider.
+ */
+registerScopedGrantProvider(provider: ScopedGrantRuntimeProvider): () => void
+
+/**
  * Resolve the complete policy for one capability call. An approved explicit
- * mode outranks the session's last `sandbox/mode` event, which outranks the
- * deployment default. A session cwd is its workspace-write boundary; the
- * configured root is the fallback for agentless calls and sessions without a
- * cwd.
- * @param request - optional session and approved mode override.
+ * mode outranks active non-expired scoped grants, which outrank the session's
+ * last `sandbox/mode` event, which outranks the deployment default. Rechecks
+ * live workspace identity, grant expiry, revocation, and confinement
+ * availability on every call.
+ * @param request - optional session, capability kind, and approved mode override.
  * @returns the fully resolved per-call mode and absolute workspace root.
  */
 resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy
+
+/**
+ * Return currently valid, unrevoked, unexpired scoped grants for `session`
+ * verified against the live workspace registry.
+ * @param session - Calling session.
+ * @param capability - Optional capability surface filter.
+ * @returns Valid active grants for this session right now.
+ */
+activeScopedGrants( session: Session, capability?: SandboxCapabilityKind, ): readonly ScopedPermissionGrant[]
 
 /**
  * Read the session override without applying the deployment default.
@@ -224,7 +286,7 @@ resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy
 overrideOf(session: Session): SandboxMode | undefined
 ```
 
-Types: [Session](session.zh.md)
+Types: [Session](session.zh.md) · [WorkspaceId](workspace.zh.md)
 
 Source: [`packages/sandbox/sandbox-policy/src/index.ts`](../../packages/sandbox/sandbox-policy/src/index.ts)
 <!-- END GENERATED cordis-surface -->

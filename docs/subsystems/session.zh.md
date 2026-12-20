@@ -762,6 +762,10 @@ interface TurnEndReasonMap {
 
 消费此约定的后端见 [persistence.md](persistence.zh.md)。
 
+## 持久事件提交器
+
+持久化提供方通过 `ctx.sessions.registerDurableCommitter(committer)` 注册 `SessionDurableCommitter`，使 `ctx.sessions.appendDurable(session, events)` 能够接收一批 `DurableSessionEventInput` 记录，并在次级索引提交前将其冲刷到持久存储。若冲刷失败，未提交事件会从内存会话状态中干净回滚。
+
 ## Remote 目录与 workspace 打开
 
 `ModelCatalog` 是 `session/modelCatalog` 返回的 Host generation 模型目录：它携带部署默认值、可路由 provider id、成功的 provider 分组与相互隔离的 provider 失败。它不由某个 Session 派生，因此与 Session projection 分开保存。
@@ -791,6 +795,31 @@ Host service backing the generated `ctx.remote.session` namespace.
  * @returns the live Agent or the stable Session-domain failure.
  */
 resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
+
+/**
+ * Register a waiter consulted before a cold resume opens the Session writer.
+ * @param waiter - Callback returning a pending promise for `sessionId` when active, or undefined.
+ * @returns Idempotent disposer that unregisters the waiter.
+ */
+registerPreResumeWaiter(waiter: (sessionId: SessionId) => Promise<void> | undefined): () => void
+
+/**
+ * Return the active cold resume promise for `sessionId` once pre-resume
+ * coordination has passed and the Session writer is being acquired.
+ * @param sessionId - Session identity to inspect.
+ * @returns Settling promise for the active cold resume, or undefined when idle.
+ */
+activeResumeOf(sessionId: SessionId): Promise<void> | undefined
+
+/**
+ * Create one new ordinary Session owned by the caller for compensation,
+ * using SessionController's preset composition and model-selection policy.
+ * @param sessionId - New Session identity.
+ * @param cwd - Directory the Session owns.
+ * @param presetId - Agent preset to compose, or the deployment default when omitted.
+ * @returns The live Agent and its compensation handle.
+ */
+createOwnedSession( sessionId: SessionId, cwd: string, presetId?: string, ): Promise<{ readonly agent: Agent; readonly handle: AgentHandle }>
 
 /**
  * Inspect one attached or persisted Session without activating its Agent.
@@ -897,6 +926,14 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @returns preview of the copied sqlite.
  */
 @Remote('importAskDataSample') importAskDataSample(signal: AbortSignal): Promise<SessionAskDataImportPreview>
+
+/**
+ * Read a bounded schema and sample preview for one locally managed ask-data source.
+ * @param request - source identity.
+ * @param signal - caller lifetime; abort stops the preview read.
+ * @returns bounded preview, or null when the source has no local preview.
+ */
+@Remote('previewAskDataSource') previewAskDataSource( request: SessionPreviewAskDataSourceRequest, signal: AbortSignal, ): Promise<SessionAskDataImportPreview | null>
 
 /**
  * Bind one source to a Session. Host does not guess the current Session.
@@ -1012,6 +1049,14 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @returns committed work row.
  */
 @Remote('importMediaBytes') importMediaBytes( request: SessionImportMediaBytesRequest, signal: AbortSignal, ): Promise<SessionMediaWork>
+
+/**
+ * Read, save, or export a video project without activating an Agent.
+ * @param request - workspace, session, and operation.
+ * @param signal - caller lifetime.
+ * @returns result of the selected operation.
+ */
+@Remote('videoProject') videoProject(request: SessionVideoProjectRequest, signal: AbortSignal): Promise<SessionVideoProjectResult>
 
 /**
  * Stage one selected recording into the Session workspace for the
@@ -1149,11 +1194,26 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote('askKnowledgeListDocuments') askKnowledgeListDocuments( request: SessionAskKnowledgeListDocumentsRequest, signal: AbortSignal, ): Promise<SessionAskKnowledgeListDocumentsResult>
 
 /**
+ * Reorder a live Session's bound knowledge libraries explicitly.
+ * @param request - Session identity and ordered library ids.
+ * @param signal - caller lifetime; abort stops the reorder.
+ * @returns updated ordered bindings.
+ */
+@Remote('reorderAskKnowledgeBindings') reorderAskKnowledgeBindings( request: SessionReorderAskKnowledgeBindingsRequest, signal: AbortSignal, ): Promise<readonly SessionAskKnowledgeBinding[]>
+
+/**
  * Read the current ask-knowledge bind of a live Session.
  * @param request - Session identity.
  * @returns the bind, or null before one.
  */
 @Remote('askKnowledgeBinding') askKnowledgeBinding(request: SessionAskKnowledgeBindingRequest): SessionAskKnowledgeBinding | null
+
+/**
+ * Read the ordered multi-library ask-knowledge bindings of a live Session.
+ * @param request - Session identity.
+ * @returns ordered bindings, empty when unbound.
+ */
+@Remote('askKnowledgeBindings') askKnowledgeBindings(request: SessionAskKnowledgeBindingRequest): readonly SessionAskKnowledgeBinding[]
 
 /**
  * Query current file handlers on the serving desktop without activating an Agent.
@@ -1242,7 +1302,7 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote({ mode: 'stream' }) control(signal: AbortSignal): AsyncIterable<SessionControlFrame>
 ```
 
-Types: [SessionId](core.zh.md) · [SessionInspection](persistence.zh.md) · [SessionSearchRequest](session-query.zh.md)
+Types: [Agent](core.zh.md) · [AgentHandle](core.zh.md) · [SessionId](core.zh.md) · [SessionInspection](persistence.zh.md) · [SessionSearchRequest](session-query.zh.md)
 
 Source: [`packages/api/session-controller/src/index.ts`](../../packages/api/session-controller/src/index.ts)
 
@@ -1263,6 +1323,26 @@ Persistence is intentionally not implemented here — the agent lifecycle attach
  * @throws when another definition already owns this event type.
  */
 registerMessageProjection(projection: SessionMessageProjection): () => Promise<void>
+
+/**
+ * Register a persistence-owned atomic commit handler for {@link appendDurable}.
+ * @param committer - Persistence handler invoked when committing durable live events.
+ * @returns The fiber-owned disposer.
+ */
+registerDurableCommitter(committer: SessionDurableCommitter): () => Promise<void>
+
+/**
+ * Validate, durably persist, and publish a non-surface event batch onto a live
+ * Session atomically. When an owning persistence committer is active, the
+ * batch is persisted before entering the live log so persistence failures
+ * never leave rejected entries in pending history or provider log uploads.
+ * Falls back to standard append plus {@link flush} when no committer owns the
+ * Session.
+ * @param session - Live Session in this store.
+ * @param entries - Ordered non-surface event payloads to record atomically.
+ * @returns Frozen committed events in sequence order.
+ */
+async appendDurable( session: Session, entries: readonly DurableSessionEventInput[], ): Promise<readonly SessionEvent[]>
 
 /**
  * Create a session owned by the calling fiber: disposing that fiber stops

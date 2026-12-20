@@ -62,6 +62,9 @@
 /sessions/durability-contract:
   en: 62e3e4fbcba292a3
   zh: cb6dcaf531621e85
+/sessions/durable-event-committers:
+  en: 621fafd851b2efbb
+  zh: ed15d9ffbb324ecd
 /sessions/remote-catalog-and-workspace-opening:
   en: dd27307e0d7c893c
   zh: b77d2a749b7b641c

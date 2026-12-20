@@ -74,6 +74,10 @@ interface PresetOption {
 
 `permission/preset` is durable, log-only user intent: it stays out of the model transcript (the knob events own the model-visible consequences through their consumers), and it exists so `current()` can preserve which preset the user chose when two presets share a bundle. The `permissions` projection folds that selection with both knob events and retains the `session/end-seed` boundary used to distinguish a restored empty seed from a fresh session; replay needs no catch-up state or raw-log rescan. A restored `auto` selection requires the live Auto registration before Agent publication. The complete event declaration is in the [persistence log event catalog](../persistence-catalog.md); the method signatures are in the generated [service catalog](#ctxpermissionpresets--permissionpresetservice).
 
+## Temporary scoped permission grants
+
+`grantScopedPermission(request)` accepts a `GrantScopedPermissionRequest` and issues a bounded task- or workspace-scoped [ScopedPermissionGrant](sandbox.md) without changing the session's standing preset. `listScopedPermissions` and `revokeScopedPermission` inspect and revoke active grants across live and cold restarts while `ctx.sandboxPolicy` enforces the resulting capability boundaries.
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -89,6 +93,40 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 Owns the deployment's configured permission presets, the fixed Auto integration hook, and their write path. Requires a confining `ctx.shell` executor and `ctx.approval`; unmatched knob values are reported as CUSTOM_PRESET, not an error.
 
 ```ts cordis-catalog
+/**
+ * Wait until any in-flight `permission_scoped_grants` storage hydration
+ * triggered by a mounting or reloading `ctx.storageDomain` has settled.
+ * @returns Resolves immediately when no hydration is in progress.
+ */
+async whenStorageReady(): Promise<void>
+
+/**
+ * Return the active serialization promise for in-flight task-scoped grant or
+ * revocation mutations on `sessionId`, or `undefined` when idle.
+ * @param sessionId - Target task session identifier.
+ * @returns Active serialization promise, or `undefined` when idle.
+ */
+pendingTaskGrant(sessionId: SessionId): Promise<void> | undefined
+
+/**
+ * Wait until any in-flight task-scoped grant or revocation queued for
+ * `sessionId` finishes committing or rolling back so callers inspecting or
+ * resuming a cold session observe settled state without contending on its
+ * exclusive persistence write lease.
+ * @param sessionId - Target task session identifier.
+ * @returns Resolves once currently queued task grant mutations settle.
+ */
+async whenTaskIdle(sessionId: SessionId): Promise<void>
+
+/**
+ * Register an optional waiter invoked before opening a cold session's
+ * persistence write lease so an overlapping session resume finishes
+ * publishing the live session instead of colliding on the write lock.
+ * @param waiter - Returns a promise settling when an in-flight resume for `sessionId` finishes, or `undefined` when idle.
+ * @returns Disposer removing the waiter.
+ */
+registerSessionResumeWaiter(waiter: (sessionId: SessionId) => Promise<void> | undefined): () => void
+
 /**
  * Read the complete process-level catalog exposed to current-session UI.
  * @returns every currently selectable preset in contribution order.
@@ -138,9 +176,49 @@ optionOf(name: string): PresetOption
  * @param name - the preset to switch to; unknown names throw.
  */
 set(session: Session, name: string): void
+
+/**
+ * Override the wall clock used when issuing and listing scoped grants.
+ * @param clock - Millisecond timestamp supplier; omit to restore `Date.now`.
+ * @returns Disposer restoring the previous clock.
+ */
+setClock(clock?: () => number): () => void
+
+/**
+ * Issue a time-bounded task- or workspace-scoped elevated permission grant.
+ * Resolves `workspaceId` through the live workspace registry, validates
+ * session cwd ownership when applicable, serializes per-task mutations so
+ * concurrent grants on the same session never overwrite one another, and
+ * re-verifies domain generation and workspace identity across awaits before
+ * committing.
+ * @param request - Scoped grant request parameters.
+ * @returns The issued {@link ScopedPermissionGrant}.
+ */
+async grantScopedPermission(request: GrantScopedPermissionRequest): Promise<ScopedPermissionGrant>
+
+/**
+ * Revoke a previously issued scoped grant immediately and durably across
+ * workspace state, persisted cold-task grants, every live session (including
+ * delegated children), and cold reopened sessions/children when
+ * `ctx.storageDomain` is mounted. Persists the durable revocation record
+ * before retiring active index entries so a storage failure never creates an
+ * undiscoverable grant that revives on resume, and serializes task-grant
+ * revocations with concurrent grants on the same session.
+ * @param grantId - Stable grant identifier.
+ */
+async revokeScopedPermission(grantId: string): Promise<void>
+
+/**
+ * List currently active, committed, unrevoked, unexpired scoped grants
+ * verified against live workspace registration (including persisted
+ * workspace grants and cold task grants before their session is resumed).
+ * @param filter - Optional workspace or session filter.
+ * @returns Active scoped grants.
+ */
+listScopedPermissions(filter?: { readonly workspaceId?: WorkspaceId readonly sessionId?: SessionId }): readonly ScopedPermissionGrant[]
 ```
 
-Types: [Session](session.md)
+Types: [ScopedPermissionGrant](sandbox.md) · [Session](session.md) · [SessionId](core.md) · [WorkspaceId](workspace.md)
 
 Source: [`packages/interaction/permission-presets/src/index.ts`](../../packages/interaction/permission-presets/src/index.ts)
 

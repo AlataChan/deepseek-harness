@@ -62,6 +62,10 @@ AccountDetails.balance 将充值钱包投影为 value、赠送钱包投影为 bo
 
 赠金通知查询返回 AccountBonusBatch，包含当前 Platform 账号 id 和按服务端顺序排列的可通知订单。AccountBonusNotification 保留服务端消息与到期时间，不投影凭证。确认请求携带预期账号 id 和订单 id；账号变化后 Host 拒绝该请求。两项通知操作都通过 x-client-locale 传递发起界面的语言，不使用语言查询参数。
 
+## 任务作用域凭据访问门禁
+
+`ctx.credentials.registerAccessGate(gate)` 安装同步 `CredentialAccessGate`，在通过 `AsyncLocalStorage` 绑定活跃任务作用域（`LiveCredentialTaskScope`）时，于凭据解析或修改前执行检查。宿主自有的模型提供方鉴权将提供方凭据读取包裹在 `runAsModelProviderAuth` 内，使任务作用域门禁能够区分提供方模型调用与个人连接器访问；详见[凭据包 README](../../packages/credentials/credentials/README.zh.md)。
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -142,6 +146,15 @@ A CredentialRef answers "what is behind this environment-variable name": the pro
 A CredentialKey answers "what credential does this plugin hold for this id". Nothing can layer here — an authorization grant has no environment to be read from — so presence of the record is the whole fact, and modifyRecord is the only write path because a correct write depends on the current value (a token refresh is read-decide-replace under one lock).
 
 ```ts cordis-catalog
+/**
+ * Register a pre-resolution access gate invoked ahead of `resolve()`, `readRecord()`, and
+ * `modifyRecord()`. Returns a disposer suitable for `ctx.effect()`.
+ *
+ * @param gate - Callback that throws when the current operation must be denied.
+ * @returns Disposer unregistering the gate.
+ */
+registerAccessGate(gate: CredentialAccessGate): () => void
+
 /**
  * Resolve one reference to its current value. Resolution is per call:
  * consumers re-resolve at each operation and must not cache across
