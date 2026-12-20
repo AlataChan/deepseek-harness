@@ -201,6 +201,7 @@ export {
   cloudProjectAssignmentRecordSchema,
   planMutationOpSchema,
   type ApprovedStandingTeamTemplate,
+  type AuthorizedProjectMemberSummary,
   type CloudProjectPlanItem,
   type CloudProjectPlanState,
   type CloudProjectActivityRecord,

@@ -22,11 +22,12 @@ import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-
 import { createCredentialTaskScope } from '@deepseek-ai/dsh-credentials'
 import type {
   CloudDeploymentStore,
+  CloudLiveRevocationEvent,
   AuthenticatedOrgDevice,
   ProjectPublishedTargetView,
 } from './cloud-deployment-store.ts'
 import type { CloudAuthorizationCaller } from './cloud-auth-resolver.ts'
-import { personKey } from './person-identity.ts'
+import { personKey, TaskAdmissionError } from './person-identity.ts'
 import {
   PROJECT_ASSET_PULL_TOOL,
   PROJECT_ASSET_PUSH_TOOL,
@@ -306,6 +307,10 @@ export const cloudProjectAssignmentRecordSchema = z.object({
   resultSummary: z.string().max(64_000).nullable(),
   errorCode: z.string().max(128).nullable(),
   errorMessage: z.string().max(1024).nullable(),
+  /** Isolated resident session identifier produced when the assignment executes. */
+  sessionId: z.string().min(1).max(128).nullable().optional(),
+  /** Tool names observed in the durable resident session log during execution. */
+  executedTools: z.array(z.string().min(1).max(128)).optional(),
   createdAt: z.iso.datetime(),
   admittedAt: z.iso.datetime().nullable(),
   completedAt: z.iso.datetime().nullable(),
@@ -314,6 +319,13 @@ export const cloudProjectAssignmentRecordSchema = z.object({
 
 /** Durable private project-task assignment record. */
 export type CloudProjectAssignmentRecord = z.infer<typeof cloudProjectAssignmentRecordSchema>
+
+/** Authorized active project member summary safe to display in ordinary member Plan assignment UI. */
+export interface AuthorizedProjectMemberSummary {
+  readonly memberId: string
+  readonly displayName: string
+  readonly isDesignatedManager: boolean
+}
 
 /** Non-SSH joined cloud project summary returned to an enrolled member device. */
 export interface JoinedCloudProjectSummary {
@@ -328,13 +340,48 @@ export interface JoinedCloudProjectSummary {
   readonly standingTeamsQualified: boolean
   readonly supportedStandingTeams: readonly ApprovedStandingTeamTemplate[]
   readonly targets: readonly ProjectPublishedTargetView[]
+  readonly authorizedMembers: readonly AuthorizedProjectMemberSummary[]
 }
 
-/** Optional runtime executor invoked for admitted private cloud project assignments. */
+/** Context supplied to {@link ProjectAssignmentRunner} for real resident execution. */
+export interface ProjectAssignmentExecutionContext {
+  readonly device: AuthenticatedOrgDevice
+  readonly projectDraftsDir: string
+}
+
+/** Result returned by {@link ProjectAssignmentRunner} after real model/tool execution settles. */
+export interface ProjectAssignmentExecutionResult {
+  readonly resultSummary: string
+  readonly sessionId?: string | undefined
+  readonly executedTools?: readonly string[] | undefined
+}
+
+/** Runtime executor invoked for admitted private cloud project assignments. */
 export type ProjectAssignmentRunner = (
   assignment: CloudProjectAssignmentRecord,
   signal: AbortSignal,
-) => Promise<{ readonly resultSummary: string }>
+  context: ProjectAssignmentExecutionContext,
+) => Promise<ProjectAssignmentExecutionResult>
+
+/** Startup reconciler inspecting durable resident session logs for crash recovery without duplicate runs. */
+export type ProjectAssignmentReconciler = (
+  assignment: CloudProjectAssignmentRecord,
+) => Promise<
+  | { readonly kind: 'not_started' }
+  | {
+    readonly kind: 'completed'
+    readonly resultSummary: string
+    readonly sessionId?: string | undefined
+    readonly executedTools?: readonly string[] | undefined
+  }
+  | { readonly kind: 'failed'; readonly error: string; readonly sessionId?: string | undefined }
+  | { readonly kind: 'interrupted'; readonly sessionId?: string | undefined }
+>
+
+/** Live cancellation callback aborting active Lead and spawned seat agents for an assignment. */
+export type ProjectAssignmentCanceller = (
+  assignment: CloudProjectAssignmentRecord,
+) => void
 
 /** SQLite domain specification for `im_cloud_project_workspace` v1. */
 export const cloudProjectWorkspaceDomainSpec = defineDomain({
@@ -397,6 +444,8 @@ export type PlanMutationOp = z.infer<typeof planMutationOpSchema>
 export interface ProjectEmployeeExecutionContext {
   readonly revisionId: string
   readonly audience: CapabilityAudience
+  /** Optional canonical seat identifier when a standing-team seat executes the tool. */
+  readonly seatId?: string | undefined
   /** Immutable snapshot file SHA-256 digests approved on this employee revision. */
   readonly pinnedAssetDigests: ReadonlySet<string>
 }
@@ -428,6 +477,15 @@ export interface CloudProjectWorkspaceServiceOptions {
   readonly getStandingTeamReadiness?: (() => StandingTeamReadiness) | undefined
   /** Optional runtime executor for admitted private project assignments. */
   readonly assignmentRunner?: ProjectAssignmentRunner | undefined
+  /** Optional durable reconciler for startup crash recovery of in-flight assignments. */
+  readonly assignmentReconciler?: ProjectAssignmentReconciler | undefined
+  /** Optional live agent canceller invoked on owner cancellation, withdrawal, or revocation. */
+  readonly assignmentCanceller?: ProjectAssignmentCanceller | undefined
+  /**
+   * Explicitly allow admission-only assignment tests without a mounted execution runner.
+   * Production runtimes MUST leave this false so missing execution runners fail loud.
+   */
+  readonly allowAdmissionOnlyForTest?: boolean | undefined
   /** Optional deterministic clock for tests. */
   readonly now?: (() => Date) | undefined
 }
@@ -511,7 +569,14 @@ export class CloudProjectWorkspaceService {
   readonly kbWorker: ProjectKbWorker
   private readonly getStandingTeamReadiness: () => StandingTeamReadiness
   private assignmentRunner: ProjectAssignmentRunner | undefined
-  private readonly runningAssignmentControllers = new Map<string, AbortController>()
+  private assignmentReconciler: ProjectAssignmentReconciler | undefined
+  private assignmentCanceller: ProjectAssignmentCanceller | undefined
+  private readonly allowAdmissionOnlyForTest: boolean
+  private readonly runningAssignmentControllers = new Map<
+    string,
+    { readonly controller: AbortController; readonly assignment: CloudProjectAssignmentRecord }
+  >()
+  private readonly inFlightExecutions = new Map<string, Promise<CloudProjectAssignmentRecord>>()
   private readonly now: () => Date
   private mutex: Promise<void> = Promise.resolve()
 
@@ -535,16 +600,52 @@ export class CloudProjectWorkspaceService {
       : new ProjectKbWorker(options.kbWorker)
     this.getStandingTeamReadiness = options.getStandingTeamReadiness ?? (() => ({ qualified: false, supportedTemplates: [] }))
     this.assignmentRunner = options.assignmentRunner
+    this.assignmentReconciler = options.assignmentReconciler
+    this.assignmentCanceller = options.assignmentCanceller
+    this.allowAdmissionOnlyForTest = options.allowAdmissionOnlyForTest ?? false
     this.now = options.now ?? (() => new Date())
   }
 
   /**
    * Attach or replace the runtime executor used to run admitted private project assignments.
    *
-   * @param runner - Assignment execution callback or undefined to leave assignments in admitted state.
+   * @param runner - Assignment execution callback or undefined.
    */
   setAssignmentRunner(runner: ProjectAssignmentRunner | undefined): void {
     this.assignmentRunner = runner
+  }
+
+  /**
+   * Attach or replace the durable crash-recovery reconciler and live canceller for project assignments.
+   *
+   * @param hooks - Reconciler and live canceller wired to the resident runtime service.
+   */
+  setAssignmentRuntimeHooks(hooks: {
+    readonly reconciler?: ProjectAssignmentReconciler | undefined
+    readonly canceller?: ProjectAssignmentCanceller | undefined
+  }): void {
+    this.assignmentReconciler = hooks.reconciler
+    this.assignmentCanceller = hooks.canceller
+  }
+
+  /**
+   * Immediately abort any active in-flight project assignments affected by a live revocation,
+   * device revocation, member removal, target withdrawal, or capability disablement.
+   *
+   * @param event - Live revocation or withdrawal event from {@link CloudDeploymentStore}.
+   */
+  abortActiveAssignmentsMatching(event: CloudLiveRevocationEvent): void {
+    for (const entry of [...this.runningAssignmentControllers.values()]) {
+      const a = entry.assignment
+      const matches = (event.kind === 'target_withdrawn' && a.projectCode === event.projectCode && a.targetId === event.targetId)
+        || (event.kind === 'member_removed' && a.ownerMemberId === event.memberId)
+        || (event.kind === 'device_revoked' && a.ownerDeviceId === event.deviceId)
+        || (event.kind === 'revision_revoked' && a.pinnedRevisionId === event.revisionId)
+        || (event.kind === 'capability_disabled' && a.projectCode === event.projectCode && a.targetId === event.employeeId)
+      if (!matches) continue
+      entry.controller.abort(new CloudProjectWorkspaceError('TARGET_OR_ACCESS_REVOKED', 403, `Aborted due to ${event.kind}`))
+      this.assignmentCanceller?.(a)
+    }
   }
 
   private mutate<T>(fn: () => Promise<T>): Promise<T> {
@@ -620,8 +721,8 @@ export class CloudProjectWorkspaceService {
     const reg = options?.registeredTools
     const hasTool = (name: OptionalProjectTool) => (reg === undefined ? true : reg.has(name))
     const requiresLinuxLandlock = process.platform === 'linux'
-      && (kbReport.mode === 'packaged' || this.kbWorker.spec.landlockRunPath !== null)
-    const confinedWorkerReady = kbReport.ready && (!requiresLinuxLandlock || kbReport.landlockEnforced)
+      && (kbReport.mode === 'packaged' || this.kbWorker.spec.requireConfinement || this.kbWorker.spec.landlockRunPath !== null)
+    const confinedWorkerReady = kbReport.ready && (!requiresLinuxLandlock || (kbReport.landlockEnforced && kbReport.memoryLimitEnforced))
     return {
       version: 1,
       tenantId: this.tenantId(),
@@ -673,7 +774,9 @@ export class CloudProjectWorkspaceService {
         )
       }
       if (requiredProjectTool !== undefined) {
-        const seat = revision.manifest.seats[0]
+        const seat = employeeCtx.seatId !== undefined
+          ? (revision.manifest.seats.find(s => s.seatId === employeeCtx.seatId) ?? revision.manifest.seats[0])
+          : revision.manifest.seats[0]
         if (!seat) {
           throw new CloudProjectWorkspaceError('CAPABILITY_DISABLED', 403, `Revision '${employeeCtx.revisionId}' declares no seats`)
         }
@@ -2486,6 +2589,19 @@ export class CloudProjectWorkspaceService {
         ).length
         : 0
       const targets = this.deploymentStore.listAuthorizedProjectTargets(device, rawProjectCode)
+      const activeManagers = new Set(
+        this.deploymentStore.listProjectManagers(rawProjectCode)
+          .filter(m => m.status === 'active')
+          .map(m => m.memberId),
+      )
+      const authorizedMembers: AuthorizedProjectMemberSummary[] = this.deploymentStore.listActiveOrgMembers()
+        .filter(m => m.authorizedProjects.includes(rawProjectCode))
+        .map(m => ({
+          memberId: m.memberId,
+          displayName: m.displayName,
+          isDesignatedManager: activeManagers.has(m.memberId),
+        }))
+        .sort((a, b) => a.displayName.localeCompare(b.displayName) || a.memberId.localeCompare(b.memberId))
       summaries.push({
         tenantId: member.tenantId,
         organizationName: member.organizationName,
@@ -2498,6 +2614,7 @@ export class CloudProjectWorkspaceService {
         standingTeamsQualified: readiness.qualified,
         supportedStandingTeams: readiness.qualified ? [...readiness.supportedTemplates] : [],
         targets,
+        authorizedMembers,
       })
     }
     return summaries
@@ -2676,15 +2793,23 @@ export class CloudProjectWorkspaceService {
         })
         if (!replayAuth.allowed) {
           if (existing.status === 'pending_admission' || existing.status === 'admitted' || existing.status === 'running') {
+            const activeCtrl = this.runningAssignmentControllers.get(existing.taskId)
+            activeCtrl?.controller.abort(new CloudProjectWorkspaceError(replayAuth.code, 403, replayAuth.reason))
+            this.assignmentCanceller?.(existing)
             await this.assignments.put(key, {
               ...existing,
               status: 'suppressed',
+              resultSummary: null,
               errorCode: replayAuth.code,
               errorMessage: replayAuth.reason.slice(0, 1024),
               updatedAt: this.nowIso(),
             })
           }
           throw new CloudProjectWorkspaceError(replayAuth.code, 403, replayAuth.reason)
+        }
+        const existingInFlight = this.inFlightExecutions.get(key)
+        if (existingInFlight !== undefined) {
+          return { kind: 'await_inflight' as const, promise: existingInFlight, assignment: existing }
         }
         if (existing.status === 'pending_admission') {
           const nowIso = this.nowIso()
@@ -2698,7 +2823,15 @@ export class CloudProjectWorkspaceService {
           if (admitted.planItemId !== null) {
             await this.linkAssignmentToPlanItemLocked(safeCode, admitted.planItemId, admitted)
           }
+          if (this.assignmentRunner !== undefined) {
+            const promise = this.claimAndLaunchExecutionLocked(admitted, device)
+            return { kind: 'await_inflight' as const, promise, assignment: admitted }
+          }
           return { kind: 'replay' as const, assignment: admitted }
+        }
+        if (existing.status === 'admitted' && this.assignmentRunner !== undefined) {
+          const promise = this.claimAndLaunchExecutionLocked(existing, device)
+          return { kind: 'await_inflight' as const, promise, assignment: existing }
         }
         return { kind: 'replay' as const, assignment: existing }
       }
@@ -2837,6 +2970,37 @@ export class CloudProjectWorkspaceService {
       return { kind: 'pending' as const, assignment: pendingRecord }
     })
 
+    if (phase1.kind === 'await_inflight') {
+      const settled = await phase1.promise
+      // Re-verify live authorization before returning settled result to the concurrent caller.
+      const recheck = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
+        point: 'result_delivery',
+        caller: {
+          kind: 'device',
+          tenantId: device.tenantId,
+          memberId: device.memberId,
+          deviceId: device.deviceId,
+          verifiedPerson: device.feishuPerson ?? null,
+          isHostAdmin: device.role === 'admin',
+        },
+        projectCode: safeCode,
+        revisionId: settled.pinnedRevisionId,
+        audience: 'private',
+        requireProjectMembership: true,
+        requirePrivateOwner: true,
+        serverOwnedTask: {
+          taskId: settled.taskId,
+          tenantId: settled.tenantId,
+          projectCode: settled.projectCode,
+          ownerMemberId: settled.ownerMemberId,
+          ownerPersonKey: settled.ownerPersonKey,
+        },
+      })
+      if (!recheck.allowed) {
+        throw new CloudProjectWorkspaceError(recheck.code, 403, recheck.reason)
+      }
+      return { assignment: settled, idempotentReplay: true }
+    }
     if (phase1.kind === 'replay') {
       return { assignment: phase1.assignment, idempotentReplay: true }
     }
@@ -2845,14 +3009,18 @@ export class CloudProjectWorkspaceService {
       await hooks.onAfterPendingBeforeAdmit()
     }
 
-    // Phase 2: Reauthorize and atomically commit `pending_admission` -> `admitted`.
-    const admitted = await this.mutate(async () => {
+    // Phase 2: Reauthorize and atomically commit `pending_admission` -> `admitted` (and claim execution!).
+    const phase2 = await this.mutate(async () => {
       const current = this.assignments.get(phase1.assignment.key)
       if (!current) {
         throw new CloudProjectWorkspaceError('ASSIGNMENT_NOT_FOUND', 404, `Assignment '${assignmentId}' disappeared`)
       }
+      const existingInFlight = this.inFlightExecutions.get(current.key)
+      if (existingInFlight !== undefined) {
+        return { kind: 'await_inflight' as const, promise: existingInFlight, assignment: current }
+      }
       if (current.status !== 'pending_admission') {
-        return current
+        return { kind: 'settled' as const, assignment: current }
       }
       const caller: CloudAuthorizationCaller = {
         kind: 'device',
@@ -2883,6 +3051,7 @@ export class CloudProjectWorkspaceService {
         const suppressed: CloudProjectAssignmentRecord = {
           ...current,
           status: 'suppressed',
+          resultSummary: null,
           errorCode: recheck.code,
           errorMessage: recheck.reason.slice(0, 1024),
           updatedAt: nowIso,
@@ -2909,15 +3078,59 @@ export class CloudProjectWorkspaceService {
         summary: `Admitted private ${next.targetKind} task '${next.targetName}' (${next.taskId})`,
         targetRef: next.taskId,
       })
-      return next
+      if (this.assignmentRunner === undefined) {
+        if (!this.allowAdmissionOnlyForTest) {
+          const failedNoRunner: CloudProjectAssignmentRecord = {
+            ...next,
+            status: 'failed',
+            errorCode: 'EXECUTION_RUNTIME_UNAVAILABLE',
+            errorMessage: 'Resident project execution runner is not mounted on this runtime',
+            updatedAt: this.nowIso(),
+          }
+          await this.assignments.put(next.key, failedNoRunner)
+          throw new CloudProjectWorkspaceError(
+            'EXECUTION_RUNTIME_UNAVAILABLE',
+            503,
+            'Resident project execution runner is not mounted on this runtime',
+          )
+        }
+        return { kind: 'settled' as const, assignment: next }
+      }
+      const promise = this.claimAndLaunchExecutionLocked(next, device)
+      return { kind: 'claimed' as const, promise, assignment: next }
     })
 
-    // Optional execution runner runs strictly inside a collaboration-mode CredentialTaskScope
-    // so personal credentials are blocked before resolution, and rechecks live authorization before storing results!
-    if (this.assignmentRunner !== undefined && admitted.status === 'admitted') {
-      const runner = this.assignmentRunner
-      const controller = new AbortController()
-      this.runningAssignmentControllers.set(admitted.taskId, controller)
+    if (phase2.kind === 'await_inflight') {
+      const settled = await phase2.promise
+      return { assignment: settled, idempotentReplay: true }
+    }
+    if (phase2.kind === 'claimed') {
+      const settled = await phase2.promise
+      return { assignment: settled, idempotentReplay: false }
+    }
+    return { assignment: phase2.assignment, idempotentReplay: false }
+  }
+
+  /**
+   * Atomically mark an admitted assignment as `running` and register a single deduplicated
+   * execution promise in `inFlightExecutions` before releasing `this.mutate`.
+   */
+  private claimAndLaunchExecutionLocked(
+    admitted: CloudProjectAssignmentRecord,
+    device: AuthenticatedOrgDevice,
+  ): Promise<CloudProjectAssignmentRecord> {
+    const existing = this.inFlightExecutions.get(admitted.key)
+    if (existing !== undefined) return existing
+    const runner = this.assignmentRunner
+    if (runner === undefined) return Promise.resolve(admitted)
+    const controller = new AbortController()
+    const runningRecord: CloudProjectAssignmentRecord = {
+      ...admitted,
+      status: 'running',
+      updatedAt: this.nowIso(),
+    }
+    this.runningAssignmentControllers.set(admitted.taskId, { controller, assignment: runningRecord })
+    const promise = (async (): Promise<CloudProjectAssignmentRecord> => {
       try {
         await this.mutate(async () => {
           const cur = this.assignments.get(admitted.key)
@@ -2925,6 +3138,7 @@ export class CloudProjectWorkspaceService {
             await this.assignments.put(cur.key, { ...cur, status: 'running', updatedAt: this.nowIso() })
           }
         })
+        const dirs = await this.ensureProjectDirectories(admitted.projectCode)
         const scope = createCredentialTaskScope({
           taskId: admitted.taskId,
           mode: 'cloud_project',
@@ -2932,8 +3146,11 @@ export class CloudProjectWorkspaceService {
         controller.signal.addEventListener('abort', () => {
           scope.transitionToCollaboration('cloud_project')
         }, { once: true })
-        const runOutput = await scope.run(() => runner(admitted, controller.signal))
-        const finished = await this.mutate(async () => {
+        const runOutput = await scope.run(() => runner(runningRecord, controller.signal, {
+          device,
+          projectDraftsDir: dirs.draftsDir,
+        }))
+        return await this.mutate(async () => {
           const cur = this.assignments.get(admitted.key)
           if (!cur || cur.status === 'cancelled' || cur.status === 'suppressed') return cur ?? admitted
           const caller: CloudAuthorizationCaller = {
@@ -2947,7 +3164,7 @@ export class CloudProjectWorkspaceService {
           const postAuth = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
             point: 'result_delivery',
             caller,
-            projectCode: safeCode,
+            projectCode: admitted.projectCode,
             revisionId: cur.pinnedRevisionId,
             audience: 'private',
             requireProjectMembership: true,
@@ -2961,13 +3178,13 @@ export class CloudProjectWorkspaceService {
             },
           })
           const nowIso = this.nowIso()
-          if (!postAuth.allowed) {
+          if (!postAuth.allowed || controller.signal.aborted) {
             const suppressed: CloudProjectAssignmentRecord = {
               ...cur,
               status: 'suppressed',
               resultSummary: null,
-              errorCode: postAuth.code,
-              errorMessage: postAuth.reason.slice(0, 1024),
+              errorCode: postAuth.allowed ? 'TARGET_OR_ACCESS_REVOKED' : postAuth.code,
+              errorMessage: (postAuth.allowed ? 'Execution aborted before result delivery' : postAuth.reason).slice(0, 1024),
               updatedAt: nowIso,
             }
             await this.assignments.put(cur.key, suppressed)
@@ -2977,23 +3194,65 @@ export class CloudProjectWorkspaceService {
             ...cur,
             status: 'completed',
             resultSummary: runOutput.resultSummary.slice(0, 64_000),
+            ...(runOutput.sessionId !== undefined ? { sessionId: runOutput.sessionId } : {}),
+            ...(runOutput.executedTools !== undefined ? { executedTools: [...runOutput.executedTools] } : {}),
             completedAt: nowIso,
             updatedAt: nowIso,
           }
           await this.assignments.put(cur.key, done)
           return done
         })
-        return { assignment: finished, idempotentReplay: false }
       } catch (error) {
-        const failed = await this.mutate(async () => {
+        return await this.mutate(async () => {
           const cur = this.assignments.get(admitted.key)
           if (!cur || cur.status === 'cancelled' || cur.status === 'suppressed') return cur ?? admitted
           const nowIso = this.nowIso()
           const msg = error instanceof Error ? error.message : String(error)
+          const isRevoked = (error instanceof TaskAdmissionError && error.code === 'revoked')
+            || (error instanceof CloudProjectWorkspaceError && error.statusCode === 403)
+            || controller.signal.aborted
+          const postAuth = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
+            point: 'result_delivery',
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: admitted.projectCode,
+            revisionId: cur.pinnedRevisionId,
+            audience: 'private',
+            requireProjectMembership: true,
+            requirePrivateOwner: true,
+            serverOwnedTask: {
+              taskId: cur.taskId,
+              tenantId: cur.tenantId,
+              projectCode: cur.projectCode,
+              ownerMemberId: cur.ownerMemberId,
+              ownerPersonKey: cur.ownerPersonKey,
+            },
+          })
+          if (!postAuth.allowed || isRevoked) {
+            const suppressed: CloudProjectAssignmentRecord = {
+              ...cur,
+              status: 'suppressed',
+              resultSummary: null,
+              errorCode: !postAuth.allowed
+                ? postAuth.code
+                : (error instanceof CloudProjectWorkspaceError ? error.code : 'ACCESS_REVOKED'),
+              errorMessage: (!postAuth.allowed ? postAuth.reason : msg).slice(0, 1024),
+              updatedAt: nowIso,
+            }
+            await this.assignments.put(cur.key, suppressed)
+            return suppressed
+          }
           const code = error instanceof CloudProjectWorkspaceError ? error.code : 'ASSIGNMENT_EXECUTION_FAILED'
           const next: CloudProjectAssignmentRecord = {
             ...cur,
             status: 'failed',
+            resultSummary: null,
             errorCode: code,
             errorMessage: msg.slice(0, 1024),
             updatedAt: nowIso,
@@ -3001,33 +3260,39 @@ export class CloudProjectWorkspaceService {
           await this.assignments.put(cur.key, next)
           return next
         })
-        return { assignment: failed, idempotentReplay: false }
       } finally {
         this.runningAssignmentControllers.delete(admitted.taskId)
+        this.inFlightExecutions.delete(admitted.key)
       }
-    }
-
-    return { assignment: admitted, idempotentReplay: false }
+    })()
+    this.inFlightExecutions.set(admitted.key, promise)
+    return promise
   }
 
   /**
-   * Deterministically reconcile any `pending_admission` assignments left by a process crash
-   * on startup: re-validates live authorization, target non-withdrawal, and standing-team
-   * readiness, either committing `'admitted'` once or marking `'suppressed'`.
+   * Deterministically reconcile any `pending_admission`, `admitted`, or interrupted `running`
+   * assignments left by a process crash on startup: re-validates live authorization, target
+   * non-withdrawal, and standing-team readiness, reconciles already-completed durable session
+   * logs without duplicate execution, marks mid-turn crashes deterministically, and marks
+   * unauthorized/revoked tasks `suppressed`.
    *
-   * @returns Counts of reconciled and suppressed pending assignments.
+   * @returns Counts/IDs of reconciled (`admittedIds`), recovered (`completedIds`), failed (`failedIds`), and `suppressedIds`.
    */
   reconcilePendingAssignments(): Promise<{
     readonly admittedIds: readonly string[]
+    readonly completedIds: readonly string[]
+    readonly failedIds: readonly string[]
     readonly suppressedIds: readonly string[]
   }> {
     return this.mutate(async () => {
       const admittedIds: string[] = []
+      const completedIds: string[] = []
+      const failedIds: string[] = []
       const suppressedIds: string[] = []
       const resolver = this.deploymentStore.getAuthorizationResolver()
       const readiness = this.getStandingTeamReadiness()
       for (const rec of tableValues(this.assignments)) {
-        if (rec.status !== 'pending_admission') continue
+        if (rec.status !== 'pending_admission' && rec.status !== 'admitted' && rec.status !== 'running') continue
         const member = this.deploymentStore.getOrgMember(rec.ownerMemberId)
         const device = this.deploymentStore.getOrgDevice(rec.ownerDeviceId)
         const standingTeamUnqualified = rec.targetKind === 'standing_team' && (
@@ -3040,6 +3305,7 @@ export class CloudProjectWorkspaceService {
           await this.assignments.put(rec.key, {
             ...rec,
             status: 'suppressed',
+            resultSummary: null,
             errorCode: standingTeamUnqualified ? 'STANDING_TEAM_NOT_QUALIFIED' : 'MEMBER_OR_DEVICE_UNAVAILABLE',
             errorMessage: standingTeamUnqualified
               ? 'Standing team provisioner is not qualified on startup recovery'
@@ -3076,6 +3342,7 @@ export class CloudProjectWorkspaceService {
           await this.assignments.put(rec.key, {
             ...rec,
             status: 'suppressed',
+            resultSummary: null,
             errorCode: decision.code,
             errorMessage: decision.reason.slice(0, 1024),
             updatedAt: nowIso,
@@ -3083,20 +3350,81 @@ export class CloudProjectWorkspaceService {
           suppressedIds.push(rec.assignmentId)
           continue
         }
-        const committed: CloudProjectAssignmentRecord = {
-          ...rec,
-          status: 'admitted',
-          admittedAt: nowIso,
-          updatedAt: nowIso,
+        if (this.assignmentReconciler !== undefined) {
+          const outcome = await this.assignmentReconciler(rec)
+          if (outcome.kind === 'completed') {
+            await this.assignments.put(rec.key, {
+              ...rec,
+              status: 'completed',
+              resultSummary: outcome.resultSummary.slice(0, 64_000),
+              ...(outcome.sessionId !== undefined ? { sessionId: outcome.sessionId } : {}),
+              ...(outcome.executedTools !== undefined ? { executedTools: [...outcome.executedTools] } : {}),
+              admittedAt: rec.admittedAt ?? nowIso,
+              completedAt: nowIso,
+              updatedAt: nowIso,
+            })
+            if (rec.planItemId !== null) {
+              await this.linkAssignmentToPlanItemLocked(rec.projectCode, rec.planItemId, rec)
+            }
+            completedIds.push(rec.assignmentId)
+            continue
+          }
+          if (outcome.kind === 'failed') {
+            await this.assignments.put(rec.key, {
+              ...rec,
+              status: 'failed',
+              resultSummary: null,
+              errorCode: 'ASSIGNMENT_EXECUTION_FAILED',
+              errorMessage: outcome.error.slice(0, 1024),
+              ...(outcome.sessionId !== undefined ? { sessionId: outcome.sessionId } : {}),
+              updatedAt: nowIso,
+            })
+            failedIds.push(rec.assignmentId)
+            continue
+          }
+          if (outcome.kind === 'interrupted') {
+            await this.assignments.put(rec.key, {
+              ...rec,
+              status: 'failed',
+              resultSummary: null,
+              errorCode: 'INTERRUPTED_IN_FLIGHT',
+              errorMessage: 'Assignment was interrupted after prompt dispatch and will not be auto-replayed',
+              ...(outcome.sessionId !== undefined ? { sessionId: outcome.sessionId } : {}),
+              updatedAt: nowIso,
+            })
+            failedIds.push(rec.assignmentId)
+            continue
+          }
         }
-        await this.assignments.put(rec.key, committed)
-        if (committed.planItemId !== null) {
-          await this.linkAssignmentToPlanItemLocked(committed.projectCode, committed.planItemId, committed)
+        if (rec.status === 'pending_admission' || rec.status === 'running') {
+          const committed: CloudProjectAssignmentRecord = {
+            ...rec,
+            status: 'admitted',
+            admittedAt: rec.admittedAt ?? nowIso,
+            updatedAt: nowIso,
+          }
+          await this.assignments.put(rec.key, committed)
+          if (committed.planItemId !== null) {
+            await this.linkAssignmentToPlanItemLocked(committed.projectCode, committed.planItemId, committed)
+          }
+          admittedIds.push(committed.assignmentId)
         }
-        admittedIds.push(committed.assignmentId)
       }
-      return { admittedIds, suppressedIds }
+      return { admittedIds, completedIds, failedIds, suppressedIds }
     })
+  }
+
+  /**
+   * Look up a persisted private project assignment by its durable server-owned `taskId`.
+   *
+   * @param taskId - Server-owned assignment task identifier (`ptask_...`).
+   * @returns Persisted assignment record, or undefined if absent.
+   */
+  findAssignmentByTaskId(taskId: string): CloudProjectAssignmentRecord | undefined {
+    for (const rec of tableValues(this.assignments)) {
+      if (rec.taskId === taskId) return rec
+    }
+    return undefined
   }
 
   /**
@@ -3192,10 +3520,12 @@ export class CloudProjectWorkspaceService {
         throw new CloudProjectWorkspaceError('PRIVATE_TASK_OWNER_MISMATCH', 403, 'Only the task owner may cancel this assignment')
       }
       const ctrl = this.runningAssignmentControllers.get(rec.taskId)
-      if (ctrl) ctrl.abort()
+      if (ctrl) ctrl.controller.abort(new CloudProjectWorkspaceError('CANCELLED_BY_OWNER', 409, 'Cancelled by owner'))
+      this.assignmentCanceller?.(rec)
       const updated: CloudProjectAssignmentRecord = {
         ...rec,
         status: 'cancelled',
+        resultSummary: null,
         errorCode: 'CANCELLED_BY_OWNER',
         errorMessage: reason?.trim().slice(0, 512) ?? 'Cancelled by owner',
         updatedAt: this.nowIso(),

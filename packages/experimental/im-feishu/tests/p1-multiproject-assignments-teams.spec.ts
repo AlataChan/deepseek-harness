@@ -160,6 +160,7 @@ async function createMultiProjectHarness(options?: {
       deploymentStore: store,
       projectsRoot,
       getStandingTeamReadiness: () => standingReadiness,
+      allowAdmissionOnlyForTest: true,
     })
     store.attachProjectReadinessHook(() => Promise.resolve({
       version: 1,

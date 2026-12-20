@@ -96,6 +96,7 @@ import {
   cloudConnectorsDomainSpec,
 } from './cloud-connector-service.ts'
 import {
+  CloudProjectWorkspaceError,
   CloudProjectWorkspaceService,
   cloudProjectWorkspaceDomainSpec,
   cloudProjectWorkspaceLimitsSchema,
@@ -103,7 +104,7 @@ import {
   type ProjectEmployeeExecutionContext,
 } from './cloud-project-workspace.ts'
 import { projectKbWorkerConfigSchema } from './project-kb-worker.ts'
-import { disclosureMetadataSchema } from './cloud-disclosure-handoff.ts'
+import type { PublicationAudienceScope } from './cloud-org-schema.ts'
 import { FeishuBaseCredentialStore } from './feishu-base-credentials.ts'
 import {
   FeishuBaseProvider,
@@ -845,7 +846,12 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             }
           }
           if (liveDeploymentStore !== undefined) {
-            if (pinned.identity.provider === 'dingtalk' && liveDingTalkStore?.getRouteConfig() !== null && liveDingTalkStore !== undefined) {
+            if (pinned.executionOrigin === 'project_assignment') {
+              const projAccess = runtime?.verifyLivePinnedTaskAccess(pinned)
+              if (!projAccess || !projAccess.allowed) {
+                return { kind: 'deny', reason: projAccess?.reason ?? 'Project assignment authorization denied' }
+              }
+            } else if (pinned.identity.provider === 'dingtalk' && liveDingTalkStore?.getRouteConfig() !== null && liveDingTalkStore !== undefined) {
               const dtAccess = runtime?.verifyLivePinnedTaskAccess(pinned)
               if (dtAccess && !dtAccess.allowed) {
                 return { kind: 'deny', reason: dtAccess.reason }
@@ -1107,8 +1113,10 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               return { kind: 'deny', reason: `Tool '${exec.name}' requires an active deployment store` }
             }
             const rev = liveDeploymentStore.getRevision(pinned.revisionId)
-            const leadSeat = rev?.manifest?.seats.find(s => s.role === 'lead') ?? rev?.manifest?.seats[0]
-            if (!rev?.manifest || !leadSeat || (rev.revokedAt !== undefined && rev.revokedAt !== null) || rev.status === 'failed') {
+            const activeSeat = rev?.manifest?.seats.find(s => s.seatId === pinned.seatId)
+              ?? rev?.manifest?.seats.find(s => s.role === 'lead')
+              ?? rev?.manifest?.seats[0]
+            if (!rev?.manifest || !activeSeat || (rev.revokedAt !== undefined && rev.revokedAt !== null) || rev.status === 'failed') {
               return { kind: 'deny', reason: `Pinned revision '${pinned.revisionId}' is revoked or unavailable` }
             }
             const pinRecord = liveDeploymentStore.getPinnedDelivery(pinned.deliveryKey)
@@ -1119,7 +1127,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             const liveEffective = resolveEffectiveSeatCapabilities({
               manifestVersion: rev.manifest.manifestVersion,
               sourceKind: rev.manifest.sourceKind,
-              seat: leadSeat,
+              seat: activeSeat,
               role: pinned.role,
               audience: pinned.audience,
               ...(projectReadiness !== undefined ? { projectReadiness } : {}),
@@ -1270,6 +1278,52 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
         return next()
       }), 'IM task path gate')
+
+      ctx.effect(() => ctx.on('llm/stream', (options, next) => {
+        if (options.sessionId === undefined) return next()
+        const parentId = ctx.agents.get(options.sessionId)?.session.header.parentSession
+        const pinned = runtime?.resolvePinnedSession(options.sessionId, parentId)
+        if (pinned === undefined || pinned.executionOrigin !== 'project_assignment') return next()
+        const liveAccess = runtime?.verifyLivePinnedTaskAccess(pinned)
+        if (!liveAccess || !liveAccess.allowed) {
+          throw new TaskAdmissionError(
+            'revoked',
+            liveAccess?.reason ?? 'Project assignment authorization was revoked before model transmission',
+          )
+        }
+        const scope = runtime?.resolveCredentialScopeForSession(options.sessionId, parentId)
+        if (scope === undefined) return next()
+        return (async function* () {
+          const inner = scope.run(() => next())
+          const iterator = scope.run(() => inner[Symbol.asyncIterator]())
+          try {
+            while (true) {
+              if (scope.signal.aborted) {
+                throw scope.signal.reason instanceof Error
+                  ? scope.signal.reason
+                  : new TaskAdmissionError('revoked', 'Project assignment credential scope was aborted')
+              }
+              const step = await scope.run(() => iterator.next())
+              if (step.done) break
+              yield step.value
+            }
+          } finally {
+            const returnFn = iterator.return
+            if (returnFn !== undefined) {
+              await scope.run(() => returnFn.call(iterator))
+            }
+          }
+        })()
+      }), 'IM project assignment pre-transmission authorization and credential scope gate')
+
+      ctx.effect(() => ctx.on('tools/execute', (exec, next) => {
+        const sessionId = exec.agent?.session.id
+        const parentId = exec.agent?.session.header.parentSession
+        if (sessionId === undefined) return next()
+        const scope = runtime?.resolveCredentialScopeForSession(sessionId, parentId)
+        if (scope === undefined) return next()
+        return scope.run(() => next())
+      }), 'IM project assignment tool credential scope gate')
     }
     if (teamExecution && config.team) {
       const gate = new ProviderRequestGate(
@@ -1372,6 +1426,13 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           if (seatAgent !== undefined && ctx.sessions.get(seatAgent.session.id) !== undefined) {
             await ctx.sessions.flush(seatAgent.session)
           }
+        }
+      },
+      cancelSeats: (leadSessionId) => {
+        const task = teamExecution?.bySession(leadSessionId)
+        const recordedSeats = Object.values(task?.seatSessions ?? {}).filter((id): id is string => id !== undefined)
+        for (const seatId of seatSessionIdsFor(ctx, leadSessionId, recordedSeats)) {
+          ctx.agents.get(SessionId(seatId))?.cancel({ kind: 'user' })
         }
       },
     })
@@ -1708,6 +1769,27 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             capabilityRevoked: pin?.webCapabilityRevoked === true || pin?.projectCapabilityRevoked === true,
           }
         }
+        const projAssignment = projectWorkspaceRef.current?.findAssignmentByTaskId(taskId)
+        if (projAssignment !== undefined) {
+          const deliveryKey = TenantRuntimeService.projectAssignmentDeliveryKey(
+            projAssignment.tenantId,
+            projAssignment.projectCode,
+            projAssignment.assignmentId,
+          )
+          const pin = boundDeploymentStore.getPinnedDelivery(deliveryKey)
+          return {
+            taskId: projAssignment.taskId,
+            deliveryKey,
+            tenantId: projAssignment.tenantId,
+            projectCode: projAssignment.projectCode,
+            revisionId: projAssignment.pinnedRevisionId,
+            ownerMemberId: projAssignment.ownerMemberId,
+            ownerPersonKey: projAssignment.ownerPersonKey,
+            pinnedAuthorizationSeq: pin?.pinnedAuthorizationSeq ?? projAssignment.pinnedAuthorizationSeq,
+            pinnedMembershipAuthSeq: pin?.pinnedMembershipAuthSeq ?? projAssignment.pinnedMembershipAuthSeq,
+            capabilityRevoked: pin?.webCapabilityRevoked === true || pin?.projectCapabilityRevoked === true,
+          }
+        }
         return undefined
       })
       const projectPublication = new CloudProjectPublicationService(
@@ -1768,11 +1850,40 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         deploymentStore,
         projectsRoot: join(config.stateDirectory, 'projects'),
         getStandingTeamReadiness,
+        assignmentRunner: async (assignment, signal, execCtx) => {
+          const llm = ctx.get('llm')
+          if (!llm || llm.listProviders().length === 0) {
+            throw new CloudProjectWorkspaceError(
+              'EXECUTION_RUNTIME_UNAVAILABLE',
+              503,
+              'No model provider adapter is mounted on this Linux resident runtime',
+            )
+          }
+          const outcome = await service.executeProjectAssignment({
+            assignment,
+            device: execCtx.device,
+            projectDraftsDir: execCtx.projectDraftsDir,
+            signal,
+          })
+          return {
+            resultSummary: outcome.resultSummary,
+            sessionId: outcome.sessionId,
+            executedTools: outcome.executedTools,
+          }
+        },
+        assignmentReconciler: assignment => service.reconcileProjectAssignmentExecution(assignment),
+        assignmentCanceller: (assignment) => { service.cancelProjectAssignmentExecution(assignment) },
         ...(adminConfig.projectWorkspace?.limits !== undefined ? { limits: adminConfig.projectWorkspace.limits } : {}),
         ...(resolvedKbWorkerConfig !== undefined ? { kbWorker: resolvedKbWorkerConfig } : {}),
       })
       projectWorkspaceRef.current = projectWorkspaceService
-      registerResidentProjectWorkspaceTools(ctx, service, deploymentStore, projectWorkspaceService)
+      ctx.effect(
+        () => boundDeploymentStore.registerRevocationListener((event) => {
+          projectWorkspaceService.abortActiveAssignmentsMatching(event)
+        }),
+        'IM project assignment live revocation abort',
+      )
+      registerResidentProjectWorkspaceTools(ctx, service, deploymentStore, projectWorkspaceService, artifactStore)
       deploymentStore.attachProjectReadinessHook(() => {
         const regTools = new Set<string>(OPTIONAL_PROJECT_TOOLS.filter(t => ctx.tools.get(t) !== undefined))
         const stReadiness = getStandingTeamReadiness()
@@ -3343,7 +3454,15 @@ function registerResidentProjectWorkspaceTools(
   service: TenantRuntimeService,
   deploymentStore: CloudDeploymentStore,
   projectWorkspace: CloudProjectWorkspaceService,
+  artifactStore: CloudArtifactStore,
 ): void {
+  const assertPostToolLiveAccess = (pinned: PinnedSessionExecution): void => {
+    const postAccess = service.verifyLivePinnedTaskAccess(pinned)
+    if (!postAccess.allowed) {
+      throw new TaskAdmissionError('revoked', postAccess.reason)
+    }
+  }
+
   const resolvePinnedProjectExec = (exec: {
     readonly sessionId?: string | undefined
     readonly agent?: {
@@ -3378,14 +3497,21 @@ function registerResidentProjectWorkspaceTools(
     if (!member || member.status !== 'active') {
       throw new TaskAdmissionError('revoked', `Organization member '${memberId}' is not active`)
     }
-    const activeDevice = deploymentStore.listOrgDevicesForMember(memberId).find(d => d.status === 'active')
+    const activeDevice = pinned.ownerDeviceId !== undefined
+      ? (() => {
+        const bound = deploymentStore.getOrgDevice(pinned.ownerDeviceId)
+        return bound !== undefined && bound.memberId === memberId && bound.status === 'active' && bound.revokedAt === null
+          ? bound
+          : undefined
+      })()
+      : deploymentStore.listOrgDevicesForMember(memberId).find(d => d.status === 'active' && d.revokedAt === null)
     if (!activeDevice) {
       throw new TaskAdmissionError('revoked', `Member '${memberId}' has no active enrolled device`)
     }
     const rev = deploymentStore.getRevision(pinned.revisionId)
-    const pinnedAssetDigests = new Set<string>(
-      (rev?.manifest?.files ?? []).map(f => f.sha256.toLowerCase()),
-    )
+    const pinnedAssetDigests = pinned.pinnedAssetDigests !== undefined
+      ? new Set<string>(pinned.pinnedAssetDigests)
+      : new Set<string>((rev?.manifest?.files ?? []).map(f => f.sha256.toLowerCase()))
     return {
       pinned,
       device: {
@@ -3403,6 +3529,7 @@ function registerResidentProjectWorkspaceTools(
       employeeCtx: {
         revisionId: pinned.revisionId,
         audience: pinned.audience,
+        seatId: pinned.seatId,
         pinnedAssetDigests,
       },
     }
@@ -3423,11 +3550,13 @@ function registerResidentProjectWorkspaceTools(
         status: z.enum(['todo', 'in_progress', 'blocked', 'review', 'done']).optional(),
         assigneeId: z.string().min(1).optional(),
       }).strict().parse(args)
-      return Promise.resolve(JSON.stringify(projectWorkspace.queryPlan(device, {
+      const result = projectWorkspace.queryPlan(device, {
         projectCode: pinned.projectCode,
         ...parsed,
         employeeCtx,
-      }), null, 2))
+      })
+      assertPostToolLiveAccess(pinned)
+      return Promise.resolve(JSON.stringify(result, null, 2))
     },
   })), 'IM resident project_plan_query tool')
 
@@ -3456,6 +3585,7 @@ function registerResidentProjectWorkspaceTools(
         operations: ops,
         employeeCtx,
       })
+      assertPostToolLiveAccess(pinned)
       return JSON.stringify(res, null, 2)
     },
   })), 'IM resident project_plan_mutate tool')
@@ -3482,6 +3612,16 @@ function registerResidentProjectWorkspaceTools(
         ...parsed,
         employeeCtx,
       })
+      assertPostToolLiveAccess(pinned)
+      if (res.hits.length > 0) {
+        const digestMap: Record<string, string> = {}
+        const paths: string[] = []
+        for (const hit of res.hits) {
+          paths.push(hit.path)
+          digestMap[hit.path] = hit.sourceDigest
+        }
+        await artifactStore.recordTaskSourceCitations(pinned.taskId, paths, digestMap).catch(() => undefined)
+      }
       return JSON.stringify(res, null, 2)
     },
   })), 'IM resident project_kb_retrieve tool')
@@ -3508,6 +3648,12 @@ function registerResidentProjectWorkspaceTools(
         ...parsed,
         employeeCtx,
       })
+      assertPostToolLiveAccess(pinned)
+      await artifactStore.recordTaskSourceCitations(
+        pinned.taskId,
+        [res.path],
+        { [res.path]: res.sourceDigest },
+      ).catch(() => undefined)
       return JSON.stringify(res, null, 2)
     },
   })), 'IM resident project_kb_read tool')
@@ -3530,9 +3676,9 @@ function registerResidentProjectWorkspaceTools(
         length: z.number().int().positive().max(512 * 1024).optional(),
       }).strict().parse(args)
       if (parsed.relativePath === undefined) {
-        return JSON.stringify({
-          assets: projectWorkspace.listAssets(device, { projectCode: pinned.projectCode, employeeCtx }),
-        }, null, 2)
+        const listed = projectWorkspace.listAssets(device, { projectCode: pinned.projectCode, employeeCtx })
+        assertPostToolLiveAccess(pinned)
+        return JSON.stringify({ assets: listed }, null, 2)
       }
       const chunk = await projectWorkspace.downloadAssetChunk(device, {
         projectCode: pinned.projectCode,
@@ -3541,20 +3687,25 @@ function registerResidentProjectWorkspaceTools(
         length: parsed.length,
         employeeCtx,
       })
+      assertPostToolLiveAccess(pinned)
+      await artifactStore.recordTaskSourceCitations(
+        pinned.taskId,
+        [chunk.relativePath],
+        { [chunk.relativePath]: chunk.sha256 },
+      ).catch(() => undefined)
       return JSON.stringify(chunk, null, 2)
     },
   })), 'IM resident project_asset_pull tool')
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: PROJECT_ASSET_PUSH_TOOL,
-    description: 'Atomically push a UTF-8 asset into the project vault via expectedBaseDigest CAS and unified disclosure checks.',
+    description: 'Atomically push a UTF-8 asset into the project vault via expectedBaseDigest CAS and server-derived disclosure verification.',
     parameters: {
       relativePath: { type: 'string', required: true, description: 'Safe vault relative path (e.g., reports/summary.md).' },
       mediaType: { type: 'string', required: true, description: 'MIME media type (e.g., text/markdown).' },
       content: { type: 'string', required: true, description: 'UTF-8 content to upload.' },
       expectedBaseDigest: { type: 'string', description: 'Expected prior SHA-256 hex digest, or omitted for a new file.' },
       operationId: { type: 'string', description: 'Optional idempotent operation identifier.' },
-      disclosureJson: { type: 'string', description: 'Optional JSON disclosure metadata.' },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     isConcurrencySafe: () => false,
@@ -3566,14 +3717,26 @@ function registerResidentProjectWorkspaceTools(
         content: z.string(),
         expectedBaseDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
         operationId: z.string().min(1).max(128).optional(),
-        disclosureJson: z.string().optional(),
       }).strict().parse(args)
       const bytes = Buffer.from(parsed.content, 'utf8')
       const sha256 = createHash('sha256').update(bytes).digest('hex')
       const expectedBaseDigest = parsed.expectedBaseDigest ?? null
-      const disclosure = parsed.disclosureJson !== undefined
-        ? disclosureMetadataSchema.partial().parse(JSON.parse(parsed.disclosureJson))
-        : { origin: 'published_employee_output' as const }
+      // Derive disclosure metadata strictly from server-owned task/revision/source state — NEVER from untrusted model JSON!
+      const taskRecord = artifactStore.getTask(pinned.taskId)
+      const sourceDigests = [...new Set([
+        ...Object.values(taskRecord?.sourceFileDigests ?? {}),
+        ...employeeCtx.pinnedAssetDigests,
+      ])].filter(d => /^[0-9a-f]{64}$/.test(d))
+      const hasPersonalOrPrivateTaint = taskRecord?.hasPrivateAttachments === true
+        || (taskRecord?.sourceRefs ?? []).some(ref => ref.startsWith('personal_connector:') || ref.startsWith('attachment:'))
+      const effectiveSourceAudience: PublicationAudienceScope = pinned.audienceScope
+      const disclosure = {
+        origin: sourceDigests.length > 0 ? ('derived_mixed' as const) : ('published_employee_output' as const),
+        containsPersonalConnectorOutput: hasPersonalOrPrivateTaint,
+        locallyModifiedContinuation: expectedBaseDigest !== null && expectedBaseDigest !== sha256 && effectiveSourceAudience === 'narrow',
+        sourceAudienceScope: effectiveSourceAudience,
+        sourceDigests,
+      }
       const upload = await projectWorkspace.beginAssetUpload(device, {
         projectCode: pinned.projectCode,
         relativePath: parsed.relativePath,
@@ -3581,6 +3744,7 @@ function registerResidentProjectWorkspaceTools(
         expectedByteLength: bytes.length,
         expectedSha256: sha256,
         expectedBaseDigest,
+        destinationAudienceScope: 'project_members',
         disclosure,
         employeeCtx,
       })
@@ -3598,6 +3762,7 @@ function registerResidentProjectWorkspaceTools(
         operationId: parsed.operationId ?? `tool-push-${randomUUID().slice(0, 10)}`,
         employeeCtx,
       })
+      assertPostToolLiveAccess(pinned)
       return JSON.stringify(committed, null, 2)
     },
   })), 'IM resident project_asset_push tool')

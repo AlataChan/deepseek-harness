@@ -1104,6 +1104,14 @@ export interface ActivationTestHooks {
   readonly onAfterIngressCommitBeforeClear?: (() => Promise<void> | void) | undefined
 }
 
+/** Live revocation or withdrawal event emitted by {@link CloudDeploymentStore} for immediate in-flight cancellation. */
+export type CloudLiveRevocationEvent =
+  | { readonly kind: 'target_withdrawn'; readonly projectCode: string; readonly targetId: string; readonly revisionId: string }
+  | { readonly kind: 'member_removed'; readonly memberId: string }
+  | { readonly kind: 'device_revoked'; readonly memberId: string; readonly deviceId: string }
+  | { readonly kind: 'revision_revoked'; readonly projectCode: string; readonly revisionId: string }
+  | { readonly kind: 'capability_disabled'; readonly projectCode: string; readonly employeeId: string; readonly capability: string }
+
 /** Resolved immutable execution policy derived from a pinned published cloud revision. */
 export interface PinnedManifestExecution {
   readonly pin: PinnedDeliveryRecord
@@ -1236,6 +1244,31 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private getConnectorAuthSeqHook: (() => number) | undefined
   private onRevisionApproved: ((revisionId: string) => Promise<void> | void) | undefined
   private readonly now: () => number
+  private readonly revocationListeners = new Set<(event: CloudLiveRevocationEvent) => void>()
+
+  /**
+   * Register a live revocation/withdrawal listener invoked immediately after a revocation
+   * or target withdrawal commits so active executions abort without waiting for the next poll.
+   *
+   * @param listener - Callback notified on committed revocations or withdrawals.
+   * @returns Disposer unregistering the listener.
+   */
+  registerRevocationListener(listener: (event: CloudLiveRevocationEvent) => void): () => void {
+    this.revocationListeners.add(listener)
+    return () => {
+      this.revocationListeners.delete(listener)
+    }
+  }
+
+  private emitLiveRevocation(event: CloudLiveRevocationEvent): void {
+    for (const listener of [...this.revocationListeners]) {
+      try {
+        listener(event)
+      } catch {
+        // Contain listener failures so committed revocations never roll back or starve sibling listeners.
+      }
+    }
+  }
   private readonly verifyActiveGrants: CloudDeploymentStoreOptions['verifyActiveGrants']
   private readonly onActiveRevisionChanged: CloudDeploymentStoreOptions['onActiveRevisionChanged']
   private ingressCoordinator: IngressRouteCoordinator | undefined
@@ -1645,6 +1678,94 @@ export class CloudDeploymentStore implements AdminControlHandler {
       }
       const record = this.buildDeliveryPinRecord(deliveryKey, requestedGeneration, options)
       await this.pinnedDeliveries.put(deliveryKey, record)
+      return record
+    })
+  }
+
+  /**
+   * Atomically pin one admitted private project assignment directly to its authoritative
+   * multi-project revision and target generation without consulting the legacy IM `current`
+   * deployment pointer. Repeated calls for the same `deliveryKey` keep the original pin.
+   *
+   * @param input - Assignment delivery key, task ID, pinned revision/generation, and server-derived owner identity.
+   * @returns Durable admission pin for project-assignment execution and seat spawning.
+   */
+  pinProjectAssignmentDelivery(input: {
+    readonly deliveryKey: string
+    readonly taskId: string
+    readonly revisionId: string
+    readonly targetGeneration: number
+    readonly ownerMemberId: string
+    readonly ownerPersonKey: string | null
+  }): Promise<PinnedDeliveryRecord> {
+    return this.mutate(async () => {
+      const existing = this.pinnedDeliveries.get(input.deliveryKey)
+      if (existing) {
+        if (existing.revisionId !== input.revisionId) {
+          throw new CloudDeploymentError(
+            'CAS_CONFLICT',
+            409,
+            `Project assignment delivery '${input.deliveryKey}' is already pinned to revision '${existing.revisionId}'; cannot remap to '${input.revisionId}'`,
+          )
+        }
+        return existing
+      }
+      const revision = this.revisions.get(input.revisionId)
+      if (!revision || revision.manifest === null) {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_FOUND',
+          404,
+          `Published revision '${input.revisionId}' does not exist for project assignment admission`,
+        )
+      }
+      if (revision.revokedAt !== undefined && revision.revokedAt !== null) {
+        throw new CloudDeploymentError(
+          'GRANT_REVOKED',
+          403,
+          `Published revision '${input.revisionId}' has been revoked`,
+        )
+      }
+      if (revision.snapshotVersion === null || revision.snapshotPath === null) {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_ACTIVE',
+          409,
+          `Published revision '${input.revisionId}' is missing its immutable snapshot directory`,
+        )
+      }
+      const audienceScope: PublicationAudienceScope = revision.audienceScope
+        ?? ((revision.manifest.desiredAudience.readers.length > 0
+          || revision.manifest.desiredAudience.approvers.length > 0)
+          ? 'narrow'
+          : 'project_members')
+      const record: PinnedDeliveryRecord = {
+        deliveryKey: input.deliveryKey,
+        taskId: input.taskId,
+        tenantId: revision.tenantId,
+        projectCode: revision.projectCode,
+        revisionId: revision.revisionId,
+        generation: input.targetGeneration,
+        snapshotVersion: revision.snapshotVersion,
+        snapshotPath: revision.snapshotPath,
+        groupReadable: false,
+        routeId: null,
+        boundGroupChatId: null,
+        recipientPolicy: 'dm_only',
+        boundRoute: null,
+        requesterDmChatId: null,
+        resultDeliveryStatus: 'pending',
+        groupNoticeStatus: 'pending',
+        audienceScope,
+        resultMessageId: null,
+        resultDestination: null,
+        webCapabilityRevoked: false,
+        projectCapabilityRevoked: false,
+        pinnedAuthorizationSeq: this.currentAuthorizationSeq(),
+        pinnedMembershipAuthSeq: this.currentMembershipAuthSeq(),
+        ownerMemberId: input.ownerMemberId,
+        ownerPersonKey: input.ownerPersonKey,
+        pinnedAt: this.nowIso(),
+      }
+      await this.pinnedDeliveries.put(input.deliveryKey, record)
       return record
     })
   }
@@ -5945,6 +6066,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         outcome: 'ok',
         detail: `Removed member ${member.memberId} and invalidated ${revokedDeviceIds.length} device(s)`,
       })
+      this.emitLiveRevocation({ kind: 'member_removed', memberId: member.memberId })
       return { member: updated, revokedDeviceIds }
     })
   }
@@ -7370,6 +7492,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         outcome: 'ok',
         detail: `Disabled project capability ${input.capability} (${input.audience}) for ${input.employeeId} at seq ${nextSeq}`,
       })
+      this.emitLiveRevocation({
+        kind: 'capability_disabled',
+        projectCode: input.projectCode,
+        employeeId: input.employeeId,
+        capability: input.capability,
+      })
       return {
         alreadyApplied: false,
         idempotentReplay: false,
@@ -7621,6 +7749,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         revisionId: existing.activeRevisionId,
         outcome: 'ok',
         detail: `Designated manager ${device.memberId} withdrew target ${input.projectCode}/${input.publishedTargetId}: ${updated.withdrawnReason}`,
+      })
+      this.emitLiveRevocation({
+        kind: 'target_withdrawn',
+        projectCode: input.projectCode,
+        targetId: input.publishedTargetId,
+        revisionId: existing.activeRevisionId,
       })
       return updated
     })
@@ -8248,6 +8382,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
         revisionId,
         outcome: 'ok',
         detail: `Explicitly revoked revision ${revisionId}${reason ? `: ${reason.slice(0, 120)}` : ''}`,
+      })
+      this.emitLiveRevocation({
+        kind: 'revision_revoked',
+        projectCode: rev.projectCode,
+        revisionId,
       })
       return updated
     })
@@ -9524,6 +9663,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
       revisionId: null,
       outcome: 'ok',
       detail: `Revoked device ${device.deviceId} for member ${device.memberId}`,
+    })
+    this.emitLiveRevocation({
+      kind: 'device_revoked',
+      memberId: device.memberId,
+      deviceId: device.deviceId,
     })
     const { tokenHash: _hash, ...redacted } = revoked
     return redacted

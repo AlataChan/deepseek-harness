@@ -43,6 +43,17 @@ export const projectKbWorkerConfigSchema = z.object({
   maxOutputBytes: z.number().int().min(64 * 1024).max(16 * 1024 * 1024).default(4 * 1024 * 1024),
   /** Soft virtual/RSS memory limit hint (MB) enforced when `prlimit` / Landlock wrapper is used. */
   memoryLimitMb: z.number().int().min(128).max(4096).default(512),
+  /** CPU time limit (seconds) enforced via `prlimit --cpu` on Linux workers. */
+  cpuLimitSec: z.number().int().min(5).max(300).default(30),
+  /** Maximum writable file size (MB) enforced via `prlimit --fsize` on Linux workers. */
+  maxFileSizeMb: z.number().int().min(4).max(1024).default(64),
+  /** Maximum open file descriptors enforced via `prlimit --nofile` on Linux workers. */
+  maxOpenFiles: z.number().int().min(64).max(4096).default(256),
+  /**
+   * Require kernel confinement (`landlock-run` + `prlimit`) on Linux with zero silent
+   * unconfined fallback. Defaults to `true` for packaged Linux runtimes.
+   */
+  requireConfinement: z.boolean().optional(),
 }).strict()
 
 /** Raw input config for {@link ProjectKbWorker}. */
@@ -60,6 +71,10 @@ export interface ResolvedProjectKbWorkerSpec {
   readonly workerTimeoutMs: number
   readonly maxOutputBytes: number
   readonly memoryLimitMb: number
+  readonly cpuLimitSec: number
+  readonly maxFileSizeMb: number
+  readonly maxOpenFiles: number
+  readonly requireConfinement: boolean
 }
 
 /** One verified KB passage hit returned after server-side visibility & digest filtering. */
@@ -151,6 +166,10 @@ export function resolveProjectKbWorkerSpec(input: ProjectKbWorkerConfigInput = {
       workerTimeoutMs: parsed.workerTimeoutMs,
       maxOutputBytes: parsed.maxOutputBytes,
       memoryLimitMb: parsed.memoryLimitMb,
+      cpuLimitSec: parsed.cpuLimitSec,
+      maxFileSizeMb: parsed.maxFileSizeMb,
+      maxOpenFiles: parsed.maxOpenFiles,
+      requireConfinement: parsed.requireConfinement ?? true,
     }
   }
   if (parsed.explicitPythonBin !== undefined && parsed.explicitSidecarPath !== undefined) {
@@ -167,6 +186,10 @@ export function resolveProjectKbWorkerSpec(input: ProjectKbWorkerConfigInput = {
       workerTimeoutMs: parsed.workerTimeoutMs,
       maxOutputBytes: parsed.maxOutputBytes,
       memoryLimitMb: parsed.memoryLimitMb,
+      cpuLimitSec: parsed.cpuLimitSec,
+      maxFileSizeMb: parsed.maxFileSizeMb,
+      maxOpenFiles: parsed.maxOpenFiles,
+      requireConfinement: parsed.requireConfinement ?? (parsed.landlockRunPath !== undefined),
     }
   }
   return {
@@ -180,6 +203,10 @@ export function resolveProjectKbWorkerSpec(input: ProjectKbWorkerConfigInput = {
     workerTimeoutMs: parsed.workerTimeoutMs,
     maxOutputBytes: parsed.maxOutputBytes,
     memoryLimitMb: parsed.memoryLimitMb,
+    cpuLimitSec: parsed.cpuLimitSec,
+    maxFileSizeMb: parsed.maxFileSizeMb,
+    maxOpenFiles: parsed.maxOpenFiles,
+    requireConfinement: parsed.requireConfinement ?? false,
   }
 }
 
@@ -244,16 +271,58 @@ function normalizeSourceDigest(raw: unknown): string | null {
   return null
 }
 
-/** Strip unauthorized `[[wiki]]` navigation targets or path hints from returned prose. */
+/** Strip or deny unauthorized `[[wiki]]` navigation targets, citations, or neighbor links. */
 function containsUnauthorizedWikiReference(
   text: string,
   removedSourcePaths: ReadonlySet<string>,
+  disallowedSourcePaths?: ReadonlySet<string>,
 ): boolean {
-  if (removedSourcePaths.size === 0) return false
-  for (const removed of removedSourcePaths) {
-    if (removed.length > 0 && text.includes(removed)) return true
-    const base = removed.split('/').at(-1)
-    if (base && base.length > 2 && text.includes(`[[${base.replace(/\.[^.]+$/, '')}]]`)) return true
+  const checkSet = (paths: ReadonlySet<string>): boolean => {
+    for (const blocked of paths) {
+      if (blocked.length > 0 && text.includes(blocked)) return true
+      const base = blocked.split('/').at(-1)
+      if (base && base.length > 2) {
+        const stem = base.replace(/\.[^.]+$/, '')
+        if (text.includes(`[[${stem}]]`) || text.includes(`[[${base}]]`)) return true
+      }
+    }
+    return false
+  }
+  if (removedSourcePaths.size > 0 && checkSet(removedSourcePaths)) return true
+  if (disallowedSourcePaths !== undefined && disallowedSourcePaths.size > 0 && checkSet(disallowedSourcePaths)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Inspect structured citations, source links, navigation paths, or neighbor references
+ * returned alongside a KB hit and verify none reference a removed, unauthorized, or unpinned source.
+ */
+function hasUnauthorizedStructuredSourceRefs(
+  row: Record<string, unknown>,
+  authorizedRawPaths: ReadonlySet<string>,
+  removedSourcePaths: ReadonlySet<string>,
+): boolean {
+  const coverage = typeof row['coverageStatus'] === 'string'
+    ? row['coverageStatus']
+    : (typeof row['coverage_status'] === 'string' ? row['coverage_status'] : '')
+  if (coverage === 'source-removed') return true
+  const refKeys = ['citations', 'sources', 'sourcePaths', 'source_paths', 'links', 'neighbors', 'staleSources', 'stale_sources'] as const
+  for (const key of refKeys) {
+    const val = row[key]
+    if (!Array.isArray(val)) continue
+    if ((key === 'staleSources' || key === 'stale_sources') && val.length > 0) return true
+    for (const entry of val) {
+      const refPath = typeof entry === 'string'
+        ? entry
+        : (typeof entry === 'object' && entry !== null && typeof (entry as Record<string, unknown>)['path'] === 'string'
+          ? String((entry as Record<string, unknown>)['path'])
+          : '')
+      if (refPath.length === 0) continue
+      if (removedSourcePaths.has(refPath)) return true
+      if (refPath.startsWith('raw/') && !authorizedRawPaths.has(refPath)) return true
+    }
   }
   return false
 }
@@ -306,9 +375,38 @@ async function verifyKbRawDigest(input: {
 export class ProjectKbWorker {
   /** Resolved runtime paths, confinement flags, and timeouts for this worker. */
   readonly spec: ResolvedProjectKbWorkerSpec
+  private landlockProbeVerified: boolean | null = null
 
   constructor(config: ProjectKbWorkerConfigInput = {}) {
     this.spec = resolveProjectKbWorkerSpec(config)
+  }
+
+  private async verifyLinuxLandlockProbe(landlockBin: string): Promise<boolean> {
+    if (this.landlockProbeVerified === true) return true
+    try {
+      await access(landlockBin, fsConstants.X_OK)
+      const probeLine = await new Promise<string>((resolveProbe, rejectProbe) => {
+        execFile(
+          landlockBin,
+          ['--probe'],
+          { timeout: 10_000, encoding: 'utf8' },
+          (error, out, err) => {
+            if (error) {
+              rejectProbe(new ProjectKbWorkerError('KB_CONFINEMENT_VIOLATION', `landlock-run --probe failed: ${err || error.message}`))
+              return
+            }
+            resolveProbe(out.trim())
+          },
+        )
+      })
+      const enforced = probeLine.startsWith('landlock: fully enforced')
+        || probeLine.startsWith('landlock: partially enforced')
+      this.landlockProbeVerified = enforced
+      return enforced
+    } catch {
+      this.landlockProbeVerified = false
+      return false
+    }
   }
 
   /**
@@ -369,40 +467,75 @@ export class ProjectKbWorker {
 
     let execBin = this.spec.pythonBin
     let execArgs = pythonArgs
-    if (this.spec.landlockRunPath !== null && process.platform === 'linux' && existsSync(this.spec.landlockRunPath)) {
-      const runtimeRoRoots = this.spec.mode === 'packaged'
-        ? [resolve(this.spec.sidecarPath, '../..')]
-        : [dirname(this.spec.sidecarPath), dirname(this.spec.pythonBin)]
-      const roPaths = [...new Set([
-        ...runtimeRoRoots,
-        '/usr/lib',
-        '/lib',
-        '/lib64',
-        '/etc/ld.so.cache',
-        '/etc/ld.so.conf',
-        '/etc/ld.so.conf.d',
-        '/dev/urandom',
-        '/dev/zero',
-        ...(extraReadOnlyPaths ?? []),
-      ])].filter(p => existsSync(p))
-      const rwPaths = [
-        canonicalVault,
-        canonicalTmp,
-        ...(existsSync('/dev/null') ? ['/dev/null'] : []),
-      ]
-      execBin = this.spec.landlockRunPath
-      execArgs = [
-        ...roPaths.flatMap(p => ['--ro', p]),
-        ...rwPaths.flatMap(p => ['--rw', p]),
-        '--',
-        this.spec.pythonBin,
-        ...pythonArgs,
-      ]
+    const enforceLinuxConfinement = process.platform === 'linux' && this.spec.requireConfinement
+    if (process.platform === 'linux') {
+      const landlockBin = this.spec.landlockRunPath
+      const landlockPresent = landlockBin !== null && existsSync(landlockBin)
+      if (enforceLinuxConfinement) {
+        if (!landlockPresent) {
+          throw new ProjectKbWorkerError(
+            'KB_CONFINEMENT_VIOLATION',
+            'Linux KB worker requires landlock-run confinement; refusing silent unconfined fallback',
+          )
+        }
+        const enforced = await this.verifyLinuxLandlockProbe(landlockBin)
+        if (!enforced) {
+          throw new ProjectKbWorkerError(
+            'KB_CONFINEMENT_VIOLATION',
+            'Linux kernel Landlock confinement is not active for landlock-run; refusing silent unconfined fallback',
+          )
+        }
+      }
+      if (landlockPresent) {
+        const runtimeRoRoots = this.spec.mode === 'packaged'
+          ? [resolve(this.spec.sidecarPath, '../..')]
+          : [dirname(this.spec.sidecarPath), dirname(this.spec.pythonBin)]
+        const roPaths = [...new Set([
+          ...runtimeRoRoots,
+          '/usr/lib',
+          '/lib',
+          '/lib64',
+          '/etc/ld.so.cache',
+          '/etc/ld.so.conf',
+          '/etc/ld.so.conf.d',
+          '/dev/urandom',
+          '/dev/zero',
+          ...(extraReadOnlyPaths ?? []),
+        ])].filter(p => existsSync(p))
+        const rwPaths = [
+          canonicalVault,
+          canonicalTmp,
+          ...(existsSync('/dev/null') ? ['/dev/null'] : []),
+        ]
+        execBin = landlockBin
+        execArgs = [
+          ...roPaths.flatMap(p => ['--ro', p]),
+          ...rwPaths.flatMap(p => ['--rw', p]),
+          '--',
+          this.spec.pythonBin,
+          ...pythonArgs,
+        ]
+      }
     }
     const prlimitBin = resolveLinuxPrlimitBin()
+    if (enforceLinuxConfinement && prlimitBin === null) {
+      throw new ProjectKbWorkerError(
+        'KB_CONFINEMENT_VIOLATION',
+        'Linux KB worker requires prlimit resource bounds; refusing silent unbounded execution',
+      )
+    }
     if (prlimitBin !== null) {
       const limitBytes = String(this.spec.memoryLimitMb * 1024 * 1024)
-      execArgs = [`--as=${limitBytes}`, '--', execBin, ...execArgs]
+      const fsizeBytes = String(this.spec.maxFileSizeMb * 1024 * 1024)
+      execArgs = [
+        `--as=${limitBytes}`,
+        `--cpu=${this.spec.cpuLimitSec}`,
+        `--fsize=${fsizeBytes}`,
+        `--nofile=${this.spec.maxOpenFiles}`,
+        '--',
+        execBin,
+        ...execArgs,
+      ]
       execBin = prlimitBin
     }
 
@@ -643,6 +776,15 @@ export class ProjectKbWorker {
     })
     const rawItems = Array.isArray(rawResp['items']) ? rawResp['items'] : []
     const authorizedDigests = new Set<string>(input.activeSourceDigestsByRawPath.values())
+    const authorizedRawPaths = new Set<string>()
+    const unpinnedRawPaths = new Set<string>()
+    for (const [rawPath, digest] of input.activeSourceDigestsByRawPath.entries()) {
+      if (input.pinnedAssetDigests === undefined || input.pinnedAssetDigests.has(digest)) {
+        authorizedRawPaths.add(rawPath)
+      } else {
+        unpinnedRawPaths.add(rawPath)
+      }
+    }
     const fileDigestCache = new Map<string, string | null>()
 
     const hits: AuthorizedProjectKbHit[] = []
@@ -664,10 +806,12 @@ export class ProjectKbWorker {
         continue
       }
 
-      // Deny removed sources and any wiki derivative mentioning removed source paths/links.
+      // Deny removed sources and any wiki derivative, citation, navigation, or neighbor link
+      // referencing removed, unauthorized, or unpinned sources (never relying on `source-removed` alone).
       if (
         input.removedSourcePaths.has(itemPath)
-        || containsUnauthorizedWikiReference(itemText, input.removedSourcePaths)
+        || containsUnauthorizedWikiReference(itemText, input.removedSourcePaths, unpinnedRawPaths)
+        || hasUnauthorizedStructuredSourceRefs(row, authorizedRawPaths, input.removedSourcePaths)
       ) {
         deniedRemovedOrUnauthorizedCount += 1
         continue
@@ -777,11 +921,21 @@ export class ProjectKbWorker {
           `Passage '${input.passageId}' is unverified ('${explicitVerification ?? (kind || 'wiki')}') and cannot be read`,
         )
       }
+      const unpinnedRawPaths = new Set<string>()
+      const authorizedRawPaths = new Set<string>()
+      for (const [rawPath, digest] of input.activeSourceDigestsByRawPath.entries()) {
+        if (input.pinnedAssetDigests === undefined || input.pinnedAssetDigests.has(digest)) {
+          authorizedRawPaths.add(rawPath)
+        } else {
+          unpinnedRawPaths.add(rawPath)
+        }
+      }
       if (
         input.removedSourcePaths.has(itemPath)
-        || containsUnauthorizedWikiReference(itemText, input.removedSourcePaths)
+        || containsUnauthorizedWikiReference(itemText, input.removedSourcePaths, unpinnedRawPaths)
+        || hasUnauthorizedStructuredSourceRefs(first, authorizedRawPaths, input.removedSourcePaths)
       ) {
-        throw new ProjectKbWorkerError('KB_SOURCE_REMOVED_DENIED', `Source '${itemPath}' has been removed`)
+        throw new ProjectKbWorkerError('KB_SOURCE_REMOVED_DENIED', `Source '${itemPath}' has been removed or references unauthorized material`)
       }
       const canonicalDigest = input.activeSourceDigestsByRawPath.get(itemPath)
       if (canonicalDigest === undefined) {

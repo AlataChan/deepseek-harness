@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createCredentialTaskScope, type LiveCredentialTaskScope } from '@deepseek-ai/dsh-credentials'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -107,12 +108,14 @@ import {
 import {
   CloudDeploymentError,
   type ActiveDeploymentState,
+  type AuthenticatedOrgDevice,
   type CloudDeploymentStore,
   type DeploymentRevisionRecord,
   type FeishuGroupRecipientPolicy,
   type PinnedDeliveryRecord,
   type PinnedManifestExecution,
 } from './cloud-deployment-store.ts'
+import type { CloudProjectAssignmentRecord } from './cloud-project-workspace.ts'
 import type {
   ScheduledDispatchController,
   ScheduledOutboundSink,
@@ -246,6 +249,18 @@ export interface PinnedSessionExecution {
   readonly topicEpoch?: number | undefined
   readonly parentDeliveryKey?: string | null | undefined
   readonly promptText?: string | undefined
+  /** Distinguishes project-workspace enrolled-device assignments from IM ingress deliveries. */
+  readonly executionOrigin?: 'im' | 'project_assignment' | undefined
+  /** Exact enrolled device ID owning a `project_assignment` execution. */
+  readonly ownerDeviceId?: string | undefined
+  /** Assignment identifier for a `project_assignment` execution. */
+  readonly assignmentId?: string | undefined
+  /** Immutable asset digests pinned at project-assignment admission (manifest + approved vault pins). */
+  readonly pinnedAssetDigests?: ReadonlySet<string> | undefined
+  /** Monotonic capability authorization sequence captured at admission. */
+  readonly pinnedAuthorizationSeq?: number | undefined
+  /** Monotonic membership authorization sequence captured at admission. */
+  readonly pinnedMembershipAuthSeq?: number | undefined
 }
 
 /** Seat creation for a reserved Lead. The standing-team service owns the child sessions. */
@@ -279,6 +294,11 @@ export interface TeamSessionHooks {
    * @returns Resolution once the Lead and its seats are idle and ready for prompt admission.
    */
   waitForRosterReady?(leadSessionId: string, signal?: AbortSignal): Promise<void>
+  /**
+   * Immediately cancel all spawned child seat agents owned by `leadSessionId`.
+   * @param leadSessionId - Lead session being cancelled or suppressed.
+   */
+  cancelSeats?(leadSessionId: string): void
 }
 
 /** Callback dispatching an authorized resumed clarification reply to its originating IM channel. */
@@ -322,6 +342,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly reservedDeliveries = new Set<string>()
   private readonly completions = new Map<string, Promise<void>>()
   private readonly pinnedSessions = new Map<string, PinnedSessionExecution>()
+  private readonly credentialScopes = new Map<string, LiveCredentialTaskScope>()
+  private readonly projectAssignmentSeatSessions = new Map<string, Set<string>>()
   private readonly spawningSeatByLead = new Map<string, string>()
   private readonly dynamicGroupAudiences = new Map<string, GroupMembershipObservation>()
   private scheduledController: ScheduledDispatchController | undefined
@@ -641,6 +663,507 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       deliveryReceiptKind: occurrence.deliveryReceiptKind,
       recipientConfirmedAt: occurrence.recipientConfirmedAt,
     })
+  }
+
+  /**
+   * Look up the active live credential task scope for a pinned session (or spawned seat).
+   *
+   * @param sessionId - Session identifier to inspect.
+   * @param parentSessionId - Optional parent session identifier for standing-team child seats.
+   * @returns Active {@link LiveCredentialTaskScope}, or undefined outside a scoped cloud run.
+   */
+  resolveCredentialScopeForSession(
+    sessionId: string,
+    parentSessionId?: string,
+  ): LiveCredentialTaskScope | undefined {
+    const pinned = this.resolvePinnedSession(sessionId, parentSessionId)
+    if (pinned === undefined) return undefined
+    return this.credentialScopes.get(pinned.deliveryKey)
+  }
+
+  /**
+   * Compute the deterministic delivery key namespace for a private project-workspace assignment,
+   * strictly disjoint from IM ingress delivery keys and legacy shared chat.
+   *
+   * @param tenantId - Owning tenant identifier.
+   * @param projectCode - Project code.
+   * @param assignmentId - Idempotent assignment identifier.
+   * @returns Canonical project-assignment delivery key.
+   */
+  static projectAssignmentDeliveryKey(tenantId: string, projectCode: string, assignmentId: string): string {
+    return `project-assignment:${tenantId}:${projectCode}:${assignmentId}`
+  }
+
+  /**
+   * Execute one admitted private single-employee or qualified standing-team project assignment
+   * through the real resident Agent, tool runtime, standing-team provisioner, and model adapters.
+   *
+   * Preserves the legacy IM `current` pointer and publication/approval paths, pins genuinely
+   * private task state and seat model routes, enforces a `cloud_project` credential task scope,
+   * and re-verifies live authorization before dispatch, before model transmission, on every tool,
+   * and before result acceptance.
+   *
+   * @param input - Admitted assignment, authenticated caller device, isolated drafts directory, and abort signal.
+   * @returns Real model output summary, isolated session ID, executed tool names, and spawned seat IDs.
+   */
+  async executeProjectAssignment(input: {
+    readonly assignment: CloudProjectAssignmentRecord
+    readonly device: AuthenticatedOrgDevice
+    readonly projectDraftsDir: string
+    readonly signal: AbortSignal
+  }): Promise<{
+    readonly resultSummary: string
+    readonly sessionId: string
+    readonly executedTools: readonly string[]
+    readonly spawnedSeatSessionIds: readonly string[]
+  }> {
+    if (!this.cloudDeploymentStore) {
+      throw new TaskAdmissionError('insufficient-identity', 'Cloud deployment store is not configured')
+    }
+    const operatorId = this.config.operatorIds[0]
+    if (operatorId === undefined) {
+      throw new Error('Runtime operator allowlist is empty')
+    }
+    const { assignment, device, signal } = input
+    signal.throwIfAborted()
+    const deliveryKey = TenantRuntimeService.projectAssignmentDeliveryKey(
+      assignment.tenantId,
+      assignment.projectCode,
+      assignment.assignmentId,
+    )
+    const resolver = this.cloudDeploymentStore.getAuthorizationResolver()
+    const preAuth = resolver.authorizeAccess({
+      point: 'admission',
+      caller: {
+        kind: 'device',
+        tenantId: device.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        verifiedPerson: device.feishuPerson ?? null,
+        isHostAdmin: device.role === 'admin',
+      },
+      projectCode: assignment.projectCode,
+      revisionId: assignment.pinnedRevisionId,
+      deliveryKey,
+      audience: 'private',
+      requireProjectMembership: true,
+      requirePrivateOwner: true,
+      serverOwnedTask: {
+        taskId: assignment.taskId,
+        deliveryKey,
+        tenantId: assignment.tenantId,
+        projectCode: assignment.projectCode,
+        revisionId: assignment.pinnedRevisionId,
+        ownerMemberId: assignment.ownerMemberId,
+        ownerPersonKey: assignment.ownerPersonKey,
+        pinnedAuthorizationSeq: assignment.pinnedAuthorizationSeq,
+        pinnedMembershipAuthSeq: assignment.pinnedMembershipAuthSeq,
+      },
+    })
+    if (!preAuth.allowed) {
+      throw new TaskAdmissionError('revoked', preAuth.reason)
+    }
+
+    const durablePin = await this.cloudDeploymentStore.pinProjectAssignmentDelivery({
+      deliveryKey,
+      taskId: assignment.taskId,
+      revisionId: assignment.pinnedRevisionId,
+      targetGeneration: assignment.pinnedTargetGeneration,
+      ownerMemberId: assignment.ownerMemberId,
+      ownerPersonKey: assignment.ownerPersonKey,
+    })
+    const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+    const connectorReadiness = await this.cloudDeploymentStore.resolveConnectorReadiness()
+    const projectReadiness = await this.cloudDeploymentStore.resolveProjectReadiness()
+    if (connectorReadiness !== undefined) this.lastConnectorReadiness = connectorReadiness
+    if (projectReadiness !== undefined) this.lastProjectReadiness = projectReadiness
+
+    const pinnedSpec = this.cloudDeploymentStore.resolvePinnedExecution(durablePin, {
+      audience: 'private',
+      ...(webReadiness !== undefined ? { webReadiness } : {}),
+      ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+    })
+    if (!pinnedSpec) {
+      throw new TaskAdmissionError('revoked', `Pinned revision '${assignment.pinnedRevisionId}' is unavailable`)
+    }
+    const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
+    if (assignment.targetKind === 'standing_team' && !isTeam) {
+      throw new TaskAdmissionError('grant-mismatch', `Revision '${assignment.pinnedRevisionId}' is not a standing_team`)
+    }
+    if (assignment.targetKind === 'employee' && isTeam) {
+      throw new TaskAdmissionError('grant-mismatch', `Revision '${assignment.pinnedRevisionId}' is not a single employee`)
+    }
+
+    const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, 'private')
+    const effectiveResolution = resolveEffectiveSeatCapabilities({
+      manifestVersion: pinnedSpec.manifest.manifestVersion,
+      sourceKind: pinnedSpec.manifest.sourceKind,
+      seat: pinnedSpec.leadSeat,
+      role: isTeam ? 'team-lead' : 'private',
+      audience: 'private',
+      ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+      disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
+      revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
+      ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+      ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+      ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+      disabledProjectCapabilities: this.cloudDeploymentStore.listDisabledProjectCapabilities(
+        pinnedSpec.manifest.target.id,
+        pinnedSpec.projectCode,
+      ),
+      ...(this.cloudConnectorService !== undefined
+        ? {
+          disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(pinnedSpec.manifest.target.id),
+          revisionApprovedAtConnectorSeq: this.cloudConnectorService.getRevisionApprovedAtConnectorSeq(pinnedSpec.revisionId),
+        }
+        : {}),
+    })
+
+    const rawDraftPath = join(input.projectDraftsDir, assignment.assignmentId.replaceAll(/[^a-zA-Z0-9._-]/g, '_'))
+    await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
+    const draftPath = await realpath(rawDraftPath)
+    const reservedSessionId = deterministicPublishedSessionId(pinnedSpec.revisionId, assignment.taskId)
+    const assignmentRequestId = deterministicPublishedRequestUuid('project-assignment', assignment.key)
+    const pinnedAssetDigests = new Set<string>(assignment.pinnedAssetDigests.map(d => d.toLowerCase()))
+    const syntheticIdentity: IngressDeliveryIdentity = {
+      provider: 'feishu',
+      appId: `project-hub:${assignment.tenantId}`,
+      tenantId: assignment.tenantId,
+      chatId: `project:${assignment.projectCode}:${assignment.ownerDeviceId}`,
+      chatType: 'p2p',
+      senderId: assignment.ownerMemberId,
+      eventId: assignment.taskId,
+    }
+    const leadExec: PinnedSessionExecution = {
+      deliveryKey,
+      taskId: assignment.taskId,
+      employeeId: pinnedSpec.manifest.target.id,
+      actorId: assignment.ownerPersonKey ?? `member:${assignment.ownerMemberId}`,
+      ownerMemberId: assignment.ownerMemberId,
+      ownerDeviceId: assignment.ownerDeviceId,
+      assignmentId: assignment.assignmentId,
+      executionOrigin: 'project_assignment',
+      pinnedAssetDigests,
+      pinnedAuthorizationSeq: assignment.pinnedAuthorizationSeq,
+      pinnedMembershipAuthSeq: assignment.pinnedMembershipAuthSeq,
+      revisionId: pinnedSpec.revisionId,
+      generation: pinnedSpec.generation,
+      projectCode: pinnedSpec.projectCode,
+      role: isTeam ? 'team-lead' : 'private',
+      seatId: pinnedSpec.leadSeat.seatId,
+      modelRoute: {
+        provider: pinnedSpec.leadSeat.modelRoute.provider,
+        model: pinnedSpec.leadSeat.modelRoute.model,
+        ...(pinnedSpec.leadSeat.modelRoute.reasoningEffort !== undefined
+          ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
+          : {}),
+      },
+      allowedTools: effectiveResolution.effectiveTools,
+      snapshotVersion: pinnedSpec.snapshotVersion,
+      snapshotPath: pinnedSpec.snapshotPath,
+      draftPath,
+      readableSnapshotFiles,
+      audience: 'private',
+      audienceScope: pinnedSpec.audienceScope,
+      recipientPolicy: 'dm_only',
+      dmMode: pinnedSpec.dmMode,
+      boundGroupChatId: null,
+      boundRouteId: null,
+      destination: null,
+      identity: syntheticIdentity,
+      approvers: pinnedSpec.approvers,
+      readers: pinnedSpec.readers,
+      ...(device.feishuPerson !== null ? { person: device.feishuPerson } : {}),
+    }
+
+    const allowedModelCredRefs = [...new Set(
+      pinnedSpec.manifest.seats.map(seat => seat.modelCredentialRef).filter(ref => ref.length > 0),
+    )]
+    const credScope = createCredentialTaskScope({
+      taskId: assignment.taskId,
+      mode: 'cloud_project',
+      allowedRefs: allowedModelCredRefs,
+      explicitLocalConfirmedRefs: allowedModelCredRefs,
+    })
+    this.credentialScopes.set(deliveryKey, credScope)
+    const spawnedSeatIds = new Set<string>()
+    this.projectAssignmentSeatSessions.set(deliveryKey, spawnedSeatIds)
+
+    let activeAgent: Agent | undefined
+    const onAbort = () => {
+      credScope.transitionToCollaboration('Project assignment aborted or revoked')
+      if (activeAgent !== undefined) {
+        activeAgent.cancel({ kind: 'user' })
+        const hooks = this.teamHooks ?? this.standaloneTeamHooks
+        hooks?.cancelSeats?.(activeAgent.session.id)
+      }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      return await credScope.run(async () => {
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskAdmitted({
+            taskId: assignment.taskId,
+            deliveryKey,
+            tenantId: assignment.tenantId,
+            projectCode: assignment.projectCode,
+            employeeId: pinnedSpec.manifest.target.id,
+            revisionId: pinnedSpec.revisionId,
+            generation: pinnedSpec.generation,
+            snapshotVersion: pinnedSpec.snapshotVersion,
+            title: assignment.prompt.slice(0, 120),
+            ownerPersonKey: leadExec.actorId,
+            ownerMemberId: assignment.ownerMemberId,
+            originAudience: 'private',
+            boundGroupChatId: null,
+            recipientPolicy: 'dm_only',
+            deliveryChannel: 'feishu',
+          })
+        }
+
+        // Pin BEFORE creating Agent so agent/created, limitAssistantTools, and tools/pre-execute enforce pinned tools.
+        this.pinnedSessions.set(reservedSessionId, leadExec)
+        const agent = await this.agentProvider.getOrCreateAgent(
+          `cloud-project-assignment:${assignment.tenantId}:${assignment.projectCode}:${assignment.assignmentId}`,
+          operatorId,
+          signal,
+          reservedSessionId,
+          draftPath,
+          leadExec.modelRoute,
+        )
+        activeAgent = agent
+        this.pinnedSessions.set(agent.session.id, leadExec)
+        signal.throwIfAborted()
+
+        if (isTeam) {
+          const teamTarget = pinnedSpec.manifest.dispatchTarget
+          if (teamTarget.kind !== 'standing_team' || !isSupportedStandingTeamId(teamTarget.teamId)) {
+            throw new TaskAdmissionError(
+              'grant-mismatch',
+              `Unsupported standing team '${teamTarget.kind === 'standing_team' ? teamTarget.teamId : 'unknown'}'`,
+            )
+          }
+          const hooks = this.teamHooks ?? this.standaloneTeamHooks
+          if (!hooks) {
+            throw new TaskAdmissionError(
+              'insufficient-identity',
+              'Standing team provisioner is not available on this Linux runtime',
+            )
+          }
+          const publishedSeats = [...pinnedSpec.seatMap.values()].map(seat => ({
+            name: seat.seatId,
+            provider: seat.modelRoute.provider,
+            model: seat.modelRoute.model,
+            ...(seat.prompt.trim() !== '' ? { prompt: seat.prompt } : {}),
+          }))
+          await hooks.spawnSeats(
+            agent.session.id,
+            publishedSeats,
+            (spawned) => {
+              spawnedSeatIds.add(spawned.sessionId)
+              this.registerPinnedSeatSession(agent.session.id, spawned.name, spawned.sessionId)
+              return Promise.resolve()
+            },
+            teamTarget.teamId,
+          )
+          await hooks.waitForRosterReady?.(agent.session.id, signal)
+        }
+
+        // Check durable session log BEFORE followup so retries/crash recovery NEVER execute a duplicate turn!
+        const existingLog = await this.agentProvider.readSessionLog(agent.session.id)
+        const alreadyLogged = promptIsLogged(existingLog, assignmentRequestId)
+        if (!alreadyLogged) {
+          const syntheticRequest: SubmitDeliveryRequest = {
+            id: assignmentRequestId,
+            type: 'submit_delivery',
+            deliveryKey,
+            requestId: assignmentRequestId,
+            operatorId,
+            sessionId: agent.session.id,
+            prompt: [
+              `project-assignment-id:${assignment.assignmentId}`,
+              ...(assignment.planItemId !== null ? [`plan-item-id:${assignment.planItemId}`] : []),
+              `pinned-asset-digests:${assignment.pinnedAssetDigests.join(',') || 'none'}`,
+              assignment.prompt,
+            ].join('\n'),
+            deploymentGeneration: pinnedSpec.generation,
+          }
+          const promptText = await buildPublishedPrompt(
+            pinnedSpec,
+            syntheticRequest,
+            draftPath,
+            'private',
+            readableSnapshotFiles,
+            [],
+            effectiveResolution.effectiveTools,
+            effectiveResolution.effectiveWebCapabilities,
+            false,
+          )
+          // Re-verify live authorization immediately before admitting & dispatching to the model!
+          const preDispatchAuth = this.verifyLivePinnedTaskAccess(leadExec)
+          if (!preDispatchAuth.allowed) {
+            throw new TaskAdmissionError('revoked', preDispatchAuth.reason)
+          }
+          signal.throwIfAborted()
+          const receipt = await this.receiptStorage.recordAdmitting({
+            deliveryKey,
+            sessionId: agent.session.id,
+            requestId: assignmentRequestId,
+            operatorId,
+          })
+          this.activeAgents.set(deliveryKey, agent)
+          agent.followup(createUserMessage({
+            content: [{ type: 'text', text: promptText }],
+            source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+          }))
+          const admitted = this.receiptStorage.markAdmitted(deliveryKey)
+          const completion = this.finishDelivery(deliveryKey, agent, admitted)
+          this.completions.set(deliveryKey, completion)
+          await admitted
+          await completion
+        } else {
+          // Prompt was already durably logged before a crash or concurrent retry: await settlement if running.
+          const existingCompletion = this.completions.get(deliveryKey)
+          if (existingCompletion !== undefined) {
+            await existingCompletion
+          } else {
+            await agent.whenIdle()
+            await this.persistSettlement(deliveryKey, agent)
+          }
+        }
+
+        // Re-verify live authorization BEFORE accepting and returning results!
+        signal.throwIfAborted()
+        const postAuth = this.verifyLivePinnedTaskAccess(leadExec)
+        if (!postAuth.allowed) {
+          throw new TaskAdmissionError('revoked', postAuth.reason)
+        }
+        const finalReceipt = this.receiptStorage.getReceipt(deliveryKey)
+        if (!finalReceipt || finalReceipt.status !== 'completed') {
+          throw new Error(finalReceipt?.error ?? 'Project assignment execution did not complete')
+        }
+        const executedTools = await this.collectExecutedToolsForSessions([agent.session.id, ...spawnedSeatIds])
+        return {
+          resultSummary: finalReceipt.resultText ?? '',
+          sessionId: agent.session.id,
+          executedTools,
+          spawnedSeatSessionIds: [...spawnedSeatIds],
+        }
+      })
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      this.credentialScopes.delete(deliveryKey)
+      this.projectAssignmentSeatSessions.delete(deliveryKey)
+    }
+  }
+
+  /**
+   * Reconcile the durable receipt and Session log for a project assignment after process restart
+   * so startup crash recovery never replays an already-logged turn and recovers completed results cleanly.
+   *
+   * @param assignment - Persisted project assignment record in non-terminal state.
+   * @returns Durable execution state (`not_started`, `completed`, `failed`, or `interrupted`).
+   */
+  async reconcileProjectAssignmentExecution(assignment: CloudProjectAssignmentRecord): Promise<
+    | { readonly kind: 'not_started' }
+    | { readonly kind: 'completed'; readonly resultSummary: string; readonly sessionId: string; readonly executedTools: readonly string[] }
+    | { readonly kind: 'failed'; readonly error: string; readonly sessionId: string }
+    | { readonly kind: 'interrupted'; readonly sessionId: string }
+  > {
+    const deliveryKey = TenantRuntimeService.projectAssignmentDeliveryKey(
+      assignment.tenantId,
+      assignment.projectCode,
+      assignment.assignmentId,
+    )
+    const receipt = this.receiptStorage.getReceipt(deliveryKey)
+    const expectedSessionId = receipt?.sessionId
+      ?? deterministicPublishedSessionId(assignment.pinnedRevisionId, assignment.taskId)
+    const log = await this.agentProvider.readSessionLog(SessionId(expectedSessionId))
+    if (receipt === undefined) {
+      const requestId = deterministicPublishedRequestUuid('project-assignment', assignment.key)
+      if (promptIsLogged(log, requestId)) {
+        return { kind: 'interrupted', sessionId: expectedSessionId }
+      }
+      return { kind: 'not_started' }
+    }
+    if (receipt.status === 'completed') {
+      const executedTools = await this.collectExecutedToolsForSessions([receipt.sessionId])
+      return {
+        kind: 'completed',
+        resultSummary: receipt.resultText ?? '',
+        sessionId: receipt.sessionId,
+        executedTools,
+      }
+    }
+    if (receipt.status === 'failed' || receipt.status === 'cancelled') {
+      return {
+        kind: 'failed',
+        error: receipt.error ?? (receipt.status === 'cancelled' ? 'Cancelled' : 'Execution failed'),
+        sessionId: receipt.sessionId,
+      }
+    }
+    if (log !== undefined) {
+      const reconciled = reconcileDelivery(receipt, log)
+      if (reconciled.state === 'completed') {
+        await this.receiptStorage.markCompleted(deliveryKey, reconciled.resultText ?? undefined)
+        const executedTools = await this.collectExecutedToolsForSessions([receipt.sessionId])
+        return {
+          kind: 'completed',
+          resultSummary: reconciled.resultText ?? '',
+          sessionId: receipt.sessionId,
+          executedTools,
+        }
+      }
+      if (reconciled.state === 'failed' || reconciled.state === 'cancelled') {
+        const errText = reconciled.state === 'failed' ? (reconciled.error ?? 'Execution failed') : 'Execution cancelled'
+        if (reconciled.state === 'failed') await this.receiptStorage.markFailed(deliveryKey, errText)
+        else await this.receiptStorage.markCancelled(deliveryKey)
+        return { kind: 'failed', error: errText, sessionId: receipt.sessionId }
+      }
+      if (promptIsLogged(log, receipt.requestId)) {
+        return { kind: 'interrupted', sessionId: receipt.sessionId }
+      }
+    }
+    return { kind: 'not_started' }
+  }
+
+  /**
+   * Immediately cancel a running project assignment's live Lead Agent, spawned child seats,
+   * and credential task scope.
+   *
+   * @param assignment - Assignment being cancelled, revoked, or withdrawn.
+   */
+  cancelProjectAssignmentExecution(assignment: Pick<CloudProjectAssignmentRecord, 'tenantId' | 'projectCode' | 'assignmentId'>): void {
+    const deliveryKey = TenantRuntimeService.projectAssignmentDeliveryKey(
+      assignment.tenantId,
+      assignment.projectCode,
+      assignment.assignmentId,
+    )
+    const scope = this.credentialScopes.get(deliveryKey)
+    if (scope !== undefined) {
+      scope.transitionToCollaboration('Project assignment cancelled or revoked')
+    }
+    const agent = this.activeAgents.get(deliveryKey)
+    if (agent !== undefined) {
+      agent.cancel({ kind: 'user' })
+      const hooks = this.teamHooks ?? this.standaloneTeamHooks
+      hooks?.cancelSeats?.(agent.session.id)
+    }
+  }
+
+  private async collectExecutedToolsForSessions(sessionIds: readonly string[]): Promise<readonly string[]> {
+    const seen = new Set<string>()
+    for (const sid of sessionIds) {
+      const log = await this.agentProvider.readSessionLog(SessionId(sid)).catch(() => undefined)
+      if (!log) continue
+      for (const event of log.events) {
+        if (event.type === 'tool/call') {
+          seen.add(event.data.name)
+        }
+      }
+    }
+    return [...seen]
   }
 
   /**
@@ -2142,6 +2665,44 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (this.cloudDeploymentStore === undefined) {
       return { allowed: false, reason: 'Cloud deployment store is not configured' }
     }
+    if (pinned.executionOrigin === 'project_assignment') {
+      if (!pinned.ownerMemberId || !pinned.ownerDeviceId) {
+        return { allowed: false, reason: 'Project assignment is missing authenticated owner member or device identity' }
+      }
+      const pin = this.cloudDeploymentStore.getPinnedDelivery(pinned.deliveryKey)
+      const decision = this.cloudDeploymentStore.getAuthorizationResolver().authorizeAccess({
+        point: 'tool_execute',
+        caller: {
+          kind: 'device',
+          tenantId: this.config.tenantId,
+          memberId: pinned.ownerMemberId,
+          deviceId: pinned.ownerDeviceId,
+          verifiedPerson: pinned.person ?? null,
+        },
+        projectCode: pinned.projectCode,
+        revisionId: pinned.revisionId,
+        deliveryKey: pinned.deliveryKey,
+        audience: 'private',
+        requireProjectMembership: true,
+        requirePrivateOwner: true,
+        serverOwnedTask: {
+          taskId: pinned.taskId,
+          deliveryKey: pinned.deliveryKey,
+          tenantId: this.config.tenantId,
+          projectCode: pinned.projectCode,
+          revisionId: pinned.revisionId,
+          ownerMemberId: pinned.ownerMemberId,
+          ownerPersonKey: pinned.actorId,
+          pinnedAuthorizationSeq: pinned.pinnedAuthorizationSeq,
+          pinnedMembershipAuthSeq: pinned.pinnedMembershipAuthSeq,
+          capabilityRevoked: pin?.projectCapabilityRevoked === true || pin?.webCapabilityRevoked === true,
+        },
+      })
+      if (!decision.allowed) {
+        return { allowed: false, reason: decision.reason }
+      }
+      return { allowed: true }
+    }
     if (pinned.identity.provider === 'dingtalk' && this.cloudDingTalkStore?.getRouteConfig() !== null && this.cloudDingTalkStore !== undefined) {
       const rev = this.cloudDeploymentStore.getRevision(pinned.revisionId)
       if (!rev || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
@@ -2461,7 +3022,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const leadExec = this.resolvePinnedSession(leadSessionId)
     if (leadExec === undefined || this.cloudDeploymentStore === undefined) return
     const pin = this.cloudDeploymentStore.getPinnedDelivery(leadExec.deliveryKey)
-    const spec = pin !== undefined ? this.cloudDeploymentStore.resolvePinnedExecution(pin) : undefined
+    const spec = pin !== undefined
+      ? this.cloudDeploymentStore.resolvePinnedExecution(pin, {
+        audience: leadExec.audience,
+        ...(this.lastProjectReadiness !== undefined ? { projectReadiness: this.lastProjectReadiness } : {}),
+      })
+      : undefined
     if (spec === undefined) return
     const seat = spec.seatMap.get(seatId)
     const seatTools = spec.seatAllowedTools.get(seatId)
@@ -2495,7 +3061,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const leadExec = this.resolvePinnedSession(parentSessionId)
       if (leadExec !== undefined && leadExec.role === 'team-lead' && this.cloudDeploymentStore !== undefined) {
         const pin = this.cloudDeploymentStore.getPinnedDelivery(leadExec.deliveryKey)
-        const spec = pin !== undefined ? this.cloudDeploymentStore.resolvePinnedExecution(pin) : undefined
+        const spec = pin !== undefined
+          ? this.cloudDeploymentStore.resolvePinnedExecution(pin, {
+            audience: leadExec.audience,
+            ...(this.lastProjectReadiness !== undefined ? { projectReadiness: this.lastProjectReadiness } : {}),
+          })
+          : undefined
         const spawningSeat = this.spawningSeatByLead.get(parentSessionId)
         if (spec !== undefined && spawningSeat !== undefined) {
           const seat = spec.seatMap.get(spawningSeat)
@@ -2527,6 +3098,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (this.cloudDeploymentStore === undefined) return undefined
     const receipt = this.receiptStorage.listReceipts().find(item => item.sessionId === sessionId)
     if (receipt === undefined) return undefined
+    if (receipt.deliveryKey.startsWith('project-assignment:')) return undefined
     const pin = this.cloudDeploymentStore.getPinnedDelivery(receipt.deliveryKey)
     if (pin === undefined) return undefined
     const spec = this.cloudDeploymentStore.resolvePinnedExecution(pin)
@@ -5758,6 +6330,44 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
       if (pin !== undefined) {
+        if (deliveryKey.startsWith('project-assignment:')) {
+          if (pinnedSession !== undefined) {
+            const projAuth = this.verifyLivePinnedTaskAccess(pinnedSession)
+            if (!projAuth.allowed) {
+              return {
+                state: 'failed',
+                requestId: reconciliation.requestId,
+                sessionId: reconciliation.sessionId,
+                error: projAuth.reason,
+              }
+            }
+          } else {
+            const rev = this.cloudDeploymentStore.getRevision(pin.revisionId)
+            const targetId = rev?.manifest?.target.id
+            const member = pin.ownerMemberId ? this.cloudDeploymentStore.getOrgMember(pin.ownerMemberId) : undefined
+            const devices = pin.ownerMemberId ? this.cloudDeploymentStore.listOrgDevicesForMember(pin.ownerMemberId) : []
+            const hasActiveDevice = devices.some(d => d.status === 'active' && d.revokedAt === null)
+            const targetWithdrawn = targetId !== undefined
+              && this.cloudDeploymentStore.getProjectTarget(pin.projectCode, targetId)?.status === 'withdrawn'
+            if (
+              !rev
+              || (rev.revokedAt !== undefined && rev.revokedAt !== null)
+              || targetWithdrawn
+              || !member
+              || member.status !== 'active'
+              || !member.authorizedProjects.includes(pin.projectCode)
+              || !hasActiveDevice
+            ) {
+              return {
+                state: 'failed',
+                requestId: reconciliation.requestId,
+                sessionId: reconciliation.sessionId,
+                error: 'Project assignment authorization was revoked or target was withdrawn before result delivery',
+              }
+            }
+          }
+          return reconciliation
+        }
         const spec = this.cloudDeploymentStore.resolvePinnedExecution(pin)
         if (spec !== undefined) {
           const identity = parseIngressDeliveryKey(deliveryKey)
@@ -5849,6 +6459,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   async settleDurableReceipts(): Promise<void> {
     for (const receipt of this.receiptStorage.listReceipts()) {
       if (receipt.status !== 'admitted' && receipt.status !== 'admitting') continue
+      if (receipt.deliveryKey.startsWith('project-assignment:')) continue
       if (this.activeAgents.has(receipt.deliveryKey) || this.activeFlows.has(receipt.deliveryKey)) continue
       await this.handleGetDelivery({ id: 'settle', type: 'get_delivery', deliveryKey: receipt.deliveryKey })
     }
