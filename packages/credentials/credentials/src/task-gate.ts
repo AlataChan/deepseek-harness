@@ -64,6 +64,10 @@ export interface CredentialAccessScopeInput {
   readonly explicitLocalConfirmedRefs?: ReadonlySet<string> | readonly string[] | undefined
   /** Record keys explicitly confirmed by the local user for this non-single-user task. */
   readonly explicitLocalConfirmedKeys?: ReadonlySet<string> | readonly string[] | undefined
+  /** Optional persisted epoch when restoring a durable task scope across restart (defaults to `1`, or `2` when restored transitioned). */
+  readonly initialEpoch?: number | undefined
+  /** Optional persisted collaboration-transition state when restoring a durable task scope across restart. */
+  readonly initialTransitionedToCollaboration?: boolean | undefined
 }
 
 /** Hook evaluated before a credential provider resolves, reads, or modifies a secret. */
@@ -145,11 +149,15 @@ function toStringSet(values: ReadonlySet<string> | readonly string[] | undefined
  * @returns Live task credential scope handle.
  */
 export function createCredentialTaskScope(input: CredentialAccessScopeInput): LiveCredentialTaskScope {
+  const initialTransitioned = input.initialTransitionedToCollaboration === true
+  const initialEpoch = input.initialEpoch !== undefined && Number.isInteger(input.initialEpoch) && input.initialEpoch >= 1
+    ? input.initialEpoch
+    : (initialTransitioned ? 2 : 1)
   const state: InternalTaskScopeState = {
     taskId: input.taskId,
-    mode: input.mode,
-    transitionedToCollaboration: false,
-    epoch: 1,
+    mode: initialTransitioned && input.mode === 'local_single_user' ? 'collaborative' : input.mode,
+    transitionedToCollaboration: initialTransitioned,
+    epoch: initialEpoch,
     allowedRefs: toStringSet(input.allowedRefs),
     allowedKeys: toStringSet(input.allowedKeys),
     explicitLocalConfirmedRefs: toStringSet(input.explicitLocalConfirmedRefs),

@@ -178,4 +178,42 @@ describe('task-scoped pre-resolution credential gate', () => {
     dispose()
     expect((await creds.resolve(credentialRef('API_KEY')))?.value).toBe('abc')
   })
+
+  it('restores persisted collaboration transition state and epoch while keeping explicitly confirmed shared refs usable', async () => {
+    const ctx = new Context()
+    const creds = new MemoryCredentials(ctx, {
+      PERSONAL_TOKEN: 'secret-personal',
+      SHARED_CONFIRMED_REF: 'secret-shared-ok',
+    })
+
+    const restoredExplicit = createCredentialTaskScope({
+      taskId: 'task-restored-1',
+      mode: 'collaborative',
+      initialEpoch: 3,
+      initialTransitionedToCollaboration: true,
+      allowedRefs: ['SHARED_CONFIRMED_REF'],
+      explicitLocalConfirmedRefs: ['SHARED_CONFIRMED_REF'],
+    })
+    expect(restoredExplicit.mode).toBe('collaborative')
+    expect(restoredExplicit.transitionedToCollaboration).toBe(true)
+    expect(restoredExplicit.epoch).toBe(3)
+    expect(restoredExplicit.isPersonalResultAdmissible(3)).toBe(false)
+    expect(restoredExplicit.transitionToCollaboration()).toBe(3)
+
+    await restoredExplicit.run(async () => {
+      expect((await creds.resolve(credentialRef('SHARED_CONFIRMED_REF')))?.value).toBe('secret-shared-ok')
+      await expect(creds.resolve(credentialRef('PERSONAL_TOKEN'))).rejects.toMatchObject({
+        code: 'COLLABORATION_TRANSITION_CANCELLED',
+      })
+    })
+
+    const restoredDefaultEpoch = createCredentialTaskScope({
+      taskId: 'task-restored-2',
+      mode: 'local_single_user',
+      initialTransitionedToCollaboration: true,
+    })
+    expect(restoredDefaultEpoch.mode).toBe('collaborative')
+    expect(restoredDefaultEpoch.transitionedToCollaboration).toBe(true)
+    expect(restoredDefaultEpoch.epoch).toBe(2)
+  })
 })

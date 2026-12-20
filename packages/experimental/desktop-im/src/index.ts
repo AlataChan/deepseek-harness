@@ -1185,7 +1185,14 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async importCloudArtifact(input: CloudArtifactImportInput): Promise<CloudArtifactImportResult> {
     await this.ensureReady()
-    return this.cloudPublishStore.importCloudArtifact(input)
+    const imported = await this.cloudPublishStore.importCloudArtifact(input)
+    this.ctx.get('projectWorkspaces')?.recordDownloadedCloudAsset(imported.importedPath, {
+      projectCode: imported.projectCode,
+      relativePath: imported.fileName,
+      downloadedDigest: imported.sha256,
+      sourceAudienceScope: 'project_members',
+    })
+    return imported
   }
 
   /**

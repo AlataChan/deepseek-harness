@@ -8,16 +8,17 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { credentialRef, parseCredentialKey } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, parseCredentialKey, type CredentialAccessMode } from '@deepseek-ai/dsh-credentials'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import {
   ProjectActivityId,
   ProjectPlanCardId,
   ProjectWorkspaceError,
+  type CloudAudienceScope,
   type CreateProjectPlanCardRequest,
   type DeleteProjectPlanCardRequest,
   type MoveProjectPlanCardRequest,
@@ -36,10 +37,38 @@ import {
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 
 /** Monotonic schema version stored in SQLite `PRAGMA user_version`. */
-export const PROJECT_WORKSPACE_SCHEMA_VERSION = 1
+export const PROJECT_WORKSPACE_SCHEMA_VERSION = 2
+
+/** Monotonic schema version for the sibling cloud continuation disclosure SQLite database. */
+export const CLOUD_DISCLOSURE_SCHEMA_VERSION = 1
 
 const VALID_STATUSES: readonly ProjectPlanStatus[] = ['todo', 'in_progress', 'review', 'done']
 const VALID_PRIORITIES: readonly ProjectPlanPriority[] = ['low', 'medium', 'high']
+const VALID_CREDENTIAL_MODES: readonly CredentialAccessMode[] = ['local_single_user', 'collaborative', 'cloud_project']
+const VALID_AUDIENCE_SCOPES: readonly CloudAudienceScope[] = ['narrow', 'project_members', 'organization_wide']
+
+/** Durable credential restriction and personal-taint record persisted per root session in SQLite. */
+export interface PersistedSessionCredentialScope {
+  readonly sessionId: SessionId
+  readonly workspaceId: WorkspaceId
+  readonly mode: CredentialAccessMode
+  readonly epoch: number
+  readonly transitionedToCollaboration: boolean
+  readonly personalCredentialTainted: boolean
+  readonly approvedCredentialRefs: readonly ProjectCredentialBinding[]
+  readonly transitionReason: string | null
+  readonly updatedAt: number
+}
+
+/** Durable record of a downloaded cloud vault or continuation artifact digest surviving restarts. */
+export interface PersistedDownloadedCloudAsset {
+  readonly canonicalPath: string
+  readonly projectCode: string
+  readonly relativePath: string
+  readonly downloadedDigest: string
+  readonly sourceAudienceScope: CloudAudienceScope
+  readonly downloadedAt: number
+}
 
 /** Live workspace metadata resolved through `ctx.workspaceRegistry`. */
 export interface ResolvedWorkspaceMeta {
@@ -186,6 +215,7 @@ function parseExportedCardBaselineMap(raw: string): Record<string, ExportedCardB
  */
 export class ProjectWorkspaceSqliteStore {
   private readonly databases = new Map<string, DatabaseSync>()
+  private disclosureDb: DatabaseSync | undefined
   private clock: () => number
 
   /**
@@ -208,17 +238,40 @@ export class ProjectWorkspaceSqliteStore {
     return join(this.projectsRoot, safeDatabaseFilename(workspaceId))
   }
 
+  /**
+   * Return whether a workspace already has an open or on-disk SQLite database.
+   * @param workspaceId - Registered workspace identity.
+   * @returns True when the workspace database exists.
+   */
+  hasWorkspaceDatabase(workspaceId: WorkspaceId): boolean {
+    const key = String(workspaceId)
+    return this.databases.has(key) || existsSync(this.databasePathFor(workspaceId))
+  }
+
+  /**
+   * Return the absolute SQLite path storing durable downloaded cloud-asset disclosure history.
+   * @returns Absolute `.sqlite` path inside `projectsRoot/_meta`.
+   */
+  disclosureDatabasePath(): string {
+    return join(this.projectsRoot, '_meta', 'cloud-disclosure.sqlite')
+  }
+
   /** Close every open SQLite database cleanly. */
   close(): void {
     for (const db of this.databases.values()) {
       db.close()
     }
     this.databases.clear()
+    if (this.disclosureDb !== undefined) {
+      this.disclosureDb.close()
+      this.disclosureDb = undefined
+    }
   }
 
   /**
-   * Ensure the workspace's SQLite database exists, has a compatible monotonic
-   * `SCHEMA_VERSION`, and contains an initialized `project_bundle` row.
+   * Ensure the workspace's SQLite database exists, runs any monotonic in-place
+   * upgrade up to `PROJECT_WORKSPACE_SCHEMA_VERSION`, fails closed on future
+   * schema versions, and contains an initialized `project_bundle` row.
    */
   private openDb(meta: ResolvedWorkspaceMeta): DatabaseSync {
     const key = String(meta.workspaceId)
@@ -234,80 +287,121 @@ export class ProjectWorkspaceSqliteStore {
       db.exec('PRAGMA busy_timeout = 5000')
       const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number }
       const onDisk = versionRow.user_version
-      if (onDisk !== 0 && onDisk !== PROJECT_WORKSPACE_SCHEMA_VERSION) {
+      if (onDisk < 0 || onDisk > PROJECT_WORKSPACE_SCHEMA_VERSION) {
         throw new ProjectWorkspaceError(
           'SCHEMA_INCOMPATIBLE',
-          `project workspace database "${dbPath}" has schema version ${onDisk}; expected ${PROJECT_WORKSPACE_SCHEMA_VERSION}`,
+          `project workspace database "${dbPath}" has schema version ${onDisk}; expected <= ${PROJECT_WORKSPACE_SCHEMA_VERSION}`,
         )
       }
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS meta (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS project_bundle (
-          workspace_id TEXT PRIMARY KEY,
-          revision INTEGER NOT NULL,
-          board_revision INTEGER NOT NULL,
-          instructions TEXT NOT NULL,
-          knowledge_library_ids_json TEXT NOT NULL,
-          standing_team_id TEXT,
-          skill_names_json TEXT NOT NULL,
-          credential_refs_json TEXT NOT NULL,
-          plan_export_enabled INTEGER NOT NULL,
-          plan_export_digest TEXT,
-          plan_export_revision INTEGER NOT NULL,
-          plan_export_cards_json TEXT NOT NULL DEFAULT '{}',
-          updated_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS plan_cards (
-          card_id TEXT PRIMARY KEY,
-          workspace_id TEXT NOT NULL,
-          revision INTEGER NOT NULL,
-          title TEXT NOT NULL,
-          description TEXT NOT NULL,
-          status TEXT NOT NULL,
-          priority TEXT NOT NULL,
-          position INTEGER NOT NULL,
-          assignee_kind TEXT NOT NULL,
-          assignee_id TEXT,
-          assignee_label TEXT,
-          linked_session_id TEXT,
-          is_private INTEGER NOT NULL,
-          created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS project_activity (
-          activity_id TEXT PRIMARY KEY,
-          workspace_id TEXT NOT NULL,
-          kind TEXT NOT NULL,
-          summary TEXT NOT NULL,
-          actor TEXT NOT NULL,
-          entity_id TEXT,
-          is_private INTEGER NOT NULL,
-          created_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS project_sessions (
-          session_id TEXT PRIMARY KEY,
-          workspace_id TEXT NOT NULL,
-          title TEXT NOT NULL,
-          is_private INTEGER NOT NULL,
-          bundle_revision INTEGER NOT NULL,
-          created_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS confirmed_credentials (
-          workspace_id TEXT NOT NULL,
-          kind TEXT NOT NULL,
-          identifier TEXT NOT NULL,
-          label TEXT,
-          confirmed_at INTEGER NOT NULL,
-          PRIMARY KEY (workspace_id, kind, identifier)
-        );
-      `)
-      if (onDisk === 0) {
-        db.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION}`)
-      }
       const now = this.clock()
+      const ensureV2Tables = (): void => {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS session_credential_scopes (
+            session_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            transitioned_to_collaboration INTEGER NOT NULL,
+            personal_credential_tainted INTEGER NOT NULL,
+            approved_credential_refs_json TEXT NOT NULL DEFAULT '[]',
+            transition_reason TEXT,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS session_delegated_children (
+            child_session_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            root_session_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS workspace_disclosure_state (
+            workspace_id TEXT PRIMARY KEY,
+            personal_credential_tainted INTEGER NOT NULL DEFAULT 0,
+            tainted_at INTEGER,
+            updated_at INTEGER NOT NULL
+          );
+        `)
+      }
+      if (onDisk === 0) {
+        this.runTransaction(db, () => {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_bundle (
+              workspace_id TEXT PRIMARY KEY,
+              revision INTEGER NOT NULL,
+              board_revision INTEGER NOT NULL,
+              instructions TEXT NOT NULL,
+              knowledge_library_ids_json TEXT NOT NULL,
+              standing_team_id TEXT,
+              skill_names_json TEXT NOT NULL,
+              credential_refs_json TEXT NOT NULL,
+              plan_export_enabled INTEGER NOT NULL,
+              plan_export_digest TEXT,
+              plan_export_revision INTEGER NOT NULL,
+              plan_export_cards_json TEXT NOT NULL DEFAULT '{}',
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS plan_cards (
+              card_id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL,
+              revision INTEGER NOT NULL,
+              title TEXT NOT NULL,
+              description TEXT NOT NULL,
+              status TEXT NOT NULL,
+              priority TEXT NOT NULL,
+              position INTEGER NOT NULL,
+              assignee_kind TEXT NOT NULL,
+              assignee_id TEXT,
+              assignee_label TEXT,
+              linked_session_id TEXT,
+              is_private INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_activity (
+              activity_id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              summary TEXT NOT NULL,
+              actor TEXT NOT NULL,
+              entity_id TEXT,
+              is_private INTEGER NOT NULL,
+              created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_sessions (
+              session_id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL,
+              title TEXT NOT NULL,
+              is_private INTEGER NOT NULL,
+              bundle_revision INTEGER NOT NULL,
+              created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS confirmed_credentials (
+              workspace_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              identifier TEXT NOT NULL,
+              label TEXT,
+              confirmed_at INTEGER NOT NULL,
+              PRIMARY KEY (workspace_id, kind, identifier)
+            );
+          `)
+          ensureV2Tables()
+          db.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION}`)
+          db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
+            String(PROJECT_WORKSPACE_SCHEMA_VERSION),
+          )
+        })
+      } else if (onDisk === 1) {
+        this.runTransaction(db, () => {
+          ensureV2Tables()
+          db.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION}`)
+          db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
+            String(PROJECT_WORKSPACE_SCHEMA_VERSION),
+          )
+        })
+      }
       db.prepare(`
         INSERT OR IGNORE INTO project_bundle (
           workspace_id, revision, board_revision, instructions,
@@ -316,10 +410,47 @@ export class ProjectWorkspaceSqliteStore {
           plan_export_revision, plan_export_cards_json, updated_at
         ) VALUES (?, 0, 0, '', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', ?)
       `).run(key, now)
-      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
-        String(PROJECT_WORKSPACE_SCHEMA_VERSION),
-      )
       this.databases.set(key, db)
+      return db
+    } catch (error) {
+      db.close()
+      throw error
+    }
+  }
+
+  private openDisclosureDb(): DatabaseSync {
+    if (this.disclosureDb !== undefined) return this.disclosureDb
+    const metaDir = join(this.projectsRoot, '_meta')
+    mkdirSync(metaDir, { recursive: true, mode: 0o700 })
+    const dbPath = this.disclosureDatabasePath()
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('PRAGMA journal_mode = WAL')
+      db.exec('PRAGMA busy_timeout = 5000')
+      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number }
+      const onDisk = versionRow.user_version
+      if (onDisk < 0 || onDisk > CLOUD_DISCLOSURE_SCHEMA_VERSION) {
+        throw new ProjectWorkspaceError(
+          'SCHEMA_INCOMPATIBLE',
+          `cloud disclosure database "${dbPath}" has schema version ${onDisk}; expected <= ${CLOUD_DISCLOSURE_SCHEMA_VERSION}`,
+        )
+      }
+      if (onDisk === 0) {
+        this.runTransaction(db, () => {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS downloaded_cloud_assets (
+              canonical_path TEXT PRIMARY KEY,
+              project_code TEXT NOT NULL,
+              relative_path TEXT NOT NULL,
+              downloaded_digest TEXT NOT NULL,
+              source_audience_scope TEXT NOT NULL,
+              downloaded_at INTEGER NOT NULL
+            );
+          `)
+          db.exec(`PRAGMA user_version = ${CLOUD_DISCLOSURE_SCHEMA_VERSION}`)
+        })
+      }
+      this.disclosureDb = db
       return db
     } catch (error) {
       db.close()
@@ -1184,6 +1315,351 @@ export class ProjectWorkspaceSqliteStore {
       isPrivate: Number(row.is_private) === 1,
       createdAt: Number(row.created_at),
     }))
+  }
+
+  /**
+   * Durably persist a root session's credential restriction state, monotonic epoch,
+   * personal-credential taint, non-secret approved credential references, and any
+   * delegated child session links inside one SQLite transaction.
+   * Never downgrades a transitioned session back to `local_single_user`, decreases
+   * `epoch`, clears `personal_credential_tainted`, or modifies `project_sessions.is_private`.
+   *
+   * @param meta - Live resolved workspace metadata.
+   * @param input - Session credential scope state and optional child session IDs.
+   * @returns Committed durable scope snapshot.
+   */
+  persistSessionCredentialScope(
+    meta: ResolvedWorkspaceMeta,
+    input: {
+      readonly rootSessionId: SessionId
+      readonly mode: CredentialAccessMode
+      readonly epoch: number
+      readonly transitionedToCollaboration: boolean
+      readonly personalCredentialTainted: boolean
+      readonly approvedCredentialRefs: readonly ProjectCredentialBinding[]
+      readonly transitionReason?: string | null | undefined
+      readonly childSessionIds?: readonly SessionId[] | undefined
+    },
+  ): PersistedSessionCredentialScope {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    return this.runTransaction(db, () => {
+      const priorRow = db.prepare(`
+        SELECT * FROM session_credential_scopes WHERE workspace_id = ? AND session_id = ?
+      `).get(key, input.rootSessionId) as Record<string, unknown> | undefined
+      const prior = priorRow !== undefined ? this.rowToSessionCredentialScope(meta.workspaceId, priorRow) : null
+
+      const nextTransitioned = (prior?.transitionedToCollaboration ?? false) || input.transitionedToCollaboration
+      const nextMode: CredentialAccessMode = nextTransitioned
+        ? (input.mode === 'local_single_user' ? 'collaborative' : input.mode)
+        : (prior !== null && prior.mode !== 'local_single_user' ? prior.mode : input.mode)
+      const requestedEpoch = Math.max(1, Math.floor(input.epoch))
+      const nextEpoch = Math.max(prior?.epoch ?? 1, requestedEpoch, nextTransitioned ? 2 : 1)
+      const nextTainted = (prior?.personalCredentialTainted ?? false) || input.personalCredentialTainted
+      const nextApprovedRefs = input.approvedCredentialRefs.length > 0
+        ? input.approvedCredentialRefs
+        : (prior?.approvedCredentialRefs ?? [])
+      const nextReason = input.transitionReason !== undefined && input.transitionReason !== null
+        ? input.transitionReason
+        : (prior?.transitionReason ?? null)
+
+      db.prepare(`
+        INSERT OR REPLACE INTO session_credential_scopes (
+          session_id, workspace_id, mode, epoch, transitioned_to_collaboration,
+          personal_credential_tainted, approved_credential_refs_json,
+          transition_reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.rootSessionId,
+        key,
+        nextMode,
+        nextEpoch,
+        nextTransitioned ? 1 : 0,
+        nextTainted ? 1 : 0,
+        JSON.stringify(nextApprovedRefs),
+        nextReason,
+        now,
+      )
+
+      if (input.childSessionIds !== undefined) {
+        const insertChild = db.prepare(`
+          INSERT OR REPLACE INTO session_delegated_children (
+            child_session_id, workspace_id, root_session_id, created_at
+          ) VALUES (?, ?, ?, ?)
+        `)
+        for (const childId of input.childSessionIds) {
+          if (childId === input.rootSessionId) continue
+          insertChild.run(childId, key, input.rootSessionId, now)
+        }
+      }
+
+      if (nextTainted) {
+        db.prepare(`
+          INSERT INTO workspace_disclosure_state (workspace_id, personal_credential_tainted, tainted_at, updated_at)
+          VALUES (?, 1, ?, ?)
+          ON CONFLICT(workspace_id) DO UPDATE SET
+            personal_credential_tainted = 1,
+            tainted_at = COALESCE(workspace_disclosure_state.tainted_at, excluded.tainted_at),
+            updated_at = excluded.updated_at
+        `).run(key, now, now)
+      }
+
+      return {
+        sessionId: input.rootSessionId,
+        workspaceId: meta.workspaceId,
+        mode: nextMode,
+        epoch: nextEpoch,
+        transitionedToCollaboration: nextTransitioned,
+        personalCredentialTainted: nextTainted,
+        approvedCredentialRefs: [...nextApprovedRefs],
+        transitionReason: nextReason,
+        updatedAt: now,
+      }
+    })
+  }
+
+  /**
+   * Durably map a delegated child session to its root session within this workspace.
+   *
+   * @param meta - Live resolved workspace metadata.
+   * @param rootSessionId - Owning root session identifier.
+   * @param childSessionId - Delegated child or seat session identifier.
+   */
+  recordDelegatedChildSession(
+    meta: ResolvedWorkspaceMeta,
+    rootSessionId: SessionId,
+    childSessionId: SessionId,
+  ): void {
+    if (childSessionId === rootSessionId) return
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    this.runTransaction(db, () => {
+      db.prepare(`
+        INSERT OR REPLACE INTO session_delegated_children (
+          child_session_id, workspace_id, root_session_id, created_at
+        ) VALUES (?, ?, ?, ?)
+      `).run(childSessionId, key, rootSessionId, now)
+    })
+  }
+
+  /**
+   * Read the persisted credential scope for a root session or any delegated child mapped to it.
+   *
+   * @param meta - Live resolved workspace metadata.
+   * @param sessionId - Root or delegated child session identifier.
+   * @returns Persisted root scope or null when none has been recorded.
+   */
+  getSessionCredentialScope(
+    meta: ResolvedWorkspaceMeta,
+    sessionId: SessionId,
+  ): PersistedSessionCredentialScope | null {
+    if (!this.hasWorkspaceDatabase(meta.workspaceId)) return null
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const childRow = db.prepare(`
+      SELECT root_session_id FROM session_delegated_children
+      WHERE workspace_id = ? AND child_session_id = ?
+    `).get(key, sessionId) as { root_session_id?: string } | undefined
+    const effectiveRootId = typeof childRow?.root_session_id === 'string' && childRow.root_session_id.length > 0
+      ? (childRow.root_session_id as SessionId)
+      : sessionId
+    const row = db.prepare(`
+      SELECT * FROM session_credential_scopes WHERE workspace_id = ? AND session_id = ?
+    `).get(key, effectiveRootId) as Record<string, unknown> | undefined
+    if (row === undefined) return null
+    return this.rowToSessionCredentialScope(meta.workspaceId, row)
+  }
+
+  /**
+   * List every persisted root session credential scope recorded in this workspace.
+   *
+   * @param meta - Live resolved workspace metadata.
+   * @returns Persisted session credential scopes.
+   */
+  listSessionCredentialScopes(meta: ResolvedWorkspaceMeta): readonly PersistedSessionCredentialScope[] {
+    if (!this.hasWorkspaceDatabase(meta.workspaceId)) return []
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const rows = db.prepare(`
+      SELECT * FROM session_credential_scopes WHERE workspace_id = ?
+    `).all(key) as Array<Record<string, unknown>>
+    return rows.map(row => this.rowToSessionCredentialScope(meta.workspaceId, row))
+  }
+
+  /**
+   * List every persisted delegated child session ID linked to `rootSessionId`.
+   *
+   * @param meta - Live resolved workspace metadata.
+   * @param rootSessionId - Owning root session identifier.
+   * @returns Delegated child session identifiers.
+   */
+  listDelegatedChildren(meta: ResolvedWorkspaceMeta, rootSessionId: SessionId): readonly SessionId[] {
+    if (!this.hasWorkspaceDatabase(meta.workspaceId)) return []
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const rows = db.prepare(`
+      SELECT child_session_id FROM session_delegated_children
+      WHERE workspace_id = ? AND root_session_id = ?
+    `).all(key, rootSessionId) as Array<{ child_session_id: string }>
+    return rows.map(row => row.child_session_id as SessionId)
+  }
+
+  /**
+   * Durably record that a workspace (and optionally one root session) accessed a personal
+   * credential so pre-transfer disclosure checks remain fail-closed across restarts.
+   *
+   * @param meta - Live resolved workspace metadata.
+   * @param rootSessionId - Optional owning root session identifier.
+   * @param approvedCredentialRefs - Optional non-secret approved credential refs for that session.
+   */
+  markWorkspacePersonalTainted(
+    meta: ResolvedWorkspaceMeta,
+    rootSessionId?: SessionId,
+    approvedCredentialRefs?: readonly ProjectCredentialBinding[],
+  ): void {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const now = this.clock()
+    this.runTransaction(db, () => {
+      db.prepare(`
+        INSERT INTO workspace_disclosure_state (workspace_id, personal_credential_tainted, tainted_at, updated_at)
+        VALUES (?, 1, ?, ?)
+        ON CONFLICT(workspace_id) DO UPDATE SET
+          personal_credential_tainted = 1,
+          tainted_at = COALESCE(workspace_disclosure_state.tainted_at, excluded.tainted_at),
+          updated_at = excluded.updated_at
+      `).run(key, now, now)
+      if (rootSessionId !== undefined) {
+        const priorRow = db.prepare(`
+          SELECT * FROM session_credential_scopes WHERE workspace_id = ? AND session_id = ?
+        `).get(key, rootSessionId) as Record<string, unknown> | undefined
+        if (priorRow !== undefined) {
+          db.prepare(`
+            UPDATE session_credential_scopes
+            SET personal_credential_tainted = 1, updated_at = ?
+            WHERE workspace_id = ? AND session_id = ?
+          `).run(now, key, rootSessionId)
+        } else {
+          db.prepare(`
+            INSERT INTO session_credential_scopes (
+              session_id, workspace_id, mode, epoch, transitioned_to_collaboration,
+              personal_credential_tainted, approved_credential_refs_json,
+              transition_reason, updated_at
+            ) VALUES (?, ?, 'local_single_user', 1, 0, 1, ?, NULL, ?)
+          `).run(rootSessionId, key, JSON.stringify(approvedCredentialRefs ?? []), now)
+        }
+      }
+    })
+  }
+
+  /**
+   * Report whether this workspace has durable personal-credential taint recorded on disk.
+   *
+   * @param meta - Live resolved workspace metadata.
+   * @returns True when personal-credential taint was recorded for this workspace.
+   */
+  isWorkspacePersonalTainted(meta: ResolvedWorkspaceMeta): boolean {
+    if (!this.hasWorkspaceDatabase(meta.workspaceId)) return false
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const wsRow = db.prepare(`
+      SELECT personal_credential_tainted FROM workspace_disclosure_state WHERE workspace_id = ?
+    `).get(key) as { personal_credential_tainted?: number } | undefined
+    if (wsRow?.personal_credential_tainted === 1) return true
+    const sessionRow = db.prepare(`
+      SELECT 1 AS tainted FROM session_credential_scopes
+      WHERE workspace_id = ? AND personal_credential_tainted = 1 LIMIT 1
+    `).get(key) as { tainted?: number } | undefined
+    return sessionRow?.tainted === 1
+  }
+
+  /**
+   * Durably record a downloaded cloud vault or continuation artifact digest so local modifications
+   * are detected by pre-transfer disclosure checks even after Desktop restarts.
+   *
+   * @param record - Canonical local path, cloud origin project/path, digest, and audience scope.
+   */
+  recordDownloadedCloudAsset(record: {
+    readonly canonicalPath: string
+    readonly projectCode: string
+    readonly relativePath: string
+    readonly downloadedDigest: string
+    readonly sourceAudienceScope: CloudAudienceScope
+  }): void {
+    const db = this.openDisclosureDb()
+    const now = this.clock()
+    this.runTransaction(db, () => {
+      db.prepare(`
+        INSERT OR REPLACE INTO downloaded_cloud_assets (
+          canonical_path, project_code, relative_path,
+          downloaded_digest, source_audience_scope, downloaded_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        record.canonicalPath,
+        record.projectCode,
+        record.relativePath,
+        record.downloadedDigest,
+        record.sourceAudienceScope,
+        now,
+      )
+    })
+  }
+
+  /**
+   * Look up a durably recorded downloaded cloud artifact by its canonical local filesystem path.
+   *
+   * @param canonicalPath - Canonical absolute local file path.
+   * @returns Persisted download disclosure record or null when absent.
+   */
+  getDownloadedCloudAsset(canonicalPath: string): PersistedDownloadedCloudAsset | null {
+    if (this.disclosureDb === undefined && !existsSync(this.disclosureDatabasePath())) {
+      return null
+    }
+    const db = this.openDisclosureDb()
+    const row = db.prepare(`
+      SELECT * FROM downloaded_cloud_assets WHERE canonical_path = ?
+    `).get(canonicalPath) as Record<string, unknown> | undefined
+    if (row === undefined) return null
+    const rawScope = String(row.source_audience_scope)
+    const sourceAudienceScope: CloudAudienceScope = VALID_AUDIENCE_SCOPES.includes(rawScope as CloudAudienceScope)
+      ? (rawScope as CloudAudienceScope)
+      : 'project_members'
+    return {
+      canonicalPath: String(row.canonical_path),
+      projectCode: String(row.project_code),
+      relativePath: String(row.relative_path),
+      downloadedDigest: String(row.downloaded_digest),
+      sourceAudienceScope,
+      downloadedAt: Number(row.downloaded_at),
+    }
+  }
+
+  private rowToSessionCredentialScope(
+    workspaceId: WorkspaceId,
+    row: Record<string, unknown>,
+  ): PersistedSessionCredentialScope {
+    const rawMode = String(row.mode)
+    const transitioned = Number(row.transitioned_to_collaboration) === 1
+    const parsedMode: CredentialAccessMode = VALID_CREDENTIAL_MODES.includes(rawMode as CredentialAccessMode)
+      ? (rawMode as CredentialAccessMode)
+      : (transitioned ? 'collaborative' : 'local_single_user')
+    return {
+      sessionId: String(row.session_id) as SessionId,
+      workspaceId,
+      mode: transitioned && parsedMode === 'local_single_user' ? 'collaborative' : parsedMode,
+      epoch: Math.max(1, Number(row.epoch)),
+      transitionedToCollaboration: transitioned,
+      personalCredentialTainted: Number(row.personal_credential_tainted) === 1,
+      approvedCredentialRefs: parseJsonCredentialArray(
+        typeof row.approved_credential_refs_json === 'string' ? row.approved_credential_refs_json : '[]',
+      ),
+      transitionReason: typeof row.transition_reason === 'string' && row.transition_reason.length > 0
+        ? row.transition_reason
+        : null,
+      updatedAt: Number(row.updated_at),
+    }
   }
 
   private readBoardRevision(db: DatabaseSync, workspaceKey: string): number {

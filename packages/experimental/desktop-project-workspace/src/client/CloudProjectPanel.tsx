@@ -27,6 +27,7 @@ import type {
   CloudProjectPublishedTarget,
   CloudProjectSummary,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
+import type { ProjectWorkspaceOverview } from '../remote-types.ts'
 import {
   ProjectWorkbenchRpcError,
   type CloudProjectWorkbenchOps,
@@ -456,6 +457,13 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     visitSeq: 1,
     data: [],
   }))
+  const [boundLocalOverviewState, setBoundLocalOverviewState] = useState<{
+    readonly scopeKey: string
+    readonly workspaceId: string
+    readonly data: ProjectWorkspaceOverview
+  } | null>(null)
+  const localOverviewSeqRef = useRef(0)
+  const localOverviewControllerRef = useRef<AbortController | null>(null)
 
   // Per-scope mutation counters keep Project B interactive while Project A settles, and
   // per-visit read counters ensure abandoned reads from an earlier visit never lock a return visit.
@@ -489,8 +497,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       mountedRef.current = false
       visitSeqRef.current += 1
       loadSeqRef.current += 1
+      localOverviewSeqRef.current += 1
       activeLoadControllerRef.current?.abort()
       activeLoadControllerRef.current = null
+      localOverviewControllerRef.current?.abort()
+      localOverviewControllerRef.current = null
     }
   }, [])
 
@@ -582,6 +593,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         ? { scopeKey: targetScopeKey, visitSeq: visitSeqRef.current, data: [] }
         : prev
     ))
+    setBoundLocalOverviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setNoticeState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
   }, [setDraftForScope])
 
@@ -738,6 +750,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       setVerifiedHandoffReadState(null)
       setDeliverablesState({ scopeKey: activeScopeKey, visitSeq: visitSeqRef.current, data: [] })
       setCitationsState({ scopeKey: activeScopeKey, visitSeq: visitSeqRef.current, data: [] })
+      setBoundLocalOverviewState(null)
       setErrorState(null)
       setNoticeState(null)
     }
@@ -785,6 +798,63 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     [localWorkspaces, currentDraft.boundLocalWorkspaceId],
   )
   const boundLocalWsId = boundLocalWorkspace?.workspaceId ?? ''
+  const boundLocalOverview = boundLocalOverviewState !== null
+    && boundLocalOverviewState.scopeKey === activeScopeKey
+    && boundLocalOverviewState.workspaceId === boundLocalWsId
+    ? boundLocalOverviewState.data
+    : null
+  const boundLocalPrivateSessions = useMemo(
+    () => (boundLocalOverview?.sessions ?? []).filter(session => session.isPrivate),
+    [boundLocalOverview],
+  )
+
+  const loadBoundLocalOverview = useCallback(async (
+    originScopeKey: string,
+    workspaceId: string,
+    controller?: AbortController,
+  ) => {
+    const ownedController = controller ?? new AbortController()
+    if (controller === undefined) {
+      localOverviewControllerRef.current?.abort()
+      localOverviewControllerRef.current = ownedController
+    }
+    const seq = ++localOverviewSeqRef.current
+    try {
+      const localData = await ops.getOverview(workspaceId, ownedController.signal)
+      if (
+        !mountedRef.current
+        || ownedController.signal.aborted
+        || localOverviewSeqRef.current !== seq
+        || activeScopeKeyRef.current !== originScopeKey
+      ) {
+        return
+      }
+      setBoundLocalOverviewState({ scopeKey: originScopeKey, workspaceId, data: localData })
+    } catch (error: unknown) {
+      // Missing or transient local folder overview leaves bound companion sessions empty quietly.
+      void error
+    } finally {
+      if (localOverviewControllerRef.current === ownedController) {
+        localOverviewControllerRef.current = null
+      }
+    }
+  }, [ops])
+
+  useEffect(() => {
+    if (overview === null || activeView !== 'tasks' || boundLocalWsId.length === 0 || ops.transitionSessionToCollaboration === undefined) {
+      return
+    }
+    const controller = new AbortController()
+    localOverviewControllerRef.current?.abort()
+    localOverviewControllerRef.current = controller
+    void loadBoundLocalOverview(activeScopeKey, boundLocalWsId, controller)
+    return () => {
+      controller.abort()
+      if (localOverviewControllerRef.current === controller) {
+        localOverviewControllerRef.current = null
+      }
+    }
+  }, [overview, activeView, boundLocalWsId, activeScopeKey, reloadNonce, ops.transitionSessionToCollaboration, loadBoundLocalOverview])
 
   const authorizedMembers = useMemo<readonly CloudProjectAuthorizedMember[]>(
     () => overview?.summary.authorizedMembers ?? [],
@@ -1589,6 +1659,39 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     }
   }
 
+  const handleTransitionBoundLocalSession = async (sessionId: string) => {
+    const transitionOp = ops.transitionSessionToCollaboration
+    if (!overview || !boundLocalWsId || transitionOp === undefined) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originMemberId = activeMemberId
+    const originBoundLocalWsId = boundLocalWsId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    try {
+      await transitionOp({
+        workspaceId: originBoundLocalWsId,
+        sessionId,
+        targetMode: 'cloud_project',
+        reason: originMemberId.length > 0
+          ? `Transitioned local session into cloud project ${originProjectCode} collaboration by ${originMemberId}`
+          : `Transitioned local session into cloud project ${originProjectCode} collaboration`,
+      })
+      if (isVisitCurrent(originScopeKey, originVisit)) {
+        showToastNotice(originScopeKey, t('cloud.sessionTransitionedNotice'))
+        await loadBoundLocalOverview(originScopeKey, originBoundLocalWsId)
+      }
+    } catch (error: unknown) {
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
+    } finally {
+      finish()
+    }
+  }
+
   const handleComposerSubmit = async () => {
     const trimmedPrompt = currentDraft.composerDraft.trim()
     if (!overview || !trimmedPrompt) return
@@ -2006,6 +2109,60 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       </div>
                     )}
                   </section>
+
+                  {boundLocalWsId.length > 0
+                    && boundLocalPrivateSessions.length > 0
+                    && ops.transitionSessionToCollaboration !== undefined && (
+                    <section className={css.section} data-testid="cloud-bound-local-sessions">
+                      <div className={css.sectionHeader}>
+                        <h3 className={css.sectionTitle}>{t('cloud.boundLocalSessionsHeading')}</h3>
+                      </div>
+                      <div className={css.list}>
+                        {boundLocalPrivateSessions.map((session) => {
+                          const credStatus = boundLocalOverview?.sessionCredentialStatuses?.[session.sessionId]
+                          const isCollabRestricted = credStatus?.transitionedToCollaboration === true
+                          return (
+                            <div key={session.sessionId} className={css.listItem}>
+                              <div>
+                                <div>{session.title}</div>
+                                <div className={css.row}>
+                                  <span className={clsx(css.badge, css.badgePrivate)}>{t('tasks.privateBadge')}</span>
+                                  {isCollabRestricted && (
+                                    <span
+                                      className={clsx(css.badge, css.badgePrivate)}
+                                      data-testid={`cloud-local-session-restricted-${session.sessionId}`}
+                                    >
+                                      {t('tasks.collaborativeRestrictedBadge')}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className={css.row}>
+                                {!isCollabRestricted && (
+                                  <button
+                                    type="button"
+                                    className={css.btn}
+                                    data-testid={`cloud-session-enter-collaboration-${session.sessionId}`}
+                                    disabled={locked}
+                                    onClick={() => { void handleTransitionBoundLocalSession(session.sessionId) }}
+                                  >
+                                    {t('cloud.enterCloudCollaboration')}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={css.btn}
+                                  onClick={() => { onOpenSession(session.sessionId) }}
+                                >
+                                  {t('tasks.openSession')}
+                                </button>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </section>
+                  )}
 
                   {overview.summary.isDesignatedManager && (
                     <section className={css.section} data-testid="cloud-manager-review">

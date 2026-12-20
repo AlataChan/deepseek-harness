@@ -409,11 +409,11 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
   }, [ops, t, updateCurrentComposer])
 
   useEffect(() => {
-    if (selectedWorkspaceId.length === 0) return
+    if (selectedWorkspaceId.length === 0 || selectedCloudProjectCode !== null) return
     const controller = new AbortController()
     void loadOverview(selectedWorkspaceId, controller.signal)
     return () => { controller.abort() }
-  }, [selectedWorkspaceId, loadOverview])
+  }, [selectedWorkspaceId, selectedCloudProjectCode, loadOverview])
 
   const handleError = useCallback((workspaceId: string, error: unknown) => {
     if (activeWorkspaceRef.current !== workspaceId) return
@@ -635,6 +635,20 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
       await ops.revokeScopedPermission(grantId)
       return { reload: true }
     })
+
+  const handleEnterCollaboration = (cur: ProjectWorkspaceOverview, sessionId: string) => {
+    const transitionOp = ops.transitionSessionToCollaboration
+    if (transitionOp === undefined) return Promise.resolve(false)
+    return runWorkspaceOp(cur, async (wsId) => {
+      await transitionOp({
+        workspaceId: wsId,
+        sessionId,
+        targetMode: 'collaborative',
+        reason: 'User transitioned private local session into collaboration',
+      })
+      return { reload: true }
+    })
+  }
 
   const handleSubmitComposer = async (cur: ProjectWorkspaceOverview) => {
     const wsId = cur.bundle.workspaceId
@@ -1235,30 +1249,58 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
                           <div className={css.muted}>{t('tasks.sessionsEmpty')}</div>
                         ) : (
                           <div className={css.list}>
-                            {visibleSessions.map(session => (
-                              <div key={session.sessionId} className={css.listItem}>
-                                <div>
-                                  <div>{session.title}</div>
+                            {visibleSessions.map((session) => {
+                              const credStatus = overview.sessionCredentialStatuses?.[session.sessionId]
+                              const isCollabRestricted = credStatus?.transitionedToCollaboration === true
+                              return (
+                                <div key={session.sessionId} className={css.listItem}>
+                                  <div>
+                                    <div>{session.title}</div>
+                                    <div className={css.row}>
+                                      <span className={css.badge}>
+                                        {session.bundleRevision === null
+                                          ? t('tasks.unboundBadge')
+                                          : t('tasks.bundleRev', { rev: String(session.bundleRevision) })}
+                                      </span>
+                                      <span className={clsx(css.badge, session.isPrivate && css.badgePrivate)}>
+                                        {session.isPrivate ? t('tasks.privateBadge') : t('tasks.sharedBadge')}
+                                      </span>
+                                      {isCollabRestricted && (
+                                        <span
+                                          className={clsx(css.badge, css.badgePrivate)}
+                                          data-testid={`session-collab-restricted-${session.sessionId}`}
+                                        >
+                                          {t('tasks.collaborativeRestrictedBadge')}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
                                   <div className={css.row}>
-                                    <span className={css.badge}>
-                                      {session.bundleRevision === null
-                                        ? t('tasks.unboundBadge')
-                                        : t('tasks.bundleRev', { rev: String(session.bundleRevision) })}
-                                    </span>
-                                    <span className={clsx(css.badge, session.isPrivate && css.badgePrivate)}>
-                                      {session.isPrivate ? t('tasks.privateBadge') : t('tasks.sharedBadge')}
-                                    </span>
+                                    {audience === 'local-owner'
+                                      && session.isPrivate
+                                      && !isCollabRestricted
+                                      && ops.transitionSessionToCollaboration !== undefined && (
+                                      <button
+                                        type="button"
+                                        className={css.btn}
+                                        data-testid={`session-enter-collaboration-${session.sessionId}`}
+                                        disabled={busy}
+                                        onClick={() => { void handleEnterCollaboration(overview, session.sessionId) }}
+                                      >
+                                        {t('tasks.enterCollaboration')}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className={css.btn}
+                                      onClick={() => { onOpenSession(session.sessionId) }}
+                                    >
+                                      {t('tasks.openSession')}
+                                    </button>
                                   </div>
                                 </div>
-                                <button
-                                  type="button"
-                                  className={css.btn}
-                                  onClick={() => { onOpenSession(session.sessionId) }}
-                                >
-                                  {t('tasks.openSession')}
-                                </button>
-                              </div>
-                            ))}
+                              )
+                            })}
                           </div>
                         )}
                       </section>

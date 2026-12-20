@@ -116,16 +116,20 @@ import type {
 import {
   ProjectWorkspaceSqliteStore,
   type CommittedProjectSessionRecord,
+  type PersistedSessionCredentialScope,
   type RecordedProjectSessionReceipt,
   type ResolvedWorkspaceMeta,
 } from './sqlite-store.ts'
 import { registerProjectPlanTools } from './tools.ts'
 
 export {
+  CLOUD_DISCLOSURE_SCHEMA_VERSION,
   PROJECT_WORKSPACE_SCHEMA_VERSION,
   ProjectWorkspaceSqliteStore,
   type CommittedProjectSessionRecord,
   type ExportedCardBaseline,
+  type PersistedDownloadedCloudAsset,
+  type PersistedSessionCredentialScope,
   type ReconciledCardEdit,
   type RecordedProjectSessionReceipt,
   type ResolvedWorkspaceMeta,
@@ -379,8 +383,10 @@ interface SessionCredentialScopeRecord {
   readonly rootSessionId: SessionId
   readonly workspaceId: WorkspaceId
   readonly scope: LiveCredentialTaskScope
+  readonly approvedCredentialRefs: readonly ProjectCredentialBinding[]
   readonly approvedIdentifiers: ReadonlySet<string>
   readonly childSessionIds: Set<SessionId>
+  transitionReason: string | null
   personalCredentialTainted: boolean
 }
 
@@ -571,6 +577,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           ) {
             entry.personalCredentialTainted = true
             this.workspacePersonalTaint.add(entry.workspaceId)
+            this.store.markWorkspacePersonalTainted(
+              { workspaceId: liveWs.id, title: liveWs.title, workspacePath: liveWs.path },
+              entry.rootSessionId,
+              entry.approvedCredentialRefs,
+            )
           }
         }),
         'desktop-project-workspace.credential-access-gate',
@@ -657,10 +668,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         ) {
           const contained = entry.scope.containPersonalResult(startedEpoch, result)
           if (!contained.admitted || entry.scope.epoch !== startedEpoch) {
-            const transitionDetail = entry.scope.signal.reason instanceof Error
-              ? `: ${entry.scope.signal.reason.message}`
-              : (typeof entry.scope.signal.reason === 'string' && entry.scope.signal.reason.length > 0
-                ? `: ${entry.scope.signal.reason}`
+            const rawReason: unknown = entry.scope.signal.reason ?? entry.transitionReason
+            const transitionDetail = rawReason instanceof Error
+              ? `: ${rawReason.message}`
+              : (typeof rawReason === 'string' && rawReason.length > 0
+                ? `: ${rawReason}`
                 : '')
             throw new CredentialAccessDeniedError(
               contained.admitted ? 'COLLABORATION_TRANSITION_CANCELLED' : contained.code,
@@ -678,10 +690,128 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     })
   }
 
+  private resolveWorkspaceMetaIfRegistered(workspaceId: WorkspaceId): ResolvedWorkspaceMeta | undefined {
+    const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (workspace === undefined) return undefined
+    return {
+      workspaceId: workspace.id,
+      title: workspace.title,
+      workspacePath: workspace.path,
+    }
+  }
+
+  private hydratePersistedCredentialScope(
+    meta: ResolvedWorkspaceMeta,
+    persisted: PersistedSessionCredentialScope,
+    bindingRefs?: readonly ProjectCredentialBinding[],
+  ): SessionCredentialScopeRecord {
+    const existing = this.sessionCredentialScopes.get(persisted.sessionId)
+    if (existing !== undefined) {
+      if (persisted.personalCredentialTainted) {
+        existing.personalCredentialTainted = true
+        this.workspacePersonalTaint.add(meta.workspaceId)
+      }
+      if (persisted.transitionedToCollaboration && !existing.scope.transitionedToCollaboration) {
+        existing.scope.transitionToCollaboration(persisted.transitionReason ?? undefined)
+      }
+      return existing
+    }
+    const effectiveRefs = bindingRefs !== undefined && bindingRefs.length > 0
+      ? bindingRefs
+      : persisted.approvedCredentialRefs
+    const allowedRefs = effectiveRefs.filter(item => item.kind === 'ref').map(item => item.identifier)
+    const allowedKeys = effectiveRefs.filter(item => item.kind === 'key').map(item => item.identifier)
+    const confirmedRefs = effectiveRefs
+      .filter(item => item.kind === 'ref' && item.confirmedAt > 0)
+      .map(item => item.identifier)
+    const confirmedKeys = effectiveRefs
+      .filter(item => item.kind === 'key' && item.confirmedAt > 0)
+      .map(item => item.identifier)
+    const scope = createCredentialTaskScope({
+      taskId: persisted.sessionId,
+      mode: persisted.mode,
+      allowedRefs,
+      allowedKeys,
+      explicitLocalConfirmedRefs: confirmedRefs,
+      explicitLocalConfirmedKeys: confirmedKeys,
+      initialEpoch: persisted.epoch,
+      initialTransitionedToCollaboration: persisted.transitionedToCollaboration,
+    })
+    const persistedChildren = this.store.listDelegatedChildren(meta, persisted.sessionId)
+    const record: SessionCredentialScopeRecord = {
+      rootSessionId: persisted.sessionId,
+      workspaceId: meta.workspaceId,
+      scope,
+      approvedCredentialRefs: [...effectiveRefs],
+      approvedIdentifiers: new Set([...allowedRefs, ...allowedKeys]),
+      childSessionIds: new Set<SessionId>(persistedChildren),
+      transitionReason: persisted.transitionReason,
+      personalCredentialTainted: persisted.personalCredentialTainted,
+    }
+    this.sessionCredentialScopes.set(persisted.sessionId, record)
+    for (const childId of persistedChildren) {
+      this.childToRootSession.set(childId, persisted.sessionId)
+    }
+    if (persisted.personalCredentialTainted) {
+      this.workspacePersonalTaint.add(meta.workspaceId)
+    }
+    return record
+  }
+
+  private linkDelegatedChildToRoot(
+    root: SessionCredentialScopeRecord,
+    childSessionId: SessionId,
+  ): SessionCredentialScopeRecord {
+    if (childSessionId === root.rootSessionId) return root
+    root.childSessionIds.add(childSessionId)
+    this.childToRootSession.set(childSessionId, root.rootSessionId)
+    const meta = this.resolveWorkspaceMetaIfRegistered(root.workspaceId)
+    if (meta !== undefined) {
+      this.store.recordDelegatedChildSession(meta, root.rootSessionId, childSessionId)
+    }
+    return root
+  }
+
+  private findPersistedCredentialScope(
+    sessionId: SessionId,
+    parentSessionId?: SessionId,
+    workspaceHint?: WorkspaceId,
+  ): { readonly meta: ResolvedWorkspaceMeta; readonly persisted: PersistedSessionCredentialScope } | undefined {
+    const candidates: ResolvedWorkspaceMeta[] = []
+    if (workspaceHint !== undefined) {
+      const meta = this.resolveWorkspaceMetaIfRegistered(workspaceHint)
+      if (meta !== undefined) candidates.push(meta)
+    } else {
+      const liveSession = this.ctx.sessions.get(sessionId)
+      const sessionCwd = safeRealpathSyncLocal(liveSession?.header.cwd)
+      const allWorkspaces = this.ctx.workspaceRegistry.list()
+      if (sessionCwd !== undefined) {
+        const matched = allWorkspaces.find(ws => safeRealpathSyncLocal(ws.path) === sessionCwd)
+        if (matched !== undefined) {
+          candidates.push({ workspaceId: matched.id, title: matched.title, workspacePath: matched.path })
+        }
+      }
+      for (const ws of allWorkspaces) {
+        if (candidates.some(c => c.workspaceId === ws.id)) continue
+        candidates.push({ workspaceId: ws.id, title: ws.title, workspacePath: ws.path })
+      }
+    }
+    for (const meta of candidates) {
+      const direct = this.store.getSessionCredentialScope(meta, sessionId)
+      if (direct !== null) return { meta, persisted: direct }
+      if (parentSessionId !== undefined) {
+        const fromParent = this.store.getSessionCredentialScope(meta, parentSessionId)
+        if (fromParent !== null) return { meta, persisted: fromParent }
+      }
+    }
+    return undefined
+  }
+
   private ensureCredentialScopeForSession(
     session: Session,
     binding: ProjectSessionBinding,
   ): SessionCredentialScopeRecord {
+    const meta = this.resolveWorkspaceMetaIfRegistered(binding.workspaceId)
     // Walk delegation parent chain so delegated subagents and teammate seats inherit the exact root scope.
     let ancestorId = session.header.parentSession
     const visited = new Set<SessionId>([session.id])
@@ -691,9 +821,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const existingRoot = this.sessionCredentialScopes.get(rootId)
       if (existingRoot !== undefined) {
         if (existingRoot.workspaceId === binding.workspaceId) {
-          existingRoot.childSessionIds.add(session.id)
-          this.childToRootSession.set(session.id, existingRoot.rootSessionId)
-          return existingRoot
+          return this.linkDelegatedChildToRoot(existingRoot, session.id)
         }
         break
       }
@@ -702,15 +830,29 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         const ancestorBinding = this.bindingOf(ancestorSession)
         if (ancestorBinding !== null && ancestorBinding.workspaceId === binding.workspaceId) {
           const createdRoot = this.ensureCredentialScopeForSession(ancestorSession, ancestorBinding)
-          createdRoot.childSessionIds.add(session.id)
-          this.childToRootSession.set(session.id, createdRoot.rootSessionId)
-          return createdRoot
+          return this.linkDelegatedChildToRoot(createdRoot, session.id)
+        }
+      }
+      if (meta !== undefined) {
+        const persistedAncestor = this.store.getSessionCredentialScope(meta, ancestorId)
+        if (persistedAncestor !== null) {
+          const hydratedRoot = this.hydratePersistedCredentialScope(meta, persistedAncestor, binding.approvedCredentialRefs)
+          return this.linkDelegatedChildToRoot(hydratedRoot, session.id)
         }
       }
       ancestorId = ancestorSession?.header.parentSession
     }
     const existing = this.sessionCredentialScopes.get(session.id)
     if (existing !== undefined) return existing
+    if (meta !== undefined) {
+      const persisted = this.store.getSessionCredentialScope(meta, session.id)
+      if (persisted !== null) {
+        const hydrated = this.hydratePersistedCredentialScope(meta, persisted, binding.approvedCredentialRefs)
+        return persisted.sessionId !== session.id
+          ? this.linkDelegatedChildToRoot(hydrated, session.id)
+          : hydrated
+      }
+    }
     const allowedRefs = binding.approvedCredentialRefs
       .filter(item => item.kind === 'ref')
       .map(item => item.identifier)
@@ -735,8 +877,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       rootSessionId: session.id,
       workspaceId: binding.workspaceId,
       scope,
+      approvedCredentialRefs: [...binding.approvedCredentialRefs],
       approvedIdentifiers: new Set([...allowedRefs, ...allowedKeys]),
       childSessionIds: new Set<SessionId>(),
+      transitionReason: null,
       personalCredentialTainted: false,
     }
     this.sessionCredentialScopes.set(session.id, record)
@@ -746,6 +890,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   private resolveTrackedCredentialScope(
     sessionId: SessionId,
     parentSessionId?: SessionId,
+    workspaceHint?: WorkspaceId,
   ): SessionCredentialScopeRecord | undefined {
     const mappedRoot = this.childToRootSession.get(sessionId)
     if (mappedRoot !== undefined) {
@@ -757,46 +902,59 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const parentRootId = this.childToRootSession.get(parentSessionId) ?? parentSessionId
       const parentEntry = this.sessionCredentialScopes.get(parentRootId)
       if (parentEntry !== undefined) {
-        parentEntry.childSessionIds.add(sessionId)
-        this.childToRootSession.set(sessionId, parentEntry.rootSessionId)
-        return parentEntry
+        return this.linkDelegatedChildToRoot(parentEntry, sessionId)
       }
     }
     const liveSession = this.ctx.sessions.get(sessionId)
-    if (liveSession === undefined || this.bindingProjection === undefined) return undefined
-    const binding = this.bindingOf(liveSession)
-    if (binding !== null) {
-      return this.ensureCredentialScopeForSession(liveSession, binding)
+    const effectiveParentId = parentSessionId ?? liveSession?.header.parentSession
+    if (liveSession !== undefined && this.bindingProjection !== undefined) {
+      const binding = this.bindingOf(liveSession)
+      if (binding !== null) {
+        return this.ensureCredentialScopeForSession(liveSession, binding)
+      }
     }
-    const parentSession = parentSessionId !== undefined ? this.ctx.sessions.get(parentSessionId) : undefined
-    if (parentSession !== undefined) {
+    const parentSession = effectiveParentId !== undefined ? this.ctx.sessions.get(effectiveParentId) : undefined
+    if (parentSession !== undefined && this.bindingProjection !== undefined) {
       const parentBinding = this.bindingOf(parentSession)
       if (parentBinding !== null) {
         const root = this.ensureCredentialScopeForSession(parentSession, parentBinding)
-        root.childSessionIds.add(sessionId)
-        this.childToRootSession.set(sessionId, root.rootSessionId)
-        return root
+        return this.linkDelegatedChildToRoot(root, sessionId)
       }
+    }
+    const persistedHit = this.findPersistedCredentialScope(sessionId, effectiveParentId, workspaceHint)
+    if (persistedHit !== undefined) {
+      const hydrated = this.hydratePersistedCredentialScope(persistedHit.meta, persistedHit.persisted)
+      return persistedHit.persisted.sessionId !== sessionId
+        ? this.linkDelegatedChildToRoot(hydrated, sessionId)
+        : hydrated
     }
     return undefined
   }
 
   /**
-   * Record a downloaded cloud vault asset's immutable digest so Desktop can detect locally modified
-   * continuation files authoritatively before any upload, attachment, publication, or handoff route.
+   * Durably record a downloaded cloud vault asset's immutable digest so Desktop detects locally
+   * modified continuation files across restarts before any upload, attachment, publication, or handoff route.
    *
    * @param localPath - Absolute local destination path of the downloaded cloud asset.
    * @param record - Cloud project, relative path, downloaded SHA-256 digest, and source audience scope.
    */
-  recordDownloadedCloudAsset(localPath: string, record: DownloadedCloudAssetRecord): void {
+  override recordDownloadedCloudAsset(localPath: string, record: DownloadedCloudAssetRecord): void {
     const canonical = safeRealpathSyncLocal(localPath) ?? localPath
     this.downloadedCloudAssets.set(canonical, record)
+    this.store.recordDownloadedCloudAsset({
+      canonicalPath: canonical,
+      projectCode: record.projectCode,
+      relativePath: record.relativePath,
+      downloadedDigest: record.downloadedDigest,
+      sourceAudienceScope: record.sourceAudienceScope,
+    })
   }
 
   /**
    * Transition an active local project session (and all delegated child subagents/teammate seats)
-   * from private single-user mode into multi-member collaboration. Guarded strictly by actual
-   * `(workspaceId, sessionId)` ownership.
+   * from private single-user mode into multi-member collaboration. Persists the credential
+   * restriction and delegated child links durably in SQLite before acknowledging while keeping
+   * private session history and titles out of shared projections.
    */
   override async transitionSessionToCollaboration(request: {
     readonly workspaceId: WorkspaceId
@@ -805,12 +963,16 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     readonly reason?: string | undefined
   }): Promise<ProjectSessionCollaborationTransitionResult> {
     await this.awaitPendingAutoBind(request.sessionId)
-    const { workspace } = this.resolveWorkspace(request.workspaceId)
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
     const liveSession = this.ctx.sessions.get(request.sessionId)
     const binding = liveSession !== undefined && this.bindingProjection !== undefined
       ? this.bindingOf(liveSession)
       : null
-    const existingEntry = this.resolveTrackedCredentialScope(request.sessionId, liveSession?.header.parentSession)
+    const existingEntry = this.resolveTrackedCredentialScope(
+      request.sessionId,
+      liveSession?.header.parentSession,
+      workspace.id,
+    )
     const belongsToWorkspace = (binding !== null && binding.workspaceId === workspace.id)
       || (existingEntry !== undefined && existingEntry.workspaceId === workspace.id)
       || workspace.sessionIds.includes(request.sessionId)
@@ -834,35 +996,44 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       if (liveSession !== undefined && binding !== null) {
         entry = this.ensureCredentialScopeForSession(liveSession, binding)
       } else {
-        const scope = createCredentialTaskScope({
-          taskId: request.sessionId,
-          mode: 'local_single_user',
-        })
-        entry = {
-          rootSessionId: request.sessionId,
-          workspaceId: workspace.id,
-          scope,
-          approvedIdentifiers: new Set<string>(),
-          childSessionIds: new Set<SessionId>(),
-          personalCredentialTainted: false,
+        const persisted = this.store.getSessionCredentialScope(meta, request.sessionId)
+        if (persisted !== null) {
+          entry = this.hydratePersistedCredentialScope(meta, persisted)
+        } else {
+          const scope = createCredentialTaskScope({
+            taskId: request.sessionId,
+            mode: 'local_single_user',
+          })
+          entry = {
+            rootSessionId: request.sessionId,
+            workspaceId: workspace.id,
+            scope,
+            approvedCredentialRefs: [],
+            approvedIdentifiers: new Set<string>(),
+            childSessionIds: new Set<SessionId>(),
+            transitionReason: null,
+            personalCredentialTainted: false,
+          }
+          this.sessionCredentialScopes.set(request.sessionId, entry)
         }
-        this.sessionCredentialScopes.set(request.sessionId, entry)
       }
     }
     const reason = request.reason
       ?? (request.targetMode === 'cloud_project'
         ? 'Session transitioned into cloud project collaboration'
         : 'Session transitioned into multi-member collaboration')
-    const newEpoch = entry.scope.transitionToCollaboration(reason)
 
-    // Cancel the root agent AND every delegated child subagent or teammate seat!
-    const affectedSessionIds = new Set<SessionId>([entry.rootSessionId, ...entry.childSessionIds])
+    // Discover every persisted and live delegated child session before committing the durable scope.
+    const affectedSessionIds = new Set<SessionId>([
+      entry.rootSessionId,
+      ...entry.childSessionIds,
+      ...this.store.listDelegatedChildren(meta, entry.rootSessionId),
+    ])
     const agents = this.ctx.get('agents')
-    let cancelledAgentCount = 0
-    if (agents !== undefined) {
-      let expanded = true
-      while (expanded) {
-        expanded = false
+    let expanded = true
+    while (expanded) {
+      expanded = false
+      if (agents !== undefined) {
         for (const agent of agents.list()) {
           const parent = agent.session.header.parentSession
           if (parent !== undefined && affectedSessionIds.has(parent) && !affectedSessionIds.has(agent.session.id)) {
@@ -873,6 +1044,39 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           }
         }
       }
+      for (const session of this.ctx.sessions.list()) {
+        const parent = session.header.parentSession
+        if (parent !== undefined && affectedSessionIds.has(parent) && !affectedSessionIds.has(session.id)) {
+          affectedSessionIds.add(session.id)
+          entry.childSessionIds.add(session.id)
+          this.childToRootSession.set(session.id, entry.rootSessionId)
+          expanded = true
+        }
+      }
+    }
+
+    const nextEpoch = !entry.scope.transitionedToCollaboration || entry.scope.mode === 'local_single_user'
+      ? entry.scope.epoch + 1
+      : entry.scope.epoch
+    const persistedChildIds = [...affectedSessionIds].filter(id => id !== entry.rootSessionId)
+
+    // Persist the collaboration restriction and delegated child mappings durably BEFORE acknowledging.
+    const persisted = this.store.persistSessionCredentialScope(meta, {
+      rootSessionId: entry.rootSessionId,
+      mode: 'collaborative',
+      epoch: nextEpoch,
+      transitionedToCollaboration: true,
+      personalCredentialTainted: entry.personalCredentialTainted,
+      approvedCredentialRefs: entry.approvedCredentialRefs,
+      transitionReason: reason,
+      childSessionIds: persistedChildIds,
+    })
+
+    entry.transitionReason = persisted.transitionReason
+    const newEpoch = entry.scope.transitionToCollaboration(reason)
+
+    let cancelledAgentCount = 0
+    if (agents !== undefined) {
       for (const sid of affectedSessionIds) {
         const agent = agents.get(sid)
         if (agent !== undefined) {
@@ -892,7 +1096,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   }
 
   /**
-   * Inspect live credential task-scope status for a workspace-bound Desktop session.
+   * Inspect live or durably persisted credential task-scope status for a workspace-bound Desktop session.
    */
   override async getSessionCredentialStatus(request: {
     readonly workspaceId: WorkspaceId
@@ -901,7 +1105,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     await this.awaitPendingAutoBind(request.sessionId)
     const { workspace } = this.resolveWorkspace(request.workspaceId)
     const liveSession = this.ctx.sessions.get(request.sessionId)
-    const entry = this.resolveTrackedCredentialScope(request.sessionId, liveSession?.header.parentSession)
+    const entry = this.resolveTrackedCredentialScope(
+      request.sessionId,
+      liveSession?.header.parentSession,
+      workspace.id,
+    )
     if (entry === undefined) return null
     if (entry.workspaceId !== workspace.id) {
       throw new ProjectWorkspaceError(
@@ -920,8 +1128,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   }
 
   /**
-   * Inspect live Desktop personal-credential taint and downloaded-continuation modification evidence
-   * for a local workspace and/or candidate files before transfer.
+   * Inspect live and durably persisted Desktop personal-credential taint and downloaded-continuation
+   * modification evidence for a local workspace and/or candidate files before transfer.
    */
   override inspectLocalDisclosureEvidence(request: {
     readonly workspaceId?: WorkspaceId | undefined
@@ -940,7 +1148,14 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           )
         }
       }
-      let workspacePersonalCredentialTainted = workspace !== undefined && this.workspacePersonalTaint.has(workspace.id)
+      let workspacePersonalCredentialTainted = workspace !== undefined && (
+        this.workspacePersonalTaint.has(workspace.id)
+        || this.store.isWorkspacePersonalTainted({
+          workspaceId: workspace.id,
+          title: workspace.title,
+          workspacePath: workspace.path,
+        })
+      )
       if (!workspacePersonalCredentialTainted && workspace !== undefined) {
         for (const entry of this.sessionCredentialScopes.values()) {
           if (entry.workspaceId === workspace.id && entry.personalCredentialTainted) {
@@ -970,6 +1185,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           if (candidatePath === undefined) continue
           const canonicalFile = safeRealpathSyncLocal(candidatePath) ?? candidatePath
           const downloaded = this.downloadedCloudAssets.get(canonicalFile)
+            ?? this.store.getDownloadedCloudAsset(canonicalFile)
+            ?? undefined
           if (downloaded === undefined) continue
           if (downloaded.sourceAudienceScope === 'narrow') {
             restrictedSourceAudienceScope = 'narrow'
@@ -1599,6 +1816,35 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       await presets.whenStorageReady()
     }
     const activeGrants = this.listScopedGrantsForWorkspace(meta.workspaceId)
+    const persistedScopes = new Map(
+      this.store.listSessionCredentialScopes(meta).map(item => [item.sessionId, item] as const),
+    )
+    const sessionCredentialStatuses: Record<string, ProjectSessionCredentialStatus> = {}
+    for (const session of sessions) {
+      const liveEntry = this.sessionCredentialScopes.get(session.sessionId)
+      if (liveEntry !== undefined && liveEntry.workspaceId === meta.workspaceId) {
+        sessionCredentialStatuses[session.sessionId] = {
+          workspaceId: liveEntry.workspaceId,
+          sessionId: liveEntry.rootSessionId,
+          mode: liveEntry.scope.mode,
+          epoch: liveEntry.scope.epoch,
+          transitionedToCollaboration: liveEntry.scope.transitionedToCollaboration,
+          personalCredentialTainted: liveEntry.personalCredentialTainted,
+        }
+        continue
+      }
+      const persisted = persistedScopes.get(session.sessionId)
+      if (persisted !== undefined) {
+        sessionCredentialStatuses[session.sessionId] = {
+          workspaceId: persisted.workspaceId,
+          sessionId: persisted.sessionId,
+          mode: persisted.mode,
+          epoch: persisted.epoch,
+          transitionedToCollaboration: persisted.transitionedToCollaboration,
+          personalCredentialTainted: persisted.personalCredentialTainted,
+        }
+      }
+    }
     return {
       bundle,
       plan,
@@ -1612,6 +1858,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       availableTeams,
       availableSkills,
       activeGrants,
+      sessionCredentialStatuses,
     }
   }
 

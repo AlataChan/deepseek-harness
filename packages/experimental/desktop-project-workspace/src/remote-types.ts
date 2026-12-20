@@ -8,6 +8,7 @@ import type {
   ProjectActivityEntry,
   ProjectBundle,
   ProjectPlanBoard,
+  ProjectSessionCredentialStatus,
   ProjectSessionSummary,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 
@@ -64,4 +65,5 @@ export interface ProjectWorkspaceOverview {
   readonly availableTeams: readonly ProjectTeamOption[]
   readonly availableSkills: readonly ProjectSkillOption[]
   readonly activeGrants: readonly ProjectScopedGrantItem[]
+  readonly sessionCredentialStatuses?: Readonly<Record<string, ProjectSessionCredentialStatus>> | undefined
 }

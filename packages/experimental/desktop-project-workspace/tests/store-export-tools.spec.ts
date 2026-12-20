@@ -28,6 +28,7 @@ import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import {
   assertSafeExportPath,
   atomicWritePlanMarkdown,
+  CLOUD_DISCLOSURE_SCHEMA_VERSION,
   digestPlanMarkdown,
   filterSharedPlanCards,
   parseProjectPlanMarkdown,
@@ -391,6 +392,114 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       expect(() => schemaStore.getBundle(makeMeta('ws-future', wsPath))).toThrow(ProjectWorkspaceError)
     } finally {
       schemaStore.close()
+    }
+
+    // Monotonic v1 -> v2 in-place SQLite upgrade preserves all v1 rows and initializes v2 collaboration/disclosure tables.
+    const v1DbPath = join(projectsRoot, 'ws-v1-upgrade.sqlite')
+    const v1Db = new DatabaseSync(v1DbPath)
+    v1Db.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE project_bundle (
+        workspace_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        board_revision INTEGER NOT NULL,
+        instructions TEXT NOT NULL,
+        knowledge_library_ids_json TEXT NOT NULL,
+        standing_team_id TEXT,
+        skill_names_json TEXT NOT NULL,
+        credential_refs_json TEXT NOT NULL,
+        plan_export_enabled INTEGER NOT NULL,
+        plan_export_digest TEXT,
+        plan_export_revision INTEGER NOT NULL,
+        plan_export_cards_json TEXT NOT NULL DEFAULT '{}',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE plan_cards (
+        card_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL,
+        position INTEGER NOT NULL, assignee_kind TEXT NOT NULL, assignee_id TEXT, assignee_label TEXT,
+        linked_session_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_activity (
+        activity_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
+        actor TEXT NOT NULL, entity_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_sessions (
+        session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+        is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE confirmed_credentials (
+        workspace_id TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL,
+        label TEXT, confirmed_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, kind, identifier)
+      );
+      INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+      INSERT INTO project_bundle VALUES ('ws-v1-upgrade', 3, 1, 'Legacy v1 instructions', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', 1000);
+      INSERT INTO project_sessions VALUES ('v1-sess-1', 'ws-v1-upgrade', 'Legacy Private Session', 1, 3, 1001);
+      PRAGMA user_version = 1;
+    `)
+    v1Db.close()
+    const upgradeStore = new ProjectWorkspaceSqliteStore(projectsRoot, () => 3500)
+    try {
+      const upMeta = makeMeta('ws-v1-upgrade', wsPath)
+      const upgradedBundle = upgradeStore.getBundle(upMeta)
+      expect(upgradedBundle.revision).toBe(3)
+      expect(upgradedBundle.instructions).toBe('Legacy v1 instructions')
+      expect(upgradeStore.listProjectSessions(upMeta, 'local-owner')).toHaveLength(1)
+      expect(upgradeStore.listProjectSessions(upMeta, 'shared')).toHaveLength(0)
+
+      upgradeStore.persistSessionCredentialScope(upMeta, {
+        rootSessionId: SessionId('v1-sess-1'),
+        mode: 'collaborative',
+        epoch: 2,
+        transitionedToCollaboration: true,
+        personalCredentialTainted: true,
+        approvedCredentialRefs: [],
+        childSessionIds: [SessionId('v1-child-1')],
+      })
+      expect(upgradeStore.getSessionCredentialScope(upMeta, SessionId('v1-child-1'))).toMatchObject({
+        sessionId: SessionId('v1-sess-1'),
+        mode: 'collaborative',
+        epoch: 2,
+        transitionedToCollaboration: true,
+        personalCredentialTainted: true,
+      })
+      expect(upgradeStore.isWorkspacePersonalTainted(upMeta)).toBe(true)
+      // Persisted collaboration scope is monotonic and cannot be downgraded back to local_single_user.
+      upgradeStore.persistSessionCredentialScope(upMeta, {
+        rootSessionId: SessionId('v1-sess-1'),
+        mode: 'local_single_user',
+        epoch: 1,
+        transitionedToCollaboration: false,
+        personalCredentialTainted: false,
+        approvedCredentialRefs: [],
+      })
+      expect(upgradeStore.getSessionCredentialScope(upMeta, SessionId('v1-sess-1'))).toMatchObject({
+        sessionId: SessionId('v1-sess-1'),
+        mode: 'collaborative',
+        epoch: 2,
+        transitionedToCollaboration: true,
+        personalCredentialTainted: true,
+      })
+      // Private session stays private in shared projections after persisting collaboration scope.
+      expect(upgradeStore.listProjectSessions(upMeta, 'shared')).toHaveLength(0)
+    } finally {
+      upgradeStore.close()
+    }
+    const checkV2Db = new DatabaseSync(v1DbPath)
+    expect((checkV2Db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(PROJECT_WORKSPACE_SCHEMA_VERSION)
+    checkV2Db.close()
+
+    // Future cloud-disclosure schema version fails closed with SCHEMA_INCOMPATIBLE.
+    const badDisclosureRoot = join(tempRoot, 'projects-bad-disclosure')
+    await mkdir(join(badDisclosureRoot, '_meta'), { recursive: true })
+    const badDisclosureDb = new DatabaseSync(join(badDisclosureRoot, '_meta', 'cloud-disclosure.sqlite'))
+    badDisclosureDb.exec(`PRAGMA user_version = ${CLOUD_DISCLOSURE_SCHEMA_VERSION + 5}`)
+    badDisclosureDb.close()
+    const badDisclosureStore = new ProjectWorkspaceSqliteStore(badDisclosureRoot, () => 3600)
+    try {
+      expect(() => badDisclosureStore.getDownloadedCloudAsset('/tmp/nonexistent.md')).toThrow(ProjectWorkspaceError)
+    } finally {
+      badDisclosureStore.close()
     }
 
     // recordProjectSession + rollbackProjectSession deletes fresh rows and restores prior rows on overwrite.

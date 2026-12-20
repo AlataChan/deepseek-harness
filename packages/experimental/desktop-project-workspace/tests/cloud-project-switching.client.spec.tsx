@@ -1347,4 +1347,231 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
     })
     expect(discoveryCalls).toBe(2)
   })
+
+  it('wires explicit user collaboration transition in local and cloud Tasks without inferring transition from view switches or folder picks', async () => {
+    const alpha = makeCloudProject({
+      projectCode: 'proj-alpha',
+      targetId: 'emp-alpha',
+      targetName: 'Alpha Researcher',
+      cardTitle: 'Alpha card',
+      assetPath: 'docs/alpha.md',
+    })
+    const beta = makeCloudProject({
+      projectCode: 'proj-beta',
+      targetId: 'emp-beta',
+      targetName: 'Beta Researcher',
+      cardTitle: 'Beta card',
+      assetPath: 'materials/beta.md',
+    })
+
+    const transitionedSessions = new Set<string>()
+    const transitionSpy = vi.fn<NonNullable<ProjectWorkbenchOps['transitionSessionToCollaboration']>>(async (input) => {
+      transitionedSessions.add(input.sessionId)
+      return {
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+        epoch: 2,
+        transitionedToCollaboration: true,
+        cancelledAgentCount: 0,
+        personalCredentialTainted: false,
+      }
+    })
+    const cloudOps = createBaseCloudOps(alpha, beta)
+
+    const ctx = new Context()
+    const locale = new LocaleRuntime(ctx)
+    locale.setLocale('en')
+    ctx.provide('locale', locale)
+    const slots = new SlotRegistry(ctx)
+    slots.installLocale(locale)
+    slots.install(createSlotRenderer())
+    const emptyBinding: ScopedStandardSourceBinding = {
+      key: '',
+      ctx,
+      hooks: {},
+      keyedHooks: {},
+      props: {},
+    }
+    const emptySource = { getSnapshot: () => emptyBinding, subscribe: () => () => {} }
+    const maybeAdapter: SlotScopeAdapter = {
+      current: emptySource,
+      bindingSource: () => emptySource,
+      renderArea: (_current, props) => props.children,
+    }
+    slots.installScope('session', maybeAdapter)
+
+    const ws1 = makeWorkspaceView('ws-1', 'Local Folder', '/tmp/ws-1')
+    const wsStore = createSnapshotStore<WorkspaceSnapshot>({
+      items: [ws1],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      state: 'idle',
+      phase: 'ready',
+      error: null,
+    })
+    const workspaces: IWorkspaces = {
+      list: wsStore,
+      create: vi.fn(async () => ws1),
+      initializeDefault: vi.fn(async () => undefined),
+      rename: vi.fn(async () => ws1),
+      delete: vi.fn(async () => {}),
+      insertBefore: vi.fn(async () => {}),
+      archiveSession: vi.fn(async () => {}),
+      unarchiveSession: vi.fn(async () => {}),
+      pinSession: vi.fn(async () => {}),
+      unpinSession: vi.fn(async () => {}),
+      insertSessionBefore: vi.fn(async () => ws1),
+    }
+    const uiWorkspace = {
+      pickDirectory: vi.fn(async () => '/tmp/downloads'),
+      openSession: vi.fn(),
+    } as Pick<UiWorkspace, 'pickDirectory' | 'openSession'> as UiWorkspace
+    const connection = {
+      rpc: { call: vi.fn(async () => ({ ok: true as const, value: {} })) },
+    } as Pick<ConnectionHandle, 'rpc'> as ConnectionHandle
+    ctx.provide('workspaces', workspaces)
+    ctx.provide('uiWorkspace', uiWorkspace)
+    ctx.provide('connection', connection)
+    slots.register({
+      name: 'root',
+      children: {
+        main: { kind: 'keyed', scope: 'root' },
+        'sidebar.panellist': { kind: 'list', scope: 'root' },
+        'shell.overlay': { kind: 'list', scope: 'root' },
+      },
+    }, PanelHost)
+
+    const ops: ProjectWorkbenchOps = {
+      getOverview: vi.fn(async (wsId: string): Promise<ProjectWorkspaceOverview> => {
+        const base = makeLocalOverview(wsId)
+        const s1 = SessionId('sess-local-priv-1')
+        const s2 = SessionId('sess-local-priv-2')
+        return {
+          ...base,
+          sessions: [
+            {
+              sessionId: s1,
+              workspaceId: brandString<WorkspaceId>(wsId),
+              title: 'Private Local Analysis 1',
+              isPrivate: true,
+              bundleRevision: 1,
+              createdAt: 1_700_000_000_001,
+            },
+            {
+              sessionId: s2,
+              workspaceId: brandString<WorkspaceId>(wsId),
+              title: 'Private Local Analysis 2',
+              isPrivate: true,
+              bundleRevision: 1,
+              createdAt: 1_700_000_000_002,
+            },
+          ],
+          sharedSessions: [],
+          sessionCredentialStatuses: Object.fromEntries(
+            [s1, s2].filter(id => transitionedSessions.has(id)).map(id => [id, {
+              workspaceId: wsId,
+              sessionId: id,
+              mode: 'collaborative' as const,
+              epoch: 2,
+              transitionedToCollaboration: true,
+              personalCredentialTainted: false,
+            }]),
+          ),
+        }
+      }),
+      updateBundle: vi.fn(),
+      confirmCredentialBinding: vi.fn(),
+      exportSnapshot: vi.fn(),
+      createPlanCard: vi.fn(),
+      updatePlanCard: vi.fn(),
+      movePlanCard: vi.fn(),
+      deletePlanCard: vi.fn(),
+      exportPlanMarkdown: vi.fn(),
+      submitComposer: vi.fn(),
+      grantScopedPermission: vi.fn(),
+      revokeScopedPermission: vi.fn(),
+      transitionSessionToCollaboration: transitionSpy,
+      cloud: cloudOps,
+    }
+
+    applyProjectWorkspaceClient(ctx, { ops })
+    render(slots.renderSlot('root', {}) as ReactElement)
+
+    // 1. Opening views, toggling Shared Preview, switching to Cloud, downloading an asset, and binding ws-1
+    // MUST NOT infer or trigger transitionSessionToCollaboration!
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'Coastal Conservation Org / proj-alpha' })).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('session-enter-collaboration-sess-local-priv-1')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Shared Preview' }))
+    expect(screen.queryByTestId('session-enter-collaboration-sess-local-priv-1')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Local (Full)' }))
+
+    fireEvent.change(screen.getByLabelText('Project Workspace'), { target: { value: 'cloud:proj-alpha' } })
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-panel')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('tab', { name: 'Assets' }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Download to Folder' })).toBeTruthy()
+    })
+    const downloadSpy = vi.spyOn(cloudOps, 'downloadAssetToLocal')
+    fireEvent.click(screen.getByRole('button', { name: 'Download to Folder' }))
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('exec-mode-local').hasAttribute('disabled')).toBe(false)
+    })
+    fireEvent.click(screen.getByTestId('exec-mode-local'))
+    fireEvent.change(screen.getByTestId('cloud-local-ws-select'), { target: { value: 'ws-1' } })
+    expect(transitionSpy).not.toHaveBeenCalled()
+
+    // 2. Explicit Cloud Tasks action transitions ONLY sess-local-priv-2 into cloud_project with exact workspace/session/actor!
+    fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-session-enter-collaboration-sess-local-priv-2')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('cloud-session-enter-collaboration-sess-local-priv-2'))
+    await waitFor(() => {
+      expect(transitionSpy).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('cloud-local-session-restricted-sess-local-priv-2')).toBeTruthy()
+    })
+    expect(transitionSpy).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceId: 'ws-1',
+      sessionId: 'sess-local-priv-2',
+      targetMode: 'cloud_project',
+    }))
+    expect((transitionSpy.mock.calls[0]?.[0] as { readonly reason?: string }).reason).toContain('proj-alpha')
+    expect((transitionSpy.mock.calls[0]?.[0] as { readonly reason?: string }).reason).toContain('bob')
+
+    // Switching Cloud A -> Cloud B must NOT expose A's bound local companion sessions under B!
+    fireEvent.change(screen.getByLabelText('Project Workspace'), { target: { value: 'cloud:proj-beta' } })
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-view-tasks').textContent).toContain('Verified proj-beta stations.')
+    })
+    expect(screen.queryByTestId('cloud-bound-local-sessions')).toBeNull()
+
+    // 3. Local Tasks explicit action transitions sess-local-priv-1 into collaborative
+    // while keeping the private session hidden in Shared Preview.
+    fireEvent.change(screen.getByLabelText('Project Workspace'), { target: { value: 'ws-1' } })
+    await waitFor(() => {
+      expect(screen.getByTestId('session-enter-collaboration-sess-local-priv-1')).toBeTruthy()
+      expect(screen.getByTestId('session-collab-restricted-sess-local-priv-2')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('session-enter-collaboration-sess-local-priv-1'))
+    await waitFor(() => {
+      expect(transitionSpy).toHaveBeenCalledTimes(2)
+      expect(screen.getByTestId('session-collab-restricted-sess-local-priv-1')).toBeTruthy()
+    })
+    expect(transitionSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      workspaceId: 'ws-1',
+      sessionId: 'sess-local-priv-1',
+      targetMode: 'collaborative',
+    }))
+    fireEvent.click(screen.getByRole('button', { name: 'Shared Preview' }))
+    expect(document.body.textContent ?? '').not.toContain('Private Local Analysis 1')
+    expect(document.body.textContent ?? '').not.toContain('Private Local Analysis 2')
+  })
 })

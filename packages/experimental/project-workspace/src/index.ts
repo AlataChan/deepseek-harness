@@ -251,6 +251,26 @@ export abstract class ProjectWorkspaceService extends Service {
   }
 
   /**
+   * Durably record a downloaded cloud vault or continuation artifact digest so local modifications
+   * require renewed publication review even after a Desktop restart.
+   *
+   * @param localPath - Absolute local destination path of the downloaded cloud asset.
+   * @param record - Cloud project, relative path, downloaded SHA-256 digest, and source audience scope.
+   */
+  recordDownloadedCloudAsset(
+    localPath: string,
+    record: {
+      readonly projectCode: string
+      readonly relativePath: string
+      readonly downloadedDigest: string
+      readonly sourceAudienceScope: 'narrow' | 'project_members' | 'organization_wide'
+    },
+  ): void {
+    void localPath
+    void record
+  }
+
+  /**
    * Resolve and return the declarative project bundle for a registered `WorkspaceId`.
    * @param workspaceId - Registered workspace identifier.
    * @returns Current project bundle.

@@ -162,16 +162,16 @@ export interface ProjectWorkbenchOps {
     readonly ttlMs: number
   }): Promise<ProjectScopedGrantItem>
   revokeScopedPermission(grantId: string): Promise<{ readonly revoked: true }>
-  transitionSessionToCollaboration?(input: {
+  readonly transitionSessionToCollaboration?: (input: {
     readonly workspaceId: string
     readonly sessionId: string
     readonly targetMode?: 'collaborative' | 'cloud_project'
     readonly reason?: string
-  }): Promise<ProjectSessionCollaborationTransitionResult>
-  getSessionCredentialStatus?(input: {
+  }) => Promise<ProjectSessionCollaborationTransitionResult>
+  readonly getSessionCredentialStatus?: (input: {
     readonly workspaceId: string
     readonly sessionId: string
-  }): Promise<ProjectSessionCredentialStatus | null>
+  }) => Promise<ProjectSessionCredentialStatus | null>
 }
 
 function readProjectErrorCode(details: object): string | undefined {
