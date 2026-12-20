@@ -133,8 +133,8 @@ import { createServer } from 'node:http';
 const PORT = ${LOOPBACK_MODEL_PORT};
 const SEATS_BY_TEAM = {
   document: ['archivist', 'drafter', 'metric-checker', 'reviewer'],
-  case: ['intake', 'evidence-checker', 'draft-writer', 'reviewer'],
-  comms: ['copy-writer', 'fact-checker', 'visual-director', 'reviewer'],
+  case: ['notetaker', 'redactor', 'case-writer', 'librarian'],
+  comms: ['sourcer', 'outliner', 'copywriter', 'compliance-reviewer'],
 };
 
 let totalCalls = 0;
@@ -167,9 +167,12 @@ async function decideReply(req) {
       return { kind: 'tool_call', toolName: 'project_asset_pull', toolArgs: { relativePath: 'materials/orchard.md' } };
     }
     if (stepIndex === 2) {
-      return { kind: 'tool_call', toolName: 'project_kb_retrieve', toolArgs: { query: 'zinnia314', layer: 'raw' } };
+      return { kind: 'tool_call', toolName: 'project_asset_pull', toolArgs: { relativePath: 'reports/cont.md' } };
     }
     if (stepIndex === 3) {
+      return { kind: 'tool_call', toolName: 'project_kb_retrieve', toolArgs: { query: 'zinnia314', layer: 'raw' } };
+    }
+    if (stepIndex === 4) {
       const kbSearchText = toolResults.find(r => r.toolName === 'project_kb_retrieve')?.text ?? '{}';
       let passageId;
       try {
@@ -184,7 +187,7 @@ async function decideReply(req) {
         toolArgs: passageId ? { passageId } : { path: 'raw/materials/orchard.md' },
       };
     }
-    if (stepIndex === 4) {
+    if (stepIndex === 5) {
       return {
         kind: 'tool_call',
         toolName: 'project_asset_push',
@@ -196,7 +199,7 @@ async function decideReply(req) {
         },
       };
     }
-    if (stepIndex === 5) {
+    if (stepIndex === 6) {
       const planText = toolResults.find(r => r.toolName === 'project_plan_query')?.text ?? '{}';
       let currentRevision = 1;
       try {
@@ -219,7 +222,9 @@ async function decideReply(req) {
         },
       };
     }
-    const pullText = toolResults.find(r => r.toolName === 'project_asset_pull')?.text ?? '{}';
+    const assetPulls = toolResults.filter(r => r.toolName === 'project_asset_pull');
+    const pullText = assetPulls[0]?.text ?? '{}';
+    const contPullText = assetPulls[1]?.text ?? '';
     let pulled = '';
     try {
       const parsed = JSON.parse(pullText);
@@ -230,11 +235,12 @@ async function decideReply(req) {
     const kbReadText = toolResults.find(r => r.toolName === 'project_kb_read')?.text ?? '';
     const hasZinnia = pulled.includes('zinnia314') && kbReadText.includes('zinnia314');
     const hasCycle = pulled.includes('5719') && kbReadText.includes('5719');
+    const unpinnedDenied = contPullText.includes('outside the employee') || contPullText.includes('ASSET_OUTSIDE_PINNED_SNAPSHOT');
     return {
       kind: 'text',
-      text: hasZinnia && hasCycle
-        ? 'INSTALLED_EMP_OK:zinnia314:5719:PLAN_UPDATED'
-        : 'INSTALLED_EMP_MISMATCH:' + JSON.stringify({ hasZinnia, hasCycle }),
+      text: hasZinnia && hasCycle && unpinnedDenied
+        ? 'INSTALLED_EMP_OK:zinnia314:5719:UNPINNED_DENIED:PLAN_UPDATED'
+        : 'INSTALLED_EMP_MISMATCH:' + JSON.stringify({ hasZinnia, hasCycle, unpinnedDenied, pullText: pullText.slice(0, 120), contPullText: contPullText.slice(0, 120), kbReadText: kbReadText.slice(0, 120) }),
     };
   }
 
@@ -983,7 +989,7 @@ if (hoffApp.handoff.status !== 'delivered') {
   throw new Error('Expected handoff delivered cleanly by designated manager Carol: ' + JSON.stringify(hoffApp));
 }
 const daveReadHandoff = await client.readProjectHandoff(dave.deviceToken, hoffApp.handoff.handoffId);
-if (daveReadHandoff.handoffId !== hoffApp.handoff.handoffId || daveReadHandoff.deliverables.length !== 1) {
+if (daveReadHandoff.handoffId !== hoffApp.handoff.handoffId || daveReadHandoff.selectedDeliverables.length !== 1) {
   throw new Error('Expected destination member Dave to read verified handoff: ' + JSON.stringify(daveReadHandoff));
 }
 
@@ -1119,10 +1125,11 @@ if (daveExecDenied !== 403) throw new Error('Expected excluded member Dave denie
 const a1 = await client.submitProjectAssignment(bob.deviceToken, {
   projectCode: 'proj-alpha', assignmentId: 'assign-inst-1', planItemId: 'card-alpha-1',
   targetKind: 'employee', targetId: 'emp-alpha', prompt: 'EXEC_EMP_REAL_TOOLS Summarize orchard cycle and update plan',
+  pinnedAssetDigests: [orchardSha],
 });
 if (
   a1.assignment.status !== 'completed'
-  || a1.assignment.resultSummary !== 'INSTALLED_EMP_OK:zinnia314:5719:PLAN_UPDATED'
+  || a1.assignment.resultSummary !== 'INSTALLED_EMP_OK:zinnia314:5719:UNPINNED_DENIED:PLAN_UPDATED'
   || !a1.assignment.sessionId
 ) {
   throw new Error('Expected real completed employee execution with verifiable tool answer: ' + JSON.stringify(a1));
@@ -1158,12 +1165,13 @@ const statsBeforeRetry = await getLoopbackStats();
 const a1Retry = await client.submitProjectAssignment(bob.deviceToken, {
   projectCode: 'proj-alpha', assignmentId: 'assign-inst-1', planItemId: 'card-alpha-1',
   targetKind: 'employee', targetId: 'emp-alpha', prompt: 'EXEC_EMP_REAL_TOOLS Summarize orchard cycle and update plan',
+  pinnedAssetDigests: [orchardSha],
 });
 const statsAfterRetry = await getLoopbackStats();
 if (
   !a1Retry.idempotentReplay
   || a1Retry.assignment.pinnedRevisionId !== alphaR1
-  || a1Retry.assignment.resultSummary !== 'INSTALLED_EMP_OK:zinnia314:5719:PLAN_UPDATED'
+  || a1Retry.assignment.resultSummary !== 'INSTALLED_EMP_OK:zinnia314:5719:UNPINNED_DENIED:PLAN_UPDATED'
   || statsAfterRetry.totalCalls !== statsBeforeRetry.totalCalls
 ) {
   throw new Error('Idempotent retry did not stay pinned to alphaR1 without extra execution: ' + JSON.stringify({ a1Retry, statsBeforeRetry, statsAfterRetry }));
@@ -1173,6 +1181,7 @@ try {
   await client.submitProjectAssignment(bob.deviceToken, {
     projectCode: 'proj-alpha', assignmentId: 'assign-inst-1', planItemId: 'card-alpha-1',
     targetKind: 'employee', targetId: 'emp-alpha', prompt: 'CHANGED PROMPT',
+    pinnedAssetDigests: [orchardSha],
   });
 } catch (e) { assignConflict = e.code; }
 if (assignConflict !== 'ASSIGNMENT_PAYLOAD_CONFLICT') throw new Error('Expected ASSIGNMENT_PAYLOAD_CONFLICT, got ' + assignConflict);
@@ -1289,15 +1298,29 @@ await client.withdrawProjectTarget(carol.deviceToken, {
 });
 await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/release-withdraw-gate', { method: 'POST' });
 const withdrawOutcome = await withdrawPromise;
-const withdrawStored = await client.getProjectAssignment(bob.deviceToken, {
-  projectCode: 'proj-alpha', assignmentId: 'assign-inst-withdraw-1',
-});
+let withdrawReadResult;
+try {
+  withdrawReadResult = {
+    ok: true,
+    record: await client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha', assignmentId: 'assign-inst-withdraw-1',
+    }),
+  };
+} catch (e) {
+  withdrawReadResult = { ok: false, status: e.statusCode ?? -1, code: e.code ?? '' };
+}
+const withdrawSuppressedCleanly = withdrawReadResult.ok
+  ? (
+    withdrawReadResult.record.status === 'suppressed'
+    && !(withdrawReadResult.record.resultSummary ?? '').includes('WITHDRAW_LEAK_SHOULD_NEVER_RETURN')
+  )
+  : (withdrawReadResult.status === 403 && withdrawReadResult.code === 'TARGET_WITHDRAWN');
 if (
-  withdrawStored.status === 'completed'
-  || (withdrawStored.resultSummary ?? '').includes('WITHDRAW_LEAK_SHOULD_NEVER_RETURN')
+  !withdrawSuppressedCleanly
   || (withdrawOutcome.ok && withdrawOutcome.res.assignment.status === 'completed')
+  || JSON.stringify(withdrawOutcome).includes('WITHDRAW_LEAK_SHOULD_NEVER_RETURN')
 ) {
-  throw new Error('Live withdrawal leaked completed result: ' + JSON.stringify({ withdrawOutcome, withdrawStored }));
+  throw new Error('Live withdrawal leaked completed result: ' + JSON.stringify({ withdrawOutcome, withdrawReadResult }));
 }
 let afterWithdrawDenied = '';
 try {
@@ -1385,7 +1408,7 @@ console.log(JSON.stringify({
   employeeExecutedTools: a1.assignment.executedTools,
   standingTeamResults,
   concurrentModelCalls: statsAfterConc.concurrentCalls,
-  withdrawStatus: withdrawStored.status,
+  withdrawStatus: withdrawReadResult.ok ? withdrawReadResult.record.status : withdrawReadResult.code,
   personalCredBlockedCount: statsBeforeRestart.personalCredBlockedCount,
   handoffDelivered: hoffApp.handoff.status === 'delivered',
   linkedHandoffPublicationId: hoffSub.linkedPublicationId,
@@ -1415,7 +1438,7 @@ console.log(JSON.stringify({
        if (rec.assignmentId === 'assign-inst-crash-carol') {
          rec.status = 'running';
          rec.resultSummary = null;
-         rec.finishedAt = null;
+         rec.completedAt = null;
          db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
          patched += 1;
        }
