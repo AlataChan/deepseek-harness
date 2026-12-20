@@ -98,6 +98,7 @@ export interface CloudProjectPanelProps {
   readonly cloudOps: CloudProjectWorkbenchOps
   readonly onOpenSession: (sessionId: string) => void
   readonly onPickDownloadDir?: (() => Promise<string | null>) | undefined
+  readonly showOverlayToast?: ((text: string) => boolean) | undefined
   readonly activeAssignmentPollMs?: number | undefined
 }
 
@@ -222,6 +223,7 @@ function cloudActivityKindLabel(
 ): string {
   switch (kind) {
     case 'plan_updated': return t('cloud.activityKind.plan_updated')
+    case 'asset_published': return t('cloud.activityKind.asset_published')
     case 'asset_committed':
     case 'asset_uploaded': return t('cloud.activityKind.asset_uploaded')
     case 'asset_removed': return t('cloud.activityKind.asset_removed')
@@ -230,10 +232,18 @@ function cloudActivityKindLabel(
     case 'handoff_submitted': return t('cloud.activityKind.handoff_submitted')
     case 'handoff_approved': return t('cloud.activityKind.handoff_approved')
     case 'handoff_rejected': return t('cloud.activityKind.handoff_rejected')
-    case 'handoff_cancelled': return t('cloud.handoffStatus.cancelled')
+    case 'handoff_decided': return t('cloud.activityKind.handoff_decided')
+    case 'handoff_cancelled': return t('cloud.activityKind.handoff_cancelled')
     case 'private_task_event': return t('cloud.activityKind.private_task_event')
     default: return t('cloud.activityKind.other')
   }
+}
+
+function cloudKbHitLayerLabel(
+  layer: 'raw' | 'wiki',
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  return layer === 'wiki' ? t('cloud.kbHitLayerWiki') : t('cloud.kbHitLayerRaw')
 }
 
 function cloudAssignmentStatusLabel(
@@ -390,6 +400,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     cloudOps,
     onOpenSession,
     onPickDownloadDir,
+    showOverlayToast,
     activeAssignmentPollMs = DEFAULT_ACTIVE_ASSIGNMENT_POLL_MS,
   } = props
 
@@ -464,7 +475,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   // Visit-scoped server read/preview states: never bleed across project switches or visits.
   const [kbResultState, setKbResultState] = useState<VisitScopedValue<CloudProjectKbRetrieveView> | null>(null)
   const [kbReadViewState, setKbReadViewState] = useState<VisitScopedValue<CloudProjectKbReadView> | null>(null)
-  const [handoffPreviewState, setHandoffPreviewState] = useState<VisitScopedValue<CloudProjectHandoffPreviewView> | null>(null)
+  const [handoffPreviewState, setHandoffPreviewState] = useState<
+    (VisitScopedValue<CloudProjectHandoffPreviewView> & { readonly destinationProjectCode: string }) | null
+  >(null)
   const [verifiedHandoffReadState, setVerifiedHandoffReadState] = useState<VisitScopedValue<CloudProjectHandoffPackageView> | null>(null)
   const [deliverablesState, setDeliverablesState] = useState<VisitScopedValue<readonly string[]>>(() => ({
     scopeKey: activeScopeKey,
@@ -580,9 +593,13 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
 
   const showToastNotice = useCallback((scopeKey: string, message: string): void => {
     if (!mountedRef.current || activeScopeKeyRef.current !== scopeKey) return
+    if (showOverlayToast?.(message)) {
+      setNoticeState(null)
+      return
+    }
     toastSeqRef.current += 1
     setNoticeState({ scopeKey, text: message, seq: toastSeqRef.current })
-  }, [])
+  }, [showOverlayToast])
 
   const clearVisitServerState = useCallback((targetScopeKey: string, targetProjectCode: string): void => {
     if (activeScopeKeyRef.current === targetScopeKey) {
@@ -847,7 +864,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
 
   const kbResult = kbResultState !== null && kbResultState.scopeKey === activeScopeKey ? kbResultState.data : null
   const kbReadView = kbReadViewState !== null && kbReadViewState.scopeKey === activeScopeKey ? kbReadViewState.data : null
-  const handoffPreview = handoffPreviewState !== null && handoffPreviewState.scopeKey === activeScopeKey
+  const handoffPreview = handoffPreviewState !== null
+    && handoffPreviewState.scopeKey === activeScopeKey
+    && joinedProjects.some(p => p.projectCode === handoffPreviewState.destinationProjectCode)
     ? handoffPreviewState.data
     : null
   const verifiedHandoffRead = verifiedHandoffReadState !== null && verifiedHandoffReadState.scopeKey === activeScopeKey
@@ -1613,7 +1632,12 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       ) {
         return
       }
-      setHandoffPreviewState({ scopeKey: originScopeKey, visitSeq: originVisit, data: preview })
+      setHandoffPreviewState({
+        scopeKey: originScopeKey,
+        visitSeq: originVisit,
+        destinationProjectCode: originDestProject,
+        data: preview,
+      })
     } catch (error: unknown) {
       handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
@@ -2529,7 +2553,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                   <div className={css.muted}>{hit.text}</div>
                                 </div>
                                 <div className={css.row}>
-                                  <span className={css.badge}>{hit.layer}</span>
+                                  <span className={css.badge}>{cloudKbHitLayerLabel(hit.layer, t)}</span>
                                   <button
                                     type="button"
                                     className={css.btn}
@@ -2731,45 +2755,49 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         </main>
         {railOpen && overview !== null && (
           <aside id="project-config-rail" className={css.rail} data-testid="cloud-config-rail">
-            <h3 className={css.sectionTitle}>{t('cloud.railHeading')}</h3>
-            <div className={css.section}>
-              <div className={css.muted}>{t('cloud.railOrgLabel')}</div>
-              <div>{overview.summary.organizationName} / {overview.summary.projectCode}</div>
-              <div className={css.muted}>{t('cloud.railRoleLabel')}</div>
-              <div>
-                <span className={css.badge}>
-                  {overview.summary.isDesignatedManager ? t('cloud.managerBadge') : t('cloud.memberBadge')}
-                </span>
-              </div>
-              <div className={css.muted}>{t('cloud.railStandingTeamsLabel')}</div>
-              <div>
-                {overview.summary.standingTeamsQualified
-                  ? t('cloud.railStandingTeamsReady', { teams: overview.summary.supportedStandingTeams.join(', ') })
-                  : t('cloud.railStandingTeamsNotReady')}
-              </div>
-              <div className={css.muted}>{t('cloud.railBoundFolderLabel')}</div>
-              <div>{boundLocalWorkspace !== null ? boundLocalWorkspace.title : t('cloud.railUnboundFolder')}</div>
+            <div className={css.railHeader}>
+              <h3 className={css.railTitle}>{t('cloud.railHeading')}</h3>
             </div>
-            <div className={css.section}>
-              <div className={css.muted}>{t('cloud.railMembersLabel')} ({authorizedMembers.length})</div>
-              <div className={css.list}>
-                {authorizedMembers.map(m => (
-                  <div key={m.memberId} className={css.row}>
-                    <span>{m.displayName}</span>
-                    {m.isDesignatedManager && <span className={css.badge}>{t('cloud.managerBadge')}</span>}
-                  </div>
-                ))}
+            <div className={css.railBody}>
+              <div className={css.section}>
+                <div className={css.muted}>{t('cloud.railOrgLabel')}</div>
+                <div>{overview.summary.organizationName} / {overview.summary.projectCode}</div>
+                <div className={css.muted}>{t('cloud.railRoleLabel')}</div>
+                <div>
+                  <span className={css.badge}>
+                    {overview.summary.isDesignatedManager ? t('cloud.managerBadge') : t('cloud.memberBadge')}
+                  </span>
+                </div>
+                <div className={css.muted}>{t('cloud.railStandingTeamsLabel')}</div>
+                <div>
+                  {overview.summary.standingTeamsQualified
+                    ? t('cloud.railStandingTeamsReady', { teams: overview.summary.supportedStandingTeams.join(', ') })
+                    : t('cloud.railStandingTeamsNotReady')}
+                </div>
+                <div className={css.muted}>{t('cloud.railBoundFolderLabel')}</div>
+                <div>{boundLocalWorkspace !== null ? boundLocalWorkspace.title : t('cloud.railUnboundFolder')}</div>
               </div>
-            </div>
-            <div className={css.section}>
-              <div className={css.muted}>{t('cloud.railTargetsLabel')} ({overview.summary.targets.length})</div>
-              <div className={css.list}>
-                {overview.summary.targets.map(target => (
-                  <div key={`${target.sourceKind}:${target.publishedTargetId}`} className={css.row}>
-                    <span>{target.name}</span>
-                    <span className={css.badge}>{target.activeRevisionId}</span>
-                  </div>
-                ))}
+              <div className={css.section}>
+                <div className={css.muted}>{t('cloud.railMembersLabel')} ({authorizedMembers.length})</div>
+                <div className={css.list}>
+                  {authorizedMembers.map(m => (
+                    <div key={m.memberId} className={css.row}>
+                      <span>{m.displayName}</span>
+                      {m.isDesignatedManager && <span className={css.badge}>{t('cloud.managerBadge')}</span>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className={css.section}>
+                <div className={css.muted}>{t('cloud.railTargetsLabel')} ({overview.summary.targets.length})</div>
+                <div className={css.list}>
+                  {overview.summary.targets.map(target => (
+                    <div key={`${target.sourceKind}:${target.publishedTargetId}`} className={css.row}>
+                      <span>{target.name}</span>
+                      <span className={css.badge}>{target.activeRevisionId}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
           </aside>

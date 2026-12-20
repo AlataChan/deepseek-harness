@@ -134,7 +134,17 @@ export interface CloudProjectActivityItemView {
   readonly seq: number
   readonly eventId: string
   readonly projectCode: string
-  readonly kind: 'plan_updated' | 'asset_committed' | 'asset_removed' | 'handoff_submitted' | 'handoff_decided' | 'handoff_cancelled' | 'private_task_event'
+  readonly kind:
+    | 'plan_updated'
+    | 'asset_committed'
+    | 'asset_published'
+    | 'asset_removed'
+    | 'handoff_submitted'
+    | 'handoff_approved'
+    | 'handoff_rejected'
+    | 'handoff_decided'
+    | 'handoff_cancelled'
+    | 'private_task_event'
   readonly visibility: 'shared' | 'private'
   readonly ownerMemberId: string | null
   readonly actorMemberId: string

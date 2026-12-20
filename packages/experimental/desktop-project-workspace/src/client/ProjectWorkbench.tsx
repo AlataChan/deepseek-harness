@@ -4,9 +4,10 @@
  * @module @deepseek-ai/dsh-experimental-desktop-project-workspace/client/ProjectWorkbench
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   CloudJoinedProjectsResult,
@@ -16,6 +17,12 @@ import type {
   ProjectPlanStatus,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import type { ProjectWorkspaceOverview } from '../remote-types.ts'
+import {
+  cloudProjectPanelId,
+  type CloudProjectDiscoverySnapshot,
+  type CloudProjectDiscoveryStore,
+  type SharedCloudSessionStore,
+} from './cloud-discovery-store.ts'
 import {
   buildCloudProjectScopeKey,
   CloudProjectPanel,
@@ -52,7 +59,22 @@ export interface ProjectWorkbenchInjected {
   readonly onAddLocalFolder: () => Promise<string | null>
   readonly onPickDownloadDir?: () => Promise<string | null>
   readonly onOpenSession: (sessionId: string) => void
+  readonly initialCloudProjectCode?: string | undefined
+  readonly initialLocalWorkspaceId?: string | undefined
+  readonly cloudDiscoveryStore?: CloudProjectDiscoveryStore | undefined
+  readonly sharedCloudSessionStore?: SharedCloudSessionStore | undefined
+  readonly onSelectSidebarPanel?: ((panelId: MainPanelId) => boolean) | undefined
+  readonly onSelectLocalWorkspace?: ((workspaceId: string) => void) | undefined
+  readonly showOverlayToast?: ((text: string) => boolean) | undefined
+  readonly activeAssignmentPollMs?: number | undefined
 }
+
+const NOOP_SUBSCRIBE = (): (() => void) => () => {}
+const EMPTY_DISCOVERY_SNAPSHOT: CloudProjectDiscoverySnapshot = { discovery: null, error: null }
+const EMPTY_CLOUD_DRAFTS: Readonly<Record<string, CloudProjectDraftState>> = {}
+const GET_EMPTY_DISCOVERY_SNAPSHOT = (): CloudProjectDiscoverySnapshot => EMPTY_DISCOVERY_SNAPSHOT
+const GET_EMPTY_CLOUD_DRAFTS = (): Readonly<Record<string, CloudProjectDraftState>> => EMPTY_CLOUD_DRAFTS
+const PROJECT_SPACE_BASE_PANEL_ID = 'project-workspace' as MainPanelId
 
 /** Complete props received by {@link ProjectWorkbench} from the `main` slot. */
 export type ProjectWorkbenchProps = PropsRuntime<'main'>
@@ -108,16 +130,57 @@ const EMPTY_COMPOSER_STATE: WorkspaceComposerState = {
  * @returns Project Space panel element.
  */
 export function ProjectWorkbench(props: ProjectWorkbenchProps) {
-  const { t, ops, onAddLocalFolder, onPickDownloadDir, onOpenSession } = props
+  const {
+    t,
+    ops,
+    onAddLocalFolder,
+    onPickDownloadDir,
+    onOpenSession,
+    initialCloudProjectCode,
+    initialLocalWorkspaceId,
+    cloudDiscoveryStore,
+    sharedCloudSessionStore,
+    onSelectSidebarPanel,
+    onSelectLocalWorkspace,
+    showOverlayToast,
+    activeAssignmentPollMs,
+  } = props
   const locale = props.useActiveLocale(value => value)
   const workspaceSnapshot = props.useProjectWorkspaces(state => state)
   const workspaces = workspaceSnapshot.items
 
-  const [cloudDiscovery, setCloudDiscovery] = useState<CloudJoinedProjectsResult | null>(null)
-  const [selectedCloudProjectCode, setSelectedCloudProjectCode] = useState<string | null>(null)
+  const subscribeDiscovery = useCallback((listener: () => void) => (
+    cloudDiscoveryStore !== undefined ? cloudDiscoveryStore.observable.subscribe(listener) : NOOP_SUBSCRIBE()
+  ), [cloudDiscoveryStore])
+  const getDiscoverySnapshot = useCallback(() => (
+    cloudDiscoveryStore !== undefined ? cloudDiscoveryStore.observable.getSnapshot() : GET_EMPTY_DISCOVERY_SNAPSHOT()
+  ), [cloudDiscoveryStore])
+  const subscribeCloudDrafts = useCallback((listener: () => void) => (
+    sharedCloudSessionStore !== undefined ? sharedCloudSessionStore.observable.subscribe(listener) : NOOP_SUBSCRIBE()
+  ), [sharedCloudSessionStore])
+  const getCloudDraftsSnapshot = useCallback(() => (
+    sharedCloudSessionStore !== undefined ? sharedCloudSessionStore.observable.getSnapshot() : GET_EMPTY_CLOUD_DRAFTS()
+  ), [sharedCloudSessionStore])
+
+  const externalDiscoverySnapshot = useSyncExternalStore(subscribeDiscovery, getDiscoverySnapshot)
+  const externalCloudDrafts = useSyncExternalStore(subscribeCloudDrafts, getCloudDraftsSnapshot)
+
+  const [localCloudDiscovery, setLocalCloudDiscovery] = useState<CloudJoinedProjectsResult | null>(null)
+  const cloudDiscovery = cloudDiscoveryStore !== undefined
+    ? externalDiscoverySnapshot.discovery
+    : localCloudDiscovery
+  const [selectedCloudProjectCode, setSelectedCloudProjectCode] = useState<string | null>(
+    () => initialCloudProjectCode ?? null,
+  )
   const [cloudReloadNonce, setCloudReloadNonce] = useState(0)
-  const [cloudDraftsByScope, setCloudDraftsByScope] = useState<Readonly<Record<string, CloudProjectDraftState>>>({})
-  const cloudRetrySlotsRef = useRef<Record<string, CloudRetrySlot>>({})
+  const [localCloudDraftsByScope, setLocalCloudDraftsByScope] = useState<Readonly<Record<string, CloudProjectDraftState>>>({})
+  const localCloudRetrySlotsRef = useRef<Record<string, CloudRetrySlot>>({})
+  const cloudDraftsByScope = sharedCloudSessionStore !== undefined
+    ? externalCloudDrafts
+    : localCloudDraftsByScope
+  const cloudRetrySlotsRef = sharedCloudSessionStore !== undefined
+    ? sharedCloudSessionStore.retrySlotsRef
+    : localCloudRetrySlotsRef
   const workbenchMountedRef = useRef(true)
   const tRef = useRef(t)
   tRef.current = t
@@ -157,26 +220,31 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
   activeCloudScopeKeyRef.current = activeCloudScopeKey
   const isCloudMode = selectedCloudProjectCode !== null && ops.cloud !== undefined
 
-  const setCloudDraftForScope = useCallback((
+  const setLocalCloudDraftForScope = useCallback((
     scopeKey: string,
     defaultProjectCode: string,
     updater: (prev: CloudProjectDraftState) => CloudProjectDraftState,
   ) => {
     if (!workbenchMountedRef.current) return
-    setCloudDraftsByScope(prev => ({
+    setLocalCloudDraftsByScope(prev => ({
       ...prev,
       [scopeKey]: updater(prev[scopeKey] ?? createEmptyCloudProjectDraft(defaultProjectCode)),
     }))
   }, [])
+  const setCloudDraftForScope = sharedCloudSessionStore?.setDraftForScope ?? setLocalCloudDraftForScope
 
   const cloudSessionStore = useMemo<CloudProjectSessionStore>(() => ({
     draftsByScope: cloudDraftsByScope,
     setDraftForScope: setCloudDraftForScope,
     retrySlotsRef: cloudRetrySlotsRef,
-  }), [cloudDraftsByScope, setCloudDraftForScope])
+  }), [cloudDraftsByScope, setCloudDraftForScope, cloudRetrySlotsRef])
 
   const pruneCloudSessionStore = useCallback((allowedScopes: ReadonlySet<string>): void => {
-    setCloudDraftsByScope((prev) => {
+    if (sharedCloudSessionStore !== undefined) {
+      sharedCloudSessionStore.prune(allowedScopes)
+      return
+    }
+    setLocalCloudDraftsByScope((prev) => {
       let changed = false
       const next: Record<string, CloudProjectDraftState> = {}
       for (const [key, value] of Object.entries(prev)) {
@@ -188,21 +256,64 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
       }
       return changed ? next : prev
     })
-    const slots = cloudRetrySlotsRef.current
+    const slots = localCloudRetrySlotsRef.current
     for (const [slotKey, entry] of Object.entries(slots)) {
       if (!allowedScopes.has(entry.scopeKey)) {
         Reflect.deleteProperty(slots, slotKey)
       }
     }
-  }, [])
+  }, [sharedCloudSessionStore])
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [revisionConflict, setRevisionConflict] = useState(false)
+
+  const reconcileCloudSelection = useCallback((
+    res: CloudJoinedProjectsResult,
+    fallbackError?: string,
+  ): void => {
+    const prevCode = selectedCloudProjectCodeRef.current
+    if (res.enrolled && res.projects.length > 0) {
+      if (prevCode !== null) {
+        if (!res.projects.some(p => p.projectCode === prevCode)) {
+          const fallbackCode = workspacesLengthRef.current === 0 ? (res.projects[0]?.projectCode ?? null) : null
+          setSelectedCloudProjectCode(fallbackCode)
+          if (fallbackError !== undefined && fallbackCode === null) {
+            setErrorBanner(tRef.current('error.generic', { message: fallbackError }))
+          }
+        }
+      } else if (initialCloudProjectCode === undefined && workspacesLengthRef.current === 0) {
+        setSelectedCloudProjectCode(res.projects[0]?.projectCode ?? null)
+      }
+    } else {
+      const wasInCloud = prevCode !== null
+      setSelectedCloudProjectCode(null)
+      if (wasInCloud && fallbackError !== undefined) {
+        setErrorBanner(tRef.current('error.generic', { message: fallbackError }))
+      }
+    }
+  }, [initialCloudProjectCode])
 
   const refreshCloudDiscovery = useCallback(async (options?: {
     readonly silent?: boolean
     readonly fallbackError?: string
   }): Promise<CloudJoinedProjectsResult | null> => {
+    if (cloudDiscoveryStore !== undefined) {
+      const wasInCloud = selectedCloudProjectCodeRef.current !== null
+      const res = await cloudDiscoveryStore.refresh(options)
+      if (!workbenchMountedRef.current) return null
+      if (res !== null) {
+        reconcileCloudSelection(res, options?.fallbackError)
+      } else {
+        const snap = cloudDiscoveryStore.observable.getSnapshot()
+        if (snap.error !== null && snap.error.isAuthOrDisconnect && wasInCloud) {
+          setSelectedCloudProjectCode(null)
+          if (!options?.silent) {
+            setErrorBanner(tRef.current('error.generic', { message: snap.error.message }))
+          }
+        }
+      }
+      return res
+    }
     const cloudOps = ops.cloud
     if (cloudOps === undefined) return null
     const controller = new AbortController()
@@ -220,28 +331,8 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
           : [],
       )
       pruneCloudSessionStore(allowedScopes)
-      setCloudDiscovery(res)
-
-      const prevCode = selectedCloudProjectCodeRef.current
-      if (res.enrolled && res.projects.length > 0) {
-        if (prevCode !== null) {
-          if (!res.projects.some(p => p.projectCode === prevCode)) {
-            const fallbackCode = workspacesLengthRef.current === 0 ? (res.projects[0]?.projectCode ?? null) : null
-            setSelectedCloudProjectCode(fallbackCode)
-            if (options?.fallbackError !== undefined && fallbackCode === null) {
-              setErrorBanner(tRef.current('error.generic', { message: options.fallbackError }))
-            }
-          }
-        } else if (workspacesLengthRef.current === 0) {
-          setSelectedCloudProjectCode(res.projects[0]?.projectCode ?? null)
-        }
-      } else {
-        const wasInCloud = prevCode !== null
-        setSelectedCloudProjectCode(null)
-        if (wasInCloud && options?.fallbackError !== undefined) {
-          setErrorBanner(tRef.current('error.generic', { message: options.fallbackError }))
-        }
-      }
+      setLocalCloudDiscovery(res)
+      reconcileCloudSelection(res, options?.fallbackError)
       return res
     } catch (error: unknown) {
       if (!workbenchMountedRef.current || controller.signal.aborted || cloudDiscoverySeqRef.current !== seq) {
@@ -249,7 +340,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
       }
       if (isCloudAuthOrDisconnectError(error) && cloudDiscoveryRef.current?.enrolled) {
         pruneCloudSessionStore(new Set())
-        setCloudDiscovery({ enrolled: false, organizationName: null, memberId: null, projects: [] })
+        setLocalCloudDiscovery({ enrolled: false, organizationName: null, memberId: null, projects: [] })
         const wasInCloud = selectedCloudProjectCodeRef.current !== null
         setSelectedCloudProjectCode(null)
         if (!options?.silent && wasInCloud) {
@@ -263,18 +354,31 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
         cloudDiscoveryControllerRef.current = null
       }
     }
-  }, [ops.cloud, pruneCloudSessionStore])
+  }, [cloudDiscoveryStore, ops.cloud, pruneCloudSessionStore, reconcileCloudSelection])
 
   useEffect(() => {
-    if (ops.cloud === undefined) return
+    if (cloudDiscoveryStore !== undefined || ops.cloud === undefined) return
     void refreshCloudDiscovery({ silent: true })
-  }, [ops.cloud, refreshCloudDiscovery])
+  }, [cloudDiscoveryStore, ops.cloud, refreshCloudDiscovery])
 
   useEffect(() => {
-    if (workspaces.length === 0 && selectedCloudProjectCode === null && joinedCloudProjects.length > 0) {
+    if (cloudDiscoveryStore === undefined || externalDiscoverySnapshot.discovery === null) return
+    reconcileCloudSelection(
+      externalDiscoverySnapshot.discovery,
+      externalDiscoverySnapshot.error?.isAuthOrDisconnect ? externalDiscoverySnapshot.error.message : undefined,
+    )
+  }, [cloudDiscoveryStore, externalDiscoverySnapshot, reconcileCloudSelection])
+
+  useEffect(() => {
+    if (
+      initialCloudProjectCode === undefined
+      && workspaces.length === 0
+      && selectedCloudProjectCode === null
+      && joinedCloudProjects.length > 0
+    ) {
       setSelectedCloudProjectCode(joinedCloudProjects[0]?.projectCode ?? null)
     }
-  }, [workspaces.length, selectedCloudProjectCode, joinedCloudProjects])
+  }, [initialCloudProjectCode, workspaces.length, selectedCloudProjectCode, joinedCloudProjects])
 
   const handleCloudReload = useCallback(async () => {
     const beforeKey = activeCloudScopeKeyRef.current
@@ -289,7 +393,11 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     void refreshCloudDiscovery({ silent: false, fallbackError: message })
   }, [refreshCloudDiscovery])
 
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(workspaces[0]?.workspaceId ?? '')
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(() => (
+    initialLocalWorkspaceId !== undefined && workspaces.some(item => item.workspaceId === initialLocalWorkspaceId)
+      ? initialLocalWorkspaceId
+      : (workspaces[0]?.workspaceId ?? '')
+  ))
   const activeWorkspaceRef = useRef<string>(selectedWorkspaceId)
   activeWorkspaceRef.current = selectedWorkspaceId
   const loadSeqRef = useRef<number>(0)
@@ -442,6 +550,11 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
       const createdId = await onAddLocalFolder()
       if (!workbenchMountedRef.current) return
       if (createdId !== null) {
+        onSelectLocalWorkspace?.(createdId)
+        if (initialCloudProjectCode !== undefined && onSelectSidebarPanel?.(PROJECT_SPACE_BASE_PANEL_ID)) {
+          return
+        }
+        setSelectedCloudProjectCode(null)
         resetTransientWorkspaceState()
         setOverview(null)
         setSelectedWorkspaceId(createdId)
@@ -715,7 +828,14 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
               if (nextVal.startsWith('cloud:')) {
                 const code = nextVal.slice('cloud:'.length)
                 setErrorBanner(null)
+                if (onSelectSidebarPanel?.(cloudProjectPanelId(code))) {
+                  return
+                }
                 setSelectedCloudProjectCode(code)
+                return
+              }
+              onSelectLocalWorkspace?.(nextVal)
+              if (initialCloudProjectCode !== undefined && onSelectSidebarPanel?.(PROJECT_SPACE_BASE_PANEL_ID)) {
                 return
               }
               setSelectedCloudProjectCode(null)
@@ -825,6 +945,8 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
             cloudOps={ops.cloud}
             onOpenSession={onOpenSession}
             onPickDownloadDir={onPickDownloadDir}
+            showOverlayToast={showOverlayToast}
+            activeAssignmentPollMs={activeAssignmentPollMs}
           />
         </>
       ) : workspaces.length === 0 ? (
