@@ -338,6 +338,7 @@ describe('runtime consumer source audit', () => {
     const modules = join(root, 'node_modules')
     try {
       mkdirSync(join(root, 'scripts'))
+      writeFileSync(join(root, 'package.json'), '{"type":"module"}\n', 'utf8')
       cpSync(resolve(import.meta.dirname, 'verify-upstream-runtime-consumers.ts'), join(root, 'scripts/verify-upstream-runtime-consumers.ts'))
       symlinkSync(resolve(import.meta.dirname, '../node_modules'), modules, 'junction')
       const hook = fileURLToPath(import.meta.resolve('tsx/esm'))
