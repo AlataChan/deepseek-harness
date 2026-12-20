@@ -75,7 +75,7 @@ function makeLocalOverview(workspaceId: string): ProjectWorkspaceOverview {
     plan: {
       workspaceId: wsId,
       boardRevision: 0,
-      audience: 'local_private',
+      audience: 'local-owner',
       cards: [],
       planExportEnabled: false,
       planExportDigest: null,
@@ -84,7 +84,7 @@ function makeLocalOverview(workspaceId: string): ProjectWorkspaceOverview {
     sharedPlan: {
       workspaceId: wsId,
       boardRevision: 0,
-      audience: 'shared_member',
+      audience: 'shared',
       cards: [],
       planExportEnabled: false,
       planExportDigest: null,
@@ -378,11 +378,13 @@ function mountWorkbench(options: {
     binding: {
       workspaceId: brandString<WorkspaceId>('ws-1'),
       workspacePath: '/tmp/local-companion',
+      projectTitle: 'Local Companion Folder',
       bundleRevision: 1,
       instructions: '',
       knowledgeLibraries: [],
-      standingTeamId: null,
       skills: [],
+      approvedCredentialRefs: [],
+      isPrivate: false,
       boundAt: Date.now(),
     },
     resolvedMentions: [],
@@ -668,7 +670,7 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
         idempotentReplay: false,
       }
     })
-    const previewHandoffSpy = vi.fn(async () => ({
+    const previewHandoffSpy = vi.fn(async (_input: { readonly deliverables: readonly { readonly relativePath: string }[] }) => ({
       handoffId: 'hoff-real-prev',
       redactedSummary: 'Redacted real deliverable handoff',
       redactionCount: 0,
@@ -800,8 +802,8 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       }))
     })
     // Ensure NO fake 'handoff-summary.md' was fabricated!
-    const previewArg = previewHandoffSpy.mock.calls[0]?.[0] as { readonly deliverables: readonly { readonly relativePath: string }[] }
-    expect(previewArg.deliverables.some(d => d.relativePath === 'handoff-summary.md')).toBe(false)
+    const previewArg = previewHandoffSpy.mock.calls[0]?.[0]
+    expect(previewArg?.deliverables.some(d => d.relativePath === 'handoff-summary.md')).toBe(false)
 
     // 5. Read delivered handoff via live reauthorization!
     fireEvent.click(screen.getByTestId('handoff-read-hoff-delivered-1'))

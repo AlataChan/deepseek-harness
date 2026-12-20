@@ -352,9 +352,9 @@ class P1LoopbackLlmAdapter extends LlmAdapter {
 
   async listModels() {
     return [
-      { id: 'deepseek-flash', name: 'Loopback Flash', contextWindow: 64000, maxOutputTokens: 4096 },
-      { id: 'deepseek-chat', name: 'Loopback Chat', contextWindow: 64000, maxOutputTokens: 4096 },
-      { id: 'deepseek-reasoner', name: 'Loopback Reasoner', contextWindow: 64000, maxOutputTokens: 4096 },
+      { provider: 'deepseek-official', id: 'deepseek-flash', name: 'Loopback Flash' },
+      { provider: 'deepseek-official', id: 'deepseek-chat', name: 'Loopback Chat' },
+      { provider: 'deepseek-official', id: 'deepseek-reasoner', name: 'Loopback Reasoner' },
     ];
   }
 
@@ -414,7 +414,7 @@ class P1LoopbackLlmAdapter extends LlmAdapter {
       this.#seq += 1;
       const callId = ToolCallId('inst-call-' + this.#seq + '-' + assistantTurns);
       const argumentsJson = JSON.stringify(reply.toolArgs ?? {});
-      yield { type: 'block-start', index: 0, blockType: 'tool-call', id: callId, name: reply.toolName };
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' };
       yield {
         type: 'block-end',
         index: 0,

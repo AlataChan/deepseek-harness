@@ -1643,6 +1643,8 @@ else:
         byteLength: benignBuf.length,
         mediaType: 'text/markdown',
         origin: 'project_vault',
+        containsPersonalConnectorOutput: false,
+        locallyModifiedContinuation: false,
       }],
       permittedCitations: [],
     })

@@ -32,7 +32,7 @@ import {
   ToolCallId,
   createUserMessage,
   type GenerateOptions,
-  type ModelInfo,
+  type LlmModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -122,9 +122,9 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
     await ctx.plugin(WorkspaceRegistry)
     await ctx.plugin(TypertRegistry)
     await ctx.plugin(LocalCredentialProvider, {
-      filePath: join(credsDir, 'credentials.json'),
-      dotenvPath: join(wsADir, '.env'),
-      allowEnvFallback: true,
+      path: join(credsDir, 'credentials.yaml'),
+      dshHome: wsADir,
+      watch: false,
     })
     await ctx.credentials.set(credentialRef('PERSONAL_MAIL_TOKEN'), 'mail-secret-abc')
     await ctx.credentials.modifyRecord(credentialKey('personal', 'gmail'), () => Promise.resolve({
@@ -172,8 +172,8 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
     let childCredBlockedAfterTransition = false
 
     class InteractiveTestAdapter extends LlmAdapter {
-      override async listModels(): Promise<ModelInfo[]> {
-        return [{ id: 'mock-chat', name: 'Mock Chat', contextWindow: 64_000, maxOutputTokens: 4096 }]
+      override async listModels(): Promise<LlmModelInfo[]> {
+        return [{ provider: 'mock', id: 'mock-chat', name: 'Mock Chat' }]
       }
 
       override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -213,7 +213,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
         if (userText.includes('FETCH_FAST') && assistantCount === 0) {
           const callId = ToolCallId('call-fast-1')
           const args = JSON.stringify({ mode: 'fast' })
-          yield { type: 'block-start', index: 0, blockType: 'tool-call', id: callId, name: 'personal_connector_fetch' }
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'personal_connector_fetch', arguments: args } }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
@@ -225,7 +225,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
         if (userText.includes('FETCH_DELAYED') && !hasDelayedToolCall) {
           const callId = ToolCallId('call-delayed-2')
           const args = JSON.stringify({ mode: 'delayed' })
-          yield { type: 'block-start', index: 0, blockType: 'tool-call', id: callId, name: 'personal_connector_fetch' }
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'personal_connector_fetch', arguments: args } }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
@@ -444,7 +444,8 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
     await ctx.plugin(WorkspaceRegistry)
     await ctx.plugin(TypertRegistry)
     await ctx.plugin(LocalCredentialProvider, {
-      filePath: join(credsDir, 'credentials.json'),
+      path: join(credsDir, 'credentials.yaml'),
+      watch: false,
     })
     await ctx.credentials.set(credentialRef('PERSONAL_STRIPE_KEY'), 'sk_test_personal_123456')
     await ctx.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock-chat' })
@@ -466,15 +467,15 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
       },
     }))
     class SingleToolAdapter extends LlmAdapter {
-      override async listModels(): Promise<ModelInfo[]> {
-        return [{ id: 'mock-chat', name: 'Mock', contextWindow: 32_000, maxOutputTokens: 2048 }]
+      override async listModels(): Promise<LlmModelInfo[]> {
+        return [{ provider: 'mock', id: 'mock-chat', name: 'Mock' }]
       }
 
       override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
         const turns = options.messages.filter(m => m.role === 'assistant').length
         if (turns === 0) {
           const id = ToolCallId('call-taint-1')
-          yield { type: 'block-start', index: 0, blockType: 'tool-call', id, name: 'read_personal_secret' }
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'read_personal_secret', arguments: '{}' } }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
@@ -772,6 +773,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
         }),
         listTeams: async () => [],
         getTeam: async () => undefined,
+        listSeats: async () => [],
         listTeamSeats: async () => [],
       }),
       listLocalProviders: () => ['mock'],

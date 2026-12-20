@@ -978,7 +978,7 @@ export class RemoteResidentAdminClient {
   }): Promise<HandoffExportPackage> {
     const hasPersonalSnippets = (input.rawPersonalConnectorSnippets ?? []).some(s => s.trim().length > 0)
     const hasPersonalDeliverable = input.selectedDeliverables.some(
-      d => d.origin === 'personal_connector' || d.containsPersonalConnectorOutput === true,
+      d => d.origin === 'personal_connector' || d.containsPersonalConnectorOutput,
     )
     if (hasPersonalSnippets || hasPersonalDeliverable) {
       throw new ResidentAdminClientError(

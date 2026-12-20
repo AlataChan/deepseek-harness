@@ -627,10 +627,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         } finally {
           detachChild()
           options.signal?.removeEventListener('abort', onCallerAbort)
-          const returnFn = iterator.return
-          if (returnFn !== undefined) {
-            await entry.scope.run(() => returnFn.call(iterator))
-          }
+          await entry.scope.run(() => iterator.return?.())
         }
       })()
     })
@@ -715,10 +712,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       .filter(item => item.kind === 'key')
       .map(item => item.identifier)
     const confirmedRefs = binding.approvedCredentialRefs
-      .filter(item => item.kind === 'ref' && item.confirmedAt !== undefined)
+      .filter(item => item.kind === 'ref' && item.confirmedAt > 0)
       .map(item => item.identifier)
     const confirmedKeys = binding.approvedCredentialRefs
-      .filter(item => item.kind === 'key' && item.confirmedAt !== undefined)
+      .filter(item => item.kind === 'key' && item.confirmedAt > 0)
       .map(item => item.identifier)
     const scope = createCredentialTaskScope({
       taskId: session.id,

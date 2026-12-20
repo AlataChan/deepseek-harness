@@ -645,7 +645,7 @@ export class CloudProjectWorkspaceService {
     projectCode: string,
     sourceDigests: readonly string[],
     sourcePaths: readonly string[],
-    claimedScope?: PublicationAudienceScope | undefined,
+    claimedScope?: PublicationAudienceScope,
   ): PublicationAudienceScope | undefined {
     const rank: Record<PublicationAudienceScope, number> = {
       narrow: 1,

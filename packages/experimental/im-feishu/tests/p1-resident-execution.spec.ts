@@ -23,7 +23,7 @@ import {
   LlmAdapter,
   ToolCallId,
   type GenerateOptions,
-  type ModelInfo,
+  type LlmModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -145,10 +145,10 @@ async function startLoopbackModelEndpoint(
   cleanups.push(() => new Promise<void>(resolveClose => server.close(() => resolveClose())))
 
   class LoopbackHttpLlmAdapter extends LlmAdapter {
-    override async listModels(): Promise<ModelInfo[]> {
+    override async listModels(): Promise<LlmModelInfo[]> {
       return [
-        { id: ROUTE_A.model, name: 'Loopback Chat', contextWindow: 64_000, maxOutputTokens: 4096 },
-        { id: ROUTE_B.model, name: 'Loopback Reasoner', contextWindow: 64_000, maxOutputTokens: 4096 },
+        { provider: ROUTE_A.provider, id: ROUTE_A.model, name: 'Loopback Chat' },
+        { provider: ROUTE_B.provider, id: ROUTE_B.model, name: 'Loopback Reasoner' },
       ]
     }
 
@@ -187,7 +187,7 @@ async function startLoopbackModelEndpoint(
           toolResults,
           stepIndex: assistantTurns,
         }),
-        signal: options.signal,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       })
       if (!response.ok) {
         throw new Error(`Loopback model HTTP ${response.status}`)
@@ -196,7 +196,7 @@ async function startLoopbackModelEndpoint(
       if (reply.kind === 'tool_call' && reply.toolName !== undefined) {
         const callId = ToolCallId(`call-${recordedCalls.length}-${assistantTurns}`)
         const argumentsJson = JSON.stringify(reply.toolArgs ?? {})
-        yield { type: 'block-start', index: 0, blockType: 'tool-call', id: callId, name: reply.toolName }
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
           type: 'block-end',
           index: 0,

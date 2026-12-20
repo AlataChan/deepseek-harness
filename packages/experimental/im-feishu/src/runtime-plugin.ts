@@ -1308,10 +1308,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               yield step.value
             }
           } finally {
-            const returnFn = iterator.return
-            if (returnFn !== undefined) {
-              await scope.run(() => returnFn.call(iterator))
-            }
+            await scope.run(() => iterator.return?.())
           }
         })()
       }), 'IM project assignment pre-transmission authorization and credential scope gate')

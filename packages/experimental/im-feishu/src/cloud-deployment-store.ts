@@ -7175,7 +7175,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     device: AuthenticatedOrgDevice,
     manifest: CloudReleaseManifest,
     files: readonly StagedFileInput[],
-    disclosure?: Record<string, unknown> | undefined,
+    disclosure?: Record<string, unknown>,
   ): Promise<{ employee: SharedEmployee }> {
     return this.mutate(async () => {
       const member = this.requireSharedMember(device)

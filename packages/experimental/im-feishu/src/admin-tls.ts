@@ -3530,7 +3530,7 @@ function projectRevisionForWire(
 function projectOrgMemberForWire(
   member: OrgMemberRecord,
   includeProjectDetails: boolean,
-  fallbackProjects?: readonly string[] | undefined,
+  fallbackProjects?: readonly string[],
 ): OrgMemberRecord | Omit<OrgMemberRecord, 'membershipUpdatedAtSeq'> {
   if (includeProjectDetails) return member
   const { membershipUpdatedAtSeq: _membershipUpdatedAtSeq, ...legacyBase } = member
