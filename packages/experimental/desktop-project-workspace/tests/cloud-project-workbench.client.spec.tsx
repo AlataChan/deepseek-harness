@@ -104,6 +104,10 @@ function makeCloudOverview(options?: {
       pendingHandoffCount: isMgr ? 1 : 0,
       standingTeamsQualified: qualified,
       supportedStandingTeams: qualified ? ['document', 'case', 'comms'] : [],
+      authorizedMembers: [
+        { memberId: 'bob', displayName: 'Bob Author', isDesignatedManager: false },
+        { memberId: 'carol', displayName: 'Carol Manager', isDesignatedManager: true },
+      ],
       targets: [
         {
           tenantId: 'tenant-ngo',
@@ -461,7 +465,7 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
     // Cloud project panel loads with NO SSH or host-admin text anywhere!
     await waitFor(() => {
       expect(screen.getByTestId('cloud-project-panel')).toBeTruthy()
-      expect(screen.getByText('Finalize shoreline brief')).toBeTruthy()
+      expect(screen.getByTestId('cloud-plan-card-card-1').textContent).toContain('Finalize shoreline brief')
     })
     expect(document.body.textContent ?? '').not.toMatch(/\bssh\b|host admin/i)
 
@@ -492,10 +496,18 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
     })
 
     // 3. Switch the SAME persistent composer to Local Companion execution!
+    // Must stay UNBOUND until the user explicitly selects a local folder for THIS cloud project!
     fireEvent.click(screen.getByTestId('exec-mode-local'))
     fireEvent.change(screen.getByPlaceholderText(/Describe your task/), {
       target: { value: 'Analyze local draft on companion' },
     })
+    expect(screen.getByTestId('cloud-local-unbound-notice')).toBeTruthy()
+    expect((screen.getByTestId('cloud-composer-send') as HTMLButtonElement).disabled).toBe(true)
+    expect(submitComposerSpy).not.toHaveBeenCalled()
+
+    // Explicitly bind ws-1 to proj-alpha, then send!
+    fireEvent.change(screen.getByTestId('cloud-local-ws-select'), { target: { value: 'ws-1' } })
+    expect((screen.getByTestId('cloud-composer-send') as HTMLButtonElement).disabled).toBe(false)
     fireEvent.click(screen.getByTestId('cloud-composer-send'))
     await waitFor(() => {
       expect(submitComposerSpy).toHaveBeenCalledWith(expect.objectContaining({
@@ -515,7 +527,7 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
     // 5. Assets view: on-demand download, confined KB search, and Handoff redaction preview -> confirm!
     fireEvent.click(screen.getByRole('tab', { name: 'Assets' }))
     await waitFor(() => {
-      expect(screen.getByText('docs/brief.md')).toBeTruthy()
+      expect(screen.getAllByText('docs/brief.md').length).toBeGreaterThanOrEqual(1)
     })
     fireEvent.click(screen.getByRole('button', { name: 'Download to Folder' }))
     await waitFor(() => {
@@ -600,6 +612,185 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
         decision: 'approve',
         expectedHandoffDigest: 'b'.repeat(64),
       }))
+    })
+  })
+
+  it('assigns existing Plan cards to authorized members or cloud targets, dispatches card-linked runs with retry ID reuse & immutable inputs, and uses real vault/KB sources for handoffs and reads', async () => {
+    const baseOverview = makeCloudOverview({ isDesignatedManager: false, standingTeamsQualified: true })
+    const overviewWithDelivered: CloudProjectOverview = {
+      ...baseOverview,
+      assignments: [{
+        ...baseOverview.assignments[0]!,
+        executedTools: ['project_plan_query', 'project_kb_retrieve'],
+      }],
+      handoffs: [
+        ...baseOverview.handoffs,
+        {
+          ...baseOverview.handoffs[0]!,
+          handoffId: 'hoff-delivered-1',
+          summary: 'Delivered shoreline package',
+          status: 'delivered',
+        },
+      ],
+    }
+
+    const mutatePlanSpy = vi.fn(async () => ({ plan: overviewWithDelivered.plan, idempotentReplay: false }))
+    let assignAttempts = 0
+    const submitAssignmentSpy = vi.fn(async (input: { readonly assignmentId: string }) => {
+      assignAttempts += 1
+      if (assignAttempts === 1) {
+        throw new Error('Transient timeout')
+      }
+      return {
+        assignment: {
+          ...overviewWithDelivered.assignments[0]!,
+          assignmentId: input.assignmentId,
+          status: 'completed' as const,
+          resultSummary: 'Card-1 completed with verified tools',
+        },
+        idempotentReplay: false,
+      }
+    })
+    const previewHandoffSpy = vi.fn(async () => ({
+      handoffId: 'hoff-real-prev',
+      redactedSummary: 'Redacted real deliverable handoff',
+      redactionCount: 0,
+      handoffDigest: 'd'.repeat(64),
+    }))
+    const readKbSpy = vi.fn(async () => ({
+      path: 'raw/docs__brief.md',
+      text: 'Full verified shoreline brief text',
+      verification: 'source-verified' as const,
+      sourceDigest: 'a'.repeat(64),
+    }))
+    const readHandoffSpy = vi.fn(async () => ({
+      ...overviewWithDelivered.handoffs[1]!,
+      summary: 'Live-reauthorized delivered handoff body',
+    }))
+
+    const cloudOps: CloudProjectWorkbenchOps = {
+      listJoinedProjects: vi.fn(async () => ({
+        enrolled: true,
+        organizationName: 'Coastal Conservation Org',
+        memberId: 'bob',
+        projects: [overviewWithDelivered.summary],
+      })),
+      getOverview: vi.fn(async () => overviewWithDelivered),
+      mutatePlan: mutatePlanSpy,
+      uploadAsset: vi.fn(),
+      downloadAssetToLocal: vi.fn(),
+      removeAsset: vi.fn(),
+      retrieveKb: vi.fn(async () => ({
+        layer: 'all',
+        hits: [{
+          layer: 'raw',
+          path: 'raw/docs__brief.md',
+          passageId: 'p:1',
+          text: 'Verified shoreline station passage.',
+          score: 0.98,
+          verification: 'source-verified',
+          sourceDigest: 'a'.repeat(64),
+        }],
+        deniedUnverifiedCount: 0,
+        deniedRemovedOrUnauthorizedCount: 0,
+      })),
+      readKb: readKbSpy,
+      submitAssignment: submitAssignmentSpy,
+      cancelAssignment: vi.fn(),
+      previewHandoff: previewHandoffSpy,
+      submitHandoff: vi.fn(),
+      decideHandoff: vi.fn(),
+      cancelHandoff: vi.fn(),
+      readHandoff: readHandoffSpy,
+    }
+
+    mountWorkbench({
+      locale: 'zh',
+      workspaces: [],
+      cloudOps,
+    })
+
+    // 1. Existing card shows its linked assignment status & result right on the Plan card!
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-plan-card-card-1')).toBeTruthy()
+      expect(screen.getByTestId('plan-card-result-card-1')).toBeTruthy()
+      expect(screen.getByText(/Verified 12 shoreline stations/)).toBeTruthy()
+    })
+
+    // 2. Reassign existing card-1 to authorized project member Carol!
+    fireEvent.change(screen.getByTestId('plan-card-assignee-card-1'), { target: { value: 'member:carol' } })
+    await waitFor(() => {
+      expect(mutatePlanSpy).toHaveBeenCalledWith(expect.objectContaining({
+        projectCode: 'proj-alpha',
+        expectedRevision: 2,
+        operations: [expect.objectContaining({
+          kind: 'update_item',
+          itemId: 'card-1',
+          assigneeKind: 'human',
+          assigneeId: 'carol',
+          assigneeLabel: 'Carol Manager',
+        })],
+      }))
+    })
+
+    // 3. Dispatch existing card-1 on Cloud -> first attempt fails transiently, retry REUSES EXACT SAME assignmentId + planItemId!
+    fireEvent.click(screen.getByTestId('plan-card-run-card-1'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-error')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('plan-card-run-card-1'))
+    await waitFor(() => {
+      expect(submitAssignmentSpy).toHaveBeenCalledTimes(2)
+    })
+    const firstCall = submitAssignmentSpy.mock.calls[0]?.[0] as Record<string, unknown>
+    const secondCall = submitAssignmentSpy.mock.calls[1]?.[0] as Record<string, unknown>
+    expect(firstCall['planItemId']).toBe('card-1')
+    expect(secondCall['planItemId']).toBe('card-1')
+    expect(secondCall['assignmentId']).toBe(firstCall['assignmentId'])
+
+    // 4. Assets view: search KB -> read verified source -> attach KB citation -> select REAL vault asset -> preview handoff!
+    fireEvent.click(screen.getByRole('tab', { name: '资产' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('handoff-deliverable-docs/brief.md')).toBeTruthy()
+    })
+    fireEvent.change(screen.getByPlaceholderText('检索已验证的项目源文档...'), { target: { value: 'shoreline' } })
+    fireEvent.click(screen.getByRole('button', { name: '检索知识库' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('kb-read-p:1')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('kb-read-p:1'))
+    await waitFor(() => {
+      expect(readKbSpy).toHaveBeenCalledWith({ projectCode: 'proj-alpha', passageId: 'p:1', path: 'raw/docs__brief.md' })
+      expect(screen.getByTestId('cloud-kb-read-view').textContent).toContain('Full verified shoreline brief text')
+    })
+    fireEvent.click(screen.getByTestId('kb-cite-p:1'))
+    fireEvent.click(screen.getByTestId('handoff-deliverable-docs/brief.md'))
+    fireEvent.change(screen.getByPlaceholderText('填写供项目负责人审核的交接摘要...'), {
+      target: { value: '交付真实资产库文件' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '预览脱敏交接包' }))
+    await waitFor(() => {
+      expect(previewHandoffSpy).toHaveBeenCalledWith(expect.objectContaining({
+        deliverables: [expect.objectContaining({
+          relativePath: 'docs/brief.md',
+          sha256: 'a'.repeat(64),
+          origin: 'project_vault',
+        })],
+        citations: [expect.objectContaining({
+          sourcePath: 'raw/docs__brief.md',
+          sourceDigest: 'a'.repeat(64),
+        })],
+      }))
+    })
+    // Ensure NO fake 'handoff-summary.md' was fabricated!
+    const previewArg = previewHandoffSpy.mock.calls[0]?.[0] as { readonly deliverables: readonly { readonly relativePath: string }[] }
+    expect(previewArg.deliverables.some(d => d.relativePath === 'handoff-summary.md')).toBe(false)
+
+    // 5. Read delivered handoff via live reauthorization!
+    fireEvent.click(screen.getByTestId('handoff-read-hoff-delivered-1'))
+    await waitFor(() => {
+      expect(readHandoffSpy).toHaveBeenCalledWith('hoff-delivered-1')
+      expect(screen.getByTestId('cloud-handoff-read-view').textContent).toContain('Live-reauthorized delivered handoff body')
     })
   })
 })

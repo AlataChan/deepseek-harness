@@ -37,6 +37,8 @@ import type {
   ProjectPlanExportResult,
   ProjectPlanPriority,
   ProjectPlanStatus,
+  ProjectSessionCollaborationTransitionResult,
+  ProjectSessionCredentialStatus,
   ProjectSnapshot,
   SubmitProjectComposerResult,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
@@ -78,6 +80,7 @@ export interface CloudProjectWorkbenchOps {
   submitHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView>
   decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView>
   cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView>
+  readHandoff?(handoffId: string): Promise<CloudProjectHandoffPackageView>
 }
 
 /** Browser operations consumed by the four-view Project Space workbench. */
@@ -159,6 +162,16 @@ export interface ProjectWorkbenchOps {
     readonly ttlMs: number
   }): Promise<ProjectScopedGrantItem>
   revokeScopedPermission(grantId: string): Promise<{ readonly revoked: true }>
+  transitionSessionToCollaboration?(input: {
+    readonly workspaceId: string
+    readonly sessionId: string
+    readonly targetMode?: 'collaborative' | 'cloud_project'
+    readonly reason?: string
+  }): Promise<ProjectSessionCollaborationTransitionResult>
+  getSessionCredentialStatus?(input: {
+    readonly workspaceId: string
+    readonly sessionId: string
+  }): Promise<ProjectSessionCredentialStatus | null>
 }
 
 function readProjectErrorCode(details: object): string | undefined {
@@ -202,6 +215,8 @@ export function createProjectWorkbenchOps(connection: ConnectionHandle): Project
     submitComposer: input => invoke<SubmitProjectComposerResult>('submitComposer', input),
     grantScopedPermission: input => invoke<ProjectScopedGrantItem>('grantScopedPermission', input),
     revokeScopedPermission: grantId => invoke<{ readonly revoked: true }>('revokeScopedPermission', { grantId }),
+    transitionSessionToCollaboration: input => invoke<ProjectSessionCollaborationTransitionResult>('transitionSessionToCollaboration', input),
+    getSessionCredentialStatus: input => invoke<ProjectSessionCredentialStatus | null>('getSessionCredentialStatus', input),
     cloud: {
       listJoinedProjects: async (signal) => {
         const result = await connection.rpc.call('/api', 'desktopProjectWorkspace/listJoinedCloudProjects', { args: {} }, signal)
@@ -227,6 +242,7 @@ export function createProjectWorkbenchOps(connection: ConnectionHandle): Project
       submitHandoff: input => invoke<CloudProjectHandoffPackageView>('submitCloudHandoff', input),
       decideHandoff: input => invoke<CloudProjectHandoffPackageView>('decideCloudHandoff', input),
       cancelHandoff: input => invoke<CloudProjectHandoffPackageView>('cancelCloudHandoff', input),
+      readHandoff: handoffId => invoke<CloudProjectHandoffPackageView>('readCloudHandoff', { handoffId }),
     },
   }
 }
