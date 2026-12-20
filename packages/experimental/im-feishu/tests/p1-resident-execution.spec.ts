@@ -60,8 +60,31 @@ import {
   initAdminRegister,
   signDeviceProof,
   standingTeamSeats,
+  type CloudProjectAssignmentRecord,
   type SupportedStandingTeamId,
 } from '../src/index.ts'
+
+async function waitForAssignmentSettled(
+  client: RemoteResidentAdminClient,
+  deviceToken: string,
+  projectCode: string,
+  assignmentId: string,
+  initial: CloudProjectAssignmentRecord,
+  maxAttempts = 120,
+  intervalMs = 50,
+): Promise<CloudProjectAssignmentRecord> {
+  let current = initial
+  for (
+    let i = 0;
+    (current.status === 'pending_admission' || current.status === 'admitted' || current.status === 'running')
+    && i < maxAttempts;
+    i += 1
+  ) {
+    await new Promise(resolveWait => setTimeout(resolveWait, intervalMs))
+    current = await client.getProjectAssignment(deviceToken, { projectCode, assignmentId })
+  }
+  return current
+}
 
 const execFile = promisify(execFileCb)
 const ROUTE_A = { provider: 'deepseek-official', model: 'deepseek-chat' } as const
@@ -315,15 +338,16 @@ async function mountRealResident(options: {
 
   const addr = ctx.get('imAdminTlsAddress')
   if (!addr) throw new Error('imAdminTlsAddress was not provided by im-runtime')
+  const endpointUrl = `https://${addr.host}:${addr.port}`
   const client = new RemoteResidentAdminClient({
-    endpointUrl: `https://${addr.host}:${addr.port}`,
+    endpointUrl,
     caCertPem: options.cert.caPem,
     serverCertSha256: options.cert.sha256,
   })
   const close = async () => {
     await ctx.fiber.dispose().catch(() => undefined)
   }
-  return { ctx, client, close, stateDir, sessionsDir }
+  return { ctx, client, endpointUrl, close, stateDir, sessionsDir }
 }
 
 describe('P1 real resident execution: published employees, standing teams (document/case/comms), tools, concurrency, withdrawal, and crash recovery', () => {
@@ -394,6 +418,13 @@ else:
 
     let concurrentGateRelease: (() => void) | undefined
     let concurrentEnteredCount = 0
+    let slowReceiptEnteredCount = 0
+    let slowReceiptEnteredResolve: (() => void) | undefined
+    const slowReceiptEntered = new Promise<void>((resolveReady) => { slowReceiptEnteredResolve = resolveReady })
+    let slowReceiptGateRelease: (() => void) | undefined
+    let cancelMidRunEnteredResolve: (() => void) | undefined
+    const cancelMidRunEntered = new Promise<void>((resolveReady) => { cancelMidRunEnteredResolve = resolveReady })
+    let cancelMidRunGateRelease: (() => void) | undefined
     let withdrawalGateRelease: (() => void) | undefined
     let withdrawalEnteredPromiseResolve: (() => void) | undefined
     const withdrawalEntered = new Promise<void>((resolve) => { withdrawalEnteredPromiseResolve = resolve })
@@ -486,6 +517,27 @@ else:
           setTimeout(resolveWait, 120)
         })
         return { kind: 'text', text: `CONCURRENT_SINGLE_ANSWER_${req.model}` }
+      }
+
+      // Slow assignment receipt test: duration exceeds tight client HTTP timeout to prove immediate receipt!
+      if (req.promptText.includes('SLOW_RECEIPT_TEST')) {
+        slowReceiptEnteredCount += 1
+        slowReceiptEnteredResolve?.()
+        await new Promise<void>((resolveWait) => {
+          slowReceiptGateRelease = resolveWait
+          setTimeout(resolveWait, 1_400)
+        })
+        return { kind: 'text', text: 'SLOW_RECEIPT_COMPLETED' }
+      }
+
+      // Owner-initiated cancellation mid-run test.
+      if (req.promptText.includes('CANCEL_MID_RUN')) {
+        cancelMidRunEnteredResolve?.()
+        await new Promise<void>((resolveWait) => {
+          cancelMidRunGateRelease = resolveWait
+          setTimeout(resolveWait, 5_000)
+        })
+        return { kind: 'text', text: 'SHOULD_BE_CANCELLED_BY_OWNER' }
       }
 
       // Withdrawal mid-run test: pause until test withdraws the target!
@@ -684,14 +736,22 @@ else:
       pinnedAssetDigests: [ledgerSha],
     })
     expect(empRun.idempotentReplay).toBe(false)
-    expect(empRun.assignment.status, JSON.stringify({
-      errorCode: empRun.assignment.errorCode,
-      errorMessage: empRun.assignment.errorMessage,
+    expect(['admitted', 'running', 'completed']).toContain(empRun.assignment.status)
+    const empSettled = await waitForAssignmentSettled(
+      resident.client,
+      bob.deviceToken,
+      'proj-alpha',
+      'assign-emp-1',
+      empRun.assignment,
+    )
+    expect(empSettled.status, JSON.stringify({
+      errorCode: empSettled.errorCode,
+      errorMessage: empSettled.errorMessage,
     })).toBe('completed')
-    expect(empRun.assignment.pinnedRevisionId).toBe(empR1)
-    expect(empRun.assignment.resultSummary).toBe('VERIFIED_EMP_ANSWER:ORCHARD_TOKEN_8421:KB_OK:PLAN_REV_2')
-    expect(empRun.assignment.sessionId).toBeTruthy()
-    expect(empRun.assignment.executedTools).toEqual(
+    expect(empSettled.pinnedRevisionId).toBe(empR1)
+    expect(empSettled.resultSummary).toBe('VERIFIED_EMP_ANSWER:ORCHARD_TOKEN_8421:KB_OK:PLAN_REV_2')
+    expect(empSettled.sessionId).toBeTruthy()
+    expect(empSettled.executedTools).toEqual(
       expect.arrayContaining([
         PROJECT_PLAN_QUERY_TOOL,
         PROJECT_ASSET_PULL_TOOL,
@@ -824,18 +884,26 @@ else:
         standingTeamTemplate: template,
         prompt: `EXEC_TEAM_${template} Inspect plan and roster`,
       })
-      expect(teamRun.assignment.status).toBe('completed')
-      expect(teamRun.assignment.standingTeamTemplate).toBe(template)
-      expect(teamRun.assignment.pinnedSeats).toHaveLength(5)
-      expect(teamRun.assignment.resultSummary).toBe(
+      expect(['admitted', 'running', 'completed']).toContain(teamRun.assignment.status)
+      const teamSettled = await waitForAssignmentSettled(
+        resident.client,
+        bob.deviceToken,
+        'proj-alpha',
+        `assign-team-${template}-1`,
+        teamRun.assignment,
+      )
+      expect(teamSettled.status).toBe('completed')
+      expect(teamSettled.standingTeamTemplate).toBe(template)
+      expect(teamSettled.pinnedSeats).toHaveLength(5)
+      expect(teamSettled.resultSummary).toBe(
         `VERIFIED_TEAM_${template.toUpperCase()}:MODEL=${ROUTE_B.model}:SEATS_VISIBLE=4`,
       )
-      expect(teamRun.assignment.executedTools).toEqual(
+      expect(teamSettled.executedTools).toEqual(
         expect.arrayContaining([PROJECT_PLAN_QUERY_TOOL, 'list_agents']),
       )
     }
 
-    // 3. Supersession + concurrent retries -> ZERO duplicate model executions!
+    // 3. Supersession + concurrent retries -> timely durable receipts & ZERO duplicate model executions!
     const empR2 = await publishEmployee('emp-alpha', 2, 'sub-emp-r2')
     const callsBeforeReplay = loopback.recordedCalls.length
     const replayR1 = await resident.client.submitProjectAssignment(bob.deviceToken, {
@@ -849,9 +917,10 @@ else:
     })
     expect(replayR1.idempotentReplay).toBe(true)
     expect(replayR1.assignment.pinnedRevisionId).toBe(empR1)
+    expect(replayR1.assignment.status).toBe('completed')
     expect(loopback.recordedCalls.length).toBe(callsBeforeReplay)
 
-    // 3 concurrent identical retries on empR2 execute the model EXACTLY ONCE!
+    // 3 concurrent identical retries on empR2 receive immediate durable receipts and execute the model EXACTLY ONCE!
     const concPayload = {
       projectCode: 'proj-alpha',
       assignmentId: 'assign-conc-1',
@@ -864,22 +933,121 @@ else:
       resident.client.submitProjectAssignment(bob.deviceToken, concPayload),
       resident.client.submitProjectAssignment(bob.deviceToken, concPayload),
     ])
+    const replayFlags = [c1.idempotentReplay, c2.idempotentReplay, c3.idempotentReplay]
+    expect(replayFlags.filter(flag => !flag)).toHaveLength(1)
+    expect(replayFlags.filter(flag => flag)).toHaveLength(2)
+    expect(new Set([c1.assignment.taskId, c2.assignment.taskId, c3.assignment.taskId]).size).toBe(1)
     concurrentGateRelease?.()
+    const concSettled = await waitForAssignmentSettled(
+      resident.client,
+      bob.deviceToken,
+      'proj-alpha',
+      'assign-conc-1',
+      c1.assignment,
+    )
     expect(concurrentEnteredCount).toBe(1)
-    for (const r of [c1, c2, c3]) {
-      expect(r.assignment.status).toBe('completed')
-      expect(r.assignment.pinnedRevisionId).toBe(empR2)
-      expect(r.assignment.resultSummary).toBe(`CONCURRENT_SINGLE_ANSWER_${ROUTE_B.model}`)
+    expect(concSettled.status).toBe('completed')
+    expect(concSettled.pinnedRevisionId).toBe(empR2)
+    expect(concSettled.resultSummary).toBe(`CONCURRENT_SINGLE_ANSWER_${ROUTE_B.model}`)
+
+    // 3b. Slow assignment exceeding a tight client HTTP timeout (800ms) returns immediate receipt for primary & retry,
+    //     continues running on Linux after client disconnect, settles once, and rejects destructive late cancel!
+    const tightClient = new RemoteResidentAdminClient({
+      endpointUrl: resident.endpointUrl,
+      caCertPem: cert.caPem,
+      serverCertSha256: cert.sha256,
+      timeoutMs: 800,
+    })
+    const slowPayload = {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-slow-receipt-1',
+      targetKind: 'employee' as const,
+      targetId: 'emp-alpha',
+      prompt: 'SLOW_RECEIPT_TEST exceeds 800ms client timeout',
     }
+    const slowStart = Date.now()
+    const slowPrimary = await tightClient.submitProjectAssignment(bob.deviceToken, slowPayload)
+    expect(Date.now() - slowStart).toBeLessThan(600)
+    expect(slowPrimary.idempotentReplay).toBe(false)
+    expect(slowPrimary.assignment.status).toBe('running')
+    await slowReceiptEntered
+    const slowRetryStart = Date.now()
+    const slowInFlightRetry = await tightClient.submitProjectAssignment(bob.deviceToken, slowPayload)
+    expect(Date.now() - slowRetryStart).toBeLessThan(600)
+    expect(slowInFlightRetry.idempotentReplay).toBe(true)
+    expect(slowInFlightRetry.assignment.taskId).toBe(slowPrimary.assignment.taskId)
+    expect(slowInFlightRetry.assignment.status).toBe('running')
+    // Simulate Desktop reconnect via a brand-new client instance while the task finishes on Linux.
+    const reconnectedClient = new RemoteResidentAdminClient({
+      endpointUrl: resident.endpointUrl,
+      caCertPem: cert.caPem,
+      serverCertSha256: cert.sha256,
+      timeoutMs: 800,
+    })
+    const midStatus = await reconnectedClient.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-slow-receipt-1',
+    })
+    expect(midStatus.status).toBe('running')
+    slowReceiptGateRelease?.()
+    const slowSettled = await waitForAssignmentSettled(
+      reconnectedClient,
+      bob.deviceToken,
+      'proj-alpha',
+      'assign-slow-receipt-1',
+      midStatus,
+    )
+    expect(slowSettled.status).toBe('completed')
+    expect(slowSettled.resultSummary).toBe('SLOW_RECEIPT_COMPLETED')
+    expect(slowReceiptEnteredCount).toBe(1)
+    const slowSettledReplay = await reconnectedClient.submitProjectAssignment(bob.deviceToken, slowPayload)
+    expect(slowSettledReplay.idempotentReplay).toBe(true)
+    expect(slowSettledReplay.assignment.taskId).toBe(slowPrimary.assignment.taskId)
+    expect(slowSettledReplay.assignment.status).toBe('completed')
+    expect(slowReceiptEnteredCount).toBe(1)
+    // Late cancel on already-completed assignment preserves completed result.
+    const lateCancel = await reconnectedClient.cancelProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-slow-receipt-1',
+      reason: 'Late cancel after completion',
+    })
+    expect(lateCancel.status).toBe('completed')
+    expect(lateCancel.resultSummary).toBe('SLOW_RECEIPT_COMPLETED')
+
+    // Active cancel on a running assignment aborts execution and persists cancelled status.
+    const cancelRun = await resident.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-cancel-mid-1',
+      targetKind: 'employee',
+      targetId: 'emp-alpha',
+      prompt: 'CANCEL_MID_RUN hold until owner cancels',
+    })
+    expect(cancelRun.assignment.status).toBe('running')
+    await cancelMidRunEntered
+    const cancelled = await resident.client.cancelProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-cancel-mid-1',
+      reason: 'Owner stopped long task',
+    })
+    cancelMidRunGateRelease?.()
+    expect(cancelled.status).toBe('cancelled')
+    expect(cancelled.resultSummary).toBeNull()
+    const afterCancelRead = await resident.client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-cancel-mid-1',
+    })
+    expect(afterCancelRead.status).toBe('cancelled')
+    expect(afterCancelRead.resultSummary).toBeNull()
 
     // 4. Live withdrawal mid-execution immediately aborts and suppresses result!
-    const withdrawRunPromise = resident.client.submitProjectAssignment(bob.deviceToken, {
+    const withdrawSubmitted = await resident.client.submitProjectAssignment(bob.deviceToken, {
       projectCode: 'proj-alpha',
       assignmentId: 'assign-withdraw-mid-1',
       targetKind: 'employee',
       targetId: 'emp-alpha',
       prompt: 'WITHDRAWAL_MID_RUN long task',
     })
+    expect(withdrawSubmitted.assignment.status).toBe('running')
     await withdrawalEntered
     await resident.client.withdrawProjectTarget(carol.deviceToken, {
       projectCode: 'proj-alpha',
@@ -887,9 +1055,19 @@ else:
       reason: 'Withdraw target mid-run',
     })
     withdrawalGateRelease?.()
-    const withdrawRun = await withdrawRunPromise
-    expect(withdrawRun.assignment.status).toBe('suppressed')
-    expect(withdrawRun.assignment.resultSummary).toBeNull()
+    // After withdrawal, owner read is rejected 403 and persisted record is suppressed with null summary!
+    await expect(resident.client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-withdraw-mid-1',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'TARGET_WITHDRAWN' })
+    const deadlineWithdraw = Date.now() + 3_000
+    let persistedWithdraw = resident.ctx.get('imCloudProjectWorkspace')!.findAssignmentByTaskId(withdrawSubmitted.assignment.taskId)
+    while (persistedWithdraw?.status === 'running' && Date.now() < deadlineWithdraw) {
+      await new Promise(resolveWait => setTimeout(resolveWait, 25))
+      persistedWithdraw = resident.ctx.get('imCloudProjectWorkspace')!.findAssignmentByTaskId(withdrawSubmitted.assignment.taskId)
+    }
+    expect(persistedWithdraw?.status).toBe('suppressed')
+    expect(persistedWithdraw?.resultSummary).toBeNull()
 
     // New assignment after withdrawal is immediately rejected!
     await expect(resident.client.submitProjectAssignment(bob.deviceToken, {
@@ -963,9 +1141,16 @@ else:
       standingTeamTemplate: 'document',
       prompt: 'Should fail clearly without LLM',
     })
-    expect(noLlmResult.assignment.status).toBe('failed')
-    expect(noLlmResult.assignment.errorCode).toBe('EXECUTION_RUNTIME_UNAVAILABLE')
-    expect(noLlmResult.assignment.resultSummary).toBeNull()
+    const noLlmSettled = await waitForAssignmentSettled(
+      resident.client,
+      bob.deviceToken,
+      'proj-alpha',
+      'assign-no-llm-1',
+      noLlmResult.assignment,
+    )
+    expect(noLlmSettled.status).toBe('failed')
+    expect(noLlmSettled.errorCode).toBe('EXECUTION_RUNTIME_UNAVAILABLE')
+    expect(noLlmSettled.resultSummary).toBeNull()
   }, 60_000)
 
   it('enforces ProjectKbWorker confinement non-fallback and filters unauthorized wiki citations, links, and neighbors', async () => {

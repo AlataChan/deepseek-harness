@@ -2876,12 +2876,15 @@ export class CloudProjectWorkspaceService {
   /**
    * Admit one private single-employee or qualified standing-team project task idempotently,
    * bound to `(projectCode, assignmentId)` and content digest, strictly separate from IM
-   * delivery keys and tool-free shared chat.
+   * delivery keys and tool-free shared chat. Returns the durable authorized receipt
+   * (`running`/`admitted` for fresh work or matching in-flight retries, or the terminal record
+   * for settled replays) immediately without blocking on model execution; callers observe
+   * progress and terminal results via {@link getProjectAssignment} or {@link listProjectAssignments}.
    *
    * @param device - Authenticated enrolled member device (server derives owner from this identity).
    * @param input - Assignment parameters, target identity, prompt, and optional pinned asset digests.
    * @param hooks - Optional crash-injection hook between durable pending intent and admission commit.
-   * @returns Admitted assignment record and idempotent replay flag.
+   * @returns Durable assignment receipt (`running`, `admitted`, or terminal replay) and replay flag.
    */
   async submitProjectAssignment(
     device: AuthenticatedOrgDevice,
@@ -3011,7 +3014,7 @@ export class CloudProjectWorkspaceService {
         }
         const existingInFlight = this.inFlightExecutions.get(key)
         if (existingInFlight !== undefined) {
-          return { kind: 'await_inflight' as const, promise: existingInFlight, assignment: existing }
+          return { kind: 'replay' as const, assignment: existing }
         }
         if (existing.status === 'pending_admission') {
           const nowIso = this.nowIso()
@@ -3026,14 +3029,14 @@ export class CloudProjectWorkspaceService {
             await this.linkAssignmentToPlanItemLocked(safeCode, admitted.planItemId, admitted)
           }
           if (this.assignmentRunner !== undefined) {
-            const promise = this.claimAndLaunchExecutionLocked(admitted, device)
-            return { kind: 'await_inflight' as const, promise, assignment: admitted }
+            const launched = await this.claimAndLaunchExecutionLocked(admitted, device)
+            return { kind: 'replay' as const, assignment: launched.assignment }
           }
           return { kind: 'replay' as const, assignment: admitted }
         }
         if (existing.status === 'admitted' && this.assignmentRunner !== undefined) {
-          const promise = this.claimAndLaunchExecutionLocked(existing, device)
-          return { kind: 'await_inflight' as const, promise, assignment: existing }
+          const launched = await this.claimAndLaunchExecutionLocked(existing, device)
+          return { kind: 'replay' as const, assignment: launched.assignment }
         }
         return { kind: 'replay' as const, assignment: existing }
       }
@@ -3172,37 +3175,6 @@ export class CloudProjectWorkspaceService {
       return { kind: 'pending' as const, assignment: pendingRecord }
     })
 
-    if (phase1.kind === 'await_inflight') {
-      const settled = await phase1.promise
-      // Re-verify live authorization before returning settled result to the concurrent caller.
-      const recheck = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
-        point: 'result_delivery',
-        caller: {
-          kind: 'device',
-          tenantId: device.tenantId,
-          memberId: device.memberId,
-          deviceId: device.deviceId,
-          verifiedPerson: device.feishuPerson ?? null,
-          isHostAdmin: device.role === 'admin',
-        },
-        projectCode: safeCode,
-        revisionId: settled.pinnedRevisionId,
-        audience: 'private',
-        requireProjectMembership: true,
-        requirePrivateOwner: true,
-        serverOwnedTask: {
-          taskId: settled.taskId,
-          tenantId: settled.tenantId,
-          projectCode: settled.projectCode,
-          ownerMemberId: settled.ownerMemberId,
-          ownerPersonKey: settled.ownerPersonKey,
-        },
-      })
-      if (!recheck.allowed) {
-        throw new CloudProjectWorkspaceError(recheck.code, 403, recheck.reason)
-      }
-      return { assignment: settled, idempotentReplay: true }
-    }
     if (phase1.kind === 'replay') {
       return { assignment: phase1.assignment, idempotentReplay: true }
     }
@@ -3211,18 +3183,12 @@ export class CloudProjectWorkspaceService {
       await hooks.onAfterPendingBeforeAdmit()
     }
 
-    // Phase 2: Reauthorize and atomically commit `pending_admission` -> `admitted` (and claim execution!).
+    // Phase 2: Reauthorize and atomically commit `pending_admission` -> `admitted` -> `running`,
+    // returning the durable receipt immediately while detached execution continues on Linux.
     const phase2 = await this.mutate(async () => {
       const current = this.assignments.get(phase1.assignment.key)
       if (!current) {
         throw new CloudProjectWorkspaceError('ASSIGNMENT_NOT_FOUND', 404, `Assignment '${assignmentId}' disappeared`)
-      }
-      const existingInFlight = this.inFlightExecutions.get(current.key)
-      if (existingInFlight !== undefined) {
-        return { kind: 'await_inflight' as const, promise: existingInFlight, assignment: current }
-      }
-      if (current.status !== 'pending_admission') {
-        return { kind: 'settled' as const, assignment: current }
       }
       const caller: CloudAuthorizationCaller = {
         kind: 'device',
@@ -3250,16 +3216,25 @@ export class CloudProjectWorkspaceService {
       })
       const nowIso = this.nowIso()
       if (!recheck.allowed) {
-        const suppressed: CloudProjectAssignmentRecord = {
-          ...current,
-          status: 'suppressed',
-          resultSummary: null,
-          errorCode: recheck.code,
-          errorMessage: recheck.reason.slice(0, 1024),
-          updatedAt: nowIso,
+        if (current.status === 'pending_admission' || current.status === 'admitted' || current.status === 'running') {
+          const activeCtrl = this.runningAssignmentControllers.get(current.taskId)
+          activeCtrl?.controller.abort(new CloudProjectWorkspaceError(recheck.code, 403, recheck.reason))
+          this.assignmentCanceller?.(current)
+          const suppressed: CloudProjectAssignmentRecord = {
+            ...current,
+            status: 'suppressed',
+            resultSummary: null,
+            errorCode: recheck.code,
+            errorMessage: recheck.reason.slice(0, 1024),
+            updatedAt: nowIso,
+          }
+          await this.assignments.put(current.key, suppressed)
         }
-        await this.assignments.put(current.key, suppressed)
         throw new CloudProjectWorkspaceError(recheck.code, 403, recheck.reason)
+      }
+      const existingInFlight = this.inFlightExecutions.get(current.key)
+      if (existingInFlight !== undefined || current.status !== 'pending_admission') {
+        return { assignment: current }
       }
       const next: CloudProjectAssignmentRecord = {
         ...current,
@@ -3296,50 +3271,47 @@ export class CloudProjectWorkspaceService {
             'Resident project execution runner is not mounted on this runtime',
           )
         }
-        return { kind: 'settled' as const, assignment: next }
+        return { assignment: next }
       }
-      const promise = this.claimAndLaunchExecutionLocked(next, device)
-      return { kind: 'claimed' as const, promise, assignment: next }
+      const launched = await this.claimAndLaunchExecutionLocked(next, device)
+      return { assignment: launched.assignment }
     })
 
-    if (phase2.kind === 'await_inflight') {
-      const settled = await phase2.promise
-      return { assignment: settled, idempotentReplay: true }
-    }
-    if (phase2.kind === 'claimed') {
-      const settled = await phase2.promise
-      return { assignment: settled, idempotentReplay: false }
-    }
     return { assignment: phase2.assignment, idempotentReplay: false }
   }
 
   /**
-   * Atomically mark an admitted assignment as `running` and register a single deduplicated
-   * execution promise in `inFlightExecutions` before releasing `this.mutate`.
+   * Atomically persist an admitted assignment as `running`, register a single deduplicated
+   * detached execution promise in `inFlightExecutions` before releasing `this.mutate`, and
+   * return immediately so HTTP callers receive a timely durable receipt.
    */
-  private claimAndLaunchExecutionLocked(
+  private async claimAndLaunchExecutionLocked(
     admitted: CloudProjectAssignmentRecord,
     device: AuthenticatedOrgDevice,
-  ): Promise<CloudProjectAssignmentRecord> {
+  ): Promise<{ readonly promise: Promise<CloudProjectAssignmentRecord>; readonly assignment: CloudProjectAssignmentRecord }> {
     const existing = this.inFlightExecutions.get(admitted.key)
-    if (existing !== undefined) return existing
+    if (existing !== undefined) {
+      return { promise: existing, assignment: this.assignments.get(admitted.key) ?? admitted }
+    }
     const runner = this.assignmentRunner
-    if (runner === undefined) return Promise.resolve(admitted)
+    if (runner === undefined) {
+      return { promise: Promise.resolve(admitted), assignment: admitted }
+    }
     const controller = new AbortController()
     const runningRecord: CloudProjectAssignmentRecord = {
       ...admitted,
       status: 'running',
       updatedAt: this.nowIso(),
     }
+    await this.assignments.put(admitted.key, runningRecord)
     this.runningAssignmentControllers.set(admitted.taskId, { controller, assignment: runningRecord })
     const promise = (async (): Promise<CloudProjectAssignmentRecord> => {
       try {
-        await this.mutate(async () => {
-          const cur = this.assignments.get(admitted.key)
-          if (cur && cur.status === 'admitted') {
-            await this.assignments.put(cur.key, { ...cur, status: 'running', updatedAt: this.nowIso() })
-          }
-        })
+        if (controller.signal.aborted) {
+          throw controller.signal.reason instanceof Error
+            ? controller.signal.reason
+            : new CloudProjectWorkspaceError('TARGET_OR_ACCESS_REVOKED', 403, 'Execution aborted before start')
+        }
         const dirs = await this.ensureProjectDirectories(admitted.projectCode)
         const scope = createCredentialTaskScope({
           taskId: admitted.taskId,
@@ -3467,8 +3439,12 @@ export class CloudProjectWorkspaceService {
         this.inFlightExecutions.delete(admitted.key)
       }
     })()
+    void promise.catch((error: unknown) => {
+      // Teardown/closed-domain write failure on detached background execution must never crash Node.
+      void error
+    })
     this.inFlightExecutions.set(admitted.key, promise)
-    return promise
+    return { promise, assignment: runningRecord }
   }
 
   /**
@@ -3720,6 +3696,14 @@ export class CloudProjectWorkspaceService {
       }
       if (rec.ownerMemberId !== device.memberId) {
         throw new CloudProjectWorkspaceError('PRIVATE_TASK_OWNER_MISMATCH', 403, 'Only the task owner may cancel this assignment')
+      }
+      if (
+        rec.status === 'completed'
+        || rec.status === 'failed'
+        || rec.status === 'suppressed'
+        || rec.status === 'cancelled'
+      ) {
+        return rec
       }
       const ctrl = this.runningAssignmentControllers.get(rec.taskId)
       if (ctrl) ctrl.controller.abort(new CloudProjectWorkspaceError('CANCELLED_BY_OWNER', 409, 'Cancelled by owner'))

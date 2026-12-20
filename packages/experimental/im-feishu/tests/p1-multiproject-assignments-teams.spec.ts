@@ -763,19 +763,33 @@ describe('P1 Milestone 3 · Multi-project active target lifecycle, idempotent as
       standingTeamTemplate: 'document',
       prompt: 'Draft clean coastline policy brief',
     })
+    expect(['admitted', 'running', 'completed']).toContain(admittedTeam.assignment.status)
+    let settledTeam = admittedTeam.assignment
+    for (
+      let i = 0;
+      (settledTeam.status === 'pending_admission' || settledTeam.status === 'admitted' || settledTeam.status === 'running')
+      && i < 60;
+      i += 1
+    ) {
+      await new Promise(resolveWait => setTimeout(resolveWait, 25))
+      settledTeam = await fx.runtime.client.getProjectAssignment(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        assignmentId: 'team-doc-run-1',
+      })
+    }
     expect(personalCredentialDeniedInsideRunner).toBe(true)
-    expect(admittedTeam.assignment.status).toBe('completed')
-    expect(admittedTeam.assignment.pinnedRevisionId).toBe(teamRevId)
-    expect(admittedTeam.assignment.standingTeamTemplate).toBe('document')
-    expect(admittedTeam.assignment.pinnedSeats.map(s => [s.seatId, s.modelRoute.model])).toEqual([
+    expect(settledTeam.status).toBe('completed')
+    expect(settledTeam.pinnedRevisionId).toBe(teamRevId)
+    expect(settledTeam.standingTeamTemplate).toBe('document')
+    expect(settledTeam.pinnedSeats.map(s => [s.seatId, s.modelRoute.model])).toEqual([
       ['lead', 'deepseek-reasoner'],
       ['archivist', 'deepseek-chat'],
       ['drafter', 'deepseek-chat'],
       ['metric-checker', 'deepseek-chat'],
       ['reviewer', 'deepseek-reasoner'],
     ])
-    expect(admittedTeam.assignment.resultSummary).toContain('lead:deepseek-reasoner,archivist:deepseek-chat')
-    expect(createHash('sha256').update(admittedTeam.assignment.taskId).digest('hex')).toHaveLength(64)
+    expect(settledTeam.resultSummary).toContain('lead:deepseek-reasoner,archivist:deepseek-chat')
+    expect(createHash('sha256').update(settledTeam.taskId).digest('hex')).toHaveLength(64)
 
     // F2: Withdrawing a project target marks matching pinned_deliveries suppressed and denies live participant auth immediately!
     const pinBefore = await fx.runtime.store.pinProjectAssignmentDelivery({

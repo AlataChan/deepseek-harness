@@ -1574,4 +1574,187 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
     expect(document.body.textContent ?? '').not.toContain('Private Local Analysis 1')
     expect(document.body.textContent ?? '').not.toContain('Private Local Analysis 2')
   })
+
+  it('tracks running cloud assignments through Refresh, Cancel, and lost-first-response reconciliation without losing retry identity', async () => {
+    const alpha = makeCloudProject({
+      projectCode: 'proj-alpha',
+      targetId: 'emp-alpha',
+      targetName: 'Alpha Researcher',
+      cardTitle: 'Alpha Survey',
+      assetPath: 'docs/alpha.md',
+    })
+    const beta = makeCloudProject({
+      projectCode: 'proj-beta',
+      targetId: 'emp-beta',
+      targetName: 'Beta Researcher',
+      cardTitle: 'Beta Survey',
+      assetPath: 'docs/beta.md',
+    })
+    const liveAssignments: CloudProjectOverview['assignments'][number][] = []
+    let completeSlowOnNextOverview = false
+    let lostResponseFailOnce = true
+    let serverAdmittedLostId = ''
+
+    const baseCloud = createBaseCloudOps(alpha, beta)
+    const submitSpy = vi.fn<CloudProjectWorkbenchOps['submitAssignment']>(async (req) => {
+      if (req.prompt.includes('LOST_RESPONSE_TASK') && lostResponseFailOnce) {
+        lostResponseFailOnce = false
+        serverAdmittedLostId = req.assignmentId
+        liveAssignments.unshift({
+          assignmentId: req.assignmentId,
+          taskId: 'ptask-lost-admitted',
+          projectCode: 'proj-alpha',
+          planItemId: null,
+          targetKind: 'employee',
+          targetId: 'emp-alpha',
+          targetName: 'Alpha Researcher',
+          standingTeamTemplate: null,
+          pinnedRevisionId: 'rev-proj-alpha-1',
+          pinnedTargetGeneration: 1,
+          pinnedSeats: alpha.assignments[0]!.pinnedSeats,
+          pinnedAssetDigests: [],
+          prompt: req.prompt,
+          ownerMemberId: 'bob',
+          status: 'running',
+          resultSummary: null,
+          errorCode: null,
+          errorMessage: null,
+          createdAt: '2026-12-20T00:05:00Z',
+          admittedAt: '2026-12-20T00:05:00Z',
+          completedAt: null,
+          updatedAt: '2026-12-20T00:05:00Z',
+        })
+        throw new Error('Resident admin TLS request timed out after 15000ms')
+      }
+      const created = {
+        assignmentId: req.assignmentId,
+        taskId: `ptask-${liveAssignments.length + 1}`,
+        projectCode: 'proj-alpha',
+        planItemId: req.planItemId ?? null,
+        targetKind: req.targetKind,
+        targetId: req.targetId,
+        targetName: 'Alpha Researcher',
+        standingTeamTemplate: null,
+        pinnedRevisionId: 'rev-proj-alpha-1',
+        pinnedTargetGeneration: 1,
+        pinnedSeats: alpha.assignments[0]!.pinnedSeats,
+        pinnedAssetDigests: [],
+        prompt: req.prompt,
+        ownerMemberId: 'bob',
+        status: 'running' as const,
+        resultSummary: null,
+        errorCode: null,
+        errorMessage: null,
+        createdAt: '2026-12-20T00:01:00Z',
+        admittedAt: '2026-12-20T00:01:00Z',
+        completedAt: null,
+        updatedAt: '2026-12-20T00:01:00Z',
+      }
+      liveAssignments.unshift(created)
+      return { assignment: created, idempotentReplay: false }
+    })
+
+    const cancelSpy = vi.fn<CloudProjectWorkbenchOps['cancelAssignment']>(async (req) => {
+      const idx = liveAssignments.findIndex(a => a.assignmentId === req.assignmentId)
+      const next = {
+        ...liveAssignments[idx]!,
+        status: 'cancelled' as const,
+        resultSummary: null,
+        errorCode: 'CANCELLED_BY_OWNER',
+        errorMessage: 'Cancelled by owner',
+      }
+      liveAssignments[idx] = next
+      return next
+    })
+
+    const cloudOps: CloudProjectWorkbenchOps = {
+      ...baseCloud,
+      getOverview: vi.fn(async () => {
+        if (completeSlowOnNextOverview) {
+          for (let i = 0; i < liveAssignments.length; i += 1) {
+            const cur = liveAssignments[i]!
+            if (cur.prompt.includes('SLOW_CLOUD_TASK') && cur.status === 'running') {
+              liveAssignments[i] = {
+                ...cur,
+                status: 'completed',
+                resultSummary: 'SLOW_CLOUD_RESULT_VERIFIED',
+                completedAt: '2026-12-20T00:02:00Z',
+              }
+            }
+          }
+        }
+        return {
+          ...alpha,
+          assignments: [...liveAssignments],
+        }
+      }),
+      submitAssignment: submitSpy,
+      cancelAssignment: cancelSpy,
+    }
+
+    mountWorkbench({
+      locale: 'en',
+      cloudOps,
+      workspaces: [],
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-panel')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
+
+    // 1. Submit slow cloud task -> receives immediate 'running' receipt with Linux hint and Cancel button.
+    const composer = screen.getByPlaceholderText(
+      'Describe your task for this cloud project, or switch to Local Companion...',
+    ) as HTMLTextAreaElement
+    fireEvent.change(composer, { target: { value: 'SLOW_CLOUD_TASK run 25s analysis' } })
+    fireEvent.click(screen.getByTestId('cloud-composer-send'))
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(1)
+    })
+    const slowAssignId = submitSpy.mock.calls[0]![0].assignmentId
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-assignment-running-hint-${slowAssignId}`)).toBeTruthy()
+      expect(screen.getByTestId(`cloud-assignment-cancel-${slowAssignId}`)).toBeTruthy()
+    })
+
+    // Refresh Tasks advances running -> completed and hides Cancel button.
+    completeSlowOnNextOverview = true
+    fireEvent.click(screen.getByTestId('cloud-tasks-refresh'))
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-assignment-card-${slowAssignId}`).textContent).toContain('SLOW_CLOUD_RESULT_VERIFIED')
+    })
+    expect(screen.queryByTestId(`cloud-assignment-cancel-${slowAssignId}`)).toBeNull()
+
+    // 2. Submit a second running task and cancel it cleanly from Tasks view.
+    fireEvent.change(composer, { target: { value: 'CANCEL_ME_TASK long running job' } })
+    fireEvent.click(screen.getByTestId('cloud-composer-send'))
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(2)
+    })
+    const cancelAssignId = submitSpy.mock.calls[1]![0].assignmentId
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-assignment-cancel-${cancelAssignId}`)).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId(`cloud-assignment-cancel-${cancelAssignId}`))
+    await waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledWith({ projectCode: 'proj-alpha', assignmentId: cancelAssignId })
+      expect(screen.getByTestId(`cloud-assignment-card-${cancelAssignId}`).textContent).toContain('Cancelled')
+    })
+
+    // 3. Lost first response after Linux admitted -> draft stays intact & uncertain banner appears;
+    //    clicking Refresh Tasks discovers the admitted running task, reconciles retry slot, and clears matching draft.
+    fireEvent.change(composer, { target: { value: 'LOST_RESPONSE_TASK handle dropped receipt' } })
+    fireEvent.click(screen.getByTestId('cloud-composer-send'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-assignment-uncertain-notice')).toBeTruthy()
+    })
+    expect(composer.value).toBe('LOST_RESPONSE_TASK handle dropped receipt')
+    fireEvent.click(screen.getByTestId('cloud-tasks-refresh'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('cloud-assignment-uncertain-notice')).toBeNull()
+      expect(screen.getByTestId(`cloud-assignment-card-${serverAdmittedLostId}`)).toBeTruthy()
+    })
+    expect(composer.value).toBe('')
+  })
 })

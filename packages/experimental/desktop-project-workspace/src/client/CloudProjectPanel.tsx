@@ -98,6 +98,13 @@ export interface CloudProjectPanelProps {
   readonly cloudOps: CloudProjectWorkbenchOps
   readonly onOpenSession: (sessionId: string) => void
   readonly onPickDownloadDir?: (() => Promise<string | null>) | undefined
+  readonly activeAssignmentPollMs?: number | undefined
+}
+
+const DEFAULT_ACTIVE_ASSIGNMENT_POLL_MS = 2500
+
+function isActiveCloudAssignmentStatus(status: CloudProjectAssignmentView['status']): boolean {
+  return status === 'pending_admission' || status === 'admitted' || status === 'running'
 }
 
 const CLOUD_PLAN_STATUSES: readonly CloudProjectPlanItemView['status'][] = [
@@ -351,6 +358,14 @@ interface ScopedNoticeState {
   readonly seq: number
 }
 
+interface UncertainAssignmentSubmission {
+  readonly scopeKey: string
+  readonly slot: string
+  readonly assignmentId: string
+  readonly promptText: string
+  readonly linkedPlanItemId: string | null
+}
+
 /**
  * Render one joined Cloud Project Space across Activity, Plan, Tasks, and Assets
  * with the persistent cross-view local/cloud execution composer.
@@ -375,6 +390,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     cloudOps,
     onOpenSession,
     onPickDownloadDir,
+    activeAssignmentPollMs = DEFAULT_ACTIVE_ASSIGNMENT_POLL_MS,
   } = props
 
   const matchedSummary = useMemo(
@@ -440,6 +456,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const [loadingScopeKey, setLoadingScopeKey] = useState<string | null>(null)
   const [errorState, setErrorState] = useState<ScopedErrorState | null>(null)
   const [noticeState, setNoticeState] = useState<ScopedNoticeState | null>(null)
+  const [uncertainAssignments, setUncertainAssignments] = useState<readonly UncertainAssignmentSubmission[]>([])
+  const uncertainAssignmentsRef = useRef<readonly UncertainAssignmentSubmission[]>([])
+  uncertainAssignmentsRef.current = uncertainAssignments
   const [planViewMode, setPlanViewMode] = useState<'table' | 'kanban'>('table')
 
   // Visit-scoped server read/preview states: never bleed across project switches or visits.
@@ -635,7 +654,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     originScopeKey: string,
     originTenantId: string,
     controller?: AbortController,
+    options?: { readonly quiet?: boolean },
   ) => {
+    const quiet = options?.quiet === true
     const ownedController = controller ?? new AbortController()
     if (controller === undefined) {
       activeLoadControllerRef.current?.abort()
@@ -644,7 +665,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     const { signal } = ownedController
     const seq = ++loadSeqRef.current
     const originVisit = visitSeqRef.current
-    if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+    if (mountedRef.current && activeScopeKeyRef.current === originScopeKey && !quiet) {
       setLoadingScopeKey(originScopeKey)
       setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     }
@@ -679,6 +700,46 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       }
       setOverviewState({ scopeKey: originScopeKey, data: next })
       setSettledScopeKey(originScopeKey)
+      if (quiet) {
+        setErrorState(prev => (prev?.scopeKey === originScopeKey && prev.isQueryError ? null : prev))
+      }
+      // Reconcile any uncertain or retry-cached assignment submissions that Linux already admitted.
+      const assignmentsById = new Map(next.assignments.map(item => [item.assignmentId, item]))
+      const slots = retrySlotsRef.current
+      for (const [slotKey, entry] of Object.entries(slots)) {
+        if (entry.scopeKey !== originScopeKey) continue
+        if (!slotKey.startsWith('assign-composer:') && !slotKey.startsWith('assign-card:')) continue
+        if (assignmentsById.has(entry.id)) {
+          Reflect.deleteProperty(slots, slotKey)
+        }
+      }
+      const recoveredItems: Array<{
+        readonly item: UncertainAssignmentSubmission
+        readonly matched: CloudProjectAssignmentView
+      }> = []
+      for (const item of uncertainAssignmentsRef.current) {
+        if (item.scopeKey !== originScopeKey) continue
+        const matched = assignmentsById.get(item.assignmentId)
+        if (matched !== undefined) {
+          recoveredItems.push({ item, matched })
+        }
+      }
+      if (recoveredItems.length > 0) {
+        const recoveredIds = new Set(recoveredItems.map(r => r.item.assignmentId))
+        setUncertainAssignments(prev => prev.filter(
+          u => !(u.scopeKey === originScopeKey && recoveredIds.has(u.assignmentId)),
+        ))
+        for (const { item, matched } of recoveredItems) {
+          setDraftForScope(originScopeKey, code, draftPrev => ({
+            ...draftPrev,
+            ...(draftPrev.composerDraft.trim() === item.promptText ? { composerDraft: '' } : {}),
+            ...(item.linkedPlanItemId !== null && draftPrev.selectedPlanItemId === item.linkedPlanItemId
+              ? { selectedPlanItemId: '' }
+              : {}),
+          }))
+          showToastNotice(originScopeKey, tRef.current('cloud.assignmentRecoveredNotice', { taskId: matched.taskId }))
+        }
+      }
       if (!next.summary.isDesignatedManager) {
         setDraftForScope(originScopeKey, code, prev => (
           Object.keys(prev.reviewReasons).length === 0 ? prev : { ...prev, reviewReasons: {} }
@@ -726,11 +787,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       if (activeLoadControllerRef.current === ownedController) {
         activeLoadControllerRef.current = null
       }
-      if (mountedRef.current && !signal.aborted && loadSeqRef.current === seq) {
+      if (mountedRef.current && !signal.aborted && loadSeqRef.current === seq && !quiet) {
         setLoadingScopeKey(prev => (prev === originScopeKey ? null : prev))
       }
     }
-  }, [clearVisitServerState, cloudOps, handleScopedError, onAuthOrTenantDrift, setDraftForScope])
+  }, [clearVisitServerState, cloudOps, handleScopedError, onAuthOrTenantDrift, retrySlotsRef, setDraftForScope, showToastNotice])
 
   useEffect(() => {
     const scopeChanged = prevScopeKeyRef.current !== activeScopeKey
@@ -889,6 +950,47 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     if (activeMemberId.length === 0) return all
     return all.filter(item => item.ownerMemberId === activeMemberId)
   }, [activeMemberId, overview])
+
+  const activeUncertainAssignments = useMemo(
+    () => uncertainAssignments.filter(item => item.scopeKey === activeScopeKey),
+    [activeScopeKey, uncertainAssignments],
+  )
+
+  const hasActiveCloudAssignments = useMemo(
+    () => visibleAssignments.some(item => isActiveCloudAssignmentStatus(item.status)),
+    [visibleAssignments],
+  )
+
+  useEffect(() => {
+    if (
+      overview === null
+      || activeView !== 'tasks'
+      || !hasActiveCloudAssignments
+      || activeAssignmentPollMs <= 0
+      || locked
+    ) {
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      if (cancelled || !mountedRef.current || activeScopeKeyRef.current !== activeScopeKey) return
+      void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+    }, activeAssignmentPollMs)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [
+    overview,
+    activeView,
+    hasActiveCloudAssignments,
+    activeAssignmentPollMs,
+    locked,
+    projectCode,
+    activeScopeKey,
+    activeTenantId,
+    loadOverview,
+  ])
 
   const visibleActivity = useMemo(() => {
     const all = overview?.activity ?? []
@@ -1200,13 +1302,28 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         prompt: cardPrompt,
       })
       clearRetryableId(slot, fingerprint)
+      setUncertainAssignments(prev => prev.filter(u => !(u.scopeKey === originScopeKey && u.slot === slot)))
+      setOverviewState((prev) => {
+        if (prev === null || prev.scopeKey !== originScopeKey) return prev
+        const rest = prev.data.assignments.filter(a => a.assignmentId !== res.assignment.assignmentId)
+        return { ...prev, data: { ...prev.data, assignments: [res.assignment, ...rest] } }
+      })
       if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
         if (visitSeqRef.current === originVisit) {
-          showToastNotice(originScopeKey, t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
+          const noticeKey = isActiveCloudAssignmentStatus(res.assignment.status)
+            ? 'cloud.assignmentRunning'
+            : 'cloud.assignmentSubmitted'
+          showToastNotice(originScopeKey, t(noticeKey, { taskId: res.assignment.taskId }))
         }
-        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+        await loadOverview(originProjectCode, originScopeKey, originTenantId, undefined, { quiet: true })
       }
     } catch (error: unknown) {
+      if (!isCloudAuthOrDisconnectError(error)) {
+        setUncertainAssignments(prev => [
+          ...prev.filter(u => !(u.scopeKey === originScopeKey && u.slot === slot)),
+          { scopeKey: originScopeKey, slot, assignmentId, promptText: cardPrompt, linkedPlanItemId: item.itemId },
+        ])
+      }
       handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
       finish()
@@ -1765,6 +1882,12 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         prompt: trimmedPrompt,
       })
       clearRetryableId(slot, fingerprint)
+      setUncertainAssignments(prev => prev.filter(u => !(u.scopeKey === originScopeKey && u.slot === slot)))
+      setOverviewState((prev) => {
+        if (prev === null || prev.scopeKey !== originScopeKey) return prev
+        const rest = prev.data.assignments.filter(a => a.assignmentId !== res.assignment.assignmentId)
+        return { ...prev, data: { ...prev.data, assignments: [res.assignment, ...rest] } }
+      })
       setDraftForScope(originScopeKey, originProjectCode, prev => ({
         ...prev,
         ...(prev.composerDraft.trim() === trimmedPrompt ? { composerDraft: '' } : {}),
@@ -1772,11 +1895,30 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       }))
       if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
         if (visitSeqRef.current === originVisit) {
-          showToastNotice(originScopeKey, t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
+          const noticeKey = isActiveCloudAssignmentStatus(res.assignment.status)
+            ? 'cloud.assignmentRunning'
+            : 'cloud.assignmentSubmitted'
+          showToastNotice(originScopeKey, t(noticeKey, { taskId: res.assignment.taskId }))
         }
-        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+        await loadOverview(originProjectCode, originScopeKey, originTenantId, undefined, { quiet: true })
       }
     } catch (error: unknown) {
+      if (!isCloudAuthOrDisconnectError(error) && originExecMode === 'cloud') {
+        const slot = `assign-composer:${originScopeKey}`
+        const entry = retrySlotsRef.current[slot]
+        if (entry !== undefined && entry.scopeKey === originScopeKey) {
+          setUncertainAssignments(prev => [
+            ...prev.filter(u => !(u.scopeKey === originScopeKey && u.slot === slot)),
+            {
+              scopeKey: originScopeKey,
+              slot,
+              assignmentId: entry.id,
+              promptText: trimmedPrompt,
+              linkedPlanItemId: originLinkedPlanItemId,
+            },
+          ])
+        }
+      }
       handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
       finish()
@@ -2060,15 +2202,36 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                   <section className={css.section} data-testid="cloud-view-tasks">
                     <div className={css.sectionHeader}>
                       <h3 className={css.sectionTitle}>{t('cloud.assignmentsHeading')}</h3>
+                      <button
+                        type="button"
+                        className={css.btn}
+                        data-testid="cloud-tasks-refresh"
+                        disabled={locked}
+                        onClick={() => {
+                          void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+                        }}
+                      >
+                        {t('cloud.assignmentRefresh')}
+                      </button>
                     </div>
+                    {activeUncertainAssignments.length > 0 && (
+                      <div className={css.noticeWarn} role="status" data-testid="cloud-assignment-uncertain-notice">
+                        <span>{t('cloud.assignmentUncertainNotice')}</span>
+                      </div>
+                    )}
                     {visibleAssignments.length === 0 ? (
                       <div className={css.muted}>{t('cloud.assignmentsEmpty')}</div>
                     ) : (
                       <div className={css.list}>
                         {visibleAssignments.map((item) => {
                           const linkedCard = item.planItemId !== null ? planItemsById.get(item.planItemId) : undefined
+                          const active = isActiveCloudAssignmentStatus(item.status)
                           return (
-                            <div key={item.assignmentId} className={css.listItem}>
+                            <div
+                              key={item.assignmentId}
+                              className={css.listItem}
+                              data-testid={`cloud-assignment-card-${item.assignmentId}`}
+                            >
                               <div>
                                 <div>{item.targetName} · {item.prompt}</div>
                                 <div className={css.muted}>
@@ -2082,6 +2245,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                     </>
                                   )}
                                 </div>
+                                {active && (
+                                  <div className={css.muted} data-testid={`cloud-assignment-running-hint-${item.assignmentId}`}>
+                                    {t('cloud.assignmentRunningHint')}
+                                  </div>
+                                )}
                                 {item.executedTools !== undefined && item.executedTools.length > 0 && (
                                   <div className={css.muted}>
                                     {t('cloud.assignmentTools', { tools: item.executedTools.join(', ') })}
@@ -2092,10 +2260,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                               </div>
                               <div className={css.row}>
                                 <span className={css.badge}>{cloudAssignmentStatusLabel(item.status, t)}</span>
-                                {(item.status === 'admitted' || item.status === 'running' || item.status === 'pending_admission') && (
+                                {active && (
                                   <button
                                     type="button"
                                     className={css.btn}
+                                    data-testid={`cloud-assignment-cancel-${item.assignmentId}`}
                                     disabled={locked}
                                     onClick={() => { void handleCancelAssignment(item) }}
                                   >

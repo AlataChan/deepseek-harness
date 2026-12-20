@@ -132,6 +132,8 @@ export const residentAdminTlsConfigSchema = z.object({
   maxEnrollsPerWindow: z.number().int().positive().default(10),
   mutationRateLimitWindowMs: z.number().int().positive().default(60_000),
   maxMutationsPerWindow: z.number().int().positive().default(120),
+  readRateLimitWindowMs: z.number().int().positive().default(60_000),
+  maxReadsPerWindow: z.number().int().positive().default(600),
 }).strict().refine(
   config => !config.requireClientCert || config.caPath !== undefined,
   'Admin TLS client certificate authentication requires caPath',
@@ -1091,6 +1093,49 @@ export interface ResidentAdminPhaseDHandlers {
   readonly listAudit?: (actor: AuthenticatedAdmin) => readonly CloudConnectorAuditEntry[]
 }
 
+const ORG_READ_ONLY_PATHS = new Set<string>([
+  '/v1/org/status',
+  '/v1/org/directory',
+  '/v1/org/shared/chat/list',
+  '/v1/org/shared/chat/read',
+  '/v1/org/requests/list',
+  '/v1/org/requests/get',
+  '/v1/org/deployments/check-access',
+  '/v1/org/capabilities/status',
+  '/v1/org/tasks/list',
+  '/v1/org/tasks/get',
+  '/v1/org/artifacts/list',
+  '/v1/org/artifacts/chunk',
+  '/v1/org/project-publications/list',
+  '/v1/org/project-publications/get',
+  '/v1/org/clarifications/list',
+  '/v1/org/schedules/list',
+  '/v1/org/schedules/get',
+  '/v1/org/schedules/occurrences/list',
+  '/v1/org/phase-c/capabilities',
+  '/v1/org/dingtalk/status',
+  '/v1/org/phase-d/capabilities',
+  '/v1/org/connectors/resources/list',
+  '/v1/org/connectors/resources/preview',
+  '/v1/org/connectors/writes/list',
+  '/v1/org/connectors/writes/get',
+  '/v1/org/projects/managers/list',
+  '/v1/org/projects/capabilities',
+  '/v1/org/projects/plan/query',
+  '/v1/org/projects/activity/list',
+  '/v1/org/projects/assets/list',
+  '/v1/org/projects/assets/download/chunk',
+  '/v1/org/projects/kb/retrieve',
+  '/v1/org/projects/kb/read',
+  '/v1/org/projects/handoff/list',
+  '/v1/org/projects/handoff/read',
+  '/v1/org/projects/handoff/audit',
+  '/v1/org/projects/joined/list',
+  '/v1/org/projects/targets/list',
+  '/v1/org/projects/assignments/list',
+  '/v1/org/projects/assignments/get',
+])
+
 /**
  * Sole-writer TLS 1.3 administration server running inside the Linux tenant runtime.
  */
@@ -1101,6 +1146,7 @@ export class ResidentAdminTlsServer {
   private readonly activeRequests = new Set<Promise<void>>()
   private readonly enrollTimestamps: number[] = []
   private readonly mutationTimestamps: number[] = []
+  private readonly readTimestamps: number[] = []
   private closing: Promise<void> | undefined
   private closed = false
 
@@ -1640,7 +1686,11 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/projects/assignments/cancel'
       ) {
         const device = this.authenticateDeviceRequest(req)
-        if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
+        const isReadOnlyOrgPath = ORG_READ_ONLY_PATHS.has(pathname)
+        const withinQuota = isReadOnlyOrgPath
+          ? this.consumeQuota(this.readTimestamps, this.config.readRateLimitWindowMs, this.config.maxReadsPerWindow)
+          : this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)
+        if (!withinQuota) {
           sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Organization rate limit exceeded' })
           return
         }

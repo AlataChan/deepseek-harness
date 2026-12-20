@@ -1121,12 +1121,25 @@ try {
 } catch (e) { daveExecDenied = e.statusCode ?? -1; }
 if (daveExecDenied !== 403) throw new Error('Expected excluded member Dave denied 403 on assignment, got ' + daveExecDenied);
 
+const awaitAssignmentSettled = async (deviceToken, projectCode, initial) => {
+  if (!['pending_admission', 'admitted', 'running', 'completed', 'failed', 'cancelled', 'suppressed'].includes(initial.status)) {
+    throw new Error('Unexpected immediate assignment status: ' + JSON.stringify(initial));
+  }
+  let cur = initial;
+  for (let i = 0; ['pending_admission', 'admitted', 'running'].includes(cur.status) && i < 200; i += 1) {
+    await new Promise(resolveWait => setTimeout(resolveWait, 150));
+    cur = await client.getProjectAssignment(deviceToken, { projectCode, assignmentId: cur.assignmentId });
+  }
+  return cur;
+};
+
 // REAL single-employee execution on alphaR1 with ALL 6 project workspace tools!
-const a1 = await client.submitProjectAssignment(bob.deviceToken, {
+const a1Submit = await client.submitProjectAssignment(bob.deviceToken, {
   projectCode: 'proj-alpha', assignmentId: 'assign-inst-1', planItemId: 'card-alpha-1',
   targetKind: 'employee', targetId: 'emp-alpha', prompt: 'EXEC_EMP_REAL_TOOLS Summarize orchard cycle and update plan',
   pinnedAssetDigests: [orchardSha],
 });
+const a1 = { ...a1Submit, assignment: await awaitAssignmentSettled(bob.deviceToken, 'proj-alpha', a1Submit.assignment) };
 if (
   a1.assignment.status !== 'completed'
   || a1.assignment.resultSummary !== 'INSTALLED_EMP_OK:zinnia314:5719:UNPINNED_DENIED:PLAN_UPDATED'
@@ -1233,11 +1246,15 @@ for (const template of ['document', 'case', 'comms']) {
     expectedAudienceDigest: subTeam.request.requestedAudienceDigest,
     expectedAudienceScope: 'project_members', autoActivate: true, includeProjectDetails: true,
   });
-  const teamAssign = await client.submitProjectAssignment(bob.deviceToken, {
+  const teamAssignSubmit = await client.submitProjectAssignment(bob.deviceToken, {
     projectCode: 'proj-alpha', assignmentId: 'assign-inst-team-' + template,
     targetKind: 'standing_team', targetId: template, standingTeamTemplate: template,
     prompt: 'EXEC_TEAM_' + template + ' Prepare ' + template + ' deliverable',
   });
+  const teamAssign = {
+    ...teamAssignSubmit,
+    assignment: await awaitAssignmentSettled(bob.deviceToken, 'proj-alpha', teamAssignSubmit.assignment),
+  };
   const expectedAnswer = 'INSTALLED_TEAM_' + template.toUpperCase() + ':MODEL=' + ROUTE_B.model + ':SEATS_VISIBLE=' + seats.length;
   if (
     teamAssign.assignment.status !== 'completed'
@@ -1255,7 +1272,7 @@ for (const template of ['document', 'case', 'comms']) {
   };
 }
 
-// Concurrent retry deduplication: 2 concurrent identical submits execute the model EXACTLY ONCE!
+// Concurrent retry deduplication: 2 concurrent identical submits receive same taskId and execute the model EXACTLY ONCE!
 const [conc1, conc2] = await Promise.all([
   client.submitProjectAssignment(bob.deviceToken, {
     projectCode: 'proj-alpha', assignmentId: 'assign-inst-concurrent-1',
@@ -1266,15 +1283,16 @@ const [conc1, conc2] = await Promise.all([
     targetKind: 'employee', targetId: 'emp-alpha', prompt: 'CONCURRENT_RETRY_TEST verify single execution',
   }),
 ]);
+const concSettled = await awaitAssignmentSettled(bob.deviceToken, 'proj-alpha', conc1.assignment);
 const statsAfterConc = await getLoopbackStats();
 if (
-  conc1.assignment.status !== 'completed'
-  || conc2.assignment.status !== 'completed'
-  || conc1.assignment.resultSummary !== 'INSTALLED_CONCURRENT_OK:' + ROUTE_A.model
-  || conc2.assignment.resultSummary !== conc1.assignment.resultSummary
+  conc1.assignment.taskId !== conc2.assignment.taskId
+  || conc1.idempotentReplay === conc2.idempotentReplay
+  || concSettled.status !== 'completed'
+  || concSettled.resultSummary !== 'INSTALLED_CONCURRENT_OK:' + ROUTE_A.model
   || statsAfterConc.concurrentCalls !== 1
 ) {
-  throw new Error('Concurrent retry deduplication failed: ' + JSON.stringify({ conc1, conc2, statsAfterConc }));
+  throw new Error('Concurrent retry deduplication failed: ' + JSON.stringify({ conc1, conc2, concSettled, statsAfterConc }));
 }
 
 // Live mid-run target withdrawal: abort in-flight execution and suppress result!
@@ -1332,10 +1350,14 @@ try {
 if (!afterWithdrawDenied) throw new Error('Expected post-withdrawal assignment submission to fail');
 
 // Completed assignment owned by Carol for post-restart crash recovery verification (Bob will be revoked next)!
-const carolCrashAssign = await client.submitProjectAssignment(carol.deviceToken, {
+const carolCrashSubmit = await client.submitProjectAssignment(carol.deviceToken, {
   projectCode: 'proj-alpha', assignmentId: 'assign-inst-crash-carol',
   targetKind: 'employee', targetId: 'emp-alpha', prompt: 'CRASH_RECOVERY_CAROL verify durable reconciliation',
 });
+const carolCrashAssign = {
+  ...carolCrashSubmit,
+  assignment: await awaitAssignmentSettled(carol.deviceToken, 'proj-alpha', carolCrashSubmit.assignment),
+};
 if (
   carolCrashAssign.assignment.status !== 'completed'
   || carolCrashAssign.assignment.resultSummary !== 'INSTALLED_CRASH_CAROL_OK:' + ROUTE_A.model

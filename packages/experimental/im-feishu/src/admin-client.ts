@@ -1205,10 +1205,13 @@ export class RemoteResidentAdminClient {
 
   /**
    * Admit one private single-employee or qualified standing-team project task idempotently.
+   * Returns a durable authorized receipt (`running`/`admitted` for fresh or in-flight work,
+   * or the settled record on replay) immediately without waiting for model execution; poll
+   * {@link getProjectAssignment} or {@link listProjectAssignments} for completion.
    *
    * @param deviceToken - Active enrolled member device bearer token.
    * @param input - Project code, idempotent assignment ID, target identity, prompt, and optional pinned vault digests.
-   * @returns Admitted assignment record and idempotent replay flag.
+   * @returns Durable assignment receipt and idempotent replay flag.
    */
   async submitProjectAssignment(deviceToken: string, input: {
     readonly projectCode: string
