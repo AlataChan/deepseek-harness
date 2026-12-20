@@ -393,4 +393,63 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
       expect(within(grantsSection).getByRole('button', { name: '立即撤销' })).toBeTruthy()
     })
   })
+
+  it('clears the composer draft without false failure when post-append SQLite index promotion is blocked by a competing writer, and promotes exactly once after the lock clears', { timeout: 30_000 }, async () => {
+    const host = await bootWiredProjectHost({
+      mountSessionController: true,
+      createPreWorkspaceSession: true,
+    })
+    disposers.push(() => host.dispose())
+    const preWsId = host.preWorkspaceSessionId!
+    await host.attachWorkspaceSession(preWsId)
+
+    const connection = {
+      rpc: {
+        call: async (_path: string, endpoint: string, payload: unknown, signal?: AbortSignal) =>
+          host.callRpc(endpoint, payload, signal),
+      },
+    } as Pick<ConnectionHandle, 'rpc'> as ConnectionHandle
+
+    const { slots } = mountWiredClient(connection, host.workspace)
+    render(slots.renderSlot('root', {}) as ReactElement)
+
+    const composerDock = await screen.findByTestId('project-persistent-composer')
+    fireEvent.click(screen.getByRole('tab', { name: '任务' }))
+    const tasksView = screen.getByTestId('project-view-tasks')
+    await waitFor(() => {
+      expect(within(tasksView).getByText('待绑定配置')).toBeTruthy()
+    })
+
+    // Arm a real competing SQLite writer immediately after appendDurable commits.
+    const lockHandle = host.armNextAfterAppendSqliteLock()
+    try {
+      fireEvent.change(within(composerDock).getByLabelText('目标会话'), { target: { value: preWsId } })
+      const composerInput = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+      fireEvent.change(composerInput, { target: { value: '持久提交后等待索引提升' } })
+      fireEvent.click(screen.getByTestId('project-composer-send'))
+
+      // UI MUST NOT present a committed & dispatched submit as a rejected error or invite duplicates!
+      await waitFor(() => {
+        expect(composerInput.value).toBe('')
+      }, { timeout: 15_000 })
+      expect(lockHandle.wasLocked()).toBe(true)
+      expect(screen.queryByRole('alert')).toBeNull()
+      await host.waitAgentIdle(preWsId)
+      expect(host.capturedModelRequests()).toHaveLength(1)
+      // Even while the competing SQLite writer still holds the lock, UI shows committed revision r0 cleanly.
+      await waitFor(() => {
+        expect(within(tasksView).queryByText('待绑定配置')).toBeNull()
+        expect(within(tasksView).getByText('配置 r0')).toBeTruthy()
+      }, { timeout: 15_000 })
+      expect(host.readSqliteSessionCounts()).toEqual({ committed: 0, staged: 1, starts: 0 })
+    } finally {
+      lockHandle.release()
+    }
+
+    // After lock clears, reloading promotes the staged SQLite row exactly once!
+    await clickReloadOverview()
+    expect(host.readSqliteSessionCounts()).toEqual({ committed: 1, staged: 0, starts: 1 })
+    await clickReloadOverview()
+    expect(host.readSqliteSessionCounts()).toEqual({ committed: 1, staged: 0, starts: 1 })
+  })
 })

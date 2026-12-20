@@ -183,9 +183,14 @@ export const askKnowledgeBindingProjectionDefinition = {
       case 'ask-knowledge/unbound':
         return null
       case 'ask-knowledge/binding-appended':
+        return state === null || state.libraryId === event.data.library.libraryId
+          ? event.data.library
+          : state
       case 'ask-knowledge/binding-removed':
+        if (state === null || state.libraryId !== event.data.libraryId) return state
+        return firstBinding(event.data.bindings.filter(item => item.libraryId !== event.data.libraryId))
       case 'ask-knowledge/bindings-reordered':
-        return firstBinding(event.data.bindings)
+        return state === null ? null : firstBinding(event.data.bindings)
       default:
         return state
     }

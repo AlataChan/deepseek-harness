@@ -847,4 +847,598 @@ describe('official DeepSeek provider + dsh_session_log atomic mention isolation'
       displayName: 'EXISTING_LEGACY_KB_RENAMED_1100',
     })
   })
+
+  it('releases staged tracking on before-stage SQLite lock and reconciles committed after-append promotions exactly once across adopted, new, and ordinary paths', { timeout: 90_000 }, async () => {
+    vi.stubEnv('DEEPSEEK_API_KEY', 'synthetic-loopback-only')
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-deepseek-lock-windows-')))
+    tempRoots.push(root)
+    const sidecarHome = join(root, 'sidecar')
+    await installFakeSidecar(sidecarHome)
+    const { baseURL, payloads } = await startSyntheticDeepSeekServer()
+    const sig = new AbortController().signal
+
+    // 1. before-stage lock on adopted unbound task after prepareAppend:
+    //    fails loudly, leaks nothing to disk or dsh_session_log, and keeps the
+    //    unbound private task immediately visible in owner listings without restart.
+    {
+      const dshHome = join(root, 'before-stage-home')
+      const folder = join(root, 'before-stage-ws')
+      await mkdir(dshHome, { recursive: true })
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'spec.md'), 'BEFORE_STAGE_SPEC_4422', 'utf8')
+
+      let ctx = await bootOfficialDeepSeekHost({
+        dshHome,
+        workspaceRoot: folder,
+        baseURL,
+        compression: 'none',
+        mountProjectWorkspace: false,
+      })
+      const ws = await ctx.workspaceRegistry.create(folder, 'BeforeStageWs')
+      const adopted = await ctx.sessionController.create({ workspaceId: ws.id })
+      await ctx.sessionController.prompt({
+        sessionId: adopted.sessionId,
+        requestId: brandString<SessionRequestId>('bs-init-1'),
+        mode: 'queue',
+        content: [{ type: 'text', text: 'Initial ordinary history' }],
+      }, sig)
+      await waitAgentIdle(ctx, adopted.sessionId)
+      await ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(ctx), 1)
+
+      ctx = await bootOfficialDeepSeekHost({
+        dshHome,
+        workspaceRoot: folder,
+        baseURL,
+        compression: 'none',
+        mountAskKnowledge: true,
+        sidecarHome,
+        mountProjectWorkspace: true,
+      })
+      const lib = await ctx.askKnowledge.createLibrary({ displayName: 'SECRET_BEFORE_STAGE_KB_4422' })
+      await ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'BEFORE_STAGE_RULES_4422',
+        knowledgeLibraryIds: [lib.id],
+      })
+
+      const dbPath = join(dshHome, 'projects', `${ws.id}.sqlite`)
+      const lockDb = new DatabaseSync(dbPath)
+      let locked = false
+      const origPrepare = ctx.askKnowledge.prepareAppend?.bind(ctx.askKnowledge)
+      if (origPrepare === undefined) throw new Error('expected prepareAppend on DesktopAskKnowledge')
+      ctx.askKnowledge.prepareAppend = async (...args) => {
+        const staged = await origPrepare(...args)
+        if (!locked) {
+          lockDb.exec('BEGIN IMMEDIATE')
+          locked = true
+        }
+        return staged
+      }
+      try {
+        await expect(ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: adopted.sessionId,
+          title: 'REJECTED_BEFORE_STAGE_TITLE_4422',
+          prompt: 'Lock right before stageProjectSession @asset:spec.md',
+        })).rejects.toThrow(/database is locked/)
+      } finally {
+        ctx.askKnowledge.prepareAppend = origPrepare
+        if (locked) lockDb.exec('ROLLBACK')
+        lockDb.close()
+      }
+      expect(locked).toBe(true)
+
+      const logPath = await findSessionLogFile(join(dshHome, 'sessions'), adopted.sessionId)
+      const diskRaw = await readFile(logPath, 'utf8')
+      expect(diskRaw).not.toContain('SECRET_BEFORE_STAGE_KB_4422')
+      expect(diskRaw).not.toContain('REJECTED_BEFORE_STAGE_TITLE_4422')
+      expect(diskRaw).not.toContain('BEFORE_STAGE_RULES_4422')
+      expect(diskRaw).not.toContain('BEFORE_STAGE_SPEC_4422')
+
+      // Owner list AND second owner list immediately see the original unbound private task!
+      const ownerFirst = (await ctx.projectWorkspaces.listProjectSessions({
+        workspaceId: ws.id,
+        audience: 'local-owner',
+      })).find(row => row.sessionId === adopted.sessionId)
+      const ownerSecond = (await ctx.projectWorkspaces.listProjectSessions({
+        workspaceId: ws.id,
+        audience: 'local-owner',
+      })).find(row => row.sessionId === adopted.sessionId)
+      expect(ownerFirst).toMatchObject({ sessionId: adopted.sessionId, isPrivate: true, bundleRevision: null })
+      expect(ownerSecond).toMatchObject({ sessionId: adopted.sessionId, isPrivate: true, bundleRevision: null })
+
+      // Fresh new task and ordinary sessionController.create failing at before-stage stay hidden and leak nothing.
+      const lockDbFresh = new DatabaseSync(dbPath)
+      let lockedFresh = false
+      ctx.askKnowledge.prepareAppend = async (...args) => {
+        const staged = await origPrepare(...args)
+        if (!lockedFresh) {
+          lockDbFresh.exec('BEGIN IMMEDIATE')
+          lockedFresh = true
+        }
+        return staged
+      }
+      try {
+        await expect(ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          title: 'HIDDEN_FRESH_DRAFT_4422',
+          prompt: 'Fresh submit failing at stageProjectSession',
+        })).rejects.toThrow(/database is locked/)
+      } finally {
+        ctx.askKnowledge.prepareAppend = origPrepare
+        if (lockedFresh) lockDbFresh.exec('ROLLBACK')
+        lockDbFresh.close()
+      }
+      expect(lockedFresh).toBe(true)
+
+      const lockDbOrd = new DatabaseSync(dbPath)
+      let lockedOrd = false
+      ctx.askKnowledge.prepareAppend = async (...args) => {
+        const staged = await origPrepare(...args)
+        if (!lockedOrd) {
+          lockDbOrd.exec('BEGIN IMMEDIATE')
+          lockedOrd = true
+        }
+        return staged
+      }
+      try {
+        await expect(ctx.sessionController.create({ workspaceId: ws.id })).rejects.toThrow(/database is locked/)
+      } finally {
+        ctx.askKnowledge.prepareAppend = origPrepare
+        if (lockedOrd) lockDbOrd.exec('ROLLBACK')
+        lockDbOrd.close()
+      }
+      expect(lockedOrd).toBe(true)
+
+      const listedAfterAllBeforeStage = await ctx.projectWorkspaces.listProjectSessions({
+        workspaceId: ws.id,
+        audience: 'local-owner',
+      })
+      expect(listedAfterAllBeforeStage.map(s => s.sessionId)).toEqual([adopted.sessionId])
+
+      const beforeOrd = payloads.length
+      await ctx.sessionController.prompt({
+        sessionId: adopted.sessionId,
+        requestId: brandString<SessionRequestId>('bs-ord-2'),
+        mode: 'queue',
+        content: [{ type: 'text', text: 'Unrelated ordinary prompt after before-stage lock' }],
+      }, sig)
+      await waitAgentIdle(ctx, adopted.sessionId)
+      expect(JSON.stringify(payloads[beforeOrd]?.dsh_session_log ?? {})).not.toContain('SECRET_BEFORE_STAGE_KB_4422')
+      expect(JSON.stringify(payloads[beforeOrd]?.dsh_session_log ?? {})).not.toContain('BEFORE_STAGE_RULES_4422')
+
+      await ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(ctx), 1)
+    }
+
+    // 2. after-append lock on adopted, new shared, new private, and ordinary paths:
+    //    once appendDurable commits, never present the committed task as rejected or
+    //    drop its prompt; finish library finalizers, allow repeated submits while
+    //    locked without duplicating bindings, and promote SQLite index exactly once
+    //    after locks clear (and across restart).
+    {
+      const dshHome = join(root, 'after-append-home')
+      const folder = join(root, 'after-append-ws')
+      await mkdir(dshHome, { recursive: true })
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, 'brief.md'), 'AFTER_APPEND_BRIEF_8899', 'utf8')
+
+      let ctx = await bootOfficialDeepSeekHost({
+        dshHome,
+        workspaceRoot: folder,
+        baseURL,
+        compression: 'none',
+        mountProjectWorkspace: false,
+      })
+      const ws = await ctx.workspaceRegistry.create(folder, 'AfterAppendWs')
+      const adopted = await ctx.sessionController.create({ workspaceId: ws.id })
+      await ctx.sessionController.prompt({
+        sessionId: adopted.sessionId,
+        requestId: brandString<SessionRequestId>('aa-init-1'),
+        mode: 'queue',
+        content: [{ type: 'text', text: 'Adopted history before project mount' }],
+      }, sig)
+      await waitAgentIdle(ctx, adopted.sessionId)
+      await ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(ctx), 1)
+
+      ctx = await bootOfficialDeepSeekHost({
+        dshHome,
+        workspaceRoot: folder,
+        baseURL,
+        compression: 'none',
+        mountAskKnowledge: true,
+        sidecarHome,
+        mountProjectWorkspace: true,
+      })
+      const lib = await ctx.askKnowledge.createLibrary({ displayName: 'COMMITTED_AFTER_APPEND_KB_8899' })
+      await ctx.desktopProjectWorkspace.updateBundle({
+        workspaceId: ws.id,
+        expectedRevision: 0,
+        instructions: 'AFTER_APPEND_RULES_8899',
+        knowledgeLibraryIds: [lib.id],
+      })
+
+      const dbPath = join(dshHome, 'projects', `${ws.id}.sqlite`)
+      const runWithAfterAppendLock = async <T>(work: () => Promise<T>): Promise<{
+        readonly result: T
+        readonly releaseLock: () => void
+      }> => {
+        const lockDb = new DatabaseSync(dbPath)
+        let locked = false
+        const origAppend = ctx.sessions.appendDurable.bind(ctx.sessions)
+        ctx.sessions.appendDurable = async (...args) => {
+          const out = await origAppend(...args)
+          if (!locked && args[1].some(e => e.type === 'project/session-bound')) {
+            lockDb.exec('BEGIN IMMEDIATE')
+            locked = true
+          }
+          return out
+        }
+        try {
+          const result = await work()
+          expect(locked).toBe(true)
+          return {
+            result,
+            releaseLock: () => {
+              if (locked) {
+                lockDb.exec('ROLLBACK')
+                locked = false
+              }
+              lockDb.close()
+            },
+          }
+        } catch (error: unknown) {
+          if (locked) lockDb.exec('ROLLBACK')
+          lockDb.close()
+          throw error
+        } finally {
+          ctx.sessions.appendDurable = origAppend
+        }
+      }
+
+      // 2a. Adopted unbound session with after-append SQLite lock.
+      const beforeAdoptedPayloads = payloads.length
+      const adoptedRun = await runWithAfterAppendLock(() => ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: adopted.sessionId,
+        title: 'Adopted Committed Title',
+        prompt: 'Adopt and dispatch despite post-append SQLite lock @asset:brief.md',
+      }))
+      try {
+        expect(adoptedRun.result.dispatched).toBe(true)
+        expect(adoptedRun.result.binding.bundleRevision).toBe(1)
+        expect(adoptedRun.result.binding.isPrivate).toBe(true)
+        await waitAgentIdle(ctx, adopted.sessionId)
+        expect(payloads).toHaveLength(beforeAdoptedPayloads + 1)
+        expect(JSON.stringify(payloads[beforeAdoptedPayloads]?.dsh_session_log ?? {}))
+          .toContain('COMMITTED_AFTER_APPEND_KB_8899')
+
+        // While SQLite is STILL locked, owner view sees the committed binding (private, not shared)
+        // and repeated submitComposer on the same session succeeds without duplicating bindings!
+        const whileLockedOv = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(whileLockedOv.sessions.find(s => s.sessionId === adopted.sessionId)).toMatchObject({
+          title: 'Adopted Committed Title',
+          isPrivate: true,
+          bundleRevision: 1,
+        })
+        expect(whileLockedOv.sharedSessions).toEqual([])
+
+        const repeatRes = await ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: adopted.sessionId,
+          prompt: 'Repeated follow-up while SQLite promotion is still pending',
+        })
+        expect(repeatRes.dispatched).toBe(true)
+        await waitAgentIdle(ctx, adopted.sessionId)
+        const logRaw = await readFile(await findSessionLogFile(join(dshHome, 'sessions'), adopted.sessionId), 'utf8')
+        const logEvents = logRaw.trim().split('\n').slice(1).map(l => JSON.parse(l) as { type: string })
+        expect(logEvents.filter(e => e.type === 'project/session-bound')).toHaveLength(1)
+        expect(logEvents.filter(e => e.type === 'ask-knowledge/binding-appended')).toHaveLength(1)
+      } finally {
+        adoptedRun.releaseLock()
+      }
+
+      // After lock clears, promotion reconciles exactly once!
+      const afterUnlockOv = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(afterUnlockOv.sessions.find(s => s.sessionId === adopted.sessionId)).toMatchObject({
+        title: 'Adopted Committed Title',
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      expect(afterUnlockOv.activity.filter(a => a.kind === 'session_created' && a.entityId === adopted.sessionId))
+        .toHaveLength(1)
+
+      // Next unrelated ordinary prompt sends only delta events (no leaked rejected binding).
+      const beforeOrd = payloads.length
+      await ctx.sessionController.prompt({
+        sessionId: adopted.sessionId,
+        requestId: brandString<SessionRequestId>('aa-ord-next'),
+        mode: 'queue',
+        content: [{ type: 'text', text: 'Unrelated ordinary prompt after recovery' }],
+      }, sig)
+      await waitAgentIdle(ctx, adopted.sessionId)
+      expect(JSON.stringify(payloads[beforeOrd]?.dsh_session_log ?? {}))
+        .not.toContain('COMMITTED_AFTER_APPEND_KB_8899')
+
+      // 2b. New shared AND new private tasks with after-append SQLite lock.
+      const newSharedRun = await runWithAfterAppendLock(() => ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        isPrivate: false,
+        title: 'New Shared Committed',
+        prompt: 'New shared prompt with after-append SQLite lock',
+      }))
+      const newSharedId = newSharedRun.result.sessionId
+      try {
+        expect(newSharedRun.result.createdSession).toBe(true)
+        expect(newSharedRun.result.dispatched).toBe(true)
+        await waitAgentIdle(ctx, newSharedId)
+        const lockedSharedOv = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(lockedSharedOv.sharedSessions.find(s => s.sessionId === newSharedId)).toMatchObject({
+          title: 'New Shared Committed',
+          isPrivate: false,
+          bundleRevision: 1,
+        })
+      } finally {
+        newSharedRun.releaseLock()
+      }
+
+      const newPrivateRun = await runWithAfterAppendLock(() => ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        isPrivate: true,
+        title: 'New Private Committed',
+        prompt: 'New private prompt with after-append SQLite lock',
+      }))
+      const newPrivateId = newPrivateRun.result.sessionId
+      try {
+        expect(newPrivateRun.result.createdSession).toBe(true)
+        expect(newPrivateRun.result.dispatched).toBe(true)
+        await waitAgentIdle(ctx, newPrivateId)
+        const lockedPrivOv = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(lockedPrivOv.sessions.find(s => s.sessionId === newPrivateId)).toMatchObject({
+          title: 'New Private Committed',
+          isPrivate: true,
+          bundleRevision: 1,
+        })
+        expect(lockedPrivOv.sharedSessions.some(s => s.sessionId === newPrivateId)).toBe(false)
+      } finally {
+        newPrivateRun.releaseLock()
+      }
+
+      // 2c. Ordinary sessionController.create with after-append SQLite lock stays alive and reconciles on restart!
+      const ordRun = await runWithAfterAppendLock(() => ctx.sessionController.create({ workspaceId: ws.id }))
+      const ordinaryId = ordRun.result.sessionId
+      try {
+        expect(ctx.agents.get(ordinaryId)).toBeDefined()
+        expect(ctx.workspaceRegistry.get(ws.id)?.sessionIds).toContain(ordinaryId)
+      } finally {
+        ordRun.releaseLock()
+      }
+
+      // Reboot WITHOUT calling overview first to prove restart reconciles ordinaryId too!
+      await ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(ctx), 1)
+      ctx = await bootOfficialDeepSeekHost({
+        dshHome,
+        workspaceRoot: folder,
+        baseURL,
+        compression: 'none',
+        mountAskKnowledge: true,
+        sidecarHome,
+        mountProjectWorkspace: true,
+      })
+
+      const finalOv = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      const finalOvRetry = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      const expectedIds = [adopted.sessionId, newSharedId, newPrivateId, ordinaryId].sort()
+      expect(finalOv.sessions.map(s => s.sessionId).sort()).toEqual(expectedIds)
+      expect(finalOvRetry.sessions.map(s => s.sessionId).sort()).toEqual(expectedIds)
+      expect(finalOv.sharedSessions.map(s => s.sessionId)).toEqual([newSharedId])
+      for (const sid of expectedIds) {
+        expect(finalOv.activity.filter(a => a.kind === 'session_created' && a.entityId === sid)).toHaveLength(1)
+        expect(finalOvRetry.activity.filter(a => a.kind === 'session_created' && a.entityId === sid)).toHaveLength(1)
+      }
+      expect(finalOv.sharedActivity.filter(a => a.kind === 'session_created').map(a => a.entityId)).toEqual([newSharedId])
+
+      const verifyDb = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        expect((verifyDb.prepare('SELECT COUNT(*) AS n FROM staged_project_sessions').get() as { n: number }).n).toBe(0)
+        expect((verifyDb.prepare('SELECT session_id FROM project_sessions').all() as Array<{ session_id: string }>).map(r => r.session_id).sort())
+          .toEqual(expectedIds)
+      } finally {
+        verifyDb.close()
+      }
+    }
+  })
+
+  it('keeps askKnowledgeBinding aligned with askKnowledgeBindings[0] live, on disk, and after restart when Ask Knowledge detaches or replaces concurrently with first-use adoption', async () => {
+    const { baseURL } = await startSyntheticDeepSeekServer()
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ds-concurrent-kb-')))
+    tempRoots.push(root)
+    const dshHome = join(root, 'concurrent-kb-home')
+    const folder = join(root, 'concurrent-kb-ws')
+    const sidecarHome = join(root, 'concurrent-kb-sidecar')
+    await mkdir(dshHome, { recursive: true })
+    await mkdir(folder, { recursive: true })
+    await mkdir(sidecarHome, { recursive: true })
+    await installFakeSidecar(sidecarHome)
+    const sig = new AbortController().signal
+
+    // Case A: concurrent detach of old library during first-use adoption.
+    // Case B: concurrent replace with a new user library during first-use adoption.
+    let ctx = await bootOfficialDeepSeekHost({
+      dshHome,
+      workspaceRoot: folder,
+      baseURL,
+      compression: 'none',
+      mountAskKnowledge: true,
+      sidecarHome,
+      mountProjectWorkspace: false,
+    })
+    const ws = await ctx.workspaceRegistry.create(folder, 'ConcurrentKbFirstUseWs')
+    const libOld = await ctx.askKnowledge.createLibrary({ displayName: 'OLD_DETACHED_LIB' })
+    const libUser = await ctx.askKnowledge.createLibrary({ displayName: 'USER_REPLACEMENT_LIB' })
+    const libProj = await ctx.askKnowledge.createLibrary({ displayName: 'PROJECT_APPENDED_LIB' })
+
+    const sDetach = await ctx.sessionController.create({ workspaceId: ws.id })
+    await ctx.sessionController.attachAskKnowledge({ sessionId: sDetach.sessionId, libraryId: libOld.id }, sig)
+    await ctx.sessionController.prompt({
+      sessionId: sDetach.sessionId,
+      requestId: brandString<SessionRequestId>('kb-race-detach-t1'),
+      content: [{ type: 'text', text: 'Initial unbound turn A' }],
+      mode: 'queue',
+    }, sig)
+    await waitAgentIdle(ctx, sDetach.sessionId)
+
+    const sReplace = await ctx.sessionController.create({ workspaceId: ws.id })
+    await ctx.sessionController.attachAskKnowledge({ sessionId: sReplace.sessionId, libraryId: libOld.id }, sig)
+    await ctx.sessionController.prompt({
+      sessionId: sReplace.sessionId,
+      requestId: brandString<SessionRequestId>('kb-race-replace-t1'),
+      content: [{ type: 'text', text: 'Initial unbound turn B' }],
+      mode: 'queue',
+    }, sig)
+    await waitAgentIdle(ctx, sReplace.sessionId)
+
+    await ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(ctx), 1)
+
+    ctx = await bootOfficialDeepSeekHost({
+      dshHome,
+      workspaceRoot: folder,
+      baseURL,
+      compression: 'none',
+      mountAskKnowledge: true,
+      sidecarHome,
+      mountProjectWorkspace: true,
+    })
+    await ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      knowledgeLibraryIds: [libProj.id],
+    })
+    await ctx.sessionController.resolveAgent(sDetach.sessionId)
+    await ctx.sessionController.resolveAgent(sReplace.sessionId)
+
+    // Interleave concurrent detach (during flush before lock) and concurrent replace
+    // (arriving on an independent async turn while appendDurable holds withSessionLock!).
+    let detachTriggered = false
+    let replaceTriggered = false
+    let detachFlushCount = 0
+    let replaceFlushCount = 0
+    const concurrentOps: Promise<unknown>[] = []
+    const offFlush = ctx.on('session/flush', async (s) => {
+      if (s.id === sDetach.sessionId) {
+        detachFlushCount += 1
+        if (detachFlushCount === 2 && !detachTriggered) {
+          detachTriggered = true
+          // Detach arrives concurrently right during the pre-stage flush barrier.
+          const op = ctx.askKnowledge.detach({ sessionId: sDetach.sessionId, libraryId: libOld.id })
+          concurrentOps.push(op)
+          await op
+        }
+      } else if (s.id === sReplace.sessionId) {
+        replaceFlushCount += 1
+        if (replaceFlushCount === 2 && !replaceTriggered) {
+          replaceTriggered = true
+          const op = new Promise<void>((resolve, reject) => {
+            setTimeout(() => {
+              ctx.askKnowledge.attach({
+                sessionId: sReplace.sessionId,
+                libraryId: libUser.id,
+                mode: 'replace',
+              }).then(() => { resolve() }, reject)
+            }, 0)
+          })
+          concurrentOps.push(op)
+        }
+      }
+    })
+
+    try {
+      await ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: sDetach.sessionId,
+        prompt: 'First use concurrent detach',
+      })
+      await Promise.all(concurrentOps)
+      await waitAgentIdle(ctx, sDetach.sessionId)
+
+      await ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: sReplace.sessionId,
+        prompt: 'First use concurrent replace',
+      })
+      await Promise.all(concurrentOps)
+      await waitAgentIdle(ctx, sReplace.sessionId)
+    } finally {
+      offFlush()
+    }
+    expect(detachTriggered).toBe(true)
+    expect(replaceTriggered).toBe(true)
+
+    const liveDetachProj = ctx.sessionProjections.snapshot(
+      ctx.sessions.get(sDetach.sessionId)!,
+      ['askKnowledgeBindings', 'askKnowledgeBinding'],
+    ).values
+    expect(liveDetachProj.askKnowledgeBindings?.map(b => b.displayName)).toEqual(['PROJECT_APPENDED_LIB'])
+    expect(liveDetachProj.askKnowledgeBinding?.displayName).toBe('PROJECT_APPENDED_LIB')
+
+    const liveReplaceProj = ctx.sessionProjections.snapshot(
+      ctx.sessions.get(sReplace.sessionId)!,
+      ['askKnowledgeBindings', 'askKnowledgeBinding'],
+    ).values
+    expect(liveReplaceProj.askKnowledgeBinding?.displayName).toBe(
+      liveReplaceProj.askKnowledgeBindings?.[0]?.displayName,
+    )
+    expect(liveReplaceProj.askKnowledgeBindings?.map(b => b.displayName)).toContain('USER_REPLACEMENT_LIB')
+
+    // Verify on-disk event payload `data.bindings` for detach is authoritative (no stale OLD_DETACHED_LIB).
+    const detachDisk = (await ctx.sessionController.inspect(sDetach.sessionId)).events
+      .filter((e): e is Extract<typeof e, { type: 'ask-knowledge/binding-appended' }> =>
+        e.type === 'ask-knowledge/binding-appended',
+      )
+    expect(detachDisk).toHaveLength(1)
+    expect(detachDisk[0]?.data.bindings.map(b => b.displayName)).toEqual(['PROJECT_APPENDED_LIB'])
+
+    await ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(ctx), 1)
+
+    // Cold restart must agree with live projections on both sessions.
+    ctx = await bootOfficialDeepSeekHost({
+      dshHome,
+      workspaceRoot: folder,
+      baseURL,
+      compression: 'none',
+      mountAskKnowledge: true,
+      sidecarHome,
+      mountProjectWorkspace: true,
+    })
+    const resumedDetach = await ctx.sessionController.resolveAgent(sDetach.sessionId)
+    expect('error' in resumedDetach).toBe(false)
+    if (!('error' in resumedDetach)) {
+      const coldDetachProj = ctx.sessionProjections.snapshot(
+        resumedDetach.agent.session,
+        ['askKnowledgeBindings', 'askKnowledgeBinding'],
+      ).values
+      expect(coldDetachProj.askKnowledgeBindings?.map(b => b.displayName)).toEqual(['PROJECT_APPENDED_LIB'])
+      expect(coldDetachProj.askKnowledgeBinding?.displayName).toBe('PROJECT_APPENDED_LIB')
+    }
+
+    const resumedReplace = await ctx.sessionController.resolveAgent(sReplace.sessionId)
+    expect('error' in resumedReplace).toBe(false)
+    if (!('error' in resumedReplace)) {
+      const coldReplaceProj = ctx.sessionProjections.snapshot(
+        resumedReplace.agent.session,
+        ['askKnowledgeBindings', 'askKnowledgeBinding'],
+      ).values
+      expect(coldReplaceProj.askKnowledgeBindings).toEqual(liveReplaceProj.askKnowledgeBindings)
+      expect(coldReplaceProj.askKnowledgeBinding).toEqual(liveReplaceProj.askKnowledgeBinding)
+      expect(coldReplaceProj.askKnowledgeBinding?.displayName).toBe(
+        coldReplaceProj.askKnowledgeBindings?.[0]?.displayName,
+      )
+    }
+  })
 })
