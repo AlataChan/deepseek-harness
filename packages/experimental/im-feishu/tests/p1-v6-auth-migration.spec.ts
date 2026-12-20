@@ -29,6 +29,10 @@ import { DomainFacility, defineDomain, domainTable } from '@deepseek-ai/dsh-stor
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { z } from 'zod'
 import {
+  orgInvitationRecordSchema,
+  pendingDeviceEnrollmentRecordSchema,
+} from '../src/cloud-org-schema.ts'
+import {
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
   CLOUD_DEPLOYMENT_SCHEMA_V5,
   CLOUD_DEPLOYMENT_SCHEMA_V6,
@@ -719,77 +723,82 @@ describe('P1 Commit 1 · Negotiated v6 project grants, v1-v5 interop, and readin
 })
 
 describe('P1 Commit 1 · Independent SQLite v6 migration, downgrade protection, and v6 -> v5 -> v6 rollback recovery', () => {
+  // Strict v5 domain schema mirroring prior 9cca004b0c v5 binary!
+  const strictV5OrgStateSchema = orgStateRecordSchema.omit({
+    revokedMemberSequences: true,
+    revokedMemberProjectFences: true,
+  }).strict()
+  const strictV5AuthStateSchema = capabilityAuthStateRecordSchema.omit({
+    membershipAuthSeq: true,
+  }).strict()
+  const strictV5MemberSchema = z.object({
+    memberId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    organizationName: z.string().trim().min(1).max(128),
+    displayName: z.string().trim().min(1).max(128),
+    role: z.enum(['member', 'admin']),
+    authorizedProjects: z.array(z.string().trim().min(1).max(128)).min(1),
+    status: z.enum(['active', 'removed']),
+    feishuPerson: z.unknown().nullable().optional(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+    removedAt: z.iso.datetime().nullable(),
+    removedByMemberId: z.string().min(1).nullable(),
+    removedReason: z.string().max(256).nullable(),
+  }).strict()
+  const strictV5PinnedSchema = pinnedDeliveryRecordSchema.omit({
+    projectCapabilityRevoked: true,
+    pinnedAuthorizationSeq: true,
+    pinnedMembershipAuthSeq: true,
+    ownerMemberId: true,
+    ownerPersonKey: true,
+  }).strict()
+  const strictV5DomainSpec = defineDomain({
+    name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
+    version: CLOUD_DEPLOYMENT_SCHEMA_V5,
+    compatibleVersions: [1, 2, 3, 4],
+    tables: {
+      org_state: domainTable(strictV5OrgStateSchema),
+      org_members: domainTable(strictV5MemberSchema),
+      org_devices: domainTable(orgDeviceRecordSchema),
+      org_invitations: domainTable(orgInvitationRecordSchema),
+      pending_enrollments: domainTable(pendingDeviceEnrollmentRecordSchema),
+      capability_auth_state: domainTable(strictV5AuthStateSchema),
+      pinned_deliveries: domainTable(strictV5PinnedSchema),
+      publication_requests: domainTable(publicationRequestRecordSchema),
+    },
+  })
+
+  const tryOpenStrictV5 = async (dbPath: string): Promise<{ ok: true } | { ok: false; error: unknown }> => {
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    const sqlite = new SqliteStorageBackend({ path: dbPath, journalMode: 'wal' })
+    const unreg = ctx.storage.backend.register('sqlite:strict-v5', sqlite)
+    const facility = new DomainFacility(ctx, { backend: 'sqlite:strict-v5', routes: {} })
+    try {
+      const dom = await facility.open(strictV5DomainSpec)
+      for (const row of dom.table('org_state').entries()) expect(row[1]).toBeDefined()
+      for (const row of dom.table('org_members').entries()) expect(row[1]).toBeDefined()
+      for (const row of dom.table('org_devices').entries()) expect(row[1]).toBeDefined()
+      for (const row of dom.table('org_invitations').entries()) expect(row[1]).toBeDefined()
+      for (const row of dom.table('pending_enrollments').entries()) expect(row[1]).toBeDefined()
+      for (const row of dom.table('capability_auth_state').entries()) expect(row[1]).toBeDefined()
+      for (const row of dom.table('pinned_deliveries').entries()) expect(row[1]).toBeDefined()
+      for (const row of dom.table('publication_requests').entries()) expect(row[1]).toBeDefined()
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error }
+    } finally {
+      await facility.closeAll().catch(() => undefined)
+      await sqlite.close().catch(() => undefined)
+      unreg()
+      await ctx.fiber.dispose().catch(() => undefined)
+    }
+  }
+
   it('blocks strict v5 binary on both fresh v6 and upgraded populated v5 -> v6 stores, recovers v6 -> v5 preserving revocations, and re-upgrades v5 -> v6 without reviving access', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-p1-mig-')))
     cleanups.push(() => rm(root, { recursive: true, force: true }))
-
-    // Strict v5 domain schema mirroring prior 9cca004b0c v5 binary!
-    const strictV5OrgStateSchema = orgStateRecordSchema.omit({
-      revokedMemberSequences: true,
-      revokedMemberProjectFences: true,
-    }).strict()
-    const strictV5AuthStateSchema = capabilityAuthStateRecordSchema.omit({
-      membershipAuthSeq: true,
-    }).strict()
-    const strictV5MemberSchema = z.object({
-      memberId: z.string().trim().min(1).max(128),
-      tenantId: z.string().trim().min(1).max(128),
-      organizationName: z.string().trim().min(1).max(128),
-      displayName: z.string().trim().min(1).max(128),
-      role: z.enum(['member', 'admin']),
-      authorizedProjects: z.array(z.string().trim().min(1).max(128)).min(1),
-      status: z.enum(['active', 'removed']),
-      feishuPerson: z.unknown().nullable().optional(),
-      createdAt: z.iso.datetime(),
-      updatedAt: z.iso.datetime(),
-      removedAt: z.iso.datetime().nullable(),
-      removedByMemberId: z.string().min(1).nullable(),
-      removedReason: z.string().max(256).nullable(),
-    }).strict()
-    const strictV5PinnedSchema = pinnedDeliveryRecordSchema.omit({
-      projectCapabilityRevoked: true,
-      pinnedAuthorizationSeq: true,
-      pinnedMembershipAuthSeq: true,
-      ownerMemberId: true,
-      ownerPersonKey: true,
-    }).strict()
-    const strictV5DomainSpec = defineDomain({
-      name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
-      version: CLOUD_DEPLOYMENT_SCHEMA_V5,
-      compatibleVersions: [1, 2, 3, 4],
-      tables: {
-        org_state: domainTable(strictV5OrgStateSchema),
-        org_members: domainTable(strictV5MemberSchema),
-        org_devices: domainTable(orgDeviceRecordSchema),
-        capability_auth_state: domainTable(strictV5AuthStateSchema),
-        pinned_deliveries: domainTable(strictV5PinnedSchema),
-        publication_requests: domainTable(publicationRequestRecordSchema),
-      },
-    })
-
-    const tryOpenStrictV5 = async (dbPath: string): Promise<{ ok: true } | { ok: false; error: unknown }> => {
-      const ctx = new Context()
-      await ctx.plugin(Storage)
-      const sqlite = new SqliteStorageBackend({ path: dbPath, journalMode: 'wal' })
-      const unreg = ctx.storage.backend.register('sqlite:strict-v5', sqlite)
-      const facility = new DomainFacility(ctx, { backend: 'sqlite:strict-v5', routes: {} })
-      try {
-        const dom = await facility.open(strictV5DomainSpec)
-        // Also touch every table to ensure strict v5 decoders accept every row!
-        for (const row of dom.table('org_state').entries()) expect(row[1]).toBeDefined()
-        for (const row of dom.table('org_members').entries()) expect(row[1]).toBeDefined()
-        for (const row of dom.table('capability_auth_state').entries()) expect(row[1]).toBeDefined()
-        for (const row of dom.table('pinned_deliveries').entries()) expect(row[1]).toBeDefined()
-        return { ok: true }
-      } catch (error) {
-        return { ok: false, error }
-      } finally {
-        await facility.closeAll().catch(() => undefined)
-        await sqlite.close().catch(() => undefined)
-        unreg()
-        await ctx.fiber.dispose().catch(() => undefined)
-      }
-    }
 
     // 1. Fresh v6 store fails closed under strict v5 binary!
     const freshHarness = await createLiveHarness({ tenantId: 'tenant-fresh-v6' })
@@ -956,6 +965,304 @@ describe('P1 Commit 1 · Independent SQLite v6 migration, downgrade protection, 
       expect(['PARTICIPANT_GRANT_REVOKED', 'PROJECT_NOT_AUTHORIZED']).toContain(bobRevivedCheck.code)
     }
   })
+
+  it('fences revoked member projects across both re-enrollment orderings, preserves pending invite/enrollment/publication revocations, and never emits synthetic placeholder projects on v5', async () => {
+    const stampPopulatedStoreBackToV5 = (sqlitePath: string) => {
+      const raw = new DatabaseSync(sqlitePath)
+      raw.exec(`UPDATE units SET version = ${CLOUD_DEPLOYMENT_SCHEMA_V5} WHERE name = '${CLOUD_DEPLOYMENT_DOMAIN_NAME}'`)
+      const orgRow = raw.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_state" WHERE key = 'current'`).get() as { value: string }
+      const orgObj = JSON.parse(orgRow.value) as Record<string, unknown>
+      delete orgObj.revokedMemberSequences
+      delete orgObj.revokedMemberProjectFences
+      raw.prepare(`UPDATE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_state" SET value = ? WHERE key = 'current'`).run(JSON.stringify(orgObj))
+      const memRows = raw.prepare(`SELECT key, value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_members"`).all() as Array<{ key: string; value: string }>
+      for (const mr of memRows) {
+        const obj = JSON.parse(mr.value) as Record<string, unknown>
+        delete obj.membershipUpdatedAtSeq
+        raw.prepare(`UPDATE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_members" SET value = ? WHERE key = ?`).run(JSON.stringify(obj), mr.key)
+      }
+      const authRows = raw.prepare(`SELECT key, value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_auth_state"`).all() as Array<{ key: string; value: string }>
+      for (const ar of authRows) {
+        const obj = JSON.parse(ar.value) as Record<string, unknown>
+        delete obj.membershipAuthSeq
+        raw.prepare(`UPDATE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_auth_state" SET value = ? WHERE key = ?`).run(JSON.stringify(obj), ar.key)
+      }
+      const reqRows = raw.prepare(`SELECT key, value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_publication_requests"`).all() as Array<{ key: string; value: string }>
+      for (const rr of reqRows) {
+        const obj = JSON.parse(rr.value) as Record<string, unknown>
+        if (typeof obj.diffSummary === 'object' && obj.diffSummary !== null && !Array.isArray(obj.diffSummary)) {
+          delete (obj.diffSummary as Record<string, unknown>).projectCapabilityDiffs
+        }
+        if (typeof obj.decision === 'object' && obj.decision !== null && !Array.isArray(obj.decision)) {
+          delete (obj.decision as Record<string, unknown>).approvedAtMembershipSeq
+        }
+        raw.prepare(`UPDATE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_publication_requests" SET value = ? WHERE key = ?`).run(JSON.stringify(obj), rr.key)
+      }
+      raw.exec(`DROP TABLE IF EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_project_capability_disables"`)
+      raw.exec(`DROP TABLE IF EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_project_capability_disable_ops"`)
+      raw.exec(`DROP TABLE IF EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_project_managers"`)
+      raw.exec(`DROP TABLE IF EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_project_targets"`)
+      raw.exec('DROP TABLE IF EXISTS octopus_store_recovery_lineage')
+      raw.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      raw.close()
+    }
+
+    const readJsonTable = (sqlitePath: string, table: string): Map<string, Record<string, unknown>> => {
+      const raw = new DatabaseSync(sqlitePath, { readOnly: true })
+      try {
+        const rows = raw.prepare(`SELECT key, value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_${table}"`).all() as Array<{ key: string; value: string }>
+        return new Map(rows.map(r => [r.key, JSON.parse(r.value) as Record<string, unknown>]))
+      } finally {
+        raw.close()
+      }
+    }
+
+    // Simulates the exact prior v5 binary's completeMemberEnrollment project-union semantics directly on recovered v5 SQLite.
+    const simulatePriorV5EnrollmentUnion = (sqlitePath: string, memberId: string, projects: readonly string[]): string[] => {
+      const raw = new DatabaseSync(sqlitePath)
+      try {
+        const existingRow = raw.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_members" WHERE key = ?`).get(memberId) as
+          | { value: string }
+          | undefined
+        const existingObj = existingRow ? JSON.parse(existingRow.value) as Record<string, unknown> : undefined
+        const existingProjects = Array.isArray(existingObj?.authorizedProjects)
+          ? existingObj.authorizedProjects.filter((p): p is string => typeof p === 'string')
+          : []
+        const unioned = [...new Set([...existingProjects, ...projects])]
+        const nowIso = new Date().toISOString()
+        const nextRow = {
+          memberId,
+          tenantId: (existingObj?.tenantId as string | undefined) ?? 'tenant-rollback-orderings',
+          organizationName: 'P1 Org',
+          displayName: 'Bob Returned On V5',
+          role: 'member',
+          authorizedProjects: unioned,
+          status: 'active',
+          createdAt: (existingObj?.createdAt as string | undefined) ?? nowIso,
+          updatedAt: nowIso,
+          removedAt: null,
+          removedByMemberId: null,
+          removedReason: null,
+        }
+        raw.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_members" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+          .run(memberId, JSON.stringify(nextRow))
+        raw.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+        return unioned
+      } finally {
+        raw.close()
+      }
+    }
+
+    const runScenario = async (mode: 'standard_reenroll_on_v5' | 'reenroll_b_before_rollback_then_v6' | 'reenroll_b_before_rollback_then_v5') => {
+      const tenantId = `tenant-rb-${mode}`
+      const fx = await createLiveHarness({ tenantId })
+      const alice = await fx.enrollFirstAdmin()
+      const adminSession = alice.adminSession.sessionToken
+      const bob = await fx.enrollMember(adminSession, 'bob', 'Bob Member', ['proj-alpha'])
+      const dave = await fx.enrollMember(adminSession, 'dave', 'Dave MultiProject', ['proj-alpha', 'proj-beta'])
+
+      // Seed 3 pending Bob invitations, 1 confirmed Bob enrollment, 1 awaiting_confirmation Bob enrollment,
+      // 1 pending publication request authored by Bob, and 1 unrelated pending Carol invitation BEFORE v5 backup!
+      const bobInv1 = await fx.runtime.client.createInvitation(adminSession, {
+        intendedMemberId: 'bob',
+        intendedDisplayName: 'Bob Inv 1',
+        authorizedProjects: ['proj-alpha'],
+      })
+      const bobInv2 = await fx.runtime.client.createInvitation(adminSession, {
+        intendedMemberId: 'bob',
+        intendedDisplayName: 'Bob Inv 2',
+        authorizedProjects: ['proj-alpha'],
+      })
+      const bobInv3 = await fx.runtime.client.createInvitation(adminSession, {
+        intendedMemberId: 'bob',
+        intendedDisplayName: 'Bob Inv 3',
+        authorizedProjects: ['proj-alpha'],
+      })
+      const bobKey1 = generateDeviceKeyPair()
+      const bobEnrConfirmed = await fx.runtime.client.claimInvitation({
+        inviteCode: bobInv1.inviteCode,
+        publicKeyPem: bobKey1.publicKeyPem,
+      })
+      await fx.runtime.client.confirmMemberEnrollment(adminSession, {
+        enrollmentId: bobEnrConfirmed.enrollmentId,
+        verificationCode: bobEnrConfirmed.verificationCode,
+      })
+      const bobKey2 = generateDeviceKeyPair()
+      const bobEnrAwaiting = await fx.runtime.client.claimInvitation({
+        inviteCode: bobInv2.inviteCode,
+        publicKeyPem: bobKey2.publicKeyPem,
+      })
+      const carolInv = await fx.runtime.client.createInvitation(adminSession, {
+        intendedMemberId: 'carol',
+        intendedDisplayName: 'Carol Unrelated',
+        authorizedProjects: ['proj-alpha'],
+      })
+      const wsDir = await makeWorkspace(fx.root, '# Bob pending v5 publication\n')
+      const derivedLegacy = await deriveCloudReleaseFromLocalAuthoring({
+        source: { kind: 'employee', profile: { ...EMPLOYEE, revision: 1 } },
+        workspaceDir: wsDir,
+        selectedRelativePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        tenantId,
+        projectCode: 'proj-alpha',
+        defaultModelRoute: ROUTE,
+        defaultModelCredentialRef: 'cred-deepseek-prod',
+        inventory: fx.inventory,
+      })
+      const bobPendingPub = await fx.runtime.client.submitPublicationRequest(bob.deviceToken, {
+        submissionRequestId: `sub-bob-pending-${mode}`,
+        manifest: derivedLegacy.manifest,
+        files: derivedLegacy.files,
+        audienceScope: 'project_members',
+      })
+      expect(bobPendingPub.request.status).toBe('pending')
+      await fx.runtime.close()
+
+      // Stamp populated store as authentic v5, then upgrade v5 -> v6 with verified backup.
+      stampPopulatedStoreBackToV5(fx.sqlitePath)
+      expect((await tryOpenStrictV5(fx.sqlitePath)).ok).toBe(true)
+      const upgraded = await ensureCloudDeploymentStoreUpgraded({
+        sqlitePath: fx.sqlitePath,
+        backupParentDir: join(fx.root, 'backups-v5'),
+        expectedTenantId: tenantId,
+      })
+      expect(upgraded.migrated).toBe(true)
+      if (!upgraded.migrated) throw new Error('expected migration')
+      const v5BackupDir = upgraded.backupDir
+      await fx.restart()
+
+      // Remove Bob on v6 -> revokes all 3 Bob invites, rejects both Bob enrollments, rejects Bob's pending pub request;
+      // Carol's unrelated invite stays pending; also fence ONLY proj-alpha on Dave while keeping Dave's proj-beta valid!
+      await fx.runtime.client.removeMemberAsAdmin(adminSession, 'bob', 'Offboarded from proj-alpha')
+      const rawFence = new DatabaseSync(fx.sqlitePath)
+      const orgRow = rawFence.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_state" WHERE key = 'current'`).get() as { value: string }
+      const orgObj = JSON.parse(orgRow.value) as Record<string, unknown>
+      const existingFences = (orgObj.revokedMemberProjectFences ?? {}) as Record<string, string[]>
+      orgObj.revokedMemberProjectFences = { ...existingFences, dave: ['proj-alpha'] }
+      rawFence.prepare(`UPDATE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_state" SET value = ? WHERE key = 'current'`).run(JSON.stringify(orgObj))
+      rawFence.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      rawFence.close()
+      await fx.restart()
+
+      // In the two pre-rollback re-enrollment modes, Bob is legitimately enrolled ONLY in proj-beta BEFORE rollback!
+      if (mode !== 'standard_reenroll_on_v5') {
+        const bobPreRollbackB = await fx.enrollMember(adminSession, 'bob', 'Bob Beta PreRollback', ['proj-beta'])
+        expect(bobPreRollbackB.member.authorizedProjects).toEqual(['proj-beta'])
+      }
+      await fx.runtime.close()
+
+      // Run operator rollback recovery v6 -> v5 AND repeat recovery!
+      const rb1 = await recoverStoreForBinaryRollback({
+        backupDir: v5BackupDir,
+        newerSqlitePath: fx.sqlitePath,
+        outputSqlitePath: fx.sqlitePath,
+        targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_V5,
+        expectedTenantId: tenantId,
+      })
+      expect(rb1.preservedRevocations.revokedMemberProjectFences?.bob).toEqual(['proj-alpha'])
+      expect(rb1.preservedRevocations.revokedInvitationIds).toEqual(
+        expect.arrayContaining([bobInv1.invitation.inviteId, bobInv2.invitation.inviteId, bobInv3.invitation.inviteId]),
+      )
+      expect(rb1.preservedRevocations.rejectedEnrollmentIds).toEqual(
+        expect.arrayContaining([bobEnrConfirmed.enrollmentId, bobEnrAwaiting.enrollmentId]),
+      )
+      expect(rb1.preservedRevocations.rejectedPublicationRequestIds).toContain(bobPendingPub.request.requestId)
+      if (mode !== 'standard_reenroll_on_v5') {
+        expect(rb1.preservedRevocations.removedMemberIds).toEqual([])
+        expect(rb1.reconciliation.changedMemberIds).toContain('bob')
+        expect((rb1.reconciliation.newerDeviceIds ?? []).length).toBeGreaterThanOrEqual(1)
+      }
+
+      // Strict v5 startup accepts recovered store cleanly!
+      expect((await tryOpenStrictV5(fx.sqlitePath)).ok).toBe(true)
+
+      // Repeat recovery MUST stay identical and preserve all statuses!
+      const rb2 = await recoverStoreForBinaryRollback({
+        backupDir: v5BackupDir,
+        newerSqlitePath: fx.sqlitePath,
+        outputSqlitePath: fx.sqlitePath,
+        targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_V5,
+        expectedTenantId: tenantId,
+      })
+      expect(rb2.preservedRevocations.revokedMemberProjectFences?.bob).toEqual(['proj-alpha'])
+
+      // Inspect recovered v5 SQLite tables directly:
+      // - Bob is ABSENT from org_members (NO proj-alpha, NO __removed_before_rollback__!)
+      // - Dave retains ONLY unrelated valid ['proj-beta'] (proj-alpha stripped!)
+      // - All 3 Bob invites are 'revoked', Carol's invite stays 'pending'
+      // - Both Bob enrollments are 'rejected'
+      // - Bob's pending publication request is 'rejected'
+      // - Bob's old device is 'revoked'
+      const v5Members = readJsonTable(fx.sqlitePath, 'org_members')
+      expect(v5Members.has('bob')).toBe(false)
+      expect(v5Members.get('dave')?.authorizedProjects).toEqual(['proj-beta'])
+      expect(JSON.stringify([...v5Members.values()])).not.toContain('__removed_before_rollback__')
+      const v5Invites = readJsonTable(fx.sqlitePath, 'org_invitations')
+      expect(v5Invites.get(bobInv1.invitation.inviteId)?.status).toBe('revoked')
+      expect(v5Invites.get(bobInv2.invitation.inviteId)?.status).toBe('revoked')
+      expect(v5Invites.get(bobInv3.invitation.inviteId)?.status).toBe('revoked')
+      expect(v5Invites.get(carolInv.invitation.inviteId)?.status).toBe('pending')
+      const v5Enrollments = readJsonTable(fx.sqlitePath, 'pending_enrollments')
+      expect(v5Enrollments.get(bobEnrConfirmed.enrollmentId)?.status).toBe('rejected')
+      expect(v5Enrollments.get(bobEnrAwaiting.enrollmentId)?.status).toBe('rejected')
+      const v5Requests = readJsonTable(fx.sqlitePath, 'publication_requests')
+      expect(v5Requests.get(bobPendingPub.request.requestId)?.status).toBe('rejected')
+      const v5Devices = readJsonTable(fx.sqlitePath, 'org_devices')
+      expect(v5Devices.get(bob.device.deviceId)?.status).toBe('revoked')
+      expect(v5Devices.get(dave.device.deviceId)?.status).toBe('active')
+
+      if (mode === 'standard_reenroll_on_v5' || mode === 'reenroll_b_before_rollback_then_v5') {
+        // Enroll Bob into proj-beta on the recovered prior v5 binary (which unions existingMember.authorizedProjects)!
+        const v5UnionedProjects = simulatePriorV5EnrollmentUnion(fx.sqlitePath, 'bob', ['proj-beta'])
+        expect(v5UnionedProjects).toEqual(['proj-beta'])
+      }
+
+      // Re-upgrade v5 -> v6 and verify ALL invariants survive cleanly!
+      const reUp = await ensureCloudDeploymentStoreUpgraded({
+        sqlitePath: fx.sqlitePath,
+        backupParentDir: join(fx.root, 'backups-reupgrade'),
+        expectedTenantId: tenantId,
+      })
+      expect(reUp.migrated).toBe(true)
+      await fx.restart()
+
+      // Old device stays denied!
+      expect(() => fx.runtime.store.authenticateDeviceToken(bob.deviceToken)).toThrow()
+
+      // Check preserved invitation, enrollment, publication request, and unrelated Carol & Dave states on v6!
+      const v6Invites = readJsonTable(fx.sqlitePath, 'org_invitations')
+      expect(v6Invites.get(bobInv1.invitation.inviteId)?.status).toBe('revoked')
+      expect(v6Invites.get(bobInv2.invitation.inviteId)?.status).toBe('revoked')
+      expect(v6Invites.get(bobInv3.invitation.inviteId)?.status).toBe('revoked')
+      expect(v6Invites.get(carolInv.invitation.inviteId)?.status).toBe('pending')
+      const v6Enrollments = readJsonTable(fx.sqlitePath, 'pending_enrollments')
+      expect(v6Enrollments.get(bobEnrConfirmed.enrollmentId)?.status).toBe('rejected')
+      expect(v6Enrollments.get(bobEnrAwaiting.enrollmentId)?.status).toBe('rejected')
+      const v6Requests = readJsonTable(fx.sqlitePath, 'publication_requests')
+      expect(v6Requests.get(bobPendingPub.request.requestId)?.status).toBe('rejected')
+      expect(fx.runtime.store.getOrgMember('dave')?.authorizedProjects).toEqual(['proj-beta'])
+
+      if (mode === 'reenroll_b_before_rollback_then_v6') {
+        const bobBeforeReturn = fx.runtime.store.getOrgMember('bob')
+        expect(bobBeforeReturn?.status).toBe('removed')
+        expect(bobBeforeReturn?.authorizedProjects).toEqual([])
+        const bobReturnedV6 = await fx.enrollMember(adminSession, 'bob', 'Bob Returned On V6', ['proj-beta'])
+        expect(bobReturnedV6.member.authorizedProjects).toEqual(['proj-beta'])
+        expect(fx.runtime.store.authenticateDeviceToken(bobReturnedV6.deviceToken).authorizedProjects).toEqual(['proj-beta'])
+      } else {
+        const bobAfterV5Return = fx.runtime.store.getOrgMember('bob')
+        expect(bobAfterV5Return?.status).toBe('active')
+        expect(bobAfterV5Return?.authorizedProjects).toEqual(['proj-beta'])
+        const bobFinalDevice = await fx.enrollMember(adminSession, 'bob', 'Bob Second Device', ['proj-beta'])
+        expect(fx.runtime.store.authenticateDeviceToken(bobFinalDevice.deviceToken).authorizedProjects).toEqual(['proj-beta'])
+      }
+      await fx.runtime.close()
+    }
+
+    await runScenario('standard_reenroll_on_v5')
+    await runScenario('reenroll_b_before_rollback_then_v6')
+    await runScenario('reenroll_b_before_rollback_then_v5')
+  }, 60_000)
 })
 
 describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptance Group 1 negative cases', () => {
