@@ -62,6 +62,10 @@ AccountDetails.balance projects recharge wallets in value and promotional wallet
 
 Bonus notification queries return an AccountBonusBatch with the current Platform account id and eligible orders in server order. AccountBonusNotification retains the server message and expiry without projecting credentials. Acknowledgment carries the expected account id and order id; the Host refuses it after an account change. Both notification operations use the initiating UI language through x-client-locale, without a language query parameter.
 
+## Task-scoped credential access gates
+
+`ctx.credentials.registerAccessGate(gate)` installs a synchronous `CredentialAccessGate` inspected before resolving or modifying credentials while an active task scope (`LiveCredentialTaskScope`) is bound via `AsyncLocalStorage`. Host-owned model provider authentication wraps provider credential reads inside `runAsModelProviderAuth` so task-scoped gates distinguish provider model calls from personal connector access; see the [credentials package README](../../packages/credentials/credentials/README.md).
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -142,6 +146,15 @@ A CredentialRef answers "what is behind this environment-variable name": the pro
 A CredentialKey answers "what credential does this plugin hold for this id". Nothing can layer here — an authorization grant has no environment to be read from — so presence of the record is the whole fact, and modifyRecord is the only write path because a correct write depends on the current value (a token refresh is read-decide-replace under one lock).
 
 ```ts cordis-catalog
+/**
+ * Register a pre-resolution access gate invoked ahead of `resolve()`, `readRecord()`, and
+ * `modifyRecord()`. Returns a disposer suitable for `ctx.effect()`.
+ *
+ * @param gate - Callback that throws when the current operation must be denied.
+ * @returns Disposer unregistering the gate.
+ */
+registerAccessGate(gate: CredentialAccessGate): () => void
+
 /**
  * Resolve one reference to its current value. Resolution is per call:
  * consumers re-resolve at each operation and must not cache across

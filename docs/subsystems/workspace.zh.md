@@ -653,6 +653,26 @@ Ask the composed providers what still runs for a session before it is archived. 
 
 Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
 
+<a id="workspacesession-archive-guard--waterfall"></a>
+
+#### `workspace/session-archive-guard` — waterfall
+
+Ask composed guards whether a session is protected from archival (for example, a video project still references the session). Any defined string refuses archival regardless of `stopActivity`.
+
+```ts cordis-catalog
+/**
+ * Ask composed guards whether a session is protected from archival (for
+ * example, a video project still references the session). Any defined string
+ * refuses archival regardless of `stopActivity`.
+ * @param request - the session about to be archived.
+ * @param next - delegate to remaining guards.
+ * @mode waterfall
+ */
+'workspace/session-archive-guard'( request: SessionActivityRequest, next: () => Promise<string | undefined>, ): Promise<string | undefined>
+```
+
+Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
+
 <a id="workspacesession-stop--parallel"></a>
 
 #### `workspace/session-stop` — parallel

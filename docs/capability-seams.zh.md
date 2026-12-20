@@ -267,6 +267,8 @@ flowchart LR
   pkg_experimental_tool_agent_team["experimental-tool-agent-team"]
   pkg_experimental_assistant_registry["experimental-assistant-registry"]
   svc_assistants["ctx.assistants<br/>Persistent assistant and team catalog and lifecycle"]
+  pkg_experimental_desktop_product_library["experimental-desktop-product-library"]
+  svc_desktopProductLibrary["ctx.desktopProductLibrary<br/>Desktop Product Library Remote bridge"]
   pkg_experimental_claude_code_mods["experimental-claude-code-mods"]
   svc_claudeCodeMods["ctx.claudeCodeMods<br/>Claude Code mods bridge"]
   pkg_experimental_agent_reach["experimental-agent-reach"]
@@ -277,7 +279,12 @@ flowchart LR
   svc_desktopIm["ctx.desktopIm<br/>Desktop IM settings and single-user connections"]
   pkg_experimental_im_feishu["experimental-im-feishu"]
   svc_imIngress["ctx.imIngress<br/>Durable IM message admission and dispatch"]
+  svc_imGateway["ctx.imGateway<br/>Single-daemon IM gateway coordinator"]
   svc_imRuntime["ctx.imRuntime<br/>Isolated tenant IM conversation runtime"]
+  pkg_experimental_project_workspace["experimental-project-workspace"]
+  svc_projectWorkspaces["ctx.projectWorkspaces<br/>Project workspace seam"]
+  pkg_experimental_desktop_project_workspace["experimental-desktop-project-workspace"]
+  svc_desktopProjectWorkspace["ctx.desktopProjectWorkspace<br/>Desktop project workspace Remote and SQLite provider"]
   pkg_inspector["inspector"]
   svc_inspector["ctx.inspector<br/>Cross-realm runtime inspection"]
   pkg_jobs["jobs"]
@@ -377,8 +384,13 @@ flowchart LR
   pkg_experimental_desktop_files --> svc_workspaceEntries
   pkg_experimental_desktop_im --> svc_desktopIm
   pkg_experimental_desktop_media --> svc_desktopMedia
+  pkg_experimental_desktop_product_library --> svc_desktopProductLibrary
+  pkg_experimental_desktop_project_workspace --> svc_desktopProjectWorkspace
+  pkg_experimental_desktop_project_workspace --> svc_projectWorkspaces
+  pkg_experimental_im_feishu --> svc_imGateway
   pkg_experimental_im_feishu --> svc_imIngress
   pkg_experimental_im_feishu --> svc_imRuntime
+  pkg_experimental_project_workspace --> svc_projectWorkspaces
   pkg_experimental_ptc_runtime_python --> svc_ptcRuntime
   pkg_experimental_session_decisions --> svc_sessionDecisions
   pkg_experimental_speech_to_text --> svc_speechToText
@@ -531,6 +543,7 @@ flowchart LR
   svc_deepseekLlmApiExtensions --> pkg_llm_deepseek
   svc_desktopBrowser --> pkg_experimental_desktop_browser
   svc_desktopMedia --> pkg_api_session_controller
+  svc_desktopProjectWorkspace --> pkg_experimental_desktop_project_workspace
   svc_desktopStartup --> pkg_experimental_desktop_files
   svc_directoryPicker --> pkg_api_workspace_controller
   svc_dynamicCordisRunner --> pkg_tool_cordis
@@ -556,6 +569,8 @@ flowchart LR
   svc_pluginManager --> pkg_ui_settings_plugin_inventory
   svc_pluginRegistryProbe --> pkg_client_ui_plugin_manager
   svc_profileContext --> pkg_plugin_manager
+  svc_projectWorkspaces --> pkg_experimental_desktop_im
+  svc_projectWorkspaces --> pkg_experimental_desktop_project_workspace
   svc_ptcRuntime --> pkg_tools
   svc_ptcRuntime --> pkg_workflow_ptc
   svc_sandbox --> pkg_bash_sandbox
@@ -744,12 +759,16 @@ flowchart LR
 | `ctx.speechToText` | `seam` | [`experimental-speech-to-text`](../packages/experimental/speech-to-text) | [`experimental-speech-to-text-sensevoice`](../packages/experimental/speech-to-text-sensevoice) | [`experimental-api-speech-to-text`](../packages/experimental/api-speech-to-text) | - | 路由显式选择的识别器；浏览器使用带认证的 Remote，并在提交前将转写保留在草稿中。 |
 | `ctx.agentTeams` | `core` | [`experimental-agent-team`](../packages/experimental/agent-team) | - | [`experimental-tool-agent-team`](../packages/experimental/tool-agent-team) | - | 负责隐式 Root roster、持久 peer mailbox、共享任务 DAG 与 continuable child 生命周期；tool-agent-team 提供模型控制工具。 |
 | `ctx.assistants` | `core` | [`experimental-assistant-registry`](../packages/experimental/assistant-registry) | - | - | - | 拥有持久化智能体配置、常驻团队定义、私密会话绑定与模型路由优先级。 |
+| `ctx.desktopProductLibrary` | `service` | [`experimental-desktop-product-library`](../packages/experimental/desktop-product-library) | - | - | - | 通过进程内 Connection `/api` Fetch 处理器向桌面 WebView 暴露具名 productLibrary Remote 操作。 |
 | `ctx.claudeCodeMods` | `core` | [`experimental-claude-code-mods`](../packages/experimental/claude-code-mods) | - | - | - | 加载 defineMod 插件添加的模组，从 harness 扩展点触发其钩子链，并通过其 Remote 绘制提示框上方的横幅。 |
 | `ctx.agentReach` | `service` | [`experimental-agent-reach`](../packages/experimental/agent-reach) | - | [`experimental-agent-reach`](../packages/experimental/agent-reach) | - | 管理经过验证的短期查询和本地运行环境诊断；工具共享其生命周期，安装依赖需要单独的交互式确认。 |
 | `ctx.sessionDecisions` | `service` | [`experimental-session-decisions`](../packages/experimental/session-decisions) | - | [`experimental-session-decisions`](../packages/experimental/session-decisions) | - | 管理持久问题与过期状态；会话作用域工具负责提问和读取，Client 与可选飞书适配器共享排队的会话回答受理路径。 |
 | `ctx.desktopIm` | `service` | [`experimental-desktop-im`](../packages/experimental/desktop-im) | - | - | - | 管理桌面本地连接设置和飞书／钉钉生命周期；Client 设置分区调用其 Remote 方法。 |
 | `ctx.imIngress` | `service` | [`experimental-im-feishu`](../packages/experimental/im-feishu) | - | - | - | 在 ACK 前授权传入平台投递并提交至持久存储，跨隔离的租户进程驱动有界分派。 |
+| `ctx.imGateway` | `service` | [`experimental-im-feishu`](../packages/experimental/im-feishu) | - | - | - | 与租户 IM 运行时协同管理单守护进程飞书／钉钉接入、持久化操作员绑定及本地路由 IPC。 |
 | `ctx.imRuntime` | `service` | [`experimental-im-feishu`](../packages/experimental/im-feishu) | - | - | - | 维护持久化的对话与会话映射，验证操作员授权，并通过异步核对运行隔离的租户 Agent 会话。 |
+| `ctx.projectWorkspaces` | `seam` | [`experimental-project-workspace`](../packages/experimental/project-workspace) | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace) | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace), [`experimental-desktop-im`](../packages/experimental/desktop-im) | - | 拥有按 WorkspaceId 持久化的项目配置包、事务性 Plan 看板、规范 `@` 提及、本地披露证据以及可选的 CloudProjectHubBridge 注册。 |
+| `ctx.desktopProjectWorkspace` | `service` | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace) | - | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace) | - | 以单调 SQLite schema v4 持久化本地项目工作区，强制执行作用域凭据与披露转换，并将已加入的云端项目中心工作流代理给桌面客户端。 |
 | `ctx.inspector` | `core` | `inspector` | - | - | - | 负责 Worker 托管的 CDP target，以及独立于传输的 Host 和 Client observation 与 Cordis tree query API。 |
 | `ctx.jobs` | `seam` | [`jobs`](../packages/jobs/jobs) | [`jobs-local`](../packages/jobs/jobs-local) | [`tool-bash`](../packages/shell/tool-bash), [`tool-pwsh`](../packages/shell/tool-pwsh), [`tool-terminal`](../packages/terminal/tool-terminal), [`tool-subagent`](../packages/subagent/tool-subagent), [`tool-jobs`](../packages/jobs/tool-jobs), [`api-job-controller`](../packages/api/job-controller) | - | 生产方（后台 bash/pwsh、PTY 发送和 subagent 委派）登记正在运行的工作；声明 record 的 job 还为非消费观察者流式提供原始输出；tool-jobs 是面向模型的控制器，用于读取、列出和终止这些工作；jobs-local 是进程本地注册表。 |
 | `ctx.web` | `seam` | [`web`](../packages/web/web) | [`web-search-exa`](../packages/web/web-search-exa), [`web-search-perplexity`](../packages/web/web-search-perplexity), [`web-search-deepseek`](../packages/web/web-search-deepseek), [`web-deepseek-api`](../packages/web/web-deepseek-api), [`web-fetch-http`](../packages/web/web-fetch-http) | [`tool-web`](../packages/web/tool-web) | - | 搜索和抓取提供方注册到同一个 ctx.web seam；tool-web 负责稳定的面向模型名称。 |

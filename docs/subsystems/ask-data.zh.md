@@ -54,6 +54,15 @@ abstract importSpreadsheet( request: AskDataImportSpreadsheetRequest, signal?: A
 abstract importSample(signal?: AbortSignal): Promise<AskDataImportPreview>
 
 /**
+ * Read a bounded schema and sample-row preview for one locally managed
+ * source. External saved connections return undefined without probing.
+ * @param _sourceId - managed source id.
+ * @param _signal - caller lifetime; abort stops the preview read.
+ * @returns bounded preview, or undefined when preview is unavailable.
+ */
+previewSource( _sourceId: AskDataSourceId, _signal?: AbortSignal, ): Promise<AskDataImportPreview | undefined>
+
+/**
  * Register or reuse the readonly data-agent profile, write overlay
  * `connectionRef`, and persist the session binding. The Session must
  * already exist. Idempotent for the same `{ sourceId, sessionId }`.

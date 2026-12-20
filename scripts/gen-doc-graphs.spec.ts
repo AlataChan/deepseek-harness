@@ -25,7 +25,13 @@ const FIXTURE: Record<string, string> = {
     },
     include: ['vendor/**/*.ts', 'packages/**/*.ts'],
   }),
-  'vendor/cordis/src/context.ts': 'export class Context { private brand!: void }\n',
+  'vendor/cordis/src/context.ts': [
+    'export class Context {',
+    '  private brand!: void',
+    '  bail(event: string, ...args: unknown[]): unknown { return [event, args] }',
+    '}',
+    '',
+  ].join('\n'),
   'vendor/cordis/src/events.ts': [
     'export class EventsService {',
     '  dispatch(type: string, args: unknown[]): unknown[] { return [type, args] }',
@@ -39,12 +45,15 @@ const FIXTURE: Record<string, string> = {
   // const is a value-position reference, so the proof fails and the global
   // fallback must find the cross-file call in pkgb.
   'packages/fix/pkga/src/index.ts': [
+    "import { Context } from '../../../../vendor/cordis/src/context.ts'",
     "import { EventsService } from '../../../../vendor/cordis/src/events.ts'",
+    'declare const ctx: Context',
     'declare const events: EventsService',
     "function fireLocal(args: [string]): void { void events.dispatch('emit', args) }",
     "fireLocal(['pkga/local-event'])",
     "function fireAliased(args: [string]): void { void events.dispatch('emit', args) }",
     'export const aliased = fireAliased',
+    "ctx.bail('pkga/bail-event')",
     '',
   ].join('\n'),
   'packages/fix/pkgb/src/index.ts': [
@@ -94,5 +103,11 @@ describe('event relation call-site indexing', () => {
     // pkgc alone: the script helper is the first demand, so a wrongly passing
     // proof would index helper.ts only and lose the caller.ts call site.
     expect(dispatchersOf(['pkgc'], 'pkgc/script-event')).toEqual(['pkgc'])
+  })
+
+  it('recognizes ctx.bail as a Cordis event dispatcher', () => {
+    const subset = sources.filter(source => source.pkg === 'pkga')
+    const relations = new EventRelationCollector(project, subset).collect()
+    expect([...(relations.get('pkga/bail-event')?.dispatchers.get('pkga') ?? [])]).toEqual(['bail'])
   })
 })

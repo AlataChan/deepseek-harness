@@ -15,6 +15,8 @@ Each binding is log-only: consumers reconstruct the current binding through the 
 
 The scope `ask-knowledge/*` belongs to this seam.
 
+Ordered multi-library bindings are modeled by `AskKnowledgeBinding`; `prepareAppend` stages an appendable library binding with rollback before session persistence commits, and `reorderBindings` updates the session's active library precedence deterministically.
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -63,18 +65,53 @@ abstract removeLibrary( request: { libraryId: AskKnowledgeLibraryId }, signal?: 
 
 /**
  * Bind an existing Session to a library. Recovers pending audits first.
- * @param request - library and session identities.
+ * Defaults to legacy `replace` semantics; pass `mode: 'append'` for
+ * duplicate-free ordered multi-library binding starting from the current
+ * projection.
+ * @param request - library, session identity, and optional binding mode.
  * @param signal - caller lifetime; abort stops the attach.
  * @returns a lease whose `rollback` undoes this attach in-process.
  */
-abstract attach( request: { libraryId: AskKnowledgeLibraryId; sessionId: SessionId }, signal?: AbortSignal, ): Promise<AskKnowledgeAttachLease>
+abstract attach( request: { libraryId: AskKnowledgeLibraryId sessionId: SessionId mode?: 'replace' | 'append' }, signal?: AbortSignal, ): Promise<AskKnowledgeAttachLease>
 
 /**
- * Clear the bind on an existing Session.
- * @param request - session identity.
+ * Validate and recover one library for ordered append onto a live Session
+ * without publishing any Session event yet. Callers commit the resulting
+ * `ask-knowledge/binding-appended` event atomically through
+ * `ctx.sessions.appendDurable` and invoke `finalize()` only after commit
+ * succeeds.
+ * @param request - library and session identities.
+ * @param signal - caller lifetime; abort stops preparation.
+ * @returns validated binding metadata and a post-commit finalizer.
+ */
+prepareAppend?( request: { libraryId: AskKnowledgeLibraryId sessionId: SessionId }, signal?: AbortSignal, ): Promise<{ readonly binding: AskKnowledgeBinding; finalize(): Promise<void> }>
+
+/**
+ * Optional per-session mutex hook implemented by providers so multi-event
+ * durable commits can serialize against concurrent `attach`, `detach`, and
+ * `reorderBindings` mutations on the same Session without stale binding snapshots.
+ * @param sessionId - Target session identity.
+ * @param fn - Exclusive session work.
+ * @returns The callback result.
+ */
+withSessionLock?<T>(sessionId: SessionId, fn: () => Promise<T>): Promise<T>
+
+/**
+ * Remove one library from a Session's ordered bindings when `libraryId` is
+ * provided, or clear every binding when omitted.
+ * @param request - session identity and optional target library id.
  * @param signal - caller lifetime; abort stops the detach.
  */
-abstract detach(request: { sessionId: SessionId }, signal?: AbortSignal): Promise<void>
+abstract detach( request: { sessionId: SessionId; libraryId?: AskKnowledgeLibraryId }, signal?: AbortSignal, ): Promise<void>
+
+/**
+ * Reorder a Session's bound libraries explicitly, starting from the current
+ * projection.
+ * @param request - session identity and desired library id order.
+ * @param signal - caller lifetime; abort stops the reorder.
+ * @returns the updated ordered bindings.
+ */
+abstract reorderBindings( request: { sessionId: SessionId; libraryIds: readonly AskKnowledgeLibraryId[] }, signal?: AbortSignal, ): Promise<readonly AskKnowledgeBinding[]>
 
 /**
  * Open an ingest upload. Does not take the library lock.

@@ -265,6 +265,8 @@ flowchart LR
   pkg_experimental_tool_agent_team["experimental-tool-agent-team"]
   pkg_experimental_assistant_registry["experimental-assistant-registry"]
   svc_assistants["ctx.assistants<br/>Persistent assistant and team catalog and lifecycle"]
+  pkg_experimental_desktop_product_library["experimental-desktop-product-library"]
+  svc_desktopProductLibrary["ctx.desktopProductLibrary<br/>Desktop Product Library Remote bridge"]
   pkg_experimental_claude_code_mods["experimental-claude-code-mods"]
   svc_claudeCodeMods["ctx.claudeCodeMods<br/>Claude Code mods bridge"]
   pkg_experimental_agent_reach["experimental-agent-reach"]
@@ -275,7 +277,12 @@ flowchart LR
   svc_desktopIm["ctx.desktopIm<br/>Desktop IM settings and single-user connections"]
   pkg_experimental_im_feishu["experimental-im-feishu"]
   svc_imIngress["ctx.imIngress<br/>Durable IM message admission and dispatch"]
+  svc_imGateway["ctx.imGateway<br/>Single-daemon IM gateway coordinator"]
   svc_imRuntime["ctx.imRuntime<br/>Isolated tenant IM conversation runtime"]
+  pkg_experimental_project_workspace["experimental-project-workspace"]
+  svc_projectWorkspaces["ctx.projectWorkspaces<br/>Project workspace seam"]
+  pkg_experimental_desktop_project_workspace["experimental-desktop-project-workspace"]
+  svc_desktopProjectWorkspace["ctx.desktopProjectWorkspace<br/>Desktop project workspace Remote and SQLite provider"]
   pkg_inspector["inspector"]
   svc_inspector["ctx.inspector<br/>Cross-realm runtime inspection"]
   pkg_jobs["jobs"]
@@ -375,8 +382,13 @@ flowchart LR
   pkg_experimental_desktop_files --> svc_workspaceEntries
   pkg_experimental_desktop_im --> svc_desktopIm
   pkg_experimental_desktop_media --> svc_desktopMedia
+  pkg_experimental_desktop_product_library --> svc_desktopProductLibrary
+  pkg_experimental_desktop_project_workspace --> svc_desktopProjectWorkspace
+  pkg_experimental_desktop_project_workspace --> svc_projectWorkspaces
+  pkg_experimental_im_feishu --> svc_imGateway
   pkg_experimental_im_feishu --> svc_imIngress
   pkg_experimental_im_feishu --> svc_imRuntime
+  pkg_experimental_project_workspace --> svc_projectWorkspaces
   pkg_experimental_ptc_runtime_python --> svc_ptcRuntime
   pkg_experimental_session_decisions --> svc_sessionDecisions
   pkg_experimental_speech_to_text --> svc_speechToText
@@ -529,6 +541,7 @@ flowchart LR
   svc_deepseekLlmApiExtensions --> pkg_llm_deepseek
   svc_desktopBrowser --> pkg_experimental_desktop_browser
   svc_desktopMedia --> pkg_api_session_controller
+  svc_desktopProjectWorkspace --> pkg_experimental_desktop_project_workspace
   svc_desktopStartup --> pkg_experimental_desktop_files
   svc_directoryPicker --> pkg_api_workspace_controller
   svc_dynamicCordisRunner --> pkg_tool_cordis
@@ -554,6 +567,8 @@ flowchart LR
   svc_pluginManager --> pkg_ui_settings_plugin_inventory
   svc_pluginRegistryProbe --> pkg_client_ui_plugin_manager
   svc_profileContext --> pkg_plugin_manager
+  svc_projectWorkspaces --> pkg_experimental_desktop_im
+  svc_projectWorkspaces --> pkg_experimental_desktop_project_workspace
   svc_ptcRuntime --> pkg_tools
   svc_ptcRuntime --> pkg_workflow_ptc
   svc_sandbox --> pkg_bash_sandbox
@@ -742,12 +757,16 @@ flowchart LR
 | `ctx.speechToText` | `seam` | [`experimental-speech-to-text`](../packages/experimental/speech-to-text) | [`experimental-speech-to-text-sensevoice`](../packages/experimental/speech-to-text-sensevoice) | [`experimental-api-speech-to-text`](../packages/experimental/api-speech-to-text) | - | Routes explicit recognizers; the browser uses the authenticated Remote and keeps transcripts in the draft until submission. |
 | `ctx.agentTeams` | `core` | [`experimental-agent-team`](../packages/experimental/agent-team) | - | [`experimental-tool-agent-team`](../packages/experimental/tool-agent-team) | - | Owns the implicit-root roster, durable peer mailbox, shared task DAG, and continuable-child lifecycle; tool-agent-team contributes model controls. |
 | `ctx.assistants` | `core` | [`experimental-assistant-registry`](../packages/experimental/assistant-registry) | - | - | - | Owns persistent assistant profiles, saved-team definitions, private conversation bindings, and model route precedence. |
+| `ctx.desktopProductLibrary` | `service` | [`experimental-desktop-product-library`](../packages/experimental/desktop-product-library) | - | - | - | Exposes named productLibrary Remote operations to the desktop WebView over the in-process Connection /api Fetch handler. |
 | `ctx.claudeCodeMods` | `core` | [`experimental-claude-code-mods`](../packages/experimental/claude-code-mods) | - | - | - | Loads mods that defineMod plugins add, raises their hook chains from harness extension points, and draws the band above the prompt over its Remote. |
 | `ctx.agentReach` | `service` | [`experimental-agent-reach`](../packages/experimental/agent-reach) | - | [`experimental-agent-reach`](../packages/experimental/agent-reach) | - | Owns validated transient queries and local runtime diagnostics; tools share its lifecycle and prerequisite setup requires separate interactive approval. |
 | `ctx.sessionDecisions` | `service` | [`experimental-session-decisions`](../packages/experimental/session-decisions) | - | [`experimental-session-decisions`](../packages/experimental/session-decisions) | - | Owns durable questions and expiry; scoped tools ask and read, while the Client and optional Feishu adapter share queued Session answer admission. |
 | `ctx.desktopIm` | `service` | [`experimental-desktop-im`](../packages/experimental/desktop-im) | - | - | - | Owns desktop-local connection settings and Feishu/DingTalk lifetimes; the Client settings section calls its Remote methods. |
 | `ctx.imIngress` | `service` | [`experimental-im-feishu`](../packages/experimental/im-feishu) | - | - | - | Authorizes and commits incoming platform deliveries into durable storage before ACK, driving bounded dispatch across isolated tenant processes. |
+| `ctx.imGateway` | `service` | [`experimental-im-feishu`](../packages/experimental/im-feishu) | - | - | - | Coordinates single-daemon Feishu/DingTalk ingress, durable operator bindings, and local route IPC alongside the tenant IM runtime. |
 | `ctx.imRuntime` | `service` | [`experimental-im-feishu`](../packages/experimental/im-feishu) | - | - | - | Manages durable conversation-to-session mappings, validates operator authorization, and runs isolated tenant Agent sessions with asynchronous reconciliation. |
+| `ctx.projectWorkspaces` | `seam` | [`experimental-project-workspace`](../packages/experimental/project-workspace) | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace) | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace), [`experimental-desktop-im`](../packages/experimental/desktop-im) | - | Owns durable WorkspaceId-keyed project bundles, transactional Plan boards, canonical @ mentions, local disclosure evidence, and the optional CloudProjectHubBridge registration. |
+| `ctx.desktopProjectWorkspace` | `service` | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace) | - | [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace) | - | Persists local project workspaces in monotonic SQLite schema v4, enforces scoped credential/disclosure transitions, and proxies joined Cloud Project Hub workflows to the Desktop Client. |
 | `ctx.inspector` | `core` | `inspector` | - | - | - | Owns the Worker-hosted CDP target and the transport-independent Host and Client observation and Cordis-tree query API. |
 | `ctx.jobs` | `seam` | [`jobs`](../packages/jobs/jobs) | [`jobs-local`](../packages/jobs/jobs-local) | [`tool-bash`](../packages/shell/tool-bash), [`tool-pwsh`](../packages/shell/tool-pwsh), [`tool-terminal`](../packages/terminal/tool-terminal), [`tool-subagent`](../packages/subagent/tool-subagent), [`tool-jobs`](../packages/jobs/tool-jobs), [`api-job-controller`](../packages/api/job-controller) | - | Producers (background bash/pwsh, PTY sends, and subagent delegations) register running work; record-declaring jobs additionally stream raw output for non-consuming observers; tool-jobs is the model-facing controller that reads, lists, and kills it; jobs-local is the process-local registry. |
 | `ctx.web` | `seam` | [`web`](../packages/web/web) | [`web-search-exa`](../packages/web/web-search-exa), [`web-search-perplexity`](../packages/web/web-search-perplexity), [`web-search-deepseek`](../packages/web/web-search-deepseek), [`web-deepseek-api`](../packages/web/web-deepseek-api), [`web-fetch-http`](../packages/web/web-fetch-http) | [`tool-web`](../packages/web/tool-web) | - | Search and fetch providers register into one ctx.web seam; tool-web owns the stable model-facing names. |

@@ -117,6 +117,8 @@ interface TeamTaskSnapshot {
 
 `foldTeam()` replays one root Session into the roster, task board, and queued-minus-delivered mailbox that every Team operation reads. It selects records by `TeamId`, so events inherited by an ordinary fork retain the ancestor id and never enter the new root's state. Session event `seq` and `time` remain the ordering and timing record; Team snapshots do not duplicate them. Roster and task reads reach callers as views; pending mail stays internal to delivery and recovery. The package [README](../../packages/experimental/agent-team/README.md) owns operation, authorization, recovery, and limit behavior.
 
+Listeners on the `agent-teams/scoped-tools-policy` bail event may return a `TeamScopedToolsPolicy` to control whether and which scoped team tools are mounted on a newly created Agent.
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -1662,6 +1664,42 @@ Resolve the optional profile appearance for a Team member shown in the client.
 Types: [SessionId](core.md)
 
 Source: [`packages/experimental/agent-team/src/index.ts`](../../packages/experimental/agent-team/src/index.ts)
+
+<a id="agent-teamsscoped-tools-policy--bail"></a>
+
+#### `agent-teams/scoped-tools-policy` — bail
+
+Decide whether and which scoped Team tools may be installed on one Agent.
+
+```ts cordis-catalog
+/**
+ * Decide whether and which scoped Team tools may be installed on one Agent.
+ * @mode bail
+ * @param agent - Newly created Agent candidate.
+ */
+'agent-teams/scoped-tools-policy'(agent: { readonly session: { readonly id: string; readonly header: { readonly parentSession?: string } } }): { readonly enabled: boolean readonly allowedTools?: ReadonlySet<string> | undefined } | undefined
+```
+
+Source: [`packages/experimental/im-feishu/src/runtime-plugin.ts`](../../packages/experimental/im-feishu/src/runtime-plugin.ts)
+
+<a id="agent-teamsscoped-tools-policy--bail"></a>
+
+#### `agent-teams/scoped-tools-policy` — bail
+
+Decide whether and which scoped Team tools may be installed on one Agent.
+
+```ts cordis-catalog
+/**
+ * Decide whether and which scoped Team tools may be installed on one Agent.
+ * @mode bail
+ * @param agent - Newly created Agent candidate.
+ */
+'agent-teams/scoped-tools-policy'(agent: Agent): TeamScopedToolsPolicy | undefined
+```
+
+Types: [Agent](core.md)
+
+Source: [`packages/experimental/tool-agent-team/src/index.ts`](../../packages/experimental/tool-agent-team/src/index.ts)
 <!-- END GENERATED cordis-surface -->
 
 `ComposerPredictionContext` contains the successful completed turn event sequence (`asOfSeq`) and at most ten user/assistant text blocks (`recentTexts`), each limited to 500 characters. The Host prepares this value for an eligible persistent-assistant composer; the Client does not derive turn identity from draft revisions. Auxiliary request and outcome events retain the exact model input and deduplicated billing without creating a conversation turn.
