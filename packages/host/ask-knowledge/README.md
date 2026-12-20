@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`ask-knowledge` is the capability seam for the web GUI host's knowledge-library catalog, ingest, session-only extract, ordered multi-library attach/reorder/detach, and retrieve: the abstract `AskKnowledge` service (`ctx.askKnowledge`) is the Service Definition, providers own the catalog and sidecar, and official session remotes consume it. `beginIngest` / `finishIngest` is the upload path; `beginExtract` / `finishExtract` converts one file for this session without writing catalog; `attach` supports `'replace'` (default) and duplicate-free `'append'` modes and returns a same-process lease with rollback, while `reorderBindings` and single-library `detach({ libraryId })` manage ordered session bindings. A missing service fails as `session/ask-knowledge-unavailable`.
+`ask-knowledge` is the capability seam for the web GUI host's knowledge-library catalog, ingest, session-only extract, ordered multi-library attach/reorder/detach, and retrieve: the abstract `AskKnowledge` service (`ctx.askKnowledge`) is the Service Definition, providers own the catalog and sidecar, and official session remotes consume it. `beginIngest` / `finishIngest` is the upload path; `beginExtract` / `finishExtract` converts one file for this session without writing catalog; `attach` supports `'replace'` (default) and duplicate-free `'append'` modes and returns a same-process lease with rollback, optional `prepareAppend` validates a library without emitting Session events so callers can batch durable commits atomically, and `reorderBindings` plus single-library `detach({ libraryId })` manage ordered session bindings. A missing service fails as `session/ask-knowledge-unavailable`.
 
 ## Table of Contents
 

@@ -6,9 +6,10 @@
  */
 
 import { createServer, type Server } from 'node:http'
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
@@ -16,8 +17,10 @@ import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
-import SessionController from '@deepseek-ai/dsh-api-session-controller'
+import SessionController, { type SessionRequestId } from '@deepseek-ai/dsh-api-session-controller'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
+import DesktopAskKnowledge from '@deepseek-ai/dsh-experimental-desktop-ask-knowledge'
 import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
@@ -32,6 +35,7 @@ import * as StorageSqlite from '@deepseek-ai/dsh-storage-sqlite'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
+import { installFakeSidecar } from '../../desktop-ask-knowledge/tests/helpers/install-sidecar.ts'
 import DesktopProjectWorkspaceProvider from '../src/index.ts'
 
 interface CapturedDeepSeekPayload {
@@ -116,6 +120,9 @@ async function bootOfficialDeepSeekHost(options: {
   readonly workspaceRoot: string
   readonly baseURL: string
   readonly compression: 'zstd' | 'none'
+  readonly mountAskKnowledge?: boolean
+  readonly sidecarHome?: string
+  readonly mountProjectWorkspace?: boolean
 }): Promise<Context> {
   const ctx = new Context()
   contexts.push(ctx)
@@ -183,8 +190,17 @@ async function bootOfficialDeepSeekHost(options: {
     bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
     retirePrompt: () => {},
   } as never)
+  if (options.mountAskKnowledge) {
+    const sidecarHome = options.sidecarHome ?? join(options.dshHome, 'sidecar')
+    await ctx.plugin(DesktopAskKnowledge, {
+      knowledgeHome: join(options.dshHome, 'ask-knowledge'),
+      sidecarRuntimePath: sidecarHome,
+    })
+  }
   await ctx.plugin(SessionController, { nativeOpen: false })
-  await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(options.dshHome, 'projects') })
+  if (options.mountProjectWorkspace !== false) {
+    await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(options.dshHome, 'projects') })
+  }
   return ctx
 }
 
@@ -506,5 +522,329 @@ describe('official DeepSeek provider + dsh_session_log atomic mention isolation'
       await ctx.fiber.dispose()
       contexts.splice(contexts.indexOf(ctx), 1)
     }
+  })
+
+  it('keeps adopted Ask Knowledge bindings atomic across SQLite contention (preflight and post-preflight), live EACCES, ordinary prompts, restarts, and duplicate-free retry', { timeout: 30_000 }, async () => {
+    vi.stubEnv('DEEPSEEK_API_KEY', 'synthetic-loopback-only')
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-deepseek-kb-atomic-')))
+    tempRoots.push(root)
+    const dshHome = join(root, 'home')
+    const sidecarHome = join(root, 'sidecar')
+    const folder = join(root, 'workspace')
+    await mkdir(dshHome, { recursive: true })
+    await mkdir(folder, { recursive: true })
+    await installFakeSidecar(sidecarHome)
+    await writeFile(join(folder, 'brief.md'), 'MENTION_BRIEF_MARKER_4422', 'utf8')
+    const { baseURL, payloads } = await startSyntheticDeepSeekServer()
+    const sig = new AbortController().signal
+
+    // 1. Pre-upgrade conversation with legacy ask-knowledge/bound (`libExisting`) before Project Workspace mounts.
+    let ctx = await bootOfficialDeepSeekHost({
+      dshHome,
+      workspaceRoot: folder,
+      baseURL,
+      compression: 'none',
+      mountAskKnowledge: true,
+      sidecarHome,
+      mountProjectWorkspace: false,
+    })
+    const ws = await ctx.workspaceRegistry.create(folder, 'Atomic KB Project')
+    const libExisting = await ctx.askKnowledge.createLibrary({ displayName: 'EXISTING_LEGACY_KB_1100' })
+    const libExtra = await ctx.askKnowledge.createLibrary({ displayName: 'EXTRA_EXISTING_KB_2200' })
+    const libBundleNew = await ctx.askKnowledge.createLibrary({ displayName: 'REJECTED_BUNDLE_KB_4422' })
+    const libBundleSecond = await ctx.askKnowledge.createLibrary({ displayName: 'REJECTED_BUNDLE_KB_5533' })
+    const created = await ctx.sessionController.create({ workspaceId: ws.id })
+    await ctx.sessionController.attachAskKnowledge({ sessionId: created.sessionId, libraryId: libExisting.id }, sig)
+    await ctx.sessionController.prompt({
+      sessionId: created.sessionId,
+      requestId: brandString<SessionRequestId>('kb-atomic-init-1'),
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Pre-upgrade turn with legacy bound KB' }],
+    }, sig)
+    await waitAgentIdle(ctx, created.sessionId)
+    const renamedAdopted = await ctx.sessionController.create({ workspaceId: ws.id })
+    await ctx.sessionController.attachAskKnowledge({ sessionId: renamedAdopted.sessionId, libraryId: libExisting.id, mode: 'append' }, sig)
+    await ctx.sessionController.attachAskKnowledge({ sessionId: renamedAdopted.sessionId, libraryId: libExtra.id, mode: 'append' }, sig)
+    await ctx.sessions.flush(ctx.sessions.get(renamedAdopted.sessionId)!)
+    await ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(ctx), 1)
+
+    const rebootWithProject = async (): Promise<void> => {
+      if (contexts.includes(ctx)) {
+        await ctx.fiber.dispose()
+        contexts.splice(contexts.indexOf(ctx), 1)
+      }
+      ctx = await bootOfficialDeepSeekHost({
+        dshHome,
+        workspaceRoot: folder,
+        baseURL,
+        compression: 'none',
+        mountAskKnowledge: true,
+        sidecarHome,
+        mountProjectWorkspace: true,
+      })
+    }
+
+    await rebootWithProject()
+    await ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'REJECTED_PROJECT_BRIEF_4422',
+      knowledgeLibraryIds: [libExisting.id, libBundleNew.id, libBundleSecond.id],
+    })
+
+    const dbPath = join(dshHome, 'projects', `${ws.id}.sqlite`)
+    const logPath = await findSessionLogFile(join(dshHome, 'sessions'), created.sessionId)
+
+    const assertNoRejectedLeakOnDisk = async (): Promise<void> => {
+      const diskRaw = await readFile(logPath, 'utf8')
+      const diskEvents = diskRaw.trim().split('\n').slice(1).map(line => JSON.parse(line) as { type: string })
+      expect(diskEvents.some(e => e.type === 'ask-knowledge/binding-appended')).toBe(false)
+      expect(diskEvents.some(e => e.type === 'ask-knowledge/binding-removed')).toBe(false)
+      expect(diskEvents.some(e => e.type === 'project/session-bound')).toBe(false)
+      expect(diskEvents.some(e => e.type === 'project/mentions')).toBe(false)
+      expect(diskRaw).not.toContain('REJECTED_BUNDLE_KB_4422')
+      expect(diskRaw).not.toContain('REJECTED_BUNDLE_KB_5533')
+      expect(diskRaw).not.toContain('REJECTED_PROJECT_BRIEF_4422')
+      expect(diskRaw).not.toContain('MENTION_BRIEF_MARKER_4422')
+    }
+
+    // 2a. SQLite contention (preflight) while lazy-binding an adopted unbound session with configured KB bundle.
+    {
+      const lockDb = new DatabaseSync(dbPath)
+      lockDb.exec('BEGIN IMMEDIATE')
+      try {
+        await expect(ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: created.sessionId,
+          prompt: 'Should fail on SQLite lock @asset:brief.md',
+        })).rejects.toThrow(/database is locked/)
+        // Check disk IMMEDIATELY while SQLite is still locked!
+        await assertNoRejectedLeakOnDisk()
+      } finally {
+        lockDb.exec('ROLLBACK')
+        lockDb.close()
+      }
+      const ov = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ov.sessions.find(s => s.sessionId === created.sessionId)).toEqual(
+        expect.objectContaining({ sessionId: created.sessionId, isPrivate: true, bundleRevision: null }),
+      )
+      expect(ov.activity.some(a => a.entityId === created.sessionId && a.kind === 'session_created')).toBe(false)
+    }
+
+    // 2b. Contention AFTER preflight: lock SQLite during session/flush right before recordProjectSession!
+    {
+      let postPreflightLock: DatabaseSync | undefined
+      let flushCalls = 0
+      const offLock = ctx.on('session/flush', (session) => {
+        if (session.id === created.sessionId && ++flushCalls === 2) {
+          postPreflightLock = new DatabaseSync(dbPath)
+          postPreflightLock.exec('BEGIN IMMEDIATE')
+        }
+      })
+      try {
+        await expect(ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: created.sessionId,
+          prompt: 'Contention after preflight @asset:brief.md',
+        })).rejects.toThrow(/database is locked/)
+        await assertNoRejectedLeakOnDisk()
+      } finally {
+        offLock()
+        if (postPreflightLock !== undefined) {
+          postPreflightLock.exec('ROLLBACK')
+          postPreflightLock.close()
+        }
+      }
+      const liveSess = ctx.sessions.get(created.sessionId)!
+      const proj = ctx.sessionProjections.snapshot(liveSess, [
+        'askKnowledgeBindings',
+        'askKnowledgeBinding',
+        'projectSessionBinding',
+        'projectMentions',
+      ]).values
+      expect(proj.askKnowledgeBindings).toEqual([{ libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' }])
+      expect(proj.askKnowledgeBinding).toEqual({ libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' })
+      expect(proj.projectSessionBinding).toBeNull()
+      expect(proj.projectMentions).toEqual([])
+    }
+
+    // 2c. Live JSONL EACCES during lazy-bind on an already-live adopted session.
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const origMode = (await stat(logPath)).mode & 0o777
+      await chmod(logPath, 0o400)
+      try {
+        await expect(ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: created.sessionId,
+          prompt: 'Live EACCES lazy bind @asset:brief.md',
+        })).rejects.toThrow(/EACCES/)
+      } finally {
+        await chmod(logPath, origMode)
+      }
+      await assertNoRejectedLeakOnDisk()
+      const liveSess = ctx.sessions.get(created.sessionId)!
+      const proj = ctx.sessionProjections.snapshot(liveSess, [
+        'askKnowledgeBindings',
+        'askKnowledgeBinding',
+        'projectSessionBinding',
+        'projectMentions',
+      ]).values
+      expect(proj.askKnowledgeBindings).toEqual([{ libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' }])
+      expect(proj.askKnowledgeBinding).toEqual({ libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' })
+      expect(proj.projectSessionBinding).toBeNull()
+      expect(proj.projectMentions).toEqual([])
+    }
+
+    // 3. Subsequent ordinary prompt sees ZERO leaked KB events, removals,
+    // project rules, or mentions in messages, system, or dsh_session_log!
+    const beforeOrd = payloads.length
+    await ctx.sessionController.prompt({
+      sessionId: created.sessionId,
+      requestId: brandString<SessionRequestId>('kb-atomic-ord-after-fail'),
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Ordinary follow-up after rejected KB lazy binds' }],
+    }, sig)
+    await waitAgentIdle(ctx, created.sessionId)
+    expect(payloads).toHaveLength(beforeOrd + 1)
+    const ordWire = payloads[beforeOrd] as CapturedDeepSeekPayload
+    assertContiguousSessionLog(ordWire)
+    const ordWireJson = JSON.stringify(ordWire)
+    expect(ordWireJson).not.toContain('REJECTED_BUNDLE_KB_4422')
+    expect(ordWireJson).not.toContain('REJECTED_PROJECT_BRIEF_4422')
+    expect(ordWireJson).not.toContain('MENTION_BRIEF_MARKER_4422')
+    expect(ordWire.dsh_session_log!.events.some(e => e.type === 'ask-knowledge/binding-appended')).toBe(false)
+    expect(ordWire.dsh_session_log!.events.some(e => e.type === 'ask-knowledge/binding-removed')).toBe(false)
+    expect(ordWire.dsh_session_log!.events.some(e => e.type === 'project/session-bound')).toBe(false)
+    expect(ordWire.dsh_session_log!.events.some(e => e.type === 'project/mentions')).toBe(false)
+
+    // 4. Cold restart preserves exact legacy single-library binding and zero project binding.
+    await rebootWithProject()
+    const resumed = await ctx.sessionController.resolveAgent(created.sessionId)
+    expect('error' in resumed).toBe(false)
+    if (!('error' in resumed)) {
+      const projAfterRestart = ctx.sessionProjections.snapshot(resumed.agent.session, [
+        'askKnowledgeBindings',
+        'askKnowledgeBinding',
+        'projectSessionBinding',
+      ]).values
+      expect(projAfterRestart.askKnowledgeBindings).toEqual([{ libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' }])
+      expect(projAfterRestart.askKnowledgeBinding).toEqual({ libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' })
+      expect(projAfterRestart.projectSessionBinding).toBeNull()
+    }
+
+    // 5. Fresh submitComposer contention AFTER preflight leaves zero KB binding/removal events or SQLite rows.
+    {
+      let freshLock: DatabaseSync | undefined
+      const offFreshLock = ctx.on('session/flush', (session) => {
+        if (session.id !== created.sessionId && freshLock === undefined) {
+          freshLock = new DatabaseSync(dbPath)
+          freshLock.exec('BEGIN IMMEDIATE')
+        }
+      })
+      try {
+        await expect(ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          prompt: 'Fresh task contention after preflight @asset:brief.md',
+        })).rejects.toThrow(/database is locked/)
+      } finally {
+        offFreshLock()
+        if (freshLock !== undefined) {
+          freshLock.exec('ROLLBACK')
+          freshLock.close()
+        }
+      }
+      const ovAfterFreshFail = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ovAfterFreshFail.sessions.map(s => s.sessionId).sort()).toEqual([created.sessionId, renamedAdopted.sessionId].sort())
+      expect(ovAfterFreshFail.activity.filter(a => a.kind === 'session_created')).toEqual([])
+    }
+
+    // 6. Successful retry on the adopted session commits atomically, preserves duplicate-free order
+    // `[libExisting, libBundleNew]`, keeps legacy `askKnowledgeBinding` on `libExisting`, and survives restart.
+    const beforeRetry = payloads.length
+    const retried = await ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: created.sessionId,
+      prompt: 'Successful lazy retry @asset:brief.md',
+    })
+    expect(retried.dispatched).toBe(true)
+    await waitAgentIdle(ctx, created.sessionId)
+    expect(payloads).toHaveLength(beforeRetry + 1)
+    const retryWire = payloads[beforeRetry] as CapturedDeepSeekPayload
+    assertContiguousSessionLog(retryWire)
+    const retryJson = JSON.stringify(retryWire)
+    expect(retryJson).toContain('REJECTED_PROJECT_BRIEF_4422')
+    expect(retryJson).toContain('MENTION_BRIEF_MARKER_4422')
+    const appendedEvents = retryWire.dsh_session_log!.events.filter(e => e.type === 'ask-knowledge/binding-appended')
+    expect(appendedEvents).toHaveLength(2)
+    expect(appendedEvents[0]?.data).toEqual({
+      library: { libraryId: libBundleNew.id, displayName: 'REJECTED_BUNDLE_KB_4422' },
+      bindings: [
+        { libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' },
+        { libraryId: libBundleNew.id, displayName: 'REJECTED_BUNDLE_KB_4422' },
+      ],
+    })
+    expect(appendedEvents[1]?.data).toEqual({
+      library: { libraryId: libBundleSecond.id, displayName: 'REJECTED_BUNDLE_KB_5533' },
+      bindings: [
+        { libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' },
+        { libraryId: libBundleNew.id, displayName: 'REJECTED_BUNDLE_KB_4422' },
+        { libraryId: libBundleSecond.id, displayName: 'REJECTED_BUNDLE_KB_5533' },
+      ],
+    })
+    expect(retryWire.dsh_session_log!.events.some(e => e.type === 'ask-knowledge/binding-removed')).toBe(false)
+
+    await rebootWithProject()
+    const afterRetryRestart = await ctx.sessionController.resolveAgent(created.sessionId)
+    expect('error' in afterRetryRestart).toBe(false)
+    if (!('error' in afterRetryRestart)) {
+      const projFinal = ctx.sessionProjections.snapshot(afterRetryRestart.agent.session, [
+        'askKnowledgeBindings',
+        'askKnowledgeBinding',
+        'projectSessionBinding',
+      ]).values
+      expect(projFinal.askKnowledgeBindings).toEqual([
+        { libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_1100' },
+        { libraryId: libBundleNew.id, displayName: 'REJECTED_BUNDLE_KB_4422' },
+        { libraryId: libBundleSecond.id, displayName: 'REJECTED_BUNDLE_KB_5533' },
+      ])
+      expect(projFinal.askKnowledgeBinding).toEqual({
+        libraryId: libExisting.id,
+        displayName: 'EXISTING_LEGACY_KB_1100',
+      })
+      expect(projFinal.projectSessionBinding?.isPrivate).toBe(true)
+    }
+    const finalOv = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(finalOv.sessions.find(s => s.sessionId === created.sessionId)).toEqual(
+      expect.objectContaining({ sessionId: created.sessionId, isPrivate: true, bundleRevision: 1 }),
+    )
+    expect(finalOv.sharedSessions).toEqual([])
+
+    // 7. Preserve ordered multi-library state and update a renamed existing library's displayName in place
+    // without reordering other already-bound libraries.
+    await ctx.askKnowledge.renameLibrary({
+      libraryId: libExisting.id,
+      displayName: 'EXISTING_LEGACY_KB_RENAMED_1100',
+    })
+    await ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: renamedAdopted.sessionId,
+      prompt: 'Bind after library rename',
+    })
+    await waitAgentIdle(ctx, renamedAdopted.sessionId)
+    const renamedProj = ctx.sessionProjections.snapshot(ctx.sessions.get(renamedAdopted.sessionId)!, [
+      'askKnowledgeBindings',
+      'askKnowledgeBinding',
+    ]).values
+    expect(renamedProj.askKnowledgeBindings).toEqual([
+      { libraryId: libExisting.id, displayName: 'EXISTING_LEGACY_KB_RENAMED_1100' },
+      { libraryId: libExtra.id, displayName: 'EXTRA_EXISTING_KB_2200' },
+      { libraryId: libBundleNew.id, displayName: 'REJECTED_BUNDLE_KB_4422' },
+      { libraryId: libBundleSecond.id, displayName: 'REJECTED_BUNDLE_KB_5533' },
+    ])
+    expect(renamedProj.askKnowledgeBinding).toEqual({
+      libraryId: libExisting.id,
+      displayName: 'EXISTING_LEGACY_KB_RENAMED_1100',
+    })
   })
 })

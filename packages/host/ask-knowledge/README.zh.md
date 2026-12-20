@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`ask-knowledge` 是 web GUI 宿主知识库目录、入库、仅本会话抽取、有序多库挂接／重排／解绑与检索的 capability seam：抽象 `AskKnowledge` 服务（`ctx.askKnowledge`）是 Service Definition，Provider 拥有 catalog 与 sidecar，官方 session remotes 是 Consumer。`beginIngest` / `finishIngest` 是上传路径；`beginExtract` / `finishExtract` 把一份文件转成文字给本会话看，不写户口本；`attach` 支持 `'replace'`（默认）与去重 `'append'` 模式并返回带回滚能力的同进程 lease，`reorderBindings` 与单库 `detach({ libraryId })` 管理有序会话绑定。服务缺失时失败为 `session/ask-knowledge-unavailable`。
+`ask-knowledge` 是 web GUI 宿主知识库目录、入库、仅本会话抽取、有序多库挂接／重排／解绑与检索的 capability seam：抽象 `AskKnowledge` 服务（`ctx.askKnowledge`）是 Service Definition，Provider 拥有 catalog 与 sidecar，官方 session remotes 是 Consumer。`beginIngest` / `finishIngest` 是上传路径；`beginExtract` / `finishExtract` 把一份文件转成文字给本会话看，不写户口本；`attach` 支持 `'replace'`（默认）与去重 `'append'` 模式并返回带回滚能力的同进程 lease，可选 `prepareAppend` 在不写会话事件的前提下校验资料库以便调用方按原子批次持久提交，`reorderBindings` 与单库 `detach({ libraryId })` 管理有序会话绑定。服务缺失时失败为 `session/ask-knowledge-unavailable`。
 
 ## 目录
 

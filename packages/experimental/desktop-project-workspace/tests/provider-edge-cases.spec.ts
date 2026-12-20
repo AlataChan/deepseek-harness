@@ -10,6 +10,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promis
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { ProjectWorkspaceError } from '@deepseek-ai/dsh-experimental-project-workspace'
 import { AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
@@ -269,10 +270,9 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
           listLibraries: async () => libraries,
           listLibraryDocuments: async ({ libraryId }: { libraryId: AskKnowledgeLibraryId }) =>
             libraryId === AskKnowledgeLibraryId('lib-full') ? ['doc-1.md'] : [],
-          attach: async () => ({
-            binding: { libraryId: AskKnowledgeLibraryId('lib-full'), displayName: 'Full Lib' },
-            bindings: [{ libraryId: AskKnowledgeLibraryId('lib-full'), displayName: 'Full Lib' }],
-            rollback: async () => { throw new Error('rollback boom') },
+          prepareAppend: async ({ libraryId }: { libraryId: AskKnowledgeLibraryId }) => ({
+            binding: { libraryId, displayName: 'Full Lib' },
+            finalize: async () => { throw new Error('finalize boom') },
           }),
         } as never)
         c.provide('permissionPresets', {
@@ -501,9 +501,21 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
         } as never)
         c.provide('askKnowledge', {
           listLibraries: () => listLibrariesImpl(),
-          attach: async (req: { readonly libraryId: string; readonly sessionId: SessionId }) => {
-            await attachHook?.(req)
-            return { rollback: async () => undefined }
+          libraryStatus: async (req: { readonly libraryId: AskKnowledgeLibraryId }) => {
+            await attachHook?.({ libraryId: req.libraryId, sessionId: SessionId('standalone-archived-during-attach') })
+            const found = (await listLibrariesImpl() as Array<{ id: string; displayName: string }>)
+              .find(item => item.id === req.libraryId)
+            return {
+              library: {
+                id: req.libraryId,
+                displayName: found?.displayName ?? 'Fallback Lib',
+                createdAt: '',
+                lastUsedAt: '',
+                missing: false,
+                deleting: false,
+              },
+              pendingAuditCount: 0,
+            }
           },
         } as never)
       },
@@ -1469,7 +1481,40 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     await ctx.serial('agent/created', { agent: { session: forkFromSub } as never, source: 'startup' })
     expect((await provider.listProjectSessions({ workspaceId: wsId })).some(s => s.sessionId === forkFromSub.id)).toBe(false)
     memberIds.push(forkFromSub.id)
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsId,
+      operation: 'put',
+      value: { path: wsDir, title: 'Edge Project', sessionIds: [...memberIds] },
+    })
     expect((await provider.listProjectSessions({ workspaceId: wsId })).some(s => s.sessionId === forkFromSub.id)).toBe(true)
+
+    // Already-attached seeded fork during agent/created records synchronously.
+    const preAttachedFork = ctx.sessions.prepare(SessionId('fork-pre-attached'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 4,
+        data: {
+          workspaceId: wsId,
+          projectTitle: 'Edge Project',
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 4,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-pre-attached'), cwd: wsDir, isSeeded: true, parentSession: rootOwner.id, createdAt: 4 },
+    })
+    ctx.sessions.enter(preAttachedFork)
+    memberIds.push(preAttachedFork.id)
+    await ctx.serial('agent/created', { agent: { session: preAttachedFork } as never, source: 'startup' })
+    expect((await provider.listProjectSessions({ workspaceId: wsId })).some(s => s.sessionId === preAttachedFork.id)).toBe(true)
 
     const cyclicSub = ctx.sessions.prepare(SessionId('fork-cycle-sub'), {
       meta: { id: SessionId('fork-cycle-sub'), cwd: wsDir, origin: 'subagent', parentSession: SessionId('fork-cycle-sub'), createdAt: 4 },
@@ -1544,11 +1589,14 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     workspacePresent = true
     ctx.workspaceRegistry.get = origGet
 
-    // Deleted workspace directory on disk -> collectAdoptedSessions returns [].
+    // Deleted workspace directory on disk -> collectAdoptedSessions returns [], leaving only SQLite-recorded bound sessions.
     await rm(wsDir, { recursive: true, force: true })
-    expect(await provider.listProjectSessions({ workspaceId: wsId })).toEqual([
-      expect.objectContaining({ sessionId: forkFromSub.id }),
-    ])
+    expect((await provider.listProjectSessions({ workspaceId: wsId })).map(s => s.sessionId).sort()).toEqual([
+      coldMatchingBoundId,
+      liveMatchingBound.id,
+      forkFromSub.id,
+      preAttachedFork.id,
+    ].sort())
 
     // 2. Fallback to sessionController.inspect when sessionPersistence is unmounted,
     // and clean empty result when neither is mounted.
@@ -1579,12 +1627,355 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
         } as never)
       }
       await ctx2.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(tempRoot, `fallback-projects-${String(mountController)}`) })
+      if (!mountController) {
+        // Live session when neither sessionPersistence nor sessionController is mounted
+        // hits resolveLiveAdoptedTitle's undefined-persisted fallback cleanly.
+        const liveNoPersist = ctx2.sessions.prepare(okId, {
+          meta: { id: okId, cwd: wsDir2, createdAt: 100 },
+        })
+        ctx2.sessions.enter(liveNoPersist)
+      }
       const sessions = await ctx2.projectWorkspaces.listProjectSessions({ workspaceId: ws2Id })
       if (mountController) {
         expect(sessions).toEqual([expect.objectContaining({ sessionId: okId, bundleRevision: null, isPrivate: true })])
       } else {
-        expect(sessions).toEqual([])
+        expect(sessions).toEqual([expect.objectContaining({ sessionId: okId, title: 'Fallback Project', bundleRevision: null, isPrivate: true })])
       }
     }
+  })
+
+  it('covers domain/changed guards, staged recovery disposal & missing cold logs, and duplicate library staging', { timeout: 15_000 }, async () => {
+    const wsDirA = join(tempRoot, 'edge-domain-a')
+    const wsDirB = join(tempRoot, 'edge-domain-b')
+    const missingDir = join(tempRoot, 'edge-domain-missing')
+    const projectsRoot = join(tempRoot, 'edge-domain-projects')
+    await mkdir(wsDirA, { recursive: true })
+    await mkdir(wsDirB, { recursive: true })
+
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPromptService)
+
+    const wsAId = WorkspaceId('ws-domain-a')
+    const wsBId = WorkspaceId('ws-domain-b')
+    const wsMissingId = WorkspaceId('ws-domain-missing')
+    const membersA: SessionId[] = []
+    const membersB: SessionId[] = []
+    const membersMissing: SessionId[] = []
+    const archivedIds: SessionId[] = []
+
+    const makeWs = (id: WorkspaceId, title: string, path: string, ids: SessionId[]) => ({
+      id,
+      title,
+      path,
+      sessionIds: ids,
+      attachSession: async (sid: SessionId) => {
+        if (!ids.includes(sid)) ids.push(sid)
+      },
+      detachSession: async (sid: SessionId) => {
+        const idx = ids.indexOf(sid)
+        if (idx >= 0) ids.splice(idx, 1)
+      },
+    })
+    const wsA = makeWs(wsAId, 'Domain A', wsDirA, membersA)
+    const wsB = makeWs(wsBId, 'Domain B', wsDirB, membersB)
+    const wsMissing = makeWs(wsMissingId, 'Domain Missing', missingDir, membersMissing)
+
+    ctx.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => id === wsAId ? wsA : id === wsBId ? wsB : id === wsMissingId ? wsMissing : undefined,
+      list: () => [wsA, wsB, wsMissing],
+      archivedSessionIds: archivedIds,
+    } as never)
+
+    let releaseInspect!: () => void
+    const inspectGate = new Promise<void>((resolve) => {
+      releaseInspect = resolve
+    })
+    let inspectedOnce = false
+    const coldSlowId = SessionId('cold-slow-attach-1')
+    const coldMissingId = SessionId('cold-missing-staged-1')
+    const coldForeignStagedId = SessionId('cold-foreign-staged-1')
+    const coldDisposeId = SessionId('cold-dispose-staged-1')
+
+    ctx.provide('sessionController', {
+      inspect: async (id: SessionId) => {
+        if (id === coldSlowId) {
+          inspectedOnce = true
+          await inspectGate
+          return { meta: { id, cwd: wsDirA, createdAt: 10 }, events: [] }
+        }
+        if (id === coldForeignStagedId) {
+          return {
+            meta: { id, cwd: wsDirB, createdAt: 11 },
+            events: [{
+              type: 'project/session-bound',
+              seq: 0 as never,
+              time: 11,
+              data: { workspaceId: wsAId, isPrivate: true, bundleRevision: 0, boundAt: 11 },
+            }],
+          }
+        }
+        if (id === coldDisposeId) {
+          await inspectGate
+          return { meta: { id, cwd: wsDirB, createdAt: 11 }, events: [] }
+        }
+        throw new Error('NOT_FOUND')
+      },
+    } as never)
+
+    const preparedIds: string[] = []
+    ctx.provide('askKnowledge', {
+      listLibraries: async () => [{ id: AskKnowledgeLibraryId('dup-lib-1'), displayName: 'Dup Library' }],
+      prepareAppend: async ({ libraryId }: { libraryId: AskKnowledgeLibraryId }) => {
+        preparedIds.push(libraryId)
+        return {
+          binding: { libraryId, displayName: 'Dup Library' },
+          finalize: async () => {},
+        }
+      },
+    } as never)
+
+    await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot })
+    const provider = ctx.projectWorkspaces
+
+    // Initialize wsA & wsB SQLite files.
+    await provider.getBundle(wsAId)
+    await provider.getBundle(wsBId)
+
+    // 1. Malformed value and unknown workspace in domain/changed are ignored cleanly.
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsAId,
+      operation: 'put',
+      value: { invalid: true },
+    })
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: 'ws-unknown-999',
+      operation: 'put',
+      value: { title: 'Unknown', path: wsDirA, sessionIds: [] },
+    })
+
+    // 2. Archived pendingPostAttachFork is dropped cleanly on domain/changed,
+    // and SQLite lock error in tryRecordAttachedSession leaves fork pending without throwing.
+    const forkArchived = ctx.sessions.prepare(SessionId('fork-archived-before-attach'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 2,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Domain A',
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 2,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-archived-before-attach'), cwd: wsDirA, isSeeded: true, createdAt: 2 },
+    })
+    ctx.sessions.enter(forkArchived)
+    await ctx.serial('agent/created', { agent: { session: forkArchived } as never, source: 'startup' })
+    archivedIds.push(forkArchived.id)
+    membersA.push(forkArchived.id)
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsAId,
+      operation: 'put',
+      value: { title: 'Domain A', path: wsDirA, sessionIds: [...membersA] },
+    })
+
+    const forkLocked = ctx.sessions.prepare(SessionId('fork-locked-attach'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 3,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Domain A',
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: false,
+          boundAt: 3,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-locked-attach'), cwd: wsDirA, isSeeded: true, createdAt: 3 },
+    })
+    ctx.sessions.enter(forkLocked)
+    await ctx.serial('agent/created', { agent: { session: forkLocked } as never, source: 'startup' })
+    const dbAPath = join(projectsRoot, `${wsAId}.sqlite`)
+    const lockDbA = new DatabaseSync(dbAPath)
+    lockDbA.exec('BEGIN IMMEDIATE')
+    try {
+      membersA.push(forkLocked.id)
+      ctx.emit('domain/changed', {
+        domain: 'workspace',
+        table: 'workspaces',
+        key: wsAId,
+        operation: 'put',
+        value: { title: 'Domain A', path: wsDirA, sessionIds: [...membersA] },
+      })
+    } finally {
+      lockDbA.exec('ROLLBACK')
+      lockDbA.close()
+    }
+    // Retry domain/changed after lock releases -> records successfully!
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsAId,
+      operation: 'put',
+      value: { title: 'Domain A', path: wsDirA, sessionIds: [...membersA] },
+    })
+    expect((await provider.listProjectSessions({ workspaceId: wsAId, audience: 'shared' })).some(
+      s => s.sessionId === forkLocked.id,
+    )).toBe(true)
+
+    // 3. Duplicate cold post-attach registration, missing workspace path on cold attach,
+    // and cross-workspace awaitPendingPostAttachRegistrations skipping wsA while checking wsB.
+    membersMissing.push(SessionId('cold-missing-dir-1'))
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsMissingId,
+      operation: 'put',
+      value: { title: 'Domain Missing', path: missingDir, sessionIds: [...membersMissing] },
+    })
+    membersA.push(coldSlowId)
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsAId,
+      operation: 'put',
+      value: { title: 'Domain A', path: wsDirA, sessionIds: [...membersA] },
+    })
+    // Detach + re-attach while coldSlowId is still pending hits pendingPostAttachRegistrations.has(sessionId).
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsAId,
+      operation: 'put',
+      value: { title: 'Domain A', path: wsDirA, sessionIds: membersA.filter(id => id !== coldSlowId) },
+    })
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsAId,
+      operation: 'put',
+      value: { title: 'Domain A', path: wsDirA, sessionIds: [...membersA] },
+    })
+    expect(inspectedOnce).toBe(true)
+    // Calling listProjectSessions on wsB skips wsA's pending registration and resolves immediately!
+    expect(await provider.listProjectSessions({ workspaceId: wsBId })).toEqual([])
+
+    // 4. Duplicate libraryId in raw SQLite knowledge_library_ids_json is deduplicated in stageOrderedLibraries.
+    const dupDb = new DatabaseSync(dbAPath)
+    try {
+      dupDb.exec('UPDATE project_bundle SET knowledge_library_ids_json = \'["dup-lib-1","dup-lib-1"]\' WHERE workspace_id = \'ws-domain-a\'')
+    } finally {
+      dupDb.close()
+    }
+    const submittedDup = await provider.submitComposer({
+      workspaceId: wsAId,
+      prompt: '',
+      explicitMentions: [],
+      title: 'Ignored',
+    }).catch(() => undefined)
+    expect(submittedDup).toBeUndefined()
+    const dupSession = ctx.sessions.prepare(SessionId('dup-lib-session'), {
+      meta: { id: SessionId('dup-lib-session'), cwd: wsDirA, createdAt: 20 },
+    })
+    ctx.sessions.enter(dupSession)
+    await ctx.serial('agent/created', { agent: { session: dupSession } as never, source: 'startup' })
+    expect(preparedIds).toEqual(['dup-lib-1'])
+
+    // 5. Staged recovery on a missing cold session, foreign-bound cold session, and live committed session.
+    const liveStagedCommitted = ctx.sessions.prepare(SessionId('live-staged-committed-1'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 21,
+        data: {
+          workspaceId: wsBId,
+          projectTitle: 'Domain B',
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: true,
+          boundAt: 21,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('live-staged-committed-1'), cwd: wsDirB, isSeeded: true, createdAt: 21 },
+    })
+    ctx.sessions.enter(liveStagedCommitted)
+    membersB.push(liveStagedCommitted.id)
+    const liveStagedUnbound = ctx.sessions.prepare(SessionId('live-staged-unbound-1'), {
+      meta: { id: SessionId('live-staged-unbound-1'), cwd: wsDirB, createdAt: 21 },
+    })
+    ctx.sessions.enter(liveStagedUnbound)
+    const dbBPath = join(projectsRoot, `${wsBId}.sqlite`)
+    const stagedDbB = new DatabaseSync(dbBPath)
+    try {
+      stagedDbB.prepare(`
+        INSERT INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(coldMissingId, wsBId, 'Missing Cold Session', 1, 0, 21, 0)
+      stagedDbB.prepare(`
+        INSERT INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(coldForeignStagedId, wsBId, 'Foreign Workspace Bound', 1, 0, 21, 0)
+      stagedDbB.prepare(`
+        INSERT INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(liveStagedCommitted.id, wsBId, 'Live Staged Committed', 1, 0, 21, 0)
+      stagedDbB.prepare(`
+        INSERT INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(liveStagedUnbound.id, wsBId, 'Live Staged Unbound', 1, 0, 21, 0)
+    } finally {
+      stagedDbB.close()
+    }
+    expect((await provider.listProjectSessions({ workspaceId: wsBId })).map(s => s.sessionId))
+      .toEqual([liveStagedCommitted.id])
+
+    // 6. Disposal mid-recovery + pending post-attach task awaits cleanly without touching closed SQLite.
+    const stagedDbB2 = new DatabaseSync(dbBPath)
+    try {
+      stagedDbB2.prepare(`
+        INSERT INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(coldDisposeId, wsBId, 'Disposed Mid Recovery', 1, 0, 22, 0)
+    } finally {
+      stagedDbB2.close()
+    }
+    const recoveryPromise = provider.listProjectSessions({ workspaceId: wsBId })
+    // Yield a microtask so reconcileStagedProjectSessions enters inspectGate before dispose.
+    await Promise.resolve()
+    const disposePromise = ctx.fiber.dispose()
+    releaseInspect()
+    await disposePromise
+    await recoveryPromise.catch(() => undefined)
+    contexts.splice(contexts.indexOf(ctx), 1)
   })
 })

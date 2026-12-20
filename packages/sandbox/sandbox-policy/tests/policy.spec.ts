@@ -511,6 +511,45 @@ describe('the sandbox/mode session kit', () => {
       expect(ctx.sandboxPolicy.activeScopedGrants(liveChild1, 'filesystem')).toEqual([])
       disposeMismatch()
 
+      // Non-delegated user fork whose seed carries a historical `source: 'delegation'`
+      // workspace grant must neither self-authorize the delegation copy nor shadow
+      // the live workspace grant by grantId.
+      const forkOfSub = session('fork-of-sub', dirA)
+      wsAMembers.push(forkOfSub.id)
+      setScopedPermissionGrants(forkOfSub, [
+        {
+          grantId: wsGrant.grantId,
+          scope: 'workspace',
+          mode: 'workspace-write',
+          capabilities: ['filesystem'],
+          workspaceId: wsA,
+          workspacePath: dirA,
+          grantedAt: 10,
+          expiresAt: 100,
+          source: 'delegation',
+        },
+        {
+          grantId: 'g-task-del',
+          scope: 'task',
+          mode: 'workspace-write',
+          capabilities: ['command'],
+          workspaceId: wsA,
+          workspacePath: dirA,
+          sessionId: forkOfSub.id,
+          delegatedFromSessionId: liveParent.id,
+          grantedAt: 10,
+          expiresAt: 100,
+          source: 'delegation',
+        },
+      ], 'delegation')
+      const disposeForkWs = ctx.sandboxPolicy.registerWorkspaceResolver(id => (
+        id === wsA ? { workspaceId: wsA, canonicalPath: dirA, sessionIds: wsAMembers, archivedSessionIds: [] } : undefined
+      ))
+      disposeWsResolver()
+      expect(ctx.sandboxPolicy.resolve({ session: forkOfSub, capability: 'filesystem' }).mode).toBe('workspace-write')
+      expect(ctx.sandboxPolicy.resolve({ session: forkOfSub, capability: 'command' }).mode).toBe('read-only')
+      disposeForkWs()
+
       // Direct pre-init activeScopedGrants returns empty safely when scopedGrants projection handle is not yet attached.
       const preInitCtx = new Context()
       const preInitPolicy = new SandboxPolicyService(preInitCtx, SandboxPolicyService.Config({ mode: 'read-only', workspaceRoot: dirA }))

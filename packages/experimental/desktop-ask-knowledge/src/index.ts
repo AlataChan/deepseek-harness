@@ -432,6 +432,69 @@ export default class DesktopAskKnowledge extends AskKnowledge {
     })
   }
 
+  private async validateAndRecoverAttach(
+    libraryId: AskKnowledgeLibraryId,
+    sessionId: SessionId,
+    signal?: AbortSignal,
+  ): Promise<{ readonly session: Session; readonly binding: AskKnowledgeBinding }> {
+    const home = this.home()
+    const row = await requireLibrary(home, libraryId)
+    const session = this.ctx.get('sessions')?.get(sessionId)
+    if (session === undefined) {
+      throw new AskKnowledgeError('session-busy', `session ${sessionId} is not live`)
+    }
+    const vault = await assertVaultDir(home, row)
+    await recoverPendingAudits(this.ctx, this.config, vault, signal)
+    await healRejectedProposals(this.config, vault, signal)
+    return {
+      session,
+      binding: { libraryId, displayName: row.displayName },
+    }
+  }
+
+  private async touchLastUsedAdvisory(libraryId: AskKnowledgeLibraryId): Promise<void> {
+    try {
+      await touchLastUsed(this.home(), libraryId)
+    } catch (error: unknown) {
+      /* v8 ignore start -- last-used is advisory; attach already committed */
+      if (!(error instanceof AskKnowledgeError) || error.code !== 'library-missing') throw error
+      /* v8 ignore stop */
+    }
+  }
+
+  /**
+   * Validate and recover one library for ordered append onto a live Session
+   * without publishing any Session event yet. Callers commit the resulting
+   * `ask-knowledge/binding-appended` event atomically through
+   * `ctx.sessions.appendDurable` and invoke `finalize()` only after commit
+   * succeeds.
+   * @param request - library and session identities.
+   * @param signal - caller lifetime.
+   * @returns validated binding metadata and a post-commit finalizer.
+   */
+  override async prepareAppend(
+    request: {
+      libraryId: AskKnowledgeLibraryId
+      sessionId: SessionId
+    },
+    signal?: AbortSignal,
+  ): Promise<{ readonly binding: AskKnowledgeBinding; finalize(): Promise<void> }> {
+    signal?.throwIfAborted()
+    const home = this.home()
+    await withCatalogLock(home, async () => {
+      await requireLibrary(home, request.libraryId)
+    })
+    const { binding } = await withSessionLock(request.sessionId, () =>
+      withLibraryLock(request.libraryId, () =>
+        this.validateAndRecoverAttach(request.libraryId, request.sessionId, signal),
+      ),
+    )
+    return {
+      binding,
+      finalize: () => this.touchLastUsedAdvisory(request.libraryId),
+    }
+  }
+
   /**
    * Bind an existing Session to a library. Defaults to legacy replacement;
    * pass `mode: 'append'` for duplicate-free ordered binding starting from the
@@ -456,16 +519,12 @@ export default class DesktopAskKnowledge extends AskKnowledge {
     })
     const lease = await withSessionLock(request.sessionId, async () => {
       return await withLibraryLock(request.libraryId, async () => {
-        const row = await requireLibrary(home, request.libraryId)
-        const session = this.ctx.get('sessions')?.get(request.sessionId)
-        if (session === undefined) {
-          throw new AskKnowledgeError('session-busy', `session ${request.sessionId} is not live`)
-        }
-        const vault = await assertVaultDir(home, row)
-        await recoverPendingAudits(this.ctx, this.config, vault, signal)
-        await healRejectedProposals(this.config, vault, signal)
+        const { session, binding } = await this.validateAndRecoverAttach(
+          request.libraryId,
+          request.sessionId,
+          signal,
+        )
         const previousBindings = this.currentBindingsOf(session)
-        const binding = { libraryId: request.libraryId, displayName: row.displayName }
 
         if (mode === 'append') {
           const priorEntry = previousBindings.find(item => item.libraryId === request.libraryId)
@@ -511,7 +570,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
         const alreadySingleSame = previousBindings.length === 1
           && firstPrev !== undefined
           && firstPrev.libraryId === request.libraryId
-          && firstPrev.displayName === row.displayName
+          && firstPrev.displayName === binding.displayName
         if (!alreadySingleSame) {
           if (previousBindings.length === 1 && previousBindings[0] !== undefined && previousBindings[0].libraryId !== request.libraryId) {
             session.append('ask-knowledge/unbound', { libraryId: previousBindings[0].libraryId })
@@ -543,13 +602,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
         }
       })
     })
-    try {
-      await touchLastUsed(home, request.libraryId)
-    } catch (error: unknown) {
-      /* v8 ignore start -- last-used is advisory; attach already committed */
-      if (!(error instanceof AskKnowledgeError) || error.code !== 'library-missing') throw error
-      /* v8 ignore stop */
-    }
+    await this.touchLastUsedAdvisory(request.libraryId)
     return lease
   }
 
