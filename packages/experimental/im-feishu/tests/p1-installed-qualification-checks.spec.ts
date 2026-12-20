@@ -190,7 +190,7 @@ function extractEmbeddedJsBlocks(filePath: string, sourceText: string): readonly
 }
 
 const baseTsConfig = ts.parseJsonConfigFileContent(
-  ts.readConfigFile(join(REPO_ROOT, 'tsconfig.base.json'), ts.sys.readFile).config,
+  ts.readConfigFile(join(REPO_ROOT, 'tsconfig.base.json'), filePath => ts.sys.readFile(filePath)).config,
   ts.sys,
   REPO_ROOT,
 )
@@ -341,13 +341,15 @@ function loadEmbeddedMockLlmPlugin(code: string, filename: string): MockPluginMo
   }
 }
 
-function extractEmbeddedFunctions<T extends Record<string, unknown>>(
+type EmbeddedRecordHelper = (input: Record<string, unknown>) => Record<string, unknown>
+
+function extractEmbeddedFunctions<const K extends string>(
   scriptSource: string,
-  functionNames: readonly string[],
+  functionNames: readonly K[],
   filename: string,
-): T {
+): Record<K, EmbeddedRecordHelper> {
   const sf = ts.createSourceFile(filename, scriptSource, ts.ScriptTarget.Latest, true)
-  const wanted = new Set(functionNames)
+  const wanted = new Set<string>(functionNames)
   const extracted: string[] = []
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined && wanted.has(stmt.name.text)) {
@@ -360,7 +362,7 @@ function extractEmbeddedFunctions<T extends Record<string, unknown>>(
   const factory = vm.runInThisContext(
     `(function() {\n${extracted.join('\n\n')}\nreturn { ${functionNames.join(', ')} };\n})`,
     { filename },
-  ) as () => T
+  ) as () => Record<K, EmbeddedRecordHelper>
   return factory()
 }
 
@@ -567,16 +569,12 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
     const hoffAppResult = checkEmbeddedJsSources([
       { filePath: P1_INSTALLED_SCRIPT_PATH, sourceText: withStaleHoffApp },
     ])
-    expect(hoffAppResult.diagnostics).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          scriptName: 'buildInstalledEndToEndScript',
-          category: 'semantic',
-          code: 2304,
-          message: expect.stringContaining('hoffApp'),
-        }),
-      ]),
-    )
+    expect(hoffAppResult.diagnostics.some(d => (
+      d.scriptName === 'buildInstalledEndToEndScript'
+      && d.category === 'semantic'
+      && d.code === 2304
+      && d.message.includes('hoffApp')
+    ))).toBe(true)
 
     // Negative control 2: stale / removed client method call inside embedded end-to-end verifier.
     const withStaleClientMethod = installedSource.replace(
@@ -587,16 +585,12 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
     const staleMethodResult = checkEmbeddedJsSources([
       { filePath: P1_INSTALLED_SCRIPT_PATH, sourceText: withStaleClientMethod },
     ])
-    expect(staleMethodResult.diagnostics).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          scriptName: 'buildInstalledEndToEndScript',
-          category: 'semantic',
-          code: 2339,
-          message: expect.stringContaining('removedHandoffFetchMethod'),
-        }),
-      ]),
-    )
+    expect(staleMethodResult.diagnostics.some(d => (
+      d.scriptName === 'buildInstalledEndToEndScript'
+      && d.category === 'semantic'
+      && d.code === 2339
+      && d.message.includes('removedHandoffFetchMethod')
+    ))).toBe(true)
 
     // Negative control 3: stale / removed package export in rollback qualification inline block.
     const withStaleExport = rollbackSource.replace(
@@ -607,15 +601,11 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
     const staleExportResult = checkEmbeddedJsSources([
       { filePath: P1_ROLLBACK_SCRIPT_PATH, sourceText: withStaleExport },
     ])
-    expect(staleExportResult.diagnostics).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          category: 'semantic',
-          code: 2305,
-          message: expect.stringContaining('NON_EXISTENT_V6_EXPORT'),
-        }),
-      ]),
-    )
+    expect(staleExportResult.diagnostics.some(d => (
+      d.category === 'semantic'
+      && d.code === 2305
+      && d.message.includes('NON_EXISTENT_V6_EXPORT')
+    ))).toBe(true)
 
     // Negative control 4: syntax error in an inline `-e` verifier block.
     const withSyntaxError = rollbackSource.replace(
@@ -691,7 +681,7 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
          }`,
         'stale-rb-mock-llm.mjs',
       )
-      expect(() => stalePlugin.apply(staleCtx)).toThrow(/non-empty name/)
+      expect(() => { stalePlugin.apply(staleCtx) }).toThrow(/non-empty name/)
     } finally {
       await staleCtx.fiber.dispose()
     }
@@ -702,10 +692,7 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
     expect(scriptSource).not.toMatch(/\bhoffApp\b/)
     expect(scriptSource).toContain('buildInstalledEndToEndReport(')
 
-    const { assertDeliveredHandoffObservation, buildInstalledEndToEndReport } = extractEmbeddedFunctions<{
-      readonly assertDeliveredHandoffObservation: (input: Record<string, unknown>) => Record<string, unknown>
-      readonly buildInstalledEndToEndReport: (input: Record<string, unknown>) => Record<string, unknown>
-    }>(
+    const { assertDeliveredHandoffObservation, buildInstalledEndToEndReport } = extractEmbeddedFunctions(
       scriptSource,
       ['assertDeliveredHandoffObservation', 'buildInstalledEndToEndReport'],
       'p1-e2e-embedded-helpers.js',
@@ -844,9 +831,7 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
 
   it('executes the actual embedded post-restart verifier separating unrevoked recovery from revoked emp-alpha refusal, rollback non-revival, and concealment', () => {
     const postRestartSource = buildInstalledPostRestartScript({ adminClientTimeoutMs: 15_000 })
-    const { buildInstalledPostRestartReport } = extractEmbeddedFunctions<{
-      readonly buildInstalledPostRestartReport: (input: Record<string, unknown>) => Record<string, unknown>
-    }>(
+    const { buildInstalledPostRestartReport } = extractEmbeddedFunctions(
       postRestartSource,
       ['buildInstalledPostRestartReport'],
       'p1-post-restart-embedded-helpers.js',
@@ -920,10 +905,7 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
 
   it('fails closed in the outer harness validators on bad e2e or post-restart observations', () => {
     const scriptSource = buildInstalledEndToEndScript({ adminClientTimeoutMs: 15_000 })
-    const { assertDeliveredHandoffObservation, buildInstalledEndToEndReport } = extractEmbeddedFunctions<{
-      readonly assertDeliveredHandoffObservation: (input: Record<string, unknown>) => Record<string, unknown>
-      readonly buildInstalledEndToEndReport: (input: Record<string, unknown>) => Record<string, unknown>
-    }>(
+    const { assertDeliveredHandoffObservation, buildInstalledEndToEndReport } = extractEmbeddedFunctions(
       scriptSource,
       ['assertDeliveredHandoffObservation', 'buildInstalledEndToEndReport'],
       'p1-e2e-outer-helpers.js',
@@ -975,9 +957,7 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
       removedSourceHandoffId: validReport.deliveredHandoffId,
     })).toThrow(/distinct/i)
 
-    const { buildInstalledPostRestartReport } = extractEmbeddedFunctions<{
-      readonly buildInstalledPostRestartReport: (input: Record<string, unknown>) => Record<string, unknown>
-    }>(
+    const { buildInstalledPostRestartReport } = extractEmbeddedFunctions(
       buildInstalledPostRestartScript({ adminClientTimeoutMs: 15_000 }),
       ['buildInstalledPostRestartReport'],
       'p1-post-restart-outer-helpers.js',

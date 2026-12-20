@@ -10,7 +10,6 @@ import { mkdir, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import type {
   CloudJoinedProjectsResult,
-  CloudProjectActivityItemView,
   CloudProjectAssetDownloadInput,
   CloudProjectAssetDownloadResult,
   CloudProjectAssetItemView,
@@ -243,7 +242,7 @@ export function createCloudProjectHubBridge(
         return {
           summary,
           plan: plan as CloudProjectPlanBoardView,
-          activity: activity as readonly CloudProjectActivityItemView[],
+          activity,
           assets: assets.map(mapAssetRecord),
           assignments,
           handoffs: handoffs.map(mapHandoffPackage),
