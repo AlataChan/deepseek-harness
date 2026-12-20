@@ -131,7 +131,7 @@ One doctrine and four consequences:
 | File | Role |
 |---|---|
 | [`src/index.ts`](src/index.ts) | Service Definition: the `credentialRef`/`credentialKey` brands, `ResolvedCredential`/`CredentialRecordInfo`, the abstract provider over both key spaces, contained fan-out |
-| [`src/task-gate.ts`](src/task-gate.ts) | AsyncLocalStorage task credential gate (`createCredentialTaskScope`, `LiveCredentialTaskScope`, `CredentialAccessDeniedError`, `assertActiveCredentialScopeAllows`) enforcing pre-resolution personal-credential allowlists and collaboration-transition cancellation across local, cloud, environment, and delegated execution |
+| [`src/task-gate.ts`](src/task-gate.ts) | AsyncLocalStorage task credential gate (`createCredentialTaskScope`, `LiveCredentialTaskScope`, `CredentialAccessDeniedError`, `assertActiveCredentialScopeAllows`, `runAsModelProviderAuth`, `isModelProviderAuthContext`) distinguishing host model provider authentication from personal connector taint, blocking unapproved `resolve`/`readRecord`/`modifyRecord`/env/dotenv access in `collaborative` and `cloud_project` modes, and propagating abort signals across collaboration transitions and delegated seats |
 | [`src/types.ts`](src/types.ts) | Client-safe type definitions: the `CredentialRef` and `CredentialKey` brands, the stored-record union, the `CredentialInfo` reference view, the `credentials/reference-updated` and `credentials/record-updated` declarations |
 
 ### Client-safe types

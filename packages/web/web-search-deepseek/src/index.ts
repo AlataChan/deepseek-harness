@@ -11,7 +11,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, runAsModelProviderAuth } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import type {} from '@deepseek-ai/dsh-session'
@@ -44,6 +44,7 @@ export const name = 'web-search-deepseek'
 export const inject = ['web']
 
 const DEFAULT_API_KEY_ENV = 'DEEPSEEK_API_KEY'
+const HOST_MODEL_API_KEY_REF = credentialRef(DEFAULT_API_KEY_ENV)
 
 /** Plugin config (all optional — `apply` fills env-var and constant defaults). */
 export interface Config {
@@ -114,7 +115,12 @@ function resolveOptions(
     },
     resolveApiKey: async () => {
       const credentials = ctx.get('credentials')
-      if (credentials !== undefined) return (await credentials.resolve(apiKeyEnv))?.value
+      if (credentials !== undefined) {
+        const hit = apiKeyEnv === HOST_MODEL_API_KEY_REF
+          ? await runAsModelProviderAuth(() => credentials.resolve(apiKeyEnv))
+          : await credentials.resolve(apiKeyEnv)
+        return hit?.value
+      }
       // Without the seam the environment is the whole credential plane.
       const ambient = launchEnvironmentOf(ctx).get(apiKeyEnv)
       return ambient !== undefined && ambient.value.length > 0 ? ambient.value : undefined

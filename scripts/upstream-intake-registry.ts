@@ -590,6 +590,10 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/sandbox/sandbox-local/src/profiles.ts', klass: 'A', reason: 'Emits ordered Seatbelt and Bubblewrap deny/read-only rules and Landlock/Windows fail-closed checks for deniedWritableRoots while leaving policies without exclusions byte-identical.' },
   { path: 'packages/sandbox/sandbox-policy/package.json', klass: 'A', reason: 'Adds optional workspace-registry peer dependency so temporary scoped grants resolve live registered workspaces and populate deniedWritableRoots.' },
   { path: 'packages/client/ui-workspace/src/client/index.ts', klass: 'A', reason: 'Never-merge policy: the product-analytics analytics call is stripped from workspace.' },
+  { path: 'packages/credentials/deepseek-account-platform/src/index.ts', klass: 'A', reason: 'Wraps provider-owned DeepSeek account grant, device-id, state, and 401 expiry credential calls inside runAsModelProviderAuth so active task-scope credential gates do not misclassify host model authentication as personal connector access.' },
+  { path: 'packages/llm/llm-deepseek-api-key/src/index.ts', klass: 'A', reason: 'Wraps host DeepSeek API-key resolution inside runAsModelProviderAuth so private and collaborative project sessions authenticate model requests without triggering personal-connector taint or blocking.' },
+  { path: 'packages/llm/llm-pi-ai/src/auth.ts', klass: 'A', reason: 'Wraps registered host model-provider credential resolution inside runAsModelProviderAuth while preserving active task-scope credential gating for tools and personal connectors.' },
+  { path: 'packages/web/web-search-deepseek/src/index.ts', klass: 'A', reason: 'Wraps default host DEEPSEEK_API_KEY resolution inside runAsModelProviderAuth while keeping custom non-default apiKeyEnv references subject to active task-scope credential gating.' },
 ]
 
 /**

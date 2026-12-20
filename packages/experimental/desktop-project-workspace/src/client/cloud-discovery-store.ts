@@ -220,6 +220,7 @@ export interface SharedCloudSessionStore {
  */
 export function createSharedCloudSessionStore(): SharedCloudSessionStore {
   let drafts: Readonly<Record<string, CloudProjectDraftState>> = {}
+  let allowedScopes: ReadonlySet<string> | null = null
   const retrySlotsRef: { current: Record<string, CloudRetrySlot> } = { current: {} }
   const listeners = new Set<() => void>()
   let disposed = false
@@ -242,13 +243,16 @@ export function createSharedCloudSessionStore(): SharedCloudSessionStore {
     },
     setDraftForScope(scopeKey, defaultProjectCode, updater) {
       if (disposed) return
-      const prevDraft = drafts[scopeKey] ?? createEmptyCloudProjectDraft(defaultProjectCode)
+      if (allowedScopes !== null && !allowedScopes.has(scopeKey)) return
+      const existing = Object.prototype.hasOwnProperty.call(drafts, scopeKey) ? drafts[scopeKey] : undefined
+      const prevDraft = existing ?? createEmptyCloudProjectDraft(defaultProjectCode)
       const nextDraft = updater(prevDraft)
-      if (nextDraft === prevDraft && Object.prototype.hasOwnProperty.call(drafts, scopeKey)) return
+      if (nextDraft === prevDraft) return
       emit({ ...drafts, [scopeKey]: nextDraft })
     },
-    prune(allowedScopes) {
+    prune(nextAllowedScopes) {
       if (disposed) return
+      allowedScopes = new Set(nextAllowedScopes)
       let changed = false
       const next: Record<string, CloudProjectDraftState> = {}
       for (const [key, value] of Object.entries(drafts)) {
@@ -270,6 +274,7 @@ export function createSharedCloudSessionStore(): SharedCloudSessionStore {
     dispose() {
       disposed = true
       drafts = {}
+      allowedScopes = null
       retrySlotsRef.current = {}
       listeners.clear()
     },

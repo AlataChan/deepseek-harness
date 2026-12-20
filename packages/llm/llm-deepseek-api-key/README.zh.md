@@ -42,7 +42,7 @@ kind: "package-reference"
 <a id="understand-the-implementation"></a>
 ## 理解实现
 
-注册和监听随插件生命周期释放。共享 Host 绑定提供附件访问、请求扩展、匿名标识和重试策略的原子更新；本包只注册自己的路由。
+注册和监听随插件生命周期释放。共享 Host 绑定提供附件访问、请求扩展、匿名标识和重试策略的原子更新；本包只注册自己的路由。每次请求的 `apiKeyEnv` 凭据解析均在 `runAsModelProviderAuth` 上下文中执行，使宿主配置的模型密钥在任务凭据检查中与个人连接器访问清晰区分。
 
 <a id="further-exploration"></a>
 ## 进一步探索

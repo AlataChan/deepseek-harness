@@ -99,6 +99,9 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Main panel and sidebar panellist identity for the Desktop Project Space. */
 export const PROJECT_WORKSPACE_PANEL_ID = 'project-workspace' as MainPanelId
 
+/** Window CustomEvent dispatched by Settings when cloud enrollment or release state changes. */
+export const CLOUD_ENROLLMENT_CHANGED_EVENT = 'dsh:cloud-enrollment-changed'
+
 /** Required browser services for the Project Space panel. */
 export const inject = ['slots', 'locale', 'connection', 'workspaces', 'uiWorkspace']
 
@@ -235,8 +238,8 @@ export function apply(ctx: ClientContext, options?: MountProjectWorkspaceOptions
       for (const project of discovery.projects) {
         if (desired.has(project.projectCode)) continue
         const order = BASE_CLOUD_PANEL_ORDER + index * CLOUD_PANEL_ORDER_STEP
-        const mainSignature = `${project.tenantId}\u0000${project.projectCode}`
-        const sidebarSignature = `${project.tenantId}\u0000${project.organizationName}\u0000${project.projectCode}\u0000${String(order)}`
+        const mainSignature = `${project.tenantId}\u0000${discovery.memberId ?? ''}\u0000${project.projectCode}`
+        const sidebarSignature = `${project.tenantId}\u0000${discovery.memberId ?? ''}\u0000${project.organizationName}\u0000${project.projectCode}\u0000${String(order)}`
         desired.set(project.projectCode, { project, order, mainSignature, sidebarSignature })
         index += 1
       }
@@ -312,9 +315,11 @@ export function apply(ctx: ClientContext, options?: MountProjectWorkspaceOptions
       disposeLayoutWatch = layout.panelInfo.subscribe(() => {
         const nextPanelId = layout.panelInfo.getSnapshot().activePanelId
         if (nextPanelId === prevPanelId) return
+        const previousPanelId = prevPanelId
         prevPanelId = nextPanelId
         if (
-          nextPanelId === null
+          previousPanelId === ('settings' as MainPanelId)
+          || nextPanelId === null
           || nextPanelId === PROJECT_WORKSPACE_PANEL_ID
           || parseCloudProjectPanelId(nextPanelId) !== null
         ) {
@@ -381,10 +386,15 @@ export function apply(ctx: ClientContext, options?: MountProjectWorkspaceOptions
           lastFocusRefreshAt = now
           void cloudDiscoveryStore.refresh({ silent: true })
         }
+        const refreshOnEnrollmentChange = (): void => {
+          void cloudDiscoveryStore.refresh({ silent: true })
+        }
         window.addEventListener('focus', refreshOnReturn)
+        window.addEventListener(CLOUD_ENROLLMENT_CHANGED_EVENT, refreshOnEnrollmentChange)
         document.addEventListener('visibilitychange', refreshOnReturn)
         removeFocusListeners = () => {
           window.removeEventListener('focus', refreshOnReturn)
+          window.removeEventListener(CLOUD_ENROLLMENT_CHANGED_EVENT, refreshOnEnrollmentChange)
           document.removeEventListener('visibilitychange', refreshOnReturn)
         }
       }

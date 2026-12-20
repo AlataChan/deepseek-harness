@@ -70,7 +70,7 @@ At provider initialization, a valid stored grant whose issuer differs from platf
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
-Account presence reads the credential store, and attempt state projects private state directly. Behavior tests verify asynchronous cancellation and commit ordering.
+Account presence reads the credential store, and attempt state projects private state directly. Model and file token reads, account state inspection, device identity reads, and 401 credential expiration execute inside `runAsModelProviderAuth` so host-configured DeepSeek account authentication does not trigger personal-connector taint or collaboration-mode denial. Behavior tests verify asynchronous cancellation and commit ordering.
 
 <a id="further-exploration"></a>
 ## Further Exploration

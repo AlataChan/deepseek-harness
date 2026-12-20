@@ -174,6 +174,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
   )
   const [cloudReloadNonce, setCloudReloadNonce] = useState(0)
   const [localCloudDraftsByScope, setLocalCloudDraftsByScope] = useState<Readonly<Record<string, CloudProjectDraftState>>>({})
+  const localAllowedCloudScopesRef = useRef<ReadonlySet<string> | null>(null)
   const localCloudRetrySlotsRef = useRef<Record<string, CloudRetrySlot>>({})
   const cloudDraftsByScope = sharedCloudSessionStore !== undefined
     ? externalCloudDrafts
@@ -226,10 +227,18 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     updater: (prev: CloudProjectDraftState) => CloudProjectDraftState,
   ) => {
     if (!workbenchMountedRef.current) return
-    setLocalCloudDraftsByScope(prev => ({
-      ...prev,
-      [scopeKey]: updater(prev[scopeKey] ?? createEmptyCloudProjectDraft(defaultProjectCode)),
-    }))
+    const allowedScopes = localAllowedCloudScopesRef.current
+    if (allowedScopes !== null && !allowedScopes.has(scopeKey)) return
+    setLocalCloudDraftsByScope((prev) => {
+      const existing = Object.prototype.hasOwnProperty.call(prev, scopeKey) ? prev[scopeKey] : undefined
+      const prevDraft = existing ?? createEmptyCloudProjectDraft(defaultProjectCode)
+      const nextDraft = updater(prevDraft)
+      if (nextDraft === prevDraft) return prev
+      return {
+        ...prev,
+        [scopeKey]: nextDraft,
+      }
+    })
   }, [])
   const setCloudDraftForScope = sharedCloudSessionStore?.setDraftForScope ?? setLocalCloudDraftForScope
 
@@ -244,11 +253,13 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
       sharedCloudSessionStore.prune(allowedScopes)
       return
     }
+    const nextAllowed = new Set(allowedScopes)
+    localAllowedCloudScopesRef.current = nextAllowed
     setLocalCloudDraftsByScope((prev) => {
       let changed = false
       const next: Record<string, CloudProjectDraftState> = {}
       for (const [key, value] of Object.entries(prev)) {
-        if (allowedScopes.has(key)) {
+        if (nextAllowed.has(key)) {
           next[key] = value
         } else {
           changed = true
@@ -258,7 +269,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     })
     const slots = localCloudRetrySlotsRef.current
     for (const [slotKey, entry] of Object.entries(slots)) {
-      if (!allowedScopes.has(entry.scopeKey)) {
+      if (!nextAllowed.has(entry.scopeKey)) {
         Reflect.deleteProperty(slots, slotKey)
       }
     }
@@ -389,8 +400,12 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     }
   }, [refreshCloudDiscovery])
 
-  const handleCloudAuthOrTenantDrift = useCallback((_code: string, message: string) => {
-    void refreshCloudDiscovery({ silent: false, fallbackError: message })
+  const handleCloudAuthOrTenantDrift = useCallback((code: string, message: string) => {
+    const viewingOrigin = workbenchMountedRef.current && selectedCloudProjectCodeRef.current === code
+    void refreshCloudDiscovery({
+      silent: !viewingOrigin,
+      ...(viewingOrigin ? { fallbackError: message } : {}),
+    })
   }, [refreshCloudDiscovery])
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(() => (

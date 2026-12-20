@@ -480,7 +480,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
 
       ctx.projectWorkspaces.recordDownloadedCloudAsset(contFilePath, {
         projectCode: 'proj-alpha',
-        relativePath: 'docs/brief.md',
+        relativePath: 'materials/brief.md',
         downloadedDigest: originalDigest,
         sourceAudienceScope: 'narrow',
       })
@@ -547,7 +547,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
       // Verify uploadCloudAsset forwards persisted locallyModifiedContinuation evidence to the bridge!
       await ctx.desktopProjectWorkspace.uploadCloudAsset({
         projectCode: 'proj-alpha',
-        relativePath: 'docs/brief.md',
+        relativePath: 'materials/brief.md',
         contentType: 'text/markdown',
         contentBase64: Buffer.from(modifiedBody, 'utf8').toString('base64'),
         expectedBaseDigest: originalDigest,

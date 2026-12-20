@@ -1472,7 +1472,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-project-workspace`
 
 - `inject`: `workspaceRegistry` · `sessions` · `sessionProjections` · `systemPrompt`
-- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:232`](../packages/experimental/desktop-project-workspace/src/index.ts)
+- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:240`](../packages/experimental/desktop-project-workspace/src/index.ts)
 
 ```ts config-catalog
 /** Validated configuration for {@link DesktopProjectWorkspaceProvider}. */
@@ -4884,7 +4884,7 @@ export interface Config {
 
 - `inject`: `web`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/web/web-search-deepseek/src/index.ts:49`](../packages/web/web-search-deepseek/src/index.ts)
+- `source`: [`packages/web/web-search-deepseek/src/index.ts:50`](../packages/web/web-search-deepseek/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config (all optional — `apply` fills env-var and constant defaults). */

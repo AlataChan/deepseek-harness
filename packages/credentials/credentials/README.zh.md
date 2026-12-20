@@ -131,7 +131,7 @@ apiKeyEnv: DEEPSEEK_API_KEY
 | 文件 | 职责 |
 |---|---|
 | [`src/index.ts`](src/index.ts) | Service Definition：`credentialRef`/`credentialKey` 品牌、`ResolvedCredential`/`CredentialRecordInfo`、覆盖两个键空间的抽象提供方、带失败隔离的扇出 |
-| [`src/task-gate.ts`](src/task-gate.ts) | 基于 `AsyncLocalStorage` 的任务凭据检查器（`createCredentialTaskScope`、`LiveCredentialTaskScope`、`CredentialAccessDeniedError`、`assertActiveCredentialScopeAllows`），在本地、云端、环境与委派执行中对个人凭据解析实施前置白名单控制与协作切换取消 |
+| [`src/task-gate.ts`](src/task-gate.ts) | 基于 `AsyncLocalStorage` 的任务凭据检查器（`createCredentialTaskScope`、`LiveCredentialTaskScope`、`CredentialAccessDeniedError`、`assertActiveCredentialScopeAllows`、`runAsModelProviderAuth`、`isModelProviderAuthContext`），区分宿主模型提供方鉴权与个人连接器污染，在 `collaborative` 与 `cloud_project` 模式下阻断未获准的 `resolve`/`readRecord`/`modifyRecord`/环境变量/dotenv 读取，并在协作切换时向在途调用与委派席位传播中止信号 |
 | [`src/types.ts`](src/types.ts) | 客户端安全类型定义：`CredentialRef` 与 `CredentialKey` 品牌、存储记录联合类型、`CredentialInfo` 引用视图、`credentials/reference-updated` 与 `credentials/record-updated` 事件声明 |
 
 ### 客户端安全类型

@@ -69,8 +69,8 @@ kind: "package-bundle"
 | `CloudGroupBindingConfirmResult` | 已确认的飞书群路由记录与已结算的挑战状态 |
 | `CloudAuthorizedTaskClient` | 已授权云端任务进度、附件解析状态、来源引用及可访问的不可变交付物列表 |
 | `CloudContinuationReferenceClient` | 经 SHA-256 校验的本地拉取元信息，将已导入的云端交付物版本关联回源任务与发布版本 |
-| `CloudProjectPublicationRecordClient` | 持久化私聊转群发布申请记录，包含载荷绑定摘要、指定审批人清单与送达对账状态 |
-| `ProjectPublicationBrokerContextClient` | 为非宿主机原生项目发布确认准备的已注册成员端点信任与 `dsh-dev.*` 令牌上下文 |
+| `CloudProjectPublicationRecordClient` | 统一项目审批收件箱的持久化记录，涵盖私聊转群发布、跨项目交接（`handoff:*`）与内容复审（`disclosure:*`），包含载荷绑定摘要、指定审批人清单与送达对账状态 |
+| `ProjectPublicationBrokerContextClient` | 为非宿主机原生确认准备的已注册成员端点信任与绑定挑战的一次性 Ed25519 `actionProof` 上下文（不向渲染层暴露原始持有者令牌或设备私钥） |
 | `CloudPhaseDReadinessClient` | 版本化 Phase D 业务连接器就绪快照，报告工具挂载状态、提供方无幂等声明、已登记资源、写入计数与实时停用记录 |
 | `CloudConnectorWriteClient` | 持久化单字段业务写入记录，含受控投影预览、不可变 `bindingDigest`、审批证明元数据、结算状态与对账审计 |
 | `CloudConnectorWriteBrokerContext` | 由 Host 为原生 `admin_broker_confirm_connector_write` 确认准备的固定 TLS 信任锚与一次性 Ed25519 动作证明（不含原始持有者令牌） |
@@ -90,7 +90,7 @@ kind: "package-bundle"
 
 - 这是单用户桌面连接，不是 Linux systemd 多租户部署。引导配对在本机直接采集精确平台 ID，不猜测显示名也不申请额外通讯录权限，同时保留手动配置用于受管或脚本部署。首版每个渠道支持一个授权私聊及用户组合；本机桌面设置无法检测同一 App ID 下的所有外部常驻监听。通用卡片注册器复用同一个飞书连接；可选的问题功能自行注册回调，不改变普通文字的会话路由。现有工具审批策略继续生效。真实飞书和钉钉应用权限、订阅及端到端私聊往返需通过获授权的线上测试应用验证，无密钥归一化器、传输夹具、RPC 及 WebKit 夹具测试不能证明真实平台往返结果。
 - 机构可要求使用高级设置中的硬件 SSH 认证。管理员操作依赖 macOS 原生隔离代理。普通成员设备可加入机构、提交申请并查看已授权结果。
-- 云端发布审核支持按文件勾选 `groupReadablePaths` 及按需开启 `enableProjectMaterialTools`。普通已注册成员设备无需静态成员房间配置即可查看已授权任务进度、通过 SHA-256 校验将交付物原子拉取到本地文件夹继续处理，并提交私聊转群发布申请。被指定的非宿主机项目审批人通过独立的 Tauri `admin_broker_confirm_project_publication` 原生确认通道仅凭成员设备令牌（`dsh-dev.*`）审批、拒绝或对账不确定投递，全程不创建也不接触宿主机管理员 SSH 会话。
+- 云端发布审核支持按文件勾选 `groupReadablePaths` 及按需开启 `enableProjectMaterialTools`。普通已注册成员设备无需静态成员房间配置即可查看已授权任务进度、通过 SHA-256 校验将交付物原子拉取到本地文件夹继续处理（挂载 `ctx.projectWorkspaces` 时同步记录本地续作披露元数据），在 `CloudProjectHubBridge.downloadAssetToLocal`、`CloudPublishStore.stageRelease`、`submitPublicationRequest` 与 `publishSharedEmployee` 间透传权威资产库 `sourceAudienceScope` 与披露审批信息，并提交私聊转群发布、跨项目交接与内容复审申请。被指定的非宿主机项目审批人在统一的 `CloudProjectPublicationInboxSection` 收件箱内通过独立的 Tauri `admin_broker_confirm_project_publication` 原生确认通道凭绑定挑战的一次性 Ed25519 `actionProof` 完成上述三类事项的审批、拒绝或对账（不向渲染层传递原始持有者令牌、不设立第二套审批队列、全程不打开宿主机管理员 SSH 会话），同时在未协商 `includeProjectDetails: true` 时保持旧版 v5 读取方隔离。
 - 在「设置 → IM 接入 → 业务连接器」中，管理员通过隔离的原生 `admin_broker_privileged_request` 确认通道登记或撤销机构批准的飞书多维表格测试资源，绑定、轮换或撤销委托用户或调用方作用域网关凭证（提交后立即清空输入且不回显原始密钥），并按受众实时停用单项连接器能力；审批收件箱在保持 v1–v4 服务端协议兼容的同时展示当前生效连接器授权及 v5 按受众拆分的新增、移除、屏蔽与恢复 `connectorCapabilityDiffs`。已注册成员预览受控投影字段并准备单字段纯文本标记更新，指定审批人通过专用 `admin_broker_confirm_connector_write` 通道凭一次性 Ed25519 动作证明（不传递原始持有者令牌，也不允许成员直接发布）完成审批、驳回或不确定写入对账。真实飞书多维表格平台访问与正式打包发行版验收仍为独立门禁。
 
 <a id="dev-note"></a>

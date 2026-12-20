@@ -70,7 +70,7 @@ inferenceOrigin 默认为 `https://api.deepseek.com`。私有部署 patch 可将
 <a id="understand-the-implementation"></a>
 ## 理解实现
 
-账号是否存在直接读取凭证存储，尝试状态直接投影私有状态。异步取消和提交由行为测试验证。
+账号是否存在直接读取凭证存储，尝试状态直接投影私有状态。模型与文件令牌读取、账号状态查询、设备身份读取及 401 凭证失效清理均在 `runAsModelProviderAuth` 上下文中执行，确保宿主配置的 DeepSeek 账号鉴权不会触发个人连接器污染或协作模式拦截。异步取消和提交由行为测试验证。
 
 <a id="further-exploration"></a>
 ## 深入探索

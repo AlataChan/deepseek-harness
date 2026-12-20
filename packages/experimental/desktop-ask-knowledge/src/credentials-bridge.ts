@@ -4,7 +4,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, runAsModelProviderAuth } from '@deepseek-ai/dsh-credentials'
 import { AskKnowledgeError } from '@deepseek-ai/dsh-host-ask-knowledge'
 
 const KEY_REF = credentialRef('DEEPSEEK_API_KEY')
@@ -22,7 +22,7 @@ export async function resolveProposeEnv(ctx: Context): Promise<Readonly<Record<s
   if (credentials === undefined) {
     throw new AskKnowledgeError('credentials-missing', MISSING_API_KEY_MESSAGE)
   }
-  const resolved = await credentials.resolve(KEY_REF)
+  const resolved = await runAsModelProviderAuth(() => credentials.resolve(KEY_REF))
   if (resolved === undefined || resolved.value.trim() === '') {
     throw new AskKnowledgeError('credentials-missing', MISSING_API_KEY_MESSAGE)
   }

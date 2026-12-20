@@ -34,9 +34,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ProjectWorkspaceOverview } from '../src/remote-types.ts'
 import {
   apply as applyProjectWorkspaceClient,
+  buildCloudProjectScopeKey,
+  CLOUD_ENROLLMENT_CHANGED_EVENT,
   cloudProjectPanelId,
+  createSharedCloudSessionStore,
   en,
   PROJECT_WORKSPACE_PANEL_ID,
+  ProjectWorkbenchRpcError,
   zh,
   type CloudProjectWorkbenchOps,
   type ProjectWorkbenchOps,
@@ -740,5 +744,271 @@ describe('Desktop Sidebar Direct Cloud Project Discovery & UI Polish (F11 + F9)'
       expect(shell.runtime.slots.entries('shell.overlay')).toHaveLength(0)
       expect(screen.queryByText(en['composer.sentSuccess'])).toBeNull()
     }, { timeout: 6000 })
+  })
+
+  it('refreshes discovery and prunes drafts on post-switch partial or full revocation without disrupting a valid sibling or resurrecting pruned scopes', async () => {
+    const summaryAlpha = makeCloudSummary('proj-alpha')
+    const summaryBeta = makeCloudSummary('proj-beta')
+    let joined: CloudJoinedProjectsResult = {
+      enrolled: true,
+      organizationName: 'Green Earth Org',
+      memberId: 'mem-alice',
+      projects: [summaryAlpha, summaryBeta],
+    }
+    let listCalls = 0
+    const pendingMutateAlpha = deferred<{
+      readonly plan: CloudProjectOverview['plan'] & { readonly updatedAt: string }
+      readonly idempotentReplay: boolean
+    }>()
+    const pendingMutateBeta = deferred<{
+      readonly plan: CloudProjectOverview['plan'] & { readonly updatedAt: string }
+      readonly idempotentReplay: boolean
+    }>()
+
+    const mutatePlanSpy = vi.fn(async (input: { readonly projectCode: string }) => {
+      if (input.projectCode === 'proj-alpha') return pendingMutateAlpha.promise
+      if (input.projectCode === 'proj-beta') return pendingMutateBeta.promise
+      throw new Error(`unexpected mutatePlan for ${input.projectCode}`)
+    })
+    const cloudOps: CloudProjectWorkbenchOps = {
+      listJoinedProjects: vi.fn(async () => {
+        listCalls += 1
+        return joined
+      }),
+      getOverview: vi.fn(async (code: string) => {
+        const match = joined.projects.find(p => p.projectCode === code)
+        if (!match) {
+          throw new ProjectWorkbenchRpcError('Project not authorized', 'desktopProjectWorkspace/failed', 'PROJECT_NOT_AUTHORIZED')
+        }
+        return makeCloudOverview(match)
+      }),
+      mutatePlan: mutatePlanSpy,
+      uploadAsset: vi.fn(async () => { throw new Error('unused') }),
+      downloadAssetToLocal: vi.fn(async () => { throw new Error('unused') }),
+      removeAsset: vi.fn(async () => { throw new Error('unused') }),
+      retrieveKb: vi.fn(async () => ({ items: [], totalHits: 0, totalDenied: 0, truncated: false })),
+      readKb: vi.fn(async () => ({ relativePath: '', content: '', truncated: false, totalChars: 0 })),
+      submitAssignment: vi.fn(async () => { throw new Error('unused') }),
+      cancelAssignment: vi.fn(async () => { throw new Error('unused') }),
+      previewHandoff: vi.fn(async () => { throw new Error('unused') }),
+      submitHandoff: vi.fn(async () => { throw new Error('unused') }),
+      cancelHandoff: vi.fn(async () => { throw new Error('unused') }),
+      requestDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
+      cancelDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
+    }
+
+    await mountDesktopShell({ locale: 'en', cloudOps, discoveryFocusCooldownMs: 60_000 })
+
+    const sidebar = screen.getByTestId('desktop-sidebar')
+    await waitFor(() => {
+      expect(within(sidebar).getByText('Green Earth Org / proj-alpha')).toBeTruthy()
+      expect(within(sidebar).getByText('Green Earth Org / proj-beta')).toBeTruthy()
+    })
+
+    // 1. Open proj-alpha, type a confidential draft, and start an in-flight Plan mutation.
+    fireEvent.click(within(sidebar).getByText('Green Earth Org / proj-alpha'))
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText(en['plan.newCardTitle'])).toBeTruthy()
+    })
+    fireEvent.change(screen.getByPlaceholderText(en['cloud.composerPlaceholder']), {
+      target: { value: 'CONFIDENTIAL_ALPHA_DRAFT' },
+    })
+    fireEvent.change(screen.getByPlaceholderText(en['plan.newCardTitle']), {
+      target: { value: 'Alpha In-Flight Card' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: en['plan.addCard'] }))
+    expect(mutatePlanSpy).toHaveBeenCalledTimes(1)
+
+    // 2. Switch via sidebar to proj-beta (unmounting proj-alpha's workbench) and enter a proj-beta draft.
+    fireEvent.click(within(sidebar).getByText('Green Earth Org / proj-beta'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-plan-card-item-proj-beta')).toBeTruthy()
+    })
+    fireEvent.change(screen.getByPlaceholderText(en['cloud.composerPlaceholder']), {
+      target: { value: 'LEGITIMATE_BETA_DRAFT' },
+    })
+
+    // 3. Partial revocation: server revokes ONLY proj-alpha while proj-beta remains authorized.
+    const callsBeforePartial = listCalls
+    joined = {
+      enrolled: true,
+      organizationName: 'Green Earth Org',
+      memberId: 'mem-alice',
+      projects: [summaryBeta],
+    }
+    await act(async () => {
+      pendingMutateAlpha.reject(
+        new ProjectWorkbenchRpcError('Project membership revoked', 'desktopProjectWorkspace/failed', 'PROJECT_NOT_AUTHORIZED'),
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(listCalls).toBeGreaterThan(callsBeforePartial)
+      expect(within(sidebar).queryByText('Green Earth Org / proj-alpha')).toBeNull()
+      expect(within(sidebar).getByText('Green Earth Org / proj-beta')).toBeTruthy()
+    })
+    // Active proj-beta stays mounted with its draft intact and no unrelated error banner.
+    expect(screen.getByTestId('cloud-plan-card-item-proj-beta')).toBeTruthy()
+    expect(
+      screen.getByPlaceholderText<HTMLTextAreaElement>(en['cloud.composerPlaceholder']).value,
+    ).toBe('LEGITIMATE_BETA_DRAFT')
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // 4. Full device revocation: start an in-flight write on proj-beta, return to Home (unmounting proj-beta),
+    //    then reject with DEVICE_REVOKED -> discovery refreshes and sidebar clears completely.
+    fireEvent.change(screen.getByPlaceholderText(en['plan.newCardTitle']), {
+      target: { value: 'Beta In-Flight Card' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: en['plan.addCard'] }))
+    expect(mutatePlanSpy).toHaveBeenCalledTimes(2)
+
+    const callsBeforeFull = listCalls
+    joined = { enrolled: false, organizationName: null, memberId: null, projects: [] }
+    await act(async () => {
+      pendingMutateBeta.reject(
+        new ProjectWorkbenchRpcError('Device credential revoked', 'desktopProjectWorkspace/failed', 'DEVICE_REVOKED'),
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(listCalls).toBeGreaterThan(callsBeforeFull)
+      expect(within(sidebar).queryByText('Green Earth Org / proj-beta')).toBeNull()
+      expect(screen.getByTestId('home-conversation')).toBeTruthy()
+    })
+
+    // 5. Direct SharedCloudSessionStore regression: pruned scopes cannot be resurrected by
+    //    either no-op updaters (clearVisitServerState) or late mutating callbacks.
+    const sharedStore = createSharedCloudSessionStore()
+    const alphaScope = buildCloudProjectScopeKey('tenant-green', 'mem-alice', 'proj-alpha')
+    const betaScope = buildCloudProjectScopeKey('tenant-green', 'mem-alice', 'proj-beta')
+    sharedStore.setDraftForScope(alphaScope, 'proj-alpha', prev => ({
+      ...prev,
+      composerDraft: 'SECRET_BEFORE_REVOKE',
+    }))
+    sharedStore.setDraftForScope(betaScope, 'proj-beta', prev => ({
+      ...prev,
+      composerDraft: 'KEEP_BETA',
+    }))
+    sharedStore.prune(new Set([betaScope]))
+    expect(Object.keys(sharedStore.observable.getSnapshot())).toEqual([betaScope])
+
+    // Late no-op and mutating writes on pruned alphaScope are dropped.
+    sharedStore.setDraftForScope(alphaScope, 'proj-alpha', prev => (
+      prev.handoffApprovalId.length === 0 ? prev : { ...prev, handoffApprovalId: '' }
+    ))
+    sharedStore.setDraftForScope(alphaScope, 'proj-alpha', prev => ({
+      ...prev,
+      composerDraft: 'LATE_RESURRECTION_ATTEMPT',
+    }))
+    expect(Object.keys(sharedStore.observable.getSnapshot())).toEqual([betaScope])
+
+    // Full disconnect prune blocks all further late writes until re-allowed.
+    sharedStore.prune(new Set())
+    expect(Object.keys(sharedStore.observable.getSnapshot())).toEqual([])
+    sharedStore.setDraftForScope(betaScope, 'proj-beta', prev => ({
+      ...prev,
+      composerDraft: 'AFTER_DISCONNECT',
+    }))
+    expect(Object.keys(sharedStore.observable.getSnapshot())).toEqual([])
+    sharedStore.dispose()
+  })
+
+  it('refreshes sidebar immediately on Settings enrollment/disconnect events and isolates member switches with repeated projectCode', async () => {
+    const summaryAlpha = makeCloudSummary('proj-alpha', { tenantId: 'tenant-green', organizationName: 'Green Earth Org' })
+    let joined: CloudJoinedProjectsResult = {
+      enrolled: false,
+      organizationName: null,
+      memberId: null,
+      projects: [],
+    }
+    const listJoinedProjectsSpy = vi.fn(async () => joined)
+    const cloudOps: CloudProjectWorkbenchOps = {
+      listJoinedProjects: listJoinedProjectsSpy,
+      getOverview: vi.fn(async (code: string) => {
+        const match = joined.projects.find(p => p.projectCode === code)
+        if (!match) throw new Error('unauthorized')
+        return makeCloudOverview(match)
+      }),
+      mutatePlan: vi.fn(async () => { throw new Error('unused') }),
+      uploadAsset: vi.fn(async () => { throw new Error('unused') }),
+      downloadAssetToLocal: vi.fn(async () => { throw new Error('unused') }),
+      removeAsset: vi.fn(async () => { throw new Error('unused') }),
+      retrieveKb: vi.fn(async () => ({ items: [], totalHits: 0, totalDenied: 0, truncated: false })),
+      readKb: vi.fn(async () => ({ relativePath: '', content: '', truncated: false, totalChars: 0 })),
+      submitAssignment: vi.fn(async () => { throw new Error('unused') }),
+      cancelAssignment: vi.fn(async () => { throw new Error('unused') }),
+      previewHandoff: vi.fn(async () => { throw new Error('unused') }),
+      submitHandoff: vi.fn(async () => { throw new Error('unused') }),
+      cancelHandoff: vi.fn(async () => { throw new Error('unused') }),
+      requestDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
+      cancelDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
+    }
+
+    await mountDesktopShell({ locale: 'en', cloudOps, discoveryFocusCooldownMs: 60_000 })
+    const sidebar = screen.getByTestId('desktop-sidebar')
+    await waitFor(() => {
+      expect(listJoinedProjectsSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(within(sidebar).queryByText('Green Earth Org / proj-alpha')).toBeNull()
+
+    // 1. Settings completes enrollment as mem-alice and dispatches CLOUD_ENROLLMENT_CHANGED_EVENT
+    //    (without changing panel or window focus) -> sidebar immediately shows proj-alpha!
+    joined = {
+      enrolled: true,
+      organizationName: 'Green Earth Org',
+      memberId: 'mem-alice',
+      projects: [summaryAlpha],
+    }
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CLOUD_ENROLLMENT_CHANGED_EVENT))
+    })
+    await waitFor(() => {
+      expect(within(sidebar).getByText('Green Earth Org / proj-alpha')).toBeTruthy()
+    })
+
+    // Open proj-alpha as mem-alice and type a draft.
+    fireEvent.click(within(sidebar).getByText('Green Earth Org / proj-alpha'))
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText(en['cloud.composerPlaceholder'])).toBeTruthy()
+    })
+    fireEvent.change(screen.getByPlaceholderText(en['cloud.composerPlaceholder']), {
+      target: { value: 'ALICE_ONLY_DRAFT' },
+    })
+
+    // 2. Settings switches enrollment to mem-bob on the SAME tenantId & projectCode!
+    joined = {
+      enrolled: true,
+      organizationName: 'Green Earth Org',
+      memberId: 'mem-bob',
+      projects: [summaryAlpha],
+    }
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CLOUD_ENROLLMENT_CHANGED_EVENT))
+    })
+    // Active mem-alice panel exits cleanly to Home, and re-entering proj-alpha as mem-bob has an empty draft!
+    await waitFor(() => {
+      expect(screen.getByTestId('home-conversation')).toBeTruthy()
+      expect(within(sidebar).getByText('Green Earth Org / proj-alpha')).toBeTruthy()
+    })
+    fireEvent.click(within(sidebar).getByText('Green Earth Org / proj-alpha'))
+    await waitFor(() => {
+      expect(
+        screen.getByPlaceholderText<HTMLTextAreaElement>(en['cloud.composerPlaceholder']).value,
+      ).toBe('')
+    })
+
+    // 3. Settings disconnects -> sidebar clears immediately!
+    joined = { enrolled: false, organizationName: null, memberId: null, projects: [] }
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CLOUD_ENROLLMENT_CHANGED_EVENT))
+    })
+    await waitFor(() => {
+      expect(within(sidebar).queryByText('Green Earth Org / proj-alpha')).toBeNull()
+      expect(screen.getByTestId('home-conversation')).toBeTruthy()
+    })
   })
 })

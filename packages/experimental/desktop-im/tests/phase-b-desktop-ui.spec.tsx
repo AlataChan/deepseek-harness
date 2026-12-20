@@ -10,12 +10,16 @@
  */
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Context } from '@deepseek-ai/cordis'
+import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
+import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { apply as applyDesktopImClient } from '../src/client/index.ts'
 import { CloudReleaseReviewForm, type CloudReleaseReviewActions } from '../src/client/CloudReleaseReviewForm.tsx'
 import { CloudTasksArtifactsSection, type CloudTasksArtifactsActions } from '../src/client/CloudTasksArtifactsSection.tsx'
 import { CloudProjectPublicationInboxSection, type CloudProjectPublicationInboxActions } from '../src/client/CloudProjectPublicationInboxSection.tsx'
-import { DesktopImActionError } from '../src/client/ImSettings.tsx'
+import { DesktopImActionError, type ImSettingsActions } from '../src/client/ImSettings.tsx'
 import { en, zh, type ImLocaleKey } from '../src/client/locales.ts'
 import type {
   CloudAuthorizedTaskClient,
@@ -1288,5 +1292,82 @@ describe('Phase B Desktop Client UI components', () => {
     expect(disclosureCall?.confirmation?.audienceScope).toBe('organization_wide')
     expect(disclosureCall?.confirmation?.destinationChatId).toBe('audience:organization_wide')
     expect(dispatchPublication).not.toHaveBeenCalled()
+  })
+
+  it('dispatches dsh:cloud-enrollment-changed when Settings completes enrollment, device revocation, or disconnect', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SlotRegistry)
+    const slots = ctx.get('slots') as SlotRegistry
+    const locale = new LocaleRuntime(ctx)
+    locale.setLocale('en')
+    ctx.provide('locale', locale)
+    const rpcCall = vi.fn(async (_route: string, method: string) => {
+      if (method === 'desktopIm/enrollResidentAdmin') {
+        return {
+          ok: true as const,
+          value: {
+            configured: true,
+            enrolled: true,
+            endpointUrl: 'https://127.0.0.1:8444',
+            tenantId: 'tenant-b',
+            tokenId: 'tok-1',
+            negotiatedProtocolVersion: 1,
+            capabilities: CAPABILITIES,
+            localFeishuAppId: null,
+            localFeishuEnabled: false,
+            localFeishuPairingActive: false,
+            transferredApps: {},
+          },
+        }
+      }
+      return { ok: true as const, value: MEMBER_ORG_STATUS }
+    })
+    ctx.provide('connection', { isLoopback: true, rpc: { call: rpcCall } } as never)
+    ctx.provide('uiWorkspace', { startSession: vi.fn(), openSession: vi.fn(), pickDirectory: vi.fn(async () => null) } as never)
+
+    slots.register({
+      name: 'root',
+      children: {
+        'settings.section': { kind: 'list', scope: 'root' },
+        'shell.overlay': { kind: 'list', scope: 'root' },
+      },
+    } as never, () => null)
+    await ctx.plugin({ inject: ['slots', 'locale', 'connection', 'uiWorkspace'], apply: applyDesktopImClient })
+    const entry = slots.entries('settings.section')[0]
+    if (entry?.inject === undefined) throw new Error('expected settings.section registration with inject')
+    const injected = entry.inject() as { readonly actions: ImSettingsActions }
+
+    let events = 0
+    const onChanged = () => { events += 1 }
+    window.addEventListener('dsh:cloud-enrollment-changed', onChanged)
+    try {
+      await injected.actions.cloud.enroll({
+        endpointUrl: 'https://127.0.0.1:8444',
+        bootstrapToken: 'tok-1',
+        caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+        serverCertSha256: 'a'.repeat(64),
+        deviceName: 'Mac',
+      })
+      await injected.actions.cloud.org.completeInvite('enr-1')
+      await injected.actions.cloud.org.saveFirstAdminDevice({
+        endpointUrl: 'https://127.0.0.1:8444',
+        caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+        serverCertSha256: 'a'.repeat(64),
+        tenantId: 'tenant-b',
+        organizationName: 'Octopus Phase B NGO',
+        memberId: 'bob-manager',
+        role: 'admin',
+        deviceId: 'dev-1',
+        deviceToken: 'dsh-dev.tok',
+        deviceSigningPublicKeyPem: '-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----',
+        deviceSigningPrivateKeyPem: '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----',
+      })
+      await injected.actions.cloud.org.revokeOwnDevice('done')
+      await injected.actions.cloud.org.disconnectOrg()
+      expect(events).toBe(5)
+    } finally {
+      window.removeEventListener('dsh:cloud-enrollment-changed', onChanged)
+      await ctx.fiber.dispose()
+    }
   })
 })

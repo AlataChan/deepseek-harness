@@ -508,6 +508,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   let runtime: TenantRuntimeService | undefined
   let scheduledController: ScheduledDispatchController | undefined
   let cloudScheduleService: CloudScheduleService | undefined
+  let projectWorkspace: CloudProjectWorkspaceService | undefined
   let provider: TenantAgentSessionProvider | undefined
   let approvals: TenantApprovalBroker | undefined
   let questions: TenantQuestionBroker | undefined
@@ -520,6 +521,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       const drains: Promise<unknown>[] = []
       scheduledController?.detachOutboundSink()
       if (cloudScheduleService) drains.push(cloudScheduleService.close())
+      if (projectWorkspace) drains.push(projectWorkspace.close())
       if (approvals) drains.push(approvals.close())
       if (questions) drains.push(questions.close())
       if (roomTlsServer) drains.push(roomTlsServer.close())
@@ -1875,6 +1877,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         ...(resolvedKbWorkerConfig !== undefined ? { kbWorker: resolvedKbWorkerConfig } : {}),
       })
       projectWorkspaceRef.current = projectWorkspaceService
+      projectWorkspace = projectWorkspaceService
       ctx.effect(
         () => boundDeploymentStore.registerRevocationListener((event) => {
           projectWorkspaceService.abortActiveAssignmentsMatching(event)

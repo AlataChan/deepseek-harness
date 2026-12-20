@@ -176,7 +176,7 @@ export class PlatformAccount extends DeepSeekAccount {
   }
 
   override async getState(): Promise<AccountView> {
-    const record = await this.ctx.credentials.readRecord(KEY)
+    const record = await runAsModelProviderAuth(() => this.ctx.credentials.readRecord(KEY))
     if (record !== undefined && (record.kind !== 'grant' || !grant.safeParse(record.payload).success)) {
       throw new PlatformAuthError('storage')
     }
@@ -329,11 +329,11 @@ export class PlatformAccount extends DeepSeekAccount {
   private async expireCredential(token: string, lifetime: AbortController): Promise<void> {
     this.removing ??= (async () => {
       if (this.attempt !== undefined) await this.cancelSignIn(this.attempt.view.id)
-      const record = await this.ctx.credentials.readRecord(KEY)
+      const record = await runAsModelProviderAuth(() => this.ctx.credentials.readRecord(KEY))
       if (this.closed || this.detailsLifetime !== lifetime || record?.kind !== 'grant') return this.getState()
       const current = grant.parse(record.payload)
       if (current.token !== token || current.issuer !== this.origin) return this.getState()
-      await this.ctx.credentials.deleteRecord(KEY)
+      await runAsModelProviderAuth(() => this.ctx.credentials.deleteRecord(KEY))
       this.ctx.emit('deepseek-account/session-expired')
       this.attempt = undefined
       this.ctx.emit('deepseek-account/signed-out')
@@ -345,7 +345,7 @@ export class PlatformAccount extends DeepSeekAccount {
 
   override async getDeviceIdentity(): Promise<{ deviceId?: string; userId?: AccountUserId; osVersion: string }> {
     const [record, session] = await Promise.all([
-      this.ctx.credentials.readRecord(DEVICE),
+      runAsModelProviderAuth(() => this.ctx.credentials.readRecord(DEVICE)),
       this.getPlatformSession(),
     ])
     const parsed = record?.kind === 'grant' ? device.safeParse(record.payload) : undefined

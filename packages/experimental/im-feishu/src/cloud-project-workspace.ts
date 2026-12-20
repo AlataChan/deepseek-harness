@@ -628,6 +628,7 @@ export class CloudProjectWorkspaceService {
     { readonly controller: AbortController; readonly assignment: CloudProjectAssignmentRecord }
   >()
   private readonly inFlightExecutions = new Map<string, Promise<CloudProjectAssignmentRecord>>()
+  private closing = false
   private readonly now: () => Date
   private mutex: Promise<void> = Promise.resolve()
 
@@ -756,7 +757,7 @@ export class CloudProjectWorkspaceService {
    */
   private assertAuthorizedHandoffDestination(destinationProjectCode: string): readonly string[] {
     const safeDst = assertValidProjectCode(destinationProjectCode)
-    const inventory = this.deploymentStore.getInventory()
+    const inventory = this.deploymentStore.capabilities()
     if (!inventory.authorizedProjects.includes(safeDst)) {
       throw new CloudProjectWorkspaceError(
         'DESTINATION_NOT_BOUND',
@@ -3576,7 +3577,6 @@ export class CloudProjectWorkspaceService {
       readonly itemId: string
       readonly title: string
       readonly description: string
-      readonly visibility: 'shared' | 'private'
     } | null
     readonly targetKind: 'employee' | 'standing_team'
     readonly targetId: string
@@ -3765,7 +3765,6 @@ export class CloudProjectWorkspaceService {
           itemId: linkedPlanItem.itemId,
           title: linkedPlanItem.title,
           description: linkedPlanItem.description,
-          visibility: linkedPlanItem.visibility,
         }
         : null
       const payloadDigest = this.computeAssignmentPayloadDigest({
@@ -4143,6 +4142,45 @@ export class CloudProjectWorkspaceService {
   }
 
   /**
+   * Abort active detached assignment executions and wait up to `timeoutMs` for
+   * in-flight tasks and queued mutations to settle before backing storage closes.
+   *
+   * @param timeoutMs - Maximum milliseconds to wait for detached executions to settle.
+   * @returns Resolves once in-flight executions settle or the bounded wait expires.
+   */
+  async close(timeoutMs = 500): Promise<void> {
+    this.closing = true
+    const reason = new CloudProjectWorkspaceError('SERVICE_CLOSING', 503, 'Project workspace service is shutting down')
+    for (const [, entry] of [...this.runningAssignmentControllers.entries()]) {
+      try {
+        entry.controller.abort(reason)
+      } catch (_abortError: unknown) {
+        // AbortController listeners must not prevent shutting down remaining tasks.
+      }
+      if (this.assignmentCanceller !== undefined) {
+        try {
+          this.assignmentCanceller(entry.assignment)
+        } catch (_cancelError: unknown) {
+          // Best-effort cancellation during service teardown.
+        }
+      }
+    }
+    const pending: Promise<unknown>[] = [...this.inFlightExecutions.values(), this.mutex]
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, timeoutMs))
+          timer.unref()
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  /**
    * Atomically persist an admitted assignment as `running`, register a single deduplicated
    * detached execution promise in `inFlightExecutions` before releasing `this.mutate`, and
    * return immediately so HTTP callers receive a timely durable receipt.
@@ -4151,6 +4189,9 @@ export class CloudProjectWorkspaceService {
     admitted: CloudProjectAssignmentRecord,
     device: AuthenticatedOrgDevice,
   ): Promise<{ readonly promise: Promise<CloudProjectAssignmentRecord>; readonly assignment: CloudProjectAssignmentRecord }> {
+    if (this.closing) {
+      return { promise: Promise.resolve(admitted), assignment: admitted }
+    }
     const existing = this.inFlightExecutions.get(admitted.key)
     if (existing !== undefined) {
       return { promise: existing, assignment: this.assignments.get(admitted.key) ?? admitted }
@@ -4187,6 +4228,7 @@ export class CloudProjectWorkspaceService {
           projectDraftsDir: dirs.draftsDir,
         }))
         return await this.mutate(async () => {
+          if (this.closing) return this.assignments.get(admitted.key) ?? admitted
           const cur = this.assignments.get(admitted.key)
           if (!cur || cur.status === 'cancelled' || cur.status === 'suppressed') return cur ?? admitted
           const caller: CloudAuthorizationCaller = {
@@ -4242,6 +4284,7 @@ export class CloudProjectWorkspaceService {
         })
       } catch (error) {
         return await this.mutate(async () => {
+          if (this.closing) return this.assignments.get(admitted.key) ?? admitted
           const cur = this.assignments.get(admitted.key)
           if (!cur || cur.status === 'cancelled' || cur.status === 'suppressed') return cur ?? admitted
           const nowIso = this.nowIso()

@@ -6,7 +6,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import {
+  CredentialAccessDeniedError,
+  createCredentialTaskScope,
+  credentialRef,
+  isModelProviderAuthContext,
+} from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider } from '@deepseek-ai/dsh-credentials-local'
 import { AskKnowledgeError } from '@deepseek-ai/dsh-host-ask-knowledge'
 import { MISSING_API_KEY_MESSAGE, resolveProposeEnv } from '../src/credentials-bridge.ts'
@@ -87,5 +92,33 @@ describe('ask-knowledge credentials sidecar', () => {
       message: MISSING_API_KEY_MESSAGE,
     })
     expect(MISSING_API_KEY_MESSAGE).toBe('还没有 API Key')
+  })
+
+  it('resolves host DEEPSEEK_API_KEY without taint in local_single_user or denial in collaborative scopes while keeping personal credentials blocked', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ask-knowledge-task-scope-'))
+    const ctx = await bootCredentials(dir)
+    await ctx.credentials.set(KEY, FIRST)
+    await ctx.credentials.set(credentialRef('PERSONAL_CRM_SECRET'), 'sk-personal-crm-only')
+
+    const personalAccesses: string[] = []
+    ctx.credentials.registerAccessGate((_operation, target, activeTaskId) => {
+      if (activeTaskId !== null && !isModelProviderAuthContext()) {
+        personalAccesses.push(target)
+      }
+    })
+
+    const localScope = createCredentialTaskScope({ taskId: 'task-kb-local', mode: 'local_single_user' })
+    const localEnv = await localScope.run(() => resolveProposeEnv(ctx))
+    expect(localEnv).toEqual({ DEEPSEEK_API_KEY: FIRST })
+    expect(personalAccesses).toEqual([])
+
+    const collabScope = createCredentialTaskScope({ taskId: 'task-kb-collab', mode: 'collaborative' })
+    const collabEnv = await collabScope.run(() => resolveProposeEnv(ctx))
+    expect(collabEnv).toEqual({ DEEPSEEK_API_KEY: FIRST })
+    expect(personalAccesses).toEqual([])
+
+    await expect(
+      collabScope.run(() => ctx.credentials.resolve(credentialRef('PERSONAL_CRM_SECRET'))),
+    ).rejects.toBeInstanceOf(CredentialAccessDeniedError)
   })
 })

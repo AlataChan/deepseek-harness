@@ -2046,7 +2046,9 @@ export class CloudPublishStore {
     readonly files: ReadonlyMap<string, Buffer>
     readonly renewedReviewApprovalId?: string | undefined
     readonly explicitReleaseApprovalId?: string | undefined
-    readonly fileDisclosures?: Readonly<Record<string, Partial<DisclosureMetadata>>> | undefined
+    readonly fileDisclosures?: Readonly<Record<string, {
+      readonly [K in keyof DisclosureMetadata]?: DisclosureMetadata[K] | undefined
+    }>> | undefined
   }): Promise<{
     readonly manifestDisclosure: Partial<DisclosureMetadata> | undefined
     readonly fileDisclosures: ReadonlyMap<string, Partial<DisclosureMetadata>>

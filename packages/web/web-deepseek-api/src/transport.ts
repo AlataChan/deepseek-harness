@@ -9,11 +9,12 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
-import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, runAsModelProviderAuth, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { WebError } from '@deepseek-ai/dsh-web'
 
 const USER_AGENT = 'deepseek-harness/0.0.1'
+const HOST_MODEL_API_KEY_REF = credentialRef('DEEPSEEK_API_KEY')
 
 /** Authentication and endpoint values resolved once for an operation. */
 export interface DeepSeekWebAuth {
@@ -77,7 +78,12 @@ export function deepSeekWebAuth(ctx: Context, config: { apiKey: string | undefin
     ...literalApiKey === undefined ? {} : { apiKey: literalApiKey },
     resolveApiKey: async () => {
       const credentials = ctx.get('credentials')
-      if (credentials !== undefined) return (await credentials.resolve(apiKeyEnv))?.value
+      if (credentials !== undefined) {
+        if (apiKeyEnv === HOST_MODEL_API_KEY_REF) {
+          return await runAsModelProviderAuth(async () => (await credentials.resolve(apiKeyEnv))?.value)
+        }
+        return (await credentials.resolve(apiKeyEnv))?.value
+      }
       // Without the seam the environment is the whole credential plane.
       const ambient = launchEnvironmentOf(ctx).get(apiKeyEnv)
       return ambient !== undefined && ambient.value.length > 0 ? ambient.value : undefined

@@ -86,6 +86,18 @@ class CloudRpcActionError extends Error {
   }
 }
 
+const CLOUD_ENROLLMENT_CHANGED_EVENT = 'dsh:cloud-enrollment-changed'
+
+function notifyCloudEnrollmentChanged(): void {
+  if (
+    typeof window !== 'undefined'
+    && typeof window.dispatchEvent === 'function'
+    && typeof CustomEvent === 'function'
+  ) {
+    window.dispatchEvent(new CustomEvent(CLOUD_ENROLLMENT_CHANGED_EVENT))
+  }
+}
+
 /** Register the settings section and shell notification host.
  * @param ctx - Client plugin lifetime; registration disappears on disposal.
  */
@@ -180,12 +192,20 @@ export function apply(ctx: Context): void {
     getPhaseDReadiness,
     getDingTalkStatus,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
-    configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
+    configureEndpoint: async (input) => {
+      const status = residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input }))
+      notifyCloudEnrollmentChanged()
+      return status
+    },
     probeServer: async () => z.object({
       protocolVersion: z.number().int().positive(),
       status: residentAdminStatusSchema,
     }).parse(await call('desktopIm/probeResidentAdmin', {})),
-    enroll: async input => residentAdminStatusSchema.parse(await call('desktopIm/enrollResidentAdmin', { input })),
+    enroll: async (input) => {
+      const status = residentAdminStatusSchema.parse(await call('desktopIm/enrollResidentAdmin', { input }))
+      notifyCloudEnrollmentChanged()
+      return status
+    },
     rotateToken: async label => residentAdminStatusSchema.parse(
       await call('desktopIm/rotateResidentAdminToken', label === undefined ? {} : { label }),
     ),
@@ -198,8 +218,16 @@ export function apply(ctx: Context): void {
       linuxValidation: cloudValidationReportClientSchema,
     }).parse(await call('desktopIm/validateCloudReleaseOnServer', { input })),
     stage: async input => cloudStageResultSchema.parse(await call('desktopIm/stageCloudRelease', { input })),
-    activate: async input => cloudActivateResultSchema.parse(await call('desktopIm/activateCloudRelease', { input })),
-    rollback: async input => cloudActivateResultSchema.parse(await call('desktopIm/rollbackCloudRelease', { input })),
+    activate: async (input) => {
+      const result = cloudActivateResultSchema.parse(await call('desktopIm/activateCloudRelease', { input }))
+      notifyCloudEnrollmentChanged()
+      return result
+    },
+    rollback: async (input) => {
+      const result = cloudActivateResultSchema.parse(await call('desktopIm/rollbackCloudRelease', { input }))
+      notifyCloudEnrollmentChanged()
+      return result
+    },
     inspect: async () => cloudInspectResultSchema.parse(await call('desktopIm/inspectResidentService', {})),
     transferLocalOwnership: async appId => residentAdminStatusSchema.parse(
       await call('desktopIm/transferLocalFeishuOwnership', { appId }),
@@ -238,24 +266,40 @@ export function apply(ctx: Context): void {
       claimInvite: async input => cloudInviteClaimResultSchema.parse(
         await call('desktopIm/claimCloudInvite', { input }),
       ),
-      completeInvite: async enrollmentId => cloudOrgConnectionSummarySchema.parse(
-        await call('desktopIm/completeCloudInvite', enrollmentId === undefined ? {} : { enrollmentId }),
-      ),
+      completeInvite: async (enrollmentId) => {
+        const summary = cloudOrgConnectionSummarySchema.parse(
+          await call('desktopIm/completeCloudInvite', enrollmentId === undefined ? {} : { enrollmentId }),
+        )
+        notifyCloudEnrollmentChanged()
+        return summary
+      },
       beginFirstAdmin: async input => cloudFirstAdminBeginResultSchema.parse(
         await call('desktopIm/beginFirstAdminCloudEnrollment', { input }),
       ),
-      saveFirstAdminDevice: async input => cloudOrgConnectionSummarySchema.parse(
-        await call('desktopIm/saveEnrolledFirstAdminDevice', { input }),
-      ),
+      saveFirstAdminDevice: async (input) => {
+        const summary = cloudOrgConnectionSummarySchema.parse(
+          await call('desktopIm/saveEnrolledFirstAdminDevice', { input }),
+        )
+        notifyCloudEnrollmentChanged()
+        return summary
+      },
       beginAdminChallenge: async () => cloudAdminChallengeBeginResultSchema.parse(
         await call('desktopIm/beginCloudAdminSessionChallenge', {}),
       ),
-      revokeOwnDevice: async reason => cloudOrgConnectionSummarySchema.parse(
-        await call('desktopIm/revokeOwnCloudDevice', reason === undefined ? {} : { reason }),
-      ),
-      disconnectOrg: async () => cloudOrgConnectionSummarySchema.parse(
-        await call('desktopIm/disconnectCloudOrg', {}),
-      ),
+      revokeOwnDevice: async (reason) => {
+        const summary = cloudOrgConnectionSummarySchema.parse(
+          await call('desktopIm/revokeOwnCloudDevice', reason === undefined ? {} : { reason }),
+        )
+        notifyCloudEnrollmentChanged()
+        return summary
+      },
+      disconnectOrg: async () => {
+        const summary = cloudOrgConnectionSummarySchema.parse(
+          await call('desktopIm/disconnectCloudOrg', {}),
+        )
+        notifyCloudEnrollmentChanged()
+        return summary
+      },
       clearDraft: async () => cloudOrgConnectionSummarySchema.parse(
         await call('desktopIm/clearCloudPublishDraft', {}),
       ),

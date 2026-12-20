@@ -42,7 +42,7 @@ The endpoint and credential reference come from one configuration resolution. In
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
-Registrations and listeners dispose with the plugin. Shared Host wiring supplies attachments, request extensions, anonymous identity, and atomic retry-policy updates; this plugin registers only its own route.
+Registrations and listeners dispose with the plugin. Shared Host wiring supplies attachments, request extensions, anonymous identity, and atomic retry-policy updates; this plugin registers only its own route. Per-request `apiKeyEnv` credential lookups execute inside `runAsModelProviderAuth` so host-configured model keys remain distinct from personal connector access under active task credential scopes.
 
 <a id="further-exploration"></a>
 ## Further Exploration

@@ -670,8 +670,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           message: tRef.current('error.generic', { message }),
           isQueryError: true,
         })
-        onAuthOrTenantDrift?.(originProjectCode, message)
       }
+      onAuthOrTenantDrift?.(originProjectCode, message)
       return
     }
     if (
