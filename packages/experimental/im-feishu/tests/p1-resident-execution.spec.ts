@@ -425,6 +425,10 @@ else:
     let cancelMidRunEnteredResolve: (() => void) | undefined
     const cancelMidRunEntered = new Promise<void>((resolveReady) => { cancelMidRunEnteredResolve = resolveReady })
     let cancelMidRunGateRelease: (() => void) | undefined
+    let midTurnCrashEnteredResolve: (() => void) | undefined
+    const midTurnCrashEntered = new Promise<void>((resolveReady) => { midTurnCrashEnteredResolve = resolveReady })
+    let midTurnCrashGateRelease: (() => void) | undefined
+    const recoveryPromptCounts = { pending: 0, admitted: 0, withdrawn: 0, interrupted: 0 }
     let withdrawalGateRelease: (() => void) | undefined
     let withdrawalEnteredPromiseResolve: (() => void) | undefined
     const withdrawalEntered = new Promise<void>((resolve) => { withdrawalEnteredPromiseResolve = resolve })
@@ -538,6 +542,29 @@ else:
           setTimeout(resolveWait, 5_000)
         })
         return { kind: 'text', text: 'SHOULD_BE_CANCELLED_BY_OWNER' }
+      }
+
+      // Pre-prompt startup crash recovery & mid-turn interrupted crash tests (Finding 5).
+      if (req.promptText.includes('PRE_PROMPT_CRASH_PENDING_1')) {
+        recoveryPromptCounts.pending += 1
+        return { kind: 'text', text: 'RECOVERED_PRE_PROMPT_PENDING_1' }
+      }
+      if (req.promptText.includes('PRE_PROMPT_CRASH_ADMITTED_1')) {
+        recoveryPromptCounts.admitted += 1
+        return { kind: 'text', text: 'RECOVERED_PRE_PROMPT_ADMITTED_1' }
+      }
+      if (req.promptText.includes('PRE_PROMPT_CRASH_WITHDRAWN_1')) {
+        recoveryPromptCounts.withdrawn += 1
+        return { kind: 'text', text: 'SHOULD_NEVER_EXECUTE_WITHDRAWN' }
+      }
+      if (req.promptText.includes('CRASH_MID_TURN_INTERRUPTED')) {
+        recoveryPromptCounts.interrupted += 1
+        midTurnCrashEnteredResolve?.()
+        await new Promise<void>((resolveWait) => {
+          midTurnCrashGateRelease = resolveWait
+          setTimeout(resolveWait, 5_000)
+        })
+        return { kind: 'text', text: 'SHOULD_NOT_AUTO_REPLAY_INTERRUPTED' }
       }
 
       // Withdrawal mid-run test: pause until test withdraws the target!
@@ -1121,6 +1148,171 @@ else:
     expect(recovered.status).toBe('completed')
     expect(recovered.resultSummary).toBe(completedAssignment.resultSummary)
     expect(loopback.recordedCalls.length).toBe(callsBeforeRestart)
+
+    // 5b. Pre-prompt crash recovery (`pending_admission` + `admitted`/`not_started`) automatically launches
+    //     on cold resident startup WITHOUT any client retry, while withdrawn tasks stay suppressed and
+    //     mid-turn interrupted tasks mark `INTERRUPTED_IN_FLIGHT` with ZERO duplicate executions!
+    await publishEmployee('emp-recover', 1, 'sub-emp-recover-1')
+    await publishEmployee('emp-recover-withdrawn', 1, 'sub-emp-recover-withdrawn-1')
+    const bobDevice = resident.ctx.get('imCloudDeployment')!.authenticateDeviceToken(bob.deviceToken)
+    const pwsBeforeCrash = resident.ctx.get('imCloudProjectWorkspace')!
+    await expect(pwsBeforeCrash.submitProjectAssignment(
+      bobDevice,
+      {
+        projectCode: 'proj-alpha',
+        assignmentId: 'assign-crash-pending-1',
+        targetKind: 'employee',
+        targetId: 'emp-recover',
+        prompt: 'PRE_PROMPT_CRASH_PENDING_1 recover pending_admission automatically',
+      },
+      { onAfterPendingBeforeAdmit: () => { throw new Error('CRASH_PENDING_BEFORE_ADMIT') } },
+    )).rejects.toThrow('CRASH_PENDING_BEFORE_ADMIT')
+
+    await expect(pwsBeforeCrash.submitProjectAssignment(
+      bobDevice,
+      {
+        projectCode: 'proj-alpha',
+        assignmentId: 'assign-crash-admitted-1',
+        targetKind: 'employee',
+        targetId: 'emp-recover',
+        prompt: 'PRE_PROMPT_CRASH_ADMITTED_1 recover admitted not_started automatically',
+      },
+      { onAfterPendingBeforeAdmit: () => { throw new Error('CRASH_ADMITTED_BEFORE_LAUNCH') } },
+    )).rejects.toThrow('CRASH_ADMITTED_BEFORE_LAUNCH')
+
+    await expect(pwsBeforeCrash.submitProjectAssignment(
+      bobDevice,
+      {
+        projectCode: 'proj-alpha',
+        assignmentId: 'assign-crash-withdrawn-1',
+        targetKind: 'employee',
+        targetId: 'emp-recover-withdrawn',
+        prompt: 'PRE_PROMPT_CRASH_WITHDRAWN_1 must stay suppressed after withdrawal',
+      },
+      { onAfterPendingBeforeAdmit: () => { throw new Error('CRASH_WITHDRAWN_BEFORE_ADMIT') } },
+    )).rejects.toThrow('CRASH_WITHDRAWN_BEFORE_ADMIT')
+    const withdrawnPendingRec = resident.client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-crash-withdrawn-1',
+    })
+    const withdrawnTaskId = (await withdrawnPendingRec).taskId
+    await resident.client.withdrawProjectTarget(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      publishedTargetId: 'emp-recover-withdrawn',
+      reason: 'Withdraw before restart',
+    })
+
+    // Start a live mid-turn assignment so the user prompt IS durably logged before crash.
+    const interruptedSubmitted = await resident.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-crash-interrupted-1',
+      targetKind: 'employee',
+      targetId: 'emp-recover',
+      prompt: 'CRASH_MID_TURN_INTERRUPTED do not replay after prompt logged',
+    })
+    expect(interruptedSubmitted.assignment.status).toBe('running')
+    await midTurnCrashEntered
+    expect(recoveryPromptCounts.interrupted).toBe(1)
+
+    // Snapshot & abruptly stop resident while interrupted task is mid-turn and admitted row is pre-prompt.
+    await resident.close()
+    midTurnCrashGateRelease?.()
+    const dbCrash = new DatabaseSync(sqlitePath)
+    try {
+      const admittedRowRaw = dbCrash.prepare(
+        'SELECT value FROM "u_im_cloud_project_workspace_project_assignments" WHERE key = ?',
+      ).get('proj-alpha:assign-crash-admitted-1') as { value: string }
+      const admittedObj = JSON.parse(admittedRowRaw.value) as CloudProjectAssignmentRecord
+      dbCrash.prepare(
+        'UPDATE "u_im_cloud_project_workspace_project_assignments" SET value = ? WHERE key = ?',
+      ).run(
+        JSON.stringify({ ...admittedObj, status: 'admitted', admittedAt: new Date().toISOString() }),
+        'proj-alpha:assign-crash-admitted-1',
+      )
+      // Simulate a hard crash after prompt dispatch before receipt settlement by removing the receipt row
+      // while leaving the prompt durably logged in JSONL and the assignment row in 'running'.
+      const intRowRaw = dbCrash.prepare(
+        'SELECT value FROM "u_im_cloud_project_workspace_project_assignments" WHERE key = ?',
+      ).get('proj-alpha:assign-crash-interrupted-1') as { value: string }
+      const intObj = JSON.parse(intRowRaw.value) as CloudProjectAssignmentRecord
+      dbCrash.prepare(
+        'UPDATE "u_im_cloud_project_workspace_project_assignments" SET value = ? WHERE key = ?',
+      ).run(
+        JSON.stringify({ ...intObj, status: 'running', resultSummary: null, errorCode: null, errorMessage: null }),
+        'proj-alpha:assign-crash-interrupted-1',
+      )
+      dbCrash.prepare(
+        'DELETE FROM "u_im_tenant_receipt_receipts" WHERE key LIKE ?',
+      ).run('%assign-crash-interrupted-1%')
+    } finally {
+      dbCrash.close()
+    }
+
+    // Cold restart with ZERO client retries! Startup reconciliation must auto-launch both pre-prompt tasks once.
+    resident = await mountRealResident({
+      root,
+      tenantId,
+      cert,
+      registerPath,
+      adapter: loopback.adapter,
+      kbWorker,
+    })
+    activeCtxRef = resident.ctx
+
+    const pendingRecoveredInitial = await resident.client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-crash-pending-1',
+    })
+    const pendingRecovered = await waitForAssignmentSettled(
+      resident.client,
+      bob.deviceToken,
+      'proj-alpha',
+      'assign-crash-pending-1',
+      pendingRecoveredInitial,
+    )
+    expect(pendingRecovered.status).toBe('completed')
+    expect(pendingRecovered.resultSummary).toBe('RECOVERED_PRE_PROMPT_PENDING_1')
+    expect(recoveryPromptCounts.pending).toBe(1)
+
+    const admittedRecoveredInitial = await resident.client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-crash-admitted-1',
+    })
+    const admittedRecovered = await waitForAssignmentSettled(
+      resident.client,
+      bob.deviceToken,
+      'proj-alpha',
+      'assign-crash-admitted-1',
+      admittedRecoveredInitial,
+    )
+    expect(admittedRecovered.status).toBe('completed')
+    expect(admittedRecovered.resultSummary).toBe('RECOVERED_PRE_PROMPT_ADMITTED_1')
+    expect(recoveryPromptCounts.admitted).toBe(1)
+
+    // Withdrawn task was suppressed on boot with ZERO model calls and stays forbidden on read.
+    await expect(resident.client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-crash-withdrawn-1',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'TARGET_WITHDRAWN' })
+    const suppressedAfterBoot = resident.ctx.get('imCloudProjectWorkspace')!.findAssignmentByTaskId(withdrawnTaskId)
+    expect(suppressedAfterBoot?.status).toBe('suppressed')
+    expect(suppressedAfterBoot?.resultSummary).toBeNull()
+    expect(recoveryPromptCounts.withdrawn).toBe(0)
+
+    // Mid-turn interrupted task failed deterministically with ZERO post-restart duplicate model calls!
+    const interruptedAfterBoot = await resident.client.getProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-crash-interrupted-1',
+    })
+    expect(interruptedAfterBoot.status).toBe('failed')
+    expect(interruptedAfterBoot.errorCode).toBe('INTERRUPTED_IN_FLIGHT')
+    expect(recoveryPromptCounts.interrupted).toBe(1)
+
+    // Second reconciliation pass launches nothing extra.
+    const secondPass = await resident.ctx.get('imCloudProjectWorkspace')!.reconcilePendingAssignments()
+    expect(secondPass.launchedIds).toEqual([])
+    expect(recoveryPromptCounts.pending).toBe(1)
+    expect(recoveryPromptCounts.admitted).toBe(1)
 
     // 6. Missing LLM dependency fails clearly (never silently returning 'admitted')!
     await resident.close()

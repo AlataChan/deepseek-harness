@@ -3451,19 +3451,24 @@ export class CloudProjectWorkspaceService {
    * Deterministically reconcile any `pending_admission`, `admitted`, or interrupted `running`
    * assignments left by a process crash on startup: re-validates live authorization, target
    * non-withdrawal, and standing-team readiness, reconciles already-completed durable session
-   * logs without duplicate execution, marks mid-turn crashes deterministically, and marks
-   * unauthorized/revoked tasks `suppressed`.
+   * logs without duplicate execution, marks mid-turn crashes deterministically, automatically
+   * launches pre-prompt (`not_started`) admitted assignments when the resident runner is mounted
+   * (so work continues on Linux without a client retry), and marks unauthorized/revoked tasks
+   * `suppressed`.
    *
-   * @returns Counts/IDs of reconciled (`admittedIds`), recovered (`completedIds`), failed (`failedIds`), and `suppressedIds`.
+   * @returns Counts/IDs of reconciled (`admittedIds`), automatically launched (`launchedIds`),
+   *   recovered (`completedIds`), failed (`failedIds`), and `suppressedIds`.
    */
   reconcilePendingAssignments(): Promise<{
     readonly admittedIds: readonly string[]
+    readonly launchedIds: readonly string[]
     readonly completedIds: readonly string[]
     readonly failedIds: readonly string[]
     readonly suppressedIds: readonly string[]
   }> {
     return this.mutate(async () => {
       const admittedIds: string[] = []
+      const launchedIds: string[] = []
       const completedIds: string[] = []
       const failedIds: string[] = []
       const suppressedIds: string[] = []
@@ -3471,6 +3476,7 @@ export class CloudProjectWorkspaceService {
       const readiness = this.getStandingTeamReadiness()
       for (const rec of tableValues(this.assignments)) {
         if (rec.status !== 'pending_admission' && rec.status !== 'admitted' && rec.status !== 'running') continue
+        if (this.inFlightExecutions.has(rec.key)) continue
         const member = this.deploymentStore.getOrgMember(rec.ownerMemberId)
         const device = this.deploymentStore.getOrgDevice(rec.ownerDeviceId)
         const standingTeamUnqualified = rec.targetKind === 'standing_team' && (
@@ -3479,7 +3485,13 @@ export class CloudProjectWorkspaceService {
           || !readiness.supportedTemplates.includes(rec.standingTeamTemplate)
         )
         const nowIso = this.nowIso()
-        if (!member || !device || standingTeamUnqualified) {
+        const memberOrDeviceInactive = !member
+          || !device
+          || member.status !== 'active'
+          || device.status !== 'active'
+          || device.revokedAt !== null
+          || device.memberId !== member.memberId
+        if (memberOrDeviceInactive || standingTeamUnqualified) {
           await this.assignments.put(rec.key, {
             ...rec,
             status: 'suppressed',
@@ -3574,21 +3586,39 @@ export class CloudProjectWorkspaceService {
             continue
           }
         }
-        if (rec.status === 'pending_admission' || rec.status === 'running') {
-          const committed: CloudProjectAssignmentRecord = {
+        const committed: CloudProjectAssignmentRecord = rec.status === 'admitted'
+          ? rec
+          : {
             ...rec,
             status: 'admitted',
             admittedAt: rec.admittedAt ?? nowIso,
             updatedAt: nowIso,
           }
+        if (rec.status !== 'admitted') {
           await this.assignments.put(rec.key, committed)
           if (committed.planItemId !== null) {
             await this.linkAssignmentToPlanItemLocked(committed.projectCode, committed.planItemId, committed)
           }
           admittedIds.push(committed.assignmentId)
         }
+        if (this.assignmentRunner !== undefined) {
+          const recoveredDevice: AuthenticatedOrgDevice = {
+            tenantId: member.tenantId,
+            organizationName: member.organizationName,
+            memberId: member.memberId,
+            displayName: member.displayName,
+            role: member.role,
+            deviceId: device.deviceId,
+            deviceLabel: device.label,
+            publicKeyFingerprint: device.publicKeyFingerprint,
+            authorizedProjects: [...member.authorizedProjects],
+            feishuPerson: member.feishuPerson ?? null,
+          }
+          await this.claimAndLaunchExecutionLocked(committed, recoveredDevice)
+          launchedIds.push(committed.assignmentId)
+        }
       }
-      return { admittedIds, completedIds, failedIds, suppressedIds }
+      return { admittedIds, launchedIds, completedIds, failedIds, suppressedIds }
     })
   }
 
