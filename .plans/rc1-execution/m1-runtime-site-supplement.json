@@ -59,6 +59,12 @@
       "role": "reviewed-current"
     },
     {
+      "id": "p0-project-adopted-title",
+      "key": "projectAdoptedTitle",
+      "file": "packages/experimental/desktop-project-workspace/src/index.ts",
+      "role": "reviewed-current"
+    },
+    {
       "id": "p0-scoped-grants",
       "key": "scopedGrants",
       "file": "packages/sandbox/sandbox-policy/src/index.ts",

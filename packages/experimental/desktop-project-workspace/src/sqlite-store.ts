@@ -1090,9 +1090,14 @@ export class ProjectWorkspaceSqliteStore {
    * `project_activity` and remove the staged row.
    * @param meta - Live resolved workspace metadata.
    * @param sessionId - Target staged session id.
+   * @param overrideTitle - Optional updated title to persist during promotion.
    * @returns Promoted record, or `null` when no staged row exists.
    */
-  commitStagedProjectSession(meta: ResolvedWorkspaceMeta, sessionId: SessionId): CommittedProjectSessionRecord | null {
+  commitStagedProjectSession(
+    meta: ResolvedWorkspaceMeta,
+    sessionId: SessionId,
+    overrideTitle?: string,
+  ): CommittedProjectSessionRecord | null {
     const db = this.openDb(meta)
     const key = String(meta.workspaceId)
     return this.runTransaction(db, () => {
@@ -1100,7 +1105,8 @@ export class ProjectWorkspaceSqliteStore {
         'SELECT * FROM staged_project_sessions WHERE workspace_id = ? AND session_id = ?',
       ).get(key, sessionId) as Record<string, unknown> | undefined
       if (row === undefined) return null
-      const record = this.rowToCommittedSession(meta.workspaceId, row)
+      const baseRecord = this.rowToCommittedSession(meta.workspaceId, row)
+      const record = overrideTitle === undefined ? baseRecord : { ...baseRecord, title: overrideTitle }
       this.upsertProjectSessionInTx(db, meta, record)
       db.prepare(
         'DELETE FROM staged_project_sessions WHERE workspace_id = ? AND session_id = ?',

@@ -1632,8 +1632,8 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
       }
       await ctx2.plugin(DesktopProjectWorkspaceProvider, { projectsRoot: join(tempRoot, `fallback-projects-${String(mountController)}`) })
       if (!mountController) {
-        // Live session when neither sessionPersistence nor sessionController is mounted
-        // hits resolveLiveAdoptedTitle's undefined-persisted fallback cleanly.
+        // Live blank session when neither sessionPersistence nor sessionController is mounted
+        // falls back cleanly to the workspace title through the empty live title projection.
         const liveNoPersist = ctx2.sessions.prepare(okId, {
           meta: { id: okId, cwd: wsDir2, createdAt: 100 },
         })
@@ -2609,5 +2609,276 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
       plantDel.close()
     }
     await expect(provider.listProjectSessions({ workspaceId: wsDelId })).resolves.toEqual([])
+  })
+
+  it('handles rename during async cold post-attach read, SQLite lock retry, mid-append rename, and shutdown quiescence cleanly', { timeout: 15_000 }, async () => {
+    const wsDir = join(tempRoot, 'async-title-recovery-ws')
+    const projectsRoot = join(tempRoot, 'async-title-recovery-projects')
+    await mkdir(wsDir, { recursive: true })
+
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPromptService)
+
+    const wsId = WorkspaceId('ws-async-title')
+    const memberIds: SessionId[] = []
+    const wsObj = {
+      id: wsId,
+      title: 'Async Workspace',
+      path: wsDir,
+      sessionIds: memberIds,
+      attachSession: async (sid: SessionId) => {
+        if (!memberIds.includes(sid)) memberIds.push(sid)
+      },
+      detachSession: async (sid: SessionId) => {
+        const idx = memberIds.indexOf(sid)
+        if (idx >= 0) memberIds.splice(idx, 1)
+      },
+    }
+    ctx.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => (id === wsId ? wsObj : undefined),
+      list: () => [wsObj],
+      archivedSessionIds: [],
+    } as never)
+
+    const coldRenameDuringReadId = SessionId('cold-rename-during-read')
+    const coldLockDuringPostAttachId = SessionId('cold-lock-post-attach')
+    const coldShutdownDuringReadId = SessionId('cold-shutdown-read')
+    const coldUnreadableThenReconcileId = SessionId('cold-unreadable-reconcile')
+
+    let unreadableFlag = true
+    let releaseRenameRead!: () => void
+    const renameReadGate = new Promise<void>((resolve) => { releaseRenameRead = resolve })
+    let markRenameReadEntered!: () => void
+    const renameReadEntered = new Promise<void>((resolve) => { markRenameReadEntered = resolve })
+
+    let releaseShutdownRead!: () => void
+    const shutdownReadGate = new Promise<void>((resolve) => { releaseShutdownRead = resolve })
+    let markShutdownReadEntered!: () => void
+    const shutdownReadEntered = new Promise<void>((resolve) => { markShutdownReadEntered = resolve })
+
+    const boundEventFor = (time: number) => ({
+      type: 'project/session-bound',
+      seq: 0,
+      time,
+      data: {
+        workspaceId: wsId,
+        projectTitle: 'Async Workspace',
+        isPrivate: false,
+        bundleRevision: 0,
+        instructions: '',
+        knowledgeLibraries: [],
+        skills: [],
+        approvedCredentialRefs: [],
+        boundAt: time,
+      },
+    })
+
+    ctx.provide('sessionPersistence', {
+      open: async (id: SessionId) => {
+        if (id === coldRenameDuringReadId) {
+          markRenameReadEntered()
+          await renameReadGate
+          return {
+            header: { id, cwd: wsDir, createdAt: 10 },
+            read: async () => ({
+              events: [
+                boundEventFor(10),
+                {
+                  type: 'user/message',
+                  seq: 1,
+                  time: 11,
+                  data: createUserMessage({
+                    content: [{ type: 'text', text: 'Old Async Cold Prompt' }],
+                    source: { kind: 'user' },
+                  }),
+                },
+              ],
+            }),
+            close: async () => {},
+          }
+        }
+        if (id === coldLockDuringPostAttachId) {
+          return {
+            header: { id, cwd: wsDir, createdAt: 20 },
+            read: async () => ({
+              events: [
+                boundEventFor(20),
+                { type: 'session/title', seq: 1, time: 21, data: { title: 'Locked Cold Fork Title' } },
+              ],
+            }),
+            close: async () => {},
+          }
+        }
+        if (id === coldUnreadableThenReconcileId) {
+          if (unreadableFlag) {
+            throw Object.assign(new Error('EACCES: transient cold read failure'), { code: 'EACCES' })
+          }
+          return {
+            header: { id, cwd: wsDir, createdAt: 25 },
+            read: async () => ({
+              events: [
+                boundEventFor(25),
+                { type: 'session/title', seq: 1, time: 26, data: { title: 'Recovered After Unreadable' } },
+              ],
+            }),
+            close: async () => {},
+          }
+        }
+        if (id === coldShutdownDuringReadId) {
+          markShutdownReadEntered()
+          await shutdownReadGate
+          return {
+            header: { id, cwd: wsDir, createdAt: 30 },
+            read: async () => ({
+              events: [
+                boundEventFor(30),
+                { type: 'session/title', seq: 1, time: 31, data: { title: 'Shutdown Race Title' } },
+              ],
+            }),
+            close: async () => {},
+          }
+        }
+        throw new RemoteError('session/not-found', `session "${id}" not found`, { sessionId: id })
+      },
+    } as never)
+
+    await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot })
+    const provider = ctx.projectWorkspaces
+    await provider.getBundle(wsId)
+    const dbPath = join(projectsRoot, `${wsId}.sqlite`)
+
+    // 1. Rename during async cold post-attach read wins over stale disk snapshot.
+    memberIds.push(coldRenameDuringReadId)
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsId,
+      operation: 'put',
+      value: { title: 'Async Workspace', path: wsDir, sessionIds: [...memberIds] },
+    })
+    await renameReadEntered
+    const liveRenamedMidRead = ctx.sessions.prepare(coldRenameDuringReadId, {
+      seed: [boundEventFor(10) as never],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: coldRenameDuringReadId, cwd: wsDir, isSeeded: true, createdAt: 10 },
+    })
+    ctx.sessions.enter(liveRenamedMidRead)
+    liveRenamedMidRead.append('session/title', {
+      title: 'Renamed During Async Read',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    releaseRenameRead()
+    const ov1 = await provider.listProjectSessions({ workspaceId: wsId, audience: 'shared' })
+    expect(ov1.find(s => s.sessionId === coldRenameDuringReadId)?.title).toBe('Renamed During Async Read')
+    const act1 = await provider.listActivity({ workspaceId: wsId, audience: 'shared' })
+    expect(act1.find(a => a.entityId === coldRenameDuringReadId)?.summary).toBe(
+      'Started project session "Renamed During Async Read"',
+    )
+
+    // 2. SQLite lock during scheduleColdPostAttachRegistration defers cleanly and removes from knownWorkspaceSessions;
+    //    subsequent read promotes once without error or duplicate activity.
+    let markLockWarned!: () => void
+    const lockWarned = new Promise<void>((resolve) => { markLockWarned = resolve })
+    const origWarn = ctx.logger.warn.bind(ctx.logger)
+    ctx.logger.warn = ((...args: Parameters<typeof origWarn>) => {
+      if (String(args[0]).includes(coldLockDuringPostAttachId)) {
+        markLockWarned()
+      }
+      origWarn(...args)
+    }) as typeof ctx.logger.warn
+    const lockDb = new DatabaseSync(dbPath)
+    lockDb.exec('BEGIN IMMEDIATE')
+    try {
+      memberIds.push(coldLockDuringPostAttachId)
+      ctx.emit('domain/changed', {
+        domain: 'workspace',
+        table: 'workspaces',
+        key: wsId,
+        operation: 'put',
+        value: { title: 'Async Workspace', path: wsDir, sessionIds: [...memberIds] },
+      })
+      await lockWarned
+    } finally {
+      ctx.logger.warn = origWarn
+      lockDb.exec('ROLLBACK')
+      lockDb.close()
+    }
+    const ov2 = await provider.listProjectSessions({ workspaceId: wsId, audience: 'shared' })
+    expect(ov2.find(s => s.sessionId === coldLockDuringPostAttachId)?.title).toBe('Locked Cold Fork Title')
+    const act2 = await provider.listActivity({ workspaceId: wsId, audience: 'shared' })
+    expect(act2.filter(a => a.kind === 'session_created' && a.entityId === coldLockDuringPostAttachId)).toHaveLength(1)
+
+    // 3. Unreadable cold session in unrecordedActiveIds is deferred without writing fallback, then reconciled once readable.
+    memberIds.push(coldUnreadableThenReconcileId)
+    expect((await provider.listProjectSessions({ workspaceId: wsId, audience: 'shared' }))
+      .some(s => s.sessionId === coldUnreadableThenReconcileId)).toBe(false)
+    unreadableFlag = false
+    const ov3 = await provider.listProjectSessions({ workspaceId: wsId, audience: 'shared' })
+    expect(ov3.find(s => s.sessionId === coldUnreadableThenReconcileId)?.title).toBe('Recovered After Unreadable')
+
+    // 4. Rename mid-appendDurable during submitExistingComposerSession (with post-append SQLite lock)
+    //    succeeds without throwing after durable append and preserves the renamed title on deferred promotion.
+    const midAppendRenameSess = ctx.sessions.prepare(SessionId('mid-append-rename-sess'), {
+      meta: { id: SessionId('mid-append-rename-sess'), cwd: wsDir, createdAt: 40 },
+    })
+    ctx.sessions.enter(midAppendRenameSess)
+    memberIds.push(midAppendRenameSess.id)
+    const origAppend = ctx.sessions.appendDurable.bind(ctx.sessions)
+    let holdLock: DatabaseSync | undefined
+    ctx.sessions.appendDurable = async (target, entries) => {
+      const res = await origAppend(target, entries)
+      if (target.id === midAppendRenameSess.id) {
+        target.append('session/title', {
+          title: 'Renamed Mid-Append',
+          messageSeqs: [],
+          source: { kind: 'user' },
+        })
+        holdLock = new DatabaseSync(dbPath)
+        holdLock.exec('BEGIN IMMEDIATE')
+      }
+      return res
+    }
+    try {
+      const submitRes = await provider.submitComposer({
+        workspaceId: wsId,
+        sessionId: midAppendRenameSess.id,
+        prompt: '',
+        explicitMentions: [{ kind: 'expert', target: 'document' }],
+      })
+      expect(submitRes.sessionId).toBe(midAppendRenameSess.id)
+    } finally {
+      ctx.sessions.appendDurable = origAppend
+      if (holdLock !== undefined) {
+        holdLock.exec('ROLLBACK')
+        holdLock.close()
+      }
+    }
+    const ov4 = await provider.listProjectSessions({ workspaceId: wsId, audience: 'local-owner' })
+    expect(ov4.find(s => s.sessionId === midAppendRenameSess.id)?.title).toBe('Renamed Mid-Append')
+
+    // 5. Shutdown during an in-flight cold post-attach read reaches quiescence cleanly with zero writes.
+    memberIds.push(coldShutdownDuringReadId)
+    ctx.emit('domain/changed', {
+      domain: 'workspace',
+      table: 'workspaces',
+      key: wsId,
+      operation: 'put',
+      value: { title: 'Async Workspace', path: wsDir, sessionIds: [...memberIds] },
+    })
+    await shutdownReadEntered
+    const disposePromise = ctx.fiber.dispose()
+    releaseShutdownRead()
+    await disposePromise
+    contexts.splice(contexts.indexOf(ctx), 1)
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      expect((checkDb.prepare('SELECT COUNT(*) AS n FROM project_sessions WHERE session_id = ?').get(coldShutdownDuringReadId) as { n: number }).n).toBe(0)
+    } finally {
+      checkDb.close()
+    }
   })
 })
