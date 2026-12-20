@@ -27,12 +27,16 @@ import LlmRuntime, { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS,
   assertInstalledEndToEndReport,
   assertInstalledPostRestartReport,
   buildInstalledEndToEndScript,
   buildInstalledPostRestartScript,
   resolveAdminClientTimeoutMs,
+  resolveAssignmentSettleTimeoutMs,
   resolveBoundedTimeoutMs,
+  resolveContainerCleanupTimeoutMs,
+  resolveQualificationStageExecTimeoutMs,
 } from './linux/qualify-p1-project-workspace-installed.ts'
 
 const TESTS_DIR = dirname(fileURLToPath(import.meta.url))
@@ -364,6 +368,38 @@ function extractEmbeddedFunctions<const K extends string>(
     { filename },
   ) as () => Record<K, EmbeddedRecordHelper>
   return factory()
+}
+
+type EmbeddedAssignmentWaitFn = (
+  deviceToken: string,
+  projectCode: string,
+  initial: Record<string, unknown>,
+  waitOptions?: {
+    readonly timeoutMs?: number
+    readonly pollIntervalMs?: number
+    readonly now?: () => number
+    readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+    readonly signal?: AbortSignal
+    readonly pollAssignment?: (assignmentId: string, signal?: AbortSignal) => Promise<Record<string, unknown>>
+  },
+) => Promise<Record<string, unknown>>
+
+function extractEmbeddedAwaitAssignmentSettled(
+  scriptSource: string,
+  filename: string,
+): EmbeddedAssignmentWaitFn {
+  const sf = ts.createSourceFile(filename, scriptSource, ts.ScriptTarget.Latest, true)
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'awaitAssignmentSettled') {
+      const fnSource = stmt.getText(sf)
+      const factory = vm.runInThisContext(
+        `(function() {\n${fnSource}\nreturn awaitAssignmentSettled;\n})`,
+        { filename },
+      ) as () => EmbeddedAssignmentWaitFn
+      return factory()
+    }
+  }
+  throw new Error(`Expected top-level async function awaitAssignmentSettled in ${filename}`)
 }
 
 const VALID_DIGEST_A = 'a'.repeat(64)
@@ -973,6 +1009,222 @@ describe('P1 installed Linux qualification embedded scripts and report checks', 
     expect(() => assertInstalledPostRestartReport({ ...validPostRestart, recoveredCrashConcealedFromDaveStatus: 200 })).toThrow()
 
     expect(resolveBoundedTimeoutMs('DSH_QUALIFY_DOCKER_TIMEOUT_MS', 300_000, {})).toBe(300_000)
-    expect(resolveAdminClientTimeoutMs('/tmp/octopus-linux-arm64-0.2.1-alpha.1.tar.gz', 300_000, {})).toBe(15_000)
+    expect(resolveAdminClientTimeoutMs('/tmp/octopus-linux-arm64-0.2.1-alpha.1.tar.gz', 300_000, {}, 'arm64')).toBe(15_000)
+  })
+
+  it('enforces bounded slow-emulator assignment wait deadlines with elapsed/status diagnostics and caller cancellation across both embedded loops', async () => {
+    const nativeArmTarball = '/tmp/octopus-linux-arm64-0.2.1-alpha.1.tar.gz'
+    const emulatedX64Tarball = '/tmp/octopus-linux-x64-0.2.1-alpha.1.tar.gz'
+
+    // Native limits stay strictly preserved (30s assignment wait, 15s admin client, 300s stage exec, 30s cleanup).
+    expect(resolveAssignmentSettleTimeoutMs(nativeArmTarball, 300_000, {}, 'arm64')).toBe(DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS)
+    expect(resolveAssignmentSettleTimeoutMs(nativeArmTarball, 600_000, {}, 'arm64')).toBe(DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS)
+    expect(resolveAssignmentSettleTimeoutMs(emulatedX64Tarball, 300_000, {}, 'x64')).toBe(DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS)
+    expect(resolveAdminClientTimeoutMs(nativeArmTarball, 300_000, {}, 'arm64')).toBe(15_000)
+    expect(resolveAdminClientTimeoutMs(emulatedX64Tarball, 300_000, {}, 'x64')).toBe(15_000)
+    expect(resolveQualificationStageExecTimeoutMs(nativeArmTarball, 300_000, 600_000, 'arm64')).toBe(300_000)
+    expect(resolveContainerCleanupTimeoutMs(nativeArmTarball, 15_000, 'arm64')).toBe(30_000)
+
+    // Emulated x64 on arm64 receives bounded slow-emulator budgets.
+    const x64AssignWaitMs = resolveAssignmentSettleTimeoutMs(emulatedX64Tarball, 300_000, {}, 'arm64')
+    expect(x64AssignWaitMs).toBe(150_000)
+    expect(resolveAssignmentSettleTimeoutMs(emulatedX64Tarball, 600_000, {}, 'arm64')).toBe(180_000)
+    expect(resolveAdminClientTimeoutMs(emulatedX64Tarball, 300_000, {}, 'arm64')).toBe(45_000)
+    expect(resolveAdminClientTimeoutMs(emulatedX64Tarball, 600_000, {}, 'arm64')).toBe(60_000)
+    expect(resolveQualificationStageExecTimeoutMs(emulatedX64Tarball, 300_000, 600_000, 'arm64')).toBe(600_000)
+    expect(resolveContainerCleanupTimeoutMs(emulatedX64Tarball, 45_000, 'arm64')).toBe(45_000)
+
+    // Explicit env override validation for DSH_QUALIFY_ASSIGNMENT_WAIT_TIMEOUT_MS.
+    expect(resolveAssignmentSettleTimeoutMs(nativeArmTarball, 300_000, {
+      DSH_QUALIFY_ASSIGNMENT_WAIT_TIMEOUT_MS: '90000',
+    }, 'arm64')).toBe(90_000)
+    expect(() => resolveAssignmentSettleTimeoutMs(nativeArmTarball, 300_000, {
+      DSH_QUALIFY_ASSIGNMENT_WAIT_TIMEOUT_MS: '5000',
+    }, 'arm64')).toThrow(/10000.*300000/)
+    expect(() => resolveAssignmentSettleTimeoutMs(nativeArmTarball, 300_000, {
+      DSH_QUALIFY_ASSIGNMENT_WAIT_TIMEOUT_MS: '999999',
+    }, 'arm64')).toThrow(/10000.*300000/)
+
+    const scripts = [
+      {
+        label: 'buildInstalledEndToEndScript',
+        source: buildInstalledEndToEndScript({ adminClientTimeoutMs: 45_000, assignmentWaitTimeoutMs: x64AssignWaitMs }),
+      },
+      {
+        label: 'buildInstalledPostRestartScript',
+        source: buildInstalledPostRestartScript({ adminClientTimeoutMs: 45_000, assignmentWaitTimeoutMs: x64AssignWaitMs }),
+      },
+    ] as const
+
+    for (const entry of scripts) {
+      const awaitAssignmentSettled = extractEmbeddedAwaitAssignmentSettled(
+        entry.source,
+        `${entry.label}-wait.js`,
+      )
+
+      // 1. Permanently-running assignment MUST fail after the bounded deadline with rich elapsed/status diagnostics (never false pass).
+      let stuckClockMs = 1_000
+      let stuckErr = ''
+      try {
+        await awaitAssignmentSettled(
+          'tok-bob',
+          'proj-alpha',
+          {
+            assignmentId: 'assign-inst-1',
+            status: 'running',
+            errorCode: null,
+            completedAt: null,
+            executedTools: ['project_plan_query'],
+          },
+          {
+            timeoutMs: 30_000,
+            pollIntervalMs: 1_000,
+            now: () => stuckClockMs,
+            sleep: async (ms) => { stuckClockMs += ms },
+            pollAssignment: async () => {
+              stuckClockMs += 500
+              return {
+                assignmentId: 'assign-inst-1',
+                status: 'running',
+                errorCode: null,
+                completedAt: null,
+                executedTools: ['project_plan_query'],
+              }
+            },
+          },
+        )
+      } catch (error: unknown) {
+        stuckErr = error instanceof Error ? error.message : String(error)
+      }
+      expect(stuckErr).toContain("Assignment 'assign-inst-1' in project 'proj-alpha' did not settle within 30000ms")
+      expect(stuckErr).toContain('elapsedMs=30000')
+      expect(stuckErr).toContain('attempts=20')
+      expect(stuckErr).toContain('status=running')
+      expect(stuckErr).toContain('errorCode=null')
+      expect(stuckErr).toContain('completedAt=null')
+      expect(stuckErr).toContain('project_plan_query')
+
+      // 2. Later completion before the slow-emulator deadline (e.g. 72s > native 30s, < 150s x64 deadline) succeeds with full result/tools.
+      let slowClockMs = 0
+      const expectedTools = [
+        'project_plan_query',
+        'project_asset_pull',
+        'project_kb_retrieve',
+        'project_kb_read',
+        'project_asset_push',
+        'project_plan_mutate',
+      ]
+      const settledLate = await awaitAssignmentSettled(
+        'tok-bob',
+        'proj-alpha',
+        {
+          assignmentId: 'assign-inst-1',
+          status: 'running',
+          errorCode: null,
+          completedAt: null,
+          executedTools: [],
+        },
+        {
+          pollIntervalMs: 10_000,
+          now: () => slowClockMs,
+          sleep: async (ms) => { slowClockMs += ms },
+          pollAssignment: async () => {
+            slowClockMs += 2_000
+            if (slowClockMs >= 72_000) {
+              return {
+                assignmentId: 'assign-inst-1',
+                status: 'completed',
+                resultSummary: 'INSTALLED_EMP_OK:zinnia314:5719:UNPINNED_DENIED:PLAN_UPDATED',
+                sessionId: 'sess-x64-1',
+                completedAt: '2026-12-20T21:49:42.000Z',
+                errorCode: null,
+                executedTools: expectedTools,
+              }
+            }
+            return {
+              assignmentId: 'assign-inst-1',
+              status: 'running',
+              errorCode: null,
+              completedAt: null,
+              executedTools: ['project_plan_query'],
+            }
+          },
+        },
+      )
+      expect(settledLate.status).toBe('completed')
+      expect(settledLate.resultSummary).toBe('INSTALLED_EMP_OK:zinnia314:5719:UNPINNED_DENIED:PLAN_UPDATED')
+      expect(settledLate.executedTools).toEqual(expectedTools)
+      expect(slowClockMs).toBeGreaterThanOrEqual(72_000)
+      expect(slowClockMs).toBeLessThan(x64AssignWaitMs)
+
+      // 3. Already-settled initial assignment returns immediately without polling.
+      let pollCalls = 0
+      const immediate = await awaitAssignmentSettled(
+        'tok-bob',
+        'proj-alpha',
+        { assignmentId: 'assign-done', status: 'completed', resultSummary: 'OK', executedTools: [] },
+        {
+          pollAssignment: async () => {
+            pollCalls += 1
+            return { assignmentId: 'assign-done', status: 'completed' }
+          },
+        },
+      )
+      expect(immediate.status).toBe('completed')
+      expect(pollCalls).toBe(0)
+
+      // 4. Caller cancellation: pre-aborted signal aborts immediately with 0 polls.
+      const preAborted = new AbortController()
+      preAborted.abort(new Error('caller cancelled before poll'))
+      let preAbortPolls = 0
+      await expect(awaitAssignmentSettled(
+        'tok-bob',
+        'proj-alpha',
+        { assignmentId: 'assign-cancel-1', status: 'running', errorCode: null, completedAt: null, executedTools: [] },
+        {
+          signal: preAborted.signal,
+          pollAssignment: async () => {
+            preAbortPolls += 1
+            return { assignmentId: 'assign-cancel-1', status: 'running' }
+          },
+        },
+      )).rejects.toThrow('caller cancelled before poll')
+      expect(preAbortPolls).toBe(0)
+
+      // 5. Caller cancellation: aborting during real sleep wakes immediately without waiting for timeout.
+      const sleepAbort = new AbortController()
+      const sleepPromise = awaitAssignmentSettled(
+        'tok-bob',
+        'proj-alpha',
+        { assignmentId: 'assign-cancel-2', status: 'running', errorCode: null, completedAt: null, executedTools: [] },
+        {
+          timeoutMs: 60_000,
+          pollIntervalMs: 30_000,
+          signal: sleepAbort.signal,
+          pollAssignment: async () => ({ assignmentId: 'assign-cancel-2', status: 'running' }),
+        },
+      )
+      setTimeout(() => { sleepAbort.abort() }, 15)
+      await expect(sleepPromise).rejects.toMatchObject({ name: 'AbortError' })
+
+      // 6. Caller cancellation: aborting while pollAssignment is pending rejects immediately.
+      const inflightAbort = new AbortController()
+      const inflightPromise = awaitAssignmentSettled(
+        'tok-bob',
+        'proj-alpha',
+        { assignmentId: 'assign-cancel-3', status: 'running', errorCode: null, completedAt: null, executedTools: [] },
+        {
+          timeoutMs: 60_000,
+          pollIntervalMs: 1,
+          sleep: async () => undefined,
+          signal: inflightAbort.signal,
+          pollAssignment: async () => new Promise<Record<string, unknown>>(() => {
+            // Intentionally never settles unless caller cancels.
+          }),
+        },
+      )
+      setTimeout(() => { inflightAbort.abort() }, 15)
+      await expect(inflightPromise).rejects.toMatchObject({ name: 'AbortError' })
+    }
   })
 })

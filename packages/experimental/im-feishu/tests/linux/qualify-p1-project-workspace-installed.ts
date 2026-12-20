@@ -45,13 +45,46 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
+import {
+  DEFAULT_ASSIGNMENT_POLL_INTERVAL_MS,
+  DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS,
+  DEFAULT_NATIVE_CLEANUP_TIMEOUT_MS,
+  cleanupQualificationContainer,
+  formatQualificationStageError,
+  isEmulatedX64Tarball,
+  resolveAdminClientTimeoutMs,
+  resolveAssignmentSettleTimeoutMs,
+  resolveBoundedTimeoutMs,
+  resolveContainerCleanupTimeoutMs,
+  resolveQualificationStageExecTimeoutMs,
+  runQualificationStage,
+  sanitizeQualificationFailureDetail,
+} from './p1-qualification-timeouts.ts'
 
+export {
+  DEFAULT_ASSIGNMENT_POLL_INTERVAL_MS,
+  DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS,
+  cleanupQualificationContainer,
+  formatQualificationStageError,
+  isEmulatedX64Tarball,
+  resolveAdminClientTimeoutMs,
+  resolveAssignmentSettleTimeoutMs,
+  resolveBoundedTimeoutMs,
+  resolveContainerCleanupTimeoutMs,
+  resolveQualificationStageExecTimeoutMs,
+  runQualificationStage,
+  sanitizeQualificationFailureDetail,
+}
+
+const SUITE_NAME = 'qualify-p1-project-workspace-installed'
 const execute = promisify(execFile)
 const repo = fileURLToPath(new URL('../../../../../', import.meta.url))
 const containerName = `dsh-p1-inst-${randomUUID().slice(0, 8)}`
 
 let context = 'desktop-linux'
 let container: string | undefined
+let containerLaunchAttempted = false
+let containerCleanupTimeoutMs = DEFAULT_NATIVE_CLEANUP_TIMEOUT_MS
 const checks: string[] = []
 const report: Record<string, unknown> = {}
 
@@ -62,59 +95,6 @@ function requireCondition(condition: unknown, message: string): asserts conditio
 function recordCheck(name: string, detail?: Record<string, unknown>): void {
   checks.push(name)
   if (detail) report[name] = detail
-}
-
-/**
- * Parse a bounded millisecond timeout from an environment variable.
- *
- * @param envVar - Environment variable name.
- * @param fallbackMs - Default timeout when the variable is unset.
- * @param env - Environment map to inspect.
- * @returns Integer millisecond timeout within `[30000, 1800000]`.
- */
-export function resolveBoundedTimeoutMs(
-  envVar: string,
-  fallbackMs: number,
-  env: NodeJS.ProcessEnv = process.env,
-): number {
-  const raw = env[envVar]?.trim()
-  if (!raw) return fallbackMs
-  const parsed = Number(raw)
-  if (!Number.isFinite(parsed) || parsed < 30_000 || parsed > 1_800_000) {
-    throw new Error(`${envVar} must be a finite integer in [30000, 1800000], got '${raw}'`)
-  }
-  return Math.trunc(parsed)
-}
-
-/**
- * Resolve the bounded HTTPS admin client timeout for the target release tarball.
- *
- * @param tarballPath - Path to the Linux release tarball under test.
- * @param dockerCmdTimeoutMs - Outer Docker command timeout in milliseconds.
- * @param env - Environment map to inspect.
- * @returns Integer millisecond timeout within `[5000, 60000]`.
- */
-export function resolveAdminClientTimeoutMs(
-  tarballPath: string,
-  dockerCmdTimeoutMs: number,
-  env: NodeJS.ProcessEnv = process.env,
-): number {
-  const raw = env['DSH_QUALIFY_ADMIN_CLIENT_TIMEOUT_MS']?.trim()
-  if (raw) {
-    const parsed = Number(raw)
-    if (!Number.isFinite(parsed) || parsed < 5_000 || parsed > 60_000) {
-      throw new Error(`DSH_QUALIFY_ADMIN_CLIENT_TIMEOUT_MS must be in [5000, 60000], got '${raw}'`)
-    }
-    return Math.trunc(parsed)
-  }
-  const isEmulatedX64 = process.arch === 'arm64' && /(?:^|[-_])(x64|x86_64|amd64)(?:[-_.]|$)/i.test(tarballPath)
-  if (isEmulatedX64) {
-    return Math.min(60_000, Math.max(45_000, Math.round(dockerCmdTimeoutMs / 10)))
-  }
-  if (dockerCmdTimeoutMs > 300_000) {
-    return Math.min(60_000, Math.max(15_000, Math.round(dockerCmdTimeoutMs / 10)))
-  }
-  return 15_000
 }
 
 const DOCKER_CMD_TIMEOUT_MS = resolveBoundedTimeoutMs('DSH_QUALIFY_DOCKER_TIMEOUT_MS', 300_000)
@@ -271,10 +251,14 @@ async function docker(args: readonly string[], timeout = DOCKER_CMD_TIMEOUT_MS):
   })).stdout.trim()
 }
 
-async function inside(...command: string[]): Promise<string> {
+async function insideWithTimeout(timeoutMs: number, ...command: string[]): Promise<string> {
   if (!container) throw new Error('Qualification container is not running')
+  return docker(['exec', container, ...command], timeoutMs)
+}
+
+async function inside(...command: string[]): Promise<string> {
   const isInstallCmd = command.some(arg => arg.includes('octopus-linux-install.mjs'))
-  return docker(['exec', container, ...command], isInstallCmd ? DOCKER_INSTALL_TIMEOUT_MS : DOCKER_CMD_TIMEOUT_MS)
+  return insideWithTimeout(isInstallCmd ? DOCKER_INSTALL_TIMEOUT_MS : DOCKER_CMD_TIMEOUT_MS, ...command)
 }
 
 async function insideExit(
@@ -720,157 +704,175 @@ async function main(): Promise<void> {
     process.argv[4] ?? `${repo}/dist/linux-release/octopus-linux-arm64-0.2.1-alpha.1.tar.gz`,
   )
   const adminClientTimeoutMs = resolveAdminClientTimeoutMs(tarballPath, DOCKER_CMD_TIMEOUT_MS)
-
-  container = await docker([
-    'run', '-d', '--name', containerName,
-    '--privileged', '--cgroupns=private',
-    '--tmpfs', '/run:mode=755',
-    '--tmpfs', '/run/lock',
-    '--tmpfs', '/tmp',
-    image,
-  ])
-
-  for (let i = 0; i < 60; i += 1) {
-    const st = await insideExit(['systemctl', 'is-system-running'])
-    if (st.stdout === 'running' || st.stdout === 'degraded') break
-    await new Promise(resolveWait => setTimeout(resolveWait, 300))
-  }
-
-  // Prove zero host Node, zero host Python on PATH, and zero host compilers.
-  await inside(
-    'bash',
-    '-lc',
-    'rm -f /usr/bin/cc /usr/bin/gcc /usr/bin/g++ /usr/bin/musl-gcc /usr/local/bin/node /usr/bin/node /usr/bin/python3 /usr/bin/python3.* /usr/local/bin/python3*',
+  const assignmentWaitTimeoutMs = resolveAssignmentSettleTimeoutMs(tarballPath, DOCKER_CMD_TIMEOUT_MS)
+  const stageExecTimeoutMs = resolveQualificationStageExecTimeoutMs(
+    tarballPath,
+    DOCKER_CMD_TIMEOUT_MS,
+    DOCKER_INSTALL_TIMEOUT_MS,
   )
-  await inside('mkdir', '-p', '/var/tmp/bundle', '/etc/dsh-im', '/opt/qualification')
-  await docker(['cp', tarballPath, `${container}:/var/tmp/bundle/release.tar.gz`])
-  await inside('bash', '-lc', `cat <<'EOF' > /opt/qualification/p1-loopback-model-server.mjs\n${LOOPBACK_MODEL_SERVER_SCRIPT}\nEOF`)
-  await inside('chmod', '0644', '/opt/qualification/p1-loopback-model-server.mjs')
-  await inside('bash', '-lc', `cat <<'EOF' > /opt/qualification/p1-mock-llm.mjs\n${MOCK_LLM_PLUGIN}\nEOF`)
-  await inside('chmod', '0644', '/opt/qualification/p1-mock-llm.mjs')
+  containerCleanupTimeoutMs = resolveContainerCleanupTimeoutMs(tarballPath, adminClientTimeoutMs)
 
-  const residentPatch = JSON.stringify([
-    { id: 'llm-deepseek', disabled: true },
-    { id: 'llm-deepseek-account', disabled: true },
-    { id: 'plugin-package-inventory-deepseek', disabled: true },
-    { id: 'session-title-llm', disabled: true },
-    { id: 'session-persistence-jsonl', config: { root: '/var/lib/dsh-im/a/sessions', compression: 'none' } },
-    { insert: [{ id: 'p1-installed-mock-llm', name: '/opt/qualification/p1-mock-llm.mjs' }] },
-  ], null, 2)
-  await inside('bash', '-lc', `cat <<'EOF' > /etc/dsh-im/tenant-a-resident.patch.yml\n${residentPatch}\nEOF`)
-  await inside('chmod', '0644', '/etc/dsh-im/tenant-a-resident.patch.yml')
-
-  // 1. Fresh install on clean Linux host without host Node or host Python.
-  await inside('bash', '-lc', 'mkdir -p /var/tmp/unpack-p1 && tar -xzf /var/tmp/bundle/release.tar.gz -C /var/tmp/unpack-p1')
-  // Launch the deterministic loopback HTTP model server (127.0.0.1 only, survives resident restarts for call accounting).
-  await inside(
-    'bash',
-    '-lc',
-    'nohup /var/tmp/unpack-p1/release/bin/node /opt/qualification/p1-loopback-model-server.mjs >/var/tmp/p1-loopback.log 2>&1 &',
-  )
-  for (let i = 0; i < 40; i += 1) {
-    const ping = await insideExit([
-      '/var/tmp/unpack-p1/release/bin/node', '--input-type=module', '-e',
-      `const r = await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/stats'); if (!r.ok) process.exit(1);`,
+  await runQualificationStage(SUITE_NAME, 'boot_container_and_install_release', async () => {
+    containerLaunchAttempted = true
+    container = await docker([
+      'run', '-d', '--name', containerName,
+      '--privileged', '--cgroupns=private',
+      '--tmpfs', '/run:mode=755',
+      '--tmpfs', '/run/lock',
+      '--tmpfs', '/tmp',
+      image,
     ])
-    if (ping.code === 0) break
-    await new Promise(resolveWait => setTimeout(resolveWait, 150))
-  }
-  const freshInstall = JSON.parse(await inside(
-    '/var/tmp/unpack-p1/release/bin/node',
-    '/var/tmp/unpack-p1/release/scripts/octopus-linux-install.mjs',
-    '--release-dir', '/var/tmp/unpack-p1/release',
-    '--org-name', 'Octopus P1 Installed QA',
-    '--first-admin-member', 'alice',
-    '--first-admin-principal', 'alice@host',
-    '--authorized-projects', 'proj-alpha,proj-beta',
-    '--credential-refs', 'cred-deepseek-prod',
-  )) as { readonly ok: boolean; readonly tenantId: string; readonly serverCertSha256: string }
-  requireCondition(freshInstall.ok, 'P1 fresh Linux install must succeed')
 
-  const ready = await waitForResidentReady()
-  requireCondition(
-    [1, 2, 3, 4, 5, 6].every(v => ready.manifestVersions.includes(v)),
-    `Expected manifestVersions including [1..6], got ${JSON.stringify(ready.manifestVersions)}`,
-  )
-  requireCondition(
-    ready.units.im_cloud_deployment === 6 && ready.units.im_cloud_project_workspace === 1,
-    `Expected SQLite v6 deployment + v1 project workspace domains, got ${JSON.stringify(ready.units)}`,
-  )
-  recordCheck('installed_v6_systemd_domains_and_manifest_versions', {
-    manifestVersions: ready.manifestVersions,
-    units: ready.units,
+    for (let i = 0; i < 60; i += 1) {
+      const st = await insideExit(['systemctl', 'is-system-running'])
+      if (st.stdout === 'running' || st.stdout === 'degraded') break
+      await new Promise(resolveWait => setTimeout(resolveWait, 300))
+    }
+
+    // Prove zero host Node, zero host Python on PATH, and zero host compilers.
+    await inside(
+      'bash',
+      '-lc',
+      'rm -f /usr/bin/cc /usr/bin/gcc /usr/bin/g++ /usr/bin/musl-gcc /usr/local/bin/node /usr/bin/node /usr/bin/python3 /usr/bin/python3.* /usr/local/bin/python3*',
+    )
+    await inside('mkdir', '-p', '/var/tmp/bundle', '/etc/dsh-im', '/opt/qualification')
+    await docker(['cp', tarballPath, `${container}:/var/tmp/bundle/release.tar.gz`])
+    await inside('bash', '-lc', `cat <<'EOF' > /opt/qualification/p1-loopback-model-server.mjs\n${LOOPBACK_MODEL_SERVER_SCRIPT}\nEOF`)
+    await inside('chmod', '0644', '/opt/qualification/p1-loopback-model-server.mjs')
+    await inside('bash', '-lc', `cat <<'EOF' > /opt/qualification/p1-mock-llm.mjs\n${MOCK_LLM_PLUGIN}\nEOF`)
+    await inside('chmod', '0644', '/opt/qualification/p1-mock-llm.mjs')
+
+    const residentPatch = JSON.stringify([
+      { id: 'llm-deepseek', disabled: true },
+      { id: 'llm-deepseek-account', disabled: true },
+      { id: 'plugin-package-inventory-deepseek', disabled: true },
+      { id: 'session-title-llm', disabled: true },
+      { id: 'session-persistence-jsonl', config: { root: '/var/lib/dsh-im/a/sessions', compression: 'none' } },
+      { insert: [{ id: 'p1-installed-mock-llm', name: '/opt/qualification/p1-mock-llm.mjs' }] },
+    ], null, 2)
+    await inside('bash', '-lc', `cat <<'EOF' > /etc/dsh-im/tenant-a-resident.patch.yml\n${residentPatch}\nEOF`)
+    await inside('chmod', '0644', '/etc/dsh-im/tenant-a-resident.patch.yml')
+
+    // 1. Fresh install on clean Linux host without host Node or host Python.
+    await inside('bash', '-lc', 'mkdir -p /var/tmp/unpack-p1 && tar -xzf /var/tmp/bundle/release.tar.gz -C /var/tmp/unpack-p1')
+    // Launch the deterministic loopback HTTP model server (127.0.0.1 only, survives resident restarts for call accounting).
+    await inside(
+      'bash',
+      '-lc',
+      'nohup /var/tmp/unpack-p1/release/bin/node /opt/qualification/p1-loopback-model-server.mjs >/var/tmp/p1-loopback.log 2>&1 &',
+    )
+    for (let i = 0; i < 40; i += 1) {
+      const ping = await insideExit([
+        '/var/tmp/unpack-p1/release/bin/node', '--input-type=module', '-e',
+        `const r = await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/stats'); if (!r.ok) process.exit(1);`,
+      ])
+      if (ping.code === 0) break
+      await new Promise(resolveWait => setTimeout(resolveWait, 150))
+    }
+    const freshInstall = JSON.parse(await inside(
+      '/var/tmp/unpack-p1/release/bin/node',
+      '/var/tmp/unpack-p1/release/scripts/octopus-linux-install.mjs',
+      '--release-dir', '/var/tmp/unpack-p1/release',
+      '--org-name', 'Octopus P1 Installed QA',
+      '--first-admin-member', 'alice',
+      '--first-admin-principal', 'alice@host',
+      '--authorized-projects', 'proj-alpha,proj-beta',
+      '--credential-refs', 'cred-deepseek-prod',
+    )) as { readonly ok: boolean; readonly tenantId: string; readonly serverCertSha256: string }
+    requireCondition(freshInstall.ok, 'P1 fresh Linux install must succeed')
+
+    const ready = await waitForResidentReady()
+    requireCondition(
+      [1, 2, 3, 4, 5, 6].every(v => ready.manifestVersions.includes(v)),
+      `Expected manifestVersions including [1..6], got ${JSON.stringify(ready.manifestVersions)}`,
+    )
+    requireCondition(
+      ready.units.im_cloud_deployment === 6 && ready.units.im_cloud_project_workspace === 1,
+      `Expected SQLite v6 deployment + v1 project workspace domains, got ${JSON.stringify(ready.units)}`,
+    )
+    recordCheck('installed_v6_systemd_domains_and_manifest_versions', {
+      manifestVersions: ready.manifestVersions,
+      units: ready.units,
+    })
   })
 
   // 2. Verify real Landlock confinement denies cross-project read inside the installed kb-runtime.
-  await inside('bash', '-lc', 'mkdir -p /tmp/ll-p1/kb /tmp/ll-p1/tmp /tmp/ll-p2 && echo SECRET_P2 > /tmp/ll-p2/secret.txt && chmod 777 /tmp/ll-p1/kb /tmp/ll-p1/tmp && chmod a+rX /tmp/ll-p1 /tmp/ll-p2')
-  const llDeny = await insideExit([
-    'su', '-s', '/bin/sh', 'dsh-im-a', '-c',
-    'LL=$(find /opt/octopus/current/ -name landlock-run -type f | head -n 1); '
-    + 'PYTHONHOME=/opt/octopus/current/kb-runtime/usr '
-    + 'LD_LIBRARY_PATH=/opt/octopus/current/kb-runtime/usr/lib/aarch64-linux-gnu:/opt/octopus/current/kb-runtime/lib/aarch64-linux-gnu:/opt/octopus/current/kb-runtime/usr/lib/x86_64-linux-gnu:/opt/octopus/current/kb-runtime/lib/x86_64-linux-gnu '
-    + 'prlimit --as=536870912 --cpu=10 --fsize=16777216 --nofile=128 -- '
-    + '"$LL" --ro /opt/octopus/current/kb-runtime --ro /usr/lib --ro /lib --ro /etc/ld.so.cache --rw /tmp/ll-p1/kb --rw /tmp/ll-p1/tmp --rw /dev/null '
-    + '-- /opt/octopus/current/kb-runtime/usr/bin/python3.11 -B -s -S -c \'open("/tmp/ll-p2/secret.txt").read()\'',
-  ])
-  requireCondition(
-    llDeny.code !== 0 && `${llDeny.stdout}\n${llDeny.stderr}`.includes('PermissionError'),
-    `Expected Landlock + prlimit PermissionError on cross-project read, got ${JSON.stringify(llDeny)}`,
-  )
-  recordCheck('landlock_and_prlimit_cross_project_filesystem_denial', { exitCode: llDeny.code, denied: true })
+  await runQualificationStage(SUITE_NAME, 'landlock_and_prlimit_cross_project_denial', async () => {
+    await inside('bash', '-lc', 'mkdir -p /tmp/ll-p1/kb /tmp/ll-p1/tmp /tmp/ll-p2 && echo SECRET_P2 > /tmp/ll-p2/secret.txt && chmod 777 /tmp/ll-p1/kb /tmp/ll-p1/tmp && chmod a+rX /tmp/ll-p1 /tmp/ll-p2')
+    const llDeny = await insideExit([
+      'su', '-s', '/bin/sh', 'dsh-im-a', '-c',
+      'LL=$(find /opt/octopus/current/ -name landlock-run -type f | head -n 1); '
+      + 'PYTHONHOME=/opt/octopus/current/kb-runtime/usr '
+      + 'LD_LIBRARY_PATH=/opt/octopus/current/kb-runtime/usr/lib/aarch64-linux-gnu:/opt/octopus/current/kb-runtime/lib/aarch64-linux-gnu:/opt/octopus/current/kb-runtime/usr/lib/x86_64-linux-gnu:/opt/octopus/current/kb-runtime/lib/x86_64-linux-gnu '
+      + 'prlimit --as=536870912 --cpu=10 --fsize=16777216 --nofile=128 -- '
+      + '"$LL" --ro /opt/octopus/current/kb-runtime --ro /usr/lib --ro /lib --ro /etc/ld.so.cache --rw /tmp/ll-p1/kb --rw /tmp/ll-p1/tmp --rw /dev/null '
+      + '-- /opt/octopus/current/kb-runtime/usr/bin/python3.11 -B -s -S -c \'open("/tmp/ll-p2/secret.txt").read()\'',
+    ])
+    requireCondition(
+      llDeny.code !== 0 && `${llDeny.stdout}\n${llDeny.stderr}`.includes('PermissionError'),
+      `Expected Landlock + prlimit PermissionError on cross-project read, got ${JSON.stringify(llDeny)}`,
+    )
+    recordCheck('landlock_and_prlimit_cross_project_filesystem_denial', { exitCode: llDeny.code, denied: true })
+  })
 
   // 3. End-to-end TLS 1.3 enrolled-device verification across two identities + manager + out-of-project member!
-  const endToEndScript = buildInstalledEndToEndScript({
-    adminClientTimeoutMs,
-    loopbackModelPort: LOOPBACK_MODEL_PORT,
+  await runQualificationStage(SUITE_NAME, 'installed_e2e_verification', async () => {
+    const endToEndScript = buildInstalledEndToEndScript({
+      adminClientTimeoutMs,
+      assignmentWaitTimeoutMs,
+      loopbackModelPort: LOOPBACK_MODEL_PORT,
+    })
+    const e2eOut = assertInstalledEndToEndReport(
+      JSON.parse(await insideWithTimeout(stageExecTimeoutMs, '/opt/octopus/current/bin/node', '--input-type=module', '-e', endToEndScript)),
+    )
+    recordCheck('installed_e2e_real_execution_plan_assets_kb_handoff_multiproject_teams', e2eOut)
   })
-  const e2eOut = assertInstalledEndToEndReport(
-    JSON.parse(await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', endToEndScript)),
-  )
-  recordCheck('installed_e2e_real_execution_plan_assets_kb_handoff_multiproject_teams', e2eOut)
 
   // 4. Crash recovery across real `systemctl stop` + SQLite in-flight simulation + `systemctl start`:
   //    separately exercise unrevoked recovery (`emp-beta` / `proj-beta`), revoked assignment refusal
   //    (`emp-alpha` / `proj-alpha`), rollback non-revival, zero duplicate execution, and concealment!
-  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
-  await inside(
-    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
-    `import { DatabaseSync } from 'node:sqlite';
-     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
-     const rows = db.prepare('SELECT key, value FROM u_im_cloud_project_workspace_project_assignments').all();
-     let patchedUnrevoked = 0;
-     let patchedRevoked = 0;
-     for (const row of rows) {
-       const rec = JSON.parse(row.value);
-       if (rec.assignmentId === 'assign-inst-crash-carol' && rec.projectCode === 'proj-beta') {
-         rec.status = 'running';
-         rec.resultSummary = null;
-         rec.completedAt = null;
-         db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
-         patchedUnrevoked += 1;
-       } else if (rec.assignmentId === 'assign-inst-revoked-carol' && rec.projectCode === 'proj-alpha') {
-         rec.status = 'running';
-         rec.resultSummary = null;
-         rec.completedAt = null;
-         db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
-         patchedRevoked += 1;
+  await runQualificationStage(SUITE_NAME, 'post_restart_crash_recovery_verification', async () => {
+    await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+    await inside(
+      '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+      `import { DatabaseSync } from 'node:sqlite';
+       const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
+       const rows = db.prepare('SELECT key, value FROM u_im_cloud_project_workspace_project_assignments').all();
+       let patchedUnrevoked = 0;
+       let patchedRevoked = 0;
+       for (const row of rows) {
+         const rec = JSON.parse(row.value);
+         if (rec.assignmentId === 'assign-inst-crash-carol' && rec.projectCode === 'proj-beta') {
+           rec.status = 'running';
+           rec.resultSummary = null;
+           rec.completedAt = null;
+           db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
+           patchedUnrevoked += 1;
+         } else if (rec.assignmentId === 'assign-inst-revoked-carol' && rec.projectCode === 'proj-alpha') {
+           rec.status = 'running';
+           rec.resultSummary = null;
+           rec.completedAt = null;
+           db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
+           patchedRevoked += 1;
+         }
        }
-     }
-     db.close();
-     if (patchedUnrevoked !== 1 || patchedRevoked !== 1) {
-       throw new Error('Expected to patch 1 unrevoked and 1 revoked crash-recovery row, patched ' + JSON.stringify({ patchedUnrevoked, patchedRevoked }));
-     }`,
-  )
-  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
-  await waitForResidentReady()
-  const postRestartScript = buildInstalledPostRestartScript({
-    adminClientTimeoutMs,
-    loopbackModelPort: LOOPBACK_MODEL_PORT,
+       db.close();
+       if (patchedUnrevoked !== 1 || patchedRevoked !== 1) {
+         throw new Error('Expected to patch 1 unrevoked and 1 revoked crash-recovery row, patched ' + JSON.stringify({ patchedUnrevoked, patchedRevoked }));
+       }`,
+    )
+    await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+    await waitForResidentReady()
+    const postRestartScript = buildInstalledPostRestartScript({
+      adminClientTimeoutMs,
+      assignmentWaitTimeoutMs,
+      loopbackModelPort: LOOPBACK_MODEL_PORT,
+    })
+    const postRestartOut = assertInstalledPostRestartReport(
+      JSON.parse(await insideWithTimeout(stageExecTimeoutMs, '/opt/octopus/current/bin/node', '--input-type=module', '-e', postRestartScript)),
+    )
+    recordCheck('post_systemctl_restart_crash_recovery_zero_duplicate_exec', postRestartOut)
   })
-  const postRestartOut = assertInstalledPostRestartReport(
-    JSON.parse(await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', postRestartScript)),
-  )
-  recordCheck('post_systemctl_restart_crash_recovery_zero_duplicate_exec', postRestartOut)
 
   process.stdout.write(`${JSON.stringify({ ok: true, checksCount: checks.length, checks, report }, null, 2)}\n`)
 }
@@ -878,14 +880,16 @@ async function main(): Promise<void> {
 /**
  * Build the embedded ESM post-restart verification script executed after `systemctl start`.
  *
- * @param options - Admin HTTPS client timeout and loopback model server port.
+ * @param options - Admin HTTPS client timeout, bounded assignment settlement wait deadline, and loopback model server port.
  * @returns Executable ESM JavaScript source string.
  */
 export function buildInstalledPostRestartScript(options: {
   readonly adminClientTimeoutMs: number
+  readonly assignmentWaitTimeoutMs?: number
   readonly loopbackModelPort?: number
 }): string {
   const adminClientTimeoutMs = options.adminClientTimeoutMs
+  const assignmentWaitTimeoutMs = options.assignmentWaitTimeoutMs ?? DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS
   const loopbackModelPort = options.loopbackModelPort ?? LOOPBACK_MODEL_PORT
   return `
 import { createHash, X509Certificate } from 'node:crypto';
@@ -1106,14 +1110,111 @@ const recoveredCrashConcealedInDaveList = !daveBetaAssignments.some(a => a.assig
   && !JSON.stringify(daveBetaAssignments).includes(st.expectedCarolCrashSummary);
 
 // 5. Prove rollback of emp-alpha to alphaR1 does NOT revive disabled project_plan_mutate authority across restart!
-const awaitAssignmentSettled = async (deviceToken, projectCode, initial) => {
+/**
+ * Wait for a project assignment to leave in-flight states up to a bounded deadline,
+ * supporting caller cancellation and throwing a diagnostic error on timeout.
+ *
+ * @param {string} deviceToken
+ * @param {string} projectCode
+ * @param {any} initial
+ * @param {{
+ *   timeoutMs?: number,
+ *   pollIntervalMs?: number,
+ *   now?: () => number,
+ *   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>,
+ *   signal?: AbortSignal,
+ *   pollAssignment?: (assignmentId: string, signal?: AbortSignal) => Promise<any>,
+ * }} [waitOptions]
+ */
+async function awaitAssignmentSettled(deviceToken, projectCode, initial, waitOptions) {
+  const opts = waitOptions ?? {};
+  const VALID_STATUSES = ['pending_admission', 'admitted', 'running', 'completed', 'failed', 'cancelled', 'suppressed'];
+  const IN_FLIGHT_STATUSES = ['pending_admission', 'admitted', 'running'];
+  if (!initial || !VALID_STATUSES.includes(initial.status)) {
+    throw new Error('Unexpected immediate assignment status: ' + JSON.stringify(initial));
+  }
+  const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : ${assignmentWaitTimeoutMs};
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new Error('Invalid assignment wait timeoutMs: ' + String(timeoutMs));
+  }
+  const pollIntervalMs = typeof opts.pollIntervalMs === 'number' && opts.pollIntervalMs > 0
+    ? opts.pollIntervalMs
+    : ${DEFAULT_ASSIGNMENT_POLL_INTERVAL_MS};
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const signal = opts.signal;
+  const makeAbortError = (abortSignal) => {
+    const reason = abortSignal?.reason;
+    if (reason instanceof Error) return reason;
+    const err = new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'Assignment wait aborted');
+    err.name = 'AbortError';
+    return err;
+  };
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw makeAbortError(signal);
+  };
+  const raceWithAbort = (promise, abortSignal) => {
+    if (!abortSignal) return promise;
+    if (abortSignal.aborted) return Promise.reject(makeAbortError(abortSignal));
+    return new Promise((resolveRace, rejectRace) => {
+      const onAbort = () => rejectRace(makeAbortError(abortSignal));
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => { abortSignal.removeEventListener('abort', onAbort); resolveRace(value); },
+        (err) => { abortSignal.removeEventListener('abort', onAbort); rejectRace(err); },
+      );
+    });
+  };
+  const sleep = typeof opts.sleep === 'function'
+    ? opts.sleep
+    : (ms, abortSignal) => new Promise((resolveWait, rejectWait) => {
+      if (abortSignal?.aborted) {
+        rejectWait(makeAbortError(abortSignal));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        rejectWait(makeAbortError(abortSignal));
+      };
+      const timer = setTimeout(() => {
+        abortSignal?.removeEventListener('abort', onAbort);
+        resolveWait(undefined);
+      }, ms);
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+    });
+  const pollAssignment = typeof opts.pollAssignment === 'function'
+    ? opts.pollAssignment
+    : (assignmentId) => client.getProjectAssignment(deviceToken, { projectCode, assignmentId });
+  throwIfAborted();
   let cur = initial;
-  for (let i = 0; ['pending_admission', 'admitted', 'running'].includes(cur.status) && i < 200; i += 1) {
-    await new Promise(resolveWait => setTimeout(resolveWait, 150));
-    cur = await client.getProjectAssignment(deviceToken, { projectCode, assignmentId: cur.assignmentId });
+  const startedAt = now();
+  const deadline = startedAt + timeoutMs;
+  let attempts = 0;
+  while (IN_FLIGHT_STATUSES.includes(cur.status)) {
+    throwIfAborted();
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      const elapsedMs = Math.max(0, now() - startedAt);
+      throw new Error(
+        "Assignment '" + String(cur.assignmentId ?? 'unknown') + "' in project '" + projectCode
+        + "' did not settle within " + timeoutMs + 'ms '
+        + '(elapsedMs=' + elapsedMs + ', attempts=' + attempts
+        + ', status=' + String(cur.status)
+        + ', errorCode=' + String(cur.errorCode ?? null)
+        + ', completedAt=' + String(cur.completedAt ?? null)
+        + ', executedTools=' + JSON.stringify(cur.executedTools ?? []) + ')',
+      );
+    }
+    await sleep(Math.min(pollIntervalMs, remaining), signal);
+    throwIfAborted();
+    attempts += 1;
+    cur = await raceWithAbort(pollAssignment(cur.assignmentId, signal), signal);
+    throwIfAborted();
+    if (!cur || !VALID_STATUSES.includes(cur.status)) {
+      throw new Error('Unexpected polled assignment status: ' + JSON.stringify(cur));
+    }
   }
   return cur;
-};
+}
 const rollbackCheckSubmit = await client.submitProjectAssignment(st.carolToken, {
   projectCode: 'proj-alpha',
   assignmentId: 'assign-inst-rollback-mutate-check',
@@ -1166,14 +1267,19 @@ console.log(JSON.stringify(buildInstalledPostRestartReport({
 /**
  * Build the embedded ESM end-to-end verification script executed inside the installed Linux container.
  *
- * @param options - Admin HTTPS client timeout and loopback model server port.
+ * @param options - Admin HTTPS client timeout, bounded assignment settlement wait deadline, and loopback model server port.
  * @returns Executable ESM JavaScript source string.
  */
 export function buildInstalledEndToEndScript(options: {
   readonly adminClientTimeoutMs: number
+  readonly assignmentWaitTimeoutMs?: number
   readonly loopbackModelPort?: number
 }): string {
   const adminClientTimeoutMs = options.adminClientTimeoutMs
+  const assignmentWaitTimeoutMs = options.assignmentWaitTimeoutMs ?? DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS
+  const withdrawGateWaitTimeoutMs = assignmentWaitTimeoutMs > DEFAULT_NATIVE_ASSIGNMENT_WAIT_TIMEOUT_MS
+    ? Math.min(60_000, assignmentWaitTimeoutMs)
+    : 6_000
   const loopbackModelPort = options.loopbackModelPort ?? LOOPBACK_MODEL_PORT
   return `
 import { createHash, X509Certificate } from 'node:crypto';
@@ -1204,7 +1310,7 @@ const sha256 = v => createHash('sha256').update(v).digest('hex');
 const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
 const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
 const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256, timeoutMs: ${adminClientTimeoutMs} });
-const ipc = new AdminControlIpcClient('/run/dsh-im-admin/a/control.sock', 'tenant-a', 15000);
+const ipc = new AdminControlIpcClient('/run/dsh-im-admin/a/control.sock', 'tenant-a', ${adminClientTimeoutMs});
 const caps = (await client.probeCapabilities()).capabilities;
 const ROUTE_A = caps.availableModelRoutes[0];
 const ROUTE_B = caps.availableModelRoutes[1] ?? ROUTE_A;
@@ -1944,17 +2050,111 @@ try {
 } catch (e) { daveExecDenied = e.statusCode ?? -1; }
 if (daveExecDenied !== 403) throw new Error('Expected excluded member Dave denied 403 on assignment, got ' + daveExecDenied);
 
-const awaitAssignmentSettled = async (deviceToken, projectCode, initial) => {
-  if (!['pending_admission', 'admitted', 'running', 'completed', 'failed', 'cancelled', 'suppressed'].includes(initial.status)) {
+/**
+ * Wait for a project assignment to leave in-flight states up to a bounded deadline,
+ * supporting caller cancellation and throwing a diagnostic error on timeout.
+ *
+ * @param {string} deviceToken
+ * @param {string} projectCode
+ * @param {any} initial
+ * @param {{
+ *   timeoutMs?: number,
+ *   pollIntervalMs?: number,
+ *   now?: () => number,
+ *   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>,
+ *   signal?: AbortSignal,
+ *   pollAssignment?: (assignmentId: string, signal?: AbortSignal) => Promise<any>,
+ * }} [waitOptions]
+ */
+async function awaitAssignmentSettled(deviceToken, projectCode, initial, waitOptions) {
+  const opts = waitOptions ?? {};
+  const VALID_STATUSES = ['pending_admission', 'admitted', 'running', 'completed', 'failed', 'cancelled', 'suppressed'];
+  const IN_FLIGHT_STATUSES = ['pending_admission', 'admitted', 'running'];
+  if (!initial || !VALID_STATUSES.includes(initial.status)) {
     throw new Error('Unexpected immediate assignment status: ' + JSON.stringify(initial));
   }
+  const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : ${assignmentWaitTimeoutMs};
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new Error('Invalid assignment wait timeoutMs: ' + String(timeoutMs));
+  }
+  const pollIntervalMs = typeof opts.pollIntervalMs === 'number' && opts.pollIntervalMs > 0
+    ? opts.pollIntervalMs
+    : ${DEFAULT_ASSIGNMENT_POLL_INTERVAL_MS};
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const signal = opts.signal;
+  const makeAbortError = (abortSignal) => {
+    const reason = abortSignal?.reason;
+    if (reason instanceof Error) return reason;
+    const err = new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'Assignment wait aborted');
+    err.name = 'AbortError';
+    return err;
+  };
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw makeAbortError(signal);
+  };
+  const raceWithAbort = (promise, abortSignal) => {
+    if (!abortSignal) return promise;
+    if (abortSignal.aborted) return Promise.reject(makeAbortError(abortSignal));
+    return new Promise((resolveRace, rejectRace) => {
+      const onAbort = () => rejectRace(makeAbortError(abortSignal));
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => { abortSignal.removeEventListener('abort', onAbort); resolveRace(value); },
+        (err) => { abortSignal.removeEventListener('abort', onAbort); rejectRace(err); },
+      );
+    });
+  };
+  const sleep = typeof opts.sleep === 'function'
+    ? opts.sleep
+    : (ms, abortSignal) => new Promise((resolveWait, rejectWait) => {
+      if (abortSignal?.aborted) {
+        rejectWait(makeAbortError(abortSignal));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        rejectWait(makeAbortError(abortSignal));
+      };
+      const timer = setTimeout(() => {
+        abortSignal?.removeEventListener('abort', onAbort);
+        resolveWait(undefined);
+      }, ms);
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+    });
+  const pollAssignment = typeof opts.pollAssignment === 'function'
+    ? opts.pollAssignment
+    : (assignmentId) => client.getProjectAssignment(deviceToken, { projectCode, assignmentId });
+  throwIfAborted();
   let cur = initial;
-  for (let i = 0; ['pending_admission', 'admitted', 'running'].includes(cur.status) && i < 200; i += 1) {
-    await new Promise(resolveWait => setTimeout(resolveWait, 150));
-    cur = await client.getProjectAssignment(deviceToken, { projectCode, assignmentId: cur.assignmentId });
+  const startedAt = now();
+  const deadline = startedAt + timeoutMs;
+  let attempts = 0;
+  while (IN_FLIGHT_STATUSES.includes(cur.status)) {
+    throwIfAborted();
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      const elapsedMs = Math.max(0, now() - startedAt);
+      throw new Error(
+        "Assignment '" + String(cur.assignmentId ?? 'unknown') + "' in project '" + projectCode
+        + "' did not settle within " + timeoutMs + 'ms '
+        + '(elapsedMs=' + elapsedMs + ', attempts=' + attempts
+        + ', status=' + String(cur.status)
+        + ', errorCode=' + String(cur.errorCode ?? null)
+        + ', completedAt=' + String(cur.completedAt ?? null)
+        + ', executedTools=' + JSON.stringify(cur.executedTools ?? []) + ')',
+      );
+    }
+    await sleep(Math.min(pollIntervalMs, remaining), signal);
+    throwIfAborted();
+    attempts += 1;
+    cur = await raceWithAbort(pollAssignment(cur.assignmentId, signal), signal);
+    throwIfAborted();
+    if (!cur || !VALID_STATUSES.includes(cur.status)) {
+      throw new Error('Unexpected polled assignment status: ' + JSON.stringify(cur));
+    }
   }
   return cur;
-};
+}
 
 // REAL single-employee execution on alphaR1 with ALL 6 project workspace tools!
 const a1Submit = await client.submitProjectAssignment(bob.deviceToken, {
@@ -2128,12 +2328,22 @@ const withdrawPromise = client.submitProjectAssignment(bob.deviceToken, {
   err => ({ ok: false, code: err.code ?? '', status: err.statusCode ?? -1 }),
 );
 let enteredWithdraw = false;
-for (let i = 0; i < 60; i += 1) {
+const withdrawWaitStartedAt = Date.now();
+const withdrawWaitDeadline = withdrawWaitStartedAt + ${withdrawGateWaitTimeoutMs};
+while (true) {
   const st = await getLoopbackStats();
   if (st.withdrawEntered >= 1) { enteredWithdraw = true; break; }
-  await new Promise(resolveWait => setTimeout(resolveWait, 100));
+  const remaining = withdrawWaitDeadline - Date.now();
+  if (remaining <= 0) break;
+  await new Promise(resolveWait => setTimeout(resolveWait, Math.min(100, remaining)));
 }
-if (!enteredWithdraw) throw new Error('Timed out waiting for resident to enter WITHDRAW_LIVE_TEST model turn');
+if (!enteredWithdraw) {
+  throw new Error(
+    'Timed out waiting for resident to enter WITHDRAW_LIVE_TEST model turn '
+    + '(elapsedMs=' + Math.max(0, Date.now() - withdrawWaitStartedAt)
+    + ', timeoutMs=' + ${withdrawGateWaitTimeoutMs} + ')',
+  );
+}
 await client.withdrawProjectTarget(carol.deviceToken, {
   projectCode: 'proj-alpha', publishedTargetId: 'emp-withdraw', reason: 'Live withdrawal QA',
 });
@@ -2304,12 +2514,23 @@ async function run(): Promise<void> {
   try {
     await main()
   } catch (error: unknown) {
-    process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`)
+    const safeMessage = sanitizeQualificationFailureDetail(
+      error instanceof Error ? error.message : String(error),
+    )
+    process.stderr.write(`${safeMessage}\n`)
     process.exitCode = 1
   } finally {
-    if (container) {
-      await docker(['rm', '-f', container], 30_000).catch(() => undefined)
-    }
+    const cleanupRef = container ?? (containerLaunchAttempted ? containerName : undefined)
+    await cleanupQualificationContainer({
+      containerRef: cleanupRef,
+      timeoutMs: containerCleanupTimeoutMs,
+      removeContainer: async (ref, timeoutMs) => {
+        await docker(['rm', '-f', ref], timeoutMs)
+      },
+      onWarning: (warning) => {
+        process.stderr.write(`[${SUITE_NAME}] Cleanup warning: ${warning}\n`)
+      },
+    })
   }
 }
 
