@@ -36,7 +36,7 @@ import { createUserMessage, ToolCallId, type ContentBlock, type GenerateOptions 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { buildForkSeed, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import * as SessionLogDeepseek from '@deepseek-ai/dsh-session-log-deepseek'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
@@ -2872,20 +2872,20 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       })
       await boot.ctx.askKnowledge.removeLibrary({ libraryId: lib2.id })
 
-      // Simulate lib3 vanishing AFTER listLibraries (between buildImmutableSessionBinding and attachOrderedLibraries).
-      const origAttach = boot.ctx.askKnowledge.attach.bind(boot.ctx.askKnowledge)
+      // Simulate lib3 vanishing AFTER listLibraries (between buildImmutableSessionBinding and stageOrderedLibraries).
+      const origPrepareAppend = boot.ctx.askKnowledge.prepareAppend!.bind(boot.ctx.askKnowledge)
       let vanishLib3Once = true
-      boot.ctx.askKnowledge.attach = async (args) => {
+      boot.ctx.askKnowledge.prepareAppend = async (args) => {
         if (vanishLib3Once && args.libraryId === lib3.id) {
           vanishLib3Once = false
           const missingErr = Object.assign(new Error('vanished concurrently'), { code: 'library-missing' })
           throw missingErr
         }
-        return origAttach(args)
+        return origPrepareAppend(args)
       }
 
       const ord = await boot.ctx.sessionController.create({ workspaceId: ws.id })
-      boot.ctx.askKnowledge.attach = origAttach
+      boot.ctx.askKnowledge.prepareAppend = origPrepareAppend
       const ordSess = boot.ctx.sessions.get(ord.sessionId)!
       const snap = boot.ctx.sessionProjections.snapshot(ordSess, ['projectSessionBinding', 'askKnowledgeBindings']).values
       expect(snap.projectSessionBinding?.knowledgeLibraries).toEqual([
@@ -3803,5 +3803,767 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
 
     await boot3.ctx.fiber.dispose()
     contexts.splice(contexts.indexOf(boot3.ctx), 1)
+  })
+
+  it('refuses reclassifying adopted unbound private sessions to isPrivate=false (warm and cold) via Remote API while preserving intentional and existing shared tasks', async () => {
+    const home = join(tempRoot, 'adopted-immut-home')
+    const folder = join(tempRoot, 'adopted-immut-folder')
+    await mkdir(folder, { recursive: true })
+    const llmReqs: GenerateOptions[] = []
+    const sig = new AbortController().signal
+
+    // 1. Pre-workspace adopted conversations (warm + cold) with existing private history.
+    const preBoot = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      llmRequests: llmReqs,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const warmAdopted = await preBoot.ctx.sessionController.create({ cwd: folder })
+    await preBoot.ctx.sessionController.prompt({
+      sessionId: warmAdopted.sessionId,
+      requestId: 'adopted-warm-init' as SessionRequestId,
+      mode: 'queue',
+      content: [{ type: 'text', text: 'PRIVATE_WARM_HISTORY_8801' }],
+    }, sig)
+    await waitAgentIdle(preBoot.ctx, warmAdopted.sessionId)
+
+    const coldAdopted = await preBoot.ctx.sessionController.create({ cwd: folder })
+    await preBoot.ctx.sessionController.prompt({
+      sessionId: coldAdopted.sessionId,
+      requestId: 'adopted-cold-init' as SessionRequestId,
+      mode: 'queue',
+      content: [{ type: 'text', text: 'PRIVATE_COLD_HISTORY_8802' }],
+    }, sig)
+    await waitAgentIdle(preBoot.ctx, coldAdopted.sessionId)
+
+    const ws = await preBoot.ctx.workspaceRegistry.create(folder, 'Adopted Privacy Project')
+    await ws.attachSession(warmAdopted.sessionId)
+    await ws.attachSession(coldAdopted.sessionId)
+    await preBoot.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'ADOPTED_PRIVACY_BRIEF',
+    })
+    await preBoot.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(preBoot.ctx), 1)
+
+    // 2. Reboot: warm one adopted session, leave the other cold.
+    llmReqs.length = 0
+    const boot = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      llmRequests: llmReqs,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const resolvedWarm = await boot.ctx.sessionController.resolveAgent(warmAdopted.sessionId)
+    expect('error' in resolvedWarm).toBe(false)
+    expect(boot.ctx.sessions.get(coldAdopted.sessionId)).toBeUndefined()
+
+    const beforeOv = await boot.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(beforeOv.sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionId: warmAdopted.sessionId, isPrivate: true, bundleRevision: null }),
+      expect.objectContaining({ sessionId: coldAdopted.sessionId, isPrivate: true, bundleRevision: null }),
+    ]))
+    expect(beforeOv.sharedSessions).toEqual([])
+    expect(beforeOv.sharedActivity.filter(a => a.kind === 'session_created')).toEqual([])
+
+    // Explicit isPrivate: false via Remote API MUST reject BEFORE mutation or model activity on BOTH warm and cold!
+    await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: warmAdopted.sessionId,
+      isPrivate: false,
+      prompt: 'Attempt warm visibility flip',
+    })).rejects.toThrow(/visibility is immutable/)
+    await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: coldAdopted.sessionId,
+      isPrivate: false,
+      prompt: 'Attempt cold visibility flip',
+    })).rejects.toThrow(/visibility is immutable/)
+
+    expect(llmReqs).toHaveLength(0)
+    // Cold session was NOT even activated on rejection.
+    expect(boot.ctx.sessions.get(coldAdopted.sessionId)).toBeUndefined()
+    const afterRefusalOv = await boot.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterRefusalOv.sharedSessions).toEqual([])
+    expect(afterRefusalOv.sharedActivity.filter(a => a.kind === 'session_created')).toEqual([])
+    expect(afterRefusalOv.activity.filter(a => a.kind === 'session_created')).toEqual([])
+
+    // 3. Positive first use on warm (omitted isPrivate) and cold (explicit isPrivate: true) stays strictly private!
+    const warmFirst = await boot.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: warmAdopted.sessionId,
+      title: 'PRIVATE_WARM_TITLE_SECRET',
+      prompt: 'First project prompt on warm adopted session',
+    })
+    expect(warmFirst.binding.isPrivate).toBe(true)
+    expect(warmFirst.dispatched).toBe(true)
+    await waitAgentIdle(boot.ctx, warmAdopted.sessionId)
+
+    const coldFirst = await boot.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: coldAdopted.sessionId,
+      isPrivate: true,
+      title: 'PRIVATE_COLD_TITLE_SECRET',
+      prompt: 'First project prompt on cold adopted session',
+    })
+    expect(coldFirst.binding.isPrivate).toBe(true)
+    expect(coldFirst.dispatched).toBe(true)
+    await waitAgentIdle(boot.ctx, coldAdopted.sessionId)
+
+    const afterPrivateUse = await boot.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(afterPrivateUse.sharedSessions).toEqual([])
+    expect(afterPrivateUse.sharedActivity.filter(a => a.kind === 'session_created')).toEqual([])
+    const sharedSurfaceJson = JSON.stringify([
+      afterPrivateUse.sharedSessions,
+      afterPrivateUse.sharedPlan,
+      afterPrivateUse.sharedActivity,
+      await boot.ctx.desktopProjectWorkspace.exportSnapshot({ workspaceId: ws.id }),
+    ])
+    expect(sharedSurfaceJson).not.toContain('PRIVATE_WARM_TITLE_SECRET')
+    expect(sharedSurfaceJson).not.toContain('PRIVATE_COLD_TITLE_SECRET')
+    expect(sharedSurfaceJson).not.toContain(warmAdopted.sessionId)
+    expect(sharedSurfaceJson).not.toContain(coldAdopted.sessionId)
+
+    // 4. Intentional new shared task and follow-up on existing shared task keep working cleanly.
+    const newShared = await boot.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      title: 'Intentional Shared Task',
+      isPrivate: false,
+      prompt: 'Create intentional shared task',
+    })
+    expect(newShared.binding.isPrivate).toBe(false)
+    await waitAgentIdle(boot.ctx, newShared.sessionId)
+
+    const sharedFollowup = await boot.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: newShared.sessionId,
+      prompt: 'Continue existing shared task',
+    })
+    expect(sharedFollowup.binding.isPrivate).toBe(false)
+    await waitAgentIdle(boot.ctx, newShared.sessionId)
+
+    await expect(boot.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: newShared.sessionId,
+      isPrivate: true,
+      prompt: 'Cannot flip shared back to private',
+    })).rejects.toThrow(/visibility is immutable/)
+
+    const finalOv = await boot.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(finalOv.sharedSessions.map(s => s.sessionId)).toEqual([newShared.sessionId])
+    expect(finalOv.sharedActivity.some(a => a.entityId === newShared.sessionId)).toBe(true)
+
+    await boot.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot.ctx), 1)
+  })
+
+  it('aligns cold and live user forks of direct and subagent parents (shared and private) across list, overview, restarts, and restored permissions', async () => {
+    const home = join(tempRoot, 'subagent-fork-align-home')
+    const folder = join(tempRoot, 'subagent-fork-align-folder')
+    await mkdir(folder, { recursive: true })
+    const sig = new AbortController().signal
+
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Fork Alignment Project')
+    await boot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'FORK_ALIGNMENT_RULE',
+    })
+
+    // Create one shared parent and one private parent, plus a parent-only task grant and workspace grant.
+    const sharedParent = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      title: 'Shared Parent',
+      isPrivate: false,
+      prompt: 'Shared parent turn 1',
+    })
+    await waitAgentIdle(boot1.ctx, sharedParent.sessionId)
+
+    const privateParent = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      title: 'Private Parent',
+      isPrivate: true,
+      prompt: 'Private parent turn 1',
+    })
+    await waitAgentIdle(boot1.ctx, privateParent.sessionId)
+
+    await boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      sessionId: sharedParent.sessionId,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 300_000,
+    })
+    const wsGrant = await boot1.ctx.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'workspace',
+      workspaceId: ws.id,
+      mode: 'workspace-write',
+      capabilities: ['filesystem'],
+      ttlMs: 300_000,
+    })
+
+    // Run delegated subagents under both shared and private parents (forked with seed & spawned fresh).
+    const sharedParentAgent = boot1.ctx.agents.get(sharedParent.sessionId)!
+    const sharedSubSeed = buildForkSeed(
+      sharedParentAgent.session.snapshotEvents(),
+      sharedParentAgent.session.snapshotEvents().at(-1)!.seq,
+    )
+    const sharedSubRun = await startInProcessRun({
+      label: 'shared-sub',
+      prompt: [{ type: 'text', text: 'Shared subagent turn' }],
+      parent: sharedParentAgent,
+      signal: sig,
+      descriptor: snapshotSubagentDescriptor({ mode: 'one-shot', provider: 'fork', label: 'shared-sub' }),
+    }, { seed: sharedSubSeed })
+    await sharedSubRun.result
+    const sharedSubId = sharedSubRun.localAgent!.id
+    await sharedSubRun.dispose()
+
+    const privateParentAgent = boot1.ctx.agents.get(privateParent.sessionId)!
+    const privateSubRun = await startInProcessRun({
+      label: 'private-sub',
+      prompt: [{ type: 'text', text: 'Private subagent turn' }],
+      parent: privateParentAgent,
+      signal: sig,
+      descriptor: snapshotSubagentDescriptor({ mode: 'one-shot', provider: 'spawn', label: 'private-sub' }),
+    }, {})
+    await privateSubRun.result
+    const privateSubId = privateSubRun.localAgent!.id
+    await privateSubRun.dispose()
+
+    // True delegated subagents MUST stay out of workspace membership and top-level lists.
+    const beforeColdOv = await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(beforeColdOv.sessions.some(s => s.sessionId === sharedSubId || s.sessionId === privateSubId)).toBe(false)
+    expect(beforeColdOv.sharedSessions.some(s => s.sessionId === sharedSubId || s.sessionId === privateSubId)).toBe(false)
+
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // Cold reboot: fork BOTH cold subagents AND direct shared/private parents!
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws2 = boot2.ctx.workspaceRegistry.get(ws.id)!
+
+    const coldSharedSubFork = await boot2.ctx.sessionController.fork({ sessionId: sharedSubId })
+    const coldPrivateSubFork = await boot2.ctx.sessionController.fork({ sessionId: privateSubId })
+    const directSharedFork = await boot2.ctx.sessionController.fork({ sessionId: sharedParent.sessionId })
+    const directPrivateFork = await boot2.ctx.sessionController.fork({ sessionId: privateParent.sessionId })
+
+    const assertAlignedProjections = async (ctx: Context): Promise<void> => {
+      const localList = await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws.id, audience: 'local-owner' })
+      const sharedList = await ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws.id, audience: 'shared' })
+      const overview = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      const localIds = localList.map(s => s.sessionId)
+      const sharedIds = sharedList.map(s => s.sessionId)
+      const ovLocalIds = overview.sessions.map(s => s.sessionId)
+      const ovSharedIds = overview.sharedSessions.map(s => s.sessionId)
+
+      // Exact alignment between listProjectSessions and getOverview.
+      expect(ovLocalIds).toEqual(localIds)
+      expect(ovSharedIds).toEqual(sharedIds)
+
+      // All 4 user forks + 2 parents appear in local-owner; true delegated subagents NEVER appear!
+      for (const expectedLocal of [
+        sharedParent.sessionId,
+        privateParent.sessionId,
+        coldSharedSubFork.sessionId,
+        coldPrivateSubFork.sessionId,
+        directSharedFork.sessionId,
+        directPrivateFork.sessionId,
+      ]) {
+        expect(localIds).toContain(expectedLocal)
+      }
+      expect(localIds).not.toContain(sharedSubId)
+      expect(localIds).not.toContain(privateSubId)
+
+      // Shared projections contain shared parent + BOTH shared forks (direct and cold subagent),
+      // NEVER private parent, private forks, or delegated subagents!
+      expect(sharedIds.sort()).toEqual(
+        [sharedParent.sessionId, coldSharedSubFork.sessionId, directSharedFork.sessionId].sort(),
+      )
+      for (const sid of [privateParent.sessionId, coldPrivateSubFork.sessionId, directPrivateFork.sessionId, sharedSubId, privateSubId]) {
+        expect(sharedIds).not.toContain(sid)
+        expect(overview.sharedActivity.some(a => a.entityId === sid)).toBe(false)
+      }
+      // Each successful fork has EXACTLY ONE session_created activity entry!
+      const allForkIds = [
+        coldSharedSubFork.sessionId,
+        coldPrivateSubFork.sessionId,
+        directSharedFork.sessionId,
+        directPrivateFork.sessionId,
+      ]
+      for (const forkId of allForkIds) {
+        expect(overview.activity.filter(a => a.kind === 'session_created' && a.entityId === forkId)).toHaveLength(1)
+      }
+      expect(overview.sharedActivity.filter(a => a.kind === 'session_created' && a.entityId === coldSharedSubFork.sessionId)).toHaveLength(1)
+    }
+
+    await assertAlignedProjections(boot2.ctx)
+
+    // Shared Plan tool can link the cold shared subagent fork and shared query exposes the link!
+    const forkAgent = boot2.ctx.agents.get(coldSharedSubFork.sessionId)!
+    const linkCreate = await boot2.ctx.tools.execute({
+      callId: ToolCallId('link-cold-shared-fork'),
+      name: 'project_plan_mutate',
+      arguments: {
+        action: 'create',
+        expectedRevision: 0,
+        title: 'Linked To Cold Subagent Fork',
+        linkedSessionId: coldSharedSubFork.sessionId,
+      },
+      agent: forkAgent,
+      signal: sig,
+    })
+    expect(linkCreate.isError).toBe(false)
+    const sharedPlan = await boot2.ctx.projectWorkspaces.queryPlan({ workspaceId: ws.id, audience: 'shared' })
+    expect(sharedPlan.cards.find(c => c.title === 'Linked To Cold Subagent Fork')?.linkedSessionId)
+      .toBe(coldSharedSubFork.sessionId)
+
+    // Normal restored permission behavior on cold user fork of subagent:
+    // - Distinct owner (not delegated subagent), does NOT inherit parent's command task grant or delegation grant
+    // - Receives active workspace filesystem grant while attached, independently of detaching parent
+    // - Loses workspace grant when the fork itself is detached or archived, regains when reattached
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'command' }).mode).toBe('read-only')
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+    await ws2.detachSession(sharedParent.sessionId)
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+    await ws2.attachSession(sharedParent.sessionId)
+
+    await ws2.detachSession(coldSharedSubFork.sessionId)
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'filesystem' }).mode).toBe('read-only')
+    await ws2.attachSession(coldSharedSubFork.sessionId)
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+
+    // Cold user fork can receive its own task-scoped grant!
+    const forkTaskGrant = await boot2.ctx.desktopProjectWorkspace.grantScopedPermission({
+      scope: 'task',
+      workspaceId: ws.id,
+      sessionId: coldSharedSubFork.sessionId,
+      mode: 'workspace-write',
+      capabilities: ['command'],
+      ttlMs: 300_000,
+    })
+    expect(forkTaskGrant.sessionId).toBe(coldSharedSubFork.sessionId)
+    expect(boot2.ctx.sandboxPolicy.resolve({ session: forkAgent.session, capability: 'command' }).mode).toBe('workspace-write')
+
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+
+    // Restart again: projections, activity uniqueness, and restored permissions all hold!
+    const boot3 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    await assertAlignedProjections(boot3.ctx)
+    const resumedFork = await boot3.ctx.sessionController.resolveAgent(coldSharedSubFork.sessionId)
+    expect('error' in resumedFork).toBe(false)
+    if (!('error' in resumedFork)) {
+      expect(boot3.ctx.sandboxPolicy.resolve({ session: resumedFork.agent.session, capability: 'filesystem' }).mode).toBe('workspace-write')
+      expect(boot3.ctx.sandboxPolicy.resolve({ session: resumedFork.agent.session, capability: 'command' }).mode).toBe('workspace-write')
+      expect(boot3.ctx.permissionPresets.current(resumedFork.agent.session)).toBe('read-only')
+    }
+    await boot3.ctx.desktopProjectWorkspace.revokeScopedPermission({ grantId: wsGrant.grantId })
+    await boot3.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot3.ctx), 1)
+  })
+
+  it('prevents failed or interrupted fork attachment from leaving session_created or project_sessions rows, registers successful retry once, and retains legitimate history', async () => {
+    const home = join(tempRoot, 'fork-preattach-home')
+    const folder = join(tempRoot, 'fork-preattach-folder')
+    await mkdir(folder, { recursive: true })
+
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Fork Pre-Attach Project')
+    const sharedParent = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      title: 'Shared Parent',
+      isPrivate: false,
+      prompt: 'Parent turn 1',
+    })
+    await waitAgentIdle(boot1.ctx, sharedParent.sessionId)
+    const privateParent = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      title: 'Private Parent',
+      isPrivate: true,
+      prompt: 'Private parent turn 1',
+    })
+    await waitAgentIdle(boot1.ctx, privateParent.sessionId)
+
+    const sqlitePath = await findWorkspaceSqlitePath(home)
+    const readSqliteSessionIds = (): string[] => {
+      const db = new DatabaseSync(sqlitePath)
+      try {
+        return (db.prepare('SELECT session_id FROM project_sessions').all() as Array<{ session_id: string }>).map(r => r.session_id)
+      } finally {
+        db.close()
+      }
+    }
+
+    // 1. Throw during workspace.attachSession on BOTH shared and private forks -> ZERO session_created or project_sessions!
+    const liveWs = boot1.ctx.workspaceRegistry.get(ws.id)!
+    const origAttach = liveWs.attachSession.bind(liveWs)
+    liveWs.attachSession = async () => {
+      throw new Error('SIMULATED_ATTACH_THROW')
+    }
+    let failedSharedForkId: SessionId | undefined
+    const offTrackFailed = boot1.ctx.on('agent/created', ({ agent }) => {
+      if (agent.session.header.parentSession === sharedParent.sessionId) {
+        failedSharedForkId = agent.id
+      }
+    })
+    await expect(boot1.ctx.sessionController.fork({ sessionId: sharedParent.sessionId })).rejects.toThrow(/SIMULATED_ATTACH_THROW/)
+    await expect(boot1.ctx.sessionController.fork({ sessionId: privateParent.sessionId })).rejects.toThrow(/SIMULATED_ATTACH_THROW/)
+    offTrackFailed()
+    liveWs.attachSession = origAttach
+    expect(failedSharedForkId).toBeDefined()
+
+    expect(readSqliteSessionIds().sort()).toEqual([sharedParent.sessionId, privateParent.sessionId].sort())
+    const actAfterThrow = await boot1.ctx.projectWorkspaces.listActivity({ workspaceId: ws.id, audience: 'local-owner' })
+    const sharedActAfterThrow = await boot1.ctx.projectWorkspaces.listActivity({ workspaceId: ws.id, audience: 'shared' })
+    expect(actAfterThrow.filter(a => a.kind === 'session_created').map(a => a.entityId).sort())
+      .toEqual([sharedParent.sessionId, privateParent.sessionId].sort())
+    expect(sharedActAfterThrow.filter(a => a.kind === 'session_created').map(a => a.entityId))
+      .toEqual([sharedParent.sessionId])
+
+    // 2. Interruption: seeded fork created via agents.create without ever calling workspace.attachSession!
+    const parentAgent = boot1.ctx.agents.get(sharedParent.sessionId)!
+    const interruptedSeed = buildForkSeed(
+      parentAgent.session.snapshotEvents(),
+      parentAgent.session.snapshotEvents().at(-1)!.seq,
+    )
+    const interruptedId = SessionId('session-interrupted-fork-01')
+    const interruptedHandle = await boot1.ctx.agents.create({
+      sessionId: interruptedId,
+      seed: interruptedSeed,
+      inheritedEventCount: parentAgent.session.seq,
+      meta: {
+        cwd: folder,
+        parentSession: sharedParent.sessionId,
+        isSeeded: true,
+      },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    await boot1.ctx.sessions.flush(interruptedHandle.agent.session)
+    await interruptedHandle.dispose()
+
+    expect(readSqliteSessionIds()).not.toContain(interruptedId)
+    expect((await boot1.ctx.projectWorkspaces.listActivity({ workspaceId: ws.id })).some(a => a.entityId === interruptedId)).toBe(false)
+
+    // 3. Restart after throw & interruption -> failed and interrupted forks STILL absent from SQLite & views!
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const ws2 = boot2.ctx.workspaceRegistry.get(ws.id)!
+    const ovAfterRestart = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(ovAfterRestart.sessions.map(s => s.sessionId).sort()).toEqual([sharedParent.sessionId, privateParent.sessionId].sort())
+    expect(ovAfterRestart.activity.filter(a => a.kind === 'session_created').map(a => a.entityId).sort())
+      .toEqual([sharedParent.sessionId, privateParent.sessionId].sort())
+    expect(readSqliteSessionIds().sort()).toEqual([sharedParent.sessionId, privateParent.sessionId].sort())
+
+    // 4. Retry via fresh sessionController.fork -> registers EXACTLY ONCE after attachment!
+    const retriedFork = await boot2.ctx.sessionController.fork({ sessionId: sharedParent.sessionId })
+    const ovAfterRetry = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(ovAfterRetry.sessions.some(s => s.sessionId === retriedFork.sessionId)).toBe(true)
+    expect(ovAfterRetry.sharedSessions.some(s => s.sessionId === retriedFork.sessionId)).toBe(true)
+    expect(ovAfterRetry.activity.filter(a => a.kind === 'session_created' && a.entityId === retriedFork.sessionId)).toHaveLength(1)
+    expect(ovAfterRetry.sharedActivity.filter(a => a.kind === 'session_created' && a.entityId === retriedFork.sessionId)).toHaveLength(1)
+    expect(ovAfterRetry.activity.some(a => a.entityId === failedSharedForkId || a.entityId === interruptedId)).toBe(false)
+
+    // 5. Retry attachment of previously unattached fork AFTER restart -> registers EXACTLY ONCE!
+    await ws2.attachSession(failedSharedForkId!)
+    const actAfterManualRetry = await boot2.ctx.projectWorkspaces.listActivity({ workspaceId: ws.id, audience: 'shared' })
+    expect(actAfterManualRetry.filter(a => a.kind === 'session_created' && a.entityId === failedSharedForkId)).toHaveLength(1)
+    expect((await boot2.ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws.id, audience: 'shared' })).some(
+      s => s.sessionId === failedSharedForkId,
+    )).toBe(true)
+
+    // 6. Detach & archive genuinely attached fork -> retains legitimate historical session_created activity,
+    // and re-attaching does NOT duplicate session_created!
+    await ws2.detachSession(retriedFork.sessionId)
+    await boot2.ctx.workspaceRegistry.archiveSession(retriedFork.sessionId)
+    const ovArchived = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(ovArchived.sessions.some(s => s.sessionId === retriedFork.sessionId)).toBe(false)
+    expect(ovArchived.sharedSessions.some(s => s.sessionId === retriedFork.sessionId)).toBe(false)
+    expect(ovArchived.activity.filter(a => a.kind === 'session_created' && a.entityId === retriedFork.sessionId)).toHaveLength(1)
+    expect(ovArchived.sharedActivity.filter(a => a.kind === 'session_created' && a.entityId === retriedFork.sessionId)).toHaveLength(1)
+
+    await boot2.ctx.workspaceRegistry.unarchiveSession(retriedFork.sessionId)
+    await ws2.attachSession(retriedFork.sessionId)
+    const ovReattached = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(ovReattached.sharedSessions.some(s => s.sessionId === retriedFork.sessionId)).toBe(true)
+    expect(ovReattached.activity.filter(a => a.kind === 'session_created' && a.entityId === retriedFork.sessionId)).toHaveLength(1)
+    expect(ovReattached.sharedActivity.filter(a => a.kind === 'session_created' && a.entityId === retriedFork.sessionId)).toHaveLength(1)
+
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+
+    // 7. Real POSIX read-only storage.sqlite failure (`session/workspace-attach-failed`) on BOTH
+    // shared and private forks leaves zero `project_sessions` or `session_created` rows!
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const storageDbPath = join(home, 'storage.sqlite')
+      await chmod(storageDbPath, 0o444)
+      let bootRo: Awaited<ReturnType<typeof bootHost>> | undefined
+      try {
+        bootRo = await bootHost({
+          dshHome: home,
+          workspaceRoot: folder,
+          mountSessionController: true,
+          mountPermissions: true,
+        })
+        const beforeRoIds = readSqliteSessionIds().sort()
+        await expect(bootRo.ctx.sessionController.fork({ sessionId: sharedParent.sessionId }))
+          .rejects.toThrow(/workspace-attach-failed|readonly/i)
+        await expect(bootRo.ctx.sessionController.fork({ sessionId: privateParent.sessionId }))
+          .rejects.toThrow(/workspace-attach-failed|readonly/i)
+        expect(readSqliteSessionIds().sort()).toEqual(beforeRoIds)
+        const ovRo = await bootRo.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(ovRo.activity.filter(a => a.kind === 'session_created')).toHaveLength(beforeRoIds.length)
+      } finally {
+        if (bootRo !== undefined) {
+          await bootRo.ctx.fiber.dispose()
+          contexts.splice(contexts.indexOf(bootRo.ctx), 1)
+        }
+        await chmod(storageDbPath, 0o600)
+      }
+    }
+  })
+
+  it('recovers staged SQLite session registrations across pre-commit and post-commit process stops without leaking draft titles, bundle revisions, or activity', async () => {
+    const home = join(tempRoot, 'staged-2pc-home')
+    const folder = join(tempRoot, 'staged-2pc-folder')
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'notes.md'), 'STAGED_NOTES_2026', 'utf8')
+    const sig = new AbortController().signal
+
+    // 1. Seed two pre-workspace adopted ordinary conversations BEFORE the workspace is registered.
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const adoptedAbort = await boot1.ctx.sessionController.create({ cwd: folder })
+    await boot1.ctx.sessionController.prompt({
+      sessionId: adoptedAbort.sessionId,
+      requestId: 'staged-pre-1' as SessionRequestId,
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Adopted history kept on pre-commit abort' }],
+    }, sig)
+    await waitAgentIdle(boot1.ctx, adoptedAbort.sessionId)
+    const adoptedCommit = await boot1.ctx.sessionController.create({ cwd: folder })
+    await boot1.ctx.sessionController.prompt({
+      sessionId: adoptedCommit.sessionId,
+      requestId: 'staged-pre-2' as SessionRequestId,
+      mode: 'queue',
+      content: [{ type: 'text', text: 'Adopted history promoted on post-commit stop' }],
+    }, sig)
+    await waitAgentIdle(boot1.ctx, adoptedCommit.sessionId)
+
+    // Also seed two blank pre-commit draft sessions before registering the workspace so
+    // they have zero `project/session-bound` and zero conversation messages in their JSONL
+    // (matching an uncommitted `submitNewComposerSession` killed before `appendDurable`).
+    const draftSharedId = SessionId('session-draft-shared-abort')
+    const draftSharedCreated = await boot1.ctx.sessionController.createOwnedSession(draftSharedId, folder)
+    await boot1.ctx.sessions.flush(draftSharedCreated.agent.session)
+    await draftSharedCreated.handle.dispose()
+
+    const draftPrivateId = SessionId('session-draft-private-abort')
+    const draftPrivateCreated = await boot1.ctx.sessionController.createOwnedSession(draftPrivateId, folder)
+    await boot1.ctx.sessions.flush(draftPrivateCreated.agent.session)
+    await draftPrivateCreated.handle.dispose()
+
+    // Register workspace AFTER the pre-existing and blank draft sessions exist, then attach them.
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'Staged Recovery Workspace')
+    await ws.attachSession(adoptedAbort.sessionId)
+    await ws.attachSession(adoptedCommit.sessionId)
+    await ws.attachSession(draftSharedId)
+    await ws.attachSession(draftPrivateId)
+    await boot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'STAGED_PROJECT_RULES',
+    })
+    const liveWs1 = boot1.ctx.workspaceRegistry.get(ws.id)!
+
+    // 2b. Post-commit stop on NEW shared task (attached AND project/session-bound committed in JSONL,
+    // process died before commitStagedProjectSession ran).
+    const committedSharedId = SessionId('session-draft-shared-commit')
+    const committedSharedCreated = await boot1.ctx.sessionController.createOwnedSession(committedSharedId, folder)
+    await boot1.ctx.sessions.appendDurable(committedSharedCreated.agent.session, [
+      {
+        type: 'project/session-bound',
+        data: {
+          workspaceId: ws.id,
+          projectTitle: 'Staged Recovery Workspace',
+          bundleRevision: 1,
+          instructions: 'STAGED_PROJECT_RULES',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: false,
+          boundAt: 9001,
+        },
+      },
+    ])
+    await liveWs1.attachSession(committedSharedId)
+    await committedSharedCreated.handle.dispose()
+
+    // 2c. Post-commit stop on adopted conversation (project/session-bound committed in JSONL,
+    // process died before commitStagedProjectSession ran).
+    const resolvedAdoptedCommit = await boot1.ctx.sessionController.resolveAgent(adoptedCommit.sessionId)
+    expect('error' in resolvedAdoptedCommit).toBe(false)
+    if (!('error' in resolvedAdoptedCommit)) {
+      await boot1.ctx.sessions.appendDurable(resolvedAdoptedCommit.agent.session, [
+        {
+          type: 'project/session-bound',
+          data: {
+            workspaceId: ws.id,
+            projectTitle: 'Staged Recovery Workspace',
+            bundleRevision: 1,
+            instructions: 'STAGED_PROJECT_RULES',
+            knowledgeLibraries: [],
+            skills: [],
+            approvedCredentialRefs: [],
+            isPrivate: true,
+            boundAt: 9002,
+          },
+        },
+      ])
+    }
+
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // Plant exact staged_project_sessions rows and clear any auto-recorded committed rows
+    // so recovery on restart is the sole actor deciding abort vs promote.
+    const sqlitePath = await findWorkspaceSqlitePath(home)
+    const db = new DatabaseSync(sqlitePath)
+    try {
+      db.exec('DELETE FROM project_sessions; DELETE FROM project_activity WHERE kind = \'session_created\';')
+      const insertStaged = db.prepare(`
+        INSERT OR REPLACE INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      insertStaged.run(draftSharedId, ws.id, 'LEAKED_SHARED_DRAFT_TITLE', 0, 1, 9000, 1)
+      insertStaged.run(draftPrivateId, ws.id, 'LEAKED_PRIVATE_DRAFT_TITLE', 1, 1, 9000, 1)
+      insertStaged.run(adoptedAbort.sessionId, ws.id, 'ABORTED_ADOPTED_TITLE', 1, 1, 9000, 0)
+      insertStaged.run(committedSharedId, ws.id, 'COMMITTED_SHARED_TITLE', 0, 1, 9001, 1)
+      insertStaged.run(adoptedCommit.sessionId, ws.id, 'COMMITTED_ADOPTED_TITLE', 1, 1, 9002, 0)
+    } finally {
+      db.close()
+    }
+
+    // 3. Restart and trigger concurrent reads (getOverview + queryPlan + exportSnapshot + exportPlanMarkdown).
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountPermissions: true,
+    })
+    const [ov2, listed2, sharedListed2, plan2, snap2] = await Promise.all([
+      boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }),
+      boot2.ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws.id, audience: 'local-owner' }),
+      boot2.ctx.projectWorkspaces.listProjectSessions({ workspaceId: ws.id, audience: 'shared' }),
+      boot2.ctx.projectWorkspaces.queryPlan({ workspaceId: ws.id, audience: 'shared' }),
+      boot2.ctx.projectWorkspaces.exportSnapshot(ws.id),
+    ])
+    expect(plan2.cards).toEqual([])
+    expect(snap2.revision).toBe(1)
+
+    // Pre-commit aborted drafts are detached and absent from ALL projections and SQLite!
+    const ws2 = boot2.ctx.workspaceRegistry.get(ws.id)!
+    expect(ws2.sessionIds).not.toContain(draftSharedId)
+    expect(ws2.sessionIds).not.toContain(draftPrivateId)
+    expect(JSON.stringify(ov2)).not.toContain('LEAKED_SHARED_DRAFT_TITLE')
+    expect(JSON.stringify(ov2)).not.toContain('LEAKED_PRIVATE_DRAFT_TITLE')
+    expect(JSON.stringify(ov2)).not.toContain('ABORTED_ADOPTED_TITLE')
+
+    // Pre-commit aborted adopted conversation stays attached as unbound private (bundleRevision: null)!
+    expect(ws2.sessionIds).toContain(adoptedAbort.sessionId)
+    expect(ov2.sessions.find(s => s.sessionId === adoptedAbort.sessionId)).toMatchObject({
+      isPrivate: true,
+      bundleRevision: null,
+    })
+    expect(ov2.activity.some(a => a.entityId === adoptedAbort.sessionId && a.kind === 'session_created')).toBe(false)
+
+    // Post-commit stopped shared & adopted tasks are promoted cleanly into project_sessions & activity!
+    expect(ov2.sessions.find(s => s.sessionId === committedSharedId)).toMatchObject({
+      title: 'COMMITTED_SHARED_TITLE',
+      isPrivate: false,
+      bundleRevision: 1,
+    })
+    expect(ov2.sharedSessions.map(s => s.sessionId)).toEqual([committedSharedId])
+    expect(sharedListed2.map(s => s.sessionId)).toEqual([committedSharedId])
+    expect(listed2.map(s => s.sessionId).sort()).toEqual(
+      [adoptedAbort.sessionId, committedSharedId, adoptedCommit.sessionId].sort(),
+    )
+    expect(ov2.sessions.find(s => s.sessionId === adoptedCommit.sessionId)).toMatchObject({
+      title: 'COMMITTED_ADOPTED_TITLE',
+      isPrivate: true,
+      bundleRevision: 1,
+    })
+    expect(ov2.activity.filter(a => a.kind === 'session_created').map(a => a.entityId).sort())
+      .toEqual([committedSharedId, adoptedCommit.sessionId].sort())
+    expect(ov2.sharedActivity.filter(a => a.kind === 'session_created').map(a => a.entityId))
+      .toEqual([committedSharedId])
+
+    // Verify staged_project_sessions is empty and project_sessions has ONLY the 2 committed rows.
+    const verifyDb = new DatabaseSync(sqlitePath, { readOnly: true })
+    try {
+      expect((verifyDb.prepare('SELECT COUNT(*) AS n FROM staged_project_sessions').get() as { n: number }).n).toBe(0)
+      expect((verifyDb.prepare('SELECT session_id FROM project_sessions').all() as Array<{ session_id: string }>).map(r => r.session_id).sort())
+        .toEqual([committedSharedId, adoptedCommit.sessionId].sort())
+    } finally {
+      verifyDb.close()
+    }
+
+    // Retry submitting on `adoptedAbort` after clean recovery succeeds normally!
+    const retriedAdopted = await boot2.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: adoptedAbort.sessionId,
+      title: 'Recovered Adopted Task',
+      prompt: 'Retry after abort @asset:notes.md',
+    })
+    expect(retriedAdopted.binding.bundleRevision).toBe(1)
+    expect(retriedAdopted.binding.isPrivate).toBe(true)
+    await waitAgentIdle(boot2.ctx, adoptedAbort.sessionId)
+    const ovAfterRetry = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(ovAfterRetry.sessions.find(s => s.sessionId === adoptedAbort.sessionId)).toMatchObject({
+      title: 'Recovered Adopted Task',
+      isPrivate: true,
+      bundleRevision: 1,
+    })
+
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
   })
 })

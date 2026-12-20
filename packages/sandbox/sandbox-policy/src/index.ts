@@ -433,6 +433,10 @@ export class SandboxPolicyService extends Service {
     /* v8 ignore next -- scopedGrants projection is registered before Service.init resolves. */
     const logged = this.scopedGrants?.stateOf(session) ?? []
     for (const grant of logged) {
+      // User forks of delegated subagents may inherit historical delegation
+      // records in their seed; ignore them on non-delegated sessions so they
+      // neither self-authorize nor shadow live workspace grants by grantId.
+      if (!delegated && grant.source === 'delegation') continue
       if (!seen.has(grant.grantId) && isWitnessedByProviders(grant)) {
         seen.add(grant.grantId)
         candidates.push(grant)

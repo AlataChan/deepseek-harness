@@ -1316,4 +1316,46 @@ describe('ask-knowledge multi-library binding and isolation', () => {
       expect(Buffer.byteLength(JSON.stringify(sourcePayload), 'utf8')).toBeLessThanOrEqual(6000)
     },
   )
+
+  it('stages ordered append via prepareAppend without mutating the Session log until callers commit and finalize', async () => {
+    const started = await bootOverlay({ sessions: true })
+    cleanups.push(() => started.fiber.dispose())
+    const { ctx } = started
+
+    const lib = await ctx.askKnowledge.createLibrary({ displayName: 'Staged Vault' })
+    const session = liveSession(ctx, 'prepare-append-1')
+    const eventsBefore = session.snapshotEvents().length
+
+    const staged = await ctx.askKnowledge.prepareAppend!({
+      libraryId: lib.id,
+      sessionId: session.id,
+    })
+    expect(staged.binding).toEqual({ libraryId: lib.id, displayName: 'Staged Vault' })
+    // prepareAppend MUST NOT append any event to the Session log or mutate projections.
+    expect(session.snapshotEvents()).toHaveLength(eventsBefore)
+    expect(ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings', 'askKnowledgeBinding']).values).toEqual({
+      askKnowledgeBindings: [],
+      askKnowledgeBinding: null,
+    })
+
+    // Finalizer updates lastUsedAt without appending events.
+    await staged.finalize()
+    expect(session.snapshotEvents()).toHaveLength(eventsBefore)
+
+    // Non-live session, missing library, and aborted signal reject cleanly.
+    await expect(ctx.askKnowledge.prepareAppend!({
+      libraryId: lib.id,
+      sessionId: SessionId('non-live-session'),
+    })).rejects.toMatchObject({ code: 'session-busy' })
+    await expect(ctx.askKnowledge.prepareAppend!({
+      libraryId: AskKnowledgeLibraryId('missing-lib-id'),
+      sessionId: session.id,
+    })).rejects.toMatchObject({ code: 'library-missing' })
+    const aborted = new AbortController()
+    aborted.abort(new Error('cancelled'))
+    await expect(ctx.askKnowledge.prepareAppend!({
+      libraryId: lib.id,
+      sessionId: session.id,
+    }, aborted.signal)).rejects.toThrow(/cancelled/)
+  })
 })

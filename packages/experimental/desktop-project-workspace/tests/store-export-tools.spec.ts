@@ -571,8 +571,120 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       })
       rbStore.rollbackProjectSession(rbMeta, privateOverwriteReceipt)
       expect(rbStore.listProjectSessions(rbMeta).find(s => s.sessionId === SessionId('rb-sess-3'))?.isPrivate).toBe(true)
+
+      // Staged project session CRUD: stage -> list -> commit / missing-null / delete.
+      expect(rbStore.commitStagedProjectSession(rbMeta, SessionId('missing-staged'))).toBeNull()
+      rbStore.stageProjectSession(rbMeta, {
+        sessionId: SessionId('staged-1'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Staged Shared Task',
+        isPrivate: false,
+        bundleRevision: 1,
+        createdAt: 4010,
+        detachOnAbort: true,
+      })
+      rbStore.stageProjectSession(rbMeta, {
+        sessionId: SessionId('staged-2'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Staged Private Task',
+        isPrivate: true,
+        bundleRevision: 1,
+        createdAt: 4011,
+        detachOnAbort: false,
+      })
+      expect(rbStore.listStagedProjectSessions(rbMeta)).toEqual([
+        {
+          sessionId: SessionId('staged-1'),
+          workspaceId: rbMeta.workspaceId,
+          title: 'Staged Shared Task',
+          isPrivate: false,
+          bundleRevision: 1,
+          createdAt: 4010,
+          detachOnAbort: true,
+        },
+        {
+          sessionId: SessionId('staged-2'),
+          workspaceId: rbMeta.workspaceId,
+          title: 'Staged Private Task',
+          isPrivate: true,
+          bundleRevision: 1,
+          createdAt: 4011,
+          detachOnAbort: false,
+        },
+      ])
+      expect(rbStore.listProjectSessions(rbMeta).some(s => s.sessionId === SessionId('staged-1'))).toBe(false)
+      const committed = rbStore.commitStagedProjectSession(rbMeta, SessionId('staged-1'))
+      expect(committed).toEqual({
+        sessionId: SessionId('staged-1'),
+        workspaceId: rbMeta.workspaceId,
+        title: 'Staged Shared Task',
+        isPrivate: false,
+        bundleRevision: 1,
+        createdAt: 4010,
+      })
+      expect(rbStore.listProjectSessions(rbMeta, 'shared').some(s => s.sessionId === SessionId('staged-1'))).toBe(true)
+      expect(rbStore.listActivity(rbMeta, 'shared').some(a => a.kind === 'session_created' && a.entityId === SessionId('staged-1'))).toBe(true)
+      rbStore.deleteStagedProjectSession(rbMeta, SessionId('staged-2'))
+      expect(rbStore.listStagedProjectSessions(rbMeta)).toEqual([])
+      expect(rbStore.listProjectSessions(rbMeta).some(s => s.sessionId === SessionId('staged-2'))).toBe(false)
     } finally {
       rbStore.close()
+    }
+
+    // Legacy v1 SQLite database upgrades seamlessly in place to PROJECT_WORKSPACE_SCHEMA_VERSION (v2).
+    const v1Root = join(tempRoot, 'projects-v1-upgrade')
+    await mkdir(v1Root, { recursive: true })
+    const v1StagedDbPath = join(v1Root, 'ws-v1.sqlite')
+    const v1StagedDb = new DatabaseSync(v1StagedDbPath)
+    v1StagedDb.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE project_bundle (
+        workspace_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, board_revision INTEGER NOT NULL,
+        instructions TEXT NOT NULL, knowledge_library_ids_json TEXT NOT NULL, standing_team_id TEXT,
+        skill_names_json TEXT NOT NULL, credential_refs_json TEXT NOT NULL,
+        plan_export_enabled INTEGER NOT NULL, plan_export_digest TEXT, plan_export_revision INTEGER NOT NULL,
+        plan_export_cards_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE plan_cards (
+        card_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL,
+        position INTEGER NOT NULL, assignee_kind TEXT NOT NULL, assignee_id TEXT, assignee_label TEXT,
+        linked_session_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_activity (
+        activity_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
+        actor TEXT NOT NULL, entity_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_sessions (
+        session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+        is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE confirmed_credentials (
+        workspace_id TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, label TEXT,
+        confirmed_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, kind, identifier)
+      );
+      INSERT INTO project_bundle VALUES ('ws-v1', 2, 0, 'Keep v1 instructions', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', 1234);
+      INSERT INTO project_sessions VALUES ('v1-session-1', 'ws-v1', 'Legacy Session', 0, 2, 1235);
+      INSERT INTO meta VALUES ('schema_version', '1');
+      PRAGMA user_version = 1;
+    `)
+    v1StagedDb.close()
+    const upgradedStore = new ProjectWorkspaceSqliteStore(v1Root, () => 5000)
+    try {
+      const v1Meta = makeMeta('ws-v1', wsPath)
+      expect(upgradedStore.getBundle(v1Meta).instructions).toBe('Keep v1 instructions')
+      expect(upgradedStore.listProjectSessions(v1Meta)).toHaveLength(1)
+      expect(upgradedStore.listStagedProjectSessions(v1Meta)).toEqual([])
+      upgradedStore.close()
+      const verifyV2 = new DatabaseSync(v1StagedDbPath, { readOnly: true })
+      try {
+        expect((verifyV2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+          .toBe(PROJECT_WORKSPACE_SCHEMA_VERSION)
+      } finally {
+        verifyV2.close()
+      }
+    } finally {
+      upgradedStore.close()
     }
   })
 

@@ -108,6 +108,18 @@ class SnapshotAskKnowledge extends AskKnowledge {
     throw new AskKnowledgeError('library-missing', 'removeLibrary unsupported in snapshot fixture')
   }
 
+  async prepareAppend({ libraryId, sessionId }) {
+    const session = this.ctx.sessions.get(sessionId)
+    const lib = SNAPSHOT_LIBRARIES.find(item => item.id === libraryId)
+    if (session === undefined || lib === undefined) {
+      throw new AskKnowledgeError('library-missing', `library "${libraryId}" not found`)
+    }
+    return {
+      binding: { libraryId: lib.id, displayName: lib.displayName },
+      finalize: async () => undefined,
+    }
+  }
+
   async attach({ libraryId, sessionId, mode }) {
     const session = this.ctx.sessions.get(sessionId)
     const lib = SNAPSHOT_LIBRARIES.find(item => item.id === libraryId)

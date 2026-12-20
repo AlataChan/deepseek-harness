@@ -249,6 +249,24 @@ export abstract class AskKnowledge extends Service {
   ): Promise<AskKnowledgeAttachLease>
 
   /**
+   * Validate and recover one library for ordered append onto a live Session
+   * without publishing any Session event yet. Callers commit the resulting
+   * `ask-knowledge/binding-appended` event atomically through
+   * `ctx.sessions.appendDurable` and invoke `finalize()` only after commit
+   * succeeds.
+   * @param request - library and session identities.
+   * @param signal - caller lifetime; abort stops preparation.
+   * @returns validated binding metadata and a post-commit finalizer.
+   */
+  prepareAppend?(
+    request: {
+      libraryId: AskKnowledgeLibraryId
+      sessionId: SessionId
+    },
+    signal?: AbortSignal,
+  ): Promise<{ readonly binding: AskKnowledgeBinding; finalize(): Promise<void> }>
+
+  /**
    * Remove one library from a Session's ordered bindings when `libraryId` is
    * provided, or clear every binding when omitted.
    * @param request - session identity and optional target library id.

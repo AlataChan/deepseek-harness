@@ -91,6 +91,12 @@ export interface CommittedProjectSessionRecord extends ProjectSessionSummary {
   readonly bundleRevision: number
 }
 
+/** Write-ahead staged project session awaiting durable session log commit. */
+export interface StagedProjectSessionRecord extends CommittedProjectSessionRecord {
+  /** Whether recovery should detach an uncommitted empty session on abort. */
+  readonly detachOnAbort: boolean
+}
+
 /** Compensating rollback receipt returned by {@link ProjectWorkspaceSqliteStore.recordProjectSession}. */
 export interface RecordedProjectSessionReceipt {
   readonly sessionId: SessionId
@@ -296,6 +302,15 @@ export class ProjectWorkspaceSqliteStore {
       const now = this.clock()
       const ensureV2Tables = (): void => {
         db.exec(`
+          CREATE TABLE IF NOT EXISTS staged_project_sessions (
+            session_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            is_private INTEGER NOT NULL,
+            bundle_revision INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            detach_on_abort INTEGER NOT NULL DEFAULT 0
+          );
           CREATE TABLE IF NOT EXISTS session_credential_scopes (
             session_id TEXT PRIMARY KEY,
             workspace_id TEXT NOT NULL,
@@ -1158,6 +1173,89 @@ export class ProjectWorkspaceSqliteStore {
   }
 
   /**
+   * Stage a pending project session registration before durable session commit.
+   * Staged rows are never visible in `project_sessions` or `project_activity`
+   * until promoted by {@link commitStagedProjectSession}.
+   * @param meta - Live resolved workspace metadata.
+   * @param record - Staged session summary metadata.
+   */
+  stageProjectSession(meta: ResolvedWorkspaceMeta, record: StagedProjectSessionRecord): void {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    this.runTransaction(db, () => {
+      db.prepare(`
+        INSERT OR REPLACE INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        record.sessionId,
+        key,
+        record.title,
+        record.isPrivate ? 1 : 0,
+        record.bundleRevision,
+        record.createdAt,
+        record.detachOnAbort ? 1 : 0,
+      )
+    })
+  }
+
+  /**
+   * List pending staged project session registrations for `meta.workspaceId`.
+   * @param meta - Live resolved workspace metadata.
+   * @returns Staged registrations ordered by creation time.
+   */
+  listStagedProjectSessions(meta: ResolvedWorkspaceMeta): readonly StagedProjectSessionRecord[] {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    const rows = db.prepare(
+      'SELECT * FROM staged_project_sessions WHERE workspace_id = ? ORDER BY created_at ASC, session_id ASC',
+    ).all(key) as Array<Record<string, unknown>>
+    return rows.map(row => ({
+      ...this.rowToCommittedSession(meta.workspaceId, row),
+      detachOnAbort: Number(row.detach_on_abort) === 1,
+    }))
+  }
+
+  /**
+   * Atomically promote a staged registration into `project_sessions` and
+   * `project_activity` and remove the staged row.
+   * @param meta - Live resolved workspace metadata.
+   * @param sessionId - Target staged session id.
+   * @returns Promoted record, or `null` when no staged row exists.
+   */
+  commitStagedProjectSession(meta: ResolvedWorkspaceMeta, sessionId: SessionId): CommittedProjectSessionRecord | null {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    return this.runTransaction(db, () => {
+      const row = db.prepare(
+        'SELECT * FROM staged_project_sessions WHERE workspace_id = ? AND session_id = ?',
+      ).get(key, sessionId) as Record<string, unknown> | undefined
+      if (row === undefined) return null
+      const record = this.rowToCommittedSession(meta.workspaceId, row)
+      this.upsertProjectSessionInTx(db, meta, record)
+      db.prepare(
+        'DELETE FROM staged_project_sessions WHERE workspace_id = ? AND session_id = ?',
+      ).run(key, sessionId)
+      return record
+    })
+  }
+
+  /**
+   * Delete one uncommitted staged project session registration.
+   * @param meta - Live resolved workspace metadata.
+   * @param sessionId - Target staged session id.
+   */
+  deleteStagedProjectSession(meta: ResolvedWorkspaceMeta, sessionId: SessionId): void {
+    const db = this.openDb(meta)
+    const key = String(meta.workspaceId)
+    this.runTransaction(db, () => {
+      db.prepare(
+        'DELETE FROM staged_project_sessions WHERE workspace_id = ? AND session_id = ?',
+      ).run(key, sessionId)
+    })
+  }
+
+  /**
    * Record a project-bound session and safe activity entry inside one
    * synchronous transaction, returning a compensating rollback receipt.
    * @param meta - Live resolved workspace metadata.
@@ -1166,52 +1264,51 @@ export class ProjectWorkspaceSqliteStore {
    */
   recordProjectSession(meta: ResolvedWorkspaceMeta, record: CommittedProjectSessionRecord): RecordedProjectSessionReceipt {
     const db = this.openDb(meta)
+    return this.runTransaction(db, () => this.upsertProjectSessionInTx(db, meta, record))
+  }
+
+  private upsertProjectSessionInTx(
+    db: DatabaseSync,
+    meta: ResolvedWorkspaceMeta,
+    record: CommittedProjectSessionRecord,
+  ): RecordedProjectSessionReceipt {
     const key = String(meta.workspaceId)
-    return this.runTransaction(db, () => {
-      const prior = db.prepare(
-        'SELECT * FROM project_sessions WHERE workspace_id = ? AND session_id = ?',
-      ).get(key, record.sessionId) as Record<string, unknown> | undefined
-      const previousSession: CommittedProjectSessionRecord | null = prior === undefined
-        ? null
-        : {
-          sessionId: String(prior.session_id) as SessionId,
-          workspaceId: meta.workspaceId,
-          title: String(prior.title),
-          isPrivate: Number(prior.is_private) === 1,
-          bundleRevision: Number(prior.bundle_revision),
-          createdAt: Number(prior.created_at),
-        }
-      db.prepare(`
-        INSERT OR REPLACE INTO project_sessions (
-          session_id, workspace_id, title, is_private, bundle_revision, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        record.sessionId,
-        key,
-        record.title,
-        record.isPrivate ? 1 : 0,
-        record.bundleRevision,
-        record.createdAt,
-      )
-      const existingActivity = db.prepare(
-        'SELECT activity_id FROM project_activity WHERE workspace_id = ? AND kind = \'session_created\' AND entity_id = ? LIMIT 1',
-      ).get(key, record.sessionId) as { activity_id: string } | undefined
-      const activityId = existingActivity === undefined
-        ? this.insertActivity(db, meta.workspaceId, {
-          kind: 'session_created',
-          summary: record.isPrivate ? 'Started private session' : `Started project session "${record.title}"`,
-          actor: 'local-owner',
-          entityId: record.sessionId,
-          isPrivate: record.isPrivate,
-          createdAt: record.createdAt,
-        })
-        : null
-      return {
-        sessionId: record.sessionId,
-        activityId,
-        previousSession,
-      }
-    })
+    const prior = db.prepare(
+      'SELECT * FROM project_sessions WHERE workspace_id = ? AND session_id = ?',
+    ).get(key, record.sessionId) as Record<string, unknown> | undefined
+    const previousSession: CommittedProjectSessionRecord | null = prior === undefined
+      ? null
+      : this.rowToCommittedSession(meta.workspaceId, prior)
+    db.prepare(`
+      INSERT OR REPLACE INTO project_sessions (
+        session_id, workspace_id, title, is_private, bundle_revision, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      record.sessionId,
+      key,
+      record.title,
+      record.isPrivate ? 1 : 0,
+      record.bundleRevision,
+      record.createdAt,
+    )
+    const existingActivity = db.prepare(
+      'SELECT activity_id FROM project_activity WHERE workspace_id = ? AND kind = \'session_created\' AND entity_id = ? LIMIT 1',
+    ).get(key, record.sessionId) as { activity_id: string } | undefined
+    const activityId = existingActivity === undefined
+      ? this.insertActivity(db, meta.workspaceId, {
+        kind: 'session_created',
+        summary: record.isPrivate ? 'Started private session' : `Started project session "${record.title}"`,
+        actor: 'local-owner',
+        entityId: record.sessionId,
+        isPrivate: record.isPrivate,
+        createdAt: record.createdAt,
+      })
+      : null
+    return {
+      sessionId: record.sessionId,
+      activityId,
+      previousSession,
+    }
   }
 
   /**
@@ -1267,14 +1364,21 @@ export class ProjectWorkspaceSqliteStore {
     const rows = audience === 'shared'
       ? db.prepare('SELECT * FROM project_sessions WHERE workspace_id = ? AND is_private = 0 ORDER BY created_at DESC').all(key) as Array<Record<string, unknown>>
       : db.prepare('SELECT * FROM project_sessions WHERE workspace_id = ? ORDER BY created_at DESC').all(key) as Array<Record<string, unknown>>
-    return rows.map(row => ({
+    return rows.map(row => this.rowToCommittedSession(meta.workspaceId, row))
+  }
+
+  private rowToCommittedSession(
+    workspaceId: WorkspaceId,
+    row: Record<string, unknown>,
+  ): CommittedProjectSessionRecord {
+    return {
       sessionId: String(row.session_id) as SessionId,
-      workspaceId: meta.workspaceId,
+      workspaceId,
       title: String(row.title),
       isPrivate: Number(row.is_private) === 1,
       bundleRevision: Number(row.bundle_revision),
       createdAt: Number(row.created_at),
-    }))
+    }
   }
 
   /**
