@@ -32,10 +32,10 @@
       "symbol": "askKnowledgeBindingProjectionDefinition",
       "file": "packages/host/ask-knowledge/src/session.ts",
       "censusStateVersion": 1,
-      "actualStateVersion": 2,
+      "actualStateVersion": 3,
       "baselineHash": "f11e2beae79905b79fa7f109bd13e86a23ecff2f71ac6e6bb83013e675b3eb05",
       "baselineRevision": "3f528c60a419f1c71c097d44f5c6a78f131256c2",
-      "behavior": "Qualified blob 3f528c60a419f1c71c097d44f5c6a78f131256c2 of packages/host/ask-knowledge/src/session.ts folded only single-library ask-knowledge/bound and ask-knowledge/unbound at stateVersion 1. Live askKnowledgeBindingProjectionDefinition is stateVersion 2 because it derives the first remaining binding across the ordered multi-library events (ask-knowledge/binding-appended, ask-knowledge/bindings-reordered, ask-knowledge/binding-removed) as well as legacy bound/unbound events."
+      "behavior": "Qualified blob 3f528c60a419f1c71c097d44f5c6a78f131256c2 of packages/host/ask-knowledge/src/session.ts folded only single-library ask-knowledge/bound and ask-knowledge/unbound at stateVersion 1. Live askKnowledgeBindingProjectionDefinition is stateVersion 3 because it derives the first remaining binding deterministically from state across ordered multi-library events (ask-knowledge/binding-appended, ask-knowledge/bindings-reordered, ask-knowledge/binding-removed) as well as legacy bound/unbound events, invalidating prior v1 and v2 cached hints while preserving v1 log replay. Any other live stateVersion is a regression."
     }
   ],
   "readerReplacements": [
