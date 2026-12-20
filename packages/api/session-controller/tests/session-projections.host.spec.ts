@@ -824,9 +824,9 @@ describe('Session control projection frames', () => {
       const projLib = { libraryId: 'lib-proj', displayName: 'PROJECT_APPENDED_LIB' }
       const legacyLib = { libraryId: 'lib-v1', displayName: 'LEGACY_V1_LIB' }
 
-      // Boot 1 writes real projection cache checkpoints for both sessions, then we downgrade the
-      // stored checkpoint files on disk to simulate (a) a poisoned pre-release v2 hint and (b) a
-      // legacy v1 checkpoint before Boot 2 reads them.
+      // Boot 1 writes current projection cache checkpoints for both sessions, then the on-disk
+      // checkpoint rows are downgraded to simulate a stale v2 askKnowledgeBinding row alongside
+      // a genuine v1 askKnowledgeBindings row, plus a legacy v1-only checkpoint.
       const boot1 = await boot()
       const staleSess = boot1.sessions.create(staleId, { meta: { createdAt: 100, cwd: '/workspace' } })
       staleSess.append('ask-knowledge/bound', oldLib)
@@ -851,6 +851,8 @@ describe('Session control projection frames', () => {
         version: number
         record: { rows: Record<string, { ver: number; seq: number; val: unknown }> }
       }
+      expect(staleDoc.record.rows['askKnowledgeBinding']?.ver).toBe(3)
+      expect(staleDoc.record.rows['askKnowledgeBindings']?.ver).toBe(1)
       staleDoc.record.rows['askKnowledgeBinding'] = { ver: 2, seq: 2, val: oldLib }
       await writeFile(stalePath, JSON.stringify(staleDoc), 'utf8')
 
@@ -859,6 +861,7 @@ describe('Session control projection frames', () => {
         version: number
         record: { rows: Record<string, { ver: number; seq: number; val: unknown }> }
       }
+      expect(legacyDoc.record.rows['askKnowledgeBinding']?.ver).toBe(3)
       legacyDoc.record.rows['askKnowledgeBinding'] = { ver: 1, seq: 0, val: legacyLib }
       delete legacyDoc.record.rows['askKnowledgeBindings']
       await writeFile(legacyPath, JSON.stringify(legacyDoc), 'utf8')
@@ -876,7 +879,8 @@ describe('Session control projection frames', () => {
 
       const keys = ['askKnowledgeBinding', 'askKnowledgeBindings'] as const
 
-      // 1. Incompatible v2 and legacy v1 cached rows MUST be rejected by cachedSnapshot and list hints!
+      // Incompatible v2 and legacy v1 cached rows are rejected by cachedSnapshot and list hints,
+      // while the genuine v1 askKnowledgeBindings row remains usable.
       const staleCached = ctx.sessionProjectionCache.cachedSnapshot(staleHeader, keys)
       expect(staleCached?.values.askKnowledgeBinding).toBeUndefined()
       expect(staleCached?.values.askKnowledgeBindings).toEqual([projLib])
@@ -890,44 +894,53 @@ describe('Session control projection frames', () => {
       expect(staleRow?.projections?.values.askKnowledgeBinding).toBeUndefined()
       expect(staleRow?.projections?.values.askKnowledgeBindings).toEqual([projLib])
       const legacyRow = listed.value.items.find(item => item.sessionId === legacyId)
-      expect(legacyRow?.projections?.values.askKnowledgeBinding).toBeUndefined()
+      expect(legacyRow?.projections).toBeUndefined()
 
-      // 2. coldSnapshot and restore refold past the incompatible v2 row and upgrade to stateVersion 3!
-      const staleCold = ctx.sessionProjectionCache.coldSnapshot(staleHeader, 0, staleEvents)
+      // coldSnapshot and restore refold past the incompatible v2 row while keeping the genuine
+      // v1 askKnowledgeBindings checkpoint, upgrading askKnowledgeBinding to stateVersion 3.
+      const staleCold = ctx.sessionProjectionCache.coldSnapshot(staleHeader, SessionLogOffset(0), staleEvents)
       expect(staleCold.values.askKnowledgeBinding).toEqual(projLib)
       expect(staleCold.values.askKnowledgeBindings).toEqual([projLib])
+      await vi.waitFor(() => {
+        expect(ctx.sessionProjectionCache.cachedSnapshot(staleHeader, keys)?.values.askKnowledgeBinding).toEqual(projLib)
+      })
 
       const restoredFromV2 = ctx.sessionProjections.restore(
         {
-          askKnowledgeBinding: { ver: 2, seq: 2, val: oldLib },
-          askKnowledgeBindings: { ver: 2, seq: 2, val: [projLib] },
+          askKnowledgeBinding: { ver: 2, seq: SessionSeq(2), val: oldLib },
+          askKnowledgeBindings: { ver: 1, seq: SessionSeq(2), val: [projLib] },
         },
         staleEvents,
-        0,
+        SessionLogOffset(0),
         staleHeader,
-        0,
+        SessionLogOffset(0),
       )
       expect(restoredFromV2.checkpoint.askKnowledgeBinding?.ver).toBe(3)
+      expect(restoredFromV2.checkpoint.askKnowledgeBindings?.ver).toBe(1)
       expect(restoredFromV2.snapshot.values.askKnowledgeBinding).toEqual(projLib)
       expect(restoredFromV2.snapshot.values.askKnowledgeBindings).toEqual([projLib])
 
-      // 3. Pure legacy v1 log (including legacy v1 checkpoint row) refolds cleanly and upgrades to stateVersion 3!
-      const legacyCold = ctx.sessionProjectionCache.coldSnapshot(legacyHeader, 0, legacyEvents)
+      // Pure legacy v1 log and v1 checkpoint row refold and write back at stateVersion 3.
+      const legacyCold = ctx.sessionProjectionCache.coldSnapshot(legacyHeader, SessionLogOffset(0), legacyEvents)
       expect(legacyCold.values.askKnowledgeBinding).toEqual(legacyLib)
       expect(legacyCold.values.askKnowledgeBindings).toEqual([legacyLib])
+      await vi.waitFor(() => {
+        expect(ctx.sessionProjectionCache.cachedSnapshot(legacyHeader, keys)?.values.askKnowledgeBinding).toEqual(legacyLib)
+      })
 
       const upgraded = ctx.sessionProjections.restore(
-        { askKnowledgeBinding: { ver: 1, seq: 0, val: legacyLib } },
+        { askKnowledgeBinding: { ver: 1, seq: SessionSeq(0), val: legacyLib } },
         legacyEvents,
-        0,
+        SessionLogOffset(0),
         legacyHeader,
-        0,
+        SessionLogOffset(0),
       )
       expect(upgraded.checkpoint.askKnowledgeBinding?.ver).toBe(3)
+      expect(upgraded.checkpoint.askKnowledgeBindings?.ver).toBe(1)
       expect(upgraded.snapshot.values.askKnowledgeBinding).toEqual(legacyLib)
       expect(upgraded.snapshot.values.askKnowledgeBindings).toEqual([legacyLib])
 
-      // 4. Writing a fresh current-version checkpoint serves askKnowledgeBinding at stateVersion 3!
+      // Writing a fresh current-version checkpoint serves askKnowledgeBinding at stateVersion 3.
       const liveSession = ctx.sessions.create(SessionId('session-ak-v3-fresh'), {
         meta: { createdAt: 300, cwd: '/workspace' },
       })
