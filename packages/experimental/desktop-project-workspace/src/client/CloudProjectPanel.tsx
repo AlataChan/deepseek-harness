@@ -12,8 +12,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
+import { Toast } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   CloudAudienceScope,
+  CloudProjectAssignmentView,
   CloudProjectAuthorizedMember,
   CloudProjectHandoffCitation,
   CloudProjectHandoffPackageView,
@@ -37,6 +39,7 @@ export interface CloudProjectPanelProps {
   readonly joinedProjects: readonly CloudProjectSummary[]
   readonly localWorkspaces: readonly WorkspaceView[]
   readonly activeView: CloudProjectView
+  readonly railOpen?: boolean | undefined
   readonly t: TranslateNS<'desktop-project-workspace'>
   readonly ops: ProjectWorkbenchOps
   readonly cloudOps: CloudProjectWorkbenchOps
@@ -62,6 +65,53 @@ function cloudPlanStatusLabel(
     case 'blocked': return t('cloud.planStatusBlocked')
     case 'review': return t('plan.status.review')
     case 'done': return t('plan.status.done')
+  }
+}
+
+function cloudActivityKindLabel(
+  kind: string,
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  switch (kind) {
+    case 'plan_updated': return t('cloud.activityKind.plan_updated')
+    case 'asset_uploaded': return t('cloud.activityKind.asset_uploaded')
+    case 'asset_removed': return t('cloud.activityKind.asset_removed')
+    case 'assignment_submitted': return t('cloud.activityKind.assignment_submitted')
+    case 'assignment_completed': return t('cloud.activityKind.assignment_completed')
+    case 'handoff_submitted': return t('cloud.activityKind.handoff_submitted')
+    case 'handoff_approved': return t('cloud.activityKind.handoff_approved')
+    case 'handoff_rejected': return t('cloud.activityKind.handoff_rejected')
+    case 'private_task_event': return t('cloud.activityKind.private_task_event')
+    default: return t('cloud.activityKind.other')
+  }
+}
+
+function cloudAssignmentStatusLabel(
+  status: CloudProjectAssignmentView['status'],
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  switch (status) {
+    case 'pending_admission': return t('cloud.assignmentStatus.pending_admission')
+    case 'admitted': return t('cloud.assignmentStatus.admitted')
+    case 'running': return t('cloud.assignmentStatus.running')
+    case 'completed': return t('cloud.assignmentStatus.completed')
+    case 'failed': return t('cloud.assignmentStatus.failed')
+    case 'cancelled': return t('cloud.assignmentStatus.cancelled')
+    case 'suppressed': return t('cloud.assignmentStatus.suppressed')
+  }
+}
+
+function cloudHandoffStatusLabel(
+  status: CloudProjectHandoffPackageView['status'],
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  switch (status) {
+    case 'preview': return t('cloud.handoffStatus.preview')
+    case 'pending_review': return t('cloud.handoffStatus.pending_review')
+    case 'approved': return t('cloud.handoffStatus.approved')
+    case 'rejected': return t('cloud.handoffStatus.rejected')
+    case 'delivered': return t('cloud.handoffStatus.delivered')
+    case 'cancelled': return t('cloud.handoffStatus.cancelled')
   }
 }
 
@@ -147,6 +197,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     joinedProjects,
     localWorkspaces,
     activeView,
+    railOpen = false,
     t,
     ops,
     cloudOps,
@@ -159,7 +210,14 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const [busy, setBusy] = useState(false)
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [noticeBanner, setNoticeBanner] = useState<string | null>(null)
+  const [toastSeq, setToastSeq] = useState(0)
+  const [planViewMode, setPlanViewMode] = useState<'table' | 'kanban'>('table')
   const loadSeqRef = useRef(0)
+
+  const showToastNotice = useCallback((message: string): void => {
+    setNoticeBanner(message)
+    setToastSeq(seq => seq + 1)
+  }, [])
 
   // Retry-stable idempotency slots: reuse the exact operationId/assignmentId when retrying
   // identical request inputs after a transient failure; mint a fresh ID when inputs change or commit.
@@ -482,7 +540,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         prompt: cardPrompt,
       })
       clearRetryableId(slot)
-      setNoticeBanner(t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
+      showToastNotice(t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
       await loadOverview(projectCode)
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
@@ -577,7 +635,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         destinationDir: destDir,
         expectedDigest,
       })
-      setNoticeBanner(t('cloud.assetDownloaded', { path: downloaded.localPath }))
+      showToastNotice(t('cloud.assetDownloaded', { path: downloaded.localPath }))
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
       setErrorBanner(t('error.generic', { message }))
@@ -706,7 +764,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       setSelectedDeliverablePaths([])
       setSelectedCitations([])
       setHandoffPreview(null)
-      setNoticeBanner(t('cloud.handoffSubmitted'))
+      showToastNotice(t('cloud.handoffSubmitted'))
       await loadOverview(projectCode)
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
@@ -807,7 +865,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           isPrivate: true,
         })
         setDraftByProject(prev => ({ ...prev, [projectCode]: '' }))
-        setNoticeBanner(t('composer.sentSuccess'))
+        showToastNotice(t('composer.sentSuccess'))
         onOpenSession(String(submitted.sessionId))
         return
       }
@@ -837,7 +895,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       clearRetryableId(slot)
       setDraftByProject(prev => ({ ...prev, [projectCode]: '' }))
       setSelectedPlanItemId('')
-      setNoticeBanner(t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
+      showToastNotice(t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
       await loadOverview(projectCode)
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
@@ -851,8 +909,113 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     overview?.handoffs.filter(h => h.status === 'pending_review') ?? []
   ), [overview])
 
+  const insertMentionToken = useCallback((token: string): void => {
+    setDraftByProject((prev) => {
+      const cur = prev[projectCode] ?? ''
+      const sep = cur.length > 0 && !cur.endsWith(' ') ? ' ' : ''
+      return { ...prev, [projectCode]: `${cur}${sep}${token} ` }
+    })
+  }, [projectCode])
+
+  const renderPlanCard = (item: CloudProjectPlanItemView, compact: boolean) => {
+    const itemAssigneeValue = encodePlanItemAssignee(item)
+    const linkedAssignment = overview?.assignments.find(a => (
+      a.planItemId === item.itemId
+      || (item.privateTaskId !== null && a.taskId === item.privateTaskId)
+    ))
+    const runnableTarget = (item.assigneeKind === 'cloud_employee' || item.assigneeKind === 'standing_team')
+      && item.assigneeId !== null
+      && selectableTargets.some(target => (
+        target.sourceKind === (item.assigneeKind === 'standing_team' ? 'standing_team' : 'employee')
+        && target.publishedTargetId === item.assigneeId
+      ))
+    return (
+      <div
+        key={item.itemId}
+        className={compact ? css.kanbanCard : css.listItem}
+        data-testid={`cloud-plan-card-${item.itemId}`}
+      >
+        <div>
+          <div>{item.title}</div>
+          {item.description.length > 0 && <div className={css.muted}>{item.description}</div>}
+          {item.assigneeLabel !== null && <div className={css.muted}>{item.assigneeLabel}</div>}
+          {item.privateTaskTitle !== null && (
+            <span className={clsx(css.badge, css.badgePrivate)}>{item.privateTaskTitle}</span>
+          )}
+          {linkedAssignment !== undefined && (
+            <div data-testid={`plan-card-result-${item.itemId}`}>
+              <span className={css.badge}>{cloudAssignmentStatusLabel(linkedAssignment.status, t)}</span>
+              {' '}
+              <span className={css.muted}>
+                {t('cloud.assignmentPinnedRev', { rev: linkedAssignment.pinnedRevisionId })}
+              </span>
+              {linkedAssignment.resultSummary !== null && (
+                <div>{linkedAssignment.resultSummary}</div>
+              )}
+              {linkedAssignment.errorMessage !== null && (
+                <div className={css.muted}>{linkedAssignment.errorMessage}</div>
+              )}
+            </div>
+          )}
+        </div>
+        <div className={css.row}>
+          <select
+            className={css.select}
+            aria-label={t('cloud.planCardAssigneeLabel')}
+            data-testid={`plan-card-assignee-${item.itemId}`}
+            value={itemAssigneeValue}
+            disabled={locked}
+            onChange={(e) => { void handlePlanAssigneeChange(item, e.target.value) }}
+          >
+            {renderAssigneeOptions()}
+          </select>
+          {runnableTarget && (
+            <button
+              type="button"
+              className={clsx(css.btn, css.btnPrimary)}
+              data-testid={`plan-card-run-${item.itemId}`}
+              disabled={locked}
+              onClick={() => { void handleRunPlanCardOnCloud(item) }}
+            >
+              {t('cloud.planRunOnCloud')}
+            </button>
+          )}
+          <select
+            className={css.select}
+            aria-label={t('plan.colStatus')}
+            value={item.status}
+            disabled={locked}
+            onChange={(e) => {
+              void handlePlanStatusChange(item, e.target.value as CloudProjectPlanItemView['status'])
+            }}
+          >
+            {CLOUD_PLAN_STATUSES.map(status => (
+              <option key={status} value={status}>{cloudPlanStatusLabel(status, t)}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className={css.btn}
+            disabled={locked}
+            onClick={() => { void handlePlanRemove(item.itemId) }}
+          >
+            {t('plan.deleteCard')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <>
+      {noticeBanner !== null && (
+        <Toast
+          key={toastSeq}
+          text={noticeBanner}
+          tone="success"
+          onDone={() => { setNoticeBanner(null) }}
+        />
+      )}
       <div className={css.body} data-testid="cloud-project-panel">
         <main className={css.mainPane}>
           {errorBanner !== null && (
@@ -860,14 +1023,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
               <span>{errorBanner}</span>
             </div>
           )}
-          {noticeBanner !== null && (
-            <div className={css.noticeWarn} role="status" data-testid="cloud-project-notice">
-              <span>{noticeBanner}</span>
-            </div>
-          )}
 
           {loading && overview === null ? (
-            <div className={css.muted}>{t('loading')}</div>
+            <div className={css.loadingCenter} role="status" aria-label={t('loading')}>
+              <span className={css.spinner} />
+            </div>
           ) : overview !== null && (
             <>
               {activeView === 'activity' && (
@@ -889,7 +1049,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                             <div className={css.muted}>{item.actorMemberId} · {new Date(item.createdAt).toLocaleString()}</div>
                           </div>
                           <div className={css.row}>
-                            <span className={css.badge}>{item.kind}</span>
+                            <span className={css.badge}>{cloudActivityKindLabel(item.kind, t)}</span>
                             {item.visibility === 'private' && (
                               <span className={clsx(css.badge, css.badgePrivate)}>{t('activity.privateBadge')}</span>
                             )}
@@ -905,7 +1065,25 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                 <section className={css.section} data-testid="cloud-view-plan">
                   <div className={css.sectionHeader}>
                     <h3 className={css.sectionTitle}>{t('nav.plan')}</h3>
-                    <span className={css.badge}>{t('cloud.planRevision', { rev: overview.plan.revision })}</span>
+                    <div className={css.row}>
+                      <button
+                        type="button"
+                        className={clsx(css.btn, planViewMode === 'table' && css.btnPrimary)}
+                        data-testid="cloud-plan-view-table"
+                        onClick={() => { setPlanViewMode('table') }}
+                      >
+                        {t('plan.viewTable')}
+                      </button>
+                      <button
+                        type="button"
+                        className={clsx(css.btn, planViewMode === 'kanban' && css.btnPrimary)}
+                        data-testid="cloud-plan-view-kanban"
+                        onClick={() => { setPlanViewMode('kanban') }}
+                      >
+                        {t('plan.viewKanban')}
+                      </button>
+                      <span className={css.badge}>{t('cloud.planRevision', { rev: overview.plan.revision })}</span>
+                    </div>
                   </div>
                   <div className={css.row}>
                     <input
@@ -942,92 +1120,24 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                   </div>
                   {overview.plan.items.length === 0 ? (
                     <div className={css.muted}>{t('plan.empty')}</div>
-                  ) : (
-                    <div className={css.list}>
-                      {overview.plan.items.map((item) => {
-                        const itemAssigneeValue = encodePlanItemAssignee(item)
-                        const linkedAssignment = overview.assignments.find(a => (
-                          a.planItemId === item.itemId
-                          || (item.privateTaskId !== null && a.taskId === item.privateTaskId)
-                        ))
-                        const runnableTarget = (item.assigneeKind === 'cloud_employee' || item.assigneeKind === 'standing_team')
-                          && item.assigneeId !== null
-                          && selectableTargets.some(target => (
-                            target.sourceKind === (item.assigneeKind === 'standing_team' ? 'standing_team' : 'employee')
-                            && target.publishedTargetId === item.assigneeId
-                          ))
+                  ) : planViewMode === 'kanban' ? (
+                    <div className={css.kanbanGrid} data-testid="cloud-plan-kanban">
+                      {CLOUD_PLAN_STATUSES.map((status) => {
+                        const columnItems = overview.plan.items.filter(item => item.status === status)
                         return (
-                          <div key={item.itemId} className={css.listItem} data-testid={`cloud-plan-card-${item.itemId}`}>
-                            <div>
-                              <div>{item.title}</div>
-                              {item.description.length > 0 && <div className={css.muted}>{item.description}</div>}
-                              {item.assigneeLabel !== null && <div className={css.muted}>{item.assigneeLabel}</div>}
-                              {item.privateTaskTitle !== null && (
-                                <span className={clsx(css.badge, css.badgePrivate)}>{item.privateTaskTitle}</span>
-                              )}
-                              {linkedAssignment !== undefined && (
-                                <div data-testid={`plan-card-result-${item.itemId}`}>
-                                  <span className={css.badge}>{linkedAssignment.status}</span>
-                                  {' '}
-                                  <span className={css.muted}>
-                                    {t('cloud.assignmentPinnedRev', { rev: linkedAssignment.pinnedRevisionId })}
-                                  </span>
-                                  {linkedAssignment.resultSummary !== null && (
-                                    <div>{linkedAssignment.resultSummary}</div>
-                                  )}
-                                  {linkedAssignment.errorMessage !== null && (
-                                    <div className={css.muted}>{linkedAssignment.errorMessage}</div>
-                                  )}
-                                </div>
-                              )}
+                          <div key={status} className={css.kanbanColumn} data-testid={`cloud-kanban-col-${status}`}>
+                            <div className={css.kanbanHeader}>
+                              <span>{cloudPlanStatusLabel(status, t)}</span>
+                              <span className={css.badge}>{columnItems.length}</span>
                             </div>
-                            <div className={css.row}>
-                              <select
-                                className={css.select}
-                                aria-label={t('cloud.planCardAssigneeLabel')}
-                                data-testid={`plan-card-assignee-${item.itemId}`}
-                                value={itemAssigneeValue}
-                                disabled={locked}
-                                onChange={(e) => { void handlePlanAssigneeChange(item, e.target.value) }}
-                              >
-                                {renderAssigneeOptions()}
-                              </select>
-                              {runnableTarget && (
-                                <button
-                                  type="button"
-                                  className={clsx(css.btn, css.btnPrimary)}
-                                  data-testid={`plan-card-run-${item.itemId}`}
-                                  disabled={locked}
-                                  onClick={() => { void handleRunPlanCardOnCloud(item) }}
-                                >
-                                  {t('cloud.planRunOnCloud')}
-                                </button>
-                              )}
-                              <select
-                                className={css.select}
-                                aria-label={t('plan.colStatus')}
-                                value={item.status}
-                                disabled={locked}
-                                onChange={(e) => {
-                                  void handlePlanStatusChange(item, e.target.value as CloudProjectPlanItemView['status'])
-                                }}
-                              >
-                                {CLOUD_PLAN_STATUSES.map(status => (
-                                  <option key={status} value={status}>{cloudPlanStatusLabel(status, t)}</option>
-                                ))}
-                              </select>
-                              <button
-                                type="button"
-                                className={css.btn}
-                                disabled={locked}
-                                onClick={() => { void handlePlanRemove(item.itemId) }}
-                              >
-                                {t('plan.deleteCard')}
-                              </button>
-                            </div>
+                            {columnItems.map(item => renderPlanCard(item, true))}
                           </div>
                         )
                       })}
+                    </div>
+                  ) : (
+                    <div className={css.list}>
+                      {overview.plan.items.map(item => renderPlanCard(item, false))}
                     </div>
                   )}
                 </section>
@@ -1069,7 +1179,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                 {item.errorMessage !== null && <div className={css.muted}>{item.errorMessage}</div>}
                               </div>
                               <div className={css.row}>
-                                <span className={css.badge}>{item.status}</span>
+                                <span className={css.badge}>{cloudAssignmentStatusLabel(item.status, t)}</span>
                                 {(item.status === 'admitted' || item.status === 'running' || item.status === 'pending_admission') && (
                                   <button
                                     type="button"
@@ -1425,7 +1535,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                               </div>
                             </div>
                             <div className={css.row}>
-                              <span className={css.badge}>{h.status}</span>
+                              <span className={css.badge}>{cloudHandoffStatusLabel(h.status, t)}</span>
                               {(h.status === 'delivered' || h.status === 'approved') && cloudOps.readHandoff !== undefined && (
                                 <button
                                   type="button"
@@ -1471,6 +1581,51 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
             </>
           )}
         </main>
+        {railOpen && overview !== null && (
+          <aside id="project-config-rail" className={css.rail} data-testid="cloud-config-rail">
+            <h3 className={css.sectionTitle}>{t('cloud.railHeading')}</h3>
+            <div className={css.section}>
+              <div className={css.muted}>{t('cloud.railOrgLabel')}</div>
+              <div>{overview.summary.organizationName} / {overview.summary.projectCode}</div>
+              <div className={css.muted}>{t('cloud.railRoleLabel')}</div>
+              <div>
+                <span className={css.badge}>
+                  {overview.summary.isDesignatedManager ? t('cloud.managerBadge') : t('cloud.memberBadge')}
+                </span>
+              </div>
+              <div className={css.muted}>{t('cloud.railStandingTeamsLabel')}</div>
+              <div>
+                {overview.summary.standingTeamsQualified
+                  ? t('cloud.railStandingTeamsReady', { teams: overview.summary.supportedStandingTeams.join(', ') })
+                  : t('cloud.railStandingTeamsNotReady')}
+              </div>
+              <div className={css.muted}>{t('cloud.railBoundFolderLabel')}</div>
+              <div>{boundLocalWorkspace !== null ? boundLocalWorkspace.title : t('cloud.railUnboundFolder')}</div>
+            </div>
+            <div className={css.section}>
+              <div className={css.muted}>{t('cloud.railMembersLabel')} ({authorizedMembers.length})</div>
+              <div className={css.list}>
+                {authorizedMembers.map(m => (
+                  <div key={m.memberId} className={css.row}>
+                    <span>{m.displayName}</span>
+                    {m.isDesignatedManager && <span className={css.badge}>{t('cloud.managerBadge')}</span>}
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className={css.section}>
+              <div className={css.muted}>{t('cloud.railTargetsLabel')} ({overview.summary.targets.length})</div>
+              <div className={css.list}>
+                {overview.summary.targets.map(target => (
+                  <div key={`${target.sourceKind}:${target.publishedTargetId}`} className={css.row}>
+                    <span>{target.name}</span>
+                    <span className={css.badge}>{target.activeRevisionId}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </aside>
+        )}
       </div>
 
       {/* Persistent cross-view composer with explicit Cloud Linux vs Local Companion switch */}
@@ -1564,6 +1719,47 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         {hasUnqualifiedStandingTeam && (
           <div className={css.muted} data-testid="standing-team-unqualified-notice">
             {t('cloud.standingTeamUnqualified')}
+          </div>
+        )}
+        {overview !== null && (
+          <div className={css.row} data-testid="cloud-composer-mentions">
+            <span className={css.muted}>{t('cloud.mentionInsertLabel')}</span>
+            {overview.assets.slice(0, 3).map(asset => (
+              <button
+                key={`mention-asset:${asset.relativePath}`}
+                type="button"
+                className={css.btn}
+                data-testid={`cloud-mention-asset-${asset.relativePath}`}
+                disabled={locked}
+                onClick={() => { insertMentionToken(`@asset:${asset.relativePath}`) }}
+              >
+                {t('cloud.mentionAsset', { target: asset.relativePath })}
+              </button>
+            ))}
+            {overview.plan.items.slice(0, 2).map(card => (
+              <button
+                key={`mention-todo:${card.itemId}`}
+                type="button"
+                className={css.btn}
+                data-testid={`cloud-mention-todo-${card.itemId}`}
+                disabled={locked}
+                onClick={() => { insertMentionToken(`@todo:${card.itemId}`) }}
+              >
+                {t('cloud.mentionTodo', { target: card.itemId })}
+              </button>
+            ))}
+            {selectableTargets.slice(0, 2).map(target => (
+              <button
+                key={`mention-expert:${target.publishedTargetId}`}
+                type="button"
+                className={css.btn}
+                data-testid={`cloud-mention-expert-${target.publishedTargetId}`}
+                disabled={locked}
+                onClick={() => { insertMentionToken(`@expert:${target.publishedTargetId}`) }}
+              >
+                {t('cloud.mentionExpert', { target: target.publishedTargetId })}
+              </button>
+            ))}
           </div>
         )}
         <div className={css.row}>

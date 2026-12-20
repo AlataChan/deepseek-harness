@@ -1134,8 +1134,8 @@ export class RemoteResidentAdminClient {
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Discovering joined cloud projects failed')
     }
-    const body = response.body as { readonly projects?: unknown }
-    if (!Array.isArray(body?.projects)) {
+    const body = response.body
+    if (typeof body !== 'object' || body === null || !('projects' in body) || !Array.isArray(body.projects)) {
       throw this.toError(502, response.body, 'Invalid joined cloud projects response')
     }
     return body.projects as JoinedCloudProjectSummary[]
@@ -1156,8 +1156,8 @@ export class RemoteResidentAdminClient {
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Listing project published targets failed')
     }
-    const body = response.body as { readonly targets?: unknown }
-    if (!Array.isArray(body?.targets)) {
+    const body = response.body
+    if (typeof body !== 'object' || body === null || !('targets' in body) || !Array.isArray(body.targets)) {
       throw this.toError(502, response.body, 'Invalid project targets response')
     }
     return body.targets as ProjectPublishedTargetView[]

@@ -96,9 +96,13 @@ export interface DisclosureEvaluationInput {
   readonly verifyRenewedReviewApproval?: (approvalId: string, contentDigest: string) => boolean
   /**
    * Optional server-side verifier proving `explicitReleaseApprovalId` is an active approved
-   * manager release covering `destinationAudienceScope`.
+   * manager release bound to `(contentDigest, destinationAudienceScope)`.
    */
-  readonly verifyExplicitReleaseApproval?: (approvalId: string, destinationScope: PublicationAudienceScope) => boolean
+  readonly verifyExplicitReleaseApproval?: (
+    approvalId: string,
+    contentDigest: string,
+    destinationScope: PublicationAudienceScope,
+  ) => boolean
 }
 
 /** Allow/deny verdict from {@link evaluateDisclosurePolicy}. */
@@ -166,7 +170,7 @@ export function evaluateDisclosurePolicy(input: DisclosureEvaluationInput): Disc
       const verifiedRelease = releaseId !== undefined
         && (input.verifyExplicitReleaseApproval === undefined
           ? false
-          : input.verifyExplicitReleaseApproval(releaseId, input.destinationAudienceScope))
+          : input.verifyExplicitReleaseApproval(releaseId, input.contentDigest, input.destinationAudienceScope))
       if (!verifiedRelease) {
         return {
           allowed: false,
@@ -356,7 +360,11 @@ export function buildHandoffExportPreview(input: {
   readonly explicitReleaseApprovalId?: string | undefined
   readonly nowIso: string
   readonly verifyRenewedReviewApproval?: (approvalId: string, contentDigest: string) => boolean
-  readonly verifyExplicitReleaseApproval?: (approvalId: string, destinationScope: PublicationAudienceScope) => boolean
+  readonly verifyExplicitReleaseApproval?: (
+    approvalId: string,
+    contentDigest: string,
+    destinationScope: PublicationAudienceScope,
+  ) => boolean
   readonly renewedReviewApprovalId?: string | undefined
 }):
   | { readonly ok: true; readonly pkg: HandoffExportPackage }

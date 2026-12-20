@@ -12,7 +12,7 @@
 import { useEffect, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type {} from '@deepseek-ai/dsh-experimental-client-ui-assistants/client'
+import type {} from '@deepseek-ai/dsh-experimental-client-ui-assistants/types'
 import type {
   CloudOrgConnectionSummary,
   CloudPublishDraft,

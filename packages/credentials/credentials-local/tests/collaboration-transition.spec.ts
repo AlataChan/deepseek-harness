@@ -83,7 +83,7 @@ describe('LocalCredentials collaboration-transition in-flight cancellation and c
             matchesDisk: true,
           })
         } finally {
-          release.resolve()
+          release.resolve(undefined)
           detach()
           await ctx.fiber.dispose()
           await reopened.fiber.dispose()

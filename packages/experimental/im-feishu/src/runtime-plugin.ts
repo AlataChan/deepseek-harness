@@ -3508,13 +3508,22 @@ function registerResidentProjectWorkspaceTools(
           : undefined
       })()
       : deploymentStore.listOrgDevicesForMember(memberId).find(d => d.status === 'active' && d.revokedAt === null)
-    if (!activeDevice) {
+    if (!activeDevice && pinned.executionOrigin === 'project_assignment') {
       throw new TaskAdmissionError('revoked', `Member '${memberId}' has no active enrolled device`)
     }
+    if (!activeDevice && pinned.person === undefined) {
+      throw new TaskAdmissionError('revoked', `Member '${memberId}' has no active enrolled device or verified IM identity`)
+    }
     const rev = deploymentStore.getRevision(pinned.revisionId)
-    const pinnedAssetDigests = pinned.pinnedAssetDigests !== undefined
-      ? new Set<string>(pinned.pinnedAssetDigests)
-      : new Set<string>((rev?.manifest?.files ?? []).map(f => f.sha256.toLowerCase()))
+    const seat = rev?.manifest?.seats.find(s => s.seatId === pinned.seatId) ?? rev?.manifest?.seats[0]
+    const seatPinnedDigests = Object.values(seat?.projectGrants?.pinnedAssetDigests ?? {})
+    const manifestFileDigests = (rev?.manifest?.files ?? []).map(f => f.sha256)
+    const pinnedAssetDigests = new Set<string>(
+      (pinned.pinnedAssetDigests !== undefined
+        ? [...pinned.pinnedAssetDigests, ...seatPinnedDigests]
+        : [...manifestFileDigests, ...seatPinnedDigests]
+      ).map(d => d.toLowerCase()),
+    )
     return {
       pinned,
       device: {
@@ -3523,11 +3532,11 @@ function registerResidentProjectWorkspaceTools(
         memberId: member.memberId,
         displayName: member.displayName,
         role: member.role,
-        deviceId: activeDevice.deviceId,
-        deviceLabel: activeDevice.label,
-        publicKeyFingerprint: activeDevice.publicKeyFingerprint,
+        deviceId: activeDevice?.deviceId ?? `im-session:${member.memberId}`,
+        deviceLabel: activeDevice?.label ?? 'Verified IM Session',
+        publicKeyFingerprint: activeDevice?.publicKeyFingerprint ?? 'im-session',
         authorizedProjects: member.authorizedProjects,
-        feishuPerson: member.feishuPerson ?? null,
+        feishuPerson: member.feishuPerson ?? pinned.person ?? null,
       },
       employeeCtx: {
         revisionId: pinned.revisionId,

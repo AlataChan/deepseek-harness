@@ -35,7 +35,7 @@ import {
   type CloudDeploymentStore,
   type DeploymentRevisionRecord,
 } from './cloud-deployment-store.ts'
-import { publicationAudienceScopeSchema, type PublicationRequestRecord } from './cloud-org-schema.ts'
+import { publicationAudienceScopeSchema, type OrgMemberRecord, type PublicationRequestRecord } from './cloud-org-schema.ts'
 import { sharedChatListInput, sharedChatReadInput, sharedChatSendInput, SharedChatError, type SharedEmployeeChat } from './shared-employee-chat.ts'
 import { identifierFamilies, TaskAdmissionError } from './person-identity.ts'
 import {
@@ -349,6 +349,7 @@ const firstAdminCompleteBodySchema = z.object({
   challengeId: z.uuid(),
   deviceSecret: z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/).optional(),
   signatureBase64: z.string().min(16).max(512),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const inviteCreateBodySchema = z.object({
@@ -378,6 +379,11 @@ const inviteConfirmBodySchema = z.object({
 const inviteCompleteBodySchema = z.object({
   enrollmentId: z.uuid(),
   signatureBase64: z.string().min(16).max(512),
+  includeProjectDetails: z.boolean().optional(),
+}).strict()
+
+const optionalProjectDetailsBodySchema = z.object({
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const adminSessionExchangeBodySchema = z.object({
@@ -393,6 +399,7 @@ const deviceRevokeBodySchema = z.object({
 const memberRemoveBodySchema = z.object({
   memberId: z.string().trim().min(1).max(128),
   reason: z.string().trim().min(1).max(256).optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const requestSubmitBodySchema = z.object({
@@ -1298,7 +1305,11 @@ export class ResidentAdminTlsServer {
           return
         }
         const completed = await this.store.completeFirstAdminEnrollment(parsed.data)
-        sendJson(res, 200, { ...completed, capabilities: this.store.capabilities() })
+        const includeProjectDetails = parsed.data.includeProjectDetails === true
+        const member = includeProjectDetails
+          ? completed.member
+          : projectOrgMemberForWire(completed.member, false)
+        sendJson(res, 200, { ...completed, member, capabilities: this.store.capabilities() })
         return
       }
 
@@ -1353,7 +1364,11 @@ export class ResidentAdminTlsServer {
           return
         }
         const completed = await this.store.completeMemberEnrollment(parsed.data)
-        sendJson(res, 200, { ...completed, capabilities: this.store.capabilities() })
+        const includeProjectDetails = parsed.data.includeProjectDetails === true
+        const member = includeProjectDetails
+          ? completed.member
+          : projectOrgMemberForWire(completed.member, false)
+        sendJson(res, 200, { ...completed, member, capabilities: this.store.capabilities() })
         return
       }
 
@@ -1631,11 +1646,20 @@ export class ResidentAdminTlsServer {
         }
         switch (pathname) {
           case '/v1/org/status': {
-            if (!emptyBodySchema.safeParse(parsedJson).success) {
-              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Status endpoint accepts an empty object' })
+            const parsed = optionalProjectDetailsBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Status endpoint accepts an empty object or includeProjectDetails' })
               return
             }
+            const includeProjectDetails = parsed.data.includeProjectDetails === true
             const inbox = await this.store.listPublicationRequests(device)
+            const visibleRequests = includeProjectDetails
+              ? inbox.requests
+              : inbox.requests.filter((reqItem) => {
+                const rev = this.store.getRevision(reqItem.candidateRevisionId)
+                return !isUnrepresentableForLegacyV5Manifest(rev?.manifest)
+                  && reqItem.diffSummary.projectCapabilityDiffs === undefined
+              })
             const active = this.store.currentActiveState()
             const activeRev = this.store.currentActiveRevision()
             sendJson(res, 200, {
@@ -1648,7 +1672,7 @@ export class ResidentAdminTlsServer {
               deviceId: device.deviceId,
               deviceLabel: device.deviceLabel,
               authorizedProjects: device.authorizedProjects,
-              pendingCount: inbox.pendingCount,
+              pendingCount: visibleRequests.filter(reqItem => reqItem.status === 'pending').length,
               activeRevisionId: active.activeRevisionId,
               activeGeneration: active.generation,
               activeIngressEnabled: activeRev.ingressEnabled,
@@ -1682,11 +1706,25 @@ export class ResidentAdminTlsServer {
             return
           }
           case '/v1/org/directory': {
-            if (!emptyBodySchema.safeParse(parsedJson).success) {
-              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Directory endpoint accepts an empty object' })
+            const parsed = optionalProjectDetailsBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Directory endpoint accepts an empty object or includeProjectDetails' })
               return
             }
-            sendJson(res, 200, await this.store.listOrgDirectory(device))
+            const includeProjectDetails = parsed.data.includeProjectDetails === true
+            const directory = await this.store.listOrgDirectory(device)
+            if (includeProjectDetails) {
+              sendJson(res, 200, directory)
+              return
+            }
+            sendJson(res, 200, {
+              ...directory,
+              members: directory.members.map(member => projectOrgMemberForWire(
+                member,
+                false,
+                member.status === 'removed' ? this.store.getLegacyRemovedMemberProjects(member.memberId) : undefined,
+              )),
+            })
             return
           }
           case '/v1/org/devices/revoke-self': {
@@ -2690,7 +2728,18 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'memberId is required' })
             return
           }
-          sendJson(res, 200, await this.store.removeMemberAsAdmin(actor, parsed.data.memberId, parsed.data.reason))
+          const includeProjectDetails = parsed.data.includeProjectDetails === true
+          const removed = await this.store.removeMemberAsAdmin(actor, parsed.data.memberId, parsed.data.reason)
+          sendJson(res, 200, {
+            ...removed,
+            member: includeProjectDetails
+              ? removed.member
+              : projectOrgMemberForWire(
+                removed.member,
+                false,
+                this.store.getLegacyRemovedMemberProjects(removed.member.memberId),
+              ),
+          })
           return
         }
         case '/v1/org/devices/revoke': {
@@ -3476,6 +3525,23 @@ function projectRevisionForWire(
   if (includeCapabilityDetails) return revision
   const { approvedAtSeq: _approvedAtSeq, revokedAt: _revokedAt, ...legacy } = revision
   return legacy
+}
+
+function projectOrgMemberForWire(
+  member: OrgMemberRecord,
+  includeProjectDetails: boolean,
+  fallbackProjects?: readonly string[] | undefined,
+): OrgMemberRecord | Omit<OrgMemberRecord, 'membershipUpdatedAtSeq'> {
+  if (includeProjectDetails) return member
+  const { membershipUpdatedAtSeq: _membershipUpdatedAtSeq, ...legacyBase } = member
+  if (legacyBase.authorizedProjects.length > 0) return legacyBase
+  if (fallbackProjects !== undefined && fallbackProjects.length > 0) {
+    return {
+      ...legacyBase,
+      authorizedProjects: [...fallbackProjects],
+    }
+  }
+  return legacyBase
 }
 
 function projectPublicationRequestForWire(

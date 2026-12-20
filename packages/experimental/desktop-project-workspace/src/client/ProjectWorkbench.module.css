@@ -467,6 +467,29 @@
   cursor: pointer;
 }
 
+.loadingCenter {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+}
+
+.spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 2px solid var(--dsw-alias-border-l3);
+  border-top-color: var(--dsw-alias-label-secondary);
+  animation: dsh-pw-spin 0.8s linear infinite;
+}
+
+@keyframes dsh-pw-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @media (max-width: 760px) {
   .body {
     flex-direction: column;

@@ -784,6 +784,8 @@ export type CloudDeploymentErrorCode =
   | 'UNSUPPORTED_MANIFEST_VERSION'
   | 'TARGET_NOT_FOUND'
   | 'TARGET_WITHDRAWN'
+  | 'STORE_MIGRATION_REQUIRED'
+  | 'STORE_VERSION_NEWER'
 
 /** Typed operational error carrying a closed code, HTTP status, and optional validation report. */
 export class CloudDeploymentError extends Error {
@@ -1684,6 +1686,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         return existing
       }
       const record = this.buildDeliveryPinRecord(deliveryKey, requestedGeneration, options)
+      this.stampCurrentSchemaVersionLocked()
       await this.pinnedDeliveries.put(deliveryKey, record)
       return record
     })
@@ -1772,6 +1775,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         ownerPersonKey: input.ownerPersonKey,
         pinnedAt: this.nowIso(),
       }
+      this.stampCurrentSchemaVersionLocked()
       await this.pinnedDeliveries.put(input.deliveryKey, record)
       return record
     })
@@ -4403,6 +4407,33 @@ export class CloudDeploymentStore implements AdminControlHandler {
     bootstrap: CloudDeploymentStoreOptions['bootstrap'],
     seed: InitialDeploymentSeed,
   ): Promise<void> {
+    if (this.sqlitePath !== undefined && this.sqlitePath !== ':memory:') {
+      const db = new DatabaseSync(this.sqlitePath, { readOnly: true, timeout: 5000 })
+      try {
+        const row = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as
+          | { readonly version: number }
+          | undefined
+        if (row !== undefined) {
+          if (row.version < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+            throw new CloudDeploymentError(
+              'STORE_MIGRATION_REQUIRED',
+              503,
+              `Cloud deployment store schema v${row.version} requires verified backup and migration via ensureCloudDeploymentStoreUpgraded before opening v${CLOUD_DEPLOYMENT_SCHEMA_VERSION}`,
+            )
+          }
+          if (row.version > CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+            throw new CloudDeploymentError(
+              'STORE_VERSION_NEWER',
+              503,
+              `Cloud deployment store schema v${row.version} is newer than supported v${CLOUD_DEPLOYMENT_SCHEMA_VERSION}`,
+            )
+          }
+          this.schemaStampedToCurrent = true
+        }
+      } finally {
+        db.close()
+      }
+    }
     const tenantId = this.getInventory().tenantId
     const nowIso = this.nowIso()
 
@@ -6109,6 +6140,21 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Resolve historical project codes for a removed organization member so legacy v5 strict
+   * clients (whose schema requires non-empty `authorizedProjects`) can parse wire responses
+   * without mutating the authoritative empty v6 project set in storage.
+   *
+   * @param memberId - Removed member identifier.
+   * @returns Non-empty project list for legacy v5 wire projection only.
+   */
+  getLegacyRemovedMemberProjects(memberId: string): readonly string[] {
+    const fenced = this.orgState.get('current')?.revokedMemberProjectFences[memberId]
+    if (fenced !== undefined && fenced.length > 0) return [...fenced]
+    const fallback = this.getInventory().authorizedProjects[0]
+    return fallback !== undefined ? [fallback] : ['default']
+  }
+
+  /**
    * Read the organization directory scoped to the caller's role (administrators see full roster,
    * pending enrollments, and invitations; regular members see only their own account and devices).
    *
@@ -6276,7 +6322,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const existingTarget = this.projectTargets.get(targetKey)
       const currentActiveRev = this.revisions.get(active.activeRevisionId)
       const sameProjectAndTargetAsLegacyActive = currentActiveRev?.projectCode === input.manifest.projectCode
-        && currentActiveRev?.manifest?.target.id === input.manifest.target.id
+        && currentActiveRev.manifest?.target.id === input.manifest.target.id
       const defaultBaseRevisionId = input.manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V6
         ? (existingTarget?.activeRevisionId ?? (sameProjectAndTargetAsLegacyActive ? active.activeRevisionId : 'rev-0'))
         : active.activeRevisionId
@@ -6659,7 +6705,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const currentTargetPtr = this.projectTargets.get(currentTargetKey)
       const currentActiveRev = this.revisions.get(active.activeRevisionId)
       const sameLegacyTarget = currentActiveRev?.projectCode === record.projectCode
-        && currentActiveRev?.manifest?.target.id === record.targetId
+        && currentActiveRev.manifest?.target.id === record.targetId
       const expectedOnlineBaseRevId = isMultiProjectV6
         ? (currentTargetPtr?.activeRevisionId ?? (sameLegacyTarget ? active.activeRevisionId : 'rev-0'))
         : active.activeRevisionId
@@ -6904,7 +6950,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const existingTargetPtr = this.projectTargets.get(targetKey)
       const currentActiveRev = this.revisions.get(active.activeRevisionId)
       const sameLegacyTarget = currentActiveRev?.projectCode === record.projectCode
-        && currentActiveRev?.manifest?.target.id === record.targetId
+        && currentActiveRev.manifest?.target.id === record.targetId
       const expectedOnlineBaseRevId = isMultiProjectV6
         ? (existingTargetPtr?.activeRevisionId ?? (sameLegacyTarget ? active.activeRevisionId : 'rev-0'))
         : active.activeRevisionId
@@ -7321,25 +7367,28 @@ export class CloudDeploymentStore implements AdminControlHandler {
 
   private stampCurrentSchemaVersionLocked(): void {
     if (this.schemaStampedToCurrent || this.sqlitePath === undefined || this.sqlitePath === ':memory:') return
+    const db = new DatabaseSync(this.sqlitePath, { readOnly: true, timeout: 5000 })
     try {
-      const db = new DatabaseSync(this.sqlitePath)
-      try {
-        const row = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as
-          | { readonly version: number }
-          | undefined
-        if (row !== undefined && row.version < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
-          db.prepare('UPDATE units SET version = ? WHERE name = ? AND version < ?').run(
-            CLOUD_DEPLOYMENT_SCHEMA_VERSION,
-            CLOUD_DEPLOYMENT_DOMAIN_NAME,
-            CLOUD_DEPLOYMENT_SCHEMA_VERSION,
-          )
-        }
-        this.schemaStampedToCurrent = true
-      } finally {
-        db.close()
+      const row = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as
+        | { readonly version: number }
+        | undefined
+      if (row !== undefined && row.version < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+        throw new CloudDeploymentError(
+          'STORE_MIGRATION_REQUIRED',
+          503,
+          `Refusing to write v${CLOUD_DEPLOYMENT_SCHEMA_VERSION} record into unmigrated schema v${row.version} store; run ensureCloudDeploymentStoreUpgraded first`,
+        )
       }
-    } catch (_error) {
-      // Do not mask in-memory test domains or already-stamped stores; runtime startup also stamps via ensureCloudDeploymentStoreUpgraded.
+      if (row !== undefined && row.version > CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+        throw new CloudDeploymentError(
+          'STORE_VERSION_NEWER',
+          503,
+          `Cloud deployment store schema v${row.version} is newer than supported v${CLOUD_DEPLOYMENT_SCHEMA_VERSION}`,
+        )
+      }
+      this.schemaStampedToCurrent = true
+    } finally {
+      db.close()
     }
   }
 
@@ -7811,6 +7860,21 @@ export class CloudDeploymentStore implements AdminControlHandler {
         updatedAt: nowIso,
       }
       await this.projectTargets.put(targetKey, updated)
+      // Immediately suppress all admitted pinned deliveries tied to this withdrawn project target.
+      for (const pin of tableValues(this.pinnedDeliveries)) {
+        if (pin.tenantId !== tenantId || pin.projectCode !== input.projectCode || pin.projectCapabilityRevoked === true) {
+          continue
+        }
+        const pinRev = this.revisions.get(pin.revisionId)
+        const matchesTarget = pin.revisionId === existing.activeRevisionId
+          || pinRev?.manifest?.target.id === input.publishedTargetId
+        if (matchesTarget) {
+          await this.pinnedDeliveries.put(pin.deliveryKey, {
+            ...pin,
+            projectCapabilityRevoked: true,
+          })
+        }
+      }
       await this.bumpAuthorizationSeqLocked(tenantId)
       await this.appendAudit({
         actorTokenId: `member:${device.memberId}:${device.deviceId}`,
@@ -7979,6 +8043,30 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Check whether a published project target or shared employee revision has been withdrawn.
+   *
+   * @param projectCode - Project code.
+   * @param targetId - Published employee or standing-team target identifier.
+   * @param revisionId - Optional specific revision identifier.
+   * @returns True when the target or revision has been withdrawn.
+   */
+  isTargetWithdrawn(projectCode: string, targetId: string, revisionId?: string): boolean {
+    const tenantId = this.getInventory().tenantId
+    const target = this.projectTargets.get(`${tenantId}:${projectCode}:${targetId}`)
+    if (target !== undefined && target.status === 'withdrawn') return true
+    for (const shared of tableValues(this.sharedEmployees)) {
+      if (
+        shared.withdrawn
+        && (shared.employee.employeeId === targetId
+          || (revisionId !== undefined && shared.publishedRevisionIds.includes(revisionId)))
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
    * Return the ONE shared server-side authorization resolver backed by this deployment store.
    *
    * @param hooks - Optional static TaskAuthority / revocation hooks for channel runtime paths.
@@ -8017,20 +8105,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       listDisabledWebCapabilities: employeeId => this.listDisabledCapabilities(employeeId),
       listDisabledConnectorCapabilities: employeeId => this.listDisabledConnectorCapabilitiesHook?.(employeeId) ?? [],
       listDisabledProjectCapabilities: (employeeId, projectCode) => this.listDisabledProjectCapabilities(employeeId, projectCode),
-      isTargetWithdrawn: (projectCode, targetId, revisionId) => {
-        const target = this.projectTargets.get(`${tenantId}:${projectCode}:${targetId}`)
-        if (target !== undefined && target.status === 'withdrawn') return true
-        for (const shared of tableValues(this.sharedEmployees)) {
-          if (
-            shared.withdrawn
-            && (shared.employee.employeeId === targetId
-              || (revisionId !== undefined && shared.publishedRevisionIds.includes(revisionId)))
-          ) {
-            return true
-          }
-        }
-        return false
-      },
+      isTargetWithdrawn: (projectCode, targetId, revisionId) => this.isTargetWithdrawn(projectCode, targetId, revisionId),
       isRouteEnabled: (routeId) => {
         const route = this.feishuRoutes.get(routeId)
         return route !== undefined && route.enabled && route.disabledAt === null
@@ -8513,6 +8588,14 @@ export class CloudDeploymentStore implements AdminControlHandler {
     ) {
       return { allowed: false, kind: 'revoked', reason: `Revision '${input.revisionId}' was explicitly revoked` }
     }
+    const targetId = rev.manifest?.target.id
+    if (targetId !== undefined && this.isTargetWithdrawn(input.projectCode, targetId, input.revisionId)) {
+      return {
+        allowed: false,
+        kind: 'revoked',
+        reason: `Published target '${targetId}' in project '${input.projectCode}' has been withdrawn`,
+      }
+    }
 
     if (input.audience === 'group') {
       if (input.boundGroupChatId === null || input.boundGroupChatId !== input.identity.chatId) {
@@ -8573,7 +8656,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
         row => row.projectCode === input.projectCode,
       )
       if (isV6Manifest || matchedMember !== undefined || projectUsesParticipantGrants) {
-        if (activeGrant === undefined && !hasActiveOrgProjectMembership && !hasStaticGrant) {
+        const allowStaticBypass = !isV6Manifest && hasStaticGrant
+        if (activeGrant === undefined && !hasActiveOrgProjectMembership && !allowStaticBypass) {
           return {
             allowed: false,
             kind: 'grant-mismatch',
@@ -8585,7 +8669,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
     }
 
     if (input.audienceScope === 'project_members') {
-      if (activeGrant !== undefined || hasActiveOrgProjectMembership || hasStaticGrant) {
+      const isV6Manifest = (rev.manifest?.manifestVersion ?? 1) >= CLOUD_RELEASE_MANIFEST_V6
+      const allowStaticBypass = !isV6Manifest && hasStaticGrant
+      if (activeGrant !== undefined || hasActiveOrgProjectMembership || allowStaticBypass) {
         return { allowed: true, ...(activeGrant !== undefined ? { participantGrant: activeGrant } : {}) }
       }
       return {

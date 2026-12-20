@@ -68,7 +68,23 @@ function recordCheck(name: string, detail?: Record<string, unknown>): void {
   if (detail) report[name] = detail
 }
 
-async function docker(args: readonly string[], timeout = 120_000): Promise<string> {
+function resolveBoundedTimeoutMs(envVar: string, fallbackMs: number): number {
+  const raw = process.env[envVar]?.trim()
+  if (!raw) return fallbackMs
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 30_000 || parsed > 1_800_000) {
+    throw new Error(`${envVar} must be a finite integer in [30000, 1800000], got '${raw}'`)
+  }
+  return Math.trunc(parsed)
+}
+
+const DOCKER_CMD_TIMEOUT_MS = resolveBoundedTimeoutMs('DSH_QUALIFY_DOCKER_TIMEOUT_MS', 300_000)
+const DOCKER_INSTALL_TIMEOUT_MS = resolveBoundedTimeoutMs(
+  'DSH_QUALIFY_INSTALL_TIMEOUT_MS',
+  Math.max(DOCKER_CMD_TIMEOUT_MS, 600_000),
+)
+
+async function docker(args: readonly string[], timeout = DOCKER_CMD_TIMEOUT_MS): Promise<string> {
   return (await execute('docker', ['--context', context, ...args], {
     env: scrubbedParentEnv(),
     timeout,
@@ -78,43 +94,345 @@ async function docker(args: readonly string[], timeout = 120_000): Promise<strin
 
 async function inside(...command: string[]): Promise<string> {
   if (!container) throw new Error('Qualification container is not running')
-  return docker(['exec', container, ...command], 120_000)
+  const isInstallCmd = command.some(arg => arg.includes('octopus-linux-install.mjs'))
+  return docker(['exec', container, ...command], isInstallCmd ? DOCKER_INSTALL_TIMEOUT_MS : DOCKER_CMD_TIMEOUT_MS)
 }
 
-async function insideExit(command: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function insideExit(
+  command: readonly string[],
+  timeoutOverrideMs?: number,
+): Promise<{ code: number; timedOut: boolean; signal: string | null; stdout: string; stderr: string }> {
   if (!container) throw new Error('Qualification container is not running')
+  const isInstallCmd = command.some(arg => arg.includes('octopus-linux-install.mjs'))
+  const timeout = timeoutOverrideMs ?? (isInstallCmd ? DOCKER_INSTALL_TIMEOUT_MS : DOCKER_CMD_TIMEOUT_MS)
   try {
     const { stdout, stderr } = await execute(
       'docker',
       ['--context', context, 'exec', container, ...command],
-      { env: scrubbedParentEnv(), timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
+      { env: scrubbedParentEnv(), timeout, maxBuffer: 16 * 1024 * 1024 },
     )
-    return { code: 0, stdout: stdout.trim(), stderr: stderr.trim() }
+    return { code: 0, timedOut: false, signal: null, stdout: stdout.trim(), stderr: stderr.trim() }
   } catch (error) {
-    const err = error as { code?: number; stdout?: string; stderr?: string }
+    const err = error as { code?: number | string; killed?: boolean; signal?: string | null; stdout?: string; stderr?: string }
+    const timedOut = err.killed === true && (err.signal === 'SIGTERM' || err.signal === 'SIGKILL')
     return {
       code: typeof err.code === 'number' ? err.code : 1,
+      timedOut,
+      signal: typeof err.signal === 'string' ? err.signal : null,
       stdout: (err.stdout ?? '').trim(),
       stderr: (err.stderr ?? '').trim(),
     }
   }
 }
 
+const LOOPBACK_MODEL_PORT = 18445
+
+const LOOPBACK_MODEL_SERVER_SCRIPT = `
+import { createServer } from 'node:http';
+
+const PORT = ${LOOPBACK_MODEL_PORT};
+const SEATS_BY_TEAM = {
+  document: ['archivist', 'drafter', 'metric-checker', 'reviewer'],
+  case: ['intake', 'evidence-checker', 'draft-writer', 'reviewer'],
+  comms: ['copy-writer', 'fact-checker', 'visual-director', 'reviewer'],
+};
+
+let totalCalls = 0;
+let concurrentCalls = 0;
+let withdrawEntered = 0;
+let personalCredBlockedCount = 0;
+const callsByPromptTag = {};
+const withdrawWaiters = [];
+
+function bumpTag(tag) {
+  callsByPromptTag[tag] = (callsByPromptTag[tag] ?? 0) + 1;
+}
+
+async function decideReply(req) {
+  totalCalls += 1;
+  if (req.personalCredBlocked === true) {
+    personalCredBlockedCount += 1;
+  }
+  const promptText = String(req.promptText ?? '');
+  const toolResults = Array.isArray(req.toolResults) ? req.toolResults : [];
+  const stepIndex = Number(req.stepIndex ?? 0);
+  const model = String(req.model ?? 'unknown');
+
+  if (promptText.includes('EXEC_EMP_REAL_TOOLS')) {
+    bumpTag('EXEC_EMP_REAL_TOOLS');
+    if (stepIndex === 0) {
+      return { kind: 'tool_call', toolName: 'project_plan_query', toolArgs: {} };
+    }
+    if (stepIndex === 1) {
+      return { kind: 'tool_call', toolName: 'project_asset_pull', toolArgs: { relativePath: 'materials/orchard.md' } };
+    }
+    if (stepIndex === 2) {
+      return { kind: 'tool_call', toolName: 'project_kb_retrieve', toolArgs: { query: 'zinnia314', layer: 'raw' } };
+    }
+    if (stepIndex === 3) {
+      const kbSearchText = toolResults.find(r => r.toolName === 'project_kb_retrieve')?.text ?? '{}';
+      let passageId;
+      try {
+        const parsed = JSON.parse(kbSearchText);
+        passageId = parsed?.hits?.[0]?.passageId;
+      } catch {
+        passageId = undefined;
+      }
+      return {
+        kind: 'tool_call',
+        toolName: 'project_kb_read',
+        toolArgs: passageId ? { passageId } : { path: 'raw/materials/orchard.md' },
+      };
+    }
+    if (stepIndex === 4) {
+      return {
+        kind: 'tool_call',
+        toolName: 'project_asset_push',
+        toolArgs: {
+          relativePath: 'reports/emp-verified.md',
+          mediaType: 'text/markdown',
+          content: '# Verified Orchard Report\\n\\nDerived from zinnia314 sowing cycle 5719.\\n',
+          operationId: 'emp-push-inst-1',
+        },
+      };
+    }
+    if (stepIndex === 5) {
+      const planText = toolResults.find(r => r.toolName === 'project_plan_query')?.text ?? '{}';
+      let currentRevision = 1;
+      try {
+        const parsed = JSON.parse(planText);
+        if (typeof parsed.revision === 'number') currentRevision = parsed.revision;
+      } catch {
+        currentRevision = 1;
+      }
+      return {
+        kind: 'tool_call',
+        toolName: 'project_plan_mutate',
+        toolArgs: {
+          expectedRevision: currentRevision,
+          operationId: 'emp-plan-mutate-inst-1',
+          operationsJson: JSON.stringify([{
+            kind: 'update_item',
+            itemId: 'card-alpha-1',
+            status: 'review',
+          }]),
+        },
+      };
+    }
+    const pullText = toolResults.find(r => r.toolName === 'project_asset_pull')?.text ?? '{}';
+    let pulled = '';
+    try {
+      const parsed = JSON.parse(pullText);
+      if (parsed.dataBase64) pulled = Buffer.from(parsed.dataBase64, 'base64').toString('utf8');
+    } catch {
+      pulled = '';
+    }
+    const kbReadText = toolResults.find(r => r.toolName === 'project_kb_read')?.text ?? '';
+    const hasZinnia = pulled.includes('zinnia314') && kbReadText.includes('zinnia314');
+    const hasCycle = pulled.includes('5719') && kbReadText.includes('5719');
+    return {
+      kind: 'text',
+      text: hasZinnia && hasCycle
+        ? 'INSTALLED_EMP_OK:zinnia314:5719:PLAN_UPDATED'
+        : 'INSTALLED_EMP_MISMATCH:' + JSON.stringify({ hasZinnia, hasCycle }),
+    };
+  }
+
+  if (promptText.includes('EXEC_TEAM_')) {
+    const match = promptText.match(/EXEC_TEAM_(document|case|comms)/);
+    const teamName = match?.[1] ?? 'unknown';
+    bumpTag('EXEC_TEAM_' + teamName);
+    if (stepIndex === 0) {
+      return { kind: 'tool_call', toolName: 'project_plan_query', toolArgs: {} };
+    }
+    if (stepIndex === 1) {
+      return { kind: 'tool_call', toolName: 'list_agents', toolArgs: {} };
+    }
+    const agentsText = toolResults.find(r => r.toolName === 'list_agents')?.text ?? '';
+    const expectedSeats = SEATS_BY_TEAM[teamName] ?? [];
+    const visible = expectedSeats.filter(s => agentsText.includes(s)).length;
+    return {
+      kind: 'text',
+      text: 'INSTALLED_TEAM_' + teamName.toUpperCase() + ':MODEL=' + model + ':SEATS_VISIBLE=' + visible,
+    };
+  }
+
+  if (promptText.includes('CONCURRENT_RETRY_TEST')) {
+    bumpTag('CONCURRENT_RETRY_TEST');
+    concurrentCalls += 1;
+    await new Promise(resolveWait => setTimeout(resolveWait, 250));
+    return { kind: 'text', text: 'INSTALLED_CONCURRENT_OK:' + model };
+  }
+
+  if (promptText.includes('WITHDRAW_LIVE_TEST')) {
+    bumpTag('WITHDRAW_LIVE_TEST');
+    withdrawEntered += 1;
+    await new Promise((resolveWait) => {
+      const timer = setTimeout(resolveWait, 8000);
+      withdrawWaiters.push(() => {
+        clearTimeout(timer);
+        resolveWait();
+      });
+    });
+    return { kind: 'text', text: 'WITHDRAW_LEAK_SHOULD_NEVER_RETURN' };
+  }
+
+  if (promptText.includes('CRASH_RECOVERY_CAROL')) {
+    bumpTag('CRASH_RECOVERY_CAROL');
+    return { kind: 'text', text: 'INSTALLED_CRASH_CAROL_OK:' + model };
+  }
+
+  bumpTag('OTHER');
+  return { kind: 'text', text: 'P1_INSTALLED_LOOPBACK_OK:' + model };
+}
+
+const server = createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/stats') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      totalCalls,
+      concurrentCalls,
+      withdrawEntered,
+      personalCredBlockedCount,
+      callsByPromptTag,
+    }));
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/release-withdraw-gate') {
+    while (withdrawWaiters.length > 0) {
+      const fn = withdrawWaiters.shift();
+      fn?.();
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/v1/chat') {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      void (async () => {
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const reply = await decideReply(parsed);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(reply));
+        } catch (error) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+        }
+      })();
+    });
+    return;
+  }
+  res.writeHead(404);
+  res.end('not found');
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  process.stdout.write('LOOPBACK_MODEL_READY:' + PORT + '\\n');
+});
+`
+
 const MOCK_LLM_PLUGIN = `
+import { LlmAdapter, ToolCallId } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-llm/lib/index.js';
+import { CredentialAccessDeniedError, credentialRef } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-credentials/lib/index.js';
+
 export const name = 'p1-installed-mock-llm';
 export const inject = ['llm'];
 
-class P1MockLlmAdapter {
-  async *chat() {
+class P1LoopbackLlmAdapter extends LlmAdapter {
+  #ctx;
+  #seq = 0;
+
+  constructor(ctx) {
+    super();
+    this.#ctx = ctx;
+  }
+
+  async listModels() {
+    return [
+      { id: 'deepseek-flash', name: 'Loopback Flash', contextWindow: 64000, maxOutputTokens: 4096 },
+      { id: 'deepseek-chat', name: 'Loopback Chat', contextWindow: 64000, maxOutputTokens: 4096 },
+      { id: 'deepseek-reasoner', name: 'Loopback Reasoner', contextWindow: 64000, maxOutputTokens: 4096 },
+    ];
+  }
+
+  async *stream(options) {
+    let personalCredBlocked = false;
+    const creds = this.#ctx.get('credentials');
+    if (creds) {
+      try {
+        await creds.resolve(credentialRef('PERSONAL_GITHUB_TOKEN'));
+      } catch (error) {
+        if (error instanceof CredentialAccessDeniedError && error.code === 'PERSONAL_CREDENTIAL_BLOCKED') {
+          personalCredBlocked = true;
+        }
+      }
+    }
+
+    const promptParts = [];
+    const toolResults = [];
+    const callNames = new Map();
+    let assistantTurns = 0;
+    for (const msg of options.messages ?? []) {
+      if (msg.role === 'user') {
+        for (const block of msg.content ?? []) {
+          if (block.type === 'text') promptParts.push(block.text);
+        }
+      } else if (msg.role === 'assistant') {
+        assistantTurns += 1;
+        for (const block of msg.content ?? []) {
+          if (block.type === 'tool-call') {
+            callNames.set(block.id, block.name);
+          }
+        }
+      } else if (msg.role === 'tool') {
+        const text = (msg.content ?? []).map(c => (c.type === 'text' ? c.text : '')).join('\\n');
+        toolResults.push({ toolName: callNames.get(msg.toolCallId) ?? 'unknown', text });
+      }
+    }
+
+    const response = await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/v1/chat', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: options.model,
+        sessionId: options.sessionId,
+        promptText: promptParts.join('\\n'),
+        toolResults,
+        stepIndex: assistantTurns,
+        personalCredBlocked,
+      }),
+      signal: options.signal,
+    });
+    if (!response.ok) {
+      throw new Error('Loopback model HTTP ' + response.status);
+    }
+    const reply = await response.json();
+    if (reply.kind === 'tool_call' && reply.toolName) {
+      this.#seq += 1;
+      const callId = ToolCallId('inst-call-' + this.#seq + '-' + assistantTurns);
+      const argumentsJson = JSON.stringify(reply.toolArgs ?? {});
+      yield { type: 'block-start', index: 0, blockType: 'tool-call', id: callId, name: reply.toolName };
+      yield {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'tool-call', id: callId, name: reply.toolName, arguments: argumentsJson },
+      };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
+    }
+    const text = String(reply.text ?? 'LOOPBACK_EMPTY');
     yield { type: 'block-start', index: 0, blockType: 'text' };
-    yield { type: 'text-delta', index: 0, text: 'P1_INSTALLED_SYNTHETIC_OK' };
-    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'P1_INSTALLED_SYNTHETIC_OK' } };
+    yield { type: 'text-delta', index: 0, text };
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } };
     yield { type: 'finish', reason: { kind: 'stop' } };
   }
 }
 
 export function apply(ctx) {
-  ctx.llm.registerAdapter(['deepseek-official'], new P1MockLlmAdapter());
+  ctx.llm.registerAdapter(['deepseek-official'], new P1LoopbackLlmAdapter(ctx));
 }
 `
 
@@ -196,6 +514,8 @@ async function main(): Promise<void> {
   )
   await inside('mkdir', '-p', '/var/tmp/bundle', '/etc/dsh-im', '/opt/qualification')
   await docker(['cp', tarballPath, `${container}:/var/tmp/bundle/release.tar.gz`])
+  await inside('bash', '-lc', `cat <<'EOF' > /opt/qualification/p1-loopback-model-server.mjs\n${LOOPBACK_MODEL_SERVER_SCRIPT}\nEOF`)
+  await inside('chmod', '0644', '/opt/qualification/p1-loopback-model-server.mjs')
   await inside('bash', '-lc', `cat <<'EOF' > /opt/qualification/p1-mock-llm.mjs\n${MOCK_LLM_PLUGIN}\nEOF`)
   await inside('chmod', '0644', '/opt/qualification/p1-mock-llm.mjs')
 
@@ -212,6 +532,20 @@ async function main(): Promise<void> {
 
   // 1. Fresh install on clean Linux host without host Node or host Python.
   await inside('bash', '-lc', 'mkdir -p /var/tmp/unpack-p1 && tar -xzf /var/tmp/bundle/release.tar.gz -C /var/tmp/unpack-p1')
+  // Launch the deterministic loopback HTTP model server (127.0.0.1 only, survives resident restarts for call accounting).
+  await inside(
+    'bash',
+    '-lc',
+    'nohup /var/tmp/unpack-p1/release/bin/node /opt/qualification/p1-loopback-model-server.mjs >/var/tmp/p1-loopback.log 2>&1 &',
+  )
+  for (let i = 0; i < 40; i += 1) {
+    const ping = await insideExit([
+      '/var/tmp/unpack-p1/release/bin/node', '--input-type=module', '-e',
+      `const r = await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/stats'); if (!r.ok) process.exit(1);`,
+    ])
+    if (ping.code === 0) break
+    await new Promise(resolveWait => setTimeout(resolveWait, 150))
+  }
   const freshInstall = JSON.parse(await inside(
     '/var/tmp/unpack-p1/release/bin/node',
     '/var/tmp/unpack-p1/release/scripts/octopus-linux-install.mjs',
@@ -245,14 +579,15 @@ async function main(): Promise<void> {
     'LL=$(find /opt/octopus/current/ -name landlock-run -type f | head -n 1); '
     + 'PYTHONHOME=/opt/octopus/current/kb-runtime/usr '
     + 'LD_LIBRARY_PATH=/opt/octopus/current/kb-runtime/usr/lib/aarch64-linux-gnu:/opt/octopus/current/kb-runtime/lib/aarch64-linux-gnu:/opt/octopus/current/kb-runtime/usr/lib/x86_64-linux-gnu:/opt/octopus/current/kb-runtime/lib/x86_64-linux-gnu '
+    + 'prlimit --as=536870912 --cpu=10 --fsize=16777216 --nofile=128 -- '
     + '"$LL" --ro /opt/octopus/current/kb-runtime --ro /usr/lib --ro /lib --ro /etc/ld.so.cache --rw /tmp/ll-p1/kb --rw /tmp/ll-p1/tmp --rw /dev/null '
     + '-- /opt/octopus/current/kb-runtime/usr/bin/python3.11 -B -s -S -c \'open("/tmp/ll-p2/secret.txt").read()\'',
   ])
   requireCondition(
     llDeny.code !== 0 && `${llDeny.stdout}\n${llDeny.stderr}`.includes('PermissionError'),
-    `Expected Landlock PermissionError on cross-project read, got ${JSON.stringify(llDeny)}`,
+    `Expected Landlock + prlimit PermissionError on cross-project read, got ${JSON.stringify(llDeny)}`,
   )
-  recordCheck('landlock_cross_project_filesystem_denial', { exitCode: llDeny.code, denied: true })
+  recordCheck('landlock_and_prlimit_cross_project_filesystem_denial', { exitCode: llDeny.code, denied: true })
 
   // 3. End-to-end TLS 1.3 enrolled-device verification across two identities + manager + out-of-project member!
   const endToEndScript = `
@@ -278,6 +613,7 @@ import {
   deriveCloudReleaseFromLocalAuthoring,
   generateDeviceKeyPair,
   signDeviceProof,
+  standingTeamSeats,
 } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
 
 const sha256 = v => createHash('sha256').update(v).digest('hex');
@@ -445,7 +781,7 @@ const orchardBuf = Buffer.from('# Orchard Ledger\\n\\nThe orchard team confirmed
 const orchardSha = sha256(orchardBuf);
 const up1 = await client.beginProjectAssetUpload(bob.deviceToken, {
   projectCode: 'proj-alpha',
-  relativePath: 'docs/orchard.md',
+  relativePath: 'materials/orchard.md',
   mediaType: 'text/markdown',
   expectedByteLength: orchardBuf.length,
   expectedSha256: orchardSha,
@@ -464,12 +800,12 @@ if (!comm1.kbIndexed || comm1.asset.currentDigest !== orchardSha) {
   throw new Error('Expected real packaged KB indexing of orchard.md: ' + JSON.stringify(comm1));
 }
 
-// Independent caller Carol using 'upload-1' commits docs/extra.md cleanly without colliding with Bob!
+// Independent caller Carol using 'upload-1' commits materials/extra.md cleanly without colliding with Bob!
 const extraBuf = Buffer.from('# Extra Field Notes\\n\\nToken marigold902 was uploaded after snapshot pinning.\\n', 'utf8');
 const extraSha = sha256(extraBuf);
 const upExtra = await client.beginProjectAssetUpload(carol.deviceToken, {
   projectCode: 'proj-alpha',
-  relativePath: 'docs/extra.md',
+  relativePath: 'materials/extra.md',
   mediaType: 'text/markdown',
   expectedByteLength: extraBuf.length,
   expectedSha256: extraSha,
@@ -481,7 +817,7 @@ await client.uploadProjectAssetChunk(carol.deviceToken, {
 const commExtra = await client.commitProjectAssetUpload(carol.deviceToken, {
   projectCode: 'proj-alpha', uploadId: upExtra.uploadId, expectedBaseDigest: null, operationId: 'upload-1',
 });
-if (commExtra.idempotentReplay || commExtra.asset.relativePath !== 'docs/extra.md') {
+if (commExtra.idempotentReplay || commExtra.asset.relativePath !== 'materials/extra.md') {
   throw new Error('Expected Carol upload-1 independent commit');
 }
 
@@ -502,8 +838,8 @@ let wikiDenied = '';
 try { await client.readProjectKb(bob.deviceToken, { projectCode: 'proj-alpha', path: 'wiki/summary.md' }); } catch (e) { wikiDenied = e.code; }
 if (wikiDenied !== 'KB_UNVERIFIED_WIKI_DENIED') throw new Error('Expected KB_UNVERIFIED_WIKI_DENIED, got ' + wikiDenied);
 
-// Remove docs/extra.md and verify source-removed denial!
-await client.removeProjectAsset(carol.deviceToken, { projectCode: 'proj-alpha', relativePath: 'docs/extra.md', reason: 'Superseded' });
+// Remove materials/extra.md and verify source-removed denial!
+await client.removeProjectAsset(carol.deviceToken, { projectCode: 'proj-alpha', relativePath: 'materials/extra.md', reason: 'Superseded' });
 const kbAfterRemove = await client.retrieveProjectKb(bob.deviceToken, { projectCode: 'proj-alpha', query: 'marigold902', layer: 'raw' });
 if (kbAfterRemove.hits.length !== 0) throw new Error('Removed source still returned in KB search');
 
@@ -559,16 +895,42 @@ await client.commitProjectAssetUpload(bob.deviceToken, {
   projectCode: 'proj-alpha', uploadId: upMod.uploadId, expectedBaseDigest: null, operationId: 'upload-cont-1',
 });
 
-// Handoff preview (verifying credential, local path, AND declared personal-connector snippet stripping) -> confirm -> designated manager approve!
+// Handoff negative check: personal-connector snippets MUST be rejected locally BEFORE Linux transmission!
 const personalMarker = 'Personal connector fixture 91234';
+let personalBlockedCode = '';
+try {
+  await client.previewProjectHandoff(bob.deviceToken, {
+    sourceProjectCode: 'proj-alpha',
+    destinationProjectCode: 'proj-beta',
+    destinationAudienceScope: 'project_members',
+    rawSummary: 'Attempted leak ' + personalMarker,
+    rawPersonalConnectorSnippets: [personalMarker],
+    selectedDeliverables: [{
+      relativePath: 'materials/orchard.md',
+      sha256: orchardSha,
+      byteLength: orchardBuf.length,
+      mediaType: 'text/markdown',
+      origin: 'project_vault',
+    }],
+    permittedCitations: [{ sourcePath: kbRaw.hits[0].path, sourceDigest: orchardSha, excerpt: 'Verified orchard ledger' }],
+  });
+} catch (e) { personalBlockedCode = e.code ?? ''; }
+if (personalBlockedCode !== 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED') {
+  throw new Error('Expected local PERSONAL_CONNECTOR_OUTPUT_BLOCKED before Linux transmission, got: ' + personalBlockedCode);
+}
+const handoffsBeforeClean = await client.listProjectHandoffs(bob.deviceToken, 'proj-alpha');
+if (handoffsBeforeClean.length !== 0) {
+  throw new Error('Rejected personal-connector handoff should never reach Linux server');
+}
+
+// Clean handoff preview (redacting credentials and private local paths) -> confirm -> single-inbox check -> designated manager approve -> read!
 const hoffPrev = await client.previewProjectHandoff(bob.deviceToken, {
   sourceProjectCode: 'proj-alpha',
   destinationProjectCode: 'proj-beta',
   destinationAudienceScope: 'project_members',
-  rawSummary: 'Handoff with /Users/dev/secret, sk-testsecret12345678901234, and ' + personalMarker,
-  rawPersonalConnectorSnippets: [personalMarker],
+  rawSummary: 'Handoff with /Users/dev/secret and sk-testsecret12345678901234 summary',
   selectedDeliverables: [{
-    relativePath: 'docs/orchard.md',
+    relativePath: 'materials/orchard.md',
     sha256: orchardSha,
     byteLength: orchardBuf.length,
     mediaType: 'text/markdown',
@@ -579,10 +941,10 @@ const hoffPrev = await client.previewProjectHandoff(bob.deviceToken, {
 if (
   hoffPrev.redactionPreview.strippedCredentialMatches < 1
   || hoffPrev.redactionPreview.strippedPrivateLocalPaths < 1
-  || hoffPrev.redactionPreview.strippedPersonalConnectorItems !== 1
-  || JSON.stringify(hoffPrev).includes(personalMarker)
+  || JSON.stringify(hoffPrev).includes('sk-testsecret12345678901234')
+  || JSON.stringify(hoffPrev).includes('/Users/dev/secret')
 ) {
-  throw new Error('Expected complete redaction of secret/path/personal snippet in handoff preview: ' + JSON.stringify(hoffPrev));
+  throw new Error('Expected complete redaction of secret/path in handoff preview: ' + JSON.stringify(hoffPrev));
 }
 const hoffSub = await client.submitProjectHandoff(bob.deviceToken, {
   handoffId: hoffPrev.handoffId,
@@ -590,6 +952,26 @@ const hoffSub = await client.submitProjectHandoff(bob.deviceToken, {
   expectedDestinationProjectCode: 'proj-beta',
   expectedDestinationAudienceScope: 'project_members',
 });
+if (!hoffSub.linkedPublicationId) {
+  throw new Error('Expected handoff submission to register inside existing CloudProjectPublicationService inbox');
+}
+const singleInbox = await client.listProjectPublications(carol.deviceToken, { projectCode: 'proj-alpha' });
+if (!singleInbox.requests.some(r => r.publicationId === hoffSub.linkedPublicationId)) {
+  throw new Error('Expected linked handoff publication inside single project review inbox: ' + JSON.stringify(singleInbox));
+}
+let hostAdminHandoffDenied = '';
+try {
+  await client.decideProjectHandoff(aliceDeviceToken, {
+    handoffId: hoffSub.handoffId,
+    decision: 'approve',
+    expectedExportDigest: hoffSub.exportDigest,
+    expectedDestinationProjectCode: 'proj-beta',
+    expectedDestinationAudienceScope: 'project_members',
+  });
+} catch (e) { hostAdminHandoffDenied = e.code ?? ''; }
+if (hostAdminHandoffDenied !== 'HOST_ADMIN_NOT_MANAGER') {
+  throw new Error('Expected undesignated host admin Alice blocked on handoff approval, got ' + hostAdminHandoffDenied);
+}
 const hoffApp = await client.decideProjectHandoff(carol.deviceToken, {
   handoffId: hoffSub.handoffId,
   decision: 'approve',
@@ -597,11 +979,70 @@ const hoffApp = await client.decideProjectHandoff(carol.deviceToken, {
   expectedDestinationProjectCode: 'proj-beta',
   expectedDestinationAudienceScope: 'project_members',
 });
-if (hoffApp.handoff.status !== 'delivered' || JSON.stringify(hoffApp.handoff).includes(personalMarker)) {
+if (hoffApp.handoff.status !== 'delivered') {
   throw new Error('Expected handoff delivered cleanly by designated manager Carol: ' + JSON.stringify(hoffApp));
 }
+const daveReadHandoff = await client.readProjectHandoff(dave.deviceToken, hoffApp.handoff.handoffId);
+if (daveReadHandoff.handoffId !== hoffApp.handoff.handoffId || daveReadHandoff.deliverables.length !== 1) {
+  throw new Error('Expected destination member Dave to read verified handoff: ' + JSON.stringify(daveReadHandoff));
+}
 
-// 3e. Multi-project active targets, private assignments, standing team 'document', disable + rollback!
+// Source-removal read re-check: upload disposable cited source, deliver handoff, remove source, confirm subsequent read denies!
+const citeBuf = Buffer.from('# Disposable Cited Brief\\n\\nTemporary citation token lotus771.\\n', 'utf8');
+const citeSha = sha256(citeBuf);
+const upCite = await client.beginProjectAssetUpload(bob.deviceToken, {
+  projectCode: 'proj-alpha',
+  relativePath: 'materials/handoff-cite.md',
+  mediaType: 'text/markdown',
+  expectedByteLength: citeBuf.length,
+  expectedSha256: citeSha,
+  expectedBaseDigest: null,
+});
+await client.uploadProjectAssetChunk(bob.deviceToken, {
+  projectCode: 'proj-alpha', uploadId: upCite.uploadId, offset: 0, dataBase64: citeBuf.toString('base64'),
+});
+await client.commitProjectAssetUpload(bob.deviceToken, {
+  projectCode: 'proj-alpha', uploadId: upCite.uploadId, expectedBaseDigest: null, operationId: 'upload-cite-1',
+});
+const citePrev = await client.previewProjectHandoff(bob.deviceToken, {
+  sourceProjectCode: 'proj-alpha',
+  destinationProjectCode: 'proj-beta',
+  destinationAudienceScope: 'project_members',
+  rawSummary: 'Disposable cited handoff',
+  selectedDeliverables: [{
+    relativePath: 'materials/handoff-cite.md',
+    sha256: citeSha,
+    byteLength: citeBuf.length,
+    mediaType: 'text/markdown',
+    origin: 'project_vault',
+  }],
+  permittedCitations: [{ sourcePath: 'materials/handoff-cite.md', sourceDigest: citeSha, excerpt: 'lotus771' }],
+});
+const citeSub = await client.submitProjectHandoff(bob.deviceToken, {
+  handoffId: citePrev.handoffId,
+  expectedExportDigest: citePrev.exportDigest,
+  expectedDestinationProjectCode: 'proj-beta',
+  expectedDestinationAudienceScope: 'project_members',
+});
+await client.decideProjectHandoff(carol.deviceToken, {
+  handoffId: citeSub.handoffId,
+  decision: 'approve',
+  expectedExportDigest: citeSub.exportDigest,
+  expectedDestinationProjectCode: 'proj-beta',
+  expectedDestinationAudienceScope: 'project_members',
+});
+await client.removeProjectAsset(carol.deviceToken, {
+  projectCode: 'proj-alpha', relativePath: 'materials/handoff-cite.md', reason: 'Removed cited source',
+});
+let removedHandoffReadCode = '';
+try {
+  await client.readProjectHandoff(dave.deviceToken, citeSub.handoffId);
+} catch (e) { removedHandoffReadCode = e.code ?? ''; }
+if (removedHandoffReadCode !== 'SOURCE_UNAVAILABLE') {
+  throw new Error('Expected SOURCE_UNAVAILABLE on handoff read after cited source removal, got ' + removedHandoffReadCode);
+}
+
+// 3e. Multi-project active targets, REAL resident execution for employee + ALL 3 standing teams (document/case/comms), supersession, concurrency, withdrawal, disable + rollback!
 const inv = createLinuxCapabilityInventory({
   tenantId: caps.tenantId,
   installedTools: [
@@ -617,7 +1058,7 @@ const inv = createLinuxCapabilityInventory({
   projectsQualified: true,
 });
 
-async function publishEmp(projectCode, empId, revNum, subId) {
+async function publishEmp(projectCode, empId, revNum, subId, allowAssetPush = true) {
   const ws = '/tmp/ws-' + subId;
   await mkdir(ws, { recursive: true });
   await writeFile(join(ws, 'guidelines.md'), '# ' + empId + ' r' + revNum + '\\n', 'utf8');
@@ -633,7 +1074,7 @@ async function publishEmp(projectCode, empId, revNum, subId) {
     tenantId: caps.tenantId, projectCode, defaultModelRoute: ROUTE_A, defaultModelCredentialRef: 'cred-deepseek-prod',
     inventory: inv,
     projectGrants: {
-      private: { planQuery: true, planMutate: true, kbRetrieve: true, kbRead: true, assetPull: true, assetPush: false },
+      private: { planQuery: true, planMutate: true, kbRetrieve: true, kbRead: true, assetPull: true, assetPush: allowAssetPush },
       group: { planQuery: false, planMutate: false, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
     },
   });
@@ -650,26 +1091,82 @@ async function publishEmp(projectCode, empId, revNum, subId) {
   return app.revision.revisionId;
 }
 
-const alphaR1 = await publishEmp('proj-alpha', 'emp-alpha', 1, 'sub-inst-a1');
-const betaR1 = await publishEmp('proj-beta', 'emp-beta', 1, 'sub-inst-b1');
+async function getLoopbackStats() {
+  const res = await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/stats');
+  if (!res.ok) throw new Error('Loopback stats failed: ' + res.status);
+  return await res.json();
+}
+
+const alphaR1 = await publishEmp('proj-alpha', 'emp-alpha', 1, 'sub-inst-a1', true);
+const betaR1 = await publishEmp('proj-beta', 'emp-beta', 1, 'sub-inst-b1', false);
 const alphaTargets = await client.listProjectPublishedTargets(bob.deviceToken, 'proj-alpha');
 const betaTargets = await client.listProjectPublishedTargets(bob.deviceToken, 'proj-beta');
 if (alphaTargets[0]?.activeRevisionId !== alphaR1 || betaTargets[0]?.activeRevisionId !== betaR1) {
   throw new Error('Multi-project targets did not isolate cleanly');
 }
 
-// Private assignment on alphaR1, then supersede to alphaR2 -> retry stays pinned to alphaR1, conflict returns 409!
+// Excluded member Dave cannot execute emp-alpha on proj-alpha!
+let daveExecDenied = 0;
+try {
+  await client.submitProjectAssignment(dave.deviceToken, {
+    projectCode: 'proj-alpha', assignmentId: 'assign-dave-denied',
+    targetKind: 'employee', targetId: 'emp-alpha', prompt: 'Unauthorized check',
+  });
+} catch (e) { daveExecDenied = e.statusCode ?? -1; }
+if (daveExecDenied !== 403) throw new Error('Expected excluded member Dave denied 403 on assignment, got ' + daveExecDenied);
+
+// REAL single-employee execution on alphaR1 with ALL 6 project workspace tools!
 const a1 = await client.submitProjectAssignment(bob.deviceToken, {
   projectCode: 'proj-alpha', assignmentId: 'assign-inst-1', planItemId: 'card-alpha-1',
-  targetKind: 'employee', targetId: 'emp-alpha', prompt: 'Summarize orchard cycle',
+  targetKind: 'employee', targetId: 'emp-alpha', prompt: 'EXEC_EMP_REAL_TOOLS Summarize orchard cycle and update plan',
 });
-const alphaR2 = await publishEmp('proj-alpha', 'emp-alpha', 2, 'sub-inst-a2');
+if (
+  a1.assignment.status !== 'completed'
+  || a1.assignment.resultSummary !== 'INSTALLED_EMP_OK:zinnia314:5719:PLAN_UPDATED'
+  || !a1.assignment.sessionId
+) {
+  throw new Error('Expected real completed employee execution with verifiable tool answer: ' + JSON.stringify(a1));
+}
+for (const requiredTool of [
+  PROJECT_PLAN_QUERY_TOOL, PROJECT_ASSET_PULL_TOOL, PROJECT_KB_RETRIEVE_TOOL,
+  PROJECT_KB_READ_TOOL, PROJECT_ASSET_PUSH_TOOL, PROJECT_PLAN_MUTATE_TOOL,
+]) {
+  if (!a1.assignment.executedTools.includes(requiredTool)) {
+    throw new Error('Missing executed tool ' + requiredTool + ' in ' + JSON.stringify(a1.assignment.executedTools));
+  }
+}
+const vaultAfterEmp = await client.listProjectAssets(bob.deviceToken, { projectCode: 'proj-alpha' });
+if (!vaultAfterEmp.some(a => a.relativePath === 'reports/emp-verified.md')) {
+  throw new Error('Expected employee-pushed vault asset reports/emp-verified.md: ' + JSON.stringify(vaultAfterEmp));
+}
+const planAfterEmp = await client.queryProjectPlan(carol.deviceToken, { projectCode: 'proj-alpha' });
+const updatedCard = planAfterEmp.items.find(i => i.itemId === 'card-alpha-1');
+if (updatedCard?.status !== 'review') {
+  throw new Error('Expected employee project_plan_mutate to update card-alpha-1 to review: ' + JSON.stringify(updatedCard));
+}
+
+// Carol cannot read Bob's private assignment!
+let carolReadBobDenied = 0;
+try {
+  await client.getProjectAssignment(carol.deviceToken, { projectCode: 'proj-alpha', assignmentId: 'assign-inst-1' });
+} catch (e) { carolReadBobDenied = e.statusCode ?? -1; }
+if (carolReadBobDenied !== 403) throw new Error('Expected Carol denied 403 reading Bob private assignment, got ' + carolReadBobDenied);
+
+// Supersede emp-alpha to alphaR2 -> retry stays pinned to alphaR1 with ZERO extra model calls; conflict returns 409!
+const alphaR2 = await publishEmp('proj-alpha', 'emp-alpha', 2, 'sub-inst-a2', true);
+const statsBeforeRetry = await getLoopbackStats();
 const a1Retry = await client.submitProjectAssignment(bob.deviceToken, {
   projectCode: 'proj-alpha', assignmentId: 'assign-inst-1', planItemId: 'card-alpha-1',
-  targetKind: 'employee', targetId: 'emp-alpha', prompt: 'Summarize orchard cycle',
+  targetKind: 'employee', targetId: 'emp-alpha', prompt: 'EXEC_EMP_REAL_TOOLS Summarize orchard cycle and update plan',
 });
-if (!a1Retry.idempotentReplay || a1Retry.assignment.pinnedRevisionId !== alphaR1) {
-  throw new Error('Idempotent retry did not stay pinned to alphaR1');
+const statsAfterRetry = await getLoopbackStats();
+if (
+  !a1Retry.idempotentReplay
+  || a1Retry.assignment.pinnedRevisionId !== alphaR1
+  || a1Retry.assignment.resultSummary !== 'INSTALLED_EMP_OK:zinnia314:5719:PLAN_UPDATED'
+  || statsAfterRetry.totalCalls !== statsBeforeRetry.totalCalls
+) {
+  throw new Error('Idempotent retry did not stay pinned to alphaR1 without extra execution: ' + JSON.stringify({ a1Retry, statsBeforeRetry, statsAfterRetry }));
 }
 let assignConflict = '';
 try {
@@ -680,50 +1177,154 @@ try {
 } catch (e) { assignConflict = e.code; }
 if (assignConflict !== 'ASSIGNMENT_PAYLOAD_CONFLICT') throw new Error('Expected ASSIGNMENT_PAYLOAD_CONFLICT, got ' + assignConflict);
 
-// Standing team 'document' execution on live qualified Linux provisioner!
-const wsTeam = '/tmp/ws-inst-doc-team';
-await mkdir(wsTeam, { recursive: true });
-await writeFile(join(wsTeam, 'guidelines.md'), '# Document Standing Team\\n', 'utf8');
-const dTeam = await deriveCloudReleaseFromLocalAuthoring({
-  source: {
-    kind: 'standing_team',
-    team: { id: 'document', name: '文书组', coordinatorProfileId: 'doc-lead', templateOrigin: 'document', revision: 1 },
-    seats: [
-      { id: 's-lead', teamId: 'document', profileId: 'doc-lead', role: 'coordinator', name: '总审校', duty: '统筹', routeMode: 'fixed', modelOverride: ROUTE_B },
-      { id: 's-arch', teamId: 'document', profileId: 'doc-w', role: 'teammate', name: 'archivist', duty: '档案', routeMode: 'fixed', modelOverride: ROUTE_A },
-      { id: 's-draft', teamId: 'document', profileId: 'doc-w', role: 'teammate', name: 'drafter', duty: '撰稿', routeMode: 'fixed', modelOverride: ROUTE_A },
-      { id: 's-metric', teamId: 'document', profileId: 'doc-w', role: 'teammate', name: 'metric-checker', duty: '核数', routeMode: 'fixed', modelOverride: ROUTE_A },
-      { id: 's-rev', teamId: 'document', profileId: 'doc-w', role: 'teammate', name: 'reviewer', duty: '终审', routeMode: 'fixed', modelOverride: ROUTE_B },
-    ],
-    profiles: [
-      { id: 'doc-lead', name: '总审校', responsibility: '统筹', defaultModel: ROUTE_B, capabilities: { allowedTools: [...TEAM_LEAD_PILOT_TOOLS] }, revision: 1 },
-      { id: 'doc-w', name: '文书席位', responsibility: '执行', defaultModel: ROUTE_A, capabilities: { allowedTools: [...TEAM_SEAT_PILOT_TOOLS] }, revision: 1 },
-    ],
-  },
-  workspaceDir: wsTeam, selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
-  tenantId: caps.tenantId, projectCode: 'proj-alpha', defaultModelRoute: ROUTE_A, defaultModelCredentialRef: 'cred-deepseek-prod',
-  inventory: inv,
-  projectGrants: {
-    private: { planQuery: true, planMutate: false, kbRetrieve: true, kbRead: true, assetPull: true, assetPush: false },
-    group: { planQuery: false, planMutate: false, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
-  },
+// REAL standing-team execution for ALL THREE templates ('document', 'case', 'comms') on live qualified Linux TeamService provisioner!
+const standingTeamResults = {};
+for (const template of ['document', 'case', 'comms']) {
+  const seats = standingTeamSeats(template);
+  const wsTeam = '/tmp/ws-inst-team-' + template;
+  await mkdir(wsTeam, { recursive: true });
+  await writeFile(join(wsTeam, 'guidelines.md'), '# ' + template + ' Standing Team\\n', 'utf8');
+  const dTeam = await deriveCloudReleaseFromLocalAuthoring({
+    source: {
+      kind: 'standing_team',
+      team: { id: template, name: template + '-squad', coordinatorProfileId: template + '-lead', templateOrigin: template, revision: 1 },
+      seats: [
+        { id: 's-' + template + '-lead', teamId: template, profileId: template + '-lead', role: 'coordinator', name: 'Lead', duty: '统筹', routeMode: 'fixed', modelOverride: ROUTE_B },
+        ...seats.map((seatName, idx) => ({
+          id: 's-' + template + '-' + seatName,
+          teamId: template,
+          profileId: template + '-w',
+          role: 'teammate',
+          name: seatName,
+          duty: 'Seat ' + seatName,
+          routeMode: 'fixed',
+          modelOverride: idx % 2 === 0 ? ROUTE_A : ROUTE_B,
+        })),
+      ],
+      profiles: [
+        { id: template + '-lead', name: template + ' Lead', responsibility: '统筹', defaultModel: ROUTE_B, capabilities: { allowedTools: [...TEAM_LEAD_PILOT_TOOLS] }, revision: 1 },
+        { id: template + '-w', name: template + ' Seat', responsibility: '执行', defaultModel: ROUTE_A, capabilities: { allowedTools: [...TEAM_SEAT_PILOT_TOOLS] }, revision: 1 },
+      ],
+    },
+    workspaceDir: wsTeam, selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
+    tenantId: caps.tenantId, projectCode: 'proj-alpha', defaultModelRoute: ROUTE_A, defaultModelCredentialRef: 'cred-deepseek-prod',
+    inventory: inv,
+    projectGrants: {
+      private: { planQuery: true, planMutate: false, kbRetrieve: true, kbRead: true, assetPull: true, assetPush: false },
+      group: { planQuery: false, planMutate: false, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
+    },
+  });
+  const subTeam = await client.submitPublicationRequest(bob.deviceToken, {
+    submissionRequestId: 'sub-inst-team-' + template, manifest: dTeam.manifest, files: dTeam.files, audienceScope: 'project_members', includeProjectDetails: true,
+  });
+  await client.decidePublicationRequest(adminToken, {
+    requestId: subTeam.request.requestId, decision: 'approve',
+    expectedCandidateRevisionId: subTeam.request.candidateRevisionId,
+    expectedManifestDigest: subTeam.request.manifestDigest,
+    expectedAudienceDigest: subTeam.request.requestedAudienceDigest,
+    expectedAudienceScope: 'project_members', autoActivate: true, includeProjectDetails: true,
+  });
+  const teamAssign = await client.submitProjectAssignment(bob.deviceToken, {
+    projectCode: 'proj-alpha', assignmentId: 'assign-inst-team-' + template,
+    targetKind: 'standing_team', targetId: template, standingTeamTemplate: template,
+    prompt: 'EXEC_TEAM_' + template + ' Prepare ' + template + ' deliverable',
+  });
+  const expectedAnswer = 'INSTALLED_TEAM_' + template.toUpperCase() + ':MODEL=' + ROUTE_B.model + ':SEATS_VISIBLE=' + seats.length;
+  if (
+    teamAssign.assignment.status !== 'completed'
+    || teamAssign.assignment.pinnedSeats.length !== seats.length + 1
+    || teamAssign.assignment.resultSummary !== expectedAnswer
+    || !teamAssign.assignment.executedTools.includes(PROJECT_PLAN_QUERY_TOOL)
+    || !teamAssign.assignment.executedTools.includes('list_agents')
+  ) {
+    throw new Error('Standing team ' + template + ' real execution mismatch: ' + JSON.stringify({ expectedAnswer, assignment: teamAssign.assignment }));
+  }
+  standingTeamResults[template] = {
+    pinnedSeats: teamAssign.assignment.pinnedSeats.length,
+    resultSummary: teamAssign.assignment.resultSummary,
+    executedTools: teamAssign.assignment.executedTools,
+  };
+}
+
+// Concurrent retry deduplication: 2 concurrent identical submits execute the model EXACTLY ONCE!
+const [conc1, conc2] = await Promise.all([
+  client.submitProjectAssignment(bob.deviceToken, {
+    projectCode: 'proj-alpha', assignmentId: 'assign-inst-concurrent-1',
+    targetKind: 'employee', targetId: 'emp-alpha', prompt: 'CONCURRENT_RETRY_TEST verify single execution',
+  }),
+  client.submitProjectAssignment(bob.deviceToken, {
+    projectCode: 'proj-alpha', assignmentId: 'assign-inst-concurrent-1',
+    targetKind: 'employee', targetId: 'emp-alpha', prompt: 'CONCURRENT_RETRY_TEST verify single execution',
+  }),
+]);
+const statsAfterConc = await getLoopbackStats();
+if (
+  conc1.assignment.status !== 'completed'
+  || conc2.assignment.status !== 'completed'
+  || conc1.assignment.resultSummary !== 'INSTALLED_CONCURRENT_OK:' + ROUTE_A.model
+  || conc2.assignment.resultSummary !== conc1.assignment.resultSummary
+  || statsAfterConc.concurrentCalls !== 1
+) {
+  throw new Error('Concurrent retry deduplication failed: ' + JSON.stringify({ conc1, conc2, statsAfterConc }));
+}
+
+// Live mid-run target withdrawal: abort in-flight execution and suppress result!
+await publishEmp('proj-alpha', 'emp-withdraw', 1, 'sub-inst-withdraw-1', false);
+const withdrawPromise = client.submitProjectAssignment(bob.deviceToken, {
+  projectCode: 'proj-alpha', assignmentId: 'assign-inst-withdraw-1',
+  targetKind: 'employee', targetId: 'emp-withdraw', prompt: 'WITHDRAW_LIVE_TEST hold until withdrawn',
+}).then(
+  res => ({ ok: true, res }),
+  err => ({ ok: false, code: err.code ?? '', status: err.statusCode ?? -1 }),
+);
+let enteredWithdraw = false;
+for (let i = 0; i < 60; i += 1) {
+  const st = await getLoopbackStats();
+  if (st.withdrawEntered >= 1) { enteredWithdraw = true; break; }
+  await new Promise(resolveWait => setTimeout(resolveWait, 100));
+}
+if (!enteredWithdraw) throw new Error('Timed out waiting for resident to enter WITHDRAW_LIVE_TEST model turn');
+await client.withdrawProjectTarget(carol.deviceToken, {
+  projectCode: 'proj-alpha', publishedTargetId: 'emp-withdraw', reason: 'Live withdrawal QA',
 });
-const subTeam = await client.submitPublicationRequest(bob.deviceToken, {
-  submissionRequestId: 'sub-inst-team-doc', manifest: dTeam.manifest, files: dTeam.files, audienceScope: 'project_members', includeProjectDetails: true,
+await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/release-withdraw-gate', { method: 'POST' });
+const withdrawOutcome = await withdrawPromise;
+const withdrawStored = await client.getProjectAssignment(bob.deviceToken, {
+  projectCode: 'proj-alpha', assignmentId: 'assign-inst-withdraw-1',
 });
-await client.decidePublicationRequest(adminToken, {
-  requestId: subTeam.request.requestId, decision: 'approve',
-  expectedCandidateRevisionId: subTeam.request.candidateRevisionId,
-  expectedManifestDigest: subTeam.request.manifestDigest,
-  expectedAudienceDigest: subTeam.request.requestedAudienceDigest,
-  expectedAudienceScope: 'project_members', autoActivate: true, includeProjectDetails: true,
+if (
+  withdrawStored.status === 'completed'
+  || (withdrawStored.resultSummary ?? '').includes('WITHDRAW_LEAK_SHOULD_NEVER_RETURN')
+  || (withdrawOutcome.ok && withdrawOutcome.res.assignment.status === 'completed')
+) {
+  throw new Error('Live withdrawal leaked completed result: ' + JSON.stringify({ withdrawOutcome, withdrawStored }));
+}
+let afterWithdrawDenied = '';
+try {
+  await client.submitProjectAssignment(bob.deviceToken, {
+    projectCode: 'proj-alpha', assignmentId: 'assign-after-withdraw-1',
+    targetKind: 'employee', targetId: 'emp-withdraw', prompt: 'Should fail after withdrawal',
+  });
+} catch (e) { afterWithdrawDenied = e.code ?? ''; }
+if (!afterWithdrawDenied) throw new Error('Expected post-withdrawal assignment submission to fail');
+
+// Completed assignment owned by Carol for post-restart crash recovery verification (Bob will be revoked next)!
+const carolCrashAssign = await client.submitProjectAssignment(carol.deviceToken, {
+  projectCode: 'proj-alpha', assignmentId: 'assign-inst-crash-carol',
+  targetKind: 'employee', targetId: 'emp-alpha', prompt: 'CRASH_RECOVERY_CAROL verify durable reconciliation',
 });
-const teamAssign = await client.submitProjectAssignment(bob.deviceToken, {
-  projectCode: 'proj-alpha', assignmentId: 'assign-inst-team-1',
-  targetKind: 'standing_team', targetId: 'document', standingTeamTemplate: 'document',
-  prompt: 'Prepare policy draft with document standing team',
-});
-if (teamAssign.assignment.pinnedSeats.length !== 5) throw new Error('Expected 5 pinned standing-team seats');
+if (
+  carolCrashAssign.assignment.status !== 'completed'
+  || carolCrashAssign.assignment.resultSummary !== 'INSTALLED_CRASH_CAROL_OK:' + ROUTE_A.model
+) {
+  throw new Error('Expected Carol crash-recovery seed assignment to complete: ' + JSON.stringify(carolCrashAssign));
+}
+
+// Verify LiveCredentialTaskScope blocked personal credentials inside the live systemd resident llm/stream scope!
+const statsBeforeRestart = await getLoopbackStats();
+if (statsBeforeRestart.personalCredBlockedCount < 1) {
+  throw new Error('Expected LiveCredentialTaskScope PERSONAL_CREDENTIAL_BLOCKED inside live resident: ' + JSON.stringify(statsBeforeRestart));
+}
 
 // Disable project_plan_mutate live, then rollback proj-alpha target to alphaR1 -> disable stays masked!
 const curCap = await client.getCapabilityStatus(bob.deviceToken, { includeProjectDetails: true });
@@ -741,17 +1342,15 @@ const dlDir = '/tmp/inst-dl-check';
 await mkdir(dlDir, { recursive: true });
 const existingLocal = join(dlDir, 'existing-local.md');
 await writeFile(existingLocal, 'KEEP_LOCAL_BYTES', 'utf8');
-let lateDlStatus = 0;
 try {
   await client.downloadProjectAssetToLocal(dave.deviceToken, {
     projectCode: 'proj-beta', relativePath: 'nonexistent', destPath: existingLocal,
   });
 } catch { /* ignore */ }
-// Download proj-alpha docs/orchard.md as Bob in 32-byte chunks and revoke a temporary 2nd device? No, revoke Bob right after final chunk AFTER saving Carol token for post-restart checks!
 let lastChunkErr = 0;
 try {
   await client.downloadProjectAssetToLocal(bob.deviceToken, {
-    projectCode: 'proj-alpha', relativePath: 'docs/orchard.md', destPath: existingLocal, chunkBytes: 40,
+    projectCode: 'proj-alpha', relativePath: 'materials/orchard.md', destPath: existingLocal, chunkBytes: 40,
     onAfterChunk: async (idx) => {
       if (idx === 1) {
         await client.revokeDeviceAsAdmin(adminToken, bob.deviceId, 'Revoked after final chunk');
@@ -772,15 +1371,25 @@ await writeFile('/var/tmp/p1-inst-state.json', JSON.stringify({
   betaR1,
   orchardSha,
   kbPassageId: kbRaw.hits[0].passageId,
+  expectedPlanRevision: planAfterEmp.revision,
+  expectedCarolCrashSummary: carolCrashAssign.assignment.resultSummary,
+  totalCallsBeforeRestart: statsBeforeRestart.totalCalls,
 }), 'utf8');
 
 console.log(JSON.stringify({
   ok: true,
   projectReadiness: pr,
-  planRev: m2Carol.revision,
+  planRev: planAfterEmp.revision,
   kbHits: kbRaw.hits.length,
-  teamSeats: teamAssign.assignment.pinnedSeats.length,
+  employeeResultSummary: a1.assignment.resultSummary,
+  employeeExecutedTools: a1.assignment.executedTools,
+  standingTeamResults,
+  concurrentModelCalls: statsAfterConc.concurrentCalls,
+  withdrawStatus: withdrawStored.status,
+  personalCredBlockedCount: statsBeforeRestart.personalCredBlockedCount,
   handoffDelivered: hoffApp.handoff.status === 'delivered',
+  linkedHandoffPublicationId: hoffSub.linkedPublicationId,
+  removedSourceHandoffDenied: removedHandoffReadCode,
   alphaR1,
   alphaR2,
   betaR1,
@@ -791,10 +1400,30 @@ console.log(JSON.stringify({
     await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', endToEndScript),
   ) as Record<string, unknown>
   requireCondition(e2eOut.ok === true, `P1 installed end-to-end flow failed: ${JSON.stringify(e2eOut)}`)
-  recordCheck('installed_e2e_plan_assets_kb_handoff_multiproject_teams', e2eOut)
+  recordCheck('installed_e2e_real_execution_plan_assets_kb_handoff_multiproject_teams', e2eOut)
 
-  // 4. Real `systemctl restart` persistence & revocation durability verification!
-  await inside('systemctl', 'restart', 'dsh-im-a-resident.service')
+  // 4. Crash recovery across real `systemctl stop` + SQLite in-flight simulation + `systemctl start` with ZERO duplicate executions!
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
+     const rows = db.prepare('SELECT key, value FROM u_im_cloud_project_workspace_project_assignments').all();
+     let patched = 0;
+     for (const row of rows) {
+       const rec = JSON.parse(row.value);
+       if (rec.assignmentId === 'assign-inst-crash-carol') {
+         rec.status = 'running';
+         rec.resultSummary = null;
+         rec.finishedAt = null;
+         db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
+         patched += 1;
+       }
+     }
+     db.close();
+     if (patched !== 1) throw new Error('Expected to patch 1 crash-recovery row, patched ' + patched);`,
+  )
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
   await waitForResidentReady()
   const postRestartOut = JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
@@ -810,27 +1439,47 @@ console.log(JSON.stringify({
      const targets = await client.listProjectPublishedTargets(st.carolToken, 'proj-alpha');
      const betaTargets = await client.listProjectPublishedTargets(st.carolToken, 'proj-beta');
      const alphaEmp = targets.find(t => t.publishedTargetId === 'emp-alpha');
-     const alphaTeam = targets.find(t => t.publishedTargetId === 'document');
+     const alphaTeams = ['document', 'case', 'comms'].every(id => Boolean(targets.find(t => t.publishedTargetId === id)?.activeRevisionId));
      const betaEmp = betaTargets.find(t => t.publishedTargetId === 'emp-beta');
      const capAfter = await client.getCapabilityStatus(st.carolToken, { includeProjectDetails: true });
      const mutateStillDisabled = (capAfter?.disabledProjectCapabilities ?? []).some(
        d => d.employeeId === 'emp-alpha' && d.projectCode === 'proj-alpha' && d.capability === 'project_plan_mutate',
      );
+     const recoveredAssign = await client.getProjectAssignment(st.carolToken, {
+       projectCode: 'proj-alpha', assignmentId: 'assign-inst-crash-carol',
+     });
+     const statsAfterRestart = await (await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/stats')).json();
      let revokedBobStatus = 0;
      try { await client.queryProjectPlan(st.bobToken, { projectCode: 'proj-alpha' }); } catch (e) { revokedBobStatus = e.statusCode ?? -1; }
+     const cardAlpha1 = plan.items.find(i => i.itemId === 'card-alpha-1');
      console.log(JSON.stringify({
-       ok: plan.revision === 3 && kb.hits.length > 0 && alphaEmp?.activeRevisionId === st.alphaR1 && Boolean(alphaTeam?.activeRevisionId) && betaEmp?.activeRevisionId === st.betaR1 && mutateStillDisabled && revokedBobStatus === 401,
+       ok: plan.revision === st.expectedPlanRevision
+         && cardAlpha1?.status === 'review'
+         && kb.hits.length > 0
+         && alphaEmp?.activeRevisionId === st.alphaR1
+         && alphaTeams
+         && betaEmp?.activeRevisionId === st.betaR1
+         && mutateStillDisabled
+         && revokedBobStatus === 401
+         && recoveredAssign.status === 'completed'
+         && recoveredAssign.resultSummary === st.expectedCarolCrashSummary
+         && statsAfterRestart.totalCalls === st.totalCallsBeforeRestart,
        planRevision: plan.revision,
+       cardAlpha1Status: cardAlpha1?.status,
        kbHits: kb.hits.length,
        alphaTarget: alphaEmp?.activeRevisionId,
-       alphaTeamTarget: alphaTeam?.activeRevisionId,
+       allThreeStandingTeamsActive: alphaTeams,
        betaTarget: betaEmp?.activeRevisionId,
        mutateStillDisabled,
        revokedBobStatus,
+       recoveredCrashStatus: recoveredAssign.status,
+       recoveredCrashSummary: recoveredAssign.resultSummary,
+       totalCallsBeforeRestart: st.totalCallsBeforeRestart,
+       totalCallsAfterRestart: statsAfterRestart.totalCalls,
      }));`,
   )) as Record<string, unknown>
-  requireCondition(postRestartOut.ok === true, `Post-restart durability check failed: ${JSON.stringify(postRestartOut)}`)
-  recordCheck('post_systemctl_restart_durability_and_revocation', postRestartOut)
+  requireCondition(postRestartOut.ok === true, `Post-restart crash recovery & durability check failed: ${JSON.stringify(postRestartOut)}`)
+  recordCheck('post_systemctl_restart_crash_recovery_zero_duplicate_exec', postRestartOut)
 
   process.stdout.write(`${JSON.stringify({ ok: true, checksCount: checks.length, checks, report }, null, 2)}\n`)
 }

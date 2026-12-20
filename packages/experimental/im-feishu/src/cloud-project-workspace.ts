@@ -591,6 +591,7 @@ export class CloudProjectWorkspaceService {
   private assignmentReconciler: ProjectAssignmentReconciler | undefined
   private assignmentCanceller: ProjectAssignmentCanceller | undefined
   private handoffReviewInbox: CloudProjectHandoffReviewInbox | undefined
+  private lastKbReadiness: { readonly ready: boolean; readonly confinedWorkerReady: boolean } | null = null
   private readonly allowAdmissionOnlyForTest: boolean
   private readonly runningAssignmentControllers = new Map<
     string,
@@ -791,6 +792,7 @@ export class CloudProjectWorkspaceService {
     const requiresLinuxLandlock = process.platform === 'linux'
       && (kbReport.mode === 'packaged' || this.kbWorker.spec.requireConfinement || this.kbWorker.spec.landlockRunPath !== null)
     const confinedWorkerReady = kbReport.ready && (!requiresLinuxLandlock || (kbReport.landlockEnforced && kbReport.memoryLimitEnforced))
+    this.lastKbReadiness = { ready: kbReport.ready, confinedWorkerReady }
     return {
       version: 1,
       tenantId: this.tenantId(),
@@ -853,6 +855,12 @@ export class CloudProjectWorkspaceService {
           : 'private'
         const stReadiness = this.getStandingTeamReadiness()
         const kbConfigured = this.kbWorker.spec.mode !== 'unconfigured'
+        const requiresLinuxLandlock = process.platform === 'linux'
+          && (this.kbWorker.spec.mode === 'packaged' || this.kbWorker.spec.requireConfinement || this.kbWorker.spec.landlockRunPath !== null)
+        const kbProviderReady = this.lastKbReadiness !== null ? this.lastKbReadiness.ready : kbConfigured
+        const confinedWorkerReady = this.lastKbReadiness !== null
+          ? this.lastKbReadiness.confinedWorkerReady
+          : (kbConfigured && (!requiresLinuxLandlock || this.kbWorker.spec.landlockRunPath !== null))
         seatCheck = {
           seat,
           role,
@@ -862,8 +870,8 @@ export class CloudProjectWorkspaceService {
             tenantId: this.tenantId(),
             planServiceMounted: true,
             vaultServiceMounted: true,
-            kbProviderReady: kbConfigured,
-            confinedWorkerReady: kbConfigured,
+            kbProviderReady,
+            confinedWorkerReady,
             standingTeamsQualified: stReadiness.qualified,
             supportedStandingTeams: [...stReadiness.supportedTemplates],
             tools: {
@@ -1263,12 +1271,14 @@ export class CloudProjectWorkspaceService {
   private isExplicitReleaseValid(
     projectCode: string,
     approvalId: string,
+    contentDigest: string,
     destinationScope: PublicationAudienceScope,
   ): boolean {
     const rec = this.renewedApprovals.get(approvalId)
     return rec !== undefined
       && rec.status === 'active'
       && rec.projectCode === projectCode
+      && rec.boundDigest === contentDigest
       && rec.destinationAudienceScope === destinationScope
   }
 
@@ -1414,7 +1424,8 @@ export class CloudProjectWorkspaceService {
         destinationAudienceScope,
         metadata: disclosure,
         verifyRenewedReviewApproval: (approvalId, digest) => this.isRenewedApprovalValid(safeCode, approvalId, digest),
-        verifyExplicitReleaseApproval: (approvalId, scope) => this.isExplicitReleaseValid(safeCode, approvalId, scope),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
+          this.isExplicitReleaseValid(safeCode, approvalId, digest, scope),
       })
       if (!disclosureDecision.allowed) {
         throw new CloudProjectWorkspaceError(disclosureDecision.code, 403, disclosureDecision.reason)
@@ -1426,7 +1437,8 @@ export class CloudProjectWorkspaceService {
           destinationAudienceScope,
           metadata: disclosure,
           verifyRenewedReviewApproval: (approvalId, digest) => this.isRenewedApprovalValid(safeCode, approvalId, digest),
-          verifyExplicitReleaseApproval: (approvalId, scope) => this.isExplicitReleaseValid(safeCode, approvalId, scope),
+          verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
+            this.isExplicitReleaseValid(safeCode, approvalId, digest, scope),
         })
         if (!derivedDecision.allowed) {
           throw new CloudProjectWorkspaceError(derivedDecision.code, 403, derivedDecision.reason)
@@ -1677,7 +1689,8 @@ export class CloudProjectWorkspaceService {
         destinationAudienceScope: upload.destinationAudienceScope,
         metadata: upload.disclosure,
         verifyRenewedReviewApproval: (approvalId, digest) => this.isRenewedApprovalValid(safeCode, approvalId, digest),
-        verifyExplicitReleaseApproval: (approvalId, scope) => this.isExplicitReleaseValid(safeCode, approvalId, scope),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
+          this.isExplicitReleaseValid(safeCode, approvalId, digest, scope),
       })
       if (!disclosureDecision.allowed) {
         await abortAndCleanupStaging()
@@ -2170,7 +2183,8 @@ export class CloudProjectWorkspaceService {
         nowIso: this.nowIso(),
         renewedReviewApprovalId: input.renewedReviewApprovalId,
         verifyRenewedReviewApproval: (approvalId, digest) => this.isRenewedApprovalValid(srcCode, approvalId, digest),
-        verifyExplicitReleaseApproval: (approvalId, scope) => this.isExplicitReleaseValid(srcCode, approvalId, scope),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
+          this.isExplicitReleaseValid(srcCode, approvalId, digest, scope),
       })
       if (!built.ok) {
         throw new CloudProjectWorkspaceError(built.code, 403, built.reason)
@@ -2427,7 +2441,7 @@ export class CloudProjectWorkspaceService {
       await this.renewedApprovals.put(renewedApprovalId, {
         approvalId: renewedApprovalId,
         tenantId: existing.tenantId,
-        projectCode: existing.destinationProjectCode,
+        projectCode: existing.sourceProjectCode,
         boundDigest: existing.exportDigest,
         destinationAudienceScope: existing.destinationAudienceScope,
         approvedByMemberId: managerDevice.memberId,
@@ -2628,10 +2642,8 @@ export class CloudProjectWorkspaceService {
             ...existing.permittedCitations.map(c => c.sourceDigest),
           ],
         },
-        verifyExplicitReleaseApproval: (approvalId, scope) => (
-          this.isExplicitReleaseValid(existing.destinationProjectCode, approvalId, scope)
-          || this.isExplicitReleaseValid(existing.sourceProjectCode, approvalId, scope)
-        ),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
+          this.isExplicitReleaseValid(existing.sourceProjectCode, approvalId, digest, scope),
       })
       if (!readDisclosure.allowed) {
         await this.appendHandoffAuditLocked({

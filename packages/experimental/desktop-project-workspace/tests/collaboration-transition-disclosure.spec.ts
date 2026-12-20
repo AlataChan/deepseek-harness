@@ -537,7 +537,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
               uploadId: 'u-1',
               tenantId: 'tenant-1',
               projectCode: 'proj-alpha',
-              relativePath: 'docs/clean.md',
+              relativePath: 'materials/clean.md',
               mediaType: 'text/markdown',
               expectedByteLength: 15,
               expectedSha256: cleanUploadSha,
@@ -567,7 +567,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
               uploadId: 'u-1',
               tenantId: 'tenant-1',
               projectCode: 'proj-alpha',
-              relativePath: 'docs/clean.md',
+              relativePath: 'materials/clean.md',
               mediaType: 'text/markdown',
               expectedByteLength: 15,
               expectedSha256: cleanUploadSha,
@@ -594,10 +594,10 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
           const nowIso = new Date().toISOString()
           respond(200, {
             asset: {
-              assetKey: 'proj-alpha:docs/clean.md',
+              assetKey: 'proj-alpha:materials/clean.md',
               tenantId: 'tenant-1',
               projectCode: 'proj-alpha',
-              relativePath: 'docs/clean.md',
+              relativePath: 'materials/clean.md',
               status: 'active',
               currentDigest: cleanUploadSha,
               currentByteLength: 15,
@@ -650,7 +650,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
     // 1. Tainted workspace blocked locally BEFORE transfer on uploadCloudAsset (`project_asset_push`)!
     await expect(ctx.desktopProjectWorkspace.uploadCloudAsset({
       projectCode: 'proj-alpha',
-      relativePath: 'docs/tainted.md',
+      relativePath: 'materials/tainted.md',
       contentType: 'text/markdown',
       contentBase64: Buffer.from('# From tainted session\n', 'utf8').toString('base64'),
       expectedBaseDigest: null,
@@ -704,14 +704,14 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
     // 4. Clean newly authored file from clean wsClean uploads cleanly!
     const cleanUpload = await ctx.desktopProjectWorkspace.uploadCloudAsset({
       projectCode: 'proj-alpha',
-      relativePath: 'docs/clean.md',
+      relativePath: 'materials/clean.md',
       contentType: 'text/markdown',
       contentBase64: Buffer.from('# Clean Upload\n', 'utf8').toString('base64'),
       expectedBaseDigest: null,
       operationId: 'op-clean-upload',
       sourceWorkspaceId: wsClean.id,
     })
-    expect(cleanUpload.asset.relativePath).toBe('docs/clean.md')
+    expect(cleanUpload.asset.relativePath).toBe('materials/clean.md')
     expect(linuxHttpCalls).toBeGreaterThanOrEqual(3)
 
     // 5. Real CloudPublishStore wired to ctx.projectWorkspaces.inspectLocalDisclosureEvidence blocks

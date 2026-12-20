@@ -603,18 +603,16 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
               {t('reload')}
             </button>
           )}
-          {!isCloudMode && (
-            <button
-              type="button"
-              className={css.btn}
-              aria-expanded={railOpen}
-              aria-controls="project-config-rail"
-              data-testid="toggle-config-rail"
-              onClick={() => { setRailOpen(open => !open) }}
-            >
-              {railOpen ? t('closeConfigRail') : t('toggleConfigRail')}
-            </button>
-          )}
+          <button
+            type="button"
+            className={css.btn}
+            aria-expanded={railOpen}
+            aria-controls="project-config-rail"
+            data-testid="toggle-config-rail"
+            onClick={() => { setRailOpen(open => !open) }}
+          >
+            {railOpen ? t('closeConfigRail') : t('toggleConfigRail')}
+          </button>
         </div>
       </header>
 
@@ -639,6 +637,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
             joinedProjects={joinedCloudProjects}
             localWorkspaces={workspaces}
             activeView={activeView}
+            railOpen={railOpen}
             t={t}
             ops={ops}
             cloudOps={ops.cloud}

@@ -4465,6 +4465,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
       if (this.cloudDeploymentStore !== undefined) {
+        const originTargetId = originRev.manifest?.target.id ?? input.pinnedSpec.manifest.target.id
+        if (this.cloudDeploymentStore.isTargetWithdrawn(input.pinnedSpec.projectCode, originTargetId, turn.revisionId)) {
+          return { allowed: false as const, reason: 'revoked' as const }
+        }
         const disabledProjectCaps = this.cloudDeploymentStore.listDisabledProjectCapabilities(
           input.pinnedSpec.manifest.target.id,
           input.pinnedSpec.projectCode,

@@ -63,11 +63,18 @@ async function main() {
   const kbCacheDir = optionalStringFlag(flags, 'kb-cache-dir') ?? process.env.OCTOPUS_KB_OFFLINE_CACHE_DIR
   const ephemeralQaKey = flags['ephemeral-qa-key'] === true
   const allowDirtyQa = flags['allow-dirty-qa'] === true
+  const withoutKbRuntime = flags['without-kb-runtime'] === true
 
   if (!signingKeyPath && !ephemeralQaKey) {
     throw createCodedError(
       'RELEASE_SIGNING_KEY_REQUIRED',
       'Refusing to sign a release bundle without --signing-key <ed25519-pem>; pass --ephemeral-qa-key ONLY for disposable QA/qualification builds',
+    )
+  }
+  if (!kbCacheDir && !withoutKbRuntime) {
+    throw createCodedError(
+      'KB_CACHE_DIR_REQUIRED',
+      'Refusing to build a Linux P1 release bundle without --kb-cache-dir (or OCTOPUS_KB_OFFLINE_CACHE_DIR); pass --without-kb-runtime ONLY for explicit non-KB legacy tests',
     )
   }
 
@@ -160,10 +167,11 @@ async function main() {
 
     const nodeSha256 = await sha256File(join(releaseDir, 'bin/node'))
 
-    // 3b. Prune non-Linux or wrong-architecture optional platform packages to keep the Linux bundle lean.
+    // 3b. Prune non-Linux or wrong-architecture optional platform packages to keep the Linux bundle lean,
+    //     while preserving mandatory cross-platform @deepseek-ai/dsh-* ESM packages statically imported at runtime.
     const wrongArch = arch === 'arm64' ? 'x64' : 'arm64'
     const foreignPattern = new RegExp(`(?:darwin|win32|freebsd|android|linux-${wrongArch})`, 'i')
-    const pruneDir = async (dir) => {
+    const pruneDir = async (dir, scope = '') => {
       let entries
       try {
         entries = await fs.readdir(dir, { withFileTypes: true })
@@ -174,7 +182,10 @@ async function main() {
         if (!entry.isDirectory()) continue
         const full = join(dir, entry.name)
         if (entry.name.startsWith('@')) {
-          await pruneDir(full)
+          await pruneDir(full, entry.name)
+          continue
+        }
+        if (scope === '@deepseek-ai' && entry.name.startsWith('dsh-')) {
           continue
         }
         if (foreignPattern.test(entry.name)) {
@@ -183,6 +194,47 @@ async function main() {
       }
     }
     await pruneDir(join(releaseDir, 'node_modules'))
+
+    // 3c. Verify bundled Linux Node can cleanly import mandatory subprocess, sandbox, Landlock, and IM modules
+    //     from the symlink-free staged release tree (catching broken transitive pruning before packing).
+    const importCheckRaw = await run('docker', [
+      '--context', dockerContext,
+      'run', '--rm',
+      '-v', `${releaseDir}:/verify-release:ro`,
+      dockerImage,
+      '/verify-release/bin/node', '--input-type=module', '-e',
+      `const required = [
+         '@deepseek-ai/dsh-subprocess-local',
+         '@deepseek-ai/dsh-sandbox-local',
+         '@deepseek-ai/dsh-win32-process',
+         '@deepseek-ai/dsh-sandbox-windows-acl',
+         '@deepseek-ai/node-addon-system/landlock-run',
+         '@deepseek-ai/dsh-experimental-im-feishu',
+         '@deepseek-ai/dsh-experimental-im-feishu/runtime',
+       ];
+       import { createRequire } from 'node:module';
+       import { pathToFileURL } from 'node:url';
+       const req = createRequire('/verify-release/node_modules/@deepseek-ai/dsh-experimental-im-feishu/package.json');
+       const checked = [];
+       for (const spec of required) {
+         const resolved = req.resolve(spec);
+         const mod = await import(pathToFileURL(resolved).href);
+         checked.push({ spec, exports: Object.keys(mod).length });
+       }
+       console.log(JSON.stringify({ ok: true, checked }));`,
+    ], 120_000).catch((err) => {
+      throw createCodedError(
+        'RELEASE_IMPORT_CHECK_FAILED',
+        `Staged Linux release failed mandatory ESM runtime import verification: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
+    const importVerification = JSON.parse(importCheckRaw.split('\n').filter(Boolean).at(-1) ?? '{}')
+    if (importVerification.ok !== true) {
+      throw createCodedError(
+        'RELEASE_IMPORT_CHECK_FAILED',
+        `Unexpected import verification response: ${importCheckRaw}`,
+      )
+    }
 
     // 4. Copy shipped systemd units, tmpfiles, and ingress/tenant profiles.
     const imExamples = join(REPO_ROOT, 'packages/experimental/im-feishu/examples')

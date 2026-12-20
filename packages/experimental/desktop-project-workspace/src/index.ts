@@ -577,19 +577,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const entry = this.resolveTrackedCredentialScope(options.sessionId, liveSession?.header.parentSession)
       if (entry === undefined) return next()
       const startedEpoch = entry.scope.epoch
-      if (entry.scope.signal.aborted) {
-        throw entry.scope.signal.reason instanceof Error
-          ? entry.scope.signal.reason
-          : new CredentialAccessDeniedError(
-            'COLLABORATION_TRANSITION_CANCELLED',
-            'resolve',
-            'llm/stream',
-            entry.scope.taskId,
-            'Model call rejected after transition to multi-member collaboration',
-          )
-      }
       const callController = new AbortController()
-      const detachChild = entry.scope.attachChildAbortController(callController)
+      const detachChild = entry.scope.transitionedToCollaboration
+        ? (): void => {}
+        : entry.scope.attachChildAbortController(callController)
       const onCallerAbort = (): void => {
         callController.abort(options.signal?.reason)
       }
@@ -605,7 +596,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         const iterator = entry.scope.run(() => inner[Symbol.asyncIterator]())
         try {
           while (true) {
-            if (entry.scope.signal.aborted) {
+            if (entry.scope.epoch !== startedEpoch) {
               throw entry.scope.signal.reason instanceof Error
                 ? entry.scope.signal.reason
                 : new CredentialAccessDeniedError(
@@ -618,7 +609,10 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
             }
             const step = await entry.scope.run(() => iterator.next())
             if (step.done) break
-            if (entry.personalCredentialTainted && !entry.scope.isPersonalResultAdmissible(startedEpoch)) {
+            if (
+              entry.scope.epoch !== startedEpoch
+              || (entry.personalCredentialTainted && !entry.scope.isPersonalResultAdmissible(startedEpoch))
+            ) {
               const contained = entry.scope.containPersonalResult(startedEpoch, step.value)
               throw new CredentialAccessDeniedError(
                 contained.admitted ? 'COLLABORATION_TRANSITION_CANCELLED' : contained.code,
@@ -648,30 +642,29 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const entry = this.resolveTrackedCredentialScope(sessionId, parentId)
       if (entry === undefined) return next()
       const startedEpoch = entry.scope.epoch
-      if (entry.scope.signal.aborted) {
-        throw entry.scope.signal.reason instanceof Error
-          ? entry.scope.signal.reason
-          : new CredentialAccessDeniedError(
-            'COLLABORATION_TRANSITION_CANCELLED',
-            'resolve',
-            exec.name,
-            entry.scope.taskId,
-            'Tool execution rejected after transition to multi-member collaboration',
-          )
-      }
       const toolController = new AbortController()
-      const detachChild = entry.scope.attachChildAbortController(toolController)
+      const detachChild = entry.scope.transitionedToCollaboration
+        ? (): void => {}
+        : entry.scope.attachChildAbortController(toolController)
       try {
         const result = await entry.scope.run(() => next())
-        if (entry.personalCredentialTainted && !entry.scope.isPersonalResultAdmissible(startedEpoch)) {
+        if (
+          entry.scope.epoch !== startedEpoch
+          || (entry.personalCredentialTainted && !entry.scope.isPersonalResultAdmissible(startedEpoch))
+        ) {
           const contained = entry.scope.containPersonalResult(startedEpoch, result)
-          if (!contained.admitted) {
+          if (!contained.admitted || entry.scope.epoch !== startedEpoch) {
+            const transitionDetail = entry.scope.signal.reason instanceof Error
+              ? `: ${entry.scope.signal.reason.message}`
+              : (typeof entry.scope.signal.reason === 'string' && entry.scope.signal.reason.length > 0
+                ? `: ${entry.scope.signal.reason}`
+                : '')
             throw new CredentialAccessDeniedError(
-              contained.code,
+              contained.admitted ? 'COLLABORATION_TRANSITION_CANCELLED' : contained.code,
               'resolve',
               exec.name,
               entry.scope.taskId,
-              'Late personal-connector tool result contained after transition to multi-member collaboration',
+              `Late personal-connector tool result contained after transition to multi-member collaboration${transitionDetail}`,
             )
           }
         }

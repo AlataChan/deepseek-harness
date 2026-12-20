@@ -1,13 +1,18 @@
 /**
  * Disposable clean-Linux ARM64/x64 systemd qualification for Core P1 v6 schema migration,
  * genuine prior v5 binary compatibility, fail-closed binary downgrade on BOTH fresh v6 and
- * upgraded populated v5 -> v6 stores, installer failed-cutover automatic rollback, operator
- * `octopus-store-recovery recover-rollback --target-schema-version 5`, live genuine v5 boot,
- * and `v5 -> v6` re-upgrade without reviving revoked access or removed-project memberships.
+ * upgraded populated v5 -> v6 stores, fail-closed interrupted post-migration v5 -> v6 cutover
+ * requiring explicit operator-confirmed pre-upgrade backup recovery (never unilaterally rolling
+ * back v6 or restarting v5 on v6), operator `octopus-store-recovery recover-rollback --target-schema-version 5`,
+ * live genuine v5 boot, and `v5 -> v6` re-upgrade without reviving revoked access or removed-project memberships.
  *
  * Uses only ephemeral-QA-signed Linux release bundles, genuine `git archive` prior v5 source
  * compiled into the release layout, and disposable containers; never touches production hosts,
  * production signing keys, or live external services.
+ *
+ * Outer Docker execution timeouts are configurable via `DSH_QUALIFY_DOCKER_TIMEOUT_MS`
+ * (bounded to `[30_000, 1_800_000]`, default `300_000` for regular commands and `600_000` for
+ * long installation/upgrade commands) and strictly distinguished from genuine product exits.
  */
 
 import { execFile } from 'node:child_process'
@@ -43,7 +48,23 @@ function recordCheck(name: string, detail?: Record<string, unknown>): void {
   if (detail) report[name] = detail
 }
 
-async function docker(args: readonly string[], timeout = 120_000): Promise<string> {
+function resolveBoundedTimeoutMs(envVar: string, fallbackMs: number): number {
+  const raw = process.env[envVar]?.trim()
+  if (!raw) return fallbackMs
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 30_000 || parsed > 1_800_000) {
+    throw new Error(`${envVar} must be a finite integer in [30000, 1800000], got '${raw}'`)
+  }
+  return Math.trunc(parsed)
+}
+
+const DOCKER_CMD_TIMEOUT_MS = resolveBoundedTimeoutMs('DSH_QUALIFY_DOCKER_TIMEOUT_MS', 300_000)
+const DOCKER_INSTALL_TIMEOUT_MS = resolveBoundedTimeoutMs(
+  'DSH_QUALIFY_INSTALL_TIMEOUT_MS',
+  Math.max(DOCKER_CMD_TIMEOUT_MS, 600_000),
+)
+
+async function docker(args: readonly string[], timeout = DOCKER_CMD_TIMEOUT_MS): Promise<string> {
   return (await execute('docker', ['--context', context, ...args], {
     env: scrubbedParentEnv(),
     timeout,
@@ -53,22 +74,31 @@ async function docker(args: readonly string[], timeout = 120_000): Promise<strin
 
 async function inside(...command: string[]): Promise<string> {
   if (!container) throw new Error('Qualification container is not running')
-  return docker(['exec', container, ...command], 120_000)
+  const isInstallCmd = command.some(arg => arg.includes('octopus-linux-install.mjs') || arg.includes('octopus-store-recovery'))
+  return docker(['exec', container, ...command], isInstallCmd ? DOCKER_INSTALL_TIMEOUT_MS : DOCKER_CMD_TIMEOUT_MS)
 }
 
-async function insideExit(command: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function insideExit(
+  command: readonly string[],
+  timeoutOverrideMs?: number,
+): Promise<{ code: number; timedOut: boolean; signal: string | null; stdout: string; stderr: string }> {
   if (!container) throw new Error('Qualification container is not running')
+  const isInstallCmd = command.some(arg => arg.includes('octopus-linux-install.mjs') || arg.includes('octopus-store-recovery'))
+  const timeout = timeoutOverrideMs ?? (isInstallCmd ? DOCKER_INSTALL_TIMEOUT_MS : DOCKER_CMD_TIMEOUT_MS)
   try {
     const { stdout, stderr } = await execute(
       'docker',
       ['--context', context, 'exec', container, ...command],
-      { env: scrubbedParentEnv(), timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
+      { env: scrubbedParentEnv(), timeout, maxBuffer: 16 * 1024 * 1024 },
     )
-    return { code: 0, stdout: stdout.trim(), stderr: stderr.trim() }
+    return { code: 0, timedOut: false, signal: null, stdout: stdout.trim(), stderr: stderr.trim() }
   } catch (error) {
-    const err = error as { code?: number; stdout?: string; stderr?: string }
+    const err = error as { code?: number | string; killed?: boolean; signal?: string | null; stdout?: string; stderr?: string }
+    const timedOut = err.killed === true && (err.signal === 'SIGTERM' || err.signal === 'SIGKILL')
     return {
       code: typeof err.code === 'number' ? err.code : 1,
+      timedOut,
+      signal: typeof err.signal === 'string' ? err.signal : null,
       stdout: (err.stdout ?? '').trim(),
       stderr: (err.stderr ?? '').trim(),
     }
@@ -458,7 +488,8 @@ async function main(): Promise<void> {
   requireCondition(seedV5Out.ok, 'Seeding genuine v5 state failed')
   recordCheck('populated_genuine_v5_installed_baseline', { v5Ref, installedV5Dir, v5RevId: seedV5Out.v5RevId })
 
-  // 3. Failed v5 -> v6 `--upgrade-existing` cutover triggers installer automatic rollback to live v5!
+  // 3. Interrupted post-migration v5 -> v6 `--upgrade-existing` cutover MUST fail closed WITHOUT
+  //    unilaterally rolling back v6 or restarting the old v5 binary!
   await unpackV6Variant('/var/tmp/unpack-v6-broken', '-v6-broken')
   await inside('bash', '-lc', 'echo "INVALID SYNTAX {{{{" > /var/tmp/unpack-v6-broken/release/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/runtime-plugin.js')
   const brokenRes = await insideExit([
@@ -466,18 +497,92 @@ async function main(): Promise<void> {
     '/var/tmp/unpack-v6-broken/release/scripts/octopus-linux-install.mjs',
     '--release-dir', '/var/tmp/unpack-v6-broken/release',
     '--upgrade-existing',
-  ])
-  requireCondition(brokenRes.code !== 0, 'Corrupted v6 --upgrade-existing candidate MUST fail')
+  ], DOCKER_INSTALL_TIMEOUT_MS)
+  requireCondition(
+    !brokenRes.timedOut && brokenRes.code !== 0 && brokenRes.stderr.includes('UPGRADE_FAILED_OPERATOR_RECOVERY_REQUIRED'),
+    `Corrupted v6 --upgrade-existing candidate MUST fail cleanly with UPGRADE_FAILED_OPERATOR_RECOVERY_REQUIRED (not outer timeout): ${JSON.stringify(brokenRes)}`,
+  )
+  const svcStateAfterBroken = await insideExit(['systemctl', 'is-active', 'dsh-im-a-resident.service'])
+  requireCondition(
+    svcStateAfterBroken.stdout !== 'active',
+    `Failed post-migration v5->v6 upgrade MUST leave service stopped (fail closed), got '${svcStateAfterBroken.stdout}'`,
+  )
+  const dbAfterBroken = JSON.parse(await inside(
+    '/var/tmp/unpack-v6-broken/release/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const rows = db.prepare('SELECT name, version FROM units').all();
+     db.close();
+     console.log(JSON.stringify(Object.fromEntries(rows.map(r => [r.name, r.version]))));`,
+  )) as Record<string, number>
+  requireCondition(
+    dbAfterBroken.im_cloud_deployment === 6,
+    `Failed post-migration v5->v6 upgrade MUST preserve v6-stamped SQLite until explicit operator recovery, got ${JSON.stringify(dbAfterBroken)}`,
+  )
+  const brokenBackupDir = (await inside('bash', '-lc', 'ls -1dt /var/lib/dsh-im/backups/a/pre-upgrade-* | head -n 1')).trim()
+  const recoveryMetaRaw = await inside('cat', `${brokenBackupDir}/failed-upgrade-recovery.json`)
+  const recoveryMeta = JSON.parse(recoveryMetaRaw) as {
+    readonly code: string
+    readonly backupDir: string
+    readonly recoveryTool: string
+    readonly schemaMigratedTo: number
+  }
+  requireCondition(
+    recoveryMeta.code === 'UPGRADE_FAILED_OPERATOR_RECOVERY_REQUIRED'
+      && recoveryMeta.schemaMigratedTo === 6
+      && recoveryMeta.backupDir === brokenBackupDir,
+    `Expected structured failed-upgrade-recovery.json metadata, got ${recoveryMetaRaw}`,
+  )
+
+  // Negative control: attempting to start the old v5 binary directly on the v6-stamped store MUST fail closed without mutating v6!
   const currentAfterBroken = await inside('realpath', '/opt/octopus/current')
+  requireCondition(
+    currentAfterBroken === installedV5Dir,
+    `Expected current symlink pointed back at previous v5 binary (stopped) during fail-closed hold: ${currentAfterBroken} vs ${installedV5Dir}`,
+  )
+  const refusedOldStartState = await assertResidentFailsClosedOnV6Store()
+  const dbAfterRefusedOldStart = JSON.parse(await inside(
+    '/var/tmp/unpack-v6-broken/release/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const rows = db.prepare('SELECT name, version FROM units').all();
+     db.close();
+     console.log(JSON.stringify(Object.fromEntries(rows.map(r => [r.name, r.version]))));`,
+  )) as Record<string, number>
+  requireCondition(
+    dbAfterRefusedOldStart.im_cloud_deployment === 6,
+    `Older v5 binary attempt MUST NOT mutate v6 store, got ${JSON.stringify(dbAfterRefusedOldStart)}`,
+  )
+
+  // Explicit operator-confirmed recovery restores v5 from the verified pre-upgrade backup using the surviving recovery tool!
+  const opRecoverBroken = JSON.parse(await inside(
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', brokenBackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--target-release-dir', installedV5Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  )) as { readonly ok: boolean; readonly restoredSchemaVersion: number }
+  requireCondition(
+    opRecoverBroken.ok && opRecoverBroken.restoredSchemaVersion === 5,
+    `Explicit operator recovery after interrupted v6 upgrade failed: ${JSON.stringify(opRecoverBroken)}`,
+  )
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
   const v5Restored = await waitForResidentVersion(5)
   requireCondition(
-    currentAfterBroken === installedV5Dir && v5Restored.units.im_cloud_deployment === 5,
-    `Failed v5->v6 cutover did not automatically roll back cleanly to v5: current=${currentAfterBroken} vs ${installedV5Dir}`,
+    v5Restored.units.im_cloud_deployment === 5,
+    `Explicit operator recovery did not restore live v5 cleanly: ${JSON.stringify(v5Restored.units)}`,
   )
-  recordCheck('failed_v5_to_v6_cutover_automatic_rollback_restores_v5', {
+  recordCheck('failed_v5_to_v6_cutover_fails_closed_until_operator_confirmed_recovery', {
     failedExitCode: brokenRes.code,
-    restoredCurrent: currentAfterBroken,
-    units: v5Restored.units,
+    timedOut: brokenRes.timedOut,
+    serviceStateAfterFailedUpgrade: svcStateAfterBroken.stdout,
+    v6PreservedBeforeRecovery: dbAfterBroken.im_cloud_deployment === 6,
+    olderV5RefusedState: refusedOldStartState,
+    operatorRecoveryBackupDir: brokenBackupDir,
+    restoredUnits: v5Restored.units,
   })
 
   // 4. Healthy in-place populated v5 -> v6 `--upgrade-existing` (creates root-owned pre-upgrade v5 backup).

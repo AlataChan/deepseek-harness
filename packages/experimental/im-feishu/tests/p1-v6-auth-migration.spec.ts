@@ -1817,4 +1817,215 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
     }
     expect(createHash('sha256').update('commit1').digest('hex')).toHaveLength(64)
   }, 60_000)
+
+  it('preserves strict v5 wire compatibility on /v1/org/directory, /v1/org/invites/complete, /v1/org/members/remove, and /v1/org/status pendingCount while rejecting unmigrated v5 direct open', async () => {
+    const fx = await createLiveHarness()
+    const alice = await fx.enrollFirstAdmin()
+    const adminSession = alice.adminSession.sessionToken
+    const adminDeviceToken = alice.deviceToken
+    const bob = await fx.enrollMember(adminSession, 'bob', 'Bob Member', ['proj-alpha'])
+
+    // Exact legacy v5 strict OrgMemberRecord schema (no membershipUpdatedAtSeq; authorizedProjects min(1)).
+    const legacyV5MemberSchema = z.object({
+      memberId: z.string().min(1),
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      displayName: z.string().min(1),
+      role: z.enum(['admin', 'member']),
+      authorizedProjects: z.array(z.string().min(1)).min(1),
+      status: z.enum(['active', 'removed']),
+      feishuPerson: z.unknown().optional(),
+      createdAt: z.string().min(1),
+      updatedAt: z.string().min(1),
+      removedAt: z.string().nullable(),
+      removedByMemberId: z.string().nullable(),
+      removedReason: z.string().nullable(),
+    }).strict()
+
+    // Seed 1 pending v5 request AND 1 pending v6 request (unrepresentable to v5 clients).
+    const ws = join(fx.root, 'ws-f6-compat')
+    await mkdir(ws, { recursive: true })
+    await writeFile(join(ws, 'guidelines.md'), '# F6 Legacy Compat\n', 'utf8')
+    const caps = (await fx.runtime.client.probeCapabilities()).capabilities
+    const invV5 = createLinuxCapabilityInventory({
+      tenantId: fx.tenantId,
+      installedTools: [...PRIVATE_PILOT_TOOLS],
+      supportedStandingTeams: [],
+      availableModelRoutes: [ROUTE],
+      provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+      authorizedProjects: ['proj-alpha'],
+      manifestVersions: [1, 2, 3, 4, 5],
+    })
+    const dV5 = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: {
+          id: 'emp-f6-v5',
+          name: 'F6 V5',
+          responsibility: 'Compat',
+          defaultModel: ROUTE,
+          capabilities: { allowedTools: [...PRIVATE_PILOT_TOOLS] },
+          revision: 1,
+        },
+      },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: invV5,
+    })
+    await fx.runtime.client.submitPublicationRequest(bob.deviceToken, {
+      submissionRequestId: 'sub-f6-v5',
+      manifest: dV5.manifest,
+      files: dV5.files,
+      audienceScope: 'project_members',
+    })
+    const invV6 = createLinuxCapabilityInventory({
+      tenantId: fx.tenantId,
+      installedTools: [...PRIVATE_PILOT_TOOLS, PROJECT_PLAN_QUERY_TOOL],
+      supportedStandingTeams: [],
+      availableModelRoutes: [...caps.availableModelRoutes],
+      provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+      authorizedProjects: ['proj-alpha'],
+      manifestVersions: V6_CLOUD_RELEASE_MANIFEST_VERSIONS,
+      projectsQualified: true,
+    })
+    const dV6 = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: {
+          id: 'emp-f6-v6',
+          name: 'F6 V6',
+          responsibility: 'V6 Only',
+          defaultModel: ROUTE,
+          capabilities: { allowedTools: [...PRIVATE_PILOT_TOOLS] },
+          revision: 1,
+        },
+      },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: invV6,
+      projectGrants: {
+        private: { planQuery: true, planMutate: false, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
+        group: { planQuery: false, planMutate: false, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
+      },
+    })
+    await fx.runtime.client.submitPublicationRequest(bob.deviceToken, {
+      submissionRequestId: 'sub-f6-v6',
+      manifest: dV6.manifest,
+      files: dV6.files,
+      audienceScope: 'project_members',
+      includeProjectDetails: true,
+    })
+
+    // 1. Legacy v5 /v1/org/status pendingCount MUST match legacy /v1/org/requests/list (1, NOT 2) for both host & member!
+    for (const token of [adminDeviceToken, bob.deviceToken]) {
+      const legacyStatus = await fx.runtime.client.getOrgStatus(token)
+      const legacyList = await fx.runtime.client.listPublicationRequests(token)
+      expect(legacyStatus.pendingCount).toBe(1)
+      expect(legacyList.pendingCount).toBe(1)
+      const legacyDir = await fx.runtime.client.listOrgDirectory(token)
+      for (const m of legacyDir.members) {
+        expect(() => legacyV5MemberSchema.parse(m)).not.toThrow()
+      }
+    }
+
+    // 2. Legacy v5 invite complete + member removal responses MUST pass strict v5 OrgMemberRecord schema!
+    const carolKeys = generateDeviceKeyPair()
+    const inv = await fx.runtime.client.createInvitation(adminSession, {
+      intendedMemberId: 'carol-f6',
+      intendedDisplayName: 'Carol F6',
+      authorizedProjects: ['proj-alpha'],
+    })
+    const claimed = await fx.runtime.client.claimInvitation({
+      inviteCode: inv.inviteCode,
+      deviceLabel: 'Carol V5 Device',
+      publicKeyPem: carolKeys.publicKeyPem,
+    })
+    await fx.runtime.client.confirmMemberEnrollment(adminSession, {
+      enrollmentId: claimed.enrollmentId,
+      verificationCode: claimed.verificationCode,
+    })
+    const completed = await fx.runtime.client.completeMemberEnrollment({
+      enrollmentId: claimed.enrollmentId,
+      signatureBase64: signDeviceProof(carolKeys.privateKeyPem, claimed.proofChallenge),
+    })
+    expect(() => legacyV5MemberSchema.parse(completed.member)).not.toThrow()
+
+    const removed = await fx.runtime.client.removeMemberAsAdmin(adminSession, 'carol-f6', 'Offboarded')
+    expect(() => legacyV5MemberSchema.parse(removed.member)).not.toThrow()
+    expect(removed.member.status).toBe('removed')
+    // Stored authoritative v6 member record still has empty authorizedProjects!
+    expect(fx.runtime.store.getOrgMember('carol-f6')?.authorizedProjects).toEqual([])
+
+    const dirAfterRemoval = await fx.runtime.client.listOrgDirectory(adminDeviceToken)
+    for (const m of dirAfterRemoval.members) {
+      expect(() => legacyV5MemberSchema.parse(m)).not.toThrow()
+    }
+
+    // 3. F8: Direct unmigrated CloudDeploymentStore.open on a v5-stamped SQLite DB MUST fail closed before any write!
+    const v5Dir = join(fx.root, 'f8-v5-direct')
+    await mkdir(v5Dir, { recursive: true })
+    const v5Sqlite = join(v5Dir, 'v5-store.sqlite')
+    const seedCtx = new Context()
+    await seedCtx.plugin(Storage)
+    const seedBackend = new SqliteStorageBackend({ path: v5Sqlite, journalMode: 'wal' })
+    const unregSeed = seedCtx.storage.backend.register('sqlite:f8-seed', seedBackend)
+    try {
+      const seedFacility = new DomainFacility(seedCtx, { backend: 'sqlite:f8-seed', routes: {} })
+      await seedFacility.open(cloudDeploymentDomainSpec)
+    } finally {
+      unregSeed()
+      await seedBackend.close()
+      await seedCtx.fiber.dispose()
+    }
+    const stampDb = new DatabaseSync(v5Sqlite)
+    try {
+      stampDb.prepare('UPDATE units SET version = 5 WHERE name = ?').run(CLOUD_DEPLOYMENT_DOMAIN_NAME)
+    } finally {
+      stampDb.close()
+    }
+    const reopenCtx = new Context()
+    await reopenCtx.plugin(Storage)
+    const reopenedBackend = new SqliteStorageBackend({ path: v5Sqlite, journalMode: 'wal' })
+    const unregReopen = reopenCtx.storage.backend.register('sqlite:f8-reopen', reopenedBackend)
+    try {
+      const reopenedFacility = new DomainFacility(reopenCtx, { backend: 'sqlite:f8-reopen', routes: {} })
+      const domain = await reopenedFacility.open(cloudDeploymentDomainSpec)
+      await expect(CloudDeploymentStore.open({
+        domain,
+        stateDirectory: join(v5Dir, 'state'),
+        publishRoot: join(v5Dir, 'publish'),
+        sqlitePath: v5Sqlite,
+        getInventory: () => createLinuxCapabilityInventory({
+          tenantId: fx.tenantId,
+          installedTools: [...PRIVATE_PILOT_TOOLS],
+          supportedStandingTeams: [],
+          availableModelRoutes: [ROUTE],
+          provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+          authorizedProjects: ['proj-alpha'],
+        }),
+        initialSeed: { projectCode: 'proj-alpha' },
+      })).rejects.toMatchObject({ code: 'STORE_MIGRATION_REQUIRED' })
+    } finally {
+      unregReopen()
+      await reopenedBackend.close()
+      await reopenCtx.fiber.dispose()
+    }
+    const verifyDb = new DatabaseSync(v5Sqlite, { readOnly: true })
+    try {
+      const unitRow = verifyDb.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as { version: number }
+      expect(unitRow.version).toBe(5)
+    } finally {
+      verifyDb.close()
+    }
+  }, 60_000)
 })

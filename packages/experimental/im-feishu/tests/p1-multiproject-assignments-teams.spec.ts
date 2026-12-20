@@ -776,5 +776,44 @@ describe('P1 Milestone 3 · Multi-project active target lifecycle, idempotent as
     ])
     expect(admittedTeam.assignment.resultSummary).toContain('lead:deepseek-reasoner,archivist:deepseek-chat')
     expect(createHash('sha256').update(admittedTeam.assignment.taskId).digest('hex')).toHaveLength(64)
+
+    // F2: Withdrawing a project target marks matching pinned_deliveries suppressed and denies live participant auth immediately!
+    const pinBefore = await fx.runtime.store.pinProjectAssignmentDelivery({
+      deliveryKey: 'dk-f2-withdraw-check',
+      taskId: 'task-f2-withdraw-check',
+      revisionId: teamRevId,
+      targetGeneration: 1,
+      ownerMemberId: 'bob',
+      ownerPersonKey: null,
+    })
+    expect(pinBefore.projectCapabilityRevoked).toBe(false)
+    await fx.runtime.client.setProjectManager(adminSession, {
+      projectCode: 'proj-alpha',
+      memberId: 'bob',
+      status: 'active',
+    })
+    await fx.runtime.client.withdrawProjectTarget(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      publishedTargetId: 'document',
+      reason: 'F2 withdrawal suppression regression',
+    })
+    expect(fx.runtime.store.getPinnedDelivery('dk-f2-withdraw-check')?.projectCapabilityRevoked).toBe(true)
+    const authAfterWithdraw = fx.runtime.store.evaluateLivePublishedParticipantAuthorization({
+      revisionId: teamRevId,
+      projectCode: 'proj-alpha',
+      audienceScope: 'project_members',
+      audience: 'private',
+      publishedAllowlist: [],
+      boundGroupChatId: null,
+      identity: {
+        provider: 'feishu',
+        appId: 'app-f2',
+        tenantId: fx.tenantId,
+        chatId: 'dm-f2',
+        chatType: 'p2p',
+        senderId: 'ou_bob_f2',
+      },
+    })
+    expect(authAfterWithdraw).toMatchObject({ allowed: false, kind: 'revoked' })
   })
 })

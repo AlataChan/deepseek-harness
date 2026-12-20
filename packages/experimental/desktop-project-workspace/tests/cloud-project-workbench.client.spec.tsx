@@ -72,8 +72,24 @@ function makeLocalOverview(workspaceId: string): ProjectWorkspaceOverview {
       planExportRevision: 0,
       updatedAt: 1_700_000_000_000,
     },
-    plan: { workspaceId: wsId, revision: 0, cards: [] },
-    sharedPlan: { workspaceId: wsId, revision: 0, cards: [] },
+    plan: {
+      workspaceId: wsId,
+      boardRevision: 0,
+      audience: 'local_private',
+      cards: [],
+      planExportEnabled: false,
+      planExportDigest: null,
+      planExportRevision: 0,
+    },
+    sharedPlan: {
+      workspaceId: wsId,
+      boardRevision: 0,
+      audience: 'shared_member',
+      cards: [],
+      planExportEnabled: false,
+      planExportDigest: null,
+      planExportRevision: 0,
+    },
     activity: [],
     sharedActivity: [],
     sessions: [],
@@ -370,6 +386,7 @@ function mountWorkbench(options: {
       boundAt: Date.now(),
     },
     resolvedMentions: [],
+    createdSession: true,
     dispatched: true,
   }))
 
@@ -422,14 +439,14 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       downloadAssetToLocal: downloadAssetSpy,
       removeAsset: vi.fn(async () => cloudOverview.assets[0]!),
       retrieveKb: vi.fn(async () => ({
-        layer: 'all',
+        layer: 'all' as const,
         hits: [{
-          layer: 'raw',
+          layer: 'raw' as const,
           path: 'raw/docs__brief.md',
           passageId: 'p:1',
           text: 'Verified shoreline station passage.',
           score: 0.98,
-          verification: 'source-verified',
+          verification: 'source-verified' as const,
           sourceDigest: 'a'.repeat(64),
         }],
         deniedUnverifiedCount: 1,
@@ -437,7 +454,7 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       })),
       readKb: vi.fn(),
       submitAssignment: submitAssignmentSpy,
-      cancelAssignment: vi.fn(async () => ({ ...cloudOverview.assignments[0]!, status: 'cancelled' })),
+      cancelAssignment: vi.fn(async () => ({ ...cloudOverview.assignments[0]!, status: 'cancelled' as const })),
       previewHandoff: vi.fn(async () => ({
         handoffId: 'hoff-preview-1',
         redactedSummary: 'Redacted [REDACTED_SECRET] brief',
@@ -445,8 +462,8 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
         handoffDigest: 'c'.repeat(64),
       })),
       submitHandoff: submitHandoffSpy,
-      decideHandoff: vi.fn(async () => ({ ...cloudOverview.handoffs[0]!, status: 'approved' })),
-      cancelHandoff: vi.fn(async () => ({ ...cloudOverview.handoffs[0]!, status: 'cancelled' })),
+      decideHandoff: vi.fn(async () => ({ ...cloudOverview.handoffs[0]!, status: 'approved' as const })),
+      cancelHandoff: vi.fn(async () => ({ ...cloudOverview.handoffs[0]!, status: 'cancelled' as const })),
     }
 
     const { submitComposerSpy, openSessionSpy } = mountWorkbench({
@@ -681,14 +698,14 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       downloadAssetToLocal: vi.fn(),
       removeAsset: vi.fn(),
       retrieveKb: vi.fn(async () => ({
-        layer: 'all',
+        layer: 'all' as const,
         hits: [{
-          layer: 'raw',
+          layer: 'raw' as const,
           path: 'raw/docs__brief.md',
           passageId: 'p:1',
           text: 'Verified shoreline station passage.',
           score: 0.98,
-          verification: 'source-verified',
+          verification: 'source-verified' as const,
           sourceDigest: 'a'.repeat(64),
         }],
         deniedUnverifiedCount: 0,
@@ -792,5 +809,31 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       expect(readHandoffSpy).toHaveBeenCalledWith('hoff-delivered-1')
       expect(screen.getByTestId('cloud-handoff-read-view').textContent).toContain('Live-reauthorized delivered handoff body')
     })
+
+    // 6. Localized status badges (no raw wire enum keys), Kanban view toggle, Cloud right rail, and @ mentions!
+    expect(document.body.textContent ?? '').not.toMatch(/\b(pending_review|pending_admission|plan_updated)\b/)
+    fireEvent.click(screen.getByRole('tab', { name: '计划' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-plan-view-kanban')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('cloud-plan-view-kanban'))
+    expect(screen.getByTestId('cloud-plan-kanban')).toBeTruthy()
+    expect(screen.getByTestId('cloud-kanban-col-in_progress').textContent).toContain('Finalize shoreline brief')
+
+    // Right config rail is open by default in Cloud mode and toggles cleanly!
+    expect(screen.getByTestId('cloud-config-rail')).toBeTruthy()
+    expect(screen.getByTestId('cloud-config-rail').textContent).toContain('Coastal Conservation Org / proj-alpha')
+    fireEvent.click(screen.getByTestId('toggle-config-rail'))
+    expect(screen.queryByTestId('cloud-config-rail')).toBeNull()
+    fireEvent.click(screen.getByTestId('toggle-config-rail'))
+    expect(screen.getByTestId('cloud-config-rail')).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId('cloud-mention-asset-docs/brief.md'))
+    fireEvent.click(screen.getByTestId('cloud-mention-todo-card-1'))
+    fireEvent.click(screen.getByTestId('cloud-mention-expert-emp-alpha'))
+    const composerArea = screen.getByPlaceholderText('向当前云端项目派发任务，或切换至本地桌面执行...') as HTMLTextAreaElement
+    expect(composerArea.value).toContain('@asset:docs/brief.md')
+    expect(composerArea.value).toContain('@todo:card-1')
+    expect(composerArea.value).toContain('@expert:emp-alpha')
   })
 })

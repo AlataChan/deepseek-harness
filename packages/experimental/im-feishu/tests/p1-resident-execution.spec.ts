@@ -407,7 +407,7 @@ else:
           return { kind: 'tool_call', toolName: PROJECT_PLAN_QUERY_TOOL, toolArgs: {} }
         }
         if (req.stepIndex === 1) {
-          return { kind: 'tool_call', toolName: PROJECT_ASSET_PULL_TOOL, toolArgs: { relativePath: 'docs/ledger.md' } }
+          return { kind: 'tool_call', toolName: PROJECT_ASSET_PULL_TOOL, toolArgs: { relativePath: 'materials/ledger.md' } }
         }
         if (req.stepIndex === 2) {
           return { kind: 'tool_call', toolName: PROJECT_KB_RETRIEVE_TOOL, toolArgs: { query: 'ORCHARD_TOKEN_8421', layer: 'raw' } }
@@ -581,7 +581,7 @@ else:
     const ledgerSha = createHash('sha256').update(ledgerBytes).digest('hex')
     const up = await resident.client.beginProjectAssetUpload(bob.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/ledger.md',
+      relativePath: 'materials/ledger.md',
       mediaType: 'text/markdown',
       expectedByteLength: ledgerBytes.length,
       expectedSha256: ledgerSha,
@@ -680,7 +680,7 @@ else:
       planItemId: 'card-1',
       targetKind: 'employee',
       targetId: 'emp-alpha',
-      prompt: 'EXEC_EMP_TOOLS Read docs/ledger.md and mark card-1 review',
+      prompt: 'EXEC_EMP_TOOLS Read materials/ledger.md and mark card-1 review',
       pinnedAssetDigests: [ledgerSha],
     })
     expect(empRun.idempotentReplay).toBe(false)
@@ -844,7 +844,7 @@ else:
       planItemId: 'card-1',
       targetKind: 'employee',
       targetId: 'emp-alpha',
-      prompt: 'EXEC_EMP_TOOLS Read docs/ledger.md and mark card-1 review',
+      prompt: 'EXEC_EMP_TOOLS Read materials/ledger.md and mark card-1 review',
       pinnedAssetDigests: [ledgerSha],
     })
     expect(replayR1.idempotentReplay).toBe(true)

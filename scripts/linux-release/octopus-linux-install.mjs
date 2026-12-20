@@ -497,9 +497,11 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
   let servicesStopped = false
   let sqliteBackupDir = null
   let sqlitePreviousVersion = null
+  let sqliteNewVersion = null
   let sqliteVersionChanged = false
   let sqliteUpgrade = null
   let switched = false
+  let preserveStageForOperatorRecovery = false
   let restoreRouteConfig
   const stageNode = join(stage, 'bin/node')
   const stageRecoveryScript = join(stage, 'scripts/octopus-store-recovery.mjs')
@@ -567,6 +569,7 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
       ])
       if (!sqliteUpgrade.skipped) {
         sqlitePreviousVersion = sqliteUpgrade.previousSchemaVersion
+        sqliteNewVersion = sqliteUpgrade.newSchemaVersion
         sqliteVersionChanged = typeof sqliteUpgrade.previousSchemaVersion === 'number'
           && typeof sqliteUpgrade.newSchemaVersion === 'number'
           && sqliteUpgrade.previousSchemaVersion < sqliteUpgrade.newSchemaVersion
@@ -634,55 +637,111 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
         await restoreProfileSnapshot(ingressProfileDir, previousIngressProfile, 'dsh-im-ingress:dsh-im-ingress')
           .catch(() => { /* best effort rollback */ })
       }
-      if (sqliteVersionChanged && sqliteBackupDir !== null && sqlitePreviousVersion !== null && existsSync(stageNode) && existsSync(stageRecoveryScript)) {
-        try {
-          const rollbackArgs = [
-            'recover-rollback',
-            '--backup-dir', sqliteBackupDir,
-            '--newer-sqlite', residentSqlite,
-            '--output-sqlite', residentSqlite,
-            '--target-schema-version', String(sqlitePreviousVersion),
-            '--expected-tenant-id', tenantId,
-            '--owner', tenantOwner,
-            '--require-stopped-unit', unit,
-            '--release-dir', stage,
-            '--skip-host-reconcile',
-          ]
-          if (existsSync(ingressSqlite)) {
-            rollbackArgs.push('--ingress-sqlite', ingressSqlite, '--ingress-owner', 'dsh-im-ingress:dsh-im-ingress')
+      const irreversibleV6Migration = sqliteVersionChanged
+        && typeof sqliteNewVersion === 'number'
+        && sqliteNewVersion >= 6
+
+      if (irreversibleV6Migration) {
+        // Plan requirement: once an irreversible v6+ schema migration has stamped the store,
+        // NEVER unilaterally roll back the store or restart an older binary. Fail closed with
+        // service stopped, preserve the v6 store, verified backup, and v6 recovery tool, and
+        // require explicit operator-confirmed recovery.
+        preserveStageForOperatorRecovery = true
+        if (switched) {
+          await atomicSymlink(previous, current)
+          if (!hadHelper) await fs.rm(helper, { force: true })
+        }
+        await writeRecoveryWrapper(recoveryHelper, installRoot, stage).catch(() => { /* best effort */ })
+        const recoveryCommand = [
+          recoveryHelper,
+          'recover-rollback',
+          '--backup-dir', sqliteBackupDir ?? '',
+          '--newer-sqlite', residentSqlite,
+          '--output-sqlite', residentSqlite,
+          '--target-schema-version', String(sqlitePreviousVersion),
+          '--expected-tenant-id', tenantId,
+          '--owner', tenantOwner,
+          '--require-stopped-unit', unit,
+          ...(existsSync(ingressSqlite)
+            ? ['--ingress-sqlite', ingressSqlite, '--ingress-owner', 'dsh-im-ingress:dsh-im-ingress']
+            : []),
+        ].join(' ')
+        const recoveryMeta = {
+          code: 'UPGRADE_FAILED_OPERATOR_RECOVERY_REQUIRED',
+          serviceStopped: true,
+          unit,
+          schemaMigratedFrom: sqlitePreviousVersion,
+          schemaMigratedTo: sqliteNewVersion,
+          backupDir: sqliteBackupDir,
+          newerSqlite: residentSqlite,
+          recoveryTool: recoveryHelper,
+          preservedStageDir: stage,
+          previousReleaseDir: previous,
+          recoveryCommand,
+          failure: error instanceof Error ? error.message : String(error),
+          recordedAt: new Date().toISOString(),
+        }
+        if (sqliteBackupDir !== null && existsSync(sqliteBackupDir)) {
+          await fs.writeFile(
+            join(sqliteBackupDir, 'failed-upgrade-recovery.json'),
+            `${JSON.stringify(recoveryMeta, null, 2)}\n`,
+            { mode: 0o600 },
+          ).catch(() => { /* best effort */ })
+        }
+        process.stderr.write(`${JSON.stringify(recoveryMeta)}\n`)
+      } else {
+        if (sqliteVersionChanged && sqliteBackupDir !== null && sqlitePreviousVersion !== null && existsSync(stageNode) && existsSync(stageRecoveryScript)) {
+          try {
+            const rollbackArgs = [
+              'recover-rollback',
+              '--backup-dir', sqliteBackupDir,
+              '--newer-sqlite', residentSqlite,
+              '--output-sqlite', residentSqlite,
+              '--target-schema-version', String(sqlitePreviousVersion),
+              '--expected-tenant-id', tenantId,
+              '--owner', tenantOwner,
+              '--require-stopped-unit', unit,
+              '--release-dir', stage,
+              '--skip-host-reconcile',
+            ]
+            if (existsSync(ingressSqlite)) {
+              rollbackArgs.push('--ingress-sqlite', ingressSqlite, '--ingress-owner', 'dsh-im-ingress:dsh-im-ingress')
+            }
+            runStoreRecoveryJson(stageNode, stageRecoveryScript, rollbackArgs)
+          } catch {
+            // Leave verified backup intact on disk for explicit operator recovery if rollback restore fails.
           }
-          runStoreRecoveryJson(stageNode, stageRecoveryScript, rollbackArgs)
-        } catch {
-          // Leave verified backup intact on disk for explicit operator recovery if rollback restore fails.
         }
-      }
-      if (switched) {
-        await atomicSymlink(previous, current)
-        if (!hadHelper) await fs.rm(helper, { force: true })
-      }
-      if (recoveryHelperUpdated) {
-        if (previousRecoveryHelper !== null) {
-          const tmpRestore = `${recoveryHelper}.restore-${process.pid}`
-          await fs.writeFile(tmpRestore, previousRecoveryHelper, { mode: 0o755 })
-          await fs.chmod(tmpRestore, 0o755)
-          await fs.rename(tmpRestore, recoveryHelper)
-        } else {
-          await fs.rm(recoveryHelper, { force: true })
+        if (switched) {
+          await atomicSymlink(previous, current)
+          if (!hadHelper) await fs.rm(helper, { force: true })
         }
-      }
-      if (servicesStopped || switched) {
-        runCmd('systemctl', ['restart', unit], true)
-        if (hasIngressEnv || wasIngressActive) {
-          runCmd('systemctl', ['restart', 'dsh-im-ingress.service'], true)
+        if (recoveryHelperUpdated) {
+          if (previousRecoveryHelper !== null) {
+            const tmpRestore = `${recoveryHelper}.restore-${process.pid}`
+            await fs.writeFile(tmpRestore, previousRecoveryHelper, { mode: 0o755 })
+            await fs.chmod(tmpRestore, 0o755)
+            await fs.rename(tmpRestore, recoveryHelper)
+          } else {
+            await fs.rm(recoveryHelper, { force: true })
+          }
         }
-        try {
-          await waitForResident(unit, '/etc/dsh-im', tenantId, slug, previous)
-        } catch {
-          // Preserve the original cutover failure if the previous release also cannot reach readiness.
+        if (servicesStopped || switched) {
+          runCmd('systemctl', ['restart', unit], true)
+          if (hasIngressEnv || wasIngressActive) {
+            runCmd('systemctl', ['restart', 'dsh-im-ingress.service'], true)
+          }
+          try {
+            await waitForResident(unit, '/etc/dsh-im', tenantId, slug, previous)
+          } catch {
+            // Preserve the original cutover failure if the previous release also cannot reach readiness.
+          }
         }
       }
     } finally {
-      await fs.rm(stage, { recursive: true, force: true }).catch(() => { /* ignore */ })
+      if (!preserveStageForOperatorRecovery) {
+        await fs.rm(stage, { recursive: true, force: true }).catch(() => { /* ignore */ })
+      }
     }
     throw error
   }

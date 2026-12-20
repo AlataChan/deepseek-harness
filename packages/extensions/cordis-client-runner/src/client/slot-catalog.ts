@@ -125,7 +125,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'assistants.detail.actions\', () => ctx.slots.register(\n      { name: \'assistants.detail.actions\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/experimental/client-ui-assistants/src/client/mount.ts:77',
+    source: 'packages/experimental/client-ui-assistants/src/types.ts:13',
   },
   {
     key: 'assistants.directory.actions',
@@ -173,7 +173,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'assistants.directory.actions\', () => ctx.slots.register(\n      { name: \'assistants.directory.actions\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/experimental/client-ui-assistants/src/client/mount.ts:75',
+    source: 'packages/experimental/client-ui-assistants/src/types.ts:11',
   },
   {
     key: 'assistants.team.header.actions',
@@ -221,7 +221,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'assistants.team.header.actions\', () => ctx.slots.register(\n      { name: \'assistants.team.header.actions\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/experimental/client-ui-assistants/src/client/mount.ts:87',
+    source: 'packages/experimental/client-ui-assistants/src/types.ts:23',
   },
   {
     key: 'conversation.approval.detail',

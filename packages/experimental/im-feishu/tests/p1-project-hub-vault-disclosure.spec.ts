@@ -379,7 +379,7 @@ describe('P1 Commit 2 · Transactional Plan, private metadata hiding, per-projec
     const shaV1 = sha256Hex(payloadV1)
     const up1 = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/report.md',
+      relativePath: 'materials/report.md',
       mediaType: 'text/markdown',
       expectedByteLength: payloadV1.length,
       expectedSha256: shaV1,
@@ -422,7 +422,7 @@ describe('P1 Commit 2 · Transactional Plan, private metadata hiding, per-projec
     const payloadCarolV2 = Buffer.from('# Carol conflicting v2 update\n', 'utf8')
     const upBob = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/report.md',
+      relativePath: 'materials/report.md',
       mediaType: 'text/markdown',
       expectedByteLength: payloadBobV2.length,
       expectedSha256: sha256Hex(payloadBobV2),
@@ -430,7 +430,7 @@ describe('P1 Commit 2 · Transactional Plan, private metadata hiding, per-projec
     })
     const upCarol = await fx.client.beginProjectAssetUpload(carol.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/report.md',
+      relativePath: 'materials/report.md',
       mediaType: 'text/markdown',
       expectedByteLength: payloadCarolV2.length,
       expectedSha256: sha256Hex(payloadCarolV2),
@@ -467,7 +467,7 @@ describe('P1 Commit 2 · Transactional Plan, private metadata hiding, per-projec
     const payloadV3 = Buffer.from('# Should never commit after revocation\n', 'utf8')
     const upRev = await fx.client.beginProjectAssetUpload(bobExtra.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/report.md',
+      relativePath: 'materials/report.md',
       mediaType: 'text/markdown',
       expectedByteLength: payloadV3.length,
       expectedSha256: sha256Hex(payloadV3),
@@ -1352,7 +1352,7 @@ else:
     const narrowSha = sha256Hex(narrowBytes)
     const upNarrow = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/narrow.md',
+      relativePath: 'materials/narrow.md',
       mediaType: 'text/markdown',
       expectedByteLength: narrowBytes.length,
       expectedSha256: narrowSha,
@@ -1378,7 +1378,7 @@ else:
     const derivedBytes = Buffer.from('# Derived from Narrow\n', 'utf8')
     await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/derived.md',
+      relativePath: 'materials/derived.md',
       mediaType: 'text/markdown',
       expectedByteLength: derivedBytes.length,
       expectedSha256: sha256Hex(derivedBytes),
@@ -1398,7 +1398,7 @@ else:
       destinationAudienceScope: 'project_members',
       rawSummary: 'Trying to widen narrow source',
       selectedDeliverables: [],
-      permittedCitations: [{ sourcePath: 'docs/narrow.md', sourceDigest: narrowSha, excerpt: 'Narrow excerpt' }],
+      permittedCitations: [{ sourcePath: 'materials/narrow.md', sourceDigest: narrowSha, excerpt: 'Narrow excerpt' }],
     })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
 
     // Single review inbox proof: upload an eligible project_members asset and hand it off!
@@ -1406,7 +1406,7 @@ else:
     const sharedSha = sha256Hex(sharedBytes)
     const upShared = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/shared.md',
+      relativePath: 'materials/shared.md',
       mediaType: 'text/markdown',
       expectedByteLength: sharedBytes.length,
       expectedSha256: sharedSha,
@@ -1430,7 +1430,7 @@ else:
       destinationAudienceScope: 'project_members',
       rawSummary: 'Shared brief for proj-beta',
       selectedDeliverables: [{
-        relativePath: 'docs/shared.md',
+        relativePath: 'materials/shared.md',
         sha256: sharedSha,
         byteLength: sharedBytes.length,
         mediaType: 'text/markdown',
@@ -1438,7 +1438,7 @@ else:
         containsPersonalConnectorOutput: false,
         locallyModifiedContinuation: false,
       }],
-      permittedCitations: [{ sourcePath: 'docs/shared.md', sourceDigest: sharedSha, excerpt: 'Quarterly brief' }],
+      permittedCitations: [{ sourcePath: 'materials/shared.md', sourceDigest: sharedSha, excerpt: 'Quarterly brief' }],
     })
     const submitted = await fx.client.submitProjectHandoff(bob.deviceToken, {
       handoffId: prev.handoffId,
@@ -1590,5 +1590,89 @@ else:
       sourceRefs: ['guidelines.md'],
     })
     expect(cleanSealed.version).toBe(1)
+
+    // F3: Explicit release approval MUST be bound to exact contentDigest AND source project only (no wildcard or cross-project escalation)!
+    const benignBuf = Buffer.from('# Benign Brief\n', 'utf8')
+    const benignSha = createHash('sha256').update(benignBuf).digest('hex')
+    const secretBuf = Buffer.from('# Narrow Secret Material\n', 'utf8')
+    const secretSha = createHash('sha256').update(secretBuf).digest('hex')
+    const benignApproval = await fx.client.approveRenewedDisclosureReview(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      boundDigest: benignSha,
+      destinationAudienceScope: 'organization_wide',
+    })
+    // Reusing benignApproval.approvalId on a DIFFERENT digest MUST fail closed!
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'materials/secret-f3.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: secretBuf.length,
+      expectedSha256: secretSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'organization_wide',
+      disclosure: {
+        origin: 'project_vault',
+        sourceAudienceScope: 'narrow',
+        explicitReleaseApprovalId: benignApproval.approvalId,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Reusing proj-alpha manager's handoff approval inside proj-beta (where Carol is NOT manager) MUST fail closed!
+    const upBenign = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'materials/benign-f3.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: benignBuf.length,
+      expectedSha256: benignSha,
+      expectedBaseDigest: null,
+    })
+    await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+      projectCode: 'proj-alpha', uploadId: upBenign.uploadId, offset: 0, dataBase64: benignBuf.toString('base64'),
+    })
+    await fx.client.commitProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha', uploadId: upBenign.uploadId, expectedBaseDigest: null, operationId: 'op-f3-benign',
+    })
+    const hPrev = await fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Approved handoff from alpha to beta',
+      selectedDeliverables: [{
+        relativePath: 'materials/benign-f3.md',
+        sha256: benignSha,
+        byteLength: benignBuf.length,
+        mediaType: 'text/markdown',
+        origin: 'project_vault',
+      }],
+      permittedCitations: [],
+    })
+    await fx.client.submitProjectHandoff(bob.deviceToken, {
+      handoffId: hPrev.handoffId,
+      expectedExportDigest: hPrev.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    const hDecided = await fx.client.decideProjectHandoff(carol.deviceToken, {
+      handoffId: hPrev.handoffId,
+      decision: 'approve',
+      expectedExportDigest: hPrev.exportDigest,
+      expectedDestinationProjectCode: 'proj-beta',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    expect(hDecided.renewedApprovalId).toBeTruthy()
+    await expect(fx.client.beginProjectAssetUpload(dave.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'materials/beta-escalate.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: secretBuf.length,
+      expectedSha256: secretSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'project_vault',
+        sourceAudienceScope: 'narrow',
+        explicitReleaseApprovalId: hDecided.renewedApprovalId ?? undefined,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
   })
 })

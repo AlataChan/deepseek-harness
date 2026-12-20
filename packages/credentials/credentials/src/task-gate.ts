@@ -248,16 +248,6 @@ export function assertActiveCredentialScopeAllows(
   const scope = activeScopeStorage.getStore()
   if (scope === undefined || scope.mode === 'local_single_user') return
 
-  if (scope.transitionedToCollaboration) {
-    throw new CredentialAccessDeniedError(
-      'COLLABORATION_TRANSITION_CANCELLED',
-      operation,
-      target,
-      scope.taskId,
-      `Credential ${operation} for "${target}" was cancelled because task "${scope.taskId}" transitioned to collaboration`,
-    )
-  }
-
   const allowedSet = operation === 'resolve' ? scope.allowedRefs : scope.allowedKeys
   const confirmedSet = operation === 'resolve'
     ? scope.explicitLocalConfirmedRefs
@@ -265,12 +255,31 @@ export function assertActiveCredentialScopeAllows(
 
   if (allowedSet.has(target)) {
     if (confirmedSet.has(target)) return
+    if (scope.transitionedToCollaboration) {
+      throw new CredentialAccessDeniedError(
+        'COLLABORATION_TRANSITION_CANCELLED',
+        operation,
+        target,
+        scope.taskId,
+        `Credential ${operation} for "${target}" was cancelled because task "${scope.taskId}" transitioned to collaboration`,
+      )
+    }
     throw new CredentialAccessDeniedError(
       'UNCONFIRMED_SHARED_CREDENTIAL',
       operation,
       target,
       scope.taskId,
       `Shared or cloud project task "${scope.taskId}" cannot access local credential "${target}" without explicit local user confirmation`,
+    )
+  }
+
+  if (scope.transitionedToCollaboration) {
+    throw new CredentialAccessDeniedError(
+      'COLLABORATION_TRANSITION_CANCELLED',
+      operation,
+      target,
+      scope.taskId,
+      `Credential ${operation} for "${target}" was cancelled because task "${scope.taskId}" transitioned to collaboration`,
     )
   }
 

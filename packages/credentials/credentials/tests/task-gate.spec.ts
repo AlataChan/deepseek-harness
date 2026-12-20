@@ -86,13 +86,19 @@ describe('task-scoped pre-resolution credential gate', () => {
 
   it('aborts in-flight personal calls and delegated seats on collaboration transition and contains late completions', async () => {
     const ctx = new Context()
-    const creds = new MemoryCredentials(ctx, { PERSONAL_TOKEN: 'tok-local' })
+    const creds = new MemoryCredentials(ctx, {
+      PERSONAL_TOKEN: 'tok-local',
+      CONFIRMED_SHARED_REF: 'tok-shared-confirmed',
+      UNCONFIRMED_SHARED_REF: 'tok-shared-unconfirmed',
+    })
     const grantKey = credentialKey('connector', 'personal-mail')
     await creds.modifyRecord(grantKey, () => Promise.resolve({ kind: 'grant', payload: { token: 'r1' } }))
 
     const localScope = createCredentialTaskScope({
       taskId: 'task-local-1',
       mode: 'local_single_user',
+      allowedRefs: ['CONFIRMED_SHARED_REF', 'UNCONFIRMED_SHARED_REF'],
+      explicitLocalConfirmedRefs: ['CONFIRMED_SHARED_REF'],
     })
     const startedEpoch = localScope.epoch
     const inFlightController = new AbortController()
@@ -135,7 +141,12 @@ describe('task-scoped pre-resolution credential gate', () => {
         code: 'COLLABORATION_TRANSITION_CANCELLED',
       })
 
-      // Subsequent resolution/read/modify fails closed immediately.
+      // Subsequent resolution/read/modify of unconfirmed or personal credentials fails closed immediately,
+      // while explicitly locally confirmed shared references remain usable in the collaborative epoch.
+      expect((await creds.resolve(credentialRef('CONFIRMED_SHARED_REF')))?.value).toBe('tok-shared-confirmed')
+      await expect(creds.resolve(credentialRef('UNCONFIRMED_SHARED_REF'))).rejects.toMatchObject({
+        code: 'COLLABORATION_TRANSITION_CANCELLED',
+      })
       await expect(creds.resolve(credentialRef('PERSONAL_TOKEN'))).rejects.toBeInstanceOf(CredentialAccessDeniedError)
       await expect(creds.readRecord(grantKey)).rejects.toMatchObject({
         code: 'COLLABORATION_TRANSITION_CANCELLED',
