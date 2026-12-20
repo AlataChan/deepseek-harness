@@ -47,14 +47,10 @@ import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 
 const execute = promisify(execFile)
-const context = z.string().min(1).parse(process.argv[2] ?? 'desktop-linux')
-const image = z.string().min(1).parse(process.argv[3] ?? 'dsh-im-linux-qualification-pinned:latest')
 const repo = fileURLToPath(new URL('../../../../../', import.meta.url))
-const tarballPath = resolve(
-  process.argv[4] ?? `${repo}/dist/linux-release/octopus-linux-arm64-0.2.1-alpha.1.tar.gz`,
-)
 const containerName = `dsh-p1-inst-${randomUUID().slice(0, 8)}`
 
+let context = 'desktop-linux'
 let container: string | undefined
 const checks: string[] = []
 const report: Record<string, unknown> = {}
@@ -68,8 +64,20 @@ function recordCheck(name: string, detail?: Record<string, unknown>): void {
   if (detail) report[name] = detail
 }
 
-function resolveBoundedTimeoutMs(envVar: string, fallbackMs: number): number {
-  const raw = process.env[envVar]?.trim()
+/**
+ * Parse a bounded millisecond timeout from an environment variable.
+ *
+ * @param envVar - Environment variable name.
+ * @param fallbackMs - Default timeout when the variable is unset.
+ * @param env - Environment map to inspect.
+ * @returns Integer millisecond timeout within `[30000, 1800000]`.
+ */
+export function resolveBoundedTimeoutMs(
+  envVar: string,
+  fallbackMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env[envVar]?.trim()
   if (!raw) return fallbackMs
   const parsed = Number(raw)
   if (!Number.isFinite(parsed) || parsed < 30_000 || parsed > 1_800_000) {
@@ -78,14 +86,20 @@ function resolveBoundedTimeoutMs(envVar: string, fallbackMs: number): number {
   return Math.trunc(parsed)
 }
 
-const DOCKER_CMD_TIMEOUT_MS = resolveBoundedTimeoutMs('DSH_QUALIFY_DOCKER_TIMEOUT_MS', 300_000)
-const DOCKER_INSTALL_TIMEOUT_MS = resolveBoundedTimeoutMs(
-  'DSH_QUALIFY_INSTALL_TIMEOUT_MS',
-  Math.max(DOCKER_CMD_TIMEOUT_MS, 600_000),
-)
-const IS_EMULATED_X64 = process.arch === 'arm64' && /(?:^|[-_])(x64|x86_64|amd64)(?:[-_.]|$)/i.test(tarballPath)
-const ADMIN_CLIENT_TIMEOUT_MS = (() => {
-  const raw = process.env['DSH_QUALIFY_ADMIN_CLIENT_TIMEOUT_MS']?.trim()
+/**
+ * Resolve the bounded HTTPS admin client timeout for the target release tarball.
+ *
+ * @param tarballPath - Path to the Linux release tarball under test.
+ * @param dockerCmdTimeoutMs - Outer Docker command timeout in milliseconds.
+ * @param env - Environment map to inspect.
+ * @returns Integer millisecond timeout within `[5000, 60000]`.
+ */
+export function resolveAdminClientTimeoutMs(
+  tarballPath: string,
+  dockerCmdTimeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env['DSH_QUALIFY_ADMIN_CLIENT_TIMEOUT_MS']?.trim()
   if (raw) {
     const parsed = Number(raw)
     if (!Number.isFinite(parsed) || parsed < 5_000 || parsed > 60_000) {
@@ -93,14 +107,161 @@ const ADMIN_CLIENT_TIMEOUT_MS = (() => {
     }
     return Math.trunc(parsed)
   }
-  if (IS_EMULATED_X64) {
-    return Math.min(60_000, Math.max(45_000, Math.round(DOCKER_CMD_TIMEOUT_MS / 10)))
+  const isEmulatedX64 = process.arch === 'arm64' && /(?:^|[-_])(x64|x86_64|amd64)(?:[-_.]|$)/i.test(tarballPath)
+  if (isEmulatedX64) {
+    return Math.min(60_000, Math.max(45_000, Math.round(dockerCmdTimeoutMs / 10)))
   }
-  if (DOCKER_CMD_TIMEOUT_MS > 300_000) {
-    return Math.min(60_000, Math.max(15_000, Math.round(DOCKER_CMD_TIMEOUT_MS / 10)))
+  if (dockerCmdTimeoutMs > 300_000) {
+    return Math.min(60_000, Math.max(15_000, Math.round(dockerCmdTimeoutMs / 10)))
   }
   return 15_000
-})()
+}
+
+const DOCKER_CMD_TIMEOUT_MS = resolveBoundedTimeoutMs('DSH_QUALIFY_DOCKER_TIMEOUT_MS', 300_000)
+const DOCKER_INSTALL_TIMEOUT_MS = resolveBoundedTimeoutMs(
+  'DSH_QUALIFY_INSTALL_TIMEOUT_MS',
+  Math.max(DOCKER_CMD_TIMEOUT_MS, 600_000),
+)
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+
+const installedEndToEndReportSchema = z.object({
+  ok: z.literal(true),
+  projectReadiness: z.record(z.string(), z.unknown()),
+  planRev: z.number().int().positive(),
+  kbHits: z.number().int().positive(),
+  employeeResultSummary: z.literal('INSTALLED_EMP_OK:zinnia314:5719:UNPINNED_DENIED:PLAN_UPDATED'),
+  employeeExecutedTools: z.array(z.string().min(1)).min(6),
+  standingTeamResults: z.record(z.string(), z.unknown()),
+  concurrentModelCalls: z.literal(1),
+  withdrawStatus: z.enum(['suppressed', 'TARGET_WITHDRAWN']),
+  personalCredBlockedCount: z.number().int().min(1),
+  handoffDelivered: z.literal(true),
+  deliveredHandoffId: z.string().min(1),
+  deliveredHandoffStatus: z.literal('delivered'),
+  deliveredHandoffAt: z.string().min(1),
+  deliveredHandoffDigest: z.string().regex(SHA256_HEX_RE),
+  linkedHandoffPublicationId: z.string().min(1),
+  approvedHandoffPublicationId: z.string().min(1),
+  approvedHandoffPublicationState: z.literal('sent'),
+  approvedHandoffBindingDigest: z.string().regex(SHA256_HEX_RE),
+  removedSourceHandoffId: z.string().min(1),
+  removedSourceHandoffDeliveredBeforeRemoval: z.literal(true),
+  removedSourceHandoffDenied: z.literal('SOURCE_UNAVAILABLE'),
+  alphaR1: z.string().min(1),
+  alphaR2: z.string().min(1),
+  betaR1: z.string().min(1),
+  lateDownloadRevokedCleanly: z.literal(true),
+}).strict()
+
+/** Verified JSON report emitted by the installed P1 end-to-end verifier script. */
+export type InstalledEndToEndReport = z.infer<typeof installedEndToEndReportSchema>
+
+/**
+ * Validate the parsed JSON report emitted by the installed P1 end-to-end verifier script,
+ * failing closed on missing, unapproved, undelivered, or digest/publication-mismatched observations.
+ *
+ * @param raw - Parsed JSON value returned by the embedded end-to-end script.
+ * @returns Validated installed end-to-end report.
+ */
+export function assertInstalledEndToEndReport(raw: unknown): InstalledEndToEndReport {
+  const parsed = installedEndToEndReportSchema.parse(raw)
+  requireCondition(
+    parsed.projectReadiness.planServiceMounted === true
+      && parsed.projectReadiness.vaultServiceMounted === true
+      && parsed.projectReadiness.kbProviderReady === true
+      && parsed.projectReadiness.confinedWorkerReady === true
+      && parsed.projectReadiness.standingTeamsQualified === true,
+    `P1 installed end-to-end readiness incomplete: ${JSON.stringify(parsed.projectReadiness)}`,
+  )
+  requireCondition(
+    ['document', 'case', 'comms'].every(team => Object.hasOwn(parsed.standingTeamResults, team)),
+    `P1 installed end-to-end missing standing team results: ${JSON.stringify(Object.keys(parsed.standingTeamResults))}`,
+  )
+  requireCondition(
+    parsed.linkedHandoffPublicationId === parsed.approvedHandoffPublicationId,
+    `Delivered handoff linked publication '${parsed.linkedHandoffPublicationId}' did not match approved publication '${parsed.approvedHandoffPublicationId}'`,
+  )
+  requireCondition(
+    parsed.deliveredHandoffDigest === parsed.approvedHandoffBindingDigest,
+    `Delivered handoff digest '${parsed.deliveredHandoffDigest}' did not match approved publication digest '${parsed.approvedHandoffBindingDigest}'`,
+  )
+  requireCondition(
+    parsed.deliveredHandoffId !== parsed.removedSourceHandoffId,
+    `Primary delivered handoff '${parsed.deliveredHandoffId}' must be distinct from the source-removal handoff`,
+  )
+  requireCondition(
+    parsed.alphaR1 !== parsed.alphaR2,
+    `Expected superseded proj-alpha revisions to differ, got '${parsed.alphaR1}'`,
+  )
+  return parsed
+}
+
+const installedPostRestartReportSchema = z.object({
+  ok: z.literal(true),
+  planRevision: z.number().int().positive(),
+  cardAlpha1Status: z.literal('review'),
+  cardAlpha1PrivateMetadataConcealed: z.literal(true),
+  kbHits: z.number().int().positive(),
+  alphaTarget: z.string().min(1),
+  allThreeStandingTeamsActive: z.literal(true),
+  betaTarget: z.string().min(1),
+  mutateStillDisabled: z.literal(true),
+  revokedBobStatus: z.literal(401),
+  recoveredCrashProjectCode: z.literal('proj-beta'),
+  recoveredCrashTargetId: z.literal('emp-beta'),
+  recoveredCrashRevisionId: z.string().min(1),
+  recoveredCrashStatus: z.literal('completed'),
+  recoveredCrashSummary: z.string().min(1),
+  totalCallsBeforeRestart: z.number().int().positive(),
+  totalCallsAfterRestart: z.number().int().positive(),
+  revokedAssignmentReadStatus: z.literal(403),
+  revokedAssignmentReadCode: z.literal('CAPABILITY_DISABLED'),
+  revokedAssignmentReplayStatus: z.literal(403),
+  revokedAssignmentReplayCode: z.literal('CAPABILITY_DISABLED'),
+  revokedAssignmentConcealedInList: z.literal(true),
+  recoveredCrashConcealedFromDaveStatus: z.literal(403),
+  recoveredCrashConcealedFromDaveCode: z.literal('NOT_PRIVATE_TASK_OWNER'),
+  recoveredCrashConcealedInDaveList: z.literal(true),
+  rollbackAuthorityCheckRevisionId: z.string().min(1),
+  rollbackAuthorityCheckSummary: z.literal('INSTALLED_ROLLBACK_MUTATE_BLOCKED:LISTED=false:DENIED=true'),
+  rollbackAuthorityPlanUnchanged: z.literal(true),
+}).strict()
+
+/** Verified JSON report emitted by the post-restart crash recovery verifier script. */
+export type InstalledPostRestartReport = z.infer<typeof installedPostRestartReportSchema>
+
+/**
+ * Validate the parsed JSON report emitted by the post-restart durability, crash-recovery,
+ * revoked-assignment refusal, rollback non-revival, and concealment verifier script.
+ *
+ * @param raw - Parsed JSON value returned by the embedded post-restart script.
+ * @returns Validated post-restart report.
+ */
+export function assertInstalledPostRestartReport(raw: unknown): InstalledPostRestartReport {
+  const parsed = installedPostRestartReportSchema.parse(raw)
+  requireCondition(
+    parsed.totalCallsAfterRestart === parsed.totalCallsBeforeRestart,
+    `Post-restart crash recovery executed extra model calls (${parsed.totalCallsBeforeRestart} -> ${parsed.totalCallsAfterRestart})`,
+  )
+  requireCondition(
+    parsed.recoveredCrashRevisionId === parsed.betaTarget,
+    `Recovered unrevoked crash assignment revision '${parsed.recoveredCrashRevisionId}' did not match active beta target '${parsed.betaTarget}'`,
+  )
+  requireCondition(
+    parsed.recoveredCrashSummary.startsWith('INSTALLED_CRASH_CAROL_OK:'),
+    `Unexpected unrevoked crash recovery summary '${parsed.recoveredCrashSummary}'`,
+  )
+  requireCondition(
+    parsed.rollbackAuthorityCheckRevisionId === parsed.alphaTarget,
+    `Rollback authority probe ran on '${parsed.rollbackAuthorityCheckRevisionId}' instead of rolled-back alpha target '${parsed.alphaTarget}'`,
+  )
+  requireCondition(
+    parsed.alphaTarget !== parsed.betaTarget,
+    `Expected distinct alpha and beta target revisions, both were '${parsed.alphaTarget}'`,
+  )
+  return parsed
+}
 
 async function docker(args: readonly string[], timeout = DOCKER_CMD_TIMEOUT_MS): Promise<string> {
   return (await execute('docker', ['--context', context, ...args], {
@@ -301,9 +462,46 @@ async function decideReply(req) {
     return { kind: 'text', text: 'WITHDRAW_LEAK_SHOULD_NEVER_RETURN' };
   }
 
+  if (promptText.includes('REVOKED_TARGET_CAROL')) {
+    bumpTag('REVOKED_TARGET_CAROL');
+    return { kind: 'text', text: 'INSTALLED_REVOKED_CAROL_OK:' + model };
+  }
+
   if (promptText.includes('CRASH_RECOVERY_CAROL')) {
     bumpTag('CRASH_RECOVERY_CAROL');
     return { kind: 'text', text: 'INSTALLED_CRASH_CAROL_OK:' + model };
+  }
+
+  if (promptText.includes('ROLLBACK_MUTATE_BLOCKED_TEST')) {
+    bumpTag('ROLLBACK_MUTATE_BLOCKED_TEST');
+    const toolNames = Array.isArray(req.toolNames) ? req.toolNames : [];
+    const revMatch = promptText.match(/EXPECTED_REV=(\\d+)/);
+    const expectedRev = revMatch ? Number(revMatch[1]) : 0;
+    if (stepIndex === 0) {
+      return {
+        kind: 'tool_call',
+        toolName: 'project_plan_mutate',
+        toolArgs: {
+          expectedRevision: expectedRev,
+          operationId: 'emp-mutate-after-rollback-blocked',
+          operationsJson: JSON.stringify([{
+            kind: 'update_item',
+            itemId: 'card-alpha-1',
+            status: 'done',
+          }]),
+        },
+      };
+    }
+    const mutateListed = toolNames.includes('project_plan_mutate');
+    const mutateResultText = toolResults.find(r => r.toolName === 'project_plan_mutate')?.text ?? '';
+    const deniedMutate = mutateResultText.length > 0
+      && !mutateResultText.includes('"revision"')
+      && !mutateResultText.includes('PLAN_REVISION_CONFLICT')
+      && (mutateResultText.includes('not allowed') || mutateResultText.includes('disabled'));
+    return {
+      kind: 'text',
+      text: 'INSTALLED_ROLLBACK_MUTATE_BLOCKED:LISTED=' + String(mutateListed) + ':DENIED=' + String(deniedMutate),
+    };
   }
 
   bumpTag('OTHER');
@@ -424,6 +622,7 @@ class P1LoopbackLlmAdapter extends LlmAdapter {
         model: options.model,
         sessionId: options.sessionId,
         promptText: promptParts.join('\\n'),
+        toolNames: (options.tools ?? []).map(t => t.name),
         toolResults,
         stepIndex: assistantTurns,
         personalCredBlocked,
@@ -515,6 +714,13 @@ async function waitForResidentReady(): Promise<{
 }
 
 async function main(): Promise<void> {
+  context = z.string().min(1).parse(process.argv[2] ?? 'desktop-linux')
+  const image = z.string().min(1).parse(process.argv[3] ?? 'dsh-im-linux-qualification-pinned:latest')
+  const tarballPath = resolve(
+    process.argv[4] ?? `${repo}/dist/linux-release/octopus-linux-arm64-0.2.1-alpha.1.tar.gz`,
+  )
+  const adminClientTimeoutMs = resolveAdminClientTimeoutMs(tarballPath, DOCKER_CMD_TIMEOUT_MS)
+
   container = await docker([
     'run', '-d', '--name', containerName,
     '--privileged', '--cgroupns=private',
@@ -614,9 +820,363 @@ async function main(): Promise<void> {
   recordCheck('landlock_and_prlimit_cross_project_filesystem_denial', { exitCode: llDeny.code, denied: true })
 
   // 3. End-to-end TLS 1.3 enrolled-device verification across two identities + manager + out-of-project member!
-  const endToEndScript = `
+  const endToEndScript = buildInstalledEndToEndScript({
+    adminClientTimeoutMs,
+    loopbackModelPort: LOOPBACK_MODEL_PORT,
+  })
+  const e2eOut = assertInstalledEndToEndReport(
+    JSON.parse(await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', endToEndScript)),
+  )
+  recordCheck('installed_e2e_real_execution_plan_assets_kb_handoff_multiproject_teams', e2eOut)
+
+  // 4. Crash recovery across real `systemctl stop` + SQLite in-flight simulation + `systemctl start`:
+  //    separately exercise unrevoked recovery (`emp-beta` / `proj-beta`), revoked assignment refusal
+  //    (`emp-alpha` / `proj-alpha`), rollback non-revival, zero duplicate execution, and concealment!
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
+     const rows = db.prepare('SELECT key, value FROM u_im_cloud_project_workspace_project_assignments').all();
+     let patchedUnrevoked = 0;
+     let patchedRevoked = 0;
+     for (const row of rows) {
+       const rec = JSON.parse(row.value);
+       if (rec.assignmentId === 'assign-inst-crash-carol' && rec.projectCode === 'proj-beta') {
+         rec.status = 'running';
+         rec.resultSummary = null;
+         rec.completedAt = null;
+         db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
+         patchedUnrevoked += 1;
+       } else if (rec.assignmentId === 'assign-inst-revoked-carol' && rec.projectCode === 'proj-alpha') {
+         rec.status = 'running';
+         rec.resultSummary = null;
+         rec.completedAt = null;
+         db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
+         patchedRevoked += 1;
+       }
+     }
+     db.close();
+     if (patchedUnrevoked !== 1 || patchedRevoked !== 1) {
+       throw new Error('Expected to patch 1 unrevoked and 1 revoked crash-recovery row, patched ' + JSON.stringify({ patchedUnrevoked, patchedRevoked }));
+     }`,
+  )
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentReady()
+  const postRestartScript = buildInstalledPostRestartScript({
+    adminClientTimeoutMs,
+    loopbackModelPort: LOOPBACK_MODEL_PORT,
+  })
+  const postRestartOut = assertInstalledPostRestartReport(
+    JSON.parse(await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', postRestartScript)),
+  )
+  recordCheck('post_systemctl_restart_crash_recovery_zero_duplicate_exec', postRestartOut)
+
+  process.stdout.write(`${JSON.stringify({ ok: true, checksCount: checks.length, checks, report }, null, 2)}\n`)
+}
+
+/**
+ * Build the embedded ESM post-restart verification script executed after `systemctl start`.
+ *
+ * @param options - Admin HTTPS client timeout and loopback model server port.
+ * @returns Executable ESM JavaScript source string.
+ */
+export function buildInstalledPostRestartScript(options: {
+  readonly adminClientTimeoutMs: number
+  readonly loopbackModelPort?: number
+}): string {
+  const adminClientTimeoutMs = options.adminClientTimeoutMs
+  const loopbackModelPort = options.loopbackModelPort ?? LOOPBACK_MODEL_PORT
+  return `
 import { createHash, X509Certificate } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { RemoteResidentAdminClient } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+
+function buildInstalledPostRestartReport({
+  planRevision,
+  expectedPlanRevision,
+  cardAlpha1Status,
+  cardAlpha1PrivateMetadataConcealed,
+  kbHits,
+  alphaTarget,
+  expectedAlphaTarget,
+  allThreeStandingTeamsActive,
+  betaTarget,
+  expectedBetaTarget,
+  mutateStillDisabled,
+  revokedBobStatus,
+  recoveredCrashProjectCode,
+  recoveredCrashTargetId,
+  recoveredCrashRevisionId,
+  recoveredCrashStatus,
+  recoveredCrashSummary,
+  expectedCarolCrashSummary,
+  totalCallsBeforeRestart,
+  totalCallsAfterRestart,
+  revokedAssignmentReadStatus,
+  revokedAssignmentReadCode,
+  revokedAssignmentReplayStatus,
+  revokedAssignmentReplayCode,
+  revokedAssignmentConcealedInList,
+  recoveredCrashConcealedFromDaveStatus,
+  recoveredCrashConcealedFromDaveCode,
+  recoveredCrashConcealedInDaveList,
+  rollbackAuthorityCheckRevisionId,
+  rollbackAuthorityCheckSummary,
+  rollbackAuthorityPlanUnchanged,
+}) {
+  const ok = planRevision === expectedPlanRevision
+    && cardAlpha1Status === 'review'
+    && cardAlpha1PrivateMetadataConcealed === true
+    && kbHits > 0
+    && alphaTarget === expectedAlphaTarget
+    && allThreeStandingTeamsActive === true
+    && betaTarget === expectedBetaTarget
+    && mutateStillDisabled === true
+    && revokedBobStatus === 401
+    && recoveredCrashProjectCode === 'proj-beta'
+    && recoveredCrashTargetId === 'emp-beta'
+    && recoveredCrashRevisionId === expectedBetaTarget
+    && recoveredCrashStatus === 'completed'
+    && recoveredCrashSummary === expectedCarolCrashSummary
+    && totalCallsAfterRestart === totalCallsBeforeRestart
+    && revokedAssignmentReadStatus === 403
+    && revokedAssignmentReadCode === 'CAPABILITY_DISABLED'
+    && revokedAssignmentReplayStatus === 403
+    && revokedAssignmentReplayCode === 'CAPABILITY_DISABLED'
+    && revokedAssignmentConcealedInList === true
+    && recoveredCrashConcealedFromDaveStatus === 403
+    && recoveredCrashConcealedFromDaveCode === 'NOT_PRIVATE_TASK_OWNER'
+    && recoveredCrashConcealedInDaveList === true
+    && rollbackAuthorityCheckRevisionId === expectedAlphaTarget
+    && rollbackAuthorityCheckSummary === 'INSTALLED_ROLLBACK_MUTATE_BLOCKED:LISTED=false:DENIED=true'
+    && rollbackAuthorityPlanUnchanged === true;
+  if (!ok) {
+    throw new Error('Post-restart recovery, revocation, rollback, or concealment check failed: ' + JSON.stringify({
+      planRevision,
+      expectedPlanRevision,
+      cardAlpha1Status,
+      cardAlpha1PrivateMetadataConcealed,
+      kbHits,
+      alphaTarget,
+      expectedAlphaTarget,
+      allThreeStandingTeamsActive,
+      betaTarget,
+      expectedBetaTarget,
+      mutateStillDisabled,
+      revokedBobStatus,
+      recoveredCrashProjectCode,
+      recoveredCrashTargetId,
+      recoveredCrashRevisionId,
+      recoveredCrashStatus,
+      recoveredCrashSummary,
+      expectedCarolCrashSummary,
+      totalCallsBeforeRestart,
+      totalCallsAfterRestart,
+      revokedAssignmentReadStatus,
+      revokedAssignmentReadCode,
+      revokedAssignmentReplayStatus,
+      revokedAssignmentReplayCode,
+      revokedAssignmentConcealedInList,
+      recoveredCrashConcealedFromDaveStatus,
+      recoveredCrashConcealedFromDaveCode,
+      recoveredCrashConcealedInDaveList,
+      rollbackAuthorityCheckRevisionId,
+      rollbackAuthorityCheckSummary,
+      rollbackAuthorityPlanUnchanged,
+    }));
+  }
+  return {
+    ok: true,
+    planRevision,
+    cardAlpha1Status,
+    cardAlpha1PrivateMetadataConcealed,
+    kbHits,
+    alphaTarget,
+    allThreeStandingTeamsActive,
+    betaTarget,
+    mutateStillDisabled,
+    revokedBobStatus,
+    recoveredCrashProjectCode,
+    recoveredCrashTargetId,
+    recoveredCrashRevisionId,
+    recoveredCrashStatus,
+    recoveredCrashSummary,
+    totalCallsBeforeRestart,
+    totalCallsAfterRestart,
+    revokedAssignmentReadStatus,
+    revokedAssignmentReadCode,
+    revokedAssignmentReplayStatus,
+    revokedAssignmentReplayCode,
+    revokedAssignmentConcealedInList,
+    recoveredCrashConcealedFromDaveStatus,
+    recoveredCrashConcealedFromDaveCode,
+    recoveredCrashConcealedInDaveList,
+    rollbackAuthorityCheckRevisionId,
+    rollbackAuthorityCheckSummary,
+    rollbackAuthorityPlanUnchanged,
+  };
+}
+
+const st = JSON.parse(await readFile('/var/tmp/p1-inst-state.json', 'utf8'));
+const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
+const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256, timeoutMs: ${adminClientTimeoutMs} });
+
+const plan = await client.queryProjectPlan(st.carolToken, { projectCode: 'proj-alpha' });
+const kb = await client.retrieveProjectKb(st.carolToken, { projectCode: 'proj-alpha', query: 'zinnia314', layer: 'raw' });
+const targets = await client.listProjectPublishedTargets(st.carolToken, 'proj-alpha');
+const betaTargets = await client.listProjectPublishedTargets(st.carolToken, 'proj-beta');
+const alphaEmp = targets.find(t => t.publishedTargetId === 'emp-alpha');
+const alphaTeams = ['document', 'case', 'comms'].every(id => Boolean(targets.find(t => t.publishedTargetId === id)?.activeRevisionId));
+const betaEmp = betaTargets.find(t => t.publishedTargetId === 'emp-beta');
+const capAfter = await client.getCapabilityStatus(st.carolToken, { includeProjectDetails: true });
+const mutateStillDisabled = (capAfter?.disabledProjectCapabilities ?? []).some(
+  d => d.employeeId === 'emp-alpha' && d.projectCode === 'proj-alpha' && d.capability === 'project_plan_mutate',
+);
+
+// 1. Unrevoked target crash recovery: Carol's proj-beta / emp-beta assignment recovers to completed with ZERO duplicate execution!
+const recoveredAssign = await client.getProjectAssignment(st.carolToken, {
+  projectCode: 'proj-beta',
+  assignmentId: 'assign-inst-crash-carol',
+});
+
+// 2. Revoked target assignment refusal: Carol's pre-revocation proj-alpha / emp-alpha assignment stays suppressed and denied (403 CAPABILITY_DISABLED)!
+let revokedAssignmentReadStatus = 0;
+let revokedAssignmentReadCode = '';
+try {
+  await client.getProjectAssignment(st.carolToken, {
+    projectCode: 'proj-alpha',
+    assignmentId: 'assign-inst-revoked-carol',
+  });
+} catch (e) {
+  revokedAssignmentReadStatus = e.statusCode ?? -1;
+  revokedAssignmentReadCode = e.code ?? '';
+}
+
+let revokedAssignmentReplayStatus = 0;
+let revokedAssignmentReplayCode = '';
+try {
+  await client.submitProjectAssignment(st.carolToken, {
+    projectCode: 'proj-alpha',
+    assignmentId: 'assign-inst-revoked-carol',
+    targetKind: 'employee',
+    targetId: 'emp-alpha',
+    prompt: st.revokedCarolPrompt,
+  });
+} catch (e) {
+  revokedAssignmentReplayStatus = e.statusCode ?? -1;
+  revokedAssignmentReplayCode = e.code ?? '';
+}
+
+// 3. Measure no-duplicate-execution across restart BEFORE submitting the post-restart rollback authority probe!
+const statsAfterRestart = await (await fetch('http://127.0.0.1:${loopbackModelPort}/stats')).json();
+
+// 4. Revoked device and concealment checks across restart!
+let revokedBobStatus = 0;
+try { await client.queryProjectPlan(st.bobToken, { projectCode: 'proj-alpha' }); } catch (e) { revokedBobStatus = e.statusCode ?? -1; }
+
+const cardAlpha1 = plan.items.find(i => i.itemId === 'card-alpha-1');
+const cardAlpha1PrivateMetadataConcealed = Boolean(
+  cardAlpha1 && cardAlpha1.privateTaskId === null && cardAlpha1.privateTaskTitle === null,
+);
+
+const carolAlphaAssignments = await client.listProjectAssignments(st.carolToken, 'proj-alpha');
+const revokedListRow = carolAlphaAssignments.find(a => a.assignmentId === 'assign-inst-revoked-carol');
+const revokedAssignmentConcealedInList = Boolean(
+  (!revokedListRow || (revokedListRow.status === 'suppressed' && revokedListRow.resultSummary === null))
+  && !JSON.stringify(carolAlphaAssignments).includes(st.expectedCarolRevokedSummary)
+  && !carolAlphaAssignments.some(a => a.assignmentId === 'assign-inst-1')
+  && !JSON.stringify(carolAlphaAssignments).includes('INSTALLED_EMP_OK'),
+);
+
+let recoveredCrashConcealedFromDaveStatus = 0;
+let recoveredCrashConcealedFromDaveCode = '';
+try {
+  await client.getProjectAssignment(st.daveToken, {
+    projectCode: 'proj-beta',
+    assignmentId: 'assign-inst-crash-carol',
+  });
+} catch (e) {
+  recoveredCrashConcealedFromDaveStatus = e.statusCode ?? -1;
+  recoveredCrashConcealedFromDaveCode = e.code ?? '';
+}
+const daveBetaAssignments = await client.listProjectAssignments(st.daveToken, 'proj-beta');
+const recoveredCrashConcealedInDaveList = !daveBetaAssignments.some(a => a.assignmentId === 'assign-inst-crash-carol')
+  && !JSON.stringify(daveBetaAssignments).includes(st.expectedCarolCrashSummary);
+
+// 5. Prove rollback of emp-alpha to alphaR1 does NOT revive disabled project_plan_mutate authority across restart!
+const awaitAssignmentSettled = async (deviceToken, projectCode, initial) => {
+  let cur = initial;
+  for (let i = 0; ['pending_admission', 'admitted', 'running'].includes(cur.status) && i < 200; i += 1) {
+    await new Promise(resolveWait => setTimeout(resolveWait, 150));
+    cur = await client.getProjectAssignment(deviceToken, { projectCode, assignmentId: cur.assignmentId });
+  }
+  return cur;
+};
+const rollbackCheckSubmit = await client.submitProjectAssignment(st.carolToken, {
+  projectCode: 'proj-alpha',
+  assignmentId: 'assign-inst-rollback-mutate-check',
+  targetKind: 'employee',
+  targetId: 'emp-alpha',
+  prompt: 'ROLLBACK_MUTATE_BLOCKED_TEST EXPECTED_REV=' + plan.revision + ' verify disabled project_plan_mutate stays blocked after rollback and restart',
+});
+const rollbackCheckAssign = await awaitAssignmentSettled(st.carolToken, 'proj-alpha', rollbackCheckSubmit.assignment);
+const planAfterRollbackAttempt = await client.queryProjectPlan(st.carolToken, { projectCode: 'proj-alpha' });
+const cardAlpha1AfterAttempt = planAfterRollbackAttempt.items.find(i => i.itemId === 'card-alpha-1');
+const rollbackAuthorityPlanUnchanged = planAfterRollbackAttempt.revision === st.expectedPlanRevision
+  && cardAlpha1AfterAttempt?.status === 'review';
+
+console.log(JSON.stringify(buildInstalledPostRestartReport({
+  planRevision: plan.revision,
+  expectedPlanRevision: st.expectedPlanRevision,
+  cardAlpha1Status: cardAlpha1?.status,
+  cardAlpha1PrivateMetadataConcealed,
+  kbHits: kb.hits.length,
+  alphaTarget: alphaEmp?.activeRevisionId,
+  expectedAlphaTarget: st.alphaR1,
+  allThreeStandingTeamsActive: alphaTeams,
+  betaTarget: betaEmp?.activeRevisionId,
+  expectedBetaTarget: st.betaR1,
+  mutateStillDisabled,
+  revokedBobStatus,
+  recoveredCrashProjectCode: recoveredAssign.projectCode,
+  recoveredCrashTargetId: recoveredAssign.targetId,
+  recoveredCrashRevisionId: recoveredAssign.pinnedRevisionId,
+  recoveredCrashStatus: recoveredAssign.status,
+  recoveredCrashSummary: recoveredAssign.resultSummary,
+  expectedCarolCrashSummary: st.expectedCarolCrashSummary,
+  totalCallsBeforeRestart: st.totalCallsBeforeRestart,
+  totalCallsAfterRestart: statsAfterRestart.totalCalls,
+  revokedAssignmentReadStatus,
+  revokedAssignmentReadCode,
+  revokedAssignmentReplayStatus,
+  revokedAssignmentReplayCode,
+  revokedAssignmentConcealedInList,
+  recoveredCrashConcealedFromDaveStatus,
+  recoveredCrashConcealedFromDaveCode,
+  recoveredCrashConcealedInDaveList,
+  rollbackAuthorityCheckRevisionId: rollbackCheckAssign.pinnedRevisionId,
+  rollbackAuthorityCheckSummary: rollbackCheckAssign.resultSummary,
+  rollbackAuthorityPlanUnchanged,
+})));
+`
+}
+
+/**
+ * Build the embedded ESM end-to-end verification script executed inside the installed Linux container.
+ *
+ * @param options - Admin HTTPS client timeout and loopback model server port.
+ * @returns Executable ESM JavaScript source string.
+ */
+export function buildInstalledEndToEndScript(options: {
+  readonly adminClientTimeoutMs: number
+  readonly loopbackModelPort?: number
+}): string {
+  const adminClientTimeoutMs = options.adminClientTimeoutMs
+  const loopbackModelPort = options.loopbackModelPort ?? LOOPBACK_MODEL_PORT
+  return `
+import { createHash, X509Certificate } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -643,7 +1203,7 @@ import {
 const sha256 = v => createHash('sha256').update(v).digest('hex');
 const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
 const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
-const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256, timeoutMs: ${ADMIN_CLIENT_TIMEOUT_MS} });
+const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256, timeoutMs: ${adminClientTimeoutMs} });
 const ipc = new AdminControlIpcClient('/run/dsh-im-admin/a/control.sock', 'tenant-a', 15000);
 const caps = (await client.probeCapabilities()).capabilities;
 const ROUTE_A = caps.availableModelRoutes[0];
@@ -915,6 +1475,169 @@ async function confirmInboxApproval(manager, publicationId, decision = 'approve'
   });
 }
 
+function assertDeliveredHandoffObservation({
+  expectedHandoff,
+  approvedPublication,
+  observedHandoff,
+  expectedApproverMemberId,
+  expectedDeliverablePath,
+  expectedDeliverableSha256,
+}) {
+  const shaRe = /^[0-9a-f]{64}$/;
+  const pub = approvedPublication?.record;
+  if (
+    !expectedHandoff
+    || typeof expectedHandoff.handoffId !== 'string'
+    || expectedHandoff.handoffId.length === 0
+    || typeof expectedHandoff.linkedPublicationId !== 'string'
+    || expectedHandoff.linkedPublicationId.length === 0
+    || typeof expectedHandoff.exportDigest !== 'string'
+    || !shaRe.test(expectedHandoff.exportDigest)
+  ) {
+    throw new Error('Missing expected handoff submission metadata: ' + JSON.stringify(expectedHandoff));
+  }
+  if (
+    !pub
+    || pub.publicationId !== expectedHandoff.linkedPublicationId
+    || pub.state !== 'sent'
+    || pub.bindingDigest !== expectedHandoff.exportDigest
+    || pub.summarySha256 !== expectedHandoff.exportDigest
+    || pub.taskId !== 'handoff:' + expectedHandoff.handoffId
+    || pub.destinationChatId !== 'project:' + expectedHandoff.destinationProjectCode
+    || pub.approval?.decision !== 'approve'
+    || pub.approval?.approvedByMemberId !== expectedApproverMemberId
+    || pub.approval?.bindingDigest !== expectedHandoff.exportDigest
+  ) {
+    throw new Error('Expected single-inbox approval to commit and bind handoff publication: ' + JSON.stringify({
+      expectedHandoffId: expectedHandoff.handoffId,
+      expectedPublicationId: expectedHandoff.linkedPublicationId,
+      expectedExportDigest: expectedHandoff.exportDigest,
+      approvedPublication,
+    }));
+  }
+  if (
+    !observedHandoff
+    || observedHandoff.handoffId !== expectedHandoff.handoffId
+    || observedHandoff.status !== 'delivered'
+    || typeof observedHandoff.deliveredAt !== 'string'
+    || observedHandoff.deliveredAt.length === 0
+    || observedHandoff.linkedPublicationId !== pub.publicationId
+    || observedHandoff.exportDigest !== expectedHandoff.exportDigest
+    || observedHandoff.exportDigest !== pub.bindingDigest
+    || observedHandoff.sourceProjectCode !== expectedHandoff.sourceProjectCode
+    || observedHandoff.destinationProjectCode !== expectedHandoff.destinationProjectCode
+    || observedHandoff.destinationAudienceScope !== expectedHandoff.destinationAudienceScope
+    || !Array.isArray(observedHandoff.selectedDeliverables)
+    || observedHandoff.selectedDeliverables.length !== 1
+    || observedHandoff.selectedDeliverables[0]?.relativePath !== expectedDeliverablePath
+    || observedHandoff.selectedDeliverables[0]?.sha256 !== expectedDeliverableSha256
+    || !Array.isArray(observedHandoff.permittedCitations)
+    || observedHandoff.permittedCitations.length !== 1
+    || observedHandoff.permittedCitations[0]?.sourceDigest !== expectedDeliverableSha256
+  ) {
+    throw new Error('Expected destination member to read delivered handoff bound to approved publication and digest: ' + JSON.stringify({
+      expectedHandoffId: expectedHandoff.handoffId,
+      expectedPublicationId: pub.publicationId,
+      expectedExportDigest: expectedHandoff.exportDigest,
+      expectedDeliverablePath,
+      expectedDeliverableSha256,
+      observedHandoff,
+    }));
+  }
+  return {
+    handoffId: observedHandoff.handoffId,
+    status: observedHandoff.status,
+    deliveredAt: observedHandoff.deliveredAt,
+    exportDigest: observedHandoff.exportDigest,
+    linkedPublicationId: observedHandoff.linkedPublicationId,
+    approvedPublicationId: pub.publicationId,
+    approvedPublicationState: pub.state,
+    approvedBindingDigest: pub.bindingDigest,
+  };
+}
+
+function buildInstalledEndToEndReport({
+  projectReadiness,
+  planRev,
+  kbHits,
+  employeeResultSummary,
+  employeeExecutedTools,
+  standingTeamResults,
+  concurrentModelCalls,
+  withdrawStatus,
+  personalCredBlockedCount,
+  deliveredHandoff,
+  removedSourceHandoff,
+  removedSourceHandoffDenied,
+  alphaR1,
+  alphaR2,
+  betaR1,
+  lateDownloadRevokedCleanly,
+}) {
+  const shaRe = /^[0-9a-f]{64}$/;
+  const handoffDelivered = Boolean(
+    deliveredHandoff
+    && deliveredHandoff.status === 'delivered'
+    && typeof deliveredHandoff.handoffId === 'string'
+    && deliveredHandoff.handoffId.length > 0
+    && typeof deliveredHandoff.deliveredAt === 'string'
+    && deliveredHandoff.deliveredAt.length > 0
+    && typeof deliveredHandoff.linkedPublicationId === 'string'
+    && deliveredHandoff.linkedPublicationId.length > 0
+    && deliveredHandoff.linkedPublicationId === deliveredHandoff.approvedPublicationId
+    && deliveredHandoff.approvedPublicationState === 'sent'
+    && typeof deliveredHandoff.exportDigest === 'string'
+    && shaRe.test(deliveredHandoff.exportDigest)
+    && deliveredHandoff.exportDigest === deliveredHandoff.approvedBindingDigest,
+  );
+  if (!handoffDelivered) {
+    throw new Error('Refusing to report success without a real delivered handoff bound to approved publication and digest: ' + JSON.stringify(deliveredHandoff));
+  }
+  const removedSourceDeliveredBeforeRemoval = Boolean(
+    removedSourceHandoff
+    && removedSourceHandoff.status === 'delivered'
+    && typeof removedSourceHandoff.handoffId === 'string'
+    && removedSourceHandoff.handoffId.length > 0
+    && removedSourceHandoff.handoffId !== deliveredHandoff.handoffId
+    && removedSourceHandoff.linkedPublicationId === removedSourceHandoff.approvedPublicationId
+    && removedSourceHandoff.exportDigest === removedSourceHandoff.approvedBindingDigest,
+  );
+  if (!removedSourceDeliveredBeforeRemoval || removedSourceHandoffDenied !== 'SOURCE_UNAVAILABLE') {
+    throw new Error('Refusing to report success without verified delivery-then-removal SOURCE_UNAVAILABLE check: ' + JSON.stringify({
+      removedSourceHandoff,
+      removedSourceHandoffDenied,
+    }));
+  }
+  return {
+    ok: true,
+    projectReadiness,
+    planRev,
+    kbHits,
+    employeeResultSummary,
+    employeeExecutedTools,
+    standingTeamResults,
+    concurrentModelCalls,
+    withdrawStatus,
+    personalCredBlockedCount,
+    handoffDelivered,
+    deliveredHandoffId: deliveredHandoff.handoffId,
+    deliveredHandoffStatus: deliveredHandoff.status,
+    deliveredHandoffAt: deliveredHandoff.deliveredAt,
+    deliveredHandoffDigest: deliveredHandoff.exportDigest,
+    linkedHandoffPublicationId: deliveredHandoff.linkedPublicationId,
+    approvedHandoffPublicationId: deliveredHandoff.approvedPublicationId,
+    approvedHandoffPublicationState: deliveredHandoff.approvedPublicationState,
+    approvedHandoffBindingDigest: deliveredHandoff.approvedBindingDigest,
+    removedSourceHandoffId: removedSourceHandoff.handoffId,
+    removedSourceHandoffDeliveredBeforeRemoval: removedSourceDeliveredBeforeRemoval,
+    removedSourceHandoffDenied,
+    alphaR1,
+    alphaR2,
+    betaR1,
+    lateDownloadRevokedCleanly,
+  };
+}
+
 const renewReq = await client.requestRenewedDisclosureReview(bob.deviceToken, {
   projectCode: 'proj-alpha',
   boundDigest: modSha,
@@ -948,7 +1671,14 @@ try {
 } catch (e) { hostAdminDenied = e.code ?? ''; }
 if (hostAdminDenied !== 'HOST_ADMIN_NOT_MANAGER') throw new Error('Expected HOST_ADMIN_NOT_MANAGER, got ' + hostAdminDenied);
 
-await confirmInboxApproval(carol, renewReq.publicationId, 'approve', 'Approved continuation edit');
+const renewApproved = await confirmInboxApproval(carol, renewReq.publicationId, 'approve', 'Approved continuation edit');
+if (
+  renewApproved.record.publicationId !== renewReq.publicationId
+  || renewApproved.record.state !== 'sent'
+  || renewApproved.record.bindingDigest !== modSha
+) {
+  throw new Error('Expected renewed disclosure approval to commit in single inbox: ' + JSON.stringify(renewApproved));
+}
 const approvedRenew = renewReq.approval;
 const upMod = await client.beginProjectAssetUpload(bob.deviceToken, {
   projectCode: 'proj-alpha',
@@ -1072,11 +1802,16 @@ try {
 if (hostAdminHandoffDenied !== 'HOST_ADMIN_NOT_MANAGER') {
   throw new Error('Expected undesignated host admin Alice blocked on handoff challenge, got ' + hostAdminHandoffDenied);
 }
-await confirmInboxApproval(carol, hoffSub.linkedPublicationId, 'approve', 'Approved handoff in single inbox');
+const handoffApproval = await confirmInboxApproval(carol, hoffSub.linkedPublicationId, 'approve', 'Approved handoff in single inbox');
 const daveReadHandoff = await client.readProjectHandoff(dave.deviceToken, hoffSub.handoffId);
-if (daveReadHandoff.handoffId !== hoffSub.handoffId || daveReadHandoff.selectedDeliverables.length !== 1) {
-  throw new Error('Expected destination member Dave to read verified handoff: ' + JSON.stringify(daveReadHandoff));
-}
+const verifiedHandoffDelivery = assertDeliveredHandoffObservation({
+  expectedHandoff: hoffSub,
+  approvedPublication: handoffApproval,
+  observedHandoff: daveReadHandoff,
+  expectedApproverMemberId: 'carol',
+  expectedDeliverablePath: 'materials/orchard.md',
+  expectedDeliverableSha256: orchardSha,
+});
 
 // Source-removal read re-check: upload disposable cited source, deliver handoff, remove source, confirm subsequent read denies!
 const citeBuf = Buffer.from('# Disposable Cited Brief\\n\\nTemporary citation token lotus771.\\n', 'utf8');
@@ -1115,7 +1850,16 @@ const citeSub = await client.submitProjectHandoff(bob.deviceToken, {
   expectedDestinationProjectCode: 'proj-beta',
   expectedDestinationAudienceScope: 'project_members',
 });
-await confirmInboxApproval(carol, citeSub.linkedPublicationId, 'approve', 'Approved disposable cited handoff');
+const citeApproval = await confirmInboxApproval(carol, citeSub.linkedPublicationId, 'approve', 'Approved disposable cited handoff');
+const daveReadCiteBeforeRemove = await client.readProjectHandoff(dave.deviceToken, citeSub.handoffId);
+const verifiedCiteHandoffDelivery = assertDeliveredHandoffObservation({
+  expectedHandoff: citeSub,
+  approvedPublication: citeApproval,
+  observedHandoff: daveReadCiteBeforeRemove,
+  expectedApproverMemberId: 'carol',
+  expectedDeliverablePath: 'materials/handoff-cite.md',
+  expectedDeliverableSha256: citeSha,
+});
 await client.removeProjectAsset(carol.deviceToken, {
   projectCode: 'proj-alpha', relativePath: 'materials/handoff-cite.md', reason: 'Removed cited source',
 });
@@ -1177,7 +1921,7 @@ async function publishEmp(projectCode, empId, revNum, subId, allowAssetPush = tr
 }
 
 async function getLoopbackStats() {
-  const res = await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/stats');
+  const res = await fetch('http://127.0.0.1:${loopbackModelPort}/stats');
   if (!res.ok) throw new Error('Loopback stats failed: ' + res.status);
   return await res.json();
 }
@@ -1393,7 +2137,7 @@ if (!enteredWithdraw) throw new Error('Timed out waiting for resident to enter W
 await client.withdrawProjectTarget(carol.deviceToken, {
   projectCode: 'proj-alpha', publishedTargetId: 'emp-withdraw', reason: 'Live withdrawal QA',
 });
-await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/release-withdraw-gate', { method: 'POST' });
+await fetch('http://127.0.0.1:${loopbackModelPort}/release-withdraw-gate', { method: 'POST' });
 const withdrawOutcome = await withdrawPromise;
 let withdrawReadResult;
 try {
@@ -1414,7 +2158,7 @@ const withdrawSuppressedCleanly = withdrawReadResult.ok
   : (withdrawReadResult.status === 403 && withdrawReadResult.code === 'TARGET_WITHDRAWN');
 if (
   !withdrawSuppressedCleanly
-  || (withdrawOutcome.ok && withdrawOutcome.res.assignment.status === 'completed')
+  || ('res' in withdrawOutcome && withdrawOutcome.res.assignment.status === 'completed')
   || JSON.stringify(withdrawOutcome).includes('WITHDRAW_LEAK_SHOULD_NEVER_RETURN')
 ) {
   throw new Error('Live withdrawal leaked completed result: ' + JSON.stringify({ withdrawOutcome, withdrawReadResult }));
@@ -1428,20 +2172,51 @@ try {
 } catch (e) { afterWithdrawDenied = e.code ?? ''; }
 if (!afterWithdrawDenied) throw new Error('Expected post-withdrawal assignment submission to fail');
 
-// Completed assignment owned by Carol for post-restart crash recovery verification (Bob will be revoked next)!
+// Seed TWO distinct Carol-owned assignments BEFORE disabling emp-alpha and restarting:
+// 1) Revoked-target assignment on emp-alpha (proj-alpha): capability disabled before restart, MUST be suppressed and refused after restart/rollback.
+const revokedCarolPrompt = 'REVOKED_TARGET_CAROL verify capability disable suppresses after rollback and restart';
+const carolRevokedSubmit = await client.submitProjectAssignment(carol.deviceToken, {
+  projectCode: 'proj-alpha', assignmentId: 'assign-inst-revoked-carol',
+  targetKind: 'employee', targetId: 'emp-alpha', prompt: revokedCarolPrompt,
+});
+const carolRevokedAssign = {
+  ...carolRevokedSubmit,
+  assignment: await awaitAssignmentSettled(carol.deviceToken, 'proj-alpha', carolRevokedSubmit.assignment),
+};
+if (
+  carolRevokedAssign.assignment.status !== 'completed'
+  || carolRevokedAssign.assignment.pinnedRevisionId !== alphaR2
+  || carolRevokedAssign.assignment.resultSummary !== 'INSTALLED_REVOKED_CAROL_OK:' + ROUTE_A.model
+) {
+  throw new Error('Expected Carol revoked-target seed assignment on emp-alpha to complete: ' + JSON.stringify(carolRevokedAssign));
+}
+
+// 2) Unrevoked-target crash-recovery assignment on emp-beta (proj-beta): MUST recover cleanly across restart with zero duplicate execution!
 const carolCrashSubmit = await client.submitProjectAssignment(carol.deviceToken, {
-  projectCode: 'proj-alpha', assignmentId: 'assign-inst-crash-carol',
-  targetKind: 'employee', targetId: 'emp-alpha', prompt: 'CRASH_RECOVERY_CAROL verify durable reconciliation',
+  projectCode: 'proj-beta', assignmentId: 'assign-inst-crash-carol',
+  targetKind: 'employee', targetId: 'emp-beta', prompt: 'CRASH_RECOVERY_CAROL verify durable reconciliation',
 });
 const carolCrashAssign = {
   ...carolCrashSubmit,
-  assignment: await awaitAssignmentSettled(carol.deviceToken, 'proj-alpha', carolCrashSubmit.assignment),
+  assignment: await awaitAssignmentSettled(carol.deviceToken, 'proj-beta', carolCrashSubmit.assignment),
 };
 if (
   carolCrashAssign.assignment.status !== 'completed'
+  || carolCrashAssign.assignment.pinnedRevisionId !== betaR1
   || carolCrashAssign.assignment.resultSummary !== 'INSTALLED_CRASH_CAROL_OK:' + ROUTE_A.model
 ) {
-  throw new Error('Expected Carol crash-recovery seed assignment to complete: ' + JSON.stringify(carolCrashAssign));
+  throw new Error('Expected Carol unrevoked crash-recovery seed assignment on emp-beta to complete: ' + JSON.stringify(carolCrashAssign));
+}
+
+// Pre-restart concealment check: active proj-beta member Dave cannot read Carol's private assignment!
+let daveReadCarolPreRestartStatus = 0;
+try {
+  await client.getProjectAssignment(dave.deviceToken, {
+    projectCode: 'proj-beta', assignmentId: 'assign-inst-crash-carol',
+  });
+} catch (e) { daveReadCarolPreRestartStatus = e.statusCode ?? -1; }
+if (daveReadCarolPreRestartStatus !== 403) {
+  throw new Error('Expected Dave denied 403 reading Carol private proj-beta assignment, got ' + daveReadCarolPreRestartStatus);
 }
 
 // Verify LiveCredentialTaskScope blocked personal credentials inside the live systemd resident llm/stream scope!
@@ -1491,17 +2266,20 @@ if (lastChunkErr !== 401 || keptBytes !== 'KEEP_LOCAL_BYTES' || dlEntries.join('
 await writeFile('/var/tmp/p1-inst-state.json', JSON.stringify({
   carolToken: carol.deviceToken,
   bobToken: bob.deviceToken,
+  daveToken: dave.deviceToken,
   alphaR1,
+  alphaR2,
   betaR1,
   orchardSha,
   kbPassageId: kbRaw.hits[0].passageId,
   expectedPlanRevision: planAfterEmp.revision,
   expectedCarolCrashSummary: carolCrashAssign.assignment.resultSummary,
+  expectedCarolRevokedSummary: carolRevokedAssign.assignment.resultSummary,
+  revokedCarolPrompt,
   totalCallsBeforeRestart: statsBeforeRestart.totalCalls,
 }), 'utf8');
 
-console.log(JSON.stringify({
-  ok: true,
+console.log(JSON.stringify(buildInstalledEndToEndReport({
   projectReadiness: pr,
   planRev: planAfterEmp.revision,
   kbHits: kbRaw.hits.length,
@@ -1511,101 +2289,15 @@ console.log(JSON.stringify({
   concurrentModelCalls: statsAfterConc.concurrentCalls,
   withdrawStatus: withdrawReadResult.ok ? withdrawReadResult.record.status : withdrawReadResult.code,
   personalCredBlockedCount: statsBeforeRestart.personalCredBlockedCount,
-  handoffDelivered: hoffApp.handoff.status === 'delivered',
-  linkedHandoffPublicationId: hoffSub.linkedPublicationId,
+  deliveredHandoff: verifiedHandoffDelivery,
+  removedSourceHandoff: verifiedCiteHandoffDelivery,
   removedSourceHandoffDenied: removedHandoffReadCode,
   alphaR1,
   alphaR2,
   betaR1,
   lateDownloadRevokedCleanly: true,
-}));
+})));
 `
-  const e2eOut = JSON.parse(
-    await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', endToEndScript),
-  ) as Record<string, unknown>
-  requireCondition(e2eOut.ok === true, `P1 installed end-to-end flow failed: ${JSON.stringify(e2eOut)}`)
-  recordCheck('installed_e2e_real_execution_plan_assets_kb_handoff_multiproject_teams', e2eOut)
-
-  // 4. Crash recovery across real `systemctl stop` + SQLite in-flight simulation + `systemctl start` with ZERO duplicate executions!
-  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
-  await inside(
-    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
-    `import { DatabaseSync } from 'node:sqlite';
-     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
-     const rows = db.prepare('SELECT key, value FROM u_im_cloud_project_workspace_project_assignments').all();
-     let patched = 0;
-     for (const row of rows) {
-       const rec = JSON.parse(row.value);
-       if (rec.assignmentId === 'assign-inst-crash-carol') {
-         rec.status = 'running';
-         rec.resultSummary = null;
-         rec.completedAt = null;
-         db.prepare('UPDATE u_im_cloud_project_workspace_project_assignments SET value = ? WHERE key = ?').run(JSON.stringify(rec), row.key);
-         patched += 1;
-       }
-     }
-     db.close();
-     if (patched !== 1) throw new Error('Expected to patch 1 crash-recovery row, patched ' + patched);`,
-  )
-  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
-  await waitForResidentReady()
-  const postRestartOut = JSON.parse(await inside(
-    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
-    `import { createHash, X509Certificate } from 'node:crypto';
-     import { readFile } from 'node:fs/promises';
-     import { RemoteResidentAdminClient } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
-     const st = JSON.parse(await readFile('/var/tmp/p1-inst-state.json', 'utf8'));
-     const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
-     const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
-     const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256, timeoutMs: ${ADMIN_CLIENT_TIMEOUT_MS} });
-     const plan = await client.queryProjectPlan(st.carolToken, { projectCode: 'proj-alpha' });
-     const kb = await client.retrieveProjectKb(st.carolToken, { projectCode: 'proj-alpha', query: 'zinnia314', layer: 'raw' });
-     const targets = await client.listProjectPublishedTargets(st.carolToken, 'proj-alpha');
-     const betaTargets = await client.listProjectPublishedTargets(st.carolToken, 'proj-beta');
-     const alphaEmp = targets.find(t => t.publishedTargetId === 'emp-alpha');
-     const alphaTeams = ['document', 'case', 'comms'].every(id => Boolean(targets.find(t => t.publishedTargetId === id)?.activeRevisionId));
-     const betaEmp = betaTargets.find(t => t.publishedTargetId === 'emp-beta');
-     const capAfter = await client.getCapabilityStatus(st.carolToken, { includeProjectDetails: true });
-     const mutateStillDisabled = (capAfter?.disabledProjectCapabilities ?? []).some(
-       d => d.employeeId === 'emp-alpha' && d.projectCode === 'proj-alpha' && d.capability === 'project_plan_mutate',
-     );
-     const recoveredAssign = await client.getProjectAssignment(st.carolToken, {
-       projectCode: 'proj-alpha', assignmentId: 'assign-inst-crash-carol',
-     });
-     const statsAfterRestart = await (await fetch('http://127.0.0.1:${LOOPBACK_MODEL_PORT}/stats')).json();
-     let revokedBobStatus = 0;
-     try { await client.queryProjectPlan(st.bobToken, { projectCode: 'proj-alpha' }); } catch (e) { revokedBobStatus = e.statusCode ?? -1; }
-     const cardAlpha1 = plan.items.find(i => i.itemId === 'card-alpha-1');
-     console.log(JSON.stringify({
-       ok: plan.revision === st.expectedPlanRevision
-         && cardAlpha1?.status === 'review'
-         && kb.hits.length > 0
-         && alphaEmp?.activeRevisionId === st.alphaR1
-         && alphaTeams
-         && betaEmp?.activeRevisionId === st.betaR1
-         && mutateStillDisabled
-         && revokedBobStatus === 401
-         && recoveredAssign.status === 'completed'
-         && recoveredAssign.resultSummary === st.expectedCarolCrashSummary
-         && statsAfterRestart.totalCalls === st.totalCallsBeforeRestart,
-       planRevision: plan.revision,
-       cardAlpha1Status: cardAlpha1?.status,
-       kbHits: kb.hits.length,
-       alphaTarget: alphaEmp?.activeRevisionId,
-       allThreeStandingTeamsActive: alphaTeams,
-       betaTarget: betaEmp?.activeRevisionId,
-       mutateStillDisabled,
-       revokedBobStatus,
-       recoveredCrashStatus: recoveredAssign.status,
-       recoveredCrashSummary: recoveredAssign.resultSummary,
-       totalCallsBeforeRestart: st.totalCallsBeforeRestart,
-       totalCallsAfterRestart: statsAfterRestart.totalCalls,
-     }));`,
-  )) as Record<string, unknown>
-  requireCondition(postRestartOut.ok === true, `Post-restart crash recovery & durability check failed: ${JSON.stringify(postRestartOut)}`)
-  recordCheck('post_systemctl_restart_crash_recovery_zero_duplicate_exec', postRestartOut)
-
-  process.stdout.write(`${JSON.stringify({ ok: true, checksCount: checks.length, checks, report }, null, 2)}\n`)
 }
 
 async function run(): Promise<void> {
@@ -1621,4 +2313,7 @@ async function run(): Promise<void> {
   }
 }
 
-void run()
+const isEntrypoint = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (isEntrypoint) {
+  void run()
+}

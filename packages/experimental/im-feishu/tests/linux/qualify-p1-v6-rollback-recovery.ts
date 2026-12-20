@@ -269,19 +269,26 @@ async function unpackV6Variant(dir: string, suffix: string): Promise<void> {
 }
 
 const MOCK_LLM_PLUGIN = `
+import { LlmAdapter } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-llm/lib/index.js';
+
 export const name = 'p1-rb-mock-llm';
 export const inject = ['llm'];
-class RbMockLlm {
-  providerInfo() {
-    return { id: 'deepseek-official', label: 'RB Mock DeepSeek', models: [{ id: 'deepseek-flash', label: 'DeepSeek Flash' }] };
+
+class RbMockLlm extends LlmAdapter {
+  async listModels() {
+    return [
+      { provider: 'deepseek-official', id: 'deepseek-flash', name: 'RB Mock DeepSeek Flash' },
+    ];
   }
-  async *chat() {
+
+  async *stream() {
     yield { type: 'block-start', index: 0, blockType: 'text' };
     yield { type: 'text-delta', index: 0, text: 'RB_V6_OK' };
     yield { type: 'block-end', index: 0, block: { type: 'text', text: 'RB_V6_OK' } };
     yield { type: 'finish', reason: { kind: 'stop' } };
   }
 }
+
 export function apply(ctx) {
   ctx.llm.registerAdapter(['deepseek-official'], new RbMockLlm());
 }
@@ -360,7 +367,7 @@ async function assertResidentFailsClosedOnV6Store(): Promise<string> {
      const req = https.request('https://127.0.0.1:8444/v1/admin/capabilities', {
        method: 'POST', ca, minVersion: 'TLSv1.3', timeout: 1500, headers: { 'content-type': 'application/json', 'content-length': 2 }
      }, r => { console.log('OPEN:' + r.statusCode); process.exit(0); });
-     req.on('error', e => { console.log('REFUSED:' + e.code); process.exit(2); });
+     req.on('error', e => { console.log('REFUSED:' + ('code' in e ? e.code : e.message)); process.exit(2); });
      req.end('{}');`,
   ])
   await inside('systemctl', 'stop', 'dsh-im-a-resident.service').catch(() => undefined)
