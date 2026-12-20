@@ -1,0 +1,314 @@
+{
+  "initial": [
+    {
+      "name": "ask_user_question",
+      "description": "Ask brief, direct, self-contained questions about missing information, preferences, or decisions. Use user-facing terms; assume no knowledge of background work or internal names. Use distinct stable question IDs. A submitted skipped question is an answer item with empty selected and no custom; pending instead means no answer batch arrived before the timeout and the user can still answer.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "questions": {
+            "type": "array",
+            "description": "Questions to ask the user.",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Stable id for this question; echoed in the answer."
+                },
+                "question": {
+                  "type": "string",
+                  "description": "The specific question to ask the user."
+                },
+                "header": {
+                  "type": "string",
+                  "description": "Optional short heading for the question, such as \"Confirm\" or \"Choose Mode\"."
+                },
+                "options": {
+                  "type": "array",
+                  "description": "Optional choices to show the user. If you recommend one, put it first and append \"(Recommended)\" to that label.",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                      "label": {
+                        "type": "string",
+                        "description": "Short user-facing option label."
+                      },
+                      "description": {
+                        "type": "string",
+                        "description": "One sentence explaining the tradeoff or impact."
+                      }
+                    },
+                    "required": [
+                      "label"
+                    ]
+                  }
+                },
+                "multi_select": {
+                  "type": "boolean",
+                  "description": "Whether the user may select more than one option. Defaults to false."
+                }
+              },
+              "required": [
+                "id",
+                "question"
+              ]
+            }
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "Wait seconds for the entire batch (default 30); omit unless the user specifies a duration. Use -1 only when an answer is required before proceeding."
+          }
+        },
+        "required": [
+          "questions"
+        ]
+      }
+    },
+    {
+      "name": "edit",
+      "description": "Edit an existing UTF-8 text file by replacing literal text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments."
+          },
+          "old_string": {
+            "type": "string",
+            "description": "Literal text to replace."
+          },
+          "new_string": {
+            "type": "string",
+            "description": "Literal replacement text. Use an empty string to delete the match."
+          },
+          "replace_all": {
+            "type": "boolean",
+            "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once."
+          },
+          "sandbox_permissions": {
+            "type": "string",
+            "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+            "enum": [
+              "workspace-write",
+              "danger-full-access"
+            ]
+          },
+          "justification": {
+            "type": "string",
+            "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request."
+          }
+        },
+        "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+        ]
+      }
+    },
+    {
+      "name": "project_asset_pull",
+      "description": "List or pull an approved immutable asset from the pinned project snapshot.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "relativePath": {
+            "type": "string",
+            "description": "Optional relative asset path to read; omitted lists pinned assets."
+          },
+          "offset": {
+            "type": "number",
+            "description": "Optional byte offset when pulling a file chunk."
+          },
+          "length": {
+            "type": "number",
+            "description": "Optional chunk byte length."
+          }
+        }
+      }
+    },
+    {
+      "name": "project_asset_push",
+      "description": "Atomically push a UTF-8 asset into the project vault via expectedBaseDigest CAS and server-derived disclosure verification.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "relativePath": {
+            "type": "string",
+            "description": "Safe vault relative path (e.g., reports/summary.md)."
+          },
+          "mediaType": {
+            "type": "string",
+            "description": "MIME media type (e.g., text/markdown)."
+          },
+          "content": {
+            "type": "string",
+            "description": "UTF-8 content to upload."
+          },
+          "expectedBaseDigest": {
+            "type": "string",
+            "description": "Expected prior SHA-256 hex digest, or omitted for a new file."
+          },
+          "operationId": {
+            "type": "string",
+            "description": "Optional idempotent operation identifier."
+          }
+        },
+        "required": [
+          "relativePath",
+          "mediaType",
+          "content"
+        ]
+      }
+    },
+    {
+      "name": "project_kb_read",
+      "description": "Read a source-verified passage or document from the confined project Knowledge Base.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Verified raw relative path inside the KB vault."
+          },
+          "passageId": {
+            "type": "string",
+            "description": "Verified passage ID returned by project_kb_retrieve."
+          },
+          "maxChars": {
+            "type": "number",
+            "description": "Optional max character excerpt limit."
+          }
+        }
+      }
+    },
+    {
+      "name": "project_kb_retrieve",
+      "description": "Search the confined project Knowledge Base using explicit raw or all layer intersected with pinned snapshot assets.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Search query text."
+          },
+          "layer": {
+            "type": "string",
+            "description": "Explicit search layer: raw or all (default raw)."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Optional maximum hit count."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "project_plan_mutate",
+      "description": "Apply an optimistic-concurrency mutation to the project Plan board using expectedRevision.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "expectedRevision": {
+            "type": "number",
+            "description": "Expected current Plan revision integer."
+          },
+          "operationId": {
+            "type": "string",
+            "description": "Idempotent operation identifier."
+          },
+          "operationsJson": {
+            "type": "string",
+            "description": "JSON array of Plan mutation operations."
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "operationId",
+          "operationsJson"
+        ]
+      }
+    },
+    {
+      "name": "project_plan_query",
+      "description": "Query the authoritative project Plan board items for the active project.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Optional status filter: todo, in_progress, blocked, review, or done."
+          },
+          "assigneeId": {
+            "type": "string",
+            "description": "Optional assignee identifier filter."
+          }
+        }
+      }
+    },
+    {
+      "name": "read",
+      "description": "Read a UTF-8 text file and return line-numbered content.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "Path to read, resolved by the filesystem backend."
+          },
+          "offset": {
+            "type": "number",
+            "description": "1-based first line to return. Defaults to 1."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Maximum number of lines to return. Defaults to 2000."
+          }
+        },
+        "required": [
+          "file_path"
+        ]
+      }
+    },
+    {
+      "name": "write",
+      "description": "Create or fully replace a UTF-8 text file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments."
+          },
+          "content": {
+            "type": "string",
+            "description": "Full UTF-8 text content to write."
+          },
+          "sandbox_permissions": {
+            "type": "string",
+            "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+            "enum": [
+              "workspace-write",
+              "danger-full-access"
+            ]
+          },
+          "justification": {
+            "type": "string",
+            "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request."
+          }
+        },
+        "required": [
+          "file_path",
+          "content"
+        ]
+      }
+    }
+  ],
+  "changes": []
+}

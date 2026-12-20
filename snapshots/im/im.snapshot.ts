@@ -15,8 +15,19 @@ import { fixtureContext, normalizeSessionSnapshots, normalizedSystemPrompts, nor
   sessionFixtureName, sessionHeaderVersion, tokenizeSessionFixtureCwd, scrubSessionSnapshot,
   redactSessionSnapshotIds, stabilizeFixtureMessageIds, stabilizeRefreshLog, refreshFixtureReplacements,
 } from '@deepseek-ai/dsh-session-snapshot'
-import { ipcServerMessageSchema, type IpcClientMessage, type IpcServerMessage } from '@deepseek-ai/dsh-experimental-im-feishu'
+import {
+  ipcServerMessageSchema,
+  PROJECT_ASSET_PULL_TOOL,
+  PROJECT_ASSET_PUSH_TOOL,
+  PROJECT_KB_READ_TOOL,
+  PROJECT_KB_RETRIEVE_TOOL,
+  PROJECT_PLAN_MUTATE_TOOL,
+  PROJECT_PLAN_QUERY_TOOL,
+  type IpcClientMessage,
+  type IpcServerMessage,
+} from '@deepseek-ai/dsh-experimental-im-feishu'
 import { replayPrivateClarification } from './private-clarification-replay.ts'
+import { replayProjectAssignment } from './project-assignment-replay.ts'
 
 type WithoutId<T> = T extends { id: string } ? Omit<T, 'id'> : never
 
@@ -313,4 +324,112 @@ it.skipIf(process.env.DSH_SNAPSHOT === 'record')('IM private clarification recor
   )))
   expect(normalizeSessionSnapshots(ordered, context, { nativeWriterOutput: true }))
     .toEqual(normalizeSessionSnapshots(fixtures, clarificationContext(fixtures), { nativeWriterOutput: true }))
+}, 120000)
+
+const projectAssignmentScenario = fileURLToPath(new URL('./project-assignment/', import.meta.url))
+
+/**
+ * Stabilize run-local volatile fields inside tool results (wall-clock ISO
+ * timestamps on metadata fields, random private-task IDs, and enrolled device
+ * UUIDs) without rewriting header `cwd` or domain/user text.
+ */
+function stabilizeProjectAssignmentLog(log: string): string {
+  return log
+    .replace(
+      /(\\"(?:updatedAt|createdAt|committedAt|uploadedAt)\\":\s*\\")\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z(\\")/g,
+      '$12026-01-01T00:00:00.000Z$2',
+    )
+    .replace(/(\\"privateTaskId\\":\s*\\")ptask_[0-9a-f]+(\\")/gi, '$1ptask_stable$2')
+    .replace(/(\\"uploadedByDeviceId\\":\s*\\")[0-9a-f-]{36}(\\")/gi, '$1device-stable$2')
+}
+
+it.skipIf(process.env.DSH_SNAPSHOT === 'record')('P1 cloud project assignment executes all 6 project tools through real dsh CLI and preserves pinned transcript after project mutations', async () => {
+  if (process.env.DSH_SNAPSHOT && !['replay', 'refresh'].includes(process.env.DSH_SNAPSHOT)) {
+    throw new Error('Unknown IM snapshot mode')
+  }
+  const manifest = parseSnapshotManifest(await readFile(join(projectAssignmentScenario, 'snapshot.yml'), 'utf8'))
+  expect(manifest.profile).toBe('headless')
+  expect(manifest.header?.class).toBe('im-project-assignment')
+  expect(manifest.header?.pin).toBe(true)
+
+  const selected = sessionFixtureNames(await readdir(projectAssignmentScenario))
+  expect(selected).toHaveLength(1)
+  const fixtureFile = join(projectAssignmentScenario, selected[0]!)
+
+  const replay = await replayProjectAssignment({ repo, fixtureFile })
+
+  // Immediate durable receipt & idempotent replay behavior.
+  expect(['pending_admission', 'admitted', 'running', 'completed']).toContain(replay.initialReceiptStatus)
+  expect(replay.duplicateReplayFlag).toBe(true)
+  expect(replay.duplicateAssignmentId).toBe('assign-p1-snapshot-1')
+  expect(replay.settledStatus).toBe('completed')
+  expect(replay.pinnedRevisionId).toBe(replay.publishedRevisionId)
+  expect(replay.sessionId.length).toBeGreaterThan(0)
+
+  // All 6 model-visible P1 project tools executed cleanly and mutated real Plan & Vault state.
+  const expectedProjectTools = [
+    PROJECT_PLAN_QUERY_TOOL,
+    PROJECT_KB_RETRIEVE_TOOL,
+    PROJECT_KB_READ_TOOL,
+    PROJECT_ASSET_PULL_TOOL,
+    PROJECT_PLAN_MUTATE_TOOL,
+    PROJECT_ASSET_PUSH_TOOL,
+  ]
+  expect(replay.executedTools).toEqual(expect.arrayContaining(expectedProjectTools))
+  expect(replay.planRevisionAfterRun).toBe(3)
+  expect(replay.planItemAdded).toBe(true)
+  expect(replay.pushedAssetPath).toBe('deliverables/grant-audit.md')
+  expect(replay.pushedAssetSha256).toBe(replay.expectedDeliverableSha256)
+  expect(replay.resultSummary).toContain('WETLANDS_DEADLINE_MAY15')
+  expect(replay.resultSummary).toContain('plan-snapshot-2')
+  expect(replay.resultSummary).toContain('deliverables/grant-audit.md')
+
+  // Private task isolation: peer member sees zero of owner's private assignments.
+  expect(replay.peerVisibleAssignmentCount).toBe(0)
+
+  // Post-run mutations advanced the project (plan rev 4, brief v2), yet the persisted
+  // Session log retains the original pinned v1 brief and rev 2->3 tool calls verbatim.
+  expect(replay.postMutationPlanRevision).toBe(4)
+  expect(replay.postMutationBriefVersion).toBe(2)
+  expect(replay.sessionLog).toContain('WETLANDS_DEADLINE_MAY15')
+  expect(replay.sessionLog).not.toContain('WETLANDS_DEADLINE_JUNE30')
+
+  // Every single one of the 6 recorded P1 tool results succeeded without error.
+  const toolResults = parseSessionLog(replay.sessionLog).flatMap(event => (
+    event.type === 'tool/result' ? [event.data.message] : []
+  ))
+  expect(toolResults).toHaveLength(6)
+  expect(toolResults.every(result => result.isError === false)).toBe(true)
+
+  const stabilized = stabilizeProjectAssignmentLog(replay.sessionLog)
+  const context = fixtureContext(stabilized)
+  const prompts = normalizedSystemPrompts(stabilized, context)
+  const schemas = normalizedToolSchemas(stabilized, context)
+  expect(prompts.length).toBeGreaterThan(0)
+  expect(schemas.length).toBeGreaterThan(0)
+  const promptSnapshot = formatSystemPromptSnapshot(prompts[0]!, prompts.slice(1))
+  const schemaSnapshot = formatToolSchemasSnapshot(schemas[0]!, schemas.slice(1))
+  for (const toolName of expectedProjectTools) {
+    expect(schemaSnapshot).toContain(`"name": "${toolName}"`)
+  }
+
+  if (process.env.DSH_SNAPSHOT === 'refresh') {
+    const prepared = scrubSessionSnapshot(
+      prepareSessionSnapshotFixtureForComparison(tokenizeSessionFixtureCwd(stabilized)),
+    )
+    const fresh = redactSessionSnapshotIds([prepared])[0]
+    if (!fresh) throw new Error('project-assignment fixture was not stabilized')
+    await writeFile(
+      join(projectAssignmentScenario, sessionFixtureName(0, sessionHeaderVersion(stabilized, 'IM writer'))),
+      fresh,
+    )
+    await writeFile(join(projectAssignmentScenario, 'system-prompt.expected.md'), promptSnapshot)
+    await writeFile(join(projectAssignmentScenario, 'tool-schemas.expected.json'), schemaSnapshot)
+  }
+
+  expect(promptSnapshot).toBe(await readFile(join(projectAssignmentScenario, 'system-prompt.expected.md'), 'utf8'))
+  expect(schemaSnapshot).toBe(await readFile(join(projectAssignmentScenario, 'tool-schemas.expected.json'), 'utf8'))
+  const fixture = await readFile(fixtureFile, 'utf8')
+  expect(normalizeSessionSnapshots([stabilized], context, { nativeWriterOutput: true }))
+    .toEqual(normalizeSessionSnapshots([fixture], fixtureContext(fixture), { nativeWriterOutput: true }))
 }, 120000)
