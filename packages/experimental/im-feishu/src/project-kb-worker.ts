@@ -20,12 +20,33 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants as fsConstants, existsSync } from 'node:fs'
-import { access, lstat, mkdir, readFile, realpath } from 'node:fs/promises'
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { access, lstat, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 
 /** Explicit bounded document extensions accepted by the headless Linux `octopus-kb` closure. */
 export const SUPPORTED_PROJECT_KB_EXTENSIONS = ['.md', '.txt', '.csv', '.pdf', '.xlsx'] as const
+
+/** Default KB library identifier used when a caller does not scope a project-specific library ID. */
+export const DEFAULT_PROJECT_KB_LIBRARY_ID = 'project-kb'
+
+/** Default maximum number of authorized hits returned by {@link ProjectKbWorker.retrieve}. */
+export const DEFAULT_PROJECT_KB_RETRIEVE_LIMIT = 12
+
+/** Hard ceiling on authorized hits returned by {@link ProjectKbWorker.retrieve}, matching the API limit. */
+export const MAX_PROJECT_KB_RETRIEVE_LIMIT = 50
+
+/** Maximum candidate page size accepted by `documents/search.py` (`search_passages`). */
+const SIDECAR_SEARCH_PAGE_LIMIT_CEILING = 100
+
+/** Maximum serialized response byte budget accepted by `documents/search.py` (`search_passages`). */
+const SIDECAR_SEARCH_MAX_BYTES_CEILING = 64_000
+
+/** Maximum excerpt character budget accepted by `documents/search.py` (`search_passages`). */
+const SIDECAR_SEARCH_MAX_CHARS_CEILING = 100_000
+
+/** Maximum paginated sidecar search rounds per retrieval call to bound worker CPU and latency. */
+const MAX_RETRIEVE_PAGES = 8
 
 /** Validated configuration for the confined headless `octopus-kb` worker. */
 export const projectKbWorkerConfigSchema = z.object({
@@ -103,6 +124,14 @@ export interface AuthorizedProjectKbReadResult {
   readonly text: string
   readonly verification: 'source-verified'
   readonly truncated: boolean
+}
+
+/** Structured result of deleting or superseding one raw KB source document. */
+export interface ProjectKbDeleteSourceResult {
+  readonly deleted: boolean
+  readonly rawRelPath: string
+  readonly impactedWikiPages: readonly string[]
+  readonly impactedNeighbors: readonly string[]
 }
 
 /** Non-network health & converter readiness report from `self-test` + `runtime-check`. */
@@ -259,6 +288,16 @@ export async function assertConfinedProjectPath(rootDir: string, relativeOrChild
 export function isSupportedProjectKbFile(filePath: string): boolean {
   const ext = extname(filePath).toLowerCase()
   return (SUPPORTED_PROJECT_KB_EXTENSIONS as readonly string[]).includes(ext)
+}
+
+/**
+ * Derive a deterministic `documents.sqlite` document ID uniquely scoped to one vault `raw/` relative path.
+ *
+ * @param rawRelPath - Vault-relative raw Markdown path (for example `raw/docs-note.md`).
+ * @returns Deterministic document identifier passed to `register-source-revision` and `delete-document`.
+ */
+export function deriveProjectKbDocumentId(rawRelPath: string): string {
+  return `kbdoc-${createHash('sha256').update(rawRelPath).digest('hex').slice(0, 24)}`
 }
 
 function normalizeSourceDigest(raw: unknown): string | null {
@@ -675,10 +714,11 @@ export class ProjectKbWorker {
   }
 
   /**
-   * Bootstrap a project's isolated KB vault and ingest + index one immutable vault source file.
+   * Bootstrap a project's isolated KB vault, ingest one immutable vault source file, register its
+   * document revision in `documents.sqlite`, and index the vault.
    *
-   * @param input - Project KB/tmp roots and confined source file path.
-   * @returns Normalized KB raw relative path and verified SHA-256 digest.
+   * @param input - Project KB/tmp roots, confined source file path, and optional library/document IDs.
+   * @returns Normalized KB raw relative path, verified SHA-256 digest, and registered document ID.
    */
   async ingestAndIndexFile(input: {
     readonly projectRoot: string
@@ -686,7 +726,9 @@ export class ProjectKbWorker {
     readonly projectTmpDir: string
     readonly sourceFilePath: string
     readonly originalRelativePath: string
-  }): Promise<{ readonly rawRelPath: string; readonly sourceDigest: string }> {
+    readonly libraryId?: string | undefined
+    readonly documentId?: string | undefined
+  }): Promise<{ readonly rawRelPath: string; readonly sourceDigest: string; readonly documentId: string }> {
     if (!isSupportedProjectKbFile(input.originalRelativePath)) {
       throw new ProjectKbWorkerError(
         'KB_UNSUPPORTED_EXTENSION',
@@ -708,10 +750,28 @@ export class ProjectKbWorker {
     if (!rawRelPath.startsWith('raw/')) {
       throw new ProjectKbWorkerError('KB_WORKER_FAILED', `Unexpected rawRelPath '${rawRelPath}' from ingest-file`)
     }
-    await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, { command: 'index-vault' })
-    const bytes = await readFile(await assertConfinedProjectPath(input.projectKbRoot, rawRelPath))
+    const confinedRawPath = await assertConfinedProjectPath(input.projectKbRoot, rawRelPath)
+    const bytes = await readFile(confinedRawPath)
     const sourceDigest = createHash('sha256').update(bytes).digest('hex')
-    return { rawRelPath, sourceDigest }
+    const libraryId = input.libraryId ?? DEFAULT_PROJECT_KB_LIBRARY_ID
+    const documentId = input.documentId ?? deriveProjectKbDocumentId(rawRelPath)
+    try {
+      await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
+        command: 'register-source-revision',
+        libraryId,
+        documentId,
+        filename: input.originalRelativePath,
+        sha256: sourceDigest,
+        byteLength: bytes.byteLength,
+        objectPath: rawRelPath,
+        mimeType: 'text/markdown',
+      })
+      await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, { command: 'index-vault' })
+    } catch (error) {
+      await unlink(confinedRawPath).catch(() => undefined)
+      throw error
+    }
+    return { rawRelPath, sourceDigest, documentId }
   }
 
   /**
@@ -725,30 +785,112 @@ export class ProjectKbWorker {
   }
 
   /**
-   * Mark a deleted/removed source document in the KB vault and re-index.
+   * Delete a removed or superseded raw KB document through the transactional `delete-document`
+   * worker command, removing its on-disk raw Markdown file, marking dependent wiki pages
+   * `source-removed`, purging stale proposals and FTS5 entries, and re-indexing the vault.
+   * Surfaces worker errors instead of swallowing them, and preserves any raw path still owned
+   * by another active source.
    *
-   * @param input - Project KB/tmp roots and relative path inside `raw/`.
+   * @param input - Project KB/tmp roots, `raw/` relative path, optional library/document IDs, and active paths to preserve.
+   * @returns Deletion outcome and lists of impacted wiki pages and neighbor pages.
    */
   async deleteSource(input: {
     readonly projectKbRoot: string
     readonly projectTmpDir: string
     readonly rawRelPath: string
-  }): Promise<void> {
-    if (!existsSync(join(input.projectKbRoot, input.rawRelPath))) return
-    await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
+    readonly libraryId?: string | undefined
+    readonly documentId?: string | undefined
+    readonly preserveRawRelPaths?: ReadonlySet<string> | undefined
+  }): Promise<ProjectKbDeleteSourceResult> {
+    if (!input.rawRelPath.startsWith('raw/')) {
+      throw new ProjectKbWorkerError(
+        'KB_UNSAFE_PATH',
+        `KB deleteSource path must stay inside raw/; got '${input.rawRelPath}'`,
+      )
+    }
+    const confinedRawPath = await assertConfinedProjectPath(input.projectKbRoot, input.rawRelPath)
+    if (input.preserveRawRelPaths?.has(input.rawRelPath)) {
+      return {
+        deleted: false,
+        rawRelPath: input.rawRelPath,
+        impactedWikiPages: [],
+        impactedNeighbors: [],
+      }
+    }
+    const fileExists = existsSync(confinedRawPath)
+    const dbExists = existsSync(join(input.projectKbRoot, '.octopus-kb', 'documents.sqlite'))
+    if (!fileExists && !dbExists) {
+      return {
+        deleted: false,
+        rawRelPath: input.rawRelPath,
+        impactedWikiPages: [],
+        impactedNeighbors: [],
+      }
+    }
+
+    const libraryId = input.libraryId ?? DEFAULT_PROJECT_KB_LIBRARY_ID
+    const documentId = input.documentId ?? deriveProjectKbDocumentId(input.rawRelPath)
+    const existingDocResp = await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
+      command: 'get-document',
+      documentId,
+    })
+    const existingDoc = existingDocResp['document']
+    const hasRegisteredDoc = typeof existingDoc === 'object' && existingDoc !== null && !Array.isArray(existingDoc)
+    if (!hasRegisteredDoc) {
+      // Backfill registration for pre-existing vaults whose raw pages were written before document tracking,
+      // so `delete-document` still runs atomic raw unlink, wiki invalidation, proposal cleanup, and reindex.
+      let sha256 = '0'.repeat(64)
+      let byteLength = 0
+      if (fileExists) {
+        const rawBytes = await readFile(confinedRawPath)
+        sha256 = createHash('sha256').update(rawBytes).digest('hex')
+        byteLength = rawBytes.byteLength
+      }
+      await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
+        command: 'register-source-revision',
+        libraryId,
+        documentId,
+        filename: basename(input.rawRelPath),
+        sha256,
+        byteLength,
+        objectPath: input.rawRelPath,
+        mimeType: 'text/markdown',
+      })
+    }
+
+    const deletedResp = await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
       command: 'delete-document',
-      path: input.rawRelPath,
-    }).catch(() => undefined)
-    await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, { command: 'index-vault' }).catch(() => undefined)
+      libraryId,
+      documentId,
+    })
+    if (existsSync(confinedRawPath)) {
+      throw new ProjectKbWorkerError(
+        'KB_WORKER_FAILED',
+        `Confined KB worker delete-document completed for '${input.rawRelPath}' but the raw file remains on disk`,
+      )
+    }
+    const impactedWikiPages = Array.isArray(deletedResp['impactedWikiPages'])
+      ? deletedResp['impactedWikiPages'].filter((item): item is string => typeof item === 'string')
+      : []
+    const impactedNeighbors = Array.isArray(deletedResp['impactedNeighbors'])
+      ? deletedResp['impactedNeighbors'].filter((item): item is string => typeof item === 'string')
+      : []
+    return {
+      deleted: true,
+      rawRelPath: input.rawRelPath,
+      impactedWikiPages,
+      impactedNeighbors,
+    }
   }
 
   /**
    * Execute an explicitly scoped KB search (`layer: 'raw' | 'all'`, NEVER `auto`), strictly
    * denying unverified wiki prose, `source-removed` derivatives, and any source outside the
-   * caller's authorized/pinned digest set.
+   * caller's authorized/pinned digest set. Paginates within documented search ceilings so
+   * post-filtered exclusions do not starve eligible results below the requested limit.
    *
    * @param input - Query, explicit layer, allowed active source digests, and optional pinned employee digests.
-   * @returns Strictly filtered authorized hits plus denial counts for auditability.
+   * @returns Strictly filtered authorized hits up to the requested limit plus denial counts for auditability.
    */
   async retrieve(input: {
     readonly projectKbRoot: string
@@ -768,13 +910,9 @@ export class ProjectKbWorker {
      */
     readonly pinnedAssetDigests?: ReadonlySet<string> | undefined
   }): Promise<AuthorizedProjectKbRetrieveResult> {
-    const rawResp = await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
-      command: 'passage-search',
-      query: input.query,
-      layer: input.layer,
-      ...(input.limit !== undefined ? { limit: input.limit } : {}),
-    })
-    const rawItems = Array.isArray(rawResp['items']) ? rawResp['items'] : []
+    const requestedLimit = input.limit === undefined
+      ? DEFAULT_PROJECT_KB_RETRIEVE_LIMIT
+      : Math.min(Math.max(Math.floor(input.limit), 1), MAX_PROJECT_KB_RETRIEVE_LIMIT)
     const authorizedDigests = new Set<string>(input.activeSourceDigestsByRawPath.values())
     const authorizedRawPaths = new Set<string>()
     const unpinnedRawPaths = new Set<string>()
@@ -785,83 +923,123 @@ export class ProjectKbWorker {
         unpinnedRawPaths.add(rawPath)
       }
     }
+    const hasPotentialExclusions = input.layer === 'all'
+      || input.removedSourcePaths.size > 0
+      || unpinnedRawPaths.size > 0
     const fileDigestCache = new Map<string, string | null>()
+    const seenPassageIds = new Set<string>()
 
     const hits: AuthorizedProjectKbHit[] = []
     let deniedUnverifiedCount = 0
     let deniedRemovedOrUnauthorizedCount = 0
+    let cursor: string | null = null
 
-    for (const item of rawItems) {
-      if (typeof item !== 'object' || item === null) continue
-      const row = item as Record<string, unknown>
-      const itemPath = typeof row['path'] === 'string' ? row['path'] : ''
-      const itemText = typeof row['text'] === 'string' ? row['text'] : ''
-      const verification = typeof row['verification'] === 'string' ? row['verification'] : ''
-      const passageId = typeof row['passageId'] === 'string' ? row['passageId'] : ''
-      const itemDigest = normalizeSourceDigest(row['sourceRevision'])
-
-      // Deny ANY unverified wiki prose (`unverified-wiki-summary` or anything other than `source-verified`).
-      if (verification !== 'source-verified') {
-        deniedUnverifiedCount += 1
-        continue
-      }
-
-      // Deny removed sources and any wiki derivative, citation, navigation, or neighbor link
-      // referencing removed, unauthorized, or unpinned sources (never relying on `source-removed` alone).
-      if (
-        input.removedSourcePaths.has(itemPath)
-        || containsUnauthorizedWikiReference(itemText, input.removedSourcePaths, unpinnedRawPaths)
-        || hasUnauthorizedStructuredSourceRefs(row, authorizedRawPaths, input.removedSourcePaths)
-      ) {
-        deniedRemovedOrUnauthorizedCount += 1
-        continue
-      }
-
-      let resolvedDigest: string | null = null
-      if (itemPath.startsWith('raw/')) {
-        const canonicalDigest = input.activeSourceDigestsByRawPath.get(itemPath)
-        if (canonicalDigest === undefined) {
-          deniedRemovedOrUnauthorizedCount += 1
-          continue
-        }
-        const digestOk = await verifyKbRawDigest({
-          projectKbRoot: input.projectKbRoot,
-          itemPath,
-          itemDigest,
-          canonicalDigest,
-          expectedKbRawDigest: input.expectedKbRawDigestsByRawPath?.get(itemPath),
-          fileDigestCache,
-        })
-        if (!digestOk) {
-          deniedRemovedOrUnauthorizedCount += 1
-          continue
-        }
-        resolvedDigest = canonicalDigest
-      } else {
-        const candidate = itemDigest ?? input.activeSourceDigestsByRawPath.get(itemPath) ?? null
-        if (candidate === null || !authorizedDigests.has(candidate)) {
-          deniedRemovedOrUnauthorizedCount += 1
-          continue
-        }
-        resolvedDigest = candidate
-      }
-
-      // Intersect strictly with pinnedAssetDigests during published employee execution!
-      if (input.pinnedAssetDigests !== undefined && !input.pinnedAssetDigests.has(resolvedDigest)) {
-        deniedRemovedOrUnauthorizedCount += 1
-        continue
-      }
-
-      const isWiki = itemPath.startsWith('wiki/')
-      hits.push({
-        passageId,
-        path: itemPath,
-        text: itemText,
-        verification: 'source-verified',
-        sourceDigest: resolvedDigest,
-        score: typeof row['score'] === 'number' ? row['score'] : null,
-        layer: isWiki ? 'wiki' : 'raw',
+    for (let page = 0; page < MAX_RETRIEVE_PAGES && hits.length < requestedLimit; page += 1) {
+      const remaining = requestedLimit - hits.length
+      const pageLimit = Math.min(
+        SIDECAR_SEARCH_PAGE_LIMIT_CEILING,
+        hasPotentialExclusions ? Math.max(remaining * 4, 24) : Math.max(remaining, 1),
+      )
+      const pageMaxChars = Math.min(
+        SIDECAR_SEARCH_MAX_CHARS_CEILING,
+        Math.max(24_000, pageLimit * 2_000),
+      )
+      const rawResp = await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
+        command: 'passage-search',
+        query: input.query,
+        layer: input.layer,
+        limit: pageLimit,
+        maxChars: pageMaxChars,
+        maxBytes: SIDECAR_SEARCH_MAX_BYTES_CEILING,
+        ...(cursor !== null ? { cursor } : {}),
       })
+      const rawItems = Array.isArray(rawResp['items']) ? rawResp['items'] : []
+      if (rawItems.length === 0) break
+
+      for (const item of rawItems) {
+        if (hits.length >= requestedLimit) break
+        if (typeof item !== 'object' || item === null) continue
+        const row = item as Record<string, unknown>
+        const itemPath = typeof row['path'] === 'string' ? row['path'] : ''
+        const itemText = typeof row['text'] === 'string' ? row['text'] : ''
+        const verification = typeof row['verification'] === 'string' ? row['verification'] : ''
+        const passageId = typeof row['passageId'] === 'string' ? row['passageId'] : ''
+        const itemDigest = normalizeSourceDigest(row['sourceRevision'])
+
+        if (passageId.length > 0) {
+          if (seenPassageIds.has(passageId)) continue
+          seenPassageIds.add(passageId)
+        }
+
+        // Deny ANY unverified wiki prose (`unverified-wiki-summary` or anything other than `source-verified`).
+        if (verification !== 'source-verified') {
+          deniedUnverifiedCount += 1
+          continue
+        }
+
+        // Deny removed sources and any wiki derivative, citation, navigation, or neighbor link
+        // referencing removed, unauthorized, or unpinned sources (never relying on `source-removed` alone).
+        if (
+          input.removedSourcePaths.has(itemPath)
+          || containsUnauthorizedWikiReference(itemText, input.removedSourcePaths, unpinnedRawPaths)
+          || hasUnauthorizedStructuredSourceRefs(row, authorizedRawPaths, input.removedSourcePaths)
+        ) {
+          deniedRemovedOrUnauthorizedCount += 1
+          continue
+        }
+
+        let resolvedDigest: string | null = null
+        if (itemPath.startsWith('raw/')) {
+          const canonicalDigest = input.activeSourceDigestsByRawPath.get(itemPath)
+          if (canonicalDigest === undefined) {
+            deniedRemovedOrUnauthorizedCount += 1
+            continue
+          }
+          const digestOk = await verifyKbRawDigest({
+            projectKbRoot: input.projectKbRoot,
+            itemPath,
+            itemDigest,
+            canonicalDigest,
+            expectedKbRawDigest: input.expectedKbRawDigestsByRawPath?.get(itemPath),
+            fileDigestCache,
+          })
+          if (!digestOk) {
+            deniedRemovedOrUnauthorizedCount += 1
+            continue
+          }
+          resolvedDigest = canonicalDigest
+        } else {
+          const candidate = itemDigest ?? input.activeSourceDigestsByRawPath.get(itemPath) ?? null
+          if (candidate === null || !authorizedDigests.has(candidate)) {
+            deniedRemovedOrUnauthorizedCount += 1
+            continue
+          }
+          resolvedDigest = candidate
+        }
+
+        // Intersect strictly with pinnedAssetDigests during published employee execution!
+        if (input.pinnedAssetDigests !== undefined && !input.pinnedAssetDigests.has(resolvedDigest)) {
+          deniedRemovedOrUnauthorizedCount += 1
+          continue
+        }
+
+        const isWiki = itemPath.startsWith('wiki/')
+        hits.push({
+          passageId,
+          path: itemPath,
+          text: itemText,
+          verification: 'source-verified',
+          sourceDigest: resolvedDigest,
+          score: typeof row['score'] === 'number' ? row['score'] : null,
+          layer: isWiki ? 'wiki' : 'raw',
+        })
+      }
+
+      const nextCursor = typeof rawResp['cursor'] === 'string' && rawResp['cursor'].length > 0
+        ? rawResp['cursor']
+        : null
+      if (nextCursor === null || nextCursor === cursor) break
+      cursor = nextCursor
     }
 
     return {

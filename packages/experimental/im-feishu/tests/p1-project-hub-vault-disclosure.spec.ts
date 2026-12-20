@@ -45,6 +45,8 @@ import {
   PROJECT_PLAN_MUTATE_TOOL,
   PROJECT_PLAN_QUERY_TOOL,
   PRIVATE_PILOT_TOOLS,
+  ProjectKbWorker,
+  ProjectKbWorkerError,
   RemoteResidentAdminClient,
   ResidentAdminTlsServer,
   V6_CLOUD_RELEASE_MANIFEST_VERSIONS,
@@ -55,6 +57,7 @@ import {
   cloudProjectWorkspaceDomainSpec,
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
+  deriveProjectKbDocumentId,
   evaluateDisclosurePolicy,
   generateDeviceKeyPair,
   initAdminRegister,
@@ -915,6 +918,7 @@ elif cmd == "runtime-check":
 elif cmd == "bootstrap":
     (vault / "raw").mkdir(parents=True, exist_ok=True)
     (vault / "wiki").mkdir(parents=True, exist_ok=True)
+    (vault / ".octopus-kb").mkdir(parents=True, exist_ok=True)
     print(json.dumps({"ok": True}))
 elif cmd == "ingest-file":
     src = Path(req["path"])
@@ -922,13 +926,37 @@ elif cmd == "ingest-file":
     dst = vault / "raw" / src.name
     dst.write_bytes(src.read_bytes())
     print(json.dumps({"ok": True, "rawRelPath": "raw/" + src.name}))
+elif cmd == "register-source-revision":
+    meta_path = vault / ".octopus-kb" / "docs.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    docs = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    docs[req["documentId"]] = {"id": req["documentId"], "libraryId": req["libraryId"], "objectPath": req["objectPath"]}
+    meta_path.write_text(json.dumps(docs), encoding="utf-8")
+    print(json.dumps({"ok": True, "document": docs[req["documentId"]]}))
+elif cmd == "get-document":
+    meta_path = vault / ".octopus-kb" / "docs.json"
+    docs = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    print(json.dumps({"ok": True, "document": docs.get(req["documentId"])}))
 elif cmd == "index-vault":
     print(json.dumps({"ok": True, "indexed_files": len(list((vault / "raw").glob("*")))}))
 elif cmd == "delete-document":
-    p = vault / req["path"]
-    if p.is_file():
-        p.unlink()
-    print(json.dumps({"ok": True}))
+    lib_id = req["libraryId"]
+    doc_id = req["documentId"]
+    meta_path = vault / ".octopus-kb" / "docs.json"
+    docs = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    doc = docs.get(doc_id)
+    if not doc or doc.get("libraryId") != lib_id:
+        print(json.dumps({"ok": False, "error": f"Document not found in library: {doc_id}"}))
+    else:
+        obj = doc["objectPath"]
+        other_objs = {d["objectPath"] for k, d in docs.items() if k != doc_id}
+        if obj not in other_objs:
+            p = vault / obj
+            if p.is_file():
+                p.unlink()
+        del docs[doc_id]
+        meta_path.write_text(json.dumps(docs), encoding="utf-8")
+        print(json.dumps({"ok": True, "documentId": doc_id, "status": "deleted", "impactedWikiPages": [], "impactedNeighbors": []}))
 elif cmd == "passage-search":
     q = req.get("query", "")
     layer = req.get("layer", "auto")
@@ -1183,7 +1211,7 @@ else:
       projectCode: 'proj-alpha',
       path: comm1.asset.kbRawRelPath!,
     })).rejects.toMatchObject({ statusCode: 403, code: 'KB_SOURCE_REMOVED_DENIED' })
-  })
+  }, 30_000)
 
   it('blocks personal-connector snippets locally before Linux transmission and binds handoff source-removal to exact path identity even with duplicate bytes', async () => {
     const fx = await createHubHarness()
@@ -1677,4 +1705,373 @@ else:
       },
     })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
   })
+
+  it('effectively deletes and supersedes raw KB documents via real sidecar.py, marks citing wiki stale, preserves equal-content active sources, surfaces worker errors, and fills bounded limits without starvation', async () => {
+    const whichPython = await execFile('which', ['python3']).then(r => r.stdout.trim()).catch(() => '')
+    const pythonCandidates = [
+      process.env['ASK_KNOWLEDGE_PYTHON'] ?? '',
+      join(REPO_ROOT, 'dist/.cache/kb-sidecar-build/venv/bin/python'),
+      whichPython,
+      '/opt/homebrew/bin/python3',
+      '/usr/local/bin/python3',
+      '/usr/bin/python3',
+    ].filter((candidate, idx, arr) => candidate.length > 0 && arr.indexOf(candidate) === idx)
+    let pythonBin: string | undefined
+    for (const candidate of pythonCandidates) {
+      if (!existsSync(candidate)) continue
+      try {
+        const { stdout } = await execFile(candidate, [
+          '-B',
+          '-s',
+          '-c',
+          'import sys, jsonschema; print(sys.version_info >= (3, 10))',
+        ])
+        if (stdout.trim() === 'True') {
+          pythonBin = candidate
+          break
+        }
+      } catch {
+        // Try next candidate.
+      }
+    }
+    if (!pythonBin) {
+      throw new Error('Expected python3 >= 3.10 with jsonschema on test host for real sidecar.py verification')
+    }
+    const realSidecarPath = join(REPO_ROOT, 'packages/experimental/desktop-ask-knowledge/python/sidecar.py')
+    const fx = await createHubHarness({
+      kbWorker: {
+        explicitPythonBin: pythonBin,
+        explicitSidecarPath: realSidecarPath,
+        requireConfinement: false,
+      },
+    })
+    const alice = await fx.enrollFirstAdmin()
+    const adminSession = alice.adminSession.sessionToken
+    const bob = await fx.enrollMember(adminSession, 'bob', 'Bob KB Owner', ['proj-alpha'])
+
+    const uploadAsset = async (
+      relativePath: string,
+      content: string,
+      expectedBaseDigest: string | null,
+      operationId: string,
+    ) => {
+      const buf = Buffer.from(content, 'utf8')
+      const sha = sha256Hex(buf)
+      const begun = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        relativePath,
+        mediaType: 'text/markdown',
+        expectedByteLength: buf.length,
+        expectedSha256: sha,
+        expectedBaseDigest,
+      })
+      await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        uploadId: begun.uploadId,
+        offset: 0,
+        dataBase64: buf.toString('base64'),
+      })
+      return fx.client.commitProjectAssetUpload(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        uploadId: begun.uploadId,
+        expectedBaseDigest,
+        operationId,
+      })
+    }
+
+    // 1. Deletion with FTS5 starvation repro + dependent wiki + stale proposal + equal-content preservation:
+    const alphaDirs = await fx.projectWorkspace.ensureProjectDirectories('proj-alpha')
+    const removedRawPaths: string[] = []
+    for (let i = 1; i <= 3; i += 1) {
+      const committed = await uploadAsset(
+        `docs/removed-${i}.md`,
+        `# Removed Doc ${i}\noctopusquorumtoken octopusquorumtoken octopusquorumtoken secret-${i}\n`,
+        null,
+        `op-f6-rem-${i}`,
+      )
+      expect(committed.kbIndexed).toBe(true)
+      expect(committed.asset.kbRawRelPath).toBeTruthy()
+      removedRawPaths.push(committed.asset.kbRawRelPath!)
+    }
+
+    // Plant a citing wiki page AND a stale proposal tied to docs/removed-1.md, plus an unrelated wiki page.
+    await mkdir(join(alphaDirs.kbRoot, 'wiki'), { recursive: true })
+    await mkdir(join(alphaDirs.kbRoot, '.octopus-kb', 'proposals'), { recursive: true })
+    const citingWikiPath = join(alphaDirs.kbRoot, 'wiki', 'citing-removed.md')
+    await writeFile(
+      citingWikiPath,
+      `---\ntitle: Citing Removed\ncoverage_status: wiki-ready\ncitations:\n  - ${removedRawPaths[0]}\n---\nSummary derived from ${removedRawPaths[0]} about octopusquorumtoken.\n`,
+      'utf8',
+    )
+    const staleProposalPath = join(alphaDirs.kbRoot, '.octopus-kb', 'proposals', 'prop-removed-1.json')
+    await writeFile(
+      staleProposalPath,
+      JSON.stringify({
+        id: 'prop-removed-1',
+        source: { path: removedRawPaths[0] },
+        operations: [{ op: 'update_page', path: 'wiki/citing-removed.md' }],
+      }),
+      'utf8',
+    )
+
+    for (let i = 1; i <= 3; i += 1) {
+      await fx.client.removeProjectAsset(bob.deviceToken, {
+        projectCode: 'proj-alpha',
+        relativePath: `docs/removed-${i}.md`,
+        reason: 'Purge sensitive doc',
+      })
+    }
+
+    // Upload TWO active files with IDENTICAL content, then delete copy-a and confirm copy-b remains usable!
+    const equalContent = '# Identical Policy\nSingle mention of octopusquorumtoken equalbodyalpha.\n'
+    const equalA = await uploadAsset('docs/equal-a.md', equalContent, null, 'op-f6-eq-a')
+    const equalB = await uploadAsset('docs/equal-b.md', equalContent, null, 'op-f6-eq-b')
+    expect(equalA.asset.currentDigest).toBe(equalB.asset.currentDigest)
+    expect(equalA.asset.kbRawRelPath).not.toBe(equalB.asset.kbRawRelPath)
+
+    const wikiCitingB = join(alphaDirs.kbRoot, 'wiki', 'citing-equal-b.md')
+    await writeFile(
+      wikiCitingB,
+      `---\ntitle: Citing Equal B\ncoverage_status: wiki-ready\ncitations:\n  - ${equalB.asset.kbRawRelPath}\n---\nSummary citing ${equalB.asset.kbRawRelPath}.\n`,
+      'utf8',
+    )
+
+    await fx.client.removeProjectAsset(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'docs/equal-a.md',
+      reason: 'Remove duplicate copy A',
+    })
+
+    // Physical raw directory MUST contain ONLY equal-b (all 3 removed docs + equal-a unlinked!).
+    const rawFilesAfterDelete = (await readdir(join(alphaDirs.kbRoot, 'raw'))).sort()
+    expect(rawFilesAfterDelete).toHaveLength(1)
+    expect(`raw/${rawFilesAfterDelete[0]}`).toBe(equalB.asset.kbRawRelPath)
+
+    // Dependent wiki page citing removed-1 MUST be marked source-removed + stale_sources, and stale proposal removed;
+    // wiki page citing equal-b MUST stay untouched!
+    const markedWiki = await readFile(citingWikiPath, 'utf8')
+    expect(markedWiki).toContain('coverage_status: source-removed')
+    expect(markedWiki).toContain(removedRawPaths[0]!)
+    expect(existsSync(staleProposalPath)).toBe(false)
+    const untouchedWikiB = await readFile(wikiCitingB, 'utf8')
+    expect(untouchedWikiB).toContain('coverage_status: wiki-ready')
+    expect(untouchedWikiB).not.toContain('source-removed')
+
+    // Bounded limit:2 search returns equal-b passages cleanly with zero starvation!
+    const searchAfterDelete = await fx.client.retrieveProjectKb(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      query: 'octopusquorumtoken',
+      layer: 'raw',
+      limit: 2,
+    })
+    expect(searchAfterDelete.hits.length).toBeGreaterThanOrEqual(1)
+    expect(searchAfterDelete.hits.length).toBeLessThanOrEqual(2)
+    expect(searchAfterDelete.hits.every(h => h.path === equalB.asset.kbRawRelPath)).toBe(true)
+    expect(searchAfterDelete.hits.some(h => h.text.includes('equalbodyalpha'))).toBe(true)
+    expect(searchAfterDelete.deniedRemovedOrUnauthorizedCount).toBe(0)
+
+    const readEqualB = await fx.client.readProjectKb(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      path: equalB.asset.kbRawRelPath!,
+    })
+    expect(readEqualB.text).toContain('equalbodyalpha')
+
+    // 2. Effective supersession: upload v1, cite it in wiki, upload equal-content sibling, then supersede v1 with v2!
+    const v1Text = '# Versioned Spec\nsupersededtokenv1 unique v1 text.\n'
+    const specV1 = await uploadAsset('docs/spec.md', v1Text, null, 'op-f6-spec-v1')
+    const equalToV1 = await uploadAsset('docs/spec-archive.md', v1Text, null, 'op-f6-spec-archive')
+    expect(specV1.asset.kbRawRelPath).not.toBe(equalToV1.asset.kbRawRelPath)
+
+    const wikiCitingV1 = join(alphaDirs.kbRoot, 'wiki', 'citing-spec-v1.md')
+    await writeFile(
+      wikiCitingV1,
+      `---\ntitle: Spec V1 Summary\ncoverage_status: wiki-ready\ncitations:\n  - ${specV1.asset.kbRawRelPath}\n---\nDerived from ${specV1.asset.kbRawRelPath}.\n`,
+      'utf8',
+    )
+
+    const v2Text = '# Versioned Spec\nsupersededtokenv2 fresh replacement text.\n'
+    const specV2 = await uploadAsset('docs/spec.md', v2Text, specV1.asset.currentDigest, 'op-f6-spec-v2')
+    expect(specV2.kbIndexed).toBe(true)
+    expect(specV2.asset.kbRawRelPath).toBeTruthy()
+    expect(specV2.asset.kbRawRelPath).not.toBe(specV1.asset.kbRawRelPath)
+
+    // Superseded v1 raw file MUST be unlinked from disk; v2 + spec-archive + equal-b remain!
+    const rawFilesAfterSupersede = (await readdir(join(alphaDirs.kbRoot, 'raw'))).sort()
+    expect(rawFilesAfterSupersede.map(f => `raw/${f}`)).not.toContain(specV1.asset.kbRawRelPath)
+    expect(rawFilesAfterSupersede.map(f => `raw/${f}`)).toContain(specV2.asset.kbRawRelPath)
+    expect(rawFilesAfterSupersede.map(f => `raw/${f}`)).toContain(equalToV1.asset.kbRawRelPath)
+
+    // Wiki citing superseded v1 MUST be marked source-removed!
+    const markedSpecWiki = await readFile(wikiCitingV1, 'utf8')
+    expect(markedSpecWiki).toContain('coverage_status: source-removed')
+    expect(markedSpecWiki).toContain(specV1.asset.kbRawRelPath!)
+
+    // Searching v1 token returns ONLY spec-archive (equal-content active sibling); searching v2 token returns spec v2!
+    const searchV1Token = await fx.client.retrieveProjectKb(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      query: 'supersededtokenv1',
+      layer: 'raw',
+      limit: 5,
+    })
+    expect(searchV1Token.hits.length).toBeGreaterThanOrEqual(1)
+    expect(new Set(searchV1Token.hits.map(h => h.path))).toEqual(new Set([equalToV1.asset.kbRawRelPath]))
+
+    const searchV2Token = await fx.client.retrieveProjectKb(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      query: 'supersededtokenv2',
+      layer: 'raw',
+      limit: 5,
+    })
+    expect(searchV2Token.hits.length).toBeGreaterThanOrEqual(1)
+    expect(new Set(searchV2Token.hits.map(h => h.path))).toEqual(new Set([specV2.asset.kbRawRelPath]))
+
+    // 3. Bounded-limit pagination over many excluded active/unpinned docs and unverified wiki pages:
+    // Seed 15 higher-ranked unpinned docs (30 passages > first page limit of 24) + 3 pinned docs
+    // matching "paginationquorumkey", then verify a pinned employee query with `limit: 2` paginates
+    // via cursor and still returns 2 eligible pinned hits!
+    const bobAuth = fx.store.authenticateDeviceToken(bob.deviceToken)
+    const seedAssetDirect = async (relativePath: string, content: string, operationId: string) => {
+      const buf = Buffer.from(content, 'utf8')
+      const sha = sha256Hex(buf)
+      const begun = await fx.projectWorkspace.beginAssetUpload(bobAuth, {
+        projectCode: 'proj-alpha',
+        relativePath,
+        mediaType: 'text/markdown',
+        expectedByteLength: buf.length,
+        expectedSha256: sha,
+        expectedBaseDigest: null,
+      })
+      await fx.projectWorkspace.uploadAssetChunk(bobAuth, {
+        projectCode: 'proj-alpha',
+        uploadId: begun.uploadId,
+        offset: 0,
+        dataBase64: buf.toString('base64'),
+      })
+      return fx.projectWorkspace.commitAssetUpload(bobAuth, {
+        projectCode: 'proj-alpha',
+        uploadId: begun.uploadId,
+        expectedBaseDigest: null,
+        operationId,
+      })
+    }
+
+    const pinnedDigests = new Set<string>()
+    const pinnedPaths: string[] = []
+    for (let i = 1; i <= 3; i += 1) {
+      const pinned = await seedAssetDirect(
+        `docs/pinned-target-${i}.md`,
+        `# Pinned Target ${i}\nOne mention of paginationquorumkey target-pin-${i}.\n`,
+        `op-f6-pin-${i}`,
+      )
+      pinnedDigests.add(pinned.asset.currentDigest)
+      pinnedPaths.push(pinned.asset.kbRawRelPath!)
+    }
+    for (let i = 1; i <= 15; i += 1) {
+      await seedAssetDirect(
+        `docs/unpinned-noise-${String(i).padStart(2, '0')}.md`,
+        `# Unpinned Noise ${i}\n${'paginationquorumkey '.repeat(6)}noise-doc-${i}\n`,
+        `op-f6-unpin-${i}`,
+      )
+    }
+
+    const activeByRaw = new Map<string, string>()
+    const expectedKbDigests = new Map<string, string>()
+    for (const asset of fx.projectWorkspace.listAssets(bobAuth, { projectCode: 'proj-alpha' })) {
+      if (asset.status === 'active' && asset.kbRawRelPath !== null) {
+        activeByRaw.set(asset.kbRawRelPath, asset.currentDigest)
+        if (asset.kbRawDigest) expectedKbDigests.set(asset.kbRawRelPath, asset.kbRawDigest)
+      }
+    }
+
+    const pinnedLimit2 = await fx.projectWorkspace.kbWorker.retrieve({
+      projectKbRoot: alphaDirs.kbRoot,
+      projectTmpDir: alphaDirs.tmpDir,
+      query: 'paginationquorumkey',
+      layer: 'raw',
+      limit: 2,
+      activeSourceDigestsByRawPath: activeByRaw,
+      expectedKbRawDigestsByRawPath: expectedKbDigests,
+      removedSourcePaths: new Set(),
+      pinnedAssetDigests: pinnedDigests,
+    })
+    expect(pinnedLimit2.hits).toHaveLength(2)
+    expect(pinnedLimit2.hits.every(h => pinnedPaths.includes(h.path))).toBe(true)
+    expect(pinnedLimit2.deniedRemovedOrUnauthorizedCount).toBeGreaterThanOrEqual(24)
+
+    // Verify layer='all' with high-ranking unverified wiki pages does not starve limit:2 raw hits!
+    for (let i = 1; i <= 4; i += 1) {
+      await writeFile(
+        join(alphaDirs.kbRoot, 'wiki', `noise-wiki-${i}.md`),
+        `---\ntitle: Noise Wiki ${i}\n---\n${'paginationquorumkey '.repeat(8)}wiki-noise-${i}\n`,
+        'utf8',
+      )
+    }
+    await fx.projectWorkspace.kbWorker.reindexVault(alphaDirs.kbRoot, alphaDirs.tmpDir)
+    const allLayerLimit2 = await fx.projectWorkspace.kbWorker.retrieve({
+      projectKbRoot: alphaDirs.kbRoot,
+      projectTmpDir: alphaDirs.tmpDir,
+      query: 'paginationquorumkey',
+      layer: 'all',
+      limit: 2,
+      activeSourceDigestsByRawPath: activeByRaw,
+      expectedKbRawDigestsByRawPath: expectedKbDigests,
+      removedSourcePaths: new Set(),
+      pinnedAssetDigests: pinnedDigests,
+    })
+    expect(allLayerLimit2.hits).toHaveLength(2)
+    expect(allLayerLimit2.hits.every(h => h.layer === 'raw' && pinnedPaths.includes(h.path))).toBe(true)
+    expect(allLayerLimit2.deniedUnverifiedCount).toBeGreaterThanOrEqual(4)
+
+    // 4. Verify worker argument forwarding (`libraryId` + `documentId`) and meaningful failure surfacing!
+    const failFixtureDir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-p1-kbfail-')))
+    cleanups.push(() => rm(failFixtureDir, { recursive: true, force: true }))
+    const logPath = join(failFixtureDir, 'invocations.jsonl')
+    const failSidecarPath = join(failFixtureDir, 'fail-sidecar.py')
+    await writeFile(failSidecarPath, `#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+req = json.loads(sys.stdin.read() or "{}")
+with open(${JSON.stringify(logPath)}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(req) + "\\n")
+cmd = req.get("command")
+if cmd == "get-document":
+    print(json.dumps({"ok": True, "document": {"id": req["documentId"], "libraryId": "project:proj-alpha"}}))
+elif cmd == "delete-document":
+    print(json.dumps({"ok": False, "error": "simulated sqlite commit lock failure"}))
+else:
+    print(json.dumps({"ok": True}))
+`, 'utf8')
+    const failingWorker = new ProjectKbWorker({
+      explicitPythonBin: pythonBin,
+      explicitSidecarPath: failSidecarPath,
+      requireConfinement: false,
+    })
+    const failKbRoot = join(failFixtureDir, 'kb')
+    const failTmpDir = join(failFixtureDir, 'tmp')
+    await mkdir(join(failKbRoot, 'raw'), { recursive: true })
+    await writeFile(join(failKbRoot, 'raw', 'sample.md'), '# Sample\n', 'utf8')
+    let deleteErr: unknown
+    try {
+      await failingWorker.deleteSource({
+        projectKbRoot: failKbRoot,
+        projectTmpDir: failTmpDir,
+        rawRelPath: 'raw/sample.md',
+        libraryId: 'project:proj-alpha',
+      })
+    } catch (err) {
+      deleteErr = err
+    }
+    expect(deleteErr).toBeInstanceOf(ProjectKbWorkerError)
+    expect((deleteErr as ProjectKbWorkerError).code).toBe('KB_WORKER_FAILED')
+    expect((deleteErr as ProjectKbWorkerError).message).toContain('simulated sqlite commit lock failure')
+    const logged = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+    const deleteCall = logged.find(entry => entry['command'] === 'delete-document')
+    expect(deleteCall).toBeDefined()
+    expect(deleteCall?.['libraryId']).toBe('project:proj-alpha')
+    expect(deleteCall?.['documentId']).toBe(deriveProjectKbDocumentId('raw/sample.md'))
+    expect(deleteCall?.['path']).toBeUndefined()
+  }, 60_000)
 })
