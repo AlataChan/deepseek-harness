@@ -21,7 +21,9 @@ import {
   cloudAudiencePersonSchema,
   cloudReleaseManifestSchema,
   detectForbiddenManifestFields,
+  isUnrepresentableForLegacyV5Manifest,
   negotiateCloudPublishProtocol,
+  optionalProjectToolSchema,
   optionalWebCapabilitySchema,
   type CloudPhaseCReadinessSnapshot,
 } from './cloud-release.ts'
@@ -225,6 +227,7 @@ const orgProjectPubReconcileBodySchema = z.object({
 const emptyBodySchema = z.object({}).strict()
 const capabilityStatusBodySchema = z.object({
   includeWorkflowDetails: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const enrollBodySchema = z.object({
@@ -257,6 +260,7 @@ const activateBodySchema = z.object({
   revisionId: z.string().trim().min(1).max(128),
   expectedActiveRevisionId: z.string().trim().min(1).max(128),
   enableIngress: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const rollbackBodySchema = z.object({
@@ -264,6 +268,7 @@ const rollbackBodySchema = z.object({
   targetRevisionId: z.string().trim().min(1).max(128),
   expectedActiveRevisionId: z.string().trim().min(1).max(128),
   enableIngress: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const feishuReleaseBodySchema = z.object({
@@ -385,6 +390,7 @@ const requestSubmitBodySchema = z.object({
   baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
   includeCapabilityDetails: z.boolean().optional(),
   includeConnectorDetails: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const requestListBodySchema = z.object({
@@ -392,16 +398,19 @@ const requestListBodySchema = z.object({
   query: z.string().max(128).optional(),
   includeCapabilityDetails: z.boolean().optional(),
   includeConnectorDetails: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const requestGetBodySchema = z.object({
   requestId: z.string().trim().min(1).max(128),
   includeCapabilityDetails: z.boolean().optional(),
   includeConnectorDetails: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const inspectBodySchema = z.object({
   includeCapabilityDetails: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const capabilityDisableBodySchema = z.object({
@@ -411,6 +420,27 @@ const capabilityDisableBodySchema = z.object({
   expectedAuthorizationSeq: z.number().int().nonnegative(),
   operationId: z.string().trim().min(1).max(128),
   reason: z.string().max(512).optional(),
+}).strict()
+
+const projectCapabilityDisableBodySchema = z.object({
+  employeeId: z.string().trim().min(1).max(128),
+  projectCode: z.string().trim().min(1).max(128),
+  capability: optionalProjectToolSchema,
+  audience: capabilityAudienceSchema,
+  expectedAuthorizationSeq: z.number().int().nonnegative(),
+  operationId: z.string().trim().min(1).max(128),
+  reason: z.string().max(512).optional(),
+}).strict()
+
+const projectManagerSetBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128),
+  memberId: z.string().trim().min(1).max(128),
+  status: z.enum(['active', 'revoked']),
+  reason: z.string().max(512).optional(),
+}).strict()
+
+const projectManagerListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
 }).strict()
 
 const requestDecideBodySchema = z.object({
@@ -426,6 +456,7 @@ const requestDecideBodySchema = z.object({
   autoActivate: z.boolean().optional(),
   includeCapabilityDetails: z.boolean().optional(),
   includeConnectorDetails: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const requestActivateBodySchema = z.object({
@@ -433,10 +464,13 @@ const requestActivateBodySchema = z.object({
   enableIngress: z.boolean().optional(),
   includeCapabilityDetails: z.boolean().optional(),
   includeConnectorDetails: z.boolean().optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const checkAccessBodySchema = z.object({
   revisionId: z.string().trim().min(1).max(128).optional(),
+  taskId: z.string().trim().min(1).max(256).optional(),
+  deliveryKey: z.string().trim().min(1).max(512).optional(),
   requesterMemberId: z.string().trim().min(1).max(128).optional(),
 }).strict()
 
@@ -1418,6 +1452,8 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/connectors/writes/get'
         || pathname === '/v1/org/connectors/writes/challenge'
         || pathname === '/v1/org/connectors/writes/execute'
+        || pathname === '/v1/org/projects/managers/list'
+        || pathname === '/v1/org/projects/capabilities'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -1544,6 +1580,16 @@ export class ResidentAdminTlsServer {
               relativePath: file.relativePath,
               content: Buffer.from(file.contentBase64, 'base64'),
             }))
+            const includeDetails = parsed.data.includeCapabilityDetails === true
+            const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+            const includeProjectDetails = parsed.data.includeProjectDetails === true
+            if (isUnrepresentableForLegacyV5Manifest(manifest) && !includeProjectDetails) {
+              sendJson(res, 422, {
+                code: 'UNSUPPORTED_MANIFEST_VERSION',
+                message: 'Submitting manifest v6 project grants requires negotiating v6 project details (includeProjectDetails: true)',
+              })
+              return
+            }
             const submitted = await this.store.submitPublicationRequest(device, {
               submissionRequestId: parsed.data.submissionRequestId,
               manifest,
@@ -1556,11 +1602,9 @@ export class ResidentAdminTlsServer {
                 ? { baseActiveRevisionId: parsed.data.baseActiveRevisionId }
                 : {}),
             })
-            const includeDetails = parsed.data.includeCapabilityDetails === true
-            const includeConnectorDetails = parsed.data.includeConnectorDetails === true
             sendJson(res, 200, {
               ...submitted,
-              request: projectPublicationRequestForWire(submitted.request, includeDetails, includeConnectorDetails),
+              request: projectPublicationRequestForWire(submitted.request, includeDetails, includeConnectorDetails, includeProjectDetails),
               revision: projectRevisionForWire(submitted.revision, includeDetails),
             })
             return
@@ -1603,9 +1647,19 @@ export class ResidentAdminTlsServer {
             const listed = await this.store.listPublicationRequests(device, parsed.data)
             const includeDetails = parsed.data.includeCapabilityDetails === true
             const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+            const includeProjectDetails = parsed.data.includeProjectDetails === true
+            const visibleRequests = includeProjectDetails
+              ? listed.requests
+              : listed.requests.filter((reqItem) => {
+                const rev = this.store.getRevision(reqItem.candidateRevisionId)
+                return !isUnrepresentableForLegacyV5Manifest(rev?.manifest)
+                  && reqItem.diffSummary.projectCapabilityDiffs === undefined
+              })
             sendJson(res, 200, {
               ...listed,
-              requests: listed.requests.map(reqItem => projectPublicationRequestForWire(reqItem, includeDetails, includeConnectorDetails)),
+              pendingCount: visibleRequests.filter(reqItem => reqItem.status === 'pending').length,
+              requests: visibleRequests.map(reqItem =>
+                projectPublicationRequestForWire(reqItem, includeDetails, includeConnectorDetails, includeProjectDetails)),
             })
             return
           }
@@ -1615,12 +1669,26 @@ export class ResidentAdminTlsServer {
               sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'requestId is required' })
               return
             }
+            const includeProjectDetails = parsed.data.includeProjectDetails === true
             const requestRecord = await this.store.getPublicationRequest(device, parsed.data.requestId)
+            const candidateRev = this.store.getRevision(requestRecord.candidateRevisionId)
+            if (
+              !includeProjectDetails
+              && (isUnrepresentableForLegacyV5Manifest(candidateRev?.manifest)
+                || requestRecord.diffSummary.projectCapabilityDiffs !== undefined)
+            ) {
+              sendJson(res, 422, {
+                code: 'UNSUPPORTED_MANIFEST_VERSION',
+                message: `Publication request '${requestRecord.requestId}' carries manifest v6 project grants that this client version cannot represent`,
+              })
+              return
+            }
             sendJson(res, 200, {
               request: projectPublicationRequestForWire(
                 requestRecord,
                 parsed.data.includeCapabilityDetails === true,
                 parsed.data.includeConnectorDetails === true,
+                includeProjectDetails,
               ),
             })
             return
@@ -1633,7 +1701,36 @@ export class ResidentAdminTlsServer {
             }
             sendJson(res, 200, await this.store.getCapabilityStatus({
               includeWorkflowDetails: parsed.data.includeWorkflowDetails === true,
+              includeProjectDetails: parsed.data.includeProjectDetails === true,
             }))
+            return
+          }
+          case '/v1/org/projects/managers/list': {
+            const parsed = projectManagerListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project manager list filter' })
+              return
+            }
+            if (parsed.data.projectCode !== undefined && !device.authorizedProjects.includes(parsed.data.projectCode)) {
+              sendJson(res, 403, { code: 'PROJECT_NOT_AUTHORIZED', message: `Project '${parsed.data.projectCode}' is not authorized for this member` })
+              return
+            }
+            const managers = this.store.listProjectManagers(parsed.data.projectCode)
+              .filter(mgr => device.authorizedProjects.includes(mgr.projectCode))
+            sendJson(res, 200, { managers })
+            return
+          }
+          case '/v1/org/projects/capabilities': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Project capabilities endpoint accepts an empty object' })
+              return
+            }
+            const readiness = await this.store.resolveProjectReadiness()
+            if (readiness === undefined) {
+              sendJson(res, 503, { code: 'PROJECT_CAPABILITY_NOT_READY', message: 'Project workspace readiness is not mounted on this runtime' })
+              return
+            }
+            sendJson(res, 200, readiness)
             return
           }
           case '/v1/org/deployments/check-access': {
@@ -1642,9 +1739,15 @@ export class ResidentAdminTlsServer {
               sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid access check fields' })
               return
             }
-            const access = this.store.authorizeRevisionReader(device.memberId, parsed.data)
+            const access = this.store.authorizeRevisionReader(device.memberId, {
+              ...parsed.data,
+              deviceId: device.deviceId,
+            })
             if (!access.allowed) {
-              sendJson(res, 403, { code: 'AUDIENCE_DENIED', message: access.reason ?? 'Reader is outside approved audience', access })
+              const wireCode = access.code === 'FORGED_OWNERSHIP_REJECTED' || access.code === 'NOT_PRIVATE_TASK_OWNER'
+                ? access.code
+                : 'AUDIENCE_DENIED'
+              sendJson(res, 403, { code: wireCode, message: access.reason ?? 'Reader is outside approved audience', access })
               return
             }
             sendJson(res, 200, { access })
@@ -2057,12 +2160,30 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid publication decision fields' })
             return
           }
-          const decided = await this.store.decidePublicationRequest(actor, parsed.data)
           const includeDetails = parsed.data.includeCapabilityDetails === true
           const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+          const includeProjectDetails = parsed.data.includeProjectDetails === true
+          const targetRev = this.store.getRevision(parsed.data.expectedCandidateRevisionId)
+          const existingReq = this.store.getPublicationRequestById(parsed.data.requestId)
+          const existingReqRev = existingReq !== undefined
+            ? this.store.getRevision(existingReq.candidateRevisionId)
+            : undefined
+          if (
+            !includeProjectDetails
+            && (isUnrepresentableForLegacyV5Manifest(targetRev?.manifest)
+              || isUnrepresentableForLegacyV5Manifest(existingReqRev?.manifest)
+              || existingReq?.diffSummary.projectCapabilityDiffs !== undefined)
+          ) {
+            sendJson(res, 422, {
+              code: 'UNSUPPORTED_MANIFEST_VERSION',
+              message: `Publication request '${parsed.data.requestId}' carries manifest v6 project grants and cannot be decided by a legacy client`,
+            })
+            return
+          }
+          const decided = await this.store.decidePublicationRequest(actor, parsed.data)
           sendJson(res, 200, {
             ...decided,
-            request: projectPublicationRequestForWire(decided.request, includeDetails, includeConnectorDetails),
+            request: projectPublicationRequestForWire(decided.request, includeDetails, includeConnectorDetails, includeProjectDetails),
             ...(decided.revision !== undefined ? { revision: projectRevisionForWire(decided.revision, includeDetails) } : {}),
           })
           return
@@ -2073,14 +2194,29 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'requestId is required' })
             return
           }
+          const includeDetails = parsed.data.includeCapabilityDetails === true
+          const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+          const includeProjectDetails = parsed.data.includeProjectDetails === true
+          if (!includeProjectDetails) {
+            const inspected = await this.store.inspect(actor)
+            const pendingReq = this.store.getPublicationRequestById(parsed.data.requestId)
+            const candidateRev = pendingReq !== undefined
+              ? this.store.getRevision(pendingReq.candidateRevisionId)
+              : inspected.revisions.find(r => r.revisionId === parsed.data.requestId)
+            if (isUnrepresentableForLegacyV5Manifest(candidateRev?.manifest)) {
+              sendJson(res, 422, {
+                code: 'UNSUPPORTED_MANIFEST_VERSION',
+                message: `Publication request '${parsed.data.requestId}' targets a manifest v6 revision that cannot be activated by a legacy client`,
+              })
+              return
+            }
+          }
           const activated = await this.store.activateApprovedRequest(actor, parsed.data.requestId, {
             enableIngress: parsed.data.enableIngress,
           })
-          const includeDetails = parsed.data.includeCapabilityDetails === true
-          const includeConnectorDetails = parsed.data.includeConnectorDetails === true
           sendJson(res, 200, {
             ...activated,
-            request: projectPublicationRequestForWire(activated.request, includeDetails, includeConnectorDetails),
+            request: projectPublicationRequestForWire(activated.request, includeDetails, includeConnectorDetails, includeProjectDetails),
             ...(activated.revision !== undefined ? { revision: projectRevisionForWire(activated.revision, includeDetails) } : {}),
           })
           return
@@ -2141,6 +2277,16 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Activate request requires activationRequestId, revisionId, and expectedActiveRevisionId' })
             return
           }
+          if (parsed.data.includeProjectDetails !== true) {
+            const targetRev = this.store.getRevision(parsed.data.revisionId)
+            if (isUnrepresentableForLegacyV5Manifest(targetRev?.manifest)) {
+              sendJson(res, 422, {
+                code: 'UNSUPPORTED_MANIFEST_VERSION',
+                message: `Revision '${parsed.data.revisionId}' carries manifest v6 project grants and cannot be activated by a legacy client`,
+              })
+              return
+            }
+          }
           const activated = await this.store.activateRevision(actor, parsed.data)
           sendJson(res, 200, activated)
           return
@@ -2150,6 +2296,16 @@ export class ResidentAdminTlsServer {
           if (!parsed.success) {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Rollback request requires rollbackRequestId, targetRevisionId, and expectedActiveRevisionId' })
             return
+          }
+          if (parsed.data.includeProjectDetails !== true) {
+            const targetRev = this.store.getRevision(parsed.data.targetRevisionId)
+            if (isUnrepresentableForLegacyV5Manifest(targetRev?.manifest)) {
+              sendJson(res, 422, {
+                code: 'UNSUPPORTED_MANIFEST_VERSION',
+                message: `Revision '${parsed.data.targetRevisionId}' carries manifest v6 project grants and cannot be rolled back to by a legacy client`,
+              })
+              return
+            }
           }
           const rolled = await this.store.rollbackRevision(actor, parsed.data)
           sendJson(res, 200, rolled)
@@ -2163,9 +2319,13 @@ export class ResidentAdminTlsServer {
           }
           const snapshot = await this.store.inspect(actor)
           const includeDetails = parsed.data.includeCapabilityDetails === true
+          const includeProjectDetails = parsed.data.includeProjectDetails === true
+          const visibleRevisions = includeProjectDetails
+            ? snapshot.revisions
+            : snapshot.revisions.filter(rev => !isUnrepresentableForLegacyV5Manifest(rev.manifest))
           sendJson(res, 200, {
             ...snapshot,
-            revisions: snapshot.revisions.map(rev => projectRevisionForWire(rev, includeDetails)),
+            revisions: visibleRevisions.map(rev => projectRevisionForWire(rev, includeDetails)),
           })
           return
         }
@@ -2177,6 +2337,7 @@ export class ResidentAdminTlsServer {
           }
           sendJson(res, 200, await this.store.getCapabilityStatus({
             includeWorkflowDetails: parsed.data.includeWorkflowDetails === true,
+            includeProjectDetails: parsed.data.includeProjectDetails === true,
           }))
           return
         }
@@ -2191,6 +2352,32 @@ export class ResidentAdminTlsServer {
           }
           const disabled = await this.store.disableEmployeeCapability(actor, parsed.data)
           sendJson(res, 200, disabled)
+          return
+        }
+        case '/v1/admin/deployments/project-capabilities/disable': {
+          const parsed = projectCapabilityDisableBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, {
+              code: 'INVALID_REQUEST',
+              message: 'Disable project capability requires employeeId, projectCode, capability, audience, expectedAuthorizationSeq, and operationId',
+            })
+            return
+          }
+          const disabled = await this.store.disableProjectCapability(actor, parsed.data)
+          sendJson(res, 200, disabled)
+          return
+        }
+        case '/v1/admin/projects/managers/set': {
+          const parsed = projectManagerSetBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, {
+              code: 'INVALID_REQUEST',
+              message: 'Set project manager requires projectCode, memberId, and status',
+            })
+            return
+          }
+          const manager = await this.store.setProjectManager(actor, parsed.data)
+          sendJson(res, 200, { manager })
           return
         }
         case '/v1/admin/feishu/group-binding/begin': {
@@ -2725,23 +2912,30 @@ function projectPublicationRequestForWire(
   record: PublicationRequestRecord,
   includeCapabilityDetails: boolean,
   includeConnectorDetails = false,
+  includeProjectDetails = false,
 ): PublicationRequestRecord {
-  if (includeCapabilityDetails && includeConnectorDetails) return record
+  if (includeCapabilityDetails && includeConnectorDetails && includeProjectDetails) return record
   const {
     capabilityDiffs,
     connectorCapabilityDiffs,
+    projectCapabilityDiffs,
     ...baseDiff
   } = record.diffSummary
   const projectedDiff = {
     ...baseDiff,
     ...(includeCapabilityDetails && capabilityDiffs !== undefined ? { capabilityDiffs } : {}),
     ...(includeConnectorDetails && connectorCapabilityDiffs !== undefined ? { connectorCapabilityDiffs } : {}),
+    ...(includeProjectDetails && projectCapabilityDiffs !== undefined ? { projectCapabilityDiffs } : {}),
   }
-  const decision = includeCapabilityDetails || record.decision === null
-    ? record.decision
+  const decision = record.decision === null
+    ? null
     : (() => {
-      const { approvedAtSeq: _approvedAtSeq, ...legacyDecision } = record.decision
-      return legacyDecision
+      const { approvedAtSeq, approvedAtMembershipSeq, ...legacyDecision } = record.decision
+      return {
+        ...legacyDecision,
+        ...(includeCapabilityDetails && approvedAtSeq !== undefined ? { approvedAtSeq } : {}),
+        ...(includeProjectDetails && approvedAtMembershipSeq !== undefined ? { approvedAtMembershipSeq } : {}),
+      }
     })()
   return {
     ...record,

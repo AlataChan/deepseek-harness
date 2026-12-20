@@ -35,6 +35,27 @@ export const OPTIONAL_CONNECTOR_TOOLS = [
   FEISHU_BASE_GET_RECORD_TOOL,
   FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
 ] as const
+/** Model-facing named tool for querying the cloud project Plan board. */
+export const PROJECT_PLAN_QUERY_TOOL = 'project_plan_query'
+/** Model-facing named tool for mutating the cloud project Plan board under optimistic concurrency. */
+export const PROJECT_PLAN_MUTATE_TOOL = 'project_plan_mutate'
+/** Model-facing named tool for searching the confined headless project knowledge base. */
+export const PROJECT_KB_RETRIEVE_TOOL = 'project_kb_retrieve'
+/** Model-facing named tool for reading authorized citations/passages from the project knowledge base. */
+export const PROJECT_KB_READ_TOOL = 'project_kb_read'
+/** Model-facing named tool for pulling one digest-verified asset version from the project vault. */
+export const PROJECT_ASSET_PULL_TOOL = 'project_asset_pull'
+/** Model-facing named tool for pushing one digest-verified asset version to the project vault. */
+export const PROJECT_ASSET_PUSH_TOOL = 'project_asset_push'
+/** Closed list of P1 manifest v6 optional project workspace tools; never implicitly included in legacy ceilings. */
+export const OPTIONAL_PROJECT_TOOLS = [
+  PROJECT_PLAN_QUERY_TOOL,
+  PROJECT_PLAN_MUTATE_TOOL,
+  PROJECT_KB_RETRIEVE_TOOL,
+  PROJECT_KB_READ_TOOL,
+  PROJECT_ASSET_PULL_TOOL,
+  PROJECT_ASSET_PUSH_TOOL,
+] as const
 /** Exact least-privilege tool allowlist for Stage 2 standing-team Lead sessions. */
 export const TEAM_LEAD_PILOT_TOOLS = [
   'ask_user_question', 'read', 'write', 'edit',
@@ -119,6 +140,11 @@ export async function decideTaskTool(
         : { kind: 'deny', reason: PILOT_DENIAL }
     }
     if (role === 'private' && (OPTIONAL_CONNECTOR_TOOLS as readonly string[]).includes(name)) {
+      return allowedOptionalTools?.has(name) === true
+        ? { kind: 'allow' }
+        : { kind: 'deny', reason: PILOT_DENIAL }
+    }
+    if ((OPTIONAL_PROJECT_TOOLS as readonly string[]).includes(name)) {
       return allowedOptionalTools?.has(name) === true
         ? { kind: 'allow' }
         : { kind: 'deny', reason: PILOT_DENIAL }

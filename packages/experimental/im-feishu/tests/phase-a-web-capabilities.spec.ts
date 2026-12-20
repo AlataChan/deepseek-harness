@@ -46,6 +46,7 @@ import { DeepSeekSearchApiProvider } from '@deepseek-ai/dsh-web-deepseek-api'
 import { z } from 'zod'
 import {
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
+  CLOUD_DEPLOYMENT_SCHEMA_VERSION,
   CLOUD_RELEASE_MANIFEST_V3,
   CLOUD_RELEASE_MANIFEST_VERSION,
   CloudDeploymentStore,
@@ -1045,7 +1046,7 @@ describe('Phase A: Immediate disable, restoration precedence, CLI role separatio
     // 2. Upgrade store to v5 WITH verified pre-upgrade backup.
     const upgraded = await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir })
     expect(upgraded.previousSchemaVersion).toBe(4)
-    expect(upgraded.newSchemaVersion).toBe(5)
+    expect(upgraded.newSchemaVersion).toBe(CLOUD_DEPLOYMENT_SCHEMA_VERSION)
 
     // 3. Populate v5-specific tables and acknowledged revocations directly in the v5 store.
     const rawV5 = new DatabaseSync(sqlitePath)
@@ -2732,13 +2733,13 @@ describe('Phase A: Installed runtime v4 -> v5 SQLite stamping, fail-closed rollb
       const db = new DatabaseSync(freshSqlite, { readOnly: true })
       const row = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as { version: number }
       db.close()
-      expect(row.version).toBe(5)
+      expect(row.version).toBe(CLOUD_DEPLOYMENT_SCHEMA_VERSION)
     }
     const idempotentCheck = await ensureCloudDeploymentStoreUpgraded({
       sqlitePath: freshSqlite,
       backupParentDir: join(freshState, 'backups'),
     })
-    expect(idempotentCheck).toEqual({ migrated: false, reason: 'already_current', schemaVersion: 5 })
+    expect(idempotentCheck).toEqual({ migrated: false, reason: 'already_current', schemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION })
 
     // 2. POSITIVE POPULATED PRE-PHASE-A (v4) -> v5 UPGRADE AT REAL RUNTIME ENTRY POINT:
     const popSqlite = join(popState, 'tenant-runtime.sqlite')
@@ -2827,12 +2828,12 @@ describe('Phase A: Installed runtime v4 -> v5 SQLite stamping, fail-closed rollb
     const popRuntime = await bootMinimalRuntime(popState, popSessions, popCwd, 'pop-v5.sock')
     cleanups.push(() => popRuntime.dispose())
 
-    // Confirm units.version is stamped 5 on disk AND a verified v4 backup was written!
+    // Confirm units.version is stamped on disk AND a verified v4 backup was written!
     {
       const db = new DatabaseSync(popSqlite, { readOnly: true })
       const row = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as { version: number }
       db.close()
-      expect(row.version).toBe(5)
+      expect(row.version).toBe(CLOUD_DEPLOYMENT_SCHEMA_VERSION)
     }
     const backupEntries = await readdir(join(popState, 'backups'))
     expect(backupEntries.length).toBe(1)
@@ -3286,7 +3287,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
     const backupDir = join(root, 'v4-backup')
     const upgReceipt = await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir })
     expect(upgReceipt.previousSchemaVersion).toBe(4)
-    expect(upgReceipt.newSchemaVersion).toBe(5)
+    expect(upgReceipt.newSchemaVersion).toBe(CLOUD_DEPLOYMENT_SCHEMA_VERSION)
 
     const route2 = await startRouteServer()
     cleanups.push(() => route2.close())
@@ -6415,13 +6416,13 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
       // First-run same-schema v5.1 -> v5.0 rollback + immediate idempotent retry
       const ssRun1 = await recoverStoreForBinaryRollback({
         backupDir: bkpV5Point, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-        ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5,
+        ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       })
       const ssRun2 = await recoverStoreForBinaryRollback({
         backupDir: bkpV5Point, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-        ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5,
+        ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       })
-      expect(ssRun1.restoredSchemaVersion).toBe(5)
+      expect(ssRun1.restoredSchemaVersion).toBe(CLOUD_DEPLOYMENT_SCHEMA_VERSION)
       expect(ssRun2.preservedRevocations).toEqual(ssRun1.preservedRevocations)
       expect(ssRun2.preservedRevocations.highestAuthorizationSeq).toBe(disV5.authorizationSeq)
       expect(ssRun2.preservedRevocations.capabilityDisables.map(d => d.operationId)).toEqual(['op-v5-ss-1'])
@@ -6445,7 +6446,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
       const v5BytesBefore = await readFile(h.sqlitePath)
       await expect(recoverStoreForBinaryRollback({
         backupDir: bkpV5Point, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-        ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5,
+        ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
       expect((await readFile(h.sqlitePath)).equals(v5BytesBefore)).toBe(true)
 
@@ -6808,7 +6809,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
           newerSqlitePath: hA.sqlitePath,
           outputSqlitePath: hA.sqlitePath,
           ingressSqlitePath: sharedIngress,
-          targetSchemaVersion: 5,
+          targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
           expectedTenantId: 'tenant-a',
         })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
 
@@ -6817,10 +6818,10 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
           newerSqlitePath: hA.sqlitePath,
           outputSqlitePath: hA.sqlitePath,
           ingressSqlitePath: sharedIngress,
-          targetSchemaVersion: 5,
+          targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
           expectedTenantId: 'tenant-a',
         })
-        expect(manualRbOk.restoredSchemaVersion).toBe(5)
+        expect(manualRbOk.restoredSchemaVersion).toBe(CLOUD_DEPLOYMENT_SCHEMA_VERSION)
 
         // Restart fresh v5 tenant-a after manual-backup rollback and verify store still belongs to tenant-a.
         rA = await hA.startRoute()
@@ -7053,15 +7054,15 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         // Same-schema v5.1 -> v5.0 rollback Run #1 + Run #2 (explicit ingress) + Run #3 (omitted ingress)
         const rb1 = await recoverStoreForBinaryRollback({
           backupDir: bkpV5, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-cap',
+          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-cap',
         })
         const rb2 = await recoverStoreForBinaryRollback({
           backupDir: bkpV5, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-cap',
+          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-cap',
         })
         const rb3 = await recoverStoreForBinaryRollback({
           backupDir: bkpV5, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          targetSchemaVersion: 5, expectedTenantId: 'tenant-cap',
+          targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-cap',
         })
         expect(rb2.preservedRevocations).toEqual(rb1.preservedRevocations)
         expect(rb3.preservedRevocations).toEqual(rb1.preservedRevocations)
@@ -7557,7 +7558,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
 
         await recoverStoreForBinaryRollback({
           backupDir: bkpV5Same, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-wtr',
+          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-wtr',
         })
         r = await h.startRoute()
         b = await h.boot(runtimePlugin, 'v5-4.sock', true)
@@ -7658,15 +7659,15 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         // Same-schema v5.1 -> v5.0 rollback Run #1 + Run #2 + Run #3 (omitted ingress)
         const rb1 = await recoverStoreForBinaryRollback({
           backupDir: bkpV5, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-pd',
+          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-pd',
         })
         const rb2 = await recoverStoreForBinaryRollback({
           backupDir: bkpV5, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-pd',
+          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-pd',
         })
         const rb3 = await recoverStoreForBinaryRollback({
           backupDir: bkpV5, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          targetSchemaVersion: 5, expectedTenantId: 'tenant-pd',
+          targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-pd',
         })
         expect(rb2.preservedRevocations).toEqual(rb1.preservedRevocations)
         expect(rb3.preservedRevocations).toEqual(rb1.preservedRevocations)
@@ -8234,7 +8235,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         //    while genuinely new approved replacements succeed!
         const bkpV5Point = join(h.root, 'bkp-v5-point')
         await upgradeStoreWithVerifiedBackup({
-          sqlitePath: h.sqlitePath, backupDir: bkpV5Point, targetSchemaVersion: 5, expectedTenantId: 'tenant-11p',
+          sqlitePath: h.sqlitePath, backupDir: bkpV5Point, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11p',
         })
         r = await h.startRoute()
         b = await h.boot(runtimePlugin, 'v5-point-1.sock', true)
@@ -8250,7 +8251,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
 
         await recoverStoreForBinaryRollback({
           backupDir: bkpV5Point, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11p',
+          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11p',
         })
         r = await h.startRoute()
         b = await h.boot(runtimePlugin, 'v5-point-0.sock', true)
@@ -8267,7 +8268,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
 
         const bkpV52 = join(h.root, 'bkp-v5-2')
         await upgradeStoreWithVerifiedBackup({
-          sqlitePath: h.sqlitePath, backupDir: bkpV52, targetSchemaVersion: 5, expectedTenantId: 'tenant-11p',
+          sqlitePath: h.sqlitePath, backupDir: bkpV52, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11p',
         })
         const ledgerAfter55 = JSON.parse(await readFile(join(h.stateDir, 'revocations-carryforward.json'), 'utf8')) as {
           readonly lifecycleState?: string
@@ -8306,7 +8307,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
 
         const bkp11q = join(h.root, 'bkp-11q')
         await upgradeStoreWithVerifiedBackup({
-          sqlitePath: h.sqlitePath, backupDir: bkp11q, targetSchemaVersion: 5, expectedTenantId: 'tenant-11q',
+          sqlitePath: h.sqlitePath, backupDir: bkp11q, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11q',
         })
 
         r = await h.startRoute()
@@ -8378,7 +8379,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         // Restart AND same-schema rollback MUST preserve all settled/suppressed rev-0 outcomes!
         await recoverStoreForBinaryRollback({
           backupDir: bkp11q, newerSqlitePath: h.sqlitePath, outputSqlitePath: h.sqlitePath,
-          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11q',
+          ingressSqlitePath: h.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11q',
         })
         r = await h.startRoute()
         b = await h.boot(runtimePlugin, 'v5-11q-3.sock', true)
@@ -8525,7 +8526,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
 
         const bkpHyb = join(hyb.root, 'bkp-hyb')
         await upgradeStoreWithVerifiedBackup({
-          sqlitePath: hyb.sqlitePath, backupDir: bkpHyb, targetSchemaVersion: 5, expectedTenantId: 'tenant-hyb',
+          sqlitePath: hyb.sqlitePath, backupDir: bkpHyb, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-hyb',
         })
         rHyb = await hyb.startRoute()
         bHyb = await hyb.boot(runtimePlugin, 'v5-hyb-2.sock', true)
@@ -8546,7 +8547,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
 
         await recoverStoreForBinaryRollback({
           backupDir: bkpHyb, newerSqlitePath: hyb.sqlitePath, outputSqlitePath: hyb.sqlitePath,
-          ingressSqlitePath: hyb.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-hyb',
+          ingressSqlitePath: hyb.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-hyb',
         })
         rHyb = await hyb.startRoute()
         bHyb = await hyb.boot(runtimePlugin, 'v5-hyb-3.sock', true)
@@ -8835,9 +8836,9 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         // Source store stays unpoisoned: subsequent upgrade succeeds cleanly!
         const bkpAfterIso = join(h.root, 'bkp-after-iso')
         const upAfter = await upgradeStoreWithVerifiedBackup({
-          sqlitePath: h.sqlitePath, backupDir: bkpAfterIso, targetSchemaVersion: 5, expectedTenantId: 'tenant-11r',
+          sqlitePath: h.sqlitePath, backupDir: bkpAfterIso, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11r',
         })
-        expect(upAfter.newSchemaVersion).toBe(5)
+        expect(upAfter.newSchemaVersion).toBe(CLOUD_DEPLOYMENT_SCHEMA_VERSION)
       }
     } finally {
       await rm(workDir, { recursive: true, force: true })
@@ -10265,7 +10266,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
             newerSqlitePath: t2.sqlitePath,
             outputSqlitePath: t2.sqlitePath,
             ingressSqlitePath: t2.ingressSqlitePath,
-            targetSchemaVersion: 5,
+            targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
             expectedTenantId: 'tenant-11z-gdm',
           })
         }
@@ -10547,7 +10548,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
 
         await recoverStoreForBinaryRollback({
           backupDir: bkp55, newerSqlitePath: t55.sqlitePath, outputSqlitePath: t55.sqlitePath,
-          ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11ab-55',
+          ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11ab-55',
         })
         const lp55 = join(t55.stateDir, 'revocations-carryforward.json')
         const ledger55 = JSON.parse(await readFile(lp55, 'utf8')) as Record<string, unknown>
@@ -10571,7 +10572,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         for (let i = 0; i < 2; i += 1) {
           await recoverStoreForBinaryRollback({
             backupDir: bkp55, newerSqlitePath: t55.sqlitePath, outputSqlitePath: t55.sqlitePath,
-            ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11ab-55',
+            ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11ab-55',
           })
         }
         r = await t55.startRoute()
@@ -10590,7 +10591,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         // Retry after live post-rollback Clean v2 mutation MUST refuse fail-closed:
         await expect(recoverStoreForBinaryRollback({
           backupDir: bkp55, newerSqlitePath: t55.sqlitePath, outputSqlitePath: t55.sqlitePath,
-          ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11ab-55',
+          ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, expectedTenantId: 'tenant-11ab-55',
         })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
 
         // (4b) Cross-schema v5->v4 1-to-1 legacy unscoped post-backup retry #1/#2 -> live v4 409 + Clean v2 -> v4->v5:

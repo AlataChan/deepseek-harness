@@ -16,19 +16,24 @@ import {
   capabilityDisableStateSchema,
   cloudPhaseCReadinessSchema,
   cloudPhaseDReadinessSchema,
+  cloudProjectWorkspaceReadinessSchema,
   cloudReleaseValidationReportSchema,
   cloudWebReadinessSnapshotSchema,
   linuxCapabilityInventorySchema,
   negotiateCloudPublishProtocol,
+  optionalProjectToolSchema,
   optionalWebCapabilitySchema,
+  projectCapabilityDisableStateSchema,
   SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS,
   type CapabilityAudience,
   type CloudAudiencePerson,
   type CloudPhaseCReadinessSnapshot,
   type CloudPhaseDReadinessSnapshot,
+  type CloudProjectWorkspaceReadinessSnapshot,
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
   type LinuxCapabilityInventory,
+  type OptionalProjectTool,
   type OptionalWebCapability,
 } from './cloud-release.ts'
 import {
@@ -54,6 +59,7 @@ import {
   cloudFeishuListenerSnapshotSchema,
   deploymentRevisionRecordSchema,
   feishuParticipantGrantRecordSchema,
+  projectManagerRecordSchema,
   redactedGroupBindingChallengeSchema,
   redactedParticipantChallengeSchema,
   type ActiveDeploymentState,
@@ -63,6 +69,7 @@ import {
   type DeploymentRevisionRecord,
   type FeishuParticipantGrantRecord,
   type IngressNotificationDeliveryResult,
+  type ProjectManagerRecord,
   type RedactedGroupBindingChallenge,
   type RedactedParticipantChallenge,
 } from './cloud-deployment-store.ts'
@@ -263,12 +270,22 @@ const audienceEffectiveCapabilitySummarySchema = z.object({
   restoreRequested: z.array(optionalWebCapabilitySchema),
 }).strict()
 
+const audienceEffectiveProjectCapabilitySummarySchema = z.object({
+  requested: z.array(optionalProjectToolSchema),
+  effective: z.array(optionalProjectToolSchema),
+  masked: z.array(optionalProjectToolSchema),
+  unavailable: z.array(optionalProjectToolSchema),
+  restoreRequested: z.array(optionalProjectToolSchema),
+}).strict()
+
 /** Result of querying authenticated live capability readiness, effective grants, and disablements. */
 export const cloudCapabilityStatusResponseSchema = z.object({
   version: z.literal(1),
   tenantId: z.string().min(1),
   authorizationSeq: z.number().int().nonnegative(),
+  membershipAuthSeq: z.number().int().nonnegative().optional(),
   webReadiness: cloudWebReadinessSnapshotSchema,
+  projectReadiness: cloudProjectWorkspaceReadinessSchema.nullable().optional(),
   activeRevision: z.object({
     revisionId: z.string().min(1),
     generation: z.number().int().nonnegative(),
@@ -285,12 +302,28 @@ export const cloudCapabilityStatusResponseSchema = z.object({
       private: audienceEffectiveCapabilitySummarySchema,
       group: audienceEffectiveCapabilitySummarySchema,
     }).strict(),
+    effectiveProjectCapabilities: z.object({
+      private: audienceEffectiveProjectCapabilitySummarySchema,
+      group: audienceEffectiveProjectCapabilitySummarySchema,
+    }).strict().optional(),
   }).strict(),
   disabledCapabilities: z.array(capabilityDisableStateSchema),
+  disabledProjectCapabilities: z.array(projectCapabilityDisableStateSchema).optional(),
 }).strict()
 
 /** Parsed response from `POST /v1/org/capabilities/status` or `/v1/admin/capabilities/status`. */
 export type CloudCapabilityStatusResponse = z.output<typeof cloudCapabilityStatusResponseSchema>
+
+/** Result of immediately disabling one employee project capability for a project and audience. */
+export const disableProjectCapabilityResponseSchema = z.object({
+  alreadyApplied: z.boolean(),
+  idempotentReplay: z.boolean(),
+  authorizationSeq: z.number().int().nonnegative(),
+  record: projectCapabilityDisableStateSchema,
+}).strict()
+
+/** Parsed response from `POST /v1/admin/deployments/project-capabilities/disable`. */
+export type DisableProjectCapabilityResponse = z.output<typeof disableProjectCapabilityResponseSchema>
 
 /** Result of immediately disabling one employee web capability for an audience. */
 export const disableEmployeeCapabilityResponseSchema = z.object({
@@ -393,9 +426,15 @@ export class RemoteResidentAdminClient {
    */
   async getCapabilityStatus(
     deviceToken: string,
-    options?: { readonly includeWorkflowDetails?: boolean | undefined },
+    options?: {
+      readonly includeWorkflowDetails?: boolean | undefined
+      readonly includeProjectDetails?: boolean | undefined
+    },
   ): Promise<CloudCapabilityStatusResponse | null> {
-    const body = options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}
+    const body = {
+      ...(options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}),
+      ...(options?.includeProjectDetails === true ? { includeProjectDetails: true } : {}),
+    }
     const response = await this.postJson('/v1/org/capabilities/status', body, `Bearer ${deviceToken}`)
     if (response.statusCode === 404) return null
     if (response.statusCode !== 200) {
@@ -410,20 +449,107 @@ export class RemoteResidentAdminClient {
    * Returns `null` when speaking to an older Linux resident service (`HTTP 404`).
    *
    * @param adminToken - Active SSH-verified admin session token or tenant admin token.
-   * @param options - Optional negotiated wire projection flags (only set `includeWorkflowDetails` for v4 servers).
+   * @param options - Optional negotiated wire projection flags.
    * @returns Parsed capability status payload, or `null` when unsupported.
    */
   async getAdminCapabilityStatus(
     adminToken: string,
-    options?: { readonly includeWorkflowDetails?: boolean | undefined },
+    options?: {
+      readonly includeWorkflowDetails?: boolean | undefined
+      readonly includeProjectDetails?: boolean | undefined
+    },
   ): Promise<CloudCapabilityStatusResponse | null> {
-    const body = options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}
+    const body = {
+      ...(options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}),
+      ...(options?.includeProjectDetails === true ? { includeProjectDetails: true } : {}),
+    }
     const response = await this.postJson('/v1/admin/capabilities/status', body, `Bearer ${adminToken}`)
     if (response.statusCode === 404) return null
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Reading admin capability status failed')
     }
     return cloudCapabilityStatusResponseSchema.parse(response.body)
+  }
+
+  /**
+   * Immediately disable one manifest v6 project workspace capability for an employee, project, and audience.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param input - Employee ID, project code, capability, audience, expected sequence, and idempotent operation ID.
+   * @returns Recorded disablement state, idempotency flags, and resulting authorization sequence.
+   */
+  async disableProjectCapability(adminSessionToken: string, input: {
+    readonly employeeId: string
+    readonly projectCode: string
+    readonly capability: OptionalProjectTool
+    readonly audience: CapabilityAudience
+    readonly expectedAuthorizationSeq: number
+    readonly operationId: string
+    readonly reason?: string | undefined
+  }): Promise<DisableProjectCapabilityResponse> {
+    const response = await this.postJson(
+      '/v1/admin/deployments/project-capabilities/disable',
+      input,
+      `Bearer ${adminSessionToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Disabling project capability failed')
+    }
+    return disableProjectCapabilityResponseSchema.parse(response.body)
+  }
+
+  /**
+   * Designate or revoke an explicit project manager for a project (strictly separate from host admins).
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param input - Project code, member ID, active/revoked status, and optional reason.
+   * @returns Updated project manager record.
+   */
+  async setProjectManager(adminSessionToken: string, input: {
+    readonly projectCode: string
+    readonly memberId: string
+    readonly status: 'active' | 'revoked'
+    readonly reason?: string | undefined
+  }): Promise<ProjectManagerRecord> {
+    const response = await this.postJson('/v1/admin/projects/managers/set', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Updating designated project manager failed')
+    }
+    return z.object({ manager: projectManagerRecordSchema }).strict().parse(response.body).manager
+  }
+
+  /**
+   * List designated project managers visible to an enrolled organization member device.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param projectCode - Optional project code filter.
+   * @returns Designated project manager records.
+   */
+  async listProjectManagers(deviceToken: string, projectCode?: string): Promise<readonly ProjectManagerRecord[]> {
+    const response = await this.postJson(
+      '/v1/org/projects/managers/list',
+      projectCode !== undefined ? { projectCode } : {},
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project managers failed')
+    }
+    return z.object({ managers: z.array(projectManagerRecordSchema) }).strict().parse(response.body).managers
+  }
+
+  /**
+   * Fetch non-secret P1 project workspace readiness from the Linux resident service.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @returns Validated project workspace readiness snapshot, or `null` when unsupported (`HTTP 404`/`503`).
+   */
+  async getProjectCapabilities(deviceToken: string): Promise<CloudProjectWorkspaceReadinessSnapshot | null> {
+    const response = await this.postJson('/v1/org/projects/capabilities', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode === 404 || response.statusCode === 503) return null
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project workspace capabilities failed')
+    }
+    return cloudProjectWorkspaceReadinessSchema.parse(response.body)
   }
 
   /**
@@ -586,6 +712,7 @@ export class RemoteResidentAdminClient {
     readonly revisionId: string
     readonly expectedActiveRevisionId: string
     readonly enableIngress?: boolean | undefined
+    readonly includeProjectDetails?: boolean | undefined
   }): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly active: ActiveDeploymentState
@@ -614,6 +741,7 @@ export class RemoteResidentAdminClient {
     readonly targetRevisionId: string
     readonly expectedActiveRevisionId: string
     readonly enableIngress?: boolean | undefined
+    readonly includeProjectDetails?: boolean | undefined
   }): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly active: ActiveDeploymentState
@@ -635,14 +763,20 @@ export class RemoteResidentAdminClient {
    * and redacted audit log.
    *
    * @param adminToken - Active tenant admin bearer token.
-   * @param options - Optional capability-detail projection flags.
+   * @param options - Optional capability-detail and v6 project-detail projection flags.
    * @returns Redacted operational snapshot.
    */
   async inspect(
     adminToken: string,
-    options?: { readonly includeCapabilityDetails?: boolean | undefined },
+    options?: {
+      readonly includeCapabilityDetails?: boolean | undefined
+      readonly includeProjectDetails?: boolean | undefined
+    },
   ): Promise<ResidentAdminInspectSnapshot> {
-    const payload = options?.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}
+    const payload = {
+      ...(options?.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}),
+      ...(options?.includeProjectDetails === true ? { includeProjectDetails: true } : {}),
+    }
     const response = await this.postJson('/v1/admin/deployments/inspect', payload, `Bearer ${adminToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Inspecting resident service failed')
@@ -1386,6 +1520,7 @@ export class RemoteResidentAdminClient {
     readonly baseActiveRevisionId?: string | undefined
     readonly includeCapabilityDetails?: boolean | undefined
     readonly includeConnectorDetails?: boolean | undefined
+    readonly includeProjectDetails?: boolean | undefined
   }): Promise<{
     readonly request: PublicationRequestRecord
     readonly revision: DeploymentRevisionRecord
@@ -1405,6 +1540,7 @@ export class RemoteResidentAdminClient {
       ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
       ...(input.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}),
       ...(input.includeConnectorDetails === true ? { includeConnectorDetails: true } : {}),
+      ...(input.includeProjectDetails === true ? { includeProjectDetails: true } : {}),
     }, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Submitting cloud publication request failed')
@@ -1431,6 +1567,7 @@ export class RemoteResidentAdminClient {
       readonly query?: string | undefined
       readonly includeCapabilityDetails?: boolean | undefined
       readonly includeConnectorDetails?: boolean | undefined
+      readonly includeProjectDetails?: boolean | undefined
     },
   ): Promise<{
     readonly pendingCount: number
@@ -1462,12 +1599,14 @@ export class RemoteResidentAdminClient {
     options?: {
       readonly includeCapabilityDetails?: boolean | undefined
       readonly includeConnectorDetails?: boolean | undefined
+      readonly includeProjectDetails?: boolean | undefined
     },
   ): Promise<PublicationRequestRecord> {
     const payload = {
       requestId,
       ...(options?.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}),
       ...(options?.includeConnectorDetails === true ? { includeConnectorDetails: true } : {}),
+      ...(options?.includeProjectDetails === true ? { includeProjectDetails: true } : {}),
     }
     const response = await this.postJson('/v1/org/requests/get', payload, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
@@ -1497,6 +1636,7 @@ export class RemoteResidentAdminClient {
     readonly autoActivate?: boolean | undefined
     readonly includeCapabilityDetails?: boolean | undefined
     readonly includeConnectorDetails?: boolean | undefined
+    readonly includeProjectDetails?: boolean | undefined
   }): Promise<{
     readonly alreadyDecided: boolean
     readonly request: PublicationRequestRecord
@@ -1527,6 +1667,7 @@ export class RemoteResidentAdminClient {
     readonly enableIngress?: boolean | undefined
     readonly includeCapabilityDetails?: boolean | undefined
     readonly includeConnectorDetails?: boolean | undefined
+    readonly includeProjectDetails?: boolean | undefined
   }): Promise<{
     readonly request: PublicationRequestRecord
     readonly active?: ActiveDeploymentState | undefined
@@ -1549,11 +1690,13 @@ export class RemoteResidentAdminClient {
    * Check whether the authenticated member is permitted by the approved audience of a published revision.
    *
    * @param deviceToken - Active enrolled device bearer token.
-   * @param input - Optional revision ID and private-task requester member ID.
-   * @returns Allowed revision access summary (throws `ResidentAdminClientError` 403 `AUDIENCE_DENIED` when denied).
+   * @param input - Optional revision ID, server-verified taskId, deliveryKey, or forbidden requesterMemberId.
+   * @returns Allowed revision access summary (throws `ResidentAdminClientError` 403 when denied).
    */
   async checkRevisionAccess(deviceToken: string, input?: {
     readonly revisionId?: string | undefined
+    readonly taskId?: string | undefined
+    readonly deliveryKey?: string | undefined
     readonly requesterMemberId?: string | undefined
   }): Promise<{
     readonly allowed: true

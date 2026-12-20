@@ -33,6 +33,7 @@ import {
   FEISHU_BASE_GET_RECORD_TOOL,
   FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
   OPTIONAL_CONNECTOR_TOOLS,
+  OPTIONAL_PROJECT_TOOLS,
   OPTIONAL_WEB_TOOLS,
   PRIVATE_PILOT_TOOLS,
   PROJECT_MATERIAL_TOOLS,
@@ -113,6 +114,7 @@ import {
   resolveEffectiveSeatCapabilities,
   SUPPORTED_CLOUD_WORKFLOWS,
   type CloudPhaseCReadinessSnapshot,
+  type OptionalProjectTool,
   type OptionalWebCapability,
 } from './cloud-release.ts'
 import {
@@ -1077,6 +1079,40 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               }
             }
           }
+          if ((OPTIONAL_PROJECT_TOOLS as readonly string[]).includes(exec.name)) {
+            if (liveDeploymentStore === undefined) {
+              return { kind: 'deny', reason: `Tool '${exec.name}' requires an active deployment store` }
+            }
+            const rev = liveDeploymentStore.getRevision(pinned.revisionId)
+            const leadSeat = rev?.manifest?.seats.find(s => s.role === 'lead') ?? rev?.manifest?.seats[0]
+            if (!rev?.manifest || !leadSeat || (rev.revokedAt !== undefined && rev.revokedAt !== null) || rev.status === 'failed') {
+              return { kind: 'deny', reason: `Pinned revision '${pinned.revisionId}' is revoked or unavailable` }
+            }
+            const pinRecord = liveDeploymentStore.getPinnedDelivery(pinned.deliveryKey)
+            if (pinRecord?.projectCapabilityRevoked === true || pinRecord?.webCapabilityRevoked === true) {
+              return { kind: 'deny', reason: `Project capability was revoked during execution of '${pinned.deliveryKey}'` }
+            }
+            const projectReadiness = await liveDeploymentStore.resolveProjectReadiness()
+            const liveEffective = resolveEffectiveSeatCapabilities({
+              manifestVersion: rev.manifest.manifestVersion,
+              sourceKind: rev.manifest.sourceKind,
+              seat: leadSeat,
+              role: pinned.role,
+              audience: pinned.audience,
+              ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+              disabledProjectCapabilities: liveDeploymentStore.listDisabledProjectCapabilities(pinned.employeeId, pinned.projectCode),
+              revisionApprovedAtSeq: rev.approvedAtSeq ?? null,
+            })
+            if (!liveEffective.effectiveProjectCapabilities.includes(exec.name as OptionalProjectTool)) {
+              const masked = liveEffective.maskedProjectCapabilities.includes(exec.name as OptionalProjectTool)
+              return {
+                kind: 'deny',
+                reason: masked
+                  ? `Project tool '${exec.name}' (${pinned.audience}) is currently disabled for employee '${pinned.employeeId}' in project '${pinned.projectCode}'`
+                  : `Project tool '${exec.name}' (${pinned.audience}) is not granted on revision '${pinned.revisionId}'`,
+              }
+            }
+          }
           const decision = await decideTaskTool(
             {
               snapshotPath: pinned.snapshotPath,
@@ -1550,6 +1586,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         domain: await facility.open(cloudDeploymentDomainSpec),
         stateDirectory: config.stateDirectory,
         publishRoot,
+        sqlitePath,
         getInventory: () => {
           const { installedTools, supportedStandingTeams } = resolveRegisteredCloudInventory(ctx, latestWebReadiness)
           return createLinuxCapabilityInventory({
@@ -1629,6 +1666,25 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         publishRoot,
       )
       liveArtifactStore = artifactStore
+      deploymentStore.attachDurableTaskOwnershipResolver((taskId) => {
+        const record = artifactStore.getTask(taskId)
+        if (record !== undefined) {
+          const pin = boundDeploymentStore.getPinnedDelivery(record.deliveryKey)
+          return {
+            taskId: record.taskId,
+            deliveryKey: record.deliveryKey,
+            tenantId: record.tenantId,
+            projectCode: record.projectCode,
+            revisionId: record.revisionId,
+            ownerMemberId: record.ownerMemberId,
+            ownerPersonKey: record.ownerPersonKey,
+            pinnedAuthorizationSeq: pin?.pinnedAuthorizationSeq,
+            pinnedMembershipAuthSeq: pin?.pinnedMembershipAuthSeq,
+            capabilityRevoked: pin?.webCapabilityRevoked === true || pin?.projectCapabilityRevoked === true,
+          }
+        }
+        return undefined
+      })
       const projectPublication = new CloudProjectPublicationService(
         await facility.open(cloudProjectPublicationsDomainSpec),
         deploymentStore,
@@ -2590,10 +2646,10 @@ function applyPinnedToolRestrictions(
   pinned: PinnedSessionExecution,
 ): void {
   const globalCeiling: readonly string[] = pinned.role === 'team-seat'
-    ? ['read', 'write', 'edit', ...PROJECT_MATERIAL_TOOLS]
+    ? ['read', 'write', 'edit', ...PROJECT_MATERIAL_TOOLS, ...OPTIONAL_PROJECT_TOOLS]
     : pinned.role === 'team-lead'
-      ? [...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS]
-      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS, ...PROJECT_MATERIAL_TOOLS, ...OPTIONAL_CONNECTOR_TOOLS]
+      ? [...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS, ...OPTIONAL_PROJECT_TOOLS]
+      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS, ...PROJECT_MATERIAL_TOOLS, ...OPTIONAL_CONNECTOR_TOOLS, ...OPTIONAL_PROJECT_TOOLS]
   const globalAllowed = [...pinned.allowedTools].filter(
     name => globalCeiling.includes(name) && rootTools.get(name) !== undefined,
   )
@@ -2630,6 +2686,9 @@ function resolveRegisteredCloudInventory(
     if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
   }
   for (const toolName of OPTIONAL_CONNECTOR_TOOLS) {
+    if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+  }
+  for (const toolName of OPTIONAL_PROJECT_TOOLS) {
     if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
   }
   if (ctx.tools.get('web_search') !== undefined && webReadiness.search.ready) {

@@ -1088,10 +1088,27 @@ export class CloudProjectPublicationService {
         return { ok: true, person, personKey: matched.personKey }
       }
     }
+    const resolverDecision = this.deploymentStore.getAuthorizationResolver().authorizeProjectManager({
+      caller: {
+        kind: 'device',
+        tenantId: device.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        verifiedPerson: verifiedPersons[0],
+        isHostAdmin: device.role === 'admin',
+      },
+      projectCode,
+      revisionId: revision.revisionId,
+    })
+    if (resolverDecision.allowed && verifiedPersons[0] !== undefined) {
+      return { ok: true, person: verifiedPersons[0], personKey: personKey(verifiedPersons[0]) }
+    }
     return {
       ok: false,
       code: 'NOT_DESIGNATED_MANAGER',
-      reason: 'Caller is not a designated Feishu approver for this published revision and bound group',
+      reason: resolverDecision.allowed
+        ? 'Caller is not a designated Feishu approver for this published revision and bound group'
+        : resolverDecision.reason,
     }
   }
 
@@ -1123,12 +1140,7 @@ export class CloudProjectPublicationService {
     }
 
     if (audienceScope === 'narrow') {
-      if (publishedAllowlist.length > 0) {
-        return [...keys]
-      }
-      for (const grant of this.deploymentStore.listFeishuParticipantGrants({ projectCode: revision.projectCode, status: 'active' })) {
-        addIfActive(grant.person)
-      }
+      // Narrow audience fails closed when allowlist is empty (no fallback to arbitrary participant grants).
       return [...keys]
     }
 
@@ -1677,6 +1689,14 @@ export class CloudProjectPublicationService {
     const revision = this.deploymentStore.getRevision(task.revisionId)
     if (!revision || revision.projectCode !== task.projectCode || isRevisionRevokedOrUnavailable(revision)) {
       return { allowed: false, code: 'REVISION_REVOKED', reason: 'Task revision is unavailable or revoked' }
+    }
+    const liveDevice = this.deploymentStore.getOrgDevice(device.deviceId)
+    if (!liveDevice || liveDevice.status !== 'active' || liveDevice.revokedAt !== null || liveDevice.memberId !== device.memberId) {
+      return { allowed: false, code: 'UNAUTHORIZED_MEMBER', reason: 'Enrolled device has been revoked or does not match caller' }
+    }
+    const pinned = this.deploymentStore.getPinnedDelivery(task.deliveryKey)
+    if (pinned !== undefined && (pinned.webCapabilityRevoked === true || pinned.projectCapabilityRevoked === true)) {
+      return { allowed: false, code: 'REQUESTER_REVOKED', reason: 'Task access was suppressed after live capability or membership revocation' }
     }
 
     if (this.dingTalkOwnerResolver !== undefined && task.ownerPersonKey.startsWith('dingtalk:')) {

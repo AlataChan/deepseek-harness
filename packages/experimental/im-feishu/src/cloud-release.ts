@@ -30,8 +30,15 @@ import {
   FEISHU_BASE_GET_RECORD_TOOL,
   FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
   OPTIONAL_CONNECTOR_TOOLS,
+  OPTIONAL_PROJECT_TOOLS,
   PRIVATE_PILOT_TOOLS,
+  PROJECT_ASSET_PULL_TOOL,
+  PROJECT_ASSET_PUSH_TOOL,
+  PROJECT_KB_READ_TOOL,
+  PROJECT_KB_RETRIEVE_TOOL,
   PROJECT_MATERIAL_TOOLS,
+  PROJECT_PLAN_MUTATE_TOOL,
+  PROJECT_PLAN_QUERY_TOOL,
   TEAM_LEAD_PILOT_TOOLS,
   TEAM_SEAT_PILOT_TOOLS,
 } from './task-tool-gate.ts'
@@ -55,6 +62,9 @@ export const CLOUD_RELEASE_MANIFEST_V4 = 4
 /** Negotiated manifest successor version adding explicit per-seat Phase D institution connector grants. */
 export const CLOUD_RELEASE_MANIFEST_V5 = 5
 
+/** Negotiated manifest successor version adding explicit per-seat P1 project workspace grants. */
+export const CLOUD_RELEASE_MANIFEST_V6 = 6
+
 /** Protocol versions supported by this build. */
 export const SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS = [CLOUD_PUBLISH_PROTOCOL_VERSION] as const
 
@@ -66,13 +76,23 @@ export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [
   CLOUD_RELEASE_MANIFEST_V4,
 ] as const
 
-/** Manifest versions supported when both workflow execution and Phase D connectors are qualified. */
+/** Manifest versions supported when workflow execution and Phase D connectors are qualified. */
 export const FULL_CLOUD_RELEASE_MANIFEST_VERSIONS = [
   1,
   CLOUD_RELEASE_MANIFEST_VERSION,
   CLOUD_RELEASE_MANIFEST_V3,
   CLOUD_RELEASE_MANIFEST_V4,
   CLOUD_RELEASE_MANIFEST_V5,
+] as const
+
+/** Manifest versions supported when workflow execution, Phase D connectors, and P1 project workspaces are qualified. */
+export const V6_CLOUD_RELEASE_MANIFEST_VERSIONS = [
+  1,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  CLOUD_RELEASE_MANIFEST_V3,
+  CLOUD_RELEASE_MANIFEST_V4,
+  CLOUD_RELEASE_MANIFEST_V5,
+  CLOUD_RELEASE_MANIFEST_V6,
 ] as const
 
 /** Baseline manifest versions supported when workflow execution is not qualified. */
@@ -292,6 +312,100 @@ export const cloudSeatConnectorGrantsSchema = z.object({
 /** Explicit per-seat Phase D connector grants carried on manifest v5. */
 export type CloudSeatConnectorGrants = z.infer<typeof cloudSeatConnectorGrantsSchema>
 
+/** One P1 manifest v6 optional project workspace tool identifier. */
+export const optionalProjectToolSchema = z.enum(OPTIONAL_PROJECT_TOOLS)
+
+/** One P1 manifest v6 optional project workspace tool identifier. */
+export type OptionalProjectTool = z.infer<typeof optionalProjectToolSchema>
+
+/** Per-audience explicit project workspace tool flags; missing or false flags add zero tools. */
+export const cloudProjectAudienceGrantsSchema = z.object({
+  planQuery: z.boolean().default(false),
+  planMutate: z.boolean().default(false),
+  kbRetrieve: z.boolean().default(false),
+  kbRead: z.boolean().default(false),
+  assetPull: z.boolean().default(false),
+  assetPush: z.boolean().default(false),
+}).strict()
+
+/** Per-audience project workspace grant flags. */
+export type CloudProjectAudienceGrants = z.infer<typeof cloudProjectAudienceGrantsSchema>
+
+/** Explicit restoration flags for previously disabled project capabilities on a freshly submitted v6 revision. */
+export const cloudSeatProjectRestoreSchema = z.object({
+  private: cloudProjectAudienceGrantsSchema.optional(),
+  group: cloudProjectAudienceGrantsSchema.optional(),
+}).strict()
+
+/** Explicit per-seat P1 project workspace grants with independent private/group flags and frozen vault pins (manifest v6 only). */
+export const cloudSeatProjectGrantsSchema = z.object({
+  private: cloudProjectAudienceGrantsSchema.default({
+    planQuery: false,
+    planMutate: false,
+    kbRetrieve: false,
+    kbRead: false,
+    assetPull: false,
+    assetPush: false,
+  }),
+  group: cloudProjectAudienceGrantsSchema.default({
+    planQuery: false,
+    planMutate: false,
+    kbRetrieve: false,
+    kbRead: false,
+    assetPull: false,
+    assetPush: false,
+  }),
+  restore: cloudSeatProjectRestoreSchema.optional(),
+  /** Immutable vault file digests (`relativePath -> sha256`) frozen at publication so newer uploads never leak into pinned runs. */
+  pinnedAssetDigests: z.record(
+    z.string().min(1).max(512),
+    z.string().regex(/^[0-9a-f]{64}$/),
+  ).optional(),
+}).strict()
+
+/** Explicit per-seat P1 project workspace grants carried on manifest v6. */
+export type CloudSeatProjectGrants = z.infer<typeof cloudSeatProjectGrantsSchema>
+
+/** Durable live project capability disablement record for one `(employee, projectCode, capability, audience)` tuple. */
+export const projectCapabilityDisableStateSchema = z.object({
+  employeeId: z.string().min(1).max(128),
+  projectCode: z.string().min(1).max(128),
+  capability: optionalProjectToolSchema,
+  audience: capabilityAudienceSchema,
+  disabledAtSeq: z.number().int().positive(),
+  operationId: z.string().min(1).max(128),
+  disabledByMemberId: z.string().min(1).max(128),
+  disabledAt: z.iso.datetime(),
+  reason: z.string().max(512).nullable(),
+}).strict()
+
+/** Durable live project capability disablement state. */
+export type ProjectCapabilityDisableState = z.infer<typeof projectCapabilityDisableStateSchema>
+
+/** Non-network Linux readiness snapshot for P1 project workspace capabilities. */
+export const cloudProjectWorkspaceReadinessSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  planServiceMounted: z.boolean(),
+  vaultServiceMounted: z.boolean(),
+  kbProviderReady: z.boolean(),
+  confinedWorkerReady: z.boolean(),
+  standingTeamsQualified: z.boolean(),
+  supportedStandingTeams: z.array(z.enum(SUPPORTED_STANDING_TEAM_IDS)),
+  tools: z.object({
+    planQueryRegistered: z.boolean(),
+    planMutateRegistered: z.boolean(),
+    kbRetrieveRegistered: z.boolean(),
+    kbReadRegistered: z.boolean(),
+    assetPullRegistered: z.boolean(),
+    assetPushRegistered: z.boolean(),
+  }).strict(),
+  disabledCapabilities: z.array(projectCapabilityDisableStateSchema).default([]),
+}).strict()
+
+/** Non-network Linux readiness snapshot for P1 project workspace capabilities. */
+export type CloudProjectWorkspaceReadinessSnapshot = z.infer<typeof cloudProjectWorkspaceReadinessSchema>
+
 /** Redacted resource readiness summary included in `/v1/org/phase-d/capabilities`. */
 export const cloudPhaseDResourceSummarySchema = z.object({
   resourceId: z.string().min(1).max(128),
@@ -469,6 +583,7 @@ export const cloudReleaseIssueCodeSchema = z.enum([
   'OPTIONAL_CAPABILITY_UNSUPPORTED',
   'WEB_CAPABILITY_NOT_READY',
   'CONNECTOR_CAPABILITY_NOT_READY',
+  'PROJECT_CAPABILITY_NOT_READY',
 ])
 
 /** One closed validation issue code. */
@@ -549,6 +664,7 @@ export const cloudReleaseSeatSchema = z.object({
   declaredPaths: z.array(z.string().min(1).max(512)).max(64).optional(),
   webGrants: cloudSeatWebGrantsSchema.optional(),
   connectorGrants: cloudSeatConnectorGrantsSchema.optional(),
+  projectGrants: cloudSeatProjectGrantsSchema.optional(),
 }).strict()
 
 /** Portable seat specification. */
@@ -998,6 +1114,7 @@ export function createLinuxCapabilityInventory(options: {
   readonly manifestVersions?: readonly number[] | undefined
   readonly workflowsQualified?: boolean | undefined
   readonly connectorsQualified?: boolean | undefined
+  readonly projectsQualified?: boolean | undefined
   readonly limits?: Partial<z.output<typeof cloudReleaseLimitsSchema>> | undefined
 }): LinuxCapabilityInventory {
   const defaultTools = Array.from(new Set<string>([
@@ -1011,6 +1128,7 @@ export function createLinuxCapabilityInventory(options: {
       ...BASELINE_CLOUD_RELEASE_MANIFEST_VERSIONS,
       ...(options.workflowsQualified === true ? [CLOUD_RELEASE_MANIFEST_V4] : []),
       ...(options.connectorsQualified === true ? [CLOUD_RELEASE_MANIFEST_V5] : []),
+      ...(options.projectsQualified === true ? [CLOUD_RELEASE_MANIFEST_V6] : []),
     ]
   return linuxCapabilityInventorySchema.parse({
     protocolVersions: [...SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS],
@@ -1113,6 +1231,83 @@ export function manifestRequestsConnectorGrants(manifest: Pick<CloudReleaseManif
 }
 
 /**
+ * Determine whether a seat explicitly requests any manifest v6 project workspace grant or restoration.
+ *
+ * @param seat - Release seat specification.
+ * @returns True when any private/group project tool grant or restore flag is true.
+ */
+export function seatRequestsProjectGrants(seat: Pick<CloudReleaseSeat, 'projectGrants'>): boolean {
+  const grants = seat.projectGrants
+  if (grants === undefined) return false
+  const anyEnabled = (aud: CloudProjectAudienceGrants | undefined): boolean =>
+    aud !== undefined && (
+      aud.planQuery
+      || aud.planMutate
+      || aud.kbRetrieve
+      || aud.kbRead
+      || aud.assetPull
+      || aud.assetPush
+    )
+  return anyEnabled(grants.private)
+    || anyEnabled(grants.group)
+    || anyEnabled(grants.restore?.private)
+    || anyEnabled(grants.restore?.group)
+}
+
+/**
+ * Determine whether a release manifest carries or requests manifest v6 project workspace grants.
+ *
+ * @param manifest - Portable release manifest.
+ * @returns True when any seat requests project workspace grants or restores.
+ */
+export function manifestRequestsProjectGrants(manifest: Pick<CloudReleaseManifest, 'seats'>): boolean {
+  return manifest.seats.some(seat => seatRequestsProjectGrants(seat))
+}
+
+/**
+ * Determine whether a release manifest carries any v6-only project fields or version marker
+ * that strict legacy v1–v5 clients cannot safely inspect or approve.
+ *
+ * @param manifest - Portable release manifest (or null on legacy seed revisions).
+ * @returns True when the revision requires a v6-capable client to represent or approve.
+ */
+export function isUnrepresentableForLegacyV5Manifest(
+  manifest: Pick<CloudReleaseManifest, 'manifestVersion' | 'seats'> | null | undefined,
+): boolean {
+  if (manifest === null || manifest === undefined) return false
+  if (manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V6) return true
+  return manifest.seats.some(seat => seat.projectGrants !== undefined)
+}
+
+/**
+ * Derive the set of ready optional project workspace tools from a Linux readiness snapshot.
+ *
+ * @param readiness - Linux project workspace readiness snapshot.
+ * @returns Set of currently ready optional project tool names.
+ */
+export function availableOptionalProjectToolsFromReadiness(
+  readiness: CloudProjectWorkspaceReadinessSnapshot | undefined,
+): ReadonlySet<OptionalProjectTool> {
+  const ready = new Set<OptionalProjectTool>()
+  if (readiness === undefined) return ready
+  if (readiness.planServiceMounted && readiness.tools.planQueryRegistered) ready.add(PROJECT_PLAN_QUERY_TOOL)
+  if (readiness.planServiceMounted && readiness.tools.planMutateRegistered) ready.add(PROJECT_PLAN_MUTATE_TOOL)
+  if (readiness.vaultServiceMounted && readiness.kbProviderReady && readiness.confinedWorkerReady && readiness.tools.kbRetrieveRegistered) {
+    ready.add(PROJECT_KB_RETRIEVE_TOOL)
+  }
+  if (readiness.vaultServiceMounted && readiness.kbProviderReady && readiness.confinedWorkerReady && readiness.tools.kbReadRegistered) {
+    ready.add(PROJECT_KB_READ_TOOL)
+  }
+  if (readiness.vaultServiceMounted && readiness.confinedWorkerReady && readiness.tools.assetPullRegistered) {
+    ready.add(PROJECT_ASSET_PULL_TOOL)
+  }
+  if (readiness.vaultServiceMounted && readiness.confinedWorkerReady && readiness.tools.assetPushRegistered) {
+    ready.add(PROJECT_ASSET_PUSH_TOOL)
+  }
+  return ready
+}
+
+/**
  * Derive the set of ready optional web capabilities from a Linux readiness snapshot.
  * A mounted tool alone does not establish readiness: both tool registration and
  * non-network provider readiness (including resolved credential presence) must hold.
@@ -1151,6 +1346,12 @@ export interface EffectiveSeatCapabilityInput {
   readonly disabledConnectorCapabilities?: readonly ConnectorCapabilityDisableState[] | undefined
   /** Monotonic connector approval sequence of this revision for explicit restoration precedence. */
   readonly revisionApprovedAtConnectorSeq?: number | null | undefined
+  /** Optional P1 project workspace readiness snapshot narrowing effective project tools. */
+  readonly projectReadiness?: CloudProjectWorkspaceReadinessSnapshot | undefined
+  /** Optional ready project tools set overriding readiness derivation when explicitly provided. */
+  readonly availableProjectTools?: ReadonlySet<OptionalProjectTool> | undefined
+  /** Optional live P1 project capability disablement records for this employee and project. */
+  readonly disabledProjectCapabilities?: readonly ProjectCapabilityDisableState[] | undefined
 }
 
 /** Resolved effective connector grants for one seat and audience. */
@@ -1191,7 +1392,17 @@ export interface EffectiveSeatCapabilityResolution {
   readonly effectiveConnectorGrants: readonly EffectiveSeatConnectorGrant[]
   /** Final effective Phase D named connector tools (`feishu_base_get_record`, `feishu_base_prepare_record_update`). */
   readonly effectiveConnectorTools: readonly OptionalConnectorTool[]
-  /** Complete effective tool allowlist (`baseTools` ∪ `effectiveWebCapabilities` ∪ `effectiveConnectorTools`). */
+  /** Manifest v6 project tools explicitly requested for this audience. */
+  readonly requestedProjectCapabilities: readonly OptionalProjectTool[]
+  /** Manifest v6 project tools explicitly requesting restoration after a prior disablement. */
+  readonly restoreRequestedProjectCapabilities: readonly OptionalProjectTool[]
+  /** Manifest v6 project tools masked by a live disablement record. */
+  readonly maskedProjectCapabilities: readonly OptionalProjectTool[]
+  /** Manifest v6 project tools blocked by missing readiness, disallowlist, or unsupported sourceKind. */
+  readonly unavailableProjectCapabilities: readonly OptionalProjectTool[]
+  /** Final effective manifest v6 project tools for this audience. */
+  readonly effectiveProjectCapabilities: readonly OptionalProjectTool[]
+  /** Complete effective tool allowlist across base, web, connector, and project capabilities. */
   readonly effectiveTools: ReadonlySet<string>
 }
 
@@ -1362,6 +1573,70 @@ export function resolveEffectiveSeatCapabilities(
 
   const effectiveConnectorTools = Array.from(effectiveConnectorToolSet)
 
+  const requestedProjectCapabilities: OptionalProjectTool[] = []
+  const restoreRequestedProjectCapabilities: OptionalProjectTool[] = []
+  const maskedProjectCapabilities: OptionalProjectTool[] = []
+  const unavailableProjectCapabilities: OptionalProjectTool[] = []
+  const effectiveProjectCapabilities: OptionalProjectTool[] = []
+
+  if (
+    input.manifestVersion >= CLOUD_RELEASE_MANIFEST_V6
+    && (input.sourceKind === 'employee' || input.sourceKind === 'standing_team')
+    && input.seat.projectGrants !== undefined
+  ) {
+    const audienceGrants = input.seat.projectGrants[input.audience]
+    const restoreGrants = input.seat.projectGrants.restore?.[input.audience]
+    const readyProjectTools = input.availableProjectTools
+      ?? (input.projectReadiness !== undefined
+        ? availableOptionalProjectToolsFromReadiness(input.projectReadiness)
+        : undefined)
+    const projectCandidates: readonly {
+      readonly capability: OptionalProjectTool
+      readonly enabled: boolean
+      readonly restore: boolean
+    }[] = [
+      { capability: PROJECT_PLAN_QUERY_TOOL, enabled: audienceGrants.planQuery, restore: restoreGrants?.planQuery === true },
+      { capability: PROJECT_PLAN_MUTATE_TOOL, enabled: audienceGrants.planMutate, restore: restoreGrants?.planMutate === true },
+      { capability: PROJECT_KB_RETRIEVE_TOOL, enabled: audienceGrants.kbRetrieve, restore: restoreGrants?.kbRetrieve === true },
+      { capability: PROJECT_KB_READ_TOOL, enabled: audienceGrants.kbRead, restore: restoreGrants?.kbRead === true },
+      { capability: PROJECT_ASSET_PULL_TOOL, enabled: audienceGrants.assetPull, restore: restoreGrants?.assetPull === true },
+      { capability: PROJECT_ASSET_PUSH_TOOL, enabled: audienceGrants.assetPush, restore: restoreGrants?.assetPush === true },
+    ]
+    for (const candidate of projectCandidates) {
+      if (!candidate.enabled) continue
+      requestedProjectCapabilities.push(candidate.capability)
+      if (candidate.restore) restoreRequestedProjectCapabilities.push(candidate.capability)
+      if (disallowed.has(candidate.capability)) {
+        unavailableProjectCapabilities.push(candidate.capability)
+        continue
+      }
+      if (
+        input.sourceKind === 'standing_team'
+        && input.projectReadiness !== undefined
+        && !input.projectReadiness.standingTeamsQualified
+      ) {
+        unavailableProjectCapabilities.push(candidate.capability)
+        continue
+      }
+      if (readyProjectTools !== undefined && !readyProjectTools.has(candidate.capability)) {
+        unavailableProjectCapabilities.push(candidate.capability)
+        continue
+      }
+      const disableRec = input.disabledProjectCapabilities?.find(
+        rec => rec.capability === candidate.capability && rec.audience === input.audience,
+      )
+      if (isCapabilityMaskedByDisable({
+        disableRecord: disableRec,
+        revisionApprovedAtSeq: input.revisionApprovedAtSeq,
+        explicitRestoreRequested: candidate.restore,
+      })) {
+        maskedProjectCapabilities.push(candidate.capability)
+        continue
+      }
+      effectiveProjectCapabilities.push(candidate.capability)
+    }
+  }
+
   return {
     baseTools,
     requestedWebCapabilities,
@@ -1377,7 +1652,17 @@ export function resolveEffectiveSeatCapabilities(
     effectiveConnectorCapabilities,
     effectiveConnectorGrants,
     effectiveConnectorTools,
-    effectiveTools: new Set([...baseTools, ...effectiveWebCapabilities, ...effectiveConnectorTools]),
+    requestedProjectCapabilities,
+    restoreRequestedProjectCapabilities,
+    maskedProjectCapabilities,
+    unavailableProjectCapabilities,
+    effectiveProjectCapabilities,
+    effectiveTools: new Set([
+      ...baseTools,
+      ...effectiveWebCapabilities,
+      ...effectiveConnectorTools,
+      ...effectiveProjectCapabilities,
+    ]),
   }
 }
 
@@ -1393,6 +1678,8 @@ export interface ValidateCloudReleaseOptions {
   readonly webReadiness?: CloudWebReadinessSnapshot | undefined
   /** Optional Phase D connector readiness snapshot for validating manifest v5 connector grants. */
   readonly connectorReadiness?: CloudPhaseDReadinessSnapshot | undefined
+  /** Optional P1 project workspace readiness snapshot for validating manifest v6 project grants. */
+  readonly projectReadiness?: CloudProjectWorkspaceReadinessSnapshot | undefined
   /** Optional qualified declarative workflows advertised by the Linux runtime. */
   readonly supportedWorkflows?: readonly CloudWorkflowDescriptor[] | undefined
   /** Enforce that `manifest.tenantId === inventory.tenantId`. Defaults to true. */
@@ -1422,6 +1709,7 @@ export function validateCloudReleaseManifest(
     stagedFiles,
     webReadiness,
     connectorReadiness,
+    projectReadiness,
     supportedWorkflows = SUPPORTED_CLOUD_WORKFLOWS,
     enforceTenantMatch = true,
     enforceProjectGrant = true,
@@ -1518,13 +1806,15 @@ export function validateCloudReleaseManifest(
       resolvedDispatchTarget = manifest.dispatchTarget
     }
   } else if (manifest.sourceKind === 'workflow') {
-    if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V4) {
+    if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V4 || !inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_V4)) {
       addIssue({
         severity: 'error',
         code: 'UNSUPPORTED_MANIFEST_VERSION',
         field: 'manifestVersion',
-        message: `Workflow releases require manifestVersion ${CLOUD_RELEASE_MANIFEST_V4} (received ${manifest.manifestVersion})`,
-        remediation: 'Upgrade Desktop and Linux to support manifest v4 before publishing versioned workflow targets.',
+        message: manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V4
+          ? `Workflow releases require manifestVersion ${CLOUD_RELEASE_MANIFEST_V4} (received ${manifest.manifestVersion})`
+          : `Linux runtime does not advertise workflow manifestVersion ${CLOUD_RELEASE_MANIFEST_V4} ([${inventory.manifestVersions.join(', ')}])`,
+        remediation: 'Upgrade Desktop and Linux to qualify workflow support (manifest v4) before publishing versioned workflow targets.',
       })
     }
     if (manifest.dispatchTarget.kind !== 'flow') {
@@ -1758,13 +2048,15 @@ export function validateCloudReleaseManifest(
     }
 
     if (seat.webGrants !== undefined) {
-      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V3) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V3 || !inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_V3)) {
         addIssue({
           severity: 'error',
           code: 'UNSUPPORTED_MANIFEST_VERSION',
           seatId: seat.seatId,
           field: 'webGrants',
-          message: `Seat '${seat.seatId}' declares explicit webGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V3}`,
+          message: manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V3
+            ? `Seat '${seat.seatId}' declares explicit webGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V3}`
+            : `Linux runtime does not advertise web-grant support (manifestVersion ${CLOUD_RELEASE_MANIFEST_V3})`,
           remediation: 'Upgrade both Desktop and Linux to support manifest v3 or disable optional web capabilities.',
         })
       } else if (manifest.sourceKind !== 'employee' || seat.role !== 'lead') {
@@ -1877,13 +2169,15 @@ export function validateCloudReleaseManifest(
       }
     }
     if (seat.connectorGrants !== undefined) {
-      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V5) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V5 || !inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_V5)) {
         addIssue({
           severity: 'error',
           code: 'UNSUPPORTED_MANIFEST_VERSION',
           seatId: seat.seatId,
           field: 'connectorGrants',
-          message: `Seat '${seat.seatId}' declares explicit connectorGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V5}`,
+          message: manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V5
+            ? `Seat '${seat.seatId}' declares explicit connectorGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V5}`
+            : `Linux runtime does not advertise Phase D connector support (manifestVersion ${CLOUD_RELEASE_MANIFEST_V5})`,
           remediation: 'Upgrade both Desktop and Linux to support manifest v5 or remove connector grants.',
         })
       } else if (manifest.sourceKind !== 'employee' || seat.role !== 'lead') {
@@ -2026,6 +2320,132 @@ export function validateCloudReleaseManifest(
                   remediation: 'Enable write on the enrolled resource or uncheck updateField on this release.',
                 })
               }
+            }
+          }
+        }
+      }
+    }
+    if (seat.projectGrants !== undefined) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V6) {
+        addIssue({
+          severity: 'error',
+          code: 'UNSUPPORTED_MANIFEST_VERSION',
+          seatId: seat.seatId,
+          field: 'projectGrants',
+          message: `Seat '${seat.seatId}' declares explicit projectGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V6}`,
+          remediation: 'Upgrade both Desktop and Linux to support manifest v6 or remove project workspace grants.',
+        })
+      } else if (!inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_V6)) {
+        addIssue({
+          severity: 'error',
+          code: 'UNSUPPORTED_MANIFEST_VERSION',
+          seatId: seat.seatId,
+          field: 'projectGrants',
+          message: `Linux runtime does not advertise project workspace support (manifestVersion ${CLOUD_RELEASE_MANIFEST_V6})`,
+          remediation: 'Upgrade the Linux resident runtime to support manifest v6 before submitting project grants.',
+        })
+      } else if (manifest.sourceKind === 'workflow') {
+        if (seatRequestsProjectGrants(seat)) {
+          addIssue({
+            severity: 'error',
+            code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+            seatId: seat.seatId,
+            field: 'projectGrants',
+            message: `Seat '${seat.seatId}' requests project workspace grants on a workflow target, which is unsupported`,
+            remediation: 'Remove projectGrants from workflow candidates or publish a single employee / qualified standing team.',
+          })
+        }
+      } else if (
+        manifest.sourceKind === 'standing_team'
+        && projectReadiness !== undefined
+        && !projectReadiness.standingTeamsQualified
+      ) {
+        addIssue({
+          severity: 'error',
+          code: 'PROJECT_CAPABILITY_NOT_READY',
+          seatId: seat.seatId,
+          field: 'projectGrants',
+          dependency: 'standing_team',
+          message: 'Standing-team project execution is not qualified on this Linux runtime',
+          remediation: 'Qualify the Phase C standing-team provisioner on Linux before publishing standing-team project grants.',
+        })
+      } else {
+        if (seat.projectGrants.pinnedAssetDigests !== undefined) {
+          for (const assetRelPath of Object.keys(seat.projectGrants.pinnedAssetDigests)) {
+            if (!isSafeRelativeReleasePath(assetRelPath)) {
+              addIssue({
+                severity: 'error',
+                code: 'FILE_PATH_INVALID',
+                seatId: seat.seatId,
+                field: 'projectGrants.pinnedAssetDigests',
+                dependency: assetRelPath,
+                message: `Pinned project asset path '${assetRelPath}' is not a valid portable relative path`,
+                remediation: 'Use normalized vault-relative file paths for pinnedAssetDigests.',
+              })
+            }
+          }
+        }
+        const readyProjectTools = projectReadiness !== undefined
+          ? availableOptionalProjectToolsFromReadiness(projectReadiness)
+          : undefined
+        const flagEntries: readonly { readonly flag: keyof CloudProjectAudienceGrants; readonly tool: OptionalProjectTool }[] = [
+          { flag: 'planQuery', tool: PROJECT_PLAN_QUERY_TOOL },
+          { flag: 'planMutate', tool: PROJECT_PLAN_MUTATE_TOOL },
+          { flag: 'kbRetrieve', tool: PROJECT_KB_RETRIEVE_TOOL },
+          { flag: 'kbRead', tool: PROJECT_KB_READ_TOOL },
+          { flag: 'assetPull', tool: PROJECT_ASSET_PULL_TOOL },
+          { flag: 'assetPush', tool: PROJECT_ASSET_PUSH_TOOL },
+        ]
+        for (const audience of ['private', 'group'] as const) {
+          const audGrants = seat.projectGrants[audience]
+          const audRestores = seat.projectGrants.restore?.[audience]
+          for (const { flag, tool } of flagEntries) {
+            if (audRestores?.[flag] === true && !audGrants[flag]) {
+              addIssue({
+                severity: 'error',
+                code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+                seatId: seat.seatId,
+                field: `projectGrants.restore.${audience}.${flag}`,
+                dependency: tool,
+                message: `Seat '${seat.seatId}' requests restoration of ${audience} '${tool}' without enabling projectGrants.${audience}.${flag}`,
+                remediation: `Enable projectGrants.${audience}.${flag} when requesting restoration or remove the restore flag.`,
+              })
+            }
+            if (!audGrants[flag]) continue
+            if (seat.disallowedTools?.includes(tool)) {
+              addIssue({
+                severity: 'error',
+                code: 'DISALLOWED_TOOL',
+                seatId: seat.seatId,
+                field: `projectGrants.${audience}.${flag}`,
+                dependency: tool,
+                message: `Seat '${seat.seatId}' requests project tool '${tool}' while listing it in disallowedTools`,
+                remediation: `Remove '${tool}' from disallowedTools or disable projectGrants.${audience}.${flag}.`,
+              })
+              continue
+            }
+            if (!installedTools.has(tool)) {
+              addIssue({
+                severity: 'error',
+                code: 'PROJECT_CAPABILITY_NOT_READY',
+                seatId: seat.seatId,
+                field: `projectGrants.${audience}.${flag}`,
+                dependency: tool,
+                message: `Project tool '${tool}' is not registered on the Linux runtime`,
+                remediation: `Upgrade and mount '${tool}' in the Linux resident profile before requesting it.`,
+              })
+              continue
+            }
+            if (readyProjectTools !== undefined && !readyProjectTools.has(tool)) {
+              addIssue({
+                severity: 'error',
+                code: 'PROJECT_CAPABILITY_NOT_READY',
+                seatId: seat.seatId,
+                field: `projectGrants.${audience}.${flag}`,
+                dependency: tool,
+                message: `Project capability '${tool}' is not ready on Linux (required plan, vault, headless KB, or confined worker readiness is absent)`,
+                remediation: 'Ensure the Linux project hub, confined project worker, and headless octopus-kb provider are installed and qualified.',
+              })
             }
           }
         }
@@ -2324,6 +2744,10 @@ export interface DeriveCloudReleaseInput {
   readonly connectorGrants?: CloudSeatConnectorGrants | undefined
   /** Optional live Linux Phase D connector readiness snapshot used during preflight validation. */
   readonly connectorReadiness?: CloudPhaseDReadinessSnapshot | undefined
+  /** Explicit optional P1 project workspace grants (emits manifest v6 when enabled). */
+  readonly projectGrants?: CloudSeatProjectGrants | undefined
+  /** Optional live Linux P1 project workspace readiness snapshot used during preflight validation. */
+  readonly projectReadiness?: CloudProjectWorkspaceReadinessSnapshot | undefined
   /** Optional qualified declarative workflows advertised by the target Linux runtime. */
   readonly supportedWorkflows?: readonly CloudWorkflowDescriptor[] | undefined
   /** Optional pre-verified immutable file payloads read prior to async network lookups. */
@@ -2575,6 +2999,12 @@ export async function deriveCloudReleaseFromLocalAuthoring(
     : undefined
   const wantsConnectorGrants = requestedConnectorGrants !== undefined
     && seatRequestsConnectorGrants({ connectorGrants: requestedConnectorGrants })
+  const requestedProjectGrants = input.projectGrants !== undefined
+    ? cloudSeatProjectGrantsSchema.parse(input.projectGrants)
+    : undefined
+  const wantsProjectGrants = requestedProjectGrants !== undefined
+    && (seatRequestsProjectGrants({ projectGrants: requestedProjectGrants })
+      || (requestedProjectGrants.pinnedAssetDigests !== undefined && Object.keys(requestedProjectGrants.pinnedAssetDigests).length > 0))
 
   if (input.source.kind === 'employee') {
     const { profile } = input.source
@@ -2597,6 +3027,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       ...leadSeat,
       ...(wantsOptionalWebGrants ? { webGrants: requestedWebGrants } : {}),
       ...(wantsConnectorGrants ? { connectorGrants: requestedConnectorGrants } : {}),
+      ...(wantsProjectGrants ? { projectGrants: requestedProjectGrants } : {}),
     })
     dispatchTarget = { kind: 'agent', assistantId: profile.id }
     targetMeta = {
@@ -2627,6 +3058,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       ...leadSeat,
       ...(wantsOptionalWebGrants ? { webGrants: requestedWebGrants } : {}),
       ...(wantsConnectorGrants ? { connectorGrants: requestedConnectorGrants } : {}),
+      ...(wantsProjectGrants ? { projectGrants: requestedProjectGrants } : {}),
     })
     dispatchTarget = { kind: 'flow', workflowId, workflowVersion }
     targetMeta = {
@@ -2675,6 +3107,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       ...coordBuiltSeat,
       ...(wantsOptionalWebGrants ? { webGrants: requestedWebGrants } : {}),
       ...(wantsConnectorGrants ? { connectorGrants: requestedConnectorGrants } : {}),
+      ...(wantsProjectGrants ? { projectGrants: requestedProjectGrants } : {}),
     })
 
     for (const seat of activeSeats) {
@@ -2731,17 +3164,19 @@ export async function deriveCloudReleaseFromLocalAuthoring(
 
   const promptOnly = input.selectedRelativePaths.length === 0 && input.guidelinesFile === ''
   const supportsV2 = input.inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_VERSION)
-  // Connector-enabled candidates ALWAYS emit v5; workflow candidates emit v4; web-enabled employee
-  // candidates emit v3; baseline candidates keep v1/v2 (never silently dropping targets/grants).
-  const version = wantsConnectorGrants
-    ? CLOUD_RELEASE_MANIFEST_V5
-    : input.source.kind === 'workflow'
-      ? CLOUD_RELEASE_MANIFEST_V4
-      : wantsOptionalWebGrants
-        ? CLOUD_RELEASE_MANIFEST_V3
-        : supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1))
-          ? CLOUD_RELEASE_MANIFEST_VERSION
-          : 1
+  // Project-enabled candidates ALWAYS emit v6; connector-enabled emit v5; workflow emit v4;
+  // web-enabled employee emit v3; baseline keep v1/v2 (never silently dropping targets/grants).
+  const version = wantsProjectGrants
+    ? CLOUD_RELEASE_MANIFEST_V6
+    : wantsConnectorGrants
+      ? CLOUD_RELEASE_MANIFEST_V5
+      : input.source.kind === 'workflow'
+        ? CLOUD_RELEASE_MANIFEST_V4
+        : wantsOptionalWebGrants
+          ? CLOUD_RELEASE_MANIFEST_V3
+          : supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1))
+            ? CLOUD_RELEASE_MANIFEST_VERSION
+            : 1
   let generatedInstructions: CloudReleaseFileEntry | undefined
   if (promptOnly && version === 1) {
     const relativePath = 'octopus-release-instructions.md'
@@ -2780,6 +3215,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
     stagedFiles: files,
     ...(input.webReadiness !== undefined ? { webReadiness: input.webReadiness } : {}),
     ...(input.connectorReadiness !== undefined ? { connectorReadiness: input.connectorReadiness } : {}),
+    ...(input.projectReadiness !== undefined ? { projectReadiness: input.projectReadiness } : {}),
     ...(input.supportedWorkflows !== undefined ? { supportedWorkflows: input.supportedWorkflows } : {}),
     enforceTenantMatch: true,
     enforceProjectGrant: true,

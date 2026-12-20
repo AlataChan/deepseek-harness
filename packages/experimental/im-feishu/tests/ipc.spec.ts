@@ -1333,3 +1333,93 @@ it('drains an IPC input that ended before the runtime finished mounting', async 
     await session.done
   } finally { await session.close() }
 })
+
+it('contains async EPIPE/ECONNRESET on refused secondary connections without terminating or reassigning the active writer', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-ipc-epipe-'))
+  const socketPath = join(tempDir, 'tenant.sock')
+  const uncaughtErrors: Error[] = []
+  const onUncaught = (err: Error): void => {
+    uncaughtErrors.push(err)
+  }
+  process.on('uncaughtException', onUncaught)
+
+  let submitCalls = 0
+  const handler: TenantRuntimeIpcHandler = {
+    ...unusedRouteHandlers(),
+    handleSubmitDelivery: vi.fn(async (req: SubmitDeliveryRequest) => {
+      submitCalls += 1
+      return {
+        id: req.id,
+        type: 'submit_delivery_ack',
+        deliveryKey: req.deliveryKey,
+        sessionId: `sess-${submitCalls}`,
+        requestId: req.requestId,
+        status: 'admitted',
+      }
+    }),
+    handleGetDelivery: vi.fn(),
+    handleCancelDelivery: vi.fn(),
+    handleGetApprovalContext: vi.fn(),
+  }
+
+  const server = new TenantIpcServer({
+    expectedTenantId: 'tenant_epipe',
+    socketPath,
+    releaseOnDisconnect: true,
+  }, undefined, handler)
+  await server.listen()
+
+  const activeClient = new TenantIpcClient(socketPath, 'ingress_primary', 'tenant_epipe')
+  try {
+    await activeClient.connect()
+    const firstAck = await activeClient.submitDelivery({
+      deliveryKey: 'dk-active-1',
+      requestId: mintImSessionRequestId(),
+      operatorId: 'op-1',
+      prompt: 'before competing disconnect',
+      sessionId: null,
+    })
+    expect(firstAck.status).toBe('admitted')
+
+    // Spawn multiple competing secondary connections that destroy immediately after connect
+    // (reproducing slow startup / handshake-deadline client disconnects while ERR_SECOND_WRITER_REFUSED writes).
+    await Promise.all(Array.from({ length: 12 }, async () => {
+      const secondary = createConnection(socketPath)
+      secondary.on('error', () => { /* expected abrupt peer reset */ })
+      await once(secondary, 'connect')
+      secondary.destroy()
+    }))
+
+    // Also verify a well-behaved secondary still receives ERR_SECOND_WRITER_REFUSED cleanly.
+    const politeSecondary = createConnection(socketPath)
+    let refusedLine = ''
+    await new Promise<void>((resolveRead) => {
+      politeSecondary.on('data', (chunk) => {
+        refusedLine += chunk.toString('utf8')
+      })
+      politeSecondary.once('close', () => { resolveRead() })
+      politeSecondary.on('error', () => { resolveRead() })
+    })
+    expect(refusedLine).toContain('ERR_SECOND_WRITER_REFUSED')
+
+    // Wait a tick for any deferred async socket errors to surface.
+    await new Promise(resolveWait => setTimeout(resolveWait, 50))
+    expect(uncaughtErrors).toHaveLength(0)
+
+    // Active writer retains uninterrupted ownership and continues serving deliveries.
+    const secondAck = await activeClient.submitDelivery({
+      deliveryKey: 'dk-active-2',
+      requestId: mintImSessionRequestId(),
+      operatorId: 'op-1',
+      prompt: 'after competing disconnects',
+      sessionId: null,
+    })
+    expect(secondAck.status).toBe('admitted')
+    expect(submitCalls).toBe(2)
+  } finally {
+    process.off('uncaughtException', onUncaught)
+    await activeClient.close().catch(() => undefined)
+    await server.close().catch(() => undefined)
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})

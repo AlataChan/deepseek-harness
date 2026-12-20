@@ -95,6 +95,7 @@ import {
   availableOptionalWebToolsFromReadiness,
   resolveEffectiveSeatCapabilities,
   type CloudPhaseDReadinessSnapshot,
+  type CloudProjectWorkspaceReadinessSnapshot,
   type OptionalWebCapability,
 } from './cloud-release.ts'
 import type { PublicationAudienceScope } from './cloud-org-schema.ts'
@@ -351,6 +352,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private cloudDingTalkStore: CloudDingTalkStore | undefined
   private cloudConnectorService: CloudConnectorService | undefined
   private lastConnectorReadiness: CloudPhaseDReadinessSnapshot | undefined
+  private lastProjectReadiness: CloudProjectWorkspaceReadinessSnapshot | undefined
   private readonly publishedTurnContextByDelivery = new Map<string, {
     readonly scope: CloudConversationScope
     readonly topicEpoch: number
@@ -724,7 +726,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
     const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
     const connectorReadiness = await this.cloudDeploymentStore.resolveConnectorReadiness()
+    const projectReadiness = await this.cloudDeploymentStore.resolveProjectReadiness()
     if (connectorReadiness !== undefined) this.lastConnectorReadiness = connectorReadiness
+    if (projectReadiness !== undefined) this.lastProjectReadiness = projectReadiness
     const effectiveResolution = resolveEffectiveSeatCapabilities({
       manifestVersion: pinnedSpec.manifest.manifestVersion,
       sourceKind: pinnedSpec.manifest.sourceKind,
@@ -736,6 +740,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
       ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
       ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+      ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+      disabledProjectCapabilities: this.cloudDeploymentStore.listDisabledProjectCapabilities(
+        pinnedSpec.manifest.target.id,
+        pinnedSpec.projectCode,
+      ),
       ...(this.cloudConnectorService !== undefined
         ? {
           disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(pinnedSpec.manifest.target.id),
@@ -1860,7 +1869,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
       const webReadiness = await deploymentStore.resolveWebReadiness()
       const connectorReadiness = await deploymentStore.resolveConnectorReadiness()
+      const projectReadiness = await deploymentStore.resolveProjectReadiness()
       if (connectorReadiness !== undefined) this.lastConnectorReadiness = connectorReadiness
+      if (projectReadiness !== undefined) this.lastProjectReadiness = projectReadiness
       const effectiveResolution = resolveEffectiveSeatCapabilities({
         manifestVersion: pinnedSpec.manifest.manifestVersion,
         sourceKind: pinnedSpec.manifest.sourceKind,
@@ -1872,6 +1883,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
         ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
         ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+        ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+        disabledProjectCapabilities: deploymentStore.listDisabledProjectCapabilities(pinnedSpec.manifest.target.id, pinnedSpec.projectCode),
         ...(this.cloudConnectorService !== undefined
           ? {
             disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(pinnedSpec.manifest.target.id),
@@ -2601,6 +2614,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(spec.manifest.target.id),
       revisionApprovedAtSeq: spec.revision.approvedAtSeq ?? null,
       ...(syncConnectorReadiness !== undefined ? { connectorReadiness: syncConnectorReadiness } : {}),
+      ...(this.lastProjectReadiness !== undefined ? { projectReadiness: this.lastProjectReadiness } : {}),
+      disabledProjectCapabilities: this.cloudDeploymentStore.listDisabledProjectCapabilities(spec.manifest.target.id, spec.projectCode),
       ...(this.cloudConnectorService !== undefined
         ? {
           disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(spec.manifest.target.id),
@@ -3148,7 +3163,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
     const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
     const connectorReadiness = await this.cloudDeploymentStore.resolveConnectorReadiness()
+    const projectReadiness = await this.cloudDeploymentStore.resolveProjectReadiness()
     if (connectorReadiness !== undefined) this.lastConnectorReadiness = connectorReadiness
+    if (projectReadiness !== undefined) this.lastProjectReadiness = projectReadiness
     const effectiveResolution = resolveEffectiveSeatCapabilities({
       manifestVersion: pinnedSpec.manifest.manifestVersion,
       sourceKind: pinnedSpec.manifest.sourceKind,
@@ -3160,6 +3177,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
       ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
       ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+      ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+      disabledProjectCapabilities: this.cloudDeploymentStore.listDisabledProjectCapabilities(
+        pinnedSpec.manifest.target.id,
+        pinnedSpec.projectCode,
+      ),
       ...(this.cloudConnectorService !== undefined
         ? {
           disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(pinnedSpec.manifest.target.id),
@@ -3844,8 +3866,30 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         return { allowed: false as const, reason: 'audience_changed' as const }
       }
       const originRev = this.cloudDeploymentStore?.getRevision(turn.revisionId)
-      if (!originRev || (originRev.revokedAt !== undefined && originRev.revokedAt !== null)) {
+      if (!originRev || originRev.status === 'failed' || (originRev.revokedAt !== undefined && originRev.revokedAt !== null)) {
         return { allowed: false as const, reason: 'revoked' as const }
+      }
+      if (turn.deliveryKey !== undefined) {
+        const originPin = this.cloudDeploymentStore?.getPinnedDelivery(turn.deliveryKey)
+        if (originPin?.webCapabilityRevoked === true || originPin?.projectCapabilityRevoked === true) {
+          return { allowed: false as const, reason: 'revoked' as const }
+        }
+      }
+      if (this.cloudDeploymentStore !== undefined) {
+        const disabledProjectCaps = this.cloudDeploymentStore.listDisabledProjectCapabilities(
+          input.pinnedSpec.manifest.target.id,
+          input.pinnedSpec.projectCode,
+        )
+        const originApprovedSeq = originRev.approvedAtSeq ?? 0
+        const hasProjectRef = turn.sourceRefs.some(
+          ref => ref.startsWith('project:') || ref.startsWith('kb:') || ref.startsWith('asset:'),
+        )
+        const anyDisabledAfterOrigin = disabledProjectCaps.some(
+          d => d.audience === input.audience && d.disabledAtSeq > originApprovedSeq,
+        )
+        if (hasProjectRef && anyDisabledAfterOrigin) {
+          return { allowed: false as const, reason: 'revoked' as const }
+        }
       }
       // Enforce current connector record grant & live readability on BOTH same-revision and cross-revision turns.
       const turnConnectorRefs = new Set<string>(turn.sourceRefs.filter(ref => ref.startsWith('connector:')))
@@ -3959,6 +4003,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const prior = this.cloudDeploymentStore?.getPinnedDelivery(turn.deliveryKey)
       const receipt = this.receiptStorage.getReceipt(turn.deliveryKey)
       if (turn.deliveryKey === request.deliveryKey || prior?.generation !== spec.generation || prior.revisionId !== spec.revisionId
+        || prior.webCapabilityRevoked === true || prior.projectCapabilityRevoked === true
         || prior.resultDeliveryStatus !== 'sent' || receipt?.operatorId !== request.operatorId || receipt.status !== 'completed'
         || receipt.resultText === null || sanitizeOutboundText(receipt.resultText) !== turn.reply
         || (identity.chatType === 'group' && prior.recipientPolicy !== 'group_reply')
@@ -4002,7 +4047,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }) === true) continue
       keys.add(personKey(person))
     }
-    if (pinnedSpec.audienceScope === 'narrow' && publishedPeople.length > 0) {
+    if (pinnedSpec.audienceScope === 'narrow') {
+      // Narrow audience strictly fails closed when the explicit allowlist is empty.
       return [...keys]
     }
     for (const key of participantKeys) {
@@ -5164,6 +5210,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         const draftPath = await realpath(rawDraftPath)
         const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
         const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+        const projectReadiness = await this.cloudDeploymentStore.resolveProjectReadiness()
+        if (projectReadiness !== undefined) this.lastProjectReadiness = projectReadiness
         const effectiveResolution = resolveEffectiveSeatCapabilities({
           manifestVersion: pinnedSpec.manifest.manifestVersion,
           sourceKind: pinnedSpec.manifest.sourceKind,
@@ -5174,6 +5222,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
           revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
           ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+          ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+          disabledProjectCapabilities: this.cloudDeploymentStore.listDisabledProjectCapabilities(
+            pinnedSpec.manifest.target.id,
+            pinnedSpec.projectCode,
+          ),
         })
         const leadExec: PinnedSessionExecution = {
           deliveryKey: flowRun.deliveryKey,
@@ -5687,15 +5740,21 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (this.cloudDeploymentStore !== undefined) {
       const pin = this.cloudDeploymentStore.getPinnedDelivery(deliveryKey)
       const pinnedSession = this.pinnedSessions.get(reconciliation.sessionId)
-      if (pin?.webCapabilityRevoked === true || pinnedSession?.webPermit?.revokedDuringExecution === true) {
-        if (pin !== undefined) {
+      if (
+        pin?.webCapabilityRevoked === true
+        || pin?.projectCapabilityRevoked === true
+        || pinnedSession?.webPermit?.revokedDuringExecution === true
+      ) {
+        if (pin !== undefined && pin.webCapabilityRevoked === true) {
           await this.cloudDeploymentStore.suppressPinnedDeliveryAfterWebRevocation(deliveryKey)
         }
         return {
           state: 'failed',
           requestId: reconciliation.requestId,
           sessionId: reconciliation.sessionId,
-          error: 'Web capability was revoked before result delivery',
+          error: pin?.projectCapabilityRevoked === true
+            ? 'Project capability or membership was revoked before result delivery'
+            : 'Web capability was revoked before result delivery',
         }
       }
       if (pin !== undefined) {
@@ -6012,14 +6071,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             }
           }
         }
-        if (pinnedDelivery.webCapabilityRevoked === true) {
-          await this.cloudDeploymentStore.suppressPinnedDeliveryAfterWebRevocation(request.deliveryKey)
+        if (pinnedDelivery.webCapabilityRevoked === true || pinnedDelivery.projectCapabilityRevoked === true) {
+          if (pinnedDelivery.webCapabilityRevoked === true) {
+            await this.cloudDeploymentStore.suppressPinnedDeliveryAfterWebRevocation(request.deliveryKey)
+          }
           return {
             id: request.id,
             type: 'authorize_result_ack',
             deliveryKey: request.deliveryKey,
             decision: 'deny',
-            reason: 'Web capability was revoked before result delivery',
+            reason: pinnedDelivery.projectCapabilityRevoked === true
+              ? 'Project capability or membership was revoked before result delivery'
+              : 'Web capability was revoked before result delivery',
           }
         }
         const pinnedRev = this.cloudDeploymentStore.getRevision(pinnedDelivery.revisionId)
@@ -6151,7 +6214,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         { messageId: request.messageId, destination },
       )
       const settledStatus: SettleResultResponse['status'] = purpose === 'result'
-        && (updated?.webCapabilityRevoked === true || pinnedRecord.webCapabilityRevoked === true)
+        && (
+          updated?.webCapabilityRevoked === true
+          || pinnedRecord.webCapabilityRevoked === true
+          || updated?.projectCapabilityRevoked === true
+          || pinnedRecord.projectCapabilityRevoked === true
+        )
         ? 'suppressed'
         : (outcome === 'lost' ? 'unknown' : 'sent')
       if (purpose === 'result' && this.artifactStore !== undefined) {
@@ -6569,14 +6637,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
     }
-    if (pinnedSpec.pin.webCapabilityRevoked === true) {
-      await this.cloudDeploymentStore?.suppressPinnedDeliveryAfterWebRevocation(request.deliveryKey)
+    if (pinnedSpec.pin.webCapabilityRevoked === true || pinnedSpec.pin.projectCapabilityRevoked === true) {
+      if (pinnedSpec.pin.webCapabilityRevoked === true) {
+        await this.cloudDeploymentStore?.suppressPinnedDeliveryAfterWebRevocation(request.deliveryKey)
+      }
       return {
         id: request.id,
         type: 'authorize_result_ack',
         deliveryKey: request.deliveryKey,
         decision: 'deny',
-        reason: 'Web capability was revoked before result delivery',
+        reason: pinnedSpec.pin.projectCapabilityRevoked === true
+          ? 'Project capability or membership was revoked before result delivery'
+          : 'Web capability was revoked before result delivery',
       }
     }
     const publishedAllowlist = [...pinnedSpec.readers, ...pinnedSpec.approvers]

@@ -995,12 +995,17 @@ describe('Octopus cloud onboarding, host grants, member publishing, approvals, a
     const { completed: bob } = await fx.enrollFirstAdminViaSsh('bob', 'bob@org.internal')
     const bobSession = bob.adminSession.sessionToken
 
-    // Enroll two regular members: Carol (allowed reader) and Eve (denied reader).
-    const enrollMember = async (memberId: string, displayName: string) => {
+    // Enroll two regular members: Carol (allowed reader with verified Feishu binding) and Eve (denied reader).
+    const enrollMember = async (
+      memberId: string,
+      displayName: string,
+      feishuPerson?: { readonly provider: 'feishu'; readonly appId: string; readonly tenantId: string; readonly family: 'open_id'; readonly value: string },
+    ) => {
       const inv = await fx.client.createInvitation(aliceSession, {
         intendedMemberId: memberId,
         intendedDisplayName: displayName,
         authorizedProjects: ['proj-alpha'],
+        ...(feishuPerson !== undefined ? { intendedFeishuPerson: feishuPerson } : {}),
       })
       const keys = generateDeviceKeyPair()
       const claim = await fx.client.claimInvitation({ inviteCode: inv.inviteCode, publicKeyPem: keys.publicKeyPem })
@@ -1013,7 +1018,9 @@ describe('Octopus cloud onboarding, host grants, member publishing, approvals, a
         signatureBase64: signDeviceProof(keys.privateKeyPem, claim.proofChallenge),
       })
     }
-    const carol = await enrollMember('carol', 'Carol Author')
+    const carol = await enrollMember('carol', 'Carol Author', {
+      provider: 'feishu', appId: 'cli_org', tenantId: 'org_1', family: 'open_id', value: 'carol',
+    })
     const eve = await enrollMember('eve', 'Eve Outsider')
 
     // Organization-wide without explicit confirmation MUST fail!
@@ -1189,9 +1196,26 @@ describe('Octopus cloud onboarding, host grants, member publishing, approvals, a
       statusCode: 403,
       code: 'AUDIENCE_DENIED',
     })
-    // Private task requester can read their own task data.
-    const requesterSelf = await fx.client.checkRevisionAccess(eve.deviceToken, { requesterMemberId: 'eve' })
+    // Caller-supplied requesterMemberId assertions MUST be rejected; private task access derives strictly from server-owned task records.
+    await expect(fx.client.checkRevisionAccess(eve.deviceToken, { requesterMemberId: 'eve' })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'FORGED_OWNERSHIP_REJECTED',
+    })
+    await fx.store.pinDeliveryForAdmission(
+      'private:eve-task-1',
+      fx.store.currentActiveState().generation,
+      {
+        taskId: 'task-eve-owned-1',
+        requesterDmChatId: 'oc_dm_eve',
+        ownerMemberId: 'eve',
+      },
+    )
+    const requesterSelf = await fx.client.checkRevisionAccess(eve.deviceToken, { taskId: 'task-eve-owned-1' })
     expect(requesterSelf.allowed).toBe(true)
+    await expect(fx.client.checkRevisionAccess(alice.deviceToken, { taskId: 'task-eve-owned-1' })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'NOT_PRIVATE_TASK_OWNER',
+    })
 
     // 5. Submit v3, approve with Alice, then queue Alice's revocation BEFORE activation commits!
     const ws3 = await makeWorkspace(fx.root, '# Guidelines v3\nNext version.\n')

@@ -43,6 +43,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   CLOUD_CONNECTORS_DOMAIN_NAME,
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
+  CLOUD_DEPLOYMENT_SCHEMA_VERSION,
   CloudConnectorService,
   CloudDeploymentStore,
   FEISHU_BASE_GET_RECORD_TOOL,
@@ -839,7 +840,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
     await upgradeStoreWithVerifiedBackup({
       sqlitePath: v4SqlitePath,
       backupDir: v4BackupDir,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })
 
@@ -900,7 +901,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       backupDir: prePhaseDBackupDir,
       newerSqlitePath: h.sqlitePath,
       outputSqlitePath: h.sqlitePath,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })).rejects.toSatisfy((err: unknown) => (
       err instanceof StoreRecoveryError
@@ -916,7 +917,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       backupDir: prePhaseDBackupDir,
       newerSqlitePath: h.sqlitePath,
       outputSqlitePath: h.sqlitePath,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
       acknowledgeConnectorReconciliation: true,
     })
@@ -995,7 +996,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       backupDir: prePhaseDBackupDir,
       newerSqlitePath: h.sqlitePath,
       outputSqlitePath: h.sqlitePath,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })
     expect(rb2.connectorReconciliation?.revokedResourceIds).toEqual(['res-b5-revoked'])
@@ -1189,7 +1190,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       backupDir: phaseDBackupDir,
       newerSqlitePath: h.sqlitePath,
       outputSqlitePath: h.sqlitePath,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })
     expect(rbD1.connectorReconciliation?.projectedIntoRestoredStore).toBe(true)
@@ -1200,7 +1201,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       backupDir: phaseDBackupDir,
       newerSqlitePath: h.sqlitePath,
       outputSqlitePath: h.sqlitePath,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })
     expect(rbD2.connectorReconciliation?.revokedResourceIds).toContain('res-b5-phase-d-only')
@@ -1242,7 +1243,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
     await upgradeStoreWithVerifiedBackup({
       sqlitePath: v4SqlitePath,
       backupDir: join(v4Dir, 'backup-reupgrade-v4-to-v5'),
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })
     await v4Copy.reopen()
@@ -1320,7 +1321,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       backupDir: preBackupDir,
       newerSqlitePath: h.sqlitePath,
       outputSqlitePath: h.sqlitePath,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })
     expect(rbStale.connectorReconciliation?.highestAuditSeq).toBe(syntheticHighSeq)
@@ -1381,7 +1382,7 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       backupDir: phaseDBackupDir,
       newerSqlitePath: h.sqlitePath,
       outputSqlitePath: h.sqlitePath,
-      targetSchemaVersion: 5,
+      targetSchemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
       expectedTenantId: 'tenant-b345',
     })
     expect(rbMissing.connectorReconciliation?.highestAuditSeq).toBe(missingMetaSeq)

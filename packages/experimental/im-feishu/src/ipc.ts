@@ -1560,6 +1560,15 @@ export class TenantIpcServer {
 
         // Retain writer ownership until drainage finishes: refuse second writer during active or draining state
         if (this.activeSocket !== null || this.isDraining || this.isClosing) {
+          // Attach an error listener before writing so an already-closed peer emitting async EPIPE/ECONNRESET
+          // on socket.end() is contained without terminating the tenant service or disturbing the active writer.
+          socket.on('error', (_err: Error) => {
+            socket.destroy()
+          })
+          if (socket.destroyed || socket.writableEnded) {
+            socket.destroy()
+            return
+          }
           const errFrame: ErrorResponse = {
             id: randomUUID(),
             type: 'error',
@@ -1568,7 +1577,8 @@ export class TenantIpcServer {
           }
           try {
             socket.end(`${JSON.stringify(errFrame)}\n`)
-          } catch {
+          } catch (_err) {
+            // Peer already closed before refusal frame write; destroy secondary socket only.
             socket.destroy()
           }
           return

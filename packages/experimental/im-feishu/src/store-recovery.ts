@@ -54,10 +54,14 @@ import {
 } from './cloud-connector-service.ts'
 import {
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
+  CLOUD_DEPLOYMENT_SCHEMA_V5,
+  CLOUD_DEPLOYMENT_SCHEMA_V6,
   CLOUD_DEPLOYMENT_SCHEMA_VERSION,
   capabilityDisableOpRecordSchema,
+  projectCapabilityDisableOpRecordSchema,
   type BoundFeishuGroupRoute,
   type CapabilityDisableOpRecord,
+  type ProjectCapabilityDisableOpRecord,
 } from './cloud-deployment-store.ts'
 import { deterministicUuid } from './cloud-org-schema.ts'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
@@ -65,9 +69,11 @@ import { type VerifiedPerson } from './person-identity.ts'
 import {
   capabilityDisableStateSchema,
   connectorCapabilityDisableStateSchema,
+  projectCapabilityDisableStateSchema,
   type CapabilityDisableState,
   type CloudReleaseManifest,
   type ConnectorCapabilityDisableState,
+  type ProjectCapabilityDisableState,
 } from './cloud-release.ts'
 import {
   INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
@@ -168,11 +174,16 @@ export interface WithdrawnSharedEmployeeRecord {
 /** Acknowledged revocations extracted from a newer successor-format store during binary rollback. */
 export interface PreservedRevocationsSummary {
   readonly highestAuthorizationSeq: number
+  readonly highestMembershipAuthSeq?: number | undefined
   readonly capabilityDisables: readonly CapabilityDisableState[]
+  readonly projectCapabilityDisables?: readonly ProjectCapabilityDisableState[] | undefined
   readonly revokedRevisionIds: readonly string[]
   readonly appliedRevokedRevisionIds: readonly string[]
   readonly revokedDeviceIds: readonly string[]
   readonly removedMemberIds: readonly string[]
+  readonly revokedMemberSequences?: Readonly<Record<string, number>> | undefined
+  readonly revokedMemberProjectFences?: Readonly<Record<string, readonly string[]>> | undefined
+  readonly revokedProjectManagerKeys?: readonly string[] | undefined
   readonly revokedParticipantGrantIds: readonly string[]
   readonly revokedAdminTokenIds: readonly string[]
   readonly disabledRouteIds: readonly string[]
@@ -542,12 +553,50 @@ function stripV5FieldsFromPublicationRequest(record: Record<string, unknown>): R
     const diffCopy = { ...(out.diffSummary as Record<string, unknown>) }
     delete diffCopy.capabilityDiffs
     delete diffCopy.connectorCapabilityDiffs
+    delete diffCopy.projectCapabilityDiffs
     out.diffSummary = diffCopy
   }
   if (typeof out.decision === 'object' && out.decision !== null && !Array.isArray(out.decision)) {
     const decCopy = { ...(out.decision as Record<string, unknown>) }
     delete decCopy.approvedAtSeq
+    delete decCopy.approvedAtMembershipSeq
     out.decision = decCopy
+  }
+  return out
+}
+
+function stripV6FieldsFromPublicationRequest(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...record }
+  if (typeof out.diffSummary === 'object' && out.diffSummary !== null && !Array.isArray(out.diffSummary)) {
+    const diffCopy = { ...(out.diffSummary as Record<string, unknown>) }
+    delete diffCopy.projectCapabilityDiffs
+    out.diffSummary = diffCopy
+  }
+  if (typeof out.decision === 'object' && out.decision !== null && !Array.isArray(out.decision)) {
+    const decCopy = { ...(out.decision as Record<string, unknown>) }
+    delete decCopy.approvedAtMembershipSeq
+    out.decision = decCopy
+  }
+  return out
+}
+
+function stripV6FieldsFromPinnedDelivery(pin: Record<string, unknown>): void {
+  delete pin.projectCapabilityRevoked
+  delete pin.pinnedAuthorizationSeq
+  delete pin.pinnedMembershipAuthSeq
+  delete pin.ownerMemberId
+  delete pin.ownerPersonKey
+}
+
+function projectRemovedMemberForTargetSchema(
+  member: Record<string, unknown>,
+  targetSchemaVersion: number,
+): Record<string, unknown> {
+  if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V6) return member
+  const out: Record<string, unknown> = { ...member }
+  delete out.membershipUpdatedAtSeq
+  if (!Array.isArray(out.authorizedProjects) || out.authorizedProjects.length === 0) {
+    out.authorizedProjects = ['__removed_before_rollback__']
   }
   return out
 }
@@ -684,11 +733,16 @@ type CarriedGroupDmDispatchRecord = z.infer<typeof carriedGroupDmDispatchSchema>
 
 const rollbackPreservedRevocationsSchema = z.object({
   highestAuthorizationSeq: z.number().int().nonnegative(),
+  highestMembershipAuthSeq: z.number().int().nonnegative().optional(),
   capabilityDisables: z.array(capabilityDisableStateSchema),
+  projectCapabilityDisables: z.array(projectCapabilityDisableStateSchema).optional(),
   revokedRevisionIds: z.array(z.string().min(1)),
   appliedRevokedRevisionIds: z.array(z.string().min(1)).optional(),
   revokedDeviceIds: z.array(z.string().min(1)).optional(),
   removedMemberIds: z.array(z.string().min(1)).optional(),
+  revokedMemberSequences: z.record(z.string().min(1), z.number().int().nonnegative()).optional(),
+  revokedMemberProjectFences: z.record(z.string().min(1), z.array(z.string().min(1))).optional(),
+  revokedProjectManagerKeys: z.array(z.string().min(1)).optional(),
   revokedParticipantGrantIds: z.array(z.string().min(1)).optional(),
   revokedAdminTokenIds: z.array(z.string().min(1)).optional(),
   disabledRouteIds: z.array(z.string().min(1)).optional(),
@@ -736,6 +790,7 @@ const rollbackCarryForwardLedgerSchema = z.object({
   carriedGroupDmDispatches: z.array(carriedGroupDmDispatchSchema).optional(),
   carriedTeamDeliverySends: z.array(carriedTaskDeliverySendSchema).optional(),
   preservedCapabilityDisableOps: z.array(capabilityDisableOpRecordSchema).optional(),
+  preservedProjectCapabilityDisableOps: z.array(projectCapabilityDisableOpRecordSchema).optional(),
   upgradeLineage: upgradeLineageSchema.optional(),
   recordedAt: z.iso.datetime(),
   preservedRevocations: rollbackPreservedRevocationsSchema,
@@ -2085,11 +2140,197 @@ function applyWithdrawnSharedPublicationsToDb(
   }
 }
 
+function applyV6RevocationsToDb(
+  db: DatabaseSync,
+  domainName: string,
+  params: {
+    readonly highestMembershipAuthSeq: number
+    readonly projectCapabilityDisables: readonly ProjectCapabilityDisableState[]
+    readonly projectCapabilityDisableOps: readonly ProjectCapabilityDisableOpRecord[]
+    readonly revokedMemberSequences: Readonly<Record<string, number>>
+    readonly revokedMemberProjectFences: Readonly<Record<string, readonly string[]>>
+    readonly removedMemberIds: readonly string[]
+    readonly revokedProjectManagerKeys: readonly string[]
+    readonly nowIso: string
+  },
+): void {
+  const activeEntries = readTableEntries(db, domainName, 'active_state')
+  const activeCurrent = activeEntries.get('current')
+  const defaultTenantId = typeof activeCurrent?.tenantId === 'string' && activeCurrent.tenantId.length > 0
+    ? activeCurrent.tenantId
+    : 'tenant-a'
+
+  if (params.highestMembershipAuthSeq > 0) {
+    const authPhysical = ensureDomainTable(db, domainName, 'capability_auth_state')
+    const existingRow = db.prepare(`SELECT value FROM "${authPhysical}" WHERE key = 'current'`).get() as
+      | { readonly value: string }
+      | undefined
+    let currentAuthSeq = 0
+    let currentMembershipSeq = 0
+    let tenantId = defaultTenantId
+    if (existingRow !== undefined) {
+      try {
+        const obj = JSON.parse(existingRow.value) as Record<string, unknown>
+        if (typeof obj.authorizationSeq === 'number') currentAuthSeq = obj.authorizationSeq
+        if (typeof obj.membershipAuthSeq === 'number') currentMembershipSeq = obj.membershipAuthSeq
+        if (typeof obj.tenantId === 'string' && obj.tenantId.length > 0) tenantId = obj.tenantId
+      } catch {
+        // Replace malformed singleton below.
+      }
+    }
+    if (params.highestMembershipAuthSeq > currentMembershipSeq) {
+      db.prepare(`INSERT INTO "${authPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+        .run('current', JSON.stringify({
+          id: 'current',
+          tenantId,
+          authorizationSeq: currentAuthSeq,
+          membershipAuthSeq: params.highestMembershipAuthSeq,
+          updatedAt: params.nowIso,
+        }))
+    }
+  }
+
+  const opsById = new Map<string, ProjectCapabilityDisableOpRecord>()
+  for (const op of params.projectCapabilityDisableOps) {
+    const existing = opsById.get(op.operationId)
+    if (existing === undefined || op.disabledAtSeq > existing.disabledAtSeq) {
+      opsById.set(op.operationId, op)
+    }
+  }
+  if (params.projectCapabilityDisables.length > 0) {
+    const disablesPhysical = ensureDomainTable(db, domainName, 'project_capability_disables')
+    for (const disable of params.projectCapabilityDisables) {
+      const key = `${disable.projectCode}:${disable.employeeId}:${disable.capability}:${disable.audience}`
+      const existingRow = db.prepare(`SELECT value FROM "${disablesPhysical}" WHERE key = ?`).get(key) as
+        | { readonly value: string }
+        | undefined
+      let existingSeq = 0
+      if (existingRow !== undefined) {
+        try {
+          const obj = JSON.parse(existingRow.value) as Record<string, unknown>
+          if (typeof obj.disabledAtSeq === 'number') existingSeq = obj.disabledAtSeq
+        } catch {
+          // Overwrite malformed row.
+        }
+      }
+      if (disable.disabledAtSeq > existingSeq) {
+        db.prepare(`INSERT INTO "${disablesPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+          .run(key, JSON.stringify({
+            ...disable,
+            key,
+            tenantId: defaultTenantId,
+            disabledByDeviceId: null,
+            disabledBySessionId: null,
+          }))
+      }
+      if (!opsById.has(disable.operationId) && disable.disabledAtSeq > 0) {
+        opsById.set(disable.operationId, {
+          operationId: disable.operationId,
+          tenantId: defaultTenantId,
+          projectCode: disable.projectCode,
+          employeeId: disable.employeeId,
+          capability: disable.capability,
+          audience: disable.audience,
+          disabledAtSeq: disable.disabledAtSeq,
+          recordedAt: disable.disabledAt,
+        })
+      }
+    }
+  }
+  if (opsById.size > 0) {
+    const opsPhysical = ensureDomainTable(db, domainName, 'project_capability_disable_ops')
+    for (const opId of [...opsById.keys()].sort()) {
+      const op = opsById.get(opId)
+      if (op === undefined) continue
+      const existingRow = db.prepare(`SELECT value FROM "${opsPhysical}" WHERE key = ?`).get(opId) as
+        | { readonly value: string }
+        | undefined
+      let existingSeq = 0
+      if (existingRow !== undefined) {
+        try {
+          const obj = JSON.parse(existingRow.value) as Record<string, unknown>
+          if (typeof obj.disabledAtSeq === 'number') existingSeq = obj.disabledAtSeq
+        } catch {
+          // Overwrite malformed row.
+        }
+      }
+      if (existingRow === undefined || op.disabledAtSeq > existingSeq) {
+        db.prepare(`INSERT INTO "${opsPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+          .run(opId, JSON.stringify(op))
+      }
+    }
+  }
+
+  // Merge carried member removal sequences and fenced projects into org_state without dropping existing fences.
+  const hasSeqs = Object.keys(params.revokedMemberSequences).length > 0
+  const hasFences = Object.keys(params.revokedMemberProjectFences).length > 0
+  if (hasSeqs || hasFences) {
+    const orgEntries = readTableEntries(db, domainName, 'org_state')
+    const currentOrg = orgEntries.get('current')
+    if (currentOrg !== undefined) {
+      const mergedSeqs: Record<string, number> = {
+        ...(typeof currentOrg.revokedMemberSequences === 'object' && currentOrg.revokedMemberSequences !== null && !Array.isArray(currentOrg.revokedMemberSequences)
+          ? currentOrg.revokedMemberSequences as Record<string, number>
+          : {}),
+      }
+      for (const [mId, seq] of Object.entries(params.revokedMemberSequences)) {
+        if (seq > (mergedSeqs[mId] ?? 0)) mergedSeqs[mId] = seq
+      }
+      const mergedFences: Record<string, string[]> = {
+        ...(typeof currentOrg.revokedMemberProjectFences === 'object' && currentOrg.revokedMemberProjectFences !== null && !Array.isArray(currentOrg.revokedMemberProjectFences)
+          ? currentOrg.revokedMemberProjectFences as Record<string, string[]>
+          : {}),
+      }
+      for (const [mId, projects] of Object.entries(params.revokedMemberProjectFences)) {
+        mergedFences[mId] = [...new Set([...(mergedFences[mId] ?? []), ...projects])].sort()
+      }
+      upsertTableRowIfExists(db, domainName, 'org_state', 'current', {
+        ...currentOrg,
+        revokedMemberSequences: mergedSeqs,
+        revokedMemberProjectFences: mergedFences,
+        updatedAt: params.nowIso,
+      })
+    }
+  }
+
+  // Ensure carried removed members have cleared authorizedProjects on v6 so re-enrollment never inherits prior projects.
+  if (params.removedMemberIds.length > 0 && tableExists(db, domainName, 'org_members')) {
+    const members = readTableEntries(db, domainName, 'org_members')
+    for (const memberId of params.removedMemberIds) {
+      const row = members.get(memberId)
+      if (row !== undefined && row.status === 'removed' && Array.isArray(row.authorizedProjects) && row.authorizedProjects.length > 0) {
+        upsertTableRowIfExists(db, domainName, 'org_members', memberId, {
+          ...row,
+          authorizedProjects: [],
+          updatedAt: params.nowIso,
+        })
+      }
+    }
+  }
+
+  // Reapply revoked project manager entries on v6.
+  if (params.revokedProjectManagerKeys.length > 0 && tableExists(db, domainName, 'project_managers')) {
+    const managers = readTableEntries(db, domainName, 'project_managers')
+    for (const key of params.revokedProjectManagerKeys) {
+      const existing = managers.get(key)
+      if (existing !== undefined && existing.status === 'active') {
+        upsertTableRowIfExists(db, domainName, 'project_managers', key, {
+          ...existing,
+          status: 'revoked',
+          revokedAt: params.nowIso,
+          revokedByMemberId: 'system-rollback-recovery',
+        })
+      }
+    }
+  }
+}
+
 function reapplyCarryForwardLedgerOnUpgrade(
   db: DatabaseSync,
   ledger: RollbackCarryForwardLedger,
   domainName: string,
   nowIso: string,
+  targetSchemaVersion = CLOUD_DEPLOYMENT_SCHEMA_VERSION,
 ): void {
   const {
     highestAuthorizationSeq,
@@ -2104,6 +2345,18 @@ function reapplyCarryForwardLedgerOnUpgrade(
     ledger.preservedCapabilityDisableOps ?? [],
     nowIso,
   )
+  if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V6) {
+    applyV6RevocationsToDb(db, domainName, {
+      highestMembershipAuthSeq: ledger.preservedRevocations.highestMembershipAuthSeq ?? 0,
+      projectCapabilityDisables: ledger.preservedRevocations.projectCapabilityDisables ?? [],
+      projectCapabilityDisableOps: ledger.preservedProjectCapabilityDisableOps ?? [],
+      revokedMemberSequences: ledger.preservedRevocations.revokedMemberSequences ?? {},
+      revokedMemberProjectFences: ledger.preservedRevocations.revokedMemberProjectFences ?? {},
+      removedMemberIds: ledger.preservedRevocations.removedMemberIds ?? [],
+      revokedProjectManagerKeys: ledger.preservedRevocations.revokedProjectManagerKeys ?? [],
+      nowIso,
+    })
+  }
   const revokedRevisionSet = new Set(revokedRevisionIds)
   const existingRevs = readTableEntries(db, domainName, 'revisions')
   if (revokedRevisionIds.length > 0) {
@@ -2677,11 +2930,11 @@ export async function createVerifiedStoreBackup(options: {
     try {
       writeDb.exec('PRAGMA busy_timeout = 5000')
       if (
-        schemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION
+        schemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5
         && existingLedgerEntry !== undefined
         && (existingLedgerEntry.ledger.lifecycleState ?? 'active_rollback') === 'active_rollback'
       ) {
-        reapplyCarryForwardLedgerOnUpgrade(writeDb, existingLedgerEntry.ledger, domainName, nowIso)
+        reapplyCarryForwardLedgerOnUpgrade(writeDb, existingLedgerEntry.ledger, domainName, nowIso, schemaVersion)
         reconcileUpgradedV5DeliveryState(writeDb, domainName)
       }
       writeRecoveryLineageToDb(writeDb, domainName, nextLineage)
@@ -2849,16 +3102,16 @@ export async function upgradeStoreWithVerifiedBackup(options: {
       db.prepare('UPDATE units SET version = ? WHERE name = ?').run(targetSchemaVersion, domainName)
     }
     if (
-      targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION
+      targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5
       && existingLedgerEntry !== undefined
       && (
         current < targetSchemaVersion
         || (existingLedgerEntry.ledger.lifecycleState ?? 'active_rollback') === 'active_rollback'
       )
     ) {
-      reapplyCarryForwardLedgerOnUpgrade(db, existingLedgerEntry.ledger, domainName, nowIso)
+      reapplyCarryForwardLedgerOnUpgrade(db, existingLedgerEntry.ledger, domainName, nowIso, targetSchemaVersion)
     }
-    if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+    if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
       reconcileUpgradedV5DeliveryState(db, domainName)
     }
     writeRecoveryLineageToDb(db, domainName, nextLineage)
@@ -2866,7 +3119,7 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   } finally {
     db.close()
   }
-  if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+  if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
     await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
   }
   if (existingLedgerEntry !== undefined) {
@@ -2879,6 +3132,9 @@ export async function upgradeStoreWithVerifiedBackup(options: {
       verifiedBackupSha256: manifest.sha256,
       ...(existingLedgerEntry.ledger.preservedCapabilityDisableOps !== undefined
         ? { preservedCapabilityDisableOps: existingLedgerEntry.ledger.preservedCapabilityDisableOps }
+        : {}),
+      ...(existingLedgerEntry.ledger.preservedProjectCapabilityDisableOps !== undefined
+        ? { preservedProjectCapabilityDisableOps: existingLedgerEntry.ledger.preservedProjectCapabilityDisableOps }
         : {}),
       upgradeLineage: nextLineage,
       recordedAt: nowIso,
@@ -2936,7 +3192,7 @@ export async function ensureCloudDeploymentStoreUpgraded(options: {
     return { migrated: false, reason: 'unit_absent' }
   }
   if (current === targetSchemaVersion) {
-    if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+    if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
       await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
     }
     return { migrated: false, reason: 'already_current', schemaVersion: current }
@@ -3321,7 +3577,7 @@ function buildReservationTombstoneRevision(params: {
     createdByTokenId: 'system-rollback-recovery',
     lastActivationRequestId: null,
     lastError: params.lastError.slice(0, 512),
-    ...(params.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && params.revokedAt !== undefined
+    ...(params.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5 && params.revokedAt !== undefined
       ? { revokedAt: params.revokedAt }
       : {}),
   }
@@ -3723,6 +3979,10 @@ export async function recoverStoreForBinaryRollback(options: {
     newerDisables,
     newerDisableOps,
     newerAuthState,
+    newerOrgState,
+    newerProjectDisables,
+    newerProjectDisableOps,
+    newerProjectManagers,
     newerDevices,
     newerMembers,
     newerParticipants,
@@ -3761,6 +4021,10 @@ export async function recoverStoreForBinaryRollback(options: {
       newerDisables: readTableEntries(newerDb, domainName, 'capability_disables'),
       newerDisableOps: readTableEntries(newerDb, domainName, 'capability_disable_ops'),
       newerAuthState: readTableEntries(newerDb, domainName, 'capability_auth_state'),
+      newerOrgState: readTableEntries(newerDb, domainName, 'org_state'),
+      newerProjectDisables: readTableEntries(newerDb, domainName, 'project_capability_disables'),
+      newerProjectDisableOps: readTableEntries(newerDb, domainName, 'project_capability_disable_ops'),
+      newerProjectManagers: readTableEntries(newerDb, domainName, 'project_managers'),
       newerDevices: readTableEntriesStrict(newerDb, domainName, 'org_devices', 'Newer store'),
       newerMembers: readTableEntriesStrict(newerDb, domainName, 'org_members', 'Newer store'),
       newerParticipants: readTableEntriesStrict(newerDb, domainName, 'feishu_participants', 'Newer store'),
@@ -4134,6 +4398,115 @@ export async function recoverStoreForBinaryRollback(options: {
     .sort((a, b) => a.operationId.localeCompare(b.operationId))
   const revokedRevisionIds = [...revokedRevisionSet]
 
+  // Extract, validate, and merge P1 v6 durable project capability disablements, membershipAuthSeq,
+  // member removal project fences, and revoked project managers so v6 -> v5 -> v6 never revives revoked access.
+  let highestMembershipAuthSeq = 0
+  const newerAuthRow = newerAuthState.get('current')
+  if (
+    typeof newerAuthRow?.membershipAuthSeq === 'number'
+    && Number.isInteger(newerAuthRow.membershipAuthSeq)
+    && newerAuthRow.membershipAuthSeq > highestMembershipAuthSeq
+  ) {
+    highestMembershipAuthSeq = newerAuthRow.membershipAuthSeq
+  }
+  const projectDisablesByKey = new Map<string, ProjectCapabilityDisableState>()
+  const projectDisableOpsById = new Map<string, ProjectCapabilityDisableOpRecord>()
+  const mergedRevokedMemberSequences: Record<string, number> = {}
+  const mergedRevokedMemberProjectFences: Record<string, Set<string>> = {}
+  const mergedRevokedProjectManagerKeys = new Set<string>()
+
+  const mergeProjectDisable = (d: ProjectCapabilityDisableState): void => {
+    const key = `${d.projectCode}:${d.employeeId}:${d.capability}:${d.audience}`
+    const prev = projectDisablesByKey.get(key)
+    if (prev === undefined || d.disabledAtSeq > prev.disabledAtSeq) {
+      projectDisablesByKey.set(key, d)
+    }
+    if (d.disabledAtSeq > highestAuthorizationSeq) highestAuthorizationSeq = d.disabledAtSeq
+  }
+  const mergeProjectDisableOp = (op: ProjectCapabilityDisableOpRecord): void => {
+    const prev = projectDisableOpsById.get(op.operationId)
+    if (prev === undefined || op.disabledAtSeq > prev.disabledAtSeq) {
+      projectDisableOpsById.set(op.operationId, op)
+    }
+    if (op.disabledAtSeq > highestAuthorizationSeq) highestAuthorizationSeq = op.disabledAtSeq
+  }
+  for (const row of newerProjectDisables.values()) {
+    const parsed = projectCapabilityDisableStateSchema.safeParse({
+      employeeId: row.employeeId,
+      projectCode: row.projectCode,
+      capability: row.capability,
+      audience: row.audience,
+      disabledAtSeq: row.disabledAtSeq,
+      operationId: row.operationId,
+      disabledByMemberId: row.disabledByMemberId,
+      disabledAt: row.disabledAt,
+      reason: row.reason ?? null,
+    })
+    if (parsed.success) mergeProjectDisable(parsed.data)
+  }
+  for (const row of newerProjectDisableOps.values()) {
+    const parsed = projectCapabilityDisableOpRecordSchema.safeParse(row)
+    if (parsed.success) mergeProjectDisableOp(parsed.data)
+  }
+  for (const [mgrKey, row] of newerProjectManagers) {
+    if (row.status === 'revoked') mergedRevokedProjectManagerKeys.add(mgrKey)
+  }
+  const newerOrgRow = newerOrgState.get('current')
+  if (
+    newerOrgRow !== undefined
+    && typeof newerOrgRow.revokedMemberSequences === 'object'
+    && newerOrgRow.revokedMemberSequences !== null
+    && !Array.isArray(newerOrgRow.revokedMemberSequences)
+  ) {
+    for (const [mId, seq] of Object.entries(newerOrgRow.revokedMemberSequences as Record<string, unknown>)) {
+      if (typeof seq === 'number' && Number.isInteger(seq) && seq >= 0) {
+        if (seq > (mergedRevokedMemberSequences[mId] ?? 0)) mergedRevokedMemberSequences[mId] = seq
+        if (seq > highestMembershipAuthSeq) highestMembershipAuthSeq = seq
+      }
+    }
+  }
+  if (
+    newerOrgRow !== undefined
+    && typeof newerOrgRow.revokedMemberProjectFences === 'object'
+    && newerOrgRow.revokedMemberProjectFences !== null
+    && !Array.isArray(newerOrgRow.revokedMemberProjectFences)
+  ) {
+    for (const [mId, projects] of Object.entries(newerOrgRow.revokedMemberProjectFences as Record<string, unknown>)) {
+      if (!Array.isArray(projects)) continue
+      const set = mergedRevokedMemberProjectFences[mId] ?? new Set<string>()
+      for (const proj of projects) {
+        if (typeof proj === 'string' && proj.length > 0) set.add(proj)
+      }
+      if (set.size > 0) mergedRevokedMemberProjectFences[mId] = set
+    }
+  }
+  for (const { ledger } of existingLedgerRecords) {
+    const ledgerMemSeq = ledger.preservedRevocations.highestMembershipAuthSeq ?? 0
+    if (ledgerMemSeq > highestMembershipAuthSeq) highestMembershipAuthSeq = ledgerMemSeq
+    for (const d of ledger.preservedRevocations.projectCapabilityDisables ?? []) mergeProjectDisable(d)
+    for (const op of ledger.preservedProjectCapabilityDisableOps ?? []) mergeProjectDisableOp(op)
+    for (const key of ledger.preservedRevocations.revokedProjectManagerKeys ?? []) {
+      mergedRevokedProjectManagerKeys.add(key)
+    }
+    for (const [mId, seq] of Object.entries(ledger.preservedRevocations.revokedMemberSequences ?? {})) {
+      if (seq > (mergedRevokedMemberSequences[mId] ?? 0)) mergedRevokedMemberSequences[mId] = seq
+    }
+    for (const [mId, projects] of Object.entries(ledger.preservedRevocations.revokedMemberProjectFences ?? {})) {
+      const set = mergedRevokedMemberProjectFences[mId] ?? new Set<string>()
+      for (const proj of projects) set.add(proj)
+      if (set.size > 0) mergedRevokedMemberProjectFences[mId] = set
+    }
+  }
+  const projectCapabilityDisables = [...projectDisablesByKey.values()]
+    .sort((a, b) => a.disabledAtSeq - b.disabledAtSeq)
+  const preservedProjectCapabilityDisableOps = [...projectDisableOpsById.values()]
+    .sort((a, b) => a.operationId.localeCompare(b.operationId))
+  const revokedMemberProjectFencesRecord: Record<string, string[]> = {}
+  for (const [mId, set] of Object.entries(mergedRevokedMemberProjectFences)) {
+    revokedMemberProjectFencesRecord[mId] = [...set].sort()
+  }
+  const revokedProjectManagerKeys = [...mergedRevokedProjectManagerKeys].sort()
+
   // Extract, validate, and merge Phase D `im_cloud_connectors` durable revocations, live capability
   // disablements, monotonic connectorAuthSeq/auditSeq floors, and indeterminate/in-flight writes
   // BEFORE any SQLite mutation. Downgrading to a pre-Phase-D backup while `submitted`/`uncertain`
@@ -4453,7 +4826,7 @@ export async function recoverStoreForBinaryRollback(options: {
   }
 
   // Fail closed before mutating any output if state cannot be safely projected to the target legacy version.
-  if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+  if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5) {
     if (revokedRevisionSet.has('rev-0')) {
       throw new StoreRecoveryError(
         'ROLLBACK_PROJECTION_UNSAFE',
@@ -4986,7 +5359,13 @@ export async function recoverStoreForBinaryRollback(options: {
         upsertTableRowIfExists(restoredDb, domainName, 'org_devices', key, dev)
       }
       for (const [key, member] of removedMembers) {
-        upsertTableRowIfExists(restoredDb, domainName, 'org_members', key, member)
+        upsertTableRowIfExists(
+          restoredDb,
+          domainName,
+          'org_members',
+          key,
+          projectRemovedMemberForTargetSchema(member, options.targetSchemaVersion),
+        )
       }
       for (const [key, grant] of revokedParticipants) {
         upsertTableRowIfExists(restoredDb, domainName, 'feishu_participants', key, grant)
@@ -5035,7 +5414,7 @@ export async function recoverStoreForBinaryRollback(options: {
           createdByTokenId: 'system-rollback-recovery',
           lastActivationRequestId: null,
           lastError: `Revoked before binary rollback (revokedAt: ${revokedAt})`.slice(0, 512),
-          ...(options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION ? { revokedAt } : {}),
+          ...(options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5 ? { revokedAt } : {}),
         }
         if (upsertTableRowIfExists(restoredDb, domainName, 'revisions', key, tombstoneRev)) {
           appliedRevokedRevisionIds.push(key)
@@ -5202,7 +5581,7 @@ export async function recoverStoreForBinaryRollback(options: {
       ])
       withdrawnSharedEmployeeIds.push(...withdrawnSharedEmployeeIdSet)
       const legacyBackfilledWithdrawnKeys = new Set<string>()
-      if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+      if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
         for (const [empId, rec] of finalScopedWithdrawals) {
           mergeScopedWithdrawalRecord(
             v5WithdrawnTableTarget,
@@ -5273,11 +5652,17 @@ export async function recoverStoreForBinaryRollback(options: {
         }
         const newerReq = newerRequests.get(reqKey)
         if (status === 'pending' && newerReq?.status === 'rejected') {
-          const projected = options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
-            ? stripV5FieldsFromPublicationRequest(newerReq)
-            : !backupHasConnectorDomain
-              ? stripConnectorDiffsFromPublicationRequest(newerReq)
-              : newerReq
+          let projected = newerReq
+          if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5) {
+            projected = stripV5FieldsFromPublicationRequest(newerReq)
+          } else {
+            if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V6) {
+              projected = stripV6FieldsFromPublicationRequest(projected)
+            }
+            if (!backupHasConnectorDomain) {
+              projected = stripConnectorDiffsFromPublicationRequest(projected)
+            }
+          }
           upsertTableRowIfExists(restoredDb, domainName, 'publication_requests', reqKey, projected)
         }
       }
@@ -5728,11 +6113,14 @@ export async function recoverStoreForBinaryRollback(options: {
             recipientPolicy: 'dm_only',
             boundRoute: null,
           }
-          if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+          if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5) {
             delete updatedPin.audienceScope
             delete updatedPin.resultMessageId
             delete updatedPin.resultDestination
             delete updatedPin.webCapabilityRevoked
+          }
+          if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V6) {
+            stripV6FieldsFromPinnedDelivery(updatedPin)
           }
           upsertTableRowIfExists(restoredDb, domainName, 'pinned_deliveries', deliveryKey, updatedPin)
           suppressedPinnedDeliveryKeys.push(deliveryKey)
@@ -5775,21 +6163,23 @@ export async function recoverStoreForBinaryRollback(options: {
               nextGroupStatus = noticeSettled
             }
           }
-          const newerPinWebSuppressed = newerPin?.webCapabilityRevoked === true || suppressedAuditDeliveryKeys.has(deliveryKey)
+          const newerPinWebSuppressed = newerPin?.webCapabilityRevoked === true
+            || newerPin?.projectCapabilityRevoked === true
+            || suppressedAuditDeliveryKeys.has(deliveryKey)
           if (
-            options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION
+            options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5
             && !backupWebRevoked
             && newerPinWebSuppressed
           ) {
             nextWebRevoked = true
           } else if (
-            options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
+            options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5
             && newerPinWebSuppressed
           ) {
             if (nextResultStatus !== 'sent') nextResultStatus = 'unknown'
             if (nextGroupStatus !== 'sent') nextGroupStatus = 'unknown'
           }
-          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && newerPin !== undefined) {
+          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5 && newerPin !== undefined) {
             if (typeof newerPin.resultMessageId === 'string' || newerPin.resultMessageId === null) {
               nextResultMessageId = newerPin.resultMessageId
             }
@@ -5815,7 +6205,7 @@ export async function recoverStoreForBinaryRollback(options: {
           if (priorCarried !== undefined) {
             nextResultStatus = priorCarried.resultDeliveryStatus
             nextGroupStatus = priorCarried.groupNoticeStatus
-            if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && priorCarried.webCapabilityRevoked === true) {
+            if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5 && priorCarried.webCapabilityRevoked === true) {
               nextWebRevoked = true
             }
             nextResultMessageId = priorCarried.resultMessageId
@@ -5823,7 +6213,7 @@ export async function recoverStoreForBinaryRollback(options: {
             nextReceiptOverride = priorCarried.carriedReceipt
           }
         }
-        const v4Rev0GuardId = options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION && pin.revisionId === 'rev-0'
+        const v4Rev0GuardId = options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5 && pin.revisionId === 'rev-0'
           ? selectV4Rev0GuardRevisionId({
             deliveryKey,
             resultDeliveryStatus: nextResultStatus,
@@ -5870,7 +6260,7 @@ export async function recoverStoreForBinaryRollback(options: {
               needsRev0SettlementGuard = true
             }
           }
-          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
             if (nextWebRevoked) settledPin.webCapabilityRevoked = true
             if (nextResultMessageId !== undefined) settledPin.resultMessageId = nextResultMessageId
             if (nextResultDestination !== undefined) settledPin.resultDestination = nextResultDestination
@@ -5879,6 +6269,9 @@ export async function recoverStoreForBinaryRollback(options: {
             delete settledPin.resultMessageId
             delete settledPin.resultDestination
             delete settledPin.webCapabilityRevoked
+          }
+          if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V6) {
+            stripV6FieldsFromPinnedDelivery(settledPin)
           }
           upsertTableRowIfExists(restoredDb, domainName, 'pinned_deliveries', deliveryKey, settledPin)
           if (nextWebRevoked && !suppressedPinnedDeliveryKeys.includes(deliveryKey)) {
@@ -5918,15 +6311,20 @@ export async function recoverStoreForBinaryRollback(options: {
           const pinRevId = typeof newerPin.revisionId === 'string' ? newerPin.revisionId : null
           const pinRevoked = pinRevId !== null && revokedRevisionSet.has(pinRevId)
           const pinFromPostBackupRev = pinRevId !== null && !backupRevisions.has(pinRevId)
-          const pinWebRevoked = newerPin.webCapabilityRevoked === true || suppressedAuditDeliveryKeys.has(deliveryKey)
+          const pinWebRevoked = newerPin.webCapabilityRevoked === true
+            || newerPin.projectCapabilityRevoked === true
+            || suppressedAuditDeliveryKeys.has(deliveryKey)
           const pinHasWebAudit = allWebAuditDeliveryKeys.has(deliveryKey)
           const pinResultSettled = isSettledDeliveryStatus(newerPin.resultDeliveryStatus)
           const pinGroupSettled = isSettledDeliveryStatus(newerPin.groupNoticeStatus)
           const newerReceipt = newerReceipts.get(deliveryKey)
           const carriedPin: Record<string, unknown> = { ...newerPin }
+          if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V6) {
+            stripV6FieldsFromPinnedDelivery(carriedPin)
+          }
           let suppressed = false
           let carriedReceipt: Record<string, unknown> | undefined
-          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
             if (pinWebRevoked) {
               carriedPin.webCapabilityRevoked = true
               suppressed = true
@@ -6006,7 +6404,7 @@ export async function recoverStoreForBinaryRollback(options: {
       for (const deliveryKey of [...postBackupEntriesToApply.keys()].sort()) {
         const entry = postBackupEntriesToApply.get(deliveryKey)
         if (entry === undefined) continue
-        if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+        if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5) {
           if (entry.pin.revisionId === REV0_SETTLEMENT_GUARD_REV_ID) {
             needsRev0SettlementGuard = true
           } else if (entry.pin.revisionId === REV0_PARTIAL_ALLOW_GUARD_REV_ID) {
@@ -6036,8 +6434,8 @@ export async function recoverStoreForBinaryRollback(options: {
 
       // On same-schema v5+ binary rollback, project acknowledged capability disables, disable-op
       // idempotency keys, monotonic authorizationSeq, and all web_dispatch_audit rows directly into
-      // the restored v5 database so both pre-backup and post-backup delivery audit state persists.
-      if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+      // the restored database so both pre-backup and post-backup delivery audit state persists.
+      if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
         applyCapabilityAuthorizationsToDb(
           restoredDb,
           domainName,
@@ -6046,6 +6444,18 @@ export async function recoverStoreForBinaryRollback(options: {
           preservedCapabilityDisableOps,
           nowIso,
         )
+        if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V6) {
+          applyV6RevocationsToDb(restoredDb, domainName, {
+            highestMembershipAuthSeq,
+            projectCapabilityDisables,
+            projectCapabilityDisableOps: preservedProjectCapabilityDisableOps,
+            revokedMemberSequences: mergedRevokedMemberSequences,
+            revokedMemberProjectFences: revokedMemberProjectFencesRecord,
+            removedMemberIds: removedMembers.map(([k]) => k),
+            revokedProjectManagerKeys,
+            nowIso,
+          })
+        }
         const auditToCarry = new Map<string, Record<string, unknown>>()
         if (!isAlreadyRecoveredInput) {
           for (const [auditKey, auditRow] of newerWebAudit) {
@@ -6295,7 +6705,7 @@ export async function recoverStoreForBinaryRollback(options: {
       }
 
       if (
-        options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
+        options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5
         && needsRev0SettlementGuard
         && !backupRevisions.has(REV0_SETTLEMENT_GUARD_REV_ID)
       ) {
@@ -6311,7 +6721,7 @@ export async function recoverStoreForBinaryRollback(options: {
         upsertTableRowIfExists(restoredDb, domainName, 'revisions', REV0_SETTLEMENT_GUARD_REV_ID, guardTombstone)
       }
       if (
-        options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
+        options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5
         && needsRev0PartialAllowGuard
         && !backupRevisions.has(REV0_PARTIAL_ALLOW_GUARD_REV_ID)
       ) {
@@ -6327,7 +6737,7 @@ export async function recoverStoreForBinaryRollback(options: {
         })
         upsertTableRowIfExists(restoredDb, domainName, 'revisions', REV0_PARTIAL_ALLOW_GUARD_REV_ID, partialGuardTombstone)
       }
-      if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION && neededRev0PartialGroupGuards.size > 0) {
+      if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V5 && neededRev0PartialGroupGuards.size > 0) {
         for (const guardRevId of [...neededRev0PartialGroupGuards.keys()].sort()) {
           if (backupRevisions.has(guardRevId)) continue
           const spec = neededRev0PartialGroupGuards.get(guardRevId)
@@ -6738,11 +7148,16 @@ export async function recoverStoreForBinaryRollback(options: {
     }))
   const preservedRevocations: PreservedRevocationsSummary = {
     highestAuthorizationSeq,
+    ...(highestMembershipAuthSeq > 0 ? { highestMembershipAuthSeq } : {}),
     capabilityDisables: capabilityDisables.sort((a, b) => a.disabledAtSeq - b.disabledAtSeq),
+    ...(projectCapabilityDisables.length > 0 ? { projectCapabilityDisables } : {}),
     revokedRevisionIds: revokedRevisionIds.sort(),
     appliedRevokedRevisionIds: appliedRevokedRevisionIds.sort(),
     revokedDeviceIds: [...mergedRevokedDeviceIds].sort(),
     removedMemberIds: [...mergedRemovedMemberIds].sort(),
+    ...(Object.keys(mergedRevokedMemberSequences).length > 0 ? { revokedMemberSequences: mergedRevokedMemberSequences } : {}),
+    ...(Object.keys(revokedMemberProjectFencesRecord).length > 0 ? { revokedMemberProjectFences: revokedMemberProjectFencesRecord } : {}),
+    ...(revokedProjectManagerKeys.length > 0 ? { revokedProjectManagerKeys } : {}),
     revokedParticipantGrantIds: [...mergedRevokedParticipantGrantIds].sort(),
     revokedAdminTokenIds: [...mergedRevokedAdminTokenIds].sort(),
     disabledRouteIds: [...mergedDisabledRouteIds].sort(),
@@ -6788,6 +7203,7 @@ export async function recoverStoreForBinaryRollback(options: {
     ...(sortedCarriedGroupDmDispatches.length > 0 ? { carriedGroupDmDispatches: sortedCarriedGroupDmDispatches } : {}),
     ...(sortedCarriedTeamDeliverySends.length > 0 ? { carriedTeamDeliverySends: sortedCarriedTeamDeliverySends } : {}),
     ...(preservedCapabilityDisableOps.length > 0 ? { preservedCapabilityDisableOps } : {}),
+    ...(preservedProjectCapabilityDisableOps.length > 0 ? { preservedProjectCapabilityDisableOps } : {}),
     ...(nextRollbackLineage !== undefined ? { upgradeLineage: nextRollbackLineage } : {}),
     recordedAt: nowIso,
     preservedRevocations,
