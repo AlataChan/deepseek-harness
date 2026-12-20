@@ -48,14 +48,57 @@ function recordCheck(name: string, detail?: Record<string, unknown>): void {
   if (detail) report[name] = detail
 }
 
-function resolveBoundedTimeoutMs(envVar: string, fallbackMs: number): number {
-  const raw = process.env[envVar]?.trim()
+export function resolveBoundedTimeoutMs(envVar: string, fallbackMs: number, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[envVar]?.trim()
   if (!raw) return fallbackMs
   const parsed = Number(raw)
   if (!Number.isFinite(parsed) || parsed < 30_000 || parsed > 1_800_000) {
     throw new Error(`${envVar} must be a finite integer in [30000, 1800000], got '${raw}'`)
   }
   return Math.trunc(parsed)
+}
+
+/** Poll interval for observing systemd journal refusal output on slow or emulated hosts. */
+export const JOURNAL_POLL_INTERVAL_MS = 500
+
+/**
+ * Observe journal output for the mandatory fail-closed `STORE_VERSION_NEWER`
+ * refusal on `im_cloud_deployment` up to the caller's bounded external
+ * qualification timeout without re-issuing service start requests.
+ * @param options - Journal reader, bounded deadline, and optional clock/sleep hooks.
+ * @returns Match status, latest journal text, elapsed milliseconds, and poll count.
+ */
+export async function observeFailClosedJournal(options: {
+  readonly readJournal: () => Promise<string>
+  readonly timeoutMs: number
+  readonly pollIntervalMs?: number
+  readonly now?: () => number
+  readonly sleep?: (ms: number) => Promise<void>
+}): Promise<{
+  readonly matched: boolean
+  readonly journal: string
+  readonly elapsedMs: number
+  readonly attempts: number
+}> {
+  const now = options.now ?? (() => Date.now())
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolveWait => setTimeout(resolveWait, ms)))
+  const pollIntervalMs = options.pollIntervalMs ?? JOURNAL_POLL_INTERVAL_MS
+  const startedAt = now()
+  const deadline = startedAt + options.timeoutMs
+  let journal = ''
+  let attempts = 0
+  while (true) {
+    attempts += 1
+    journal = await options.readJournal()
+    if (journal.includes('STORE_VERSION_NEWER') && journal.includes('im_cloud_deployment')) {
+      return { matched: true, journal, elapsedMs: Math.max(0, now() - startedAt), attempts }
+    }
+    const remaining = deadline - now()
+    if (remaining <= 0) {
+      return { matched: false, journal, elapsedMs: Math.max(0, now() - startedAt), attempts }
+    }
+    await sleep(Math.min(pollIntervalMs, remaining))
+  }
 }
 
 const DOCKER_CMD_TIMEOUT_MS = resolveBoundedTimeoutMs('DSH_QUALIFY_DOCKER_TIMEOUT_MS', 300_000)
@@ -248,7 +291,8 @@ async function waitForResidentVersion(expectedDeploymentVersion: 5 | 6): Promise
   readonly manifestVersions: readonly number[]
   readonly units: Record<string, number>
 }> {
-  for (let i = 0; i < 90; i += 1) {
+  const deadline = Date.now() + DOCKER_CMD_TIMEOUT_MS
+  while (Date.now() < deadline) {
     const probe = await insideExit([
       '/opt/octopus/current/bin/node', '--input-type=module', '-e',
       `import https from 'node:https';
@@ -290,28 +334,23 @@ async function waitForResidentVersion(expectedDeploymentVersion: 5 | 6): Promise
         return { manifestVersions: parsed.manifestVersions, units: parsed.units }
       }
     }
-    await new Promise(resolveWait => setTimeout(resolveWait, 250))
+    await new Promise(resolveWait => setTimeout(resolveWait, JOURNAL_POLL_INTERVAL_MS))
   }
   const resLog = await insideExit(['journalctl', '-u', 'dsh-im-a-resident.service', '-n', '80', '--no-pager'])
-  throw new Error(`Resident did not reach v${expectedDeploymentVersion}.\nRESIDENT:\n${resLog.stdout}`)
+  throw new Error(`Resident did not reach v${expectedDeploymentVersion} within ${DOCKER_CMD_TIMEOUT_MS}ms.\nRESIDENT:\n${resLog.stdout}`)
 }
 
 async function assertResidentFailsClosedOnV6Store(): Promise<string> {
   const sinceIso = (await inside('date', '-u', '+%Y-%m-%d %H:%M:%S')).trim()
   await inside('systemctl', 'reset-failed', 'dsh-im-a-resident.service').catch(() => undefined)
   await insideExit(['systemctl', 'start', 'dsh-im-a-resident.service'])
-  let journal = ''
-  let matched = false
-  for (let i = 0; i < 60; i += 1) {
-    journal = (await insideExit([
+  const observation = await observeFailClosedJournal({
+    readJournal: async () => (await insideExit([
       'journalctl', '-u', 'dsh-im-a-resident.service', '--since', sinceIso, '--no-pager',
-    ])).stdout
-    if (journal.includes('STORE_VERSION_NEWER') && journal.includes('im_cloud_deployment')) {
-      matched = true
-      break
-    }
-    await new Promise(resolveWait => setTimeout(resolveWait, 250))
-  }
+    ])).stdout,
+    timeoutMs: DOCKER_CMD_TIMEOUT_MS,
+    pollIntervalMs: JOURNAL_POLL_INTERVAL_MS,
+  })
   // Confirm HTTPS admin endpoint is completely refused (never binds when failing closed).
   const probe = await insideExit([
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
@@ -326,8 +365,8 @@ async function assertResidentFailsClosedOnV6Store(): Promise<string> {
   ])
   await inside('systemctl', 'stop', 'dsh-im-a-resident.service').catch(() => undefined)
   requireCondition(
-    matched && probe.code !== 0,
-    `Expected legacy v5 binary to fail closed with STORE_VERSION_NEWER and refuse HTTPS, got matched=${String(matched)} probe=${JSON.stringify(probe)}\n${journal}`,
+    observation.matched && probe.code !== 0,
+    `Expected legacy v5 binary to fail closed with STORE_VERSION_NEWER and refuse HTTPS within ${DOCKER_CMD_TIMEOUT_MS}ms, got matched=${String(observation.matched)} elapsedMs=${observation.elapsedMs} attempts=${observation.attempts} probe=${JSON.stringify(probe)}\n${observation.journal}`,
   )
   return `STORE_VERSION_NEWER (${probe.stdout.trim()})`
 }
@@ -342,7 +381,8 @@ async function main(): Promise<void> {
     image,
   ])
 
-  for (let i = 0; i < 60; i += 1) {
+  const bootDeadline = Date.now() + DOCKER_CMD_TIMEOUT_MS
+  while (Date.now() < bootDeadline) {
     const st = await insideExit(['systemctl', 'is-system-running'])
     if (st.stdout === 'running' || st.stdout === 'degraded') break
     await new Promise(resolveWait => setTimeout(resolveWait, 300))
@@ -862,4 +902,7 @@ async function run(): Promise<void> {
   }
 }
 
-void run()
+const isEntrypoint = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (isEntrypoint) {
+  void run()
+}
