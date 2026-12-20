@@ -9,7 +9,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-project-workspace/client/CloudProjectPanel
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
@@ -19,6 +19,7 @@ import type {
   CloudProjectAssignmentView,
   CloudProjectAuthorizedMember,
   CloudProjectDisclosureApprovalView,
+  CloudProjectDisclosureEvidence,
   CloudProjectHandoffCitation,
   CloudProjectHandoffPackageView,
   CloudProjectHandoffPreviewView,
@@ -35,6 +36,16 @@ import {
   type CloudProjectWorkbenchOps,
   type ProjectWorkbenchOps,
 } from './rpc-client.ts'
+import {
+  VAULT_ASSET_FILE_ACCEPT,
+  computeSha256Hex,
+  encodeBytesBase64,
+  encodeUtf8Bytes,
+  formatByteSize,
+  readLocalFileBytes,
+  validateVaultByteLength,
+  validateVaultRelativePath,
+} from './vault-upload.ts'
 import css from './ProjectWorkbench.module.css'
 
 /** One of the four primary Project Space views shared with local workspaces. */
@@ -304,13 +315,6 @@ function makeClientOperationId(prefix: string): string {
   return `${prefix}-${randomPart}`
 }
 
-function encodeUtf8Base64(text: string): string {
-  const bytes = new TextEncoder().encode(text)
-  let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
-  return btoa(binary)
-}
-
 function encodePlanItemAssignee(item: CloudProjectPlanItemView): string {
   if (item.assigneeKind === 'human') {
     return item.assigneeId !== null ? `member:${item.assigneeId}` : 'human'
@@ -397,6 +401,34 @@ interface UncertainAssignmentSubmission {
   readonly linkedPlanItemId: string | null
 }
 
+interface PendingVaultFileSelection {
+  readonly scopeKey: string
+  readonly visitSeq: number
+  readonly fileName: string
+  readonly extension: string
+  readonly byteLength: number
+  readonly contentType: string
+  readonly contentBase64: string
+  readonly sha256: string
+  readonly defaultPath: string
+  readonly consentConfirmed: boolean
+  readonly isLocallyEdited: boolean
+  readonly renewedApprovalId: string
+}
+
+interface ReadingLocalFileVisit {
+  readonly scopeKey: string
+  readonly visitSeq: number
+  readonly fileName: string
+}
+
+interface TextUploadDisclosureState {
+  readonly scopeKey: string
+  readonly visitSeq: number
+  readonly isLocallyEdited: boolean
+  readonly renewedApprovalId: string
+}
+
 /**
  * Render one joined Cloud Project Space across Activity, Plan, Tasks, and Assets
  * with the persistent cross-view local/cloud execution composer.
@@ -450,6 +482,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const draftsByScope = sessionStore?.draftsByScope ?? localDraftsByScope
   const setDraftForScope = sessionStore?.setDraftForScope ?? setLocalDraftForScope
   const retrySlotsRef = sessionStore?.retrySlotsRef ?? localRetrySlotsRef
+  const hasExternalSessionStore = sessionStore !== undefined
 
   const currentDraft = useMemo(
     () => draftsByScope[activeScopeKey] ?? createEmptyCloudProjectDraft(projectCode),
@@ -518,6 +551,16 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const localOverviewSeqRef = useRef(0)
   const localOverviewControllerRef = useRef<AbortController | null>(null)
 
+  // Visit-scoped single-file vault selection & pre-transfer consent state: never crosses project/identity switches.
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const fileSelectSeqRef = useRef(0)
+  const uploadSeqRef = useRef(0)
+  const [pendingFileSelection, setPendingFileSelection] = useState<PendingVaultFileSelection | null>(null)
+  const pendingFileSelectionRef = useRef<PendingVaultFileSelection | null>(null)
+  pendingFileSelectionRef.current = pendingFileSelection
+  const [readingFileVisit, setReadingFileVisit] = useState<ReadingLocalFileVisit | null>(null)
+  const [textDisclosureState, setTextDisclosureState] = useState<TextUploadDisclosureState | null>(null)
+
   // Per-scope mutation counters keep Project B interactive while Project A settles, and
   // per-visit read counters ensure abandoned reads from an earlier visit never lock a return visit.
   const busyCountRef = useRef<Map<string, number>>(new Map())
@@ -533,6 +576,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const activeScopeKeyRef = useRef(activeScopeKey)
   activeScopeKeyRef.current = activeScopeKey
   const prevScopeKeyRef = useRef(activeScopeKey)
+  const prevProjectCodeRef = useRef(projectCode)
+  const activeIdentityKey = `${activeTenantId}\u0000${activeMemberId}`
+  const prevIdentityKeyRef = useRef(activeIdentityKey)
   const visitSeqRef = useRef(1)
   const [activeVisitSeq, setActiveVisitSeq] = useState(1)
   const loadSeqRef = useRef(0)
@@ -550,6 +596,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       mountedRef.current = false
       visitSeqRef.current += 1
       loadSeqRef.current += 1
+      fileSelectSeqRef.current += 1
+      uploadSeqRef.current += 1
       localOverviewSeqRef.current += 1
       activeLoadControllerRef.current?.abort()
       activeLoadControllerRef.current = null
@@ -630,16 +678,33 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       kbReadSeqRef.current += 1
       handoffPreviewSeqRef.current += 1
       handoffReadSeqRef.current += 1
+      fileSelectSeqRef.current += 1
+      uploadSeqRef.current += 1
+      if (fileInputRef.current !== null) fileInputRef.current.value = ''
     }
-    setDraftForScope(targetScopeKey, targetProjectCode, prev => (
-      prev.handoffApprovalId.length === 0 ? prev : { ...prev, handoffApprovalId: '' }
-    ))
+    const staleSelected = pendingFileSelectionRef.current?.scopeKey === targetScopeKey
+      ? pendingFileSelectionRef.current
+      : null
+    setDraftForScope(targetScopeKey, targetProjectCode, (prev) => {
+      const clearAutoPath = staleSelected !== null
+        && prev.uploadPath === staleSelected.defaultPath
+        && prev.uploadContent.length === 0
+      if (prev.handoffApprovalId.length === 0 && !clearAutoPath) return prev
+      return {
+        ...prev,
+        ...(prev.handoffApprovalId.length > 0 ? { handoffApprovalId: '' } : {}),
+        ...(clearAutoPath ? { uploadPath: '' } : {}),
+      }
+    })
     if (!mountedRef.current) return
     setOverviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setKbResultState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setKbReadViewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setHandoffPreviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setVerifiedHandoffReadState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setPendingFileSelection(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setReadingFileVisit(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setTextDisclosureState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setDeliverablesState(prev => (
       prev.scopeKey === targetScopeKey
         ? { scopeKey: targetScopeKey, visitSeq: visitSeqRef.current, data: [] }
@@ -828,20 +893,46 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
 
   useEffect(() => {
     const scopeChanged = prevScopeKeyRef.current !== activeScopeKey
+    const identityChanged = prevIdentityKeyRef.current !== activeIdentityKey
     if (scopeChanged) {
+      const previousScopeKey = prevScopeKeyRef.current
+      const previousProjectCode = prevProjectCodeRef.current
       prevScopeKeyRef.current = activeScopeKey
+      prevProjectCodeRef.current = projectCode
+      prevIdentityKeyRef.current = activeIdentityKey
       visitSeqRef.current += 1
       setActiveVisitSeq(visitSeqRef.current)
       kbSearchSeqRef.current += 1
       kbReadSeqRef.current += 1
       handoffPreviewSeqRef.current += 1
       handoffReadSeqRef.current += 1
+      fileSelectSeqRef.current += 1
+      uploadSeqRef.current += 1
+      if (fileInputRef.current !== null) fileInputRef.current.value = ''
+      if (identityChanged && !hasExternalSessionStore) {
+        setLocalDraftsByScope({})
+        localRetrySlotsRef.current = {}
+      } else {
+        const staleSelected = pendingFileSelectionRef.current?.scopeKey === previousScopeKey
+          ? pendingFileSelectionRef.current
+          : null
+        if (staleSelected !== null) {
+          setDraftForScope(previousScopeKey, previousProjectCode, prev => (
+            prev.uploadPath === staleSelected.defaultPath && prev.uploadContent.length === 0
+              ? { ...prev, uploadPath: '' }
+              : prev
+          ))
+        }
+      }
       tenantDriftRequestedForRef.current = null
       setOverviewState(null)
       setKbResultState(null)
       setKbReadViewState(null)
       setHandoffPreviewState(null)
       setVerifiedHandoffReadState(null)
+      setPendingFileSelection(null)
+      setReadingFileVisit(null)
+      setTextDisclosureState(null)
       setDeliverablesState({ scopeKey: activeScopeKey, visitSeq: visitSeqRef.current, data: [] })
       setCitationsState({ scopeKey: activeScopeKey, visitSeq: visitSeqRef.current, data: [] })
       setBoundLocalOverviewState(null)
@@ -858,7 +949,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         activeLoadControllerRef.current = null
       }
     }
-  }, [activeScopeKey, projectCode, activeTenantId, reloadNonce, loadOverview])
+  }, [activeScopeKey, activeIdentityKey, hasExternalSessionStore, projectCode, activeTenantId, reloadNonce, loadOverview, setDraftForScope])
 
   // Strict synchronous ownership projection: previous project data can never render even for one frame.
   const overview = overviewState !== null
@@ -887,6 +978,21 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     : null
   const verifiedHandoffRead = verifiedHandoffReadState !== null && verifiedHandoffReadState.scopeKey === activeScopeKey
     ? verifiedHandoffReadState.data
+    : null
+  const activeSelectedFile = pendingFileSelection !== null
+    && pendingFileSelection.scopeKey === activeScopeKey
+    && pendingFileSelection.visitSeq === activeVisitSeq
+    ? pendingFileSelection
+    : null
+  const readingLocalFile = readingFileVisit !== null
+    && readingFileVisit.scopeKey === activeScopeKey
+    && readingFileVisit.visitSeq === activeVisitSeq
+    ? readingFileVisit
+    : null
+  const activeTextDisclosure = textDisclosureState !== null
+    && textDisclosureState.scopeKey === activeScopeKey
+    && textDisclosureState.visitSeq === activeVisitSeq
+    ? textDisclosureState
     : null
 
   const boundLocalWorkspace = useMemo(
@@ -979,6 +1085,22 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     () => (overview?.assets ?? []).filter(asset => asset.status === 'active'),
     [overview],
   )
+
+  const safeUploadPath = currentDraft.uploadPath.trim()
+  const matchingExistingVaultAsset = useMemo(
+    () => (safeUploadPath.length > 0 ? activeVaultAssets.find(asset => asset.relativePath === safeUploadPath) : undefined),
+    [activeVaultAssets, safeUploadPath],
+  )
+  const uploadNeedsRenewedApproval = activeSelectedFile !== null
+    ? (activeSelectedFile.isLocallyEdited && activeSelectedFile.renewedApprovalId.trim().length === 0)
+    : (activeTextDisclosure?.isLocallyEdited === true && activeTextDisclosure.renewedApprovalId.trim().length === 0)
+  const uploadAssetDisabled = locked
+    || readingLocalFile !== null
+    || safeUploadPath.length === 0
+    || uploadNeedsRenewedApproval
+    || (activeSelectedFile !== null
+      ? !activeSelectedFile.consentConfirmed
+      : currentDraft.uploadContent.length === 0)
 
   const visibleAssignments = useMemo(() => {
     const all = overview?.assignments ?? []
@@ -1391,44 +1513,344 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     }
   }
 
-  const handleUploadAsset = async () => {
-    const safePath = currentDraft.uploadPath.trim()
+  const handleSelectLocalFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.currentTarget.files?.[0] ?? null
+    e.currentTarget.value = ''
+    if (file === null) {
+      return
+    }
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+
+    const pathCheck = validateVaultRelativePath(file.name)
+    if (!pathCheck.ok) {
+      setErrorState({
+        scopeKey: originScopeKey,
+        message: pathCheck.reason === 'unsupported_type'
+          ? t('cloud.assetErrorUnsupportedType', { ext: pathCheck.extension || '(none)' })
+          : t('cloud.assetErrorInvalidPath'),
+        isQueryError: false,
+      })
+      return
+    }
+    const sizeCheck = validateVaultByteLength(file.size)
+    if (!sizeCheck.ok) {
+      setErrorState({
+        scopeKey: originScopeKey,
+        message: sizeCheck.reason === 'empty_file'
+          ? t('cloud.assetErrorEmptyFile')
+          : t('cloud.assetErrorTooLarge', { size: formatByteSize(file.size) }),
+        isQueryError: false,
+      })
+      return
+    }
+
+    const selectSeq = ++fileSelectSeqRef.current
+    setReadingFileVisit({ scopeKey: originScopeKey, visitSeq: originVisit, fileName: file.name })
+    try {
+      const bytes = await readLocalFileBytes(file)
+      if (fileSelectSeqRef.current !== selectSeq || !isVisitCurrent(originScopeKey, originVisit)) {
+        return
+      }
+      const actualSizeCheck = validateVaultByteLength(bytes.byteLength)
+      if (!actualSizeCheck.ok) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: actualSizeCheck.reason === 'empty_file'
+            ? t('cloud.assetErrorEmptyFile')
+            : t('cloud.assetErrorTooLarge', { size: formatByteSize(bytes.byteLength) }),
+          isQueryError: false,
+        })
+        return
+      }
+      const sha256 = await computeSha256Hex(bytes)
+      if (fileSelectSeqRef.current !== selectSeq || !isVisitCurrent(originScopeKey, originVisit)) {
+        return
+      }
+      const contentBase64 = encodeBytesBase64(bytes)
+      const matchingApproval = overview?.disclosureApprovals?.find(
+        approval => approval.status === 'active' && approval.boundDigest.toLowerCase() === sha256,
+      )
+      const previousDefault = pendingFileSelectionRef.current?.scopeKey === originScopeKey
+        ? pendingFileSelectionRef.current.defaultPath
+        : null
+      setPendingFileSelection({
+        scopeKey: originScopeKey,
+        visitSeq: originVisit,
+        fileName: file.name,
+        extension: pathCheck.extension,
+        byteLength: bytes.byteLength,
+        contentType: pathCheck.contentType,
+        contentBase64,
+        sha256,
+        defaultPath: pathCheck.relativePath,
+        consentConfirmed: false,
+        isLocallyEdited: false,
+        renewedApprovalId: matchingApproval?.approvalId ?? '',
+      })
+      setDraftForScope(originScopeKey, originProjectCode, (prev) => {
+        const trimmedExisting = prev.uploadPath.trim()
+        if (trimmedExisting.length === 0 || (previousDefault !== null && prev.uploadPath === previousDefault)) {
+          return { ...prev, uploadPath: pathCheck.relativePath }
+        }
+        const existingCheck = validateVaultRelativePath(trimmedExisting)
+        if (!existingCheck.ok || existingCheck.extension !== pathCheck.extension) {
+          const slashIndex = trimmedExisting.lastIndexOf('/')
+          const nextPath = slashIndex > 0
+            ? `${trimmedExisting.slice(0, slashIndex + 1)}${pathCheck.relativePath}`
+            : pathCheck.relativePath
+          return { ...prev, uploadPath: nextPath }
+        }
+        return prev
+      })
+    } catch (error: unknown) {
+      if (!mountedRef.current || fileSelectSeqRef.current !== selectSeq || !isVisitCurrent(originScopeKey, originVisit)) {
+        return
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      setErrorState({
+        scopeKey: originScopeKey,
+        message: t('cloud.assetErrorReadFailed', { message }),
+        isQueryError: false,
+      })
+    } finally {
+      if (mountedRef.current && fileSelectSeqRef.current === selectSeq) {
+        setReadingFileVisit(prev => (prev?.scopeKey === originScopeKey && prev.visitSeq === originVisit ? null : prev))
+      }
+    }
+  }
+
+  const handleClearSelectedFile = () => {
+    fileSelectSeqRef.current += 1
+    if (fileInputRef.current !== null) {
+      fileInputRef.current.value = ''
+    }
+    const prevSelected = pendingFileSelectionRef.current
+    setReadingFileVisit(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
+    setPendingFileSelection(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
+    setErrorState(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
+    if (prevSelected !== null && prevSelected.scopeKey === activeScopeKey) {
+      const staleDefault = prevSelected.defaultPath
+      updateCurrentDraft(prev => (
+        prev.uploadPath === staleDefault && prev.uploadContent.length === 0
+          ? { ...prev, uploadPath: '' }
+          : prev
+      ))
+    }
+  }
+
+  const handleFillTextDisclosureDigest = async () => {
     const rawContent = currentDraft.uploadContent
-    if (!overview || !safePath || !rawContent) return
+    if (rawContent.length === 0) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    const sha256 = await computeSha256Hex(encodeUtf8Bytes(rawContent))
+    if (!isVisitCurrent(originScopeKey, originVisit)) return
+    setDraftForScope(originScopeKey, originProjectCode, prev => ({
+      ...prev,
+      disclosureDigest: sha256,
+    }))
+  }
+
+  const handleUploadAsset = async () => {
+    if (!overview || readingLocalFile !== null) return
     const originScopeKey = activeScopeKey
     const originProjectCode = projectCode
     const originTenantId = activeTenantId
     const originVisit = visitSeqRef.current
     const originBoundLocalWsId = boundLocalWsId
+    const selectedFile = activeSelectedFile
+    const rawContent = currentDraft.uploadContent
+    const textDisclosure = activeTextDisclosure
+
+    const pathCheck = validateVaultRelativePath(currentDraft.uploadPath)
+    if (!pathCheck.ok) {
+      if (pathCheck.reason === 'empty_path') return
+      setErrorState({
+        scopeKey: originScopeKey,
+        message: pathCheck.reason === 'unsupported_type'
+          ? t('cloud.assetErrorUnsupportedType', { ext: pathCheck.extension || '(none)' })
+          : t('cloud.assetErrorInvalidPath'),
+        isQueryError: false,
+      })
+      return
+    }
+    const safePath = pathCheck.relativePath
+
+    if (selectedFile !== null) {
+      if (!selectedFile.consentConfirmed) return
+      if (pathCheck.extension !== selectedFile.extension) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetErrorExtensionMismatch', {
+            selectedExt: selectedFile.extension,
+            targetExt: pathCheck.extension,
+          }),
+          isQueryError: false,
+        })
+        return
+      }
+      if (selectedFile.isLocallyEdited && selectedFile.renewedApprovalId.trim().length === 0) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetRenewedApprovalMissing'),
+          isQueryError: false,
+        })
+        return
+      }
+    } else {
+      if (rawContent.length === 0) return
+      if (textDisclosure?.isLocallyEdited === true && textDisclosure.renewedApprovalId.trim().length === 0) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetRenewedApprovalMissing'),
+          isQueryError: false,
+        })
+        return
+      }
+    }
+
+    const textBytes = selectedFile === null ? encodeUtf8Bytes(rawContent) : null
+    if (textBytes !== null) {
+      const sizeCheck = validateVaultByteLength(textBytes.byteLength)
+      if (!sizeCheck.ok) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: sizeCheck.reason === 'empty_file'
+            ? t('cloud.assetErrorEmptyFile')
+            : t('cloud.assetErrorTooLarge', { size: formatByteSize(textBytes.byteLength) }),
+          isQueryError: false,
+        })
+        return
+      }
+    }
+
     const finish = beginScopeWork(originScopeKey, 'busy')
     if (finish === null) return
-
-    const existing = overview.assets.find(a => a.relativePath === safePath && a.status === 'active')
-    const baseDigest = existing?.currentDigest ?? null
-    const contentBase64 = encodeUtf8Base64(rawContent)
-    const slot = `asset-up:${originScopeKey}:${safePath}`
-    const fingerprint = JSON.stringify([originScopeKey, safePath, baseDigest, contentBase64])
-    const opId = getRetryableId(originScopeKey, slot, 'asset-up', fingerprint)
+    const uploadSeq = ++uploadSeqRef.current
 
     setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      await cloudOps.uploadAsset({
+      let expectedSha256: string
+      let contentBase64: string
+      let expectedByteLength: number
+      if (selectedFile !== null) {
+        expectedSha256 = selectedFile.sha256
+        contentBase64 = selectedFile.contentBase64
+        expectedByteLength = selectedFile.byteLength
+      } else {
+        if (textBytes === null) return
+        expectedSha256 = await computeSha256Hex(textBytes)
+        if (!isVisitCurrent(originScopeKey, originVisit) || uploadSeqRef.current !== uploadSeq) {
+          return
+        }
+        contentBase64 = encodeBytesBase64(textBytes)
+        expectedByteLength = textBytes.byteLength
+      }
+      const isLocallyEdited = selectedFile !== null
+        ? selectedFile.isLocallyEdited
+        : textDisclosure?.isLocallyEdited === true
+      const renewedApprovalId = (selectedFile !== null
+        ? selectedFile.renewedApprovalId
+        : (textDisclosure?.renewedApprovalId ?? '')
+      ).trim()
+      const disclosure: CloudProjectDisclosureEvidence | undefined = isLocallyEdited
+        ? {
+          origin: 'continuation_artifact',
+          locallyModifiedContinuation: true,
+          renewedReviewApprovalId: renewedApprovalId,
+          renewedReviewBoundDigest: expectedSha256,
+        }
+        : renewedApprovalId.length > 0
+          ? {
+            origin: 'local_authored',
+            renewedReviewApprovalId: renewedApprovalId,
+            renewedReviewBoundDigest: expectedSha256,
+          }
+          : undefined
+      const sourceLocalPath = selectedFile !== null ? selectedFile.fileName : safePath
+
+      const existing = overview.assets.find(a => a.relativePath === safePath && a.status === 'active')
+      const baseDigest = existing?.currentDigest ?? null
+      const slot = `asset-up:${originScopeKey}:${safePath}`
+      const fingerprint = JSON.stringify([originScopeKey, safePath, baseDigest, expectedSha256, disclosure ?? null])
+      const opId = getRetryableId(originScopeKey, slot, 'asset-up', fingerprint)
+
+      const result = await cloudOps.uploadAsset({
         projectCode: originProjectCode,
         relativePath: safePath,
-        contentType: safePath.endsWith('.md') ? 'text/markdown' : 'text/plain',
+        contentType: pathCheck.contentType,
         contentBase64,
         expectedBaseDigest: baseDigest,
         operationId: opId,
-        ...(originBoundLocalWsId.length > 0 ? { sourceWorkspaceId: originBoundLocalWsId } : {}),
+        ...(disclosure !== undefined ? { disclosure } : {}),
+        ...(originBoundLocalWsId.length > 0
+          ? { sourceWorkspaceId: originBoundLocalWsId, sourceLocalPath }
+          : {}),
       })
+      const actualDigest = result.asset.currentDigest.toLowerCase()
+      if (actualDigest !== expectedSha256) {
+        if (isVisitCurrent(originScopeKey, originVisit) && uploadSeqRef.current === uploadSeq) {
+          setErrorState({
+            scopeKey: originScopeKey,
+            message: t('cloud.assetDigestMismatch', {
+              expected: expectedSha256.slice(0, 12),
+              actual: actualDigest.slice(0, 12),
+            }),
+            isQueryError: false,
+          })
+        }
+        return
+      }
+      if (result.asset.byteLength !== expectedByteLength) {
+        if (isVisitCurrent(originScopeKey, originVisit) && uploadSeqRef.current === uploadSeq) {
+          setErrorState({
+            scopeKey: originScopeKey,
+            message: t('cloud.assetSizeMismatch', {
+              expected: expectedByteLength,
+              actual: result.asset.byteLength,
+            }),
+            isQueryError: false,
+          })
+        }
+        return
+      }
       clearRetryableId(slot, fingerprint)
-      setDraftForScope(originScopeKey, originProjectCode, prev => (
-        prev.uploadPath.trim() === safePath && prev.uploadContent === rawContent
-          ? { ...prev, uploadPath: '', uploadContent: '' }
-          : prev
-      ))
-      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+      if (selectedFile !== null) {
+        setDraftForScope(originScopeKey, originProjectCode, prev => (
+          prev.uploadPath.trim() === safePath ? { ...prev, uploadPath: '' } : prev
+        ))
+        if (mountedRef.current) {
+          setPendingFileSelection(prev => (
+            prev !== null && prev.scopeKey === originScopeKey && prev.visitSeq === originVisit
+              ? null
+              : prev
+          ))
+        }
+      } else {
+        setDraftForScope(originScopeKey, originProjectCode, prev => (
+          prev.uploadPath.trim() === safePath && prev.uploadContent === rawContent
+            ? { ...prev, uploadPath: '', uploadContent: '' }
+            : prev
+        ))
+        if (mountedRef.current) {
+          setTextDisclosureState(prev => (
+            prev !== null && prev.scopeKey === originScopeKey && prev.visitSeq === originVisit
+              ? null
+              : prev
+          ))
+        }
+      }
+      if (isVisitCurrent(originScopeKey, originVisit) && uploadSeqRef.current === uploadSeq) {
+        showToastNotice(originScopeKey, t('cloud.assetUploaded', {
+          path: safePath,
+          digest: expectedSha256.slice(0, 12),
+        }))
         await loadOverview(originProjectCode, originScopeKey, originTenantId)
       }
     } catch (error: unknown) {
@@ -2405,35 +2827,281 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                     <div className={css.sectionHeader}>
                       <h3 className={css.sectionTitle}>{t('cloud.assetsVaultHeading')}</h3>
                     </div>
-                    <div className={css.row}>
-                      <input
-                        className={css.input}
-                        placeholder={t('cloud.assetPathPlaceholder')}
-                        value={currentDraft.uploadPath}
-                        disabled={locked}
-                        onChange={(e) => {
-                          const nextVal = e.target.value
-                          updateCurrentDraft(prev => ({ ...prev, uploadPath: nextVal }))
-                        }}
-                      />
-                      <input
-                        className={css.input}
-                        placeholder={t('cloud.assetContentPlaceholder')}
-                        value={currentDraft.uploadContent}
-                        disabled={locked}
-                        onChange={(e) => {
-                          const nextVal = e.target.value
-                          updateCurrentDraft(prev => ({ ...prev, uploadContent: nextVal }))
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className={clsx(css.btn, css.btnPrimary)}
-                        disabled={locked || !currentDraft.uploadPath.trim() || !currentDraft.uploadContent}
-                        onClick={() => { void handleUploadAsset() }}
-                      >
-                        {t('cloud.assetUpload')}
-                      </button>
+                    <div className={css.muted} data-testid="cloud-asset-upload-hint">
+                      {t('cloud.assetUploadHint')}
+                    </div>
+                    <div className={css.assetUploadForm}>
+                      <div className={css.row}>
+                        <input
+                          className={css.input}
+                          data-testid="cloud-asset-path-input"
+                          placeholder={t('cloud.assetPathPlaceholder')}
+                          value={currentDraft.uploadPath}
+                          disabled={locked || readingLocalFile !== null}
+                          onChange={(e) => {
+                            const nextVal = e.target.value
+                            updateCurrentDraft(prev => ({ ...prev, uploadPath: nextVal }))
+                          }}
+                        />
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept={VAULT_ASSET_FILE_ACCEPT}
+                          hidden
+                          data-testid="cloud-asset-file-input"
+                          aria-label={t('cloud.assetChooseFile')}
+                          disabled={locked || readingLocalFile !== null}
+                          onChange={(e) => { void handleSelectLocalFile(e) }}
+                        />
+                        <button
+                          type="button"
+                          className={css.btn}
+                          data-testid="cloud-asset-file-trigger"
+                          disabled={locked || readingLocalFile !== null}
+                          onClick={() => { fileInputRef.current?.click() }}
+                        >
+                          {t('cloud.assetChooseFile')}
+                        </button>
+                        {(activeSelectedFile !== null || readingLocalFile !== null) && (
+                          <button
+                            type="button"
+                            className={css.btn}
+                            data-testid="cloud-asset-file-clear"
+                            disabled={locked}
+                            onClick={handleClearSelectedFile}
+                          >
+                            {t('cloud.assetClearSelection')}
+                          </button>
+                        )}
+                      </div>
+
+                      {readingLocalFile !== null && (
+                        <div className={css.muted} data-testid="cloud-asset-reading-status">
+                          {t('cloud.assetReadingFile', { name: readingLocalFile.fileName })}
+                        </div>
+                      )}
+
+                      {activeSelectedFile !== null ? (
+                        <div
+                          className={css.assetFileCard}
+                          data-testid="cloud-asset-selected-file"
+                          data-sha256={activeSelectedFile.sha256}
+                          data-byte-length={String(activeSelectedFile.byteLength)}
+                        >
+                          <div className={css.assetFileHeader}>
+                            <div>
+                              {t('cloud.assetSelectedFileMeta', {
+                                name: activeSelectedFile.fileName,
+                                size: formatByteSize(activeSelectedFile.byteLength),
+                                digest: activeSelectedFile.sha256.slice(0, 12),
+                              })}
+                            </div>
+                            <span className={css.badge}>{activeSelectedFile.contentType}</span>
+                          </div>
+                          <div className={css.muted} data-testid="cloud-asset-target-project">
+                            {t('cloud.assetTargetProject', {
+                              org: overview.summary.organizationName,
+                              project: overview.summary.projectCode,
+                            })}
+                          </div>
+                          {matchingExistingVaultAsset !== undefined && (
+                            <div className={css.muted} data-testid="cloud-asset-updating-version">
+                              {t('cloud.assetUpdatingVersion', {
+                                version: matchingExistingVaultAsset.currentVersion,
+                                digest: matchingExistingVaultAsset.currentDigest.slice(0, 12),
+                              })}
+                            </div>
+                          )}
+                          <label className={css.checkboxLabel}>
+                            <input
+                              type="checkbox"
+                              data-testid="cloud-asset-file-consent"
+                              checked={activeSelectedFile.consentConfirmed}
+                              disabled={locked}
+                              onChange={(e) => {
+                                const checked = e.target.checked
+                                setPendingFileSelection(prev => (
+                                  prev !== null && prev.scopeKey === activeScopeKey && prev.visitSeq === activeVisitSeq
+                                    ? { ...prev, consentConfirmed: checked }
+                                    : prev
+                                ))
+                              }}
+                            />
+                            <span>
+                              {t('cloud.assetConsentFileLabel', {
+                                org: overview.summary.organizationName,
+                                project: overview.summary.projectCode,
+                              })}
+                            </span>
+                          </label>
+                          <label className={css.checkboxLabel}>
+                            <input
+                              type="checkbox"
+                              data-testid="cloud-asset-local-edited-checkbox"
+                              checked={activeSelectedFile.isLocallyEdited}
+                              disabled={locked}
+                              onChange={(e) => {
+                                const checked = e.target.checked
+                                setPendingFileSelection(prev => (
+                                  prev !== null && prev.scopeKey === activeScopeKey && prev.visitSeq === activeVisitSeq
+                                    ? { ...prev, isLocallyEdited: checked }
+                                    : prev
+                                ))
+                              }}
+                            />
+                            <span>{t('cloud.assetLocalEditedLabel')}</span>
+                          </label>
+                          {activeSelectedFile.isLocallyEdited && (
+                            <>
+                              <div className={css.row}>
+                                <input
+                                  className={css.input}
+                                  data-testid="cloud-asset-renewed-approval-input"
+                                  placeholder={t('cloud.assetRenewedApprovalPlaceholder')}
+                                  value={activeSelectedFile.renewedApprovalId}
+                                  disabled={locked}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value
+                                    setPendingFileSelection(prev => (
+                                      prev !== null && prev.scopeKey === activeScopeKey && prev.visitSeq === activeVisitSeq
+                                        ? { ...prev, renewedApprovalId: nextVal }
+                                        : prev
+                                    ))
+                                  }}
+                                />
+                                {cloudOps.requestDisclosureReview !== undefined && (
+                                  <button
+                                    type="button"
+                                    className={css.btn}
+                                    data-testid="cloud-asset-fill-disclosure-btn"
+                                    disabled={locked}
+                                    onClick={() => {
+                                      updateCurrentDraft(prev => ({
+                                        ...prev,
+                                        disclosureDigest: activeSelectedFile.sha256,
+                                      }))
+                                    }}
+                                  >
+                                    {t('cloud.assetFillDisclosureReviewBtn')}
+                                  </button>
+                                )}
+                              </div>
+                              {activeSelectedFile.renewedApprovalId.trim().length === 0 && (
+                                <div className={css.noticeWarn} data-testid="cloud-asset-renewed-approval-warn">
+                                  {t('cloud.assetRenewedApprovalMissing')}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          <textarea
+                            className={clsx(css.textarea, css.assetTextarea)}
+                            rows={5}
+                            data-testid="cloud-asset-content-textarea"
+                            placeholder={t('cloud.assetContentPlaceholder')}
+                            value={currentDraft.uploadContent}
+                            disabled={locked || readingLocalFile !== null}
+                            onChange={(e) => {
+                              const nextVal = e.target.value
+                              updateCurrentDraft(prev => ({ ...prev, uploadContent: nextVal }))
+                            }}
+                          />
+                          {currentDraft.uploadContent.length > 0 && (
+                            <>
+                              <div className={css.muted} data-testid="cloud-asset-target-project">
+                                {t('cloud.assetTargetProject', {
+                                  org: overview.summary.organizationName,
+                                  project: overview.summary.projectCode,
+                                })}
+                                {matchingExistingVaultAsset !== undefined && (
+                                  <>
+                                    {' · '}
+                                    {t('cloud.assetUpdatingVersion', {
+                                      version: matchingExistingVaultAsset.currentVersion,
+                                      digest: matchingExistingVaultAsset.currentDigest.slice(0, 12),
+                                    })}
+                                  </>
+                                )}
+                              </div>
+                              <label className={css.checkboxLabel}>
+                                <input
+                                  type="checkbox"
+                                  data-testid="cloud-asset-local-edited-checkbox"
+                                  checked={activeTextDisclosure?.isLocallyEdited === true}
+                                  disabled={locked}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked
+                                    setTextDisclosureState((prev) => {
+                                      const sameVisit = prev !== null
+                                        && prev.scopeKey === activeScopeKey
+                                        && prev.visitSeq === activeVisitSeq
+                                      return {
+                                        scopeKey: activeScopeKey,
+                                        visitSeq: activeVisitSeq,
+                                        isLocallyEdited: checked,
+                                        renewedApprovalId: sameVisit ? prev.renewedApprovalId : '',
+                                      }
+                                    })
+                                  }}
+                                />
+                                <span>{t('cloud.assetLocalEditedLabel')}</span>
+                              </label>
+                              {activeTextDisclosure?.isLocallyEdited === true && (
+                                <>
+                                  <div className={css.row}>
+                                    <input
+                                      className={css.input}
+                                      data-testid="cloud-asset-renewed-approval-input"
+                                      placeholder={t('cloud.assetRenewedApprovalPlaceholder')}
+                                      value={activeTextDisclosure.renewedApprovalId}
+                                      disabled={locked}
+                                      onChange={(e) => {
+                                        const nextVal = e.target.value
+                                        setTextDisclosureState(prev => ({
+                                          scopeKey: activeScopeKey,
+                                          visitSeq: activeVisitSeq,
+                                          isLocallyEdited: prev?.isLocallyEdited ?? true,
+                                          renewedApprovalId: nextVal,
+                                        }))
+                                      }}
+                                    />
+                                    {cloudOps.requestDisclosureReview !== undefined && (
+                                      <button
+                                        type="button"
+                                        className={css.btn}
+                                        data-testid="cloud-asset-fill-disclosure-btn"
+                                        disabled={locked}
+                                        onClick={() => { void handleFillTextDisclosureDigest() }}
+                                      >
+                                        {t('cloud.assetFillDisclosureReviewBtn')}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {activeTextDisclosure.renewedApprovalId.trim().length === 0 && (
+                                    <div className={css.noticeWarn} data-testid="cloud-asset-renewed-approval-warn">
+                                      {t('cloud.assetRenewedApprovalMissing')}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </>
+                          )}
+                        </>
+                      )}
+
+                      <div className={css.row}>
+                        <button
+                          type="button"
+                          className={clsx(css.btn, css.btnPrimary)}
+                          data-testid="cloud-asset-upload-btn"
+                          disabled={uploadAssetDisabled}
+                          onClick={() => { void handleUploadAsset() }}
+                        >
+                          {t('cloud.assetUpload')}
+                        </button>
+                      </div>
                     </div>
                     {activeVaultAssets.length === 0 ? (
                       <div className={css.muted}>{t('cloud.assetsVaultEmpty')}</div>
