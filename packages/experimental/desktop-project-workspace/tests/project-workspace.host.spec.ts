@@ -5713,4 +5713,414 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     await boot3.ctx.fiber.dispose()
     contexts.splice(contexts.indexOf(boot3.ctx), 1)
   })
+
+  const findSessionLogFile = async (dshHome: string, sessionId: SessionId): Promise<string> => {
+    const sessionsDir = join(dshHome, 'sessions')
+    const entries = await readdir(sessionsDir, { recursive: true })
+    const matches = entries.filter(
+      item => item.includes(sessionId) && (item.endsWith('.jsonl') || item.endsWith('.jsonl.zstd')),
+    )
+    expect(matches).toHaveLength(1)
+    return join(sessionsDir, matches[0]!)
+  }
+
+  const withUnreadableSessionLog = async (
+    ctx: Context,
+    dshHome: string,
+    sessionId: SessionId,
+    work: () => Promise<void>,
+    faultMode = 0o200,
+  ): Promise<void> => {
+    const canChmod = process.platform !== 'win32' && (process.getuid?.() ?? 1) !== 0
+    if (canChmod) {
+      const logPath = await findSessionLogFile(dshHome, sessionId)
+      const prevMode = (await stat(logPath)).mode & 0o777
+      try {
+        await chmod(logPath, faultMode)
+        await expect(readFile(logPath)).rejects.toMatchObject({ code: 'EACCES' })
+        await work()
+      } finally {
+        await chmod(logPath, prevMode)
+      }
+      return
+    }
+    const persistence = ctx.get('sessionPersistence')!
+    const origOpen = persistence.open.bind(persistence)
+    persistence.open = async (id, mode, opts) => {
+      if (id === sessionId && mode === 'read') {
+        throw Object.assign(new Error('EACCES: simulated unreadable session log'), { code: 'EACCES' })
+      }
+      return await origOpen(id, mode, opts)
+    }
+    try {
+      await work()
+    } finally {
+      persistence.open = origOpen
+    }
+  }
+
+  it('preserves adopted titles across transient unreadable JSONL on resumed and cold submits while keeping untitled fallbacks, explicit overrides, idempotency, and private/shared creation', { timeout: 35_000 }, async () => {
+    const home = join(tempRoot, 'adopted-read-window-home')
+    const folder = join(tempRoot, 'adopted-read-window-ws')
+    await mkdir(home, { recursive: true })
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'brief.md'), 'BRIEF_CONTENT', 'utf8')
+    const sig = new AbortController().signal
+
+    // 1. Seed pre-workspace adopted sessions: resumed follow-up, resumed mention-only,
+    //    cold unreadable, explicit override, and two genuinely blank untitled sessions.
+    const bootPre = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountProjectWorkspace: false,
+    })
+    const ws = await bootPre.ctx.workspaceRegistry.create(folder, 'WorkspaceFolderTitle')
+
+    const seedAdopted = async (reqId: string, opening: string, title?: string): Promise<SessionId> => {
+      const created = await bootPre.ctx.sessionController.create({ workspaceId: ws.id })
+      if (opening.length > 0) {
+        await bootPre.ctx.sessionController.prompt({
+          sessionId: created.sessionId,
+          requestId: reqId as SessionRequestId,
+          content: [{ type: 'text', text: opening }],
+          mode: 'queue',
+        }, sig)
+        await waitAgentIdle(bootPre.ctx, created.sessionId)
+      }
+      if (title !== undefined) {
+        bootPre.ctx.sessions.get(created.sessionId)!.append('session/title', {
+          title,
+          messageSeqs: [],
+          source: { kind: 'user' },
+        })
+      }
+      await bootPre.ctx.sessions.flush(bootPre.ctx.sessions.get(created.sessionId)!)
+      return created.sessionId
+    }
+
+    const resumedFollowupId = await seedAdopted('rw-1', 'Original research opening', 'Pre-Upgrade Research Chat')
+    const resumedMentionId = await seedAdopted('rw-2', 'Original budget opening', 'Budget Analysis 2026')
+    const coldUnreadableId = await seedAdopted('rw-3', 'Original cold opening', 'Cold Adopted Protected Title')
+    const explicitOverrideId = await seedAdopted('rw-4', 'Original override opening', 'Old Adopted Title')
+    const blankPromptId = await seedAdopted('rw-5', '')
+    const blankMentionId = await seedAdopted('rw-6', '')
+
+    await bootPre.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(bootPre.ctx), 1)
+
+    // 2. Restart with Project Workspace enabled.
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountProjectWorkspace: true,
+    })
+    await boot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'ADOPTED_READ_WINDOW_RULES',
+    })
+
+    // 2a. Resumed adopted sessions survive a transient write-only (0o200) read window without losing titles.
+    await boot1.ctx.sessionController.resolveAgent(resumedFollowupId)
+    await withUnreadableSessionLog(boot1.ctx, home, resumedFollowupId, async () => {
+      await boot1.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: resumedFollowupId,
+        prompt: 'Also check appendix B please',
+      })
+    })
+    await waitAgentIdle(boot1.ctx, resumedFollowupId)
+    // Idempotent second submission keeps the same title and single session_created activity.
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: resumedFollowupId,
+      prompt: 'Third follow-up message',
+    })
+    await waitAgentIdle(boot1.ctx, resumedFollowupId)
+
+    await boot1.ctx.sessionController.resolveAgent(resumedMentionId)
+    await withUnreadableSessionLog(boot1.ctx, home, resumedMentionId, async () => {
+      await boot1.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: resumedMentionId,
+        prompt: '',
+        explicitMentions: [{ kind: 'expert', target: 'document' }],
+      })
+    })
+
+    // 2b. Cold (unresumed) adopted session with unreadable history refuses BEFORE commit, preserves
+    //     membership and leaves zero rows/activities, then succeeds cleanly on retry once readable.
+    await withUnreadableSessionLog(boot1.ctx, home, coldUnreadableId, async () => {
+      await expect(boot1.ctx.desktopProjectWorkspace.submitComposer({
+        workspaceId: ws.id,
+        sessionId: coldUnreadableId,
+        prompt: 'Follow-up while cold log unreadable',
+      })).rejects.toThrow()
+    })
+    expect(boot1.ctx.workspaceRegistry.get(ws.id)!.sessionIds).toContain(coldUnreadableId)
+    const sqlitePath = await findWorkspaceSqlitePath(home)
+    const midDb = new DatabaseSync(sqlitePath, { readOnly: true })
+    try {
+      expect((midDb.prepare('SELECT COUNT(*) AS n FROM project_sessions WHERE session_id = ?').get(coldUnreadableId) as { n: number }).n).toBe(0)
+      expect((midDb.prepare('SELECT COUNT(*) AS n FROM staged_project_sessions WHERE session_id = ?').get(coldUnreadableId) as { n: number }).n).toBe(0)
+      expect((midDb.prepare('SELECT COUNT(*) AS n FROM project_activity WHERE entity_id = ?').get(coldUnreadableId) as { n: number }).n).toBe(0)
+    } finally {
+      midDb.close()
+    }
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: coldUnreadableId,
+      prompt: 'Retry after read access returns',
+    })
+    await waitAgentIdle(boot1.ctx, coldUnreadableId)
+
+    // 2c. Explicit title override, legitimate untitled fallbacks, and newly created private/shared sessions.
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: explicitOverrideId,
+      title: 'Explicit Override Title',
+      prompt: 'Follow-up with explicit title',
+    })
+    await waitAgentIdle(boot1.ctx, explicitOverrideId)
+
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: blankPromptId,
+      prompt: 'First prompt on blank adopted session',
+    })
+    await waitAgentIdle(boot1.ctx, blankPromptId)
+
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: blankMentionId,
+      prompt: '',
+      explicitMentions: [{ kind: 'asset', target: 'brief.md' }],
+    })
+
+    const freshPrivate = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      prompt: 'New private session prompt',
+    })
+    await waitAgentIdle(boot1.ctx, freshPrivate.sessionId)
+    const freshShared = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      isPrivate: false,
+      title: 'New Shared Project Task',
+      prompt: 'New shared session prompt',
+    })
+    await waitAgentIdle(boot1.ctx, freshShared.sessionId)
+
+    const verifyOverview = (ov: Awaited<ReturnType<typeof boot1.ctx.desktopProjectWorkspace.getOverview>>) => {
+      const privateExpected: ReadonlyArray<readonly [SessionId, string]> = [
+        [resumedFollowupId, 'Pre-Upgrade Research Chat'],
+        [resumedMentionId, 'Budget Analysis 2026'],
+        [coldUnreadableId, 'Cold Adopted Protected Title'],
+        [explicitOverrideId, 'Explicit Override Title'],
+        [blankPromptId, 'First prompt on blank adopted session'],
+        [blankMentionId, 'WorkspaceFolderTitle'],
+        [freshPrivate.sessionId, 'New private session prompt'],
+      ]
+      for (const [sid, title] of privateExpected) {
+        expect(ov.sessions.find(s => s.sessionId === sid)).toMatchObject({
+          title,
+          isPrivate: true,
+          bundleRevision: 1,
+        })
+        expect(ov.sharedSessions.some(s => s.sessionId === sid)).toBe(false)
+        const acts = ov.activity.filter(a => a.kind === 'session_created' && a.entityId === sid)
+        expect(acts).toHaveLength(1)
+        expect(acts[0]?.summary).toBe('Started private session')
+      }
+      expect(ov.sharedSessions.map(s => ({ id: s.sessionId, title: s.title, isPrivate: s.isPrivate }))).toEqual([
+        { id: freshShared.sessionId, title: 'New Shared Project Task', isPrivate: false },
+      ])
+      const sharedActs = ov.sharedActivity.filter(a => a.kind === 'session_created' && a.entityId === freshShared.sessionId)
+      expect(sharedActs).toHaveLength(1)
+      expect(sharedActs[0]?.summary).toBe('Started project session "New Shared Project Task"')
+    }
+
+    verifyOverview(await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }))
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // 3. Cold restart verifies durability across all cases.
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountProjectWorkspace: true,
+    })
+    verifyOverview(await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }))
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+  })
+
+  it('preserves fork titles across transient unreadable JSONL during resumed and cold post-attach recovery without writing unverified fallbacks', { timeout: 35_000 }, async () => {
+    const home = join(tempRoot, 'fork-read-window-home')
+    const folder = join(tempRoot, 'fork-read-window-ws')
+    await mkdir(home, { recursive: true })
+    await mkdir(folder, { recursive: true })
+
+    // 1. Create shared parent, failed-attach forks, and two contended forks (one for 0o000 backfill
+    //    without detach, one for detach/reattach control).
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+    })
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'WorkspaceFolderTitle')
+    await boot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'FORK_READ_WINDOW_RULES',
+    })
+    const parent = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      isPrivate: false,
+      title: 'Custom Shared Parent Title',
+      prompt: 'Shared parent opening prompt',
+    })
+    await waitAgentIdle(boot1.ctx, parent.sessionId)
+
+    const liveWs = boot1.ctx.workspaceRegistry.get(ws.id)!
+    const origAttach = liveWs.attachSession.bind(liveWs)
+    liveWs.attachSession = async () => { throw new Error('SIMULATED_ATTACH_FAIL') }
+    const extractFailedForkId = (err: unknown): SessionId => {
+      const sid = (err as { readonly details?: { readonly sessionId?: SessionId } }).details?.sessionId
+      if (sid === undefined) throw new Error(`missing details.sessionId: ${String(err)}`)
+      return sid
+    }
+    let coldForkPromptId!: SessionId
+    let coldForkRenamedId!: SessionId
+    let coldUnresumedAttachId!: SessionId
+    try {
+      try {
+        await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      } catch (e) { coldForkPromptId = extractFailedForkId(e) }
+      try {
+        await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      } catch (e) { coldForkRenamedId = extractFailedForkId(e) }
+      try {
+        await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      } catch (e) { coldUnresumedAttachId = extractFailedForkId(e) }
+    } finally {
+      liveWs.attachSession = origAttach
+    }
+    boot1.ctx.sessions.get(coldForkRenamedId)!.append('session/title', {
+      title: 'Cold Renamed Fork',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    await boot1.ctx.sessions.flush(boot1.ctx.sessions.get(coldForkRenamedId)!)
+    boot1.ctx.sessions.get(coldUnresumedAttachId)!.append('session/title', {
+      title: 'Cold Unresumed Fork',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    await boot1.ctx.sessions.flush(boot1.ctx.sessions.get(coldUnresumedAttachId)!)
+
+    const sqlitePath = await findWorkspaceSqlitePath(home)
+    const lockDb = new DatabaseSync(sqlitePath)
+    lockDb.exec('BEGIN IMMEDIATE')
+    let contendedBackfillForkId!: SessionId
+    let contendedReattachForkId!: SessionId
+    try {
+      contendedBackfillForkId = (await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })).sessionId
+      contendedReattachForkId = (await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })).sessionId
+    } finally {
+      lockDb.exec('ROLLBACK')
+      lockDb.close()
+    }
+
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // 2. Restart cold and exercise resumed 0o000 backfill + resumed 0o200/0o000 attach + cold 0o200 attach.
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+    })
+    const ws2 = boot2.ctx.workspaceRegistry.get(ws.id)!
+
+    // 2a. Resumed contended-fork backfill (no detach) AND resumed renamed cold-retry attach under 0o000.
+    expect('error' in (await boot2.ctx.sessionController.resolveAgent(contendedBackfillForkId))).toBe(false)
+    expect('error' in (await boot2.ctx.sessionController.resolveAgent(coldForkRenamedId))).toBe(false)
+    await withUnreadableSessionLog(boot2.ctx, home, contendedBackfillForkId, async () => {
+      await withUnreadableSessionLog(boot2.ctx, home, coldForkRenamedId, async () => {
+        await boot2.ctx.sessionController.create({ sessionId: coldForkRenamedId, workspaceId: ws.id })
+        const duringOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(duringOv.sharedSessions.find(s => s.sessionId === coldForkRenamedId)?.title).toBe('Cold Renamed Fork')
+        expect(duringOv.sharedSessions.find(s => s.sessionId === contendedBackfillForkId)?.title).toBe('Shared parent opening prompt')
+      }, 0o000)
+    }, 0o000)
+
+    // 2b. Resumed cold-retry prompt fork and contended detach/reattach during transient 0o200 window.
+    for (const [sid, expectedTitle, isContended] of [
+      [coldForkPromptId, 'Shared parent opening prompt', false],
+      [contendedReattachForkId, 'Shared parent opening prompt', true],
+    ] as const) {
+      const resolved = await boot2.ctx.sessionController.resolveAgent(sid)
+      expect('error' in resolved).toBe(false)
+      if (isContended) await ws2.detachSession(sid)
+      expect(ws2.sessionIds.includes(sid)).toBe(false)
+      await withUnreadableSessionLog(boot2.ctx, home, sid, async () => {
+        if (isContended) {
+          await ws2.attachSession(sid)
+        } else {
+          await boot2.ctx.sessionController.create({ sessionId: sid, workspaceId: ws.id })
+        }
+        const duringOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(duringOv.sharedSessions.find(s => s.sessionId === sid)?.title).toBe(expectedTitle)
+      }, 0o200)
+    }
+
+    // 2c. Cold unresumed fork attached while log is unreadable: MUST NOT write WorkspaceFolderTitle
+    //     or phantom activity; preserves membership and recovers once access returns.
+    expect(boot2.ctx.sessions.get(coldUnresumedAttachId)).toBeUndefined()
+    await withUnreadableSessionLog(boot2.ctx, home, coldUnresumedAttachId, async () => {
+      await ws2.attachSession(coldUnresumedAttachId)
+      const duringDarkOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      expect(ws2.sessionIds).toContain(coldUnresumedAttachId)
+      expect(duringDarkOv.sharedSessions.some(s => s.sessionId === coldUnresumedAttachId)).toBe(false)
+      expect(duringDarkOv.sharedActivity.some(a => a.entityId === coldUnresumedAttachId)).toBe(false)
+      const darkDb = new DatabaseSync(sqlitePath, { readOnly: true })
+      try {
+        expect((darkDb.prepare('SELECT COUNT(*) AS n FROM project_sessions WHERE session_id = ?').get(coldUnresumedAttachId) as { n: number }).n).toBe(0)
+      } finally {
+        darkDb.close()
+      }
+    }, 0o000)
+    const recoveredOv = await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(recoveredOv.sharedSessions.find(s => s.sessionId === coldUnresumedAttachId)?.title).toBe('Cold Unresumed Fork')
+
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+
+    // 3. Cold restart confirms all 5 forks persisted once with exact titles and activities.
+    const boot3 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+    })
+    const finalOv = await boot3.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    for (const [sid, expectedTitle] of [
+      [coldForkPromptId, 'Shared parent opening prompt'],
+      [coldForkRenamedId, 'Cold Renamed Fork'],
+      [contendedBackfillForkId, 'Shared parent opening prompt'],
+      [contendedReattachForkId, 'Shared parent opening prompt'],
+      [coldUnresumedAttachId, 'Cold Unresumed Fork'],
+    ] as const) {
+      const matching = finalOv.sharedSessions.filter(s => s.sessionId === sid)
+      expect(matching).toHaveLength(1)
+      expect(matching[0]?.title).toBe(expectedTitle)
+      const acts = finalOv.sharedActivity.filter(a => a.kind === 'session_created' && a.entityId === sid)
+      expect(acts).toHaveLength(1)
+      expect(acts[0]?.summary).toBe(`Started project session "${expectedTitle}"`)
+    }
+    await boot3.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot3.ctx), 1)
+  })
 })
