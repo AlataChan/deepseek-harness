@@ -48,6 +48,7 @@ describe('release families', () => {
     expect(members
       .filter(member => member.directory.startsWith('packages/experimental/'))
       .map(member => member.name)).toEqual([
+      '@deepseek-ai/dsh-experimental-agent-flow',
       '@deepseek-ai/dsh-experimental-agent-reach',
       '@deepseek-ai/dsh-experimental-agent-team-profile',
       '@deepseek-ai/dsh-experimental-agent-team',
@@ -77,12 +78,15 @@ describe('release families', () => {
       '@deepseek-ai/dsh-experimental-desktop-media',
       '@deepseek-ai/dsh-experimental-desktop-ngo',
       '@deepseek-ai/dsh-experimental-desktop-operation',
+      '@deepseek-ai/dsh-experimental-desktop-product-library',
+      '@deepseek-ai/dsh-experimental-desktop-project-workspace',
       '@deepseek-ai/dsh-experimental-desktop-speech-transcribe',
       '@deepseek-ai/dsh-experimental-im-dingtalk',
       '@deepseek-ai/dsh-experimental-im-feishu',
       '@deepseek-ai/dsh-experimental-im-service-bundle',
       '@deepseek-ai/dsh-experimental-inspector-profile',
       '@deepseek-ai/dsh-experimental-inspector',
+      '@deepseek-ai/dsh-experimental-project-workspace',
       '@deepseek-ai/dsh-experimental-ptc-runtime-python',
       '@deepseek-ai/dsh-experimental-session-decisions',
       '@deepseek-ai/dsh-experimental-session-inspector',

@@ -623,6 +623,12 @@ describe('web-fetch-http plugin registration', () => {
     const fiber = await ctx.plugin(fetchPlugin, { maxRedirects: 0 })
     await expect(ctx.web.fetch({ url: `${base}/` }))
       .resolves.toMatchObject({ statusCode: 200 })
+    expect(await ctx.web.inspectFetchReadiness()).toMatchObject({
+      ready: true,
+      providerId: LOCAL_FETCH_PROVIDER_ID,
+      credentialRequired: false,
+      credentialPresent: true,
+    })
     await fiber.dispose()
   })
 })

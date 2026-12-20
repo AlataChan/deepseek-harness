@@ -38,6 +38,12 @@
           value: synthetic-user
       readers: []
 
+- id: tool-ask-user
+  config:
+    mode: timed
+    timeout: 30
+    useConfiguredTimeout: true
+
 - insert:
     - id: assistant-registry
       name: '@deepseek-ai/dsh-experimental-assistant-registry'
@@ -48,9 +54,3 @@
         deploymentAllowedTools: [ask_user_question, read, write, edit]
         deploymentAllowTerminal: false
         deploymentAllowSubagents: false
-    - id: tool-ask-user
-      name: '@deepseek-ai/dsh-tool-ask-user'
-      config:
-        mode: timed
-        timeout: 30
-        useConfiguredTimeout: true

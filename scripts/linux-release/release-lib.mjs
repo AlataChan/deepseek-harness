@@ -235,6 +235,32 @@ export async function loadAdminRegisterModule(releaseRoot) {
 }
 
 /**
+ * Dynamically load the built `@deepseek-ai/dsh-experimental-im-feishu` store-recovery module
+ * from an installed Linux release root or workspace checkout.
+ * @param {string | undefined} releaseRoot - Optional explicit release root directory.
+ * @returns {Promise<Record<string, any>>} Loaded store-recovery module exports.
+ */
+export async function loadStoreRecoveryModule(releaseRoot) {
+  if (releaseRoot) {
+    return import(pathToFileURL(join(resolve(releaseRoot), 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js')).href)
+  }
+  const candidates = [
+    join(HERE, '../node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js'),
+    '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js',
+    join(HERE, '../../packages/experimental/im-feishu/lib/store-recovery.js'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return import(pathToFileURL(candidate).href)
+    }
+  }
+  throw createCodedError(
+    'IM_FEISHU_MODULE_MISSING',
+    'Could not locate built @deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js',
+  )
+}
+
+/**
  * Atomically write a JSON file with restricted permissions (`wx` + `fsync` + `rename`).
  * @param {string} targetPath - Absolute destination path.
  * @param {unknown} data - Serializable JSON object.

@@ -29,6 +29,9 @@
 /deepseek-ai-dsh-web/use-this-package/provider-selection:
   en: a1d16fc8e3d3d7eb
   zh: d7c91ce0bbd5e0e7
+/deepseek-ai-dsh-web/use-this-package/readiness-inspection-and-dispatch-events:
+  en: dd4ef21feb6d32f7
+  zh: 74df4c80422e9c2d
 /deepseek-ai-dsh-web/use-this-package/failures-and-recovery:
   en: d8d09ed3839f6474
   zh: 7164d902f333592a
@@ -39,8 +42,8 @@
   en: c4d5437cfb1e2157
   zh: 411b1b398de73426
 /deepseek-ai-dsh-web/understand-the-implementation/source-map:
-  en: fd09f717e9b70e51
-  zh: 22a8ba43b0e0ebe0
+  en: 422bd67910becd68
+  zh: 1c496d8b944f63b8
 /deepseek-ai-dsh-web/understand-the-implementation/data-model:
   en: 300340ff8465a03e
   zh: 34ab66eb6969dc94
@@ -57,11 +60,11 @@
   en: 40294c1c31b74824
   zh: d75d48f485447a74
 /deepseek-ai-dsh-web/known-limitations-and-deferred-work:
-  en: 351cb8edb6898838
-  zh: ed5b3f95a542e6bf
+  en: c610fa4143ec9736
+  zh: 01c7f22a681e828e
 /deepseek-ai-dsh-web/known-limitations-and-deferred-work/dev-note:
   en: 7f775cc79dbce94b
   zh: 12b8f68f9e7c48ca
 /deepseek-ai-dsh-web/known-limitations-and-deferred-work/dev-note/future-observing-provider-state:
-  en: 30b6fc08e455a6d0
-  zh: 7d8445aeaded74f3
+  en: 8485ab0bc4aaf458
+  zh: c83a49f2099a336e

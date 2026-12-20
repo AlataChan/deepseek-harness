@@ -22,6 +22,7 @@ import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
 import { AssistantCatalog } from '@deepseek-ai/dsh-experimental-assistant-registry'
@@ -198,6 +199,20 @@ async function bootDesktopHost(root: string, name: string) {
   }
 }
 
+function registerPilotStubTools(ctx: Context): void {
+  for (const name of ['ask_user_question', 'read', 'write', 'edit'] as const) {
+    if (ctx.tools.get(name) === undefined) {
+      ctx.tools.register(defineTool({
+        name,
+        description: `Pilot test stub for ${name}`,
+        parameters: { file_path: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+        execute: () => Promise.resolve(`${name.toUpperCase()}_OK`),
+      }))
+    }
+  }
+}
+
 describe('Desktop v2 organization onboarding, native Rust broker isolation, file picker, and durable approval inbox', () => {
   it('enrolls first admin and invited member without Feishu, keeps AdminSession out of credentials-local, enforces native broker confirmation and live SSH grant revocation', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-org-onb-')))
@@ -238,6 +253,7 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     // Boot real Linux im-runtime with TLS 1.3 + host register + AdminControlIpcServer.
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     rtCtx.llm.registerAdapter(['deepseek-official'], new SharedReplyAdapter())
     await rtCtx.plugin(JsonlSessionPersistence, { root: join(root, 'rt-sessions'), compression: 'none' })
     await rtCtx.plugin(AgentLoop, { agents: [] })
@@ -745,6 +761,7 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
 
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     rtCtx.llm.registerAdapter(['deepseek-official'], new KeylessAdapter())
     await rtCtx.plugin(JsonlSessionPersistence, { root: join(root, 'rt-sessions'), compression: 'none' })
     await rtCtx.plugin(AgentLoop, { agents: [] })

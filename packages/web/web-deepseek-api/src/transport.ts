@@ -96,6 +96,24 @@ export function hasDeepSeekWebCredential(auth: DeepSeekWebAuth): boolean {
   return auth.accountRoute !== true && ((auth.apiKey?.length ?? 0) > 0 || auth.resolveApiKey !== undefined)
 }
 
+/**
+ * Inspect whether a non-empty API key currently resolves locally without network I/O
+ * and without returning or retaining the secret value.
+ * @param auth - Authentication sources for this provider snapshot.
+ * @returns Whether an API-key credential is currently present.
+ */
+export async function resolveDeepSeekWebCredentialPresent(auth: DeepSeekWebAuth): Promise<boolean> {
+  if (auth.apiKey !== undefined && auth.apiKey.length > 0) return true
+  if (auth.resolveApiKey === undefined) return false
+  try {
+    const value = await auth.resolveApiKey()
+    return value !== undefined && value.length > 0
+  } catch {
+    // Non-network readiness treats a failing credential store lookup as absent rather than throwing.
+    return false
+  }
+}
+
 /** Narrow a remote JSON object.
  * @param value - Untrusted JSON.
  * @returns Whether readable object fields exist.

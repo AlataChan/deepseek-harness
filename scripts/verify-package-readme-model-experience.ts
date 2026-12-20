@@ -120,6 +120,8 @@ const SENTENCE_MODEL_EXPERIENCE: Readonly<Record<string, SentenceContract>> = {
   'packages/experimental/client-ui-assistants': { kind: 'indirect', reason: 'Browser controls select scoped model routes and insert example prompts; the Host owns admission and logged model requests.' },
   'packages/experimental/assistant-registry': { kind: 'indirect', reason: 'The registry injects role sections and routes model requests; session events and system prompt sections own model-visible input.' },
   'packages/experimental/desktop-im': { kind: 'indirect', reason: 'Desktop controls delegate human prompt admission and model requests to the existing IM service and selected Agent preset.' },
+  'packages/experimental/project-workspace': { kind: 'indirect', reason: 'Defines project/session-bound and project/mentions session events and formatting helpers rendered by providers into model requests.' },
+  'packages/experimental/desktop-project-workspace': { kind: 'indirect', reason: 'Injects immutable project bundle prompt sections and required @ mention context from durable session projections and registers project_plan_query/project_plan_mutate tools.' },
   'packages/experimental/desktop-ngo': { kind: 'none', reason: 'The installer writes and registers an agent preset; the preset definition owns every model-visible persona, instruction, and skill.' },
   'packages/experimental/desktop-files': { kind: 'none', reason: 'The overlay serves the GUI file tree only; nothing here reaches a model request.' },
   'packages/experimental/desktop-product-library': { kind: 'none', reason: 'Desktop UI bridge over the pinned Open Artifact Host routes; nothing here enters a model request.' },

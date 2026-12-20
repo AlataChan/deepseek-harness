@@ -6,11 +6,25 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { z } from 'zod'
 import { snapshotSchema } from '../schema.ts'
 import {
   cloudActivateResultSchema,
   cloudAdminChallengeBeginResultSchema,
+  cloudArtifactImportResultSchema,
+  cloudArtifactVersionClientSchema,
+  cloudAuthorizedTaskClientSchema,
+  cloudCapabilityStatusClientSchema,
+  cloudClarificationAnswerResultClientSchema,
+  cloudClarificationClientSchema,
+  cloudContinuationRecordClientSchema,
+  type CloudContinuationRecordClient,
+  cloudConnectorPreviewClientSchema,
+  cloudConnectorResourceClientSchema,
+  cloudConnectorWriteBrokerContextSchema,
+  cloudConnectorWriteClientSchema,
+  cloudDingTalkOrgStatusClientSchema,
   cloudFirstAdminBeginResultSchema,
   cloudGroupBindingBeginResultSchema,
   cloudGroupBindingConfirmResultSchema,
@@ -19,11 +33,17 @@ import {
   cloudInviteClaimResultSchema,
   cloudInviteInspectResultSchema,
   cloudOrgConnectionSummarySchema,
+  cloudPhaseCReadinessClientSchema,
+  cloudPhaseDReadinessClientSchema,
   cloudPreflightResultSchema,
+  cloudProjectPublicationBrokerContextSchema,
+  cloudProjectPublicationRecordClientSchema,
   cloudPublicationInboxResultSchema,
   cloudPublicationRequestClientSchema,
   cloudPublicationRequestSubmitResultSchema,
   cloudReleaseOwnershipResultSchema,
+  cloudScheduleClientSchema,
+  cloudScheduleOccurrenceClientSchema,
   cloudStageResultSchema,
   cloudValidationReportClientSchema,
   publishCandidateSchema,
@@ -53,6 +73,18 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Browser services needed by the Settings contribution. */
 export const inject = ['slots', 'locale', 'connection', 'uiWorkspace']
 
+class CloudRpcActionError extends Error {
+  readonly code: string
+  readonly details: object
+
+  constructor(message: string, code: string, details: object) {
+    super(message)
+    this.name = 'CloudRpcActionError'
+    this.code = code
+    this.details = details
+  }
+}
+
 /** Register the settings section and shell notification host.
  * @param ctx - Client plugin lifetime; registration disappears on disposal.
  */
@@ -77,16 +109,22 @@ export function apply(ctx: Context): void {
       if (code === 'desktopIm/cloud-reviewed-files-mismatch') {
         throw new CloudReviewedFilesMismatchError(result.error.message || t('cloudReviewFilesChangedRescan'))
       }
-      if (code === 'desktopIm/cloud-admin-rejected' && 'code' in result.error.details && result.error.details.code === 'LOOPBACK_CONNECTION_REFUSED') {
-        throw new Error(t('cloudLoopbackUnavailable'))
+      if (
+        code === 'desktopIm/cloud-admin-rejected'
+        && 'code' in result.error.details
+        && result.error.details.code === 'LOOPBACK_CONNECTION_REFUSED'
+      ) {
+        throw new CloudRpcActionError(t('cloudLoopbackUnavailable'), code, result.error.details)
       }
       if (code === 'desktopIm/cloud-admin-rejected' && method.includes('SharedEmployee') && 'code' in result.error.details) {
         const localized = SharedEmployeeActionError.from(result.error.details.code, t)
         if (localized) throw localized
       }
-      if (code === 'desktopIm/cloud-shared-unavailable') throw new Error(t('sharedUpgrade'))
-      if (code.startsWith('desktopIm/cloud-')) {
-        throw new Error(result.error.message || t('cloudActionError'))
+      if (code === 'desktopIm/cloud-shared-unavailable') {
+        throw new CloudRpcActionError(t('sharedUpgrade'), code, result.error.details)
+      }
+      if (code.startsWith('desktopIm/cloud-') || code.startsWith('workspace/') || code.startsWith('session/')) {
+        throw new CloudRpcActionError(result.error.message || t('cloudActionError'), code, result.error.details)
       }
       throw new DesktopImActionError('failed')
     }
@@ -118,9 +156,28 @@ export function apply(ctx: Context): void {
     send: async input => sharedEmployeeChatSchema.parse(await call('desktopIm/sendSharedEmployeeMessage', { input })),
   }
   const broker = createWindowNativeAdminBroker()
+  const getCapabilityStatus = async (signal?: AbortSignal) => {
+    const value = await call('desktopIm/getCloudCapabilityStatus', {}, signal)
+    return value === null || value === undefined ? null : cloudCapabilityStatusClientSchema.parse(value)
+  }
+  const getPhaseCReadiness = async (signal?: AbortSignal) => {
+    const value = await call('desktopIm/getCloudPhaseCReadiness', {}, signal)
+    return value === null || value === undefined ? null : cloudPhaseCReadinessClientSchema.parse(value)
+  }
+  const getPhaseDReadiness = async (signal?: AbortSignal) => {
+    const value = await call('desktopIm/getCloudPhaseDReadiness', {}, signal)
+    return value === null || value === undefined ? null : cloudPhaseDReadinessClientSchema.parse(value)
+  }
+  const getDingTalkStatus = async (signal?: AbortSignal) => cloudDingTalkOrgStatusClientSchema.parse(
+    await call('desktopIm/getCloudDingTalkStatus', {}, signal),
+  )
   const cloudActions = {
     shared,
     pickDirectory,
+    getCapabilityStatus,
+    getPhaseCReadiness,
+    getPhaseDReadiness,
+    getDingTalkStatus,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
     configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
     probeServer: async () => z.object({
@@ -204,6 +261,9 @@ export function apply(ctx: Context): void {
     },
     review: {
       pickDirectory,
+      getCapabilityStatus,
+      getPhaseCReadiness,
+      getPhaseDReadiness,
       listWorkspaceFiles: async workspaceDir => workspaceReleaseFileListResultSchema.parse(
         await call('desktopIm/listWorkspaceReleaseFiles', { workspaceDir }),
       ),
@@ -224,6 +284,140 @@ export function apply(ctx: Context): void {
       ),
       getRequest: async requestId => cloudPublicationRequestClientSchema.parse(
         await call('desktopIm/getCloudPublicationRequest', { requestId }),
+      ),
+    },
+    tasks: {
+      pickDirectory,
+      listTasks: async filter => z.array(cloudAuthorizedTaskClientSchema).parse(
+        await call('desktopIm/listCloudTasks', filter === undefined ? {} : { filter }),
+      ),
+      getTask: async taskId => cloudAuthorizedTaskClientSchema.parse(
+        await call('desktopIm/getCloudTask', { taskId }),
+      ),
+      listArtifacts: async filter => z.array(cloudArtifactVersionClientSchema).parse(
+        await call('desktopIm/listCloudArtifacts', filter === undefined ? {} : { filter }),
+      ),
+      importArtifact: async input => cloudArtifactImportResultSchema.parse(
+        await call('desktopIm/importCloudArtifact', { input }),
+      ),
+      listContinuations: async filter => z.array(cloudContinuationRecordClientSchema).parse(
+        await call('desktopIm/listCloudContinuations', filter === undefined ? {} : { filter }),
+      ),
+      startLocalContinuation: async (continuationId) => {
+        const verified = cloudContinuationRecordClientSchema.parse(
+          await call('desktopIm/verifyCloudContinuation', { continuationId }),
+        )
+        const workspaceDir = parentDirectoryOf(verified.importedPath)
+        if (!workspaceDir) {
+          throw new Error(t('cloudTasksContinuationStartFailed'))
+        }
+        const workspaceRes = z.object({
+          workspace: z.looseObject({ workspaceId: z.string().min(1) }),
+        }).parse(
+          await call('workspace/create', { request: { path: workspaceDir } }),
+        )
+        const workspaceId = workspaceRes.workspace.workspaceId
+        let sessionId: string | undefined
+        if (verified.localSessionId && verified.localSessionAvailable !== false) {
+          try {
+            const adopted = z.looseObject({ sessionId: z.string().min(1) }).parse(
+              await call('session/create', {
+                request: { workspaceId, sessionId: verified.localSessionId },
+              }),
+            )
+            sessionId = adopted.sessionId
+          } catch (_adoptError: unknown) {
+            // Fall back to creating a fresh local continuation Session when the previous Session was deleted.
+            sessionId = undefined
+          }
+        }
+        const createdFresh = sessionId === undefined
+        if (sessionId === undefined) {
+          const created = z.looseObject({ sessionId: z.string().min(1) }).parse(
+            await call('session/create', { request: { workspaceId } }),
+          )
+          sessionId = created.sessionId
+        }
+        const localSessionTitle = verified.localSessionTitle ?? buildLocalContinuationTitle(verified)
+        if (createdFresh) {
+          await tryRenameContinuationSession(call, sessionId, localSessionTitle)
+        }
+        const linked = cloudContinuationRecordClientSchema.parse(
+          await call('desktopIm/linkCloudContinuationSession', {
+            input: {
+              continuationId: verified.continuationId,
+              localWorkspaceId: workspaceId,
+              localSessionId: sessionId,
+              localSessionTitle,
+            },
+          }),
+        )
+        const targetSessionId = SessionId(sessionId)
+        ctx.uiWorkspace.openSession(targetSessionId)
+        if (createdFresh) {
+          trySeedContinuationDraft(ctx, targetSessionId, linked)
+        }
+        return linked
+      },
+      requestProjectPublication: async input => z.object({
+        record: cloudProjectPublicationRecordClientSchema,
+        idempotentReplay: z.boolean(),
+      }).strict().parse(
+        await call('desktopIm/requestCloudProjectPublication', { input }),
+      ),
+      listClarifications: async filter => z.array(cloudClarificationClientSchema).parse(
+        await call('desktopIm/listCloudClarifications', filter === undefined ? {} : { filter }),
+      ),
+      answerClarification: async input => cloudClarificationAnswerResultClientSchema.parse(
+        await call('desktopIm/answerCloudClarification', { input }),
+      ),
+    },
+    schedules: {
+      listSchedules: async filter => z.array(cloudScheduleClientSchema).parse(
+        await call('desktopIm/listCloudSchedules', filter === undefined ? {} : { filter }),
+      ),
+      listOccurrences: async filter => z.array(cloudScheduleOccurrenceClientSchema).parse(
+        await call('desktopIm/listCloudScheduleOccurrences', filter === undefined ? {} : { filter }),
+      ),
+    },
+    projectPublications: {
+      listPublications: async filter => z.array(cloudProjectPublicationRecordClientSchema).parse(
+        await call('desktopIm/listCloudProjectPublications', filter === undefined ? {} : { filter }),
+      ),
+      getPublication: async publicationId => cloudProjectPublicationRecordClientSchema.parse(
+        await call('desktopIm/getCloudProjectPublication', { publicationId }),
+      ),
+      dispatchPublication: async publicationId => z.object({
+        record: cloudProjectPublicationRecordClientSchema,
+      }).strict().parse(
+        await call('desktopIm/dispatchCloudProjectPublication', { publicationId }),
+      ),
+      prepareBroker: async input => cloudProjectPublicationBrokerContextSchema.parse(
+        await call('desktopIm/prepareCloudProjectPublicationBroker', { input }),
+      ),
+    },
+    connectors: {
+      getPhaseDReadiness: async () => getPhaseDReadiness(),
+      listResources: async filter => z.array(cloudConnectorResourceClientSchema).parse(
+        await call('desktopIm/listCloudConnectorResources', filter === undefined ? {} : { filter }),
+      ),
+      previewResource: async resourceId => cloudConnectorPreviewClientSchema.parse(
+        await call('desktopIm/previewCloudConnectorResource', { resourceId }),
+      ),
+      prepareWrite: async input => cloudConnectorWriteClientSchema.parse(
+        await call('desktopIm/prepareCloudConnectorWrite', { input }),
+      ),
+      listWrites: async filter => z.array(cloudConnectorWriteClientSchema).parse(
+        await call('desktopIm/listCloudConnectorWrites', filter === undefined ? {} : { filter }),
+      ),
+      prepareWriteBroker: async input => cloudConnectorWriteBrokerContextSchema.parse(
+        await call('desktopIm/prepareCloudConnectorWriteBroker', { input }),
+      ),
+      executeWrite: async input => z.object({
+        write: cloudConnectorWriteClientSchema,
+        idempotentReplay: z.boolean(),
+      }).strict().parse(
+        await call('desktopIm/executeCloudConnectorWrite', { input }),
       ),
     },
   } satisfies ResidentCloudActions
@@ -287,4 +481,89 @@ export function apply(ctx: Context): void {
     locale: NS,
     inject: () => entitySlotInjected,
   }, StandingTeamCloudPublishSlot))
+}
+
+function parentDirectoryOf(filePath: string): string {
+  const normalized = filePath.replace(/[\\/]+$/, '')
+  const sepIndex = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'))
+  if (sepIndex < 0) return ''
+  if (sepIndex === 0) return normalized.slice(0, 1)
+  return normalized.slice(0, sepIndex)
+}
+
+function buildLocalContinuationTitle(record: CloudContinuationRecordClient): string {
+  const raw = `${record.title} (${record.versionLabel}) · ${record.taskId}`
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim()
+  return cleaned.length > 80 ? `${cleaned.slice(0, 77)}...` : cleaned
+}
+
+function buildCloudContinuationPrompt(record: CloudContinuationRecordClient): string {
+  const lines = [
+    'Local continuation from cloud deliverable (local-only copy; edits stay on this machine):',
+    `- File: ${record.importedPath}`,
+    `- Cloud task: ${record.taskId} (project ${record.projectCode}, revision ${record.revisionId})`,
+    `- Artifact: ${record.title} (${record.artifactId} @ ${record.versionLabel})`,
+    `- Verified SHA-256: ${record.sha256}`,
+  ]
+  if (record.sourceRefs.length > 0) {
+    lines.push(`- Cited sources: ${record.sourceRefs.join(', ')}`)
+  }
+  return lines.join('\n')
+}
+
+async function tryRenameContinuationSession(
+  call: (method: string, args: object, signal?: AbortSignal) => Promise<unknown>,
+  sessionId: string,
+  title: string,
+): Promise<void> {
+  try {
+    await call('session/rename', { request: { sessionId, title } })
+  } catch (_renameError: unknown) {
+    // Session creation succeeded; title formatting failures must not block local continuation handoff.
+  }
+}
+
+interface ClientSessionsBindingReader {
+  binding(id: SessionId): unknown
+}
+
+interface ClientConversationDraftInitializer {
+  readonly input: {
+    requestDraftInitialization(
+      binding: unknown,
+      options: { readonly prompt?: string; readonly clearPreviousDraft?: boolean },
+    ): unknown
+  }
+}
+
+function isClientSessionsBindingReader(value: unknown): value is ClientSessionsBindingReader {
+  return typeof value === 'object' && value !== null && 'binding' in value && typeof value.binding === 'function'
+}
+
+function isClientConversationDraftInitializer(value: unknown): value is ClientConversationDraftInitializer {
+  if (typeof value !== 'object' || value === null || !('input' in value)) return false
+  const input = value.input
+  return typeof input === 'object' && input !== null
+    && 'requestDraftInitialization' in input
+    && typeof input.requestDraftInitialization === 'function'
+}
+
+function trySeedContinuationDraft(
+  ctx: Context,
+  sessionId: SessionId,
+  record: CloudContinuationRecordClient,
+): void {
+  const sessionsSvc: unknown = ctx.get('sessions')
+  const convSvc: unknown = ctx.get('conversation')
+  if (!isClientSessionsBindingReader(sessionsSvc) || !isClientConversationDraftInitializer(convSvc)) return
+  const binding = sessionsSvc.binding(sessionId)
+  if (binding === undefined) return
+  try {
+    convSvc.input.requestDraftInitialization(binding, {
+      prompt: buildCloudContinuationPrompt(record),
+      clearPreviousDraft: false,
+    })
+  } catch (_draftError: unknown) {
+    // Draft prefill is additive; the durable continuation record and opened Session remain usable.
+  }
 }

@@ -13,15 +13,39 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { checkServerIdentity } from 'node:tls'
 import { z } from 'zod'
 import {
+  capabilityDisableStateSchema,
+  cloudPhaseCReadinessSchema,
+  cloudPhaseDReadinessSchema,
   cloudReleaseValidationReportSchema,
+  cloudWebReadinessSnapshotSchema,
   linuxCapabilityInventorySchema,
   negotiateCloudPublishProtocol,
+  optionalWebCapabilitySchema,
   SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS,
+  type CapabilityAudience,
   type CloudAudiencePerson,
+  type CloudPhaseCReadinessSnapshot,
+  type CloudPhaseDReadinessSnapshot,
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
   type LinuxCapabilityInventory,
+  type OptionalWebCapability,
 } from './cloud-release.ts'
+import {
+  cloudConnectorAuditEntrySchema,
+  cloudConnectorResourceSchema,
+  cloudConnectorWriteRecordSchema,
+  connectorCapabilityDisableStateSchema,
+  type CloudConnectorAuditEntry,
+  type CloudConnectorReconcileOutcome,
+  type CloudConnectorResourceRecord,
+  type CloudConnectorWriteRecord,
+  type CloudConnectorWriteState,
+  type ConnectorActionProof,
+  type ConnectorCapabilityDisableState,
+  type ConnectorOperation,
+  type EnrollFeishuBaseResourceInput,
+} from './cloud-connector-service.ts'
 import {
   activeDeploymentStateSchema,
   boundFeishuGroupRouteSchema,
@@ -43,6 +67,54 @@ import {
   type RedactedParticipantChallenge,
 } from './cloud-deployment-store.ts'
 import {
+  publicCloudClarificationViewSchema,
+  type CloudClarificationState,
+  type PublicCloudClarificationView,
+} from './cloud-clarification-store.ts'
+import {
+  cloudScheduleOccurrenceRecordSchema,
+  cloudScheduleRecordSchema,
+  type CloudScheduleOccurrenceRecord,
+  type CloudScheduleRecord,
+  type CloudScheduleState,
+  type CreateCloudScheduleInput,
+  type ReconcileCloudScheduleOccurrenceInput,
+  type UpdateCloudScheduleInput,
+} from './cloud-schedule-service.ts'
+import {
+  boundDingTalkGroupRouteSchema,
+  cloudDingTalkRouteConfigSchema,
+  dingTalkParticipantGrantRecordSchema,
+  redactedDingTalkGroupChallengeSchema,
+  redactedDingTalkParticipantChallengeSchema,
+  type BoundDingTalkGroupRoute,
+  type CloudDingTalkRouteConfig,
+  type ConfigureCloudDingTalkRouteInput,
+  type DingTalkGroupRecipientPolicy,
+  type DingTalkParticipantGrantRecord,
+  type RedactedDingTalkGroupChallenge,
+  type RedactedDingTalkParticipantChallenge,
+} from './cloud-dingtalk-store.ts'
+import {
+  artifactKindSchema,
+  publicArtifactVersionViewSchema,
+  publicTaskAttachmentViewSchema,
+  type ArtifactDownloadChunkResult,
+  type PublicArtifactVersionView,
+} from './cloud-artifact-store.ts'
+import {
+  cloudProjectPublicationRecordSchema,
+  type AuthorizedCloudTaskView,
+  type CloudProjectPublicationRecord,
+  type DecideProjectPublicationInput,
+  type IssueProjectPublicationChallengeInput,
+  type ProjectPublicationActionChallenge,
+  type ProjectPublicationState,
+  type ReconcileProjectPublicationInput,
+  type SubmitProjectPublicationInput,
+} from './cloud-project-publication.ts'
+
+import {
   orgMemberRecordSchema,
   pendingDeviceEnrollmentRecordSchema,
   publicationAudienceScopeSchema,
@@ -61,6 +133,72 @@ import {
   participantRoomEndpointUrlSchema,
   sha256FingerprintSchema,
 } from './participant-room-client.ts'
+
+const authorizedCloudTaskViewSchema = z.object({
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1),
+  title: z.string().min(1),
+  originAudience: z.enum(['private', 'group']),
+  boundGroupChatId: z.string().min(1).nullable(),
+  recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group', 'group_reply']),
+  executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
+  deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']),
+  deliveryChannel: z.enum(['feishu', 'dingtalk']).default('feishu'),
+  deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']).default('none'),
+  recipientConfirmedAt: z.iso.datetime().nullable().default(null),
+  clarificationStatus: z.enum(['none', 'pending', 'answered', 'expired', 'cancelled']).default('none'),
+  pendingClarificationId: z.string().min(1).nullable().default(null),
+  workflowRunId: z.string().min(1).nullable().default(null),
+  workflowStep: z.string().min(1).nullable().default(null),
+  workflowState: z.enum(['running', 'completed', 'failed', 'revoked', 'uncertain']).nullable().default(null),
+  deliveryMessageId: z.string().min(1).nullable(),
+  deliveryDestination: z.string().min(1).nullable(),
+  resultText: z.string().nullable(),
+  resultSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  sourceRefs: z.array(z.string().min(1)),
+  hasPrivateAttachments: z.boolean(),
+  accessMode: z.enum(['owner_private', 'approved_group']),
+  attachments: z.array(publicTaskAttachmentViewSchema),
+  artifacts: z.array(publicArtifactVersionViewSchema),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  completedAt: z.iso.datetime().nullable(),
+}).strict()
+
+const artifactDownloadChunkSchema = z.object({
+  taskId: z.string().min(1),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  versionLabel: z.string().min(1),
+  kind: artifactKindSchema,
+  title: z.string().min(1),
+  fileName: z.string().min(1),
+  mimeType: z.string().min(1),
+  totalBytes: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  offset: z.number().int().nonnegative(),
+  chunkBytes: z.number().int().nonnegative(),
+  nextOffset: z.number().int().nonnegative(),
+  done: z.boolean(),
+  chunkSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  dataBase64: z.string(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1),
+  sourceRefs: z.array(z.string().min(1)),
+}).strict()
+
+const projectPublicationViewerSchema = cloudProjectPublicationRecordSchema.extend({
+  viewerRole: z.enum(['manager', 'requester', 'both']),
+}).strict()
 
 const MAX_ADMIN_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -106,6 +244,64 @@ export class ResidentAdminClientError extends Error {
     this.name = 'ResidentAdminClientError'
   }
 }
+
+/** Result of probing public non-secret web provider readiness. */
+export const publicWebReadinessResponseSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  webReadiness: cloudWebReadinessSnapshotSchema,
+}).strict()
+
+/** Parsed response from `POST /v1/admin/capabilities/readiness`. */
+export type PublicWebReadinessResponse = z.output<typeof publicWebReadinessResponseSchema>
+
+const audienceEffectiveCapabilitySummarySchema = z.object({
+  requested: z.array(optionalWebCapabilitySchema),
+  effective: z.array(optionalWebCapabilitySchema),
+  masked: z.array(optionalWebCapabilitySchema),
+  unavailable: z.array(optionalWebCapabilitySchema),
+  restoreRequested: z.array(optionalWebCapabilitySchema),
+}).strict()
+
+/** Result of querying authenticated live capability readiness, effective grants, and disablements. */
+export const cloudCapabilityStatusResponseSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  authorizationSeq: z.number().int().nonnegative(),
+  webReadiness: cloudWebReadinessSnapshotSchema,
+  activeRevision: z.object({
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    sourceKind: z.enum(['employee', 'standing_team', 'workflow']).nullable(),
+    workflowTarget: z.object({
+      workflowId: z.string().min(1),
+      workflowVersion: z.string().min(1),
+    }).strict().nullable().optional(),
+    targetId: z.string().min(1).nullable(),
+    targetName: z.string().min(1).nullable(),
+    approvedAtSeq: z.number().int().nonnegative().nullable(),
+    audienceScope: publicationAudienceScopeSchema.nullable(),
+    effectiveCapabilities: z.object({
+      private: audienceEffectiveCapabilitySummarySchema,
+      group: audienceEffectiveCapabilitySummarySchema,
+    }).strict(),
+  }).strict(),
+  disabledCapabilities: z.array(capabilityDisableStateSchema),
+}).strict()
+
+/** Parsed response from `POST /v1/org/capabilities/status` or `/v1/admin/capabilities/status`. */
+export type CloudCapabilityStatusResponse = z.output<typeof cloudCapabilityStatusResponseSchema>
+
+/** Result of immediately disabling one employee web capability for an audience. */
+export const disableEmployeeCapabilityResponseSchema = z.object({
+  alreadyApplied: z.boolean(),
+  idempotentReplay: z.boolean(),
+  authorizationSeq: z.number().int().nonnegative(),
+  record: capabilityDisableStateSchema,
+}).strict()
+
+/** Parsed response from `POST /v1/admin/deployments/capabilities/disable`. */
+export type DisableEmployeeCapabilityResponse = z.output<typeof disableEmployeeCapabilityResponseSchema>
 
 /** Result of inspecting Linux resident service status over the admin API. */
 export interface ResidentAdminInspectSnapshot {
@@ -169,6 +365,92 @@ export class RemoteResidentAdminClient {
     const instanceId = isRecord(response.body) ? z.uuid().safeParse(response.body.serviceInstanceId) : undefined
     return { protocolVersion: negotiated.protocolVersion, capabilities, organizationName,
       ...(instanceId?.success ? { serviceInstanceId: instanceId.data } : {}) }
+  }
+
+  /**
+   * Probe non-secret web search/fetch runtime readiness without transmitting credentials.
+   * Returns `null` when speaking to an older Linux resident service that predates the endpoint.
+   *
+   * @returns Parsed public web readiness response, or `null` when unsupported (`HTTP 404`).
+   */
+  async probeWebReadiness(): Promise<PublicWebReadinessResponse | null> {
+    const response = await this.postJson('/v1/admin/capabilities/readiness', {}, undefined)
+    if (response.statusCode === 404) return null
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Web capability readiness probe rejected')
+    }
+    return publicWebReadinessResponseSchema.parse(response.body)
+  }
+
+  /**
+   * Query live web capability readiness, active revision effective grants, monotonic
+   * authorization sequence, and active disablements using an enrolled device token.
+   * Returns `null` when speaking to an older Linux resident service (`HTTP 404`).
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param options - Optional negotiated wire projection flags (only set `includeWorkflowDetails` for v4 servers).
+   * @returns Parsed capability status payload, or `null` when unsupported.
+   */
+  async getCapabilityStatus(
+    deviceToken: string,
+    options?: { readonly includeWorkflowDetails?: boolean | undefined },
+  ): Promise<CloudCapabilityStatusResponse | null> {
+    const body = options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}
+    const response = await this.postJson('/v1/org/capabilities/status', body, `Bearer ${deviceToken}`)
+    if (response.statusCode === 404) return null
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading organization capability status failed')
+    }
+    return cloudCapabilityStatusResponseSchema.parse(response.body)
+  }
+
+  /**
+   * Query live web capability readiness, active revision effective grants, monotonic
+   * authorization sequence, and active disablements using an admin session or admin token.
+   * Returns `null` when speaking to an older Linux resident service (`HTTP 404`).
+   *
+   * @param adminToken - Active SSH-verified admin session token or tenant admin token.
+   * @param options - Optional negotiated wire projection flags (only set `includeWorkflowDetails` for v4 servers).
+   * @returns Parsed capability status payload, or `null` when unsupported.
+   */
+  async getAdminCapabilityStatus(
+    adminToken: string,
+    options?: { readonly includeWorkflowDetails?: boolean | undefined },
+  ): Promise<CloudCapabilityStatusResponse | null> {
+    const body = options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}
+    const response = await this.postJson('/v1/admin/capabilities/status', body, `Bearer ${adminToken}`)
+    if (response.statusCode === 404) return null
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading admin capability status failed')
+    }
+    return cloudCapabilityStatusResponseSchema.parse(response.body)
+  }
+
+  /**
+   * Immediately disable one optional public web capability for a specific employee and audience.
+   * Requires an active SSH-verified administrator session.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param input - Employee ID, capability, audience, observed authorization sequence, idempotent operation ID, and optional reason.
+   * @returns Recorded disablement state, idempotency flags, and resulting authorization sequence.
+   */
+  async disableEmployeeCapability(adminSessionToken: string, input: {
+    readonly employeeId: string
+    readonly capability: OptionalWebCapability
+    readonly audience: CapabilityAudience
+    readonly expectedAuthorizationSeq: number
+    readonly operationId: string
+    readonly reason?: string | undefined
+  }): Promise<DisableEmployeeCapabilityResponse> {
+    const response = await this.postJson(
+      '/v1/admin/deployments/capabilities/disable',
+      input,
+      `Bearer ${adminSessionToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Disabling employee capability failed')
+    }
+    return disableEmployeeCapabilityResponseSchema.parse(response.body)
   }
 
   /**
@@ -353,10 +635,15 @@ export class RemoteResidentAdminClient {
    * and redacted audit log.
    *
    * @param adminToken - Active tenant admin bearer token.
+   * @param options - Optional capability-detail projection flags.
    * @returns Redacted operational snapshot.
    */
-  async inspect(adminToken: string): Promise<ResidentAdminInspectSnapshot> {
-    const response = await this.postJson('/v1/admin/deployments/inspect', {}, `Bearer ${adminToken}`)
+  async inspect(
+    adminToken: string,
+    options?: { readonly includeCapabilityDetails?: boolean | undefined },
+  ): Promise<ResidentAdminInspectSnapshot> {
+    const payload = options?.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}
+    const response = await this.postJson('/v1/admin/deployments/inspect', payload, `Bearer ${adminToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Inspecting resident service failed')
     }
@@ -1097,6 +1384,8 @@ export class RemoteResidentAdminClient {
     readonly audienceScope?: PublicationAudienceScope | undefined
     readonly organizationWideConfirmed?: boolean | undefined
     readonly baseActiveRevisionId?: string | undefined
+    readonly includeCapabilityDetails?: boolean | undefined
+    readonly includeConnectorDetails?: boolean | undefined
   }): Promise<{
     readonly request: PublicationRequestRecord
     readonly revision: DeploymentRevisionRecord
@@ -1114,6 +1403,8 @@ export class RemoteResidentAdminClient {
       ...(input.audienceScope !== undefined ? { audienceScope: input.audienceScope } : {}),
       ...(input.organizationWideConfirmed !== undefined ? { organizationWideConfirmed: input.organizationWideConfirmed } : {}),
       ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
+      ...(input.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}),
+      ...(input.includeConnectorDetails === true ? { includeConnectorDetails: true } : {}),
     }, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Submitting cloud publication request failed')
@@ -1135,7 +1426,12 @@ export class RemoteResidentAdminClient {
    */
   async listPublicationRequests(
     deviceToken: string,
-    filter?: { readonly status?: PublicationRequestRecord['status'] | undefined; readonly query?: string | undefined },
+    filter?: {
+      readonly status?: PublicationRequestRecord['status'] | undefined
+      readonly query?: string | undefined
+      readonly includeCapabilityDetails?: boolean | undefined
+      readonly includeConnectorDetails?: boolean | undefined
+    },
   ): Promise<{
     readonly pendingCount: number
     readonly isHostAdmin: boolean
@@ -1157,10 +1453,23 @@ export class RemoteResidentAdminClient {
    *
    * @param deviceToken - Active enrolled device bearer token.
    * @param requestId - Exact request ID from the inbox or Feishu reminder DM.
+   * @param options - Optional wire projection flags.
    * @returns Publication request record.
    */
-  async getPublicationRequest(deviceToken: string, requestId: string): Promise<PublicationRequestRecord> {
-    const response = await this.postJson('/v1/org/requests/get', { requestId }, `Bearer ${deviceToken}`)
+  async getPublicationRequest(
+    deviceToken: string,
+    requestId: string,
+    options?: {
+      readonly includeCapabilityDetails?: boolean | undefined
+      readonly includeConnectorDetails?: boolean | undefined
+    },
+  ): Promise<PublicationRequestRecord> {
+    const payload = {
+      requestId,
+      ...(options?.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}),
+      ...(options?.includeConnectorDetails === true ? { includeConnectorDetails: true } : {}),
+    }
+    const response = await this.postJson('/v1/org/requests/get', payload, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Looking up publication request failed')
     }
@@ -1186,6 +1495,8 @@ export class RemoteResidentAdminClient {
     readonly reason?: string | undefined
     readonly enableIngress?: boolean | undefined
     readonly autoActivate?: boolean | undefined
+    readonly includeCapabilityDetails?: boolean | undefined
+    readonly includeConnectorDetails?: boolean | undefined
   }): Promise<{
     readonly alreadyDecided: boolean
     readonly request: PublicationRequestRecord
@@ -1214,6 +1525,8 @@ export class RemoteResidentAdminClient {
   async activateApprovedRequest(adminSessionToken: string, input: {
     readonly requestId: string
     readonly enableIngress?: boolean | undefined
+    readonly includeCapabilityDetails?: boolean | undefined
+    readonly includeConnectorDetails?: boolean | undefined
   }): Promise<{
     readonly request: PublicationRequestRecord
     readonly active?: ActiveDeploymentState | undefined
@@ -1278,6 +1591,1168 @@ export class RemoteResidentAdminClient {
       providerMessageId: z.string().min(1).nullable().optional(),
       resolvedChatId: z.string().min(1).nullable().optional(),
       error: z.string().nullable().optional(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List cloud tasks authorized for this enrolled organization device.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param filter - Optional projectCode filter.
+   * @returns Authorized task progress and artifact summaries.
+   */
+  async listCloudTasks(
+    deviceToken: string,
+    filter?: { readonly projectCode?: string | undefined },
+  ): Promise<readonly AuthorizedCloudTaskView[]> {
+    const response = await this.postJson('/v1/org/tasks/list', filter ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing authorized cloud tasks failed')
+    }
+    return z.object({ tasks: z.array(authorizedCloudTaskViewSchema) }).strict().parse(response.body).tasks
+  }
+
+  /**
+   * Read progress, attachments metadata, and authorized artifacts for one cloud task.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param taskId - Task identifier.
+   * @returns Authorized task progress view.
+   */
+  async getCloudTask(deviceToken: string, taskId: string): Promise<AuthorizedCloudTaskView> {
+    const response = await this.postJson('/v1/org/tasks/get', { taskId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading cloud task progress failed')
+    }
+    return z.object({ task: authorizedCloudTaskViewSchema }).strict().parse(response.body).task
+  }
+
+  /**
+   * List saved follow-up clarifications visible to this enrolled organization device.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param filter - Optional project, task, or state filter.
+   * @returns Persisted clarification records ordered newest first.
+   */
+  async listCloudClarifications(
+    deviceToken: string,
+    filter?: {
+      readonly projectCode?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: CloudClarificationState | undefined
+    },
+  ): Promise<readonly PublicCloudClarificationView[]> {
+    const response = await this.postJson('/v1/org/clarifications/list', filter ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing saved clarifications failed')
+    }
+    return z.object({ clarifications: z.array(publicCloudClarificationViewSchema) }).strict().parse(response.body).clarifications
+  }
+
+  /**
+   * Submit an authenticated answer from the authorized asker to resume a paused cloud task.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param input - Clarification ID and bounded answer text.
+   * @returns Persisted clarification and resumed task execution outcome.
+   */
+  async answerCloudClarification(
+    deviceToken: string,
+    input: { readonly clarificationId: string; readonly answerText: string },
+  ): Promise<{
+    readonly clarification: PublicCloudClarificationView
+    readonly replayed: boolean
+    readonly resumedDeliveryKey: string
+    readonly taskId: string
+    readonly sessionId: string
+    readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
+    readonly resultText: string | null
+    readonly deliveryStatus?: 'pending' | 'sent' | 'unknown' | 'suppressed' | undefined
+    readonly deliveryReceiptKind?: 'none' | 'platform_message_id' | 'platform_accepted' | 'recipient_confirmed' | undefined
+    readonly deliveryDestination?: string | null | undefined
+  }> {
+    const response = await this.postJson('/v1/org/clarifications/answer', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Answering saved clarification failed')
+    }
+    return z.object({
+      clarification: publicCloudClarificationViewSchema,
+      replayed: z.boolean(),
+      resumedDeliveryKey: z.string().min(1),
+      taskId: z.string().min(1),
+      sessionId: z.string().min(1),
+      executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
+      resultText: z.string().nullable(),
+      deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']).optional(),
+      deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']).optional(),
+      deliveryDestination: z.string().min(1).nullable().optional(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List immutable artifact versions authorized for this enrolled organization device.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param filter - Optional taskId or projectCode filter.
+   * @returns Authorized immutable artifact metadata views.
+   */
+  async listCloudArtifacts(
+    deviceToken: string,
+    filter?: { readonly taskId?: string | undefined; readonly projectCode?: string | undefined },
+  ): Promise<readonly PublicArtifactVersionView[]> {
+    const response = await this.postJson('/v1/org/artifacts/list', filter ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing authorized artifacts failed')
+    }
+    return z.object({ artifacts: z.array(publicArtifactVersionViewSchema) }).strict().parse(response.body).artifacts
+  }
+
+  /**
+   * Download one bounded, digest-verified chunk of an immutable cloud artifact version.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param input - Exact task, artifact version, expected SHA-256, and byte range.
+   * @returns Bounded base64 chunk with per-chunk and full-file digest metadata.
+   */
+  async readCloudArtifactChunk(
+    deviceToken: string,
+    input: {
+      readonly taskId: string
+      readonly artifactId: string
+      readonly version: number
+      readonly expectedSha256: string
+      readonly offset: number
+      readonly length: number
+    },
+  ): Promise<ArtifactDownloadChunkResult> {
+    const response = await this.postJson('/v1/org/artifacts/chunk', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Downloading artifact chunk failed')
+    }
+    return z.object({ chunk: artifactDownloadChunkSchema }).strict().parse(response.body).chunk
+  }
+
+  /**
+   * Request private-to-group publication of a completed task's summary text or immutable artifact version.
+   *
+   * @param deviceToken - Enrolled device credential of the task owner.
+   * @param input - Exact task, bound group destination, and text/artifact payload.
+   * @param surface - Requesting surface for audit logging.
+   * @returns Created or deduplicated durable project publication record.
+   */
+  async requestProjectPublication(
+    deviceToken: string,
+    input: SubmitProjectPublicationInput,
+    surface: 'desktop_broker' | 'cli_request' = 'desktop_broker',
+  ): Promise<{ readonly record: CloudProjectPublicationRecord; readonly deduplicated: boolean }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/request',
+      { ...input, surface },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Submitting project publication request failed')
+    }
+    return z.object({
+      record: cloudProjectPublicationRecordSchema,
+      deduplicated: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List project publication requests visible to this enrolled member (as requester or designated manager).
+   *
+   * @param deviceToken - Enrolled member device credential.
+   * @param filter - Optional status or project filter.
+   * @returns Visible requests and pending manager count.
+   */
+  async listProjectPublications(
+    deviceToken: string,
+    filter?: { readonly status?: ProjectPublicationState | undefined; readonly projectCode?: string | undefined },
+  ): Promise<{
+    readonly requests: readonly (CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' })[]
+    readonly pendingManagerCount: number
+  }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/list',
+      filter ?? {},
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project publications failed')
+    }
+    return z.object({
+      requests: z.array(projectPublicationViewerSchema),
+      pendingManagerCount: z.number().int().nonnegative(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read one project publication request for an enrolled requester or designated manager.
+   *
+   * @param deviceToken - Enrolled member device credential.
+   * @param publicationId - Project publication UUID.
+   * @returns Matching project publication record and viewer role.
+   */
+  async getProjectPublication(
+    deviceToken: string,
+    publicationId: string,
+  ): Promise<CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/get',
+      { publicationId },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project publication failed')
+    }
+    return z.object({ record: projectPublicationViewerSchema }).strict().parse(response.body).record
+  }
+
+  /**
+   * Request a single-use, short-lived confirmation challenge bound to the enrolled manager device,
+   * exact project publication, and exact decision or reconciliation action.
+   *
+   * @param deviceToken - Enrolled device credential of the designated project manager.
+   * @param input - Pinned publication coordinates and exact intended action.
+   * @returns Single-use challenge containing `proofPayload` to sign with the enrolled device key.
+   */
+  async issueProjectPublicationChallenge(
+    deviceToken: string,
+    input: IssueProjectPublicationChallengeInput,
+  ): Promise<ProjectPublicationActionChallenge> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/challenge',
+      { ...input },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Issuing project publication confirmation challenge failed')
+    }
+    return z.object({
+      challenge: z.object({
+        challengeId: z.uuid(),
+        deviceId: z.uuid(),
+        nonce: z.string().min(1),
+        expiresAt: z.iso.datetime(),
+        proofPayload: z.string().min(1),
+      }).strict(),
+    }).strict().parse(response.body).challenge
+  }
+
+  /**
+   * Submit a designated manager's approval or rejection for a pending project publication.
+   * Requires a server-verifiable action-bound `actionProof` in `input`.
+   *
+   * @param deviceToken - Optional enrolled device credential (must match `actionProof.deviceId` if supplied).
+   * @param input - Exact pinned task, revision, destination, digest assertions, and `actionProof`.
+   * @returns Updated durable publication record.
+   */
+  async decideProjectPublication(
+    deviceToken: string | undefined,
+    input: DecideProjectPublicationInput,
+  ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/decide',
+      { ...input },
+      deviceToken !== undefined && deviceToken.trim() !== '' ? `Bearer ${deviceToken}` : undefined,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Project publication decision failed')
+    }
+    return z.object({ record: cloudProjectPublicationRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Trigger dispatch of an approved project publication after live pre-send checks.
+   *
+   * @param deviceToken - Enrolled device credential of requester or designated manager.
+   * @param publicationId - Project publication UUID.
+   * @returns Updated durable publication record.
+   */
+  async dispatchProjectPublication(
+    deviceToken: string,
+    publicationId: string,
+  ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/dispatch',
+      { publicationId },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Dispatching project publication failed')
+    }
+    return z.object({ record: cloudProjectPublicationRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Reconcile an uncertain project publication delivery as an active designated manager.
+   * Requires a server-verifiable action-bound `actionProof` in `input`.
+   *
+   * @param deviceToken - Optional enrolled device credential (must match `actionProof.deviceId` if supplied).
+   * @param input - Reconciliation outcome, reason, optional confirmed `platformMessageId`, and `actionProof`.
+   * @returns Reconciled durable publication record.
+   */
+  async reconcileProjectPublication(
+    deviceToken: string | undefined,
+    input: ReconcileProjectPublicationInput,
+  ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/reconcile',
+      { ...input },
+      deviceToken !== undefined && deviceToken.trim() !== '' ? `Bearer ${deviceToken}` : undefined,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reconciling project publication failed')
+    }
+    return z.object({ record: cloudProjectPublicationRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the truthful Phase C capability readiness snapshot as an enrolled organization device.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @returns Verified Linux Phase C capability readiness snapshot.
+   */
+  async getOrgPhaseCReadiness(deviceToken: string): Promise<CloudPhaseCReadinessSnapshot> {
+    const response = await this.postJson('/v1/org/phase-c/capabilities', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase C capabilities failed')
+    }
+    return cloudPhaseCReadinessSchema.parse(response.body)
+  }
+
+  /**
+   * Read the truthful Phase C capability readiness snapshot using an administrator credential.
+   *
+   * @param adminCredential - SSH-verified admin session token or legacy admin token.
+   * @returns Verified Linux Phase C capability readiness snapshot.
+   */
+  async getAdminPhaseCReadiness(adminCredential: string): Promise<CloudPhaseCReadinessSnapshot> {
+    const response = await this.postJson('/v1/admin/phase-c/capabilities', {}, `Bearer ${adminCredential}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase C capabilities failed')
+    }
+    return cloudPhaseCReadinessSchema.parse(response.body)
+  }
+
+  /**
+   * List durable cloud schedules visible to the authenticated organization member.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @param filter - Optional project or lifecycle state filter.
+   * @returns Matching schedule records.
+   */
+  async listOrgSchedules(
+    deviceToken: string,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly state?: CloudScheduleState | undefined
+    } = {},
+  ): Promise<{ readonly schedules: readonly CloudScheduleRecord[] }> {
+    const response = await this.postJson('/v1/org/schedules/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing schedules failed')
+    }
+    return z.object({ schedules: z.array(cloudScheduleRecordSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Read one cloud schedule and its recent occurrence records.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @param scheduleRuleId - Schedule UUID.
+   * @returns Schedule record and ordered occurrence history.
+   */
+  async getOrgSchedule(
+    deviceToken: string,
+    scheduleRuleId: string,
+  ): Promise<{
+    readonly schedule: CloudScheduleRecord
+    readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
+  }> {
+    const response = await this.postJson('/v1/org/schedules/get', { scheduleRuleId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading schedule detail failed')
+    }
+    return z.object({
+      schedule: cloudScheduleRecordSchema,
+      occurrences: z.array(cloudScheduleOccurrenceRecordSchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List scheduled occurrence records visible to the authenticated organization member.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @param filter - Optional schedule, project, or delivery status filter.
+   * @returns Matching scheduled occurrences.
+   */
+  async listOrgScheduleOccurrences(
+    deviceToken: string,
+    filter: {
+      readonly scheduleRuleId?: string | undefined
+      readonly projectCode?: string | undefined
+      readonly deliveryStatus?: CloudScheduleOccurrenceRecord['deliveryStatus'] | undefined
+    } = {},
+  ): Promise<{ readonly occurrences: readonly CloudScheduleOccurrenceRecord[] }> {
+    const response = await this.postJson('/v1/org/schedules/occurrences/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing schedule occurrences failed')
+    }
+    return z.object({ occurrences: z.array(cloudScheduleOccurrenceRecordSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Create a new tenant-owned cloud schedule using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Validated schedule definition, recipient, and stop conditions.
+   * @returns Persisted schedule record.
+   */
+  async createSchedule(
+    adminSessionToken: string,
+    input: CreateCloudScheduleInput,
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/create', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Creating schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Modify an existing cloud schedule using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Schedule UUID and fields to update.
+   * @returns Updated schedule record.
+   */
+  async updateSchedule(
+    adminSessionToken: string,
+    input: UpdateCloudScheduleInput,
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/update', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Updating schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Permanently stop a cloud schedule using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Schedule UUID and optional stop reason.
+   * @returns Stopped schedule record.
+   */
+  async stopSchedule(
+    adminSessionToken: string,
+    input: { readonly scheduleRuleId: string; readonly reason?: string | undefined },
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/stop', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Stopping schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Manually trigger an active cloud schedule occurrence using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Schedule UUID and optional deterministic occurrence ISO timestamp.
+   * @returns Persisted occurrence record after execution and delivery or hold.
+   */
+  async triggerSchedule(
+    adminSessionToken: string,
+    input: { readonly scheduleRuleId: string; readonly occurrenceAtOverride?: string | undefined },
+  ): Promise<{ readonly occurrence: CloudScheduleOccurrenceRecord }> {
+    const response = await this.postJson(
+      '/v1/admin/schedules/trigger',
+      input,
+      `Bearer ${adminSessionToken}`,
+      this.config.chatTimeoutMs,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Triggering schedule failed')
+    }
+    return z.object({ occurrence: cloudScheduleOccurrenceRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Reconcile an uncertain scheduled delivery (or independently confirm recipient receipt) using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Occurrence key, reconciliation action, and optional operator note.
+   * @returns Reconciled occurrence and refreshed schedule record.
+   */
+  async reconcileScheduleOccurrence(
+    adminSessionToken: string,
+    input: ReconcileCloudScheduleOccurrenceInput,
+  ): Promise<{
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly schedule: CloudScheduleRecord | null
+  }> {
+    const response = await this.postJson('/v1/admin/schedules/reconcile', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reconciling scheduled delivery failed')
+    }
+    return z.object({
+      occurrence: cloudScheduleOccurrenceRecordSchema,
+      schedule: cloudScheduleRecordSchema.nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the tenant's non-secret DingTalk route config, live listener state, verified participants,
+   * and bound group routes as an enrolled organization device.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @returns DingTalk channel status snapshot.
+   */
+  async getOrgDingTalkStatus(deviceToken: string): Promise<{
+    readonly routeConfig: CloudDingTalkRouteConfig | null
+    readonly listenerState: 'active' | 'stopped' | 'not_configured' | 'unknown'
+    readonly proactiveQualified: boolean
+    readonly participants: readonly DingTalkParticipantGrantRecord[]
+    readonly groupRoutes: readonly BoundDingTalkGroupRoute[]
+  }> {
+    const response = await this.postJson('/v1/org/dingtalk/status', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading DingTalk channel status failed')
+    }
+    return z.object({
+      routeConfig: cloudDingTalkRouteConfigSchema.nullable(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      proactiveQualified: z.boolean(),
+      participants: z.array(dingTalkParticipantGrantRecordSchema),
+      groupRoutes: z.array(boundDingTalkGroupRouteSchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Configure non-secret DingTalk route settings using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Non-secret DingTalk route settings (`clientId`, `corpId`, flags).
+   * @returns Persisted DingTalk route config.
+   */
+  async configureDingTalkRoute(
+    adminSessionToken: string,
+    input: ConfigureCloudDingTalkRouteInput,
+  ): Promise<{ readonly routeConfig: CloudDingTalkRouteConfig }> {
+    const response = await this.postJson('/v1/admin/dingtalk/route/configure', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Configuring DingTalk route failed')
+    }
+    return z.object({ routeConfig: cloudDingTalkRouteConfigSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Begin a single-use 1:1 DM DingTalk member verification challenge using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Project, label, optional org memberId, and optional TTL.
+   * @returns Redacted challenge, one-time code, and instruction.
+   */
+  async beginDingTalkParticipant(
+    adminSessionToken: string,
+    input: {
+      readonly projectCode: string
+      readonly label: string
+      readonly memberId?: string | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ): Promise<{
+    readonly challenge: RedactedDingTalkParticipantChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/begin', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Starting DingTalk member verification failed')
+    }
+    return z.object({
+      challenge: redactedDingTalkParticipantChallengeSchema,
+      verificationCode: z.string().min(1),
+      instruction: z.string().min(1),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the status of a DingTalk member verification challenge using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Redacted challenge record.
+   */
+  async getDingTalkParticipantStatus(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkParticipantChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/status', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Polling DingTalk member verification failed')
+    }
+    return z.object({ challenge: redactedDingTalkParticipantChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Cancel a pending or captured DingTalk member verification challenge.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Updated challenge record.
+   */
+  async cancelDingTalkParticipant(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkParticipantChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/cancel', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling DingTalk member verification failed')
+    }
+    return z.object({ challenge: redactedDingTalkParticipantChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Confirm a captured DingTalk member verification challenge and activate the participant grant.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Captured challenge UUID.
+   * @returns Activated participant grant and confirmed challenge record.
+   */
+  async confirmDingTalkParticipant(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{
+    readonly grant: DingTalkParticipantGrantRecord
+    readonly challenge: RedactedDingTalkParticipantChallenge
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/confirm', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Confirming DingTalk participant grant failed')
+    }
+    return z.object({
+      grant: dingTalkParticipantGrantRecordSchema,
+      challenge: redactedDingTalkParticipantChallengeSchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Revoke an active DingTalk participant grant.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Grant UUID and optional revocation reason.
+   * @returns Revoked grant record.
+   */
+  async revokeDingTalkParticipant(
+    adminSessionToken: string,
+    input: { readonly grantId: string; readonly reason?: string | undefined },
+  ): Promise<{ readonly grant: DingTalkParticipantGrantRecord }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/revoke', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking DingTalk participant grant failed')
+    }
+    return z.object({ grant: dingTalkParticipantGrantRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Begin a single-use DingTalk group binding challenge using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Target project, recipientPolicy, groupReadable flag, and optional TTL.
+   * @returns Redacted challenge, one-time code, and instruction.
+   */
+  async beginDingTalkGroupBinding(
+    adminSessionToken: string,
+    input: {
+      readonly projectCode: string
+      readonly recipientPolicy?: DingTalkGroupRecipientPolicy | undefined
+      readonly groupReadable?: boolean | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ): Promise<{
+    readonly challenge: RedactedDingTalkGroupChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/begin', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Starting DingTalk group binding failed')
+    }
+    return z.object({
+      challenge: redactedDingTalkGroupChallengeSchema,
+      verificationCode: z.string().min(1),
+      instruction: z.string().min(1),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the status of a DingTalk group binding challenge.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Redacted challenge record.
+   */
+  async getDingTalkGroupBindingStatus(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkGroupChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/status', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Polling DingTalk group binding failed')
+    }
+    return z.object({ challenge: redactedDingTalkGroupChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Cancel a pending or captured DingTalk group binding challenge.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Updated challenge record.
+   */
+  async cancelDingTalkGroupBinding(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkGroupChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/cancel', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling DingTalk group binding failed')
+    }
+    return z.object({ challenge: redactedDingTalkGroupChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Confirm a captured DingTalk group binding challenge and activate the group route.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Captured challenge UUID.
+   * @returns Active bound group route and confirmed challenge record.
+   */
+  async confirmDingTalkGroupBinding(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{
+    readonly route: BoundDingTalkGroupRoute
+    readonly challenge: RedactedDingTalkGroupChallenge
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/confirm', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Confirming DingTalk group binding failed')
+    }
+    return z.object({
+      route: boundDingTalkGroupRouteSchema,
+      challenge: redactedDingTalkGroupChallengeSchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Disable and revoke an active bound DingTalk group route.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param routeId - Group route UUID.
+   * @returns Disabled group route record.
+   */
+  async revokeDingTalkGroupRoute(
+    adminSessionToken: string,
+    routeId: string,
+  ): Promise<{ readonly route: BoundDingTalkGroupRoute }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/revoke', { routeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking DingTalk group route failed')
+    }
+    return z.object({ route: boundDingTalkGroupRouteSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the Phase D connector readiness snapshot as an enrolled organization device.
+   *
+   * @param deviceToken - Revocable enrolled device token (`dsh-dev.*`).
+   * @returns Versioned Phase D readiness snapshot.
+   */
+  async getPhaseDReadinessWithDevice(deviceToken: string): Promise<CloudPhaseDReadinessSnapshot> {
+    const response = await this.postJson('/v1/org/phase-d/capabilities', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase D capabilities failed')
+    }
+    return cloudPhaseDReadinessSchema.parse(response.body)
+  }
+
+  /**
+   * Read the Phase D connector readiness snapshot and redacted audit log as an SSH-verified admin.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @returns Phase D readiness snapshot plus redacted audit entries.
+   */
+  async getPhaseDAdminReadiness(
+    adminSessionToken: string,
+  ): Promise<CloudPhaseDReadinessSnapshot & { readonly audit: readonly CloudConnectorAuditEntry[] }> {
+    const response = await this.postJson('/v1/admin/phase-d/capabilities', {}, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase D admin capabilities failed')
+    }
+    return cloudPhaseDReadinessSchema.extend({
+      audit: z.array(cloudConnectorAuditEntrySchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List enrolled Phase D connector resources visible to this enrolled member device.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param filter - Optional projectCode filter.
+   * @returns Non-secret enrolled connector resources.
+   */
+  async listConnectorResourcesWithDevice(
+    deviceToken: string,
+    filter: { readonly projectCode?: string | undefined } = {},
+  ): Promise<{ readonly resources: readonly CloudConnectorResourceRecord[] }> {
+    const response = await this.postJson('/v1/org/connectors/resources/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing connector resources failed')
+    }
+    return z.object({ resources: z.array(cloudConnectorResourceSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Preview one configured enrolled Feishu Base record with strict field projection under caller identity.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param resourceId - Enrolled connector resource identifier.
+   * @returns Strictly projected record fields and digest.
+   */
+  async previewConnectorResourceWithDevice(
+    deviceToken: string,
+    resourceId: string,
+  ): Promise<{
+    readonly resourceId: string
+    readonly label: string
+    readonly recordId: string
+    readonly projectedFields: Readonly<Record<string, string | number | boolean | null>>
+    readonly recordDigest: string
+    readonly providerRequestId: string | null
+  }> {
+    const response = await this.postJson('/v1/org/connectors/resources/preview', { resourceId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Previewing connector record failed')
+    }
+    return z.object({
+      resourceId: z.string().min(1),
+      label: z.string().min(1),
+      recordId: z.string().min(1),
+      projectedFields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
+      recordDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      providerRequestId: z.string().min(1).nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Prepare an inert unapproved single-field write intent on an enrolled Feishu Base resource.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param input - Target resource ID, proposed plain-text marker value, and optional metadata.
+   * @returns Persisted `prepared` write record with preview and immutable binding digest.
+   */
+  async prepareConnectorWriteWithDevice(
+    deviceToken: string,
+    input: {
+      readonly resourceId: string
+      readonly proposedValue: string
+      readonly reason?: string | undefined
+      readonly clientRequestId?: string | undefined
+      readonly audience?: 'private' | 'group' | undefined
+    },
+  ): Promise<{ readonly write: CloudConnectorWriteRecord }> {
+    const response = await this.postJson('/v1/org/connectors/writes/prepare', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Preparing connector write failed')
+    }
+    return z.object({ write: cloudConnectorWriteRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * List durable connector write intents visible to this enrolled device.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param filter - Optional project, resource, task, or state filter.
+   * @returns Matching durable write records.
+   */
+  async listConnectorWritesWithDevice(
+    deviceToken: string,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly resourceId?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: CloudConnectorWriteState | undefined
+    } = {},
+  ): Promise<{ readonly writes: readonly CloudConnectorWriteRecord[] }> {
+    const response = await this.postJson('/v1/org/connectors/writes/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing connector writes failed')
+    }
+    return z.object({ writes: z.array(cloudConnectorWriteRecordSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Inspect one durable connector write intent and its redacted audit trail.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param writeId - Connector write UUID.
+   * @returns Write record and matching redacted audit entries.
+   */
+  async getConnectorWriteWithDevice(
+    deviceToken: string,
+    writeId: string,
+  ): Promise<{
+    readonly write: CloudConnectorWriteRecord
+    readonly audit: readonly CloudConnectorAuditEntry[]
+  }> {
+    const response = await this.postJson('/v1/org/connectors/writes/get', { writeId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Fetching connector write failed')
+    }
+    return z.object({
+      write: cloudConnectorWriteRecordSchema,
+      audit: z.array(cloudConnectorAuditEntrySchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Issue a single-use exact-binding Ed25519 challenge for approving, rejecting, or reconciling a write.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param input - Write ID, action, and expected immutable binding digest.
+   * @returns Challenge payload to sign via the enrolled device key before native confirmation.
+   */
+  async issueConnectorWriteChallengeWithDevice(
+    deviceToken: string,
+    input: {
+      readonly writeId: string
+      readonly action: 'approve' | 'reject' | 'reconcile'
+      readonly expectedBindingDigest: string
+    },
+  ): Promise<{
+    readonly challengeId: string
+    readonly writeId: string
+    readonly action: 'approve' | 'reject' | 'reconcile'
+    readonly bindingDigest: string
+    readonly canonicalMessage: string
+    readonly expiresAt: string
+  }> {
+    const response = await this.postJson('/v1/org/connectors/writes/challenge', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Issuing connector write challenge failed')
+    }
+    return z.object({
+      challengeId: z.uuid(),
+      writeId: z.uuid(),
+      action: z.enum(['approve', 'reject', 'reconcile']),
+      bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      canonicalMessage: z.string().min(1),
+      expiresAt: z.iso.datetime(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Submit a signed action-proof decision (`approve` or `reject`) for a prepared connector write.
+   *
+   * @param input - Decision, immutable expected target/value bindings, and signed `actionProof`.
+   * @returns Updated durable write record.
+   */
+  async decideConnectorWriteWithProof(input: {
+    readonly writeId: string
+    readonly decision: 'approve' | 'reject'
+    readonly expectedBindingDigest: string
+    readonly expectedResourceId?: string | undefined
+    readonly expectedRecordId?: string | undefined
+    readonly expectedFieldId?: string | undefined
+    readonly expectedFieldName?: string | undefined
+    readonly expectedProposedValueSha256?: string | undefined
+    readonly expectedAudience?: 'private' | 'group' | undefined
+    readonly reason?: string | undefined
+    readonly actionProof: ConnectorActionProof
+  }): Promise<{ readonly write: CloudConnectorWriteRecord }> {
+    const response = await this.postJson('/v1/org/connectors/writes/decide', input, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Deciding connector write failed')
+    }
+    return z.object({ write: cloudConnectorWriteRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Execute an already-approved connector write intent after live authorization and freshness rechecks.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param input - Write ID and optional expected binding digest.
+   * @returns Settled, uncertain, or failed write record and idempotency replay flag.
+   */
+  async executeConnectorWriteWithDevice(
+    deviceToken: string,
+    input: {
+      readonly writeId: string
+      readonly expectedBindingDigest?: string | undefined
+    },
+  ): Promise<{ readonly write: CloudConnectorWriteRecord; readonly idempotentReplay: boolean }> {
+    const response = await this.postJson('/v1/org/connectors/writes/execute', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Executing approved connector write failed')
+    }
+    return z.object({
+      write: cloudConnectorWriteRecordSchema,
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Reconcile an indeterminate (`uncertain`) non-idempotent connector write with signed `actionProof`.
+   *
+   * @param input - Write ID, binding digest, reconciliation outcome, reason, and signed `actionProof`.
+   * @returns Updated reconciled write record.
+   */
+  async reconcileConnectorWriteWithProof(input: {
+    readonly writeId: string
+    readonly expectedBindingDigest: string
+    readonly outcome: CloudConnectorReconcileOutcome
+    readonly reason: string
+    readonly observedValue?: string | null | undefined
+    readonly actionProof: ConnectorActionProof
+  }): Promise<{ readonly write: CloudConnectorWriteRecord }> {
+    const response = await this.postJson('/v1/org/connectors/writes/reconcile', input, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reconciling uncertain connector write failed')
+    }
+    return z.object({ write: cloudConnectorWriteRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Enroll or update one institution-authorized Feishu Base resource (SSH-verified admin session).
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Non-secret resource coordinates, projection, single writable field, and approvers.
+   * @returns Persisted resource record.
+   */
+  async enrollConnectorResource(
+    adminSessionToken: string,
+    input: EnrollFeishuBaseResourceInput,
+  ): Promise<{ readonly resource: CloudConnectorResourceRecord }> {
+    const response = await this.postJson('/v1/admin/connectors/resources/enroll', { ...input }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Enrolling connector resource failed')
+    }
+    return z.object({ resource: cloudConnectorResourceSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Immediately revoke an enrolled connector resource (SSH-verified admin session).
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Target resource ID and optional reason.
+   * @returns Revoked resource record.
+   */
+  async revokeConnectorResource(
+    adminSessionToken: string,
+    input: { readonly resourceId: string; readonly reason?: string | undefined },
+  ): Promise<{ readonly resource: CloudConnectorResourceRecord }> {
+    const response = await this.postJson('/v1/admin/connectors/resources/revoke', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking connector resource failed')
+    }
+    return z.object({ resource: cloudConnectorResourceSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Live-disable one `(employeeId, resourceId, operation, audience)` connector capability.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Employee, resource, operation, audience, expected sequence, and idempotent operationId.
+   * @returns Recorded disablement state and new monotonic sequence.
+   */
+  async disableConnectorCapability(
+    adminSessionToken: string,
+    input: {
+      readonly employeeId: string
+      readonly resourceId: string
+      readonly operation: ConnectorOperation
+      readonly audience: 'private' | 'group'
+      readonly expectedConnectorAuthSeq: number
+      readonly operationId: string
+      readonly reason?: string | undefined
+    },
+  ): Promise<{
+    readonly disabled: ConnectorCapabilityDisableState
+    readonly connectorAuthSeq: number
+    readonly idempotentReplay: boolean
+  }> {
+    const response = await this.postJson('/v1/admin/connectors/capabilities/disable', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Disabling connector capability failed')
+    }
+    return z.object({
+      disabled: connectorCapabilityDisableStateSchema,
+      connectorAuthSeq: z.number().int().nonnegative(),
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Bind a delegated Feishu user token or caller-scoped gateway credential in protected host storage.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Delegated user token or gateway bearer token payload (stored out-of-band, never echoed).
+   * @returns Redacted non-secret credential status summary.
+   */
+  async bindConnectorCredential(
+    adminSessionToken: string,
+    input:
+      | {
+        readonly kind: 'delegated_user_token'
+        readonly resourceId: string
+        readonly memberId: string
+        readonly feishuOpenId: string
+        readonly feishuUnionId?: string | null | undefined
+        readonly feishuAppId?: string | undefined
+        readonly feishuTenantKey?: string | undefined
+        readonly tokenType: string
+        readonly accessToken: string
+        readonly scopes: readonly string[]
+        readonly expiresAt: string
+      }
+      | {
+        readonly kind: 'caller_scoped_gateway'
+        readonly resourceId: string
+        readonly gatewayUrl?: string | undefined
+        readonly bearerToken: string
+        readonly expiresAt?: string | null | undefined
+      },
+  ): Promise<{ readonly credential: Readonly<Record<string, unknown>> }> {
+    const response = await this.postJson('/v1/admin/connectors/credentials/bind', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Binding connector credential failed')
+    }
+    return z.object({ credential: z.record(z.string(), z.unknown()) }).strict().parse(response.body)
+  }
+
+  /**
+   * Revoke a delegated user credential or gateway credential from protected host storage.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Resource ID and optional memberId (omit memberId for gateway credential).
+   * @returns Removal flag and bumped `connectorAuthSeq`.
+   */
+  async revokeConnectorCredential(
+    adminSessionToken: string,
+    input: { readonly resourceId: string; readonly memberId?: string | null | undefined },
+  ): Promise<{ readonly removed: boolean; readonly connectorAuthSeq: number }> {
+    const response = await this.postJson('/v1/admin/connectors/credentials/revoke', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking connector credential failed')
+    }
+    return z.object({
+      removed: z.boolean(),
+      connectorAuthSeq: z.number().int().nonnegative(),
     }).strict().parse(response.body)
   }
 

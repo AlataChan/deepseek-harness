@@ -9,7 +9,11 @@
  */
 
 import { z } from 'zod'
-import { residentAdminEndpointUrlClientSchema, residentAdminSha256ClientSchema } from '../cloud-publish-schema.ts'
+import {
+  cloudWebProviderProbeClientSchema,
+  residentAdminEndpointUrlClientSchema,
+  residentAdminSha256ClientSchema,
+} from '../cloud-publish-schema.ts'
 
 /** Platform isolation capability status returned by the native Rust broker. */
 export const adminIsolationStatusSchema = z.object({
@@ -87,17 +91,67 @@ export interface AdminConfirmationSpecClient {
     | 'reject_publication'
     | 'activate_revision'
     | 'rollback_revision'
+    | 'disable_employee_capability'
     | 'revoke_member'
     | 'revoke_device'
     | 'confirm_group_binding'
     | 'release_feishu_app'
     | 'grant_feishu_participant'
     | 'revoke_feishu_participant'
+    | 'create_cloud_schedule'
+    | 'update_cloud_schedule'
+    | 'stop_cloud_schedule'
+    | 'trigger_cloud_schedule'
+    | 'reconcile_cloud_schedule'
+    | 'configure_dingtalk_route'
+    | 'grant_dingtalk_participant'
+    | 'revoke_dingtalk_participant'
+    | 'confirm_dingtalk_group'
+    | 'revoke_dingtalk_group'
+    | 'enroll_connector_resource'
+    | 'revoke_connector_resource'
+    | 'disable_connector_capability'
+    | 'bind_connector_credential'
+    | 'revoke_connector_credential'
   readonly organizationName: string
   readonly requestId?: string | undefined
   readonly candidateRevisionId?: string | undefined
   readonly manifestDigest?: string | undefined
   readonly audienceScope?: 'narrow' | 'project_members' | 'organization_wide' | undefined
+  readonly audienceSummary: string
+}
+
+/** Exact confirmation binding for approving, rejecting, or reconciling a Phase D connector write. */
+export interface ConnectorWriteConfirmationSpecClient {
+  readonly action: 'approve_connector_write' | 'reject_connector_write' | 'reconcile_connector_write'
+  readonly organizationName: string
+  readonly projectCode: string
+  readonly writeId: string
+  readonly resourceId: string
+  readonly recordId: string
+  readonly fieldId: string
+  readonly fieldName: string
+  readonly proposedValueSha256: string
+  readonly bindingDigest: string
+  readonly audience: 'private' | 'group'
+  readonly audienceSummary: string
+}
+
+/** Exact confirmation binding for a designated non-host project manager deciding or reconciling a project publication. */
+export interface ProjectPublicationConfirmationSpecClient {
+  readonly action: 'approve_project_publication' | 'reject_project_publication' | 'reconcile_project_publication'
+  readonly organizationName: string
+  readonly projectCode: string
+  readonly publicationId: string
+  readonly taskId: string
+  readonly revisionId: string
+  readonly destinationChatId: string
+  readonly bindingDigest: string
+  readonly payloadKind: 'text_summary' | 'artifact_version'
+  readonly summarySha256?: string | undefined
+  readonly artifactId?: string | undefined
+  readonly artifactVersion?: number | undefined
+  readonly artifactSha256?: string | undefined
   readonly audienceSummary: string
 }
 
@@ -180,6 +234,23 @@ export interface CloudModelAction {
   readonly model: string
 }
 
+/** Non-secret inputs for inspecting, testing, configuring, or rotating the Linux web search key. */
+export interface CloudWebSearchAction {
+  readonly connection: SavedLinuxConnection
+  readonly action: 'status' | 'test' | 'configure' | 'rotate'
+}
+
+/** Redacted receipt returned by the native broker for Linux web search credential actions. */
+export const cloudWebSearchStatusResultSchema = z.object({
+  providerId: z.literal('deepseek-search-api'),
+  credentialPresent: z.boolean(),
+  tested: z.boolean(),
+  lastProbe: cloudWebProviderProbeClientSchema.nullable(),
+}).strict()
+
+/** Parsed redacted web search credential status from the native broker. */
+export type CloudWebSearchStatusClient = z.infer<typeof cloudWebSearchStatusResultSchema>
+
 /** Explicit transport and trust state of a saved Linux connection. */
 export const savedLinuxConnectionStateSchema = z.enum([
   'connected',
@@ -254,7 +325,7 @@ export const cloudFeishuStatusResultSchema = z.object({
 /** Parsed redacted result of a cloud Feishu ingress administration action. */
 export type CloudFeishuStatusClient = z.infer<typeof cloudFeishuStatusResultSchema>
 
-/** Non-secret inputs for the saved Linux server's DingTalk private-text integration. */
+/** Non-secret inputs for the saved Linux server's DingTalk Stream integration. */
 export type CloudDingTalkAction =
   | { readonly connection: SavedLinuxConnection; readonly action: 'test' }
   | {
@@ -262,8 +333,11 @@ export type CloudDingTalkAction =
     readonly action: 'configure'
     readonly clientId: string
     readonly corpId: string
-    readonly senderId: string
-    readonly conversationId: string
+    readonly senderId?: string | undefined
+    readonly conversationId?: string | undefined
+    readonly allowGroupOriginalReply?: boolean | undefined
+    readonly proactiveDeliveryEnabled?: boolean | undefined
+    readonly robotCode?: string | undefined
   }
 
 /** Reject unexpected fields so the native receipt carries no application secret. */
@@ -274,6 +348,9 @@ const cloudDingTalkStatusResultSchema = z.object({
   corpId: z.string().min(1).nullable(),
   senderId: z.string().min(1).nullable(),
   conversationId: z.string().min(1).nullable(),
+  allowGroupOriginalReply: z.boolean().default(false),
+  proactiveDeliveryEnabled: z.boolean().default(false),
+  robotCode: z.string().min(1).nullable().default(null),
   credentials: z.enum(['verified', 'missing']),
   listenerState: z.enum(['active', 'stopped', 'not_configured']),
   rolledBack: z.literal(false),
@@ -288,6 +365,7 @@ export type LinuxEnrollment = z.infer<typeof nativeEnrollmentSchema>
 /** Browser-safe client interface to the OS-isolated native administrator broker. */
 export interface NativeAdminBrokerClient {
   cloudModel(this: void, args: CloudModelAction): Promise<void>
+  cloudWebSearch(this: void, args: CloudWebSearchAction): Promise<CloudWebSearchStatusClient>
   cloudFeishu(this: void, args: CloudFeishuAction): Promise<CloudFeishuStatusClient>
   cloudDingTalk(this: void, args: CloudDingTalkAction): Promise<CloudDingTalkStatusClient>
   savedLinuxStatus(this: void, args?: SavedLinuxStatusInput): Promise<SavedLinuxConnectionStatusClient | null>
@@ -347,6 +425,34 @@ export interface NativeAdminBrokerClient {
     readonly path: string
     readonly body: Record<string, unknown>
   }): Promise<AdminBrokerApiResponseClient>
+  confirmProjectPublication(this: void, args: {
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly actionProof: {
+      readonly deviceId: string
+      readonly challengeId: string
+      readonly signatureBase64: string
+      readonly expiresAt: string
+    }
+    readonly path: '/v1/org/project-publications/decide' | '/v1/org/project-publications/reconcile'
+    readonly body: Record<string, unknown>
+    readonly confirmation: ProjectPublicationConfirmationSpecClient
+  }): Promise<AdminBrokerApiResponseClient>
+  confirmConnectorWrite?(this: void, args: {
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly actionProof: {
+      readonly deviceId: string
+      readonly challengeId: string
+      readonly signatureBase64: string
+      readonly expiresAt: string
+    }
+    readonly path: '/v1/org/connectors/writes/decide' | '/v1/org/connectors/writes/reconcile'
+    readonly body: Record<string, unknown>
+    readonly confirmation: ConnectorWriteConfirmationSpecClient
+  }): Promise<AdminBrokerApiResponseClient>
   sshInstall(this: void, args: {
     readonly host: string
     readonly port?: number | undefined
@@ -363,6 +469,7 @@ export interface NativeAdminBrokerClient {
 
 interface RawWindowAdminBroker {
   cloudModel(args: CloudModelAction): Promise<unknown>
+  cloudWebSearch(args: CloudWebSearchAction): Promise<unknown>
   cloudFeishu(args: CloudFeishuAction): Promise<unknown>
   cloudDingTalk(args: CloudDingTalkAction): Promise<unknown>
   savedLinuxStatus(args: Record<string, unknown>): Promise<unknown>
@@ -384,6 +491,8 @@ interface RawWindowAdminBroker {
   exchangeAdminSession(args: Record<string, unknown>): Promise<unknown>
   privilegedRequest(args: Record<string, unknown>): Promise<unknown>
   adminApiRequest(args: Record<string, unknown>): Promise<unknown>
+  confirmProjectPublication(args: Record<string, unknown>): Promise<unknown>
+  confirmConnectorWrite?(args: Record<string, unknown>): Promise<unknown>
   sshInstall(args: Record<string, unknown>): Promise<unknown>
 }
 
@@ -417,6 +526,11 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()
       z.object({ tested: z.literal(true), model: z.literal(args.model) }).parse(await raw.cloudModel(args))
+    },
+    cloudWebSearch: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return cloudWebSearchStatusResultSchema.parse(await raw.cloudWebSearch(args))
     },
     cloudFeishu: async (args) => {
       const raw = getRawWindowBroker()
@@ -531,6 +645,16 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()
       return adminBrokerApiResponseSchema.parse(await raw.adminApiRequest(args))
+    },
+    confirmProjectPublication: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return adminBrokerApiResponseSchema.parse(await raw.confirmProjectPublication(args))
+    },
+    confirmConnectorWrite: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw?.confirmConnectorWrite) throw unavailableError()
+      return adminBrokerApiResponseSchema.parse(await raw.confirmConnectorWrite(args))
     },
     sshInstall: async (args) => {
       const raw = getRawWindowBroker()

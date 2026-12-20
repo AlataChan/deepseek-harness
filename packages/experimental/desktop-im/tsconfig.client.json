@@ -43,6 +43,9 @@
     },
     {
       "path": "../../client/ui-workspace"
+    },
+    {
+      "path": "../../core/session"
     }
   ]
 }

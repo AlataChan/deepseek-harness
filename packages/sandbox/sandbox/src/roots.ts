@@ -15,6 +15,7 @@
 
 import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { sep } from 'node:path'
 import type { SandboxExecutionPolicy } from './index.ts'
 
 /**
@@ -52,4 +53,51 @@ export function canonicalPath(path: string): string {
 export function writableRoots(policy: SandboxExecutionPolicy): string[] {
   if (policy.mode !== 'workspace-write') return []
   return [...new Set([policy.workspaceRoot, '/tmp', tmpdir()].map(canonicalPath))]
+}
+
+/**
+ * Determine whether `candidate` is equal to or lexically nested under `root`.
+ * Callers supply canonical paths so symlinked roots compare consistently.
+ * @param candidate - Canonical candidate path.
+ * @param root - Canonical ancestor path.
+ * @param caseSensitive - Whether comparison preserves character case.
+ * @returns `true` when `candidate` equals `root` or lies beneath it.
+ */
+export function isSubpathOf(
+  candidate: string,
+  root: string,
+  caseSensitive = process.platform !== 'win32',
+): boolean {
+  const left = caseSensitive ? candidate : candidate.toLowerCase()
+  const right = caseSensitive ? root : root.toLowerCase()
+  if (left === right) return true
+  const prefix = right.endsWith(sep) ? right : right + sep
+  return left.startsWith(prefix)
+}
+
+/**
+ * Canonical, deduplicated roots explicitly denied for writes under
+ * `workspace-write` (for example other registered project workspaces that sit
+ * under a platform temp directory or inside a parent workspace). Excludes the
+ * policy's own canonical `workspaceRoot` so a workspace never denies itself.
+ * @param policy - The file-effect policy to derive denied roots from.
+ * @returns Canonical denied roots; empty outside `workspace-write` or when unset.
+ */
+export function deniedWritableRoots(policy: SandboxExecutionPolicy): string[] {
+  if (
+    policy.mode !== 'workspace-write'
+    || policy.deniedWritableRoots === undefined
+    || policy.deniedWritableRoots.length === 0
+  ) {
+    return []
+  }
+  const allowedWorkspace = canonicalPath(policy.workspaceRoot)
+  const denied = new Set<string>()
+  for (const root of policy.deniedWritableRoots) {
+    const canonical = canonicalPath(root)
+    if (canonical !== allowedWorkspace) {
+      denied.add(canonical)
+    }
+  }
+  return [...denied]
 }

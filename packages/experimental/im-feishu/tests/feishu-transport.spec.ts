@@ -108,6 +108,8 @@ const baseConfig: FeishuTransportConfig = {
   maxInboundConcurrency: 100,
   autoReconnect: true,
   connectionStatusPollIntervalMs: 10,
+  allowAttachments: false,
+  maxAttachmentBytes: 5 * 1024 * 1024,
 }
 
 /** Creates a flattened payload matching the real Lark Node SDK EventDispatcher.invokeWithHandle output */

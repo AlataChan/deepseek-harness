@@ -77,20 +77,27 @@
           model: deepseek-flash
       participantChats: []
 
+- id: agent-team
+  config:
+    maxMembers: 8
+    maxTasks: 256
+    maxPendingMessagesPerMember: 64
+    maxMessageBytes: 65536
+    disposalTimeoutMs: 5000
+
+- id: tool-agent-team
+  config:
+    freshProvider: spawn
+    forkProvider: fork
+    requirePolicyApproval: true
+
+- id: tool-ask-user
+  config:
+    mode: timed
+    timeout: 30
+    useConfiguredTimeout: true
+
 - insert:
-    - id: agent-team
-      name: '@deepseek-ai/dsh-experimental-agent-team'
-      config:
-        maxMembers: 8
-        maxTasks: 256
-        maxPendingMessagesPerMember: 64
-        maxMessageBytes: 65536
-        disposalTimeoutMs: 5000
-    - id: tool-agent-team
-      name: '@deepseek-ai/dsh-experimental-tool-agent-team'
-      config:
-        freshProvider: spawn
-        forkProvider: fork
     - id: assistant-registry
       name: '@deepseek-ai/dsh-experimental-assistant-registry'
       config:
@@ -112,9 +119,3 @@
           - team_task_update
         deploymentAllowTerminal: false
         deploymentAllowSubagents: false
-    - id: tool-ask-user
-      name: '@deepseek-ai/dsh-tool-ask-user'
-      config:
-        mode: timed
-        timeout: 30
-        useConfiguredTimeout: true

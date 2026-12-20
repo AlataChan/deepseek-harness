@@ -95,6 +95,82 @@ export type WebFetchBody =
   | { readonly kind: 'html'; readonly content: string }
   | { readonly kind: 'text'; readonly content: string }
 
+/** Non-network readiness failure codes reported by {@link WebRuntime} inspection. */
+export type WebReadinessIssueCode =
+  | 'WEB_PROVIDER_UNAVAILABLE'
+  | 'WEB_PROVIDER_CONFIGURED_MISSING'
+  | 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE'
+  | 'WEB_PROVIDER_AMBIGUOUS'
+  | 'WEB_PROVIDER_CREDENTIAL_MISSING'
+
+/** Non-network readiness facts reported by one registered web provider. */
+export interface WebProviderReadinessCheck {
+  /** Whether the provider's local configuration is valid for dispatch. */
+  readonly configured: boolean
+  /** Whether this provider requires a credential before dispatching. */
+  readonly credentialRequired: boolean
+  /** Whether a required credential currently resolves locally without network I/O. */
+  readonly credentialPresent: boolean
+  /** Optional opaque credential reference name (never a secret value). */
+  readonly credentialRef?: string | undefined
+  /** Optional diagnostic detail when not ready. */
+  readonly reason?: string | undefined
+}
+
+/** Non-network readiness snapshot for one web capability (`search` or `fetch`). */
+export interface WebCapabilityReadiness {
+  /** Capability inspected. */
+  readonly capability: 'search' | 'fetch'
+  /** True only when a provider is unambiguously selected, configured, and has any required credential. */
+  readonly ready: boolean
+  /** Resolved provider id when selection identified one registered provider. */
+  readonly providerId: string | null
+  /** Explicitly configured provider id, when set. */
+  readonly configuredProviderId: string | null
+  /** Whether at least one matching provider is registered. */
+  readonly registered: boolean
+  /** Whether the selected provider's local configuration is valid. */
+  readonly configured: boolean
+  /** Whether the selected provider requires a credential. */
+  readonly credentialRequired: boolean
+  /** Whether a required credential resolves locally (never reveals the secret). */
+  readonly credentialPresent: boolean
+  /** Opaque credential reference configured on the selected provider, when any. */
+  readonly credentialRef: string | null
+  /** Closed readiness failure code when `ready` is false. */
+  readonly code: WebReadinessIssueCode | null
+  /** Human-readable non-secret explanation when `ready` is false. */
+  readonly reason: string | null
+}
+
+/** Search dispatch payload observed by `web/search` waterfall listeners. */
+export interface WebSearchDispatchContext {
+  /** Selected registered provider id that will execute when `next()` runs. */
+  readonly providerId: string
+  /**
+   * Search request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebSearchRequest
+  /** Optional caller cancellation signal. */
+  readonly signal?: AbortSignal | undefined
+}
+
+/** Fetch dispatch payload observed by `web/fetch` waterfall listeners. */
+export interface WebFetchDispatchContext {
+  /** Selected registered provider id that will execute when `next()` runs. */
+  readonly providerId: string
+  /**
+   * Fetch request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebFetchRequest
+  /** Optional caller cancellation signal. */
+  readonly signal?: AbortSignal | undefined
+}
+
 /**
  * A search-capable backend. Registered with `ctx.web.registerSearchProvider`.
  * `id` is a stable string, unique within the search capability kind.
@@ -103,6 +179,8 @@ export interface WebSearchProvider {
   readonly id: string
   /** Cheap local usability check; must not make network calls. */
   available(): boolean
+  /** Optional non-network readiness check verifying configuration and resolved credential presence. */
+  inspectReadiness?(): Promise<WebProviderReadinessCheck> | WebProviderReadinessCheck
   /** Run one search; honor `signal` for cancellation. */
   search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>
 }
@@ -115,6 +193,8 @@ export interface WebFetchProvider {
   readonly id: string
   /** Cheap local usability check; must not make network calls. */
   available(): boolean
+  /** Optional non-network readiness check verifying configuration and resolved credential presence. */
+  inspectReadiness?(): Promise<WebProviderReadinessCheck> | WebProviderReadinessCheck
   /** Retrieve one URL; honor `signal` for cancellation. */
   fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>
 }

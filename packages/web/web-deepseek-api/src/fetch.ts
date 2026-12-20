@@ -3,10 +3,10 @@
  * a model request.
  * @module @deepseek-ai/dsh-web-deepseek-api/fetch
  */
-import type { WebFetchProvider, WebFetchRequest, WebFetchResult } from '@deepseek-ai/dsh-web'
+import type { WebFetchProvider, WebFetchRequest, WebFetchResult, WebProviderReadinessCheck } from '@deepseek-ai/dsh-web'
 import { DEEPSEEK_WEB_API_GUIDANCE } from './search.ts'
 import {
-  dispatchDeepSeekWeb, hasDeepSeekWebCredential, invalidResponse, isRecord,
+  dispatchDeepSeekWeb, hasDeepSeekWebCredential, invalidResponse, isRecord, resolveDeepSeekWebCredentialPresent,
   type DeepSeekWebAuth,
 } from './transport.ts'
 
@@ -33,6 +33,23 @@ export class DeepSeekFetchApiProvider implements WebFetchProvider {
   available(): boolean {
     const options = this.resolveOptions()
     return hasDeepSeekWebCredential(options) && URL.canParse(options.baseURL)
+  }
+
+  async inspectReadiness(): Promise<WebProviderReadinessCheck> {
+    const options = this.resolveOptions()
+    const configured = options.accountRoute !== true && URL.canParse(options.baseURL)
+    const credentialPresent = configured ? await resolveDeepSeekWebCredentialPresent(options) : false
+    return {
+      configured,
+      credentialRequired: true,
+      credentialPresent,
+      credentialRef: options.apiKeyEnv ?? 'DEEPSEEK_API_KEY',
+      ...(!configured
+        ? { reason: 'DeepSeek Fetch API configuration is invalid or unsupported on this route' }
+        : !credentialPresent
+          ? { reason: `DeepSeek Fetch API credential "${options.apiKeyEnv ?? 'DEEPSEEK_API_KEY'}" is not present` }
+          : {}),
+    }
   }
 
   fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult> {

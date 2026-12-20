@@ -9,6 +9,7 @@ import { TypertRemoteService, Remote, RemoteError } from '@deepseek-ai/dsh-typer
 import { credentialRef, parseCredentialKey } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import {
   createDesktopImPairingTransport,
@@ -37,6 +38,16 @@ import type {
   CloudActivateInput,
   CloudActivateResult,
   CloudAdminChallengeBeginResult,
+  CloudArtifactImportInput,
+  CloudArtifactImportResult,
+  CloudArtifactVersionClient,
+  CloudAuthorizedTaskClient,
+  CloudCapabilityStatusClient,
+  CloudClarificationAnswerResultClient,
+  CloudClarificationClient,
+  CloudContinuationLinkInput,
+  CloudContinuationRecordClient,
+  CloudDingTalkOrgStatusClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
@@ -50,9 +61,22 @@ import type {
   CloudInviteInspectInput,
   CloudInviteInspectResult,
   CloudOrgConnectionSummary,
+  CloudPhaseCReadinessClient,
+  CloudPhaseDReadinessClient,
+  CloudConnectorPreviewClient,
+  CloudConnectorResourceClient,
+  CloudConnectorWriteBrokerContext,
+  CloudConnectorWriteBrokerPrepareInput,
+  CloudConnectorWriteClient,
+  CloudConnectorWritePrepareInput,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudProbeResult,
+  CloudProjectPublicationBrokerContext,
+  CloudProjectPublicationBrokerPrepareInput,
+  CloudProjectPublicationRecordClient,
+  CloudProjectPublicationRequestInput,
+  CloudProjectPublicationStateClient,
   CloudPublicationInboxResult,
   CloudPublicationRequestClient,
   CloudPublicationRequestSubmitInput,
@@ -61,6 +85,8 @@ import type {
   CloudReleaseOwnershipResult,
   CloudRollbackInput,
   CloudSaveFirstAdminDeviceInput,
+  CloudScheduleClient,
+  CloudScheduleOccurrenceClient,
   CloudServerValidationResult,
   CloudStageInput,
   CloudStageResult,
@@ -100,6 +126,14 @@ export type {
   CloudActivateInput,
   CloudActivateResult,
   CloudAdminChallengeBeginResult,
+  CloudArtifactImportInput,
+  CloudArtifactImportResult,
+  CloudArtifactVersionClient,
+  CloudAuthorizedTaskClient,
+  CloudCapabilityStatusClient,
+  CloudContinuationLinkInput,
+  CloudContinuationRecordClient,
+  CloudContinuationReferenceClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
@@ -114,6 +148,12 @@ export type {
   CloudOrgConnectionSummary,
   CloudPreflightInput,
   CloudPreflightResult,
+  CloudProjectPublicationActionProofClient,
+  CloudProjectPublicationBrokerContext,
+  CloudProjectPublicationBrokerPrepareInput,
+  CloudProjectPublicationRecordClient,
+  CloudProjectPublicationRequestInput,
+  CloudProjectPublicationStateClient,
   CloudPublicationInboxResult,
   CloudPublicationRequestClient,
   CloudPublicationRequestSubmitInput,
@@ -213,6 +253,12 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'desktopIm/cloud-assistants-unavailable': Record<string, never>
     /** Local Feishu listener still owns the target App ID; transfer ownership before binding cloud admission. */
     'desktopIm/cloud-ownership-active': Record<string, never>
+    /** Requested durable local continuation record does not exist in Desktop state. */
+    'desktopIm/cloud-continuation-missing': Record<string, never>
+    /** Imported local continuation file is missing, symlinked, or failed digest verification. */
+    'desktopIm/cloud-continuation-corrupt': Record<string, never>
+    /** Linked local continuation Session does not exist on this Desktop host. */
+    'desktopIm/cloud-continuation-session-missing': Record<string, never>
   }
 }
 
@@ -335,6 +381,12 @@ export default class DesktopIm extends TypertRemoteService {
       getLocalFeishuSnapshot: () => this.controller('feishu').snapshot(),
       disableLocalFeishu: () => this.controller('feishu').setEnabled(false),
       cancelLocalFeishuPairing: () => this.controller('feishu').cancelPairing(),
+      verifyLocalSessionExists: async (rawSessionId) => {
+        const sid = SessionId(rawSessionId)
+        if (ctx.sessions.get(sid) !== undefined) return true
+        const snapshot = await ctx.sessionPersistence.stat(sid)
+        return snapshot !== undefined
+      },
     })
     this.cloudPublishStore = cloudPublishStore
     const resolveChannelSecret = async (selected: ImChannel, secretRef: string | null): Promise<string | undefined> => {
@@ -977,7 +1029,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The tenant catalog.
    */
   @Remote
-  async listSharedEmployees() {
+  async listSharedEmployees(): Promise<ReturnType<CloudPublishStore['listSharedEmployees']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.listSharedEmployees()
   }
@@ -988,7 +1040,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The active employee revision.
    */
   @Remote
-  async publishSharedEmployee(input: CloudPublicationRequestSubmitInput) {
+  async publishSharedEmployee(input: CloudPublicationRequestSubmitInput): Promise<ReturnType<CloudPublishStore['publishSharedEmployee']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.publishSharedEmployee(input)
   }
@@ -999,7 +1051,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns Member-owned conversation titles.
    */
   @Remote
-  async listSharedEmployeeChats(employeeId: string) {
+  async listSharedEmployeeChats(employeeId: string): Promise<ReturnType<CloudPublishStore['listSharedEmployeeChats']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.listSharedEmployeeChats(employeeId)
   }
@@ -1010,7 +1062,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The conversation transcript.
    */
   @Remote
-  async readSharedEmployeeChat(input: ReadSharedEmployeeChat) {
+  async readSharedEmployeeChat(input: ReadSharedEmployeeChat): Promise<ReturnType<CloudPublishStore['readSharedEmployeeChat']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.readSharedEmployeeChat(input)
   }
@@ -1021,7 +1073,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The updated transcript.
    */
   @Remote
-  async sendSharedEmployeeMessage(input: SendSharedEmployeeMessage) {
+  async sendSharedEmployeeMessage(input: SendSharedEmployeeMessage): Promise<ReturnType<CloudPublishStore['sendSharedEmployeeMessage']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.sendSharedEmployeeMessage(input)
   }
@@ -1049,6 +1101,351 @@ export default class DesktopIm extends TypertRemoteService {
   async getCloudPublicationRequest(requestId: string): Promise<CloudPublicationRequestClient> {
     await this.ensureReady()
     return this.cloudPublishStore.getPublicationRequest(requestId)
+  }
+
+  /**
+   * Query live web capability readiness, active employee effective grants, monotonic
+   * authorization sequence, and active disablements from Linux.
+   * @returns Authenticated capability status snapshot, or `null` when unsupported or disconnected.
+   */
+  @Remote
+  async getCloudCapabilityStatus(): Promise<CloudCapabilityStatusClient | null> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCapabilityStatus()
+  }
+
+  /**
+   * List authorized cloud tasks for the enrolled organization device.
+   * @param filter - Optional project code filter.
+   * @returns Authorized task progress, attachments, and deliverables.
+   */
+  @Remote
+  async listCloudTasks(filter?: { readonly projectCode?: string | undefined }): Promise<readonly CloudAuthorizedTaskClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudTasks(filter)
+  }
+
+  /**
+   * Fetch live progress, attachments, and deliverables for one authorized cloud task.
+   * @param taskId - Cloud task identifier.
+   * @returns Authorized task details.
+   */
+  @Remote
+  async getCloudTask(taskId: string): Promise<CloudAuthorizedTaskClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudTask(taskId)
+  }
+
+  /**
+   * List immutable versioned artifacts visible to the enrolled organization device.
+   * @param filter - Optional task or project code filter.
+   * @returns Authorized artifact versions.
+   */
+  @Remote
+  async listCloudArtifacts(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudArtifactVersionClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudArtifacts(filter)
+  }
+
+  /**
+   * Download and atomically import a digest-verified cloud artifact into a user-owned local folder
+   * for local Desktop continuation (never pushes edits back to Linux).
+   * @param input - Artifact UUID, destination directory, optional filename, and collision policy.
+   * @returns Verified local path, digest, chunk count, and continuation reference.
+   */
+  @Remote
+  async importCloudArtifact(input: CloudArtifactImportInput): Promise<CloudArtifactImportResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.importCloudArtifact(input)
+  }
+
+  /**
+   * List durably persisted local continuation records surviving UI unmount and Desktop reload.
+   * @param filter - Optional task ID or project code filter.
+   * @returns Persisted local continuation records annotated with file and session availability.
+   */
+  @Remote
+  async listCloudContinuations(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudContinuationRecordClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudContinuations(filter)
+  }
+
+  /**
+   * Verify a persisted local continuation record's regular file and pre-link digest before
+   * creating or reopening its local Desktop Session.
+   * @param continuationId - Persisted continuation UUID.
+   * @returns Verified local continuation record.
+   */
+  @Remote
+  async verifyCloudContinuation(continuationId: string): Promise<CloudContinuationRecordClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.verifyCloudContinuation(continuationId)
+  }
+
+  /**
+   * Persist the verified link between a durable local continuation record and its local Desktop
+   * Workspace and Session so the continuation survives reload.
+   * @param input - Continuation UUID, local Workspace ID, local Session ID, and Session title.
+   * @returns Updated durable local continuation record.
+   */
+  @Remote
+  async linkCloudContinuationSession(input: CloudContinuationLinkInput): Promise<CloudContinuationRecordClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.linkCloudContinuationSession(input)
+  }
+
+  /**
+   * Submit a project-owner private-to-group publication request pinned to exact task, revision,
+   * material digest or immutable artifact version, and bound group destination.
+   * @param input - Task ID, destination chat ID, payload kind, and text or artifact coordinates.
+   * @returns Durable publication record and idempotency flag.
+   */
+  @Remote
+  async requestCloudProjectPublication(input: CloudProjectPublicationRequestInput): Promise<{
+    readonly record: CloudProjectPublicationRecordClient
+    readonly idempotentReplay: boolean
+  }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.requestCloudProjectPublication(input)
+  }
+
+  /**
+   * List durable project-owner publication records visible to the enrolled member (separate from host-admin inbox).
+   * @param filter - Optional project code or lifecycle state filter.
+   * @returns Durable project publication records.
+   */
+  @Remote
+  async listCloudProjectPublications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: CloudProjectPublicationStateClient | undefined
+  }): Promise<readonly CloudProjectPublicationRecordClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudProjectPublications(filter)
+  }
+
+  /**
+   * Look up a single durable project-owner publication record by UUID.
+   * @param publicationId - Project publication UUID.
+   * @returns Durable publication record with viewer role.
+   */
+  @Remote
+  async getCloudProjectPublication(publicationId: string): Promise<CloudProjectPublicationRecordClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudProjectPublication(publicationId)
+  }
+
+  /**
+   * Dispatch an approved project-owner publication to its bound group after live pre-send checks.
+   * @param publicationId - Project publication UUID.
+   * @returns Updated durable publication record.
+   */
+  @Remote
+  async dispatchCloudProjectPublication(publicationId: string): Promise<{ readonly record: CloudProjectPublicationRecordClient }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.dispatchCloudProjectPublication(publicationId)
+  }
+
+  /**
+   * Read the truthful Linux Phase C capability readiness snapshot (scheduling, standing teams,
+   * declarative workflows, and Feishu/DingTalk per-feature qualification).
+   * @returns Verified Phase C readiness snapshot.
+   */
+  @Remote
+  async getCloudPhaseCReadiness(): Promise<CloudPhaseCReadinessClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudPhaseCReadiness()
+  }
+
+  /**
+   * List durable follow-up clarifications visible to the enrolled organization member.
+   * @param filter - Optional project, task, or state filter.
+   * @returns Matching clarification records.
+   */
+  @Remote
+  async listCloudClarifications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: 'pending' | 'answered' | 'expired' | 'cancelled' | undefined
+  }): Promise<readonly CloudClarificationClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudClarifications(filter)
+  }
+
+  /**
+   * Answer a pending follow-up clarification as the authorized asker and resume the original task/session.
+   * @param input - Clarification UUID and non-empty answer text.
+   * @returns Updated clarification record and resumed execution outcome.
+   */
+  @Remote
+  async answerCloudClarification(input: {
+    readonly clarificationId: string
+    readonly answerText: string
+  }): Promise<CloudClarificationAnswerResultClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.answerCloudClarification(input)
+  }
+
+  /**
+   * List durable cloud schedules visible to the enrolled organization member.
+   * @param filter - Optional project or lifecycle state filter.
+   * @returns Matching schedules.
+   */
+  @Remote
+  async listCloudSchedules(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: 'active' | 'paused' | 'stopped' | 'completed' | undefined
+  }): Promise<readonly CloudScheduleClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudSchedules(filter)
+  }
+
+  /**
+   * Fetch one cloud schedule and its occurrence history.
+   * @param scheduleRuleId - Schedule UUID.
+   * @returns Schedule record and ordered occurrences.
+   */
+  @Remote
+  async getCloudSchedule(scheduleRuleId: string): Promise<{
+    readonly schedule: CloudScheduleClient
+    readonly occurrences: readonly CloudScheduleOccurrenceClient[]
+  }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudSchedule(scheduleRuleId)
+  }
+
+  /**
+   * List scheduled execution & delivery occurrences visible to the enrolled organization member.
+   * @param filter - Optional schedule, project, or delivery status filter.
+   * @returns Matching occurrence records.
+   */
+  @Remote
+  async listCloudScheduleOccurrences(filter?: {
+    readonly scheduleRuleId?: string | undefined
+    readonly projectCode?: string | undefined
+    readonly deliveryStatus?: 'pending' | 'sent' | 'platform_accepted' | 'uncertain' | 'suppressed' | 'failed' | undefined
+  }): Promise<readonly CloudScheduleOccurrenceClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudScheduleOccurrences(filter)
+  }
+
+  /**
+   * Read the tenant's non-secret DingTalk route config, live listener state, participants, and bound groups.
+   * @returns DingTalk channel status snapshot.
+   */
+  @Remote
+  async getCloudDingTalkStatus(): Promise<CloudDingTalkOrgStatusClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudDingTalkStatus()
+  }
+
+  /**
+   * Prepare pinned TLS metadata and a single-use action-bound Ed25519 proof for a designated
+   * non-host manager to confirm a project publication decision or uncertain-delivery reconciliation
+   * natively without exposing the long-lived device bearer token or private key to the renderer.
+   * @param input - Publication UUID, exact intended action, and optional reconciliation coordinates.
+   * @returns Live publication record, pinned TLS trust anchor, and single-use `actionProof`.
+   */
+  @Remote
+  async prepareCloudProjectPublicationBroker(
+    input: CloudProjectPublicationBrokerPrepareInput,
+  ): Promise<CloudProjectPublicationBrokerContext> {
+    await this.ensureReady()
+    return this.cloudPublishStore.prepareCloudProjectPublicationBroker(input)
+  }
+
+  /**
+   * Read the versioned Phase D institution connector readiness snapshot.
+   * @returns Phase D readiness snapshot, or null when the connected server does not support manifest v5.
+   */
+  @Remote
+  async getCloudPhaseDReadiness(): Promise<CloudPhaseDReadinessClient | null> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getPhaseDReadiness()
+  }
+
+  /**
+   * List enrolled non-secret Phase D connector resources visible to this enrolled device.
+   * @param filter - Optional projectCode filter.
+   * @returns Enrolled connector resource records.
+   */
+  @Remote
+  async listCloudConnectorResources(
+    filter?: { readonly projectCode?: string | undefined },
+  ): Promise<readonly CloudConnectorResourceClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listConnectorResources(filter)
+  }
+
+  /**
+   * Preview one configured Feishu Base record with strict field projection under caller permissions.
+   * @param resourceId - Enrolled connector resource identifier.
+   * @returns Strictly projected fields and canonical digest.
+   */
+  @Remote
+  async previewCloudConnectorResource(resourceId: string): Promise<CloudConnectorPreviewClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.previewConnectorResource(resourceId)
+  }
+
+  /**
+   * Prepare an inert single-field business write intent for Desktop approval.
+   * @param input - Target resource ID, proposed plain-text marker value, and optional metadata.
+   * @returns Persisted `prepared` write record.
+   */
+  @Remote
+  async prepareCloudConnectorWrite(input: CloudConnectorWritePrepareInput): Promise<CloudConnectorWriteClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.prepareConnectorWrite(input)
+  }
+
+  /**
+   * List durable Phase D connector write intents visible to this enrolled device.
+   * @param filter - Optional project, resource, task, or state filter.
+   * @returns Matching durable write records.
+   */
+  @Remote
+  async listCloudConnectorWrites(filter?: {
+    readonly projectCode?: string | undefined
+    readonly resourceId?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: CloudConnectorWriteClient['state'] | undefined
+  }): Promise<readonly CloudConnectorWriteClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listConnectorWrites(filter)
+  }
+
+  /**
+   * Prepare pinned TLS metadata and a single-use action-bound Ed25519 proof for native
+   * Desktop confirmation of a Phase D connector write decision or reconciliation.
+   * @param input - Write UUID and exact action (`approve`, `reject`, or `reconcile`).
+   * @returns Live write record, pinned TLS trust anchor, and single-use `actionProof`.
+   */
+  @Remote
+  async prepareCloudConnectorWriteBroker(
+    input: CloudConnectorWriteBrokerPrepareInput,
+  ): Promise<CloudConnectorWriteBrokerContext> {
+    await this.ensureReady()
+    return this.cloudPublishStore.prepareConnectorWriteBroker(input)
+  }
+
+  /**
+   * Execute an already-approved Phase D connector write after live pre-dispatch rechecks.
+   * @param input - Write UUID and optional expected binding digest.
+   * @returns Durable post-dispatch write record and idempotent replay flag.
+   */
+  @Remote
+  async executeCloudConnectorWrite(input: {
+    readonly writeId: string
+    readonly expectedBindingDigest?: string | undefined
+  }): Promise<{ readonly write: CloudConnectorWriteClient; readonly idempotentReplay: boolean }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.executeConnectorWrite(input)
   }
 
   /** Register a generic card kind on the existing Feishu connection.

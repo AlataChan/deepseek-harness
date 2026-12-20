@@ -12,6 +12,10 @@ const familySchema = z.enum(identifierFamilies)
 const legacySchema = z.tuple([
   providerSchema, z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1),
 ])
+const chatTypedSchema = z.tuple([
+  providerSchema, z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1),
+  chatTypeSchema,
+])
 const extendedSchema = z.tuple([
   providerSchema, z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1),
   familySchema, chatTypeSchema,
@@ -63,6 +67,9 @@ export function encodeIngressDeliveryKey(identity: IngressDeliveryIdentity): str
     if (identity.chatType === undefined) throw new TypeError('Delivery identity with sender identifiers requires its chat type')
     return JSON.stringify([...base, identity.chatType, openId, userId, unionId])
   }
+  if (identity.chatType !== undefined) {
+    return JSON.stringify([...base, identity.chatType])
+  }
   return JSON.stringify(base)
 }
 
@@ -93,6 +100,11 @@ export function parseIngressDeliveryKey(raw: string): IngressDeliveryIdentity {
   if (extended.success) {
     const [provider, appId, tenantId, chatId, senderId, eventId, senderFamily, chatType] = extended.data
     return { provider, appId, tenantId, chatId, senderId, eventId, senderFamily, chatType, senderIds: { [senderFamily]: senderId } }
+  }
+  const chatTyped = chatTypedSchema.safeParse(parsed)
+  if (chatTyped.success) {
+    const [provider, appId, tenantId, chatId, senderId, eventId, chatType] = chatTyped.data
+    return { provider, appId, tenantId, chatId, senderId, eventId, chatType }
   }
   const [provider, appId, tenantId, chatId, senderId, eventId] = legacySchema.parse(parsed)
   return { provider, appId, tenantId, chatId, senderId, eventId }

@@ -17,6 +17,7 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { provideCmdline } from '@deepseek-ai/dsh-cmdline'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
@@ -245,6 +246,13 @@ describe('cloud Feishu pilot participants, per-user grants, and live status', ()
 
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    rtCtx.tools.register(defineTool({
+      name: 'read',
+      description: 'Read a file',
+      parameters: { file_path: { type: 'string' } },
+      output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+      execute: () => Promise.resolve('READ_OK'),
+    }))
     const adapter = new PilotEchoAdapter()
     rtCtx.llm.registerAdapter(['deepseek-official'], adapter)
     await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })

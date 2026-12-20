@@ -69,7 +69,7 @@ kind: "package-reference"
 
 ### 解析优先级
 
-`resolve({ session, mode })` 返回一份完整的逐调用策略：已批准的显式模式优先于会话最后一条 `sandbox/mode` 事件，后者又优先于部署默认值。会话的不可变 `cwd` 提供工作区根目录；否则使用配置的回退值。执行环境中的绝对路径写法保持不变。执行限制的提供方在自己的文件系统上规范化根目录，因此远端 `symlink/..` 路径绝不会在 Harness 主机上解析。
+`resolve({ session, mode, capability })` 返回一份完整的逐调用策略：已批准的显式模式优先于生效中且未过期的定时授权（`permission/scoped-grants` 以及经 `capability`、`WorkspaceId`、规范工作区路径、撤销记录、权威提供方见证核验与沙箱可用性核验的实时工作区授权），后者优先于会话最后一条 `sandbox/mode` 事件，再优先于部署默认值。未挂载 `ScopedGrantRuntimeProvider` 时，日志中的 `permission/scoped-grants` 条目会失败关闭，绝不提升策略。省略 `capability` 的调用（如常驻 PTY 终端）保持常驻策略。当定时授权将常驻模式放宽到 `workspace-write` 时，`resolve()` 会把其余所有已注册的实时工作区路径写入 `deniedWritableRoots`，使文件系统与操作系统沙箱即使在平台临时目录下也拒绝写入相邻或嵌套的已注册工作区；普通非项目的常驻 `workspace-write` 不设置 `deniedWritableRoots`。委派子会话只继承创建时记录的授权快照，绝不动态拾取之后新增的工作区授权；非委派用户分叉会话会忽略继承的 `source: 'delegation'` 工作区授权副本，使实时工作区授权继续生效。会话的不可变 `cwd` 提供工作区根目录；否则使用配置的回退值。执行环境中的绝对路径写法保持不变。执行限制的提供方在自己的文件系统上规范化根目录，因此远端 `symlink/..` 路径绝不会在 Harness 主机上解析。
 
 ### 逐会话存储
 
@@ -77,14 +77,15 @@ kind: "package-reference"
 
 ### 模型可见文本
 
-`sandbox:policy` 贡献说明该模式与具体能力无关的文件操作约定，以及 `workspace-write` 下已记录的会话工作区。它不枚举已挂载能力；工具插件保留特定于操作的拒绝与升权引导，批准策略单独贡献给同一份快照，计划引导仍由 `dsh-plan-mode` 的系统段落管理。
+没有定时授权放宽常驻模式时，`sandbox:policy` 贡献说明该模式与具体能力无关的文件操作约定，以及 `workspace-write` 下已记录的会话工作区。当生效中的受限定时授权放宽 `filesystem` 或 `command` 时，`sandbox:policy` 会汇报常驻模式、工作区内生效的临时授权能力、各能力有效策略（`filesystem`、`command`，以及常驻终端保持常驻模式）与逐调用到期／撤销校验。它仍不枚举通用工具清单；工具插件保留特定于操作的拒绝与升权引导，批准策略单独贡献给同一份快照，计划引导仍由 `dsh-plan-mode` 的系统段落管理。
 
 ### 源码地图
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`SandboxPolicyService`、`Config` schema、策略解析与上下文贡献 |
+| [`src/index.ts`](src/index.ts) | 插件入口：`SandboxPolicyService`、`Config` schema、策略解析、`deniedWritableRoots` 与上下文贡献 |
 | [`src/session-mode.ts`](src/session-mode.ts) | `sandbox/mode` 事件、其 fold 与写入路径 |
+| [`src/scoped-grants.ts`](src/scoped-grants.ts) | `permission/scoped-grants` 事件、`scopedGrants` 投影与实时授权校验辅助 |
 
 </details>
 
@@ -108,7 +109,7 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-每个 agent 会话的当前运行时上下文快照中都有一项 `sandbox:policy` 贡献。它不枚举已挂载的能力。工具插件继续负责操作与升权引导，批准策略单独贡献给同一份快照，计划引导仍由 `dsh-plan-mode` 的系统段落管理。
+每个 agent 会话的当前运行时上下文快照中都有一项 `sandbox:policy` 贡献。常驻模式下它不枚举能力；当未过期的受限定时授权放宽 `filesystem` 或 `command` 时，它会说明常驻模式与各能力的有效模式（并注明常驻终端保持常驻模式）。工具插件继续负责操作与升权引导，批准策略单独贡献给同一份快照，计划引导仍由 `dsh-plan-mode` 的系统段落管理。
 
 ##### 只读
 

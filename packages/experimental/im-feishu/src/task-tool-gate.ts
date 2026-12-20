@@ -5,6 +5,9 @@
  */
 import { confineTaskPath, type PinnedTaskPaths } from './project-publication.ts'
 import { TaskAdmissionError } from './person-identity.ts'
+import { PROJECT_MATERIAL_TOOLS } from './project-material.ts'
+
+export { PROJECT_MATERIAL_TOOLS } from './project-material.ts'
 
 const WRITE_TOOLS = new Set(['write', 'edit'])
 const FILE_TOOLS = new Set(['read', 'write', 'edit'])
@@ -21,6 +24,17 @@ const PATH_LISTS = ['paths', 'files'] as const
 
 /** Exact least-privilege tool allowlist for Stage 1 private assistant sessions. */
 export const PRIVATE_PILOT_TOOLS = ['ask_user_question', 'read', 'write', 'edit'] as const
+/** Optional public web tools that require explicit manifest v3 grants and never belong to default ceilings. */
+export const OPTIONAL_WEB_TOOLS = ['web_search', 'web_fetch'] as const
+/** Model-facing named tool for reading one configured Feishu Base record with field projection. */
+export const FEISHU_BASE_GET_RECORD_TOOL = 'feishu_base_get_record'
+/** Model-facing named tool for preparing a controlled single-field Feishu Base record update. */
+export const FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL = 'feishu_base_prepare_record_update'
+/** Closed list of Phase D named connector tools; never implicitly included in legacy ceilings. */
+export const OPTIONAL_CONNECTOR_TOOLS = [
+  FEISHU_BASE_GET_RECORD_TOOL,
+  FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+] as const
 /** Exact least-privilege tool allowlist for Stage 2 standing-team Lead sessions. */
 export const TEAM_LEAD_PILOT_TOOLS = [
   'ask_user_question', 'read', 'write', 'edit',
@@ -54,7 +68,14 @@ function isToolArguments(value: unknown): value is ToolArguments {
   return typeof value === 'object' && value !== null
 }
 
-function requestedPaths(args: unknown): string[] {
+/**
+ * Extract all declared path arguments (`file_path`, `path`, `target_file`, `paths`, `files`)
+ * from a file tool invocation payload.
+ *
+ * @param args - Untrusted tool argument object.
+ * @returns Ordered list of string path values supplied by the caller.
+ */
+export function requestedPaths(args: unknown): string[] {
   if (!isToolArguments(args)) return []
   const paths: string[] = []
   for (const key of PATH_FIELDS) {
@@ -79,6 +100,7 @@ function requestedPaths(args: unknown): string[] {
  * @param name - Tool name.
  * @param args - Parsed tool arguments.
  * @param role - Session role; defaults to `private`.
+ * @param allowedOptionalTools - Explicit effective optional tools granted for this pinned task (e.g. `web_search`, `web_fetch`).
  * @returns Allow when the tool is permitted and every resolved path stays inside the pin or draft. Otherwise deny.
  */
 export async function decideTaskTool(
@@ -86,10 +108,26 @@ export async function decideTaskTool(
   name: string,
   args: unknown,
   role: TaskToolRole = 'private',
+  allowedOptionalTools?: ReadonlySet<string>,
 ): Promise<TaskToolDecision> {
   try {
     // Only private assistant and team Lead sessions may ask the authorized requester a clarifying question.
     if (name === 'ask_user_question' && role !== 'team-seat') return { kind: 'allow' }
+    if (role === 'private' && (name === 'web_search' || name === 'web_fetch')) {
+      return allowedOptionalTools?.has(name) === true
+        ? { kind: 'allow' }
+        : { kind: 'deny', reason: PILOT_DENIAL }
+    }
+    if (role === 'private' && (OPTIONAL_CONNECTOR_TOOLS as readonly string[]).includes(name)) {
+      return allowedOptionalTools?.has(name) === true
+        ? { kind: 'allow' }
+        : { kind: 'deny', reason: PILOT_DENIAL }
+    }
+    if ((PROJECT_MATERIAL_TOOLS as readonly string[]).includes(name)) {
+      return allowedOptionalTools?.has(name) === true
+        ? { kind: 'allow' }
+        : { kind: 'deny', reason: PILOT_DENIAL }
+    }
     if (role === 'team-lead' && TEAM_LEAD_COORDINATION_TOOLS.has(name)) return { kind: 'allow' }
     if (role === 'team-seat' && TEAM_SEAT_COORDINATION_TOOLS.has(name)) return { kind: 'allow' }
     if (!FILE_TOOLS.has(name)) return { kind: 'deny', reason: PILOT_DENIAL }

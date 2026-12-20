@@ -15,7 +15,7 @@ import type { Scoped } from '@deepseek-ai/dsh-scope'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq } from './types.ts'
 import type { TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
-import type { CreateSessionOptions, EpochHeader, PrepareSessionOptions, RequestContext, SessionEvent, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
+import type { CreateSessionOptions, DurableSessionEventInput, EpochHeader, NonSurfaceEventType, PrepareSessionOptions, RequestContext, SessionEvent, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
 import { SurfaceManager, validateSessionEventData, validateSurfaceMetadata } from './surface.ts'
 import type { SessionSurface, SessionMessageProjection } from './surface.ts'
 import { foldRequestHeader } from './request-header.ts'
@@ -431,6 +431,24 @@ interface SessionEntry {
 /** Store attachment for the append path; module-private to keep Session store-agnostic publicly. */
 const attachments = new WeakMap<Session, SessionEntry>()
 
+/** Module-private atomic batch publisher bound per Session instance during construction. */
+const durablePublishers = new WeakMap<Session, (batch: readonly SessionEvent[], entry: SessionEntry) => void>()
+
+/** Materialize one frozen non-surface SessionEvent with a validated lossless-JSON payload. */
+function materializeNonSurfaceEvent<T extends NonSurfaceEventType>(
+  type: T,
+  seq: SessionSeq,
+  time: number,
+  dataSnapshot: unknown,
+): SessionEvent<T> {
+  return deepFreeze({
+    type,
+    seq,
+    time,
+    data: dataSnapshot as SessionEventMap[T],
+  } as SessionEvent<T>)
+}
+
 /**
  * An event-sourced session: an append-only log of {@link SessionEvent}s.
  *
@@ -552,6 +570,24 @@ export class Session {
     projections: readonly SessionMessageProjection[] = [],
   ) {
     this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections)
+    durablePublishers.set(this, (batch, entry) => {
+      if (entry.appending) {
+        throw new Error('session append cannot reenter while another append is being published')
+      }
+      entry.appending = true
+      try {
+        for (const event of batch) {
+          this.surfaceManager.validateNext(event)
+          const callbacks = collectSessionCallbacks(entry.emitCtx, [entry.carrier, 'session/event', this, event])
+          this.log.push(event)
+          this.eventsSnapshot = undefined
+          invokeContainedSessionObservers(entry.emitCtx, 'session/event', entry.id, [this, event], callbacks)
+        }
+      } finally {
+        entry.appending = false
+        if (entry.detachRequested && !entry.announcing) entry.detach()
+      }
+    })
     const restoredHeader = mode === 'snapshot' ? undefined : validateRestoredSessionHeader(id, header)
     if (seed !== undefined) {
       // Validate the seed to the SAME invariants `append` enforces, so a
@@ -912,6 +948,19 @@ export class SessionForkError extends Error {
 }
 
 /**
+ * Persistence-owned atomic commit callback registered with {@link SessionStore}.
+ * Returns the committed frozen batch when this handler owns the Session's
+ * durable writer and persisted the batch before calling `publishBatch`, or
+ * `undefined` when another handler (or fallback) should handle the Session.
+ */
+export type SessionDurableCommitter = (
+  session: Session,
+  isLive: () => boolean,
+  prepareBatch: (startSeq: SessionLogOffset) => readonly SessionEvent[],
+  publishBatch: (batch: readonly SessionEvent[]) => void,
+) => Promise<readonly SessionEvent[] | undefined>
+
+/**
  * In-memory session store (`ctx.sessions`).
  *
  * Persistence is intentionally not implemented here — the agent lifecycle
@@ -922,6 +971,7 @@ export class SessionStore extends Service {
   private store = new Map<SessionId, SessionEntry>()
   private counter = 0
   private readonly projections: SessionMessageProjection[] = []
+  private readonly durableCommitters = new Set<SessionDurableCommitter>()
 
   /** Borrowed definitions for detached replay; contributions live until their registering fibers unload. */
   get messageProjections(): readonly SessionMessageProjection[] {
@@ -943,6 +993,72 @@ export class SessionStore extends Service {
       this.projections.push(projection)
       return () => { this.projections.splice(this.projections.indexOf(projection), 1) }
     }, 'sessions.registerMessageProjection()')
+  }
+
+  /**
+   * Register a persistence-owned atomic commit handler for {@link appendDurable}.
+   * @param committer - Persistence handler invoked when committing durable live events.
+   * @returns The fiber-owned disposer.
+   */
+  registerDurableCommitter(committer: SessionDurableCommitter): () => Promise<void> {
+    return this.ctx.effect(() => {
+      this.durableCommitters.add(committer)
+      return () => { this.durableCommitters.delete(committer) }
+    }, 'sessions.registerDurableCommitter()')
+  }
+
+  /**
+   * Validate, durably persist, and publish a non-surface event batch onto a live
+   * Session atomically. When an owning persistence committer is active, the
+   * batch is persisted before entering the live log so persistence failures
+   * never leave rejected entries in pending history or provider log uploads.
+   * Falls back to standard append plus {@link flush} when no committer owns the
+   * Session.
+   * @param session - Live Session in this store.
+   * @param entries - Ordered non-surface event payloads to record atomically.
+   * @returns Frozen committed events in sequence order.
+   */
+  async appendDurable(
+    session: Session,
+    entries: readonly DurableSessionEventInput[],
+  ): Promise<readonly SessionEvent[]> {
+    const liveEntry = this.liveEntryFor(session)
+    if (entries.length === 0) return []
+    const validatedSnapshots = entries.map((item) => {
+      const dataSnapshot = snapshotJsonValue(item.data)
+      if (dataSnapshot === undefined) {
+        throw new Error(`session event "${item.type}" carries non-JSON-serializable data`)
+      }
+      const preview = materializeNonSurfaceEvent(item.type, SessionSeq(0), 0, dataSnapshot)
+      validateSessionEventData(preview, `session event "${item.type}" at seq ${preview.seq}`)
+      return { type: item.type, data: dataSnapshot }
+    })
+
+    const isLive = (): boolean => this.store.get(liveEntry.id) === liveEntry
+    const prepareBatch = (startSeq: SessionLogOffset): readonly SessionEvent[] => {
+      const now = Date.now()
+      return validatedSnapshots.map((item, index) =>
+        materializeNonSurfaceEvent(item.type, SessionSeq(startSeq + index), now, item.data),
+      )
+    }
+    // Every Session registers its module-private publisher in its constructor.
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    const publisher = durablePublishers.get(session)!
+    const publishBatch = (batch: readonly SessionEvent[]): void => {
+      publisher(batch, liveEntry)
+    }
+
+    for (const committer of [...this.durableCommitters]) {
+      const committed = await committer(session, isLive, prepareBatch, publishBatch)
+      if (committed !== undefined) return committed
+    }
+
+    const appended: SessionEvent[] = []
+    for (const item of entries) {
+      appended.push(session.append(item.type, item.data))
+    }
+    await this.flush(session)
+    return appended
   }
 
   constructor(ctx: Context) {

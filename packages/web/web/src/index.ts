@@ -9,9 +9,13 @@
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {
+  WebCapabilityReadiness,
+  WebFetchDispatchContext,
   WebFetchProvider,
   WebFetchRequest,
   WebFetchResult,
+  WebProviderReadinessCheck,
+  WebSearchDispatchContext,
   WebSearchProvider,
   WebSearchRequest,
   WebSearchResult,
@@ -22,10 +26,15 @@ export {
   WebError,
 } from './types.ts'
 export type {
+  WebCapabilityReadiness,
   WebFetchBody,
+  WebFetchDispatchContext,
   WebFetchProvider,
   WebFetchRequest,
   WebFetchResult,
+  WebProviderReadinessCheck,
+  WebReadinessIssueCode,
+  WebSearchDispatchContext,
   WebSearchProvider,
   WebSearchRequest,
   WebSearchResult,
@@ -35,6 +44,22 @@ export type {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     web: WebRuntime
+  }
+  interface Events {
+    /**
+     * Intercept one resolved web search dispatch before it reaches the selected provider.
+     * Call `next()` to run the provider, or throw/return to gate or replace execution.
+     * @param dispatch - resolved provider id, search request, and cancellation signal.
+     * @mode waterfall
+     */
+    'web/search'(this: WebRuntime, dispatch: WebSearchDispatchContext, next: () => Promise<WebSearchResult>): Promise<WebSearchResult>
+    /**
+     * Intercept one resolved web fetch dispatch before it reaches the selected provider.
+     * Call `next()` to run the provider, or throw/return to gate or replace execution.
+     * @param dispatch - resolved provider id, fetch request, and cancellation signal.
+     * @mode waterfall
+     */
+    'web/fetch'(this: WebRuntime, dispatch: WebFetchDispatchContext, next: () => Promise<WebFetchResult>): Promise<WebFetchResult>
   }
 }
 
@@ -131,6 +156,32 @@ export class WebRuntime extends Service {
   }
 
   /**
+   * Inspect non-network readiness for the selected search provider, checking
+   * registration, local configuration, and resolved credential presence.
+   * @returns Non-secret readiness status for web search.
+   */
+  inspectSearchReadiness(): Promise<WebCapabilityReadiness> {
+    const configuredId = this.config.searchProvider.get() ?? this.searchProviderEnv
+    return inspectProviderReadiness('search', {
+      providers: this.searchProviders,
+      ...configuredId !== undefined ? { configuredId } : {},
+    })
+  }
+
+  /**
+   * Inspect non-network readiness for the selected fetch provider, checking
+   * registration, local configuration, and resolved credential presence.
+   * @returns Non-secret readiness status for web fetch.
+   */
+  inspectFetchReadiness(): Promise<WebCapabilityReadiness> {
+    const configuredId = this.config.fetchProvider.get() ?? this.fetchProviderEnv
+    return inspectProviderReadiness('fetch', {
+      providers: this.fetchProviders,
+      ...configuredId !== undefined ? { configuredId } : {},
+    })
+  }
+
+  /**
    * Run one search through the selected provider. Resolves the provider at call
    * time with the selection rules above; throws {@link WebError} when the
    * capability cannot run. The seam enforces `request.maxResults` on the result:
@@ -145,8 +196,18 @@ export class WebRuntime extends Service {
       providers: this.searchProviders,
       ...configuredId !== undefined ? { configuredId } : {},
     })
-    const result = await provider.search(request, signal)
-    return capSources(result, request.maxResults)
+    const dispatch: WebSearchDispatchContext = {
+      providerId: provider.id,
+      request,
+      ...signal !== undefined ? { signal } : {},
+    }
+    const result = await this.ctx.waterfall(
+      this,
+      'web/search',
+      dispatch,
+      () => provider.search(dispatch.request, dispatch.signal),
+    )
+    return capSources(result, effectiveMaxResults(request.maxResults, dispatch.request.maxResults))
   }
 
   /**
@@ -163,13 +224,151 @@ export class WebRuntime extends Service {
       providers: this.fetchProviders,
       ...configuredId !== undefined ? { configuredId } : {},
     })
-    return provider.fetch(request, signal)
+    const dispatch: WebFetchDispatchContext = {
+      providerId: provider.id,
+      request,
+      ...signal !== undefined ? { signal } : {},
+    }
+    return this.ctx.waterfall(
+      this,
+      'web/fetch',
+      dispatch,
+      () => provider.fetch(dispatch.request, dispatch.signal),
+    )
   }
 }
 
 interface ResolvableProvider {
   readonly id: string
   available(): boolean
+  inspectReadiness?(): Promise<WebProviderReadinessCheck> | WebProviderReadinessCheck
+}
+
+/** Non-network readiness inspection matching {@link resolveProvider} selection semantics. */
+async function inspectProviderReadiness<P extends ResolvableProvider>(
+  capability: 'search' | 'fetch',
+  selection: Selection<P>,
+): Promise<WebCapabilityReadiness> {
+  const { configuredId, providers } = selection
+  const configuredProviderId = configuredId ?? null
+  let selected: P
+  if (configuredId !== undefined) {
+    const provider = providers.get(configuredId)
+    if (!provider) {
+      return {
+        capability,
+        ready: false,
+        providerId: null,
+        configuredProviderId,
+        registered: false,
+        configured: false,
+        credentialRequired: false,
+        credentialPresent: false,
+        credentialRef: null,
+        code: 'WEB_PROVIDER_CONFIGURED_MISSING',
+        reason: `configured web provider "${configuredId}" is not registered`,
+      }
+    }
+    selected = provider
+  } else {
+    const usable = [...providers.values()].filter(provider => provider.available())
+    const [single] = usable
+    if (single === undefined) {
+      return {
+        capability,
+        ready: false,
+        providerId: null,
+        configuredProviderId,
+        registered: providers.size > 0,
+        configured: false,
+        credentialRequired: false,
+        credentialPresent: false,
+        credentialRef: null,
+        code: 'WEB_PROVIDER_UNAVAILABLE',
+        reason: 'no usable web provider is registered',
+      }
+    }
+    if (usable.length > 1) {
+      const ids = usable.map(provider => provider.id).join(', ')
+      return {
+        capability,
+        ready: false,
+        providerId: null,
+        configuredProviderId,
+        registered: true,
+        configured: false,
+        credentialRequired: false,
+        credentialPresent: false,
+        credentialRef: null,
+        code: 'WEB_PROVIDER_AMBIGUOUS',
+        reason: `multiple usable web providers are registered (${ids}); configure one explicitly`,
+      }
+    }
+    selected = single
+  }
+
+  const check: WebProviderReadinessCheck = selected.inspectReadiness
+    ? await selected.inspectReadiness()
+    : { configured: true, credentialRequired: false, credentialPresent: true }
+  const credentialRef = check.credentialRef ?? null
+  if (!check.configured) {
+    return {
+      capability,
+      ready: false,
+      providerId: selected.id,
+      configuredProviderId,
+      registered: true,
+      configured: false,
+      credentialRequired: check.credentialRequired,
+      credentialPresent: check.credentialPresent,
+      credentialRef,
+      code: 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE',
+      reason: check.reason ?? `web provider "${selected.id}" is not configured for execution`,
+    }
+  }
+  if (check.credentialRequired && !check.credentialPresent) {
+    return {
+      capability,
+      ready: false,
+      providerId: selected.id,
+      configuredProviderId,
+      registered: true,
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: false,
+      credentialRef,
+      code: 'WEB_PROVIDER_CREDENTIAL_MISSING',
+      reason: check.reason ?? `web provider "${selected.id}" is missing its resolved credential`,
+    }
+  }
+  if (!selected.available()) {
+    return {
+      capability,
+      ready: false,
+      providerId: selected.id,
+      configuredProviderId,
+      registered: true,
+      configured: false,
+      credentialRequired: check.credentialRequired,
+      credentialPresent: check.credentialPresent,
+      credentialRef,
+      code: 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE',
+      reason: check.reason ?? `configured web provider "${selected.id}" is registered but unavailable`,
+    }
+  }
+  return {
+    capability,
+    ready: true,
+    providerId: selected.id,
+    configuredProviderId,
+    registered: true,
+    configured: true,
+    credentialRequired: check.credentialRequired,
+    credentialPresent: check.credentialPresent,
+    credentialRef,
+    code: null,
+    reason: null,
+  }
 }
 
 /** Resolve the selected provider or throw the matching {@link WebError}. */
@@ -195,6 +394,16 @@ function resolveProvider<P extends ResolvableProvider>(selection: Selection<P>):
     throw new WebError(`multiple usable web providers are registered (${ids}); configure one explicitly`, 'WEB_PROVIDER_AMBIGUOUS')
   }
   return single
+}
+
+/** Return the stricter defined source bound across the caller and dispatched requests. */
+function effectiveMaxResults(
+  requested: number | undefined,
+  dispatched: number | undefined,
+): number | undefined {
+  if (requested === undefined) return dispatched
+  if (dispatched === undefined) return requested
+  return Math.min(requested, dispatched)
 }
 
 /** Enforce `maxResults` on a search result: truncate `sources[]` and flag it. */

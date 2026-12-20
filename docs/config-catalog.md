@@ -226,7 +226,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-session-controller`
 
 - `inject`: `agentDefaultModel` · `agents` · `attachments` · `fileUploads` · `fs` · `llm` · `sessions` · `sessionProjections` · `sessionQuery` · `typert` · `workspaceRegistry`
-- `source`: [`packages/api/session-controller/src/index.ts:150`](../packages/api/session-controller/src/index.ts)
+- `source`: [`packages/api/session-controller/src/index.ts:151`](../packages/api/session-controller/src/index.ts)
 
 ```ts config-catalog
 /** Session Controller deployment policy. */
@@ -1226,7 +1226,7 @@ export type BrandMarkId = typeof BRAND_MARK_IDS[number]
 ## `@deepseek-ai/dsh-experimental-desktop-ask-knowledge`
 
 - `inject`: `sessionProjections` · `systemPrompt`
-- `source`: [`packages/experimental/desktop-ask-knowledge/src/index.ts:126`](../packages/experimental/desktop-ask-knowledge/src/index.ts)
+- `source`: [`packages/experimental/desktop-ask-knowledge/src/index.ts:135`](../packages/experimental/desktop-ask-knowledge/src/index.ts)
 
 ```ts config-catalog
 /** Validated plugin configuration. */
@@ -1301,7 +1301,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-im`
 
 - `inject`: `credentials` · `agents` · `sessions` · `sessionPersistence` · `storage` · `llm`
-- `source`: [`packages/experimental/desktop-im/src/index.ts:162`](../packages/experimental/desktop-im/src/index.ts)
+- `source`: [`packages/experimental/desktop-im/src/index.ts:266`](../packages/experimental/desktop-im/src/index.ts)
 
 ```ts config-catalog
 /** Deployment limits for the desktop-owned message queues and connection teardown. */
@@ -1463,6 +1463,25 @@ export interface Config {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-product-library -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-project-workspace -->
+<a id="deepseek-aidsh-experimental-desktop-project-workspace"></a>
+
+## `@deepseek-ai/dsh-experimental-desktop-project-workspace`
+
+- `inject`: `workspaceRegistry` · `sessions` · `sessionProjections` · `systemPrompt`
+- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:338`](../packages/experimental/desktop-project-workspace/src/index.ts)
+
+```ts config-catalog
+/** Validated configuration for {@link DesktopProjectWorkspaceProvider}. */
+export interface Config {
+  /** Absolute directory under `$DSH_HOME` storing per-workspace `.sqlite` files; empty selects `<dshHome>/project-workspaces`. */
+  readonly projectsRoot?: string
+  /** Maximum UTF-8 bytes read when resolving one `@asset` workspace file mention into model-visible context. */
+  readonly maxMentionAssetBytes?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-project-workspace -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-speech-transcribe -->
 <a id="deepseek-aidsh-experimental-desktop-speech-transcribe"></a>
@@ -1711,7 +1730,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-tool-agent-team`
 
 - `inject`: `agents` · `agentTeams` · `tools` · `systemPrompt` · `sessionProjections` · `userQuestions`
-- `source`: [`packages/experimental/tool-agent-team/src/index.ts:28`](../packages/experimental/tool-agent-team/src/index.ts)
+- `source`: [`packages/experimental/tool-agent-team/src/index.ts:47`](../packages/experimental/tool-agent-team/src/index.ts)
 
 ```ts config-catalog
 /** Tool routing configuration. */
@@ -1720,6 +1739,11 @@ export interface Config {
   readonly freshProvider?: string
   /** Continuable-subagent provider used for completed-prefix fork teammates. */
   readonly forkProvider?: string
+  /**
+   * When true, scoped Team tools and policy prompts are installed only when an
+   * `'agent-teams/scoped-tools-policy'` listener explicitly approves the Agent.
+   */
+  readonly requirePolicyApproval?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-tool-agent-team -->
@@ -2719,7 +2743,7 @@ export interface Config {
 
 - `inject`: `shell` · `approval` · `sessions` · `sessionProjections`
 - `refs`: [`ApprovalPolicy`](subsystems/approval.md) · [`SandboxMode`](subsystems/sandbox.md) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/interaction/permission-presets/src/index.ts:159`](../packages/interaction/permission-presets/src/index.ts)
+- `source`: [`packages/interaction/permission-presets/src/index.ts:275`](../packages/interaction/permission-presets/src/index.ts)
 
 ```ts config-catalog
 /** The {@link PermissionPresetService} config: preset table and composition default. */
@@ -3041,7 +3065,7 @@ export interface Config {
 
 - `inject`: `sessionProjections`
 - `refs`: [`SandboxMode`](subsystems/sandbox.md)
-- `source`: [`packages/sandbox/sandbox-policy/src/index.ts:71`](../packages/sandbox/sandbox-policy/src/index.ts)
+- `source`: [`packages/sandbox/sandbox-policy/src/index.ts:133`](../packages/sandbox/sandbox-policy/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -4415,7 +4439,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-str-replace-editor`
 
 - `inject`: `tools` · `fs`
-- `source`: [`packages/fs/tool-str-replace-editor/src/index.ts:506`](../packages/fs/tool-str-replace-editor/src/index.ts)
+- `source`: [`packages/fs/tool-str-replace-editor/src/index.ts:507`](../packages/fs/tool-str-replace-editor/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the string-replacement editor tool. */
@@ -4744,7 +4768,7 @@ export type ApprovalPolicy = 'ask' | 'never'
 ## `@deepseek-ai/dsh-web`
 
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/web/web/src/index.ts:57`](../packages/web/web/src/index.ts)
+- `source`: [`packages/web/web/src/index.ts:82`](../packages/web/web/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -5153,6 +5177,7 @@ Abstract service classes — a deployment loads a concrete implementation packag
 | `@deepseek-ai/dsh-compaction` | `CompactionEngine` | — | [`packages/compaction/compaction/src/index.ts`](../packages/compaction/compaction/src/index.ts) |
 | `@deepseek-ai/dsh-credentials` | `CredentialProvider` | — | [`packages/credentials/credentials/src/index.ts`](../packages/credentials/credentials/src/index.ts) |
 | `@deepseek-ai/dsh-deepseek-account` | `DeepSeekAccount` | — | [`packages/credentials/deepseek-account/src/index.ts`](../packages/credentials/deepseek-account/src/index.ts) |
+| `@deepseek-ai/dsh-experimental-project-workspace` | `ProjectWorkspaceService` | — | [`packages/experimental/project-workspace/src/index.ts`](../packages/experimental/project-workspace/src/index.ts) |
 | `@deepseek-ai/dsh-file-reference` | `FileReferenceService` | — | [`packages/context/file-reference/src/index.ts`](../packages/context/file-reference/src/index.ts) |
 | `@deepseek-ai/dsh-fs` | `FileSystem` | — | [`packages/fs/fs/src/index.ts`](../packages/fs/fs/src/index.ts) |
 | `@deepseek-ai/dsh-host-ask-data` | `AskData` | — | [`packages/host/ask-data/src/index.ts`](../packages/host/ask-data/src/index.ts) |

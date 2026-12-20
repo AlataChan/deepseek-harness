@@ -6,7 +6,7 @@
  */
 
 import {
-  constants, zstdCompress, zstdDecompress, type ZstdOptions,
+  constants, zstdCompress, zstdCompressSync, zstdDecompress, type ZstdOptions,
 } from 'node:zlib'
 import { promisify } from 'node:util'
 import { NodePrivateZstdFrameDecoder } from './zstd-private-decoder.ts'
@@ -110,6 +110,16 @@ export function scanZstdFrames(buffer: Buffer, maxFrames = Number.POSITIVE_INFIN
  */
 export async function compressZstdFrame(input: Buffer | string): Promise<Buffer> {
   return zstdCompressAsync(input, CHECKSUM_OPTIONS)
+}
+
+/**
+ * Synchronously compress one independently decodable, checksummed Zstandard
+ * frame for atomic durable appends on a materialized session log.
+ * @param input - JSONL bytes for one durable event batch.
+ * @returns the complete encoded frame.
+ */
+export function compressZstdFrameSync(input: Buffer | string): Buffer {
+  return zstdCompressSync(input, CHECKSUM_OPTIONS)
 }
 
 /**

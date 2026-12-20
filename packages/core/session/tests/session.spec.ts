@@ -1817,4 +1817,107 @@ describe('SessionStore', () => {
 
     expect(heard).toEqual([session])
   })
+
+  it('commits non-surface batches atomically through registered durable committers and falls back when unowned', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('durable-batch'))
+
+    // Empty batch returns immediately without touching the log.
+    expect(await ctx.sessions.appendDurable(session, [])).toEqual([])
+
+    // Rejects non-JSON data and invalid payloads before invoking any committer.
+    let committerCalls = 0
+    const disposeNoop = ctx.sessions.registerDurableCommitter(() => {
+      committerCalls += 1
+      return Promise.resolve(undefined)
+    })
+    await expect(ctx.sessions.appendDurable(session, [
+      { type: 'turn/start', data: { turn: 1n } as never },
+    ])).rejects.toThrow(/non-JSON-serializable data/)
+    await expect(ctx.sessions.appendDurable(session, [
+      { type: 'request/header', data: { reason: 'initial', header: { config: { provider: '', model: '' }, tools: [] } } as never },
+    ])).rejects.toThrow(/request\/header/)
+    expect(committerCalls).toBe(0)
+
+    // Non-owning committer returns undefined -> falls back to append + flush.
+    let flushCalls = 0
+    ctx.on('session/flush', (flushed) => {
+      if (flushed === session) flushCalls += 1
+    })
+    const fallbackCommitted = await ctx.sessions.appendDurable(session, [
+      { type: 'turn/start', data: { turn: 1 } },
+    ])
+    expect(committerCalls).toBe(1)
+    expect(flushCalls).toBe(1)
+    expect(fallbackCommitted.map(e => e.seq)).toEqual([0])
+    expect(session.snapshotEvents()).toEqual(fallbackCommitted)
+    await disposeNoop()
+
+    // Owning committer persists before publishing; storage failure leaves live log unchanged.
+    const observed: SessionEvent[] = []
+    ctx.on('session/event', (_s, event) => { observed.push(event) })
+    let failPersist = true
+    const disposeOwner = ctx.sessions.registerDurableCommitter(async (target, isLive, prepareBatch, publishBatch) => {
+      if (target !== session) return undefined
+      expect(isLive()).toBe(true)
+      const batch = prepareBatch(target.seq)
+      if (failPersist) throw new Error('disk write refused')
+      publishBatch(batch)
+      return batch
+    })
+
+    await expect(ctx.sessions.appendDurable(session, [
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ])).rejects.toThrow(/disk write refused/)
+    expect(session.snapshotEvents()).toHaveLength(1)
+    expect(observed).toHaveLength(0)
+
+    // Succeeding commit publishes into log and notifies session/event observers.
+    failPersist = false
+    const committed = await ctx.sessions.appendDurable(session, [
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ])
+    expect(committed.map(e => e.seq)).toEqual([1])
+    expect(session.snapshotEvents()).toHaveLength(2)
+    expect(observed).toEqual(committed)
+    await disposeOwner()
+
+    // Reentrant publishBatch and deferred detach during durable publish follow append semantics.
+    const manual = ctx.sessions.prepare(SessionId('durable-reentrant-detach'))
+    const detachManual = ctx.sessions.enter(manual)
+    ctx.sessions.announce(manual)
+    let reentrantPublishError = ''
+    const disposedIds: SessionId[] = []
+    ctx.on('session/disposed', (disposed) => { disposedIds.push(disposed.id) })
+    const disposeManualCommitter = ctx.sessions.registerDurableCommitter(async (target, _isLive, prepareBatch, publishBatch) => {
+      if (target !== manual) return undefined
+      const batch = prepareBatch(target.seq)
+      const offListener = ctx.on('session/event', (observedSession) => {
+        if (observedSession !== manual) return
+        try {
+          publishBatch(batch)
+        } catch (error: unknown) {
+          reentrantPublishError = String(error)
+        }
+        detachManual()
+        expect(ctx.sessions.get(manual.id)).toBe(manual)
+      })
+      try {
+        publishBatch(batch)
+      } finally {
+        offListener()
+      }
+      return batch
+    })
+    await ctx.sessions.appendDurable(manual, [{ type: 'turn/start', data: { turn: 1 } }])
+    expect(reentrantPublishError).toMatch(/cannot reenter/)
+    expect(ctx.sessions.get(manual.id)).toBeUndefined()
+    expect(disposedIds).toEqual([manual.id])
+    await disposeManualCommitter()
+
+    // Detached session rejects immediately.
+    await expect(ctx.sessions.appendDurable(manual, [{ type: 'turn/start', data: { turn: 2 } }]))
+      .rejects.toThrow(/is not live in this store/)
+  })
 })

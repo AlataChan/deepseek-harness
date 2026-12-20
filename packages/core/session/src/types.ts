@@ -446,6 +446,17 @@ export type SurfaceEventType =
 /** A message-producing event carrying its required surface operation. */
 export type SurfaceEvent = SessionEvent<SurfaceEventType>
 
+/** Non-surface event type keys eligible for atomic durable commits via `SessionStore.appendDurable`. */
+export type NonSurfaceEventType = Exclude<SessionEventType, SurfaceEventType>
+
+/** One typed non-surface event payload submitted to `SessionStore.appendDurable`. */
+export type DurableSessionEventInput = {
+  [K in NonSurfaceEventType]: {
+    readonly type: K
+    readonly data: SessionEventMap[K]
+  }
+}[NonSurfaceEventType]
+
 /**
  * How a session event entered the ordered surface. Only valid on
  * {@link SurfaceEventType} events.

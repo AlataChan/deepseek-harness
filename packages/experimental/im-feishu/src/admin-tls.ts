@@ -17,10 +17,13 @@ import type { AddressInfo } from 'node:net'
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 import {
+  capabilityAudienceSchema,
   cloudAudiencePersonSchema,
   cloudReleaseManifestSchema,
   detectForbiddenManifestFields,
   negotiateCloudPublishProtocol,
+  optionalWebCapabilitySchema,
+  type CloudPhaseCReadinessSnapshot,
 } from './cloud-release.ts'
 import {
   CloudDeploymentError,
@@ -28,10 +31,76 @@ import {
   type AuthenticatedAdmin,
   type AuthenticatedOrgDevice,
   type CloudDeploymentStore,
+  type DeploymentRevisionRecord,
 } from './cloud-deployment-store.ts'
-import { publicationAudienceScopeSchema } from './cloud-org-schema.ts'
+import { publicationAudienceScopeSchema, type PublicationRequestRecord } from './cloud-org-schema.ts'
 import { sharedChatListInput, sharedChatReadInput, sharedChatSendInput, SharedChatError, type SharedEmployeeChat } from './shared-employee-chat.ts'
-import { identifierFamilies } from './person-identity.ts'
+import { identifierFamilies, TaskAdmissionError } from './person-identity.ts'
+import {
+  CloudArtifactError,
+  MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES,
+} from './cloud-artifact-store.ts'
+import {
+  cloudClarificationStateSchema,
+  type CloudClarificationRecord,
+  type CloudClarificationState,
+} from './cloud-clarification-store.ts'
+import {
+  CloudScheduleError,
+  cloudScheduleDeliveryStatusSchema,
+  cloudScheduleStateSchema,
+  createCloudScheduleInputSchema,
+  reconcileCloudScheduleOccurrenceInputSchema,
+  updateCloudScheduleInputSchema,
+  type CloudScheduleOccurrenceRecord,
+  type CloudScheduleRecord,
+  type CloudScheduleState,
+  type CreateCloudScheduleInput,
+  type ReconcileCloudScheduleOccurrenceInput,
+  type UpdateCloudScheduleInput,
+} from './cloud-schedule-service.ts'
+import {
+  CloudDingTalkError,
+  configureCloudDingTalkRouteInputSchema,
+  dingTalkGroupRecipientPolicySchema,
+  type BoundDingTalkGroupRoute,
+  type CloudDingTalkRouteConfig,
+  type ConfigureCloudDingTalkRouteInput,
+  type DingTalkGroupRecipientPolicy,
+  type DingTalkParticipantGrantRecord,
+  type RedactedDingTalkGroupChallenge,
+  type RedactedDingTalkParticipantChallenge,
+} from './cloud-dingtalk-store.ts'
+import {
+  CloudProjectPublicationError,
+  projectPublicationActionProofSchema,
+  projectPublicationStateSchema,
+  type CloudProjectPublicationService,
+} from './cloud-project-publication.ts'
+import {
+  CloudConnectorError,
+  cloudConnectorReconcileOutcomeSchema,
+  cloudConnectorWriteStateSchema,
+  connectorAuthModeSchema,
+  connectorOperationSchema,
+  type CloudConnectorAuditEntry,
+  type CloudConnectorResourceRecord,
+  type CloudConnectorWriteRecord,
+  type ConnectorActionProof,
+  type ConnectorCapabilityDisableState,
+  type ConnectorOperation,
+  type EnrollFeishuBaseResourceInput,
+} from './cloud-connector-service.ts'
+import {
+  feishuBaseFieldBindingSchema,
+  feishuBaseWritableFieldSchema,
+  MAX_FEISHU_BASE_TEXT_VALUE_CHARS,
+} from './feishu-base-provider.ts'
+import type {
+  RedactedDelegatedCredentialStatus,
+  RedactedGatewayCredentialStatus,
+} from './feishu-base-credentials.ts'
+import type { CloudPhaseDReadinessSnapshot } from './cloud-release.ts'
 
 /** Validated deployment configuration for the separate Linux tenant admin TLS 1.3 listener. */
 export const residentAdminTlsConfigSchema = z.object({
@@ -60,7 +129,103 @@ export type ResidentAdminTlsRawConfig = z.input<typeof residentAdminTlsConfigSch
 /** Validated configuration for `ResidentAdminTlsServer`. */
 export type ResidentAdminTlsConfig = z.output<typeof residentAdminTlsConfigSchema>
 
+const orgTasksListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const orgTaskGetBodySchema = z.object({
+  taskId: z.string().trim().min(1).max(256),
+}).strict()
+
+const orgArtifactsListBodySchema = z.object({
+  taskId: z.string().trim().min(1).max(256).optional(),
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const orgArtifactChunkBodySchema = z.object({
+  taskId: z.string().trim().min(1).max(256),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  expectedSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  offset: z.number().int().nonnegative(),
+  length: z.number().int().positive().max(MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES).default(MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES),
+}).strict()
+
+const orgProjectPubRequestBodySchema = z.object({
+  clientRequestId: z.string().trim().min(1).max(128),
+  taskId: z.string().trim().min(1).max(256),
+  destinationChatId: z.string().trim().min(1).max(256),
+  payloadKind: z.enum(['text_summary', 'artifact_version']),
+  summaryText: z.string().max(16_384).optional(),
+  artifactId: z.uuid().optional(),
+  artifactVersion: z.number().int().positive().optional(),
+  surface: z.enum(['desktop_broker', 'cli_request']).optional(),
+}).strict()
+
+const orgProjectPubListBodySchema = z.object({
+  status: projectPublicationStateSchema.optional(),
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const orgProjectPubGetBodySchema = z.object({
+  publicationId: z.uuid(),
+}).strict()
+
+const orgProjectPubChallengeBodySchema = z.object({
+  publicationId: z.uuid(),
+  action: z.enum(['approve', 'reject', 'reconcile']),
+  expectedTaskId: z.string().trim().min(1).max(256),
+  expectedRevisionId: z.string().trim().min(1).max(128),
+  expectedDestinationChatId: z.string().trim().min(1).max(256),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedSummarySha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedArtifactId: z.uuid().nullable().optional(),
+  expectedArtifactVersion: z.number().int().positive().nullable().optional(),
+  expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  reconcileOutcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']).optional(),
+  platformMessageId: z.string().trim().min(1).max(256).nullable().optional(),
+}).strict()
+
+const orgProjectPubDecideBodySchema = z.object({
+  publicationId: z.uuid(),
+  decision: z.enum(['approve', 'reject']),
+  expectedTaskId: z.string().trim().min(1).max(256),
+  expectedRevisionId: z.string().trim().min(1).max(128),
+  expectedDestinationChatId: z.string().trim().min(1).max(256),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedSummarySha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedArtifactId: z.uuid().nullable().optional(),
+  expectedArtifactVersion: z.number().int().positive().nullable().optional(),
+  expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  reason: z.string().max(512).optional(),
+  autoDispatch: z.boolean().optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
+}).strict()
+
+const orgProjectPubDispatchBodySchema = z.object({
+  publicationId: z.uuid(),
+}).strict()
+
+const orgProjectPubReconcileBodySchema = z.object({
+  publicationId: z.uuid(),
+  outcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']),
+  reason: z.string().trim().min(1).max(512),
+  platformMessageId: z.string().trim().min(1).max(256).nullable().optional(),
+  expectedTaskId: z.string().trim().min(1).max(256).optional(),
+  expectedRevisionId: z.string().trim().min(1).max(128).optional(),
+  expectedDestinationChatId: z.string().trim().min(1).max(256).optional(),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedSummarySha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedArtifactId: z.uuid().nullable().optional(),
+  expectedArtifactVersion: z.number().int().positive().nullable().optional(),
+  expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
+}).strict()
+
 const emptyBodySchema = z.object({}).strict()
+const capabilityStatusBodySchema = z.object({
+  includeWorkflowDetails: z.boolean().optional(),
+}).strict()
 
 const enrollBodySchema = z.object({
   bootstrapSecret: z.string().min(1).max(512),
@@ -218,15 +383,34 @@ const requestSubmitBodySchema = z.object({
   audienceScope: publicationAudienceScopeSchema.optional(),
   organizationWideConfirmed: z.boolean().optional(),
   baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
+  includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const requestListBodySchema = z.object({
   status: z.enum(['pending', 'approved', 'rejected', 'activated', 'activation_failed']).optional(),
   query: z.string().max(128).optional(),
+  includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const requestGetBodySchema = z.object({
   requestId: z.string().trim().min(1).max(128),
+  includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
+}).strict()
+
+const inspectBodySchema = z.object({
+  includeCapabilityDetails: z.boolean().optional(),
+}).strict()
+
+const capabilityDisableBodySchema = z.object({
+  employeeId: z.string().trim().min(1).max(128),
+  capability: optionalWebCapabilitySchema,
+  audience: capabilityAudienceSchema,
+  expectedAuthorizationSeq: z.number().int().nonnegative(),
+  operationId: z.string().trim().min(1).max(128),
+  reason: z.string().max(512).optional(),
 }).strict()
 
 const requestDecideBodySchema = z.object({
@@ -240,17 +424,491 @@ const requestDecideBodySchema = z.object({
   reason: z.string().max(512).optional(),
   enableIngress: z.boolean().optional(),
   autoActivate: z.boolean().optional(),
+  includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const requestActivateBodySchema = z.object({
   requestId: z.string().trim().min(1).max(128),
   enableIngress: z.boolean().optional(),
+  includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const checkAccessBodySchema = z.object({
   revisionId: z.string().trim().min(1).max(128).optional(),
   requesterMemberId: z.string().trim().min(1).max(128).optional(),
 }).strict()
+
+const orgClarificationsListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  taskId: z.string().trim().min(1).max(256).optional(),
+  state: cloudClarificationStateSchema.optional(),
+}).strict()
+
+const orgClarificationAnswerBodySchema = z.object({
+  clarificationId: z.uuid(),
+  answerText: z.string().trim().min(1).max(4000),
+}).strict()
+
+const orgSchedulesListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  state: cloudScheduleStateSchema.optional(),
+}).strict()
+
+const orgScheduleGetBodySchema = z.object({
+  scheduleRuleId: z.uuid(),
+}).strict()
+
+const orgScheduleOccurrencesListBodySchema = z.object({
+  scheduleRuleId: z.uuid().optional(),
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  deliveryStatus: cloudScheduleDeliveryStatusSchema.optional(),
+}).strict()
+
+const adminScheduleStopBodySchema = z.object({
+  scheduleRuleId: z.uuid(),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+const adminScheduleTriggerBodySchema = z.object({
+  scheduleRuleId: z.uuid(),
+  occurrenceAtOverride: z.iso.datetime().optional(),
+}).strict()
+
+const adminDingTalkParticipantBeginBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128),
+  label: z.string().trim().min(1).max(128),
+  memberId: z.string().trim().min(1).max(128).optional(),
+  ttlMs: z.number().int().positive().max(900_000).optional(),
+}).strict()
+
+const adminDingTalkChallengeIdBodySchema = z.object({
+  challengeId: z.uuid(),
+}).strict()
+
+const adminDingTalkGrantRevokeBodySchema = z.object({
+  grantId: z.uuid(),
+  reason: z.string().trim().max(256).optional(),
+}).strict()
+
+const adminDingTalkGroupBeginBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128),
+  recipientPolicy: dingTalkGroupRecipientPolicySchema.optional(),
+  groupReadable: z.boolean().optional(),
+  ttlMs: z.number().int().positive().max(900_000).optional(),
+}).strict()
+
+const adminDingTalkGroupRevokeBodySchema = z.object({
+  routeId: z.uuid(),
+}).strict()
+
+/** Optional Phase C server hooks wired into `ResidentAdminTlsServer`. */
+export interface ResidentAdminPhaseCHandlers {
+  readonly getPhaseCReadiness?: () => Promise<CloudPhaseCReadinessSnapshot>
+  readonly listClarifications?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: CloudClarificationState | undefined
+    },
+  ) => readonly CloudClarificationRecord[]
+  readonly answerClarification?: (
+    device: AuthenticatedOrgDevice,
+    input: { readonly clarificationId: string; readonly answerText: string },
+  ) => Promise<{
+    readonly clarification: CloudClarificationRecord
+    readonly replayed: boolean
+    readonly resumedDeliveryKey: string
+    readonly taskId: string
+    readonly sessionId: string
+    readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
+    readonly resultText: string | null
+    readonly deliveryStatus?: 'pending' | 'sent' | 'unknown' | 'suppressed' | undefined
+    readonly deliveryReceiptKind?: 'none' | 'platform_message_id' | 'platform_accepted' | 'recipient_confirmed' | undefined
+    readonly deliveryDestination?: string | null | undefined
+  }>
+  readonly listSchedules?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly state?: CloudScheduleState | undefined
+    },
+  ) => readonly CloudScheduleRecord[]
+  readonly getSchedule?: (
+    device: AuthenticatedOrgDevice,
+    scheduleRuleId: string,
+  ) => {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
+  }
+  readonly listScheduleOccurrences?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly scheduleRuleId?: string | undefined
+      readonly projectCode?: string | undefined
+      readonly deliveryStatus?: CloudScheduleOccurrenceRecord['deliveryStatus'] | undefined
+    },
+  ) => readonly CloudScheduleOccurrenceRecord[]
+  readonly createSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: CreateCloudScheduleInput,
+  ) => Promise<CloudScheduleRecord>
+  readonly updateSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: UpdateCloudScheduleInput,
+  ) => Promise<CloudScheduleRecord>
+  readonly stopSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly scheduleRuleId: string; readonly reason?: string | undefined },
+  ) => Promise<CloudScheduleRecord>
+  readonly triggerSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly scheduleRuleId: string; readonly occurrenceAtOverride?: string | undefined },
+  ) => Promise<CloudScheduleOccurrenceRecord>
+  readonly reconcileScheduleOccurrence?: (
+    actor: AuthenticatedAdmin,
+    input: ReconcileCloudScheduleOccurrenceInput,
+  ) => Promise<{
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly schedule: CloudScheduleRecord | null
+  }>
+  readonly getDingTalkStatus?: (
+    device: AuthenticatedOrgDevice,
+  ) => Promise<{
+    readonly routeConfig: CloudDingTalkRouteConfig | null
+    readonly listenerState: 'active' | 'stopped' | 'not_configured' | 'unknown'
+    readonly proactiveQualified: boolean
+    readonly participants: readonly DingTalkParticipantGrantRecord[]
+    readonly groupRoutes: readonly BoundDingTalkGroupRoute[]
+  }>
+  readonly configureDingTalkRoute?: (
+    actor: AuthenticatedAdmin,
+    input: ConfigureCloudDingTalkRouteInput,
+  ) => Promise<CloudDingTalkRouteConfig>
+  readonly beginDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly projectCode: string
+      readonly label: string
+      readonly memberId?: string | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ) => Promise<{
+    readonly challenge: RedactedDingTalkParticipantChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }>
+  readonly getDingTalkParticipantStatus?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkParticipantChallenge>
+  readonly cancelDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkParticipantChallenge>
+  readonly confirmDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<{
+    readonly grant: DingTalkParticipantGrantRecord
+    readonly challenge: RedactedDingTalkParticipantChallenge
+  }>
+  readonly revokeDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly grantId: string; readonly reason?: string | undefined },
+  ) => Promise<DingTalkParticipantGrantRecord>
+  readonly beginDingTalkGroupBinding?: (
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly projectCode: string
+      readonly recipientPolicy?: DingTalkGroupRecipientPolicy | undefined
+      readonly groupReadable?: boolean | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ) => Promise<{
+    readonly challenge: RedactedDingTalkGroupChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }>
+  readonly getDingTalkGroupBindingStatus?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkGroupChallenge>
+  readonly cancelDingTalkGroupBinding?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkGroupChallenge>
+  readonly confirmDingTalkGroupBinding?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<{
+    readonly route: BoundDingTalkGroupRoute
+    readonly challenge: RedactedDingTalkGroupChallenge
+  }>
+  readonly revokeDingTalkGroupRoute?: (
+    actor: AuthenticatedAdmin,
+    routeId: string,
+  ) => Promise<BoundDingTalkGroupRoute>
+}
+
+const phaseDResourceListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const phaseDResourcePreviewBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+}).strict()
+
+const phaseDWritePrepareBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  proposedValue: z.string().max(MAX_FEISHU_BASE_TEXT_VALUE_CHARS),
+  reason: z.string().trim().max(512).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+  audience: z.enum(['private', 'group']).optional(),
+}).strict()
+
+const phaseDWriteListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  resourceId: z.string().trim().min(1).max(128).optional(),
+  taskId: z.string().trim().min(1).max(128).optional(),
+  state: cloudConnectorWriteStateSchema.optional(),
+}).strict()
+
+const phaseDWriteGetBodySchema = z.object({
+  writeId: z.uuid(),
+}).strict()
+
+const phaseDWriteChallengeBodySchema = z.object({
+  writeId: z.uuid(),
+  action: z.enum(['approve', 'reject', 'reconcile']),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict()
+
+const phaseDWriteDecideBodySchema = z.object({
+  writeId: z.uuid(),
+  decision: z.enum(['approve', 'reject']),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedResourceId: z.string().trim().min(1).max(128).optional(),
+  expectedRecordId: z.string().trim().min(1).max(128).optional(),
+  expectedFieldId: z.string().trim().min(1).max(128).optional(),
+  expectedFieldName: z.string().trim().min(1).max(256).optional(),
+  expectedProposedValueSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedAudience: z.enum(['private', 'group']).optional(),
+  reason: z.string().trim().max(512).optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
+}).strict()
+
+const phaseDWriteExecuteBodySchema = z.object({
+  writeId: z.uuid(),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+}).strict()
+
+const phaseDWriteReconcileBodySchema = z.object({
+  writeId: z.uuid(),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  outcome: cloudConnectorReconcileOutcomeSchema,
+  reason: z.string().trim().min(1).max(512),
+  observedValue: z.string().max(MAX_FEISHU_BASE_TEXT_VALUE_CHARS).nullable().optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
+}).strict()
+
+const adminConnectorEnrollBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  label: z.string().trim().min(1).max(128),
+  projectCode: z.string().trim().min(1).max(128),
+  feishuAppId: z.string().trim().min(1).max(128),
+  feishuTenantKey: z.string().trim().min(1).max(128),
+  appToken: z.string().trim().min(1).max(256),
+  tableId: z.string().trim().min(1).max(128),
+  recordId: z.string().trim().min(1).max(128),
+  readProjectionFields: z.array(feishuBaseFieldBindingSchema).min(1).max(16),
+  writableField: feishuBaseWritableFieldSchema,
+  authMode: connectorAuthModeSchema,
+  gatewayUrl: z.url().max(2048).nullable().optional(),
+  verifyFieldSchema: z.boolean().optional(),
+  readEnabled: z.boolean(),
+  writeEnabled: z.boolean(),
+  allowedApproverMemberIds: z.array(z.string().trim().min(1).max(128)).min(1).max(64),
+}).strict()
+
+const adminConnectorRevokeBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+const adminConnectorDisableBodySchema = z.object({
+  employeeId: z.string().trim().min(1).max(128),
+  resourceId: z.string().trim().min(1).max(128),
+  operation: connectorOperationSchema,
+  audience: z.enum(['private', 'group']),
+  expectedConnectorAuthSeq: z.number().int().nonnegative(),
+  operationId: z.string().trim().min(1).max(128),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+const adminConnectorBindCredentialBodySchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('delegated_user_token'),
+    resourceId: z.string().trim().min(1).max(128),
+    memberId: z.string().trim().min(1).max(128),
+    feishuOpenId: z.string().trim().min(1).max(256),
+    feishuUnionId: z.string().trim().min(1).max(256).nullable().optional(),
+    feishuAppId: z.string().trim().min(1).max(128).optional(),
+    feishuTenantKey: z.string().trim().min(1).max(128).optional(),
+    tokenType: z.string().trim().min(1).max(64),
+    accessToken: z.string().min(8).max(4096),
+    scopes: z.array(z.string().trim().min(1).max(128)).min(1).max(64),
+    expiresAt: z.iso.datetime(),
+  }).strict(),
+  z.object({
+    kind: z.literal('caller_scoped_gateway'),
+    resourceId: z.string().trim().min(1).max(128),
+    gatewayUrl: z.url().max(2048).optional(),
+    bearerToken: z.string().min(8).max(4096),
+    expiresAt: z.iso.datetime().nullable().optional(),
+  }).strict(),
+])
+
+const adminConnectorRevokeCredentialBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  memberId: z.string().trim().min(1).max(128).nullable().optional(),
+}).strict()
+
+/** Optional Phase D handlers mounted on {@link ResidentAdminTlsServer}. */
+export interface ResidentAdminPhaseDHandlers {
+  readonly getPhaseDReadiness?: (options: {
+    readonly callerMemberId?: string | undefined
+    readonly authorizedProjects?: readonly string[] | undefined
+  }) => Promise<CloudPhaseDReadinessSnapshot>
+  readonly listResources?: (
+    device: AuthenticatedOrgDevice,
+    filter: { readonly projectCode?: string | undefined },
+  ) => Promise<readonly CloudConnectorResourceRecord[]>
+  readonly previewResource?: (
+    device: AuthenticatedOrgDevice,
+    resourceId: string,
+  ) => Promise<{
+    readonly resourceId: string
+    readonly label: string
+    readonly recordId: string
+    readonly projectedFields: Readonly<Record<string, string | number | boolean | null>>
+    readonly recordDigest: string
+    readonly providerRequestId: string | null
+  }>
+  readonly prepareWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly resourceId: string
+      readonly proposedValue: string
+      readonly reason?: string | undefined
+      readonly clientRequestId?: string | undefined
+      readonly audience?: 'private' | 'group' | undefined
+    },
+  ) => Promise<CloudConnectorWriteRecord>
+  readonly listWrites?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly resourceId?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: z.infer<typeof cloudConnectorWriteStateSchema> | undefined
+    },
+  ) => Promise<readonly CloudConnectorWriteRecord[]>
+  readonly getWrite?: (
+    device: AuthenticatedOrgDevice,
+    writeId: string,
+  ) => Promise<{
+    readonly write: CloudConnectorWriteRecord
+    readonly audit: readonly CloudConnectorAuditEntry[]
+  }>
+  readonly issueWriteChallenge?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly action: 'approve' | 'reject' | 'reconcile'
+      readonly expectedBindingDigest: string
+    },
+  ) => Promise<{
+    readonly challengeId: string
+    readonly writeId: string
+    readonly action: 'approve' | 'reject' | 'reconcile'
+    readonly bindingDigest: string
+    readonly canonicalMessage: string
+    readonly expiresAt: string
+  }>
+  readonly decideWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly decision: 'approve' | 'reject'
+      readonly expectedBindingDigest: string
+      readonly expectedResourceId?: string | undefined
+      readonly expectedRecordId?: string | undefined
+      readonly expectedFieldId?: string | undefined
+      readonly expectedFieldName?: string | undefined
+      readonly expectedProposedValueSha256?: string | undefined
+      readonly expectedAudience?: 'private' | 'group' | undefined
+      readonly reason?: string | undefined
+      readonly actionProof: ConnectorActionProof
+    },
+  ) => Promise<CloudConnectorWriteRecord>
+  readonly executeWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly expectedBindingDigest?: string | undefined
+    },
+  ) => Promise<{
+    readonly record: CloudConnectorWriteRecord
+    readonly idempotentReplay: boolean
+  }>
+  readonly reconcileWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly expectedBindingDigest: string
+      readonly outcome: z.infer<typeof cloudConnectorReconcileOutcomeSchema>
+      readonly reason: string
+      readonly observedValue?: string | null | undefined
+      readonly actionProof: ConnectorActionProof
+    },
+  ) => Promise<CloudConnectorWriteRecord>
+  readonly enrollResource?: (
+    actor: AuthenticatedAdmin,
+    input: EnrollFeishuBaseResourceInput,
+  ) => Promise<CloudConnectorResourceRecord>
+  readonly revokeResource?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly resourceId: string; readonly reason?: string | undefined },
+  ) => Promise<CloudConnectorResourceRecord>
+  readonly disableConnectorCapability?: (
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly employeeId: string
+      readonly resourceId: string
+      readonly operation: ConnectorOperation
+      readonly audience: 'private' | 'group'
+      readonly expectedConnectorAuthSeq: number
+      readonly operationId: string
+      readonly reason?: string | undefined
+    },
+  ) => Promise<{
+    readonly disabled: ConnectorCapabilityDisableState
+    readonly connectorAuthSeq: number
+    readonly idempotentReplay: boolean
+  }>
+  readonly bindCredential?: (
+    actor: AuthenticatedAdmin,
+    input: z.infer<typeof adminConnectorBindCredentialBodySchema>,
+  ) => Promise<RedactedDelegatedCredentialStatus | RedactedGatewayCredentialStatus>
+  readonly revokeCredential?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly resourceId: string; readonly memberId?: string | null | undefined },
+  ) => Promise<{ readonly removed: boolean; readonly connectorAuthSeq: number }>
+  readonly listAudit?: (actor: AuthenticatedAdmin) => readonly CloudConnectorAuditEntry[]
+}
 
 /**
  * Sole-writer TLS 1.3 administration server running inside the Linux tenant runtime.
@@ -270,12 +928,18 @@ export class ResidentAdminTlsServer {
    * @param store - Sole-writer tenant deployment store.
    * @param now - Optional deterministic clock for rate limits and tests.
    * @param sharedChat - Resident member conversation service.
+   * @param projectPublication - Optional Phase B project publication and task/artifact download service.
+   * @param phaseC - Optional Phase C readiness, clarification, schedule, and DingTalk handlers.
+   * @param phaseD - Optional Phase D institution-authorized connector handlers.
    */
   constructor(
     rawConfig: ResidentAdminTlsRawConfig,
     private readonly store: CloudDeploymentStore,
     private readonly now: () => number = Date.now,
     private readonly sharedChat?: SharedEmployeeChat,
+    private readonly projectPublication?: CloudProjectPublicationService,
+    private readonly phaseC?: ResidentAdminPhaseCHandlers,
+    private readonly phaseD?: ResidentAdminPhaseDHandlers,
   ) {
     this.config = residentAdminTlsConfigSchema.parse(rawConfig)
   }
@@ -413,6 +1077,15 @@ export class ResidentAdminTlsServer {
         return
       }
 
+      if (pathname === '/v1/admin/capabilities/readiness') {
+        if (!emptyBodySchema.safeParse(parsedJson).success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Capability readiness endpoint accepts an empty object' })
+          return
+        }
+        sendJson(res, 200, await this.store.getPublicWebReadiness())
+        return
+      }
+
       if (pathname === '/v1/org/enroll/first-admin/begin') {
         if (!this.consumeQuota(this.enrollTimestamps, this.config.enrollRateLimitWindowMs, this.config.maxEnrollsPerWindow)) {
           sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Too many enrollment attempts; retry later' })
@@ -543,6 +1216,166 @@ export class ResidentAdminTlsServer {
         return
       }
 
+      // Action-proof-authenticated project publication decide & reconcile endpoints:
+      // NEVER accept host-admin `dsh-admsess.*` sessions and NEVER accept plain `Bearer dsh-dev.*`
+      // without a server-verifiable single-use Ed25519/P-256 `actionProof` bound to actor & exact action.
+      if (
+        pathname === '/v1/org/project-publications/decide'
+        || pathname === '/v1/org/project-publications/reconcile'
+      ) {
+        if (!this.projectPublication) {
+          sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+          return
+        }
+        if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Organization rate limit exceeded' })
+          return
+        }
+        const rawAuth = req.headers.authorization?.trim() ?? ''
+        let optionalBearerDevice: AuthenticatedOrgDevice | undefined
+        if (rawAuth.length > 0) {
+          if (rawAuth.startsWith('Bearer dsh-admsess.')) {
+            sendJson(res, 403, {
+              code: 'NON_DEVICE_TOKEN_REJECTED',
+              message: 'Host administrator sessions are not accepted on project publication confirmation endpoints',
+            })
+            return
+          }
+          optionalBearerDevice = this.authenticateDeviceRequest(req)
+        }
+        if (pathname === '/v1/org/project-publications/decide') {
+          const parsed = orgProjectPubDecideBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication decision payload' })
+            return
+          }
+          if (!parsed.data.actionProof) {
+            sendJson(res, 403, {
+              code: 'PROOF_REQUIRED',
+              message: 'Server-verifiable action-bound device proof is required to decide a project publication',
+            })
+            return
+          }
+          if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+            sendJson(res, 403, {
+              code: 'PROOF_INVALID',
+              message: 'Authenticated device credential does not match actionProof.deviceId',
+            })
+            return
+          }
+          const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+          const result = await this.projectPublication.decideByEnrolledManager(device, parsed.data)
+          sendJson(res, 200, result)
+          return
+        }
+        const parsed = orgProjectPubReconcileBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication reconcile payload' })
+          return
+        }
+        if (!parsed.data.actionProof) {
+          sendJson(res, 403, {
+            code: 'PROOF_REQUIRED',
+            message: 'Server-verifiable action-bound device proof is required to reconcile a project publication',
+          })
+          return
+        }
+        if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+          sendJson(res, 403, {
+            code: 'PROOF_INVALID',
+            message: 'Authenticated device credential does not match actionProof.deviceId',
+          })
+          return
+        }
+        const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+        const result = await this.projectPublication.reconcileUncertainPublication(device, parsed.data)
+        sendJson(res, 200, result)
+        return
+      }
+
+      // Action-proof-authenticated Phase D connector write decide & reconcile endpoints:
+      // NEVER accept host-admin `dsh-admsess.*` sessions and NEVER accept plain `Bearer dsh-dev.*`
+      // without a server-verifiable single-use Ed25519 `actionProof` bound to exact write target/value.
+      if (
+        pathname === '/v1/org/connectors/writes/decide'
+        || pathname === '/v1/org/connectors/writes/reconcile'
+      ) {
+        if (!this.phaseD?.decideWrite || !this.phaseD.reconcileWrite) {
+          sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+          return
+        }
+        if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Organization rate limit exceeded' })
+          return
+        }
+        const rawAuth = req.headers.authorization?.trim() ?? ''
+        let optionalBearerDevice: AuthenticatedOrgDevice | undefined
+        if (rawAuth.length > 0) {
+          if (rawAuth.startsWith('Bearer dsh-admsess.')) {
+            sendJson(res, 403, {
+              code: 'NON_DEVICE_TOKEN_REJECTED',
+              message: 'Host administrator sessions are not accepted on connector write confirmation endpoints',
+            })
+            return
+          }
+          optionalBearerDevice = this.authenticateDeviceRequest(req)
+        }
+        if (pathname === '/v1/org/connectors/writes/decide') {
+          const parsed = phaseDWriteDecideBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write decision payload' })
+            return
+          }
+          if (!parsed.data.actionProof) {
+            sendJson(res, 403, {
+              code: 'PROOF_REQUIRED',
+              message: 'Server-verifiable action-bound device proof is required to decide a connector write',
+            })
+            return
+          }
+          if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+            sendJson(res, 403, {
+              code: 'PROOF_INVALID',
+              message: 'Authenticated device credential does not match actionProof.deviceId',
+            })
+            return
+          }
+          const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+          const write = await this.phaseD.decideWrite(device, {
+            ...parsed.data,
+            actionProof: parsed.data.actionProof,
+          })
+          sendJson(res, 200, { write })
+          return
+        }
+        const parsed = phaseDWriteReconcileBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write reconcile payload' })
+          return
+        }
+        if (!parsed.data.actionProof) {
+          sendJson(res, 403, {
+            code: 'PROOF_REQUIRED',
+            message: 'Server-verifiable action-bound device proof is required to reconcile a connector write',
+          })
+          return
+        }
+        if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+          sendJson(res, 403, {
+            code: 'PROOF_INVALID',
+            message: 'Authenticated device credential does not match actionProof.deviceId',
+          })
+          return
+        }
+        const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+        const write = await this.phaseD.reconcileWrite(device, {
+          ...parsed.data,
+          actionProof: parsed.data.actionProof,
+        })
+        sendJson(res, 200, { write })
+        return
+      }
+
       // Enrolled organization member-device routes (`Bearer dsh-dev.<deviceId>.<secret>`).
       if (
         pathname === '/v1/org/status'
@@ -560,6 +1393,31 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/requests/list'
         || pathname === '/v1/org/requests/get'
         || pathname === '/v1/org/deployments/check-access'
+        || pathname === '/v1/org/capabilities/status'
+        || pathname === '/v1/org/tasks/list'
+        || pathname === '/v1/org/tasks/get'
+        || pathname === '/v1/org/artifacts/list'
+        || pathname === '/v1/org/artifacts/chunk'
+        || pathname === '/v1/org/project-publications/request'
+        || pathname === '/v1/org/project-publications/list'
+        || pathname === '/v1/org/project-publications/get'
+        || pathname === '/v1/org/project-publications/challenge'
+        || pathname === '/v1/org/project-publications/dispatch'
+        || pathname === '/v1/org/clarifications/list'
+        || pathname === '/v1/org/clarifications/answer'
+        || pathname === '/v1/org/schedules/list'
+        || pathname === '/v1/org/schedules/get'
+        || pathname === '/v1/org/schedules/occurrences/list'
+        || pathname === '/v1/org/phase-c/capabilities'
+        || pathname === '/v1/org/dingtalk/status'
+        || pathname === '/v1/org/phase-d/capabilities'
+        || pathname === '/v1/org/connectors/resources/list'
+        || pathname === '/v1/org/connectors/resources/preview'
+        || pathname === '/v1/org/connectors/writes/prepare'
+        || pathname === '/v1/org/connectors/writes/list'
+        || pathname === '/v1/org/connectors/writes/get'
+        || pathname === '/v1/org/connectors/writes/challenge'
+        || pathname === '/v1/org/connectors/writes/execute'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -698,7 +1556,13 @@ export class ResidentAdminTlsServer {
                 ? { baseActiveRevisionId: parsed.data.baseActiveRevisionId }
                 : {}),
             })
-            sendJson(res, 200, submitted)
+            const includeDetails = parsed.data.includeCapabilityDetails === true
+            const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+            sendJson(res, 200, {
+              ...submitted,
+              request: projectPublicationRequestForWire(submitted.request, includeDetails, includeConnectorDetails),
+              revision: projectRevisionForWire(submitted.revision, includeDetails),
+            })
             return
           }
           case '/v1/org/shared/chat/list':
@@ -736,7 +1600,13 @@ export class ResidentAdminTlsServer {
               sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid request list filter' })
               return
             }
-            sendJson(res, 200, await this.store.listPublicationRequests(device, parsed.data))
+            const listed = await this.store.listPublicationRequests(device, parsed.data)
+            const includeDetails = parsed.data.includeCapabilityDetails === true
+            const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+            sendJson(res, 200, {
+              ...listed,
+              requests: listed.requests.map(reqItem => projectPublicationRequestForWire(reqItem, includeDetails, includeConnectorDetails)),
+            })
             return
           }
           case '/v1/org/requests/get': {
@@ -746,7 +1616,24 @@ export class ResidentAdminTlsServer {
               return
             }
             const requestRecord = await this.store.getPublicationRequest(device, parsed.data.requestId)
-            sendJson(res, 200, { request: requestRecord })
+            sendJson(res, 200, {
+              request: projectPublicationRequestForWire(
+                requestRecord,
+                parsed.data.includeCapabilityDetails === true,
+                parsed.data.includeConnectorDetails === true,
+              ),
+            })
+            return
+          }
+          case '/v1/org/capabilities/status': {
+            const parsed = capabilityStatusBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid capability status request fields' })
+              return
+            }
+            sendJson(res, 200, await this.store.getCapabilityStatus({
+              includeWorkflowDetails: parsed.data.includeWorkflowDetails === true,
+            }))
             return
           }
           case '/v1/org/deployments/check-access': {
@@ -761,6 +1648,340 @@ export class ResidentAdminTlsServer {
               return
             }
             sendJson(res, 200, { access })
+            return
+          }
+          case '/v1/org/tasks/list': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project task progress service is unavailable' })
+              return
+            }
+            const parsed = orgTasksListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid tasks list filter' })
+              return
+            }
+            const tasks = await this.projectPublication.listAuthorizedTasks(device, parsed.data)
+            sendJson(res, 200, { tasks })
+            return
+          }
+          case '/v1/org/tasks/get': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project task progress service is unavailable' })
+              return
+            }
+            const parsed = orgTaskGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'taskId is required' })
+              return
+            }
+            const task = await this.projectPublication.getAuthorizedTask(device, parsed.data.taskId)
+            sendJson(res, 200, { task })
+            return
+          }
+          case '/v1/org/artifacts/list': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Artifact store service is unavailable' })
+              return
+            }
+            const parsed = orgArtifactsListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid artifacts list filter' })
+              return
+            }
+            const artifacts = await this.projectPublication.listAuthorizedArtifacts(device, parsed.data)
+            sendJson(res, 200, { artifacts })
+            return
+          }
+          case '/v1/org/artifacts/chunk': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Artifact download service is unavailable' })
+              return
+            }
+            const parsed = orgArtifactChunkBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid artifact chunk request fields' })
+              return
+            }
+            const chunk = await this.projectPublication.readAuthorizedArtifactChunk(device, parsed.data)
+            sendJson(res, 200, { chunk })
+            return
+          }
+          case '/v1/org/project-publications/request': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubRequestBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication request fields' })
+              return
+            }
+            const { surface, ...reqInput } = parsed.data
+            const result = await this.projectPublication.requestPublication(device, reqInput, surface ?? 'desktop_broker')
+            sendJson(res, 200, result)
+            return
+          }
+          case '/v1/org/project-publications/list': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication list filter' })
+              return
+            }
+            sendJson(res, 200, this.projectPublication.listPublicationsForDevice(device, parsed.data))
+            return
+          }
+          case '/v1/org/project-publications/get': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'publicationId is required' })
+              return
+            }
+            const record = this.projectPublication.getPublicationForDevice(device, parsed.data.publicationId)
+            sendJson(res, 200, { record })
+            return
+          }
+          case '/v1/org/project-publications/challenge': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubChallengeBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication challenge request' })
+              return
+            }
+            const challenge = await this.projectPublication.issueActionChallenge(device, parsed.data)
+            sendJson(res, 200, { challenge })
+            return
+          }
+          case '/v1/org/project-publications/dispatch': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubDispatchBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'publicationId is required' })
+              return
+            }
+            // Verify caller is either requester or designated manager before triggering dispatch.
+            this.projectPublication.getPublicationForDevice(device, parsed.data.publicationId)
+            const record = await this.projectPublication.dispatchPublication(parsed.data.publicationId)
+            sendJson(res, 200, { record })
+            return
+          }
+          case '/v1/org/clarifications/list': {
+            if (!this.phaseC?.listClarifications) {
+              sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Clarification service is unavailable' })
+              return
+            }
+            const parsed = orgClarificationsListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid clarification list filter' })
+              return
+            }
+            const clarifications = this.phaseC.listClarifications(device, parsed.data)
+            sendJson(res, 200, { clarifications })
+            return
+          }
+          case '/v1/org/clarifications/answer': {
+            if (!this.phaseC?.answerClarification) {
+              sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Clarification service is unavailable' })
+              return
+            }
+            const parsed = orgClarificationAnswerBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'clarificationId and answerText are required' })
+              return
+            }
+            const result = await this.phaseC.answerClarification(device, parsed.data)
+            sendJson(res, 200, result)
+            return
+          }
+          case '/v1/org/schedules/list': {
+            if (!this.phaseC?.listSchedules) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+              return
+            }
+            const parsed = orgSchedulesListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid schedule list filter' })
+              return
+            }
+            sendJson(res, 200, { schedules: this.phaseC.listSchedules(device, parsed.data) })
+            return
+          }
+          case '/v1/org/schedules/get': {
+            if (!this.phaseC?.getSchedule) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+              return
+            }
+            const parsed = orgScheduleGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid scheduleRuleId is required' })
+              return
+            }
+            sendJson(res, 200, this.phaseC.getSchedule(device, parsed.data.scheduleRuleId))
+            return
+          }
+          case '/v1/org/schedules/occurrences/list': {
+            if (!this.phaseC?.listScheduleOccurrences) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+              return
+            }
+            const parsed = orgScheduleOccurrencesListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid schedule occurrences filter' })
+              return
+            }
+            sendJson(res, 200, { occurrences: this.phaseC.listScheduleOccurrences(device, parsed.data) })
+            return
+          }
+          case '/v1/org/phase-c/capabilities': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase C capabilities endpoint accepts an empty object' })
+              return
+            }
+            if (!this.phaseC?.getPhaseCReadiness) {
+              sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Phase C readiness is unavailable' })
+              return
+            }
+            sendJson(res, 200, await this.phaseC.getPhaseCReadiness())
+            return
+          }
+          case '/v1/org/dingtalk/status': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'DingTalk status endpoint accepts an empty object' })
+              return
+            }
+            if (!this.phaseC?.getDingTalkStatus) {
+              sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+              return
+            }
+            sendJson(res, 200, await this.phaseC.getDingTalkStatus(device))
+            return
+          }
+          case '/v1/org/phase-d/capabilities': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase D capabilities endpoint accepts an empty object' })
+              return
+            }
+            if (!this.phaseD?.getPhaseDReadiness) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            sendJson(res, 200, await this.phaseD.getPhaseDReadiness({
+              callerMemberId: device.memberId,
+              authorizedProjects: device.authorizedProjects,
+            }))
+            return
+          }
+          case '/v1/org/connectors/resources/list': {
+            if (!this.phaseD?.listResources) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDResourceListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector resource list filter' })
+              return
+            }
+            sendJson(res, 200, { resources: await this.phaseD.listResources(device, parsed.data) })
+            return
+          }
+          case '/v1/org/connectors/resources/preview': {
+            if (!this.phaseD?.previewResource) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDResourcePreviewBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid resourceId is required to preview a connector record' })
+              return
+            }
+            const preview = await this.phaseD.previewResource(device, parsed.data.resourceId)
+            sendJson(res, 200, {
+              resourceId: preview.resourceId,
+              label: preview.label,
+              recordId: preview.recordId,
+              projectedFields: preview.projectedFields,
+              recordDigest: preview.recordDigest,
+              providerRequestId: preview.providerRequestId,
+            })
+            return
+          }
+          case '/v1/org/connectors/writes/prepare': {
+            if (!this.phaseD?.prepareWrite) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWritePrepareBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write preparation payload' })
+              return
+            }
+            sendJson(res, 200, { write: await this.phaseD.prepareWrite(device, parsed.data) })
+            return
+          }
+          case '/v1/org/connectors/writes/list': {
+            if (!this.phaseD?.listWrites) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write list filter' })
+              return
+            }
+            sendJson(res, 200, { writes: await this.phaseD.listWrites(device, parsed.data) })
+            return
+          }
+          case '/v1/org/connectors/writes/get': {
+            if (!this.phaseD?.getWrite) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid writeId is required' })
+              return
+            }
+            sendJson(res, 200, await this.phaseD.getWrite(device, parsed.data.writeId))
+            return
+          }
+          case '/v1/org/connectors/writes/challenge': {
+            if (!this.phaseD?.issueWriteChallenge) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteChallengeBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write challenge payload' })
+              return
+            }
+            sendJson(res, 200, await this.phaseD.issueWriteChallenge(device, parsed.data))
+            return
+          }
+          case '/v1/org/connectors/writes/execute': {
+            if (!this.phaseD?.executeWrite) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteExecuteBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid writeId is required to execute an approved write' })
+              return
+            }
+            const executed = await this.phaseD.executeWrite(device, parsed.data)
+            sendJson(res, 200, { write: executed.record, idempotentReplay: executed.idempotentReplay })
             return
           }
         }
@@ -836,7 +2057,14 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid publication decision fields' })
             return
           }
-          sendJson(res, 200, await this.store.decidePublicationRequest(actor, parsed.data))
+          const decided = await this.store.decidePublicationRequest(actor, parsed.data)
+          const includeDetails = parsed.data.includeCapabilityDetails === true
+          const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+          sendJson(res, 200, {
+            ...decided,
+            request: projectPublicationRequestForWire(decided.request, includeDetails, includeConnectorDetails),
+            ...(decided.revision !== undefined ? { revision: projectRevisionForWire(decided.revision, includeDetails) } : {}),
+          })
           return
         }
         case '/v1/org/requests/activate': {
@@ -845,9 +2073,16 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'requestId is required' })
             return
           }
-          sendJson(res, 200, await this.store.activateApprovedRequest(actor, parsed.data.requestId, {
+          const activated = await this.store.activateApprovedRequest(actor, parsed.data.requestId, {
             enableIngress: parsed.data.enableIngress,
-          }))
+          })
+          const includeDetails = parsed.data.includeCapabilityDetails === true
+          const includeConnectorDetails = parsed.data.includeConnectorDetails === true
+          sendJson(res, 200, {
+            ...activated,
+            request: projectPublicationRequestForWire(activated.request, includeDetails, includeConnectorDetails),
+            ...(activated.revision !== undefined ? { revision: projectRevisionForWire(activated.revision, includeDetails) } : {}),
+          })
           return
         }
         case '/v1/org/notifications/test-dm': {
@@ -921,12 +2156,41 @@ export class ResidentAdminTlsServer {
           return
         }
         case '/v1/admin/deployments/inspect': {
-          if (!emptyBodySchema.safeParse(parsedJson).success) {
-            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Inspect endpoint accepts an empty object' })
+          const parsed = inspectBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid inspect fields' })
             return
           }
           const snapshot = await this.store.inspect(actor)
-          sendJson(res, 200, snapshot)
+          const includeDetails = parsed.data.includeCapabilityDetails === true
+          sendJson(res, 200, {
+            ...snapshot,
+            revisions: snapshot.revisions.map(rev => projectRevisionForWire(rev, includeDetails)),
+          })
+          return
+        }
+        case '/v1/admin/capabilities/status': {
+          const parsed = capabilityStatusBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid capability status request fields' })
+            return
+          }
+          sendJson(res, 200, await this.store.getCapabilityStatus({
+            includeWorkflowDetails: parsed.data.includeWorkflowDetails === true,
+          }))
+          return
+        }
+        case '/v1/admin/deployments/capabilities/disable': {
+          const parsed = capabilityDisableBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, {
+              code: 'INVALID_REQUEST',
+              message: 'Disable capability requires employeeId, capability, audience, expectedAuthorizationSeq, and operationId',
+            })
+            return
+          }
+          const disabled = await this.store.disableEmployeeCapability(actor, parsed.data)
+          sendJson(res, 200, disabled)
           return
         }
         case '/v1/admin/feishu/group-binding/begin': {
@@ -1032,12 +2296,360 @@ export class ResidentAdminTlsServer {
           sendJson(res, 200, revoked)
           return
         }
+        case '/v1/admin/phase-c/capabilities': {
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase C capabilities endpoint accepts an empty object' })
+            return
+          }
+          if (!this.phaseC?.getPhaseCReadiness) {
+            sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Phase C readiness is unavailable' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.getPhaseCReadiness())
+          return
+        }
+        case '/v1/admin/schedules/create': {
+          if (!this.phaseC?.createSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = createCloudScheduleInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid schedule create request' })
+            return
+          }
+          const schedule = await this.phaseC.createSchedule(actor, parsed.data)
+          sendJson(res, 200, { schedule })
+          return
+        }
+        case '/v1/admin/schedules/update': {
+          if (!this.phaseC?.updateSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = updateCloudScheduleInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid schedule update request' })
+            return
+          }
+          const schedule = await this.phaseC.updateSchedule(actor, parsed.data)
+          sendJson(res, 200, { schedule })
+          return
+        }
+        case '/v1/admin/schedules/stop': {
+          if (!this.phaseC?.stopSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = adminScheduleStopBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid scheduleRuleId is required' })
+            return
+          }
+          const schedule = await this.phaseC.stopSchedule(actor, parsed.data)
+          sendJson(res, 200, { schedule })
+          return
+        }
+        case '/v1/admin/schedules/trigger': {
+          if (!this.phaseC?.triggerSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = adminScheduleTriggerBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid scheduleRuleId is required' })
+            return
+          }
+          const occurrence = await this.phaseC.triggerSchedule(actor, parsed.data)
+          sendJson(res, 200, { occurrence })
+          return
+        }
+        case '/v1/admin/schedules/reconcile': {
+          if (!this.phaseC?.reconcileScheduleOccurrence) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = reconcileCloudScheduleOccurrenceInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid reconciliation request' })
+            return
+          }
+          const result = await this.phaseC.reconcileScheduleOccurrence(actor, parsed.data)
+          sendJson(res, 200, result)
+          return
+        }
+        case '/v1/admin/dingtalk/route/configure': {
+          if (!this.phaseC?.configureDingTalkRoute) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = configureCloudDingTalkRouteInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid DingTalk route configuration' })
+            return
+          }
+          const routeConfig = await this.phaseC.configureDingTalkRoute(actor, parsed.data)
+          sendJson(res, 200, { routeConfig })
+          return
+        }
+        case '/v1/admin/dingtalk/participants/begin': {
+          if (!this.phaseC?.beginDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkParticipantBeginBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid DingTalk participant verification request' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.beginDingTalkParticipant(actor, parsed.data))
+          return
+        }
+        case '/v1/admin/dingtalk/participants/status': {
+          if (!this.phaseC?.getDingTalkParticipantStatus) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.getDingTalkParticipantStatus(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/participants/cancel': {
+          if (!this.phaseC?.cancelDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.cancelDingTalkParticipant(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/participants/confirm': {
+          if (!this.phaseC?.confirmDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.confirmDingTalkParticipant(actor, parsed.data.challengeId))
+          return
+        }
+        case '/v1/admin/dingtalk/participants/revoke': {
+          if (!this.phaseC?.revokeDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkGrantRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid grantId is required' })
+            return
+          }
+          sendJson(res, 200, { grant: await this.phaseC.revokeDingTalkParticipant(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/begin': {
+          if (!this.phaseC?.beginDingTalkGroupBinding) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkGroupBeginBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid DingTalk group binding request' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.beginDingTalkGroupBinding(actor, parsed.data))
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/status': {
+          if (!this.phaseC?.getDingTalkGroupBindingStatus) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.getDingTalkGroupBindingStatus(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/cancel': {
+          if (!this.phaseC?.cancelDingTalkGroupBinding) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.cancelDingTalkGroupBinding(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/confirm': {
+          if (!this.phaseC?.confirmDingTalkGroupBinding) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.confirmDingTalkGroupBinding(actor, parsed.data.challengeId))
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/revoke': {
+          if (!this.phaseC?.revokeDingTalkGroupRoute) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkGroupRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid routeId is required' })
+            return
+          }
+          sendJson(res, 200, { route: await this.phaseC.revokeDingTalkGroupRoute(actor, parsed.data.routeId) })
+          return
+        }
+        case '/v1/admin/phase-d/capabilities': {
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase D admin capabilities endpoint accepts an empty object' })
+            return
+          }
+          if (!this.phaseD?.getPhaseDReadiness) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const readiness = await this.phaseD.getPhaseDReadiness({
+            callerMemberId: actor.memberId,
+            authorizedProjects: actor.authorizedProjects,
+          })
+          sendJson(res, 200, {
+            ...readiness,
+            audit: this.phaseD.listAudit ? this.phaseD.listAudit(actor) : [],
+          })
+          return
+        }
+        case '/v1/admin/connectors/resources/enroll': {
+          if (!this.phaseD?.enrollResource) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorEnrollBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: `Invalid connector resource enrollment payload: ${parsed.error.issues[0]?.message ?? 'validation failed'}` })
+            return
+          }
+          sendJson(res, 200, { resource: await this.phaseD.enrollResource(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/connectors/resources/revoke': {
+          if (!this.phaseD?.revokeResource) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid resourceId is required to revoke a connector resource' })
+            return
+          }
+          sendJson(res, 200, { resource: await this.phaseD.revokeResource(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/connectors/capabilities/disable': {
+          if (!this.phaseD?.disableConnectorCapability) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorDisableBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector capability disable payload' })
+            return
+          }
+          sendJson(res, 200, await this.phaseD.disableConnectorCapability(actor, parsed.data))
+          return
+        }
+        case '/v1/admin/connectors/credentials/bind': {
+          if (!this.phaseD?.bindCredential) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorBindCredentialBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: `Invalid connector credential binding payload: ${parsed.error.issues[0]?.message ?? 'validation failed'}` })
+            return
+          }
+          sendJson(res, 200, { credential: await this.phaseD.bindCredential(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/connectors/credentials/revoke': {
+          if (!this.phaseD?.revokeCredential) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorRevokeCredentialBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid resourceId is required to revoke a connector credential' })
+            return
+          }
+          sendJson(res, 200, await this.phaseD.revokeCredential(actor, parsed.data))
+          return
+        }
         default:
           sendJson(res, 404, { code: 'NOT_FOUND', message: 'Unknown administration operation' })
       }
     } catch (error) {
       if (error instanceof SharedChatError) {
         sendJson(res, error.status, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof CloudProjectPublicationError) {
+        sendJson(res, error.statusCode, {
+          code: error.code,
+          message: error.message,
+          ...(error.record !== undefined ? { record: error.record } : {}),
+        })
+        return
+      }
+      if (error instanceof CloudScheduleError) {
+        sendJson(res, error.statusCode, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof CloudDingTalkError) {
+        sendJson(res, error.statusCode, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof CloudConnectorError) {
+        sendJson(res, error.statusCode, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof CloudArtifactError) {
+        const status = error.code === 'ARTIFACT_NOT_FOUND' || error.code === 'TASK_NOT_FOUND'
+          ? 404
+          : error.code === 'ARTIFACT_DIGEST_MISMATCH'
+            ? 409
+            : 400
+        sendJson(res, status, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof TaskAdmissionError) {
+        const status = error.code === 'revoked' || error.code === 'wrong-person' || error.code === 'wrong-thread' || error.code === 'grant-mismatch'
+          ? 403
+          : error.code === 'duplicate' || error.code === 'stale'
+            ? 409
+            : 400
+        sendJson(res, status, { code: `TASK_ADMISSION_${error.code.toUpperCase().replaceAll('-', '_')}`, message: error.message })
         return
       }
       if (error instanceof CloudDeploymentError) {
@@ -1050,6 +2662,9 @@ export class ResidentAdminTlsServer {
             : {}),
           ...(error.details?.currentGeneration !== undefined
             ? { currentGeneration: error.details.currentGeneration }
+            : {}),
+          ...(error.details?.currentAuthorizationSeq !== undefined
+            ? { currentAuthorizationSeq: error.details.currentAuthorizationSeq }
             : {}),
         })
         return
@@ -1094,6 +2709,44 @@ export class ResidentAdminTlsServer {
     if (timestamps.length >= limit) return false
     timestamps.push(now)
     return true
+  }
+}
+
+function projectRevisionForWire(
+  revision: DeploymentRevisionRecord,
+  includeCapabilityDetails: boolean,
+): DeploymentRevisionRecord {
+  if (includeCapabilityDetails) return revision
+  const { approvedAtSeq: _approvedAtSeq, revokedAt: _revokedAt, ...legacy } = revision
+  return legacy
+}
+
+function projectPublicationRequestForWire(
+  record: PublicationRequestRecord,
+  includeCapabilityDetails: boolean,
+  includeConnectorDetails = false,
+): PublicationRequestRecord {
+  if (includeCapabilityDetails && includeConnectorDetails) return record
+  const {
+    capabilityDiffs,
+    connectorCapabilityDiffs,
+    ...baseDiff
+  } = record.diffSummary
+  const projectedDiff = {
+    ...baseDiff,
+    ...(includeCapabilityDetails && capabilityDiffs !== undefined ? { capabilityDiffs } : {}),
+    ...(includeConnectorDetails && connectorCapabilityDiffs !== undefined ? { connectorCapabilityDiffs } : {}),
+  }
+  const decision = includeCapabilityDetails || record.decision === null
+    ? record.decision
+    : (() => {
+      const { approvedAtSeq: _approvedAtSeq, ...legacyDecision } = record.decision
+      return legacyDecision
+    })()
+  return {
+    ...record,
+    diffSummary: projectedDiff,
+    decision,
   }
 }
 

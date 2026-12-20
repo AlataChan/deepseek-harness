@@ -86,6 +86,7 @@ async function main() {
     join(REPO_ROOT, 'packages/experimental/im-feishu/lib/index.js'),
     join(REPO_ROOT, 'packages/experimental/im-feishu/lib/runtime-plugin.js'),
     join(REPO_ROOT, 'packages/experimental/im-feishu/lib/ingress-plugin.js'),
+    join(REPO_ROOT, 'packages/experimental/im-feishu/lib/attachment-parser-worker.js'),
     join(REPO_ROOT, 'apps/cli/lib/bin.js'),
   ]
   const missingBuilt = requiredBuilt.filter(file => !existsSync(file))
@@ -114,6 +115,8 @@ async function main() {
     ], 300_000)
 
     await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js'))
+    await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js'))
+    await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/attachment-parser-worker.js'))
 
     // 2. Compile matching Linux native binaries inside the pinned Linux image.
     const priorBundle = optionalStringFlag(flags, 'reuse-signed-platform')
@@ -193,6 +196,11 @@ async function main() {
       join(releaseDir, 'examples/profiles/tenant-a-resident'),
       { recursive: true },
     )
+    await fs.cp(
+      join(imExamples, 'profiles/octopus-cloud-cli'),
+      join(releaseDir, 'examples/profiles/octopus-cloud-cli'),
+      { recursive: true },
+    )
 
     // 5. Copy Linux host scripts into release/scripts.
     const scriptNames = [
@@ -202,6 +210,7 @@ async function main() {
       'octopus-first-admin.mjs',
       'octopus-ssh-deploy.mjs',
       'octopus-linux-install.mjs',
+      'octopus-store-recovery.mjs',
       'octopus-ssh-deploy-bootstrap.sh',
       'octopus-server-init.sh',
     ]

@@ -1,6 +1,7 @@
 /** Tenant process lifetime: durable sessions, receipt reconciliation and one explicit IPC transport. */
-import { mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { mkdir, realpath, writeFile } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
@@ -8,7 +9,7 @@ import { DomainFacility, type Domain } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import type {} from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-experimental-agent-flow/plugin'
 import {
@@ -26,7 +27,77 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { identifierFamilies, personKey, TaskAdmissionError } from './person-identity.ts'
 import { ClarificationStore, clarificationDomainSpec } from './clarification-store.ts'
 import { linesFromEvents, recallExcerpt } from './private-recall.ts'
-import { decideTaskTool, PRIVATE_PILOT_TOOLS, TEAM_LEAD_PILOT_TOOLS, TEAM_SEAT_PILOT_TOOLS } from './task-tool-gate.ts'
+import {
+  decideTaskTool,
+  requestedPaths,
+  FEISHU_BASE_GET_RECORD_TOOL,
+  FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+  OPTIONAL_CONNECTOR_TOOLS,
+  OPTIONAL_WEB_TOOLS,
+  PRIVATE_PILOT_TOOLS,
+  PROJECT_MATERIAL_TOOLS,
+  TEAM_LEAD_PILOT_TOOLS,
+  TEAM_SEAT_PILOT_TOOLS,
+} from './task-tool-gate.ts'
+import {
+  PROJECT_MATERIAL_SEARCH_TOOL,
+  SAVE_TASK_DELIVERABLE_TOOL,
+  hashPinnedSnapshotFile,
+  projectMaterialSearchArgsSchema,
+  searchPinnedProjectMaterial,
+} from './project-material.ts'
+import { confineTaskPath } from './project-publication.ts'
+import {
+  TenantAttachmentStagingArea,
+  inboundAttachmentLimitsSchema,
+} from './inbound-attachments.ts'
+import { UserQuestionError } from '@deepseek-ai/dsh-user-questions'
+import {
+  CloudArtifactStore,
+  artifactKindSchema,
+  cloudArtifactsDomainSpec,
+} from './cloud-artifact-store.ts'
+import {
+  CloudConversationStore,
+  cloudConversationsDomainSpec,
+} from './cloud-conversation-store.ts'
+import {
+  CloudClarificationStore,
+  cloudClarificationsDomainSpec,
+} from './cloud-clarification-store.ts'
+import {
+  CLOUD_SCHEDULE_DISPATCHER_ID,
+  CloudScheduleError,
+  CloudScheduleService,
+  cloudSchedulesDomainSpec,
+  type CloudScheduleRuntimeHooks,
+} from './cloud-schedule-service.ts'
+import {
+  CloudDingTalkError,
+  CloudDingTalkStore,
+  cloudDingTalkDomainSpec,
+} from './cloud-dingtalk-store.ts'
+import {
+  CloudProjectPublicationService,
+  cloudProjectPublicationsDomainSpec,
+  type ProjectPublicationOutboundSender,
+} from './cloud-project-publication.ts'
+import {
+  CloudConnectorError,
+  CloudConnectorService,
+  cloudConnectorsDomainSpec,
+} from './cloud-connector-service.ts'
+import { FeishuBaseCredentialStore } from './feishu-base-credentials.ts'
+import {
+  FeishuBaseProvider,
+  MAX_FEISHU_BASE_TEXT_VALUE_CHARS,
+} from './feishu-base-provider.ts'
+import type { HttpFetchFn } from './feishu-outbound.ts'
+import {
+  installResidentWebAdapter,
+  inspectResidentWebReadiness,
+} from './resident-web-adapter.ts'
+import { verifyWebDispatchAgainstPermit } from './web-command-permit.ts'
 import { bindFactQuestions } from './fact-question.ts'
 import { TaskAuthority, taskDomainSpec } from './task-authority.ts'
 import { readAudienceFile } from './group-audience.ts'
@@ -35,14 +106,24 @@ import { TeamExecution, teamDomainSpec, type TeamRoomProjection, type TeamRoster
 import { openParticipantRoom } from './participant-room-gateway.ts'
 import { ParticipantRoomTlsServer, participantRoomTlsConfigSchema } from './participant-room-tls.ts'
 import {
+  availableOptionalWebToolsFromReadiness,
   cloudModelRouteSchema,
   cloudSkillRequirementSchema,
   createLinuxCapabilityInventory,
+  resolveEffectiveSeatCapabilities,
+  SUPPORTED_CLOUD_WORKFLOWS,
+  type CloudPhaseCReadinessSnapshot,
+  type OptionalWebCapability,
 } from './cloud-release.ts'
 import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
 } from './cloud-deployment-store.ts'
+import { parseIngressDeliveryKey } from './delivery-identity.ts'
+import {
+  ensureCloudDeploymentStoreUpgraded,
+  ensureStoreRecoveryLineageInitialized,
+} from './store-recovery.ts'
 import { SharedEmployeeChat, sharedChatDomain, sharedChatLimitsSchema } from './shared-employee-chat.ts'
 import { AdminControlIpcServer } from './admin-register.ts'
 import {
@@ -56,7 +137,7 @@ import {
   ResidentAdminTlsServer,
   residentAdminTlsConfigSchema,
 } from './admin-tls.ts'
-import { IngressRouteIpcClient } from './ingress-route-state.ts'
+import { IngressRouteIpcClient, IngressRouteIpcError } from './ingress-route-state.ts'
 import { TenantReceiptStorage, tenantReceiptDomainSpec } from './storage.ts'
 import {
   TenantRuntimeService,
@@ -132,6 +213,17 @@ declare module '@deepseek-ai/cordis' {
     imRuntime: TenantRuntimeService
     imRuntimeHandler?: TenantRuntimeIpcHandler
     imCloudDeployment?: CloudDeploymentStore
+    imCloudArtifacts?: CloudArtifactStore
+    imCloudProjectPublication?: CloudProjectPublicationService
+    imCloudConversations?: CloudConversationStore
+    imCloudClarifications?: CloudClarificationStore
+    imCloudSchedules?: CloudScheduleService
+    imCloudDingTalk?: CloudDingTalkStore
+    imCloudConnectors?: CloudConnectorService
+    imConnectorFeishuBaseProvider?: FeishuBaseProvider
+    imConnectorFeishuBaseFetch?: HttpFetchFn
+    imCloudScheduleSender?: CloudScheduleRuntimeHooks['sendOutboundMessage']
+    imProjectPublicationSender?: ProjectPublicationOutboundSender
     imAdminTlsAddress?: { readonly host: string; readonly port: number }
   }
 }
@@ -258,6 +350,14 @@ export const runtimePluginConfigSchema = z.object({
     notificationRetryDelaysMs: z.array(z.number().int().min(0).max(3_600_000)).max(16).default([...DEFAULT_NOTIFICATION_RETRY_DELAYS_MS]),
     /** Polling interval in milliseconds for resuming pending/retrying publication notifications. */
     notificationPollIntervalMs: z.number().int().min(100).max(60_000).default(2_000),
+    /** Optional path to a non-secret JSON file recording the last authenticated web search probe. */
+    webSearchProbeStatusPath: z.string().min(1).optional(),
+    /** Optional explicit allowlist of model routes qualified to receive verified image attachments. */
+    qualifiedImageModelRoutes: z.array(cloudModelRouteSchema).optional(),
+    /** Optional validated byte, count, and timeout limits for Phase B inbound attachment parsing. */
+    attachmentLimits: inboundAttachmentLimitsSchema.optional(),
+    /** Optional approval lifetime in milliseconds for distinct Phase B project-owner publications. */
+    projectPublicationTtlMs: z.number().int().positive().max(86_400_000).optional(),
   }).strict().superRefine((admin, ctx) => {
     const policyFields = [
       admin.ingressRouteSocketRoot,
@@ -381,6 +481,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   let notificationWorkerPromise: Promise<void> | undefined
   let runtime: TenantRuntimeService | undefined
   let scheduledController: ScheduledDispatchController | undefined
+  let cloudScheduleService: CloudScheduleService | undefined
   let provider: TenantAgentSessionProvider | undefined
   let approvals: TenantApprovalBroker | undefined
   let questions: TenantQuestionBroker | undefined
@@ -392,6 +493,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     closing = releaseAfterQuiescence(async () => {
       const drains: Promise<unknown>[] = []
       scheduledController?.detachOutboundSink()
+      if (cloudScheduleService) drains.push(cloudScheduleService.close())
       if (approvals) drains.push(approvals.close())
       if (questions) drains.push(questions.close())
       if (roomTlsServer) drains.push(roomTlsServer.close())
@@ -462,7 +564,15 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   ctx.effect(() => cleanup, 'IM tenant ownership')
 
   try {
-    sqlite = new SqliteStorageBackend({ path: join(config.stateDirectory, 'tenant-runtime.sqlite'), journalMode: 'wal' })
+    const sqlitePath = join(config.stateDirectory, 'tenant-runtime.sqlite')
+    if (config.adminTls !== undefined) {
+      await ensureCloudDeploymentStoreUpgraded({
+        sqlitePath,
+        backupParentDir: join(config.stateDirectory, 'backups'),
+        expectedTenantId: config.tenantId,
+      })
+    }
+    sqlite = new SqliteStorageBackend({ path: sqlitePath, journalMode: 'wal' })
     const backendKey = `sqlite:im-tenant:${config.tenantId}`
     unregisterBackend = ctx.storage.backend.register(backendKey, sqlite)
     const facility = new DomainFacility(ctx, { backend: backendKey, routes: {} })
@@ -653,6 +763,23 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     }
     if (teamExecution !== undefined || config.adminTls !== undefined) {
       const boundTeams = teamExecution
+      ctx.effect(() => ctx.on('agent-teams/scoped-tools-policy', (agent) => {
+        const pinned = runtime?.resolvePinnedSession(agent.session.id, agent.session.header.parentSession)
+        if (pinned !== undefined) {
+          if (pinned.role === 'team-lead' || pinned.role === 'team-seat') {
+            return { enabled: true, allowedTools: pinned.allowedTools }
+          }
+          return { enabled: false }
+        }
+        const resolved = boundTeams?.resolveSessionRole(agent.session.id, agent.session.header.parentSession)
+        if (resolved !== undefined) {
+          return {
+            enabled: true,
+            allowedTools: new Set<string>(resolved.role === 'team-seat' ? TEAM_SEAT_PILOT_TOOLS : TEAM_LEAD_PILOT_TOOLS),
+          }
+        }
+        return { enabled: false }
+      }), 'IM scoped team tool policy gate')
       ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
         const tools = agent.ctx.get('tools')
         if (!tools) return
@@ -672,6 +799,10 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       }), 'IM team and published revision tool ceiling')
     }
     let flowStore: AgentFlowStore | undefined
+    let liveDeploymentStore: CloudDeploymentStore | undefined
+    let liveArtifactStore: CloudArtifactStore | undefined
+    let liveDingTalkStore: CloudDingTalkStore | undefined
+    let liveConnectorService: CloudConnectorService | undefined
     if (tasks !== undefined || config.adminTls !== undefined) {
       const authority = tasks
       const boundTeams = teamExecution
@@ -688,8 +819,263 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               return { kind: 'deny', reason: 'Project grant was revoked' }
             }
           }
+          if (liveDeploymentStore !== undefined) {
+            if (pinned.identity.provider === 'dingtalk' && liveDingTalkStore?.getRouteConfig() !== null && liveDingTalkStore !== undefined) {
+              const dtAccess = runtime?.verifyLivePinnedTaskAccess(pinned)
+              if (dtAccess && !dtAccess.allowed) {
+                return { kind: 'deny', reason: dtAccess.reason }
+              }
+            } else {
+              const hasStaticGrant = authority !== undefined
+                && pinned.projectCode === authority.route.projectCode
+                && pinned.person !== undefined
+                && authority.roleInProject(pinned.person) !== 'absent'
+              const liveAuth = liveDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+                revisionId: pinned.revisionId,
+                projectCode: pinned.projectCode,
+                audienceScope: pinned.audienceScope,
+                audience: pinned.audience,
+                publishedAllowlist: [...pinned.readers, ...pinned.approvers],
+                boundGroupChatId: pinned.boundGroupChatId,
+                boundRouteId: pinned.boundRouteId,
+                identity: pinned.identity,
+                hasStaticTaskAuthorityGrant: hasStaticGrant,
+              })
+              if (!liveAuth.allowed) {
+                return { kind: 'deny', reason: liveAuth.reason }
+              }
+            }
+          }
           if (!pinned.allowedTools.has(exec.name)) {
             return { kind: 'deny', reason: `Tool '${exec.name}' is not allowed by pinned revision '${pinned.revisionId}'` }
+          }
+          const activePublishedFlow = sessionId === undefined
+            ? undefined
+            : (flowStore?.findBySessionId(sessionId)
+              ?? (parentId === undefined ? undefined : flowStore?.findBySessionId(parentId)))
+          if (activePublishedFlow && exec.agent) {
+            const effectiveCwd = ctx.get('workingDirectory')?.get(exec.agent.session) ?? exec.agent.session.header.cwd
+            if (!effectiveCwd) return { kind: 'deny', reason: 'Effective tool working directory is unavailable for Flow session' }
+            if (exec.name !== 'read' && exec.name !== 'write' && exec.name !== 'edit') {
+              return { kind: 'deny', reason: `Flow run '${activePublishedFlow.runId}' denies tool '${exec.name}'` }
+            }
+            const rawArgs = typeof exec.arguments === 'object' && exec.arguments !== null
+              ? exec.arguments as Record<string, unknown>
+              : {}
+            const requested: string[] = []
+            for (const key of ['file_path', 'path', 'target_file'] as const) {
+              if (typeof rawArgs[key] === 'string') requested.push(rawArgs[key])
+            }
+            for (const key of ['paths', 'files'] as const) {
+              const list = rawArgs[key]
+              if (Array.isArray(list)) for (const item of list) if (typeof item === 'string') requested.push(item)
+            }
+            if (requested.length === 0) return { kind: 'deny', reason: 'Flow file tool requires an explicit path' }
+            const mode = exec.name === 'read' ? 'read' : 'write'
+            try {
+              for (const target of requested) {
+                await confineFlowPath(
+                  {
+                    snapshotPath: activePublishedFlow.snapshotPath,
+                    runOutDir: activePublishedFlow.runOutDir,
+                    cwd: effectiveCwd,
+                    protectReservedArtifacts: true,
+                  },
+                  target,
+                  mode,
+                )
+              }
+            } catch (error) {
+              if (error instanceof FlowPathDeniedError) return { kind: 'deny', reason: error.message }
+              throw error
+            }
+            return next()
+          }
+          if (exec.name === 'web_search' || exec.name === 'web_fetch') {
+            const capability: OptionalWebCapability = exec.name
+            if (pinned.role !== 'private') {
+              return { kind: 'deny', reason: `Tool '${exec.name}' is not permitted on standing team revisions` }
+            }
+            if (liveDeploymentStore !== undefined) {
+              const rev = liveDeploymentStore.getRevision(pinned.revisionId)
+              const leadSeat = rev?.manifest?.seats.find(s => s.role === 'lead') ?? rev?.manifest?.seats[0]
+              const webReadiness = await liveDeploymentStore.resolveWebReadiness()
+              if (!rev?.manifest || !leadSeat) {
+                return { kind: 'deny', reason: `Pinned revision '${pinned.revisionId}' is no longer available` }
+              }
+              const liveEffective = resolveEffectiveSeatCapabilities({
+                manifestVersion: rev.manifest.manifestVersion,
+                sourceKind: rev.manifest.sourceKind,
+                seat: leadSeat,
+                role: 'private',
+                audience: pinned.audience,
+                ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+                disabledCapabilities: liveDeploymentStore.listDisabledCapabilities(pinned.employeeId),
+                revisionApprovedAtSeq: rev.approvedAtSeq ?? null,
+                ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+              })
+              if (!liveEffective.effectiveWebCapabilities.includes(capability)) {
+                const masked = liveEffective.maskedWebCapabilities.includes(capability)
+                await liveDeploymentStore.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: masked
+                    ? 'CAPABILITY_DISABLED'
+                    : 'CAPABILITY_NOT_GRANTED',
+                  destination: pinned.destination,
+                })
+                if (masked) {
+                  const contributedCheck = await liveDeploymentStore.recheckContributedWebCapabilitiesForDelivery({
+                    deliveryKey: pinned.deliveryKey,
+                    revisionId: pinned.revisionId,
+                    employeeId: pinned.employeeId,
+                    audience: pinned.audience,
+                  })
+                  if (!contributedCheck.allowed && pinned.webPermit !== undefined) {
+                    pinned.webPermit.revokedDuringExecution = true
+                  }
+                }
+                return {
+                  kind: 'deny',
+                  reason: `Tool '${exec.name}' is no longer authorized for employee '${pinned.employeeId}' (${pinned.audience})`,
+                }
+              }
+            }
+            const rawArgs = typeof exec.arguments === 'object' && exec.arguments !== null
+              ? exec.arguments as Record<string, unknown>
+              : {}
+            if (capability === 'web_search') {
+              const queries = rawArgs.queries
+              if (!Array.isArray(queries) || queries.length !== 1 || typeof queries[0] !== 'string') {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: 'MULTI_QUERY_FORBIDDEN',
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: 'web_search requires exactly one literal query matching the explicit user command' }
+              }
+              const permitCheck = verifyWebDispatchAgainstPermit(
+                pinned.webPermit,
+                'web_search',
+                queries[0],
+                false,
+              )
+              if (!permitCheck.allowed) {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: permitCheck.code,
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: permitCheck.reason }
+              }
+            } else {
+              const rawUrl = rawArgs.url
+              if (typeof rawUrl !== 'string') {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: 'INVALID_URL_ARGUMENT',
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: 'web_fetch requires one literal URL matching the explicit user command or authorized search results' }
+              }
+              const permitCheck = verifyWebDispatchAgainstPermit(
+                pinned.webPermit,
+                'web_fetch',
+                rawUrl,
+                pinned.allowedTools.has('web_fetch'),
+              )
+              if (!permitCheck.allowed) {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: permitCheck.code,
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: permitCheck.reason }
+              }
+            }
+          }
+          if (exec.name === FEISHU_BASE_GET_RECORD_TOOL || exec.name === FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) {
+            if (pinned.role !== 'private') {
+              return { kind: 'deny', reason: `Tool '${exec.name}' is not permitted on standing team revisions` }
+            }
+            if (liveConnectorService === undefined || liveDeploymentStore === undefined) {
+              return { kind: 'deny', reason: 'Phase D connector service is not configured on this runtime' }
+            }
+            const rev = liveDeploymentStore.getRevision(pinned.revisionId)
+            const leadSeat = rev?.manifest?.seats.find(s => s.role === 'lead') ?? rev?.manifest?.seats[0]
+            if (!rev?.manifest || !leadSeat) {
+              return { kind: 'deny', reason: `Pinned revision '${pinned.revisionId}' is no longer available` }
+            }
+            const argSchema = exec.name === FEISHU_BASE_GET_RECORD_TOOL
+              ? feishuBaseGetRecordToolArgsSchema
+              : feishuBasePrepareUpdateToolArgsSchema
+            const parsedArgs = argSchema.safeParse(exec.arguments)
+            if (!parsedArgs.success) {
+              return {
+                kind: 'deny',
+                reason: `Invalid arguments for '${exec.name}': ${parsedArgs.error.issues[0]?.message ?? 'strict schema rejected unexpected or missing fields'}`,
+              }
+            }
+            const connectorReadiness = await liveDeploymentStore.resolveConnectorReadiness()
+            const liveEffective = resolveEffectiveSeatCapabilities({
+              manifestVersion: rev.manifest.manifestVersion,
+              sourceKind: rev.manifest.sourceKind,
+              seat: leadSeat,
+              role: 'private',
+              audience: pinned.audience,
+              ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+              disabledConnectorCapabilities: liveConnectorService.listDisabledConnectorCapabilities(pinned.employeeId),
+              revisionApprovedAtConnectorSeq: liveConnectorService.getRevisionApprovedAtConnectorSeq(pinned.revisionId),
+            })
+            const matchingGrant = liveEffective.effectiveConnectorGrants.find(g => g.resourceId === parsedArgs.data.resourceId)
+            const opAllowed = exec.name === FEISHU_BASE_GET_RECORD_TOOL
+              ? matchingGrant?.readRecord === true
+              : matchingGrant?.updateField === true
+            if (!opAllowed) {
+              return {
+                kind: 'deny',
+                reason: `Tool '${exec.name}' is not currently authorized for resource '${parsedArgs.data.resourceId}' (${pinned.audience})`,
+              }
+            }
           }
           const decision = await decideTaskTool(
             {
@@ -701,8 +1087,57 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             exec.name,
             exec.arguments,
             pinned.role,
+            pinned.allowedTools,
           )
           if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+          // Record snapshot-relative source citations for every path argument when a pinned task reads approved snapshot files.
+          const artifactStore = runtime?.getCloudArtifactStore()
+          if (exec.name === 'read' && artifactStore !== undefined) {
+            const readCandidates = requestedPaths(exec.arguments)
+            if (readCandidates.length > 0) {
+              const currentPinned = pinned
+              const citedPaths: string[] = []
+              const citedDigests: Record<string, string> = {}
+              try {
+                const canonicalSnap = await realpath(currentPinned.snapshotPath)
+                for (const candidatePath of readCandidates) {
+                  try {
+                    const resolved = await confineTaskPath(
+                      {
+                        snapshotPath: currentPinned.snapshotPath,
+                        draftPath: currentPinned.draftPath,
+                        cwd: currentPinned.draftPath,
+                        readableSnapshotFiles: currentPinned.readableSnapshotFiles,
+                      },
+                      candidatePath,
+                      'read',
+                    )
+                    const rel = relative(canonicalSnap, resolved)
+                    if (rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)) {
+                      const cited = await hashPinnedSnapshotFile(
+                        {
+                          snapshotPath: currentPinned.snapshotPath,
+                          draftPath: currentPinned.draftPath,
+                          cwd: currentPinned.snapshotPath,
+                          readableSnapshotFiles: currentPinned.readableSnapshotFiles,
+                        },
+                        rel,
+                      )
+                      citedPaths.push(cited.relativePath)
+                      citedDigests[cited.relativePath] = cited.fileSha256
+                    }
+                  } catch {
+                    // Path confinement already passed above; ignore non-snapshot draft reads.
+                  }
+                }
+                if (citedPaths.length > 0) {
+                  await artifactStore.recordTaskSourceCitations(currentPinned.taskId, citedPaths, citedDigests)
+                }
+              } catch {
+                // Ignore snapshot resolution error after path confinement already succeeded.
+              }
+            }
+          }
           return next()
         }
         if (authority === undefined) return next()
@@ -883,26 +1318,97 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     })
     const teamHooks: TeamSessionHooks | undefined = teamExecution ? createTeamHooks() : undefined
     let checklistFlowHooks: ChecklistFlowRuntimeHooks | undefined
-    if (config.checklistFlow?.enabled && tasks && config.project) {
+    if ((config.checklistFlow?.enabled && tasks && config.project) || config.adminTls !== undefined) {
       const crashObserver = ctx.get('agentFlowCrashObserver')
       flowStore = new AgentFlowStore(await facility.open(agentFlowDomainSpec), undefined, crashObserver)
       const boundFlowStore = flowStore
-      const flowConfig = {
-        executor: config.checklistFlow.executor,
-        maxSnapshotFiles: config.checklistFlow.maxSnapshotFiles,
-        maxSnapshotFileBytes: config.checklistFlow.maxSnapshotFileBytes,
-        maxExcerptChars: config.checklistFlow.maxExcerptChars,
-      }
+      const flowConfig = config.checklistFlow?.enabled
+        ? {
+          executor: config.checklistFlow.executor,
+          maxSnapshotFiles: config.checklistFlow.maxSnapshotFiles,
+          maxSnapshotFileBytes: config.checklistFlow.maxSnapshotFileBytes,
+          maxExcerptChars: config.checklistFlow.maxExcerptChars,
+        }
+        : {
+          executor: 'agent' as const,
+          maxSnapshotFiles: 64,
+          maxSnapshotFileBytes: 256 * 1024,
+          maxExcerptChars: 2048,
+        }
       const boundTasks = tasks
       const flowAuthority: FlowAuthorityHooks = {
         checkGrant: (run) => {
-          const task = boundTasks.findTask(run.taskId)
-          if (!task) return { allowed: false, reason: `Pinned task '${run.taskId}' is no longer present` }
-          if (!boundTasks.accessAllowed(task)) return { allowed: false, reason: 'Project grant was revoked for this checklist run' }
-          if (task.projectCode !== run.projectCode || task.snapshotVersion !== run.snapshotVersion) {
-            return { allowed: false, reason: 'Task project or snapshot version no longer matches pinned Flow run' }
+          const staticTask = boundTasks?.findTask(run.taskId)
+          if (staticTask && boundTasks) {
+            if (!boundTasks.accessAllowed(staticTask)) {
+              return { allowed: false, reason: 'Project grant was revoked for this checklist run' }
+            }
+            if (staticTask.projectCode !== run.projectCode || staticTask.snapshotVersion !== run.snapshotVersion) {
+              return { allowed: false, reason: 'Task project or snapshot version no longer matches pinned Flow run' }
+            }
+            return { allowed: true }
           }
-          return { allowed: true }
+          if (liveDeploymentStore !== undefined) {
+            const pin = liveDeploymentStore.getPinnedDelivery(run.deliveryKey)
+            if (!pin) {
+              const scheduledTask = liveArtifactStore?.getTask(run.taskId)
+              if (scheduledTask) {
+                const rev = liveDeploymentStore.getRevision(scheduledTask.revisionId)
+                if (!rev || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
+                  return { allowed: false, reason: 'Published workflow revision has been revoked' }
+                }
+                if (rev.projectCode !== run.projectCode) {
+                  return { allowed: false, reason: 'Published workflow project no longer matches pinned Flow run' }
+                }
+                return { allowed: true }
+              }
+              return { allowed: false, reason: `Pinned delivery '${run.deliveryKey}' is no longer present` }
+            }
+            const pinnedSpec = liveDeploymentStore.resolvePinnedExecution(pin)
+            if (!pinnedSpec) {
+              return { allowed: false, reason: 'Published workflow revision is revoked or unavailable' }
+            }
+            if (pinnedSpec.projectCode !== run.projectCode) {
+              return { allowed: false, reason: 'Published workflow project no longer matches pinned Flow run' }
+            }
+            const identity = parseIngressDeliveryKey(run.deliveryKey)
+            if (identity.provider === 'dingtalk' && liveDingTalkStore?.getRouteConfig() !== null && liveDingTalkStore !== undefined) {
+              const dtAuth = liveDingTalkStore.evaluateLiveAccess({
+                projectCode: pinnedSpec.projectCode,
+                clientId: identity.appId,
+                corpId: identity.tenantId,
+                conversationId: identity.chatId,
+                senderId: identity.senderId,
+                chatType: identity.chatType === 'group' ? 'group' : 'p2p',
+                isOrgMemberActive: (memberId, projectCode) => liveDeploymentStore?.listActiveOrgMembers().some(
+                  m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+                ) ?? false,
+              })
+              if (!dtAuth.allowed) return { allowed: false, reason: dtAuth.reason }
+              return { allowed: true }
+            }
+            const boundGroupId = pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+            const audience: 'private' | 'group' = boundGroupId !== null && identity.chatId === boundGroupId ? 'group' : 'private'
+            const hasStaticGrant = boundTasks !== undefined
+              && pinnedSpec.projectCode === boundTasks.route.projectCode
+              && boundTasks.grantKeys().includes(run.personKey)
+            const liveAuth = liveDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+              revisionId: pinnedSpec.revisionId,
+              projectCode: pinnedSpec.projectCode,
+              audienceScope: pinnedSpec.audienceScope,
+              audience,
+              publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
+              boundGroupChatId: boundGroupId,
+              boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+              identity,
+              hasStaticTaskAuthorityGrant: hasStaticGrant,
+            })
+            if (!liveAuth.allowed) {
+              return { allowed: false, reason: liveAuth.reason }
+            }
+            return { allowed: true }
+          }
+          return { allowed: false, reason: `Pinned task '${run.taskId}' is no longer present` }
         },
       }
       const flowRunner = new QingheChecklistFlowRunner(
@@ -922,7 +1428,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       checklistFlowHooks = {
         store: boundFlowStore,
         runner: flowRunner,
-        guidelinesFile: config.project.guidelinesFile,
+        guidelinesFile: config.project?.guidelinesFile ?? 'guidelines.md',
         ...(crashObserver !== undefined ? { crashObserver } : {}),
       }
     }
@@ -950,10 +1456,12 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     if (teamExecution === undefined && config.adminTls !== undefined && isReservedProvisioner(ctx.get('agentTeams'))) {
       service.attachStandaloneTeamHooks(createTeamHooks())
     }
-    // Resume interrupted checklist Flow runs before receipt settlement so open Flow receipts continue from durable artifacts.
-    await service.resumePendingFlows()
-    // A stopped process can leave an admitted receipt after the session log already records the abort.
-    await service.settleDurableReceipts()
+    // For non-adminTls profiles, resume interrupted checklist Flows and settle open receipts immediately.
+    // When adminTls is configured, defer resume/settlement until CloudDeploymentStore and ArtifactStore are attached.
+    if (config.adminTls === undefined) {
+      await service.resumePendingFlows()
+      await service.settleDurableReceipts()
+    }
     if (config.groupToDm?.enabled && config.groupToDm.selfServicePairing && tasks && groupDmRouter) {
       const primaryOperatorId = config.operatorIds[0]
       if (primaryOperatorId === undefined) throw new Error('Self-service pairing requires at least one configured operatorId')
@@ -1035,17 +1543,35 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         )
         : undefined
       let wakeNotificationWorker = (): void => {}
+      let latestWebReadiness = await inspectResidentWebReadiness(ctx, {
+        webSearchProbeStatusPath: adminConfig.webSearchProbeStatusPath,
+      })
       deploymentStore = await CloudDeploymentStore.open({
         domain: await facility.open(cloudDeploymentDomainSpec),
         stateDirectory: config.stateDirectory,
         publishRoot,
-        getInventory: () => createLinuxCapabilityInventory({
-          tenantId: config.tenantId,
-          authorizedProjects,
-          availableModelRoutes: uniqueRoutes,
-          provisionedModelCredentialRefs: adminConfig.provisionedModelCredentialRefs ?? [],
-          ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
-        }),
+        getInventory: () => {
+          const { installedTools, supportedStandingTeams } = resolveRegisteredCloudInventory(ctx, latestWebReadiness)
+          return createLinuxCapabilityInventory({
+            tenantId: config.tenantId,
+            authorizedProjects,
+            availableModelRoutes: uniqueRoutes,
+            provisionedModelCredentialRefs: adminConfig.provisionedModelCredentialRefs ?? [],
+            installedTools,
+            supportedStandingTeams,
+            workflowsQualified: flowStore !== undefined,
+            connectorsQualified: liveConnectorService !== undefined
+              && ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined
+              && ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
+            ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
+          })
+        },
+        getWebReadiness: async () => {
+          latestWebReadiness = await inspectResidentWebReadiness(ctx, {
+            webSearchProbeStatusPath: adminConfig.webSearchProbeStatusPath,
+          })
+          return latestWebReadiness
+        },
         ...(adminConfig.bootstrapSecret !== undefined && adminConfig.bootstrapExpiresAt !== undefined
           ? {
             bootstrap: {
@@ -1091,12 +1617,509 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
           : {}),
       })
+      liveDeploymentStore = deploymentStore
+      await ensureStoreRecoveryLineageInitialized({
+        sqlitePath,
+        tenantId: config.tenantId,
+      })
       service.attachCloudDeploymentStore(deploymentStore)
+      const boundDeploymentStore = deploymentStore
+      const artifactStore = new CloudArtifactStore(
+        await facility.open(cloudArtifactsDomainSpec),
+        publishRoot,
+      )
+      liveArtifactStore = artifactStore
+      const projectPublication = new CloudProjectPublicationService(
+        await facility.open(cloudProjectPublicationsDomainSpec),
+        deploymentStore,
+        artifactStore,
+        undefined,
+        {
+          ...(adminConfig.projectPublicationTtlMs !== undefined ? { approvalTtlMs: adminConfig.projectPublicationTtlMs } : {}),
+          ...(config.team?.audienceMaxAgeMs !== undefined ? { audienceMaxAgeMs: config.team.audienceMaxAgeMs } : {}),
+        },
+      )
+      await projectPublication.recoverInterruptedDispatches()
+      projectPublication.attachManagerDmVerifier({
+        verifyPrivateDm: ({ person, chatId }) => {
+          if (boundDeploymentStore.listBoundGroupRoutes().some(route => route.chatId === chatId)) {
+            return false
+          }
+          const authorityDm = resolvedDmBindingAuthority?.activeDmChatFor(person)
+          if (authorityDm !== undefined && authorityDm === chatId) return true
+          for (const projectCode of authorizedProjects) {
+            const boundDm = boundDeploymentStore.activeParticipantDmChatFor(projectCode, person)
+            if (boundDm !== undefined && boundDm === chatId) return true
+          }
+          return false
+        },
+      })
+      const injectedPubSender = ctx.get('imProjectPublicationSender')
+      if (injectedPubSender !== undefined) {
+        projectPublication.attachOutboundSender(injectedPubSender)
+      } else if (ingressCoordinator !== undefined) {
+        const routeIpc = ingressCoordinator
+        const tenantId = config.tenantId
+        projectPublication.attachOutboundSender({
+          sendApprovedPublication: async (input) => {
+            try {
+              return await routeIpc.dispatchProjectPublication({
+                tenantId,
+                publicationId: input.publicationId,
+                idempotencyKey: input.idempotencyKey,
+                appId: input.appId,
+                feishuTenantId: input.feishuTenantId,
+                destinationChatId: input.destinationChatId,
+                text: input.text,
+              })
+            } catch (error) {
+              if (error instanceof IngressRouteIpcError && error.phase === 'before_send') {
+                return { kind: 'definite_failure', retryable: true, error: error.message }
+              }
+              return {
+                kind: 'uncertain',
+                error: error instanceof Error ? error.message : 'Uncertain ingress project publication IPC failure',
+              }
+            }
+          },
+        })
+        projectPublication.attachAudienceRefresher({
+          refreshGroupObservation: ({ appId, feishuTenantId, chatId }) => routeIpc.fetchGroupAudience({
+            tenantId,
+            appId,
+            feishuTenantId,
+            chatId,
+          }),
+        })
+        projectPublication.attachApprovalCardSender({
+          sendApprovalCard: input => routeIpc.sendProjectPublicationApprovalCard({
+            tenantId,
+            publicationId: input.publicationId,
+            idempotencyKey: input.idempotencyKey,
+            appId: input.appId,
+            feishuTenantId: input.feishuTenantId,
+            approver: input.approver,
+            approverMemberId: input.approverMemberId,
+            card: input.card,
+          }),
+        })
+      }
+      const attachmentStaging = new TenantAttachmentStagingArea(
+        join(config.stateDirectory, 'attachment-staging'),
+        adminConfig.attachmentLimits,
+        { isDeliveryInFlight: dk => service.isDeliveryInFlight(dk) },
+      )
+      await attachmentStaging.cleanupOrphanedFiles()
+      const explicitImageRoutes = new Set(
+        (adminConfig.qualifiedImageModelRoutes ?? []).map(route => `${route.provider}/${route.model}`),
+      )
+      service.attachPhaseBServices({
+        artifactStore,
+        projectPublication,
+        attachmentStaging,
+        attachmentLimits: adminConfig.attachmentLimits,
+        isModelRouteImageQualified: async (route) => {
+          if (explicitImageRoutes.has(`${route.provider}/${route.model}`)) return true
+          const llm = ctx.get('llm')
+          if (!llm) return false
+          try {
+            const models = await llm.listModels(route.provider)
+            return models.some(model => model.id === route.model && model.inputModalities?.includes('image') === true)
+          } catch {
+            return false
+          }
+        },
+      })
+      registerPhaseBResidentTools(ctx, service, boundDeploymentStore, artifactStore)
+      const connectorCredentialStore = new FeishuBaseCredentialStore({
+        ctx,
+        fallbackDir: join(config.stateDirectory, 'connector-credentials'),
+      })
+      const injectedConnectorFetch = ctx.get('imConnectorFeishuBaseFetch')
+      const connectorProvider = ctx.get('imConnectorFeishuBaseProvider')
+        ?? new FeishuBaseProvider({
+          ...(injectedConnectorFetch !== undefined ? { fetchFn: injectedConnectorFetch } : {}),
+        })
+      const cloudConnectorService = new CloudConnectorService(
+        await facility.open(cloudConnectorsDomainSpec),
+        {
+          deploymentStore: boundDeploymentStore,
+          credentialStore: connectorCredentialStore,
+          provider: connectorProvider,
+        },
+      )
+      await cloudConnectorService.recoverInterruptedWrites()
+      liveConnectorService = cloudConnectorService
+      boundDeploymentStore.setConnectorHooks({
+        getConnectorReadiness: () => cloudConnectorService.buildReadinessSnapshot({
+          readToolRegistered: ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined,
+          prepareWriteToolRegistered: ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
+        }),
+        listDisabledConnectorCapabilities: employeeId => cloudConnectorService.listDisabledConnectorCapabilities(employeeId),
+        getRevisionApprovedAtConnectorSeq: revisionId => cloudConnectorService.getRevisionApprovedAtConnectorSeq(revisionId),
+        getConnectorAuthSeq: () => cloudConnectorService.getConnectorAuthSeq(),
+        onRevisionApproved: async (revisionId) => {
+          await cloudConnectorService.recordRevisionApproved(revisionId)
+        },
+      })
+      service.attachCloudConnectorService(cloudConnectorService)
+      projectPublication.attachCloudConnectorService(cloudConnectorService)
+      registerPhaseDConnectorTools(ctx, service, cloudConnectorService, artifactStore)
+      const cloudConversationStore = new CloudConversationStore(await facility.open(cloudConversationsDomainSpec))
+      const cloudClarificationStore = new CloudClarificationStore(await facility.open(cloudClarificationsDomainSpec))
+      const cloudDingTalkStore = new CloudDingTalkStore(
+        await facility.open(cloudDingTalkDomainSpec),
+        config.tenantId,
+        () => boundDeploymentStore.currentOrgState().organizationName,
+        projectCode => authorizedProjects.includes(projectCode),
+      )
+      liveDingTalkStore = cloudDingTalkStore
+      service.attachPhaseCConversationAndClarification({
+        conversationStore: cloudConversationStore,
+        clarificationStore: cloudClarificationStore,
+      })
+      service.attachCloudDingTalkStore(cloudDingTalkStore)
+      projectPublication.attachDingTalkOwnerResolver((memberId, projectCode) => (
+        cloudDingTalkStore.listParticipantGrants({ status: 'active' })
+          .filter(grant => grant.memberId === memberId && grant.projectCode === projectCode)
+          .map(grant => grant.personKey)
+      ))
+      const mountedScheduleService = ctx.get('schedule')
+      cloudScheduleService = new CloudScheduleService(
+        await facility.open(cloudSchedulesDomainSpec),
+        mountedScheduleService,
+        {
+          tenantId: config.tenantId,
+          isProjectAuthorized: projectCode => authorizedProjects.includes(projectCode),
+          activeEmployeeId: () => boundDeploymentStore.currentActiveRevision().manifest?.target.id ?? null,
+          checkRecipientLiveAuthorization: (schedule) => {
+            const activeState = boundDeploymentStore.currentActiveState()
+            const activeRev = boundDeploymentStore.currentActiveRevision()
+            if ((activeRev.revokedAt !== undefined && activeRev.revokedAt !== null) || !activeRev.manifest) {
+              return { allowed: false, reason: 'No active non-revoked published revision is available for scheduled execution' }
+            }
+            if (activeRev.projectCode !== schedule.projectCode) {
+              return {
+                allowed: false,
+                reason: `Active revision belongs to project '${activeRev.projectCode}', not '${schedule.projectCode}'`,
+              }
+            }
+            if (activeRev.manifest.target.id !== schedule.employeeId) {
+              return {
+                allowed: false,
+                reason: `Scheduled employee '${schedule.employeeId}' is no longer the active published employee`,
+              }
+            }
+            if (schedule.recipient.memberId !== null) {
+              const activeMember = boundDeploymentStore.listActiveOrgMembers().find(
+                m => m.memberId === schedule.recipient.memberId && m.authorizedProjects.includes(schedule.projectCode),
+              )
+              if (!activeMember) {
+                return { allowed: false, reason: `Member '${schedule.recipient.memberId}' is no longer authorized on project '${schedule.projectCode}'` }
+              }
+            }
+            if (schedule.recipient.channel === 'feishu') {
+              if (schedule.recipient.destinationType === 'group') {
+                const activeGroup = boundDeploymentStore.listBoundGroupRoutes().find(route => (
+                  route.enabled
+                  && route.disabledAt === null
+                  && route.projectCode === schedule.projectCode
+                  && route.appId === schedule.recipient.appId
+                  && route.chatId === schedule.recipient.destinationChatId
+                ))
+                if (!activeGroup) {
+                  return { allowed: false, reason: `Bound Feishu group '${schedule.recipient.destinationChatId}' is no longer active` }
+                }
+                return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+              }
+              const allGrants = boundDeploymentStore.listFeishuParticipantGrants({ projectCode: schedule.projectCode })
+              const personGrants = allGrants.filter(grant => personKey(grant.person) === schedule.recipient.personKey)
+              const activeGrant = personGrants.find(grant => (
+                grant.status === 'active'
+                && grant.appId === schedule.recipient.appId
+                && grant.person.tenantId === schedule.recipient.enterpriseId
+                && grant.dmChatId === schedule.recipient.destinationChatId
+              ))
+              if (personGrants.length > 0 && !activeGrant) {
+                return { allowed: false, reason: 'Feishu participant grant for this scheduled recipient has been revoked' }
+              }
+              const activeMemberMatch = boundDeploymentStore.listActiveOrgMembers().some(member => (
+                member.authorizedProjects.includes(schedule.projectCode)
+                && member.feishuPerson !== null
+                && member.feishuPerson !== undefined
+                && personKey(member.feishuPerson) === schedule.recipient.personKey
+              ))
+              const staticMatch = tasks !== undefined
+                && tasks.route.projectCode === schedule.projectCode
+                && tasks.grantKeys().includes(schedule.recipient.personKey)
+              if (!activeGrant && !activeMemberMatch && !staticMatch) {
+                return { allowed: false, reason: 'Scheduled Feishu recipient has no active verified project grant' }
+              }
+              return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+            }
+            const dtRouteConfig = cloudDingTalkStore.getRouteConfig()
+            if (!dtRouteConfig || !dtRouteConfig.enabled || !dtRouteConfig.proactiveDeliveryQualified) {
+              return {
+                allowed: false,
+                reason: 'DingTalk scheduled delivery requires a separately qualified DingTalk proactive delivery route',
+              }
+            }
+            if (schedule.recipient.destinationType === 'group') {
+              const dtGroup = cloudDingTalkStore.findActiveGroupRoute({
+                projectCode: schedule.projectCode,
+                clientId: schedule.recipient.appId,
+                corpId: schedule.recipient.enterpriseId,
+                conversationId: schedule.recipient.destinationChatId,
+              })
+              if (!dtGroup) {
+                return { allowed: false, reason: `Bound DingTalk group '${schedule.recipient.destinationChatId}' is no longer active` }
+              }
+              return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+            }
+            const dtGrant = cloudDingTalkStore.findActiveGrantByPersonKey(schedule.projectCode, schedule.recipient.personKey)
+            if (
+              !dtGrant
+              || dtGrant.clientId !== schedule.recipient.appId
+              || dtGrant.corpId !== schedule.recipient.enterpriseId
+              || dtGrant.conversationId !== schedule.recipient.destinationChatId
+            ) {
+              return { allowed: false, reason: 'DingTalk scheduled recipient grant is missing or revoked' }
+            }
+            return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+          },
+          executeScheduledRun: input => service.executePublishedScheduledRun(input),
+          verifyScheduledDelivery: input => service.verifyPublishedScheduledDelivery(input),
+          sendOutboundMessage: async ({ schedule, occurrence, text }) => {
+            const injectedSender = ctx.get('imCloudScheduleSender')
+            if (injectedSender !== undefined) {
+              return injectedSender({ schedule, occurrence, text })
+            }
+            if (ingressCoordinator !== undefined) {
+              try {
+                return await ingressCoordinator.dispatchScheduledDelivery({
+                  tenantId: config.tenantId,
+                  channel: schedule.recipient.channel,
+                  appId: schedule.recipient.appId,
+                  enterpriseId: schedule.recipient.enterpriseId,
+                  destinationChatId: schedule.recipient.destinationChatId,
+                  destinationType: schedule.recipient.destinationType,
+                  recipientPersonKey: schedule.recipient.personKey,
+                  idempotencyKey: createHash('sha256').update(occurrence.deliveryKey).digest('hex'),
+                  text,
+                })
+              } catch (error) {
+                if (error instanceof IngressRouteIpcError && error.phase === 'before_send') {
+                  return { kind: 'definite_failure', error: error.message }
+                }
+                return {
+                  kind: 'uncertain',
+                  error: error instanceof Error ? error.message : 'Uncertain ingress scheduled delivery IPC failure',
+                }
+              }
+            }
+            return { kind: 'definite_failure', error: 'No scheduled outbound sender or ingress route IPC is configured' }
+          },
+          onOccurrenceUpdated: occurrence => service.syncScheduledOccurrenceDeliveryToArtifact(occurrence),
+        },
+      )
+      service.attachCloudScheduleService(cloudScheduleService)
+      service.attachCloudClarificationDeliverySender(async ({
+        clarification,
+        destinationChatId,
+        destinationType,
+        idempotencyKey,
+        text,
+      }) => {
+        if (ingressCoordinator !== undefined) {
+          try {
+            return await ingressCoordinator.dispatchScheduledDelivery({
+              tenantId: config.tenantId,
+              channel: clarification.channel,
+              appId: clarification.appId,
+              enterpriseId: clarification.enterpriseId,
+              destinationChatId,
+              destinationType,
+              recipientPersonKey: clarification.askerPersonKey,
+              idempotencyKey,
+              text,
+            })
+          } catch (error) {
+            if (error instanceof IngressRouteIpcError && error.phase === 'before_send') {
+              return { kind: 'definite_failure', error: error.message }
+            }
+            return {
+              kind: 'uncertain',
+              error: error instanceof Error ? error.message : 'Uncertain ingress clarification delivery IPC failure',
+            }
+          }
+        }
+        return { kind: 'definite_failure', error: 'No clarification outbound ingress route IPC is configured' }
+      })
+      service.attachCloudGroupAudienceRefresher(
+        ingressCoordinator !== undefined
+          ? ({ appId, feishuTenantId, chatId }) => ingressCoordinator.fetchGroupAudience({
+            tenantId: config.tenantId,
+            appId,
+            feishuTenantId,
+            chatId,
+          })
+          : undefined,
+      )
+      const boundCloudSchedules = cloudScheduleService
+      const buildPhaseCReadiness = async (): Promise<CloudPhaseCReadinessSnapshot> => {
+        const { supportedStandingTeams } = resolveRegisteredCloudInventory(ctx, latestWebReadiness)
+        let listenerStatus: Awaited<ReturnType<IngressRouteIpcClient['inspectListenerStatus']>> | undefined
+        if (ingressCoordinator !== undefined) {
+          try {
+            listenerStatus = await ingressCoordinator.inspectListenerStatus(config.tenantId)
+          } catch {
+            listenerStatus = undefined
+          }
+        }
+        const activeState = boundDeploymentStore.currentActiveState()
+        const activeRev = boundDeploymentStore.currentActiveRevision()
+        const dispatchTarget = activeRev.manifest?.dispatchTarget
+        const schedules = boundCloudSchedules.listSchedules()
+        const occurrences = boundCloudSchedules.listOccurrences()
+        const feishuConfigured = listenerStatus?.configuredAppId !== null && listenerStatus?.configuredAppId !== undefined
+        const feishuState = listenerStatus?.listenerState ?? 'unknown'
+        const dingTalkInfo = listenerStatus?.dingTalk
+        const dtRoute = cloudDingTalkStore.getRouteConfig()
+        const dtParticipants = cloudDingTalkStore.listParticipantGrants({ status: 'active' })
+        const dtGroups = cloudDingTalkStore.listGroupRoutes({ enabled: true })
+        const dtConfigured = dtRoute !== null || dingTalkInfo !== undefined
+        const dtListenerState: 'active' | 'stopped' | 'not_configured' | 'unknown' = dingTalkInfo !== undefined
+          ? (dingTalkInfo.connected ? 'active' : 'stopped')
+          : (dtRoute !== null ? (dtRoute.enabled ? 'unknown' : 'stopped') : 'not_configured')
+        const dtGroupQualified = Boolean(
+          dtRoute?.enabled
+          && dtRoute.allowGroupOriginalReply
+          && (dingTalkInfo === undefined || dingTalkInfo.allowGroupChat !== false),
+        )
+        const dtProactiveQualified = Boolean(
+          dtRoute?.enabled
+          && dtRoute.proactiveDeliveryQualified
+          && (dingTalkInfo === undefined || dingTalkInfo.proactiveQualified === true),
+        )
+        return {
+          version: 1,
+          tenantId: config.tenantId,
+          scheduling: {
+            mounted: boundCloudSchedules.isMounted(),
+            qualified: boundCloudSchedules.isQualified(),
+            dispatcherId: boundCloudSchedules.isQualified() ? CLOUD_SCHEDULE_DISPATCHER_ID : null,
+            activeScheduleCount: schedules.filter(item => item.state === 'active').length,
+            uncertainOccurrenceCount: occurrences.filter(item => item.deliveryStatus === 'uncertain').length,
+          },
+          standingTeams: {
+            provisionerMounted: isReservedProvisioner(ctx.get('agentTeams')),
+            toolsMounted: hasTeamToolSuite(ctx),
+            qualified: supportedStandingTeams.length > 0,
+            supportedTeams: [...supportedStandingTeams],
+          },
+          workflows: {
+            mounted: flowStore !== undefined,
+            qualified: flowStore !== undefined,
+            supportedWorkflows: flowStore !== undefined ? [...SUPPORTED_CLOUD_WORKFLOWS] : [],
+          },
+          channels: {
+            feishu: {
+              configured: feishuConfigured,
+              listenerState: feishuState,
+              textDmQualified: feishuConfigured && feishuState === 'active',
+              groupReplyQualified: feishuConfigured && feishuState === 'active',
+              proactiveDeliveryQualified: feishuConfigured && feishuState === 'active',
+              attachmentsQualified: feishuConfigured && feishuState === 'active',
+              approvalCardsQualified: feishuConfigured && feishuState === 'active',
+            },
+            dingtalk: {
+              configured: dtConfigured,
+              clientId: dtRoute?.clientId ?? dingTalkInfo?.clientId ?? null,
+              corpId: dtRoute?.corpId ?? dingTalkInfo?.corpId ?? null,
+              listenerState: dtListenerState,
+              textDmQualified: Boolean(dtRoute?.enabled) || dingTalkInfo?.connected === true,
+              groupOriginalReplyQualified: dtGroupQualified,
+              proactiveDeliveryQualified: dtProactiveQualified,
+              attachmentsStatus: dtRoute?.attachmentsStatus ?? 'pending_qualification',
+              approvalCardsStatus: dtRoute?.approvalCardsStatus ?? 'desktop_fallback_only',
+              activeParticipantCount: dtParticipants.length,
+              boundGroupCount: dtGroups.length,
+            },
+          },
+          activeTarget: {
+            revisionId: activeState.activeRevisionId,
+            generation: activeState.generation,
+            sourceKind: activeRev.manifest?.sourceKind ?? null,
+            dispatchKind: dispatchTarget?.kind ?? null,
+            targetId: activeRev.manifest?.target.id ?? null,
+            targetName: activeRev.manifest?.target.name ?? null,
+            workflowId: dispatchTarget?.kind === 'flow' ? dispatchTarget.workflowId : null,
+            workflowVersion: dispatchTarget?.kind === 'flow' ? dispatchTarget.workflowVersion : null,
+          },
+        }
+      }
+      ctx.effect(() => ctx.on('user-questions/request', async (request, next) => {
+        if (request.agent === undefined) return next()
+        const pinned = service.resolvePinnedSession(request.agent.session.id, request.agent.session.header.parentSession)
+        if (pinned === undefined) return next()
+        if (pinned.role === 'team-seat') {
+          throw new UserQuestionError('Team seat sessions cannot ask the requester directly', 'BAD_QUESTION')
+        }
+        const firstQuestion = request.questions[0]
+        if (!firstQuestion) {
+          throw new UserQuestionError('A follow-up question requires non-empty question text', 'BAD_QUESTION')
+        }
+        try {
+          await service.recordPublishedClarificationQuestion({
+            pinned,
+            sessionId: request.agent.session.id,
+            callId: request.wait?.callId ?? null,
+            questionText: firstQuestion.question,
+            options: firstQuestion.options?.map(opt => ({
+              label: opt.label,
+              ...(opt.description !== undefined ? { description: opt.description } : {}),
+            })),
+            ttlMs: config.clarificationTtlMs,
+          })
+        } catch (error) {
+          if (error instanceof TaskAdmissionError) {
+            throw new UserQuestionError(error.message, 'BAD_QUESTION')
+          }
+          throw error
+        }
+        throw new UserQuestionError('The follow-up question has been saved and is waiting for the authorized asker', 'ASK_TIMED_OUT')
+      }), 'IM published clarification ask_user_question handler')
+      ctx.effect(() => ctx.on('user-questions/timed-pending', (pending, next) => {
+        const pinned = service.resolvePinnedSession(pending.agent.session.id, pending.agent.session.header.parentSession)
+        if (pinned === undefined) return next()
+        const saved = cloudClarificationStore.findPendingForTurn({
+          deliveryKey: pinned.deliveryKey,
+          sessionId: pending.agent.session.id,
+          callId: pending.callId,
+        })
+        if (saved !== undefined) {
+          return Promise.resolve({ concludeTurn: true })
+        }
+        return next()
+      }), 'IM published clarification timed-pending conclusion')
+      ctx.effect(() => installResidentWebAdapter(ctx, service, boundDeploymentStore, {
+        hasStaticTaskAuthorityGrant: pinned => (
+          tasks !== undefined
+          && pinned.projectCode === tasks.route.projectCode
+          && pinned.person !== undefined
+          && tasks.roleInProject(pinned.person) !== 'absent'
+        ),
+      }), 'IM resident public web provider authorization adapter')
       await deploymentStore.reconcilePendingActivation()
       service.applyActiveDeploymentRevision(
         deploymentStore.currentActiveState(),
         deploymentStore.currentActiveRevision(),
       )
+      // Resume interrupted published & static checklist Flows before receipt settlement now that deployment grants are live.
+      await service.resumePendingFlows()
+      await service.settleDurableReceipts()
+      await boundCloudSchedules.reconcileStartup()
+      await service.reconcileOrgClarificationsStartup()
       if (adminConfig.adminControlSocketPath !== undefined) {
         adminControlServer = new AdminControlIpcServer(
           adminConfig.adminControlSocketPath,
@@ -1166,9 +2189,325 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         maxMutationsPerWindow: adminConfig.maxMutationsPerWindow,
       }, deploymentStore, Date.now, new SharedEmployeeChat(
         await facility.open(sharedChatDomain), deploymentStore, () => ctx.get('llm'), adminConfig.sharedChat, workerAbort.signal,
-      ))
+      ), projectPublication, {
+        listClarifications: (device, filter) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          if (!member) return []
+          const personKeys: string[] = []
+          if (member.feishuPerson) personKeys.push(personKey(member.feishuPerson))
+          for (const dtGrant of cloudDingTalkStore.listParticipantGrants({ status: 'active' })) {
+            if (dtGrant.memberId === member.memberId) personKeys.push(dtGrant.personKey)
+          }
+          return cloudClarificationStore.listClarifications({
+            ...filter,
+            allowedProjects: member.authorizedProjects,
+            askerMemberId: member.memberId,
+            ...(personKeys.length > 0 ? { askerPersonKeys: personKeys } : {}),
+          })
+        },
+        answerClarification: (device, input) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          const personKeys: string[] = []
+          if (member?.feishuPerson) personKeys.push(personKey(member.feishuPerson))
+          for (const dtGrant of cloudDingTalkStore.listParticipantGrants({ status: 'active' })) {
+            if (dtGrant.memberId === device.memberId) personKeys.push(dtGrant.personKey)
+          }
+          return service.answerPublishedClarificationFromOrg({
+            clarificationId: input.clarificationId,
+            answerText: input.answerText,
+            memberId: device.memberId,
+            ...(personKeys.length > 0 ? { personKeys } : {}),
+          })
+        },
+        getPhaseCReadiness: () => buildPhaseCReadiness(),
+        listSchedules: (device, filter) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          if (!member) return []
+          return boundCloudSchedules.listSchedules({
+            ...filter,
+            allowedProjects: member.authorizedProjects,
+          })
+        },
+        getSchedule: (device, scheduleRuleId) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          const found = boundCloudSchedules.getSchedule(scheduleRuleId)
+          if (!found || !member || !member.authorizedProjects.includes(found.schedule.projectCode)) {
+            throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
+          }
+          return found
+        },
+        listScheduleOccurrences: (device, filter) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          if (!member) return []
+          return boundCloudSchedules.listOccurrences({
+            ...filter,
+            allowedProjects: member.authorizedProjects,
+          })
+        },
+        createSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Creating schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.createSchedule(input, actor.memberId ?? actor.tokenId)
+        },
+        updateSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Updating schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.updateSchedule(input, actor.memberId ?? actor.tokenId)
+        },
+        stopSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Stopping schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.stopSchedule(input.scheduleRuleId, actor.memberId ?? actor.tokenId, input.reason)
+        },
+        triggerSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Triggering schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.triggerNow(input.scheduleRuleId, input.occurrenceAtOverride)
+        },
+        reconcileScheduleOccurrence: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Reconciling schedule deliveries requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.reconcileOccurrence(input, actor.memberId ?? actor.tokenId)
+        },
+        getDingTalkStatus: async (device) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          const allowed = new Set(member?.authorizedProjects ?? [])
+          const readiness = await buildPhaseCReadiness()
+          return {
+            routeConfig: cloudDingTalkStore.getRouteConfig(),
+            listenerState: readiness.channels.dingtalk.listenerState,
+            proactiveQualified: readiness.channels.dingtalk.proactiveDeliveryQualified,
+            participants: cloudDingTalkStore.listParticipantGrants().filter(grant => allowed.has(grant.projectCode)),
+            groupRoutes: cloudDingTalkStore.listGroupRoutes().filter(route => allowed.has(route.projectCode)),
+          }
+        },
+        configureDingTalkRoute: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Configuring DingTalk route requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.configureRoute(input, actor.memberId ?? actor.tokenId)
+        },
+        beginDingTalkParticipant: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk participant verification requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.beginMemberChallenge(input, actor.memberId ?? actor.tokenId)
+        },
+        getDingTalkParticipantStatus: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk participant status requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.getMemberChallengeStatus(challengeId)
+        },
+        cancelDingTalkParticipant: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Cancelling DingTalk challenge requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.cancelMemberChallenge(challengeId)
+        },
+        confirmDingTalkParticipant: async (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Confirming DingTalk participant requires an SSH-verified admin session')
+          }
+          const confirmed = await cloudDingTalkStore.confirmMemberChallenge(challengeId, actor.memberId ?? actor.tokenId)
+          if (ingressCoordinator !== undefined && config.operatorIds[0] !== undefined) {
+            await ingressCoordinator.activateParticipantDmBinding({
+              tenantId: config.tenantId,
+              operatorId: config.operatorIds[0],
+              provider: 'dingtalk',
+              appId: confirmed.grant.clientId,
+              feishuTenantId: confirmed.grant.corpId,
+              dmChatId: confirmed.grant.conversationId,
+              senderId: confirmed.grant.senderId,
+              senderFamily: 'user_id',
+              authorizedAt: confirmed.grant.confirmedAt,
+            })
+          }
+          return confirmed
+        },
+        revokeDingTalkParticipant: async (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Revoking DingTalk participant requires an SSH-verified admin session')
+          }
+          const revoked = await cloudDingTalkStore.revokeMemberGrant(input.grantId, actor.memberId ?? actor.tokenId, input.reason)
+          if (ingressCoordinator !== undefined) {
+            await ingressCoordinator.revokeParticipantDmBinding({
+              tenantId: config.tenantId,
+              bindingKey: revoked.bindingKey,
+            }).catch(() => undefined)
+          }
+          return revoked
+        },
+        beginDingTalkGroupBinding: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk group binding requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.beginGroupChallenge(input, actor.memberId ?? actor.tokenId)
+        },
+        getDingTalkGroupBindingStatus: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk group challenge status requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.getGroupChallengeStatus(challengeId)
+        },
+        cancelDingTalkGroupBinding: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Cancelling DingTalk group challenge requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.cancelGroupChallenge(challengeId)
+        },
+        confirmDingTalkGroupBinding: async (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Confirming DingTalk group binding requires an SSH-verified admin session')
+          }
+          const confirmed = await cloudDingTalkStore.confirmGroupChallenge(challengeId, actor.memberId ?? actor.tokenId)
+          if (ingressCoordinator !== undefined) {
+            await ingressCoordinator.syncDingTalkGroupRoute({
+              tenantId: config.tenantId,
+              action: 'activate',
+              routeId: confirmed.route.routeId,
+              clientId: confirmed.route.clientId,
+              corpId: confirmed.route.corpId,
+              conversationId: confirmed.route.conversationId,
+              projectCode: confirmed.route.projectCode,
+              recipientPolicy: confirmed.route.recipientPolicy,
+              groupReadable: confirmed.route.groupReadable,
+            })
+          }
+          return confirmed
+        },
+        revokeDingTalkGroupRoute: async (actor, routeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Revoking DingTalk group route requires an SSH-verified admin session')
+          }
+          const revoked = await cloudDingTalkStore.revokeGroupRoute(routeId, actor.memberId ?? actor.tokenId)
+          if (ingressCoordinator !== undefined) {
+            await ingressCoordinator.syncDingTalkGroupRoute({
+              tenantId: config.tenantId,
+              action: 'revoke',
+              routeId: revoked.routeId,
+              clientId: revoked.clientId,
+              corpId: revoked.corpId,
+              conversationId: revoked.conversationId,
+              projectCode: revoked.projectCode,
+              recipientPolicy: revoked.recipientPolicy,
+              groupReadable: revoked.groupReadable,
+            }).catch(() => undefined)
+          }
+          return revoked
+        },
+      }, {
+        getPhaseDReadiness: options => cloudConnectorService.buildReadinessSnapshot({
+          readToolRegistered: ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined,
+          prepareWriteToolRegistered: ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
+          callerMemberId: options.callerMemberId,
+          authorizedProjects: options.authorizedProjects,
+        }),
+        listResources: (device, filter) => Promise.resolve(cloudConnectorService.listResources({
+          ...(filter.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
+          authorizedProjects: device.authorizedProjects,
+        })),
+        previewResource: (device, resourceId) => cloudConnectorService.readConfiguredRecord({
+          resourceId,
+          memberId: device.memberId,
+          actorDeviceId: device.deviceId,
+        }),
+        prepareWrite: (device, input) => cloudConnectorService.prepareWrite({
+          resourceId: input.resourceId,
+          memberId: device.memberId,
+          actorDeviceId: device.deviceId,
+          proposedValue: input.proposedValue,
+          reason: input.reason,
+          clientRequestId: input.clientRequestId,
+          audience: input.audience,
+        }),
+        listWrites: (device, filter) => cloudConnectorService.listWrites({
+          ...(filter.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
+          authorizedProjects: device.authorizedProjects,
+          ...(filter.resourceId !== undefined ? { resourceId: filter.resourceId } : {}),
+          ...(filter.taskId !== undefined ? { taskId: filter.taskId } : {}),
+          ...(filter.state !== undefined ? { state: filter.state } : {}),
+        }),
+        getWrite: async (device, writeId) => {
+          const write = await cloudConnectorService.getWrite(writeId)
+          if (write === undefined || !device.authorizedProjects.includes(write.projectCode)) {
+            throw new CloudConnectorError(404, 'WRITE_NOT_FOUND', `Connector write '${writeId}' does not exist`)
+          }
+          const audit = cloudConnectorService.listAuditEntries(200).filter(entry => entry.writeId === writeId)
+          return { write, audit }
+        },
+        issueWriteChallenge: (device, input) => cloudConnectorService.issueActionChallenge({
+          writeId: input.writeId,
+          action: input.action,
+          expectedBindingDigest: input.expectedBindingDigest,
+          deviceId: device.deviceId,
+          memberId: device.memberId,
+        }),
+        decideWrite: (_device, input) => cloudConnectorService.decideWrite(input),
+        executeWrite: (device, input) => cloudConnectorService.executeWrite({
+          writeId: input.writeId,
+          actorMemberId: device.memberId,
+          actorDeviceId: device.deviceId,
+          expectedBindingDigest: input.expectedBindingDigest,
+        }),
+        reconcileWrite: (_device, input) => cloudConnectorService.reconcileWrite(input),
+        enrollResource: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Enrolling connector resources requires an SSH-verified admin session')
+          }
+          if (!actor.authorizedProjects.includes(input.projectCode)) {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `Administrator is not authorized for project '${input.projectCode}'`)
+          }
+          return cloudConnectorService.enrollResource(input, actor.memberId ?? actor.tokenId)
+        },
+        revokeResource: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Revoking connector resources requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.revokeResource(input.resourceId, actor.memberId ?? actor.tokenId, input.reason)
+        },
+        disableConnectorCapability: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Disabling connector capabilities requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.disableConnectorCapability(input, actor.memberId ?? actor.tokenId)
+        },
+        bindCredential: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Binding connector credentials requires an SSH-verified admin session')
+          }
+          if (input.kind === 'delegated_user_token') {
+            return cloudConnectorService.bindDelegatedUserCredential(input, actor.memberId ?? actor.tokenId)
+          }
+          return cloudConnectorService.bindGatewayCredential(input, actor.memberId ?? actor.tokenId)
+        },
+        revokeCredential: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Revoking connector credentials requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.revokeCredential(input, actor.memberId ?? actor.tokenId)
+        },
+        listAudit: (actor) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Inspecting connector audit requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.listAuditEntries(100)
+        },
+      })
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
+      ctx.provide('imCloudArtifacts', artifactStore)
+      ctx.provide('imCloudProjectPublication', projectPublication)
+      ctx.provide('imCloudConversations', cloudConversationStore)
+      ctx.provide('imCloudClarifications', cloudClarificationStore)
+      ctx.provide('imCloudSchedules', boundCloudSchedules)
+      ctx.provide('imCloudDingTalk', cloudDingTalkStore)
+      ctx.provide('imCloudConnectors', cloudConnectorService)
       ctx.provide('imAdminTlsAddress', adminAddress)
     }
     if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {
@@ -1251,8 +2590,10 @@ function applyPinnedToolRestrictions(
   pinned: PinnedSessionExecution,
 ): void {
   const globalCeiling: readonly string[] = pinned.role === 'team-seat'
-    ? ['read', 'write', 'edit']
-    : PRIVATE_PILOT_TOOLS
+    ? ['read', 'write', 'edit', ...PROJECT_MATERIAL_TOOLS]
+    : pinned.role === 'team-lead'
+      ? [...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS]
+      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS, ...PROJECT_MATERIAL_TOOLS, ...OPTIONAL_CONNECTOR_TOOLS]
   const globalAllowed = [...pinned.allowedTools].filter(
     name => globalCeiling.includes(name) && rootTools.get(name) !== undefined,
   )
@@ -1264,6 +2605,53 @@ function applyPinnedToolRestrictions(
       ? undefined
       : `Tool ${call.name} is not allowed by pinned revision '${pinned.revisionId}'`
   ))
+}
+
+function hasTeamToolSuite(ctx: Context): boolean {
+  if (TEAM_LEAD_PILOT_TOOLS.every(toolName => ctx.tools.get(toolName) !== undefined)) return true
+  for (const runtime of ctx.registry.values()) {
+    if (runtime.name === 'tool-agent-team' && runtime.fibers.length > 0) return true
+  }
+  return false
+}
+
+function resolveRegisteredCloudInventory(
+  ctx: Context,
+  webReadiness: Awaited<ReturnType<typeof inspectResidentWebReadiness>>,
+): {
+  readonly installedTools: readonly string[]
+  readonly supportedStandingTeams: readonly SupportedStandingTeamId[]
+} {
+  const installed = new Set<string>()
+  for (const toolName of PRIVATE_PILOT_TOOLS) {
+    if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+  }
+  for (const toolName of PROJECT_MATERIAL_TOOLS) {
+    if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+  }
+  for (const toolName of OPTIONAL_CONNECTOR_TOOLS) {
+    if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+  }
+  if (ctx.tools.get('web_search') !== undefined && webReadiness.search.ready) {
+    installed.add('web_search')
+  }
+  if (ctx.tools.get('web_fetch') !== undefined && webReadiness.fetch.ready) {
+    installed.add('web_fetch')
+  }
+  const hasFileBasics = installed.has('read') && installed.has('write') && installed.has('edit')
+  const teamQualified = isReservedProvisioner(ctx.get('agentTeams')) && hasFileBasics && hasTeamToolSuite(ctx)
+  if (teamQualified) {
+    for (const toolName of TEAM_LEAD_PILOT_TOOLS) installed.add(toolName)
+    for (const toolName of TEAM_SEAT_PILOT_TOOLS) installed.add(toolName)
+  } else {
+    for (const toolName of [...TEAM_LEAD_PILOT_TOOLS, ...TEAM_SEAT_PILOT_TOOLS]) {
+      if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+    }
+  }
+  return {
+    installedTools: [...installed],
+    supportedStandingTeams: teamQualified ? [...SUPPORTED_STANDING_TEAM_IDS] : [],
+  }
 }
 
 interface ReservedProvisioner {
@@ -1407,6 +2795,19 @@ declare module '@deepseek-ai/cordis' {
     /** Present when the assistant registry plugin is loaded. */
     assistants?: AssistantCatalog
   }
+  interface Events {
+    /**
+     * Decide whether and which scoped Team tools may be installed on one Agent.
+     * @mode bail
+     * @param agent - Newly created Agent candidate.
+     */
+    'agent-teams/scoped-tools-policy'(agent: {
+      readonly session: { readonly id: string; readonly header: { readonly parentSession?: string } }
+    }): {
+      readonly enabled: boolean
+      readonly allowedTools?: ReadonlySet<string> | undefined
+    } | undefined
+  }
 }
 
 function assistantCatalog(ctx: Context): AssistantCatalog | undefined {
@@ -1418,4 +2819,370 @@ function assistantCatalog(ctx: Context): AssistantCatalog | undefined {
 function isAssistantCatalog(value: unknown): value is AssistantCatalog {
   return typeof value === 'object' && value !== null
     && 'getProfile' in value && 'getConversationBySession' in value && 'createConversation' in value
+}
+
+const saveDeliverableArgsSchema = z.object({
+  kind: artifactKindSchema,
+  title: z.string().trim().min(1).max(256),
+  fileName: z.string().trim().min(1).max(200),
+  content: z.string(),
+  mimeType: z.string().trim().min(1).max(128).optional(),
+  sourceRefs: z.array(z.string().trim().min(1).max(512)).max(64).optional(),
+}).strict()
+
+function registerPhaseBResidentTools(
+  ctx: Context,
+  service: TenantRuntimeService,
+  deploymentStore: CloudDeploymentStore,
+  artifactStore: CloudArtifactStore,
+): void {
+  const resolvePinnedForExec = (
+    exec: {
+      readonly agent?: {
+        readonly session: { readonly id: string; readonly header: { readonly parentSession?: string } }
+      } | undefined
+    },
+  ): PinnedSessionExecution => {
+    const sessionId = exec.agent?.session.id
+    const parentId = exec.agent?.session.header.parentSession
+    const pinned = sessionId !== undefined ? service.resolvePinnedSession(sessionId, parentId) : undefined
+    if (!pinned) {
+      throw new TaskAdmissionError('insufficient-identity', 'No pinned published session found for this tool call')
+    }
+    return pinned
+  }
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_MATERIAL_SEARCH_TOOL,
+    description: 'Search only the approved, readable pinned project material for this task after verifying current grants. Returns file SHA-256 digests and exact line references.',
+    parameters: {
+      query: {
+        type: 'string',
+        required: true,
+        description: 'Search keywords or phrase to locate inside approved project material.',
+      },
+      maxResults: {
+        type: 'number',
+        description: 'Maximum matched excerpts to return (1-20).',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const pinned = resolvePinnedForExec(exec)
+      const parsed = projectMaterialSearchArgsSchema.parse(args)
+      const revision = deploymentStore.getRevision(pinned.revisionId)
+      const expectedDigests = new Map<string, string>(
+        (revision?.manifest?.files ?? []).map(file => [file.relativePath, file.sha256]),
+      )
+      const result = await searchPinnedProjectMaterial({
+        paths: {
+          snapshotPath: pinned.snapshotPath,
+          draftPath: pinned.draftPath,
+          cwd: pinned.snapshotPath,
+          readableSnapshotFiles: pinned.readableSnapshotFiles,
+        },
+        projectCode: pinned.projectCode,
+        snapshotVersion: pinned.snapshotVersion,
+        audience: pinned.audience,
+        query: parsed.query,
+        maxResults: parsed.maxResults,
+        expectedFileDigests: expectedDigests,
+        verifyLiveAccess: () => Promise.resolve(service.verifyLivePinnedTaskAccess(pinned)),
+      })
+      if (result.citedFiles.length > 0) {
+        const digestMap: Record<string, string> = {}
+        for (const cited of result.citedFiles) {
+          digestMap[cited.relativePath] = cited.fileSha256
+        }
+        await artifactStore.recordTaskSourceCitations(
+          pinned.taskId,
+          result.citedFiles.map(item => item.relativePath),
+          digestMap,
+        )
+      }
+      return JSON.stringify(result, null, 2)
+    },
+  })), 'IM resident project_material_search tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: SAVE_TASK_DELIVERABLE_TOOL,
+    description: 'Create and seal an immutable versioned draft, report, checklist, or table deliverable attributed to this task and revision.',
+    parameters: {
+      kind: {
+        type: 'string',
+        required: true,
+        description: 'Deliverable kind: draft, report, checklist, or table.',
+      },
+      title: {
+        type: 'string',
+        required: true,
+        description: 'Human-readable deliverable title.',
+      },
+      fileName: {
+        type: 'string',
+        required: true,
+        description: 'Safe output filename inside the private task draft (e.g., report.md, checklist.md, summary.csv).',
+      },
+      content: {
+        type: 'string',
+        required: true,
+        description: 'UTF-8 deliverable body.',
+      },
+      mimeType: {
+        type: 'string',
+        description: 'Optional MIME type (defaults from file extension).',
+      },
+      sourceRefs: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional snapshot-relative project files cited by this deliverable.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const pinned = resolvePinnedForExec(exec)
+      const access = service.verifyLivePinnedTaskAccess(pinned)
+      if (!access.allowed) {
+        throw new TaskAdmissionError('revoked', access.reason)
+      }
+      const parsed = saveDeliverableArgsSchema.parse(args)
+      const confinedDest = await confineTaskPath(
+        {
+          snapshotPath: pinned.snapshotPath,
+          draftPath: pinned.draftPath,
+          cwd: pinned.draftPath,
+          readableSnapshotFiles: pinned.readableSnapshotFiles,
+        },
+        parsed.fileName,
+        'write',
+      )
+      const bytes = Buffer.from(parsed.content, 'utf8')
+      await writeFile(confinedDest, bytes, { mode: 0o600 })
+      const taskRecord = artifactStore.getTask(pinned.taskId)
+      const combinedSourceRefs = [...new Set([
+        ...(taskRecord?.sourceRefs ?? []),
+        ...(parsed.sourceRefs ?? []),
+      ])]
+      const mimeType = parsed.mimeType ?? (
+        parsed.fileName.toLowerCase().endsWith('.csv')
+          ? 'text/csv'
+          : parsed.fileName.toLowerCase().endsWith('.md')
+            ? 'text/markdown'
+            : 'text/plain'
+      )
+      const sealed = await artifactStore.sealArtifactVersion({
+        tenantId: deploymentStore.currentActiveState().tenantId,
+        projectCode: pinned.projectCode,
+        taskId: pinned.taskId,
+        deliveryKey: pinned.deliveryKey,
+        employeeId: pinned.employeeId,
+        revisionId: pinned.revisionId,
+        generation: pinned.generation,
+        snapshotVersion: pinned.snapshotVersion,
+        kind: parsed.kind,
+        title: parsed.title,
+        fileName: parsed.fileName,
+        mimeType,
+        content: bytes,
+        ownerPersonKey: pinned.actorId,
+        ownerMemberId: taskRecord?.ownerMemberId ?? null,
+        originAudience: pinned.audience,
+        boundGroupChatId: pinned.boundGroupChatId,
+        sourceRefs: combinedSourceRefs,
+      })
+      return JSON.stringify({
+        artifactId: sealed.artifactId,
+        version: sealed.version,
+        versionLabel: sealed.versionLabel,
+        kind: sealed.kind,
+        title: sealed.title,
+        fileName: sealed.fileName,
+        bytes: sealed.bytes,
+        sha256: sealed.sha256,
+        sourceRefs: sealed.sourceRefs,
+      }, null, 2)
+    },
+  })), 'IM resident save_task_deliverable tool')
+}
+
+const feishuBaseGetRecordToolArgsSchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+}).strict()
+
+const feishuBasePrepareUpdateToolArgsSchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  proposedValue: z.string().max(MAX_FEISHU_BASE_TEXT_VALUE_CHARS),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+function registerPhaseDConnectorTools(
+  ctx: Context,
+  service: TenantRuntimeService,
+  connectorService: CloudConnectorService,
+  artifactStore: CloudArtifactStore,
+): void {
+  const resolvePinnedForExec = (exec: {
+    readonly sessionId?: string | undefined
+    readonly agent?: {
+      readonly session: {
+        readonly id: string
+        readonly header: { readonly parentSession?: string | undefined }
+      }
+    } | undefined
+  }) => {
+    const sid = exec.agent?.session.id ?? exec.sessionId
+    const parentSid = exec.agent?.session.header.parentSession
+    const pinned = sid !== undefined ? service.resolvePinnedSession(sid, parentSid) : undefined
+    if (pinned === undefined) {
+      throw new TaskAdmissionError('insufficient-identity', 'Feishu Base connector tools require a live published task session')
+    }
+    if (pinned.role !== 'private') {
+      throw new TaskAdmissionError('grant-mismatch', 'Feishu Base connector tools are restricted to single-employee sessions')
+    }
+    if (pinned.ownerMemberId === null || pinned.ownerMemberId === undefined) {
+      throw new TaskAdmissionError('insufficient-identity', 'Feishu Base connector tools require an authenticated organization member with a verified Feishu binding')
+    }
+    return { pinned, memberId: pinned.ownerMemberId }
+  }
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: FEISHU_BASE_GET_RECORD_TOOL,
+    description: 'Read one institution-enrolled Feishu Base test record using the configured field projection and the caller’s delegated permissions.',
+    parameters: {
+      resourceId: {
+        type: 'string',
+        required: true,
+        description: 'Logical identifier of the enrolled Feishu Base resource authorized for this employee.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const { pinned, memberId } = resolvePinnedForExec(exec)
+      const access = service.verifyLivePinnedTaskAccess(pinned)
+      if (!access.allowed) {
+        throw new TaskAdmissionError('revoked', access.reason)
+      }
+      const parsed = feishuBaseGetRecordToolArgsSchema.parse(args)
+      const result = await connectorService.readConfiguredRecord({
+        resourceId: parsed.resourceId,
+        memberId,
+        taskContext: {
+          deliveryKey: pinned.deliveryKey,
+          taskId: pinned.taskId,
+          revisionId: pinned.revisionId,
+          generation: pinned.generation,
+          employeeId: pinned.employeeId,
+          projectCode: pinned.projectCode,
+          audience: pinned.audience,
+          memberId,
+          personKey: pinned.actorId,
+        },
+        assertBeforeAccept: () => {
+          const liveAccess = service.verifyLivePinnedTaskAccess(pinned)
+          if (!liveAccess.allowed) {
+            throw new TaskAdmissionError('revoked', liveAccess.reason)
+          }
+        },
+      })
+      if (result.recordRef !== null) {
+        const refCitation = `connector:${result.resourceId}:${result.recordId}`
+        await artifactStore.recordTaskSourceCitations(
+          pinned.taskId,
+          [refCitation],
+          { [refCitation]: result.recordDigest },
+        )
+      }
+      return JSON.stringify({
+        resourceId: result.resourceId,
+        label: result.label,
+        recordId: result.recordId,
+        fields: result.projectedFields,
+        recordRef: result.recordRef,
+      }, null, 2)
+    },
+  })), 'IM resident feishu_base_get_record tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+    description: 'Prepare and preview a controlled update to the single configured writable plain-text marker field on an enrolled Feishu Base record. Never mutates directly; requires Desktop approval before execution.',
+    parameters: {
+      resourceId: {
+        type: 'string',
+        required: true,
+        description: 'Logical identifier of the enrolled Feishu Base resource authorized for write preparation.',
+      },
+      proposedValue: {
+        type: 'string',
+        required: true,
+        description: 'Proposed plain-text value for the single configured writable marker field.',
+      },
+      reason: {
+        type: 'string',
+        description: 'Optional concise reason shown to the designated approver in Desktop.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const { pinned, memberId } = resolvePinnedForExec(exec)
+      const access = service.verifyLivePinnedTaskAccess(pinned)
+      if (!access.allowed) {
+        throw new TaskAdmissionError('revoked', access.reason)
+      }
+      const parsed = feishuBasePrepareUpdateToolArgsSchema.parse(args)
+      const prepared = await connectorService.prepareWrite({
+        resourceId: parsed.resourceId,
+        memberId,
+        proposedValue: parsed.proposedValue,
+        reason: parsed.reason,
+        taskContext: {
+          deliveryKey: pinned.deliveryKey,
+          taskId: pinned.taskId,
+          revisionId: pinned.revisionId,
+          generation: pinned.generation,
+          employeeId: pinned.employeeId,
+          projectCode: pinned.projectCode,
+          audience: pinned.audience,
+          memberId,
+          personKey: pinned.actorId,
+        },
+        assertBeforeAccept: () => {
+          const liveAccess = service.verifyLivePinnedTaskAccess(pinned)
+          if (!liveAccess.allowed) {
+            throw new TaskAdmissionError('revoked', liveAccess.reason)
+          }
+        },
+      })
+      return JSON.stringify({
+        writeId: prepared.writeId,
+        state: prepared.state,
+        approvalRequired: true,
+        bindingDigest: prepared.bindingDigest,
+        resourceId: prepared.resourceId,
+        recordId: prepared.recordId,
+        writableField: {
+          fieldId: prepared.fieldId,
+          fieldName: prepared.fieldName,
+        },
+        currentValue: prepared.preview.currentFieldValue,
+        proposedValue: prepared.proposedValue,
+        expiresAt: prepared.expiresAt,
+      }, null, 2)
+    },
+  })), 'IM resident feishu_base_prepare_record_update tool')
 }

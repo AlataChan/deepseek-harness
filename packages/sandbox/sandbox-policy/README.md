@@ -69,7 +69,7 @@ This section explains policy resolution, the per-session store, and the model-vi
 
 ### Resolution precedence
 
-`resolve({ session, mode })` returns one complete per-call policy: an approved explicit mode outranks the session's last `sandbox/mode` event, which outranks the deployment default. The session's immutable `cwd` supplies the workspace root; otherwise the configured fallback applies. Absolute execution-world spelling is preserved. Enforcing providers canonicalize the root on their own filesystem, so remote `symlink/..` paths are never resolved on the Harness host.
+`resolve({ session, mode, capability })` returns one complete per-call policy: an approved explicit mode outranks active non-expired scoped grants (`permission/scoped-grants` plus live workspace grants matched against `capability`, `WorkspaceId`, canonical workspace path, revocation, authoritative provider witness checks, and confinement support), which outrank the session's last `sandbox/mode` event, which outranks the deployment default. When no `ScopedGrantRuntimeProvider` is mounted, logged `permission/scoped-grants` entries fail closed and never elevate policy. Calls that omit `capability` (such as persistent PTY sessions) remain at standing policy. When an active scoped grant widens standing mode to `workspace-write`, `resolve()` populates `deniedWritableRoots` with every other live registered workspace path so filesystem and OS sandboxes keep sibling or nested registered workspaces off-limits even beneath platform temporary directories; ordinary standing `workspace-write` omits `deniedWritableRoots`. Delegated subagents inherit only spawn-time grants logged on the child and never adopt later workspace grants, while non-delegated user forks ignore inherited `source: 'delegation'` workspace grant copies so live workspace grants remain effective. The session's immutable `cwd` supplies the workspace root; otherwise the configured fallback applies. Absolute execution-world spelling is preserved. Enforcing providers canonicalize the root on their own filesystem, so remote `symlink/..` paths are never resolved on the Harness host.
 
 ### The per-session store
 
@@ -77,14 +77,15 @@ A runtime switch is one log-only `sandbox/mode` event on the session it applies 
 
 ### Model-visible text
 
-The `sandbox:policy` contribution states the mode's capability-neutral file-effect contract and the recorded session workspace under `workspace-write`. It does not enumerate mounted capabilities; tool plugins retain operation-specific denial and escalation guidance, approval policy contributes separately to the same snapshot, and plan guidance remains `dsh-plan-mode`'s system section.
+When no scoped grant widens standing mode, the `sandbox:policy` contribution states the mode's capability-neutral file-effect contract and the recorded session workspace under `workspace-write`. When active expiring scoped grants widen `filesystem` or `command` above standing policy, `sandbox:policy` reports the standing mode, active temporary grant capabilities inside the workspace, effective per-capability policy (`filesystem`, `command`, and persistent terminals remaining at standing mode), and per-call expiry/revocation revalidation. It still omits a general tool inventory; tool plugins retain operation-specific denial and escalation guidance, approval policy contributes separately to the same snapshot, and plan guidance remains `dsh-plan-mode`'s system section.
 
 ### Source map
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry: `SandboxPolicyService`, `Config` schema, policy resolution and context contribution |
+| [`src/index.ts`](src/index.ts) | Plugin entry: `SandboxPolicyService`, `Config` schema, policy resolution, `deniedWritableRoots`, and context contribution |
 | [`src/session-mode.ts`](src/session-mode.ts) | The `sandbox/mode` event, its fold, and the write path |
+| [`src/scoped-grants.ts`](src/scoped-grants.ts) | The `permission/scoped-grants` event, `scopedGrants` projection, and live grant validation helpers |
 
 </details>
 
@@ -108,7 +109,7 @@ Start with the subsystem reference for the shared vocabulary, then the seam cont
 
 #### What the model sees
 
-One `sandbox:policy` contribution in the current runtime-context snapshot for every agent session. It does not enumerate mounted capabilities. Tool plugins retain operation and escalation guidance, approval policy contributes separately to the same snapshot, and plan guidance remains `dsh-plan-mode`'s system section.
+One `sandbox:policy` contribution in the current runtime-context snapshot for every agent session. Under standing policy it stays capability-neutral; when expiring confined scoped grants widen `filesystem` or `command`, it states the standing mode and effective per-capability modes (noting that persistent terminals stay at standing mode). Tool plugins retain operation and escalation guidance, approval policy contributes separately to the same snapshot, and plan guidance remains `dsh-plan-mode`'s system section.
 
 ##### Read-only
 

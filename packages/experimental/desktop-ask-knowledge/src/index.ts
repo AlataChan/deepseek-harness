@@ -6,8 +6,16 @@
 
 import { Service, type Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { AskKnowledge, AskKnowledgeError } from '@deepseek-ai/dsh-host-ask-knowledge'
-import { askKnowledgeBindingProjectionDefinition, type AskKnowledgeBinding } from '@deepseek-ai/dsh-host-ask-knowledge'
+import {
+  AskKnowledge,
+  AskKnowledgeError,
+  appendAskKnowledgeBinding,
+  askKnowledgeBindingProjectionDefinition,
+  askKnowledgeBindingsProjectionDefinition,
+  removeAskKnowledgeBinding,
+  reorderAskKnowledgeBindings,
+  type AskKnowledgeBinding,
+} from '@deepseek-ai/dsh-host-ask-knowledge'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {
@@ -108,6 +116,7 @@ export { boundRetrieveResult, resolveResultBounds, tokenEstimate, clipItemText }
 export { parseAskKnowledgeTerms, parseAskKnowledgeLookupTerm } from '@deepseek-ai/dsh-host-ask-knowledge'
 export { withSessionLock, withLibraryLock, withCatalogLock, withSessionLocks } from './library-lock.ts'
 export { renderAskKnowledgeRetrievePrompt } from './prompt-retrieve.ts'
+export { registerAskKnowledgeTools } from './tools.ts'
 export {
   searchLibraryPassages,
   readLibraryPassage,
@@ -192,6 +201,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
   private readonly config: Config
   private readonly projectionReady: Promise<void>
   private askKnowledgeBinding: ProjectionHandle<AskKnowledgeBinding | null> | undefined
+  private askKnowledgeBindings: ProjectionHandle<readonly AskKnowledgeBinding[]> | undefined
   private readonly uploads = new Map<string, IngestUpload>()
   private readonly cancelledHandles = new Set<string>()
   private readonly bounds: ResultBounds
@@ -217,9 +227,9 @@ export default class DesktopAskKnowledge extends AskKnowledge {
       text: (context) => {
         const session = context.agent?.session
         if (session === undefined) return ''
-        const binding = this.askKnowledgeBinding?.stateOf(session)
+        const bindings = this.currentBindingsOf(session)
         const parts: string[] = []
-        if (binding != null && sessionPreset(ctx, session) !== 'data-agent') {
+        if (bindings.length > 0 && sessionPreset(ctx, session) !== 'data-agent') {
           parts.push(renderAskKnowledgeRetrievePrompt())
         }
         const attachments = findAuthorizedSessionAttachmentsSync(session)
@@ -264,13 +274,25 @@ export default class DesktopAskKnowledge extends AskKnowledge {
     await this.projectionReady
   }
 
-  /** Register the binding projection and release it with this service. */
+  /** Register the legacy and ordered binding projections and release them with this service. */
   private async openProjection(): Promise<void> {
     await this.ctx.effect(async () => {
-      const handle = await this.ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
-      this.askKnowledgeBinding = handle
-      return () => handle.dispose()
+      const legacyHandle = await this.ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+      const orderedHandle = await this.ctx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
+      this.askKnowledgeBinding = legacyHandle
+      this.askKnowledgeBindings = orderedHandle
+      return async () => {
+        await orderedHandle.dispose()
+        await legacyHandle.dispose()
+      }
     }, 'ask-knowledge binding projection')
+  }
+
+  private currentBindingsOf(session: Session): readonly AskKnowledgeBinding[] {
+    const ordered: readonly AskKnowledgeBinding[] | undefined = this.askKnowledgeBindings?.stateOf(session)
+    if (Array.isArray(ordered)) return [...(ordered as readonly AskKnowledgeBinding[])]
+    const legacy = this.askKnowledgeBinding?.stateOf(session)
+    return legacy == null ? [] : [legacy]
   }
 
   /**
@@ -280,7 +302,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
    * @param fn - exclusive work.
    * @returns the work result.
    */
-  withSessionLock<T>(sessionId: SessionId, fn: () => Promise<T>): Promise<T> {
+  override withSessionLock<T>(sessionId: SessionId, fn: () => Promise<T>): Promise<T> {
     return withSessionLock(sessionId, fn)
   }
 
@@ -410,77 +432,238 @@ export default class DesktopAskKnowledge extends AskKnowledge {
     })
   }
 
+  private async validateAndRecoverAttach(
+    libraryId: AskKnowledgeLibraryId,
+    sessionId: SessionId,
+    signal?: AbortSignal,
+  ): Promise<{ readonly session: Session; readonly binding: AskKnowledgeBinding }> {
+    const home = this.home()
+    const row = await requireLibrary(home, libraryId)
+    const session = this.ctx.get('sessions')?.get(sessionId)
+    if (session === undefined) {
+      throw new AskKnowledgeError('session-busy', `session ${sessionId} is not live`)
+    }
+    const vault = await assertVaultDir(home, row)
+    await recoverPendingAudits(this.ctx, this.config, vault, signal)
+    await healRejectedProposals(this.config, vault, signal)
+    return {
+      session,
+      binding: { libraryId, displayName: row.displayName },
+    }
+  }
+
+  private async touchLastUsedAdvisory(libraryId: AskKnowledgeLibraryId): Promise<void> {
+    try {
+      await touchLastUsed(this.home(), libraryId)
+    } catch (error: unknown) {
+      /* v8 ignore start -- last-used is advisory; attach already committed */
+      if (!(error instanceof AskKnowledgeError) || error.code !== 'library-missing') throw error
+      /* v8 ignore stop */
+    }
+  }
+
   /**
-   * Bind an existing Session to a library.
+   * Validate and recover one library for ordered append onto a live Session
+   * without publishing any Session event yet. Callers commit the resulting
+   * `ask-knowledge/binding-appended` event atomically through
+   * `ctx.sessions.appendDurable` and invoke `finalize()` only after commit
+   * succeeds.
    * @param request - library and session identities.
    * @param signal - caller lifetime.
-   * @returns a lease whose rollback undoes this attach.
+   * @returns validated binding metadata and a post-commit finalizer.
    */
-  override async attach(
-    request: { libraryId: AskKnowledgeLibraryId; sessionId: SessionId },
+  override async prepareAppend(
+    request: {
+      libraryId: AskKnowledgeLibraryId
+      sessionId: SessionId
+    },
     signal?: AbortSignal,
-  ): Promise<AskKnowledgeAttachLease> {
+  ): Promise<{ readonly binding: AskKnowledgeBinding; finalize(): Promise<void> }> {
     signal?.throwIfAborted()
     const home = this.home()
     await withCatalogLock(home, async () => {
       await requireLibrary(home, request.libraryId)
     })
+    const { binding } = await withSessionLock(request.sessionId, () =>
+      withLibraryLock(request.libraryId, () =>
+        this.validateAndRecoverAttach(request.libraryId, request.sessionId, signal),
+      ),
+    )
+    return {
+      binding,
+      finalize: () => this.touchLastUsedAdvisory(request.libraryId),
+    }
+  }
+
+  /**
+   * Bind an existing Session to a library. Defaults to legacy replacement;
+   * pass `mode: 'append'` for duplicate-free ordered binding starting from the
+   * current projection.
+   * @param request - library, session identity, and optional binding mode.
+   * @param signal - caller lifetime.
+   * @returns a lease whose rollback undoes this attach.
+   */
+  override async attach(
+    request: {
+      libraryId: AskKnowledgeLibraryId
+      sessionId: SessionId
+      mode?: 'replace' | 'append'
+    },
+    signal?: AbortSignal,
+  ): Promise<AskKnowledgeAttachLease> {
+    signal?.throwIfAborted()
+    const home = this.home()
+    const mode = request.mode ?? 'replace'
+    await withCatalogLock(home, async () => {
+      await requireLibrary(home, request.libraryId)
+    })
     const lease = await withSessionLock(request.sessionId, async () => {
       return await withLibraryLock(request.libraryId, async () => {
-        const row = await requireLibrary(home, request.libraryId)
-        const session = this.ctx.get('sessions')?.get(request.sessionId)
-        if (session === undefined) {
-          throw new AskKnowledgeError('session-busy', `session ${request.sessionId} is not live`)
+        const { session, binding } = await this.validateAndRecoverAttach(
+          request.libraryId,
+          request.sessionId,
+          signal,
+        )
+        const previousBindings = this.currentBindingsOf(session)
+
+        if (mode === 'append') {
+          const priorEntry = previousBindings.find(item => item.libraryId === request.libraryId)
+          const nextBindings = appendAskKnowledgeBinding(previousBindings, binding)
+          const changed = nextBindings !== previousBindings
+          if (changed) {
+            session.append('ask-knowledge/binding-appended', {
+              library: binding,
+              bindings: nextBindings,
+            })
+          }
+          return {
+            binding,
+            bindings: nextBindings,
+            rollback: () => withSessionLock(request.sessionId, () => {
+              if (!changed) return Promise.resolve()
+              const live = this.ctx.get('sessions')?.get(request.sessionId)
+              if (live === undefined) return Promise.resolve()
+              const liveBindings = this.currentBindingsOf(live)
+              if (priorEntry === undefined) {
+                const restored = removeAskKnowledgeBinding(liveBindings, request.libraryId)
+                if (restored !== liveBindings) {
+                  live.append('ask-knowledge/binding-removed', {
+                    libraryId: request.libraryId,
+                    bindings: restored,
+                  })
+                }
+              } else {
+                const restored = appendAskKnowledgeBinding(liveBindings, priorEntry)
+                if (restored !== liveBindings) {
+                  live.append('ask-knowledge/binding-appended', {
+                    library: priorEntry,
+                    bindings: restored,
+                  })
+                }
+              }
+              return Promise.resolve()
+            }),
+          }
         }
-        const vault = await assertVaultDir(home, row)
-        await recoverPendingAudits(this.ctx, this.config, vault, signal)
-        await healRejectedProposals(this.config, vault, signal)
-        const previous = this.askKnowledgeBinding?.stateOf(session)
-        if (previous != null && previous.libraryId !== request.libraryId) {
-          session.append('ask-knowledge/unbound', { libraryId: previous.libraryId })
-        }
-        const binding = { libraryId: request.libraryId, displayName: row.displayName }
-        if (previous?.libraryId !== request.libraryId) {
+
+        const firstPrev = previousBindings[0]
+        const alreadySingleSame = previousBindings.length === 1
+          && firstPrev !== undefined
+          && firstPrev.libraryId === request.libraryId
+          && firstPrev.displayName === binding.displayName
+        if (!alreadySingleSame) {
+          if (previousBindings.length === 1 && previousBindings[0] !== undefined && previousBindings[0].libraryId !== request.libraryId) {
+            session.append('ask-knowledge/unbound', { libraryId: previousBindings[0].libraryId })
+          }
           session.append('ask-knowledge/bound', binding)
         }
+        const nextBindings = [binding]
         return {
           binding,
+          bindings: nextBindings,
           rollback: () => withSessionLock(request.sessionId, () => {
+            if (alreadySingleSame) return Promise.resolve()
             const live = this.ctx.get('sessions')?.get(request.sessionId)
             if (live !== undefined) {
-              if (previous == null) live.append('ask-knowledge/unbound', { libraryId: request.libraryId })
-              else live.append('ask-knowledge/bound', previous)
+              const first = previousBindings[0]
+              if (first === undefined) {
+                live.append('ask-knowledge/unbound', { libraryId: request.libraryId })
+              } else {
+                live.append('ask-knowledge/bound', first)
+                let prefix: readonly AskKnowledgeBinding[] = [first]
+                for (const item of previousBindings.slice(1)) {
+                  prefix = appendAskKnowledgeBinding(prefix, item)
+                  live.append('ask-knowledge/binding-appended', { library: item, bindings: prefix })
+                }
+              }
             }
             return Promise.resolve()
           }),
         }
       })
     })
-    try {
-      await touchLastUsed(home, request.libraryId)
-    } catch (error: unknown) {
-      /* v8 ignore start -- last-used is advisory; attach already committed */
-      if (!(error instanceof AskKnowledgeError) || error.code !== 'library-missing') throw error
-      /* v8 ignore stop */
-    }
+    await this.touchLastUsedAdvisory(request.libraryId)
     return lease
   }
 
   /**
-   * Clear the bind on an existing Session.
-   * @param request - session identity.
+   * Detach one library from a Session's ordered bindings when `libraryId` is
+   * provided, or clear every binding when omitted.
+   * @param request - session identity and optional library id.
    * @param signal - caller lifetime.
    */
-  override async detach(request: { sessionId: SessionId }, signal?: AbortSignal): Promise<void> {
+  override async detach(
+    request: { sessionId: SessionId; libraryId?: AskKnowledgeLibraryId },
+    signal?: AbortSignal,
+  ): Promise<void> {
     signal?.throwIfAborted()
     await withSessionLock(request.sessionId, () => {
       const session = this.ctx.get('sessions')?.get(request.sessionId)
       if (session === undefined) {
         throw new AskKnowledgeError('session-busy', `session ${request.sessionId} is not live`)
       }
-      const binding = this.askKnowledgeBinding?.stateOf(session)
-      if (binding != null) session.append('ask-knowledge/unbound', { libraryId: binding.libraryId })
+      const current = this.currentBindingsOf(session)
+      if (request.libraryId !== undefined) {
+        if (!current.some(item => item.libraryId === request.libraryId)) return Promise.resolve()
+        const remaining = removeAskKnowledgeBinding(current, request.libraryId)
+        session.append('ask-knowledge/binding-removed', {
+          libraryId: request.libraryId,
+          bindings: remaining,
+        })
+        return Promise.resolve()
+      }
+      const first = current[0]
+      if (first !== undefined) session.append('ask-knowledge/unbound', { libraryId: first.libraryId })
       return Promise.resolve()
+    })
+  }
+
+  /**
+   * Reorder a Session's bound libraries explicitly, starting from the current
+   * projection.
+   * @param request - session identity and desired library id order.
+   * @param signal - caller lifetime.
+   * @returns the updated ordered bindings.
+   */
+  override async reorderBindings(
+    request: { sessionId: SessionId; libraryIds: readonly AskKnowledgeLibraryId[] },
+    signal?: AbortSignal,
+  ): Promise<readonly AskKnowledgeBinding[]> {
+    signal?.throwIfAborted()
+    return await withSessionLock(request.sessionId, () => {
+      const session = this.ctx.get('sessions')?.get(request.sessionId)
+      if (session === undefined) {
+        throw new AskKnowledgeError('session-busy', `session ${request.sessionId} is not live`)
+      }
+      const current = this.currentBindingsOf(session)
+      const reordered = reorderAskKnowledgeBindings(current, request.libraryIds)
+      if (reordered !== current) {
+        session.append('ask-knowledge/bindings-reordered', {
+          libraryIds: [...request.libraryIds],
+          bindings: reordered,
+        })
+      }
+      return Promise.resolve(reordered)
     })
   }
 

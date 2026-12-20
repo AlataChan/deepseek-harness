@@ -32,6 +32,17 @@ import {
 import { groupMembershipObservationSchema, type GroupMembershipObservation } from './group-audience.ts'
 import { dispatchTargetSchema } from './dispatch-target.ts'
 import { identifierFamilies } from './person-identity.ts'
+import {
+  cloudProjectPublicationCardActionSchema,
+  projectPublicationStateSchema,
+  type CloudProjectPublicationCardActionValue,
+} from './cloud-project-publication.ts'
+import {
+  stageAttachmentChunkInputSchema,
+  stagedAttachmentRefSchema,
+  type StageAttachmentChunkInput,
+  type StagedAttachmentRef,
+} from './inbound-attachments.ts'
 
 
 /** Format protocol version for Unix domain socket IPC framing. */
@@ -170,6 +181,8 @@ export const submitDeliveryRequestSchema = z.object({
   requesterDmChatId: z.string().min(1).optional(),
   /** Earlier public replies in the same group thread or verified replies to the same DM. */
   conversationHistory: z.array(publishedConversationTurnSchema).readonly().optional(),
+  /** Bounded raw attachments already transferred via `stage_attachment_chunk` for this delivery. */
+  attachments: z.array(stagedAttachmentRefSchema).readonly().optional(),
 }).strict()
 /** Validated durable delivery admission request. */
 export type SubmitDeliveryRequest = z.infer<typeof submitDeliveryRequestSchema>
@@ -282,12 +295,13 @@ export type SettleResultRequest = z.infer<typeof settleResultRequestSchema>
 export const groupBindingChallengeRequestSchema = z.object({
   id: z.string().min(1),
   type: z.literal('group_binding_challenge'),
+  provider: z.enum(['feishu', 'dingtalk']).optional(),
   appId: z.string().min(1),
   tenantId: z.string().min(1),
   chatId: z.string().min(1),
   chatType: z.enum(['p2p', 'group']),
   sender: z.object({
-    provider: z.literal('feishu'),
+    provider: z.enum(['feishu', 'dingtalk']),
     appId: z.string().min(1),
     tenantId: z.string().min(1),
     family: z.enum(identifierFamilies),
@@ -311,17 +325,19 @@ export type GroupBindingChallengeRequest = z.infer<typeof groupBindingChallengeR
 export const participantVerificationChallengeRequestSchema = z.object({
   id: z.string().min(1),
   type: z.literal('participant_verification_challenge'),
+  provider: z.enum(['feishu', 'dingtalk']).optional(),
   appId: z.string().min(1),
   tenantId: z.string().min(1),
   chatId: z.string().min(1),
   chatType: z.enum(['p2p', 'group']),
   sender: z.object({
-    provider: z.literal('feishu'),
+    provider: z.enum(['feishu', 'dingtalk']),
     appId: z.string().min(1),
     tenantId: z.string().min(1),
     family: z.enum(identifierFamilies),
     value: z.string().min(1),
   }).strict(),
+  senderStaffId: z.string().min(1).optional(),
   senderIds: z.object({
     open_id: z.string().min(1).optional(),
     user_id: z.string().min(1).optional(),
@@ -333,12 +349,40 @@ export const participantVerificationChallengeRequestSchema = z.object({
 /** Participant verification challenge consumption request sent over tenant IPC. */
 export type ParticipantVerificationChallengeRequest = z.infer<typeof participantVerificationChallengeRequestSchema>
 
+/** Bounded inbound attachment chunk transfer from ingress to the confined tenant runtime. */
+export const stageAttachmentChunkRequestSchema = stageAttachmentChunkInputSchema.extend({
+  id: z.string().min(1),
+  type: z.literal('stage_attachment_chunk'),
+}).strict()
+/** Bounded attachment chunk IPC request. */
+export type StageAttachmentChunkRequest = z.infer<typeof stageAttachmentChunkRequestSchema>
+
+/** Authenticated Feishu card approval decision forwarded from ingress to the tenant runtime. */
+export const projectPublicationCardDecisionRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('project_publication_card_decision'),
+  callbackEventId: z.string().min(1),
+  appId: z.string().min(1),
+  tenantId: z.string().min(1),
+  chatId: z.string().min(1),
+  chatKind: z.enum(['dm', 'group']),
+  openMessageId: z.string().min(1),
+  senderFamily: z.enum(identifierFamilies),
+  senderId: z.string().min(1),
+  actionValue: cloudProjectPublicationCardActionSchema,
+  destinationAudience: groupMembershipObservationSchema.optional(),
+}).strict()
+/** Authenticated Feishu card approval decision IPC request. */
+export type ProjectPublicationCardDecisionRequest = z.infer<typeof projectPublicationCardDecisionRequestSchema>
+
 /**
  * Discriminated union schema validating any incoming client request message.
  */
 export const ipcClientMessageSchema = z.discriminatedUnion('type', [
   initRequestSchema,
   submitDeliveryRequestSchema,
+  stageAttachmentChunkRequestSchema,
+  projectPublicationCardDecisionRequestSchema,
   getDeliveryRequestSchema,
   cancelDeliveryRequestSchema,
   getApprovalContextRequestSchema,
@@ -587,12 +631,38 @@ export const participantVerificationChallengeResponseSchema = z.object({
 /** Acknowledgement of a participant verification challenge attempt. */
 export type ParticipantVerificationChallengeResponse = z.infer<typeof participantVerificationChallengeResponseSchema>
 
+/** Acknowledgement for one bounded inbound attachment chunk staged in the tenant runtime. */
+export const stageAttachmentChunkResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('stage_attachment_chunk_ack'),
+  attachmentId: z.string().min(1),
+  complete: z.boolean(),
+  receivedBytes: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+}).strict()
+/** Acknowledgement of a staged attachment chunk. */
+export type StageAttachmentChunkResponse = z.infer<typeof stageAttachmentChunkResponseSchema>
+
+/** Acknowledgement for an authenticated Feishu card project-publication decision. */
+export const projectPublicationCardDecisionResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('project_publication_card_decision_ack'),
+  ok: z.boolean(),
+  state: projectPublicationStateSchema.optional(),
+  code: z.string().min(1).optional(),
+  toast: z.string().min(1),
+}).strict()
+/** Acknowledgement of a Feishu card project-publication decision. */
+export type ProjectPublicationCardDecisionResponse = z.infer<typeof projectPublicationCardDecisionResponseSchema>
+
 /**
  * Discriminated union schema validating any incoming server response message.
  */
 export const ipcServerMessageSchema = z.discriminatedUnion('type', [
   initResponseSchema,
   submitDeliveryResponseSchema,
+  stageAttachmentChunkResponseSchema,
+  projectPublicationCardDecisionResponseSchema,
   getDeliveryResponseSchema,
   cancelDeliveryResponseSchema,
   getApprovalContextResponseSchema,
@@ -881,6 +951,11 @@ function ipcRequestError(code: string, message: string, requestType: string | un
 export interface TenantRuntimeIpcHandler {
   /** Handle an incoming prompt delivery. */
   handleSubmitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse>
+  /** Accept one bounded raw attachment chunk staged before `submit_delivery`. */
+  handleStageAttachmentChunk?(request: StageAttachmentChunkRequest): Promise<StageAttachmentChunkResponse>
+  handleProjectPublicationCardDecision?(
+    request: ProjectPublicationCardDecisionRequest,
+  ): Promise<ProjectPublicationCardDecisionResponse>
   /** Run an owner refresh or revocation without opening a session. */
   handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse>
   /** Revalidate the grant and audience before a result is sent. */
@@ -1245,6 +1320,25 @@ export class TenantIpcSession {
         switch (msg.type) {
           case 'submit_delivery':
             reply = await withTimeout(this.handler.handleSubmitDelivery(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'stage_attachment_chunk':
+            if (!this.handler.handleStageAttachmentChunk) {
+              throw new Error('Attachment staging is not configured on this tenant runtime')
+            }
+            reply = await withTimeout(this.handler.handleStageAttachmentChunk(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'project_publication_card_decision':
+            if (!this.handler.handleProjectPublicationCardDecision) {
+              reply = {
+                id: msg.id,
+                type: 'project_publication_card_decision_ack',
+                ok: false,
+                code: 'PHASE_B_UNAVAILABLE',
+                toast: '项目发布审批服务未启用。',
+              }
+              break
+            }
+            reply = await withTimeout(this.handler.handleProjectPublicationCardDecision(msg), this.operationTimeoutMs, timeoutErr)
             break
           case 'route_command':
             reply = await withTimeout(this.handler.handleRouteCommand(msg), this.operationTimeoutMs, timeoutErr)
@@ -1967,6 +2061,7 @@ export class TenantIpcClient {
       readonly deploymentGeneration?: number | undefined
       readonly requesterDmChatId?: string | undefined
       readonly conversationHistory?: readonly PublishedConversationTurn[] | undefined
+      readonly attachments?: readonly StagedAttachmentRef[] | undefined
     },
     timeoutMs?: number,
   ): Promise<SubmitDeliveryResponse> {
@@ -1985,8 +2080,60 @@ export class TenantIpcClient {
       ...(params.deploymentGeneration !== undefined ? { deploymentGeneration: params.deploymentGeneration } : {}),
       ...(params.requesterDmChatId !== undefined ? { requesterDmChatId: params.requesterDmChatId } : {}),
       ...(params.conversationHistory !== undefined ? { conversationHistory: params.conversationHistory } : {}),
+      ...(params.attachments !== undefined ? { attachments: params.attachments } : {}),
     }
     return this.sendRequest<SubmitDeliveryResponse>(req, 'submit_delivery_ack', timeoutMs)
+  }
+
+  /**
+   * Transfer one bounded raw inbound attachment chunk to the tenant runtime before submitting the delivery.
+   *
+   * @param params - Validated chunk transfer fields.
+   * @returns Acknowledgement indicating whether the attachment is complete.
+   */
+  stageAttachmentChunk(params: StageAttachmentChunkInput): Promise<StageAttachmentChunkResponse> {
+    const req: StageAttachmentChunkRequest = {
+      id: randomUUID(),
+      type: 'stage_attachment_chunk',
+      ...params,
+    }
+    return this.sendRequest<StageAttachmentChunkResponse>(req, 'stage_attachment_chunk_ack')
+  }
+
+  /**
+   * Forward an authenticated Feishu interactive card approval decision for a Phase B cloud
+   * project publication to the tenant runtime.
+   *
+   * @param params - Authenticated callback identity, chat metadata, action value, and optional live group observation.
+   * @returns Structured decision status and localized toast message.
+   */
+  projectPublicationCardDecision(params: {
+    readonly callbackEventId: string
+    readonly appId: string
+    readonly tenantId: string
+    readonly chatId: string
+    readonly chatKind: 'dm' | 'group'
+    readonly openMessageId: string
+    readonly senderFamily: (typeof identifierFamilies)[number]
+    readonly senderId: string
+    readonly actionValue: CloudProjectPublicationCardActionValue
+    readonly destinationAudience?: GroupMembershipObservation | undefined
+  }): Promise<ProjectPublicationCardDecisionResponse> {
+    const req: ProjectPublicationCardDecisionRequest = {
+      id: randomUUID(),
+      type: 'project_publication_card_decision',
+      callbackEventId: params.callbackEventId,
+      appId: params.appId,
+      tenantId: params.tenantId,
+      chatId: params.chatId,
+      chatKind: params.chatKind,
+      openMessageId: params.openMessageId,
+      senderFamily: params.senderFamily,
+      senderId: params.senderId,
+      actionValue: params.actionValue,
+      ...(params.destinationAudience !== undefined ? { destinationAudience: params.destinationAudience } : {}),
+    }
+    return this.sendRequest<ProjectPublicationCardDecisionResponse>(req, 'project_publication_card_decision_ack')
   }
 
   /**
@@ -2033,6 +2180,7 @@ export class TenantIpcClient {
    * @returns Whether the challenge matched a pending single-use binding request.
    */
   consumeGroupBindingChallenge(params: {
+    readonly provider?: 'feishu' | 'dingtalk' | undefined
     readonly appId: string
     readonly tenantId: string
     readonly chatId: string
@@ -2046,6 +2194,7 @@ export class TenantIpcClient {
     const req: GroupBindingChallengeRequest = {
       id: randomUUID(),
       type: 'group_binding_challenge',
+      ...(params.provider !== undefined ? { provider: params.provider } : {}),
       appId: params.appId,
       tenantId: params.tenantId,
       chatId: params.chatId,
@@ -2066,11 +2215,13 @@ export class TenantIpcClient {
    * @returns Whether the challenge matched a pending participant verification request.
    */
   consumeParticipantVerificationChallenge(params: {
+    readonly provider?: 'feishu' | 'dingtalk' | undefined
     readonly appId: string
     readonly tenantId: string
     readonly chatId: string
     readonly chatType: 'p2p' | 'group'
     readonly sender: ParticipantVerificationChallengeRequest['sender']
+    readonly senderStaffId?: string | undefined
     readonly senderIds?: ParticipantVerificationChallengeRequest['senderIds']
     readonly text: string
     readonly eventId: string
@@ -2078,11 +2229,13 @@ export class TenantIpcClient {
     const req: ParticipantVerificationChallengeRequest = {
       id: randomUUID(),
       type: 'participant_verification_challenge',
+      ...(params.provider !== undefined ? { provider: params.provider } : {}),
       appId: params.appId,
       tenantId: params.tenantId,
       chatId: params.chatId,
       chatType: params.chatType,
       sender: params.sender,
+      ...(params.senderStaffId !== undefined ? { senderStaffId: params.senderStaffId } : {}),
       ...(params.senderIds !== undefined ? { senderIds: params.senderIds } : {}),
       text: params.text,
       eventId: params.eventId,

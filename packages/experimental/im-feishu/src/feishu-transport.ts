@@ -79,6 +79,10 @@ export const feishuTransportConfigSchema = z.object({
   connectionStatusPollIntervalMs: z.number().int().min(1).max(5_000).default(10),
   /** Optional exact open_id of this deployment's bot, required for pairing-only guided group binding challenges. */
   botOpenId: z.string().min(1).optional(),
+  /** Allow bounded Feishu file and image inbound attachments. Defaults to false. */
+  allowAttachments: z.boolean().default(false),
+  /** Maximum declared attachment size accepted at ingress in bytes. Defaults to 5 MiB. */
+  maxAttachmentBytes: z.number().int().min(1024).max(16 * 1024 * 1024).default(5 * 1024 * 1024),
   /** Absent keeps every group ignored. Present admits only that chat's bound-bot mention. */
   projectGroup: z.object({
     appId: z.string().min(1),
@@ -555,6 +559,7 @@ export class FeishuTransport {
       maxMessageBytes: this.config.maxMessageBytes,
       maxMessageAgeMs: this.config.maxMessageAgeMs,
       maxFutureSkewMs: this.config.maxFutureSkewMs,
+      ...(this.config.allowAttachments ? { allowAttachments: true, maxAttachmentBytes: this.config.maxAttachmentBytes } : {}),
       ...(this.referenceTimeMs !== undefined ? { referenceTimeMs: this.referenceTimeMs } : {}),
     }
 
@@ -601,6 +606,21 @@ export class FeishuTransport {
       code: 0,
       msg: result.duplicate ? 'duplicate_admitted' : 'admitted',
     }
+  }
+
+  /**
+   * Download one bounded Feishu message file or image resource through the transport's authenticated client.
+   *
+   * @param request - Message ID, resource key, resource type, and byte ceiling.
+   * @returns Bounded raw bytes and optional observed Content-Type header.
+   */
+  downloadMessageResource(request: {
+    readonly messageId: string
+    readonly resourceKey: string
+    readonly resourceType: 'file' | 'image'
+    readonly maxBytes: number
+  }): Promise<{ readonly bytes: Buffer; readonly contentType: string | null }> {
+    return this.outboundClient.downloadMessageResource(request)
   }
 
   /**

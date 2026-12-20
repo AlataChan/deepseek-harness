@@ -336,6 +336,7 @@ function createFixture(options?: {
       }
       return { statusCode: 200, body: {} }
     }),
+    confirmProjectPublication: vi.fn(async () => ({ statusCode: 200, body: {} })),
     sshInstall: vi.fn(async () => { throw new Error('unused') }),
   }
 

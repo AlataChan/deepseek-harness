@@ -3,9 +3,10 @@
 use dsh_desktop::admin_broker::{AdminConfirmationSpec, ConfirmationDriver};
 use dsh_desktop::carrier::ShutdownOutcome;
 use dsh_desktop::{
-    forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, CacheBundleArgs, DesktopShell,
-    ExchangeAdminSessionArgs, RuntimeConfig, SshInstallArgs, SshVerifyChallengeArgs,
-    TrustSshHostKeyArgs,
+    forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, CacheBundleArgs,
+    ConnectorWriteBrokerArgs, DesktopShell, ExchangeAdminSessionArgs, ProjectPublicationBrokerArgs,
+    RuntimeConfig, SshInstallArgs,
+    SshVerifyChallengeArgs, TrustSshHostKeyArgs,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -107,8 +108,19 @@ fn dispatch(
     shell: &Arc<Mutex<DesktopShell>>,
     broker: &Arc<AdminBroker>,
     out: &Arc<Mutex<std::io::Stdout>>,
-    request: HarnessRequest,
+    mut request: HarnessRequest,
 ) -> Result<(), String> {
+    // Tauri wraps typed broker arguments in `args`; direct harness callers pass them flat.
+    if request.cmd.starts_with("admin_broker_") {
+        let tauri_args = request
+            .args
+            .as_object_mut()
+            .filter(|args| args.len() == 1)
+            .and_then(|args| args.remove("args"));
+        if let Some(args) = tauri_args {
+            request.args = args;
+        }
+    }
     match request.cmd.as_str() {
         "admin_broker_isolation_status" => {
             return reply_ok(
@@ -211,6 +223,30 @@ fn dispatch(
                 Err(error) => reply_err(out, request.id, error),
             };
         }
+        "admin_broker_confirm_project_publication" => {
+            let args: ProjectPublicationBrokerArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.confirm_project_publication(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_confirm_connector_write" => {
+            let args: ConnectorWriteBrokerArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.confirm_connector_write(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
         "admin_broker_pick_bootstrap_identity" => {
             return match broker.pick_bootstrap_identity() {
                 Ok(value) => reply_ok(out, request.id, value),
@@ -227,6 +263,13 @@ fn dispatch(
         "admin_broker_cloud_model" => {
             let args = serde_json::from_value(request.args).map_err(|e| e.to_string())?;
             return match broker.cloud_model(args) {
+                Ok(value) => reply_ok(out, request.id, value),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_cloud_web_search" => {
+            let args = serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.cloud_web_search(args) {
                 Ok(value) => reply_ok(out, request.id, value),
                 Err(error) => reply_err(out, request.id, error),
             };

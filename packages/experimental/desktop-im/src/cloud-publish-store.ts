@@ -21,33 +21,67 @@ import {
   classifyLocalOnlyCapability,
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
+  downloadAndImportCloudArtifact,
   generateDeviceKeyPair,
   isSafeRelativeReleasePath,
   isSupportedStandingTeamId,
   linuxCapabilityInventorySchema,
   RemoteResidentAdminClient,
   ResidentAdminClientError,
+  seatRequestsConnectorGrants,
+  seatRequestsOptionalWebGrants,
   signDeviceProof,
   type AuthoredEmployeeProfileLike,
   type AuthoredStandingTeamLike,
   type AuthoredTeamSeatLike,
+  type CapabilityDisableState,
+  type CloudPhaseDReadinessSnapshot,
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
+  type CloudWebReadinessSnapshot,
+  type CloudWorkflowDescriptor,
   type DerivedCloudRelease,
   type LinuxCapabilityInventory,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import {
   cloudActivateInputSchema,
+  cloudArtifactImportInputSchema,
+  cloudAuthorizedTaskClientSchema,
+  cloudClarificationAnswerResultClientSchema,
+  cloudClarificationClientSchema,
+  cloudContinuationLinkInputSchema,
+  cloudContinuationRecordClientSchema,
+  cloudContinuationReferenceClientSchema,
+  cloudDingTalkOrgStatusClientSchema,
   cloudFirstAdminBeginInputSchema,
   cloudGroupBindingBeginInputSchema,
   cloudGroupBindingConfirmInputSchema,
   cloudInviteClaimInputSchema,
   cloudInviteInspectInputSchema,
+  cloudPhaseCReadinessClientSchema,
+  cloudPhaseDReadinessClientSchema,
+  cloudConnectorPreviewClientSchema,
+  cloudConnectorResourceClientSchema,
+  cloudConnectorWriteBrokerContextSchema,
+  cloudConnectorWriteBrokerPrepareInputSchema,
+  cloudConnectorWriteClientSchema,
+  cloudConnectorWritePrepareInputSchema,
   cloudPreflightInputSchema,
+  type CloudPhaseDReadinessClient,
+  type CloudConnectorPreviewClient,
+  type CloudConnectorResourceClient,
+  type CloudConnectorWriteBrokerContext,
+  type CloudConnectorWriteBrokerPrepareInput,
+  type CloudConnectorWriteClient,
+  type CloudConnectorWritePrepareInput,
+  cloudProjectPublicationBrokerPrepareInputSchema,
+  cloudProjectPublicationRequestInputSchema,
   cloudPublicationRequestSubmitInputSchema,
   cloudPublishDraftSchema,
   cloudRollbackInputSchema,
   cloudSaveFirstAdminDeviceInputSchema,
+  cloudScheduleClientSchema,
+  cloudScheduleOccurrenceClientSchema,
   cloudStageInputSchema,
   residentAdminEndpointInputSchema,
   residentAdminEndpointUrlClientSchema,
@@ -56,6 +90,16 @@ import {
   type CloudActivateInput,
   type CloudActivateResult,
   type CloudAdminChallengeBeginResult,
+  type CloudArtifactImportInput,
+  type CloudArtifactImportResult,
+  type CloudArtifactVersionClient,
+  type CloudAuthorizedTaskClient,
+  type CloudCapabilityStatusClient,
+  type CloudClarificationAnswerResultClient,
+  type CloudClarificationClient,
+  type CloudContinuationLinkInput,
+  type CloudContinuationRecordClient,
+  type CloudDingTalkOrgStatusClient,
   type CloudFirstAdminBeginInput,
   type CloudFirstAdminBeginResult,
   type CloudGroupBindingBeginInput,
@@ -68,8 +112,16 @@ import {
   type CloudInviteInspectInput,
   type CloudInviteInspectResult,
   type CloudOrgConnectionSummary,
+  type CloudPhaseCReadinessClient,
   type CloudPreflightInput,
   type CloudPreflightResult,
+  type CloudScheduleClient,
+  type CloudScheduleOccurrenceClient,
+  type CloudProjectPublicationBrokerContext,
+  type CloudProjectPublicationBrokerPrepareInput,
+  type CloudProjectPublicationRecordClient,
+  type CloudProjectPublicationRequestInput,
+  type CloudProjectPublicationStateClient,
   type CloudPublicationInboxResult,
   type CloudPublicationRequestClient,
   type CloudPublicationRequestSubmitInput,
@@ -136,6 +188,7 @@ export interface CloudPublishStoreOwner {
   getLocalFeishuSnapshot(this: void): Promise<ImSnapshot>
   disableLocalFeishu(this: void): Promise<ImSnapshot>
   cancelLocalFeishuPairing(this: void): Promise<ImSnapshot>
+  verifyLocalSessionExists?(this: void, sessionId: string): Promise<boolean>
 }
 
 const storedTransferIntentSchema = z.object({
@@ -169,6 +222,18 @@ const storedPendingEnrollmentSchema = z.object({
   expiresAt: z.string(),
 }).strict()
 
+const storedCloudContinuationSchema = cloudContinuationReferenceClientSchema.extend({
+  continuationId: z.uuid(),
+  localWorkspaceId: z.string().min(1).nullable().default(null),
+  localSessionId: z.string().min(1).nullable().default(null),
+  localSessionTitle: z.string().min(1).nullable().default(null),
+  localLinkedAt: z.string().nullable().default(null),
+}).strict()
+
+type StoredCloudContinuation = z.infer<typeof storedCloudContinuationSchema>
+
+const MAX_STORED_CLOUD_CONTINUATIONS = 100
+
 const storedResidentAdminSchema = z.object({
   schemaVersion: z.union([z.literal(1), z.literal(2)]),
   endpointUrl: residentAdminEndpointUrlClientSchema.optional(),
@@ -184,6 +249,7 @@ const storedResidentAdminSchema = z.object({
   pendingEnrollment: storedPendingEnrollmentSchema.optional(),
   draft: cloudPublishDraftSchema.optional(),
   transferredApps: z.record(z.string().min(1), storedTransferIntentSchema).default({}),
+  continuations: z.array(storedCloudContinuationSchema).default([]),
 }).strict()
 
 type StoredResidentAdmin = z.infer<typeof storedResidentAdminSchema>
@@ -193,7 +259,7 @@ type StoredResidentAdmin = z.infer<typeof storedResidentAdminSchema>
  * real authored entity preflight, and Feishu listener ownership transfer.
  */
 export class CloudPublishStore {
-  private state: StoredResidentAdmin = { schemaVersion: 1, transferredApps: {} }
+  private state: StoredResidentAdmin = { schemaVersion: 1, transferredApps: {}, continuations: [] }
   private client: RemoteResidentAdminClient | undefined
   private tail: Promise<unknown> = Promise.resolve()
   private disposed = false
@@ -271,6 +337,7 @@ export class CloudPublishStore {
         ...(!changed && this.state.pendingEnrollment !== undefined ? { pendingEnrollment: this.state.pendingEnrollment } : {}),
         ...(this.state.draft !== undefined ? { draft: this.state.draft } : {}),
         transferredApps: { ...this.state.transferredApps },
+        continuations: [...this.state.continuations],
       }
       this.rebuildClient()
       await this.persist()
@@ -501,6 +568,13 @@ export class CloudPublishStore {
         indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
       }
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      if (derived.manifest.manifestVersion >= 4 && this.state.lastCapabilities !== undefined && !this.supportsManifestV4()) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Linux resident service does not advertise manifest v4 declarative workflows; upgrade Linux before validating workflow releases',
+          {},
+        )
+      }
       if (input.reviewedFiles !== undefined) {
         verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
       }
@@ -539,6 +613,13 @@ export class CloudPublishStore {
       }
       const { client, token } = await this.requireEnrolledClient()
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      if (derived.manifest.manifestVersion >= 4 && this.state.lastCapabilities !== undefined && !this.supportsManifestV4()) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Linux resident service does not advertise manifest v4 declarative workflows; upgrade Linux before staging workflow releases',
+          {},
+        )
+      }
       const filesToUpload = input.reviewedFiles !== undefined
         ? verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
         : derived.files
@@ -669,11 +750,11 @@ export class CloudPublishStore {
    */
   recordCloudFeishuReleaseVerified(
     appId: string,
-    releaseProof: { readonly released: true; readonly listenerStopped: true; readonly releasedAt: string },
+    releaseProof: { readonly released: boolean; readonly listenerStopped: boolean; readonly releasedAt: string },
   ): Promise<ResidentAdminStatus> {
     return this.mutate(async () => {
       const trimmed = appId.trim()
-      if (trimmed === '' || releaseProof.released !== true || releaseProof.listenerStopped !== true) {
+      if (trimmed === '' || !releaseProof.released || !releaseProof.listenerStopped) {
         throw new RemoteError('desktopIm/cloud-invalid-input', 'Server-confirmed Feishu listener stop proof is required', {})
       }
       const nextTransferred = Object.fromEntries(
@@ -1042,6 +1123,78 @@ export class CloudPublishStore {
 
     const liveInventory = this.state.lastCapabilities
     const effectiveTenantId = input.tenantId ?? liveInventory?.tenantId ?? this.state.tenantId ?? 'local-preflight'
+    const requestsOptionalWebGrants = input.webGrants !== undefined
+      && seatRequestsOptionalWebGrants({ webGrants: input.webGrants })
+    const requestsConnectorGrants = input.connectorGrants !== undefined
+      && seatRequestsConnectorGrants({ connectorGrants: input.connectorGrants })
+    if (input.sourceKind !== 'employee' && requestsOptionalWebGrants) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'Optional public web capabilities are only supported on reviewed single-employee publications',
+        {},
+      )
+    }
+    if (input.sourceKind !== 'employee' && requestsConnectorGrants) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'Institution connector capabilities are only supported on reviewed single-employee publications',
+        {},
+      )
+    }
+    if (input.sourceKind === 'workflow' && input.workflowTarget === undefined) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'Declarative workflow releases require an exact workflowTarget (workflowId and workflowVersion)',
+        {},
+      )
+    }
+    if (input.sourceKind !== 'workflow' && input.workflowTarget !== undefined) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'workflowTarget is only allowed when sourceKind is "workflow"',
+        {},
+      )
+    }
+
+    // Read and verify reviewedFiles against on-disk regular-file bytes & SHA-256 digests BEFORE
+    // issuing any outbound HTTPS capability-status or readiness request, and freeze the verified
+    // buffers so subsequent async network round-trips cannot expose a post-review disk mutation.
+    const preVerifiedFiles = input.reviewedFiles !== undefined
+      ? await readAndVerifyReviewedFilesOnDisk(
+        workspaceCanonical,
+        input.selectedRelativePaths,
+        input.reviewedFiles,
+      )
+      : undefined
+
+    let liveWebReadiness: CloudWebReadinessSnapshot | undefined
+    let liveDisabledCapabilities: readonly CapabilityDisableState[] = []
+    if (requestsOptionalWebGrants && this.state.endpointUrl !== undefined) {
+      const capabilityStatus = await this.fetchLiveCapabilityStatusLocked().catch(() => null)
+      if (capabilityStatus !== null) {
+        liveWebReadiness = capabilityStatus.webReadiness
+        liveDisabledCapabilities = capabilityStatus.disabledCapabilities
+      } else {
+        const publicReadiness = await this.requireClient().probeWebReadiness().catch(() => null)
+        if (publicReadiness !== null) liveWebReadiness = publicReadiness.webReadiness
+      }
+    }
+    let liveConnectorReadiness: CloudPhaseDReadinessSnapshot | undefined
+    if (requestsConnectorGrants && this.state.endpointUrl !== undefined && this.supportsManifestV5()) {
+      const readiness = await this.fetchLivePhaseDReadinessLocked().catch(() => null)
+      if (readiness !== null) liveConnectorReadiness = readiness
+    }
+    let liveSupportedWorkflows: readonly CloudWorkflowDescriptor[] | undefined
+    if (input.sourceKind === 'workflow') {
+      if (liveInventory !== undefined && !liveInventory.manifestVersions.includes(4)) {
+        liveSupportedWorkflows = []
+      } else if (this.state.endpointUrl !== undefined && this.supportsManifestV4()) {
+        const readiness = await this.fetchLivePhaseCReadinessLocked().catch(() => null)
+        liveSupportedWorkflows = readiness !== null && readiness.workflows.qualified
+          ? readiness.workflows.supportedWorkflows
+          : []
+      }
+    }
     const inventory: LinuxCapabilityInventory = liveInventory ?? createLinuxCapabilityInventory({
       tenantId: effectiveTenantId,
       authorizedProjects: [input.projectCode],
@@ -1089,6 +1242,56 @@ export class CloudPublishStore {
         defaultModelCredentialRef: input.defaultModelCredentialRef,
         ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
         ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
+        ...(input.webGrants !== undefined ? { webGrants: input.webGrants } : {}),
+        ...(input.connectorGrants !== undefined ? { connectorGrants: input.connectorGrants } : {}),
+        ...(input.enableProjectMaterialTools !== undefined ? { enableProjectMaterialTools: input.enableProjectMaterialTools } : {}),
+        ...(liveWebReadiness !== undefined ? { webReadiness: liveWebReadiness } : {}),
+        ...(liveConnectorReadiness !== undefined ? { connectorReadiness: liveConnectorReadiness } : {}),
+        ...(liveDisabledCapabilities.length > 0 ? { disabledCapabilities: liveDisabledCapabilities } : {}),
+        ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
+        ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
+        ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
+        inventory,
+        enforceProvisionedCredentialRefs: liveInventory !== undefined,
+      })
+      return { derived, inventorySource }
+    }
+
+    if (input.sourceKind === 'workflow') {
+      const workflowTarget = input.workflowTarget
+      if (workflowTarget === undefined) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Declarative workflow releases require an exact workflowTarget (workflowId and workflowVersion)',
+          {},
+        )
+      }
+      const profile = await registry.getProfile(input.sourceId)
+      if (!profile || profile.deletedAt !== undefined || profile.archivedAt !== undefined) {
+        throw new RemoteError('desktopIm/cloud-candidate-not-found', `Authored employee '${input.sourceId}' is missing or archived`, {})
+      }
+      const derived = await deriveCloudReleaseFromLocalAuthoring({
+        source: {
+          kind: 'workflow',
+          workflowId: workflowTarget.workflowId,
+          workflowVersion: workflowTarget.workflowVersion,
+          profile,
+        },
+        tenantId: effectiveTenantId,
+        projectCode: input.projectCode,
+        ...(input.projectTitle !== undefined ? { projectTitle: input.projectTitle } : {}),
+        workspaceDir: workspaceCanonical,
+        ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        selectedRelativePaths: input.selectedRelativePaths,
+        ...(input.groupReadablePaths !== undefined ? { groupReadablePaths: input.groupReadablePaths } : {}),
+        guidelinesFile: input.guidelinesFile,
+        defaultModelRoute: input.defaultModelRoute,
+        defaultModelCredentialRef: input.defaultModelCredentialRef,
+        ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
+        ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
+        ...(input.enableProjectMaterialTools !== undefined ? { enableProjectMaterialTools: input.enableProjectMaterialTools } : {}),
+        ...(liveSupportedWorkflows !== undefined ? { supportedWorkflows: liveSupportedWorkflows } : {}),
+        ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
         ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
         ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
         inventory,
@@ -1119,6 +1322,7 @@ export class CloudPublishStore {
       defaultModelCredentialRef: input.defaultModelCredentialRef,
       ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
       ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
+      ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
       ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
       ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
       inventory,
@@ -1617,6 +1821,12 @@ export class CloudPublishStore {
   savePublishDraft(rawDraft: CloudPublishDraft): Promise<CloudOrgConnectionSummary> {
     return this.mutate(async () => {
       const draft = cloudPublishDraftSchema.parse(rawDraft)
+      if (draft.sourceKind === 'workflow' && draft.workflowTarget === undefined) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Workflow draft requires workflowTarget', {})
+      }
+      if (draft.sourceKind !== 'workflow' && draft.workflowTarget !== undefined) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'workflowTarget is only allowed on workflow drafts', {})
+      }
       this.state = { ...this.state, schemaVersion: 2, draft }
       await this.persist()
       return this.snapshotOrgConnectionLocked()
@@ -1764,15 +1974,20 @@ export class CloudPublishStore {
       }
       const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
       const { derived, verifiedFiles } = await this.reviewedRelease(input)
+      const includeCapabilityDetails = this.supportsManifestV3()
       let submissionRequestId = input.submissionRequestId
       if (input.reusePending) {
-        const inbox = await this.callAdmin(() => client.listPublicationRequests(deviceToken, { status: 'pending' }))
+        const inbox = await this.callAdmin(() => client.listPublicationRequests(deviceToken, {
+          status: 'pending',
+          ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+        }))
         const pending = inbox.requests.find(request =>
           request.authorDeviceId === member.deviceId && request.authorMemberId === member.memberId
           && request.manifestDigest === derived.validation.manifestDigest && request.audienceScope === input.audienceScope
           && (!input.baseActiveRevisionId || request.baseActiveRevisionId === input.baseActiveRevisionId))
         if (pending) submissionRequestId = pending.submissionRequestId
       }
+      const includeConnectorDetails = this.supportsManifestV5()
       const submitted = await this.callAdmin(() => client.submitPublicationRequest(deviceToken, {
         submissionRequestId: submissionRequestId ?? randomUUID(),
         manifest: derived.manifest,
@@ -1780,6 +1995,8 @@ export class CloudPublishStore {
         audienceScope: input.audienceScope,
         organizationWideConfirmed: input.organizationWideConfirmed,
         ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
+        ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+        ...(includeConnectorDetails ? { includeConnectorDetails: true } : {}),
       }))
       const { draft: _d, ...rest } = this.state
       this.state = { ...rest, schemaVersion: 2 }
@@ -1809,16 +2026,39 @@ export class CloudPublishStore {
     return { derived, verifiedFiles }
   }
 
-  /** Return the catalog visible to the connected member. */
-  async listSharedEmployees() {
+  /**
+   * Return the shared-employee catalog visible to the connected member.
+   *
+   * @returns Tenant shared-employee catalog and direct-publishing flag.
+   */
+  async listSharedEmployees(): Promise<z.output<typeof sharedEmployeeCatalogSchema>> {
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeCatalogSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'employees/list', {})))
   }
 
-  /** Publish only the locally reviewed employee revision to the whole organization. */
-  publishSharedEmployee(rawInput: CloudPublicationRequestSubmitInput) {
+  /**
+   * Publish only the locally reviewed employee revision to the whole organization.
+   *
+   * @param rawInput - Selected local employee revision, reviewed files, and confirmed audience.
+   * @returns Active published shared-employee revision metadata.
+   */
+  publishSharedEmployee(rawInput: CloudPublicationRequestSubmitInput): Promise<z.output<typeof sharedEmployeePublishResultSchema>> {
     return this.mutate(async () => {
       const input = parseReviewedInput(cloudPublicationRequestSubmitInputSchema, rawInput)
+      if (input.webGrants !== undefined && seatRequestsOptionalWebGrants({ webGrants: input.webGrants })) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Optional public web capabilities require reviewed publication and administrator approval; member direct publishing stays tool-free',
+          {},
+        )
+      }
+      if (input.connectorGrants !== undefined && seatRequestsConnectorGrants({ connectorGrants: input.connectorGrants })) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Institution business connector capabilities require reviewed publication and administrator approval; member direct publishing stays tool-free',
+          {},
+        )
+      }
       if (input.sourceKind !== 'employee' || input.audienceScope !== 'organization_wide'
         || !input.organizationWideConfirmed || !input.expectedManifestDigest) {
         throw new RemoteError('desktopIm/cloud-invalid-input', 'Confirm the reviewed employee release for the organization', {})
@@ -1836,21 +2076,36 @@ export class CloudPublishStore {
     })
   }
 
-  /** Load conversation titles for the enrolled member. */
-  async listSharedEmployeeChats(employeeId: string) {
+  /**
+   * Load conversation titles for the enrolled member.
+   *
+   * @param employeeId - Shared employee identifier.
+   * @returns Member-owned conversation summaries.
+   */
+  async listSharedEmployeeChats(employeeId: string): Promise<z.output<typeof sharedEmployeeChatsSchema>> {
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeChatsSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/list', { employeeId })))
   }
 
-  /** Read the selected private conversation from Linux. */
-  async readSharedEmployeeChat(rawInput: ReadSharedEmployeeChat) {
+  /**
+   * Read the selected private conversation from Linux.
+   *
+   * @param rawInput - Employee and conversation identifiers.
+   * @returns Completed turns from the member's private conversation.
+   */
+  async readSharedEmployeeChat(rawInput: ReadSharedEmployeeChat): Promise<z.output<typeof sharedEmployeeChatSchema>> {
     const input = readSharedEmployeeChatSchema.parse(rawInput)
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeChatSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/read', input)))
   }
 
-  /** Execute a member-authored turn on the connected Linux runtime. */
-  async sendSharedEmployeeMessage(rawInput: SendSharedEmployeeMessage) {
+  /**
+   * Execute a member-authored turn on the connected Linux runtime.
+   *
+   * @param rawInput - Conversation target, message text, and idempotent request ID.
+   * @returns Updated private conversation transcript.
+   */
+  async sendSharedEmployeeMessage(rawInput: SendSharedEmployeeMessage): Promise<z.output<typeof sharedEmployeeChatSchema>> {
     const input = sendSharedEmployeeMessageSchema.parse(rawInput)
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeChatSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/send', input)))
@@ -1869,7 +2124,13 @@ export class CloudPublishStore {
   }): Promise<CloudPublicationInboxResult> {
     return this.mutate(async () => {
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
-      const listed = await this.callAdmin(() => client.listPublicationRequests(deviceToken, filter))
+      const includeCapabilityDetails = this.supportsManifestV3()
+      const includeConnectorDetails = this.supportsManifestV5()
+      const listed = await this.callAdmin(() => client.listPublicationRequests(deviceToken, {
+        ...(filter ?? {}),
+        ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+        ...(includeConnectorDetails ? { includeConnectorDetails: true } : {}),
+      }))
       return {
         tenantId: this.state.tenantId ?? listed.requests[0]?.tenantId ?? 'unknown',
         organizationName: this.state.organizationName ?? null,
@@ -1891,8 +2152,708 @@ export class CloudPublishStore {
   getPublicationRequest(requestId: string): Promise<CloudPublicationRequestClient> {
     return this.mutate(async () => {
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
-      return this.callAdmin(() => client.getPublicationRequest(deviceToken, requestId))
+      const includeCapabilityDetails = this.supportsManifestV3()
+      const includeConnectorDetails = this.supportsManifestV5()
+      return this.callAdmin(() => client.getPublicationRequest(
+        deviceToken,
+        requestId,
+        includeCapabilityDetails || includeConnectorDetails
+          ? {
+            ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+            ...(includeConnectorDetails ? { includeConnectorDetails: true } : {}),
+          }
+          : undefined,
+      ))
     })
+  }
+
+  /**
+   * Query live public web readiness, active employee effective grants, monotonic authorization
+   * sequence, and active capability disablements from Linux. Returns `null` when disconnected
+   * or when speaking to an older Linux resident service without the capability status endpoint.
+   *
+   * @returns Authenticated capability status snapshot, or `null` when unsupported or disconnected.
+   */
+  getCapabilityStatus(): Promise<CloudCapabilityStatusClient | null> {
+    return this.mutate(() => this.fetchLiveCapabilityStatusLocked())
+  }
+
+  /**
+   * List authorized cloud tasks visible to the enrolled organization device (independent of static Team Room config).
+   *
+   * @param filter - Optional project code filter.
+   * @returns Authorized task progress, attachments, and deliverables.
+   */
+  async listCloudTasks(filter?: { readonly projectCode?: string | undefined }): Promise<readonly CloudAuthorizedTaskClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const tasks = await this.callAdmin(() => client.listCloudTasks(deviceToken, filter))
+    return z.array(cloudAuthorizedTaskClientSchema).parse(tasks)
+  }
+
+  /**
+   * Retrieve live progress, attachments, and deliverables for one authorized cloud task.
+   *
+   * @param taskId - Cloud task identifier.
+   * @returns Authorized cloud task view.
+   */
+  async getCloudTask(taskId: string): Promise<CloudAuthorizedTaskClient> {
+    const trimmed = taskId.trim()
+    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'taskId is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const task = await this.callAdmin(() => client.getCloudTask(deviceToken, trimmed))
+    return cloudAuthorizedTaskClientSchema.parse(task)
+  }
+
+  /**
+   * Read the truthful Linux Phase C capability readiness snapshot for the enrolled organization device.
+   *
+   * @returns Verified Phase C capability readiness snapshot.
+   */
+  async getCloudPhaseCReadiness(): Promise<CloudPhaseCReadinessClient> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const readiness = await this.callAdmin(() => client.getOrgPhaseCReadiness(deviceToken))
+    return cloudPhaseCReadinessClientSchema.parse(readiness)
+  }
+
+  /**
+   * List durable follow-up clarifications visible to the enrolled organization member.
+   *
+   * @param filter - Optional project, task, or clarification state filter.
+   * @returns Matching saved clarification records.
+   */
+  async listCloudClarifications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: 'pending' | 'answered' | 'expired' | 'cancelled' | undefined
+  }): Promise<readonly CloudClarificationClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const clarifications = await this.callAdmin(() => client.listCloudClarifications(deviceToken, filter))
+    return z.array(cloudClarificationClientSchema).parse(clarifications)
+  }
+
+  /**
+   * Submit an authenticated answer from the authorized asker to resume a paused cloud task.
+   *
+   * @param input - Clarification UUID and non-empty answer text.
+   * @returns Updated clarification record and resumed task execution status.
+   */
+  async answerCloudClarification(input: {
+    readonly clarificationId: string
+    readonly answerText: string
+  }): Promise<CloudClarificationAnswerResultClient> {
+    const clarificationId = z.uuid().parse(input.clarificationId)
+    const answerText = input.answerText.trim()
+    if (!answerText) throw new RemoteError('desktopIm/cloud-invalid-input', 'answerText is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const result = await this.callAdmin(() => client.answerCloudClarification(deviceToken, { clarificationId, answerText }))
+    return cloudClarificationAnswerResultClientSchema.parse(result)
+  }
+
+  /**
+   * List durable cloud schedules visible to the enrolled organization member.
+   *
+   * @param filter - Optional project or lifecycle state filter.
+   * @returns Matching schedules.
+   */
+  async listCloudSchedules(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: 'active' | 'paused' | 'stopped' | 'completed' | undefined
+  }): Promise<readonly CloudScheduleClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const listed = await this.callAdmin(() => client.listOrgSchedules(deviceToken, filter))
+    return z.array(cloudScheduleClientSchema).parse(listed.schedules)
+  }
+
+  /**
+   * Read one cloud schedule and its ordered occurrence history.
+   *
+   * @param scheduleRuleId - Schedule UUID.
+   * @returns Schedule record and occurrence history.
+   */
+  async getCloudSchedule(scheduleRuleId: string): Promise<{
+    readonly schedule: CloudScheduleClient
+    readonly occurrences: readonly CloudScheduleOccurrenceClient[]
+  }> {
+    const id = z.uuid().parse(scheduleRuleId)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const detail = await this.callAdmin(() => client.getOrgSchedule(deviceToken, id))
+    return {
+      schedule: cloudScheduleClientSchema.parse(detail.schedule),
+      occurrences: z.array(cloudScheduleOccurrenceClientSchema).parse(detail.occurrences),
+    }
+  }
+
+  /**
+   * List durable scheduled execution & delivery occurrences visible to the enrolled member.
+   *
+   * @param filter - Optional schedule, project, or delivery status filter.
+   * @returns Matching occurrences ordered newest first.
+   */
+  async listCloudScheduleOccurrences(filter?: {
+    readonly scheduleRuleId?: string | undefined
+    readonly projectCode?: string | undefined
+    readonly deliveryStatus?: 'pending' | 'sent' | 'platform_accepted' | 'uncertain' | 'suppressed' | 'failed' | undefined
+  }): Promise<readonly CloudScheduleOccurrenceClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const listed = await this.callAdmin(() => client.listOrgScheduleOccurrences(deviceToken, filter))
+    return z.array(cloudScheduleOccurrenceClientSchema).parse(listed.occurrences)
+  }
+
+  /**
+   * Read non-secret DingTalk channel status, verified participants, and bound group routes.
+   *
+   * @returns DingTalk channel status snapshot.
+   */
+  async getCloudDingTalkStatus(): Promise<CloudDingTalkOrgStatusClient> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const status = await this.callAdmin(() => client.getOrgDingTalkStatus(deviceToken))
+    return cloudDingTalkOrgStatusClientSchema.parse(status)
+  }
+
+  /**
+   * List immutable versioned artifacts visible to the enrolled organization device.
+   *
+   * @param filter - Optional taskId or projectCode filter.
+   * @returns Authorized artifact versions.
+   */
+  async listCloudArtifacts(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudArtifactVersionClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(() => client.listCloudArtifacts(deviceToken, filter))
+  }
+
+  /**
+   * Perform digest-verified chunked download and atomic local import of an authorized cloud
+   * artifact into a user-owned local folder for Desktop continuation (strictly local; never syncs
+   * edits back to Linux), and durably persist the immutable `CloudContinuationReference` in Desktop state.
+   *
+   * @param rawInput - Task ID, artifact UUID, version, expected SHA-256, destination directory, optional file name, and collision policy.
+   * @returns Persisted local continuation record including imported path, SHA-256 digest, and continuation UUID.
+   */
+  async importCloudArtifact(rawInput: CloudArtifactImportInput): Promise<CloudArtifactImportResult> {
+    const input = cloudArtifactImportInputSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const reference = await this.callAdmin(() => downloadAndImportCloudArtifact({
+      taskId: input.taskId,
+      artifactId: input.artifactId,
+      version: input.version,
+      expectedSha256: input.expectedSha256,
+      destinationDir: input.targetDirectory,
+      ...(input.fileName !== undefined ? { targetFileName: input.fileName } : {}),
+      collisionPolicy: input.collisionPolicy,
+      fetchChunk: params => client.readCloudArtifactChunk(deviceToken, params),
+    }))
+    const parsedRef = cloudContinuationReferenceClientSchema.parse(reference)
+    const record: StoredCloudContinuation = storedCloudContinuationSchema.parse({
+      ...parsedRef,
+      continuationId: randomUUID(),
+      localWorkspaceId: null,
+      localSessionId: null,
+      localSessionTitle: null,
+      localLinkedAt: null,
+    })
+    return this.mutate(async () => {
+      const next = [record, ...this.state.continuations].slice(0, MAX_STORED_CLOUD_CONTINUATIONS)
+      this.state = {
+        ...this.state,
+        schemaVersion: 2,
+        continuations: next,
+      }
+      await this.persist()
+      return cloudContinuationRecordClientSchema.parse({
+        ...record,
+        importedFileAvailable: true,
+        localSessionAvailable: false,
+      })
+    })
+  }
+
+  /**
+   * List durably persisted local continuation records surviving UI unmount and Desktop reload,
+   * annotating whether each imported local file and linked local Session are currently usable.
+   *
+   * @param filter - Optional taskId or projectCode filter.
+   * @returns Persisted local continuation records newest-first.
+   */
+  async listCloudContinuations(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudContinuationRecordClient[]> {
+    const snapshot = await this.mutate(() => [...this.state.continuations])
+    const filtered = snapshot.filter((entry) => {
+      if (filter?.taskId !== undefined && entry.taskId !== filter.taskId) return false
+      if (filter?.projectCode !== undefined && entry.projectCode !== filter.projectCode) return false
+      return true
+    })
+    return Promise.all(filtered.map(entry => this.describeContinuationAvailability(entry)))
+  }
+
+  /**
+   * Verify a persisted local continuation record before starting or reopening its local Desktop
+   * Session. Rejects missing records, missing or symlinked files, and digest drift before initial link.
+   *
+   * @param continuationId - Persisted continuation UUID.
+   * @returns Verified local continuation record with current file and session availability.
+   */
+  async verifyCloudContinuation(continuationId: string): Promise<CloudContinuationRecordClient> {
+    const id = z.uuid().parse(continuationId)
+    const stored = await this.mutate(() => this.state.continuations.find(entry => entry.continuationId === id))
+    if (!stored) {
+      throw new RemoteError('desktopIm/cloud-continuation-missing', `Local continuation '${id}' not found`, {})
+    }
+    const regularFile = await this.isRegularNonSymlinkFile(stored.importedPath)
+    if (!regularFile) {
+      throw new RemoteError(
+        'desktopIm/cloud-continuation-corrupt',
+        `Imported artifact file is unavailable or not a regular file: ${stored.importedPath}`,
+        {},
+      )
+    }
+    if (stored.localSessionId === null) {
+      const bytes = await readFile(stored.importedPath)
+      const actualSha = createHash('sha256').update(bytes).digest('hex')
+      if (actualSha !== stored.sha256) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-corrupt',
+          `Imported artifact digest mismatch before local continuation handoff (expected ${stored.sha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
+          {},
+        )
+      }
+    }
+    const localSessionAvailable = stored.localSessionId !== null
+      ? await this.checkLocalSessionAvailable(stored.localSessionId)
+      : false
+    return cloudContinuationRecordClientSchema.parse({
+      ...stored,
+      importedFileAvailable: true,
+      localSessionAvailable,
+    })
+  }
+
+  /**
+   * Durably link a verified persisted continuation record to its real local Desktop Workspace and
+   * Session so the mapping survives reload and reopening.
+   *
+   * @param rawInput - Continuation UUID, local Workspace ID, local Session ID, and Session title.
+   * @returns Updated persisted local continuation record.
+   */
+  linkCloudContinuationSession(rawInput: CloudContinuationLinkInput): Promise<CloudContinuationRecordClient> {
+    const input = cloudContinuationLinkInputSchema.parse(rawInput)
+    return this.mutate(async () => {
+      const idx = this.state.continuations.findIndex(entry => entry.continuationId === input.continuationId)
+      if (idx === -1) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-missing',
+          `Local continuation '${input.continuationId}' not found`,
+          {},
+        )
+      }
+      const existing = this.state.continuations[idx]
+      if (!existing) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-missing',
+          `Local continuation '${input.continuationId}' not found`,
+          {},
+        )
+      }
+      const regularFile = await this.isRegularNonSymlinkFile(existing.importedPath)
+      if (!regularFile) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-corrupt',
+          `Imported artifact file is unavailable: ${existing.importedPath}`,
+          {},
+        )
+      }
+      const sessionExists = await this.checkLocalSessionAvailable(input.localSessionId)
+      if (!sessionExists) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-session-missing',
+          `Local continuation Session '${input.localSessionId}' does not exist on this Desktop host`,
+          {},
+        )
+      }
+      const updated: StoredCloudContinuation = storedCloudContinuationSchema.parse({
+        ...existing,
+        localWorkspaceId: input.localWorkspaceId,
+        localSessionId: input.localSessionId,
+        localSessionTitle: input.localSessionTitle,
+        localLinkedAt: new Date().toISOString(),
+      })
+      const next = [...this.state.continuations]
+      next[idx] = updated
+      this.state = {
+        ...this.state,
+        schemaVersion: 2,
+        continuations: next,
+      }
+      await this.persist()
+      return cloudContinuationRecordClientSchema.parse({
+        ...updated,
+        importedFileAvailable: true,
+        localSessionAvailable: true,
+      })
+    })
+  }
+
+  private async isRegularNonSymlinkFile(filePath: string): Promise<boolean> {
+    try {
+      const info = await lstat(filePath)
+      return !info.isSymbolicLink() && info.isFile()
+    } catch (_error: unknown) {
+      return false
+    }
+  }
+
+  private async checkLocalSessionAvailable(sessionId: string): Promise<boolean> {
+    if (!this.owner.verifyLocalSessionExists) return true
+    try {
+      return await this.owner.verifyLocalSessionExists(sessionId)
+    } catch (_error: unknown) {
+      return false
+    }
+  }
+
+  private async describeContinuationAvailability(
+    entry: StoredCloudContinuation,
+  ): Promise<CloudContinuationRecordClient> {
+    const importedFileAvailable = await this.isRegularNonSymlinkFile(entry.importedPath)
+    const localSessionAvailable = entry.localSessionId !== null
+      ? await this.checkLocalSessionAvailable(entry.localSessionId)
+      : false
+    return cloudContinuationRecordClientSchema.parse({
+      ...entry,
+      importedFileAvailable,
+      localSessionAvailable,
+    })
+  }
+
+  /**
+   * Submit a project-owner private-to-group publication request pinned to exact task, revision,
+   * material digest or immutable artifact version, and bound group destination.
+   *
+   * @param rawInput - Task ID, destination group chat ID, payload kind, and text or artifact coordinates.
+   * @returns Created durable project publication record and idempotency flag.
+   */
+  async requestCloudProjectPublication(rawInput: CloudProjectPublicationRequestInput): Promise<{
+    readonly record: CloudProjectPublicationRecordClient
+    readonly idempotentReplay: boolean
+  }> {
+    const input = cloudProjectPublicationRequestInputSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.requestProjectPublication(deviceToken, {
+      clientRequestId: input.clientRequestId ?? randomUUID(),
+      taskId: input.taskId,
+      destinationChatId: input.destinationChatId,
+      payloadKind: input.payloadKind,
+      ...(input.summaryText !== undefined ? { summaryText: input.summaryText } : {}),
+      ...(input.artifactId !== undefined ? { artifactId: input.artifactId } : {}),
+      ...(input.artifactVersion !== undefined ? { artifactVersion: input.artifactVersion } : {}),
+    }))
+    return { record: res.record, idempotentReplay: res.deduplicated }
+  }
+
+  /**
+   * List durable project-owner publication records where the enrolled member is requester or designated manager.
+   *
+   * @param filter - Optional project code or lifecycle state filter.
+   * @returns Separate non-admin project publication inbox records.
+   */
+  async listCloudProjectPublications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: CloudProjectPublicationStateClient | undefined
+  }): Promise<readonly CloudProjectPublicationRecordClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const requestFilter = {
+      ...(filter?.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
+      ...(filter?.state !== undefined ? { status: filter.state } : {}),
+    }
+    const listed = await this.callAdmin(() => client.listProjectPublications(deviceToken, requestFilter))
+    return listed.requests
+  }
+
+  /**
+   * Look up a single durable project-owner publication record by UUID.
+   *
+   * @param publicationId - Project publication UUID.
+   * @returns Durable publication record with viewer role.
+   */
+  async getCloudProjectPublication(publicationId: string): Promise<CloudProjectPublicationRecordClient> {
+    const trimmed = publicationId.trim()
+    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'publicationId is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(() => client.getProjectPublication(deviceToken, trimmed))
+  }
+
+  /**
+   * Dispatch an approved project-owner publication to its bound Feishu group after live pre-send checks.
+   *
+   * @param publicationId - Project publication UUID.
+   * @returns Updated durable publication record.
+   */
+  async dispatchCloudProjectPublication(publicationId: string): Promise<{ readonly record: CloudProjectPublicationRecordClient }> {
+    const trimmed = publicationId.trim()
+    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'publicationId is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(() => client.dispatchProjectPublication(deviceToken, trimmed))
+  }
+
+  /**
+   * Prepare pinned TLS metadata and a short-lived, single-use, exact-action-bound Ed25519 proof for
+   * the native Rust broker's non-host project publication confirmation prompt
+   * (`admin_broker_confirm_project_publication`).
+   * Keeps the enrolled member's long-lived `deviceToken` and Ed25519 private key strictly inside
+   * the Host credential boundary and never touches SSH host-admin sessions.
+   *
+   * @param rawInput - Publication UUID, exact intended action (`approve`/`reject`/`reconcile`), and optional reconcile coordinates.
+   * @returns Live publication record, pinned TLS trust anchor, and single-use action-bound `actionProof`.
+   */
+  async prepareCloudProjectPublicationBroker(
+    rawInput: CloudProjectPublicationBrokerPrepareInput,
+  ): Promise<CloudProjectPublicationBrokerContext> {
+    const input = cloudProjectPublicationBrokerPrepareInputSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const endpointUrl = this.state.endpointUrl
+    const caCertPem = this.state.caCertPem
+    const serverCertSha256 = this.state.serverCertSha256
+    if (!endpointUrl || !caCertPem || !serverCertSha256) {
+      throw new RemoteError('desktopIm/cloud-not-configured', 'Pinned Linux TLS trust anchor is required for native confirmation', {})
+    }
+    const record = await this.callAdmin(() => client.getProjectPublication(deviceToken, input.publicationId))
+    if (record.viewerRole !== 'manager' && record.viewerRole !== 'both') {
+      throw new RemoteError('desktopIm/cloud-admin-rejected', 'Only a designated project approver can decide or reconcile this project publication', {
+        code: 'NOT_DESIGNATED_MANAGER',
+        statusCode: 403,
+      })
+    }
+    const devicePrivateKey = await this.owner.getOrgDevicePrivateKey?.()
+    if (!devicePrivateKey) {
+      throw new RemoteError(
+        'desktopIm/cloud-not-enrolled',
+        'Enrolled device signing key is unavailable in Desktop credentials; re-enroll this device before confirming project publications',
+        {},
+      )
+    }
+    const challenge = await this.callAdmin(() => client.issueProjectPublicationChallenge(deviceToken, {
+      publicationId: record.publicationId,
+      action: input.action,
+      expectedTaskId: record.taskId,
+      expectedRevisionId: record.revisionId,
+      expectedDestinationChatId: record.destinationChatId,
+      expectedBindingDigest: record.bindingDigest,
+      expectedSummarySha256: record.summarySha256,
+      ...(record.artifactId !== null ? { expectedArtifactId: record.artifactId } : {}),
+      ...(record.artifactVersion !== null ? { expectedArtifactVersion: record.artifactVersion } : {}),
+      ...(record.artifactSha256 !== null ? { expectedArtifactSha256: record.artifactSha256 } : {}),
+      ...(input.reconcileOutcome !== undefined ? { reconcileOutcome: input.reconcileOutcome } : {}),
+      ...(input.platformMessageId !== undefined ? { platformMessageId: input.platformMessageId } : {}),
+    }))
+    const signatureBase64 = signDeviceProof(devicePrivateKey, challenge.proofPayload)
+    return {
+      record,
+      organizationName: this.state.organizationName ?? this.state.tenantId ?? record.tenantId,
+      endpointUrl,
+      caCertPem,
+      serverCertSha256,
+      actionProof: {
+        deviceId: challenge.deviceId,
+        challengeId: challenge.challengeId,
+        signatureBase64,
+        expiresAt: challenge.expiresAt,
+      },
+    }
+  }
+
+  private supportsManifestV3(): boolean {
+    return this.state.lastCapabilities?.manifestVersions.includes(3) === true
+  }
+
+  private supportsManifestV4(): boolean {
+    return this.state.lastCapabilities?.manifestVersions.includes(4) === true
+  }
+
+  private supportsManifestV5(): boolean {
+    return this.state.lastCapabilities?.manifestVersions.includes(5) === true
+  }
+
+  private async fetchLivePhaseDReadinessLocked(): Promise<CloudPhaseDReadinessSnapshot | null> {
+    if (this.state.endpointUrl === undefined || !this.supportsManifestV5()) return null
+    const client = this.requireClient()
+    if (this.state.orgMember !== undefined) {
+      const deviceToken = await this.owner.getOrgDeviceToken?.()
+      if (deviceToken !== undefined && deviceToken !== '') {
+        return await this.callAdmin(() => client.getPhaseDReadinessWithDevice(deviceToken))
+      }
+    }
+    return null
+  }
+
+  /**
+   * Read the versioned Phase D connector readiness snapshot from the connected Linux service.
+   *
+   * @returns Phase D readiness snapshot, or null when the server does not advertise manifest v5.
+   */
+  async getPhaseDReadiness(): Promise<CloudPhaseDReadinessClient | null> {
+    const raw = await this.fetchLivePhaseDReadinessLocked()
+    return raw !== null ? cloudPhaseDReadinessClientSchema.parse(raw) : null
+  }
+
+  /**
+   * List enrolled non-secret Phase D connector resources visible to this enrolled device.
+   *
+   * @param filter - Optional projectCode filter.
+   * @returns Enrolled connector resources.
+   */
+  async listConnectorResources(
+    filter: { readonly projectCode?: string | undefined } = {},
+  ): Promise<readonly CloudConnectorResourceClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const listed = await this.callAdmin(() => client.listConnectorResourcesWithDevice(deviceToken, filter))
+    return listed.resources.map(res => cloudConnectorResourceClientSchema.parse(res))
+  }
+
+  /**
+   * Preview one configured enrolled Feishu Base record with strict field projection under caller permissions.
+   *
+   * @param resourceId - Enrolled connector resource identifier.
+   * @returns Strictly projected record fields and digest.
+   */
+  async previewConnectorResource(resourceId: string): Promise<CloudConnectorPreviewClient> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const preview = await this.callAdmin(() => client.previewConnectorResourceWithDevice(deviceToken, resourceId))
+    return cloudConnectorPreviewClientSchema.parse(preview)
+  }
+
+  /**
+   * Prepare an inert single-field connector write intent for Desktop approval.
+   *
+   * @param rawInput - Target resource ID, proposed plain-text value, and optional metadata.
+   * @returns Persisted `prepared` write record.
+   */
+  async prepareConnectorWrite(rawInput: CloudConnectorWritePrepareInput): Promise<CloudConnectorWriteClient> {
+    const input = cloudConnectorWritePrepareInputSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.prepareConnectorWriteWithDevice(deviceToken, input))
+    return cloudConnectorWriteClientSchema.parse(res.write)
+  }
+
+  /**
+   * List durable Phase D connector write intents visible to this enrolled device.
+   *
+   * @param filter - Optional project, resource, task, or state filter.
+   * @returns Matching durable write records.
+   */
+  async listConnectorWrites(filter: {
+    readonly projectCode?: string | undefined
+    readonly resourceId?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: CloudConnectorWriteClient['state'] | undefined
+  } = {}): Promise<readonly CloudConnectorWriteClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.listConnectorWritesWithDevice(deviceToken, filter))
+    return res.writes.map(item => cloudConnectorWriteClientSchema.parse(item))
+  }
+
+  /**
+   * Prepare pinned TLS metadata and a single-use action-bound Ed25519 proof for a designated
+   * approver or operator to confirm a Phase D connector write decision or reconciliation natively.
+   *
+   * @param rawInput - Write UUID and exact intended action (`approve`, `reject`, or `reconcile`).
+   * @returns Live write record, pinned TLS trust anchor, and single-use `actionProof`.
+   */
+  async prepareConnectorWriteBroker(
+    rawInput: CloudConnectorWriteBrokerPrepareInput,
+  ): Promise<CloudConnectorWriteBrokerContext> {
+    const input = cloudConnectorWriteBrokerPrepareInputSchema.parse(rawInput)
+    const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
+    const endpointUrl = this.state.endpointUrl
+    const caCertPem = this.state.caCertPem
+    const serverCertSha256 = this.state.serverCertSha256
+    if (!endpointUrl || !caCertPem || !serverCertSha256) {
+      throw new RemoteError('desktopIm/cloud-not-configured', 'Pinned Linux TLS trust anchor is required for native confirmation', {})
+    }
+    const detail = await this.callAdmin(() => client.getConnectorWriteWithDevice(deviceToken, input.writeId))
+    const devicePrivateKey = await this.owner.getOrgDevicePrivateKey?.()
+    if (!devicePrivateKey) {
+      throw new RemoteError(
+        'desktopIm/cloud-not-enrolled',
+        'Enrolled device signing key is unavailable in Desktop credentials; re-enroll this device before confirming connector writes',
+        {},
+      )
+    }
+    const challenge = await this.callAdmin(() => client.issueConnectorWriteChallengeWithDevice(deviceToken, {
+      writeId: detail.write.writeId,
+      action: input.action,
+      expectedBindingDigest: detail.write.bindingDigest,
+    }))
+    const signatureBase64 = signDeviceProof(devicePrivateKey, challenge.canonicalMessage)
+    return cloudConnectorWriteBrokerContextSchema.parse({
+      record: detail.write,
+      organizationName: this.state.organizationName ?? this.state.tenantId ?? detail.write.tenantId,
+      endpointUrl,
+      caCertPem,
+      serverCertSha256,
+      actionProof: {
+        deviceId: member.deviceId,
+        challengeId: challenge.challengeId,
+        signatureBase64,
+        expiresAt: challenge.expiresAt,
+      },
+    })
+  }
+
+  /**
+   * Execute an already-approved Phase D connector write after live pre-dispatch rechecks.
+   *
+   * @param input - Write UUID and optional expected binding digest.
+   * @returns Updated durable write record and idempotent replay flag.
+   */
+  async executeConnectorWrite(input: {
+    readonly writeId: string
+    readonly expectedBindingDigest?: string | undefined
+  }): Promise<{ readonly write: CloudConnectorWriteClient; readonly idempotentReplay: boolean }> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.executeConnectorWriteWithDevice(deviceToken, input))
+    return {
+      write: cloudConnectorWriteClientSchema.parse(res.write),
+      idempotentReplay: res.idempotentReplay,
+    }
+  }
+
+  private async fetchLivePhaseCReadinessLocked(): Promise<CloudPhaseCReadinessClient | null> {
+    if (this.state.endpointUrl === undefined || !this.supportsManifestV4()) return null
+    const client = this.requireClient()
+    if (this.state.orgMember !== undefined) {
+      const deviceToken = await this.owner.getOrgDeviceToken?.()
+      if (deviceToken !== undefined && deviceToken !== '') {
+        const readiness = await this.callAdmin(() => client.getOrgPhaseCReadiness(deviceToken))
+        return cloudPhaseCReadinessClientSchema.parse(readiness)
+      }
+    }
+    const adminToken = await this.owner.getAdminToken()
+    if (adminToken !== undefined && adminToken !== '') {
+      const readiness = await this.callAdmin(() => client.getAdminPhaseCReadiness(adminToken))
+      return cloudPhaseCReadinessClientSchema.parse(readiness)
+    }
+    return null
+  }
+
+  private async fetchLiveCapabilityStatusLocked(): Promise<CloudCapabilityStatusClient | null> {
+    if (this.state.endpointUrl === undefined) return null
+    const client = this.requireClient()
+    const options = this.supportsManifestV4() ? { includeWorkflowDetails: true } : undefined
+    if (this.state.orgMember !== undefined) {
+      const deviceToken = await this.owner.getOrgDeviceToken?.()
+      if (deviceToken !== undefined && deviceToken !== '') {
+        return this.callAdmin(() => client.getCapabilityStatus(deviceToken, options))
+      }
+    }
+    const adminToken = await this.owner.getAdminToken()
+    if (adminToken !== undefined && adminToken !== '') {
+      return this.callAdmin(() => client.getAdminCapabilityStatus(adminToken, options))
+    }
+    return null
   }
 
   private buildTransientOrConfiguredClient(input: {
@@ -1938,6 +2899,7 @@ export class CloudPublishStore {
       ...(!changed && this.state.pendingEnrollment !== undefined ? { pendingEnrollment: this.state.pendingEnrollment } : {}),
       ...(this.state.draft !== undefined ? { draft: this.state.draft } : {}),
       transferredApps: { ...this.state.transferredApps },
+      continuations: [...this.state.continuations],
     }
     this.rebuildClient()
     await this.persist()
@@ -2103,7 +3065,7 @@ export class CloudPublishStore {
     await writeFileAtomic(this.file(), `${JSON.stringify(this.state)}\n`, { mode: 0o600, dirMode: 0o700 })
   }
 
-  private mutate<T>(work: () => Promise<T>): Promise<T> {
+  private mutate<T>(work: () => Promise<T> | T): Promise<T> {
     if (this.disposed) return Promise.reject(new RemoteError('desktopIm/closed', 'Desktop IM is closed', {}))
     const next = this.tail.then(
       () => (this.disposed ? Promise.reject(new RemoteError('desktopIm/closed', 'Desktop IM is closed', {})) : work()),
@@ -2178,6 +3140,81 @@ function indexReviewedFileEvidence(
     }
   }
   return reviewedByPath
+}
+
+async function readAndVerifyReviewedFilesOnDisk(
+  workspaceCanonical: string,
+  selectedRelativePaths: readonly string[],
+  reviewedFiles: readonly CloudReviewedFileEvidence[],
+): Promise<ReadonlyMap<string, Buffer>> {
+  const reviewedByPath = indexReviewedFileEvidence(selectedRelativePaths, reviewedFiles)
+  const verified = new Map<string, Buffer>()
+  for (const [relPath, expected] of reviewedByPath.entries()) {
+    const segments = relPath.split('/')
+    let cursor = workspaceCanonical
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i]
+      if (segment === undefined) continue
+      cursor = join(cursor, segment)
+      let info
+      try {
+        info = await lstat(cursor)
+      } catch {
+        throw new RemoteError(
+          'desktopIm/cloud-reviewed-files-mismatch',
+          `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+          {},
+        )
+      }
+      if (info.isSymbolicLink() || (i === segments.length - 1 && !info.isFile())) {
+        throw new RemoteError(
+          'desktopIm/cloud-reviewed-files-mismatch',
+          `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+          {},
+        )
+      }
+    }
+    let resolvedFile: string
+    try {
+      resolvedFile = await realpath(cursor)
+    } catch {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+        {},
+      )
+    }
+    const rel = relative(workspaceCanonical, resolvedFile)
+    if (rel === '' || rel.startsWith(`..${sep}`) || rel === '..' || isAbsolute(rel)) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+        {},
+      )
+    }
+    let rawBuffer: Buffer
+    try {
+      rawBuffer = await readFile(resolvedFile)
+    } catch {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+        {},
+      )
+    }
+    const immutableBuffer = Buffer.from(rawBuffer)
+    const actualBytes = immutableBuffer.byteLength
+    const actualSha256 = createHash('sha256').update(immutableBuffer).digest('hex')
+    if (actualBytes !== expected.bytes || actualSha256 !== expected.sha256) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' changed since preview (expected ${expected.bytes} bytes / ${expected.sha256.slice(0, 12)}, current ${actualBytes} bytes / ${actualSha256.slice(0, 12)}); rescan and review before submitting`,
+        {},
+      )
+    }
+    verified.set(relPath, immutableBuffer)
+  }
+  return verified
 }
 
 function verifyReviewedFilesAgainstDerivedPayload(

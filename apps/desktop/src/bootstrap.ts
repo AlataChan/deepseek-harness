@@ -116,12 +116,18 @@ export interface DesktopAdminBrokerBridge {
   privilegedRequest(args: Record<string, unknown>): Promise<unknown>
   /** Execute a read-only or non-destructive administration API call through the in-memory session. */
   adminApiRequest(args: Record<string, unknown>): Promise<unknown>
+  /** Execute a confirmed non-host designated manager project-publication decision or reconciliation. */
+  confirmProjectPublication(args: Record<string, unknown>): Promise<unknown>
+  /** Execute a confirmed Phase D connector write decision or uncertain reconciliation. */
+  confirmConnectorWrite(args: Record<string, unknown>): Promise<unknown>
   /** Choose a local bootstrap login key in a native panel. */
   pickBootstrapIdentity(): Promise<unknown>
   /** Inspect a pinned Linux host and verify its organization service. */
   discoverLinux(args: Record<string, unknown>): Promise<unknown>
   /** Test or configure the cloud resident LLM model via native secure input. */
   cloudModel(args: Record<string, unknown>): Promise<unknown>
+  /** Inspect, test, configure, or rotate the cloud resident web search credential via native secure input. */
+  cloudWebSearch(args: Record<string, unknown>): Promise<unknown>
   /** Test, configure, or rotate the cloud Feishu ingress service via native secure input. */
   cloudFeishu(args: Record<string, unknown>): Promise<unknown>
   /** Test or configure the Linux DingTalk Stream listener via native secure input. */
@@ -542,9 +548,12 @@ async function finishDesktopClient(
     exchangeAdminSession: (args: Record<string, unknown>) => options.port.invoke('admin_broker_exchange_admin_session', { args }),
     privilegedRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_privileged_request', { args }),
     adminApiRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_admin_api', { args }),
+    confirmProjectPublication: (args: Record<string, unknown>) => options.port.invoke('admin_broker_confirm_project_publication', { args }),
+    confirmConnectorWrite: (args: Record<string, unknown>) => options.port.invoke('admin_broker_confirm_connector_write', { args }),
     pickBootstrapIdentity: () => options.port.invoke('admin_broker_pick_bootstrap_identity'),
     discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
     cloudModel: args => options.port.invoke('admin_broker_cloud_model', { args }),
+    cloudWebSearch: args => options.port.invoke('admin_broker_cloud_web_search', { args }),
     cloudFeishu: args => options.port.invoke('admin_broker_cloud_feishu', { args }),
     cloudDingTalk: args => options.port.invoke('admin_broker_cloud_dingtalk', { args }),
     savedLinuxStatus: args => options.port.invoke('admin_broker_saved_linux_status', { args }),

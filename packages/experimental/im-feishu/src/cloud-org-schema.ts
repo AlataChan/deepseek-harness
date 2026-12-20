@@ -17,9 +17,20 @@ import {
 } from 'node:crypto'
 import { z } from 'zod'
 import {
+  CLOUD_RELEASE_MANIFEST_V5,
+  availableOptionalWebToolsFromReadiness,
+  capabilityAudienceSchema,
   cloudDesiredAudienceSchema,
+  optionalWebCapabilitySchema,
+  resolveEffectiveSeatCapabilities,
+  type CapabilityAudience,
+  type CapabilityDisableState,
   type CloudDesiredAudience,
+  type CloudPhaseDReadinessSnapshot,
   type CloudReleaseManifest,
+  type CloudWebReadinessSnapshot,
+  type ConnectorCapabilityDisableState,
+  type OptionalWebCapability,
 } from './cloud-release.ts'
 import { identifierFamilies } from './person-identity.ts'
 
@@ -235,6 +246,56 @@ export const publicationAudienceScopeSchema = z.enum([
 /** Requested audience scope tier for a publication request. */
 export type PublicationAudienceScope = z.infer<typeof publicationAudienceScopeSchema>
 
+/** Per-audience effective optional web capability diff shown in Desktop review and approval inbox. */
+export const audienceCapabilityDiffSchema = z.object({
+  audience: z.enum(['private', 'group']),
+  requested: z.array(optionalWebCapabilitySchema),
+  available: z.array(optionalWebCapabilitySchema),
+  previousEffective: z.array(optionalWebCapabilitySchema),
+  effective: z.array(optionalWebCapabilitySchema),
+  added: z.array(optionalWebCapabilitySchema),
+  removed: z.array(optionalWebCapabilitySchema),
+  masked: z.array(optionalWebCapabilitySchema),
+  restoreRequested: z.array(optionalWebCapabilitySchema),
+}).strict()
+
+/** Per-audience capability diff for one delivery audience (`private` or `group`). */
+export type AudienceCapabilityDiff = z.infer<typeof audienceCapabilityDiffSchema>
+
+/** Combined private and group effective capability diffs for a publication request. */
+export const publicationCapabilityDiffsSchema = z.object({
+  private: audienceCapabilityDiffSchema,
+  group: audienceCapabilityDiffSchema,
+}).strict()
+
+/** Combined private and group capability diffs. */
+export type PublicationCapabilityDiffs = z.infer<typeof publicationCapabilityDiffsSchema>
+
+/** Per-audience Phase D connector capability diff (`<resourceId>:<operation>` tokens). */
+export const audienceConnectorCapabilityDiffSchema = z.object({
+  audience: capabilityAudienceSchema,
+  requested: z.array(z.string().min(1)),
+  available: z.array(z.string().min(1)),
+  previousEffective: z.array(z.string().min(1)),
+  effective: z.array(z.string().min(1)),
+  added: z.array(z.string().min(1)),
+  removed: z.array(z.string().min(1)),
+  masked: z.array(z.string().min(1)),
+  restoreRequested: z.array(z.string().min(1)),
+}).strict()
+
+/** Per-audience Phase D connector capability diff. */
+export type AudienceConnectorCapabilityDiff = z.infer<typeof audienceConnectorCapabilityDiffSchema>
+
+/** Combined private and group Phase D connector capability diffs. */
+export const publicationConnectorCapabilityDiffsSchema = z.object({
+  private: audienceConnectorCapabilityDiffSchema,
+  group: audienceConnectorCapabilityDiffSchema,
+}).strict()
+
+/** Combined private and group Phase D connector capability diffs. */
+export type PublicationConnectorCapabilityDiffs = z.infer<typeof publicationConnectorCapabilityDiffsSchema>
+
 /** Structured diff shown to the administrator before approving a publication request. */
 export const publicationRequestDiffSummarySchema = z.object({
   filesAdded: z.array(z.string().min(1)),
@@ -245,6 +306,8 @@ export const publicationRequestDiffSummarySchema = z.object({
   audienceChanged: z.boolean(),
   previousAudienceSummary: z.string().min(1),
   requestedAudienceSummary: z.string().min(1),
+  capabilityDiffs: publicationCapabilityDiffsSchema.optional(),
+  connectorCapabilityDiffs: publicationConnectorCapabilityDiffsSchema.optional(),
 }).strict()
 
 /** Server-computed diff summary comparing a submitted candidate against the online base revision. */
@@ -331,6 +394,7 @@ export const publicationRequestDecisionSchema = z.object({
   boundManifestDigest: sha256HexSchema,
   boundAudienceDigest: sha256HexSchema,
   boundAudienceScope: publicationAudienceScopeSchema,
+  approvedAtSeq: z.number().int().positive().nullable().optional(),
 }).strict()
 
 /** Recorded decision on a publication request. */
@@ -361,7 +425,7 @@ export const publicationRequestRecordSchema = z.object({
   tenantId: z.string().min(1),
   organizationName: z.string().min(1),
   projectCode: z.string().min(1),
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   targetId: z.string().min(1),
   targetName: z.string().min(1),
   authorMemberId: z.string().min(1),
@@ -512,6 +576,235 @@ export function summarizeAudience(
   return extras.join(', ')
 }
 
+/** Optional live readiness, approval sequence, and disablement context for computing effective capability diffs. */
+export interface PublicationDiffCapabilityContext {
+  readonly webReadiness?: CloudWebReadinessSnapshot | undefined
+  readonly disabledCapabilities?: readonly CapabilityDisableState[] | undefined
+  readonly baseApprovedAtSeq?: number | null | undefined
+  /** Projected approval sequence strictly above all current disables for previewing restoration on approval. */
+  readonly candidateProjectedApprovalSeq?: number | undefined
+  readonly connectorReadiness?: CloudPhaseDReadinessSnapshot | undefined
+  readonly disabledConnectorCapabilities?: readonly ConnectorCapabilityDisableState[] | undefined
+  readonly baseApprovedAtConnectorSeq?: number | null | undefined
+  /** Projected connector approval sequence strictly above all current connector disables for previewing restoration. */
+  readonly candidateProjectedConnectorApprovalSeq?: number | undefined
+}
+
+function resolveManifestEffectiveToolsForDiff(
+  manifest: CloudReleaseManifest | null,
+  audience: CapabilityAudience,
+  options: {
+    readonly availableOptionalTools?: ReadonlySet<OptionalWebCapability> | undefined
+    readonly disabledCapabilities?: readonly CapabilityDisableState[] | undefined
+    readonly revisionApprovedAtSeq?: number | null | undefined
+    readonly groupWebGrantsSupported?: boolean | undefined
+    readonly connectorReadiness?: CloudPhaseDReadinessSnapshot | undefined
+    readonly disabledConnectorCapabilities?: readonly ConnectorCapabilityDisableState[] | undefined
+    readonly revisionApprovedAtConnectorSeq?: number | null | undefined
+  },
+): {
+  readonly allTools: Set<string>
+  readonly requested: OptionalWebCapability[]
+  readonly effective: OptionalWebCapability[]
+  readonly masked: OptionalWebCapability[]
+  readonly restoreRequested: OptionalWebCapability[]
+  readonly connectorRequested: string[]
+  readonly connectorEffective: string[]
+  readonly connectorMasked: string[]
+  readonly connectorRestoreRequested: string[]
+} {
+  const allTools = new Set<string>()
+  const requested = new Set<OptionalWebCapability>()
+  const effective = new Set<OptionalWebCapability>()
+  const masked = new Set<OptionalWebCapability>()
+  const restoreRequested = new Set<OptionalWebCapability>()
+  const connectorRequested = new Set<string>()
+  const connectorEffective = new Set<string>()
+  const connectorMasked = new Set<string>()
+  const connectorRestoreRequested = new Set<string>()
+  if (manifest === null) {
+    return {
+      allTools,
+      requested: [],
+      effective: [],
+      masked: [],
+      restoreRequested: [],
+      connectorRequested: [],
+      connectorEffective: [],
+      connectorMasked: [],
+      connectorRestoreRequested: [],
+    }
+  }
+  const isTeam = manifest.sourceKind === 'standing_team'
+  for (const seat of manifest.seats) {
+    const role = isTeam
+      ? (seat.role === 'lead' ? 'team-lead' : 'team-seat')
+      : 'private'
+    const resolved = resolveEffectiveSeatCapabilities({
+      manifestVersion: manifest.manifestVersion,
+      sourceKind: manifest.sourceKind,
+      seat,
+      role,
+      audience,
+      ...(options.availableOptionalTools !== undefined ? { availableOptionalTools: options.availableOptionalTools } : {}),
+      ...(options.disabledCapabilities !== undefined ? { disabledCapabilities: options.disabledCapabilities } : {}),
+      revisionApprovedAtSeq: options.revisionApprovedAtSeq,
+      ...(options.groupWebGrantsSupported !== undefined ? { groupWebGrantsSupported: options.groupWebGrantsSupported } : {}),
+      ...(options.connectorReadiness !== undefined ? { connectorReadiness: options.connectorReadiness } : {}),
+      ...(options.disabledConnectorCapabilities !== undefined
+        ? { disabledConnectorCapabilities: options.disabledConnectorCapabilities }
+        : {}),
+      revisionApprovedAtConnectorSeq: options.revisionApprovedAtConnectorSeq,
+    })
+    for (const tool of resolved.effectiveTools) allTools.add(tool)
+    for (const cap of resolved.requestedWebCapabilities) requested.add(cap)
+    for (const cap of resolved.effectiveWebCapabilities) effective.add(cap)
+    for (const cap of resolved.maskedWebCapabilities) masked.add(cap)
+    for (const cap of resolved.restoreRequestedCapabilities) restoreRequested.add(cap)
+    for (const cap of resolved.requestedConnectorCapabilities) connectorRequested.add(cap)
+    for (const cap of resolved.effectiveConnectorCapabilities) connectorEffective.add(cap)
+    for (const cap of resolved.maskedConnectorCapabilities) connectorMasked.add(cap)
+    for (const cap of resolved.restoreRequestedConnectorCapabilities) connectorRestoreRequested.add(cap)
+  }
+  return {
+    allTools,
+    requested: [...requested].sort(),
+    effective: [...effective].sort(),
+    masked: [...masked].sort(),
+    restoreRequested: [...restoreRequested].sort(),
+    connectorRequested: [...connectorRequested].sort(),
+    connectorEffective: [...connectorEffective].sort(),
+    connectorMasked: [...connectorMasked].sort(),
+    connectorRestoreRequested: [...connectorRestoreRequested].sort(),
+  }
+}
+
+/**
+ * Compute per-audience (`private` and `group`) effective Phase D connector capability diffs
+ * using the exact same shared effective grant resolution algorithm.
+ *
+ * @param baseManifest - Active online manifest (or `null` for seeded `rev-0`).
+ * @param candidateManifest - Candidate manifest under review.
+ * @param context - Live connector readiness, disablement state, and approval sequences.
+ * @returns Per-audience connector capability diffs for private and group deliveries.
+ */
+export function computeAudienceConnectorCapabilityDiffs(
+  baseManifest: CloudReleaseManifest | null,
+  candidateManifest: CloudReleaseManifest,
+  context: PublicationDiffCapabilityContext = {},
+): PublicationConnectorCapabilityDiffs {
+  const maxConnectorDisableSeq = (context.disabledConnectorCapabilities ?? []).reduce(
+    (max, record) => Math.max(max, record.disabledAtSeq),
+    0,
+  )
+  const projectedConnectorApprovalSeq = context.candidateProjectedConnectorApprovalSeq ?? (maxConnectorDisableSeq + 1)
+  const availableTokens: string[] = []
+  if (context.connectorReadiness !== undefined) {
+    for (const res of context.connectorReadiness.resources) {
+      if (res.status !== 'active' || res.projectCode !== candidateManifest.projectCode) continue
+      if (res.readEnabled && context.connectorReadiness.tools.getRecordRegistered) {
+        availableTokens.push(`${res.resourceId}:read_record`)
+      }
+      if (res.writeEnabled && context.connectorReadiness.tools.prepareUpdateRegistered) {
+        availableTokens.push(`${res.resourceId}:update_field`)
+      }
+    }
+  }
+  availableTokens.sort()
+
+  const buildAudience = (audience: CapabilityAudience): AudienceConnectorCapabilityDiff => {
+    const base = resolveManifestEffectiveToolsForDiff(baseManifest, audience, {
+      connectorReadiness: context.connectorReadiness,
+      disabledConnectorCapabilities: context.disabledConnectorCapabilities,
+      revisionApprovedAtConnectorSeq: context.baseApprovedAtConnectorSeq,
+    })
+    const next = resolveManifestEffectiveToolsForDiff(candidateManifest, audience, {
+      connectorReadiness: context.connectorReadiness,
+      disabledConnectorCapabilities: context.disabledConnectorCapabilities,
+      revisionApprovedAtConnectorSeq: projectedConnectorApprovalSeq,
+    })
+    const baseEff = new Set(base.connectorEffective)
+    const nextEff = new Set(next.connectorEffective)
+    return {
+      audience,
+      requested: next.connectorRequested,
+      available: [...availableTokens],
+      previousEffective: base.connectorEffective,
+      effective: next.connectorEffective,
+      added: next.connectorEffective.filter(cap => !baseEff.has(cap)),
+      removed: base.connectorEffective.filter(cap => !nextEff.has(cap)),
+      masked: next.connectorMasked,
+      restoreRequested: next.connectorRestoreRequested,
+    }
+  }
+
+  return {
+    private: buildAudience('private'),
+    group: buildAudience('group'),
+  }
+}
+
+/**
+ * Compute per-audience (`private` and `group`) effective capability diffs using the shared
+ * effective grant resolution algorithm.
+ *
+ * @param baseManifest - Active online manifest (or `null` for seeded `rev-0`).
+ * @param candidateManifest - Candidate manifest under review.
+ * @param context - Live readiness, disablement state, and approval sequences.
+ * @returns Per-audience capability diffs for private and group deliveries.
+ */
+export function computeAudienceCapabilityDiffs(
+  baseManifest: CloudReleaseManifest | null,
+  candidateManifest: CloudReleaseManifest,
+  context: PublicationDiffCapabilityContext = {},
+): PublicationCapabilityDiffs {
+  const availableSet = context.webReadiness !== undefined
+    ? availableOptionalWebToolsFromReadiness(context.webReadiness)
+    : undefined
+  const groupSupported = context.webReadiness?.groupWebGrantsSupported ?? true
+  const maxDisableSeq = (context.disabledCapabilities ?? []).reduce(
+    (max, record) => Math.max(max, record.disabledAtSeq),
+    0,
+  )
+  const projectedApprovalSeq = context.candidateProjectedApprovalSeq ?? (maxDisableSeq + 1)
+
+  const buildAudience = (audience: CapabilityAudience): AudienceCapabilityDiff => {
+    const base = resolveManifestEffectiveToolsForDiff(baseManifest, audience, {
+      availableOptionalTools: availableSet,
+      disabledCapabilities: context.disabledCapabilities,
+      revisionApprovedAtSeq: context.baseApprovedAtSeq,
+      groupWebGrantsSupported: groupSupported,
+    })
+    const next = resolveManifestEffectiveToolsForDiff(candidateManifest, audience, {
+      availableOptionalTools: availableSet,
+      disabledCapabilities: context.disabledCapabilities,
+      revisionApprovedAtSeq: projectedApprovalSeq,
+      groupWebGrantsSupported: groupSupported,
+    })
+    const baseEff = new Set(base.effective)
+    const nextEff = new Set(next.effective)
+    const available: OptionalWebCapability[] = availableSet !== undefined
+      ? ([...availableSet].filter(() => audience === 'private' || groupSupported).sort())
+      : []
+    return {
+      audience,
+      requested: next.requested,
+      available,
+      previousEffective: base.effective,
+      effective: next.effective,
+      added: next.effective.filter(cap => !baseEff.has(cap)),
+      removed: base.effective.filter(cap => !nextEff.has(cap)),
+      masked: next.masked,
+      restoreRequested: next.restoreRequested,
+    }
+  }
+
+  return {
+    private: buildAudience('private'),
+    group: buildAudience('group'),
+  }
+}
+
 /**
  * Compute deterministic file, tool, and audience diffs between an active base manifest
  * and a submitted candidate manifest for administrator approval review.
@@ -520,13 +813,15 @@ export function summarizeAudience(
  * @param candidateManifest - Newly submitted immutable candidate manifest.
  * @param requestedScope - Requested audience scope tier.
  * @param baseScope - Audience scope of the base online revision if known.
- * @returns Structured diff summary for files, tools, and audience.
+ * @param capabilityContext - Optional live readiness and disablement context for effective capability resolution.
+ * @returns Structured diff summary for files, tools, audience, and per-audience optional web capabilities.
  */
 export function computePublicationDiffSummary(
   baseManifest: CloudReleaseManifest | null,
   candidateManifest: CloudReleaseManifest,
   requestedScope: PublicationAudienceScope,
   baseScope: PublicationAudienceScope = 'narrow',
+  capabilityContext?: PublicationDiffCapabilityContext,
 ): PublicationRequestDiffSummary {
   const baseFiles = new Map((baseManifest?.files ?? []).map(file => [file.relativePath, file.sha256]))
   const nextFiles = new Map(candidateManifest.files.map(file => [file.relativePath, file.sha256]))
@@ -542,10 +837,69 @@ export function computePublicationDiffSummary(
     if (!nextFiles.has(path)) filesRemoved.push(path)
   }
 
-  const baseTools = new Set((baseManifest?.seats ?? []).flatMap(seat => seat.requiredTools))
-  const nextTools = new Set(candidateManifest.seats.flatMap(seat => seat.requiredTools))
+  const availableSet = capabilityContext?.webReadiness !== undefined
+    ? availableOptionalWebToolsFromReadiness(capabilityContext.webReadiness)
+    : undefined
+  const groupSupported = capabilityContext?.webReadiness?.groupWebGrantsSupported ?? true
+  const maxDisableSeq = (capabilityContext?.disabledCapabilities ?? []).reduce(
+    (max, record) => Math.max(max, record.disabledAtSeq),
+    0,
+  )
+  const projectedApprovalSeq = capabilityContext?.candidateProjectedApprovalSeq ?? (maxDisableSeq + 1)
+
+  const maxConnectorDisableSeq = (capabilityContext?.disabledConnectorCapabilities ?? []).reduce(
+    (max, record) => Math.max(max, record.disabledAtSeq),
+    0,
+  )
+  const projectedConnectorApprovalSeq = capabilityContext?.candidateProjectedConnectorApprovalSeq ?? (maxConnectorDisableSeq + 1)
+
+  const basePrivate = resolveManifestEffectiveToolsForDiff(baseManifest, 'private', {
+    availableOptionalTools: availableSet,
+    disabledCapabilities: capabilityContext?.disabledCapabilities,
+    revisionApprovedAtSeq: capabilityContext?.baseApprovedAtSeq,
+    groupWebGrantsSupported: groupSupported,
+    connectorReadiness: capabilityContext?.connectorReadiness,
+    disabledConnectorCapabilities: capabilityContext?.disabledConnectorCapabilities,
+    revisionApprovedAtConnectorSeq: capabilityContext?.baseApprovedAtConnectorSeq,
+  })
+  const baseGroup = resolveManifestEffectiveToolsForDiff(baseManifest, 'group', {
+    availableOptionalTools: availableSet,
+    disabledCapabilities: capabilityContext?.disabledCapabilities,
+    revisionApprovedAtSeq: capabilityContext?.baseApprovedAtSeq,
+    groupWebGrantsSupported: groupSupported,
+    connectorReadiness: capabilityContext?.connectorReadiness,
+    disabledConnectorCapabilities: capabilityContext?.disabledConnectorCapabilities,
+    revisionApprovedAtConnectorSeq: capabilityContext?.baseApprovedAtConnectorSeq,
+  })
+  const nextPrivate = resolveManifestEffectiveToolsForDiff(candidateManifest, 'private', {
+    availableOptionalTools: availableSet,
+    disabledCapabilities: capabilityContext?.disabledCapabilities,
+    revisionApprovedAtSeq: projectedApprovalSeq,
+    groupWebGrantsSupported: groupSupported,
+    connectorReadiness: capabilityContext?.connectorReadiness,
+    disabledConnectorCapabilities: capabilityContext?.disabledConnectorCapabilities,
+    revisionApprovedAtConnectorSeq: projectedConnectorApprovalSeq,
+  })
+  const nextGroup = resolveManifestEffectiveToolsForDiff(candidateManifest, 'group', {
+    availableOptionalTools: availableSet,
+    disabledCapabilities: capabilityContext?.disabledCapabilities,
+    revisionApprovedAtSeq: projectedApprovalSeq,
+    groupWebGrantsSupported: groupSupported,
+    connectorReadiness: capabilityContext?.connectorReadiness,
+    disabledConnectorCapabilities: capabilityContext?.disabledConnectorCapabilities,
+    revisionApprovedAtConnectorSeq: projectedConnectorApprovalSeq,
+  })
+
+  const baseTools = new Set<string>([...basePrivate.allTools, ...baseGroup.allTools])
+  const nextTools = new Set<string>([...nextPrivate.allTools, ...nextGroup.allTools])
   const toolsAdded = [...nextTools].filter(tool => !baseTools.has(tool)).sort()
   const toolsRemoved = [...baseTools].filter(tool => !nextTools.has(tool)).sort()
+  const capabilityDiffs = computeAudienceCapabilityDiffs(baseManifest, candidateManifest, capabilityContext)
+  const includeConnectorDiff = candidateManifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V5
+    || (baseManifest !== null && baseManifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V5)
+  const connectorCapabilityDiffs = includeConnectorDiff
+    ? computeAudienceConnectorCapabilityDiffs(baseManifest, candidateManifest, capabilityContext)
+    : undefined
 
   const prevAudience = baseManifest?.desiredAudience ?? {
     dmMode: 'verified_grant_only' as const,
@@ -570,6 +924,8 @@ export function computePublicationDiffSummary(
     audienceChanged,
     previousAudienceSummary,
     requestedAudienceSummary,
+    capabilityDiffs,
+    ...(connectorCapabilityDiffs !== undefined ? { connectorCapabilityDiffs } : {}),
   }
 }
 

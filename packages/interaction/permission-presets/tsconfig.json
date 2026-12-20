@@ -36,6 +36,9 @@
       "path": "../../session/session-projection"
     },
     {
+      "path": "../../session/session-persistence"
+    },
+    {
       "path": "../commands"
     },
     {
@@ -43,6 +46,15 @@
     },
     {
       "path": "../../settings/settings"
+    },
+    {
+      "path": "../../fs/fs"
+    },
+    {
+      "path": "../../storage/storage-domain"
+    },
+    {
+      "path": "../../workspace/workspace"
     }
   ]
 }

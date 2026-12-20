@@ -6051,6 +6051,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the disposer that unregisters the provider.',
       },
       {
+        signature: 'inspectSearchReadiness(): Promise<WebCapabilityReadiness>',
+        description: 'Inspect non-network readiness for the selected search provider, checking registration, local configuration, and resolved credential presence.',
+        parameters: [],
+        returns: 'Non-secret readiness status for web search.',
+      },
+      {
+        signature: 'inspectFetchReadiness(): Promise<WebCapabilityReadiness>',
+        description: 'Inspect non-network readiness for the selected fetch provider, checking registration, local configuration, and resolved credential presence.',
+        parameters: [],
+        returns: 'Non-secret readiness status for web fetch.',
+      },
+      {
         signature: 'async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>',
         description: 'Run one search through the selected provider. Resolves the provider at call time with the selection rules above; throws WebError when the capability cannot run. The seam enforces `request.maxResults` on the result: if the provider over-returns, `sources[]` is truncated and `truncated` set.',
         parameters: [{ name: 'request', description: 'the query and optional result limit.' }, { name: 'signal', description: 'optional cancellation signal forwarded to the provider.' }],
@@ -7041,6 +7053,22 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'Decide whether a timed question that is still unanswered ends the model turn.',
     description: 'Decide whether a timed question that is still unanswered ends the model turn. Return `concludeTurn: true` to stop before another step, or call `next()` to keep the default, which continues.',
     parameters: [{ name: 'pending', description: 'Live agent and the tool call that is waiting.' }],
+  },
+  {
+    name: 'web/fetch',
+    mode: 'waterfall',
+    signature: '\'web/fetch\'(this: WebRuntime, dispatch: WebFetchDispatchContext, next: () => Promise<WebFetchResult>): Promise<WebFetchResult>',
+    summary: 'Intercept one resolved web fetch dispatch before it reaches the selected provider.',
+    description: 'Intercept one resolved web fetch dispatch before it reaches the selected provider. Call `next()` to run the provider, or throw/return to gate or replace execution.',
+    parameters: [{ name: 'dispatch', description: 'resolved provider id, fetch request, and cancellation signal.' }],
+  },
+  {
+    name: 'web/search',
+    mode: 'waterfall',
+    signature: '\'web/search\'(this: WebRuntime, dispatch: WebSearchDispatchContext, next: () => Promise<WebSearchResult>): Promise<WebSearchResult>',
+    summary: 'Intercept one resolved web search dispatch before it reaches the selected provider.',
+    description: 'Intercept one resolved web search dispatch before it reaches the selected provider. Call `next()` to run the provider, or throw/return to gate or replace execution.',
+    parameters: [{ name: 'dispatch', description: 'resolved provider id, search request, and cancellation signal.' }],
   },
   {
     name: 'webserver/index-inject',
@@ -12651,12 +12679,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface VisibleTaskChoice {\n    readonly taskId: string;\n    readonly title: string;\n    readonly state: string;\n}',
   },
   {
+    name: 'WebCapabilityReadiness',
+    declaration: 'export interface WebCapabilityReadiness {\n    readonly capability: \'search\' | \'fetch\';\n    readonly ready: boolean;\n    readonly providerId: string | null;\n    readonly configuredProviderId: string | null;\n    readonly registered: boolean;\n    readonly configured: boolean;\n    readonly credentialRequired: boolean;\n    readonly credentialPresent: boolean;\n    readonly credentialRef: string | null;\n    readonly code: WebReadinessIssueCode | null;\n    readonly reason: string | null;\n}',
+  },
+  {
     name: 'WebFetchBody',
     declaration: 'export type WebFetchBody = {\n    readonly kind: \'html\';\n    readonly content: string;\n} | {\n    readonly kind: \'text\';\n    readonly content: string;\n};',
   },
   {
+    name: 'WebFetchDispatchContext',
+    declaration: 'export interface WebFetchDispatchContext {\n    readonly providerId: string;\n    request: WebFetchRequest;\n    readonly signal?: AbortSignal | undefined;\n}',
+  },
+  {
     name: 'WebFetchProvider',
-    declaration: 'export interface WebFetchProvider {\n    readonly id: string;\n    available(): boolean;\n    fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>;\n}',
+    declaration: 'export interface WebFetchProvider {\n    readonly id: string;\n    available(): boolean;\n    inspectReadiness?(): Promise<WebProviderReadinessCheck> | WebProviderReadinessCheck;\n    fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>;\n}',
   },
   {
     name: 'WebFetchRequest',
@@ -12703,6 +12739,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type WebhookSourceId = Branded<\'WebhookSourceId\'>;',
   },
   {
+    name: 'WebProviderReadinessCheck',
+    declaration: 'export interface WebProviderReadinessCheck {\n    readonly configured: boolean;\n    readonly credentialRequired: boolean;\n    readonly credentialPresent: boolean;\n    readonly credentialRef?: string | undefined;\n    readonly reason?: string | undefined;\n}',
+  },
+  {
+    name: 'WebReadinessIssueCode',
+    declaration: 'export type WebReadinessIssueCode = \'WEB_PROVIDER_UNAVAILABLE\' | \'WEB_PROVIDER_CONFIGURED_MISSING\' | \'WEB_PROVIDER_CONFIGURED_UNAVAILABLE\' | \'WEB_PROVIDER_AMBIGUOUS\' | \'WEB_PROVIDER_CREDENTIAL_MISSING\';',
+  },
+  {
     name: 'WebResultView',
     declaration: 'export type WebResultView = WebSearchResultView | WebFetchResultView;',
   },
@@ -12715,8 +12759,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type WebRouteKind = \'exact\' | \'prefix\';',
   },
   {
+    name: 'WebRuntime',
+    declaration: 'export class WebRuntime extends Service {\n    static Config;\n    constructor(ctx: Context, private readonly config: WebRuntimeConfig);\n    registerSearchProvider(provider: WebSearchProvider): () => void;\n    registerFetchProvider(provider: WebFetchProvider): () => void;\n    inspectSearchReadiness(): Promise<WebCapabilityReadiness>;\n    inspectFetchReadiness(): Promise<WebCapabilityReadiness>;\n    async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>;\n    async fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>;\n}',
+  },
+  {
+    name: 'WebRuntimeConfig',
+    declaration: 'export interface WebRuntimeConfig {\n    readonly searchProvider: Volatile<string | undefined>;\n    readonly fetchProvider: Volatile<string | undefined>;\n}',
+  },
+  {
+    name: 'WebSearchDispatchContext',
+    declaration: 'export interface WebSearchDispatchContext {\n    readonly providerId: string;\n    request: WebSearchRequest;\n    readonly signal?: AbortSignal | undefined;\n}',
+  },
+  {
     name: 'WebSearchProvider',
-    declaration: 'export interface WebSearchProvider {\n    readonly id: string;\n    available(): boolean;\n    search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>;\n}',
+    declaration: 'export interface WebSearchProvider {\n    readonly id: string;\n    available(): boolean;\n    inspectReadiness?(): Promise<WebProviderReadinessCheck> | WebProviderReadinessCheck;\n    search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>;\n}',
   },
   {
     name: 'WebSearchRequest',

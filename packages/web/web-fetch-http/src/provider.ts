@@ -7,7 +7,7 @@
  */
 
 import { WebError } from '@deepseek-ai/dsh-web'
-import type { WebFetchBody, WebFetchProvider, WebFetchRequest, WebFetchResult } from '@deepseek-ai/dsh-web'
+import type { WebFetchBody, WebFetchProvider, WebFetchRequest, WebFetchResult, WebProviderReadinessCheck } from '@deepseek-ai/dsh-web'
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { Response } from 'undici'
 import { proxyRouteFor } from '@deepseek-ai/dsh-http-proxy'
@@ -51,6 +51,15 @@ export class HttpFetchProvider implements WebFetchProvider {
   /** No credentials to check — an anonymous public fetcher is always usable. */
   available(): boolean {
     return true
+  }
+
+  /** Non-network readiness for anonymous bounded HTTP fetch. */
+  inspectReadiness(): WebProviderReadinessCheck {
+    return {
+      configured: true,
+      credentialRequired: false,
+      credentialPresent: true,
+    }
   }
 
   async fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult> {

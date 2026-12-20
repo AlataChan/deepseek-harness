@@ -13,7 +13,7 @@ import {
   SessionFormatUnsupportedMigrationError,
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
-import { readdirSync, type Dirent } from 'node:fs'
+import fs, { closeSync, fstatSync, ftruncateSync, openSync, readdirSync, writeSync, type Dirent } from 'node:fs'
 import { copyFile, open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -41,7 +41,7 @@ import {
   type JsonlCompression,
 } from './format.ts'
 import {
-  compressZstdFrame, createZstdFrameDecoder, decompressZstdFrame, decompressZstdPrefix, scanZstdFrames,
+  compressZstdFrame, compressZstdFrameSync, createZstdFrameDecoder, decompressZstdFrame, decompressZstdPrefix, scanZstdFrames,
 } from './zstd.ts'
 import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
@@ -945,6 +945,65 @@ class JsonlSessionPersistence extends SessionPersistence {
     } else {
       await this.materialize(header, inheritedEventCount, events)
       this.tracker.materialized(header.id)
+    }
+  }
+
+  /**
+   * Ensure root-encoding checks have completed before entering a synchronous
+   * atomic append section.
+   */
+  ensureReadyForAppend(): Promise<void> {
+    return this.ensureRootEncoding()
+  }
+
+  /**
+   * Synchronously encode, append, and fsync one validated batch onto an already
+   * materialized session log artifact. On write or sync failure, restores the
+   * prior byte length before rethrowing so failed entries never land on disk.
+   * @param header - the session's stored header.
+   * @param events - the validated contiguous batch, in seq order.
+   */
+  persistBatchSync(header: SessionHeader, events: readonly SessionEvent[]): void {
+    this.coldLogMemo.delete(header.id)
+    const body = eventLines(events) + '\n'
+    const bytes = this.compression === 'zstd' ? compressZstdFrameSync(body) : Buffer.from(body, 'utf8')
+    const path = logPath(this.root, header.cwd, header.id, this.compression)
+    const fd = openSync(path, 'a')
+    let closed = false
+    const closeAppendFd = (): void => {
+      if (closed) return
+      closed = true
+      closeSync(fd)
+    }
+    try {
+      const { size: before } = fstatSync(fd)
+      try {
+        let offset = 0
+        while (offset < bytes.length) {
+          offset += writeSync(fd, bytes, offset, bytes.length - offset)
+        }
+        fs.fsyncSync(fd)
+      } catch (error) {
+        try {
+          closeAppendFd()
+          this.rollbackAppendSync(path, before)
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], `failed to roll back append to "${path}"`)
+        }
+        throw error
+      }
+    } finally {
+      closeAppendFd()
+    }
+  }
+
+  private rollbackAppendSync(path: string, size: number): void {
+    const fd = openSync(path, 'r+')
+    try {
+      ftruncateSync(fd, size)
+      fs.fsyncSync(fd)
+    } finally {
+      closeSync(fd)
     }
   }
 

@@ -61,6 +61,13 @@ interface SandboxExecutionPolicy {
    * for agentless calls, which fall back to per-call backend state.
    */
   sessionId?: SessionId
+  /**
+   * Canonical absolute roots explicitly denied for writes under
+   * `workspace-write`, even when they sit beneath a writable root such as
+   * a platform temp area or parent workspace. Omitted for ordinary non-project
+   * standing `workspace-write` calls.
+   */
+  deniedWritableRoots?: readonly string[]
 }
 ```
 
@@ -73,6 +80,8 @@ interface SandboxPolicyRequest {
   session?: Session
   /** Explicit approved mode override, which outranks session policy. */
   mode?: SandboxMode
+  /** Capability surface resolving policy; matches capability-scoped grants. */
+  capability?: SandboxCapabilityKind
 }
 ```
 

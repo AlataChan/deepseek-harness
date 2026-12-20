@@ -9,6 +9,9 @@
  * @module @deepseek-ai/dsh-permission-presets/types
  */
 
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+
 /** Presentation for an available preset or the derived `custom` current value. */
 export interface PresetOption {
   /** Stable option value: a configured preset key, live `auto`, or derived `custom`. */
@@ -36,6 +39,22 @@ export interface PermissionCatalog {
 export interface PermissionSelection {
   /** The effective current value: a configured preset key, `auto`, or `custom`. */
   currentValue: string
+}
+
+/** Request to issue a time-bounded confined task- or workspace-scoped permission grant. */
+export interface GrantScopedPermissionRequest {
+  /** Whether the grant applies to one task session or to a registered workspace. */
+  readonly scope: 'task' | 'workspace'
+  /** Confined sandbox mode active while the grant holds (`danger-full-access` is never permitted). */
+  readonly mode: 'workspace-write'
+  /** Capability surfaces covered by this grant. */
+  readonly capabilities: readonly ('filesystem' | 'command')[]
+  /** Registered `WorkspaceId` resolved via the live workspace registry. */
+  readonly workspaceId: WorkspaceId
+  /** Target session id (required when `scope` is `'task'`). */
+  readonly sessionId?: SessionId
+  /** Time-to-live in positive milliseconds (`expiresAt = now + ttlMs`). */
+  readonly ttlMs: number
 }
 
 declare module '@deepseek-ai/cordis' {

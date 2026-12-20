@@ -8,7 +8,12 @@ import { defineDomain, domainTable, type Domain } from '@deepseek-ai/dsh-storage
 import {
   BlockAssembler, createAssistantMessage, ReasoningEffortId, type GenerateOptions, type LlmRuntime, type RequestMessage,
 } from '@deepseek-ai/dsh-llm'
-import { isSafeRelativeReleasePath, type CloudReleaseManifest } from './cloud-release.ts'
+import {
+  CLOUD_RELEASE_MANIFEST_V3,
+  isSafeRelativeReleasePath,
+  manifestRequestsOptionalWebGrants,
+  type CloudReleaseManifest,
+} from './cloud-release.ts'
 import type { AuthenticatedOrgDevice, CloudDeploymentStore, DeploymentRevisionRecord, StagedFileInput } from './cloud-deployment-store.ts'
 
 /** Identify the published employee when listing the current member's conversations. */
@@ -142,16 +147,33 @@ export class SharedEmployeeChat {
    * @param files - Only the publisher's selected files.
    */
   validatePublication(manifest: CloudReleaseManifest, files: readonly StagedFileInput[]): void {
+    if (manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3 || manifestRequestsOptionalWebGrants(manifest)) {
+      throw new SharedChatError(
+        'OPTIONAL_CAPABILITY_REJECTED',
+        422,
+        'Direct publishing stays tool-free and does not accept optional web grants; submit a reviewed publication request instead',
+      )
+    }
     const materials = renderMaterials(files, this.limits.maxAttachmentBytes)
     if (leadPrompt(manifest).length + materials.length >= this.limits.maxContextChars) throw tooLarge()
   }
 
   /**
+   * List private shared-employee conversation summaries owned by the authenticated member.
+   *
    * @param device - Authenticated current device.
    * @param employeeId - Shared employee listed in this organization.
    * @returns Only this member's conversations, most recently updated first.
    */
-  list(device: AuthenticatedOrgDevice, employeeId: string) {
+  list(device: AuthenticatedOrgDevice, employeeId: string): {
+    readonly conversations: Array<{
+      readonly conversationId: string
+      readonly employeeId: string
+      readonly revisionId: string
+      readonly title: string
+      readonly updatedAt: string
+    }>
+  } {
     this.store.resolveSharedEmployee(device, employeeId)
     const conversations = [...this.conversations.entries()].map(([, row]) => row)
       .filter(row => row.tenantId === device.tenantId && row.memberId === device.memberId && row.employeeId === employeeId)
@@ -162,11 +184,13 @@ export class SharedEmployeeChat {
   }
 
   /**
+   * Read completed turns for one member-owned shared-employee conversation.
+   *
    * @param device - Authenticated current device.
    * @param input - Employee and private conversation to read.
    * @returns Completed public turns from the caller's conversation.
    */
-  read(device: AuthenticatedOrgDevice, input: z.output<typeof sharedChatReadInput>) {
+  read(device: AuthenticatedOrgDevice, input: z.output<typeof sharedChatReadInput>): ReturnType<typeof view> {
     const row = this.conversations.get(input.conversationId)
     if (!row || row.memberId !== device.memberId || row.tenantId !== device.tenantId || row.employeeId !== input.employeeId) {
       throw unavailable()
@@ -176,11 +200,13 @@ export class SharedEmployeeChat {
   }
 
   /**
+   * Execute one tool-free turn against a shared employee and persist the completed transcript.
+   *
    * @param device - Authenticated current device.
    * @param input - User text and stable client request ID, optionally continuing a conversation.
    * @returns Updated member conversation after durable completion of the model turn.
    */
-  async send(device: AuthenticatedOrgDevice, input: z.output<typeof sharedChatSendInput>) {
+  async send(device: AuthenticatedOrgDevice, input: z.output<typeof sharedChatSendInput>): Promise<ReturnType<typeof view>> {
     const conversationId = input.conversationId ?? input.requestId
     const row = this.conversations.get(conversationId)
     if (row && (row.tenantId !== device.tenantId || row.memberId !== device.memberId || row.employeeId !== input.employeeId)) {

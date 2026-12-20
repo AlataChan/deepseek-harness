@@ -33,7 +33,7 @@ kind: "package-bundle"
 <a id="understand-the-implementation"></a>
 ## 了解实现
 
-[bundle 补丁](cordis.patch.yml)关闭开发期 HMR 并挂载租户运行时。必需环境设置为 `DSH_IM_TENANT_ID`、逗号分隔的 `DSH_IM_OPERATOR_IDS` 和 `DSH_IM_STATE_DIR`；profile 补丁也可以用这些字面量替换整份运行时配置。`DSH_IM_CWD` 选择工作区。`DSH_IM_SOCKET_PATH` 绑定一个租户套接字。`DSH_IM_RESIDENT=1` 与 `DSH_IM_SYSTEMD_LISTEN=1` 同时设置时，运行时接管 systemd `Accept=no` 监听描述符，对端关闭后仍保留已受理的工作。两者都未设置时，运行时使用继承的 systemd 标准输入输出。运行时设置无效或缺失时启动失败。
+[bundle 补丁](cordis.patch.yml)关闭开发期 HMR 和旧版全局 subagent 工具，配置公网检索/抓取提供方，并挂载 `schedule`、`agent-team`、`tool-agent-team`（启用 `requirePolicyApproval: true`）、`tool-ask-user`（timed 模式）和 `im-runtime`。必需环境设置为 `DSH_IM_TENANT_ID`、逗号分隔的 `DSH_IM_OPERATOR_IDS` 和 `DSH_IM_STATE_DIR`；profile 补丁也可以用这些字面量替换整份运行时配置。`DSH_IM_CWD` 选择工作区。`DSH_IM_SOCKET_PATH` 绑定一个租户套接字。`DSH_IM_RESIDENT=1` 与 `DSH_IM_SYSTEMD_LISTEN=1` 同时设置时，运行时接管 systemd `Accept=no` 监听描述符，对端关闭后仍保留已受理的工作。两者都未设置时，运行时使用继承的 systemd 标准输入输出。运行时设置无效或缺失时启动失败。
 
 [部署示例](../im-feishu/examples/README.zh.md)定义各租户的 socket/service 配对、私有状态和可执行临时目录、资源限额及独立 UID，需由管理员预配置并完成目标环境验收。
 
@@ -54,7 +54,7 @@ kind: "package-bundle"
 
 #### Token 影响
 
-bundle 不添加模型指令文本。提示词、交互通知和常规预设上下文仍作为 Session 输入记录。
+bundle 本身不为普通单员工轮次添加全局指令文本；已挂载的 `tool-agent-team` 仅在 `im-runtime` 通过 `'agent-teams/scoped-tools-policy'` 批准的常设团队 Agent 作用域中注入 `team:policy` 文本。提示词、交互通知和常规预设上下文仍作为 Session 输入记录。
 
 #### KV Cache 影响
 

@@ -367,6 +367,8 @@ describe('runtime consumer source audit', () => {
     expect(report.rows.find(item => item.id === 'R25')?.stateVersion).toBe(1)
     expect(report.rows.find(item => item.id === 'R03')?.m0StateVersion).toBe(2)
     expect(report.rows.find(item => item.id === 'R03')?.stateVersion).toBe(4)
+    expect(report.rows.find(item => item.id === 'R11')?.m0StateVersion).toBe(1)
+    expect(report.rows.find(item => item.id === 'R11')?.stateVersion).toBe(3)
     expect(report.readers.find(item => item.id === 'C24')?.present).toBe(true)
     expect(report.readers.find(item => item.id === 'C28')?.present).toBe(true)
     expect(report.findings.some(item => item.code === 'obsolete-model-selection')).toBe(false)
@@ -415,6 +417,44 @@ describe('runtime consumer source audit', () => {
     expect(selection?.actualStateVersion).toBe(4)
     expect(selection?.baselineHash).toBe('8e54dfda2e4a110148f384e0866ce0c6b213096d314aa84c222fa14155498571')
     expect(selection?.baselineMatches).toBe(true)
+    const askKnowledge = loaded.corrections.find(item => item.id === 'R11')
+    expect(askKnowledge?.baselineRevision).toBe(QUALIFIED_BASELINE_REVISION)
+    expect(askKnowledge?.censusStateVersion).toBe(1)
+    expect(askKnowledge?.actualStateVersion).toBe(3)
+    expect(askKnowledge?.baselineHash).toBe('f11e2beae79905b79fa7f109bd13e86a23ecff2f71ac6e6bb83013e675b3eb05')
+    expect(askKnowledge?.baselineMatches).toBe(true)
+    if (askKnowledge === undefined) throw new Error('missing R11 correction')
+    const r11Row = row({
+      id: 'R11', key: 'askKnowledgeBinding', file: 'packages/host/ask-knowledge/src/session.ts', stateVersion: 1,
+      newOwner: 'the current registrant package, after it awaits the handle',
+    })
+    const r11Current = audit([
+      source('packages/host/ask-knowledge/src/session.ts', `
+        export const askKnowledgeBindingProjectionDefinition = { key: 'askKnowledgeBinding', stateVersion: 3 }
+        export async function apply(ctx) {
+          await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+        }
+      `),
+    ], [r11Row], [], undefined, [], { corrections: [askKnowledge] })
+    expect(r11Current.rows[0]?.m0StateVersion).toBe(1)
+    expect(r11Current.rows[0]?.stateVersion).toBe(3)
+    expect(r11Current.findings.some(item => item.message.includes('behavior regression'))).toBe(false)
+    for (const staleVersion of [1, 2]) {
+      const regressed = audit([
+        source('packages/host/ask-knowledge/src/session.ts', `
+          export const askKnowledgeBindingProjectionDefinition = { key: 'askKnowledgeBinding', stateVersion: ${staleVersion} }
+          export async function apply(ctx) {
+            await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+          }
+        `),
+      ], [r11Row], [], undefined, [], { corrections: [askKnowledge] })
+      expect(regressed.rows[0]?.m0StateVersion).toBe(1)
+      expect(regressed.findings.some(item =>
+        item.message.includes('behavior regression')
+        && item.message.includes('reviewed baseline is 3')
+        && item.message.includes('census 1 stays unchanged'),
+      )).toBe(true)
+    }
   })
 
   it('requires the committed baseline blob and rejects missing or conflicting proof', () => {
@@ -432,6 +472,7 @@ describe('runtime consumer source audit', () => {
       const shallow = loadCensusCorrections(temp, raw)
       expect(shallow.corrections.find(item => item.id === 'R25')?.baselineMatches).toBe(true)
       expect(shallow.corrections.find(item => item.id === 'R03')?.baselineMatches).toBe(true)
+      expect(shallow.corrections.find(item => item.id === 'R11')?.baselineMatches).toBe(true)
       const title = join(evidence, 'packages/session/session-title/src/index.ts.txt')
       const unsuffixed = join(evidence, 'packages/session/session-title/src/index.ts')
       writeFileSync(unsuffixed, 'not-the-qualified-blob\n')

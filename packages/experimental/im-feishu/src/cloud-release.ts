@@ -14,6 +14,10 @@ import { lstat, readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { z } from 'zod'
 import {
+  QINGHE_CHECKLIST_WORKFLOW_ID,
+  QINGHE_CHECKLIST_WORKFLOW_VERSION,
+} from '@deepseek-ai/dsh-experimental-agent-flow'
+import {
   isSupportedStandingTeamId,
   standingTeamSeats,
   SUPPORTED_STANDING_TEAM_IDS,
@@ -23,22 +27,401 @@ import {
 } from './dispatch-target.ts'
 import { identifierFamilies, type VerifiedPerson } from './person-identity.ts'
 import {
+  FEISHU_BASE_GET_RECORD_TOOL,
+  FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+  OPTIONAL_CONNECTOR_TOOLS,
   PRIVATE_PILOT_TOOLS,
+  PROJECT_MATERIAL_TOOLS,
   TEAM_LEAD_PILOT_TOOLS,
   TEAM_SEAT_PILOT_TOOLS,
 } from './task-tool-gate.ts'
+import {
+  feishuBaseFieldBindingSchema,
+  feishuBaseWritableFieldSchema,
+} from './feishu-base-provider.ts'
 
 /** Current wire protocol version for desktop-to-Linux cloud publishing. */
 export const CLOUD_PUBLISH_PROTOCOL_VERSION = 1
 
-/** Current release manifest format version. */
+/** Current release manifest format version for v1/v2 prompt-only releases. */
 export const CLOUD_RELEASE_MANIFEST_VERSION = 2
+
+/** Negotiated manifest successor version carrying explicit per-seat optional web grants. */
+export const CLOUD_RELEASE_MANIFEST_V3 = 3
+
+/** Negotiated manifest successor version adding versioned declarative workflow targets (`kind: 'flow'`). */
+export const CLOUD_RELEASE_MANIFEST_V4 = 4
+
+/** Negotiated manifest successor version adding explicit per-seat Phase D institution connector grants. */
+export const CLOUD_RELEASE_MANIFEST_V5 = 5
 
 /** Protocol versions supported by this build. */
 export const SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS = [CLOUD_PUBLISH_PROTOCOL_VERSION] as const
 
-/** Manifest versions supported by this build. */
-export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [1, CLOUD_RELEASE_MANIFEST_VERSION] as const
+/** Manifest versions supported by this build when workflow execution is qualified. */
+export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [
+  1,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  CLOUD_RELEASE_MANIFEST_V3,
+  CLOUD_RELEASE_MANIFEST_V4,
+] as const
+
+/** Manifest versions supported when both workflow execution and Phase D connectors are qualified. */
+export const FULL_CLOUD_RELEASE_MANIFEST_VERSIONS = [
+  1,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  CLOUD_RELEASE_MANIFEST_V3,
+  CLOUD_RELEASE_MANIFEST_V4,
+  CLOUD_RELEASE_MANIFEST_V5,
+] as const
+
+/** Baseline manifest versions supported when workflow execution is not qualified. */
+export const BASELINE_CLOUD_RELEASE_MANIFEST_VERSIONS = [
+  1,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  CLOUD_RELEASE_MANIFEST_V3,
+] as const
+
+/** Descriptor for one versioned declarative workflow supported by the Linux resident runtime. */
+export const cloudWorkflowDescriptorSchema = z.object({
+  workflowId: z.string().trim().min(1).max(128),
+  workflowVersion: z.string().trim().min(1).max(64),
+  title: z.string().trim().min(1).max(128),
+  titleEn: z.string().trim().min(1).max(128),
+}).strict()
+
+/** Descriptor for one versioned declarative workflow supported by the Linux resident runtime. */
+export type CloudWorkflowDescriptor = z.infer<typeof cloudWorkflowDescriptorSchema>
+
+/** Versioned declarative workflows supported by Phase C resident execution. */
+export const SUPPORTED_CLOUD_WORKFLOWS: readonly CloudWorkflowDescriptor[] = [
+  {
+    workflowId: QINGHE_CHECKLIST_WORKFLOW_ID,
+    workflowVersion: QINGHE_CHECKLIST_WORKFLOW_VERSION,
+    title: '申请材料清单核查流程',
+    titleEn: 'Application checklist workflow',
+  },
+] as const
+
+/**
+ * Check whether a `(workflowId, workflowVersion)` pin matches a supported versioned workflow.
+ *
+ * @param workflowId - Declared workflow identifier.
+ * @param workflowVersion - Declared semantic workflow version pin.
+ * @param supported - Optional supported workflow catalog (defaults to `SUPPORTED_CLOUD_WORKFLOWS`).
+ * @returns True when the exact workflow ID and version pair is supported.
+ */
+export function isSupportedCloudWorkflow(
+  workflowId: string,
+  workflowVersion: string,
+  supported: readonly CloudWorkflowDescriptor[] = SUPPORTED_CLOUD_WORKFLOWS,
+): boolean {
+  return supported.some(item => item.workflowId === workflowId && item.workflowVersion === workflowVersion)
+}
+
+/** Versioned Phase C capability readiness snapshot returned by `/v1/org/phase-c/capabilities`. */
+export const cloudPhaseCReadinessSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  scheduling: z.object({
+    mounted: z.boolean(),
+    qualified: z.boolean(),
+    dispatcherId: z.string().min(1).nullable(),
+    activeScheduleCount: z.number().int().nonnegative(),
+    uncertainOccurrenceCount: z.number().int().nonnegative(),
+  }).strict(),
+  standingTeams: z.object({
+    provisionerMounted: z.boolean(),
+    toolsMounted: z.boolean(),
+    qualified: z.boolean(),
+    supportedTeams: z.array(z.enum(SUPPORTED_STANDING_TEAM_IDS)),
+  }).strict(),
+  workflows: z.object({
+    mounted: z.boolean(),
+    qualified: z.boolean(),
+    supportedWorkflows: z.array(cloudWorkflowDescriptorSchema),
+  }).strict(),
+  channels: z.object({
+    feishu: z.object({
+      configured: z.boolean(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      textDmQualified: z.boolean(),
+      groupReplyQualified: z.boolean(),
+      proactiveDeliveryQualified: z.boolean(),
+      attachmentsQualified: z.boolean(),
+      approvalCardsQualified: z.boolean(),
+    }).strict(),
+    dingtalk: z.object({
+      configured: z.boolean(),
+      clientId: z.string().min(1).nullable(),
+      corpId: z.string().min(1).nullable(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      textDmQualified: z.boolean(),
+      groupOriginalReplyQualified: z.boolean(),
+      proactiveDeliveryQualified: z.boolean(),
+      attachmentsStatus: z.enum(['qualified', 'pending_qualification']),
+      approvalCardsStatus: z.enum(['qualified', 'desktop_fallback_only']),
+      activeParticipantCount: z.number().int().nonnegative(),
+      boundGroupCount: z.number().int().nonnegative(),
+    }).strict(),
+  }).strict(),
+  activeTarget: z.object({
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    sourceKind: z.enum(['employee', 'standing_team', 'workflow']).nullable(),
+    dispatchKind: z.enum(['agent', 'standing_team', 'flow']).nullable(),
+    targetId: z.string().min(1).nullable(),
+    targetName: z.string().min(1).nullable(),
+    workflowId: z.string().min(1).nullable(),
+    workflowVersion: z.string().min(1).nullable(),
+  }).strict(),
+}).strict()
+
+/** Versioned Phase C capability readiness snapshot. */
+export type CloudPhaseCReadinessSnapshot = z.infer<typeof cloudPhaseCReadinessSchema>
+
+/** Closed set of Phase A optional public web tool identifiers. */
+export const OPTIONAL_WEB_CAPABILITIES = ['web_search', 'web_fetch'] as const
+
+/** One Phase A optional public web capability tool name. */
+export const optionalWebCapabilitySchema = z.enum(OPTIONAL_WEB_CAPABILITIES)
+
+/** One Phase A optional public web capability tool name. */
+export type OptionalWebCapability = z.infer<typeof optionalWebCapabilitySchema>
+
+/** Closed audience scope for per-audience capability grants and live disablement. */
+export const capabilityAudienceSchema = z.enum(['private', 'group'])
+
+/** Audience dimension for per-audience capability grants and live disablement. */
+export type CapabilityAudience = z.infer<typeof capabilityAudienceSchema>
+
+/** One Phase D named connector tool identifier. */
+export const optionalConnectorToolSchema = z.enum(OPTIONAL_CONNECTOR_TOOLS)
+
+/** One Phase D named connector tool identifier. */
+export type OptionalConnectorTool = z.infer<typeof optionalConnectorToolSchema>
+
+/** Named connector operation identifiers used for independent grants, disablement, and audit. */
+export const CONNECTOR_OPERATIONS = ['read_record', 'update_field'] as const
+
+/** Closed connector operation kind. */
+export const connectorOperationSchema = z.enum(CONNECTOR_OPERATIONS)
+
+/** Closed connector operation kind. */
+export type ConnectorOperation = z.infer<typeof connectorOperationSchema>
+
+/** Supported authentication modes for independently verifying caller row/field permissions. */
+export const connectorAuthModeSchema = z.enum(['delegated_user_token', 'caller_scoped_gateway'])
+
+/** Authentication mode for a Feishu Base connector resource. */
+export type ConnectorAuthMode = z.infer<typeof connectorAuthModeSchema>
+
+/** Durable live connector capability disablement record for one `(employee, resource, operation, audience)` tuple. */
+export const connectorCapabilityDisableStateSchema = z.object({
+  employeeId: z.string().min(1).max(128),
+  resourceId: z.string().min(1).max(128),
+  operation: connectorOperationSchema,
+  audience: z.enum(['private', 'group']),
+  disabledAtSeq: z.number().int().positive(),
+  operationId: z.string().min(1).max(128),
+  disabledByMemberId: z.string().min(1).max(128),
+  disabledAt: z.iso.datetime(),
+  reason: z.string().max(512).nullable(),
+}).strict()
+
+/** Durable live connector capability disablement state. */
+export type ConnectorCapabilityDisableState = z.infer<typeof connectorCapabilityDisableStateSchema>
+
+/** Explicit per-audience public web grants; missing or omitted flags mean zero additional tools. */
+export const cloudWebAudienceGrantsSchema = z.object({
+  search: z.boolean().default(false),
+  fetch: z.boolean().default(false),
+}).strict()
+
+/** Per-audience public web grant flags. */
+export type CloudWebAudienceGrants = z.infer<typeof cloudWebAudienceGrantsSchema>
+
+/** Explicit restoration flags for previously disabled capabilities on a freshly submitted revision. */
+export const cloudSeatWebRestoreSchema = z.object({
+  private: cloudWebAudienceGrantsSchema.optional(),
+  group: cloudWebAudienceGrantsSchema.optional(),
+}).strict()
+
+/** Explicit per-seat optional web grants with independent private and group values (manifest v3 only). */
+export const cloudSeatWebGrantsSchema = z.object({
+  private: cloudWebAudienceGrantsSchema.default({ search: false, fetch: false }),
+  group: cloudWebAudienceGrantsSchema.default({ search: false, fetch: false }),
+  restore: cloudSeatWebRestoreSchema.optional(),
+}).strict()
+
+/** Explicit per-seat optional web grants carried on manifest v3. */
+export type CloudSeatWebGrants = z.infer<typeof cloudSeatWebGrantsSchema>
+
+/** Explicit per-resource independent read/write grant for one institution-approved connector (manifest v5 only). */
+export const cloudSeatConnectorResourceGrantSchema = z.object({
+  resourceId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/),
+  connectorKind: z.literal('feishu_base'),
+  readRecord: z.boolean().default(false),
+  updateField: z.boolean().default(false),
+}).strict()
+
+/** Per-resource independent read/write connector grant. */
+export type CloudSeatConnectorResourceGrant = z.infer<typeof cloudSeatConnectorResourceGrantSchema>
+
+/** Per-audience list of explicit connector resource grants; empty means zero connector tools. */
+export const cloudSeatConnectorAudienceGrantsSchema = z.object({
+  resources: z.array(cloudSeatConnectorResourceGrantSchema).max(16).default([]),
+}).strict()
+
+/** Per-audience connector resource grants. */
+export type CloudSeatConnectorAudienceGrants = z.infer<typeof cloudSeatConnectorAudienceGrantsSchema>
+
+/** Explicit restoration flags for previously disabled connector operations on a freshly submitted v5 revision. */
+export const cloudSeatConnectorRestoreSchema = z.object({
+  private: cloudSeatConnectorAudienceGrantsSchema.optional(),
+  group: cloudSeatConnectorAudienceGrantsSchema.optional(),
+}).strict()
+
+/** Explicit per-seat Phase D connector grants with independent private/group and read/write flags (manifest v5 only). */
+export const cloudSeatConnectorGrantsSchema = z.object({
+  private: cloudSeatConnectorAudienceGrantsSchema.default({ resources: [] }),
+  group: cloudSeatConnectorAudienceGrantsSchema.default({ resources: [] }),
+  restore: cloudSeatConnectorRestoreSchema.optional(),
+}).strict()
+
+/** Explicit per-seat Phase D connector grants carried on manifest v5. */
+export type CloudSeatConnectorGrants = z.infer<typeof cloudSeatConnectorGrantsSchema>
+
+/** Redacted resource readiness summary included in `/v1/org/phase-d/capabilities`. */
+export const cloudPhaseDResourceSummarySchema = z.object({
+  resourceId: z.string().min(1).max(128),
+  connectorKind: z.literal('feishu_base'),
+  label: z.string().min(1).max(128),
+  projectCode: z.string().min(1).max(128),
+  feishuAppId: z.string().min(1).max(128),
+  feishuTenantKey: z.string().min(1).max(128),
+  appToken: z.string().min(1).max(256),
+  tableId: z.string().min(1).max(128),
+  recordId: z.string().min(1).max(128),
+  readProjectionFields: z.array(feishuBaseFieldBindingSchema).min(1).max(16),
+  writableField: feishuBaseWritableFieldSchema,
+  authMode: connectorAuthModeSchema,
+  status: z.enum(['active', 'disabled', 'revoked']),
+  readEnabled: z.boolean(),
+  writeEnabled: z.boolean(),
+  allowedApproverMemberIds: z.array(z.string().min(1)).min(1),
+  callerCredentialConfigured: z.boolean(),
+  callerCredentialExpired: z.boolean(),
+  callerHasReadScope: z.boolean(),
+  callerHasWriteScope: z.boolean(),
+}).strict()
+
+/** Versioned Phase D capability readiness snapshot returned by `/v1/org/phase-d/capabilities`. */
+export const cloudPhaseDReadinessSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  connectorAuthSeq: z.number().int().nonnegative(),
+  providerCapabilities: z.object({
+    supportsIdempotencyKey: z.literal(false),
+    supportsCompareAndSet: z.literal(false),
+    supportsFieldSchemaVerification: z.literal(true),
+  }).strict(),
+  tools: z.object({
+    getRecordRegistered: z.boolean(),
+    prepareUpdateRegistered: z.boolean(),
+    qualified: z.boolean(),
+  }).strict(),
+  resources: z.array(cloudPhaseDResourceSummarySchema),
+  writeCounts: z.object({
+    prepared: z.number().int().nonnegative(),
+    approved: z.number().int().nonnegative(),
+    submitted: z.number().int().nonnegative(),
+    settled: z.number().int().nonnegative(),
+    uncertain: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+    rejected: z.number().int().nonnegative(),
+    expired: z.number().int().nonnegative(),
+    cancelled: z.number().int().nonnegative(),
+  }).strict(),
+  disabledCapabilities: z.array(connectorCapabilityDisableStateSchema),
+  activeEmployeeGrants: z.object({
+    employeeId: z.string().min(1),
+    employeeName: z.string().min(1).nullable(),
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    private: z.array(z.object({
+      resourceId: z.string().min(1),
+      connectorKind: z.literal('feishu_base'),
+      readRecord: z.boolean(),
+      updateField: z.boolean(),
+    }).strict()),
+    group: z.array(z.object({
+      resourceId: z.string().min(1),
+      connectorKind: z.literal('feishu_base'),
+      readRecord: z.boolean(),
+      updateField: z.boolean(),
+    }).strict()),
+  }).strict().nullable().optional(),
+}).strict()
+
+/** Versioned Phase D capability readiness snapshot. */
+export type CloudPhaseDReadinessSnapshot = z.infer<typeof cloudPhaseDReadinessSchema>
+
+/** Non-secret last authenticated search-provider probe status stored separately from credential presence. */
+export const cloudWebProviderProbeSchema = z.object({
+  ok: z.boolean(),
+  checkedAt: z.iso.datetime(),
+  providerId: z.string().min(1).max(128),
+  code: z.string().min(1).max(128).nullable(),
+}).strict()
+
+/** Redacted last authenticated probe receipt. */
+export type CloudWebProviderProbe = z.infer<typeof cloudWebProviderProbeSchema>
+
+/** Non-network readiness state for one web capability (`search` or `fetch`) on Linux. */
+export const cloudWebCapabilityReadinessSchema = z.object({
+  capability: z.enum(['search', 'fetch']),
+  toolRegistered: z.boolean(),
+  ready: z.boolean(),
+  providerId: z.string().min(1).max(128).nullable(),
+  configuredProviderId: z.string().min(1).max(128).nullable(),
+  registered: z.boolean(),
+  configured: z.boolean(),
+  credentialRequired: z.boolean(),
+  credentialPresent: z.boolean(),
+  credentialRef: z.string().min(1).max(128).nullable(),
+  code: z.string().min(1).max(128).nullable(),
+  reason: z.string().min(1).max(512).nullable(),
+  lastProbe: cloudWebProviderProbeSchema.nullable().default(null),
+}).strict()
+
+/** Non-network readiness state for one web capability. */
+export type CloudWebCapabilityReadiness = z.infer<typeof cloudWebCapabilityReadinessSchema>
+
+/** Combined Linux readiness snapshot for public web search and public HTTP fetch. */
+export const cloudWebReadinessSnapshotSchema = z.object({
+  search: cloudWebCapabilityReadinessSchema,
+  fetch: cloudWebCapabilityReadinessSchema,
+  groupWebGrantsSupported: z.boolean().default(true),
+}).strict()
+
+/** Combined Linux web readiness snapshot. */
+export type CloudWebReadinessSnapshot = z.infer<typeof cloudWebReadinessSnapshotSchema>
+
+/** Durable live capability disablement state for one `(employee, capability, audience)` tuple. */
+export const capabilityDisableStateSchema = z.object({
+  employeeId: z.string().min(1).max(128),
+  capability: optionalWebCapabilitySchema,
+  audience: capabilityAudienceSchema,
+  disabledAtSeq: z.number().int().positive(),
+  operationId: z.string().min(1).max(128),
+  disabledByMemberId: z.string().min(1).max(128),
+  disabledAt: z.iso.datetime(),
+  reason: z.string().max(512).nullable(),
+}).strict()
+
+/** Live capability disablement state used by shared effective grant resolution. */
+export type CapabilityDisableState = z.infer<typeof capabilityDisableStateSchema>
 
 /** Default upload and prompt limits enforced across desktop preflight and Linux staging. */
 export const DEFAULT_CLOUD_RELEASE_LIMITS = {
@@ -64,6 +447,7 @@ export const cloudReleaseIssueCodeSchema = z.enum([
   'UNRECOGNIZED_SKILL',
   'INCOMPATIBLE_SKILL_VERSION',
   'UNSUPPORTED_ROSTER',
+  'UNSUPPORTED_WORKFLOW',
   'SEAT_ROSTER_MISMATCH',
   'DUPLICATE_SEAT_ID',
   'MODEL_ROUTE_UNAVAILABLE',
@@ -82,6 +466,9 @@ export const cloudReleaseIssueCodeSchema = z.enum([
   'GROUP_READABLE_GUIDELINES_REQUIRED',
   'APPROVER_REQUIRED_FOR_GROUP_PUBLISH',
   'PROMPT_TOO_LARGE',
+  'OPTIONAL_CAPABILITY_UNSUPPORTED',
+  'WEB_CAPABILITY_NOT_READY',
+  'CONNECTOR_CAPABILITY_NOT_READY',
 ])
 
 /** One closed validation issue code. */
@@ -160,6 +547,8 @@ export const cloudReleaseSeatSchema = z.object({
   disallowedTools: z.array(z.string().trim().min(1).max(128)).max(128).optional(),
   allowTerminal: z.boolean().optional(),
   declaredPaths: z.array(z.string().min(1).max(512)).max(64).optional(),
+  webGrants: cloudSeatWebGrantsSchema.optional(),
+  connectorGrants: cloudSeatConnectorGrantsSchema.optional(),
 }).strict()
 
 /** Portable seat specification. */
@@ -189,6 +578,11 @@ export const cloudReleaseDispatchTargetSchema = z.discriminatedUnion('kind', [
     teamId: z.string().trim().min(1).max(128),
     workspaceId: z.string().trim().min(1).max(128),
   }).strict(),
+  z.object({
+    kind: z.literal('flow'),
+    workflowId: z.string().trim().min(1).max(128),
+    workflowVersion: z.string().trim().min(1).max(64),
+  }).strict(),
 ])
 
 /** Portable dispatch target mapping. */
@@ -202,7 +596,7 @@ export const cloudReleaseManifestSchema = z.object({
   projectCode: z.string().trim().min(1).max(128),
   projectTitle: z.string().trim().min(1).max(256).optional(),
   guidelinesFile: z.string().max(512),
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   dispatchTarget: cloudReleaseDispatchTargetSchema,
   target: z.object({
     id: z.string().trim().min(1).max(128),
@@ -601,6 +995,9 @@ export function createLinuxCapabilityInventory(options: {
   readonly installedSkills?: readonly CloudSkillRequirement[] | undefined
   readonly installedTools?: readonly string[] | undefined
   readonly supportedStandingTeams?: readonly SupportedStandingTeamId[] | undefined
+  readonly manifestVersions?: readonly number[] | undefined
+  readonly workflowsQualified?: boolean | undefined
+  readonly connectorsQualified?: boolean | undefined
   readonly limits?: Partial<z.output<typeof cloudReleaseLimitsSchema>> | undefined
 }): LinuxCapabilityInventory {
   const defaultTools = Array.from(new Set<string>([
@@ -608,9 +1005,16 @@ export function createLinuxCapabilityInventory(options: {
     ...TEAM_LEAD_PILOT_TOOLS,
     ...TEAM_SEAT_PILOT_TOOLS,
   ]))
+  const manifestVersions = options.manifestVersions !== undefined
+    ? [...options.manifestVersions]
+    : [
+      ...BASELINE_CLOUD_RELEASE_MANIFEST_VERSIONS,
+      ...(options.workflowsQualified === true ? [CLOUD_RELEASE_MANIFEST_V4] : []),
+      ...(options.connectorsQualified === true ? [CLOUD_RELEASE_MANIFEST_V5] : []),
+    ]
   return linuxCapabilityInventorySchema.parse({
     protocolVersions: [...SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS],
-    manifestVersions: [...SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS],
+    manifestVersions,
     runtimeVersion: options.runtimeVersion ?? '0.2.1-alpha.1',
     tenantId: options.tenantId,
     platform: 'linux',
@@ -631,6 +1035,352 @@ export function createLinuxCapabilityInventory(options: {
   })
 }
 
+/**
+ * Check whether a live disablement record masks a capability on a revision.
+ * Routine activation, stale approvals (approved at or before the disable sequence),
+ * rollback, and restart all remain masked. Only an explicit restoration request
+ * approved strictly after `disabledAtSeq` unmasks the grant.
+ *
+ * @param params - Disable record, revision approval sequence, and explicit restoration flag.
+ * @returns True when the live disablement record masks this capability.
+ */
+export function isCapabilityMaskedByDisable(params: {
+  readonly disableRecord: Pick<CapabilityDisableState, 'disabledAtSeq'> | undefined
+  readonly revisionApprovedAtSeq: number | null | undefined
+  readonly explicitRestoreRequested: boolean
+}): boolean {
+  const { disableRecord, revisionApprovedAtSeq, explicitRestoreRequested } = params
+  if (disableRecord === undefined) return false
+  if (!explicitRestoreRequested) return true
+  if (typeof revisionApprovedAtSeq !== 'number') return true
+  return revisionApprovedAtSeq <= disableRecord.disabledAtSeq
+}
+
+/**
+ * Determine whether a seat explicitly requests any optional public web grant or restoration.
+ *
+ * @param seat - Release seat specification.
+ * @returns True when any private/group web grant or restore flag is true.
+ */
+export function seatRequestsOptionalWebGrants(seat: Pick<CloudReleaseSeat, 'webGrants'>): boolean {
+  const grants = seat.webGrants
+  if (grants === undefined) return false
+  return grants.private.search
+    || grants.private.fetch
+    || grants.group.search
+    || grants.group.fetch
+    || grants.restore?.private?.search === true
+    || grants.restore?.private?.fetch === true
+    || grants.restore?.group?.search === true
+    || grants.restore?.group?.fetch === true
+}
+
+/**
+ * Determine whether a release manifest explicitly requests any optional public web grant.
+ *
+ * @param manifest - Portable release manifest.
+ * @returns True when any seat declares optional web grants or restores, or uses manifest v3 with web grants.
+ */
+export function manifestRequestsOptionalWebGrants(manifest: Pick<CloudReleaseManifest, 'seats'>): boolean {
+  return manifest.seats.some(seat => seatRequestsOptionalWebGrants(seat))
+}
+
+/**
+ * Determine whether a seat explicitly requests any Phase D connector grant or restoration.
+ *
+ * @param seat - Release seat specification.
+ * @returns True when any private/group connector read/write grant or restore flag is true.
+ */
+export function seatRequestsConnectorGrants(seat: Pick<CloudReleaseSeat, 'connectorGrants'>): boolean {
+  const grants = seat.connectorGrants
+  if (grants === undefined) return false
+  const anyEnabled = (list: readonly CloudSeatConnectorResourceGrant[] | undefined): boolean =>
+    (list ?? []).some(item => item.readRecord || item.updateField)
+  return anyEnabled(grants.private.resources)
+    || anyEnabled(grants.group.resources)
+    || anyEnabled(grants.restore?.private?.resources)
+    || anyEnabled(grants.restore?.group?.resources)
+}
+
+/**
+ * Determine whether a release manifest explicitly requests any Phase D connector grant.
+ *
+ * @param manifest - Portable release manifest.
+ * @returns True when any seat declares Phase D connector grants or restores.
+ */
+export function manifestRequestsConnectorGrants(manifest: Pick<CloudReleaseManifest, 'seats'>): boolean {
+  return manifest.seats.some(seat => seatRequestsConnectorGrants(seat))
+}
+
+/**
+ * Derive the set of ready optional web capabilities from a Linux readiness snapshot.
+ * A mounted tool alone does not establish readiness: both tool registration and
+ * non-network provider readiness (including resolved credential presence) must hold.
+ *
+ * @param readiness - Linux web readiness snapshot.
+ * @returns Set of currently ready optional web capability tool names.
+ */
+export function availableOptionalWebToolsFromReadiness(
+  readiness: CloudWebReadinessSnapshot | undefined,
+): ReadonlySet<OptionalWebCapability> {
+  const ready = new Set<OptionalWebCapability>()
+  if (readiness === undefined) return ready
+  if (readiness.search.toolRegistered && readiness.search.ready) ready.add('web_search')
+  if (readiness.fetch.toolRegistered && readiness.fetch.ready) ready.add('web_fetch')
+  return ready
+}
+
+/** Inputs to the shared effective grant resolution algorithm used across diff, validation, tool listing, and execution. */
+export interface EffectiveSeatCapabilityInput {
+  readonly manifestVersion: number
+  readonly sourceKind: 'employee' | 'standing_team' | 'workflow'
+  readonly seat: CloudReleaseSeat
+  readonly role: 'private' | 'team-lead' | 'team-seat'
+  readonly audience: CapabilityAudience
+  /** Optional ready optional web tools; when provided, narrows effective web grants to ready providers. */
+  readonly availableOptionalTools?: ReadonlySet<OptionalWebCapability> | undefined
+  /** Optional live disablement records for this employee. */
+  readonly disabledCapabilities?: readonly CapabilityDisableState[] | undefined
+  /** Monotonic approval sequence of the revision (absent on v1/v2 or unapproved/routine activations). */
+  readonly revisionApprovedAtSeq?: number | null | undefined
+  /** Whether group optional web grants are supported on this runtime. Defaults to true. */
+  readonly groupWebGrantsSupported?: boolean | undefined
+  /** Optional Phase D connector readiness snapshot narrowing effective connector tools to active enrolled resources. */
+  readonly connectorReadiness?: CloudPhaseDReadinessSnapshot | undefined
+  /** Optional live Phase D connector disablement records for this employee. */
+  readonly disabledConnectorCapabilities?: readonly ConnectorCapabilityDisableState[] | undefined
+  /** Monotonic connector approval sequence of this revision for explicit restoration precedence. */
+  readonly revisionApprovedAtConnectorSeq?: number | null | undefined
+}
+
+/** Resolved effective connector grants for one seat and audience. */
+export interface EffectiveSeatConnectorGrant {
+  readonly resourceId: string
+  readonly connectorKind: 'feishu_base'
+  readonly readRecord: boolean
+  readonly updateField: boolean
+}
+
+/** Deterministic effective tool and optional capability resolution for one seat and audience. */
+export interface EffectiveSeatCapabilityResolution {
+  /** Base pilot tools after intersecting legacy requiredTools/empty-ceiling with role ceiling minus disallowedTools. */
+  readonly baseTools: readonly string[]
+  /** Optional web capabilities explicitly requested in manifest v3 for this audience. */
+  readonly requestedWebCapabilities: readonly OptionalWebCapability[]
+  /** Optional web capabilities explicitly requesting restoration after a prior disablement. */
+  readonly restoreRequestedCapabilities: readonly OptionalWebCapability[]
+  /** Optional web capabilities masked by a live disablement record. */
+  readonly maskedWebCapabilities: readonly OptionalWebCapability[]
+  /** Optional web capabilities blocked by missing readiness, disallowlist, or unsupported audience/kind. */
+  readonly unavailableWebCapabilities: readonly OptionalWebCapability[]
+  /** Final effective optional web capabilities for this audience. */
+  readonly effectiveWebCapabilities: readonly OptionalWebCapability[]
+  /** Phase D connector resource grants explicitly requested in manifest v5 for this audience. */
+  readonly requestedConnectorGrants: readonly EffectiveSeatConnectorGrant[]
+  /** Phase D connector operations explicitly requested in manifest v5 (`<resourceId>:<operation>`). */
+  readonly requestedConnectorCapabilities: readonly string[]
+  /** Phase D connector operations explicitly requesting restoration after a prior disablement. */
+  readonly restoreRequestedConnectorCapabilities: readonly string[]
+  /** Phase D connector operations masked by a live disablement record. */
+  readonly maskedConnectorCapabilities: readonly string[]
+  /** Phase D connector operations blocked by missing readiness, inactive resource, or disallowlist. */
+  readonly unavailableConnectorCapabilities: readonly string[]
+  /** Final effective Phase D connector operations (`<resourceId>:<operation>`). */
+  readonly effectiveConnectorCapabilities: readonly string[]
+  /** Final effective Phase D connector resource grants after intersecting readiness and live disablement. */
+  readonly effectiveConnectorGrants: readonly EffectiveSeatConnectorGrant[]
+  /** Final effective Phase D named connector tools (`feishu_base_get_record`, `feishu_base_prepare_record_update`). */
+  readonly effectiveConnectorTools: readonly OptionalConnectorTool[]
+  /** Complete effective tool allowlist (`baseTools` ∪ `effectiveWebCapabilities` ∪ `effectiveConnectorTools`). */
+  readonly effectiveTools: ReadonlySet<string>
+}
+
+/**
+ * Shared effective grant resolution algorithm used consistently across publication diffs,
+ * Linux validation, model tool listing, and runtime/provider execution.
+ *
+ * Keeps legacy empty-`requiredTools` ceilings unchanged (never implicitly adding optional tools),
+ * requires manifest v3 single-employee explicit grants for optional web tools, intersects with
+ * provider readiness when provided, and applies live monotonic disable/restoration precedence.
+ *
+ * @param input - Seat, manifest version, role, audience, optional readiness, and live disablement state.
+ * @returns Effective base tools, per-status optional web capabilities, and final tool allowlist.
+ */
+export function resolveEffectiveSeatCapabilities(
+  input: EffectiveSeatCapabilityInput,
+): EffectiveSeatCapabilityResolution {
+  const ceiling: readonly string[] = input.role === 'team-seat'
+    ? TEAM_SEAT_PILOT_TOOLS
+    : input.role === 'team-lead'
+      ? TEAM_LEAD_PILOT_TOOLS
+      : PRIVATE_PILOT_TOOLS
+  const explicitAllowedCeiling: readonly string[] = [...ceiling, ...PROJECT_MATERIAL_TOOLS]
+  const disallowed = new Set(input.seat.disallowedTools ?? [])
+  const base = input.seat.requiredTools.length > 0
+    ? input.seat.requiredTools.filter(tool => explicitAllowedCeiling.includes(tool))
+    : [...ceiling]
+  const baseTools = base.filter(tool => !disallowed.has(tool))
+
+  const requestedWebCapabilities: OptionalWebCapability[] = []
+  const restoreRequestedCapabilities: OptionalWebCapability[] = []
+  const maskedWebCapabilities: OptionalWebCapability[] = []
+  const unavailableWebCapabilities: OptionalWebCapability[] = []
+  const effectiveWebCapabilities: OptionalWebCapability[] = []
+
+  if (
+    input.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3
+    && input.sourceKind === 'employee'
+    && input.role === 'private'
+    && input.seat.webGrants !== undefined
+  ) {
+    const audienceGrants = input.seat.webGrants[input.audience]
+    const restoreGrants = input.seat.webGrants.restore?.[input.audience]
+    const candidates: readonly { readonly capability: OptionalWebCapability; readonly enabled: boolean; readonly restore: boolean }[] = [
+      { capability: 'web_search', enabled: audienceGrants.search, restore: restoreGrants?.search === true },
+      { capability: 'web_fetch', enabled: audienceGrants.fetch, restore: restoreGrants?.fetch === true },
+    ]
+    for (const candidate of candidates) {
+      if (!candidate.enabled) continue
+      requestedWebCapabilities.push(candidate.capability)
+      if (candidate.restore) restoreRequestedCapabilities.push(candidate.capability)
+      if (disallowed.has(candidate.capability)) {
+        unavailableWebCapabilities.push(candidate.capability)
+        continue
+      }
+      if (input.audience === 'group' && input.groupWebGrantsSupported === false) {
+        unavailableWebCapabilities.push(candidate.capability)
+        continue
+      }
+      if (input.availableOptionalTools !== undefined && !input.availableOptionalTools.has(candidate.capability)) {
+        unavailableWebCapabilities.push(candidate.capability)
+        continue
+      }
+      const disableRecord = input.disabledCapabilities?.find(
+        record => record.capability === candidate.capability && record.audience === input.audience,
+      )
+      if (isCapabilityMaskedByDisable({
+        disableRecord,
+        revisionApprovedAtSeq: input.revisionApprovedAtSeq,
+        explicitRestoreRequested: candidate.restore,
+      })) {
+        maskedWebCapabilities.push(candidate.capability)
+        continue
+      }
+      effectiveWebCapabilities.push(candidate.capability)
+    }
+  }
+
+  const requestedConnectorGrants: EffectiveSeatConnectorGrant[] = []
+  const requestedConnectorCapabilities: string[] = []
+  const restoreRequestedConnectorCapabilities: string[] = []
+  const maskedConnectorCapabilities: string[] = []
+  const unavailableConnectorCapabilities: string[] = []
+  const effectiveConnectorCapabilities: string[] = []
+  const effectiveConnectorGrants: EffectiveSeatConnectorGrant[] = []
+  const effectiveConnectorToolSet = new Set<OptionalConnectorTool>()
+
+  if (
+    input.manifestVersion >= CLOUD_RELEASE_MANIFEST_V5
+    && input.sourceKind === 'employee'
+    && input.role === 'private'
+    && input.seat.connectorGrants !== undefined
+  ) {
+    const audienceGrants = input.seat.connectorGrants[input.audience].resources
+    const restoreGrants = input.seat.connectorGrants.restore?.[input.audience]?.resources ?? []
+    const resourceMap = input.connectorReadiness !== undefined
+      ? new Map(input.connectorReadiness.resources.map(res => [res.resourceId, res] as const))
+      : undefined
+
+    for (const grant of audienceGrants) {
+      if (!grant.readRecord && !grant.updateField) continue
+      requestedConnectorGrants.push({
+        resourceId: grant.resourceId,
+        connectorKind: grant.connectorKind,
+        readRecord: grant.readRecord,
+        updateField: grant.updateField,
+      })
+      const restore = restoreGrants.find(item => item.resourceId === grant.resourceId)
+      const readyRes = resourceMap?.get(grant.resourceId)
+      const checkOp = (op: ConnectorOperation, requested: boolean, restoreFlag: boolean): boolean => {
+        if (!requested) return false
+        const capToken = `${grant.resourceId}:${op}`
+        requestedConnectorCapabilities.push(capToken)
+        if (restoreFlag) restoreRequestedConnectorCapabilities.push(capToken)
+        const toolName: OptionalConnectorTool = op === 'read_record'
+          ? FEISHU_BASE_GET_RECORD_TOOL
+          : FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL
+        if (disallowed.has(toolName)) {
+          unavailableConnectorCapabilities.push(capToken)
+          return false
+        }
+        if (input.connectorReadiness !== undefined) {
+          const toolMounted = op === 'read_record'
+            ? input.connectorReadiness.tools.getRecordRegistered
+            : input.connectorReadiness.tools.prepareUpdateRegistered
+          if (
+            !toolMounted
+            || readyRes === undefined
+            || readyRes.status !== 'active'
+            || (op === 'read_record' && !readyRes.readEnabled)
+            || (op === 'update_field' && !readyRes.writeEnabled)
+          ) {
+            unavailableConnectorCapabilities.push(capToken)
+            return false
+          }
+        }
+        const disableRec = input.disabledConnectorCapabilities?.find(
+          rec => rec.resourceId === grant.resourceId && rec.operation === op && rec.audience === input.audience,
+        )
+        if (disableRec !== undefined) {
+          if (
+            !restoreFlag
+            || typeof input.revisionApprovedAtConnectorSeq !== 'number'
+            || input.revisionApprovedAtConnectorSeq <= disableRec.disabledAtSeq
+          ) {
+            maskedConnectorCapabilities.push(capToken)
+            return false
+          }
+        }
+        effectiveConnectorCapabilities.push(capToken)
+        return true
+      }
+
+      const effRead = checkOp('read_record', grant.readRecord, restore?.readRecord === true)
+      const effWrite = checkOp('update_field', grant.updateField, restore?.updateField === true)
+      if (effRead || effWrite) {
+        effectiveConnectorGrants.push({
+          resourceId: grant.resourceId,
+          connectorKind: grant.connectorKind,
+          readRecord: effRead,
+          updateField: effWrite,
+        })
+        if (effRead) effectiveConnectorToolSet.add(FEISHU_BASE_GET_RECORD_TOOL)
+        if (effWrite) effectiveConnectorToolSet.add(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL)
+      }
+    }
+  }
+
+  const effectiveConnectorTools = Array.from(effectiveConnectorToolSet)
+
+  return {
+    baseTools,
+    requestedWebCapabilities,
+    restoreRequestedCapabilities,
+    maskedWebCapabilities,
+    unavailableWebCapabilities,
+    effectiveWebCapabilities,
+    requestedConnectorGrants,
+    requestedConnectorCapabilities,
+    restoreRequestedConnectorCapabilities,
+    maskedConnectorCapabilities,
+    unavailableConnectorCapabilities,
+    effectiveConnectorCapabilities,
+    effectiveConnectorGrants,
+    effectiveConnectorTools,
+    effectiveTools: new Set([...baseTools, ...effectiveWebCapabilities, ...effectiveConnectorTools]),
+  }
+}
+
 /** Options controlling independent validation on Desktop preflight vs Linux runtime. */
 export interface ValidateCloudReleaseOptions {
   /** Whether validation is executing in Desktop preflight or independently on Linux. */
@@ -639,6 +1389,12 @@ export interface ValidateCloudReleaseOptions {
   readonly inventory: LinuxCapabilityInventory
   /** Optional staged file byte payloads to verify byte lengths and SHA-256 digests against manifest entries. */
   readonly stagedFiles?: ReadonlyMap<string, Buffer> | undefined
+  /** Optional non-network Linux web provider readiness snapshot for validating optional web grants. */
+  readonly webReadiness?: CloudWebReadinessSnapshot | undefined
+  /** Optional Phase D connector readiness snapshot for validating manifest v5 connector grants. */
+  readonly connectorReadiness?: CloudPhaseDReadinessSnapshot | undefined
+  /** Optional qualified declarative workflows advertised by the Linux runtime. */
+  readonly supportedWorkflows?: readonly CloudWorkflowDescriptor[] | undefined
   /** Enforce that `manifest.tenantId === inventory.tenantId`. Defaults to true. */
   readonly enforceTenantMatch?: boolean | undefined
   /** Enforce that `manifest.projectCode` is authorized in `inventory.authorizedProjects`. Defaults to true. */
@@ -664,6 +1420,9 @@ export function validateCloudReleaseManifest(
     checkedBy,
     inventory,
     stagedFiles,
+    webReadiness,
+    connectorReadiness,
+    supportedWorkflows = SUPPORTED_CLOUD_WORKFLOWS,
     enforceTenantMatch = true,
     enforceProjectGrant = true,
     enforceProvisionedCredentialRefs = true,
@@ -754,6 +1513,44 @@ export function validateCloudReleaseManifest(
         field: 'seats',
         message: 'Employee releases must declare exactly one lead seat and no teammate seats',
         remediation: 'Regenerate the manifest from a single authored employee.',
+      })
+    } else {
+      resolvedDispatchTarget = manifest.dispatchTarget
+    }
+  } else if (manifest.sourceKind === 'workflow') {
+    if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V4) {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_MANIFEST_VERSION',
+        field: 'manifestVersion',
+        message: `Workflow releases require manifestVersion ${CLOUD_RELEASE_MANIFEST_V4} (received ${manifest.manifestVersion})`,
+        remediation: 'Upgrade Desktop and Linux to support manifest v4 before publishing versioned workflow targets.',
+      })
+    }
+    if (manifest.dispatchTarget.kind !== 'flow') {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_WORKFLOW',
+        field: 'dispatchTarget',
+        message: 'Workflow releases must map to a flow dispatch target with pinned workflowId and workflowVersion',
+        remediation: 'Set dispatchTarget.kind to "flow" with an exact supported workflowId and workflowVersion.',
+      })
+    } else if (!isSupportedCloudWorkflow(manifest.dispatchTarget.workflowId, manifest.dispatchTarget.workflowVersion, supportedWorkflows)) {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_WORKFLOW',
+        field: 'dispatchTarget',
+        dependency: `${manifest.dispatchTarget.workflowId}@${manifest.dispatchTarget.workflowVersion}`,
+        message: `Workflow '${manifest.dispatchTarget.workflowId}@${manifest.dispatchTarget.workflowVersion}' is not supported on Linux resident runtime (supported: ${supportedWorkflows.map(w => `${w.workflowId}@${w.workflowVersion}`).join(', ') || 'none'})`,
+        remediation: 'Select a qualified versioned workflow advertised by the Linux resident runtime.',
+      })
+    } else if (leadSeats.length !== 1 || nonLeadSeats.length !== 0) {
+      addIssue({
+        severity: 'error',
+        code: 'SEAT_ROSTER_MISMATCH',
+        field: 'seats',
+        message: 'Workflow releases must declare exactly one coordinator lead seat and no teammate seats',
+        remediation: 'Assign one lead seat for the declarative workflow target.',
       })
     } else {
       resolvedDispatchTarget = manifest.dispatchTarget
@@ -854,11 +1651,11 @@ export function validateCloudReleaseManifest(
       }
     }
 
-    const roleCeiling: ReadonlySet<string> = manifest.sourceKind === 'employee'
-      ? new Set<string>(PRIVATE_PILOT_TOOLS)
+    const roleCeiling: ReadonlySet<string> = manifest.sourceKind === 'employee' || manifest.sourceKind === 'workflow'
+      ? new Set<string>([...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
       : seat.role === 'lead'
-        ? new Set<string>(TEAM_LEAD_PILOT_TOOLS)
-        : new Set<string>(TEAM_SEAT_PILOT_TOOLS)
+        ? new Set<string>([...TEAM_LEAD_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
+        : new Set<string>([...TEAM_SEAT_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
 
     for (const tool of seat.requiredTools) {
       const classified = classifyLocalOnlyCapability(tool)
@@ -959,10 +1756,285 @@ export function validateCloudReleaseManifest(
         remediation: `Select a supported replacement model route (${inventory.availableModelRoutes.map(r => `${r.provider}/${r.model}`).join(', ') || 'none configured'}).`,
       })
     }
+
+    if (seat.webGrants !== undefined) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V3) {
+        addIssue({
+          severity: 'error',
+          code: 'UNSUPPORTED_MANIFEST_VERSION',
+          seatId: seat.seatId,
+          field: 'webGrants',
+          message: `Seat '${seat.seatId}' declares explicit webGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V3}`,
+          remediation: 'Upgrade both Desktop and Linux to support manifest v3 or disable optional web capabilities.',
+        })
+      } else if (manifest.sourceKind !== 'employee' || seat.role !== 'lead') {
+        if (seatRequestsOptionalWebGrants(seat)) {
+          addIssue({
+            severity: 'error',
+            code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+            seatId: seat.seatId,
+            field: 'webGrants',
+            message: `Seat '${seat.seatId}' requests optional web capabilities, which Phase A restricts to single-employee releases`,
+            remediation: 'Remove optional web grants from standing-team candidates or publish a single employee instead.',
+          })
+        }
+      } else {
+        const availableWebTools = webReadiness !== undefined
+          ? availableOptionalWebToolsFromReadiness(webReadiness)
+          : new Set<OptionalWebCapability>(
+            OPTIONAL_WEB_CAPABILITIES.filter(cap => installedTools.has(cap)),
+          )
+        const groupSupported = webReadiness?.groupWebGrantsSupported ?? true
+        for (const audience of ['private', 'group'] as const) {
+          const grants = seat.webGrants[audience]
+          const restore = seat.webGrants.restore?.[audience]
+          if (restore?.search === true && !grants.search) {
+            addIssue({
+              severity: 'error',
+              code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+              seatId: seat.seatId,
+              field: `webGrants.restore.${audience}.search`,
+              dependency: 'web_search',
+              message: `Seat '${seat.seatId}' requests restoration of ${audience} web_search without enabling webGrants.${audience}.search`,
+              remediation: `Enable webGrants.${audience}.search when requesting restoration or remove the restore flag.`,
+            })
+          }
+          if (restore?.fetch === true && !grants.fetch) {
+            addIssue({
+              severity: 'error',
+              code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+              seatId: seat.seatId,
+              field: `webGrants.restore.${audience}.fetch`,
+              dependency: 'web_fetch',
+              message: `Seat '${seat.seatId}' requests restoration of ${audience} web_fetch without enabling webGrants.${audience}.fetch`,
+              remediation: `Enable webGrants.${audience}.fetch when requesting restoration or remove the restore flag.`,
+            })
+          }
+          const resolved = resolveEffectiveSeatCapabilities({
+            manifestVersion: manifest.manifestVersion,
+            sourceKind: manifest.sourceKind,
+            seat,
+            role: 'private',
+            audience,
+            availableOptionalTools: availableWebTools,
+            groupWebGrantsSupported: groupSupported,
+          })
+          for (const cap of resolved.requestedWebCapabilities) {
+            if (seat.disallowedTools?.includes(cap)) {
+              addIssue({
+                severity: 'error',
+                code: 'DISALLOWED_TOOL',
+                seatId: seat.seatId,
+                field: `webGrants.${audience}`,
+                dependency: cap,
+                message: `Seat '${seat.seatId}' both requests optional capability '${cap}' and lists it in disallowedTools`,
+                remediation: `Remove '${cap}' from disallowedTools or disable the optional web grant.`,
+              })
+              continue
+            }
+            if (audience === 'group' && !groupSupported) {
+              addIssue({
+                severity: 'error',
+                code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+                seatId: seat.seatId,
+                field: 'webGrants.group',
+                dependency: cap,
+                message: `Group optional capability '${cap}' is not enabled on this Linux runtime`,
+                remediation: 'Keep group web grants disabled until the Linux runtime advertises group web support.',
+              })
+              continue
+            }
+            if (!installedTools.has(cap)) {
+              addIssue({
+                severity: 'error',
+                code: 'WEB_CAPABILITY_NOT_READY',
+                seatId: seat.seatId,
+                field: `webGrants.${audience}`,
+                dependency: cap,
+                message: `Optional capability '${cap}' is not registered on the Linux runtime`,
+                remediation: `Install and mount '${cap}' in the Linux resident profile before requesting it.`,
+              })
+              continue
+            }
+            if (webReadiness !== undefined) {
+              const detail = cap === 'web_search' ? webReadiness.search : webReadiness.fetch
+              if (!detail.toolRegistered || !detail.ready) {
+                addIssue({
+                  severity: 'error',
+                  code: 'WEB_CAPABILITY_NOT_READY',
+                  seatId: seat.seatId,
+                  field: `webGrants.${audience}`,
+                  dependency: cap,
+                  message: `Optional capability '${cap}' is not ready on Linux (${detail.code ?? 'NOT_READY'}: ${detail.reason ?? 'provider unavailable'})`,
+                  remediation: cap === 'web_search'
+                    ? 'Provision and verify the Linux web search provider credential in Desktop before enabling public web search.'
+                    : 'Ensure the anonymous HTTP fetch provider is registered and configured on Linux before enabling public link reading.',
+                })
+              }
+            }
+          }
+        }
+      }
+    }
+    if (seat.connectorGrants !== undefined) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V5) {
+        addIssue({
+          severity: 'error',
+          code: 'UNSUPPORTED_MANIFEST_VERSION',
+          seatId: seat.seatId,
+          field: 'connectorGrants',
+          message: `Seat '${seat.seatId}' declares explicit connectorGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V5}`,
+          remediation: 'Upgrade both Desktop and Linux to support manifest v5 or remove connector grants.',
+        })
+      } else if (manifest.sourceKind !== 'employee' || seat.role !== 'lead') {
+        if (seatRequestsConnectorGrants(seat)) {
+          addIssue({
+            severity: 'error',
+            code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+            seatId: seat.seatId,
+            field: 'connectorGrants',
+            message: `Seat '${seat.seatId}' requests Phase D connector grants, which are restricted to single-employee releases`,
+            remediation: 'Remove connector grants from standing-team or workflow candidates or publish a single employee instead.',
+          })
+        }
+      } else {
+        const resourceMap = connectorReadiness !== undefined
+          ? new Map(connectorReadiness.resources.map(res => [res.resourceId, res] as const))
+          : undefined
+        for (const audience of ['private', 'group'] as const) {
+          const seenRes = new Set<string>()
+          const grants = seat.connectorGrants[audience].resources
+          const restores = seat.connectorGrants.restore?.[audience]?.resources ?? []
+          for (const restore of restores) {
+            const matchingGrant = grants.find(g => g.resourceId === restore.resourceId)
+            if ((restore.readRecord && !matchingGrant?.readRecord) || (restore.updateField && !matchingGrant?.updateField)) {
+              addIssue({
+                severity: 'error',
+                code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+                seatId: seat.seatId,
+                field: `connectorGrants.restore.${audience}`,
+                dependency: restore.resourceId,
+                message: `Seat '${seat.seatId}' requests restoration of connector grant on '${restore.resourceId}' (${audience}) without enabling the corresponding grant`,
+                remediation: 'Enable the matching readRecord/updateField grant when requesting restoration or remove the restore entry.',
+              })
+            }
+          }
+          for (const grant of grants) {
+            if (seenRes.has(grant.resourceId)) {
+              addIssue({
+                severity: 'error',
+                code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+                seatId: seat.seatId,
+                field: `connectorGrants.${audience}`,
+                dependency: grant.resourceId,
+                message: `Duplicate connector grant entry for resource '${grant.resourceId}' (${audience})`,
+                remediation: 'Declare each enrolled resource at most once per audience.',
+              })
+              continue
+            }
+            seenRes.add(grant.resourceId)
+            if (!grant.readRecord && !grant.updateField) continue
+            if (grant.readRecord && seat.disallowedTools?.includes(FEISHU_BASE_GET_RECORD_TOOL)) {
+              addIssue({
+                severity: 'error',
+                code: 'DISALLOWED_TOOL',
+                seatId: seat.seatId,
+                field: `connectorGrants.${audience}`,
+                dependency: FEISHU_BASE_GET_RECORD_TOOL,
+                message: `Seat '${seat.seatId}' requests '${FEISHU_BASE_GET_RECORD_TOOL}' while listing it in disallowedTools`,
+                remediation: `Remove '${FEISHU_BASE_GET_RECORD_TOOL}' from disallowedTools or disable readRecord.`,
+              })
+            }
+            if (grant.updateField && seat.disallowedTools?.includes(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL)) {
+              addIssue({
+                severity: 'error',
+                code: 'DISALLOWED_TOOL',
+                seatId: seat.seatId,
+                field: `connectorGrants.${audience}`,
+                dependency: FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+                message: `Seat '${seat.seatId}' requests '${FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL}' while listing it in disallowedTools`,
+                remediation: `Remove '${FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL}' from disallowedTools or disable updateField.`,
+              })
+            }
+            if (grant.readRecord && !installedTools.has(FEISHU_BASE_GET_RECORD_TOOL)) {
+              addIssue({
+                severity: 'error',
+                code: 'CONNECTOR_CAPABILITY_NOT_READY',
+                seatId: seat.seatId,
+                field: `connectorGrants.${audience}`,
+                dependency: FEISHU_BASE_GET_RECORD_TOOL,
+                message: `Connector tool '${FEISHU_BASE_GET_RECORD_TOOL}' is not registered on the Linux runtime`,
+                remediation: 'Upgrade Linux runtime to mount the Phase D Feishu Base connector tools before granting readRecord.',
+              })
+            }
+            if (grant.updateField && !installedTools.has(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL)) {
+              addIssue({
+                severity: 'error',
+                code: 'CONNECTOR_CAPABILITY_NOT_READY',
+                seatId: seat.seatId,
+                field: `connectorGrants.${audience}`,
+                dependency: FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+                message: `Connector tool '${FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL}' is not registered on the Linux runtime`,
+                remediation: 'Upgrade Linux runtime to mount the Phase D Feishu Base connector tools before granting updateField.',
+              })
+            }
+            if (resourceMap !== undefined) {
+              const enrolled = resourceMap.get(grant.resourceId)
+              if (enrolled === undefined || enrolled.status !== 'active') {
+                addIssue({
+                  severity: 'error',
+                  code: 'CONNECTOR_CAPABILITY_NOT_READY',
+                  seatId: seat.seatId,
+                  field: `connectorGrants.${audience}`,
+                  dependency: grant.resourceId,
+                  message: `Enrolled connector resource '${grant.resourceId}' is missing or not active on Linux`,
+                  remediation: 'Enroll and activate the Feishu Base resource in Desktop Connectors before publishing.',
+                })
+                continue
+              }
+              if (enrolled.projectCode !== manifest.projectCode) {
+                addIssue({
+                  severity: 'error',
+                  code: 'PROJECT_NOT_AUTHORIZED',
+                  seatId: seat.seatId,
+                  field: `connectorGrants.${audience}`,
+                  dependency: grant.resourceId,
+                  message: `Connector resource '${grant.resourceId}' belongs to project '${enrolled.projectCode}', not '${manifest.projectCode}'`,
+                  remediation: 'Select only connector resources enrolled for this release project.',
+                })
+                continue
+              }
+              if (grant.readRecord && !enrolled.readEnabled) {
+                addIssue({
+                  severity: 'error',
+                  code: 'CONNECTOR_CAPABILITY_NOT_READY',
+                  seatId: seat.seatId,
+                  field: `connectorGrants.${audience}`,
+                  dependency: grant.resourceId,
+                  message: `Connector resource '${grant.resourceId}' does not have read enabled`,
+                  remediation: 'Enable read on the enrolled resource or uncheck readRecord on this release.',
+                })
+              }
+              if (grant.updateField && !enrolled.writeEnabled) {
+                addIssue({
+                  severity: 'error',
+                  code: 'CONNECTOR_CAPABILITY_NOT_READY',
+                  seatId: seat.seatId,
+                  field: `connectorGrants.${audience}`,
+                  dependency: grant.resourceId,
+                  message: `Connector resource '${grant.resourceId}' does not have write enabled`,
+                  remediation: 'Enable write on the enrolled resource or uncheck updateField on this release.',
+                })
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   // 5. File manifest, limits, guidelines, audience, and staged payload digest checks.
-  const promptOnly = manifest.manifestVersion === 2 && manifest.files.length === 0 && manifest.guidelinesFile === ''
+  const promptOnly = manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_VERSION && manifest.files.length === 0 && manifest.guidelinesFile === ''
   const { groupReadable, groupDeliveryPolicy } = manifest.desiredAudience
   if ((promptOnly && groupReadable) || (!groupReadable && groupDeliveryPolicy === 'approved_snapshot_to_group')) {
     addIssue({
@@ -1222,6 +2294,12 @@ export interface DeriveCloudReleaseInput {
       readonly seats: readonly AuthoredTeamSeatLike[]
       readonly profiles: readonly AuthoredEmployeeProfileLike[]
     }
+    | {
+      readonly kind: 'workflow'
+      readonly workflowId: string
+      readonly workflowVersion: string
+      readonly profile: AuthoredEmployeeProfileLike
+    }
   readonly tenantId: string
   readonly projectCode: string
   readonly projectTitle?: string | undefined
@@ -1236,6 +2314,20 @@ export interface DeriveCloudReleaseInput {
   readonly stripLocalOnlyCapabilities?: boolean | undefined
   readonly seatOverrides?: Readonly<Record<string, SeatPublishOverride>> | undefined
   readonly desiredAudience?: Partial<CloudDesiredAudience> | undefined
+  /** Explicit optional public web grants for single-employee releases (emits manifest v3 when any grant is enabled). */
+  readonly webGrants?: CloudSeatWebGrants | undefined
+  /** Optional Phase B toggle granting bounded project-material search and deliverable saving tools to the lead seat. */
+  readonly enableProjectMaterialTools?: boolean | undefined
+  /** Optional live Linux web provider readiness snapshot used during preflight validation. */
+  readonly webReadiness?: CloudWebReadinessSnapshot | undefined
+  /** Explicit optional Phase D connector grants for single-employee releases (emits manifest v5 when enabled). */
+  readonly connectorGrants?: CloudSeatConnectorGrants | undefined
+  /** Optional live Linux Phase D connector readiness snapshot used during preflight validation. */
+  readonly connectorReadiness?: CloudPhaseDReadinessSnapshot | undefined
+  /** Optional qualified declarative workflows advertised by the target Linux runtime. */
+  readonly supportedWorkflows?: readonly CloudWorkflowDescriptor[] | undefined
+  /** Optional pre-verified immutable file payloads read prior to async network lookups. */
+  readonly preVerifiedFiles?: ReadonlyMap<string, Buffer> | undefined
   readonly inventory: LinuxCapabilityInventory
   readonly enforceProvisionedCredentialRefs?: boolean | undefined
 }
@@ -1328,6 +2420,40 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       continue
     }
     seenSelected.add(relPath)
+    if (input.preVerifiedFiles !== undefined) {
+      const preVerified = input.preVerifiedFiles.get(relPath)
+      if (preVerified === undefined) {
+        fileIssues.push({
+          severity: 'error',
+          code: 'FILE_UNREADABLE',
+          field: 'files',
+          dependency: relPath,
+          message: `Selected file '${relPath}' is missing from pre-verified upload bytes`,
+          remediation: 'Rescan and review the selected workspace files before submitting.',
+        })
+        continue
+      }
+      const immutableBuffer = Buffer.from(preVerified)
+      if (immutableBuffer.byteLength > input.inventory.limits.maxFileBytes) {
+        fileIssues.push({
+          severity: 'error',
+          code: 'FILE_SIZE_EXCEEDED',
+          field: 'files',
+          dependency: relPath,
+          message: `Selected file '${relPath}' (${immutableBuffer.byteLength} bytes) exceeds limit (${input.inventory.limits.maxFileBytes} bytes)`,
+          remediation: 'Trim or exclude oversized files before publishing.',
+        })
+        continue
+      }
+      files.set(relPath, immutableBuffer)
+      fileEntries.push({
+        relativePath: relPath,
+        bytes: immutableBuffer.byteLength,
+        sha256: createHash('sha256').update(immutableBuffer).digest('hex'),
+        groupReadable: groupReadableSet.has(relPath),
+      })
+      continue
+    }
     if (canonicalWorkspace === undefined) continue
 
     const readResult = await readSafeWorkspaceFile(canonicalWorkspace, relPath, input.inventory.limits.maxFileBytes)
@@ -1380,6 +2506,11 @@ export async function deriveCloudReleaseFromLocalAuthoring(
         continue
       }
       if (!finalTools.includes(tool)) finalTools.push(tool)
+    }
+    if (input.enableProjectMaterialTools === true && params.role === 'lead') {
+      for (const tool of PROJECT_MATERIAL_TOOLS) {
+        if (!finalTools.includes(tool)) finalTools.push(tool)
+      }
     }
     // V1 interprets an empty required-tools array as the seat ceiling.
     const disallowedTools = finalTools.length === 0 && rawTools.length > 0
@@ -1435,10 +2566,20 @@ export async function deriveCloudReleaseFromLocalAuthoring(
   let dispatchTarget: CloudReleaseDispatchTarget
   let targetMeta: CloudReleaseManifest['target']
 
+  const requestedWebGrants = input.webGrants !== undefined
+    ? cloudSeatWebGrantsSchema.parse(input.webGrants)
+    : undefined
+  const wantsOptionalWebGrants = requestedWebGrants !== undefined && seatRequestsOptionalWebGrants({ webGrants: requestedWebGrants })
+  const requestedConnectorGrants = input.connectorGrants !== undefined
+    ? cloudSeatConnectorGrantsSchema.parse(input.connectorGrants)
+    : undefined
+  const wantsConnectorGrants = requestedConnectorGrants !== undefined
+    && seatRequestsConnectorGrants({ connectorGrants: requestedConnectorGrants })
+
   if (input.source.kind === 'employee') {
     const { profile } = input.source
     const authoredTools = profile.capabilities?.allowedTools
-    seats.push(buildSeat({
+    const leadSeat = buildSeat({
       seatId: 'lead',
       sourceProfileId: profile.id,
       role: 'lead',
@@ -1451,10 +2592,45 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       allowTerminal: profile.capabilities?.allowTerminal,
       declaredPaths: profile.capabilities?.allowedPaths,
       modelRoute: profile.defaultModel ?? input.defaultModelRoute,
-    }))
+    })
+    seats.push({
+      ...leadSeat,
+      ...(wantsOptionalWebGrants ? { webGrants: requestedWebGrants } : {}),
+      ...(wantsConnectorGrants ? { connectorGrants: requestedConnectorGrants } : {}),
+    })
     dispatchTarget = { kind: 'agent', assistantId: profile.id }
     targetMeta = {
       id: profile.id,
+      name: profile.name,
+      description: profile.responsibility,
+      sourceRevision: profile.revision,
+    }
+  } else if (input.source.kind === 'workflow') {
+    const { profile, workflowId, workflowVersion } = input.source
+    const authoredTools = profile.capabilities?.allowedTools
+    const leadSeat = buildSeat({
+      seatId: 'lead',
+      sourceProfileId: profile.id,
+      role: 'lead',
+      name: profile.name,
+      responsibility: profile.responsibility,
+      prompt: profile.instructions?.trim() || profile.responsibility,
+      defaultTools: PRIVATE_PILOT_TOOLS,
+      authoredTools,
+      disallowedTools: profile.capabilities?.disallowedTools,
+      allowTerminal: profile.capabilities?.allowTerminal,
+      declaredPaths: profile.capabilities?.allowedPaths,
+      modelRoute: profile.defaultModel ?? input.defaultModelRoute,
+    })
+    // Never silently drop requested optional grants on workflows; let validation fail loud.
+    seats.push({
+      ...leadSeat,
+      ...(wantsOptionalWebGrants ? { webGrants: requestedWebGrants } : {}),
+      ...(wantsConnectorGrants ? { connectorGrants: requestedConnectorGrants } : {}),
+    })
+    dispatchTarget = { kind: 'flow', workflowId, workflowVersion }
+    targetMeta = {
+      id: `${workflowId}@${workflowVersion}`,
       name: profile.name,
       description: profile.responsibility,
       sourceRevision: profile.revision,
@@ -1479,7 +2655,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       policies.some(policy => policy?.allowTerminal === true) ? true : undefined
     )
 
-    seats.push(buildSeat({
+    const coordBuiltSeat = buildSeat({
       seatId: 'lead',
       ...(coordSeat !== undefined ? { sourceSeatId: coordSeat.id } : {}),
       sourceProfileId: team.coordinatorProfileId,
@@ -1493,7 +2669,13 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       allowTerminal: mergeTerminal(team.capabilities, coordSeat?.capabilities, coordProfile?.capabilities),
       declaredPaths: mergePaths(team.capabilities, coordSeat?.capabilities, coordProfile?.capabilities),
       modelRoute: coordModelRoute,
-    }))
+    })
+    // Never silently drop requested optional grants on standing teams; let validation fail loud.
+    seats.push({
+      ...coordBuiltSeat,
+      ...(wantsOptionalWebGrants ? { webGrants: requestedWebGrants } : {}),
+      ...(wantsConnectorGrants ? { connectorGrants: requestedConnectorGrants } : {}),
+    })
 
     for (const seat of activeSeats) {
       if (seat.role === 'coordinator') continue
@@ -1549,7 +2731,17 @@ export async function deriveCloudReleaseFromLocalAuthoring(
 
   const promptOnly = input.selectedRelativePaths.length === 0 && input.guidelinesFile === ''
   const supportsV2 = input.inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_VERSION)
-  const version = supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1)) ? CLOUD_RELEASE_MANIFEST_VERSION : 1
+  // Connector-enabled candidates ALWAYS emit v5; workflow candidates emit v4; web-enabled employee
+  // candidates emit v3; baseline candidates keep v1/v2 (never silently dropping targets/grants).
+  const version = wantsConnectorGrants
+    ? CLOUD_RELEASE_MANIFEST_V5
+    : input.source.kind === 'workflow'
+      ? CLOUD_RELEASE_MANIFEST_V4
+      : wantsOptionalWebGrants
+        ? CLOUD_RELEASE_MANIFEST_V3
+        : supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1))
+          ? CLOUD_RELEASE_MANIFEST_VERSION
+          : 1
   let generatedInstructions: CloudReleaseFileEntry | undefined
   if (promptOnly && version === 1) {
     const relativePath = 'octopus-release-instructions.md'
@@ -1586,6 +2778,9 @@ export async function deriveCloudReleaseFromLocalAuthoring(
     checkedBy: 'desktop-preflight',
     inventory: input.inventory,
     stagedFiles: files,
+    ...(input.webReadiness !== undefined ? { webReadiness: input.webReadiness } : {}),
+    ...(input.connectorReadiness !== undefined ? { connectorReadiness: input.connectorReadiness } : {}),
+    ...(input.supportedWorkflows !== undefined ? { supportedWorkflows: input.supportedWorkflows } : {}),
     enforceTenantMatch: true,
     enforceProjectGrant: true,
     enforceProvisionedCredentialRefs: input.enforceProvisionedCredentialRefs ?? true,
@@ -1734,9 +2929,14 @@ async function readSafeWorkspaceFile(
  * @returns Equivalent runtime `DispatchTarget`.
  */
 export function toRuntimeDispatchTarget(target: CloudReleaseDispatchTarget): DispatchTarget {
-  return target.kind === 'agent'
-    ? { kind: 'agent', assistantId: target.assistantId }
-    : { kind: 'standing_team', teamId: target.teamId, workspaceId: target.workspaceId }
+  switch (target.kind) {
+    case 'agent':
+      return { kind: 'agent', assistantId: target.assistantId }
+    case 'standing_team':
+      return { kind: 'standing_team', teamId: target.teamId, workspaceId: target.workspaceId }
+    case 'flow':
+      return { kind: 'flow', workflowId: target.workflowId, workflowVersion: target.workflowVersion }
+  }
 }
 
 /**

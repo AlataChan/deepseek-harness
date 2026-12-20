@@ -33,7 +33,7 @@ The [ingress example](../im-feishu/examples/profiles/ingress/package.json) lists
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
-The [bundle patch](cordis.patch.yml) disables development HMR and mounts the tenant runtime. Required environment settings are `DSH_IM_TENANT_ID`, comma-separated `DSH_IM_OPERATOR_IDS`, and `DSH_IM_STATE_DIR`; a profile patch may replace the whole runtime config with those literals. `DSH_IM_CWD` selects the workspace. `DSH_IM_SOCKET_PATH` binds one tenant socket. `DSH_IM_RESIDENT=1` together with `DSH_IM_SYSTEMD_LISTEN=1` adopts the systemd `Accept=no` listening descriptor and keeps admitted work when the peer closes. With neither socket setting, the runtime uses inherited systemd stdio. Invalid or missing runtime settings fail at startup.
+The [bundle patch](cordis.patch.yml) disables development HMR and the legacy global subagent tools, configures public web search/fetch providers, and mounts `schedule`, `agent-team`, `tool-agent-team` (with `requirePolicyApproval: true`), `tool-ask-user` (in timed mode), and `im-runtime`. Required environment settings are `DSH_IM_TENANT_ID`, comma-separated `DSH_IM_OPERATOR_IDS`, and `DSH_IM_STATE_DIR`; a profile patch may replace the whole runtime config with those literals. `DSH_IM_CWD` selects the workspace. `DSH_IM_SOCKET_PATH` binds one tenant socket. `DSH_IM_RESIDENT=1` together with `DSH_IM_SYSTEMD_LISTEN=1` adopts the systemd `Accept=no` listening descriptor and keeps admitted work when the peer closes. With neither socket setting, the runtime uses inherited systemd stdio. Invalid or missing runtime settings fail at startup.
 
 The [deployment examples](../im-feishu/examples/README.md) define per-tenant socket/service pairs, private state and executable temporary directories, resource limits and separate UIDs. They require administrator provisioning and target qualification.
 
@@ -54,7 +54,7 @@ Authenticated operator prompts retain the standard human `user` source. Transpor
 
 #### Token effect
 
-The bundle adds no model instruction text. Prompts, interaction notices and ordinary preset context remain logged Session inputs.
+The bundle itself adds no global instruction text for ordinary single-employee turns; mounted `tool-agent-team` injects its scoped `team:policy` text only on standing-team Agent scopes approved by `im-runtime` via `'agent-teams/scoped-tools-policy'`. Prompts, interaction notices, and ordinary preset context remain logged Session inputs.
 
 #### KV Cache effect
 

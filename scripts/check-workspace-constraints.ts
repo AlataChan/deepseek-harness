@@ -79,6 +79,8 @@ const FORK_BUNDLED_EXPERIMENTAL = new Set([
   '@deepseek-ai/dsh-experimental-im-feishu',
   '@deepseek-ai/dsh-experimental-agent-flow',
   '@deepseek-ai/dsh-experimental-desktop-im',
+  '@deepseek-ai/dsh-experimental-desktop-project-workspace',
+  '@deepseek-ai/dsh-experimental-project-workspace',
   '@deepseek-ai/dsh-experimental-im-dingtalk',
   '@deepseek-ai/dsh-experimental-session-inspector',
 ])
@@ -206,10 +208,12 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-experimental-agent-flow': ['lib/plugin.js'],
   // Document conversion runs in an independently launched worker bundle.
   '@deepseek-ai/dsh-experimental-desktop-ask-knowledge': ['lib/converter-worker.js'],
-  // Isolated process roles, single-daemon gateway/rollback, and desktop adapter have explicit inert entry modules.
+  // Isolated process roles, single-daemon gateway/rollback, desktop adapter, host admin/recovery
+  // helpers, cloud CLI plugin, and the attachment parser worker ship as explicit inert entry modules.
   '@deepseek-ai/dsh-experimental-im-feishu': [
-    'lib/runtime-plugin.js', 'lib/ingress-plugin.js', 'lib/gateway-plugin.js', 'lib/rollback-plugin.js',
-    'lib/desktop.js', 'lib/card-channel.js',
+    'lib/admin-register.js', 'lib/store-recovery.js', 'lib/runtime-plugin.js', 'lib/ingress-plugin.js',
+    'lib/gateway-plugin.js', 'lib/rollback-plugin.js', 'lib/desktop.js', 'lib/card-channel.js',
+    'lib/cloud-cli-plugin.js', 'lib/attachment-parser-worker.js',
   ],
   // Opt-in single-daemon patch ships beside the default multi-tenant bundle patch.
   '@deepseek-ai/dsh-experimental-im-service-bundle': ['single-daemon.patch.yml'],
@@ -314,6 +318,7 @@ const emittedTreeFiles: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-experimental-desktop-ask-knowledge': ['lib/types/types.js'],
   '@deepseek-ai/dsh-experimental-desktop-browser': ['lib/types/types.js'],
   '@deepseek-ai/dsh-experimental-desktop-im': ['lib/types/types.js'],
+  '@deepseek-ai/dsh-experimental-desktop-project-workspace': ['lib/types/remote-types.js'],
 }
 
 /**

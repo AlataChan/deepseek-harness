@@ -221,6 +221,7 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
     exchangeAdminSession: vi.fn(async () => { throw new Error('unused') }),
     privilegedRequest: privilegedSpy,
     adminApiRequest: vi.fn(async () => ({ statusCode: 200, body: {} })),
+    confirmProjectPublication: vi.fn(async () => ({ statusCode: 200, body: {} })),
     sshInstall: vi.fn(async () => { throw new Error('unused') }),
   }
 

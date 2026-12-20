@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/experimental/im-dingtalk/README.md
 /:
-  en: 3a393e1ed485e696
-  zh: 3511f1d2574ba958
+  en: bb4fd71268625051
+  zh: 42db2ece6e7863bb
 /deepseek-ai-dsh-experimental-im-dingtalk:
   en: acf5563d3096f431
   zh: aea7b04f2692c551
 /deepseek-ai-dsh-experimental-im-dingtalk/summary:
-  en: 00cca959c509c3be
-  zh: 43eca640633bf6f6
+  en: 8506b13e5200023c
+  zh: daf2d6044e94755c
 /deepseek-ai-dsh-experimental-im-dingtalk/table-of-contents:
   en: 2fee9973f19f9401
   zh: b1badba0881278e7
@@ -21,11 +21,11 @@
   en: dd70d1aa3a945140
   zh: cb626c565db97abc
 /deepseek-ai-dsh-experimental-im-dingtalk/use-this-package/entry-point:
-  en: 76c277734ab8cfd6
-  zh: 61142eea18b500cd
+  en: 57ffda4b5daf1518
+  zh: 4a2ed8394eeed3e9
 /deepseek-ai-dsh-experimental-im-dingtalk/understand-the-implementation:
-  en: 414364a48493596e
-  zh: 043fe61565278111
+  en: 7cb3a2541b50fef9
+  zh: c2ca1a74d3fc0df3
 /deepseek-ai-dsh-experimental-im-dingtalk/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -42,8 +42,8 @@
   en: 6ff3da515ae37202
   zh: 03ff0d7e28461ec9
 /deepseek-ai-dsh-experimental-im-dingtalk/known-limitations-and-deferred-work:
-  en: f290531a0a6043b5
-  zh: 091858bd71140167
+  en: 16685d454444c0d3
+  zh: 980e1edc3262cf62
 /deepseek-ai-dsh-experimental-im-dingtalk/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: a56b1d34e46ac231

@@ -19,7 +19,7 @@ export {
   validateEscalationArgs,
 } from './escalation.ts'
 export type { EscalationApproval, EscalationApprover, EscalationOutcome, EscalationRequest } from './escalation.ts'
-export { canonicalPath, writableRoots } from './roots.ts'
+export { canonicalPath, deniedWritableRoots, isSubpathOf, writableRoots } from './roots.ts'
 
 /**
  * File-effect policy for confined processes. `read-only` permits only required
@@ -50,6 +50,13 @@ export interface SandboxExecutionPolicy {
    * for agentless calls, which fall back to per-call backend state.
    */
   sessionId?: SessionId
+  /**
+   * Canonical absolute roots explicitly denied for writes under
+   * `workspace-write`, even when they sit beneath a writable root such as
+   * a platform temp area or parent workspace. Omitted for ordinary non-project
+   * standing `workspace-write` calls.
+   */
+  deniedWritableRoots?: readonly string[]
 }
 
 /**

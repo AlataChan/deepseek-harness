@@ -100,6 +100,7 @@ export class InteractionIngress {
   private pumping: Promise<void> | undefined
   private readonly callbacks = new Set<Promise<CardCallbackResult>>()
   private closed = false
+  private closing: Promise<void> | undefined
 
   /**
    * @param domain - Exclusive ingress journal under the ingress writer lease.
@@ -376,9 +377,14 @@ export class InteractionIngress {
     if (this.closed) throw new Error('Interaction ingress is closed')
   }
 
-  /** Stop admission and drain all owned publication and callback work. */
-  async close(): Promise<void> {
+  /**
+   * Stop admission and wait for all owned publication polling and card callbacks to settle.
+   * Settled task rejections belong to their callers and do not prevent shutdown storage close or lease release.
+   * @returns Completion after in-flight polling and callback work settles.
+   */
+  close(): Promise<void> {
     this.closed = true
-    await Promise.all([this.pumping, ...this.callbacks])
+    this.closing ??= Promise.allSettled([this.pumping, ...this.callbacks]).then(() => undefined)
+    return this.closing
   }
 }

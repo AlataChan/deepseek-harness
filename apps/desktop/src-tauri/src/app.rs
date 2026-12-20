@@ -3,9 +3,9 @@
 use crate::{
     forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, AdminBrokerApiResponse,
     AdminIsolationStatus, CacheBundleArgs, CacheBundleResult, DesktopShell, DownlinkEvent,
-    ExchangeAdminSessionArgs, ExchangeAdminSessionResult, RedactedAdminSessionInfo, RuntimeConfig,
-    SshHostKeyProbeResult, SshInstallArgs, SshInstallResult, SshVerifyChallengeArgs,
-    SshVerifyChallengeResult, TrustSshHostKeyArgs,
+    ExchangeAdminSessionArgs, ExchangeAdminSessionResult, ConnectorWriteBrokerArgs,
+    ProjectPublicationBrokerArgs, RedactedAdminSessionInfo, RuntimeConfig, SshHostKeyProbeResult, SshInstallArgs,
+    SshInstallResult, SshVerifyChallengeArgs, SshVerifyChallengeResult, TrustSshHostKeyArgs,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -146,6 +146,26 @@ fn admin_broker_admin_api(
     broker.0.admin_api_request(&args)
 }
 
+/// Execute a confirmed non-host designated manager project-publication decision or reconciliation
+/// using the enrolled member device token (never touches SSH host admin sessions).
+#[tauri::command]
+fn admin_broker_confirm_project_publication(
+    args: ProjectPublicationBrokerArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<AdminBrokerApiResponse, String> {
+    broker.0.confirm_project_publication(&args)
+}
+
+/// Execute a confirmed Phase D connector write decision or uncertain reconciliation
+/// using an action-bound device proof (never touches SSH host admin sessions).
+#[tauri::command]
+fn admin_broker_confirm_connector_write(
+    args: ConnectorWriteBrokerArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<AdminBrokerApiResponse, String> {
+    broker.0.confirm_connector_write(&args)
+}
+
 /// Display the system file chooser without exposing a key path to JavaScript.
 #[tauri::command]
 async fn admin_broker_pick_bootstrap_identity(broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value,String> {
@@ -165,6 +185,13 @@ async fn admin_broker_discover_linux(args: crate::admin_broker::linux_onboarding
 async fn admin_broker_cloud_model(args: crate::admin_broker::linux_onboarding::cloud_model::CloudModelArgs, broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value,String> {
     let broker = Arc::clone(&broker.0);
     tauri::async_runtime::spawn_blocking(move || broker.cloud_model(args)).await.map_err(map_err)?
+}
+
+/// Inspect, test, configure, or rotate the resident web search credential from the registered macOS administrator.
+#[tauri::command]
+async fn admin_broker_cloud_web_search(args: crate::admin_broker::linux_onboarding::cloud_web_search::CloudWebSearchArgs, broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value, String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.cloud_web_search(args)).await.map_err(map_err)?
 }
 
 /// Test, configure, or rotate the Linux Feishu ingress service from the registered macOS administrator.
@@ -1224,9 +1251,12 @@ pub fn run() {
             admin_broker_exchange_admin_session,
             admin_broker_privileged_request,
             admin_broker_admin_api,
+            admin_broker_confirm_project_publication,
+            admin_broker_confirm_connector_write,
             admin_broker_pick_bootstrap_identity,
             admin_broker_discover_linux,
             admin_broker_cloud_model,
+            admin_broker_cloud_web_search,
             admin_broker_cloud_feishu,
             admin_broker_cloud_dingtalk,
             admin_broker_saved_linux_status,

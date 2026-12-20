@@ -47,10 +47,17 @@ describe('DesktopAskKnowledge', () => {
 
   it('loads without OCTOPUS_APP_DATA and fails only ask-knowledge methods', async () => {
     const ctx = new Context()
-    ctx.provide('systemPrompt', { section: () => () => {} })
+    let render: ((context: { agent?: { session: object } }) => string) | undefined
+    ctx.provide('systemPrompt', {
+      section: (spec: { text: (context: { agent?: { session: object } }) => string }) => {
+        render = spec.text
+        return () => {}
+      },
+    })
     ctx.provide('sessionProjections', { register: () => Promise.resolve({ stateOf: () => null, readerFor: () => () => null, dispose: () => Promise.resolve() }) })
     const fiber = ctx.plugin(DesktopAskKnowledge, { knowledgeHome: '', sidecarRuntimePath: '' })
     await fiber.await()
+    expect(render?.({ agent: { session: Session.create(SessionId('seam-unbound')) } })).toBe('')
     await expect(ctx.get('askKnowledge')!.listLibraries()).rejects.toMatchObject({
       code: 'knowledge-home-missing',
     })

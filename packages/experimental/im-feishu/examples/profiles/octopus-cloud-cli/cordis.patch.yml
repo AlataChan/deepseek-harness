@@ -1,0 +1,11 @@
+# Named dsh profile for enrolled-device Octopus cloud employee automation (Phase A).
+# Stores standalone Ed25519 keys and member device tokens in DSH's protected credential store.
+# Scope stops at enrollment, inspect, validate, submit, and status; privileged approval,
+# activation, rollback, and immediate disablement stay restricted to Octopus Desktop.
+- insert:
+    - id: credentials-local
+      name: '@deepseek-ai/dsh-credentials-local'
+    - id: im-cloud-cli
+      name: '@deepseek-ai/dsh-experimental-im-feishu/cloud-cli'
+      config:
+        credentialScope: im-cloud-cli

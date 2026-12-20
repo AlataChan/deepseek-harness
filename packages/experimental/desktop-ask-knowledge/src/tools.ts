@@ -22,11 +22,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   AskKnowledgeError,
+  AskKnowledgeLibraryId,
+  foldAskKnowledgeBindings,
   parseAskKnowledgeLookupTerm,
   parseAskKnowledgeTerms,
 } from '@deepseek-ai/dsh-host-ask-knowledge'
-import type { AskKnowledge, AskKnowledgeLookup } from '@deepseek-ai/dsh-host-ask-knowledge'
-import { AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
+import type { AskKnowledge, AskKnowledgeBinding, AskKnowledgeLookup } from '@deepseek-ai/dsh-host-ask-knowledge'
 import type { AskKnowledgeHomeConfig } from './knowledge-home.ts'
 import {
   cleanDigest,
@@ -130,44 +131,115 @@ function sourceEvidence(item: PassageSearchItem): { sourceRevision: string; sour
   return { sourceRevision: item.sourceRevision, sourceStart: item.sourceStart, sourceEnd: item.sourceEnd }
 }
 
-const loggedAttemptSchema = z.object({ wikiAttempt: z.object({
-  attemptId: z.string(), libraryId: z.string(), sessionId: z.string(), turn: z.number().int(),
+const loggedAttemptRecordSchema = z.object({
+  attemptId: z.string(),
+  libraryId: z.string(),
+  sessionId: z.string(),
+  turn: z.number().int(),
   status: z.enum(['hit', 'no-hit', 'unavailable']),
-}) })
+})
 
-function requireLoggedWikiAttempt(session: Session | undefined, libraryId: string, turn: number, attemptId?: string): void {
-  if (session) {
-    // oxlint-disable-next-line typescript/no-deprecated -- Receipt validation reads logged results; migration deferred.
-    for (const event of session.snapshotEvents()) {
-      if (event.type !== 'tool/result' || event.data.turn !== turn || event.data.message.isError ||
-          !event.sourceEventSeqs?.some((seq) => {
-            // oxlint-disable-next-line typescript/no-deprecated -- Receipt authorization verifies cited calls; migration deferred.
-            const call = session.eventAt(seq)
-            return call?.type === 'tool/call' && call.data.turn === turn && call.data.name === 'ask_knowledge_retrieve' &&
-              call.data.callId === event.data.message.toolCallId
-          })) continue
-      for (const block of event.data.message.content) {
-        if (block.type !== 'text') continue
-        let body: unknown
-        const prefix = '<external-data>\n'
-        const suffix = '\n</external-data>'
-        const text = block.text.startsWith(prefix) && block.text.endsWith(suffix)
-          ? block.text.slice(prefix.length, -suffix.length) : block.text
-        try { body = JSON.parse(text) } catch (error) {
-          // Legacy or failed tool output contains no reusable wiki receipt.
-          if (error instanceof SyntaxError) continue
-          throw error
-        }
-        const parsed = loggedAttemptSchema.safeParse(body)
-        if (!parsed.success) continue
-        const receipt = parsed.data.wikiAttempt
-        if (receipt.sessionId === session.id && receipt.libraryId === libraryId && receipt.turn === turn &&
-            (attemptId === undefined || attemptId === receipt.attemptId)) return
+type LoggedAttemptRecord = z.infer<typeof loggedAttemptRecordSchema>
+
+const loggedAttemptEnvelopeSchema = z.object({
+  wikiAttempt: loggedAttemptRecordSchema.optional(),
+  wikiAttempts: z.array(loggedAttemptRecordSchema).optional(),
+})
+
+function collectLoggedWikiAttempts(session: Session): readonly LoggedAttemptRecord[] {
+  const records: LoggedAttemptRecord[] = []
+  // oxlint-disable-next-line typescript/no-deprecated -- Receipt validation reads logged results; migration deferred.
+  for (const event of session.snapshotEvents()) {
+    if (event.type !== 'tool/result' || event.data.message.isError ||
+        !event.sourceEventSeqs?.some((seq) => {
+          // oxlint-disable-next-line typescript/no-deprecated -- Receipt authorization verifies cited calls; migration deferred.
+          const call = session.eventAt(seq)
+          return call?.type === 'tool/call' && call.data.turn === event.data.turn && call.data.name === 'ask_knowledge_retrieve' &&
+            call.data.callId === event.data.message.toolCallId
+        })) continue
+    for (const block of event.data.message.content) {
+      if (block.type !== 'text') continue
+      let body: unknown
+      const prefix = '<external-data>\n'
+      const suffix = '\n</external-data>'
+      const text = block.text.startsWith(prefix) && block.text.endsWith(suffix)
+        ? block.text.slice(prefix.length, -suffix.length) : block.text
+      try {
+        body = JSON.parse(text)
+      } catch (error) {
+        // Malformed JSON tool output contains no reusable wiki receipt.
+        void error
+        continue
       }
+      const parsed = loggedAttemptEnvelopeSchema.safeParse(body)
+      if (!parsed.success) continue
+      if (parsed.data.wikiAttempt !== undefined) records.push(parsed.data.wikiAttempt)
+      if (parsed.data.wikiAttempts !== undefined) {
+        for (const entry of parsed.data.wikiAttempts) records.push(entry)
+      }
+    }
+  }
+  return records
+}
+
+function validateLoggedAttemptScope(
+  receipt: LoggedAttemptRecord,
+  session: Session,
+  turn: number,
+  expectedLibraryId?: string,
+  allowedLibraryIds?: readonly ReturnType<typeof AskKnowledgeLibraryId>[],
+): LoggedAttemptRecord {
+  if (receipt.sessionId !== session.id) {
+    throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to another session.')
+  }
+  if (expectedLibraryId !== undefined && receipt.libraryId !== expectedLibraryId) {
+    throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to another library.')
+  }
+  if (receipt.turn !== turn) {
+    throw new WikiAttemptError(
+      'wiki-attempt-stale',
+      'Wiki attempt receipt is from a previous turn; a new wiki attempt is required in each turn.',
+    )
+  }
+  if (allowedLibraryIds !== undefined && !allowedLibraryIds.includes(AskKnowledgeLibraryId(receipt.libraryId))) {
+    throw new WikiAttemptError('wiki-attempt-invalid', 'Wiki attempt receipt belongs to an unbound library.')
+  }
+  return receipt
+}
+
+function requireLoggedWikiAttempt(session: Session, libraryId: string, turn: number, attemptId?: string): LoggedAttemptRecord {
+  const attempts = collectLoggedWikiAttempts(session)
+  const exact = attempts.find(receipt =>
+    receipt.sessionId === session.id
+    && receipt.libraryId === libraryId
+    && receipt.turn === turn
+    && (attemptId === undefined || receipt.attemptId === attemptId),
+  )
+  if (exact !== undefined) return exact
+  if (attemptId !== undefined) {
+    const matchedById = attempts.find(receipt => receipt.attemptId === attemptId)
+    if (matchedById !== undefined) {
+      return validateLoggedAttemptScope(matchedById, session, turn, libraryId)
     }
   }
   throw new WikiAttemptError(attemptId ? 'wiki-attempt-invalid' : 'wiki-attempt-required',
     `${attemptId ? 'Fabricated or unknown wiki receipt. ' : ''}A successful logged wiki result from this session, library and turn is required before source access.`)
+}
+
+function resolveLoggedWikiAttemptForSession(
+  session: Session,
+  turn: number,
+  attemptId: string,
+  allowedLibraryIds: readonly ReturnType<typeof AskKnowledgeLibraryId>[],
+): LoggedAttemptRecord {
+  const matched = collectLoggedWikiAttempts(session).find(receipt => receipt.attemptId === attemptId)
+  if (matched !== undefined) {
+    return validateLoggedAttemptScope(matched, session, turn, undefined, allowedLibraryIds)
+  }
+  throw new WikiAttemptError(
+    'wiki-attempt-invalid',
+    'Fabricated or unknown wiki receipt. A successful logged wiki result from this session, library and turn is required before source access.',
+  )
 }
 
 /**
@@ -230,6 +302,72 @@ export function registerAskKnowledgeTools(
       }
     }
     return candidate
+  }
+  const boundRetrievePayload = <
+    TItem extends { readonly text: string },
+    TPayload extends Record<string, unknown>,
+  >(
+    items: readonly TItem[],
+    warnings: readonly { readonly ruleId: string; readonly message: string }[],
+    rawTokenEstimate: number,
+    build: (
+      boundedItems: TItem[],
+      boundedWarnings: { ruleId: string; message: string }[],
+      estimate: number,
+    ) => TPayload,
+    optionalKeys: readonly (keyof TPayload)[] = [],
+  ): TPayload => {
+    const truncNotice = { ruleId: 'result-truncated', message: 'retrieve result exceeded the payload bound' }
+    let truncated = items.length > bounds.maxItems || warnings.length > bounds.maxItems
+    const baseWarnings = warnings.slice(0, bounds.maxItems).map(w => ({ ruleId: w.ruleId, message: w.message }))
+    let kept: TItem[] = items.slice(0, bounds.maxItems).map(item => ({ ...item }))
+    const makeWarnings = (isTruncated: boolean): { ruleId: string; message: string }[] => (
+      isTruncated ? [...baseWarnings, truncNotice] : baseWarnings
+    )
+    const totalCharsOf = (list: readonly TItem[]): number => (
+      list.reduce((sum, item) => sum + Array.from(item.text).length, 0)
+    )
+    const buildFitted = (
+      boundedItems: TItem[],
+      boundedWarnings: { ruleId: string; message: string }[],
+      estimate: number,
+    ): TPayload => dropOptionalToFit(build(boundedItems, boundedWarnings, estimate), optionalKeys)
+
+    const initialPayload = buildFitted(kept, makeWarnings(truncated), rawTokenEstimate)
+    if (totalCharsOf(kept) <= bounds.maxChars && knowledgeResultBytes(initialPayload) <= maxSerializedBytes) {
+      return initialPayload
+    }
+
+    truncated = true
+    const finalWarnings = makeWarnings(true)
+    const fitsAt = (candidate: TItem[]): boolean => (
+      totalCharsOf(candidate) <= bounds.maxChars
+      && knowledgeResultBytes(buildFitted(candidate, finalWarnings, maxSerializedBytes)) <= maxSerializedBytes
+    )
+
+    while (kept.length > 0 && !fitsAt(kept.map(item => ({ ...item, text: '' })))) {
+      kept.pop()
+    }
+    if (kept.length > 0) {
+      const entries = kept.map(item => ({ item, chars: Array.from(item.text) }))
+      let low = 0
+      let high = Math.max(...entries.map(entry => entry.chars.length))
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2)
+        const candidate = entries.map(entry => ({
+          ...entry.item,
+          text: entry.chars.slice(0, mid).join(''),
+        }))
+        if (fitsAt(candidate)) low = mid
+        else high = mid - 1
+      }
+      kept = entries.map(entry => ({
+        ...entry.item,
+        text: entry.chars.slice(0, low).join(''),
+      }))
+    }
+    const measured = knowledgeResultBytes(buildFitted(kept, finalWarnings, maxSerializedBytes))
+    return buildFitted(kept, finalWarnings, Math.min(measured, maxSerializedBytes))
   }
   const cloneNavigation = (nav: AskKnowledgeNavigation) => ({
     ...nav.indexEntries ? { indexEntries: [...nav.indexEntries] } : {},
@@ -313,6 +451,7 @@ export function registerAskKnowledgeTools(
     parameters: {
       cursor: { type: 'string', description: 'Opaque continuation returned by this search; keep terms, match, and documentFilter unchanged.' },
       documentFilter: { type: 'string', description: 'Optional raw path from an earlier result or navigation outline.' },
+      libraryId: { type: 'string', description: 'Optional bound library ID; omit to search all bound libraries in order.' },
       match: {
         type: 'string',
         enum: ['all', 'any'],
@@ -354,6 +493,20 @@ export function registerAskKnowledgeTools(
             sessionId: { type: 'string', required: true }, turn: { type: 'integer', required: true },
             status: { type: 'string', required: true },
           } },
+          wikiAttempts: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                attemptId: { type: 'string', required: true },
+                libraryId: { type: 'string', required: true },
+                sessionId: { type: 'string', required: true },
+                turn: { type: 'integer', required: true },
+                status: { type: 'string', required: true },
+              },
+            },
+          },
           fallbackReason: { type: 'string' },
           items: {
             type: 'array',
@@ -362,6 +515,7 @@ export function registerAskKnowledgeTools(
               type: 'object',
               additionalProperties: false,
               properties: {
+                libraryId: { type: 'string' },
                 path: { type: 'string', required: true },
                 title: { type: 'string', required: true },
                 reason: { type: 'string', required: true },
@@ -400,28 +554,41 @@ export function registerAskKnowledgeTools(
     async execute(args, exec) {
       const terms = parseTermsOrThrow(args)
       const capability = requireCapability(ctx)
-      const libraryId = boundLibraryId(ctx, exec.agent?.session)
-      const sessionId = exec.agent?.session.id ?? ''
-      const currentTurn = currentTurnOf(ctx, exec.agent?.session)
-      const rawArgs = (typeof args === 'object') ? (args as Record<string, unknown>) : {}
+      const rawArgs: Record<string, unknown> = args
+      const requestedLibraryId = typeof rawArgs.libraryId === 'string' && rawArgs.libraryId.trim().length > 0
+        ? rawArgs.libraryId.trim()
+        : undefined
+      const { session, libraryIds: targetLibraries } = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
+      const sessionId = session.id
+      const currentTurn = currentTurnOf(ctx, session)
       const mode = rawArgs.mode === 'source' ? 'source' : 'wiki'
       const match: 'all' | 'any' = rawArgs.match === 'all' ? 'all' : 'any'
 
       if (passages !== undefined) {
         if (mode === 'source') {
           const attemptId = typeof rawArgs.wikiAttemptId === 'string' ? rawArgs.wikiAttemptId : undefined
-          if (attemptId && attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, libraryId, currentTurn)
-          requireLoggedWikiAttempt(exec.agent?.session, libraryId, currentTurn, attemptId)
-          const result = await passages.search({
-            libraryId,
-            queries: terms,
-            layer: 'raw',
-            match,
-            ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
-            ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
-          }, exec.signal)
-          return dropOptionalToFit({
-            items: result.items.map(item => ({
+          let sourceTargets: NonEmptyLibraryIds = targetLibraries
+          if (requestedLibraryId === undefined && targetLibraries.length > 1 && attemptId !== undefined) {
+            const matched = resolveLoggedWikiAttemptForSession(session, currentTurn, attemptId, targetLibraries)
+            sourceTargets = [AskKnowledgeLibraryId(matched.libraryId)]
+          }
+          for (const targetLib of sourceTargets) {
+            if (attemptId && attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, targetLib, currentTurn)
+            requireLoggedWikiAttempt(session, targetLib, currentTurn, attemptId)
+          }
+
+          if (sourceTargets.length === 1) {
+            const libraryId = sourceTargets[0]
+            const result = await passages.search({
+              libraryId,
+              queries: terms,
+              layer: 'raw',
+              match,
+              ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
+              ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
+            }, exec.signal)
+            const singleSourceItems = result.items.map(item => ({
+              libraryId,
               path: item.path,
               title: item.title,
               text: item.text,
@@ -431,46 +598,112 @@ export function registerAskKnowledgeTools(
               verification: sourceEvidence(item) ? 'source-verified' : 'unverified-source-excerpt',
               ...sourceEvidence(item),
               ...item.citations ? { citations: [...item.citations] } : {},
-            })),
-            warnings: [...result.warnings],
-            tokenEstimate: result.tokenEstimate,
-            totalMatches: result.totalMatches,
-            generationId: result.generationId,
-            match: result.match ?? match,
-            ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
-            ...result.cursor === null ? {} : { cursor: result.cursor },
-            ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
-          }, ['navigation'])
+            }))
+            return boundRetrievePayload(
+              singleSourceItems,
+              result.warnings,
+              result.tokenEstimate,
+              (boundedItems, boundedWarnings, estimate) => ({
+                items: boundedItems,
+                warnings: boundedWarnings,
+                tokenEstimate: estimate,
+                totalMatches: result.totalMatches,
+                generationId: result.generationId,
+                match: result.match ?? match,
+                ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
+                ...result.cursor === null ? {} : { cursor: result.cursor },
+                ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
+              }),
+              ['navigation'],
+            )
+          }
+
+          const combinedItems: Array<{
+            libraryId: string
+            path: string
+            title: string
+            text: string
+            kind: string
+            passageId: string
+            reason: string
+            verification: string
+            sourceRevision?: string
+            sourceStart?: number
+            sourceEnd?: number
+            citations?: string[]
+          }> = []
+          const combinedWarnings: Array<{ ruleId: string; message: string }> = []
+          let totalMatches = 0
+          let tokenEstimate = 0
+          for (const libraryId of sourceTargets) {
+            const result = await passages.search({
+              libraryId,
+              queries: terms,
+              layer: 'raw',
+              match,
+              ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
+            }, exec.signal)
+            totalMatches += result.totalMatches
+            tokenEstimate += result.tokenEstimate
+            combinedWarnings.push(...result.warnings)
+            for (const item of result.items) {
+              if (combinedItems.length >= bounds.maxItems) break
+              combinedItems.push({
+                libraryId,
+                path: item.path,
+                title: item.title,
+                text: item.text,
+                kind: item.kind,
+                passageId: item.passageId,
+                reason: 'source fallback',
+                verification: sourceEvidence(item) ? 'source-verified' : 'unverified-source-excerpt',
+                ...sourceEvidence(item),
+                ...item.citations ? { citations: [...item.citations] } : {},
+              })
+            }
+          }
+          return boundRetrievePayload(
+            combinedItems,
+            combinedWarnings,
+            tokenEstimate,
+            (boundedItems, boundedWarnings, estimate) => ({
+              items: boundedItems,
+              warnings: boundedWarnings,
+              tokenEstimate: estimate,
+              totalMatches,
+              match,
+              ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
+            }),
+          )
         }
 
         // mode === 'wiki'
-        const result = await passages.search({
-          libraryId,
-          queries: terms,
-          layer: 'wiki',
-          match,
-          ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
-          ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
-        }, exec.signal)
+        if (targetLibraries.length === 1) {
+          const libraryId = targetLibraries[0]
+          const result = await passages.search({
+            libraryId,
+            queries: terms,
+            layer: 'wiki',
+            match,
+            ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
+            ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
+          }, exec.signal)
 
-        const isWikiUnavailable = result.warnings.some(w => w.ruleId === 'wiki_unavailable')
-        const attemptId = `wka-${randomUUID()}`
-        const receiptStatus = result.items.length > 0 ? 'hit' : (isWikiUnavailable ? 'unavailable' : 'no-hit')
-        attemptStore.record({
-          attemptId,
-          libraryId,
-          sessionId,
-          turn: currentTurn,
-          timestamp: Date.now(),
-          status: receiptStatus,
-          query: terms,
-        })
+          const isWikiUnavailable = result.warnings.some(w => w.ruleId === 'wiki_unavailable')
+          const attemptId = `wka-${randomUUID()}`
+          const receiptStatus = result.items.length > 0 ? 'hit' : (isWikiUnavailable ? 'unavailable' : 'no-hit')
+          attemptStore.record({
+            attemptId,
+            libraryId,
+            sessionId,
+            turn: currentTurn,
+            timestamp: Date.now(),
+            status: receiptStatus,
+            query: terms,
+          })
 
-
-        return dropOptionalToFit({
-          wikiAttemptId: attemptId,
-          wikiAttempt: { attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus },
-          items: result.items.map(item => ({
+          const singleWikiItems = result.items.map(item => ({
+            libraryId,
             path: item.path,
             title: item.title,
             text: item.text,
@@ -481,43 +714,177 @@ export function registerAskKnowledgeTools(
             ...item.citations ? { citations: [...item.citations] } : {},
             ...item.relatedLinks ? { relatedLinks: [...item.relatedLinks] } : {},
             ...item.coverageStatus ? { coverageStatus: item.coverageStatus } : {},
-          })),
-          warnings: [...result.warnings, ...isWikiUnavailable ? [{ ruleId: 'wiki_unavailable',
-            message: 'Wiki unavailable; read sources with this receipt after the wiki result is logged.' }] : []],
-          tokenEstimate: result.tokenEstimate,
-          totalMatches: result.totalMatches,
-          generationId: result.generationId,
-          match: result.match ?? match,
-          ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
-          ...result.cursor === null ? {} : { cursor: result.cursor },
-        }, ['navigation'])
+          }))
+          const singleWikiWarnings = [
+            ...result.warnings,
+            ...isWikiUnavailable ? [{ ruleId: 'wiki_unavailable',
+              message: 'Wiki unavailable; read sources with this receipt after the wiki result is logged.' }] : [],
+          ]
+          return boundRetrievePayload(
+            singleWikiItems,
+            singleWikiWarnings,
+            result.tokenEstimate,
+            (boundedItems, boundedWarnings, estimate) => ({
+              wikiAttemptId: attemptId,
+              wikiAttempt: { attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus },
+              items: boundedItems,
+              warnings: boundedWarnings,
+              tokenEstimate: estimate,
+              totalMatches: result.totalMatches,
+              generationId: result.generationId,
+              match: result.match ?? match,
+              ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
+              ...result.cursor === null ? {} : { cursor: result.cursor },
+            }),
+            ['navigation'],
+          )
+        }
+
+        const wikiAttempts: Array<{
+          attemptId: string
+          libraryId: string
+          sessionId: string
+          turn: number
+          status: 'hit' | 'no-hit' | 'unavailable'
+        }> = []
+        const combinedItems: Array<{
+          libraryId: string
+          path: string
+          title: string
+          text: string
+          kind: string
+          passageId: string
+          reason: string
+          verification: string
+          citations?: string[]
+          relatedLinks?: string[]
+          coverageStatus?: string
+        }> = []
+        const combinedWarnings: Array<{ ruleId: string; message: string }> = []
+        let totalMatches = 0
+        let tokenEstimate = 0
+        const runMultiWikiLibrary = async (libraryId: ReturnType<typeof AskKnowledgeLibraryId>) => {
+          const result = await passages.search({
+            libraryId,
+            queries: terms,
+            layer: 'wiki',
+            match,
+            ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
+          }, exec.signal)
+          const isWikiUnavailable = result.warnings.some(w => w.ruleId === 'wiki_unavailable')
+          const attemptId = `wka-${randomUUID()}`
+          const receiptStatus: 'hit' | 'no-hit' | 'unavailable' = result.items.length > 0 ? 'hit' : (isWikiUnavailable ? 'unavailable' : 'no-hit')
+          attemptStore.record({
+            attemptId,
+            libraryId,
+            sessionId,
+            turn: currentTurn,
+            timestamp: Date.now(),
+            status: receiptStatus,
+            query: terms,
+          })
+          const attempt = { attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus }
+          wikiAttempts.push(attempt)
+          totalMatches += result.totalMatches
+          tokenEstimate += result.tokenEstimate
+          combinedWarnings.push(
+            ...result.warnings,
+            ...isWikiUnavailable ? [{ ruleId: 'wiki_unavailable',
+              message: 'Wiki unavailable; read sources with this receipt after the wiki result is logged.' }] : [],
+          )
+          for (const item of result.items) {
+            if (combinedItems.length >= bounds.maxItems) break
+            combinedItems.push({
+              libraryId,
+              path: item.path,
+              title: item.title,
+              text: item.text,
+              kind: item.kind,
+              passageId: item.passageId,
+              reason: 'wiki match',
+              verification: 'unverified-wiki-summary',
+              ...item.citations ? { citations: [...item.citations] } : {},
+              ...item.relatedLinks ? { relatedLinks: [...item.relatedLinks] } : {},
+              ...item.coverageStatus ? { coverageStatus: item.coverageStatus } : {},
+            })
+          }
+          return attempt
+        }
+        const [firstWikiLib, ...restWikiLibs] = targetLibraries
+        const primaryAttempt = await runMultiWikiLibrary(firstWikiLib)
+        for (const libraryId of restWikiLibs) {
+          await runMultiWikiLibrary(libraryId)
+        }
+        return boundRetrievePayload(
+          combinedItems,
+          combinedWarnings,
+          tokenEstimate,
+          (boundedItems, boundedWarnings, estimate) => ({
+            wikiAttemptId: primaryAttempt.attemptId,
+            wikiAttempt: primaryAttempt,
+            wikiAttempts,
+            items: boundedItems,
+            warnings: boundedWarnings,
+            tokenEstimate: estimate,
+            totalMatches,
+            match,
+          }),
+        )
       }
 
-      const bundleRequest: { libraryId: AskKnowledgeLibraryId; terms: string[]; match?: 'all' | 'any' } = {
-        libraryId,
-        terms,
-        ...match === 'all' ? { match } : {},
-      }
-      const bundle = await capability.retrieveBundle(bundleRequest, exec.signal)
-      let items = [...bundle.items]
-      if (match === 'all' && terms.length > 1) {
-        const foldFallback = (value: string): string => value.normalize('NFKC').toLowerCase().replace(/ß/g, 'ss')
-        const foldedTerms = terms.map(foldFallback)
-        items = items.filter((item) => {
-          if (item.reason === 'term_match' || item.reason === 'passage_match') return true
-          const haystack = foldFallback(`${item.title}\n${item.text}\n${item.path}`)
-          return foldedTerms.every(term => haystack.includes(term))
-        })
-        if (items.length === 0) {
-          throw new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit')
+      const foldFallback = (value: string): string => value.normalize('NFKC').toLowerCase().replace(/ß/g, 'ss')
+      const foldedTerms = terms.map(foldFallback)
+      const allItems: Array<{
+        libraryId: string
+        path: string
+        title: string
+        reason: string
+        text: string
+        kind: 'concept' | 'entity' | 'raw'
+      }> = []
+      const allWarnings: Array<{ ruleId: string; message: string }> = []
+      let totalTokenEstimate = 0
+      for (const libraryId of targetLibraries) {
+        const bundleRequest: { libraryId: AskKnowledgeLibraryId; terms: string[]; match?: 'all' | 'any' } = {
+          libraryId,
+          terms,
+          ...match === 'all' ? { match } : {},
         }
+        let bundle: Awaited<ReturnType<AskKnowledge['retrieveBundle']>>
+        try {
+          bundle = await capability.retrieveBundle(bundleRequest, exec.signal)
+        } catch (error: unknown) {
+          if (targetLibraries.length > 1 && error instanceof AskKnowledgeError && error.code === 'no-hit') {
+            continue
+          }
+          throw error
+        }
+        let items = bundle.items.map(item => ({ ...item, libraryId: item.libraryId ?? libraryId }))
+        if (match === 'all' && terms.length > 1) {
+          items = items.filter((item) => {
+            if (item.reason === 'term_match' || item.reason === 'passage_match') return true
+            const haystack = foldFallback(`${item.title}\n${item.text}\n${item.path}`)
+            return foldedTerms.every(term => haystack.includes(term))
+          })
+        }
+        allItems.push(...items)
+        allWarnings.push(...bundle.warnings)
+        totalTokenEstimate += bundle.tokenEstimate
       }
-      return {
-        items,
-        warnings: [...bundle.warnings],
-        tokenEstimate: bundle.tokenEstimate,
-        match,
+      if (allItems.length === 0) {
+        throw new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit')
       }
+      return boundRetrievePayload(
+        allItems,
+        allWarnings,
+        totalTokenEstimate,
+        (boundedItems, boundedWarnings, estimate) => ({
+          items: boundedItems,
+          warnings: boundedWarnings,
+          tokenEstimate: estimate,
+          match,
+        }),
+      )
     },
   }))
 
@@ -530,6 +897,14 @@ export function registerAskKnowledgeTools(
         required: true,
         description: 'One name, wiki page title, or "INDEX" for the library directory and document outlines. No sentence punctuation.',
       },
+      libraryId: {
+        type: 'string',
+        description: 'Optional bound library ID; omit to look up across bound libraries in order.',
+      },
+      wikiAttemptId: {
+        type: 'string',
+        description: 'Optional same-turn wiki attempt receipt ID validated against (libraryId, sessionId, turn).',
+      },
       cursor: {
         type: 'string',
         description: 'Opaque continuation returned by an earlier lookup of this page.',
@@ -540,6 +915,7 @@ export function registerAskKnowledgeTools(
         type: 'object',
         additionalProperties: false,
         properties: {
+          libraryId: { type: 'string' },
           term: { type: 'string', required: true },
           canonicalPath: { type: 'string' },
           text: { type: 'string' },
@@ -571,18 +947,68 @@ export function registerAskKnowledgeTools(
     presentResult: () => ({ card: 'generic' }),
     async execute(args, exec) {
       const term = parseLookupOrThrow(args)
-      const rawArgs = (typeof args === 'object') ? (args as Record<string, unknown>) : {}
-      const libraryId = boundLibraryId(ctx, exec.agent?.session)
+      const rawArgs: Record<string, unknown> = args
+      const requestedLibraryId = typeof rawArgs.libraryId === 'string' && rawArgs.libraryId.trim().length > 0
+        ? rawArgs.libraryId.trim()
+        : undefined
+      const resolved = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
+      const session = resolved.session
+      let targetLibraries: NonEmptyLibraryIds = resolved.libraryIds
+      const sessionId = session.id
+      const currentTurn = currentTurnOf(ctx, session)
+      const attemptId = typeof rawArgs.wikiAttemptId === 'string' ? rawArgs.wikiAttemptId : undefined
+      if (attemptId !== undefined) {
+        if (requestedLibraryId !== undefined) {
+          if (attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, requestedLibraryId, currentTurn)
+          requireLoggedWikiAttempt(session, requestedLibraryId, currentTurn, attemptId)
+        } else {
+          const matched = resolveLoggedWikiAttemptForSession(session, currentTurn, attemptId, targetLibraries)
+          if (attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, matched.libraryId, currentTurn)
+          targetLibraries = [AskKnowledgeLibraryId(matched.libraryId)]
+        }
+      }
 
-      if (passages?.lookup !== undefined) {
-        const result = await passages.lookup({
+      const lookupOne = async (libraryId: ReturnType<typeof AskKnowledgeLibraryId>) => {
+        if (passages?.lookup !== undefined) {
+          const result = await passages.lookup({
+            libraryId,
+            term,
+            ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
+          }, exec.signal)
+          if (result.canonicalPath && !result.canonicalPath.startsWith('wiki/')) throw new AskKnowledgeError('no-hit',
+            'Lookup opens wiki pages only; use wiki retrieval followed by source mode for original text.')
+          return dropOptionalToFit({
+            libraryId,
+            term: result.term,
+            ...result.canonicalPath === undefined ? {} : { canonicalPath: result.canonicalPath },
+            ...result.text === undefined ? {} : { text: result.text },
+            ...result.cursor ? { cursor: result.cursor } : {},
+            ...result.citations ? { citations: [...result.citations] } : {},
+            ...result.relatedLinks ? { relatedLinks: [...result.relatedLinks] } : {},
+            ...result.coverageStatus ? { coverageStatus: result.coverageStatus } : {},
+            ...result.neighbors ? { neighbors: cloneNeighbors(result.neighbors) } : {},
+            ...result.navigation ? { navigation: cloneNavigation(result.navigation) } : {},
+            warnings: [...result.warnings],
+          }, ['navigation', 'neighbors'])
+        }
+
+        const capability = requireCapability(ctx)
+        const result = await capability.lookup({
           libraryId,
           term,
           ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
-        }, exec.signal)
+        }, exec.signal) as AskKnowledgeLookup & {
+          cursor?: string | null
+          citations?: readonly string[]
+          relatedLinks?: readonly string[]
+          coverageStatus?: string
+          neighbors?: AskKnowledgeNeighbors
+          navigation?: AskKnowledgeNavigation
+        }
         if (result.canonicalPath && !result.canonicalPath.startsWith('wiki/')) throw new AskKnowledgeError('no-hit',
           'Lookup opens wiki pages only; use wiki retrieval followed by source mode for original text.')
         return dropOptionalToFit({
+          libraryId,
           term: result.term,
           ...result.canonicalPath === undefined ? {} : { canonicalPath: result.canonicalPath },
           ...result.text === undefined ? {} : { text: result.text },
@@ -596,33 +1022,23 @@ export function registerAskKnowledgeTools(
         }, ['navigation', 'neighbors'])
       }
 
-      const capability = requireCapability(ctx)
-      const result = await capability.lookup({
-        libraryId,
-        term,
-        ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
-      }, exec.signal) as AskKnowledgeLookup & {
-        cursor?: string | null
-        citations?: readonly string[]
-        relatedLinks?: readonly string[]
-        coverageStatus?: string
-        neighbors?: AskKnowledgeNeighbors
-        navigation?: AskKnowledgeNavigation
+      let lastResult: Awaited<ReturnType<typeof lookupOne>> | undefined
+      for (const libraryId of targetLibraries) {
+        try {
+          const candidate = await lookupOne(libraryId)
+          if (candidate.canonicalPath !== undefined || candidate.text !== undefined || targetLibraries.length === 1) {
+            return candidate
+          }
+          lastResult = candidate
+        } catch (error: unknown) {
+          if (targetLibraries.length > 1 && error instanceof AskKnowledgeError && error.code === 'no-hit') {
+            continue
+          }
+          throw error
+        }
       }
-      if (result.canonicalPath && !result.canonicalPath.startsWith('wiki/')) throw new AskKnowledgeError('no-hit',
-        'Lookup opens wiki pages only; use wiki retrieval followed by source mode for original text.')
-      return dropOptionalToFit({
-        term: result.term,
-        ...result.canonicalPath === undefined ? {} : { canonicalPath: result.canonicalPath },
-        ...result.text === undefined ? {} : { text: result.text },
-        ...result.cursor ? { cursor: result.cursor } : {},
-        ...result.citations ? { citations: [...result.citations] } : {},
-        ...result.relatedLinks ? { relatedLinks: [...result.relatedLinks] } : {},
-        ...result.coverageStatus ? { coverageStatus: result.coverageStatus } : {},
-        ...result.neighbors ? { neighbors: cloneNeighbors(result.neighbors) } : {},
-        ...result.navigation ? { navigation: cloneNavigation(result.navigation) } : {},
-        warnings: [...result.warnings],
-      }, ['navigation', 'neighbors'])
+      if (lastResult !== undefined) return lastResult
+      throw new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit')
     },
   }))
 
@@ -631,12 +1047,14 @@ export function registerAskKnowledgeTools(
     description: 'Read a returned passage in full, in bounded logged pages. Requires an earlier wiki attempt receipt in the same turn.',
     parameters: {
       passageId: { type: 'string', required: true, description: 'Exact passageId returned by ask_knowledge_retrieve.' },
+      libraryId: { type: 'string', description: 'Optional bound library ID; required when reading a non-primary bound library without wikiAttemptId.' },
       cursor: { type: 'string', description: 'Opaque cursor returned by an earlier read of this passage.' },
       wikiAttemptId: { type: 'string', description: 'Receipt ID from an earlier same-turn wiki attempt.' },
       fallbackReason: { type: 'string', description: 'Optional model explanation for reading raw source.' },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: {
+        libraryId: { type: 'string' },
         text: { type: 'string', required: true },
         path: { type: 'string', required: true },
         passageId: { type: 'string', required: true },
@@ -650,13 +1068,28 @@ export function registerAskKnowledgeTools(
     presentCall: () => ({ card: 'generic', title: 'ask_knowledge_read' }),
     presentResult: () => ({ card: 'generic' }),
     async execute(args, exec) {
-      const rawArgs = (typeof args === 'object') ? (args as Record<string, unknown>) : {}
+      const rawArgs: Record<string, unknown> = args
       const passageId = z.string().parse(rawArgs.passageId ?? '')
-      const libraryId = boundLibraryId(ctx, exec.agent?.session)
-      const currentTurn = currentTurnOf(ctx, exec.agent?.session)
-
+      const requestedLibraryId = typeof rawArgs.libraryId === 'string' && rawArgs.libraryId.trim().length > 0
+        ? rawArgs.libraryId.trim()
+        : undefined
+      const { session, libraryIds: targetLibraries } = resolveBoundLibraryIds(ctx, exec.agent?.session, requestedLibraryId)
+      const sessionId = session.id
+      const currentTurn = currentTurnOf(ctx, session)
       const attemptId = typeof rawArgs.wikiAttemptId === 'string' ? rawArgs.wikiAttemptId : undefined
-      requireLoggedWikiAttempt(exec.agent?.session, libraryId, currentTurn, attemptId)
+
+      let libraryId: ReturnType<typeof AskKnowledgeLibraryId>
+      if (requestedLibraryId !== undefined) {
+        libraryId = AskKnowledgeLibraryId(requestedLibraryId)
+      } else if (attemptId !== undefined) {
+        const matched = resolveLoggedWikiAttemptForSession(session, currentTurn, attemptId, targetLibraries)
+        libraryId = AskKnowledgeLibraryId(matched.libraryId)
+      } else {
+        libraryId = targetLibraries[0]
+      }
+
+      if (attemptId && attemptStore.get(attemptId)) attemptStore.verifyAttempt(attemptId, sessionId, libraryId, currentTurn)
+      requireLoggedWikiAttempt(session, libraryId, currentTurn, attemptId)
 
       const result = await passages.read({
         libraryId,
@@ -666,6 +1099,7 @@ export function registerAskKnowledgeTools(
       const item = result.items[0]
       if (!item) throw new Error('Passage is no longer available')
       return {
+        libraryId,
         text: item.text,
         path: item.path,
         passageId: item.passageId,
@@ -839,20 +1273,57 @@ function requireCapability(ctx: Context): AskKnowledge {
   return capability
 }
 
-function boundLibraryId(ctx: Context, session: { id: string } | undefined): ReturnType<typeof AskKnowledgeLibraryId> {
-  if (session === undefined) {
+function isBoundRow(value: unknown): value is AskKnowledgeBinding {
+  return typeof value === 'object'
+    && value !== null
+    && 'libraryId' in value
+    && typeof value.libraryId === 'string'
+    && value.libraryId.length > 0
+    && 'displayName' in value
+    && typeof value.displayName === 'string'
+}
+
+type NonEmptyLibraryIds = readonly [
+  ReturnType<typeof AskKnowledgeLibraryId>,
+  ...ReturnType<typeof AskKnowledgeLibraryId>[],
+]
+
+function readBoundLibraries(ctx: Context, session: Session): readonly AskKnowledgeBinding[] {
+  const snapshot = ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings', 'askKnowledgeBinding']).values
+  if (Array.isArray(snapshot.askKnowledgeBindings) && snapshot.askKnowledgeBindings.every(isBoundRow)) {
+    return snapshot.askKnowledgeBindings.length > 0
+      ? snapshot.askKnowledgeBindings
+      : (isBoundRow(snapshot.askKnowledgeBinding) ? [snapshot.askKnowledgeBinding] : [])
+  }
+  if (isBoundRow(snapshot.askKnowledgeBinding)) return [snapshot.askKnowledgeBinding]
+  // oxlint-disable-next-line typescript/no-deprecated -- Fallback when projection handles are not registered.
+  return foldAskKnowledgeBindings(session.snapshotEvents())
+}
+
+function resolveBoundLibraryIds(
+  ctx: Context,
+  session: { id: string } | undefined,
+  requestedLibraryId?: string,
+): {
+  readonly session: Session
+  readonly libraryIds: readonly [ReturnType<typeof AskKnowledgeLibraryId>, ...ReturnType<typeof AskKnowledgeLibraryId>[]]
+} {
+  const live = session === undefined ? undefined : ctx.get('sessions')?.get(session.id as never)
+  const bindings = live === undefined ? [] : readBoundLibraries(ctx, live)
+  const firstBinding = bindings[0]
+  if (live === undefined || firstBinding === undefined) {
     throw Object.assign(new Error(UNBOUND_ERROR), { code: 'ask-knowledge/unbound' })
   }
-  const live = ctx.get('sessions')?.get(session.id as never)
-  const recorded = live === undefined
-    ? undefined
-    : ctx.sessionProjections.snapshot(live, ['askKnowledgeBinding']).values.askKnowledgeBinding
-  const libraryId = typeof recorded === 'object' && recorded !== null && 'libraryId' in recorded
-    && typeof recorded.libraryId === 'string'
-    ? recorded.libraryId
-    : undefined
-  if (libraryId === undefined || libraryId === '') {
-    throw Object.assign(new Error(UNBOUND_ERROR), { code: 'ask-knowledge/unbound' })
+  if (requestedLibraryId !== undefined) {
+    const matched = bindings.find(item => item.libraryId === requestedLibraryId)
+    if (matched === undefined) {
+      throw Object.assign(
+        new Error(`Knowledge library "${requestedLibraryId}" is not bound to this session.`),
+        { code: 'ask-knowledge/unbound' },
+      )
+    }
+    return { session: live, libraryIds: [AskKnowledgeLibraryId(matched.libraryId)] }
   }
-  return AskKnowledgeLibraryId(libraryId)
+  const rest = bindings.slice(1).map(item => AskKnowledgeLibraryId(item.libraryId))
+  return { session: live, libraryIds: [AskKnowledgeLibraryId(firstBinding.libraryId), ...rest] }
 }

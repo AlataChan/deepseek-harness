@@ -2,7 +2,7 @@
 
 import { hostname } from 'node:os'
 import { resolve } from 'node:path'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-fs'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -114,6 +114,7 @@ import type {
   SessionFinishAskKnowledgeIngestRequest,
   SessionRemoveAskKnowledgeLibraryRequest,
   SessionRenameAskKnowledgeLibraryRequest,
+  SessionReorderAskKnowledgeBindingsRequest,
   SessionImportMediaBytesRequest,
   SessionImportTranscriptAudioRequest,
   SessionImportTranscriptAudioValue,
@@ -368,6 +369,41 @@ export class SessionController extends TypertRemoteService {
    */
   resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult> {
     return this.agents.resolveAgent(sessionId)
+  }
+
+  /**
+   * Register a waiter consulted before a cold resume opens the Session writer.
+   * @param waiter - Callback returning a pending promise for `sessionId` when active, or undefined.
+   * @returns Idempotent disposer that unregisters the waiter.
+   */
+  registerPreResumeWaiter(waiter: (sessionId: SessionId) => Promise<void> | undefined): () => void {
+    return this.agents.registerPreResumeWaiter(waiter)
+  }
+
+  /**
+   * Return the active cold resume promise for `sessionId` once pre-resume
+   * coordination has passed and the Session writer is being acquired.
+   * @param sessionId - Session identity to inspect.
+   * @returns Settling promise for the active cold resume, or undefined when idle.
+   */
+  activeResumeOf(sessionId: SessionId): Promise<void> | undefined {
+    return this.agents.activeResumeOf(sessionId)
+  }
+
+  /**
+   * Create one new ordinary Session owned by the caller for compensation,
+   * using SessionController's preset composition and model-selection policy.
+   * @param sessionId - New Session identity.
+   * @param cwd - Directory the Session owns.
+   * @param presetId - Agent preset to compose, or the deployment default when omitted.
+   * @returns The live Agent and its compensation handle.
+   */
+  createOwnedSession(
+    sessionId: SessionId,
+    cwd: string,
+    presetId?: string,
+  ): Promise<{ readonly agent: Agent; readonly handle: AgentHandle }> {
+    return this.agents.createOwnedSession(sessionId, cwd, presetId)
   }
 
   /**
@@ -1094,6 +1130,20 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Reorder a live Session's bound knowledge libraries explicitly.
+   * @param request - Session identity and ordered library ids.
+   * @param signal - caller lifetime; abort stops the reorder.
+   * @returns updated ordered bindings.
+   */
+  @Remote('reorderAskKnowledgeBindings')
+  reorderAskKnowledgeBindings(
+    request: SessionReorderAskKnowledgeBindingsRequest,
+    signal: AbortSignal,
+  ): Promise<readonly SessionAskKnowledgeBinding[]> {
+    return this.askKnowledge.reorderBindings(request, signal)
+  }
+
+  /**
    * Read the current ask-knowledge bind of a live Session.
    * @param request - Session identity.
    * @returns the bind, or null before one.
@@ -1101,6 +1151,16 @@ export class SessionController extends TypertRemoteService {
   @Remote('askKnowledgeBinding')
   askKnowledgeBinding(request: SessionAskKnowledgeBindingRequest): SessionAskKnowledgeBinding | null {
     return this.askKnowledge.askKnowledgeBinding(request.sessionId)
+  }
+
+  /**
+   * Read the ordered multi-library ask-knowledge bindings of a live Session.
+   * @param request - Session identity.
+   * @returns ordered bindings, empty when unbound.
+   */
+  @Remote('askKnowledgeBindings')
+  askKnowledgeBindings(request: SessionAskKnowledgeBindingRequest): readonly SessionAskKnowledgeBinding[] {
+    return this.askKnowledge.askKnowledgeBindings(request.sessionId)
   }
 
   /**

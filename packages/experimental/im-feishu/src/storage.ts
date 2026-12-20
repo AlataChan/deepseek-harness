@@ -13,6 +13,7 @@ import type { FeishuSenderIds } from './delivery-identity.ts'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { identifierFamilies } from './person-identity.ts'
 import { mintImSessionRequestId } from './source.ts'
+import { incomingAttachmentMetaSchema, type IncomingAttachmentMeta } from './inbound-attachments.ts'
 
 /** Format schema version for Feishu IM ingress and tenant receipt storage domains. */
 export const IM_SCHEMA_VERSION = 1
@@ -74,6 +75,8 @@ export const ingressDeliverySchema = z.object({
   replyRoute: imReplyRouteSchema.nullable().default(null),
   /** Platform message this delivery quotes. Omitted on rows written before quote replies were stored. */
   replyToMessageId: z.string().min(1).optional(),
+  /** Optional bounded inbound attachment metadata declared on this message. */
+  attachments: z.array(incomingAttachmentMetaSchema).optional(),
   /** Delivery keys chosen on first dispatch for deterministic retry and recovery. */
   publishedConversation: z.object({
     generation: z.number().int().nonnegative(),
@@ -431,6 +434,7 @@ export class IngressStorage {
     readonly prompt: string
     readonly replyRoute?: z.infer<typeof imReplyRouteSchema>
     readonly replyToMessageId?: string
+    readonly attachments?: readonly IncomingAttachmentMeta[]
   }): Promise<IngressDeliveryRecord> {
     const inFlight = this.inFlightDeliveries.get(params.deliveryKey)
     if (inFlight) {
@@ -452,6 +456,7 @@ export class IngressStorage {
     readonly prompt: string
     readonly replyRoute?: z.infer<typeof imReplyRouteSchema>
     readonly replyToMessageId?: string
+    readonly attachments?: readonly IncomingAttachmentMeta[]
   }): Promise<IngressDeliveryRecord> {
     const existing = this.deliveriesTable.get(params.deliveryKey)
     const now = new Date().toISOString()
@@ -479,6 +484,7 @@ export class IngressStorage {
       prompt: params.prompt,
       replyRoute: params.replyRoute ?? null,
       ...(params.replyToMessageId !== undefined ? { replyToMessageId: params.replyToMessageId } : {}),
+      ...(params.attachments !== undefined && params.attachments.length > 0 ? { attachments: [...params.attachments] } : {}),
       status: 'received',
       receivedAt: now,
       updatedAt: now,
@@ -675,6 +681,28 @@ export class IngressStorage {
       publishedConversation: current.publishedConversation ?? conversation,
     }))
     return record.publishedConversation ?? conversation
+  }
+
+  /**
+   * Clear a pre-admission published conversation pin when a delivery was refused before reaching
+   * the tenant runtime (for example on a pre-handshake second-writer refusal) and still has
+   * `status === 'received'` with no bound session.
+   *
+   * @param deliveryKey - Delivery key whose pre-handshake conversation pin should be cleared.
+   * @returns Resolution once the delivery record is updated or left unchanged if already admitted.
+   */
+  async clearPublishedConversation(deliveryKey: string): Promise<void> {
+    const existing = this.deliveriesTable.get(deliveryKey)
+    if (!existing || existing.status !== 'received' || existing.sessionId !== null || existing.publishedConversation === undefined) {
+      return
+    }
+    await this.deliveriesTable.update(deliveryKey, (current) => {
+      if (current.status !== 'received' || current.sessionId !== null || current.publishedConversation === undefined) {
+        return current
+      }
+      const { publishedConversation: _removed, ...rest } = current
+      return rest
+    })
   }
 
   /**
@@ -1068,6 +1096,46 @@ export class TenantReceiptStorage {
       status: 'cancelled',
       updatedAt: now,
     }))
+  }
+
+  /**
+   * Replace an incomplete (`admitting`, `admitted`, `failed`, or `cancelled`) receipt under
+   * the same canonical `deliveryKey` with a fresh `admitting` attempt request ID for safe
+   * post-crash resumption. Never overwrites an already-completed receipt.
+   *
+   * @param params - Canonical deliveryKey, sessionId, fresh attempt requestId, and operatorId.
+   * @returns Either the preserved completed receipt or the newly stored `admitting` receipt.
+   */
+  async reAdmitIncomplete(params: {
+    readonly deliveryKey: string
+    readonly sessionId: string
+    readonly requestId: string
+    readonly operatorId: string
+    readonly executionMode?: 'agent' | 'checklist_flow' | undefined
+  }): Promise<{ readonly receipt: TenantReceiptRecord; readonly alreadyCompleted: boolean }> {
+    const inFlight = this.inFlightReceipts.get(params.deliveryKey)
+    if (inFlight) {
+      await inFlight
+    }
+    const existing = this.receiptsTable.get(params.deliveryKey)
+    if (existing?.status === 'completed') {
+      return { receipt: existing, alreadyCompleted: true }
+    }
+    const now = new Date().toISOString()
+    const nextRecord: TenantReceiptRecord = {
+      deliveryKey: params.deliveryKey,
+      sessionId: params.sessionId,
+      requestId: params.requestId,
+      operatorId: params.operatorId,
+      ...(params.executionMode !== undefined ? { executionMode: params.executionMode } : {}),
+      status: 'admitting',
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      resultText: null,
+      error: null,
+    }
+    await this.receiptsTable.put(params.deliveryKey, nextRecord)
+    return { receipt: nextRecord, alreadyCompleted: false }
   }
 
   /**

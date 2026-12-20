@@ -95,6 +95,20 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.()
 })
 
+function registerPilotStubTools(ctx: Context): void {
+  for (const name of ['ask_user_question', 'read', 'write', 'edit'] as const) {
+    if (ctx.tools.get(name) === undefined) {
+      ctx.tools.register(defineTool({
+        name,
+        description: `Pilot test stub for ${name}`,
+        parameters: { file_path: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+        execute: () => Promise.resolve(`${name.toUpperCase()}_OK`),
+      }))
+    }
+  }
+}
+
 async function generateCert(dir: string) {
   const certPath = join(dir, 'server.crt')
   const keyPath = join(dir, 'server.key')
@@ -942,6 +956,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx)
+    registerPilotStubTools(ctx)
     ctx.llm.registerAdapter(['deepseek-official'], new ImmediateAdapter())
     await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
     await ctx.plugin(AgentLoop, { agents: [] })
@@ -1024,6 +1039,11 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       defaultModelRoute: ROUTE,
       defaultModelCredentialRef: 'cred-deepseek-prod',
       inventory: enrolled.capabilities,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        readers: [{ provider: 'feishu', appId: 'cli_r', tenantId: 'org_r', family: 'open_id', value: 'ou_r' }],
+        approvers: [],
+      },
     })
     const staged = await adminClient.stageRevision(enrolled.adminToken, {
       uploadRequestId: 'rt-stage-1',
@@ -1158,6 +1178,11 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       tenantId: 'tenant-b1', projectCode: 'proj-b1', workspaceDir: ws1,
       selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
       defaultModelRoute: ROUTE_V1, defaultModelCredentialRef: 'cred-b1', inventory,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        readers: [{ provider: 'feishu', appId: 'cli_b1', tenantId: 'org_b1', family: 'open_id', value: 'ou_b1' }],
+        approvers: [],
+      },
     })
     await tenant.store.stageRevision(admin, {
       uploadRequestId: 'b1-stage-1',
@@ -1213,6 +1238,11 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       tenantId: 'tenant-b1', projectCode: 'proj-b1', workspaceDir: ws2,
       selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
       defaultModelRoute: ROUTE_V2, defaultModelCredentialRef: 'cred-b1', inventory,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        readers: [{ provider: 'feishu', appId: 'cli_b1', tenantId: 'org_b1', family: 'open_id', value: 'ou_b1' }],
+        approvers: [],
+      },
     })
     await tenant.store.stageRevision(admin, {
       uploadRequestId: 'b1-stage-2',
@@ -1301,6 +1331,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     rtCtx.llm.registerAdapter(['deepseek-official'], new ObservingAdapter())
     await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
     await rtCtx.plugin(AgentLoop, { agents: [] })
@@ -1600,6 +1631,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     // 2. Boot REAL im-runtime wired to ingress's routeSocketPath!
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     rtCtx.llm.registerAdapter(['deepseek-official'], new WiredReplyAdapter())
     await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
     await rtCtx.plugin(AgentLoop, { agents: [] })
@@ -1977,6 +2009,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     const gwCtx = new Context()
     const gwDispatcher = new EventDispatcher({})
     await mountAgentLoopTestDependencies(gwCtx)
+    registerPilotStubTools(gwCtx)
     gwCtx.llm.registerAdapter(['deepseek-official'], new WiredReplyAdapter())
     await gwCtx.plugin(JsonlSessionPersistence, { root: gwSessionsDir, compression: 'none' })
     await gwCtx.plugin(AgentLoop, { agents: [] })
@@ -3114,6 +3147,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
       const rtCtx = new Context()
       await mountAgentLoopTestDependencies(rtCtx)
+      registerPilotStubTools(rtCtx)
       rtCtx.llm.registerAdapter(['deepseek-official'], new FixedReplyAdapter())
       await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
       await rtCtx.plugin(AgentLoop, { agents: [] })
@@ -3487,6 +3521,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     const openRuntime = async () => {
       const ctx = new Context()
       await mountAgentLoopTestDependencies(ctx)
+      registerPilotStubTools(ctx)
       ctx.llm.registerAdapter(['deepseek-official'], new SimpleAdapter())
       await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
       await ctx.plugin(AgentLoop, { agents: [] })
@@ -3907,6 +3942,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     const observedPrompts: string[] = []
     class RepubModel extends LlmAdapter {
       async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -4156,6 +4192,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     class RevokeTestAdapter extends LlmAdapter {
       async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
         const prompt = options.messages.flatMap(m => m.content.flatMap(b => (b.type === 'text' ? [b.text] : []))).join('\n')
@@ -4637,6 +4674,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
     await rtCtx.plugin(AgentLoop, { agents: [] })
     await rtCtx.plugin(Storage)
@@ -4905,6 +4943,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
+    registerPilotStubTools(rtCtx)
     await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
     await rtCtx.plugin(AgentLoop, { agents: [] })
     await rtCtx.plugin(Storage)

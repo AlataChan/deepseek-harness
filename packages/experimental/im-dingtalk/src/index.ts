@@ -38,8 +38,11 @@ export {
   DingTalkAmbiguousTimeoutError,
   DingTalkOutboundError,
   DingTalkOutboundClient,
+  DingTalkProactiveClient,
   type HttpFetchFn,
   type DingTalkOutboundConfig,
+  type DingTalkProactiveConfig,
+  type DingTalkProactiveSendResult,
 } from './dingtalk-outbound.ts'
 
 export {

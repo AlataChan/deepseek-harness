@@ -33,7 +33,7 @@ kind: "package-reference"
 
 ### 最小工作示例
 
-对现有组合的最小增量是 [agent-team README](../agent-team/README.zh.md#smallest-working-setup) 中的两包片段：持久会话存储、团队领域包与本包。插件本身只有两个可选设置：
+对现有组合的最小增量是 [agent-team README](../agent-team/README.zh.md#smallest-working-setup) 中的两包片段：持久会话存储、团队领域包与本包。插件支持三个可选设置：
 
 ```yaml
 - id: tool-agent-team
@@ -41,12 +41,14 @@ kind: "package-reference"
   config:
     freshProvider: spawn
     forkProvider: fork
+    requirePolicyApproval: false
 ```
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
 | `freshProvider` | `spawn` | 启动 fresh teammate 的 provider |
 | `forkProvider` | `fork` | 启动 fork teammate 的 provider |
+| `requirePolicyApproval` | `false` | 启用后仅在 `'agent-teams/scoped-tools-policy'` bail 监听器显式批准时才为 Agent 安装团队工具与策略文本 |
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-experimental-tool-agent-team)是每个受支持字段及其 JSDoc 的穷尽式真源。
 
@@ -102,7 +104,7 @@ member scope 上的一个 `team:policy` 段落教每个成员自己的角色与�
 
 ### 按作用域注册与拆除
 
-`maybeInstall` 对每个 live Agent 运行，并订阅 `agent/created`；它跳过没有 Team 成员关系的 Agent。Agent dispose 会运行已安装的 disposer，插件 HMR 会在重新安装前处置每个已安装的 scope。每个 disposer 按逆序展开注册，因此失败的安装不会留下残缺 scope。
+`maybeInstall` 对每个 live Agent 运行，并订阅 `agent/created`；它跳过没有 Team 成员关系的 Agent，且当 `requirePolicyApproval` 为 true 时也会跳过未被 `'agent-teams/scoped-tools-policy'` 监听器显式批准的 Agent（并按返回的 `allowedTools` 白名单收窄）。Agent dispose 会运行已安装的 disposer，插件 HMR 会在重新安装前处置每个已安装的 scope。每个 disposer 按逆序展开注册，因此失败的安装不会留下残缺 scope。
 
 </details>
 

@@ -3606,6 +3606,295 @@
       }
     },
     {
+      "key": "event:ask-knowledge/binding-appended",
+      "kind": "event",
+      "event": "ask-knowledge/binding-appended",
+      "surface": false,
+      "digest": "ee6c2ec86ca167280c6894c02c7b5a0c42e3f2fde55c532ac1d813a8ce521c51",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 5,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 7,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "bindings",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "library",
+                "type": 3,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "displayName",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "libraryId",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "literal",
+            "value": "ask-knowledge/binding-appended"
+          }
+        ]
+      }
+    },
+    {
+      "key": "event:ask-knowledge/binding-removed",
+      "kind": "event",
+      "event": "ask-knowledge/binding-removed",
+      "surface": false,
+      "digest": "556ac24225344ef2d21bbfc0a9c590876c77017401ff3abea2df396aa0fd1939",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 5,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 7,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "bindings",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "libraryId",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "displayName",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "libraryId",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "literal",
+            "value": "ask-knowledge/binding-removed"
+          }
+        ]
+      }
+    },
+    {
+      "key": "event:ask-knowledge/bindings-reordered",
+      "kind": "event",
+      "event": "ask-knowledge/bindings-reordered",
+      "surface": false,
+      "digest": "30f6b1e9aeb0bcdb58b39d5119c77f7ce1843242b22e32173fc702a7bdf5e760",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 6,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 7,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 7,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 8,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "bindings",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "libraryIds",
+                "type": 5,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "displayName",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "libraryId",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "array",
+            "element": 4
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "literal",
+            "value": "ask-knowledge/bindings-reordered"
+          }
+        ]
+      }
+    },
+    {
       "key": "event:ask-knowledge/bound",
       "kind": "event",
       "event": "ask-knowledge/bound",
@@ -14938,6 +15227,188 @@
       }
     },
     {
+      "key": "event:permission/scoped-grants",
+      "kind": "event",
+      "event": "permission/scoped-grants",
+      "surface": false,
+      "digest": "93ff0252a1baea93a1f8c7f40aa63e29c6cb1e1dc6e7cda9e6a3211547a3f2e2",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 15,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 16,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "grants",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "source",
+                "type": 14,
+                "optional": true
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "capabilities",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "delegatedFromSessionId",
+                "type": 8,
+                "optional": true
+              },
+              {
+                "name": "expiresAt",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "grantId",
+                "type": 8,
+                "optional": false
+              },
+              {
+                "name": "grantedAt",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "mode",
+                "type": 10,
+                "optional": false
+              },
+              {
+                "name": "scope",
+                "type": 11,
+                "optional": false
+              },
+              {
+                "name": "sessionId",
+                "type": 8,
+                "optional": true
+              },
+              {
+                "name": "source",
+                "type": 14,
+                "optional": true
+              },
+              {
+                "name": "workspaceId",
+                "type": 8,
+                "optional": false
+              },
+              {
+                "name": "workspacePath",
+                "type": 8,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 5
+          },
+          {
+            "kind": "union",
+            "types": [
+              6,
+              7
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "filesystem"
+          },
+          {
+            "kind": "literal",
+            "value": "command"
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "literal",
+            "value": "workspace-write"
+          },
+          {
+            "kind": "union",
+            "types": [
+              12,
+              13
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "task"
+          },
+          {
+            "kind": "literal",
+            "value": "workspace"
+          },
+          {
+            "kind": "literal",
+            "value": "delegation"
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "permission/scoped-grants"
+          }
+        ]
+      }
+    },
+    {
       "key": "event:plan/mode",
       "kind": "event",
       "event": "plan/mode",
@@ -15003,6 +15474,379 @@
           {
             "kind": "literal",
             "value": "plan/mode"
+          }
+        ]
+      }
+    },
+    {
+      "key": "event:project/mentions",
+      "kind": "event",
+      "event": "project/mentions",
+      "surface": false,
+      "digest": "00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 11,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 12,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 12,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 13,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "mentions",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "messageId",
+                "type": 4,
+                "optional": true
+              },
+              {
+                "name": "replace",
+                "type": 5,
+                "optional": true
+              },
+              {
+                "name": "workspaceId",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "canonicalToken",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "inputToken",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "isPrivate",
+                "type": 5,
+                "optional": true
+              },
+              {
+                "name": "kind",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "label",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "resolvedContent",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "targetId",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "primitive",
+            "type": "boolean"
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "asset"
+          },
+          {
+            "kind": "literal",
+            "value": "expert"
+          },
+          {
+            "kind": "literal",
+            "value": "skill"
+          },
+          {
+            "kind": "literal",
+            "value": "todo"
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "literal",
+            "value": "project/mentions"
+          }
+        ]
+      }
+    },
+    {
+      "key": "event:project/session-bound",
+      "kind": "event",
+      "event": "project/session-bound",
+      "surface": false,
+      "digest": "d493da6876c77b602320f53daf55b7059e49fe14e66019c1f1d8ff33972eda1b",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 14,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 15,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "approvedCredentialRefs",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "boundAt",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "bundleRevision",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "instructions",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "isPrivate",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "knowledgeLibraries",
+                "type": 10,
+                "optional": false
+              },
+              {
+                "name": "projectTitle",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "skills",
+                "type": 12,
+                "optional": false
+              },
+              {
+                "name": "standingTeamId",
+                "type": 5,
+                "optional": true
+              },
+              {
+                "name": "standingTeamName",
+                "type": 5,
+                "optional": true
+              },
+              {
+                "name": "workspaceId",
+                "type": 5,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "confirmedAt",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "identifier",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "kind",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "label",
+                "type": 5,
+                "optional": true
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              8
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "key"
+          },
+          {
+            "kind": "literal",
+            "value": "ref"
+          },
+          {
+            "kind": "primitive",
+            "type": "boolean"
+          },
+          {
+            "kind": "array",
+            "element": 11
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "displayName",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "libraryId",
+                "type": 5,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "array",
+            "element": 13
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "body",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "description",
+                "type": 5,
+                "optional": true
+              },
+              {
+                "name": "name",
+                "type": 5,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "project/session-bound"
           }
         ]
       }
@@ -26395,6 +27239,11 @@
   ],
   "types": [
     {
+      "digest": "00485b791d290b40aabf952508cfdcd1aff8dd836065169495a3d1809b9d9d88",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "0116b1f89c05221d56b0ba35c83d302bf4857bc7277d247e9bbaf74b27d2c66e",
       "names": [],
       "sources": []
@@ -26600,6 +27449,11 @@
       "sources": []
     },
     {
+      "digest": "0caa475efb47283411972a24a31c072fd9e4be2edf2ef5f46df998eadeb82e95",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "0d47a8f3d847243c4488e755ad4cab7a04ac5d4621b9c81865524cf3f4d8536f",
       "names": [],
       "sources": [
@@ -26665,6 +27519,15 @@
       "digest": "1033093edd0db80ff410e00830b523405e00bb0c7684948e531ff65095799625",
       "names": [],
       "sources": []
+    },
+    {
+      "digest": "10627d8584290e17349d2f1c0ea171902fd49d767838e885a732c0bec129dad5",
+      "names": [
+        "packages/experimental/project-workspace/src/types.ts#ProjectMentionsEventData"
+      ],
+      "sources": [
+        "packages/experimental/project-workspace/src/types.ts:202"
+      ]
     },
     {
       "digest": "10e386801903f9d424602c31d3ff837a94aef623c8b391376d8d9e253525fabe",
@@ -26848,6 +27711,15 @@
       "sources": []
     },
     {
+      "digest": "1b1cdfc1f2ef44a3838578e7b9a7f5f4937f7f3d69c834dfed075717e42f6bc4",
+      "names": [
+        "packages/experimental/project-workspace/src/types.ts#ProjectResolvedSkill"
+      ],
+      "sources": [
+        "packages/experimental/project-workspace/src/types.ts:48"
+      ]
+    },
+    {
       "digest": "1b5649238876e28811e80f10ec67a00c197ad3babd4ecc61a22b09064b88c597",
       "names": [],
       "sources": [
@@ -26861,6 +27733,11 @@
     },
     {
       "digest": "1b912703e2d64f91c99c675b8f805b01076c8325b905c1218ad81ef0b24909d5",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "1be5b4c542ecf553fcc494667a6be00a7fda7a3e8da9d9b7a2c08c7475587677",
       "names": [],
       "sources": []
     },
@@ -26984,6 +27861,11 @@
       "sources": []
     },
     {
+      "digest": "205fdd6e5dd271ee22ba84fb80ce34778b4eeb0d6c4a087c2b7254b9b206e428",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "20a57544bbf204dacd1ae6beb2ab29444365c3c869f2afdf489dcdcbc3d9c8c5",
       "names": [],
       "sources": [
@@ -27021,6 +27903,15 @@
       "digest": "237c004c73b6b288246816e0d7fde16e09c63a47aa3b1227383d7afe58666163",
       "names": [],
       "sources": []
+    },
+    {
+      "digest": "23a35a3d8510abdedf06404d9fe7ee6b7c03ba7c6de4596e5d99913900aeb0ed",
+      "names": [
+        "packages/experimental/project-workspace/src/types.ts#ResolvedProjectMention"
+      ],
+      "sources": [
+        "packages/experimental/project-workspace/src/types.ts:164"
+      ]
     },
     {
       "digest": "23af3759678a30de1d11d946772da8c051c63caa67997c5da05d30d7a9fe8a97",
@@ -27213,6 +28104,11 @@
       ]
     },
     {
+      "digest": "302018717f6e68ad67d5a22df62643ac9b8260ebf1aa8332d49e91b264b2e940",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "30549e231abf33100e19ba73bec3f064854b3bc07b41fefdbbfb6be6c0de7c67",
       "names": [],
       "sources": []
@@ -27234,6 +28130,11 @@
       "sources": [
         "packages/experimental/agent-team/src/types.ts:209"
       ]
+    },
+    {
+      "digest": "30f6b1e9aeb0bcdb58b39d5119c77f7ce1843242b22e32173fc702a7bdf5e760",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "312aee2f0c42aabbae6cc60d92d596d8453c0aeb061c5868d1755a69ef49e69a",
@@ -27278,7 +28179,7 @@
         "packages/core/session/src/types.ts#SurfaceOp"
       ],
       "sources": [
-        "packages/core/session/src/types.ts:462"
+        "packages/core/session/src/types.ts:473"
       ]
     },
     {
@@ -27476,6 +28377,11 @@
       "sources": []
     },
     {
+      "digest": "41d0671eac86848f8b02ff54901f39f434c24ad4cf189d8f6912dcc1fc943a9a",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "4208123b50df5006b181481ab45fcf1cde807b88d3fd4d340090bc2e202fac41",
       "names": [],
       "sources": []
@@ -27584,6 +28490,11 @@
       "sources": []
     },
     {
+      "digest": "4a2a90ca0bdbd777c34533b2b52921ee5ce4da53a05dff373ee472504e40ca81",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "4a9bef9f27a942520cc2279ca7dd3082556e4bff543f66b5c0333e1bbed1cd86",
       "names": [
         "packages/subagent/subagent/src/continuation-messages.ts#AgentMessageSource"
@@ -27648,7 +28559,7 @@
       "digest": "4bf676e8ed731180de11b7a351e4e327f8daa1a08aefb90fd47f7c55c1ed1bb1",
       "names": [],
       "sources": [
-        "packages/host/ask-knowledge/src/types.ts:25"
+        "packages/host/ask-knowledge/src/types.ts:54"
       ]
     },
     {
@@ -27679,10 +28590,11 @@
         "packages/webhook/webhook/src/brand.ts#WebhookDeliveryId",
         "packages/webhook/webhook/src/brand.ts#WebhookRuleId",
         "packages/webhook/webhook/src/brand.ts#WebhookSourceId",
-        "packages/workflow/workflow/src/types.ts#WorkflowRunId"
+        "packages/workflow/workflow/src/types.ts#WorkflowRunId",
+        "packages/workspace/workspace/src/types.ts#WorkspaceId"
       ],
       "sources": [
-        "packages/api/session-controller/src/types.ts:1175",
+        "packages/api/session-controller/src/types.ts:1187",
         "packages/attachment/attachment/src/brand.ts:6",
         "packages/compaction/compaction/src/brand.ts:4",
         "packages/core/session/src/types.ts:20",
@@ -27707,7 +28619,8 @@
         "packages/webhook/webhook/src/brand.ts:12",
         "packages/webhook/webhook/src/brand.ts:6",
         "packages/webhook/webhook/src/brand.ts:9",
-        "packages/workflow/workflow/src/types.ts:13"
+        "packages/workflow/workflow/src/types.ts:13",
+        "packages/workspace/workspace/src/types.ts:16"
       ]
     },
     {
@@ -27850,6 +28763,11 @@
       ]
     },
     {
+      "digest": "556ac24225344ef2d21bbfc0a9c590876c77017401ff3abea2df396aa0fd1939",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "557e148d30b79ee48645850832b30c717d7c3b64641deb5d6133b8b4e91ee0b8",
       "names": [],
       "sources": []
@@ -27943,6 +28861,11 @@
       "sources": []
     },
     {
+      "digest": "5b48905840dba0c7ea7df11fe20a39032a43e31ddef9d7ed70175ec94c0f6be9",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "5b6fb1f226ff56402db08a6aae82af76100b14056271875f69ec526a1ae05d51",
       "names": [],
       "sources": [
@@ -27971,6 +28894,13 @@
       ],
       "sources": [
         "packages/llm/llm/src/message.ts:162"
+      ]
+    },
+    {
+      "digest": "5c3426a9235b14c0735ef0d56ae91a69df7aa5aeb300c93cad4c09c93191aab9",
+      "names": [],
+      "sources": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts:235"
       ]
     },
     {
@@ -28170,7 +29100,7 @@
       "digest": "6a4f72e2e179e17b922f2a9392c0e1c8f8c707f32494372454850a3eb184a6e7",
       "names": [],
       "sources": [
-        "packages/api/session-controller/src/types.ts:1185"
+        "packages/api/session-controller/src/types.ts:1197"
       ]
     },
     {
@@ -28239,6 +29169,15 @@
       "digest": "6cda0d6d3b4336d83998fe580628426df81c2afbab5d768b8813b56d569120e8",
       "names": [],
       "sources": []
+    },
+    {
+      "digest": "6ce450913a4a6cb1a4cf4c738e82c11044dcb6fb2977c88014640a5d86be96e0",
+      "names": [
+        "packages/experimental/project-workspace/src/types.ts#ProjectSessionBinding"
+      ],
+      "sources": [
+        "packages/experimental/project-workspace/src/types.ts:181"
+      ]
     },
     {
       "digest": "6d7de69faba4defbdf9c384671401b6c67fa5ecf0fc38630055c8265c3eb4965",
@@ -28395,7 +29334,21 @@
       "sources": []
     },
     {
+      "digest": "7891109c87b7f5d65ef66eec22b30533326cd84254dc43dfc1c8d7f71f09b18e",
+      "names": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts#ScopedGrantScope"
+      ],
+      "sources": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts:27"
+      ]
+    },
+    {
       "digest": "78a9be340090b735a39980e7222ce730c972fbcf1de7c9e0aef2125884b7caee",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "79183f1578f4cdf61b1eb3d1d4b191d733e7c9b8e13c7df088fdd5e8a041a685",
       "names": [],
       "sources": []
     },
@@ -28558,9 +29511,11 @@
     {
       "digest": "8085524dd3661d98e93c7c99bf5ba1d0601c1e11fd3dc22ed2069a71a37e83ed",
       "names": [
+        "packages/experimental/project-workspace/src/types.ts#ProjectKnowledgeLibraryRef",
         "packages/host/ask-knowledge/src/types.ts#AskKnowledgeBinding"
       ],
       "sources": [
+        "packages/experimental/project-workspace/src/types.ts:42",
         "packages/host/ask-knowledge/src/types.ts:10"
       ]
     },
@@ -28640,6 +29595,15 @@
       ],
       "sources": [
         "packages/workflow/workflow/src/types.ts:63"
+      ]
+    },
+    {
+      "digest": "84749dc7a0efe6bd63a93104ebabf30922d100e18cb42f4e5cace86cf40466cc",
+      "names": [
+        "packages/host/ask-knowledge/src/types.ts#AskKnowledgeBindingAppendedEvent"
+      ],
+      "sources": [
+        "packages/host/ask-knowledge/src/types.ts:20"
       ]
     },
     {
@@ -28724,6 +29688,15 @@
       "sources": []
     },
     {
+      "digest": "885325e60924e9bce2192cb07c1ba7f8371ceb116bff1a930633f7d7aca916c3",
+      "names": [
+        "packages/host/ask-knowledge/src/types.ts#AskKnowledgeBindingsReorderedEvent"
+      ],
+      "sources": [
+        "packages/host/ask-knowledge/src/types.ts:39"
+      ]
+    },
+    {
       "digest": "88841202942c7683b3b7e5ea6a796047ec326b6701ac23e58cc236d85613b9fa",
       "names": [],
       "sources": []
@@ -28749,7 +29722,7 @@
       "digest": "8a9c990773f798eac10ca8878e6bcc531ee080bc589cac956730e462cc6a09ad",
       "names": [],
       "sources": [
-        "packages/interaction/permission-presets/src/index.ts:59"
+        "packages/interaction/permission-presets/src/index.ts:175"
       ]
     },
     {
@@ -28785,6 +29758,15 @@
       "digest": "8cdd3fdd295cee53035de16a1b23411716f75e9f994fe9510cac5d7fef605c76",
       "names": [],
       "sources": []
+    },
+    {
+      "digest": "8dcab2848ce6b1fe4a0449a6dfa8fbb8fb9d212e97022b71f81c1479d57aa082",
+      "names": [
+        "packages/experimental/project-workspace/src/types.ts#ProjectMentionKind"
+      ],
+      "sources": [
+        "packages/experimental/project-workspace/src/types.ts:27"
+      ]
     },
     {
       "digest": "8df1d64990df290693c8e98abb8eea9db0b1d6306ad0fecc265ec68b4431de27",
@@ -28844,6 +29826,15 @@
       "sources": []
     },
     {
+      "digest": "92ba5a21b79f02ca378eace53fdf2771d71f44722bd027f06afba5ad52ae3286",
+      "names": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts#ScopedPermissionGrant"
+      ],
+      "sources": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts:34"
+      ]
+    },
+    {
       "digest": "930c1cd289def119d443e19dd90008916bf035f0a4d23e07241e7f050f2b89b7",
       "names": [
         "packages/interaction/user-approval/src/types.ts#ApprovalOutcome"
@@ -28859,6 +29850,11 @@
     },
     {
       "digest": "938f7c7357bc403ea3b281a9dd016939df7a0880fc8db12612585be574d0d615",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "93a3bf7dbca6fa6905cf6c7fb7da411444561bd9135489d9b6ea6af129007c3a",
       "names": [],
       "sources": []
     },
@@ -28881,6 +29877,11 @@
     },
     {
       "digest": "93d38436347f67c9022aacbc4472e283d722bcab8eb73fc376aaf7b6a6b9fb35",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "93ff0252a1baea93a1f8c7f40aa63e29c6cb1e1dc6e7cda9e6a3211547a3f2e2",
       "names": [],
       "sources": []
     },
@@ -28919,6 +29920,11 @@
       "sources": [
         "packages/core/agent/src/types.ts:40"
       ]
+    },
+    {
+      "digest": "9710772d011a4940d1684860d59b5f526ac79052a486890a78e83fd794780a44",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "97422f2bff2938b46970c76ac8a6d64afb0cf2d7fe020b6363ca106525934b20",
@@ -29156,8 +30162,12 @@
     },
     {
       "digest": "a3edd1efd1fef21b72c55e213c8a8b24196b091abde2b89db52be0b2aaae3cfa",
-      "names": [],
-      "sources": []
+      "names": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts#ConfinedScopedGrantMode"
+      ],
+      "sources": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts:24"
+      ]
     },
     {
       "digest": "a40d12070f6f4a124f32fb3cc86e7857554702e32f0eda3080a25c4b9ac9b18c",
@@ -29228,6 +30238,15 @@
       "digest": "a8a2b9011fc067862df7ce40748868467e5778283d7ac193c13f77684a914c57",
       "names": [],
       "sources": []
+    },
+    {
+      "digest": "a8e085066376b103f8180954b90675eba5582500940cb4db27f1493031408ee3",
+      "names": [
+        "packages/experimental/project-workspace/src/types.ts#ProjectCredentialBinding"
+      ],
+      "sources": [
+        "packages/experimental/project-workspace/src/types.ts:30"
+      ]
     },
     {
       "digest": "a9059a81430b320792bbb7c2ee1f8f6c77ff71e40ee44c18aec72e157c522694",
@@ -29347,6 +30366,11 @@
         "packages/llm/llm/src/message.ts:111",
         "packages/session/session-title/src/types.ts:35"
       ]
+    },
+    {
+      "digest": "adc4f96eaf98f4a5b7d1524d2f446ce0cfa6b18a2ac7713f4829efc47ee68a0c",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "ade057f4fdc387aec6426f48704a1f9359cfc6fee13f27735b07f9b215ec16ca",
@@ -29648,7 +30672,7 @@
       "digest": "bcf0caf62d964b2fcf5404bd5c909cfa9a21c3f3c96e6b7e36d9e33565223825",
       "names": [],
       "sources": [
-        "packages/core/session/src/types.ts:464"
+        "packages/core/session/src/types.ts:475"
       ]
     },
     {
@@ -29671,6 +30695,11 @@
       "sources": [
         "packages/experimental/desktop-media/src/types.ts:10"
       ]
+    },
+    {
+      "digest": "be0cd3992b59eeebfb85c1c083d94fd06e6734d5acd1b675ef29218b6caf915b",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "bf16d2e98a7f13894ded2cffe5ce857bf473954a0e3c0ed9bc7739e2e1c7b78a",
@@ -29727,6 +30756,11 @@
       "sources": [
         "packages/workflow/workflow/src/types.ts:110"
       ]
+    },
+    {
+      "digest": "c2ebc21942a0cc9ab804555cf917e6b3b10a5ec9d88fc2ac6e44dd8ba21b9d2b",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "c43b119ce579b3e9983a0d3adc4ba402ebb9ba773d89738a2dab01ecf5813943",
@@ -29814,6 +30848,11 @@
       "sources": []
     },
     {
+      "digest": "ccc805140c7f14e403b48000c39c801429cc25fd0728c945f4b81f0fb10a1f9f",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "cd186c309e2bef305705e1d324139240f5e681f4f6a957d6a25b0225f65560df",
       "names": [],
       "sources": []
@@ -29859,12 +30898,27 @@
       ]
     },
     {
+      "digest": "d06e16f0b5cb6ec72647d8952e41adb3401b3888fe5037313c740715b5681f23",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "d0fbb0ca1bbba059830826f33f801da1aced35a2504376d61e020bdfec8d50c0",
       "names": [],
       "sources": []
     },
     {
+      "digest": "d1c9db1f36c7c9e3ea1f5125ea758e440317b6db2304cd13694f61670680a122",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "d28765f87d6b6ab408e0b2f3e7e297791b004b806d8e302c49903ebae815feb2",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "d493da6876c77b602320f53daf55b7059e49fe14e66019c1f1d8ff33972eda1b",
       "names": [],
       "sources": []
     },
@@ -29882,6 +30936,11 @@
     },
     {
       "digest": "d4e4d575abeb4b72d616dc65c17ac0eaa943cc135609395044c38d5afcb10e31",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "d4f2f99114f3bcf2f29c015fedd22f309bebf8b32a0dc74466a1bdfd56cfe09c",
       "names": [],
       "sources": []
     },
@@ -30010,6 +31069,11 @@
     },
     {
       "digest": "dd692623bb22f4ea90a028ae64f16244b79a1c31b417ab4a124a942ceae8b184",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "dd69e7d42d9a0269c6212f9cc171a86f38618d18bc48900d3058fe49941628de",
       "names": [],
       "sources": []
     },
@@ -30191,6 +31255,15 @@
       "sources": []
     },
     {
+      "digest": "e84f8c1da0e5041c4305209af8f3b618c70054044c48ebd08a56bb6553d939e5",
+      "names": [
+        "packages/host/ask-knowledge/src/types.ts#AskKnowledgeBindingRemovedEvent"
+      ],
+      "sources": [
+        "packages/host/ask-knowledge/src/types.ts:29"
+      ]
+    },
+    {
       "digest": "e86ed21f89ce5a94b71043d1daf58babf4db7b715a4bfc75e8798fd9aeb34ee2",
       "names": [],
       "sources": []
@@ -30213,11 +31286,21 @@
       "sources": []
     },
     {
+      "digest": "ea04e8c50188b87a934c56074e38dfbf99a7b354b45e2633d5f5f00d82494e87",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "eaa71be0fbf0f702df8ea6c11d0aa2f9782263d45a10d0fb14eda662f4bfe04c",
       "names": [],
       "sources": [
         "packages/core/session/src/types.ts:196"
       ]
+    },
+    {
+      "digest": "eaa752fc930be403c01c07b751ac379806f946647c0aaa27d622b548f1ee8b02",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "ebb768d85ec87fb68e42fc14fd7d8535b5ac11791b14d04c6770180f0a719bf8",
@@ -30237,12 +31320,31 @@
       ]
     },
     {
+      "digest": "ed31f5e8d2fbaf2fec5037067234eb2951e67965a7f0cd4f20a5e00a6f8c0ee2",
+      "names": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts#SandboxCapabilityKind"
+      ],
+      "sources": [
+        "packages/sandbox/sandbox-policy/src/scoped-grants.ts:17"
+      ]
+    },
+    {
       "digest": "edbbfff1128099fda7b792c56330d2cb04debc9790988e66d1c3f4026e813e0e",
       "names": [],
       "sources": []
     },
     {
+      "digest": "ee0a1b07c09a6e0a329d8c2f627b45c5f106195853116f0774db4de2d4397d53",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "ee577a0cc18664c9daee50e9455153321155604f8f1817362f8f4a4b6fb9e1ad",
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "ee6c2ec86ca167280c6894c02c7b5a0c42e3f2fde55c532ac1d813a8ce521c51",
       "names": [],
       "sources": []
     },
@@ -30445,6 +31547,11 @@
       "sources": []
     },
     {
+      "digest": "f9e9bd9f9b2830b22c7e73cdff723ee8249bee567d7af0d6bde207cd44222217",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "fa87537f4a9c1e25602990a8bf686b383e9e00352ec8946e16ae24ba7c1625be",
       "names": [
         "packages/llm/llm/src/message.ts#AssistantMessage"
@@ -30490,6 +31597,11 @@
       "sources": [
         "packages/skill/tool-skill/src/index.ts:35"
       ]
+    },
+    {
+      "digest": "fc3c7e99ef3ca700ea103a95de36b290f4a2b58090c03d612ba4ed241644364d",
+      "names": [],
+      "sources": []
     },
     {
       "digest": "fcf427290c6213c2a7feb57492d832ce324f5b9737a759f424dab69e6bd101a0",

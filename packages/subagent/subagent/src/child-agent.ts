@@ -18,7 +18,7 @@ import type { ToolRestriction } from '@deepseek-ai/dsh-tools'
 // `ctx.get('permissionPresets')` resolve to their services when composed — delegation consumes them
 // opportunistically (the documented `ctx.get` pattern), never as a hard dep —
 // and merge the inherited permission session-event payloads.
-import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type { ScopedPermissionGrant } from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 // Type-only: make `ctx.get('agentPresets')` resolve to the preset roster when
@@ -235,6 +235,11 @@ export interface DelegatedPolicyOverrides {
    * delegation, so its asks are rejected deterministically.
    */
   readonly approvalPolicy: 'never' | undefined
+  /**
+   * Currently active, non-expired, workspace-verified scoped permission grants
+   * inherited by the child with their exact expiry and workspace bounds.
+   */
+  readonly scopedGrants?: readonly ScopedPermissionGrant[]
 }
 
 /**
@@ -244,16 +249,21 @@ export interface DelegatedPolicyOverrides {
  * inherited only through the in-process DSH path so either can replace a stale
  * same-bundle fork value. Only the parent session's explicit sandbox override
  * is captured — never deployment defaults or one-shot grants — and the approval
- * policy is pinned to `'never'` regardless of the parent's own policy.
+ * policy is pinned to `'never'` regardless of the parent's own policy. Active
+ * expiring scoped grants are captured with their original expiry and workspace
+ * identity so the child rechecks them live on every privileged operation.
  * @param parent - the delegating parent agent.
- * @returns the sandbox override (or `undefined` without one) and the approval pin.
+ * @returns the sandbox override (or `undefined` without one), active scoped grants, and the approval pin.
  */
 export function captureDelegatedPolicyOverrides(parent: Agent): DelegatedPolicyOverrides {
   const preset = parent.ctx.get('permissionPresets')?.current(parent.session)
+  const sandboxPolicy = parent.ctx.get('sandboxPolicy')
+  const scopedGrants = sandboxPolicy?.activeScopedGrants(parent.session) ?? []
   return {
     permissionPreset: preset === 'auto' || preset === 'danger-full-access' ? preset : undefined,
-    sandboxMode: parent.ctx.get('sandboxPolicy')?.overrideOf(parent.session),
+    sandboxMode: sandboxPolicy?.overrideOf(parent.session),
     approvalPolicy: parent.ctx.get('approval') === undefined ? undefined : 'never',
+    ...scopedGrants.length > 0 ? { scopedGrants } : {},
   }
 }
 
@@ -278,6 +288,22 @@ export function appendDelegatedPolicyOverrides(
   }
   if (overrides.permissionPreset !== undefined) {
     childSession.append('permission/preset', { preset: overrides.permissionPreset })
+  }
+  if (overrides.scopedGrants !== undefined && overrides.scopedGrants.length > 0) {
+    const inheritedGrants: ScopedPermissionGrant[] = overrides.scopedGrants.map(grant => ({
+      ...grant,
+      ...grant.scope === 'task'
+        ? {
+          sessionId: childSession.id,
+          delegatedFromSessionId: grant.delegatedFromSessionId ?? grant.sessionId,
+        }
+        : {},
+      source: 'delegation',
+    }))
+    childSession.append('permission/scoped-grants', {
+      grants: inheritedGrants,
+      source: 'delegation',
+    })
   }
 }
 

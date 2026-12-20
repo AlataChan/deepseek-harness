@@ -42,6 +42,8 @@ Session 对象通过 `session.beginSubmission` 私下预留本地提交标识。
 
 提示请求 ID 在解析 Agent 和接纳附件前预留。并发重试共享同一次接纳结果；失败后可以重试。重复回执不会删除收件箱或日志中已接纳的用户消息。
 
+冷 Session 激活公开 `registerPreResumeWaiter` 与 `activeResumeOf`，让写入冷 Session 日志的对等 Host 服务（例如作用域权限授权提交）能与并发 `resolveAgent` 恢复有序衔接，避免 `SessionAlreadyOwnedError` 写租约冲突。
+
 <a id="session-media-references"></a>
 
 ## 会话媒体引用

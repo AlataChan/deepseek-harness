@@ -87,7 +87,7 @@ kind: "package-bundle"
 
 #### 模型看见什么
 
-存在 `ctx.tools` 时，overlay 注册 `ask_knowledge_retrieve`、`ask_knowledge_read`、`ask_knowledge_lookup`、`ask_knowledge_session_document` 及其别名 `ask_knowledge_attachment_read`。响应额度包含完整文本内容包装、external-data 围栏及安全转义。模型可见 JSON 保留段落 ID、续读游标、转换诊断和核实标签。`ask_knowledge_retrieve` 支持可选 `match`（默认 `"any"` 并按命中专名数量优先排序，`"all"` 要求同段命中全部专名且不静默降级），并在零命中时返回有界 `navigation` 目录大纲同时保持 `wiki/INDEX.md` 不进入检索 `items`。知识库原文操作要求同一会话、同一知识库、同一轮中已有成功落盘的 Wiki 工具结果；Wiki 不可用也必须先记录，再另行读取原文。凭据校验支持标准 external-data 安全围栏内的权威 JSON，同时保留会话、轮次、知识库和来源工具调用的校验。读取 Wiki 仍标为未核实摘要。原文结果包含索引源文版本和本次返回的段落偏移。查阅词条先分页再返回，不会再次裁掉已交付的范围，关联词条附带 `neighbors`，并支持 `term="INDEX"` 查看知识库目录与文档大纲。实验工具不进官方工具目录；`terms[]` 和 `term` 接受专名，不接受整句。
+存在 `ctx.tools` 时，overlay 注册 `ask_knowledge_retrieve`、`ask_knowledge_read`、`ask_knowledge_lookup`、`ask_knowledge_session_document` 及其别名 `ask_knowledge_attachment_read`。响应额度包含完整文本内容包装、external-data 围栏及安全转义。模型可见 JSON 保留 `libraryId` 归属标签、段落 ID、续读游标、转换诊断和核实标签。当会话有序绑定多个知识库时，省略 `libraryId` 按绑定顺序检索；传入未绑定的 `libraryId` 将直接拒绝。`ask_knowledge_retrieve` 支持可选 `match`（默认 `"any"` 并按命中专名数量优先排序，`"all"` 要求同段命中全部专名且不静默降级），在单库、显式 `libraryId` 与多库的 `wiki`、`source` 及回退 `retrieveBundle` 路径上统一执行序列化载荷上限裁剪（先移除可选 `navigation` 再裁剪片段正文并保留凭据），并在零命中时返回有界 `navigation` 目录大纲同时保持 `wiki/INDEX.md` 不进入检索 `items`。知识库原文操作要求同一会话、同一知识库、同一轮中已有成功落盘的 Wiki 工具结果（`wikiAttemptId` / `wikiAttempts` 按 `(libraryId, sessionId, turn)` 严格隔离）；Wiki 不可用也必须先记录，再另行读取原文。凭据校验支持标准 external-data 安全围栏内的权威 JSON，同时保留会话、轮次、知识库和来源工具调用的校验。读取 Wiki 仍标为未核实摘要。原文结果包含索引源文版本和本次返回的段落偏移。查阅词条先分页再返回，不会再次裁掉已交付的范围，关联词条附带 `neighbors`，并支持 `term="INDEX"` 查看知识库目录与文档大纲。实验工具不进官方工具目录；`terms[]` 和 `term` 接受专名，不接受整句。
 
 #### Token 影响
 

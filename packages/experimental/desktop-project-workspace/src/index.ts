@@ -1,0 +1,3243 @@
+/**
+ * Octopus local Project Workbench Provider (`ctx.projectWorkspaces`), RPC
+ * gateway (`ctx.desktopProjectWorkspace`), immutable session binding + exact
+ * mention replay prompt sections, and transactional Plan tools.
+ * Works completely offline with zero cloud services required.
+ * @module @deepseek-ai/dsh-experimental-desktop-project-workspace
+ */
+
+import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import { z as zod } from 'zod'
+import { FiberState, Service, type Context, type Fiber } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-experimental-assistant-registry'
+import type { AskKnowledgeBinding, AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
+import type { GrantScopedPermissionRequest } from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import { SessionId, type DurableSessionEventInput, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { ProjectionDefinition, ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import type {} from '@deepseek-ai/dsh-skill'
+import type { DomainChanged } from '@deepseek-ai/dsh-storage-domain'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-tools'
+import { WorkspaceId, type Workspace } from '@deepseek-ai/dsh-workspace'
+import {
+  KNOWLEDGE_LIBRARY_ASSET_PREFIX,
+  ProjectPlanCardId,
+  ProjectWorkspaceError,
+  ProjectWorkspaceService,
+  canonicalizeMentionToken,
+  formatProjectMentionsContext,
+  formatProjectSessionPrompt,
+  parseProjectMentions,
+  projectMentionsProjectionDefinition,
+  projectSessionBindingProjectionDefinition,
+  type CreateProjectPlanCardRequest,
+  type DeleteProjectPlanCardRequest,
+  type MoveProjectPlanCardRequest,
+  type ParsedProjectMention,
+  type ProjectActivityEntry,
+  type ProjectBundle,
+  type ProjectCredentialBinding,
+  type ProjectKnowledgeLibraryRef,
+  type ProjectMentionKind,
+  type ProjectPlanBoard,
+  type ProjectPlanCard,
+  type ProjectPlanExportResult,
+  type ProjectPlanPriority,
+  type ProjectPlanStatus,
+  type ProjectProjectionAudience,
+  type ProjectResolvedSkill,
+  type ProjectSessionBinding,
+  type ProjectSessionSummary,
+  type ProjectSnapshot,
+  type ResolvedProjectMention,
+  type SubmitProjectComposerRequest,
+  type SubmitProjectComposerResult,
+  type UpdateProjectBundleRequest,
+  type UpdateProjectPlanCardRequest,
+} from '@deepseek-ai/dsh-experimental-project-workspace'
+import { runProjectPlanExport } from './plan-export.ts'
+import type {
+  ProjectAssetFileItem,
+  ProjectLibraryOption,
+  ProjectScopedGrantItem,
+  ProjectSkillOption,
+  ProjectTeamOption,
+  ProjectWorkspaceOverview,
+} from './remote-types.ts'
+import {
+  ProjectWorkspaceSqliteStore,
+  type CommittedProjectSessionRecord,
+  type ResolvedWorkspaceMeta,
+  type StagedProjectSessionRecord,
+} from './sqlite-store.ts'
+import { registerProjectPlanTools } from './tools.ts'
+
+export {
+  PROJECT_WORKSPACE_SCHEMA_VERSION,
+  ProjectWorkspaceSqliteStore,
+  type CommittedProjectSessionRecord,
+  type ExportedCardBaseline,
+  type ReconciledCardEdit,
+  type RecordedProjectSessionReceipt,
+  type ResolvedWorkspaceMeta,
+  type StagedProjectSessionRecord,
+} from './sqlite-store.ts'
+export {
+  PROJECT_PLAN_FILENAME,
+  assertSafeExportPath,
+  atomicWritePlanMarkdown,
+  digestPlanMarkdown,
+  filterSharedPlanCards,
+  parseProjectPlanMarkdown,
+  renderProjectPlanMarkdown,
+  runProjectPlanExport,
+} from './plan-export.ts'
+export { registerProjectPlanTools } from './tools.ts'
+export type * from './remote-types.ts'
+
+/** Default built-in standing institution squads available offline in P0. */
+const BUILTIN_STANDING_TEAMS: readonly ProjectTeamOption[] = [
+  { id: 'document', name: '公文与材料班子', description: 'Standing documentation and drafting squad (document).' },
+  { id: 'case', name: '项目与案例班子', description: 'Standing case research and analysis squad (case).' },
+  { id: 'comms', name: '传播与对外班子', description: 'Standing communications and outreach squad (comms).' },
+]
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    /** Domain failure surfaced from the Desktop Project Workspace RPC gateway. */
+    'desktopProjectWorkspace/failed': {
+      readonly code: string
+      readonly expectedRevision?: number
+      readonly actualRevision?: number
+      readonly expectedDigest?: string | null
+      readonly externalDigest?: string
+    }
+  }
+}
+
+declare module '@deepseek-ai/dsh-session-projection/types' {
+  interface SessionProjectionStateMap {
+    /** Host-only display title state folded for adopted workspace sessions. */
+    projectAdoptedTitle: AdoptedSessionTitleState
+  }
+}
+
+interface AdoptedSessionTitleState {
+  readonly explicit: string | null
+  readonly firstPrompt: string | null
+  readonly boundSeen: boolean
+  readonly preBindExplicit: string | null
+  readonly preBindFirstPrompt: string | null
+  readonly postBindUserTitle: string | null
+}
+
+const INITIAL_ADOPTED_TITLE_STATE: AdoptedSessionTitleState = {
+  explicit: null,
+  firstPrompt: null,
+  boundSeen: false,
+  preBindExplicit: null,
+  preBindFirstPrompt: null,
+  postBindUserTitle: null,
+}
+
+const adoptedSessionTitleStateSchema: zod.ZodType<AdoptedSessionTitleState> = zod.object({
+  explicit: zod.string().nullable(),
+  firstPrompt: zod.string().nullable(),
+  boundSeen: zod.boolean(),
+  preBindExplicit: zod.string().nullable(),
+  preBindFirstPrompt: zod.string().nullable(),
+  postBindUserTitle: zod.string().nullable(),
+})
+
+const sessionTitlePayloadSchema = zod.object({
+  title: zod.string().trim().min(1),
+  source: zod.object({
+    kind: zod.string(),
+  }).optional(),
+})
+
+const coldSessionBindingHeaderSchema = zod.object({
+  workspaceId: zod.string().min(1),
+  projectTitle: zod.string(),
+  isPrivate: zod.boolean(),
+  bundleRevision: zod.number().int().nonnegative(),
+  boundAt: zod.number(),
+})
+
+const workspaceDomainPutSchema = zod.object({
+  path: zod.string().min(1),
+  title: zod.string(),
+  sessionIds: zod.array(zod.string()),
+})
+
+interface StagedKnowledgeLibraries {
+  readonly validated: readonly ProjectKnowledgeLibraryRef[]
+  readonly finalize: () => Promise<void>
+}
+
+interface PendingPostAttachFork {
+  readonly session: Session
+  readonly workspaceId: WorkspaceId
+  readonly title: string
+  readonly isPrivate: boolean
+  readonly bundleRevision: number
+  readonly createdAt: number
+}
+
+interface PendingIndexPromotion {
+  readonly workspaceId: WorkspaceId
+  readonly record: CommittedProjectSessionRecord
+}
+
+type ColdSessionReadResult =
+  | {
+    readonly status: 'ok'
+    readonly header: {
+      readonly id: SessionId
+      readonly cwd?: string
+      readonly origin?: string
+      readonly delegationDepth?: number
+      readonly isSeeded?: boolean
+      readonly parentSession?: SessionId
+      readonly createdAt: number
+    }
+    readonly events: readonly SessionEvent[]
+  }
+  | { readonly status: 'not-found' }
+  | { readonly status: 'unreadable'; readonly error: unknown }
+
+type AdoptedSessionInspection =
+  | { readonly status: 'ok'; readonly summary: ProjectSessionSummary }
+  | { readonly status: 'unreadable'; readonly error: unknown }
+  | { readonly status: 'ineligible' }
+
+function resolveBoundSessionCreatedAt(
+  header: { readonly isSeeded?: boolean; readonly parentSession?: SessionId; readonly createdAt: number },
+  boundAt: number,
+): number {
+  return header.isSeeded === true && header.parentSession !== undefined ? header.createdAt : boundAt
+}
+
+type StagedCommitStatus =
+  | { readonly kind: 'committed'; readonly titleState: AdoptedSessionTitleState }
+  | { readonly kind: 'uncommitted'; readonly hasConversationHistory: boolean }
+  | { readonly kind: 'unreadable'; readonly error: unknown }
+
+function isConfirmedSessionNotFoundError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (error.name === 'SessionPersistenceNotFoundError') return true
+  if (error.constructor.name === 'ApiSessionNotFound') return true
+  if (error instanceof RemoteError && error.code === 'session/not-found') return true
+  return 'code' in error && (error as { readonly code?: unknown }).code === 'SESSION_QUERY_SESSION_NOT_FOUND'
+}
+
+function isSchemaIncompatibleError(error: unknown): boolean {
+  return error instanceof ProjectWorkspaceError && error.code === 'SCHEMA_INCOMPATIBLE'
+}
+
+function firstUserTextSnippet(
+  content: Extract<SessionEvent, { type: 'user/message' }>['data']['content'],
+): string | null {
+  for (const part of content) {
+    if (part.type !== 'text') continue
+    const trimmed = part.text.trim()
+    if (trimmed.length === 0) continue
+    return trimmed.length > 60 ? `${trimmed.slice(0, 57)}...` : trimmed
+  }
+  return null
+}
+
+function foldAdoptedSessionTitle(
+  state: AdoptedSessionTitleState,
+  event: SessionEvent,
+): AdoptedSessionTitleState {
+  const raw: { readonly type: string; readonly data?: unknown } = event
+  if (raw.type === 'project/session-bound') {
+    return coldSessionBindingHeaderSchema.safeParse(raw.data).success
+      ? { ...state, boundSeen: true }
+      : state
+  }
+  if (raw.type === 'session/title') {
+    const parsed = sessionTitlePayloadSchema.safeParse(raw.data)
+    if (!parsed.success) return state
+    const title = parsed.data.title
+    if (!state.boundSeen) {
+      return { ...state, explicit: title, preBindExplicit: title }
+    }
+    return parsed.data.source?.kind === 'user'
+      ? { ...state, explicit: title, postBindUserTitle: title }
+      : { ...state, explicit: title }
+  }
+  if (state.firstPrompt === null && event.type === 'user/message' && event.data.source.kind === 'user') {
+    const snippet = firstUserTextSnippet(event.data.content)
+    if (snippet !== null) {
+      return state.boundSeen
+        ? { ...state, firstPrompt: snippet }
+        : { ...state, firstPrompt: snippet, preBindFirstPrompt: snippet }
+    }
+  }
+  return state
+}
+
+function resolveAdoptedTitle(state: AdoptedSessionTitleState, fallback: string): string {
+  return state.explicit ?? state.firstPrompt ?? fallback
+}
+
+function resolveCommittedStagedTitle(
+  state: AdoptedSessionTitleState,
+  staged: StagedProjectSessionRecord,
+): string {
+  if (staged.hasExplicitTitle) return staged.title
+  return state.postBindUserTitle ?? state.preBindExplicit ?? state.preBindFirstPrompt ?? staged.title
+}
+
+function toPromotedStagedRecord(
+  staged: StagedProjectSessionRecord,
+  titleState: AdoptedSessionTitleState,
+): CommittedProjectSessionRecord {
+  return {
+    sessionId: staged.sessionId,
+    workspaceId: staged.workspaceId,
+    title: resolveCommittedStagedTitle(titleState, staged),
+    isPrivate: staged.isPrivate,
+    bundleRevision: staged.bundleRevision,
+    createdAt: staged.createdAt,
+  }
+}
+
+const projectAdoptedTitleProjectionDefinition = {
+  key: 'projectAdoptedTitle',
+  stateSchema: adoptedSessionTitleStateSchema,
+  init: (): AdoptedSessionTitleState => INITIAL_ADOPTED_TITLE_STATE,
+  apply: (state: AdoptedSessionTitleState, event: SessionEvent): AdoptedSessionTitleState =>
+    foldAdoptedSessionTitle(state, event),
+  stateVersion: 2,
+} satisfies ProjectionDefinition<'projectAdoptedTitle', AdoptedSessionTitleState>
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    desktopProjectWorkspace: DesktopProjectWorkspaceRemote
+  }
+}
+
+/** Validated configuration for {@link DesktopProjectWorkspaceProvider}. */
+export interface Config {
+  /** Absolute directory under `$DSH_HOME` storing per-workspace `.sqlite` files; empty selects `<dshHome>/project-workspaces`. */
+  readonly projectsRoot?: string
+  /** Maximum UTF-8 bytes read when resolving one `@asset` workspace file mention into model-visible context. */
+  readonly maxMentionAssetBytes?: number
+}
+
+/** Whether a Session header identifies a provider-owned delegated subagent rather than an ordinary user fork. */
+function isDelegatedSubagentHeader(header: {
+  readonly origin?: string
+  readonly delegationDepth?: number
+}): boolean {
+  return header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0
+}
+
+/** Whether an error from optional `ctx.askKnowledge` signals a deleted or absent library. */
+function isMissingLibraryError(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && (error as { readonly code?: unknown }).code === 'library-missing'
+}
+
+function mapProjectError(error: unknown): never {
+  if (error instanceof ProjectWorkspaceError) {
+    throw new RemoteError('desktopProjectWorkspace/failed', error.message, {
+      code: error.code,
+      ...error.details.expectedRevision === undefined ? {} : { expectedRevision: error.details.expectedRevision },
+      ...error.details.actualRevision === undefined ? {} : { actualRevision: error.details.actualRevision },
+      ...error.details.expectedDigest === undefined ? {} : { expectedDigest: error.details.expectedDigest },
+      ...error.details.externalDigest === undefined ? {} : { externalDigest: error.details.externalDigest },
+    })
+  }
+  throw new RemoteError(
+    'desktopProjectWorkspace/failed',
+    error instanceof Error ? error.message : String(error),
+    { code: 'INTERNAL' },
+  )
+}
+
+function resolveProjectsRoot(configured: string): string {
+  const trimmed = configured.trim()
+  return trimmed.length > 0 ? trimmed : dshHomePath('project-workspaces')
+}
+
+function splitRelativeAssetSegments(rawPath: string): readonly string[] | null {
+  if (rawPath.length === 0 || rawPath.trim().length === 0 || rawPath.includes('\0') || isAbsolute(rawPath)) {
+    return null
+  }
+  // On POSIX only `/` separates path components so literal `\` remains an exact
+  // filename character; on Windows both `/` and `\` act as path separators.
+  let parts: readonly string[]
+  /* v8 ignore if -- Windows path separator; POSIX preserves literal backslashes in filenames. */
+  if (sep === '\\') {
+    parts = rawPath.split(/[\\/]/)
+  } else {
+    parts = rawPath.split('/')
+  }
+  const segments: string[] = []
+  for (const part of parts) {
+    if (part === '..' || part.length === 0) return null
+    if (part === '.') continue
+    segments.push(part)
+  }
+  return segments.length > 0 ? segments : null
+}
+
+async function readSafeWorkspaceFile(
+  workspacePath: string,
+  relPath: string,
+  maxBytes: number,
+): Promise<{ readonly relativePath: string; readonly content: string }> {
+  const segments = splitRelativeAssetSegments(relPath)
+  if (segments === null) {
+    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" must be workspace-relative`)
+  }
+  const canonicalRoot = await realpath(workspacePath)
+  // Walk each exact component from canonicalRoot to reject symlinks inside the workspace.
+  let current = canonicalRoot
+  let finalIsFile = false
+  for (const segment of segments) {
+    current = join(current, segment)
+    const info = await lstat(current)
+    if (info.isSymbolicLink()) {
+      throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `refusing to read symlinked asset "${relPath}"`)
+    }
+    finalIsFile = info.isFile()
+  }
+  const rel = relative(canonicalRoot, current)
+  /* v8 ignore next 3 -- splitRelativeAssetSegments rejects empty, `..`, and absolute components. */
+  if (rel.length === 0 || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new ProjectWorkspaceError('UNSAFE_EXPORT_PATH', `asset path "${relPath}" escapes workspace root`)
+  }
+  if (!finalIsFile) {
+    throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `workspace asset "${relPath}" is not a regular file`)
+  }
+  const handle = await open(current, 'r')
+  const buf = Buffer.allocUnsafe(maxBytes + 1)
+  let totalRead = 0
+  try {
+    while (totalRead < buf.length) {
+      const { bytesRead } = await handle.read(buf, totalRead, buf.length - totalRead, totalRead)
+      if (bytesRead === 0) break
+      totalRead += bytesRead
+    }
+  } finally {
+    await handle.close()
+  }
+  const truncated = totalRead > maxBytes
+  const text = truncated
+    ? new StringDecoder('utf8').write(buf.subarray(0, maxBytes))
+    : buf.subarray(0, totalRead).toString('utf8')
+  return {
+    relativePath: segments.join('/'),
+    content: truncated ? `${text}\n[... truncated at ${maxBytes} bytes]` : text,
+  }
+}
+
+async function listWorkspaceFiles(workspacePath: string, limit = 80): Promise<readonly ProjectAssetFileItem[]> {
+  try {
+    const canonicalRoot = await realpath(workspacePath)
+    const entries = await readdir(canonicalRoot, { withFileTypes: true })
+    const items: ProjectAssetFileItem[] = []
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name.startsWith('.PROJECT_PLAN.')) continue
+      if (entry.isSymbolicLink()) continue
+      if (entry.isFile() || entry.isDirectory()) {
+        items.push({
+          relativePath: entry.name,
+          name: entry.name,
+          kind: entry.isDirectory() ? 'directory' : 'file',
+        })
+      }
+      if (items.length >= limit) break
+    }
+    return items.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'directory' ? -1 : 1))
+  } catch (error: unknown) {
+    // Missing or unreadable directory returns empty asset list cleanly.
+    void error
+    return []
+  }
+}
+
+/**
+ * Local offline implementation of `ctx.projectWorkspaces`.
+ * Owns SQLite persistence under `$DSH_HOME`, immutable session inheritance,
+ * canonical `@` mention resolution, opt-in `PROJECT_PLAN.md` export, Plan
+ * tools, and the Desktop RPC gateway.
+ */
+export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceService {
+  static inject = ['workspaceRegistry', 'sessions', 'sessionProjections', 'systemPrompt']
+
+  static Config: z<Config> = z.object({
+    projectsRoot: z.string().default(''),
+    maxMentionAssetBytes: z.natural().min(256).max(262_144).default(16_384),
+  })
+
+  private readonly store: ProjectWorkspaceSqliteStore
+  private readonly maxMentionAssetBytes: number
+  private clock: () => number = Date.now
+  private disposed = false
+  private bindingProjection: ProjectionHandle<ProjectSessionBinding | null> | undefined
+  private adoptedTitleProjection: ProjectionHandle<AdoptedSessionTitleState> | undefined
+  private readonly liveConversationSessions = new WeakSet<Session>()
+  private readonly composerOwnedSessions = new Set<SessionId>()
+  private readonly failedComposerSessions = new Set<SessionId>()
+  private readonly composerSessionLocks = new Map<SessionId, Promise<void>>()
+  private readonly pendingAutoBinds = new Map<SessionId, { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }>()
+  private readonly pendingPostAttachForks = new Map<SessionId, PendingPostAttachFork>()
+  private readonly pendingPostAttachRegistrations = new Map<
+    SessionId,
+    { readonly workspaceId: WorkspaceId; readonly task: Promise<void> }
+  >()
+  private readonly knownWorkspaceSessions = new Map<WorkspaceId, Set<SessionId>>()
+  private readonly activeStagedCommits = new Set<SessionId>()
+  private readonly activeStagedRecoveries = new Map<WorkspaceId, Promise<void>>()
+  private readonly pendingIndexPromotions = new Map<SessionId, PendingIndexPromotion>()
+  private readonly activeComposerSubmits = new Set<Promise<unknown>>()
+
+  /**
+   * @param ctx - Host Cordis context.
+   * @param config - Validated plugin configuration.
+   */
+  constructor(ctx: Context, config: Config = {}) {
+    super(ctx)
+    const resolved = DesktopProjectWorkspaceProvider.Config(config)
+    this.store = new ProjectWorkspaceSqliteStore(resolveProjectsRoot(resolved.projectsRoot as string), () => this.clock())
+    this.maxMentionAssetBytes = resolved.maxMentionAssetBytes as number
+
+    ctx.effect(() => async () => {
+      this.disposed = true
+      await this.awaitQuiescence()
+      this.pendingPostAttachForks.clear()
+      this.pendingIndexPromotions.clear()
+      this.knownWorkspaceSessions.clear()
+      this.activeStagedCommits.clear()
+      this.composerOwnedSessions.clear()
+      this.failedComposerSessions.clear()
+      this.store.close()
+    }, 'desktop-project-workspace.sqlite-close')
+
+    ctx.inject(['tools'], (toolsCtx) => {
+      toolsCtx.effect(
+        () => registerProjectPlanTools(toolsCtx, this, {
+          awaitSessionBind: sessionId => this.awaitPendingAutoBind(sessionId),
+        }),
+        'desktop-project-workspace.plan-tools',
+      )
+    })
+
+    ctx.plugin(DesktopProjectWorkspaceRemote, { provider: this })
+  }
+
+  /**
+   * Override the wall clock used for deterministic snapshot and unit tests.
+   * @param clock - Millisecond timestamp supplier.
+   */
+  setClock(clock: () => number): void {
+    this.clock = clock
+  }
+
+  /** Register durable Session projections, hooks, and prompt sections with automatic disposal on unload. */
+  protected async [Service.init](): Promise<void> {
+    const [bindingHandle, mentionsHandle, adoptedTitleHandle] = await Promise.all([
+      this.ctx.sessionProjections.register(projectSessionBindingProjectionDefinition),
+      this.ctx.sessionProjections.register(projectMentionsProjectionDefinition),
+      this.ctx.sessionProjections.register(projectAdoptedTitleProjectionDefinition),
+    ])
+    this.bindingProjection = bindingHandle
+    this.adoptedTitleProjection = adoptedTitleHandle
+
+    this.ctx.effect(() => async () => {
+      this.disposed = true
+      await this.awaitQuiescence()
+      this.bindingProjection = undefined
+      this.adoptedTitleProjection = undefined
+      await adoptedTitleHandle.dispose()
+      await mentionsHandle.dispose()
+      await bindingHandle.dispose()
+    }, 'desktop-project-workspace.projections')
+
+    this.ctx.on('session/event', (session, event) => {
+      if (event.type === 'user/message' || event.type === 'assistant/message' || event.type === 'turn/start') {
+        this.liveConversationSessions.add(session)
+      }
+    })
+
+    for (const workspace of this.ctx.workspaceRegistry.list()) {
+      this.knownWorkspaceSessions.set(workspace.id, new Set(workspace.sessionIds))
+    }
+
+    this.ctx.on('session/disposed', (session) => {
+      this.pendingPostAttachForks.delete(session.id)
+    })
+
+    this.ctx.on('domain/changed', (change) => {
+      this.handleWorkspaceDomainChanged(change)
+    })
+
+    // Standalone Sessions (without a lifecycle-owning Agent) inherit the
+    // workspace bundle automatically without mutating workspace membership.
+    // Agent-backed Sessions defer to `agent/created`, which carries the
+    // authoritative startup vs resume source so resumed, detached, or
+    // removed-workspace Sessions are never rebound or reattached.
+    this.ctx.on('session/created', (session) => {
+      if (this.ctx.get('agents')?.get(session.id) !== undefined) return
+      this.scheduleOrdinarySessionBind(session, bindingHandle, { attachWorkspace: false, propagateError: false })
+    })
+
+    // Serial agent/created hook runs verified project binding and workspace
+    // membership registration ONLY for brand-new startup Agents before
+    // `agents.create()` / `sessionController.create()` resolves.
+    this.ctx.on('agent/created', async ({ agent, source }) => {
+      if (source === 'resume' || source === 'compact') return undefined
+      this.scheduleOrdinarySessionBind(agent.session, bindingHandle, { attachWorkspace: true, propagateError: true })
+      await this.awaitPendingAutoBind(agent.session.id)
+      return undefined
+    })
+
+    this.ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const session = context.agent?.session
+      if (session !== undefined) {
+        await this.awaitPendingAutoBind(session.id)
+        const binding = bindingHandle.stateOf(session)
+        if (binding !== null) {
+          const rendered = formatProjectSessionPrompt(binding)
+          if (rendered.length > 0) {
+            for (const section of assembly.sections) {
+              if (section.name === 'project-workspace:bundle') section.text = rendered
+            }
+          }
+        }
+      }
+      return next()
+    })
+
+    this.ctx.effect(() => this.ctx.systemPrompt.section({
+      name: 'project-workspace:bundle',
+      order: 88,
+      interpolate: false,
+      text: (context) => {
+        const session = context.agent?.session
+        if (session === undefined) return ''
+        const binding = bindingHandle.stateOf(session)
+        return binding === null ? '' : formatProjectSessionPrompt(binding)
+      },
+    }), 'desktop-project-workspace.bundle-prompt')
+
+    this.ctx.effect(() => this.ctx.systemPrompt.context({
+      name: 'project-workspace:mentions',
+      order: 92,
+      interpolate: false,
+      required: true,
+      text: (context) => {
+        const session = context.agent?.session
+        if (session === undefined) return ''
+        return formatProjectMentionsContext(mentionsHandle.stateOf(session))
+      },
+    }), 'desktop-project-workspace.mentions-context')
+
+    this.ctx.inject(['sandboxPolicy'], (policyCtx) => {
+      policyCtx.effect(
+        () => policyCtx.sandboxPolicy.registerSessionWorkspaceResolver(
+          session => bindingHandle.stateOf(session)?.workspaceId ?? this.pendingAutoBinds.get(session.id)?.workspaceId,
+        ),
+        'desktop-project-workspace.sandbox-workspace-resolver',
+      )
+    })
+  }
+
+  private bindingOf(session: Session): ProjectSessionBinding | null {
+    return (this.bindingProjection as ProjectionHandle<ProjectSessionBinding | null>).stateOf(session)
+  }
+
+  private adoptedTitleOf(session: Session): AdoptedSessionTitleState {
+    return (this.adoptedTitleProjection as ProjectionHandle<AdoptedSessionTitleState>).stateOf(session)
+  }
+
+  private async withComposerSessionLock<T>(sessionId: SessionId, work: () => Promise<T>): Promise<T> {
+    const previous = this.composerSessionLocks.get(sessionId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = previous.then(() => gate)
+    this.composerSessionLocks.set(sessionId, tail)
+    await previous
+    try {
+      return await work()
+    } finally {
+      release()
+      if (this.composerSessionLocks.get(sessionId) === tail) {
+        this.composerSessionLocks.delete(sessionId)
+      }
+    }
+  }
+
+  private assertSessionWorkspaceOwnership(
+    workspaceId: WorkspaceId,
+    canonicalWorkspacePath: string | undefined,
+    sessionId: SessionId,
+    sessionCwd: string | undefined,
+    expectedLiveSession?: Session,
+  ): void {
+    const { workspace } = this.resolveWorkspace(workspaceId)
+    if (expectedLiveSession !== undefined && this.ctx.sessions.get(sessionId) !== expectedLiveSession) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', `session "${sessionId}" is no longer live`)
+    }
+    if (this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${sessionId}" is archived and cannot accept composer submissions`,
+      )
+    }
+    if (
+      !workspace.sessionIds.includes(sessionId)
+      || safeRealpathSyncLocal(workspace.path) !== canonicalWorkspacePath
+      || safeRealpathSyncLocal(sessionCwd) !== canonicalWorkspacePath
+    ) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${sessionId}" does not belong to workspace "${workspace.id}"`,
+      )
+    }
+  }
+
+  private resolveWorkspace(workspaceId: WorkspaceId): { workspace: Workspace; meta: ResolvedWorkspaceMeta } {
+    const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (workspace === undefined) {
+      throw new ProjectWorkspaceError(
+        'WORKSPACE_NOT_FOUND',
+        `workspace "${workspaceId}" is not registered`,
+      )
+    }
+    return {
+      workspace,
+      meta: {
+        workspaceId: workspace.id,
+        title: workspace.title,
+        workspacePath: workspace.path,
+      },
+    }
+  }
+
+  override getBundle(workspaceId: WorkspaceId): Promise<ProjectBundle> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(workspaceId)
+      return this.store.getBundle(meta)
+    })
+  }
+
+  override updateBundle(request: UpdateProjectBundleRequest): Promise<ProjectBundle> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.updateBundle(meta, request)
+    })
+  }
+
+  override confirmCredentialBinding(request: {
+    readonly workspaceId: WorkspaceId
+    readonly kind: 'ref' | 'key'
+    readonly identifier: string
+    readonly label?: string
+  }): Promise<ProjectCredentialBinding> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.confirmCredentialBinding(meta, request)
+    })
+  }
+
+  override async exportSnapshot(workspaceId: WorkspaceId): Promise<ProjectSnapshot> {
+    const { workspace, meta } = this.resolveWorkspace(workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    return this.store.exportSnapshot(meta)
+  }
+
+  override async queryPlan(request: {
+    readonly workspaceId: WorkspaceId
+    readonly audience?: ProjectProjectionAudience
+    readonly status?: ProjectPlanStatus
+  }): Promise<ProjectPlanBoard> {
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    return this.store.queryPlan(meta, request.audience ?? 'local-owner', request.status)
+  }
+
+  override createPlanCard(request: CreateProjectPlanCardRequest): Promise<{
+    readonly card: ProjectPlanCard
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.createPlanCard(meta, request)
+    })
+  }
+
+  override updatePlanCard(request: UpdateProjectPlanCardRequest): Promise<{
+    readonly card: ProjectPlanCard
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.updatePlanCard(meta, request)
+    })
+  }
+
+  override movePlanCard(request: MoveProjectPlanCardRequest): Promise<{
+    readonly card: ProjectPlanCard
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.movePlanCard(meta, request)
+    })
+  }
+
+  override deletePlanCard(request: DeleteProjectPlanCardRequest): Promise<{
+    readonly boardRevision: number
+  }> {
+    return resolveSync(() => {
+      const { meta } = this.resolveWorkspace(request.workspaceId)
+      return this.store.deletePlanCard(meta, request)
+    })
+  }
+
+  override async exportPlanMarkdown(request: {
+    readonly workspaceId: WorkspaceId
+    readonly mode?: 'safe' | 'reconcile' | 'overwrite'
+  }): Promise<ProjectPlanExportResult> {
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    return await runProjectPlanExport({
+      workspacePath: meta.workspacePath,
+      title: meta.title,
+      mode: request.mode ?? 'safe',
+      readSharedBoard: () => this.store.queryPlan(meta, 'shared'),
+      applyReconciledEdits: edits => this.store.reconcilePlanCardEdits(meta, edits),
+      recordExport: (digest, boardRevision, reconciled, exportedCards) => {
+        this.store.recordPlanExport(meta, digest, boardRevision, reconciled, exportedCards)
+      },
+    })
+  }
+
+  override async listActivity(request: {
+    readonly workspaceId: WorkspaceId
+    readonly audience?: ProjectProjectionAudience
+    readonly limit?: number
+  }): Promise<readonly ProjectActivityEntry[]> {
+    await this.awaitPendingAutoBindsForWorkspace(request.workspaceId)
+    await this.awaitPendingPostAttachRegistrations(request.workspaceId)
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    return this.store.listActivity(meta, request.audience ?? 'local-owner', request.limit)
+  }
+
+  override async listProjectSessions(request: {
+    readonly workspaceId: WorkspaceId
+    readonly audience?: ProjectProjectionAudience
+  }): Promise<readonly ProjectSessionSummary[]> {
+    await this.awaitPendingAutoBindsForWorkspace(request.workspaceId)
+    await this.awaitPendingPostAttachRegistrations(request.workspaceId)
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    return await this.listActiveProjectSessionsForAudience(workspace, meta, request.audience ?? 'local-owner')
+  }
+
+  override async resolveMentions(request: {
+    readonly workspaceId: WorkspaceId
+    readonly text: string
+    readonly explicitMentions?: readonly { readonly kind: ProjectMentionKind; readonly target: string }[]
+    readonly audience?: ProjectProjectionAudience
+  }): Promise<readonly ResolvedProjectMention[]> {
+    const { meta } = this.resolveWorkspace(request.workspaceId)
+    const parsedFromText = parseProjectMentions(request.text)
+    const merged: ParsedProjectMention[] = [...parsedFromText]
+    const seen = new Set(parsedFromText.map(item => item.canonicalToken))
+    for (const explicit of request.explicitMentions ?? []) {
+      if (explicit.target.trim().length === 0) continue
+      const target = explicit.kind === 'asset' ? explicit.target : explicit.target.trim()
+      const canonicalToken = canonicalizeMentionToken(explicit.kind, target)
+      if (seen.has(canonicalToken)) continue
+      seen.add(canonicalToken)
+      merged.push({
+        kind: explicit.kind,
+        canonicalToken,
+        inputToken: canonicalToken,
+        alias: explicit.kind,
+        target,
+      })
+    }
+
+    const audience = request.audience ?? 'local-owner'
+    const resolved: ResolvedProjectMention[] = []
+    for (const item of merged) {
+      resolved.push(await this.resolveSingleMention(meta, item, audience))
+    }
+    return resolved
+  }
+
+  private async awaitQuiescence(): Promise<void> {
+    const pending: Promise<unknown>[] = [
+      ...this.activeStagedRecoveries.values(),
+      ...this.activeComposerSubmits,
+    ]
+    for (const item of [...this.pendingAutoBinds.values(), ...this.pendingPostAttachRegistrations.values()]) {
+      pending.push(item.task)
+    }
+    await Promise.allSettled(pending)
+  }
+
+  private assertNotDisposed(): void {
+    if (this.isDisposed()) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'project workspace provider is disposed')
+    }
+  }
+
+  private assertLiveAgentActive(sessionId: SessionId, agent: Agent): Agent {
+    const liveAgents = this.ctx.get('agents')
+    if (liveAgents !== undefined && liveAgents.get(sessionId) !== agent) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', `session "${sessionId}" agent is no longer active`)
+    }
+    return agent
+  }
+
+  private trackComposerSubmit<T>(work: () => Promise<T>): Promise<T> {
+    const task = work()
+    this.activeComposerSubmits.add(task)
+    const cleanup = (): void => {
+      this.activeComposerSubmits.delete(task)
+    }
+    task.then(cleanup, cleanup)
+    return task
+  }
+
+  override async submitComposer(request: SubmitProjectComposerRequest): Promise<SubmitProjectComposerResult> {
+    this.assertNotDisposed()
+    const prompt = request.prompt.trim()
+    if (prompt.length === 0 && (request.explicitMentions === undefined || request.explicitMentions.length === 0)) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'composer prompt must not be empty')
+    }
+    if (request.sessionId !== undefined) {
+      const targetSessionId = request.sessionId
+      return await this.trackComposerSubmit(() =>
+        this.withComposerSessionLock(targetSessionId, () =>
+          this.submitExistingComposerSession(request, targetSessionId, prompt),
+        ),
+      )
+    }
+    return await this.trackComposerSubmit(() => this.submitNewComposerSession(request, prompt))
+  }
+
+  private async submitExistingComposerSession(
+    request: SubmitProjectComposerRequest,
+    targetSessionId: SessionId,
+    prompt: string,
+  ): Promise<SubmitProjectComposerResult> {
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
+    const bundle = this.store.getBundle(meta)
+
+    // Validate existing target session membership, identity, archive state,
+    // visibility, and immutable binding BEFORE mention resolution, cold resume,
+    // or dispatch.
+    const recordedSession = this.store.listProjectSessions(meta, 'local-owner')
+      .find(item => item.sessionId === targetSessionId)
+    const controller = this.ctx.get('sessionController')
+    await this.awaitPendingAutoBind(targetSessionId)
+    await this.awaitPendingPostAttachRegistrations(workspace.id)
+    let existing = this.ctx.sessions.get(targetSessionId)
+    if (existing === undefined) {
+      if (controller === undefined) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `session "${targetSessionId}" is not live`)
+      }
+      await this.ctx.get('permissionPresets')?.whenTaskIdle(targetSessionId)
+      existing = this.ctx.sessions.get(targetSessionId)
+    }
+    let existingAgent = this.ctx.get('agents')?.get(targetSessionId)
+    let existingBinding: ProjectSessionBinding | null = null
+    let inspectedCwd: string | undefined
+    let isSubagentOwned = false
+
+    if (existing !== undefined) {
+      await this.awaitPendingAutoBind(existing.id)
+      existingBinding = this.bindingOf(existing)
+      inspectedCwd = existing.header.cwd
+      isSubagentOwned = isDelegatedSubagentHeader(existing.header)
+    } else {
+      // Guaranteed defined by the pre-validation check above when `existing` is absent.
+      const coldController = controller as NonNullable<typeof controller>
+      let inspected: Awaited<ReturnType<typeof coldController.inspect>>
+      try {
+        inspected = await coldController.inspect(targetSessionId)
+      } catch (error: unknown) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          error instanceof Error ? error.message : `session "${targetSessionId}" not found`,
+        )
+      }
+      if (inspected.meta.id !== targetSessionId) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', `session "${targetSessionId}" identity mismatch`)
+      }
+      inspectedCwd = inspected.meta.cwd
+      isSubagentOwned = isDelegatedSubagentHeader(inspected.meta)
+      const boundEvent = inspected.events.find(
+        (event): event is Extract<typeof inspected.events[number], { type: 'project/session-bound' }> =>
+          event.type === 'project/session-bound',
+      )
+      existingBinding = boundEvent?.data ?? null
+    }
+
+    if (isSubagentOwned) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" is owned by subagent routing`,
+      )
+    }
+    if (existingBinding !== null && existingBinding.workspaceId !== workspace.id) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" is immutably bound to workspace "${existingBinding.workspaceId}", not "${workspace.id}"`,
+      )
+    }
+    this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, targetSessionId, inspectedCwd, existing)
+    // Adopted unbound ordinary conversations (bundleRevision: null) are
+    // immutably private and can never be reclassified to shared on first use.
+    const persistedPrivate = existingBinding !== null
+      ? existingBinding.isPrivate
+      : (recordedSession?.isPrivate ?? true)
+    if (request.isPrivate !== undefined && request.isPrivate !== persistedPrivate) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" visibility is immutable and cannot be changed`,
+      )
+    }
+    const effectivePrivate = persistedPrivate
+
+    if (prompt.length > 0 && existingAgent === undefined && controller === undefined) {
+      throw new ProjectWorkspaceError(
+        'INVALID_INPUT',
+        `session "${targetSessionId}" has no live agent available to dispatch the prompt`,
+      )
+    }
+
+    const resolvedMentions = await this.resolveMentions({
+      workspaceId: workspace.id,
+      text: prompt,
+      ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
+      audience: effectivePrivate ? 'local-owner' : 'shared',
+    })
+
+    // Re-verify ownership, archive state, and SQLite writability before
+    // activating a cold agent or staging first-use bindings.
+    this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, targetSessionId, inspectedCwd, existing)
+    if (existingBinding === null) {
+      this.store.assertWritable(meta)
+    }
+
+    if (existing === undefined || (prompt.length > 0 && existingAgent === undefined)) {
+      // Guaranteed defined by the pre-validation guards above.
+      const resolved = await (controller as NonNullable<typeof controller>).resolveAgent(targetSessionId)
+      if ('error' in resolved) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', resolved.error.message)
+      }
+      existingAgent = resolved.agent
+      existing = resolved.agent.session
+      await this.awaitPendingAutoBind(existing.id)
+      existingBinding = this.bindingOf(existing) ?? existingBinding
+    }
+
+    // Verify persistence health and drain any prior buffered events BEFORE
+    // staging durable events for this submission.
+    await this.ctx.sessions.flush(existing)
+    this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+
+    let binding: ProjectSessionBinding
+    let newlyBound = false
+    let stagedLibraries: StagedKnowledgeLibraries | undefined
+    if (existingBinding !== null) {
+      binding = existingBinding
+    } else {
+      const candidateBinding = await this.buildImmutableSessionBinding(meta, bundle, effectivePrivate)
+      this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+      stagedLibraries = await this.stageOrderedLibraries(existing.id, candidateBinding.knowledgeLibraries)
+      binding = this.ctx.get('askKnowledge') === undefined
+        ? candidateBinding
+        : { ...candidateBinding, knowledgeLibraries: stagedLibraries.validated }
+      newlyBound = true
+    }
+
+    if (newlyBound || resolvedMentions.length > 0) {
+      let stagedSession = false
+      let activeStagedTracked = false
+      let appendCommitted = false
+      let stagedRow: StagedProjectSessionRecord | undefined
+      try {
+        // Run the session/flush durability barrier BEFORE staging SQLite or
+        // mutating the live log, write a hidden staged intent before
+        // appendDurable (never holding a SQLite lock across an await), stage
+        // any changed Ask Knowledge bindings into the same atomic batch, and
+        // promote the staged row into `project_sessions` + `project_activity`
+        // only after durable session commit succeeds.
+        await this.ctx.sessions.flush(existing)
+        const explicitRequestTitle = request.title?.trim() ?? ''
+        const existingAdoptedTitle = newlyBound && explicitRequestTitle.length === 0
+          ? resolveAdoptedTitle(this.adoptedTitleOf(existing), '')
+          : ''
+        this.assertNotDisposed()
+        this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+        if (prompt.length > 0) {
+          this.assertLiveAgentActive(existing.id, existingAgent as Agent)
+        }
+        if (newlyBound) {
+          const promptSnippet = prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt
+          const sessionTitle = explicitRequestTitle || existingAdoptedTitle || promptSnippet || meta.title
+          stagedRow = {
+            sessionId: existing.id,
+            workspaceId: meta.workspaceId,
+            title: sessionTitle,
+            isPrivate: effectivePrivate,
+            bundleRevision: bundle.revision,
+            createdAt: binding.boundAt,
+            detachOnAbort: false,
+            hasExplicitTitle: explicitRequestTitle.length > 0,
+          }
+          this.activeStagedCommits.add(existing.id)
+          activeStagedTracked = true
+          this.store.stageProjectSession(meta, stagedRow)
+          stagedSession = true
+        }
+        await this.withAskKnowledgeSessionLock(existing.id, async () => {
+          const entries: DurableSessionEventInput[] = []
+          if (newlyBound && stagedLibraries !== undefined) {
+            entries.push(...this.buildStagedKnowledgeAppendEntries(existing, stagedLibraries.validated))
+            entries.push({ type: 'project/session-bound', data: binding })
+          }
+          if (resolvedMentions.length > 0) {
+            entries.push({
+              type: 'project/mentions',
+              data: {
+                workspaceId: meta.workspaceId,
+                mentions: resolvedMentions,
+              },
+            })
+          }
+          await this.ctx.sessions.appendDurable(existing, entries)
+        })
+        appendCommitted = true
+
+        try {
+          this.assertNotDisposed()
+          this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+          if (prompt.length > 0) {
+            this.assertLiveAgentActive(existing.id, existingAgent as Agent)
+          }
+        } catch (reauthError: unknown) {
+          if (stagedSession) {
+            this.tryDeleteStagedProjectSession(meta, existing.id)
+          }
+          throw reauthError
+        }
+
+        if (stagedSession && stagedRow !== undefined) {
+          this.tryPromoteStagedProjectSession(
+            meta,
+            toPromotedStagedRecord(stagedRow, this.adoptedTitleOf(existing)),
+          )
+        }
+      } catch (commitError: unknown) {
+        if (stagedSession && !appendCommitted) {
+          this.tryDeleteStagedProjectSession(meta, existing.id)
+        }
+        throw commitError
+      } finally {
+        if (activeStagedTracked) {
+          this.activeStagedCommits.delete(existing.id)
+        }
+      }
+      if (stagedLibraries !== undefined) {
+        await stagedLibraries.finalize()
+      }
+    }
+
+    this.assertNotDisposed()
+    this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
+    let dispatched = false
+    if (prompt.length > 0) {
+      const activeAgent = this.assertLiveAgentActive(existing.id, existingAgent as Agent)
+      activeAgent.followup(createUserMessage({
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'user' },
+      }))
+      dispatched = true
+    }
+
+    return {
+      sessionId: existing.id,
+      createdSession: false,
+      binding,
+      resolvedMentions,
+      dispatched,
+    }
+  }
+
+  private async submitNewComposerSession(
+    request: SubmitProjectComposerRequest,
+    prompt: string,
+  ): Promise<SubmitProjectComposerResult> {
+    const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
+    const bundle = this.store.getBundle(meta)
+    const isPrivate = request.isPrivate ?? true
+
+    // New project session: resolve mentions and immutable binding BEFORE
+    // creating live resources so failures leave zero orphaned sessions.
+    const resolvedMentions = await this.resolveMentions({
+      workspaceId: workspace.id,
+      text: prompt,
+      ...request.explicitMentions === undefined ? {} : { explicitMentions: request.explicitMentions },
+      audience: isPrivate ? 'local-owner' : 'shared',
+    })
+    const initialBinding = await this.buildImmutableSessionBinding(meta, bundle, isPrivate)
+
+    const sessionId = SessionId(`session-${randomUUID()}`)
+    const explicitRequestTitle = request.title?.trim() ?? ''
+    const sessionTitle = explicitRequestTitle || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
+    // Fail fast on SQLite lock contention or read-only storage BEFORE creating
+    // persisted session files, while deferring the durable `project_sessions`
+    // and `session_created` activity insert until right after
+    // `workspace.attachSession` so an abrupt crash before attachment never
+    // leaves a false "started" entry in project activity after restart.
+    this.assertNotDisposed()
+    this.resolveWorkspace(request.workspaceId)
+    this.store.assertWritable(meta)
+    this.composerOwnedSessions.add(sessionId)
+    let createdHandle: AgentHandle | undefined
+    let detachSessionOnly: (() => void) | undefined
+    let attachedToWorkspace = false
+    let stagedSession = false
+    let activeStagedTracked = false
+    let appendCommitted = false
+
+    try {
+      const created = await this.createWorkspaceSession(sessionId, meta.workspacePath, prompt.length > 0)
+      createdHandle = created.handle
+      detachSessionOnly = created.detachSession
+      const session = created.session
+      const liveAgent = created.agent
+      const agentRegisteredInRegistry = liveAgent !== undefined && this.ctx.get('agents')?.get(sessionId) === liveAgent
+
+      const stagedLibraries = await this.stageOrderedLibraries(sessionId, initialBinding.knowledgeLibraries)
+      const binding: ProjectSessionBinding = this.ctx.get('askKnowledge') === undefined
+        ? initialBinding
+        : { ...initialBinding, knowledgeLibraries: stagedLibraries.validated }
+
+      // Verify persistence writability and drain initial setup events BEFORE
+      // staging registration, mutating workspace membership, or committing.
+      await this.ctx.sessions.flush(session)
+      this.assertNotDisposed()
+      this.resolveWorkspace(request.workspaceId)
+
+      // Stage the pending registration before workspace attachment and
+      // `appendDurable` (never holding a SQLite lock across awaits, and never
+      // inserting into `project_sessions` or `project_activity` before the
+      // durable session log commits).
+      const stagedRow: StagedProjectSessionRecord = {
+        sessionId,
+        workspaceId: meta.workspaceId,
+        title: sessionTitle,
+        isPrivate,
+        bundleRevision: bundle.revision,
+        createdAt: binding.boundAt,
+        detachOnAbort: true,
+        hasExplicitTitle: explicitRequestTitle.length > 0,
+      }
+      this.activeStagedCommits.add(sessionId)
+      activeStagedTracked = true
+      this.store.stageProjectSession(meta, stagedRow)
+      stagedSession = true
+
+      await workspace.attachSession(sessionId)
+      attachedToWorkspace = true
+
+      await this.withAskKnowledgeSessionLock(sessionId, async () => {
+        const entries: DurableSessionEventInput[] = [
+          ...this.buildStagedKnowledgeAppendEntries(session, stagedLibraries.validated),
+          { type: 'project/session-bound', data: binding },
+          ...resolvedMentions.length > 0
+            ? [{
+              type: 'project/mentions' as const,
+              data: {
+                workspaceId: meta.workspaceId,
+                mentions: resolvedMentions,
+              },
+            }]
+            : [],
+        ]
+        await this.ctx.sessions.appendDurable(session, entries)
+      })
+      appendCommitted = true
+
+      const assertNewSessionAuthorized = (): void => {
+        this.assertNotDisposed()
+        this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, sessionId, session.header.cwd, session)
+        if (agentRegisteredInRegistry && this.ctx.get('agents')?.get(sessionId) !== liveAgent) {
+          throw new ProjectWorkspaceError('INVALID_INPUT', `session "${sessionId}" agent is no longer active`)
+        }
+      }
+
+      try {
+        assertNewSessionAuthorized()
+      } catch (reauthError: unknown) {
+        this.tryDeleteStagedProjectSession(meta, sessionId)
+        throw reauthError
+      }
+
+      this.tryPromoteStagedProjectSession(meta, toPromotedStagedRecord(stagedRow, this.adoptedTitleOf(session)))
+      await stagedLibraries.finalize()
+      assertNewSessionAuthorized()
+
+      let dispatched = false
+      if (prompt.length > 0) {
+        (liveAgent as Agent).followup(createUserMessage({
+          content: [{ type: 'text', text: prompt }],
+          source: { kind: 'user' },
+        }))
+        dispatched = true
+      }
+
+      if (createdHandle !== undefined) {
+        const handleToDispose = createdHandle
+        this.ctx.effect(() => () => handleToDispose.dispose(), `desktop-project-workspace.agent.${sessionId}`)
+      } else {
+        const detachFn = detachSessionOnly as () => void
+        this.ctx.effect(() => detachFn, `desktop-project-workspace.session.${sessionId}`)
+      }
+
+      return {
+        sessionId,
+        createdSession: true,
+        binding,
+        resolvedMentions,
+        dispatched,
+      }
+    } catch (error: unknown) {
+      if (!appendCommitted) {
+        let detachedOrNeverAttached = !attachedToWorkspace
+        if (attachedToWorkspace) {
+          detachedOrNeverAttached = await this.detachSessionBestEffort(workspace, sessionId)
+          if (!detachedOrNeverAttached) {
+            this.failedComposerSessions.add(sessionId)
+          }
+        }
+        if (stagedSession && detachedOrNeverAttached) {
+          this.tryDeleteStagedProjectSession(meta, sessionId)
+        }
+      }
+      if (createdHandle !== undefined) {
+        try {
+          await createdHandle.dispose()
+        } catch (disposeError: unknown) {
+          // Best-effort compensation on failed setup.
+          void disposeError
+        }
+      } else if (detachSessionOnly !== undefined) {
+        detachSessionOnly()
+      }
+      throw error
+    } finally {
+      if (activeStagedTracked) {
+        this.activeStagedCommits.delete(sessionId)
+      }
+      this.composerOwnedSessions.delete(sessionId)
+    }
+  }
+
+  /**
+   * Build the complete read model rendered by the Desktop four-view workbench.
+   * @param workspaceId - Registered workspace identity.
+   * @returns Complete overview payload.
+   */
+  async getOverview(workspaceId: WorkspaceId): Promise<ProjectWorkspaceOverview> {
+    await this.awaitPendingAutoBindsForWorkspace(workspaceId)
+    await this.awaitPendingPostAttachRegistrations(workspaceId)
+    const { workspace, meta } = this.resolveWorkspace(workspaceId)
+    await this.reconcileStagedProjectSessions(workspace, meta)
+    const [sessions, workspaceFiles, availableLibraries, availableTeams, availableSkills] = await Promise.all([
+      this.listActiveProjectSessionsForAudience(workspace, meta, 'local-owner'),
+      listWorkspaceFiles(meta.workspacePath),
+      this.listAvailableLibraries(),
+      this.listAvailableTeams(),
+      this.listAvailableSkills(meta.workspacePath),
+    ])
+    const sharedSessions = sessions.filter(item => item.bundleRevision !== null && !item.isPrivate)
+    const bundle = this.store.getBundle(meta)
+    const plan = this.store.queryPlan(meta, 'local-owner')
+    const sharedPlan = this.store.queryPlan(meta, 'shared')
+    const activity = this.store.listActivity(meta, 'local-owner', 100)
+    const sharedActivity = this.store.listActivity(meta, 'shared', 100)
+    const presets = this.ctx.get('permissionPresets')
+    if (presets !== undefined) {
+      await presets.whenStorageReady()
+    }
+    const activeGrants = this.listScopedGrantsForWorkspace(meta.workspaceId)
+    return {
+      bundle,
+      plan,
+      sharedPlan,
+      activity,
+      sharedActivity,
+      sessions,
+      sharedSessions,
+      workspaceFiles,
+      availableLibraries,
+      availableTeams,
+      availableSkills,
+      activeGrants,
+    }
+  }
+
+  /**
+   * List currently available Ask Knowledge libraries from `ctx.askKnowledge`.
+   * @returns Available libraries (empty when Ask Knowledge is unmounted).
+   */
+  async listAvailableLibraries(): Promise<readonly ProjectLibraryOption[]> {
+    const ak = this.ctx.get('askKnowledge')
+    if (ak === undefined) return []
+    const rows = await ak.listLibraries()
+    return rows.filter(row => !row.deleting).map(row => ({
+      id: row.id,
+      displayName: row.displayName,
+      ...row.documentCount === undefined ? {} : { documentCount: row.documentCount },
+    }))
+  }
+
+  /**
+   * List available standing teams (built-in squads plus any live assistant registry teams).
+   * @returns Standing team options.
+   */
+  async listAvailableTeams(): Promise<readonly ProjectTeamOption[]> {
+    const byId = new Map<string, ProjectTeamOption>(BUILTIN_STANDING_TEAMS.map(t => [t.id, t]))
+    const assistants = this.ctx.get('assistants')
+    if (assistants !== undefined) {
+      try {
+        const listed = await assistants.listTeams()
+        for (const team of listed) {
+          byId.set(team.id, {
+            id: team.id,
+            name: team.name,
+            description: team.description ?? '',
+          })
+        }
+      } catch (error: unknown) {
+        // Optional assistant registry failure falls back cleanly to built-in squads.
+        void error
+      }
+    }
+    return [...byId.values()]
+  }
+
+  /**
+   * List available skills from `ctx.skills` plus workspace `.agents/skills`.
+   * @param workspacePath - Canonical workspace path.
+   * @returns Available skill summaries.
+   */
+  async listAvailableSkills(workspacePath: string): Promise<readonly ProjectSkillOption[]> {
+    const byName = new Map<string, ProjectSkillOption>()
+    const skills = this.ctx.get('skills')
+    if (skills !== undefined) {
+      try {
+        for (const item of await skills.list()) {
+          byName.set(item.name, { name: item.name, description: item.description })
+        }
+      } catch (error: unknown) {
+        // Skill listing error falls back to workspace skills directory scan.
+        void error
+      }
+    }
+    try {
+      const localSkillsDir = join(workspacePath, '.agents', 'skills')
+      const entries = await readdir(localSkillsDir, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || byName.has(entry.name)) continue
+        byName.set(entry.name, { name: entry.name, description: '' })
+      }
+    } catch (error: unknown) {
+      // Missing local skills folder is normal for ordinary workspaces.
+      void error
+    }
+    return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  /**
+   * List active scoped permission grants for `workspaceId` via `ctx.permissionPresets`.
+   * @param workspaceId - Registered workspace identity.
+   * @returns Currently active unexpired grants.
+   */
+  listScopedGrantsForWorkspace(workspaceId: WorkspaceId): readonly ProjectScopedGrantItem[] {
+    const presets = this.ctx.get('permissionPresets')
+    if (presets === undefined) return []
+    const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (workspace === undefined) return []
+    const memberIds = new Set(workspace.sessionIds)
+    const archivedIds = new Set(this.ctx.workspaceRegistry.archivedSessionIds)
+    return presets
+      .listScopedPermissions({ workspaceId })
+      .filter(grant => (
+        grant.scope !== 'task'
+        || (grant.sessionId !== undefined && memberIds.has(grant.sessionId) && !archivedIds.has(grant.sessionId))
+      ))
+      .map(grant => ({
+        grantId: grant.grantId,
+        scope: grant.scope,
+        mode: grant.mode,
+        capabilities: [...grant.capabilities],
+        workspaceId: grant.workspaceId,
+        ...grant.sessionId === undefined ? {} : { sessionId: grant.sessionId },
+        grantedAt: grant.grantedAt,
+        expiresAt: grant.expiresAt,
+      }))
+  }
+
+  /**
+   * Delegate expiring scoped grant issuance to `ctx.permissionPresets`.
+   * @param request - Scoped grant request.
+   * @returns Created grant view.
+   */
+  async grantScopedPermission(request: GrantScopedPermissionRequest): Promise<ProjectScopedGrantItem> {
+    const presets = this.ctx.get('permissionPresets')
+    if (presets === undefined) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'permissionPresets service is unavailable')
+    }
+    if ((request.mode as string) !== 'workspace-write') {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'scoped grants must remain confined ("workspace-write" only)')
+    }
+    if (request.scope === 'task') {
+      if (request.sessionId === undefined || request.sessionId.trim().length === 0) {
+        throw new ProjectWorkspaceError('INVALID_INPUT', 'task-scoped grant requires sessionId')
+      }
+      await this.awaitPendingAutoBind(request.sessionId)
+      const { workspace, meta } = this.resolveWorkspace(request.workspaceId)
+      await this.reconcileStagedProjectSessions(workspace, meta)
+      if (
+        !this.pendingIndexPromotions.has(request.sessionId)
+        && this.store.listStagedProjectSessions(meta).some(
+          row => row.sessionId === request.sessionId && row.detachOnAbort,
+        )
+      ) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" has an unresolved staged registration and cannot receive scoped grants`,
+        )
+      }
+      const liveSession = this.ctx.sessions.get(request.sessionId)
+      if (liveSession !== undefined && isDelegatedSubagentHeader(liveSession.header)) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `cannot issue scoped grant directly to delegated subagent session "${request.sessionId}"`,
+        )
+      }
+      if (this.ctx.workspaceRegistry.archivedSessionIds.includes(request.sessionId)) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" is archived and cannot receive scoped grants`,
+        )
+      }
+      if (!workspace.sessionIds.includes(request.sessionId)) {
+        throw new ProjectWorkspaceError(
+          'INVALID_INPUT',
+          `session "${request.sessionId}" is not an active member of workspace "${workspace.id}"`,
+        )
+      }
+    } else {
+      this.resolveWorkspace(request.workspaceId)
+    }
+    const grant = await presets.grantScopedPermission(request)
+    return {
+      grantId: grant.grantId,
+      scope: grant.scope,
+      mode: grant.mode,
+      capabilities: [...grant.capabilities],
+      workspaceId: grant.workspaceId,
+      ...grant.sessionId === undefined ? {} : { sessionId: grant.sessionId },
+      grantedAt: grant.grantedAt,
+      expiresAt: grant.expiresAt,
+    }
+  }
+
+  /**
+   * Delegate durable scoped grant revocation to `ctx.permissionPresets`.
+   * @param grantId - Grant id to revoke immediately and durably.
+   */
+  async revokeScopedPermission(grantId: string): Promise<void> {
+    const presets = this.ctx.get('permissionPresets')
+    if (presets !== undefined) {
+      await presets.revokeScopedPermission(grantId)
+    }
+  }
+
+  private filterOwnedActiveProjectSessions(
+    workspace: Workspace,
+    sessions: readonly CommittedProjectSessionRecord[],
+  ): readonly ProjectSessionSummary[] {
+    const memberIds = new Set(workspace.sessionIds)
+    const archivedIds = new Set(this.ctx.workspaceRegistry.archivedSessionIds)
+    return sessions.filter(
+      item => memberIds.has(item.sessionId)
+        && !archivedIds.has(item.sessionId)
+        && !this.failedComposerSessions.has(item.sessionId),
+    )
+  }
+
+  private async listActiveProjectSessionsForAudience(
+    workspace: Workspace,
+    meta: ResolvedWorkspaceMeta,
+    audience: ProjectProjectionAudience,
+  ): Promise<readonly ProjectSessionSummary[]> {
+    const recordedCommitted = this.store.listProjectSessions(meta, 'local-owner')
+    const recordedIdsRaw = new Set(recordedCommitted.map(item => item.sessionId))
+    const mergedCommitted: CommittedProjectSessionRecord[] = [...recordedCommitted]
+    for (const [sessionId, pending] of this.pendingIndexPromotions) {
+      if (pending.workspaceId === workspace.id && !recordedIdsRaw.has(sessionId)) {
+        mergedCommitted.push(pending.record)
+        recordedIdsRaw.add(sessionId)
+      }
+    }
+    const recordedAll = this.filterOwnedActiveProjectSessions(workspace, mergedCommitted)
+    const recordedIds = new Set(recordedAll.map(item => item.sessionId))
+    const unresolvedDraftIds = new Set(
+      this.store.listStagedProjectSessions(meta)
+        .filter(row => row.detachOnAbort)
+        .map(row => row.sessionId),
+    )
+    const adopted = await this.collectAdoptedSessions(workspace, meta, recordedIds, unresolvedDraftIds)
+    const merged = adopted.length === 0
+      ? recordedAll
+      : [...recordedAll, ...adopted].sort(
+        (a, b) => b.createdAt - a.createdAt || String(a.sessionId).localeCompare(String(b.sessionId)),
+      )
+    return audience === 'shared'
+      ? merged.filter(item => item.bundleRevision !== null && !item.isPrivate)
+      : merged
+  }
+
+  private async collectAdoptedSessions(
+    workspace: Workspace,
+    meta: ResolvedWorkspaceMeta,
+    recordedIds: ReadonlySet<SessionId>,
+    unresolvedDraftIds: ReadonlySet<SessionId>,
+  ): Promise<readonly ProjectSessionSummary[]> {
+    const canonicalWorkspacePath = safeRealpathSyncLocal(workspace.path)
+    if (canonicalWorkspacePath === undefined) return []
+    const archivedIds = new Set(this.ctx.workspaceRegistry.archivedSessionIds)
+    const adopted: ProjectSessionSummary[] = []
+    for (const sessionId of workspace.sessionIds) {
+      if (
+        recordedIds.has(sessionId)
+        || unresolvedDraftIds.has(sessionId)
+        || archivedIds.has(sessionId)
+        || this.activeStagedCommits.has(sessionId)
+        || this.composerOwnedSessions.has(sessionId)
+        || this.failedComposerSessions.has(sessionId)
+        || this.pendingAutoBinds.has(sessionId)
+      ) {
+        continue
+      }
+      const inspected = await this.inspectAdoptedSessionDetailed(workspace, meta, canonicalWorkspacePath, sessionId)
+      if (inspected.status === 'ok') adopted.push(inspected.summary)
+    }
+    return adopted
+  }
+
+  private async inspectAdoptedSessionDetailed(
+    workspace: Workspace,
+    meta: ResolvedWorkspaceMeta,
+    canonicalWorkspacePath: string,
+    sessionId: SessionId,
+  ): Promise<AdoptedSessionInspection> {
+    const live = this.ctx.sessions.get(sessionId)
+    if (live !== undefined) {
+      if (isDelegatedSubagentHeader(live.header)) return { status: 'ineligible' }
+      if (safeRealpathSyncLocal(live.header.cwd) !== canonicalWorkspacePath) return { status: 'ineligible' }
+      const title = resolveAdoptedTitle(this.adoptedTitleOf(live), meta.title)
+      const binding = this.bindingOf(live)
+      if (binding !== null) {
+        if (binding.workspaceId !== workspace.id) return { status: 'ineligible' }
+        return {
+          status: 'ok',
+          summary: {
+            sessionId: live.id,
+            workspaceId: workspace.id,
+            title,
+            isPrivate: binding.isPrivate,
+            bundleRevision: binding.bundleRevision,
+            createdAt: resolveBoundSessionCreatedAt(live.header, binding.boundAt),
+          },
+        }
+      }
+      return {
+        status: 'ok',
+        summary: {
+          sessionId: live.id,
+          workspaceId: workspace.id,
+          title,
+          isPrivate: true,
+          bundleRevision: null,
+          createdAt: live.header.createdAt,
+        },
+      }
+    }
+
+    const cold = await this.readColdSession(sessionId)
+    if (cold.status === 'unreadable') return { status: 'unreadable', error: cold.error }
+    if (cold.status === 'not-found') return { status: 'ineligible' }
+    if (isDelegatedSubagentHeader(cold.header)) return { status: 'ineligible' }
+    if (safeRealpathSyncLocal(cold.header.cwd) !== canonicalWorkspacePath) return { status: 'ineligible' }
+
+    let titleState: AdoptedSessionTitleState = INITIAL_ADOPTED_TITLE_STATE
+    let firstBound: zod.infer<typeof coldSessionBindingHeaderSchema> | undefined
+    for (const event of cold.events) {
+      titleState = foldAdoptedSessionTitle(titleState, event)
+      const raw: { readonly type: string; readonly data?: unknown } = event
+      if (firstBound === undefined && raw.type === 'project/session-bound') {
+        const parsed = coldSessionBindingHeaderSchema.safeParse(raw.data)
+        if (parsed.success) firstBound = parsed.data
+      }
+    }
+    if (firstBound !== undefined) {
+      if (firstBound.workspaceId !== workspace.id) return { status: 'ineligible' }
+      return {
+        status: 'ok',
+        summary: {
+          sessionId,
+          workspaceId: workspace.id,
+          title: resolveAdoptedTitle(titleState, meta.title),
+          isPrivate: firstBound.isPrivate,
+          bundleRevision: firstBound.bundleRevision,
+          createdAt: resolveBoundSessionCreatedAt(cold.header, firstBound.boundAt),
+        },
+      }
+    }
+    return {
+      status: 'ok',
+      summary: {
+        sessionId,
+        workspaceId: workspace.id,
+        title: resolveAdoptedTitle(titleState, meta.title),
+        isPrivate: true,
+        bundleRevision: null,
+        createdAt: cold.header.createdAt,
+      },
+    }
+  }
+
+  private resolveVerifiedPostAttachRecord(
+    workspaceId: WorkspaceId,
+    sessionId: SessionId,
+    summary: ProjectSessionSummary,
+  ): { readonly meta: ResolvedWorkspaceMeta; readonly record: CommittedProjectSessionRecord } | undefined {
+    const currentWorkspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (
+      this.isDisposed()
+      || summary.bundleRevision === null
+      || currentWorkspace === undefined
+      || !currentWorkspace.sessionIds.includes(sessionId)
+      || this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
+    ) {
+      return undefined
+    }
+    const currentMeta: ResolvedWorkspaceMeta = {
+      workspaceId: currentWorkspace.id,
+      title: currentWorkspace.title,
+      workspacePath: currentWorkspace.path,
+    }
+    const liveAfter = this.ctx.sessions.get(sessionId)
+    const title = liveAfter === undefined
+      ? summary.title
+      : resolveAdoptedTitle(this.adoptedTitleOf(liveAfter), summary.title)
+    return {
+      meta: currentMeta,
+      record: {
+        ...summary,
+        title,
+        bundleRevision: summary.bundleRevision,
+      },
+    }
+  }
+
+  private async readColdSession(sessionId: SessionId): Promise<ColdSessionReadResult> {
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence !== undefined) {
+      let handle: Awaited<ReturnType<typeof persistence.open>> | undefined
+      try {
+        handle = await persistence.open(sessionId, 'read')
+        const { events } = await handle.read(0)
+        return { status: 'ok', header: handle.header, events }
+      } catch (error: unknown) {
+        if (isConfirmedSessionNotFoundError(error)) {
+          return { status: 'not-found' }
+        }
+        return { status: 'unreadable', error }
+      } finally {
+        if (handle !== undefined) {
+          try {
+            await handle.close()
+          } catch (closeError: unknown) {
+            void closeError
+          }
+        }
+      }
+    }
+    const controller = this.ctx.get('sessionController')
+    if (controller !== undefined) {
+      try {
+        const inspected = await controller.inspect(sessionId)
+        return { status: 'ok', header: inspected.meta, events: inspected.events }
+      } catch (error: unknown) {
+        if (isConfirmedSessionNotFoundError(error)) {
+          return { status: 'not-found' }
+        }
+        return { status: 'unreadable', error }
+      }
+    }
+    return { status: 'not-found' }
+  }
+
+  private isDisposed(): boolean {
+    if (this.disposed) return true
+    let fiber: Fiber = this.ctx.fiber
+    for (;;) {
+      if (fiber.uid === null || fiber.state === FiberState.DISPOSED || fiber.state === FiberState.UNLOADING) {
+        return true
+      }
+      const parentFiber = fiber.parent.fiber
+      if (parentFiber === fiber) return false
+      fiber = parentFiber
+    }
+  }
+
+  private tryPromoteStagedProjectSession(
+    meta: ResolvedWorkspaceMeta,
+    record: CommittedProjectSessionRecord,
+  ): boolean {
+    if (this.isDisposed() || this.ctx.workspaceRegistry.get(meta.workspaceId) === undefined) {
+      return false
+    }
+    try {
+      const promoted = this.store.commitStagedProjectSession(meta, record.sessionId, record.title)
+      if (promoted === null) {
+        this.store.recordProjectSession(meta, record, { preserveExisting: true })
+      }
+      this.pendingIndexPromotions.delete(record.sessionId)
+      this.pendingPostAttachForks.delete(record.sessionId)
+      return true
+    } catch (error: unknown) {
+      if (isSchemaIncompatibleError(error)) throw error
+      this.pendingIndexPromotions.set(record.sessionId, {
+        workspaceId: meta.workspaceId,
+        record,
+      })
+      this.ctx.logger.warn(
+        `desktop-project-workspace: deferred SQLite index promotion for committed session ${record.sessionId}: ${String(error)}`,
+      )
+      return false
+    }
+  }
+
+  private async reconcileStagedProjectSessions(
+    workspace: Workspace,
+    meta: ResolvedWorkspaceMeta,
+  ): Promise<void> {
+    await this.awaitPendingPostAttachRegistrations(workspace.id)
+    const inFlight = this.activeStagedRecoveries.get(workspace.id)
+    if (inFlight !== undefined) {
+      await inFlight
+      return
+    }
+    const stagedRows = this.store.listStagedProjectSessions(meta)
+    const stagedIds = new Set(stagedRows.map(row => row.sessionId))
+    const directPending: CommittedProjectSessionRecord[] = []
+    for (const [sessionId, pending] of this.pendingIndexPromotions) {
+      if (pending.workspaceId === workspace.id && !stagedIds.has(sessionId) && !this.activeStagedCommits.has(sessionId)) {
+        directPending.push(pending.record)
+      }
+    }
+    const recordedIds = new Set(
+      this.store.listProjectSessions(meta, 'local-owner').map(row => row.sessionId),
+    )
+    const archivedIds = new Set(this.ctx.workspaceRegistry.archivedSessionIds)
+    const unrecordedActiveIds = workspace.sessionIds.filter(sessionId =>
+      !recordedIds.has(sessionId)
+      && !stagedIds.has(sessionId)
+      && !archivedIds.has(sessionId)
+      && !this.activeStagedCommits.has(sessionId)
+      && !this.composerOwnedSessions.has(sessionId)
+      && !this.failedComposerSessions.has(sessionId)
+      && !this.pendingAutoBinds.has(sessionId)
+      && !this.pendingPostAttachRegistrations.has(sessionId)
+      && !this.pendingIndexPromotions.has(sessionId),
+    )
+    if (stagedRows.length === 0 && directPending.length === 0 && unrecordedActiveIds.length === 0) return
+    const task = (async () => {
+      for (const staged of stagedRows) {
+        if (this.isDisposed() || this.activeStagedCommits.has(staged.sessionId)) continue
+        const status = await this.inspectStagedSessionCommitStatus(workspace.id, staged.sessionId)
+        if (this.isDisposed()) return
+        switch (status.kind) {
+          case 'committed': {
+            const liveAfter = this.ctx.sessions.get(staged.sessionId)
+            const effectiveTitleState = liveAfter === undefined ? status.titleState : this.adoptedTitleOf(liveAfter)
+            this.tryPromoteStagedProjectSession(
+              meta,
+              toPromotedStagedRecord(staged, effectiveTitleState),
+            )
+            break
+          }
+          case 'unreadable': {
+            this.ctx.logger.warn(
+              `desktop-project-workspace: preserving staged session ${staged.sessionId} while session log is unreadable: ${String(status.error)}`,
+            )
+            break
+          }
+          case 'uncommitted': {
+            let detachedOrNotNeeded = true
+            if (
+              staged.detachOnAbort
+              && !status.hasConversationHistory
+              && workspace.sessionIds.includes(staged.sessionId)
+            ) {
+              detachedOrNotNeeded = await this.detachSessionBestEffort(workspace, staged.sessionId)
+              if (detachedOrNotNeeded) {
+                this.failedComposerSessions.delete(staged.sessionId)
+              }
+            }
+            if (detachedOrNotNeeded) {
+              this.tryDeleteStagedProjectSession(meta, staged.sessionId)
+              this.pendingIndexPromotions.delete(staged.sessionId)
+            }
+            break
+          }
+        }
+      }
+      for (const record of directPending) {
+        this.tryPromoteStagedProjectSession(meta, record)
+      }
+      const canonicalWorkspacePath = safeRealpathSyncLocal(workspace.path)
+      if (canonicalWorkspacePath !== undefined) {
+        for (const sessionId of unrecordedActiveIds) {
+          const inspected = await this.inspectAdoptedSessionDetailed(workspace, meta, canonicalWorkspacePath, sessionId)
+          if (inspected.status === 'unreadable') {
+            this.ctx.logger.warn(
+              `desktop-project-workspace: deferring unrecorded active session ${sessionId} while session log is unreadable: ${String(inspected.error)}`,
+            )
+            continue
+          }
+          if (inspected.status !== 'ok') continue
+          const verified = this.resolveVerifiedPostAttachRecord(workspace.id, sessionId, inspected.summary)
+          if (verified === undefined) continue
+          this.tryPromoteStagedProjectSession(verified.meta, verified.record)
+        }
+      }
+    })().finally(() => {
+      this.activeStagedRecoveries.delete(workspace.id)
+    })
+    this.activeStagedRecoveries.set(workspace.id, task)
+    await task
+  }
+
+  private async inspectStagedSessionCommitStatus(
+    workspaceId: WorkspaceId,
+    sessionId: SessionId,
+  ): Promise<StagedCommitStatus> {
+    const live = this.ctx.sessions.get(sessionId)
+    if (live !== undefined) {
+      const binding = this.bindingOf(live)
+      if (binding !== null) {
+        return binding.workspaceId === workspaceId
+          ? { kind: 'committed', titleState: this.adoptedTitleOf(live) }
+          : { kind: 'uncommitted', hasConversationHistory: true }
+      }
+      return {
+        kind: 'uncommitted',
+        hasConversationHistory: this.liveConversationSessions.has(live) || live.deriveMessages().length > 0,
+      }
+    }
+    const cold = await this.readColdSession(sessionId)
+    if (cold.status === 'unreadable') {
+      return { kind: 'unreadable', error: cold.error }
+    }
+    if (cold.status === 'not-found') {
+      return { kind: 'uncommitted', hasConversationHistory: false }
+    }
+    let hasConversationHistory = false
+    let committedForWorkspace = false
+    let titleState: AdoptedSessionTitleState = INITIAL_ADOPTED_TITLE_STATE
+    for (const event of cold.events) {
+      titleState = foldAdoptedSessionTitle(titleState, event)
+      const raw: { readonly type: string; readonly data?: unknown } = event
+      if (raw.type === 'user/message' || raw.type === 'assistant/message' || raw.type === 'turn/start') {
+        hasConversationHistory = true
+      } else if (!committedForWorkspace && raw.type === 'project/session-bound') {
+        const parsed = coldSessionBindingHeaderSchema.safeParse(raw.data)
+        if (parsed.success) {
+          if (parsed.data.workspaceId === workspaceId) {
+            committedForWorkspace = true
+          } else {
+            return { kind: 'uncommitted', hasConversationHistory: true }
+          }
+        }
+      }
+    }
+    if (committedForWorkspace) {
+      return { kind: 'committed', titleState }
+    }
+    return { kind: 'uncommitted', hasConversationHistory }
+  }
+
+  private tryDeleteStagedProjectSession(
+    meta: ResolvedWorkspaceMeta,
+    sessionId: SessionId,
+  ): void {
+    if (this.isDisposed() || this.ctx.workspaceRegistry.get(meta.workspaceId) === undefined) return
+    try {
+      this.store.deleteStagedProjectSession(meta, sessionId)
+    } catch (cleanupError: unknown) {
+      this.ctx.logger.warn(
+        `desktop-project-workspace: failed to delete staged project session ${sessionId}: ${String(cleanupError)}`,
+      )
+    }
+  }
+
+  private async detachSessionBestEffort(workspace: Workspace, sessionId: SessionId): Promise<boolean> {
+    try {
+      await workspace.detachSession(sessionId)
+      return true
+    } catch (detachError: unknown) {
+      // Best-effort compensation on failed setup.
+      void detachError
+      return false
+    }
+  }
+
+  private tryRecordAttachedSession(
+    meta: ResolvedWorkspaceMeta,
+    record: CommittedProjectSessionRecord,
+  ): boolean {
+    try {
+      this.store.recordProjectSession(meta, record, { preserveExisting: true })
+      this.pendingIndexPromotions.delete(record.sessionId)
+      this.pendingPostAttachForks.delete(record.sessionId)
+      return true
+    } catch (recordError: unknown) {
+      this.pendingIndexPromotions.set(record.sessionId, {
+        workspaceId: meta.workspaceId,
+        record,
+      })
+      this.ctx.logger.warn(
+        `desktop-project-workspace: failed to record attached session ${record.sessionId}: ${String(recordError)}`,
+      )
+      return false
+    }
+  }
+
+  private handleWorkspaceDomainChanged(change: DomainChanged): void {
+    if (this.isDisposed() || change.domain !== 'workspace' || change.table !== 'workspaces') return
+    const workspaceId = WorkspaceId(change.key)
+    if (change.operation === 'deleted') {
+      this.knownWorkspaceSessions.delete(workspaceId)
+      for (const [sessionId, pending] of this.pendingIndexPromotions) {
+        if (pending.workspaceId === workspaceId) this.pendingIndexPromotions.delete(sessionId)
+      }
+      for (const [sessionId, fork] of this.pendingPostAttachForks) {
+        if (fork.workspaceId === workspaceId) this.pendingPostAttachForks.delete(sessionId)
+      }
+      return
+    }
+    const parsed = workspaceDomainPutSchema.safeParse(change.value)
+    if (!parsed.success) return
+    const liveWorkspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (liveWorkspace === undefined) return
+
+    const previousIds = this.knownWorkspaceSessions.get(workspaceId) ?? new Set<SessionId>()
+    const nextIds = parsed.data.sessionIds.map(id => brandString<SessionId>(id))
+    const failedRecordIds = new Set<SessionId>()
+
+    const meta: ResolvedWorkspaceMeta = {
+      workspaceId,
+      title: parsed.data.title,
+      workspacePath: parsed.data.path,
+    }
+    const archivedIds = new Set(this.ctx.workspaceRegistry.archivedSessionIds)
+    const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
+
+    for (const sessionId of nextIds) {
+      if (
+        this.composerOwnedSessions.has(sessionId)
+        || this.pendingAutoBinds.has(sessionId)
+        || this.pendingPostAttachRegistrations.has(sessionId)
+      ) {
+        continue
+      }
+      const pendingFork = this.pendingPostAttachForks.get(sessionId)
+      if (pendingFork !== undefined && pendingFork.workspaceId === workspaceId) {
+        if (archivedIds.has(sessionId)) {
+          this.pendingPostAttachForks.delete(sessionId)
+          continue
+        }
+        const recorded = this.tryRecordAttachedSession(meta, {
+          sessionId,
+          workspaceId,
+          title: resolveAdoptedTitle(this.adoptedTitleOf(pendingFork.session), pendingFork.title),
+          isPrivate: pendingFork.isPrivate,
+          bundleRevision: pendingFork.bundleRevision,
+          createdAt: pendingFork.createdAt,
+        })
+        if (!recorded) {
+          failedRecordIds.add(sessionId)
+        }
+        continue
+      }
+      if (previousIds.has(sessionId) || archivedIds.has(sessionId)) continue
+      const live = this.ctx.sessions.get(sessionId)
+      if (live !== undefined) {
+        if (
+          isDelegatedSubagentHeader(live.header)
+          || canonicalWorkspacePath === undefined
+          || safeRealpathSyncLocal(live.header.cwd) !== canonicalWorkspacePath
+        ) {
+          continue
+        }
+        const binding = this.bindingOf(live)
+        if (binding !== null && binding.workspaceId === workspaceId) {
+          const recorded = this.tryRecordAttachedSession(meta, {
+            sessionId: live.id,
+            workspaceId,
+            title: resolveAdoptedTitle(this.adoptedTitleOf(live), meta.title),
+            isPrivate: binding.isPrivate,
+            bundleRevision: binding.bundleRevision,
+            createdAt: resolveBoundSessionCreatedAt(live.header, binding.boundAt),
+          })
+          if (!recorded) {
+            failedRecordIds.add(sessionId)
+          }
+        }
+        continue
+      }
+      this.scheduleColdPostAttachRegistration(workspaceId, meta, sessionId)
+    }
+
+    this.knownWorkspaceSessions.set(
+      workspaceId,
+      new Set(nextIds.filter(id => !failedRecordIds.has(id))),
+    )
+  }
+
+  private scheduleColdPostAttachRegistration(
+    workspaceId: WorkspaceId,
+    meta: ResolvedWorkspaceMeta,
+    sessionId: SessionId,
+  ): void {
+    const task = (async () => {
+      const canonicalWorkspacePath = safeRealpathSyncLocal(meta.workspacePath)
+      const liveWorkspace = this.ctx.workspaceRegistry.get(workspaceId)
+      if (canonicalWorkspacePath === undefined || liveWorkspace === undefined) return
+      const inspected = await this.inspectAdoptedSessionDetailed(liveWorkspace, meta, canonicalWorkspacePath, sessionId)
+      if (inspected.status === 'unreadable') {
+        this.knownWorkspaceSessions.get(workspaceId)?.delete(sessionId)
+        this.ctx.logger.warn(
+          `desktop-project-workspace: deferred post-attach registration for ${sessionId} while session log is unreadable: ${String(inspected.error)}`,
+        )
+        return
+      }
+      if (inspected.status !== 'ok') return
+      const verified = this.resolveVerifiedPostAttachRecord(workspaceId, sessionId, inspected.summary)
+      if (verified === undefined) return
+      const recorded = this.tryRecordAttachedSession(verified.meta, verified.record)
+      if (!recorded) {
+        this.knownWorkspaceSessions.get(workspaceId)?.delete(sessionId)
+      }
+    })().finally(() => {
+      this.pendingPostAttachRegistrations.delete(sessionId)
+    })
+    this.pendingPostAttachRegistrations.set(sessionId, { workspaceId, task })
+  }
+
+  private scheduleOrdinarySessionBind(
+    session: Session,
+    bindingHandle: ProjectionHandle<ProjectSessionBinding | null>,
+    options: { readonly attachWorkspace: boolean; readonly propagateError: boolean },
+  ): void {
+    if (this.composerOwnedSessions.has(session.id)) return
+    if (this.pendingAutoBinds.has(session.id)) return
+    const existingBinding = bindingHandle.stateOf(session)
+    if (existingBinding !== null) {
+      // User-forked startup sessions already inherit `project/session-bound`
+      // from their seed; flush them here and defer SQLite `project_sessions` /
+      // `session_created` registration until `workspace.attachSession` commits
+      // membership so failed or interrupted attachment never leaves false rows.
+      if (options.attachWorkspace && !isDelegatedSubagentHeader(session.header)) {
+        const liveWorkspace = this.ctx.workspaceRegistry.get(existingBinding.workspaceId)
+        const canonicalWorkspacePath = liveWorkspace === undefined ? undefined : safeRealpathSyncLocal(liveWorkspace.path)
+        if (
+          liveWorkspace !== undefined
+          && canonicalWorkspacePath !== undefined
+          && safeRealpathSyncLocal(session.header.cwd) === canonicalWorkspacePath
+          && !this.ctx.workspaceRegistry.archivedSessionIds.includes(session.id)
+        ) {
+          const forkMeta: ResolvedWorkspaceMeta = {
+            workspaceId: liveWorkspace.id,
+            title: liveWorkspace.title,
+            workspacePath: liveWorkspace.path,
+          }
+          const forkTask = (async () => {
+            await this.ctx.sessions.flush(session)
+            const forkTitle = resolveAdoptedTitle(this.adoptedTitleOf(session), forkMeta.title)
+            const forkCreatedAt = resolveBoundSessionCreatedAt(session.header, existingBinding.boundAt)
+            if (
+              this.isDisposed()
+              || this.ctx.workspaceRegistry.get(liveWorkspace.id) === undefined
+              || this.ctx.workspaceRegistry.archivedSessionIds.includes(session.id)
+            ) {
+              return
+            }
+            if (liveWorkspace.sessionIds.includes(session.id)) {
+              const forkRecord: CommittedProjectSessionRecord = {
+                sessionId: session.id,
+                workspaceId: liveWorkspace.id,
+                title: forkTitle,
+                isPrivate: existingBinding.isPrivate,
+                bundleRevision: existingBinding.bundleRevision,
+                createdAt: forkCreatedAt,
+              }
+              this.tryPromoteStagedProjectSession(forkMeta, forkRecord)
+            } else {
+              this.pendingPostAttachForks.set(session.id, {
+                session,
+                workspaceId: liveWorkspace.id,
+                title: forkTitle,
+                isPrivate: existingBinding.isPrivate,
+                bundleRevision: existingBinding.bundleRevision,
+                createdAt: forkCreatedAt,
+              })
+            }
+          })().finally(() => {
+            this.pendingAutoBinds.delete(session.id)
+          })
+          this.pendingAutoBinds.set(session.id, { workspaceId: liveWorkspace.id, task: forkTask })
+        }
+      } else if (
+        isDelegatedSubagentHeader(session.header)
+        && session.header.parentSession !== undefined
+        && this.ctx.get('askKnowledge') !== undefined
+      ) {
+        const parent = this.ctx.sessions.get(session.header.parentSession)
+        if (parent !== undefined) {
+          const rawSyncTask = this.syncSeededChildAskKnowledge(session, parent, existingBinding)
+          const syncTask = (options.propagateError
+            ? rawSyncTask
+            : rawSyncTask.catch((error: unknown) => {
+              this.ctx.logger.warn(`desktop-project-workspace: child knowledge sync failed for session ${session.id}: ${String(error)}`)
+            })).finally(() => {
+            this.pendingAutoBinds.delete(session.id)
+          })
+          this.pendingAutoBinds.set(session.id, { workspaceId: existingBinding.workspaceId, task: syncTask })
+        }
+      }
+      return
+    }
+
+    // Delegated subagents and late-bound forks inherit their parent's exact
+    // workspace binding and visibility instead of re-resolving by cwd
+    // (preventing redirection onto a replacement workspace after removal).
+    if (session.header.parentSession !== undefined) {
+      const parent = this.ctx.sessions.get(session.header.parentSession)
+      const parentBinding = parent === undefined ? null : bindingHandle.stateOf(parent)
+      const parentPending = parent === undefined ? undefined : this.pendingAutoBinds.get(session.header.parentSession)
+      if (parent === undefined || (parentBinding === null && parentPending === undefined)) return
+      if (!options.attachWorkspace && parentBinding !== null && this.ctx.get('askKnowledge') === undefined) {
+        session.append('project/session-bound', {
+          ...parentBinding,
+          ...session.header.isSeeded ? {} : { knowledgeLibraries: [] },
+          boundAt: this.clock(),
+        })
+        return
+      }
+      const targetWorkspaceId = parentBinding?.workspaceId ?? (parentPending as NonNullable<typeof parentPending>).workspaceId
+      const rawInheritTask = (async () => {
+        if (parentBinding === null && parentPending !== undefined) {
+          await Promise.allSettled([parentPending.task])
+        }
+        if (bindingHandle.stateOf(session) !== null || this.ctx.sessions.get(session.id) !== session) return
+        const resolvedParent = bindingHandle.stateOf(parent)
+        if (resolvedParent === null) return
+        await this.commitInheritedChildBinding(session, parent, resolvedParent)
+      })()
+      const inheritTask = (options.propagateError
+        ? rawInheritTask
+        : rawInheritTask.catch((error: unknown) => {
+          this.ctx.logger.warn(`desktop-project-workspace: child auto-bind failed for session ${session.id}: ${String(error)}`)
+        })).finally(() => {
+        this.pendingAutoBinds.delete(session.id)
+      })
+      this.pendingAutoBinds.set(session.id, { workspaceId: targetWorkspaceId, task: inheritTask })
+      return
+    }
+
+    if (isDelegatedSubagentHeader(session.header) || session.header.isSeeded) return
+    if (this.ctx.workspaceRegistry.archivedSessionIds.includes(session.id)) return
+
+    const canonicalCwd = safeRealpathSyncLocal(session.header.cwd)
+    if (canonicalCwd === undefined) return
+    const workspace = this.ctx.workspaceRegistry.list().find(
+      item => safeRealpathSyncLocal(item.path) === canonicalCwd,
+    )
+    if (workspace === undefined) return
+
+    const meta: ResolvedWorkspaceMeta = {
+      workspaceId: workspace.id,
+      title: workspace.title,
+      workspacePath: workspace.path,
+    }
+    // Capture the immutable project bundle synchronously at session creation
+    // so later project edits never leak into this session's initial binding.
+    // Every ordinary session in a registered workspace is stamped with its
+    // authoritative WorkspaceId (even when the bundle has no overrides yet) and
+    // defaults to private (local-owner) visibility.
+    let bundle: ProjectBundle
+    try {
+      bundle = this.store.getBundle(meta)
+    } catch (bundleError: unknown) {
+      if (options.propagateError) throw bundleError
+      this.ctx.logger.warn(
+        `desktop-project-workspace: auto-bind skipped for session ${session.id}: ${String(bundleError)}`,
+      )
+      return
+    }
+    const needsAsyncMetadata = bundle.knowledgeLibraryIds.length > 0
+      || bundle.standingTeamId !== null
+      || bundle.skillNames.length > 0
+    const sessionTitle = meta.title
+
+    const isSessionStillEligible = (): Workspace | undefined => {
+      const liveWorkspace = this.ctx.workspaceRegistry.get(workspace.id)
+      if (
+        this.isDisposed()
+        || liveWorkspace === undefined
+        || this.ctx.sessions.get(session.id) !== session
+        || this.ctx.workspaceRegistry.archivedSessionIds.includes(session.id)
+      ) {
+        return undefined
+      }
+      return liveWorkspace
+    }
+
+    const commitOrdinaryBinding = async (
+      binding: ProjectSessionBinding,
+      stagedLibraries: StagedKnowledgeLibraries,
+    ): Promise<void> => {
+      const liveWorkspace = isSessionStillEligible()
+      if (liveWorkspace === undefined) return
+      let attached = false
+      let stagedSession = false
+      let activeStagedTracked = false
+      try {
+        const shouldRegister = options.attachWorkspace || liveWorkspace.sessionIds.includes(session.id)
+        const stagedRow: StagedProjectSessionRecord = {
+          sessionId: session.id,
+          workspaceId: meta.workspaceId,
+          title: sessionTitle,
+          isPrivate: true,
+          bundleRevision: bundle.revision,
+          createdAt: binding.boundAt,
+          detachOnAbort: options.attachWorkspace,
+          hasExplicitTitle: false,
+        }
+        try {
+          if (shouldRegister) {
+            this.activeStagedCommits.add(session.id)
+            activeStagedTracked = true
+            this.store.stageProjectSession(meta, stagedRow)
+            stagedSession = true
+          }
+          if (options.attachWorkspace) {
+            await liveWorkspace.attachSession(session.id)
+            attached = true
+          }
+          await this.withAskKnowledgeSessionLock(session.id, async () => {
+            const entries: DurableSessionEventInput[] = [
+              ...this.buildStagedKnowledgeAppendEntries(session, stagedLibraries.validated),
+              { type: 'project/session-bound', data: binding },
+            ]
+            await this.ctx.sessions.appendDurable(session, entries)
+          })
+        } catch (commitError: unknown) {
+          let detachedOrNeverAttached = !attached
+          if (attached) {
+            detachedOrNeverAttached = await this.detachSessionBestEffort(liveWorkspace, session.id)
+            if (!detachedOrNeverAttached) {
+              this.failedComposerSessions.add(session.id)
+            }
+          }
+          if (stagedSession && detachedOrNeverAttached) {
+            this.tryDeleteStagedProjectSession(meta, session.id)
+          }
+          throw commitError
+        }
+        const stillLive = isSessionStillEligible()
+        if (stillLive === undefined || (attached && !stillLive.sessionIds.includes(session.id))) {
+          if (stagedSession) {
+            this.tryDeleteStagedProjectSession(meta, session.id)
+          }
+          if (attached) {
+            await this.detachSessionBestEffort(liveWorkspace, session.id)
+          }
+          return
+        }
+        if (stagedSession) {
+          this.tryPromoteStagedProjectSession(meta, toPromotedStagedRecord(stagedRow, this.adoptedTitleOf(session)))
+        }
+        await stagedLibraries.finalize()
+      } finally {
+        if (activeStagedTracked) {
+          this.activeStagedCommits.delete(session.id)
+        }
+      }
+    }
+
+    const emptyStaged: StagedKnowledgeLibraries = { validated: [], finalize: () => Promise.resolve() }
+    const rawBindTask = !needsAsyncMetadata
+      ? (async () => {
+        await this.ctx.sessions.flush(session)
+        if (bindingHandle.stateOf(session) !== null || isSessionStillEligible() === undefined) return
+        const boundAt = this.clock()
+        const binding: ProjectSessionBinding = {
+          workspaceId: meta.workspaceId,
+          projectTitle: meta.title,
+          bundleRevision: bundle.revision,
+          instructions: bundle.instructions,
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: bundle.credentialRefs.map(ref => ({ ...ref })),
+          isPrivate: true,
+          boundAt,
+        }
+        await commitOrdinaryBinding(binding, emptyStaged)
+      })()
+      : (async () => {
+        await this.ctx.sessions.flush(session)
+        const binding = await this.buildImmutableSessionBinding(meta, bundle, true, { omitMissingLibraries: true })
+        if (bindingHandle.stateOf(session) !== null || isSessionStillEligible() === undefined) return
+        const stagedLibraries = await this.stageOrderedLibraries(session.id, binding.knowledgeLibraries, { skipMissing: true })
+        const effectiveBinding: ProjectSessionBinding = this.ctx.get('askKnowledge') === undefined
+          ? binding
+          : { ...binding, knowledgeLibraries: stagedLibraries.validated }
+        await commitOrdinaryBinding(effectiveBinding, stagedLibraries)
+      })()
+
+    const trackedTask = (options.propagateError
+      ? rawBindTask
+      : rawBindTask.catch((error: unknown) => {
+        this.ctx.logger.warn(`desktop-project-workspace: auto-bind failed for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
+      })).finally(() => {
+      this.pendingAutoBinds.delete(session.id)
+    })
+    this.pendingAutoBinds.set(session.id, { workspaceId: workspace.id, task: trackedTask })
+  }
+
+  private readParentAskKnowledgeBindings(
+    parent: Session,
+    fallback: readonly ProjectKnowledgeLibraryRef[],
+  ): readonly ProjectKnowledgeLibraryRef[] {
+    const liveBindings = this.ctx.sessionProjections.snapshot(parent, ['askKnowledgeBindings']).values.askKnowledgeBindings
+    if (liveBindings !== undefined) {
+      return liveBindings.map(item => ({
+        libraryId: item.libraryId,
+        displayName: item.displayName,
+      }))
+    }
+    return fallback
+  }
+
+  private async commitInheritedChildBinding(
+    session: Session,
+    parent: Session,
+    parentBinding: ProjectSessionBinding,
+  ): Promise<void> {
+    let knowledgeLibraries: readonly ProjectKnowledgeLibraryRef[] = parentBinding.knowledgeLibraries
+    let stagedLibraries: StagedKnowledgeLibraries = { validated: [], finalize: () => Promise.resolve() }
+    const hasAskKnowledge = this.ctx.get('askKnowledge') !== undefined
+    if (!hasAskKnowledge) {
+      knowledgeLibraries = session.header.isSeeded ? parentBinding.knowledgeLibraries : []
+    } else {
+      const candidateLibs = this.readParentAskKnowledgeBindings(parent, parentBinding.knowledgeLibraries)
+      stagedLibraries = await this.stageOrderedLibraries(session.id, candidateLibs, { skipMissing: true })
+      knowledgeLibraries = stagedLibraries.validated
+    }
+    const childBinding: ProjectSessionBinding = {
+      ...parentBinding,
+      knowledgeLibraries,
+      boundAt: this.clock(),
+    }
+    await this.withAskKnowledgeSessionLock(session.id, async () => {
+      const entries: DurableSessionEventInput[] = [
+        ...hasAskKnowledge ? this.buildStagedKnowledgeSyncEntries(session, stagedLibraries.validated) : [],
+        { type: 'project/session-bound', data: childBinding },
+      ]
+      await this.ctx.sessions.appendDurable(session, entries)
+    })
+    await stagedLibraries.finalize()
+  }
+
+  private async syncSeededChildAskKnowledge(
+    session: Session,
+    parent: Session,
+    existingBinding: ProjectSessionBinding,
+  ): Promise<void> {
+    await this.awaitPendingAutoBind(parent.id)
+    if (this.isDisposed() || this.ctx.sessions.get(session.id) !== session) return
+    const desired = this.readParentAskKnowledgeBindings(parent, existingBinding.knowledgeLibraries)
+    const current = this.readCurrentAskKnowledgeBindings(session)
+    if (
+      current.length === desired.length
+      && current.map(item => `${item.libraryId}\0${item.displayName}`).join('\n')
+      === desired.map(item => `${item.libraryId}\0${item.displayName}`).join('\n')
+    ) {
+      return
+    }
+    const stagedLibraries = await this.stageOrderedLibraries(session.id, desired, { skipMissing: true })
+    if (this.isDisposed() || this.ctx.sessions.get(session.id) !== session) return
+    await this.withAskKnowledgeSessionLock(session.id, async () => {
+      const entries = this.buildStagedKnowledgeSyncEntries(session, stagedLibraries.validated)
+      if (entries.length > 0) {
+        await this.ctx.sessions.appendDurable(session, entries)
+      }
+    })
+    await stagedLibraries.finalize()
+  }
+
+  private withAskKnowledgeSessionLock<T>(sessionId: SessionId, fn: () => Promise<T>): Promise<T> {
+    const ak = this.ctx.get('askKnowledge')
+    if (ak !== undefined && typeof ak.withSessionLock === 'function') {
+      return ak.withSessionLock(sessionId, fn)
+    }
+    return fn()
+  }
+
+  private async awaitPendingAutoBind(sessionId: SessionId): Promise<void> {
+    const pending = this.pendingAutoBinds.get(sessionId)
+    if (pending !== undefined) {
+      await pending.task
+    }
+  }
+
+  private async awaitPendingAutoBindsForWorkspace(workspaceId: WorkspaceId): Promise<void> {
+    const tasks: Promise<void>[] = []
+    for (const pending of this.pendingAutoBinds.values()) {
+      if (pending.workspaceId === workspaceId) tasks.push(pending.task)
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks)
+    }
+  }
+
+  private async awaitPendingPostAttachRegistrations(workspaceId: WorkspaceId): Promise<void> {
+    const tasks: Promise<void>[] = []
+    for (const pending of this.pendingPostAttachRegistrations.values()) {
+      if (pending.workspaceId === workspaceId) tasks.push(pending.task)
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks)
+    }
+  }
+
+  private async buildImmutableSessionBinding(
+    meta: ResolvedWorkspaceMeta,
+    bundle: ProjectBundle,
+    isPrivate: boolean,
+    options: { readonly omitMissingLibraries?: boolean } = {},
+  ): Promise<ProjectSessionBinding> {
+    const availableLibraries = await this.listAvailableLibraries()
+    const libNames = new Map(availableLibraries.map(l => [l.id, l.displayName]))
+    const hasAskKnowledge = this.ctx.get('askKnowledge') !== undefined
+    const knowledgeLibraries: ProjectKnowledgeLibraryRef[] = []
+    for (const id of bundle.knowledgeLibraryIds) {
+      const displayName = libNames.get(id)
+      if (options.omitMissingLibraries && hasAskKnowledge && displayName === undefined) continue
+      knowledgeLibraries.push({ libraryId: id, displayName: displayName ?? id })
+    }
+
+    const availableTeams = await this.listAvailableTeams()
+    const team = bundle.standingTeamId === null
+      ? undefined
+      : availableTeams.find(item => item.id === bundle.standingTeamId)
+
+    const skills: ProjectResolvedSkill[] = []
+    for (const skillName of bundle.skillNames) {
+      const resolved = await this.loadSkillBody(meta.workspacePath, skillName)
+      if (resolved !== undefined) skills.push(resolved)
+    }
+
+    return {
+      workspaceId: meta.workspaceId,
+      projectTitle: meta.title,
+      bundleRevision: bundle.revision,
+      instructions: bundle.instructions,
+      knowledgeLibraries,
+      ...bundle.standingTeamId === null ? {} : { standingTeamId: bundle.standingTeamId },
+      ...team === undefined ? {} : { standingTeamName: team.name },
+      skills,
+      approvedCredentialRefs: bundle.credentialRefs.map(ref => ({ ...ref })),
+      isPrivate,
+      boundAt: this.clock(),
+    }
+  }
+
+  private readCurrentAskKnowledgeBindings(session: Session): readonly AskKnowledgeBinding[] {
+    const live = this.ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings']).values.askKnowledgeBindings
+    if (Array.isArray(live)) {
+      return live.map(item => ({
+        libraryId: item.libraryId,
+        displayName: item.displayName,
+      }))
+    }
+    return []
+  }
+
+  private appendStagedKnowledgeEntries(
+    initial: readonly AskKnowledgeBinding[],
+    libraries: readonly ProjectKnowledgeLibraryRef[],
+    entries: DurableSessionEventInput[],
+  ): readonly AskKnowledgeBinding[] {
+    let current = initial
+    for (const lib of libraries) {
+      const candidate: AskKnowledgeBinding = {
+        libraryId: lib.libraryId,
+        displayName: lib.displayName,
+      }
+      const existingIndex = current.findIndex(item => item.libraryId === candidate.libraryId)
+      let next: readonly AskKnowledgeBinding[]
+      if (existingIndex === -1) {
+        next = [...current, candidate]
+      } else if (current[existingIndex]?.displayName === candidate.displayName) {
+        continue
+      } else {
+        next = current.map((item, idx) => (idx === existingIndex ? candidate : item))
+      }
+      current = next
+      entries.push({
+        type: 'ask-knowledge/binding-appended',
+        data: {
+          library: candidate,
+          bindings: next,
+        },
+      })
+    }
+    return current
+  }
+
+  private buildStagedKnowledgeSyncEntries(
+    session: Session,
+    desired: readonly ProjectKnowledgeLibraryRef[],
+  ): readonly DurableSessionEventInput[] {
+    let current = this.readCurrentAskKnowledgeBindings(session)
+    const desiredIds = new Set(desired.map(item => item.libraryId))
+    const entries: DurableSessionEventInput[] = []
+    for (const item of [...current]) {
+      if (desiredIds.has(item.libraryId)) continue
+      current = current.filter(entry => entry.libraryId !== item.libraryId)
+      entries.push({
+        type: 'ask-knowledge/binding-removed',
+        data: {
+          libraryId: item.libraryId,
+          bindings: current,
+        },
+      })
+    }
+    current = this.appendStagedKnowledgeEntries(current, desired, entries)
+    if (
+      current.length > 1
+      && desired.some((lib, idx) => current[idx]?.libraryId !== lib.libraryId)
+    ) {
+      entries.push({
+        type: 'ask-knowledge/bindings-reordered',
+        data: {
+          libraryIds: desired.map(lib => lib.libraryId),
+          bindings: desired.map(lib => ({ libraryId: lib.libraryId, displayName: lib.displayName })),
+        },
+      })
+    }
+    return entries
+  }
+
+  private buildStagedKnowledgeAppendEntries(
+    session: Session,
+    libraries: readonly ProjectKnowledgeLibraryRef[],
+  ): readonly DurableSessionEventInput[] {
+    if (libraries.length === 0) return []
+    const entries: DurableSessionEventInput[] = []
+    this.appendStagedKnowledgeEntries(this.readCurrentAskKnowledgeBindings(session), libraries, entries)
+    return entries
+  }
+
+  private async stageOrderedLibraries(
+    sessionId: SessionId,
+    libraries: readonly ProjectKnowledgeLibraryRef[],
+    options: { readonly skipMissing?: boolean } = {},
+  ): Promise<StagedKnowledgeLibraries> {
+    const ak = this.ctx.get('askKnowledge')
+    if (ak === undefined || libraries.length === 0) {
+      return { validated: [], finalize: () => Promise.resolve() }
+    }
+    const validated: ProjectKnowledgeLibraryRef[] = []
+    const finalizers: Array<() => Promise<void>> = []
+    const seen = new Set<string>()
+    for (const lib of libraries) {
+      if (seen.has(lib.libraryId)) continue
+      seen.add(lib.libraryId)
+      const libraryId = brandString<AskKnowledgeLibraryId>(lib.libraryId)
+      try {
+        if (typeof ak.prepareAppend === 'function') {
+          const staged = await ak.prepareAppend({ libraryId, sessionId })
+          validated.push({
+            libraryId: staged.binding.libraryId,
+            displayName: staged.binding.displayName,
+          })
+          finalizers.push(() => staged.finalize())
+        } else {
+          const status = await ak.libraryStatus({ libraryId })
+          validated.push({
+            libraryId: status.library.id,
+            displayName: status.library.displayName,
+          })
+        }
+      } catch (stageError: unknown) {
+        if (options.skipMissing && isMissingLibraryError(stageError)) {
+          continue
+        }
+        throw stageError
+      }
+    }
+    return {
+      validated,
+      finalize: async () => {
+        for (const runFinalizer of finalizers) {
+          try {
+            await runFinalizer()
+          } catch (finalizeError: unknown) {
+            this.ctx.logger.warn(
+              `desktop-project-workspace: post-commit Ask Knowledge finalize failed for session ${sessionId}: ${String(finalizeError)}`,
+            )
+          }
+        }
+      },
+    }
+  }
+
+  private async resolveDefaultModelSelection(): Promise<{ readonly provider: string; readonly model: string } | undefined> {
+    const defaultModel = this.ctx.get('agentDefaultModel')
+    if (defaultModel !== undefined) {
+      const current = defaultModel.currentSelection()
+      return { provider: current.provider, model: current.model }
+    }
+    const llm = this.ctx.get('llm')
+    if (llm === undefined) return undefined
+    const provider = llm.listProviders()[0]
+    if (provider === undefined) return undefined
+    try {
+      const models = await llm.listModels(provider.id)
+      const firstModel = models[0]?.id
+      if (firstModel !== undefined) {
+        return { provider: provider.id, model: firstModel }
+      }
+    } catch (error: unknown) {
+      // Minimal test adapters without listModels fall through cleanly.
+      void error
+    }
+    return { provider: provider.id, model: provider.id }
+  }
+
+  private async createWorkspaceSession(
+    sessionId: SessionId,
+    workspacePath: string,
+    requireAgent: boolean,
+  ): Promise<{
+    readonly session: Session
+    readonly agent?: Agent
+    readonly handle?: AgentHandle
+    readonly detachSession?: () => void
+  }> {
+    const controller = this.ctx.get('sessionController')
+    if (controller !== undefined && typeof controller.createOwnedSession === 'function') {
+      const created = await controller.createOwnedSession(sessionId, workspacePath)
+      return { session: created.agent.session, agent: created.agent, handle: created.handle }
+    }
+    const agents = this.ctx.get('agents')
+    if (agents !== undefined) {
+      const selection = await this.resolveDefaultModelSelection()
+      const presets = this.ctx.get('agentPresets')
+      const presetComposition = presets === undefined
+        ? undefined
+        : {
+          id: (await presets.resolve(undefined)).id,
+          presets,
+        }
+      try {
+        const handle = await agents.create({
+          sessionId,
+          ...selection === undefined ? {} : { agentOptions: { provider: selection.provider, model: selection.model } },
+          meta: {
+            cwd: workspacePath,
+            ...presetComposition === undefined ? {} : { agentPreset: presetComposition.id },
+          },
+          ...presetComposition === undefined
+            ? {}
+            : {
+              setup: async (agentCtx) => {
+                await presetComposition.presets.mount(agentCtx, presetComposition.id)
+              },
+            },
+        })
+        return { session: handle.agent.session, agent: handle.agent, handle }
+      } catch (error: unknown) {
+        if (requireAgent || !(error instanceof Error && /no agent factory/i.test(error.message))) {
+          throw error
+        }
+      }
+    } else if (requireAgent) {
+      throw new ProjectWorkspaceError('INVALID_INPUT', 'agents service is unavailable to dispatch composer prompt')
+    }
+    const session = this.ctx.sessions.prepare(sessionId, { meta: { cwd: workspacePath } })
+    const detachSession = this.ctx.sessions.enter(session)
+    this.ctx.sessions.announce(session)
+    return { session, detachSession }
+  }
+
+  private async loadSkillBody(workspacePath: string, skillName: string): Promise<ProjectResolvedSkill | undefined> {
+    const registry = this.ctx.get('skills')
+    if (registry !== undefined) {
+      try {
+        const def = await registry.get(skillName, { cwd: workspacePath })
+        if (def !== undefined) {
+          return {
+            name: def.name,
+            description: def.description,
+            body: def.content,
+          }
+        }
+      } catch (error: unknown) {
+        // Fall through to workspace-local skill file lookup.
+        void error
+      }
+    }
+    const rel = `.agents/skills/${skillName}/SKILL.md`
+    try {
+      const file = await readSafeWorkspaceFile(workspacePath, rel, this.maxMentionAssetBytes)
+      return {
+        name: skillName,
+        body: file.content,
+      }
+    } catch (error: unknown) {
+      if (error instanceof ProjectWorkspaceError) throw error
+      return undefined
+    }
+  }
+
+  private async resolveSingleMention(
+    meta: ResolvedWorkspaceMeta,
+    mention: ParsedProjectMention,
+    audience: ProjectProjectionAudience,
+  ): Promise<ResolvedProjectMention> {
+    switch (mention.kind) {
+      case 'asset': {
+        // Explicit `./` paths always target workspace files (disambiguating
+        // filenames starting with `kb:` from `@asset:kb:<libraryId>` libraries).
+        if (mention.target.startsWith(KNOWLEDGE_LIBRARY_ASSET_PREFIX)) {
+          const libId = mention.target.slice(KNOWLEDGE_LIBRARY_ASSET_PREFIX.length).trim()
+          const ak = this.ctx.get('askKnowledge')
+          if (ak === undefined) {
+            throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `knowledge library "${libId}" is unavailable`)
+          }
+          const libs = await ak.listLibraries()
+          const found = libs.find(item => item.id === libId)
+          if (found === undefined) {
+            throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `knowledge library "${libId}" not found`)
+          }
+          const docs = await ak.listLibraryDocuments({ libraryId: found.id })
+          return {
+            kind: 'asset',
+            canonicalToken: mention.canonicalToken,
+            inputToken: mention.inputToken,
+            targetId: found.id,
+            label: found.displayName,
+            resolvedContent: `Knowledge Library: ${found.displayName} (${found.id})\nDocuments:\n${docs.length > 0 ? docs.map(d => `- ${d}`).join('\n') : '(empty)'}`,
+          }
+        }
+        try {
+          const file = await readSafeWorkspaceFile(meta.workspacePath, mention.target, this.maxMentionAssetBytes)
+          return {
+            kind: 'asset',
+            canonicalToken: mention.canonicalToken,
+            inputToken: mention.inputToken,
+            targetId: file.relativePath,
+            label: file.relativePath,
+            resolvedContent: file.content,
+          }
+        } catch (error: unknown) {
+          if (error instanceof ProjectWorkspaceError) throw error
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `workspace asset "${mention.target}" not found`)
+        }
+      }
+      case 'todo': {
+        const board = this.store.queryPlan(meta, audience)
+        const card = board.cards.find(item =>
+          item.cardId === mention.target || item.title.toLowerCase() === mention.target.toLowerCase(),
+        )
+        if (card === undefined) {
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `plan card "${mention.target}" not found`)
+        }
+        const lines = [
+          `Card ID: ${card.cardId}`,
+          `Title: ${card.title}`,
+          `Status: ${card.status}`,
+          `Priority: ${card.priority}`,
+          ...card.assigneeLabel ? [`Assignee: ${card.assigneeLabel}`] : [],
+          ...card.description.trim().length > 0 ? [`Description:\n${card.description.trim()}`] : [],
+        ]
+        return {
+          kind: 'todo',
+          canonicalToken: mention.canonicalToken,
+          inputToken: mention.inputToken,
+          targetId: card.cardId,
+          label: card.title,
+          resolvedContent: lines.join('\n'),
+          ...card.isPrivate ? { isPrivate: true } : {},
+        }
+      }
+      case 'expert': {
+        const teams = await this.listAvailableTeams()
+        const team = teams.find(item =>
+          item.id.toLowerCase() === mention.target.toLowerCase()
+          || item.name.toLowerCase() === mention.target.toLowerCase(),
+        )
+        if (team === undefined) {
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `expert or standing team "${mention.target}" not found`)
+        }
+        return {
+          kind: 'expert',
+          canonicalToken: mention.canonicalToken,
+          inputToken: mention.inputToken,
+          targetId: team.id,
+          label: team.name,
+          resolvedContent: `Standing Team / Expert: ${team.name} (${team.id})\n${team.description}`,
+        }
+      }
+      case 'skill': {
+        const skill = await this.loadSkillBody(meta.workspacePath, mention.target)
+        if (skill === undefined) {
+          throw new ProjectWorkspaceError('MENTION_TARGET_NOT_FOUND', `skill "${mention.target}" not found`)
+        }
+        const header = skill.description !== undefined && skill.description.length > 0
+          ? `Skill: ${skill.name} — ${skill.description}`
+          : `Skill: ${skill.name}`
+        return {
+          kind: 'skill',
+          canonicalToken: mention.canonicalToken,
+          inputToken: mention.inputToken,
+          targetId: skill.name,
+          label: skill.name,
+          resolvedContent: `${header}\n\n${skill.body}`,
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Thin Typert RPC gateway exposing local Project Workspace operations to the
+ * Desktop Client UI under the `desktopProjectWorkspace/*` namespace.
+ */
+export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
+  private readonly provider: DesktopProjectWorkspaceProvider
+
+  /**
+   * @param ctx - Host context.
+   * @param config - Owning local provider instance.
+   */
+  constructor(ctx: Context, config: { readonly provider: DesktopProjectWorkspaceProvider }) {
+    super(ctx, 'desktopProjectWorkspace')
+    this.provider = config.provider
+  }
+
+  private async run<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (error: unknown) {
+      mapProjectError(error)
+    }
+  }
+
+  /**
+   * Fetch the complete read model for one registered workspace.
+   * @param input - Target workspace identity.
+   * @returns Complete project overview.
+   */
+  @Remote
+  getOverview(input: { readonly workspaceId: string }): Promise<ProjectWorkspaceOverview> {
+    return this.run(() => this.provider.getOverview(WorkspaceId(input.workspaceId)))
+  }
+
+  /**
+   * Update a project's declarative bundle under optimistic `expectedRevision`.
+   * @param input - Bundle update payload and expected revision.
+   * @returns Updated project bundle.
+   */
+  @Remote
+  updateBundle(input: {
+    readonly workspaceId: string
+    readonly expectedRevision: number
+    readonly instructions?: string
+    readonly knowledgeLibraryIds?: readonly string[]
+    readonly standingTeamId?: string | null
+    readonly skillNames?: readonly string[]
+    readonly credentialRefs?: readonly {
+      readonly kind: 'ref' | 'key'
+      readonly identifier: string
+      readonly label?: string
+      readonly confirmLocalUser?: boolean
+    }[]
+    readonly planExportEnabled?: boolean
+  }): Promise<ProjectBundle> {
+    return this.run(() => this.provider.updateBundle({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+    }))
+  }
+
+  /**
+   * Confirm a local credential reference explicitly for one project.
+   * @param input - Workspace and non-secret credential reference identity.
+   * @returns Recorded confirmation metadata.
+   */
+  @Remote
+  confirmCredentialBinding(input: {
+    readonly workspaceId: string
+    readonly kind: 'ref' | 'key'
+    readonly identifier: string
+    readonly label?: string
+  }): Promise<ProjectCredentialBinding> {
+    return this.run(() => this.provider.confirmCredentialBinding({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+    }))
+  }
+
+  /**
+   * Return a sanitized project snapshot excluding credentials, grants, and private items.
+   * @param input - Target workspace identity.
+   * @returns Sanitized project snapshot.
+   */
+  @Remote
+  exportSnapshot(input: { readonly workspaceId: string }): Promise<ProjectSnapshot> {
+    return this.run(() => this.provider.exportSnapshot(WorkspaceId(input.workspaceId)))
+  }
+
+  /**
+   * Create a Plan card under optimistic `expectedRevision`.
+   * @param input - Card creation payload and expected board revision.
+   * @returns Created card and board revision.
+   */
+  @Remote
+  createPlanCard(input: {
+    readonly workspaceId: string
+    readonly expectedRevision: number
+    readonly title: string
+    readonly description?: string
+    readonly status?: ProjectPlanStatus
+    readonly priority?: ProjectPlanPriority
+    readonly assigneeKind?: 'unassigned' | 'member' | 'team'
+    readonly assigneeId?: string | null
+    readonly assigneeLabel?: string | null
+    readonly linkedSessionId?: string
+    readonly isPrivate?: boolean
+  }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
+    const { linkedSessionId, ...rest } = input
+    return this.run(() => this.provider.createPlanCard({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      ...linkedSessionId === undefined ? {} : { linkedSessionId: brandString<SessionId>(linkedSessionId) },
+    }))
+  }
+
+  /**
+   * Update a Plan card under optimistic `expectedRevision`.
+   * @param input - Card mutation payload and expected card revision.
+   * @returns Updated card and board revision.
+   */
+  @Remote
+  updatePlanCard(input: {
+    readonly workspaceId: string
+    readonly cardId: string
+    readonly expectedRevision: number
+    readonly title?: string
+    readonly description?: string
+    readonly status?: ProjectPlanStatus
+    readonly priority?: ProjectPlanPriority
+    readonly assigneeKind?: 'unassigned' | 'member' | 'team'
+    readonly assigneeId?: string | null
+    readonly assigneeLabel?: string | null
+    readonly linkedSessionId?: string | null
+    readonly isPrivate?: boolean
+  }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
+    const { linkedSessionId, ...rest } = input
+    return this.run(() => this.provider.updatePlanCard({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      cardId: ProjectPlanCardId(input.cardId),
+      ...linkedSessionId === undefined
+        ? {}
+        : { linkedSessionId: linkedSessionId === null ? null : brandString<SessionId>(linkedSessionId) },
+    }))
+  }
+
+  /**
+   * Move a Plan card across columns or positions under optimistic `expectedRevision`.
+   * @param input - Move target and expected board revision.
+   * @returns Moved card and board revision.
+   */
+  @Remote
+  movePlanCard(input: {
+    readonly workspaceId: string
+    readonly cardId: string
+    readonly expectedRevision: number
+    readonly status: ProjectPlanStatus
+    readonly position?: number
+  }): Promise<{ readonly card: ProjectPlanCard; readonly boardRevision: number }> {
+    return this.run(() => this.provider.movePlanCard({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+      cardId: ProjectPlanCardId(input.cardId),
+    }))
+  }
+
+  /**
+   * Delete a Plan card under optimistic `expectedRevision`.
+   * @param input - Card identity and expected board revision.
+   * @returns Updated board revision.
+   */
+  @Remote
+  deletePlanCard(input: {
+    readonly workspaceId: string
+    readonly cardId: string
+    readonly expectedRevision: number
+  }): Promise<{ readonly boardRevision: number }> {
+    return this.run(() => this.provider.deletePlanCard({
+      workspaceId: WorkspaceId(input.workspaceId),
+      cardId: ProjectPlanCardId(input.cardId),
+      expectedRevision: input.expectedRevision,
+    }))
+  }
+
+  /**
+   * Export or reconcile opt-in path-safe `PROJECT_PLAN.md`.
+   * @param input - Workspace identity and reconciliation mode.
+   * @returns Export or reconciliation status and digest.
+   */
+  @Remote
+  exportPlanMarkdown(input: {
+    readonly workspaceId: string
+    readonly mode?: 'safe' | 'reconcile' | 'overwrite'
+  }): Promise<ProjectPlanExportResult> {
+    return this.run(() => this.provider.exportPlanMarkdown({
+      ...input,
+      workspaceId: WorkspaceId(input.workspaceId),
+    }))
+  }
+
+  /**
+   * Submit a prompt with canonical `@` mentions from the persistent composer.
+   * @param input - Composer submission payload.
+   * @returns Session identity, immutable binding, and resolved mentions.
+   */
+  @Remote
+  submitComposer(input: {
+    readonly workspaceId: string
+    readonly sessionId?: string
+    readonly prompt: string
+    readonly explicitMentions?: readonly { readonly kind: ProjectMentionKind; readonly target: string }[]
+    readonly isPrivate?: boolean
+    readonly title?: string
+  }): Promise<SubmitProjectComposerResult> {
+    const { sessionId, ...rest } = input
+    return this.run(() => this.provider.submitComposer({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      ...sessionId === undefined ? {} : { sessionId: brandString<SessionId>(sessionId) },
+    }))
+  }
+
+  /**
+   * Issue a confined expiring task- or workspace-scoped permission grant.
+   * @param input - Scoped grant request parameters.
+   * @returns Issued grant summary.
+   */
+  @Remote
+  grantScopedPermission(input: {
+    readonly scope: 'task' | 'workspace'
+    readonly mode: 'workspace-write'
+    readonly capabilities: readonly ('filesystem' | 'command')[]
+    readonly workspaceId: string
+    readonly sessionId?: string
+    readonly ttlMs: number
+  }): Promise<ProjectScopedGrantItem> {
+    const { sessionId, ...rest } = input
+    return this.run(() => this.provider.grantScopedPermission({
+      ...rest,
+      workspaceId: WorkspaceId(input.workspaceId),
+      ...sessionId === undefined ? {} : { sessionId: brandString<SessionId>(sessionId) },
+    }))
+  }
+
+  /**
+   * Revoke an active scoped permission grant immediately and durably.
+   * @param input - Target grant identity.
+   * @returns Revocation confirmation.
+   */
+  @Remote
+  revokeScopedPermission(input: { readonly grantId: string }): Promise<{ readonly revoked: true }> {
+    return this.run(async () => {
+      await this.provider.revokeScopedPermission(input.grantId)
+      return { revoked: true as const }
+    })
+  }
+}
+
+function safeRealpathSyncLocal(path: string | undefined): string | undefined {
+  if (path === undefined) return undefined
+  try {
+    return realpathSync(path)
+  } catch (error: unknown) {
+    // Unreadable or absent paths cannot match a live workspace.
+    void error
+    return undefined
+  }
+}
+
+function resolveSync<T>(fn: () => T): Promise<T> {
+  return Promise.resolve().then(fn)
+}

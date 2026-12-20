@@ -222,7 +222,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   /** Resolve the complete standing policy for this call when a confining executor is mounted. */
   const resolveSandboxPolicy = (exec: ToolExecution): SandboxExecutionPolicy | undefined =>
-    sandboxPolicy?.resolve(exec.agent === undefined ? {} : { session: exec.agent.session })
+    sandboxPolicy?.resolve(exec.agent === undefined ? { capability: 'command' } : { session: exec.agent.session, capability: 'command' })
 
   /**
    * Resolve a sandbox-escalation request through `ctx.approval` BEFORE

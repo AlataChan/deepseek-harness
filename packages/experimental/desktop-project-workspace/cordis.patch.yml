@@ -1,0 +1,7 @@
+# Overlay rows for Octopus local Project Workbench (P0).
+# Dual-face: mounts the local ProjectWorkspaceService provider + RPC gateway +
+# Plan tools on Host; the Client half is discovered via `dsh.client`.
+
+- insert:
+    - id: desktop-project-workspace
+      name: '@deepseek-ai/dsh-experimental-desktop-project-workspace'

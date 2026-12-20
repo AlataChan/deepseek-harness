@@ -252,11 +252,17 @@ export async function runIngressDispatchLoop(options: {
   let lastAudienceSync = 0
   while (!options.signal.aborted) {
     let deferralReason: string | undefined
-    const deferred = await options.runPass(
-      options.dispatchPending,
-      options.pollPending(),
-      (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
-    )
+    let deferred = false
+    try {
+      deferred = await options.runPass(
+        options.dispatchPending,
+        options.pollPending(),
+        (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
+      )
+    } catch (error) {
+      if (options.isShuttingDown()) break
+      throw error
+    }
     if (deferred) options.warn(`${options.logLabel} deferred dispatch: ${deferralReason ?? 'tenant busy'}`)
     const groupActive = typeof options.hasProjectGroup === 'function'
       ? options.hasProjectGroup()

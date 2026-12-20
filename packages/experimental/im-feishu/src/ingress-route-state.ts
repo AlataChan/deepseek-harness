@@ -25,7 +25,9 @@ import {
   type IngressRoutePrepareCommand,
 } from './cloud-deployment-store.ts'
 import { requestNotificationEventKindSchema } from './cloud-org-schema.ts'
+import { groupMembershipObservationSchema, type GroupMembershipObservation } from './group-audience.ts'
 import { identifierFamilies, type VerifiedPerson } from './person-identity.ts'
+import type { TextPublicationSendOutcome } from './publication-types.ts'
 import { NdjsonLineBuffer, MAX_FRAME_BYTES } from './ipc.ts'
 
 /** Storage domain name for ingress-owned deployment route generations. */
@@ -33,6 +35,12 @@ export const INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME = 'im_ingress_deployment_route
 
 /** Monotonic schema version for the ingress deployment route storage domain. */
 export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION = 2
+
+/** Storage domain name for durable ingress-side scheduled outbound dispatch attempts. */
+export const INGRESS_SCHEDULED_DELIVERY_DOMAIN_NAME = 'im_ingress_scheduled_deliveries'
+
+/** Monotonic schema version for the ingress scheduled outbound delivery domain. */
+export const INGRESS_SCHEDULED_DELIVERY_SCHEMA_VERSION = 1
 
 /** Wire protocol version for tenant-to-ingress route coordination IPC. */
 export const ROUTE_IPC_PROTOCOL_VERSION = 1
@@ -52,7 +60,24 @@ const ingressReleasedAppRecordSchema = z.object({
   releaseRequestId: z.string().min(1),
 }).strict()
 
-const ingressTenantRouteStateSchema = z.object({
+const ingressDingTalkGroupRouteSchema = z.object({
+  routeId: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  clientId: z.string().min(1),
+  corpId: z.string().min(1),
+  conversationId: z.string().min(1),
+  recipientPolicy: z.enum(['dm_only', 'group_reply']),
+  groupReadable: z.boolean(),
+  enabled: z.boolean(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Ingress-side projection of a bound DingTalk group route. */
+export type IngressDingTalkGroupRoute = z.infer<typeof ingressDingTalkGroupRouteSchema>
+
+/** Strict Zod schema for one tenant's durable ingress deployment route state. */
+export const ingressTenantRouteStateSchema = z.object({
   tenantId: z.string().min(1),
   activeRevisionId: z.string().min(1),
   activeGeneration: z.number().int().nonnegative(),
@@ -67,13 +92,16 @@ const ingressTenantRouteStateSchema = z.object({
   inFlightDeliveryGenerations: z.record(z.string().min(1), z.number().int().nonnegative()).default({}),
   /** Map of Feishu appId -> durable release record while this tenant's cloud Feishu listener is released. */
   releasedFeishuApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema).default({}),
+  /** Map of DingTalk routeId -> active bound DingTalk group route (separate from Feishu). */
+  dingTalkGroupRoutes: z.record(z.string().min(1), ingressDingTalkGroupRouteSchema).default({}),
   updatedAt: z.iso.datetime(),
 }).strict()
 
 /** Durable ingress route state for one tenant, preserving all outstanding generation mappings while in-flight work settles. */
 export type IngressTenantRouteState = z.infer<typeof ingressTenantRouteStateSchema>
 
-const ingressPreparedRequestSchema = z.object({
+/** Strict Zod schema for one durable ingress route preparation record. */
+export const ingressPreparedRequestSchema = z.object({
   requestId: z.string().min(1),
   tenantId: z.string().min(1),
   revisionId: z.string().min(1),
@@ -117,6 +145,218 @@ export const ingressDeploymentRouteDomainSpec = defineDomain({
     notification_deliveries: domainTable<string, IngressNotificationDeliveryRecord>(ingressNotificationDeliveryRecordSchema),
   },
 })
+
+const ingressScheduledDeliveryAttemptSchema = z.object({
+  key: z.string().min(1),
+  tenantId: z.string().min(1),
+  channel: z.enum(['feishu', 'dingtalk']),
+  idempotencyKey: z.string().min(1),
+  destinationChatId: z.string().min(1),
+  status: z.enum(['sending', 'sent', 'platform_accepted', 'uncertain', 'failed']),
+  messageId: z.string().min(1).nullable(),
+  error: z.string().max(1024).nullable(),
+  startedAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable ingress-side record of one scheduled outbound provider dispatch keyed by tenant and idempotency key. */
+export type IngressScheduledDeliveryAttemptRecord = z.infer<typeof ingressScheduledDeliveryAttemptSchema>
+
+/** Storage domain spec for ingress-side scheduled outbound pre-send intent and outcome deduplication. */
+export const ingressScheduledDeliveryDomainSpec = defineDomain({
+  name: INGRESS_SCHEDULED_DELIVERY_DOMAIN_NAME,
+  version: INGRESS_SCHEDULED_DELIVERY_SCHEMA_VERSION,
+  tables: {
+    attempts: domainTable<string, IngressScheduledDeliveryAttemptRecord>(ingressScheduledDeliveryAttemptSchema),
+  },
+})
+
+/**
+ * Sole-writer ingress store persisting scheduled outbound send intent BEFORE invoking any provider API.
+ * Prevents duplicate sends across ingress or resident restarts on non-idempotent channels such as DingTalk OpenAPI.
+ */
+export class IngressScheduledDeliveryStore {
+  private readonly attempts: KvTable<string, IngressScheduledDeliveryAttemptRecord>
+  private readonly inFlight = new Map<string, Promise<IngressScheduledDeliveryOutcome>>()
+
+  /**
+   * @param domain - Open `im_ingress_scheduled_deliveries` domain owned by the ingress writer.
+   * @param now - Optional clock hook for deterministic testing.
+   */
+  constructor(
+    domain: Domain<typeof ingressScheduledDeliveryDomainSpec>,
+    private readonly now: () => Date = () => new Date(),
+  ) {
+    this.attempts = domain.table('attempts')
+  }
+
+  /**
+   * Read an existing scheduled delivery attempt record by tenant and idempotency key.
+   *
+   * @param tenantId - Target tenant identifier.
+   * @param idempotencyKey - Canonical scheduled delivery idempotency key.
+   * @returns Stored attempt record, or undefined if no send has started.
+   */
+  getAttempt(tenantId: string, idempotencyKey: string): IngressScheduledDeliveryAttemptRecord | undefined {
+    return this.attempts.get(`${tenantId}:${idempotencyKey}`)
+  }
+
+  /**
+   * Check whether a settled outbound message with the given provider message ID was delivered
+   * to the exact tenant, channel, and chat via this scheduled/clarification outbound store.
+   *
+   * @param tenantId - Target tenant identifier.
+   * @param channel - Channel identifier (`feishu` or `dingtalk`).
+   * @param destinationChatId - Destination chat identifier.
+   * @param messageId - Provider reply message ID.
+   * @returns True when a settled outbound attempt matches all four fields.
+   */
+  hasSentMessageToChat(
+    tenantId: string,
+    channel: 'feishu' | 'dingtalk',
+    destinationChatId: string,
+    messageId: string,
+  ): boolean {
+    for (const [, attempt] of this.attempts.entries()) {
+      if (
+        attempt.tenantId === tenantId
+        && attempt.channel === channel
+        && attempt.destinationChatId === destinationChatId
+        && attempt.messageId === messageId
+        && (attempt.status === 'sent' || attempt.status === 'platform_accepted')
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Execute a scheduled provider send once per `(tenantId, idempotencyKey)` with durable pre-send persistence.
+   * Already-started or ambiguous attempts never invoke `performSend` again and settle conservatively to `uncertain`.
+   *
+   * @param input - Tenant, channel, destination, and idempotency key for this scheduled dispatch.
+   * @param performSend - Provider HTTP send invoked only when no prior durable send intent exists.
+   * @returns Settled or conservatively held outbound outcome.
+   */
+  async runGuardedSend(
+    input: {
+      readonly tenantId: string
+      readonly channel: 'feishu' | 'dingtalk'
+      readonly idempotencyKey: string
+      readonly destinationChatId: string
+    },
+    performSend: () => Promise<IngressScheduledDeliveryOutcome>,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    const key = `${input.tenantId}:${input.idempotencyKey}`
+    const running = this.inFlight.get(key)
+    if (running !== undefined) return running
+    const task = this.executeGuardedSend(key, input, performSend)
+    this.inFlight.set(key, task)
+    try {
+      return await task
+    } finally {
+      if (this.inFlight.get(key) === task) this.inFlight.delete(key)
+    }
+  }
+
+  private async executeGuardedSend(
+    key: string,
+    input: {
+      readonly tenantId: string
+      readonly channel: 'feishu' | 'dingtalk'
+      readonly idempotencyKey: string
+      readonly destinationChatId: string
+    },
+    performSend: () => Promise<IngressScheduledDeliveryOutcome>,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    const existing = this.attempts.get(key)
+    if (existing !== undefined) {
+      if (existing.status === 'sent' && existing.messageId !== null) {
+        return { kind: 'sent', messageId: existing.messageId }
+      }
+      if (existing.status === 'platform_accepted') {
+        return { kind: 'platform_accepted', processQueryKey: existing.messageId }
+      }
+      if (existing.status === 'failed') {
+        return { kind: 'definite_failure', error: existing.error ?? 'Prior scheduled send failed' }
+      }
+      if (existing.status === 'sending') {
+        const uncertain: IngressScheduledDeliveryAttemptRecord = {
+          ...existing,
+          status: 'uncertain',
+          error: 'Ingress restarted or retried while scheduled provider send was already in flight; refusing automatic replay',
+          updatedAt: this.now().toISOString(),
+        }
+        await this.attempts.put(key, uncertain)
+        return { kind: 'uncertain', error: uncertain.error ?? 'Scheduled send status is uncertain' }
+      }
+      return {
+        kind: 'uncertain',
+        error: existing.error ?? 'Scheduled provider send is in an uncertain state; refusing automatic replay',
+      }
+    }
+
+    const startedAt = this.now().toISOString()
+    const sendingRecord: IngressScheduledDeliveryAttemptRecord = {
+      key,
+      tenantId: input.tenantId,
+      channel: input.channel,
+      idempotencyKey: input.idempotencyKey,
+      destinationChatId: input.destinationChatId,
+      status: 'sending',
+      messageId: null,
+      error: null,
+      startedAt,
+      updatedAt: startedAt,
+    }
+    await this.attempts.put(key, sendingRecord)
+
+    let outcome: IngressScheduledDeliveryOutcome
+    try {
+      outcome = await performSend()
+    } catch (error) {
+      outcome = {
+        kind: 'uncertain',
+        error: error instanceof Error ? error.message : 'Uncertain scheduled provider dispatch failure',
+      }
+    }
+
+    const updatedAt = this.now().toISOString()
+    if (outcome.kind === 'sent') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'sent',
+        messageId: outcome.messageId,
+        error: null,
+        updatedAt,
+      })
+    } else if (outcome.kind === 'platform_accepted') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'platform_accepted',
+        messageId: outcome.processQueryKey,
+        error: null,
+        updatedAt,
+      })
+    } else if (outcome.kind === 'definite_failure') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'failed',
+        error: outcome.error.slice(0, 1024),
+        updatedAt,
+      })
+    } else {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'uncertain',
+        error: outcome.error.slice(0, 1024),
+        updatedAt,
+      })
+    }
+    return outcome
+  }
+}
 
 /** Live Feishu WebSocket listener control hooks attached by `im-ingress` or `im-gateway`. */
 export interface IngressFeishuListenerHooks {
@@ -184,6 +424,64 @@ export interface IngressNotificationDeliveryHooks {
   }) => Promise<{ readonly status: 'sent'; readonly providerMessageId: string } | { readonly status: 'uncertain' | 'not_found' }>) | undefined
 }
 
+/** Ingress-owned Phase B project-publication dispatch, live audience lookup, and manager DM card hooks. */
+export interface IngressProjectPublicationHooks {
+  /** Dispatch one approved private-to-group publication text to a bound Feishu group with stable idempotency key. */
+  readonly dispatchProjectPublication: (command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly destinationChatId: string
+    readonly text: string
+  }) => Promise<TextPublicationSendOutcome>
+  /** Fetch a fresh authoritative Feishu group membership observation scoped to `(appId, feishuTenantId, chatId)`. */
+  readonly fetchGroupAudience: (query: {
+    readonly tenantId: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly chatId: string
+  }) => Promise<GroupMembershipObservation>
+  /** Send an interactive Feishu approval card strictly to a designated manager's verified active private DM. */
+  readonly sendProjectPublicationApprovalCard: (command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly approver: VerifiedPerson
+    readonly approverMemberId: string
+    readonly card: Readonly<Record<string, unknown>>
+  }) => Promise<{ readonly chatId: string; readonly openMessageId: string } | null>
+}
+
+/** Tenant-scoped scheduled outbound delivery command routed over local ingress IPC. */
+export interface IngressScheduledDeliveryCommand {
+  readonly tenantId: string
+  readonly channel: 'feishu' | 'dingtalk'
+  readonly appId: string
+  readonly enterpriseId: string
+  readonly destinationChatId: string
+  readonly destinationType: 'p2p' | 'group'
+  readonly recipientPersonKey: string
+  readonly idempotencyKey: string
+  readonly text: string
+}
+
+/** Outbound outcome reported by ingress for one scheduled delivery attempt. */
+export type IngressScheduledDeliveryOutcome =
+  | { readonly kind: 'sent'; readonly messageId: string }
+  | { readonly kind: 'platform_accepted'; readonly processQueryKey: string | null }
+  | { readonly kind: 'uncertain'; readonly error: string }
+  | { readonly kind: 'definite_failure'; readonly error: string }
+
+/** Ingress-owned Phase C scheduled delivery dispatch hooks (never exposes channel secrets to tenant runtime). */
+export interface IngressScheduledDeliveryHooks {
+  /** Dispatch one scheduled occurrence message via ingress-owned Feishu or qualified DingTalk proactive credentials. */
+  readonly dispatchScheduledDelivery: (command: IngressScheduledDeliveryCommand) => Promise<IngressScheduledDeliveryOutcome>
+}
+
 /**
  * Sole-writer ingress route store handling idempotent prepare/commit commands,
  * admission generation tagging, previous-generation retention for in-flight deliveries,
@@ -198,6 +496,8 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private dingTalkStatus: ((tenantId: string) => IngressFeishuListenerStatus['dingTalk']) | undefined
   private notificationHooks: IngressNotificationDeliveryHooks | undefined
   private dmBindingHooks: IngressDmBindingHooks | undefined
+  private projectPublicationHooks: IngressProjectPublicationHooks | undefined
+  private scheduledDeliveryHooks: IngressScheduledDeliveryHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   /**
@@ -248,6 +548,211 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   setDmBindingHooks(hooks: IngressDmBindingHooks | undefined): void {
     this.dmBindingHooks = hooks
+  }
+
+  /**
+   * Attach ingress-owned Phase B project publication dispatch, live audience refresh, and manager
+   * DM approval card publishing hooks backed by `FeishuTransport`.
+   *
+   * @param hooks - Ingress Feishu project publication callbacks.
+   */
+  setProjectPublicationHooks(hooks: IngressProjectPublicationHooks | undefined): void {
+    this.projectPublicationHooks = hooks
+  }
+
+  /**
+   * Attach ingress-owned Phase C scheduled delivery outbound sender hooks.
+   *
+   * @param hooks - Channel-aware outbound scheduled delivery callback.
+   */
+  setScheduledDeliveryHooks(hooks: IngressScheduledDeliveryHooks | undefined): void {
+    this.scheduledDeliveryHooks = hooks
+  }
+
+  /**
+   * Dispatch one tenant-scoped scheduled delivery through ingress-owned channel credentials.
+   *
+   * @param command - Channel, bound destination, idempotency key, and rendered body.
+   * @returns Delivery outcome distinguishing Feishu message ID, DingTalk platform acceptance, uncertain, or definite failure.
+   */
+  async dispatchScheduledDelivery(command: IngressScheduledDeliveryCommand): Promise<IngressScheduledDeliveryOutcome> {
+    if (!this.scheduledDeliveryHooks) {
+      return {
+        kind: 'definite_failure',
+        error: 'Ingress scheduled outbound sender is not configured',
+      }
+    }
+    return this.scheduledDeliveryHooks.dispatchScheduledDelivery(command)
+  }
+
+  /**
+   * Persist or revoke a bound DingTalk group route on ingress without altering Feishu routes.
+   *
+   * @param command - Tenant-scoped DingTalk group route activation or revocation.
+   * @returns Confirmation once durably stored.
+   */
+  syncDingTalkGroupRoute(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly routeId: string
+    readonly clientId: string
+    readonly corpId: string
+    readonly conversationId: string
+    readonly projectCode: string
+    readonly recipientPolicy: 'dm_only' | 'group_reply'
+    readonly groupReadable: boolean
+  }): Promise<{ readonly synced: true }> {
+    return this.mutate(async () => {
+      const nowIso = this.nowIso()
+      const existing = this.activeRoutes.get(command.tenantId)
+      const currentRoutes: Record<string, IngressDingTalkGroupRoute> = command.action === 'activate'
+        ? {
+          ...(existing?.dingTalkGroupRoutes ?? {}),
+          [command.routeId]: {
+            routeId: command.routeId,
+            tenantId: command.tenantId,
+            projectCode: command.projectCode,
+            clientId: command.clientId,
+            corpId: command.corpId,
+            conversationId: command.conversationId,
+            recipientPolicy: command.recipientPolicy,
+            groupReadable: command.groupReadable,
+            enabled: true,
+            updatedAt: nowIso,
+          },
+        }
+        : Object.fromEntries(
+          Object.entries(existing?.dingTalkGroupRoutes ?? {}).filter(([key]) => key !== command.routeId),
+        )
+      const nextState: IngressTenantRouteState = existing
+        ? {
+          ...existing,
+          dingTalkGroupRoutes: currentRoutes,
+          updatedAt: nowIso,
+        }
+        : {
+          tenantId: command.tenantId,
+          activeRevisionId: 'rev-0',
+          activeGeneration: 0,
+          activeIngressEnabled: true,
+          activeGroupRoute: null,
+          previousRevisionId: null,
+          previousGeneration: null,
+          previousGroupRoute: null,
+          retainedGenerations: {},
+          inFlightDeliveryGenerations: {},
+          releasedFeishuApps: {},
+          dingTalkGroupRoutes: currentRoutes,
+          updatedAt: nowIso,
+        }
+      await this.activeRoutes.put(command.tenantId, nextState)
+      return { synced: true }
+    })
+  }
+
+  /**
+   * Find an active bound DingTalk group route matching `(clientId, corpId, conversationId)`.
+   *
+   * @param clientId - DingTalk application Client ID.
+   * @param corpId - DingTalk enterprise `corpId`.
+   * @param conversationId - DingTalk group `conversationId`.
+   * @returns Matching active group route or `undefined`.
+   */
+  findActiveDingTalkGroupRoute(
+    clientId: string,
+    corpId: string,
+    conversationId: string,
+  ): IngressDingTalkGroupRoute | undefined {
+    for (const [, state] of this.activeRoutes.entries()) {
+      if (!state.activeIngressEnabled) continue
+      for (const route of Object.values(state.dingTalkGroupRoutes)) {
+        if (route.enabled && route.clientId === clientId && route.corpId === corpId && route.conversationId === conversationId) {
+          return route
+        }
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Whether `(clientId, conversationId)` is currently bound as a DingTalk group chat on ingress.
+   *
+   * @param clientId - DingTalk application Client ID.
+   * @param conversationId - DingTalk group `conversationId`.
+   * @returns `true` when an enabled group route exists for that app and conversation.
+   */
+  hasBoundDingTalkGroupChat(clientId: string, conversationId: string): boolean {
+    for (const [, state] of this.activeRoutes.entries()) {
+      for (const route of Object.values(state.dingTalkGroupRoutes)) {
+        if (route.enabled && route.clientId === clientId && route.conversationId === conversationId) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  /**
+   * Dispatch one approved project publication to its bound Feishu group via ingress-owned credentials.
+   *
+   * @param command - Tenant-scoped approved publication payload and stable Feishu `uuid` idempotency key.
+   * @returns Exact platform message ID, deterministic failure, or uncertain outcome.
+   */
+  async dispatchProjectPublication(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly destinationChatId: string
+    readonly text: string
+  }): Promise<TextPublicationSendOutcome> {
+    if (!this.projectPublicationHooks) {
+      return {
+        kind: 'definite_failure',
+        retryable: true,
+        error: 'Ingress project publication outbound sender is not configured',
+      }
+    }
+    return this.projectPublicationHooks.dispatchProjectPublication(command)
+  }
+
+  /**
+   * Query live Feishu group membership via ingress-owned credentials for pre-send authorization checks.
+   *
+   * @param query - Tenant, app, Feishu tenant, and bound group chat ID.
+   * @returns Authoritative group membership observation (fails closed with `complete: false` if unavailable).
+   */
+  async fetchGroupAudience(query: {
+    readonly tenantId: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly chatId: string
+  }): Promise<GroupMembershipObservation> {
+    if (!this.projectPublicationHooks) {
+      return { complete: false, members: [], observedAt: this.nowIso() }
+    }
+    return this.projectPublicationHooks.fetchGroupAudience(query)
+  }
+
+  /**
+   * Send a best-effort Feishu interactive approval card to a designated manager's verified private DM.
+   *
+   * @param command - Tenant, publication, approver identity, and bounded Card 2.0 JSON payload.
+   * @returns Bound private DM `chatId` and `openMessageId`, or null when unavailable.
+   */
+  async sendProjectPublicationApprovalCard(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly approver: VerifiedPerson
+    readonly approverMemberId: string
+    readonly card: Readonly<Record<string, unknown>>
+  }): Promise<{ readonly chatId: string; readonly openMessageId: string } | null> {
+    if (!this.projectPublicationHooks) return null
+    return this.projectPublicationHooks.sendProjectPublicationApprovalCard(command)
   }
 
   /**
@@ -512,6 +1017,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         retainedGenerations: { '0': initialSnapshot },
         inFlightDeliveryGenerations: {},
         releasedFeishuApps: {},
+        dingTalkGroupRoutes: {},
         updatedAt: this.nowIso(),
       }
       await this.activeRoutes.put(input.tenantId, seeded)
@@ -660,6 +1166,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         retainedGenerations: nextRetained,
         inFlightDeliveryGenerations: { ...previousInFlight },
         releasedFeishuApps: nextReleasedApps,
+        dingTalkGroupRoutes: { ...(current?.dingTalkGroupRoutes ?? {}) },
         updatedAt: nowIso,
       }
       await this.activeRoutes.put(command.tenantId, nextState)
@@ -1095,6 +1602,7 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
     command: z.object({
       tenantId: z.string().min(1),
       operatorId: z.string().min(1),
+      provider: z.enum(['feishu', 'dingtalk']).optional(),
       appId: z.string().min(1),
       feishuTenantId: z.string().min(1),
       dmChatId: z.string().min(1),
@@ -1108,6 +1616,79 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('revoke_dm_binding'),
     tenantId: z.string().min(1),
     bindingKey: z.string().min(1),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_project_publication'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      publicationId: z.uuid(),
+      idempotencyKey: z.string().min(1).max(50),
+      appId: z.string().min(1),
+      feishuTenantId: z.string().min(1),
+      destinationChatId: z.string().min(1),
+      text: z.string().min(1).max(16_384),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('fetch_group_audience'),
+    query: z.object({
+      tenantId: z.string().min(1),
+      appId: z.string().min(1),
+      feishuTenantId: z.string().min(1),
+      chatId: z.string().min(1),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('send_project_pub_card'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      publicationId: z.uuid(),
+      idempotencyKey: z.string().min(1).max(50),
+      appId: z.string().min(1),
+      feishuTenantId: z.string().min(1),
+      approver: z.object({
+        provider: z.literal('feishu'),
+        appId: z.string().min(1),
+        tenantId: z.string().min(1),
+        family: z.enum(identifierFamilies),
+        value: z.string().min(1),
+      }).strict(),
+      approverMemberId: z.string().min(1),
+      card: z.record(z.string(), z.unknown()),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_scheduled_delivery'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      channel: z.enum(['feishu', 'dingtalk']),
+      appId: z.string().min(1),
+      enterpriseId: z.string().min(1),
+      destinationChatId: z.string().min(1),
+      destinationType: z.enum(['p2p', 'group']),
+      recipientPersonKey: z.string().min(1),
+      idempotencyKey: z.string().min(1).max(512),
+      text: z.string().min(1).max(16_384),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('sync_dingtalk_group_route'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      action: z.enum(['activate', 'revoke']),
+      routeId: z.string().min(1),
+      clientId: z.string().min(1),
+      corpId: z.string().min(1),
+      conversationId: z.string().min(1),
+      projectCode: z.string().min(1),
+      recipientPolicy: z.enum(['dm_only', 'group_reply']),
+      groupReadable: z.boolean(),
+    }).strict(),
   }).strict(),
 ])
 
@@ -1145,7 +1726,13 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     botOpenId: z.string().min(1).nullable().optional(),
     listenerState: z.enum(['active', 'stopped', 'not_configured']),
     websocketState: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'not_configured']).optional(),
-    dingTalk: z.object({ clientId: z.string().min(1), connected: z.boolean() }).strict().optional(),
+    dingTalk: z.object({
+      clientId: z.string().min(1),
+      connected: z.boolean(),
+      corpId: z.string().min(1).optional(),
+      allowGroupChat: z.boolean().optional(),
+      proactiveQualified: z.boolean().optional(),
+    }).strict().optional(),
     activeIngressEnabled: z.boolean(),
     activeGroupRouteChatId: z.string().min(1).nullable(),
     releasedApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema),
@@ -1183,6 +1770,48 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     id: z.string().min(1),
     type: z.literal('revoke_dm_binding_ack'),
     revoked: z.literal(true),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_project_publication_ack'),
+    outcome: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('sent'), platformMessageId: z.string().min(1) }).strict(),
+      z.object({ kind: z.literal('uncertain'), error: z.string() }).strict(),
+      z.object({
+        kind: z.literal('definite_failure'),
+        retryable: z.boolean(),
+        error: z.string(),
+        code: z.number().int().optional(),
+      }).strict(),
+    ]),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('fetch_group_audience_ack'),
+    observation: groupMembershipObservationSchema,
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('send_project_pub_card_ack'),
+    sent: z.object({
+      chatId: z.string().min(1),
+      openMessageId: z.string().min(1),
+    }).strict().nullable(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_scheduled_delivery_ack'),
+    outcome: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('sent'), messageId: z.string().min(1) }).strict(),
+      z.object({ kind: z.literal('platform_accepted'), processQueryKey: z.string().min(1).nullable() }).strict(),
+      z.object({ kind: z.literal('uncertain'), error: z.string() }).strict(),
+      z.object({ kind: z.literal('definite_failure'), error: z.string() }).strict(),
+    ]),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('sync_dingtalk_group_route_ack'),
+    synced: z.literal(true),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -1623,6 +2252,71 @@ export class IngressRouteIpcServer {
         })
         return
       }
+      if (frame.type === 'dispatch_project_publication') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on dispatch_project_publication' })
+          return
+        }
+        const outcome = await this.store.dispatchProjectPublication(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'dispatch_project_publication_ack',
+          outcome,
+        })
+        return
+      }
+      if (frame.type === 'fetch_group_audience') {
+        if (frame.query.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on fetch_group_audience' })
+          return
+        }
+        const observation = await this.store.fetchGroupAudience(frame.query)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'fetch_group_audience_ack',
+          observation,
+        })
+        return
+      }
+      if (frame.type === 'send_project_pub_card') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on send_project_pub_card' })
+          return
+        }
+        const sent = await this.store.sendProjectPublicationApprovalCard(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'send_project_pub_card_ack',
+          sent,
+        })
+        return
+      }
+      if (frame.type === 'dispatch_scheduled_delivery') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on dispatch_scheduled_delivery' })
+          return
+        }
+        const outcome = await this.store.dispatchScheduledDelivery(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'dispatch_scheduled_delivery_ack',
+          outcome,
+        })
+        return
+      }
+      if (frame.type === 'sync_dingtalk_group_route') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on sync_dingtalk_group_route' })
+          return
+        }
+        const synced = await this.store.syncDingTalkGroupRoute(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'sync_dingtalk_group_route_ack',
+          synced: synced.synced,
+        })
+        return
+      }
       const inspected = await this.store.inspectRequest(frame.requestId)
       writeFrame(socket, {
         id: frame.id,
@@ -1657,7 +2351,7 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
   constructor(
     private readonly socketPath: string,
     private readonly tenantId: string,
-    private readonly timeoutMs = 5_000,
+    private readonly timeoutMs = 15_000,
     private readonly socketPolicy?: RouteIpcSocketClientPolicy,
   ) {}
 
@@ -1844,6 +2538,108 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected revoke_dm_binding response')
     }
     return { revoked: true }
+  }
+
+  /**
+   * Dispatch an approved project publication through ingress-owned Feishu credentials over route IPC.
+   *
+   * @param command - Tenant-scoped publication payload and stable Feishu `uuid` idempotency key.
+   * @returns Platform send outcome (`sent`, `uncertain`, or `definite_failure`).
+   */
+  async dispatchProjectPublication(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly destinationChatId: string
+    readonly text: string
+  }): Promise<TextPublicationSendOutcome> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'dispatch_project_publication', command })
+    if (res.type !== 'dispatch_project_publication_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected dispatch_project_publication response')
+    }
+    return res.outcome
+  }
+
+  /**
+   * Request a fresh live Feishu group membership observation from ingress over route IPC.
+   *
+   * @param query - Tenant, app, Feishu tenant, and bound group chat ID.
+   * @returns Authoritative group membership observation from ingress.
+   */
+  async fetchGroupAudience(query: {
+    readonly tenantId: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly chatId: string
+  }): Promise<GroupMembershipObservation> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'fetch_group_audience', query })
+    if (res.type !== 'fetch_group_audience_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected fetch_group_audience response')
+    }
+    return res.observation
+  }
+
+  /**
+   * Send a best-effort Feishu interactive approval card to a designated manager's verified private DM via ingress.
+   *
+   * @param command - Tenant, publication, approver identity, and bounded Card 2.0 JSON payload.
+   * @returns Bound private DM chat ID and Feishu `open_message_id`, or null if unavailable.
+   */
+  async sendProjectPublicationApprovalCard(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly approver: VerifiedPerson
+    readonly approverMemberId: string
+    readonly card: Readonly<Record<string, unknown>>
+  }): Promise<{ readonly chatId: string; readonly openMessageId: string } | null> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'send_project_pub_card', command })
+    if (res.type !== 'send_project_pub_card_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected send_project_pub_card response')
+    }
+    return res.sent
+  }
+
+  /**
+   * Dispatch a tenant-scoped scheduled outbound delivery through ingress-owned channel credentials.
+   *
+   * @param command - Channel, destination, recipient, idempotency key, and rendered message body.
+   * @returns Delivery outcome distinguishing message ID, platform acceptance, uncertain, or definite failure.
+   */
+  async dispatchScheduledDelivery(command: IngressScheduledDeliveryCommand): Promise<IngressScheduledDeliveryOutcome> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'dispatch_scheduled_delivery', command })
+    if (res.type !== 'dispatch_scheduled_delivery_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected dispatch_scheduled_delivery response')
+    }
+    return res.outcome
+  }
+
+  /**
+   * Synchronize a bound DingTalk group route activation or revocation onto ingress.
+   *
+   * @param command - DingTalk group route command.
+   * @returns Confirmation once durably stored on ingress.
+   */
+  async syncDingTalkGroupRoute(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly routeId: string
+    readonly clientId: string
+    readonly corpId: string
+    readonly conversationId: string
+    readonly projectCode: string
+    readonly recipientPolicy: 'dm_only' | 'group_reply'
+    readonly groupReadable: boolean
+  }): Promise<{ readonly synced: true }> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'sync_dingtalk_group_route', command })
+    if (res.type !== 'sync_dingtalk_group_route_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected sync_dingtalk_group_route response')
+    }
+    return { synced: true }
   }
 
   private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {

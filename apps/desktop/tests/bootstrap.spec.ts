@@ -373,6 +373,7 @@ describe('bootDesktopClient', () => {
     await broker.enrollLinux({ connectionId: 'inspected' })
     await broker.resumeSavedLinux(session)
     await broker.cloudModel({ connection: session, action: 'configure', model: 'deepseek-flash' })
+    await broker.cloudWebSearch({ connection: session, action: 'configure' })
     await broker.cloudFeishu({ connection: session, action: 'configure', appId: 'cli_test_001' })
     const dingTalk = { connection: session, action: 'configure', clientId: 'ding-app', corpId: 'ding-corp', senderId: 'sender-1', conversationId: 'cid-test' }
     await broker.cloudDingTalk(dingTalk)
@@ -388,6 +389,7 @@ describe('bootDesktopClient', () => {
       { cmd: 'admin_broker_enroll_linux', args: { connectionId: 'inspected' } },
       { cmd: 'admin_broker_resume_saved_linux', args: { args: session } },
       { cmd: 'admin_broker_cloud_model', args: { args: { connection: session, action: 'configure', model: 'deepseek-flash' } } },
+      { cmd: 'admin_broker_cloud_web_search', args: { args: { connection: session, action: 'configure' } } },
       { cmd: 'admin_broker_cloud_feishu', args: { args: { connection: session, action: 'configure', appId: 'cli_test_001' } } },
       { cmd: 'admin_broker_cloud_dingtalk', args: { args: dingTalk } },
       { cmd: 'admin_broker_saved_linux_status', args: { args: { connection: session, reconnect: false } } },
@@ -607,5 +609,84 @@ describe('bootDesktopClient', () => {
     }
     await bootDesktopClient(options)
     await expect(bootDesktopClient(options)).rejects.toThrow(/one-shot/)
+  })
+
+  it('installs confirmProjectPublication on __DSH_ADMIN_BROKER__ delegating to admin_broker_confirm_project_publication', async () => {
+    const { port, commands } = createMockPort({})
+    const root = document.createElement('div')
+    await bootDesktopClient({
+      port,
+      root,
+      extensionVersion: 'test',
+      loadBundle: async () => {},
+      createAppEntry: () => ({ run: async () => {} }),
+    })
+    const broker = (globalThis as Record<string, unknown>).__DSH_ADMIN_BROKER__ as {
+      confirmProjectPublication: (args: Record<string, unknown>) => Promise<unknown>
+    }
+    expect(typeof broker.confirmProjectPublication).toBe('function')
+    const req = {
+      endpointUrl: 'https://127.0.0.1:8444',
+      deviceToken: 'dsh-dev.bob',
+      path: '/v1/org/project-publications/decide',
+      body: { publicationId: '33333333-3333-4333-8333-333333333333', decision: 'approve' },
+      confirmation: {
+        action: 'approve_project_publication',
+        organizationName: 'Octopus NGO',
+        projectCode: 'proj-b',
+        publicationId: '33333333-3333-4333-8333-333333333333',
+        taskId: 'task-1',
+        revisionId: 'rev-1',
+        destinationChatId: 'oc_group_1',
+        payloadKind: 'text_summary',
+        bindingDigest: 'a'.repeat(64),
+        audienceSummary: 'Bound project group',
+      },
+    }
+    await broker.confirmProjectPublication(req)
+    const invoked = commands.find(c => c.cmd === 'admin_broker_confirm_project_publication')
+    expect(invoked?.args).toEqual({ args: req })
+  })
+
+  it('installs confirmConnectorWrite on __DSH_ADMIN_BROKER__ delegating to admin_broker_confirm_connector_write', async () => {
+    const { port, commands } = createMockPort({})
+    const root = document.createElement('div')
+    await bootDesktopClient({
+      port,
+      root,
+      extensionVersion: 'test',
+      loadBundle: async () => {},
+      createAppEntry: () => ({ run: async () => {} }),
+    })
+    const broker = (globalThis as Record<string, unknown>).__DSH_ADMIN_BROKER__ as DesktopAdminBrokerBridge
+    expect(typeof broker.confirmConnectorWrite).toBe('function')
+    const req = {
+      endpointUrl: 'https://127.0.0.1:8444',
+      actionProof: {
+        deviceId: 'dev_approver_d',
+        challengeId: '44444444-4444-4444-8444-444444444444',
+        signatureBase64: 'c2lnbmF0dXJl',
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+      path: '/v1/org/connectors/writes/decide',
+      body: { writeId: '33333333-3333-4333-8333-333333333333', decision: 'approve' },
+      confirmation: {
+        action: 'approve_connector_write',
+        organizationName: 'Octopus NGO',
+        projectCode: 'proj-phase-d',
+        writeId: '33333333-3333-4333-8333-333333333333',
+        resourceId: 'feishu-base-test-01',
+        recordId: 'rec_test_d001',
+        fieldId: 'fld_marker_01',
+        fieldName: '验收标记',
+        proposedValueSha256: 'd'.repeat(64),
+        bindingDigest: 'c'.repeat(64),
+        audience: 'private',
+        audienceSummary: 'proj-phase-d / 验收标记',
+      },
+    }
+    await broker.confirmConnectorWrite(req)
+    const invoked = commands.find(c => c.cmd === 'admin_broker_confirm_connector_write')
+    expect(invoked?.args).toEqual({ args: req })
   })
 })

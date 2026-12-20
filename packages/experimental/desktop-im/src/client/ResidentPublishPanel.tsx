@@ -8,6 +8,8 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import type {
   CloudActivateInput,
   CloudActivateResult,
+  CloudCapabilityStatusClient,
+  CloudDingTalkOrgStatusClient,
   CloudFeishuParticipantClient,
   CloudGroupBindingBeginInput,
   CloudGroupBindingBeginResult,
@@ -16,6 +18,8 @@ import type {
   CloudGroupChallengeClient,
   CloudInspectResult,
   CloudOrgConnectionSummary,
+  CloudPhaseCReadinessClient,
+  CloudPhaseDReadinessClient,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudReleaseOwnershipResult,
@@ -47,6 +51,24 @@ import {
   type CloudInboxCompanionActions,
 } from './CloudApprovalInboxSection.tsx'
 import {
+  CloudTasksArtifactsSection,
+  type CloudTasksArtifactsActions,
+} from './CloudTasksArtifactsSection.tsx'
+import {
+  CloudSchedulesSection,
+  type CloudSchedulesActions,
+} from './CloudSchedulesSection.tsx'
+import {
+  CloudProjectPublicationInboxSection,
+  countPendingProjectPublications,
+  type CloudProjectPublicationInboxActions,
+} from './CloudProjectPublicationInboxSection.tsx'
+import {
+  CloudConnectorsSection,
+  countAttentionConnectorWrites,
+  type CloudConnectorsActions,
+} from './CloudConnectorsSection.tsx'
+import {
   createWindowNativeAdminBroker,
   type AdminIsolationStatusClient,
   type CloudFeishuStatusClient,
@@ -64,6 +86,10 @@ import css from './ImSettings.module.css'
 export interface ResidentCloudActions {
   shared?: SharedEmployeeActions | undefined
   pickDirectory(this: void): Promise<string | null>
+  getCapabilityStatus?(this: void, signal?: AbortSignal): Promise<CloudCapabilityStatusClient | null>
+  getPhaseCReadiness?(this: void, signal?: AbortSignal): Promise<CloudPhaseCReadinessClient | null>
+  getPhaseDReadiness?(this: void, signal?: AbortSignal): Promise<CloudPhaseDReadinessClient | null>
+  getDingTalkStatus?(this: void, signal?: AbortSignal): Promise<CloudDingTalkOrgStatusClient>
   getStatus(this: void, signal?: AbortSignal): Promise<ResidentAdminStatus>
   configureEndpoint(this: void, input: ResidentAdminEndpointInput): Promise<ResidentAdminStatus>
   probeServer(this: void): Promise<{ readonly protocolVersion: number; readonly status: ResidentAdminStatus }>
@@ -92,6 +118,14 @@ export interface ResidentCloudActions {
   review?: CloudReleaseReviewActions | undefined
   /** Optional v2 server-backed approval inbox actions. */
   inbox?: CloudInboxCompanionActions | undefined
+  /** Optional Phase B enrolled-device cloud tasks, artifacts, and local continuation actions. */
+  tasks?: CloudTasksArtifactsActions | undefined
+  /** Optional Phase C enrolled-device schedule inspection actions. */
+  schedules?: CloudSchedulesActions | undefined
+  /** Optional Phase B separate non-host project-owner publication inbox actions. */
+  projectPublications?: CloudProjectPublicationInboxActions | undefined
+  /** Optional Phase D institution-authorized business connector enrollment, preview, and write inbox actions. */
+  connectors?: CloudConnectorsActions | undefined
   /** Optional injectable native administrator broker (defaults to Tauri `window.__DSH_ADMIN_BROKER__`). */
   broker?: NativeAdminBrokerClient | undefined
 }
@@ -111,6 +145,10 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
 }) {
   const id = useId()
   const [status, setStatus] = useState<ResidentAdminStatus | null>(null)
+  const [capabilityStatus, setCapabilityStatus] = useState<CloudCapabilityStatusClient | null>(null)
+  const [phaseCReadiness, setPhaseCReadiness] = useState<CloudPhaseCReadinessClient | null>(null)
+  const [phaseDReadiness, setPhaseDReadiness] = useState<CloudPhaseDReadinessClient | null>(null)
+  const [connectorAttentionCount, setConnectorAttentionCount] = useState<number>(0)
   const [candidates, setCandidates] = useState<readonly PublishCandidate[]>([])
   const [inspectData, setInspectData] = useState<CloudInspectResult | null>(null)
 
@@ -148,9 +186,12 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   const hasV2OrgFlow = Boolean(actions.org && actions.review && actions.inbox)
-  const [activeTab, setActiveTab] = useState<'connect' | 'install' | 'review' | 'inbox' | 'feishu' | 'dingtalk'>(
+  const [activeTab, setActiveTab] = useState<
+    'connect' | 'install' | 'review' | 'inbox' | 'tasks' | 'schedules' | 'projectPub' | 'connectors' | 'feishu' | 'dingtalk'
+  >(
     hasV2OrgFlow ? 'connect' : 'feishu',
   )
+  const [projectPubPendingCount, setProjectPubPendingCount] = useState<number>(0)
   const [orgStatus, setOrgStatus] = useState<CloudOrgConnectionSummary | null>(null)
   const [savedConnection, setSavedConnection] = useState<SavedLinuxConnectionStatusClient | null>(null)
   const [savedConnectionLoaded, setSavedConnectionLoaded] = useState(false)
@@ -186,7 +227,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
     if (orgReachable && tenantId && actions.shared && activeTab === 'review') void actions.shared.list(controller.signal)
       .then((catalog) => { if (!controller.signal.aborted && catalog.directPublishEnabled) setDirectTenant(tenantId) })
       .catch(() => { /* Review submission remains available on legacy deployments. */ })
-    return () => controller.abort()
+    return () =>{  controller.abort() }
   }, [actions.shared, orgReachable, orgStatus?.tenantId, activeTab])
   const [pendingCount, setPendingCount] = useState<number>(0)
   const broker = useMemo(() => actions.broker ?? createWindowNativeAdminBroker(), [actions.broker])
@@ -228,6 +269,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   useEffect(() => {
     if (!hasV2OrgFlow || !actions.org || !actions.inbox) return
     const lifetime = new AbortController()
+    const isAborted = (): boolean => lifetime.signal.aborted
     const orgActions = actions.org
     const inboxActions = actions.inbox
     void broker.isolationStatus().then((loadedIsolation) => {
@@ -265,12 +307,54 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         if (!lifetime.signal.aborted) setAdminSession(sess)
         const inboxRes = await inboxActions.listRequests({ status: 'pending' }).catch(() => null)
         if (!lifetime.signal.aborted && inboxRes) setPendingCount(inboxRes.pendingCount)
+        if (actions.projectPublications) {
+          const projectPubs = await actions.projectPublications.listPublications().catch(() => null)
+          if (!isAborted() && projectPubs) {
+            setProjectPubPendingCount(countPendingProjectPublications(projectPubs))
+          }
+        }
+        if (actions.getCapabilityStatus) {
+          const capRes = await actions.getCapabilityStatus(lifetime.signal).catch(() => null)
+          if (!lifetime.signal.aborted) setCapabilityStatus(capRes)
+        }
+        if (actions.getPhaseCReadiness) {
+          const readinessRes = await actions.getPhaseCReadiness(lifetime.signal).catch(() => null)
+          if (!isAborted()) setPhaseCReadiness(readinessRes)
+        }
+        if (actions.getPhaseDReadiness) {
+          const phaseDRes = await actions.getPhaseDReadiness(lifetime.signal).catch(() => null)
+          if (!isAborted()) setPhaseDReadiness(phaseDRes)
+        }
+        if (actions.connectors) {
+          const connWrites = await actions.connectors.listWrites().catch(() => null)
+          if (!isAborted() && connWrites) {
+            setConnectorAttentionCount(countAttentionConnectorWrites(connWrites))
+          }
+        }
+      } else {
+        setProjectPubPendingCount(0)
+        setConnectorAttentionCount(0)
       }
     }).catch(() => {
       if (!lifetime.signal.aborted) setSavedConnectionLoaded(true)
     })
     return () => { lifetime.abort() }
   }, [actions, broker, hasV2OrgFlow])
+
+  const refreshCapabilityStatus = useCallback(async () => {
+    if (actions.getCapabilityStatus) {
+      const next = await actions.getCapabilityStatus().catch(() => null)
+      setCapabilityStatus(next)
+    }
+    if (actions.getPhaseCReadiness) {
+      const readiness = await actions.getPhaseCReadiness().catch(() => null)
+      setPhaseCReadiness(readiness)
+    }
+    if (actions.getPhaseDReadiness) {
+      const phaseD = await actions.getPhaseDReadiness().catch(() => null)
+      setPhaseDReadiness(phaseD)
+    }
+  }, [actions])
 
   useEffect(() => {
     if (!hasV2OrgFlow || !savedConnectionLoaded) return
@@ -296,7 +380,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
     let timer: ReturnType<typeof setTimeout> | undefined
     if (savedConnection?.state === 'reconnecting' || savedConnection?.state === 'service_unavailable') {
       const waitMs = Math.max(2000, Math.min(savedConnection.nextRetryInMs ?? 5000, 30_000))
-      timer = setTimeout(() => pollSaved(false), waitMs)
+      timer = setTimeout(() =>{  pollSaved(false) }, waitMs)
     }
     return () => {
       active = false
@@ -512,7 +596,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
             role="tab"
             aria-selected={activeTab === 'connect'}
             className={`${css.tabBtn} ${activeTab === 'connect' ? css.tabActive : ''}`}
-            onClick={() => setActiveTab('connect')}
+            onClick={() =>{  setActiveTab('connect') }}
             data-testid="cloud-tab-connect"
           >
             {t('cloudTabConnectOrg')}
@@ -522,7 +606,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
             role="tab"
             aria-selected={activeTab === 'install'}
             className={`${css.tabBtn} ${activeTab === 'install' ? css.tabActive : ''}`}
-            onClick={() => setActiveTab('install')}
+            onClick={() =>{  setActiveTab('install') }}
             data-testid="cloud-tab-install"
           >
             {t('cloudTabInstallLinux')}
@@ -532,7 +616,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
             role="tab"
             aria-selected={activeTab === 'review'}
             className={`${css.tabBtn} ${activeTab === 'review' ? css.tabActive : ''}`}
-            onClick={() => setActiveTab('review')}
+            onClick={() =>{  setActiveTab('review') }}
             data-testid="cloud-tab-review"
           >
             {t('cloudTabReviewSubmit')}
@@ -542,7 +626,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
             role="tab"
             aria-selected={activeTab === 'inbox'}
             className={`${css.tabBtn} ${activeTab === 'inbox' ? css.tabActive : ''}`}
-            onClick={() => setActiveTab('inbox')}
+            onClick={() =>{  setActiveTab('inbox') }}
             data-testid="cloud-tab-inbox"
           >
             <span>{t('cloudTabApprovalInbox')}</span>
@@ -550,12 +634,66 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
               <span className={css.badge} data-testid="cloud-tab-pending-badge">{pendingCount}</span>
             )}
           </button>
+          {actions.tasks && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'tasks'}
+              className={`${css.tabBtn} ${activeTab === 'tasks' ? css.tabActive : ''}`}
+              onClick={() => { setActiveTab('tasks') }}
+              data-testid="cloud-tab-tasks"
+            >
+              {t('cloudTabTasksArtifacts')}
+            </button>
+          )}
+          {actions.schedules && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'schedules'}
+              className={`${css.tabBtn} ${activeTab === 'schedules' ? css.tabActive : ''}`}
+              onClick={() => { setActiveTab('schedules') }}
+              data-testid="cloud-tab-schedules"
+            >
+              {t('cloudTabSchedules')}
+            </button>
+          )}
+          {actions.projectPublications && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'projectPub'}
+              className={`${css.tabBtn} ${activeTab === 'projectPub' ? css.tabActive : ''}`}
+              onClick={() => { setActiveTab('projectPub') }}
+              data-testid="cloud-tab-project-pub"
+            >
+              <span>{t('cloudTabProjectPubInbox')}</span>
+              {projectPubPendingCount > 0 && (
+                <span className={css.badge} data-testid="cloud-tab-project-pub-badge">{projectPubPendingCount}</span>
+              )}
+            </button>
+          )}
+          {actions.connectors && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'connectors'}
+              className={`${css.tabBtn} ${activeTab === 'connectors' ? css.tabActive : ''}`}
+              onClick={() => { setActiveTab('connectors') }}
+              data-testid="cloud-tab-connectors"
+            >
+              <span>{t('cloudTabConnectors')}</span>
+              {connectorAttentionCount > 0 && (
+                <span className={css.badge} data-testid="cloud-tab-connectors-badge">{connectorAttentionCount}</span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'feishu'}
             className={`${css.tabBtn} ${activeTab === 'feishu' ? css.tabActive : ''}`}
-            onClick={() => setActiveTab('feishu')}
+            onClick={() =>{  setActiveTab('feishu') }}
             data-testid="cloud-tab-feishu"
           >
             {t('cloudTabFeishuAdvanced')}
@@ -566,12 +704,36 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
               role="tab"
               aria-selected={activeTab === 'dingtalk'}
               className={`${css.tabBtn} ${activeTab === 'dingtalk' ? css.tabActive : ''}`}
-              onClick={() => setActiveTab('dingtalk')}
+              onClick={() => { setActiveTab('dingtalk') }}
               data-testid="cloud-tab-dingtalk"
             >
               {t('cloudTabDingTalk')}
             </button>
           )}
+        </div>
+      )}
+
+      {phaseCReadiness && (
+        <div className={css.hint} data-testid="cloud-phase-c-readiness">
+          <strong>{t('cloudPhaseCReadinessHeading')}</strong>
+          {' · '}
+          <span>
+            {phaseCReadiness.scheduling.qualified
+              ? t('cloudPhaseCSchedulerReady')
+              : t('cloudPhaseCSchedulerUnqualified')}
+          </span>
+          {' · '}
+          <span>
+            {phaseCReadiness.standingTeams.qualified
+              ? t('cloudPhaseCTeamsReady')
+              : t('cloudPhaseCTeamsUnqualified')}
+          </span>
+          {' · '}
+          <span>
+            {phaseCReadiness.workflows.qualified
+              ? t('cloudPhaseCWorkflowsReady')
+              : t('cloudPhaseCWorkflowsUnqualified')}
+          </span>
         </div>
       )}
 
@@ -582,6 +744,9 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           busy={busy}
           available={orgReachable && isolation?.isolated === true}
           localDingTalk={localDingTalk}
+          orgStatus={orgStatus}
+          phaseCReadiness={phaseCReadiness}
+          getDingTalkOrgStatus={actions.getDingTalkStatus}
           ensureAdminSession={ensureAdminSession}
           onOpenServerUpdate={() => { setActiveTab('install') }}
           t={t}
@@ -595,15 +760,17 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           broker={broker}
           isolation={isolation}
           orgStatus={orgStatus}
+          capabilityStatus={capabilityStatus}
+          onRefreshCapabilityStatus={refreshCapabilityStatus}
           savedConnection={savedConnection}
           adminSession={adminSession}
           ensureAdminSession={ensureAdminSession}
           onOrgStatusChange={setOrgStatus}
           onSavedConnectionChange={setSavedConnection}
           onAdminSessionChange={setAdminSession}
-          onResumeDraft={() => setActiveTab('review')}
-          onJumpToConnect={() => setActiveTab('connect')}
-          onOpenInstallTab={() => setActiveTab('install')}
+          onResumeDraft={() =>{  setActiveTab('review') }}
+          onJumpToConnect={() =>{  setActiveTab('connect') }}
+          onOpenInstallTab={() =>{  setActiveTab('install') }}
           t={t}
         />
       )}
@@ -613,6 +780,9 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           candidates={candidates}
           capabilities={orgStatus?.capabilities ?? status?.capabilities ?? null}
           orgStatus={orgStatus}
+          capabilityStatus={capabilityStatus}
+          phaseCReadiness={phaseCReadiness}
+          phaseDReadiness={phaseDReadiness}
           actions={actions.review}
           publishDirect={directTenant && directTenant === orgStatus?.tenantId ? actions.shared?.publish : undefined}
           onConnect={() => { setActiveTab('connect') }}
@@ -627,14 +797,63 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         <CloudApprovalInboxSection
           orgStatus={orgStatus}
           savedConnection={savedConnection}
+          capabilityStatus={capabilityStatus}
+          phaseDReadiness={phaseDReadiness}
+          onRefreshCapabilityStatus={refreshCapabilityStatus}
           broker={broker}
           isolation={isolation}
           adminSession={adminSession}
           ensureAdminSession={ensureAdminSession}
           actions={actions.inbox}
           onConnectFeishu={() => { setActiveTab('feishu') }}
-          onAdminSessionInvalidated={() => setAdminSession(null)}
+          onAdminSessionInvalidated={() =>{  setAdminSession(null) }}
           onRequestUpdated={setPendingCount}
+          t={t}
+        />
+      )}
+
+      {hasV2OrgFlow && actions.tasks && activeTab === 'tasks' && (
+        <CloudTasksArtifactsSection
+          orgStatus={orgStatus}
+          actions={actions.tasks}
+          onPublicationRequested={() => { setProjectPubPendingCount(prev => prev + 1) }}
+          t={t}
+        />
+      )}
+
+      {hasV2OrgFlow && actions.schedules && activeTab === 'schedules' && (
+        <CloudSchedulesSection
+          orgStatus={orgStatus}
+          phaseCReadiness={phaseCReadiness}
+          actions={actions.schedules}
+          broker={broker}
+          ensureAdminSession={ensureAdminSession}
+          t={t}
+        />
+      )}
+
+      {hasV2OrgFlow && actions.projectPublications && activeTab === 'projectPub' && (
+        <CloudProjectPublicationInboxSection
+          orgStatus={orgStatus}
+          isolation={isolation}
+          broker={broker}
+          actions={actions.projectPublications}
+          onPendingCountChange={setProjectPubPendingCount}
+          t={t}
+        />
+      )}
+
+      {hasV2OrgFlow && actions.connectors && activeTab === 'connectors' && (
+        <CloudConnectorsSection
+          orgStatus={orgStatus}
+          isolation={isolation}
+          broker={broker}
+          adminSession={adminSession}
+          ensureAdminSession={ensureAdminSession}
+          onAdminSessionInvalidated={() => { setAdminSession(null) }}
+          actions={actions.connectors}
+          onAttentionCountChange={setConnectorAttentionCount}
+          onReadinessChange={setPhaseDReadiness}
           t={t}
         />
       )}

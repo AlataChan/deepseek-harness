@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`ask-knowledge` is the capability seam for the web GUI host's knowledge-library catalog, ingest, session-only extract, attach, and retrieve: the abstract `AskKnowledge` service (`ctx.askKnowledge`) is the Service Definition, providers own the catalog and sidecar, and official session remotes consume it. `beginIngest` / `finishIngest` is the upload path; `beginExtract` / `finishExtract` converts one file for this session without writing catalog; `attach` returns a same-process lease. A missing service fails as `session/ask-knowledge-unavailable`.
+`ask-knowledge` is the capability seam for the web GUI host's knowledge-library catalog, ingest, session-only extract, ordered multi-library binding, and retrieve: the abstract `AskKnowledge` service (`ctx.askKnowledge`) is the Service Definition, providers own the catalog and sidecar, and official session remotes consume it. `beginIngest` / `finishIngest` uploads into a vault; `beginExtract` / `finishExtract` converts one file for this session without writing the catalog; `attach` (`'replace'` or duplicate-free `'append'` with rollback), optional `prepareAppend` and `withSessionLock` for atomic durable batches, `reorderBindings`, and `detach` manage session bindings. A missing service fails as `session/ask-knowledge-unavailable`.
 
 ## Table of Contents
 
@@ -34,4 +34,4 @@ None; this package neither assembles nor sends a provider request.
 
 ### Dev Note
 
-The seam owns the vocabulary, not the copy: neutral error codes plus `ASK_KNOWLEDGE_TERMS_SCHEMA` are exported here, and overlay packages map the Chinese sentences. `ask-knowledge/bound`/`unbound` merge into `SessionEventMap` here (no `@mode`), the `askKnowledgeBinding` projection is registered by the provider, and the `/client` outlet must stay type-only so a browser aggregate never loads the Host service.
+The seam owns the vocabulary, not the copy: neutral error codes plus `ASK_KNOWLEDGE_TERMS_SCHEMA` are exported here, and overlay packages map the Chinese sentences. Legacy `ask-knowledge/bound`/`unbound` and ordered `ask-knowledge/binding-appended`/`bindings-reordered`/`binding-removed` merge into `SessionEventMap` here (no `@mode`). Providers register `askKnowledgeBindings` (ordered list) alongside `askKnowledgeBinding` (`stateVersion: 3`, projecting the first remaining binding or `null` deterministically even against stale event snapshots and invalidating prior `v1`/`v2` cached hints while keeping `v1` log replay valid), optionally expose `withSessionLock` to serialize multi-event durable commits against concurrent library mutations, and keep the `/client` outlet type-only so a browser aggregate never loads the Host service.

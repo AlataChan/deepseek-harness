@@ -80,13 +80,13 @@ describe('ask-knowledge retrieve tools', () => {
     }, agent)
     expect(ordinance.isError).toBe(false)
     if (ordinance.isError) throw new Error('expected retrieve success')
-    expect(ordinance.value).toMatchObject({
-      items: [{ text: expect.stringContaining('党的纪律处分条例') }],
-    })
+    const ordinanceItems = (ordinance.value as { items: Array<{ text: string }> }).items
+    expect(ordinanceItems[0]?.text).toContain('党的纪律处分条例')
     const expense = await execute(ctx, 'ask_knowledge_retrieve', { terms: ['报销'] }, agent)
     expect(expense.isError).toBe(false)
     if (expense.isError) throw new Error('expected retrieve success')
-    expect(expense.value).toMatchObject({ items: [{ text: expect.stringContaining('报销') }] })
+    const expenseItems = (expense.value as { items: Array<{ text: string }> }).items
+    expect(expenseItems[0]?.text).toContain('报销')
     expect(expense.content.map(block => 'text' in block ? block.text : '').join(''))
       .toContain('报销流程正文')
     const wiki = join(root, 'knowledge-bases', 'libraries', library.id, 'wiki')
@@ -95,7 +95,7 @@ describe('ask-knowledge retrieve tools', () => {
     const lookup = await execute(ctx, 'ask_knowledge_lookup', { term: '报销' }, agent)
     expect(lookup.isError).toBe(false)
     if (lookup.isError) throw new Error('expected lookup success')
-    expect(lookup.value).toMatchObject({ text: expect.stringContaining('报销') })
+    expect((lookup.value as { text?: string }).text).toContain('报销')
   })
 
   it('rejects retrieve before a library is hung', async () => {
@@ -135,7 +135,7 @@ describe('ask-knowledge retrieve tools', () => {
     const result = await execute(started.ctx, 'ask_knowledge_lookup', { term: '报销' }, agentWith(session))
     expect(result.isError).toBe(false)
     if (result.isError) throw new Error('expected lookup success')
-    expect(result.value).toEqual({ term: '报销', warnings: [] })
+    expect(result.value).toEqual({ libraryId: library.id, term: '报销', warnings: [] })
     lookup.mockRestore()
   })
 

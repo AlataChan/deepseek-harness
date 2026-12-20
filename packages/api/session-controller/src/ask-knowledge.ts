@@ -40,6 +40,7 @@ import {
   type SessionAskKnowledgeRetrieveRequest,
   type SessionRemoveAskKnowledgeLibraryRequest,
   type SessionRenameAskKnowledgeLibraryRequest,
+  type SessionReorderAskKnowledgeBindingsRequest,
 } from './types.ts'
 
 /** Overlay session lock used so remove waits for an in-flight prompt. */
@@ -169,21 +170,47 @@ export class SessionAskKnowledgeController {
     const sessionId = request.sessionId
     if (sessionId !== undefined) {
       return this.gate.run(sessionId, 'wait', () =>
-        this.attachExisting(capability, request.libraryId, sessionId, signal))
+        this.attachExisting(capability, request.libraryId, sessionId, request.mode, signal))
     }
-    return this.attachCreate(capability, request.libraryId, request.workspaceId, signal)
+    return this.attachCreate(capability, request.libraryId, request.workspaceId, request.mode, signal)
   }
 
   /**
-   * Clear the bind on a live Session.
-   * @param request - session identity.
+   * Clear every bind on a live Session, or detach a single `libraryId`.
+   * @param request - session identity and optional target library id.
    * @param signal - caller lifetime.
    */
   detach(request: SessionDetachAskKnowledgeRequest, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
     return this.gate.run(request.sessionId, 'wait', async () => {
       try {
-        await this.requireAskKnowledge().detach({ sessionId: request.sessionId }, signal)
+        await this.requireAskKnowledge().detach({
+          sessionId: request.sessionId,
+          ...request.libraryId === undefined ? {} : { libraryId: brandString<AskKnowledgeLibraryId>(request.libraryId) },
+        }, signal)
+      } catch (error: unknown) {
+        mapAskKnowledgeError(error, signal)
+      }
+    })
+  }
+
+  /**
+   * Explicitly reorder the bound knowledge libraries on a live Session.
+   * @param request - session identity and ordered library ids.
+   * @param signal - caller lifetime.
+   * @returns updated ordered bindings.
+   */
+  reorderBindings(
+    request: SessionReorderAskKnowledgeBindingsRequest,
+    signal: AbortSignal,
+  ): Promise<readonly SessionAskKnowledgeBinding[]> {
+    signal.throwIfAborted()
+    return this.gate.run(request.sessionId, 'wait', async () => {
+      try {
+        return await this.requireAskKnowledge().reorderBindings({
+          sessionId: request.sessionId,
+          libraryIds: request.libraryIds.map(id => brandString<AskKnowledgeLibraryId>(id)),
+        }, signal)
       } catch (error: unknown) {
         mapAskKnowledgeError(error, signal)
       }
@@ -327,28 +354,54 @@ export class SessionAskKnowledgeController {
       this.withOverlaySession(request.sessionId, async () => {
         const found = await this.agents.resolveAgent(request.sessionId)
         if ('error' in found) throw found.error
-        const binding = readAskKnowledgeBinding(this.ctx.sessionProjections.snapshot(found.agent.session, ['askKnowledgeBinding']).values.askKnowledgeBinding)
-        if (binding == null) {
-          throw new RemoteError(
-            'session/ask-knowledge-unbound',
-            `session "${request.sessionId}" has no hung knowledge library`,
-            { sessionId: request.sessionId },
-          )
+        const bindings = this.readSessionBindings(found.agent.session)
+        const targets = resolveRequestedLibraryIds(bindings, request.sessionId, request.libraryId)
+        const capability = this.requireAskKnowledge()
+        const singleTarget = targets.length === 1 ? targets[0] : undefined
+        if (singleTarget !== undefined) {
+          const targetId = singleTarget
+          try {
+            const bundle = await capability.retrieveBundle({
+              libraryId: brandString<AskKnowledgeLibraryId>(targetId),
+              terms: request.terms,
+            }, signal)
+            return {
+              ...bundle,
+              items: bundle.items.map(item => ({ ...item, libraryId: item.libraryId ?? targetId })),
+            }
+          } catch (error: unknown) {
+            mapAskKnowledgeError(error, signal)
+          }
         }
-        try {
-          return await this.requireAskKnowledge().retrieveBundle({
-            libraryId: brandString<AskKnowledgeLibraryId>(binding.libraryId),
-            terms: request.terms,
-          }, signal)
-        } catch (error: unknown) {
-          mapAskKnowledgeError(error, signal)
+        const items: SessionAskKnowledgeBundle['items'][number][] = []
+        const warnings: SessionAskKnowledgeBundle['warnings'][number][] = []
+        let tokenEstimate = 0
+        for (const targetId of targets) {
+          try {
+            const bundle = await capability.retrieveBundle({
+              libraryId: brandString<AskKnowledgeLibraryId>(targetId),
+              terms: request.terms,
+            }, signal)
+            for (const item of bundle.items) {
+              items.push({ ...item, libraryId: item.libraryId ?? targetId })
+            }
+            warnings.push(...bundle.warnings)
+            tokenEstimate += bundle.tokenEstimate
+          } catch (error: unknown) {
+            if (error instanceof AskKnowledgeError && error.code === 'no-hit') continue
+            mapAskKnowledgeError(error, signal)
+          }
         }
+        if (items.length === 0) {
+          mapAskKnowledgeError(new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit'), signal)
+        }
+        return { items, warnings, tokenEstimate }
       }))
   }
 
   /**
-   * Look up one term on the Session's hung library.
-   * @param request - session and term.
+   * Look up one term on the Session's hung library or ordered libraries.
+   * @param request - session, term, and optional bound library id.
    * @param signal - caller lifetime.
    * @returns lookup fields.
    */
@@ -361,22 +414,30 @@ export class SessionAskKnowledgeController {
       this.withOverlaySession(request.sessionId, async () => {
         const found = await this.agents.resolveAgent(request.sessionId)
         if ('error' in found) throw found.error
-        const binding = readAskKnowledgeBinding(this.ctx.sessionProjections.snapshot(found.agent.session, ['askKnowledgeBinding']).values.askKnowledgeBinding)
-        if (binding == null) {
-          throw new RemoteError(
-            'session/ask-knowledge-unbound',
-            `session "${request.sessionId}" has no hung knowledge library`,
-            { sessionId: request.sessionId },
-          )
+        const bindings = this.readSessionBindings(found.agent.session)
+        const targets = resolveRequestedLibraryIds(bindings, request.sessionId, request.libraryId)
+        const capability = this.requireAskKnowledge()
+        let lastLookup: SessionAskKnowledgeLookup | undefined
+        for (const targetId of targets) {
+          try {
+            const result = await capability.lookup({
+              libraryId: brandString<AskKnowledgeLibraryId>(targetId),
+              term: request.term,
+            }, signal)
+            const tagged: SessionAskKnowledgeLookup = { ...result, libraryId: result.libraryId ?? targetId }
+            if (tagged.canonicalPath !== undefined || tagged.text !== undefined || targets.length === 1) {
+              return tagged
+            }
+            lastLookup = tagged
+          } catch (error: unknown) {
+            if (targets.length > 1 && error instanceof AskKnowledgeError && error.code === 'no-hit') {
+              continue
+            }
+            mapAskKnowledgeError(error, signal)
+          }
         }
-        try {
-          return await this.requireAskKnowledge().lookup({
-            libraryId: brandString<AskKnowledgeLibraryId>(binding.libraryId),
-            term: request.term,
-          }, signal)
-        } catch (error: unknown) {
-          mapAskKnowledgeError(error, signal)
-        }
+        if (lastLookup !== undefined) return lastLookup
+        mapAskKnowledgeError(new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit'), signal)
       }))
   }
 
@@ -411,7 +472,28 @@ export class SessionAskKnowledgeController {
     if (session === undefined) {
       throw new RemoteError('session/not-found', `session "${sessionId}" not found`, { sessionId })
     }
-    return readAskKnowledgeBinding(this.ctx.sessionProjections.snapshot(session, ['askKnowledgeBinding']).values.askKnowledgeBinding)
+    return this.readSessionBindings(session)[0] ?? null
+  }
+
+  /**
+   * Ordered multi-library bind projection of one live Session.
+   * @param sessionId - Session identity.
+   * @returns ordered bindings, empty when unbound.
+   */
+  askKnowledgeBindings(sessionId: SessionId): readonly SessionAskKnowledgeBinding[] {
+    const session = this.ctx.sessions.get(sessionId)
+    if (session === undefined) {
+      throw new RemoteError('session/not-found', `session "${sessionId}" not found`, { sessionId })
+    }
+    return this.readSessionBindings(session)
+  }
+
+  private readSessionBindings(session: Session): readonly SessionAskKnowledgeBinding[] {
+    const snap = this.ctx.sessionProjections.snapshot(session, ['askKnowledgeBindings', 'askKnowledgeBinding']).values
+    const ordered = readAskKnowledgeBindings(snap.askKnowledgeBindings)
+    if (ordered !== null) return ordered
+    const legacy = readAskKnowledgeBinding(snap.askKnowledgeBinding)
+    return legacy === null ? [] : [legacy]
   }
 
   /**
@@ -432,6 +514,7 @@ export class SessionAskKnowledgeController {
     capability: AskKnowledge,
     libraryId: string,
     sessionId: SessionId,
+    mode: 'replace' | 'append' | undefined,
     signal: AbortSignal,
   ): Promise<SessionAttachAskKnowledgeValue> {
     const found = await this.agents.resolveAgent(sessionId)
@@ -441,6 +524,7 @@ export class SessionAskKnowledgeController {
         capability,
         libraryId,
         this.workspaceIdOf(sessionId),
+        mode,
         signal,
         found.agent.session.header.cwd,
       )
@@ -450,6 +534,7 @@ export class SessionAskKnowledgeController {
       await capability.attach({
         libraryId: brandString<AskKnowledgeLibraryId>(libraryId),
         sessionId,
+        ...mode === undefined ? {} : { mode },
       }, signal)
       return { sessionId }
     } catch (error: unknown) {
@@ -499,6 +584,7 @@ export class SessionAskKnowledgeController {
     capability: AskKnowledge,
     libraryId: string,
     workspaceId: SessionAttachAskKnowledgeRequest['workspaceId'],
+    mode: 'replace' | 'append' | undefined,
     signal: AbortSignal,
     cwdOverride?: string,
   ): Promise<SessionAttachAskKnowledgeValue> {
@@ -524,6 +610,7 @@ export class SessionAskKnowledgeController {
         await capability.attach({
           libraryId: brandString<AskKnowledgeLibraryId>(libraryId),
           sessionId,
+          ...mode === undefined ? {} : { mode },
         }, signal)
         return { sessionId }
       } catch (error: unknown) {
@@ -612,6 +699,42 @@ function readAskKnowledgeBinding(value: unknown): SessionAskKnowledgeBinding | n
   if (!('libraryId' in value) || typeof value.libraryId !== 'string') return null
   if (!('displayName' in value) || typeof value.displayName !== 'string') return null
   return { libraryId: value.libraryId, displayName: value.displayName }
+}
+
+function readAskKnowledgeBindings(value: unknown): readonly SessionAskKnowledgeBinding[] | null {
+  if (!Array.isArray(value)) return null
+  const result: SessionAskKnowledgeBinding[] = []
+  for (const item of value) {
+    const parsed = readAskKnowledgeBinding(item)
+    if (parsed === null) return null
+    result.push(parsed)
+  }
+  return result
+}
+
+function resolveRequestedLibraryIds(
+  bindings: readonly SessionAskKnowledgeBinding[],
+  sessionId: SessionId,
+  requestedLibraryId?: string,
+): readonly string[] {
+  if (bindings.length === 0) {
+    throw new RemoteError(
+      'session/ask-knowledge-unbound',
+      `session "${sessionId}" has no hung knowledge library`,
+      { sessionId },
+    )
+  }
+  if (requestedLibraryId !== undefined) {
+    if (!bindings.some(item => item.libraryId === requestedLibraryId)) {
+      throw new RemoteError(
+        'session/ask-knowledge-unbound',
+        `knowledge library "${requestedLibraryId}" is not bound to session "${sessionId}"`,
+        { sessionId },
+      )
+    }
+    return [requestedLibraryId]
+  }
+  return bindings.map(item => item.libraryId)
 }
 
 function readAskDataPresence(value: unknown): boolean {

@@ -8,7 +8,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { scopeOf } from '@deepseek-ai/dsh-scope'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SubagentService from '@deepseek-ai/dsh-subagent'
@@ -18,7 +18,7 @@ import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import * as ToolSubagentControl from '@deepseek-ai/dsh-tool-subagent-control'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
-import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import TeamService from '../../agent-team/src/index.ts'
 import * as toolTeam from '../src/index.ts'
 
@@ -630,5 +630,88 @@ describe('dsh-tool-team', () => {
     const childId = spawnedChildId(result)
     await vi.waitFor(() => { expect(ctx.agents.get(childId)).toBeUndefined() }, { timeout: 5_000 })
     expect(ctx.agentTeams.listMembers(lead)[1]).toMatchObject({ provider: 'team-fresh' })
+  })
+
+  it('enforces requirePolicyApproval and agent-teams/scoped-tools-policy allowlists', async () => {
+    const { ctx, fiber } = await setup([])
+    await fiber.dispose()
+    await ctx.plugin(toolTeam, { requirePolicyApproval: true })
+
+    // Without a policy listener approving, fail closed: zero team tools or team policy prompt.
+    const unapproved = await ctx.agentLoop.create(SessionId('unapproved-agent'), { provider: 'mock', model: 'mock' })
+    const unapprovedAssembly = await assembly(ctx, unapproved)
+    expect(unapprovedAssembly.tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name))).toEqual([])
+    expect(renderPrompt(unapprovedAssembly)).not.toContain('Agent Teams is available in this session')
+
+    // Policy listener can explicitly deny or approve a restricted subset.
+    const disposePolicy = ctx.on('agent-teams/scoped-tools-policy', (agent) => {
+      if (agent.session.id === SessionId('denied-agent')) return { enabled: false }
+      if (agent.session.id === SessionId('restricted-lead')) {
+        return { enabled: true, allowedTools: new Set(['send_message', 'list_agents', 'team_task_list']) }
+      }
+      return undefined
+    })
+    onTestFinished(() => { disposePolicy() })
+
+    const denied = await ctx.agentLoop.create(SessionId('denied-agent'), { provider: 'mock', model: 'mock' })
+    expect((await assembly(ctx, denied)).tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name))).toEqual([])
+
+    const restricted = await ctx.agentLoop.create(SessionId('restricted-lead'), { provider: 'mock', model: 'mock' })
+    const restrictedAssembly = await assembly(ctx, restricted)
+    expect(restrictedAssembly.tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name)).sort())
+      .toEqual(['list_agents', 'send_message', 'team_task_list'])
+    expect(renderPrompt(restrictedAssembly)).toContain('Your Team role is lead')
+  })
+
+  it('excludes ordinary multi-step foreground subagents from Team scope while preserving ordinary user forks as independent leads', async () => {
+    const { ctx, lead } = await setup([
+      toolCallResponse('call-sub-1', 'echo_step', { value: 'step-one-ok' }),
+      textResponse('step-two-finished'),
+    ])
+    ctx.tools.register(defineContentToolFixture({
+      name: 'echo_step',
+      description: 'Echoes one test value',
+      parameters: { value: { type: 'string' } },
+      async execute(input) {
+        return [{ type: 'text', text: input.value ?? '' }]
+      },
+    }))
+
+    // 1. Real multi-step ordinary foreground subagent (origin: 'subagent', NOT in Team roster)
+    // must NOT receive Team tools/policy at agent/created and must complete Step 1 + Step 2 without TEAM_NOT_MEMBER.
+    const run = await ctx.subagents.start('spawn', {
+      parent: lead,
+      label: 'ordinary-worker',
+      prompt: [{ type: 'text', text: 'Call echo_step then summarize' }],
+      signal: SIGNAL,
+    })
+    const result = await run.result
+    expect(result.stopReason).toBe('completed')
+    expect(result.output).toEqual([{ type: 'text', text: 'step-two-finished' }])
+    await run.dispose()
+
+    // 2. Delegation-depth child (even without origin) is also excluded from Team membership.
+    const depthHandle = await ctx.agentLoop.createAgent(ctx, {
+      sessionId: SessionId('delegation-depth-only-child'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { parentSession: lead.id, delegationDepth: 1 },
+    })
+    onTestFinished(async () => { await depthHandle.dispose() })
+    expect(ctx.agentTeams.tryMembership(depthHandle.agent)).toBeUndefined()
+    expect((await assembly(ctx, depthHandle.agent)).tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name)))
+      .toEqual([])
+
+    // 3. Ordinary user fork (parentSession set, isSeeded: true, origin/delegationDepth unset) remains a valid Team lead.
+    const forkHandle = await ctx.agentLoop.createAgent(ctx, {
+      sessionId: SessionId('ordinary-user-fork'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { parentSession: lead.id, isSeeded: true },
+      seed: [{ type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } }],
+      inheritedEventCount: SessionLogOffset(1),
+    })
+    onTestFinished(async () => { await forkHandle.dispose() })
+    expect(ctx.agentTeams.tryMembership(forkHandle.agent)).toMatchObject({ role: 'lead', name: 'lead' })
+    expect((await assembly(ctx, forkHandle.agent)).tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name)).sort())
+      .toEqual(TOOL_NAMES)
   })
 })

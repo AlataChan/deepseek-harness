@@ -8,6 +8,8 @@ import type { TenantRuntimeIpcHandler, SubmitDeliveryRequest, GetDeliveryRequest
   RouteCommandRequest, RouteCommandResponse, AuthorizeResultRequest, AuthorizeResultResponse,
   SyncGroupAudienceRequest, SyncGroupAudienceResponse,
   SettleResultRequest, SettleResultResponse,
+  StageAttachmentChunkRequest, StageAttachmentChunkResponse,
+  ProjectPublicationCardDecisionRequest, ProjectPublicationCardDecisionResponse,
   GroupBindingChallengeRequest, GroupBindingChallengeResponse,
   ParticipantVerificationChallengeRequest, ParticipantVerificationChallengeResponse } from './ipc.ts'
 import type { ListInteractionsRequest, ListInteractionsResponse, AnswerInteractionRequest, AnswerInteractionResponse } from './interaction-protocol.ts'
@@ -24,6 +26,14 @@ export class TenantInteractionHandler implements TenantRuntimeIpcHandler {
     private readonly questions: TenantQuestionBroker) {}
 
   handleSubmitDelivery(request: SubmitDeliveryRequest) { return this.runtime.handleSubmitDelivery(request) }
+  handleStageAttachmentChunk(request: StageAttachmentChunkRequest): Promise<StageAttachmentChunkResponse> {
+    return this.runtime.handleStageAttachmentChunk(request)
+  }
+  handleProjectPublicationCardDecision(
+    request: ProjectPublicationCardDecisionRequest,
+  ): Promise<ProjectPublicationCardDecisionResponse> {
+    return this.runtime.handleProjectPublicationCardDecision(request)
+  }
   handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse> {
     return this.runtime.handleRouteCommand(request)
   }
