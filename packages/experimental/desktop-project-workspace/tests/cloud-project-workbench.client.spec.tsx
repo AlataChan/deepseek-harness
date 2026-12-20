@@ -464,7 +464,6 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
         handoffDigest: 'c'.repeat(64),
       })),
       submitHandoff: submitHandoffSpy,
-      decideHandoff: vi.fn(async () => ({ ...cloudOverview.handoffs[0]!, status: 'approved' as const })),
       cancelHandoff: vi.fn(async () => ({ ...cloudOverview.handoffs[0]!, status: 'cancelled' as const })),
     }
 
@@ -580,9 +579,49 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
     })
   })
 
-  it('renders Chinese locale, shows designated Project Manager review actions, and blocks unqualified standing teams', async () => {
-    const mgrOverview = makeCloudOverview({ isDesignatedManager: true, standingTeamsQualified: false })
-    const decideHandoffSpy = vi.fn(async () => ({ ...mgrOverview.handoffs[0]!, status: 'approved' as const }))
+  it('renders Chinese locale, routes manager handoff and renewed disclosure reviews to the single Project Review Inbox with no duplicate decision queue, and blocks unqualified standing teams', async () => {
+    const activeApprovalId = 'rev-appr-active01'
+    const digest64 = 'd'.repeat(64)
+    const mgrOverview: CloudProjectOverview = {
+      ...makeCloudOverview({ isDesignatedManager: true, standingTeamsQualified: false }),
+      disclosureApprovals: [{
+        approvalId: activeApprovalId,
+        projectCode: 'proj-alpha',
+        boundDigest: digest64,
+        destinationAudienceScope: 'project_members',
+        requestedByMemberId: 'bob',
+        requestedAt: '2026-12-15T09:00:00.000Z',
+        sourcePath: 'docs/brief.md',
+        reason: 'Updated brief',
+        linkedPublicationId: '55555555-5555-4555-8555-555555555555',
+        approvedByMemberId: 'carol',
+        approvedAt: '2026-12-15T09:05:00.000Z',
+        status: 'active',
+      }],
+    }
+    const requestDisclosureSpy = vi.fn(async () => ({
+      approval: {
+        approvalId: 'rev-appr-new02',
+        projectCode: 'proj-alpha',
+        boundDigest: digest64,
+        destinationAudienceScope: 'organization_wide' as const,
+        requestedByMemberId: 'carol',
+        requestedAt: '2026-12-15T09:10:00.000Z',
+        sourcePath: null,
+        reason: 'Need org-wide release',
+        linkedPublicationId: '66666666-6666-4666-8666-666666666666',
+        approvedByMemberId: null,
+        approvedAt: null,
+        status: 'pending_review' as const,
+      },
+      publicationId: '66666666-6666-4666-8666-666666666666',
+    }))
+    const previewHandoffSpy = vi.fn(async () => ({
+      handoffId: 'hoff-preview-zh',
+      redactedSummary: '已脱敏摘要',
+      redactionCount: 0,
+      handoffDigest: 'e'.repeat(64),
+    }))
     const cloudOps: CloudProjectWorkbenchOps = {
       listJoinedProjects: vi.fn(async () => ({
         enrolled: true,
@@ -599,10 +638,12 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       readKb: vi.fn(),
       submitAssignment: vi.fn(),
       cancelAssignment: vi.fn(),
-      previewHandoff: vi.fn(),
+      previewHandoff: previewHandoffSpy,
       submitHandoff: vi.fn(),
-      decideHandoff: decideHandoffSpy,
       cancelHandoff: vi.fn(),
+      requestDisclosureReview: requestDisclosureSpy,
+      cancelDisclosureReview: vi.fn(),
+      listDisclosureApprovals: vi.fn(async () => mgrOverview.disclosureApprovals ?? []),
     }
 
     // Zero local folders -> enrolled manager lands directly in their joined cloud project in Chinese!
@@ -619,17 +660,45 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
     expect(screen.getByText('云端项目')).toBeTruthy()
     expect(screen.getByText(/本地常驻团队运行环境尚未通过验收/)).toBeTruthy()
 
-    // Tasks view exposes Manager Handoff Review ONLY to designated project manager!
+    // Tasks view MUST NOT render a second unconfirmed cloud-manager-review decision queue even for designated managers!
     fireEvent.click(screen.getByRole('tab', { name: '任务' }))
     await waitFor(() => {
-      expect(screen.getByTestId('cloud-manager-review')).toBeTruthy()
+      expect(screen.getByTestId('cloud-view-tasks')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: '批准' }))
+    expect(screen.queryByTestId('cloud-manager-review')).toBeNull()
+
+    // Assets view shows single-inbox guidance, renewed disclosure review request, and approval ID reuse in handoff preview!
+    fireEvent.click(screen.getByRole('tab', { name: '资产' }))
     await waitFor(() => {
-      expect(decideHandoffSpy).toHaveBeenCalledWith(expect.objectContaining({
-        handoffId: 'hoff-1',
-        decision: 'approve',
-        expectedHandoffDigest: 'b'.repeat(64),
+      expect(screen.getByTestId('cloud-handoff-single-inbox-note')).toBeTruthy()
+      expect(screen.getByTestId('cloud-disclosure-review-section')).toBeTruthy()
+    })
+    expect(screen.getByTestId('cloud-handoff-single-inbox-note').textContent).toContain('统一的项目审批收件箱')
+
+    fireEvent.change(screen.getByTestId('cloud-disclosure-digest-input'), { target: { value: digest64 } })
+    fireEvent.change(screen.getByTestId('cloud-disclosure-audience-select'), { target: { value: 'organization_wide' } })
+    fireEvent.change(screen.getByTestId('cloud-disclosure-reason-input'), { target: { value: 'Need org-wide release' } })
+    fireEvent.click(screen.getByTestId('cloud-disclosure-request-btn'))
+    await waitFor(() => {
+      expect(requestDisclosureSpy).toHaveBeenCalledWith(expect.objectContaining({
+        projectCode: 'proj-alpha',
+        boundDigest: digest64,
+        destinationAudienceScope: 'organization_wide',
+        reason: 'Need org-wide release',
+      }))
+    })
+
+    // Attach active approval ID into handoff preview!
+    fireEvent.click(screen.getByTestId(`cloud-disclosure-use-${activeApprovalId}`))
+    expect(screen.getByTestId<HTMLInputElement>('cloud-handoff-approval-id-input').value).toBe(activeApprovalId)
+    fireEvent.change(screen.getByPlaceholderText('填写供项目负责人审核的交接摘要...'), {
+      target: { value: '附带复审 ID 的交接摘要' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '预览脱敏交接包' }))
+    await waitFor(() => {
+      expect(previewHandoffSpy).toHaveBeenCalledWith(expect.objectContaining({
+        renewedReviewApprovalId: activeApprovalId,
+        explicitReleaseApprovalId: activeApprovalId,
       }))
     })
   })
@@ -718,7 +787,6 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       cancelAssignment: vi.fn(),
       previewHandoff: previewHandoffSpy,
       submitHandoff: vi.fn(),
-      decideHandoff: vi.fn(),
       cancelHandoff: vi.fn(),
       readHandoff: readHandoffSpy,
     }

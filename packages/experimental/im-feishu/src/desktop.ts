@@ -199,6 +199,7 @@ export {
   cloudProjectAssetRecordSchema,
   cloudProjectAssetUploadRecordSchema,
   cloudProjectAssignmentRecordSchema,
+  cloudProjectRenewedApprovalRecordSchema,
   planMutationOpSchema,
   type ApprovedStandingTeamTemplate,
   type AuthorizedProjectMemberSummary,
@@ -208,6 +209,7 @@ export {
   type CloudProjectAssetRecord,
   type CloudProjectAssetUploadRecord,
   type CloudProjectAssignmentRecord,
+  type CloudProjectRenewedApprovalRecord,
   type JoinedCloudProjectSummary,
   type PlanMutationOp,
 } from './cloud-project-workspace.ts'

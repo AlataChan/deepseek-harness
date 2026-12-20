@@ -9,7 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-`@deepseek-ai/dsh-experimental-desktop-project-workspace` 为桌面配置实现了 `ctx.projectWorkspaces`。它在 `$DSH_HOME/project-workspaces/` 下按 `WorkspaceId` 维护独立的 SQLite 数据库以持久化离线本地项目配置、事务型计划卡片、动态记录和项目会话索引，向 `ctx.tools` 注册 `project_plan_query` 与 `project_plan_mutate`，通过真实 `ctx.askKnowledge` 挂载有序多知识库，并在保持首页零弹窗的前提下向 `sidebar.panellist` 与按需加载的 `main` 槽位挂载四视图项目空间、右侧项目配置栏、已加入云端项目发现、本地/云端常驻 `@` 输入框、按需云端资产、私有派单、摘要绑定交接确认与指定项目审批人审核界面（不对普通成员暴露任何 SSH 入口）。
+`@deepseek-ai/dsh-experimental-desktop-project-workspace` 为桌面配置实现了 `ctx.projectWorkspaces`。它在 `$DSH_HOME/project-workspaces/` 下按 `WorkspaceId` 维护独立的 SQLite 数据库以持久化离线本地项目配置、事务型计划卡片、动态记录和项目会话索引，向 `ctx.tools` 注册 `project_plan_query` 与 `project_plan_mutate`，通过真实 `ctx.askKnowledge` 挂载有序多知识库，并在保持首页零弹窗的前提下向 `sidebar.panellist` 与按需加载的 `main` 槽位挂载四视图项目空间、右侧项目配置栏、已加入云端项目发现、本地/云端常驻 `@` 输入框、按需云端资产（显式记录权威资产库 `sourceAudienceScope`）、私有派单、摘要绑定交接确认与内容复审申请，所有负责人审批均统一汇入单一项目审批收件箱且不对普通成员暴露任何重复审批队列或 SSH 入口。
 
 ## 目录
 

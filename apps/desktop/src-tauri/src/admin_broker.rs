@@ -427,6 +427,9 @@ pub struct ProjectPublicationConfirmationSpec {
     pub artifact_sha256: Option<String>,
     /// Human-readable destination and cited-source summary displayed in the native prompt.
     pub audience_summary: String,
+    /// Optional explicit audience scope (`narrow`, `project_members`, `organization_wide`) shown in the native prompt.
+    #[serde(default)]
+    pub audience_scope: Option<String>,
 }
 
 /// Single-use, short-lived, action-bound cryptographic device proof for project publication confirmation.
@@ -630,6 +633,10 @@ impl MacOsNativeConfirmationDriver {
             "approve_project_publication" => "批准项目成果发布到已绑定群聊",
             "reject_project_publication" => "驳回项目成果发布申请",
             "reconcile_project_publication" => "核对并结清不确定状态的群聊发布",
+            "approve_project_handoff" => "批准项目跨项交接并交付到目标项目",
+            "reject_project_handoff" => "驳回项目跨项交接申请",
+            "approve_disclosure_review" => "批准项目内容复审及公开范围",
+            "reject_disclosure_review" => "驳回项目内容复审申请",
             "enroll_connector_resource" => "登记机构授权的飞书多维表格业务资源",
             "revoke_connector_resource" => "立即撤权并停用飞书多维表格业务资源",
             "disable_connector_capability" => "立即停用云端员工业务连接器能力",
@@ -1518,18 +1525,66 @@ impl AdminBroker {
             format!("文本摘要 ({short_sha})")
         };
 
-        let display = AdminConfirmationSpec {
-            action: args.confirmation.action.clone(),
-            organization_name: args.confirmation.organization_name.clone(),
-            request_id: Some(args.confirmation.publication_id.clone()),
-            candidate_revision_id: Some(format!(
+        let is_handoff = args.confirmation.task_id.starts_with("handoff:");
+        let is_disclosure = args.confirmation.task_id.starts_with("disclosure:");
+        let display_action = if is_handoff {
+            match args.confirmation.action.as_str() {
+                "approve_project_publication" => "approve_project_handoff".to_string(),
+                "reject_project_publication" => "reject_project_handoff".to_string(),
+                other => other.to_string(),
+            }
+        } else if is_disclosure {
+            match args.confirmation.action.as_str() {
+                "approve_project_publication" => "approve_disclosure_review".to_string(),
+                "reject_project_publication" => "reject_disclosure_review".to_string(),
+                other => other.to_string(),
+            }
+        } else {
+            args.confirmation.action.clone()
+        };
+        let target_summary = if is_handoff {
+            format!(
+                "交接 {} · 目标 {}",
+                args.confirmation.task_id,
+                args.confirmation.destination_chat_id
+            )
+        } else if is_disclosure {
+            format!(
+                "复审 {} · 目标范围 {}",
+                args.confirmation.task_id,
+                args.confirmation.destination_chat_id
+            )
+        } else {
+            format!(
                 "任务 {} · 版本 {} · 群 {}",
                 args.confirmation.task_id,
                 args.confirmation.revision_id,
                 args.confirmation.destination_chat_id
-            )),
+            )
+        };
+        let resolved_audience_scope = args
+            .confirmation
+            .audience_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                args.confirmation
+                    .destination_chat_id
+                    .strip_prefix("audience:")
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "project_members".into());
+
+        let display = AdminConfirmationSpec {
+            action: display_action,
+            organization_name: args.confirmation.organization_name.clone(),
+            request_id: Some(args.confirmation.publication_id.clone()),
+            candidate_revision_id: Some(target_summary),
             manifest_digest: Some(args.confirmation.binding_digest.clone()),
-            audience_scope: Some("project_members".into()),
+            audience_scope: Some(resolved_audience_scope),
             audience_summary: format!(
                 "项目 {} · {} · {}",
                 args.confirmation.project_code,
@@ -4088,6 +4143,7 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             artifact_version: Some(2),
             artifact_sha256: Some(digest_b.clone()),
             audience_summary: "群 oc_group_alpha · 引用 guidelines.md".into(),
+            audience_scope: None,
         };
 
         let valid_proof = ProjectPublicationActionProofArgs {
@@ -4184,8 +4240,8 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             .confirm_project_publication(&ProjectPublicationBrokerArgs {
                 endpoint_url: "https://127.0.0.1:8444".into(),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
-                server_cert_sha256: pin,
-                action_proof: valid_proof,
+                server_cert_sha256: pin.clone(),
+                action_proof: valid_proof.clone(),
                 path: "/v1/org/project-publications/decide".into(),
                 body: valid_body,
                 confirmation: valid_spec,
@@ -4193,6 +4249,73 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             .expect_err("cancel must abort without network request");
         assert!(cancel_err.contains("PROJECT_PUBLICATION_CONFIRMATION_CANCELLED"));
         assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
+
+        // 5. Handoff & renewed disclosure single-inbox items validate exact binding and prompt accurate native copy.
+        let handoff_digest = "e".repeat(64);
+        let handoff_spec = ProjectPublicationConfirmationSpec {
+            action: "approve_project_publication".into(),
+            organization_name: "公益测试机构".into(),
+            project_code: "proj-alpha".into(),
+            publication_id: "44444444-4444-4444-8444-444444444444".into(),
+            task_id: "handoff:hnd-123456".into(),
+            revision_id: "handoff-rev:hnd-123456".into(),
+            destination_chat_id: "project:proj-beta".into(),
+            binding_digest: handoff_digest.clone(),
+            payload_kind: "text_summary".into(),
+            summary_sha256: Some(handoff_digest.clone()),
+            artifact_id: None,
+            artifact_version: None,
+            artifact_sha256: None,
+            audience_summary: "目标项目 proj-beta (project_members)".into(),
+            audience_scope: Some("project_members".into()),
+        };
+        let handoff_body = json!({
+            "publicationId": handoff_spec.publication_id,
+            "decision": "approve",
+            "expectedTaskId": handoff_spec.task_id,
+            "expectedRevisionId": handoff_spec.revision_id,
+            "expectedDestinationChatId": handoff_spec.destination_chat_id,
+            "expectedBindingDigest": handoff_spec.binding_digest,
+            "expectedSummarySha256": handoff_digest,
+            "actionProof": {
+                "deviceId": valid_proof.device_id,
+                "challengeId": valid_proof.challenge_id,
+                "signatureBase64": valid_proof.signature_base64,
+            },
+        });
+        let handoff_cancel = broker
+            .confirm_project_publication(&ProjectPublicationBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                action_proof: valid_proof.clone(),
+                path: "/v1/org/project-publications/decide".into(),
+                body: handoff_body,
+                confirmation: handoff_spec,
+            })
+            .expect_err("cancelled handoff confirmation must abort before network");
+        assert!(handoff_cancel.contains("PROJECT_PUBLICATION_CONFIRMATION_CANCELLED"));
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 2);
+        let handoff_prompt = MacOsNativeConfirmationDriver::format_prompt(&AdminConfirmationSpec {
+            action: "approve_project_handoff".into(),
+            organization_name: "公益测试机构".into(),
+            request_id: Some("44444444-4444-4444-8444-444444444444".into()),
+            candidate_revision_id: Some("交接 handoff:hnd-123456 · 目标 project:proj-beta".into()),
+            manifest_digest: Some(handoff_digest.clone()),
+            audience_scope: Some("project_members".into()),
+            audience_summary: "项目 proj-alpha".into(),
+        });
+        assert!(handoff_prompt.contains("批准项目跨项交接并交付到目标项目"));
+        let disclosure_prompt = MacOsNativeConfirmationDriver::format_prompt(&AdminConfirmationSpec {
+            action: "approve_disclosure_review".into(),
+            organization_name: "公益测试机构".into(),
+            request_id: Some("55555555-5555-4555-8555-555555555555".into()),
+            candidate_revision_id: Some("复审 disclosure:rev-appr-1 · 目标范围 audience:organization_wide".into()),
+            manifest_digest: Some(handoff_digest),
+            audience_scope: Some("organization_wide".into()),
+            audience_summary: "项目 proj-alpha".into(),
+        });
+        assert!(disclosure_prompt.contains("批准项目内容复审及公开范围"));
     }
 
     #[test]

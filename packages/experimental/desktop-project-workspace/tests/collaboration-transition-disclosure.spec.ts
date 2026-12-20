@@ -502,7 +502,10 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
     let linuxHttpCalls = 0
     const downloadedBytes = Buffer.from('# Original Vault Content\n', 'utf8')
     const downloadedSha = sha256Hex(downloadedBytes)
+    const narrowVaultBytes = Buffer.from('# Narrow Vault Original\n', 'utf8')
+    const narrowVaultSha = sha256Hex(narrowVaultBytes)
     const cleanUploadSha = sha256Hex('# Clean Upload\n')
+    let capturedStageFiles: Array<{ relativePath: string; disclosure?: Record<string, unknown> }> = []
     const tlsCert = await generateLoopbackTlsCert(tempRoot)
     const httpsServer = createHttpsServer({ cert: tlsCert.certPem, key: tlsCert.keyPem }, (req, res) => {
       const chunks: Buffer[] = []
@@ -516,16 +519,20 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
         }
         if (url === '/v1/org/projects/assets/download/chunk') {
           const offset = typeof body['offset'] === 'number' ? body['offset'] : 0
-          const slice = downloadedBytes.subarray(offset)
+          const isNarrow = body['relativePath'] === 'vault/narrow-doc.md'
+          const targetBytes = isNarrow ? narrowVaultBytes : downloadedBytes
+          const targetSha = isNarrow ? narrowVaultSha : downloadedSha
+          const slice = offset >= targetBytes.length ? Buffer.alloc(0) : targetBytes.subarray(offset)
           respond(200, {
             projectCode: 'proj-alpha',
-            relativePath: 'reports/q1.md',
-            sha256: downloadedSha,
+            relativePath: isNarrow ? 'vault/narrow-doc.md' : 'reports/q1.md',
+            sha256: targetSha,
             mediaType: 'text/markdown',
+            sourceAudienceScope: isNarrow ? 'narrow' : 'project_members',
             offset,
-            totalBytes: downloadedBytes.length,
+            totalBytes: targetBytes.length,
             dataBase64: slice.toString('base64'),
-            nextOffset: downloadedBytes.length,
+            nextOffset: targetBytes.length,
             eof: true,
           })
           return
@@ -622,6 +629,46 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
             },
             idempotentReplay: false,
             kbIndexed: false,
+          })
+          return
+        }
+        if (url === '/v1/admin/deployments/stage') {
+          capturedStageFiles = Array.isArray(body['files'])
+            ? (body['files'] as Array<{ relativePath: string; disclosure?: Record<string, unknown> }>)
+            : []
+          const nowIso = new Date().toISOString()
+          respond(200, {
+            revision: {
+              revisionId: 'rev-stage-ok',
+              tenantId: 'tenant-1',
+              projectCode: 'proj-alpha',
+              uploadRequestId: typeof body['uploadRequestId'] === 'string' ? body['uploadRequestId'] : 'u-stage',
+              manifestDigest: 'a'.repeat(64),
+              manifest: null,
+              snapshotVersion: null,
+              snapshotPath: null,
+              status: 'staged',
+              generation: 1,
+              ingressEnabled: false,
+              createdAt: nowIso,
+              activatedAt: null,
+              supersededAt: null,
+              createdByTokenId: 'admin-tok',
+              lastActivationRequestId: null,
+              lastError: null,
+            },
+            validation: {
+              ok: true,
+              checkedBy: 'linux-runtime',
+              protocolVersion: 1,
+              manifestDigest: 'a'.repeat(64),
+              resolvedDispatchTarget: null,
+              issues: [],
+              seatSummaries: [],
+              includedFiles: [],
+              totalBytes: 0,
+            },
+            idempotentReplay: false,
           })
           return
         }
@@ -840,6 +887,45 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
       expectedManifestDigest: taintedPreview.validation.manifestDigest,
     })).rejects.toMatchObject({ code: 'PERSONAL_CONNECTOR_OUTPUT_BLOCKED' })
     expect(linuxHttpCalls).toBe(callsBeforePublish)
+
+    // F1 download scope propagation: downloadCloudAssetToLocal preserves exact server sourceAudienceScope ('narrow')!
+    const downloadedNarrow = await ctx.desktopProjectWorkspace.downloadCloudAssetToLocal({
+      projectCode: 'proj-alpha',
+      relativePath: 'vault/narrow-doc.md',
+      destinationDir: wsCleanDir,
+    })
+    expect(downloadedNarrow.sourceAudienceScope).toBe('narrow')
+    // Modify downloaded narrow asset locally and verify inspectLocalDisclosureEvidence retains 'narrow' ceiling!
+    const narrowModifiedContent = '# Narrow Vault Original\nEdited locally.\n'
+    await writeFile(downloadedNarrow.localPath, narrowModifiedContent, 'utf8')
+    const narrowEvidence = await ctx.projectWorkspaces.inspectLocalDisclosureEvidence({
+      workspacePath: wsCleanDir,
+      files: [{ relativePath: 'narrow-doc.md', sha256: sha256Hex(narrowModifiedContent) }],
+    })
+    expect(narrowEvidence.modifiedContinuationFiles[0]?.sourceAudienceScope).toBe('narrow')
+    expect(narrowEvidence.restrictedSourceAudienceScope).toBe('narrow')
+
+    // CloudPublishStore forwards renewedReviewApprovalId & explicitReleaseApprovalId + authoritative file disclosure to Linux!
+    await publishStore.stageRelease({
+      sourceKind: 'employee',
+      sourceId: 'emp-local',
+      workspaceDir: wsCleanDir,
+      selectedRelativePaths: ['guidelines.md', 'narrow-doc.md'],
+      guidelinesFile: 'guidelines.md',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: { provider: 'mock', model: 'mock-chat' },
+      defaultModelCredentialRef: 'cred-1',
+      renewedReviewApprovalId: 'rev-appr-narrow01',
+      explicitReleaseApprovalId: 'rev-appr-narrow01',
+    })
+    const stagedNarrow = capturedStageFiles.find(f => f.relativePath === 'narrow-doc.md')
+    expect(stagedNarrow?.disclosure).toMatchObject({
+      origin: 'continuation_artifact',
+      locallyModifiedContinuation: true,
+      sourceAudienceScope: 'narrow',
+      renewedReviewApprovalId: 'rev-appr-narrow01',
+      explicitReleaseApprovalId: 'rev-appr-narrow01',
+    })
 
     await publishStore.close()
   })

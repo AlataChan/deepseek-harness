@@ -802,6 +802,7 @@ export {
   type IngressNotificationDeliveryResult,
   type IngressNotificationReconcileResult,
   type StagedFileInput,
+  type ProjectDisclosureVerifier,
   type ActivationTestHooks,
 } from './cloud-deployment-store.ts'
 
@@ -1096,6 +1097,7 @@ export {
   computeProjectPublicationBindingDigest,
   canonicalizeGroupAudienceMembers,
   computeApprovedAudienceDigest,
+  isProjectWorkspaceReviewRecord,
   CloudProjectPublicationService,
   type ProjectPublicationState,
   type ProjectPublicationDenialCode,
@@ -1107,6 +1109,8 @@ export {
   type GroupAudienceRefresher,
   type ProjectPublicationApprovalCardSender,
   type ManagerPrivateDmVerifier,
+  type CloudProjectDisclosureReviewInput,
+  type CloudProjectWorkspaceReviewDelegate,
   type CloudProjectPublicationCardActionValue,
   type ProjectPublicationActionProof,
   type ProjectPublicationActionChallenge,
@@ -1435,6 +1439,7 @@ export {
   type CloudProjectActivityRecord,
   type CloudProjectAssetRecord,
   type CloudProjectAssetUploadRecord,
+  type CloudProjectRenewedApprovalRecord,
   type PlanMutationOp,
   type ProjectEmployeeExecutionContext,
   type CloudProjectWorkspaceServiceOptions,

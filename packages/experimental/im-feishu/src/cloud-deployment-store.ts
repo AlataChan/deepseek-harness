@@ -1101,6 +1101,31 @@ export interface StagedFileInput {
   readonly disclosure?: Record<string, unknown> | undefined
 }
 
+/**
+ * Authoritative project-vault disclosure and renewed-review verifier attached by
+ * `CloudProjectWorkspaceService` onto {@link CloudDeploymentStore}.
+ */
+export interface ProjectDisclosureVerifier {
+  verifyRenewedReviewApproval(
+    projectCode: string,
+    approvalId: string,
+    contentDigest: string,
+    destinationScope?: PublicationAudienceScope,
+  ): boolean
+  verifyExplicitReleaseApproval(
+    projectCode: string,
+    approvalId: string,
+    contentDigest: string,
+    destinationScope: PublicationAudienceScope,
+  ): boolean
+  resolveAuthoritativeSourceAudienceScope(
+    projectCode: string,
+    sourceDigests: readonly string[],
+    sourcePaths: readonly string[],
+    claimedScope?: PublicationAudienceScope,
+  ): PublicationAudienceScope | undefined
+}
+
 /** Optional crash-injection hooks used strictly by Milestone B recovery tests. */
 export interface ActivationTestHooks {
   /** Invoked immediately after ingress acknowledges durable prepare and before CAS promotion commits. */
@@ -1244,6 +1269,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private getProjectReadinessHook:
     | (() => Promise<CloudProjectWorkspaceReadinessSnapshot> | CloudProjectWorkspaceReadinessSnapshot)
     | undefined
+  private projectDisclosureVerifier: ProjectDisclosureVerifier | undefined
   private resolveDurableTaskOwnershipHook: ((taskId: string) => DurablePrivateTaskOwnership | undefined) | undefined
   private schemaStampedToCurrent = false
   private listDisabledConnectorCapabilitiesHook:
@@ -2538,6 +2564,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     readonly uploadRequestId: string
     readonly manifest: CloudReleaseManifest
     readonly files: readonly StagedFileInput[]
+    readonly audienceScope?: PublicationAudienceScope | undefined
   }): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly validation: CloudReleaseValidationReport
@@ -2610,20 +2637,46 @@ export class CloudDeploymentStore implements AdminControlHandler {
     }
 
     // Enforce unified disclosure policy (`employee_attachment`) on every attached release file before staging!
-    const stagedDestinationScope: PublicationAudienceScope = input.manifest.desiredAudience.groupReadable
-      ? 'project_members'
-      : 'narrow'
+    const stagedDestinationScope: PublicationAudienceScope = input.audienceScope
+      ?? (input.manifest.desiredAudience.groupReadable ? 'project_members' : 'narrow')
     for (const file of input.files) {
       const fileSha = createHash('sha256').update(file.content).digest('hex')
-      const fileMeta = disclosureMetadataSchema.parse({
+      const parsedFileMeta = disclosureMetadataSchema.parse({
         origin: 'local_authored',
         ...file.disclosure,
       })
+      const authoritativeSourceScope = this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
+        input.manifest.projectCode,
+        [fileSha, ...parsedFileMeta.sourceDigests],
+        [file.relativePath],
+        parsedFileMeta.sourceAudienceScope,
+      ) ?? parsedFileMeta.sourceAudienceScope
+      const fileMeta = {
+        ...parsedFileMeta,
+        ...(authoritativeSourceScope !== undefined ? { sourceAudienceScope: authoritativeSourceScope } : {}),
+        ...(parsedFileMeta.renewedReviewApprovalId !== undefined && parsedFileMeta.renewedReviewBoundDigest === undefined
+          ? { renewedReviewBoundDigest: fileSha }
+          : {}),
+      }
       const fileCheck = evaluateDisclosurePolicy({
         route: 'employee_attachment',
         contentDigest: fileSha,
         destinationAudienceScope: stagedDestinationScope,
         metadata: fileMeta,
+        verifyRenewedReviewApproval: (approvalId, digest) =>
+          this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+            input.manifest.projectCode,
+            approvalId,
+            digest,
+            stagedDestinationScope,
+          ) ?? false,
+        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
+          this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
+            input.manifest.projectCode,
+            approvalId,
+            digest,
+            scope,
+          ) ?? false,
       })
       if (!fileCheck.allowed) {
         await this.appendAudit({
@@ -6303,6 +6356,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         uploadRequestId: `req:${input.submissionRequestId}`,
         manifest: input.manifest,
         files: input.files,
+        audienceScope,
       })
 
       const nowIso = this.nowIso()
@@ -7202,30 +7256,118 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const existing = this.sharedEmployees.get(employeeId)
       const digest = computeCloudReleaseManifestDigest(manifest)
       // Enforce unified disclosure policy on `direct_publication` AND every attached file (`employee_attachment`)!
-      const directMeta = disclosureMetadataSchema.parse({
+      const fileDigests = files.map(file => ({
+        file,
+        sha: createHash('sha256').update(file.content).digest('hex'),
+      }))
+      const parsedDirectMeta = disclosureMetadataSchema.parse({
         origin: 'local_authored',
         ...disclosure,
       })
+      const directAuthoritativeSourceScope = this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
+        manifest.projectCode,
+        [...parsedDirectMeta.sourceDigests, ...fileDigests.map(item => item.sha)],
+        fileDigests.map(item => item.file.relativePath),
+        parsedDirectMeta.sourceAudienceScope,
+      ) ?? parsedDirectMeta.sourceAudienceScope
+      // Allow a renewed review approval bound either to the manifest digest OR to the sole modified
+      // continuation file digest when all attached files are verified below for `organization_wide`.
+      const soleFileSha = fileDigests.length === 1 ? fileDigests[0]?.sha : undefined
+      const directCheckDigest = parsedDirectMeta.renewedReviewBoundDigest !== undefined
+        && soleFileSha !== undefined
+        && parsedDirectMeta.renewedReviewBoundDigest === soleFileSha
+        ? soleFileSha
+        : (parsedDirectMeta.explicitReleaseApprovalId !== undefined
+          && soleFileSha !== undefined
+          && this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
+            manifest.projectCode,
+            parsedDirectMeta.explicitReleaseApprovalId,
+            soleFileSha,
+            'organization_wide',
+          ) === true
+          ? soleFileSha
+          : digest)
+      const directMeta = {
+        ...parsedDirectMeta,
+        ...(directAuthoritativeSourceScope !== undefined ? { sourceAudienceScope: directAuthoritativeSourceScope } : {}),
+        ...(parsedDirectMeta.renewedReviewApprovalId !== undefined && parsedDirectMeta.renewedReviewBoundDigest === undefined
+          ? {
+            renewedReviewBoundDigest:
+              soleFileSha !== undefined
+                && this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+                  manifest.projectCode,
+                  parsedDirectMeta.renewedReviewApprovalId,
+                  soleFileSha,
+                  'organization_wide',
+                ) === true
+                ? soleFileSha
+                : digest,
+          }
+          : {}),
+      }
+      const effectiveDirectDigest = directMeta.renewedReviewBoundDigest === soleFileSha && soleFileSha !== undefined
+        ? soleFileSha
+        : directCheckDigest
       const directDecision = evaluateDisclosurePolicy({
         route: 'direct_publication',
-        contentDigest: digest,
+        contentDigest: effectiveDirectDigest,
         destinationAudienceScope: 'organization_wide',
         metadata: directMeta,
+        verifyRenewedReviewApproval: (approvalId, targetDigest) =>
+          this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+            manifest.projectCode,
+            approvalId,
+            targetDigest,
+            'organization_wide',
+          ) ?? false,
+        verifyExplicitReleaseApproval: (approvalId, targetDigest, scope) =>
+          this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
+            manifest.projectCode,
+            approvalId,
+            targetDigest,
+            scope,
+          ) ?? false,
       })
       if (!directDecision.allowed) {
         throw new CloudDeploymentError(directDecision.code, 403, directDecision.reason)
       }
-      for (const file of files) {
-        const fileSha = createHash('sha256').update(file.content).digest('hex')
-        const fileMeta = disclosureMetadataSchema.parse({
+      for (const { file, sha: fileSha } of fileDigests) {
+        const parsedFileMeta = disclosureMetadataSchema.parse({
           origin: 'local_authored',
           ...file.disclosure,
         })
+        const fileAuthoritativeScope = this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
+          manifest.projectCode,
+          [fileSha, ...parsedFileMeta.sourceDigests],
+          [file.relativePath],
+          parsedFileMeta.sourceAudienceScope,
+        ) ?? parsedFileMeta.sourceAudienceScope
+        const fileMeta = {
+          ...parsedFileMeta,
+          ...(fileAuthoritativeScope !== undefined ? { sourceAudienceScope: fileAuthoritativeScope } : {}),
+          ...(parsedFileMeta.renewedReviewApprovalId !== undefined && parsedFileMeta.renewedReviewBoundDigest === undefined
+            ? { renewedReviewBoundDigest: fileSha }
+            : {}),
+        }
         const fileDecision = evaluateDisclosurePolicy({
           route: 'employee_attachment',
           contentDigest: fileSha,
           destinationAudienceScope: 'organization_wide',
           metadata: fileMeta,
+          verifyRenewedReviewApproval: (approvalId, targetDigest) =>
+            this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+              manifest.projectCode,
+              approvalId,
+              targetDigest,
+              'organization_wide',
+            ) ?? false,
+          verifyExplicitReleaseApproval: (approvalId, targetDigest, scope) =>
+            this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
+              manifest.projectCode,
+              approvalId,
+              targetDigest,
+              scope,
+            ) ?? false,
         })
         if (!fileDecision.allowed) {
           throw new CloudDeploymentError(fileDecision.code, 403, fileDecision.reason)
@@ -7246,7 +7388,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
       }
       if (current?.manifestDigest === digest && existing) return { employee: existing.employee }
       const uploadRequestId = 'shared:' + sha256Hex(JSON.stringify([employeeId, digest]))
-      const staged = await this.stageRevisionLocked({ ...member, tokenId: 'member:' + member.memberId }, { uploadRequestId, manifest, files })
+      const staged = await this.stageRevisionLocked(
+        { ...member, tokenId: 'member:' + member.memberId },
+        { uploadRequestId, manifest, files, audienceScope: 'organization_wide' },
+      )
       if (!staged.validation.ok) {
         throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, 'Linux rejected this revision', { validation: staged.validation })
       }
@@ -7401,6 +7546,16 @@ export class CloudDeploymentStore implements AdminControlHandler {
     getter: () => Promise<CloudProjectWorkspaceReadinessSnapshot> | CloudProjectWorkspaceReadinessSnapshot,
   ): void {
     this.getProjectReadinessHook = getter
+  }
+
+  /**
+   * Attach or replace the authoritative project-vault disclosure and renewed-review verifier
+   * used during release staging, publication request submission, and direct employee publishing.
+   *
+   * @param verifier - Project workspace disclosure verifier or undefined.
+   */
+  attachProjectDisclosureVerifier(verifier: ProjectDisclosureVerifier | undefined): void {
+    this.projectDisclosureVerifier = verifier
   }
 
   /**

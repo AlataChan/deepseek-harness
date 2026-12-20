@@ -274,6 +274,43 @@ export interface CloudProjectHandoffPackageView {
   readonly updatedAt: string
 }
 
+/** Durable renewed disclosure or explicit audience release review record. */
+export interface CloudProjectDisclosureApprovalView {
+  readonly approvalId: string
+  readonly projectCode: string
+  readonly boundDigest: string
+  readonly destinationAudienceScope: CloudAudienceScope
+  readonly requestedByMemberId: string | null
+  readonly requestedAt: string | null
+  readonly sourcePath: string | null
+  readonly reason: string | null
+  readonly linkedPublicationId: string | null
+  readonly approvedByMemberId: string | null
+  readonly approvedAt: string | null
+  readonly status: 'active' | 'revoked' | 'pending_review' | 'rejected' | 'cancelled'
+}
+
+/** Input to request a renewed disclosure or explicit audience release review through the single manager inbox. */
+export interface CloudProjectDisclosureReviewRequestInput {
+  readonly projectCode: string
+  readonly boundDigest: string
+  readonly destinationAudienceScope: CloudAudienceScope
+  readonly sourcePath?: string | undefined
+  readonly reason?: string | undefined
+}
+
+/** Result of submitting a renewed disclosure review request into the single manager inbox. */
+export interface CloudProjectDisclosureReviewRequestResult {
+  readonly approval: CloudProjectDisclosureApprovalView
+  readonly publicationId: string | null
+}
+
+/** Input to cancel a pending renewed disclosure review request. */
+export interface CloudProjectDisclosureCancelInput {
+  readonly approvalId: string
+  readonly reason?: string | undefined
+}
+
 /** Complete read model for one joined cloud project rendered in the Project Space workbench. */
 export interface CloudProjectOverview {
   readonly summary: CloudProjectSummary
@@ -282,6 +319,7 @@ export interface CloudProjectOverview {
   readonly assets: readonly CloudProjectAssetItemView[]
   readonly assignments: readonly CloudProjectAssignmentView[]
   readonly handoffs: readonly CloudProjectHandoffPackageView[]
+  readonly disclosureApprovals?: readonly CloudProjectDisclosureApprovalView[] | undefined
 }
 
 /** Disclosure evidence attached by Desktop or a caller before crossing a sharing route. */
@@ -357,6 +395,8 @@ export interface CloudProjectAssetDownloadResult {
   readonly localPath: string
   readonly digest: string
   readonly byteLength: number
+  /** Server-authoritative vault source audience scope (`narrow`, `project_members`, or `organization_wide`). */
+  readonly sourceAudienceScope?: CloudAudienceScope | undefined
 }
 
 /** Input to mutate a cloud project's transactional Plan board under optimistic concurrency. */
@@ -449,16 +489,6 @@ export interface CloudProjectHandoffSubmitInput {
   readonly expectedDestinationAudienceScope: CloudAudienceScope
 }
 
-/** Input for a designated project manager to approve or reject a handoff package. */
-export interface CloudProjectHandoffDecideInput {
-  readonly handoffId: string
-  readonly decision: 'approve' | 'reject'
-  readonly expectedHandoffDigest: string
-  readonly expectedDestinationProjectCode: string
-  readonly expectedDestinationAudienceScope: CloudAudienceScope
-  readonly reason?: string | undefined
-}
-
 /** Input to cancel a pending cloud project handoff package. */
 export interface CloudProjectHandoffCancelInput {
   readonly handoffId: string
@@ -482,7 +512,9 @@ export interface CloudProjectHubBridge {
   cancelAssignment(input: CloudProjectAssignmentCancelInput): Promise<CloudProjectAssignmentView>
   previewHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView>
   submitHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView>
-  decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView>
   cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView>
   readHandoff(handoffId: string): Promise<CloudProjectHandoffPackageView>
+  requestDisclosureReview?(input: CloudProjectDisclosureReviewRequestInput): Promise<CloudProjectDisclosureReviewRequestResult>
+  cancelDisclosureReview?(input: CloudProjectDisclosureCancelInput): Promise<CloudProjectDisclosureApprovalView>
+  listDisclosureApprovals?(projectCode: string): Promise<readonly CloudProjectDisclosureApprovalView[]>
 }

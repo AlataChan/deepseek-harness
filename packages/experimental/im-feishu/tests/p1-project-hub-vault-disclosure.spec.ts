@@ -102,11 +102,13 @@ function sha256Hex(buf: Buffer | string): string {
 
 async function createHubHarness(options?: {
   readonly tenantId?: string
+  readonly authorizedProjects?: readonly string[]
   readonly kbWorker?: { readonly explicitPythonBin: string; readonly explicitSidecarPath: string }
 }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-p1-hub-')))
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   const tenantId = options?.tenantId ?? 'tenant-hub'
+  const authorizedProjects = [...(options?.authorizedProjects ?? ['proj-alpha', 'proj-beta'])]
   const sqlitePath = join(root, 'tenant-runtime.sqlite')
   const publishRoot = join(root, 'publish')
   const projectsRoot = join(root, 'projects')
@@ -123,7 +125,7 @@ async function createHubHarness(options?: {
       memberId: 'alice',
       displayName: 'Alice Host Admin',
       sshPrincipal: 'alice@host',
-      authorizedProjects: ['proj-alpha', 'proj-beta'],
+      authorizedProjects,
     },
     hostActor: 'it-root',
   })
@@ -143,7 +145,7 @@ async function createHubHarness(options?: {
     supportedStandingTeams: [],
     availableModelRoutes: [ROUTE],
     provisionedModelCredentialRefs: ['cred-1'],
-    authorizedProjects: ['proj-alpha', 'proj-beta'],
+    authorizedProjects,
     manifestVersions: V6_CLOUD_RELEASE_MANIFEST_VERSIONS,
     projectsQualified: true,
   })
@@ -164,11 +166,21 @@ async function createHubHarness(options?: {
     enforceRegisterPermissions: false,
     organizationName: 'Hub Org',
   })
+  const artifactStore = new CloudArtifactStore(
+    await facility.open(cloudArtifactsDomainSpec),
+    join(root, 'artifacts'),
+  )
+  const projectPublication = new CloudProjectPublicationService(
+    await facility.open(cloudProjectPublicationsDomainSpec),
+    store,
+    artifactStore,
+  )
   const projectWorkspace = new CloudProjectWorkspaceService({
     domain: await facility.open(cloudProjectWorkspaceDomainSpec),
     deploymentStore: store,
     projectsRoot,
     limits: { maxChunkBytes: 1024, maxUploadBytes: 64 * 1024 },
+    handoffReviewInbox: projectPublication,
     ...(options?.kbWorker !== undefined ? { kbWorker: options.kbWorker } : {}),
   })
   const server = new ResidentAdminTlsServer(
@@ -181,7 +193,7 @@ async function createHubHarness(options?: {
     store,
     undefined,
     undefined,
-    undefined,
+    projectPublication,
     undefined,
     undefined,
     projectWorkspace,
@@ -217,11 +229,12 @@ async function createHubHarness(options?: {
       verifiedSshPrincipal: 'alice@host',
       sshKeyKind: 'admin_personal',
     })
-    return client.completeFirstAdminEnrollment({
+    const completed = await client.completeFirstAdminEnrollment({
       enrollmentId: begun.enrollmentId,
       challengeId: begun.challengeId,
       signatureBase64: signDeviceProof(keys.privateKeyPem, begun.proofChallenge),
     })
+    return { ...completed, keys }
   }
 
   const enrollMember = async (
@@ -241,13 +254,63 @@ async function createHubHarness(options?: {
       enrollmentId: claim.enrollmentId,
       verificationCode: claim.verificationCode,
     })
-    return client.completeMemberEnrollment({
+    const completed = await client.completeMemberEnrollment({
       enrollmentId: claim.enrollmentId,
       signatureBase64: signDeviceProof(keys.privateKeyPem, claim.proofChallenge),
     })
+    return { ...completed, keys }
   }
 
-  return { root, tenantId, projectsRoot, inventory, store, projectWorkspace, client, enrollFirstAdmin, enrollMember }
+  const confirmSingleInboxDecision = async (
+    manager: { readonly deviceToken: string; readonly keys: { readonly privateKeyPem: string } },
+    publicationId: string,
+    decision: 'approve' | 'reject',
+    reason?: string,
+  ) => {
+    const rec = await client.getProjectPublication(manager.deviceToken, publicationId, {
+      includeProjectDetails: true,
+    })
+    const challenge = await client.issueProjectPublicationChallenge(manager.deviceToken, {
+      publicationId: rec.publicationId,
+      action: decision,
+      expectedTaskId: rec.taskId,
+      expectedRevisionId: rec.revisionId,
+      expectedDestinationChatId: rec.destinationChatId,
+      expectedBindingDigest: rec.bindingDigest,
+      expectedSummarySha256: rec.summarySha256,
+    })
+    const actionProof = {
+      deviceId: challenge.deviceId,
+      challengeId: challenge.challengeId,
+      signatureBase64: signDeviceProof(manager.keys.privateKeyPem, challenge.proofPayload),
+    }
+    return client.decideProjectPublication(undefined, {
+      publicationId: rec.publicationId,
+      decision,
+      expectedTaskId: rec.taskId,
+      expectedRevisionId: rec.revisionId,
+      expectedDestinationChatId: rec.destinationChatId,
+      expectedBindingDigest: rec.bindingDigest,
+      expectedSummarySha256: rec.summarySha256,
+      ...(reason !== undefined ? { reason } : {}),
+      actionProof,
+    })
+  }
+
+  return {
+    root,
+    tenantId,
+    projectsRoot,
+    inventory,
+    store,
+    artifactStore,
+    projectPublication,
+    projectWorkspace,
+    client,
+    enrollFirstAdmin,
+    enrollMember,
+    confirmSingleInboxDecision,
+  }
 }
 
 describe('P1 Commit 2 · Transactional Plan, private metadata hiding, per-project isolation, and Asset Vault transfers', () => {
@@ -694,19 +757,60 @@ describe('P1 Commit 2 · Unified disclosure policy, digest-bound handoff exports
       },
     })).rejects.toMatchObject({ statusCode: 403, code: 'RENEWED_PUBLICATION_REVIEW_REQUIRED' })
 
-    // Undesignated host admin (Alice) MUST be rejected on approving renewed disclosure review!
-    await expect(fx.client.approveRenewedDisclosureReview(alice.deviceToken, {
+    // Member Bob requests renewed disclosure review through the single manager inbox!
+    const renewedReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
       projectCode: 'proj-alpha',
       boundDigest: modSha,
       destinationAudienceScope: 'project_members',
+      sourcePath: 'reports/continuation.md',
+      reason: 'Updated local continuation report',
+    })
+    expect(renewedReq.approval.status).toBe('pending_review')
+    expect(renewedReq.publicationId).toBeTruthy()
+
+    // Unreviewed approval ID MUST STILL be rejected!
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'reports/continuation.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: modContent.length,
+      expectedSha256: modSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        locallyModifiedContinuation: true,
+        sourceAudienceScope: 'project_members',
+        renewedReviewApprovalId: renewedReq.approval.approvalId,
+        renewedReviewBoundDigest: modSha,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'RENEWED_PUBLICATION_REVIEW_REQUIRED' })
+
+    // Plain-Bearer direct approval without actionProof MUST be rejected with 403 PROOF_REQUIRED!
+    await expect(fx.client.approveRenewedDisclosureReview(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      boundDigest: modSha,
+      destinationAudienceScope: 'project_members',
+      approvalId: renewedReq.approval.approvalId,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'PROOF_REQUIRED' })
+
+    // Undesignated host admin (Alice) MUST be rejected on issuing challenge for renewed disclosure review!
+    await expect(fx.client.issueProjectPublicationChallenge(alice.deviceToken, {
+      publicationId: renewedReq.publicationId!,
+      action: 'approve',
+      expectedTaskId: `disclosure:${renewedReq.approval.approvalId}`,
+      expectedRevisionId: `disclosure-rev:${renewedReq.approval.approvalId}`,
+      expectedDestinationChatId: 'audience:project_members',
+      expectedBindingDigest: modSha,
+      expectedSummarySha256: modSha,
     })).rejects.toMatchObject({ statusCode: 403, code: 'HOST_ADMIN_NOT_MANAGER' })
 
-    // Designated project manager Carol approves renewed review bound to exact modSha!
-    const renewedApproval = await fx.client.approveRenewedDisclosureReview(carol.deviceToken, {
-      projectCode: 'proj-alpha',
-      boundDigest: modSha,
-      destinationAudienceScope: 'project_members',
-    })
+    // Designated project manager Carol approves renewed review through the single inbox with Ed25519 actionProof!
+    await fx.confirmSingleInboxDecision(carol, renewedReq.publicationId!, 'approve', 'Verified local continuation edits')
+    const renewedApprovals = await fx.client.listRenewedDisclosureApprovals(bob.deviceToken, 'proj-alpha')
+    const renewedApproval = renewedApprovals.find(a => a.approvalId === renewedReq.approval.approvalId)!
+    expect(renewedApproval.status).toBe('active')
+    expect(renewedApproval.approvedByMemberId).toBe('carol')
 
     // Wrong digest still denied; exact modSha succeeds!
     const upApproved = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
@@ -819,34 +923,45 @@ describe('P1 Commit 2 · Unified disclosure policy, digest-bound handoff exports
       expectedDestinationAudienceScope: 'project_members',
     })
     expect(submitted.status).toBe('pending_review')
+    expect(submitted.linkedPublicationId).toBeTruthy()
 
-    // Undesignated host admin Alice rejected on handoff approval!
-    await expect(fx.client.decideProjectHandoff(alice.deviceToken, {
-      handoffId: submitted.handoffId,
-      decision: 'approve',
-      expectedExportDigest: submitted.exportDigest,
-      expectedDestinationProjectCode: 'proj-beta',
-      expectedDestinationAudienceScope: 'project_members',
-    })).rejects.toMatchObject({ statusCode: 403, code: 'HOST_ADMIN_NOT_MANAGER' })
-
-    // Changed digest rejected even for designated manager Carol!
+    // Plain-Bearer /handoff/decide without single-use Ed25519 actionProof MUST fail closed with 403 PROOF_REQUIRED!
     await expect(fx.client.decideProjectHandoff(carol.deviceToken, {
       handoffId: submitted.handoffId,
       decision: 'approve',
-      expectedExportDigest: '0'.repeat(64),
-      expectedDestinationProjectCode: 'proj-beta',
-      expectedDestinationAudienceScope: 'project_members',
-    })).rejects.toMatchObject({ statusCode: 409, code: 'HANDOFF_BINDING_MISMATCH' })
-
-    // Designated manager Carol approves exact digest & destination!
-    const approved = await fx.client.decideProjectHandoff(carol.deviceToken, {
-      handoffId: submitted.handoffId,
-      decision: 'approve',
       expectedExportDigest: submitted.exportDigest,
       expectedDestinationProjectCode: 'proj-beta',
       expectedDestinationAudienceScope: 'project_members',
-    })
-    expect(approved.handoff.status).toBe('delivered')
+    })).rejects.toMatchObject({ statusCode: 403, code: 'PROOF_REQUIRED' })
+
+    // Undesignated host admin Alice rejected on single-inbox challenge!
+    await expect(fx.client.issueProjectPublicationChallenge(alice.deviceToken, {
+      publicationId: submitted.linkedPublicationId!,
+      action: 'approve',
+      expectedTaskId: `handoff:${submitted.handoffId}`,
+      expectedRevisionId: `handoff-rev:${submitted.handoffId}`,
+      expectedDestinationChatId: 'project:proj-beta',
+      expectedBindingDigest: submitted.exportDigest,
+      expectedSummarySha256: submitted.exportDigest,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'HOST_ADMIN_NOT_MANAGER' })
+
+    // Changed digest rejected even for designated manager Carol at challenge time!
+    await expect(fx.client.issueProjectPublicationChallenge(carol.deviceToken, {
+      publicationId: submitted.linkedPublicationId!,
+      action: 'approve',
+      expectedTaskId: `handoff:${submitted.handoffId}`,
+      expectedRevisionId: `handoff-rev:${submitted.handoffId}`,
+      expectedDestinationChatId: 'project:proj-beta',
+      expectedBindingDigest: '0'.repeat(64),
+      expectedSummarySha256: '0'.repeat(64),
+    })).rejects.toMatchObject({ statusCode: 409, code: 'BINDING_MISMATCH' })
+
+    // Designated manager Carol approves exact digest & destination via single-inbox Ed25519 actionProof!
+    const approvedRec = await fx.confirmSingleInboxDecision(carol, submitted.linkedPublicationId!, 'approve', 'Verified handoff')
+    expect(approvedRec.record.state).toBe('sent')
+    expect(approvedRec.record.approval?.approvedByMemberId).toBe('carol')
+    const listedAfterApprove = await fx.client.listProjectHandoffs(carol.deviceToken, 'proj-alpha')
+    expect(listedAfterApprove.find(h => h.handoffId === submitted.handoffId)?.status).toBe('delivered')
 
     // Destination member Dave reads the approved handoff cleanly!
     const daveRead = await fx.client.readProjectHandoff(dave.deviceToken, submitted.handoffId)
@@ -1298,13 +1413,7 @@ else:
       expectedDestinationProjectCode: 'proj-beta',
       expectedDestinationAudienceScope: 'project_members',
     })
-    await fx.client.decideProjectHandoff(carol.deviceToken, {
-      handoffId: firstSub.handoffId,
-      decision: 'approve',
-      expectedExportDigest: firstSub.exportDigest,
-      expectedDestinationProjectCode: 'proj-beta',
-      expectedDestinationAudienceScope: 'project_members',
-    })
+    await fx.confirmSingleInboxDecision(carol, firstSub.linkedPublicationId!, 'approve')
     const firstReadBefore = await fx.client.readProjectHandoff(dave.deviceToken, firstSub.handoffId)
     expect(JSON.stringify(firstReadBefore)).not.toContain(marker)
 
@@ -1322,13 +1431,7 @@ else:
       expectedDestinationProjectCode: 'proj-beta',
       expectedDestinationAudienceScope: 'project_members',
     })
-    await fx.client.decideProjectHandoff(carol.deviceToken, {
-      handoffId: secondSub.handoffId,
-      decision: 'approve',
-      expectedExportDigest: secondSub.exportDigest,
-      expectedDestinationProjectCode: 'proj-beta',
-      expectedDestinationAudienceScope: 'project_members',
-    })
+    await fx.confirmSingleInboxDecision(carol, secondSub.linkedPublicationId!, 'approve')
     const secondRead = await fx.client.readProjectHandoff(dave.deviceToken, secondSub.handoffId)
     expect(secondRead.permittedCitations[0]?.sourcePath).toBe('notes/second.md')
 
@@ -1354,25 +1457,8 @@ else:
     const dave = await fx.enrollMember(adminSession, 'dave', 'Dave Recipient', ['proj-beta'])
     await fx.client.setProjectManager(adminSession, { projectCode: 'proj-alpha', memberId: 'carol', status: 'active' })
 
-    // Wire real CloudArtifactStore + CloudProjectPublicationService as the single review inbox!
-    const ctx2 = new Context()
-    await ctx2.plugin(Storage)
-    const sqlite2 = new SqliteStorageBackend({ path: join(fx.root, 'pub-inbox.sqlite'), journalMode: 'wal' })
-    const unreg2 = ctx2.storage.backend.register('sqlite:pub-inbox', sqlite2)
-    const fac2 = new DomainFacility(ctx2, { backend: 'sqlite:pub-inbox', routes: {} })
-    const artifactStore = new CloudArtifactStore(await fac2.open(cloudArtifactsDomainSpec), join(fx.root, 'artifacts'))
-    const pubService = new CloudProjectPublicationService(
-      await fac2.open(cloudProjectPublicationsDomainSpec),
-      fx.store,
-      artifactStore,
-    )
-    cleanups.push(async () => {
-      await fac2.closeAll().catch(() => undefined)
-      await sqlite2.close().catch(() => undefined)
-      unreg2()
-      await ctx2.fiber.dispose().catch(() => undefined)
-    })
-    fx.projectWorkspace.setHandoffReviewInbox(pubService)
+    const artifactStore = fx.artifactStore
+    const pubService = fx.projectPublication
 
     // Route 1 (`project_asset_push`) + server-enforced source audience ceiling:
     // Upload a narrow-scoped vault asset, then verify caller CANNOT widen it to project_members via push or handoff!
@@ -1478,29 +1564,41 @@ else:
     expect(submitted.linkedPublicationId).toBeTruthy()
     const carolAuth = fx.store.authenticateDeviceToken(carol.deviceToken)
     const aliceAuth = fx.store.authenticateDeviceToken(alice.deviceToken)
-    const carolInboxBefore = pubService.listPublicationsForDevice(carolAuth, { projectCode: 'proj-alpha' })
+    // Legacy v5 inbox reader (omitting includeProjectDetails) MUST NOT see v6 handoff records!
+    const legacyV5CarolInbox = await fx.client.listProjectPublications(carol.deviceToken, { projectCode: 'proj-alpha' })
+    expect(legacyV5CarolInbox.requests).toHaveLength(0)
+    expect(legacyV5CarolInbox.pendingManagerCount).toBe(0)
+    await expect(fx.client.getProjectPublication(carol.deviceToken, submitted.linkedPublicationId!))
+      .rejects.toMatchObject({ statusCode: 422, code: 'UNSUPPORTED_MANIFEST_VERSION' })
+    // v6 inbox reader (includeProjectDetails: true) sees the pending handoff item!
+    const carolInboxBefore = pubService.listPublicationsForDevice(carolAuth, {
+      projectCode: 'proj-alpha',
+      includeProjectDetails: true,
+    })
     expect(carolInboxBefore.pendingManagerCount).toBe(1)
     expect(carolInboxBefore.requests.some(r => r.publicationId === submitted.linkedPublicationId && r.state === 'pending_approval')).toBe(true)
     // Undesignated host admin Alice does NOT see Carol's manager review item and cannot approve it!
-    const aliceInbox = pubService.listPublicationsForDevice(aliceAuth, { projectCode: 'proj-alpha' })
-    expect(aliceInbox.pendingManagerCount).toBe(0)
-    await expect(fx.client.decideProjectHandoff(alice.deviceToken, {
-      handoffId: submitted.handoffId,
-      decision: 'approve',
-      expectedExportDigest: submitted.exportDigest,
-      expectedDestinationProjectCode: 'proj-beta',
-      expectedDestinationAudienceScope: 'project_members',
-    })).rejects.toMatchObject({ statusCode: 403 })
-
-    // Carol approves -> single inbox entry syncs to 'sent' and Dave reads cleanly!
-    await fx.client.decideProjectHandoff(carol.deviceToken, {
-      handoffId: submitted.handoffId,
-      decision: 'approve',
-      expectedExportDigest: submitted.exportDigest,
-      expectedDestinationProjectCode: 'proj-beta',
-      expectedDestinationAudienceScope: 'project_members',
+    const aliceInbox = pubService.listPublicationsForDevice(aliceAuth, {
+      projectCode: 'proj-alpha',
+      includeProjectDetails: true,
     })
-    const carolInboxAfter = pubService.listPublicationsForDevice(carolAuth, { projectCode: 'proj-alpha' })
+    expect(aliceInbox.pendingManagerCount).toBe(0)
+    await expect(fx.client.issueProjectPublicationChallenge(alice.deviceToken, {
+      publicationId: submitted.linkedPublicationId!,
+      action: 'approve',
+      expectedTaskId: `handoff:${submitted.handoffId}`,
+      expectedRevisionId: `handoff-rev:${submitted.handoffId}`,
+      expectedDestinationChatId: 'project:proj-beta',
+      expectedBindingDigest: submitted.exportDigest,
+      expectedSummarySha256: submitted.exportDigest,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'HOST_ADMIN_NOT_MANAGER' })
+
+    // Carol approves via single-inbox challenge + Ed25519 actionProof -> inbox entry commits to 'sent' and Dave reads cleanly!
+    await fx.confirmSingleInboxDecision(carol, submitted.linkedPublicationId!, 'approve', 'Approved for proj-beta')
+    const carolInboxAfter = pubService.listPublicationsForDevice(carolAuth, {
+      projectCode: 'proj-alpha',
+      includeProjectDetails: true,
+    })
     expect(carolInboxAfter.pendingManagerCount).toBe(0)
     expect(carolInboxAfter.requests.find(r => r.publicationId === submitted.linkedPublicationId)?.state).toBe('sent')
     const daveRead = await fx.client.readProjectHandoff(dave.deviceToken, submitted.handoffId)
@@ -1624,11 +1722,14 @@ else:
     const benignSha = createHash('sha256').update(benignBuf).digest('hex')
     const secretBuf = Buffer.from('# Narrow Secret Material\n', 'utf8')
     const secretSha = createHash('sha256').update(secretBuf).digest('hex')
-    const benignApproval = await fx.client.approveRenewedDisclosureReview(carol.deviceToken, {
+    const benignReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
       projectCode: 'proj-alpha',
       boundDigest: benignSha,
       destinationAudienceScope: 'organization_wide',
+      sourcePath: 'materials/benign-f3.md',
     })
+    await fx.confirmSingleInboxDecision(carol, benignReq.publicationId!, 'approve')
+    const benignApproval = benignReq.approval
     // Reusing benignApproval.approvalId on a DIFFERENT digest MUST fail closed!
     await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
       projectCode: 'proj-alpha',
@@ -1676,20 +1777,14 @@ else:
       }],
       permittedCitations: [],
     })
-    await fx.client.submitProjectHandoff(bob.deviceToken, {
+    const hSub = await fx.client.submitProjectHandoff(bob.deviceToken, {
       handoffId: hPrev.handoffId,
       expectedExportDigest: hPrev.exportDigest,
       expectedDestinationProjectCode: 'proj-beta',
       expectedDestinationAudienceScope: 'project_members',
     })
-    const hDecided = await fx.client.decideProjectHandoff(carol.deviceToken, {
-      handoffId: hPrev.handoffId,
-      decision: 'approve',
-      expectedExportDigest: hPrev.exportDigest,
-      expectedDestinationProjectCode: 'proj-beta',
-      expectedDestinationAudienceScope: 'project_members',
-    })
-    expect(hDecided.renewedApprovalId).toBeTruthy()
+    await fx.confirmSingleInboxDecision(carol, hSub.linkedPublicationId!, 'approve')
+    const hndApprovalId = `hnd-appr-${hPrev.handoffId}`
     await expect(fx.client.beginProjectAssetUpload(dave.deviceToken, {
       projectCode: 'proj-beta',
       relativePath: 'materials/beta-escalate.md',
@@ -1701,7 +1796,7 @@ else:
       disclosure: {
         origin: 'project_vault',
         sourceAudienceScope: 'narrow',
-        explicitReleaseApprovalId: hDecided.renewedApprovalId ?? undefined,
+        explicitReleaseApprovalId: hndApprovalId,
       },
     })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
   })
@@ -1784,7 +1879,7 @@ else:
     const removedRawPaths: string[] = []
     for (let i = 1; i <= 3; i += 1) {
       const committed = await uploadAsset(
-        `docs/removed-${i}.md`,
+        `materials/removed-${i}.md`,
         `# Removed Doc ${i}\noctopusquorumtoken octopusquorumtoken octopusquorumtoken secret-${i}\n`,
         null,
         `op-f6-rem-${i}`,
@@ -1794,7 +1889,7 @@ else:
       removedRawPaths.push(committed.asset.kbRawRelPath!)
     }
 
-    // Plant a citing wiki page AND a stale proposal tied to docs/removed-1.md, plus an unrelated wiki page.
+    // Plant a citing wiki page AND a stale proposal tied to materials/removed-1.md, plus an unrelated wiki page.
     await mkdir(join(alphaDirs.kbRoot, 'wiki'), { recursive: true })
     await mkdir(join(alphaDirs.kbRoot, '.octopus-kb', 'proposals'), { recursive: true })
     const citingWikiPath = join(alphaDirs.kbRoot, 'wiki', 'citing-removed.md')
@@ -1817,15 +1912,15 @@ else:
     for (let i = 1; i <= 3; i += 1) {
       await fx.client.removeProjectAsset(bob.deviceToken, {
         projectCode: 'proj-alpha',
-        relativePath: `docs/removed-${i}.md`,
+        relativePath: `materials/removed-${i}.md`,
         reason: 'Purge sensitive doc',
       })
     }
 
     // Upload TWO active files with IDENTICAL content, then delete copy-a and confirm copy-b remains usable!
     const equalContent = '# Identical Policy\nSingle mention of octopusquorumtoken equalbodyalpha.\n'
-    const equalA = await uploadAsset('docs/equal-a.md', equalContent, null, 'op-f6-eq-a')
-    const equalB = await uploadAsset('docs/equal-b.md', equalContent, null, 'op-f6-eq-b')
+    const equalA = await uploadAsset('materials/equal-a.md', equalContent, null, 'op-f6-eq-a')
+    const equalB = await uploadAsset('materials/equal-b.md', equalContent, null, 'op-f6-eq-b')
     expect(equalA.asset.currentDigest).toBe(equalB.asset.currentDigest)
     expect(equalA.asset.kbRawRelPath).not.toBe(equalB.asset.kbRawRelPath)
 
@@ -1838,7 +1933,7 @@ else:
 
     await fx.client.removeProjectAsset(bob.deviceToken, {
       projectCode: 'proj-alpha',
-      relativePath: 'docs/equal-a.md',
+      relativePath: 'materials/equal-a.md',
       reason: 'Remove duplicate copy A',
     })
 
@@ -1878,8 +1973,8 @@ else:
 
     // 2. Effective supersession: upload v1, cite it in wiki, upload equal-content sibling, then supersede v1 with v2!
     const v1Text = '# Versioned Spec\nsupersededtokenv1 unique v1 text.\n'
-    const specV1 = await uploadAsset('docs/spec.md', v1Text, null, 'op-f6-spec-v1')
-    const equalToV1 = await uploadAsset('docs/spec-archive.md', v1Text, null, 'op-f6-spec-archive')
+    const specV1 = await uploadAsset('materials/spec.md', v1Text, null, 'op-f6-spec-v1')
+    const equalToV1 = await uploadAsset('materials/spec-archive.md', v1Text, null, 'op-f6-spec-archive')
     expect(specV1.asset.kbRawRelPath).not.toBe(equalToV1.asset.kbRawRelPath)
 
     const wikiCitingV1 = join(alphaDirs.kbRoot, 'wiki', 'citing-spec-v1.md')
@@ -1890,7 +1985,7 @@ else:
     )
 
     const v2Text = '# Versioned Spec\nsupersededtokenv2 fresh replacement text.\n'
-    const specV2 = await uploadAsset('docs/spec.md', v2Text, specV1.asset.currentDigest, 'op-f6-spec-v2')
+    const specV2 = await uploadAsset('materials/spec.md', v2Text, specV1.asset.currentDigest, 'op-f6-spec-v2')
     expect(specV2.kbIndexed).toBe(true)
     expect(specV2.asset.kbRawRelPath).toBeTruthy()
     expect(specV2.asset.kbRawRelPath).not.toBe(specV1.asset.kbRawRelPath)
@@ -2074,4 +2169,304 @@ else:
     expect(deleteCall?.['documentId']).toBe(deriveProjectKbDocumentId('raw/sample.md'))
     expect(deleteCall?.['path']).toBeUndefined()
   }, 60_000)
+
+  it('enforces single-inbox v5 isolation, live handoff destination checks, renewed disclosure approvals across direct/staged/request publish, authoritative narrow vault ceilings, and F1 download scope propagation (F2)', async () => {
+    const fx = await createHubHarness({ authorizedProjects: ['proj-alpha', 'proj-beta', 'proj-gamma'] })
+    const alice = await fx.enrollFirstAdmin()
+    const adminSession = alice.adminSession.sessionToken
+    const bob = await fx.enrollMember(adminSession, 'bob', 'Bob Author', ['proj-alpha'])
+    const carol = await fx.enrollMember(adminSession, 'carol', 'Carol Manager', ['proj-alpha', 'proj-beta'])
+    const dave = await fx.enrollMember(adminSession, 'dave', 'Dave Recipient', ['proj-beta'])
+    const eve = await fx.enrollMember(adminSession, 'eve', 'Eve Gamma', ['proj-gamma'])
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-alpha', memberId: 'carol', status: 'active' })
+
+    // 1. Upload narrow vault file + verify F1 download propagates exact sourceAudienceScope: 'narrow'!
+    const narrowBytes = Buffer.from('# Narrow Secret Strategy\nConfidential narrow vault material.\n', 'utf8')
+    const narrowSha = sha256Hex(narrowBytes)
+    const upNarrow = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'vault/narrow-strategy.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: narrowBytes.length,
+      expectedSha256: narrowSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'narrow',
+      disclosure: { origin: 'local_authored', sourceAudienceScope: 'narrow' },
+    })
+    await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upNarrow.uploadId,
+      offset: 0,
+      dataBase64: narrowBytes.toString('base64'),
+    })
+    await fx.client.commitProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upNarrow.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'op-f2-narrow',
+    })
+
+    const downloadedNarrow = await fx.client.downloadProjectAssetToLocal(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'vault/narrow-strategy.md',
+      destPath: join(fx.root, 'dl-narrow.md'),
+    })
+    expect(downloadedNarrow.sha256).toBe(narrowSha)
+    expect(downloadedNarrow.sourceAudienceScope).toBe('narrow')
+
+    // 2. Authoritative narrow vault ceiling blocks publishSharedEmployee & submitPublicationRequest
+    //    EVEN WHEN caller omits disclosure metadata!
+    const adminActor = fx.store.authenticateAdminSessionToken(adminSession)
+    await fx.store.setSharedPublishing(adminActor, true)
+    const wsNarrow = join(fx.root, 'ws-narrow-leak')
+    await mkdir(wsNarrow, { recursive: true })
+    await writeFile(join(wsNarrow, 'guidelines.md'), narrowBytes)
+    const derivedNarrow = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: {
+          id: 'emp-narrow-leak',
+          name: 'Narrow Leak Test',
+          responsibility: 'Attempt unlabelled narrow vault bytes',
+          defaultModel: ROUTE,
+          capabilities: { allowedTools: [] },
+          revision: 1,
+        },
+      },
+      workspaceDir: wsNarrow,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fx.inventory,
+    })
+    await expect(fx.client.sharedEmployeeRequest(bob.deviceToken, 'employees/publish', {
+      manifest: derivedNarrow.manifest,
+      files: [{ relativePath: 'guidelines.md', contentBase64: narrowBytes.toString('base64') }],
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    await expect(fx.client.submitPublicationRequest(bob.deviceToken, {
+      submissionRequestId: 'req-narrow-leak-org',
+      manifest: derivedNarrow.manifest,
+      files: derivedNarrow.files,
+      audienceScope: 'organization_wide',
+      organizationWideConfirmed: true,
+      includeProjectDetails: true,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    await expect(fx.client.submitPublicationRequest(bob.deviceToken, {
+      submissionRequestId: 'req-narrow-leak-proj',
+      manifest: derivedNarrow.manifest,
+      files: derivedNarrow.files,
+      audienceScope: 'project_members',
+      includeProjectDetails: true,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // 3. Renewed disclosure review through the single inbox -> succeeds on submitPublicationRequest
+    //    AND publishSharedEmployee while rejecting unreviewed, cancelled, wrong-audience, and wrong-digest!
+    const contBytes = Buffer.from('# Renewed Continuation Guidelines\nApproved after local edit.\n', 'utf8')
+    const contSha = sha256Hex(contBytes)
+    const wsCont = join(fx.root, 'ws-cont-approved')
+    await mkdir(wsCont, { recursive: true })
+    await writeFile(join(wsCont, 'guidelines.md'), contBytes)
+    const derivedCont = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: {
+          id: 'emp-cont-approved',
+          name: 'Renewed Continuation Employee',
+          responsibility: 'Publish with manager-approved continuation file',
+          defaultModel: ROUTE,
+          capabilities: { allowedTools: [] },
+          revision: 1,
+        },
+      },
+      workspaceDir: wsCont,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fx.inventory,
+    })
+
+    // First request review for project_members ONLY, cancel a second request to prove cancelled fails closed.
+    const cancelledReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      boundDigest: contSha,
+      destinationAudienceScope: 'organization_wide',
+      sourcePath: 'guidelines.md',
+      reason: 'Will be cancelled',
+    })
+    const cancelledAppr = await fx.client.cancelRenewedDisclosureReview(bob.deviceToken, {
+      approvalId: cancelledReq.approval.approvalId,
+      reason: 'Cancelled before review',
+    })
+    expect(cancelledAppr.status).toBe('cancelled')
+    await expect(fx.client.issueProjectPublicationChallenge(carol.deviceToken, {
+      publicationId: cancelledReq.publicationId!,
+      action: 'approve',
+      expectedTaskId: `disclosure:${cancelledReq.approval.approvalId}`,
+      expectedRevisionId: `disclosure-rev:${cancelledReq.approval.approvalId}`,
+      expectedDestinationChatId: 'audience:organization_wide',
+      expectedBindingDigest: contSha,
+      expectedSummarySha256: contSha,
+    })).rejects.toMatchObject({ statusCode: 409, code: 'INVALID_STATE_TRANSITION' })
+
+    const projMembersReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      boundDigest: contSha,
+      destinationAudienceScope: 'project_members',
+      sourcePath: 'guidelines.md',
+    })
+    // Legacy v5 inbox reader MUST NOT see disclosure review items!
+    const v5Before = await fx.client.listProjectPublications(carol.deviceToken)
+    expect(v5Before.requests).toHaveLength(0)
+    expect(v5Before.pendingManagerCount).toBe(0)
+    await expect(fx.client.getProjectPublication(carol.deviceToken, projMembersReq.publicationId!))
+      .rejects.toMatchObject({ statusCode: 422, code: 'UNSUPPORTED_MANIFEST_VERSION' })
+    // v6 reader sees it; Carol confirms via challenge + Ed25519 actionProof!
+    const v6Before = await fx.client.listProjectPublications(carol.deviceToken, { includeProjectDetails: true })
+    expect(v6Before.pendingManagerCount).toBe(1)
+    await fx.confirmSingleInboxDecision(carol, projMembersReq.publicationId!, 'approve', 'Approved for project_members')
+
+    // project_members approval succeeds on submitPublicationRequest(project_members) with file.disclosure preserved!
+    const subOk = await fx.client.submitPublicationRequest(bob.deviceToken, {
+      submissionRequestId: 'req-cont-proj-ok',
+      manifest: derivedCont.manifest,
+      files: derivedCont.files,
+      fileDisclosures: new Map([['guidelines.md', {
+        origin: 'continuation_artifact',
+        locallyModifiedContinuation: true,
+        sourceAudienceScope: 'project_members',
+        renewedReviewApprovalId: projMembersReq.approval.approvalId,
+        renewedReviewBoundDigest: contSha,
+      }]]),
+      audienceScope: 'project_members',
+      includeProjectDetails: true,
+    })
+    expect(subOk.request.status).toBe('pending')
+
+    // project_members approval MUST STILL be rejected when trying organization_wide direct publish!
+    await expect(fx.client.sharedEmployeeRequest(bob.deviceToken, 'employees/publish', {
+      manifest: derivedCont.manifest,
+      files: [{
+        relativePath: 'guidelines.md',
+        contentBase64: contBytes.toString('base64'),
+        disclosure: {
+          origin: 'continuation_artifact',
+          locallyModifiedContinuation: true,
+          sourceAudienceScope: 'project_members',
+          renewedReviewApprovalId: projMembersReq.approval.approvalId,
+          renewedReviewBoundDigest: contSha,
+          explicitReleaseApprovalId: projMembersReq.approval.approvalId,
+        },
+      }],
+      disclosure: {
+        origin: 'continuation_artifact',
+        locallyModifiedContinuation: true,
+        sourceAudienceScope: 'project_members',
+        renewedReviewApprovalId: projMembersReq.approval.approvalId,
+        renewedReviewBoundDigest: contSha,
+        explicitReleaseApprovalId: projMembersReq.approval.approvalId,
+      },
+    })).rejects.toMatchObject({ statusCode: 403 })
+
+    // Now request & approve organization_wide review through the single inbox -> direct publish succeeds!
+    const orgWideReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      boundDigest: contSha,
+      destinationAudienceScope: 'organization_wide',
+      sourcePath: 'guidelines.md',
+      reason: 'Approved for org-wide shared employee',
+    })
+    await fx.confirmSingleInboxDecision(carol, orgWideReq.publicationId!, 'approve', 'Org-wide approved')
+    const directPub = await fx.client.sharedEmployeeRequest(bob.deviceToken, 'employees/publish', {
+      manifest: derivedCont.manifest,
+      files: [{
+        relativePath: 'guidelines.md',
+        contentBase64: contBytes.toString('base64'),
+        disclosure: {
+          origin: 'continuation_artifact',
+          locallyModifiedContinuation: true,
+          sourceAudienceScope: 'project_members',
+          renewedReviewApprovalId: orgWideReq.approval.approvalId,
+          renewedReviewBoundDigest: contSha,
+          explicitReleaseApprovalId: orgWideReq.approval.approvalId,
+        },
+      }],
+      disclosure: {
+        origin: 'continuation_artifact',
+        locallyModifiedContinuation: true,
+        sourceAudienceScope: 'project_members',
+        renewedReviewApprovalId: orgWideReq.approval.approvalId,
+        renewedReviewBoundDigest: contSha,
+        explicitReleaseApprovalId: orgWideReq.approval.approvalId,
+      },
+    })
+    expect((directPub as { employee?: { name?: string; employeeId?: string } }).employee?.name).toBe('Renewed Continuation Employee')
+    expect((directPub as { employee?: { employeeId?: string } }).employee?.employeeId).toBeTruthy()
+
+    // 4. Live destination authorization on handoffs:
+    //    (a) Unregistered/empty destination project fails closed on preview.
+    await expect(fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-unregistered',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Attempt handoff to unauthorized project',
+      selectedDeliverables: [],
+      permittedCitations: [],
+    })).rejects.toMatchObject({ statusCode: 403, code: 'DESTINATION_NOT_BOUND' })
+
+    //    (b) Valid destination project proj-gamma, then all active proj-gamma recipients lose access
+    //        (Eve removed + Alice's device revoked) BEFORE manager challenge -> fails closed with 403 DESTINATION_NOT_BOUND!
+    const gammaPrev = await fx.client.previewProjectHandoff(bob.deviceToken, {
+      sourceProjectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-gamma',
+      destinationAudienceScope: 'project_members',
+      rawSummary: 'Handoff to proj-gamma',
+      selectedDeliverables: [],
+      permittedCitations: [],
+    })
+    const gammaSub = await fx.client.submitProjectHandoff(bob.deviceToken, {
+      handoffId: gammaPrev.handoffId,
+      expectedExportDigest: gammaPrev.exportDigest,
+      expectedDestinationProjectCode: 'proj-gamma',
+      expectedDestinationAudienceScope: 'project_members',
+    })
+    //    (c) Host admin session token (`dsh-admsess.*`) is rejected on /v1/org/projects/handoff/decide!
+    await expect(fx.client.decideProjectHandoff(adminSession, {
+      handoffId: gammaSub.handoffId,
+      decision: 'reject',
+      expectedExportDigest: gammaSub.exportDigest,
+      expectedDestinationProjectCode: 'proj-gamma',
+      expectedDestinationAudienceScope: 'project_members',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'NON_DEVICE_TOKEN_REJECTED' })
+
+    await fx.client.removeMemberAsAdmin(adminSession, eve.member.memberId, 'Left organization')
+    await fx.client.revokeOwnDevice(
+      alice.deviceToken,
+      alice.device.deviceId,
+      'Decommission device so proj-gamma has zero active live recipients',
+    )
+    await expect(fx.client.issueProjectPublicationChallenge(carol.deviceToken, {
+      publicationId: gammaSub.linkedPublicationId!,
+      action: 'approve',
+      expectedTaskId: `handoff:${gammaSub.handoffId}`,
+      expectedRevisionId: `handoff-rev:${gammaSub.handoffId}`,
+      expectedDestinationChatId: 'project:proj-gamma',
+      expectedBindingDigest: gammaSub.exportDigest,
+      expectedSummarySha256: gammaSub.exportDigest,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'DESTINATION_NOT_BOUND' })
+
+    //    (d) Carol can still reject the orphaned proj-gamma handoff via single inbox challenge + proof!
+    const gammaRejected = await fx.confirmSingleInboxDecision(carol, gammaSub.linkedPublicationId!, 'reject', 'No live destination members')
+    expect(gammaRejected.record.state).toBe('rejected')
+    //    (e) Rejected/unapproved handoff cannot be read by destination members!
+    await expect(fx.client.readProjectHandoff(dave.deviceToken, gammaSub.handoffId))
+      .rejects.toMatchObject({ statusCode: 403, code: 'HANDOFF_NOT_DELIVERED' })
+  })
 })

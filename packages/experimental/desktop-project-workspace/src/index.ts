@@ -90,8 +90,11 @@ import type {
   CloudProjectAssignmentSubmitInput,
   CloudProjectAssignmentSubmitResult,
   CloudProjectAssignmentView,
+  CloudProjectDisclosureApprovalView,
+  CloudProjectDisclosureCancelInput,
+  CloudProjectDisclosureReviewRequestInput,
+  CloudProjectDisclosureReviewRequestResult,
   CloudProjectHandoffCancelInput,
-  CloudProjectHandoffDecideInput,
   CloudProjectHandoffInput,
   CloudProjectHandoffPackageView,
   CloudProjectHandoffPreviewView,
@@ -2977,7 +2980,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
         projectCode: input.projectCode,
         relativePath: input.relativePath,
         downloadedDigest: result.digest,
-        sourceAudienceScope: 'project_members',
+        sourceAudienceScope: result.sourceAudienceScope ?? 'project_members',
       })
       return result
     })
@@ -3069,16 +3072,6 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
   }
 
   /**
-   * Approve or reject a pending handoff package as a designated project manager.
-   * @param input - Handoff ID, decision, bound digest, destination project/audience, and optional reason.
-   * @returns Decided handoff package.
-   */
-  @Remote
-  decideCloudHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView> {
-    return this.run(() => this.requireCloudBridge().decideHandoff(input))
-  }
-
-  /**
    * Cancel a pending handoff package.
    * @param input - Handoff ID and optional reason.
    * @returns Cancelled handoff package.
@@ -3096,6 +3089,67 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
   @Remote
   readCloudHandoff(input: { readonly handoffId: string }): Promise<CloudProjectHandoffPackageView> {
     return this.run(() => this.requireCloudBridge().readHandoff(input.handoffId))
+  }
+
+  /**
+   * Request a renewed disclosure or explicit audience release review through the single manager
+   * review inbox (`CloudProjectPublicationService`).
+   * @param input - Project code, exact 64-hex SHA-256 content digest, target audience scope, and optional context.
+   * @returns Pending disclosure review record and linked single-inbox publication ID.
+   */
+  @Remote
+  requestCloudDisclosureReview(
+    input: CloudProjectDisclosureReviewRequestInput,
+  ): Promise<CloudProjectDisclosureReviewRequestResult> {
+    return this.run(async () => {
+      const bridge = this.requireCloudBridge()
+      if (bridge.requestDisclosureReview === undefined) {
+        throw new RemoteError(
+          'desktopProjectWorkspace/failed',
+          'Renewed disclosure review is unavailable on the active cloud project bridge',
+          { code: 'CLOUD_PROJECT_DISCLOSURE_UNAVAILABLE' },
+        )
+      }
+      return bridge.requestDisclosureReview(input)
+    })
+  }
+
+  /**
+   * Cancel a pending renewed disclosure review request as the requester or designated project manager.
+   * @param input - Approval identifier and optional reason.
+   * @returns Cancelled disclosure review record.
+   */
+  @Remote
+  cancelCloudDisclosureReview(
+    input: CloudProjectDisclosureCancelInput,
+  ): Promise<CloudProjectDisclosureApprovalView> {
+    return this.run(async () => {
+      const bridge = this.requireCloudBridge()
+      if (bridge.cancelDisclosureReview === undefined) {
+        throw new RemoteError(
+          'desktopProjectWorkspace/failed',
+          'Renewed disclosure review is unavailable on the active cloud project bridge',
+          { code: 'CLOUD_PROJECT_DISCLOSURE_UNAVAILABLE' },
+        )
+      }
+      return bridge.cancelDisclosureReview(input)
+    })
+  }
+
+  /**
+   * List renewed disclosure review requests and active approvals visible to the member on a project.
+   * @param input - Project code filter.
+   * @returns Visible renewed disclosure review records ordered newest-first.
+   */
+  @Remote
+  listCloudDisclosureApprovals(
+    input: { readonly projectCode: string },
+  ): Promise<readonly CloudProjectDisclosureApprovalView[]> {
+    return this.run(async () => {
+      const bridge = this.requireCloudBridge()
+      if (bridge.listDisclosureApprovals === undefined) return []
+      return bridge.listDisclosureApprovals(input.projectCode)
+    })
   }
 }
 
