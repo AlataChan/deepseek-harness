@@ -83,6 +83,24 @@ const DOCKER_INSTALL_TIMEOUT_MS = resolveBoundedTimeoutMs(
   'DSH_QUALIFY_INSTALL_TIMEOUT_MS',
   Math.max(DOCKER_CMD_TIMEOUT_MS, 600_000),
 )
+const IS_EMULATED_X64 = process.arch === 'arm64' && /(?:^|[-_])(x64|x86_64|amd64)(?:[-_.]|$)/i.test(tarballPath)
+const ADMIN_CLIENT_TIMEOUT_MS = (() => {
+  const raw = process.env['DSH_QUALIFY_ADMIN_CLIENT_TIMEOUT_MS']?.trim()
+  if (raw) {
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 5_000 || parsed > 60_000) {
+      throw new Error(`DSH_QUALIFY_ADMIN_CLIENT_TIMEOUT_MS must be in [5000, 60000], got '${raw}'`)
+    }
+    return Math.trunc(parsed)
+  }
+  if (IS_EMULATED_X64) {
+    return Math.min(60_000, Math.max(45_000, Math.round(DOCKER_CMD_TIMEOUT_MS / 10)))
+  }
+  if (DOCKER_CMD_TIMEOUT_MS > 300_000) {
+    return Math.min(60_000, Math.max(15_000, Math.round(DOCKER_CMD_TIMEOUT_MS / 10)))
+  }
+  return 15_000
+})()
 
 async function docker(args: readonly string[], timeout = DOCKER_CMD_TIMEOUT_MS): Promise<string> {
   return (await execute('docker', ['--context', context, ...args], {
@@ -625,7 +643,7 @@ import {
 const sha256 = v => createHash('sha256').update(v).digest('hex');
 const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
 const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
-const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256 });
+const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256, timeoutMs: ${ADMIN_CLIENT_TIMEOUT_MS} });
 const ipc = new AdminControlIpcClient('/run/dsh-im-admin/a/control.sock', 'tenant-a', 15000);
 const caps = (await client.probeCapabilities()).capabilities;
 const ROUTE_A = caps.availableModelRoutes[0];
@@ -1539,7 +1557,7 @@ console.log(JSON.stringify({
      const st = JSON.parse(await readFile('/var/tmp/p1-inst-state.json', 'utf8'));
      const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
      const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
-     const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256 });
+     const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256, timeoutMs: ${ADMIN_CLIENT_TIMEOUT_MS} });
      const plan = await client.queryProjectPlan(st.carolToken, { projectCode: 'proj-alpha' });
      const kb = await client.retrieveProjectKb(st.carolToken, { projectCode: 'proj-alpha', query: 'zinnia314', layer: 'raw' });
      const targets = await client.listProjectPublishedTargets(st.carolToken, 'proj-alpha');

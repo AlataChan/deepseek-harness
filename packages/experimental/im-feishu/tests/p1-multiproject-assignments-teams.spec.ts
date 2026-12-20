@@ -17,6 +17,7 @@
 import { execFile as execFileCb } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { createServer as createHttpsServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -40,6 +41,7 @@ import {
   TEAM_LEAD_PILOT_TOOLS,
   TEAM_SEAT_PILOT_TOOLS,
   RemoteResidentAdminClient,
+  ResidentAdminClientError,
   ResidentAdminTlsServer,
   V6_CLOUD_RELEASE_MANIFEST_VERSIONS,
   cloudDeploymentDomainSpec,
@@ -829,5 +831,264 @@ describe('P1 Milestone 3 · Multi-project active target lifecycle, idempotent as
       },
     })
     expect(authAfterWithdraw).toMatchObject({ allowed: false, kind: 'revoked' })
+  })
+
+  it('protects idempotent assignment replay against changed Plan cards and retracted authorization, and preserves meaningful client timeout semantics', async () => {
+    const fx = await createMultiProjectHarness()
+    const alice = await fx.enrollFirstAdmin()
+    const adminSession = alice.adminSession.sessionToken
+    const bob = await fx.enrollMember(adminSession, 'bob', 'Bob Replay Owner', ['proj-alpha'])
+    const carol = await fx.enrollMember(adminSession, 'carol', 'Carol Manager', ['proj-alpha'])
+    await fx.runtime.client.setProjectManager(adminSession, {
+      projectCode: 'proj-alpha',
+      memberId: 'carol',
+      status: 'active',
+    })
+
+    const pub = await fx.publishEmployee({
+      authorToken: bob.deviceToken,
+      adminSession,
+      projectCode: 'proj-alpha',
+      employeeId: 'emp-guard',
+      name: 'Replay Guard Bot',
+      revision: 1,
+      submissionId: 'sub-guard-1',
+      content: '# Replay Guard Guidelines\n',
+    })
+    const revId = pub.revision!.revisionId
+
+    // 1. Bind an assignment to a real Plan card and verify legitimate progress status updates
+    //    (e.g. todo -> review by the employee itself) still allow idempotent replay.
+    const planAdd = await fx.runtime.client.mutateProjectPlan(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: 0,
+      operationId: 'op-guard-add-card',
+      operations: [{
+        kind: 'add_item',
+        itemId: 'card-guard-1',
+        title: 'Original card title',
+        description: 'Original card description',
+      }],
+    })
+    const initial = await fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-card-guard',
+      planItemId: 'card-guard-1',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Execute original card scope',
+    })
+    expect(initial.idempotentReplay).toBe(false)
+
+    // Updating card status (todo -> review) does not invalidate an identical idempotent replay.
+    const planAfterLink = await fx.runtime.client.queryProjectPlan(bob.deviceToken, { projectCode: 'proj-alpha' })
+    expect(planAfterLink.revision).toBeGreaterThan(planAdd.revision)
+    const statusUpdate = await fx.runtime.client.mutateProjectPlan(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: planAfterLink.revision,
+      operationId: 'op-guard-status-review',
+      operations: [{ kind: 'update_item', itemId: 'card-guard-1', status: 'review' }],
+    })
+    const statusReplay = await fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-card-guard',
+      planItemId: 'card-guard-1',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Execute original card scope',
+    })
+    expect(statusReplay.idempotentReplay).toBe(true)
+    expect(statusReplay.assignment.taskId).toBe(initial.assignment.taskId)
+
+    // 2. Mutating card title, description, assignee, or deleting the card rejects idempotent replay with 409!
+    const titleChange = await fx.runtime.client.mutateProjectPlan(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: statusUpdate.revision,
+      operationId: 'op-guard-title-edit',
+      operations: [{ kind: 'update_item', itemId: 'card-guard-1', title: 'Mutated card title' }],
+    })
+    await expect(fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-card-guard',
+      planItemId: 'card-guard-1',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Execute original card scope',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'ASSIGNMENT_PAYLOAD_CONFLICT' })
+
+    const descChange = await fx.runtime.client.mutateProjectPlan(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: titleChange.revision,
+      operationId: 'op-guard-desc-edit',
+      operations: [{
+        kind: 'update_item',
+        itemId: 'card-guard-1',
+        title: 'Original card title',
+        description: 'Mutated card description',
+      }],
+    })
+    await expect(fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-card-guard',
+      planItemId: 'card-guard-1',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Execute original card scope',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'ASSIGNMENT_PAYLOAD_CONFLICT' })
+
+    const reassignChange = await fx.runtime.client.mutateProjectPlan(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: descChange.revision,
+      operationId: 'op-guard-reassign',
+      operations: [{
+        kind: 'update_item',
+        itemId: 'card-guard-1',
+        description: 'Original card description',
+        assigneeKind: 'human',
+        assigneeId: 'carol',
+        assigneeLabel: 'Carol Manager',
+      }],
+    })
+    await expect(fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-card-guard',
+      planItemId: 'card-guard-1',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Execute original card scope',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'ASSIGNMENT_PAYLOAD_CONFLICT' })
+
+    await fx.runtime.client.mutateProjectPlan(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: reassignChange.revision,
+      operationId: 'op-guard-delete',
+      operations: [{ kind: 'remove_item', itemId: 'card-guard-1' }],
+    })
+    await expect(fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-card-guard',
+      planItemId: 'card-guard-1',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Execute original card scope',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'ASSIGNMENT_PAYLOAD_CONFLICT' })
+
+    // 3. Retracted authorization on idempotent replay:
+    //    (a) Disabling a granted private project capability on the pinned revision rejects replay with 403!
+    const capAssign = await fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-cap-retract',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Run before capability disable',
+    })
+    expect(capAssign.assignment.pinnedRevisionId).toBe(revId)
+    await fx.runtime.client.disableProjectCapability(adminSession, {
+      employeeId: 'emp-guard',
+      projectCode: 'proj-alpha',
+      capability: PROJECT_PLAN_MUTATE_TOOL,
+      audience: 'private',
+      expectedAuthorizationSeq: fx.runtime.store.currentAuthorizationSeq(),
+      operationId: 'op-disable-replay-guard',
+      reason: 'Retract plan mutation capability',
+    })
+    await expect(fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-cap-retract',
+      targetKind: 'employee',
+      targetId: 'emp-guard',
+      prompt: 'Run before capability disable',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'CAPABILITY_DISABLED' })
+
+    //    (b) Publish a second target, submit assignment, then remove Bob AND re-enroll Bob on proj-alpha:
+    //        replaying the pre-removal assignment MUST still fail closed (`MEMBER_REMOVED`) via pinnedMembershipAuthSeq!
+    const pub2 = await fx.publishEmployee({
+      authorToken: bob.deviceToken,
+      adminSession,
+      projectCode: 'proj-alpha',
+      employeeId: 'emp-rejoin',
+      name: 'Rejoin Fence Bot',
+      revision: 1,
+      submissionId: 'sub-rejoin-1',
+      content: '# Rejoin Fence Guidelines\n',
+    })
+    expect(pub2.revision).toBeTruthy()
+    const preRemove = await fx.runtime.client.submitProjectAssignment(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-member-fence',
+      targetKind: 'employee',
+      targetId: 'emp-rejoin',
+      prompt: 'Run before member removal',
+    })
+    expect(preRemove.idempotentReplay).toBe(false)
+    await fx.runtime.client.removeMemberAsAdmin(adminSession, 'bob', 'Temporarily removed')
+    const bobRejoined = await fx.enrollMember(adminSession, 'bob', 'Bob Rejoined', ['proj-alpha'])
+    await expect(fx.runtime.client.submitProjectAssignment(bobRejoined.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-member-fence',
+      targetKind: 'employee',
+      targetId: 'emp-rejoin',
+      prompt: 'Run before member removal',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'MEMBER_REMOVED' })
+
+    //    (c) Target withdrawal suppresses and rejects idempotent replay with 403 TARGET_WITHDRAWN!
+    const preWithdraw = await fx.runtime.client.submitProjectAssignment(bobRejoined.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-withdraw-guard',
+      targetKind: 'employee',
+      targetId: 'emp-rejoin',
+      prompt: 'Run before target withdrawal',
+    })
+    expect(preWithdraw.idempotentReplay).toBe(false)
+    await fx.runtime.client.withdrawProjectTarget(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      publishedTargetId: 'emp-rejoin',
+      reason: 'Retracted before replay',
+    })
+    await expect(fx.runtime.client.submitProjectAssignment(bobRejoined.deviceToken, {
+      projectCode: 'proj-alpha',
+      assignmentId: 'assign-withdraw-guard',
+      targetKind: 'employee',
+      targetId: 'emp-rejoin',
+      prompt: 'Run before target withdrawal',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'TARGET_WITHDRAWN' })
+
+    // 4. Meaningful service timeout behavior: RemoteResidentAdminClient enforces configured timeoutMs
+    //    and fails closed with ResidentAdminClientError(code='TIMEOUT') when an endpoint stalls.
+    const stallSockets = new Set<import('node:net').Socket>()
+    const certDir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-p1-timeout-cert-')))
+    cleanups.push(() => rm(certDir, { recursive: true, force: true }))
+    const stallCert = await generateTestCert(certDir)
+    const stallServer = createHttpsServer(
+      { cert: stallCert.caPem, key: await readFile(stallCert.keyPath, 'utf8') },
+      (_req, _res) => {
+        // Intentionally never respond so the client timeout path fires deterministically.
+      },
+    )
+    stallServer.on('connection', (sock) => {
+      stallSockets.add(sock)
+      sock.once('close', () => { stallSockets.delete(sock) })
+    })
+    await new Promise<void>((resolveListen) => { stallServer.listen(0, '127.0.0.1', () => resolveListen()) })
+    cleanups.push(async () => {
+      for (const sock of stallSockets) sock.destroy()
+      await new Promise<void>((resolveClose) => { stallServer.close(() => resolveClose()) })
+    })
+    const stallAddr = stallServer.address() as { port: number }
+    const tightClient = new RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${stallAddr.port}`,
+      caCertPem: stallCert.caPem,
+      serverCertSha256: stallCert.sha256,
+      timeoutMs: 150,
+    })
+    let timeoutErr: unknown
+    try {
+      await tightClient.getProjectCapabilities(bobRejoined.deviceToken)
+    } catch (err) {
+      timeoutErr = err
+    }
+    expect(timeoutErr).toBeInstanceOf(ResidentAdminClientError)
+    expect((timeoutErr as ResidentAdminClientError).code).toBe('TIMEOUT')
+    expect((timeoutErr as ResidentAdminClientError).statusCode).toBe(0)
   })
 })

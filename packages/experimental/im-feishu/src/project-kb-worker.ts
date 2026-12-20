@@ -654,28 +654,34 @@ export class ProjectKbWorker {
     try {
       await access(this.spec.pythonBin, fsConstants.X_OK)
       await access(this.spec.sidecarPath, fsConstants.R_OK)
-      let landlockEnforced = false
       const landlockBin = this.spec.landlockRunPath
-      if (landlockBin !== null && process.platform === 'linux' && existsSync(landlockBin)) {
-        const probeLine = await new Promise<string>((resolveProbe, rejectProbe) => {
+      const landlockPromise: Promise<boolean> = (
+        landlockBin !== null && process.platform === 'linux' && existsSync(landlockBin)
+      )
+        ? new Promise<boolean>((resolveProbe, rejectProbe) => {
           execFile(
             landlockBin,
             ['--probe'],
-            { timeout: 10_000, encoding: 'utf8' },
+            { timeout: Math.min(this.spec.workerTimeoutMs, 10_000), encoding: 'utf8' },
             (error, out, err) => {
               if (error) {
                 rejectProbe(new ProjectKbWorkerError('KB_WORKER_FAILED', `landlock-run --probe failed: ${err || error.message}`))
                 return
               }
-              resolveProbe(out.trim())
+              const probeLine = out.trim()
+              resolveProbe(
+                probeLine.startsWith('landlock: fully enforced')
+                || probeLine.startsWith('landlock: partially enforced'),
+              )
             },
           )
         })
-        landlockEnforced = probeLine.startsWith('landlock: fully enforced')
-          || probeLine.startsWith('landlock: partially enforced')
-      }
-      const self = await this.invokeSidecar(join(probeDir, 'vault'), join(probeDir, 'tmp'), { command: 'self-test' })
-      const rt = await this.invokeSidecar(join(probeDir, 'vault'), join(probeDir, 'tmp'), { command: 'runtime-check' })
+        : Promise.resolve(false)
+      const [landlockEnforced, self, rt] = await Promise.all([
+        landlockPromise,
+        this.invokeSidecar(join(probeDir, 'vault-self'), join(probeDir, 'tmp-self'), { command: 'self-test' }),
+        this.invokeSidecar(join(probeDir, 'vault-rt'), join(probeDir, 'tmp-rt'), { command: 'runtime-check' }),
+      ])
       const fts5 = rt['fts5'] === true
       const trigram = rt['trigram'] === true
       const pypdf = self['pypdf'] === true

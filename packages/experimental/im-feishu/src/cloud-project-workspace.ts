@@ -621,6 +621,7 @@ export class CloudProjectWorkspaceService {
   private assignmentCanceller: ProjectAssignmentCanceller | undefined
   private handoffReviewInbox: CloudProjectHandoffReviewInbox | undefined
   private lastKbReadiness: { readonly ready: boolean; readonly confinedWorkerReady: boolean } | null = null
+  private inFlightKbReadinessProbe: Promise<Awaited<ReturnType<ProjectKbWorker['inspectReadiness']>>> | undefined
   private readonly allowAdmissionOnlyForTest: boolean
   private readonly runningAssignmentControllers = new Map<
     string,
@@ -917,7 +918,16 @@ export class CloudProjectWorkspaceService {
   }): Promise<CloudProjectWorkspaceReadinessSnapshot> {
     const probeDir = join(this.projectsRoot, '.kb-readiness-probe')
     await mkdir(probeDir, { recursive: true, mode: 0o700 })
-    const kbReport = await this.kbWorker.inspectReadiness(probeDir)
+    let probe = this.inFlightKbReadinessProbe
+    if (probe === undefined) {
+      probe = this.kbWorker.inspectReadiness(probeDir).finally(() => {
+        if (this.inFlightKbReadinessProbe === probe) {
+          this.inFlightKbReadinessProbe = undefined
+        }
+      })
+      this.inFlightKbReadinessProbe = probe
+    }
+    const kbReport = await probe
     const reg = options?.registeredTools
     const hasTool = (name: OptionalProjectTool) => (reg === undefined ? true : reg.has(name))
     const requiresLinuxLandlock = process.platform === 'linux'
@@ -2078,6 +2088,7 @@ export class CloudProjectWorkspaceService {
         relativePath: upload.relativePath,
         expectedSha256: upload.expectedSha256,
         expectedBaseDigest: input.expectedBaseDigest,
+        destinationAudienceScope: upload.destinationAudienceScope,
       })).digest('hex')
       const opKey = `${safeCode}:${device.memberId}:${input.operationId}`
       const legacyOp = this.assetCommitOps.get(`${safeCode}:${input.operationId}`)
@@ -3561,6 +3572,12 @@ export class CloudProjectWorkspaceService {
   private computeAssignmentPayloadDigest(input: {
     readonly projectCode: string
     readonly planItemId: string | null
+    readonly planCardSnapshot: {
+      readonly itemId: string
+      readonly title: string
+      readonly description: string
+      readonly visibility: 'shared' | 'private'
+    } | null
     readonly targetKind: 'employee' | 'standing_team'
     readonly targetId: string
     readonly standingTeamTemplate: ApprovedStandingTeamTemplate | null
@@ -3570,12 +3587,51 @@ export class CloudProjectWorkspaceService {
     return createHash('sha256').update(JSON.stringify({
       projectCode: input.projectCode,
       planItemId: input.planItemId,
+      planCardSnapshot: input.planCardSnapshot,
       targetKind: input.targetKind,
       targetId: input.targetId,
       standingTeamTemplate: input.standingTeamTemplate,
       prompt: input.prompt,
       pinnedAssetDigests: [...input.pinnedAssetDigests].sort(),
     })).digest('hex')
+  }
+
+  private findDisabledPrivateProjectCapabilityForRevision(
+    projectCode: string,
+    targetId: string,
+    revisionId: string,
+  ): string | null {
+    const rev = this.deploymentStore.getRevision(revisionId)
+    if (!rev?.manifest) return null
+    const disabled = this.deploymentStore.listDisabledProjectCapabilities(targetId, projectCode)
+    if (disabled.length === 0) return null
+    const revApprovedSeq = rev.approvedAtSeq ?? 0
+    for (const seat of rev.manifest.seats) {
+      const grants = seat.projectGrants?.private
+      if (!grants) continue
+      const restore = seat.projectGrants?.restore?.private
+      const candidates: readonly {
+        readonly tool: OptionalProjectTool
+        readonly enabled: boolean
+        readonly restored: boolean
+      }[] = [
+        { tool: PROJECT_PLAN_QUERY_TOOL, enabled: grants.planQuery, restored: restore?.planQuery === true },
+        { tool: PROJECT_PLAN_MUTATE_TOOL, enabled: grants.planMutate, restored: restore?.planMutate === true },
+        { tool: PROJECT_KB_RETRIEVE_TOOL, enabled: grants.kbRetrieve, restored: restore?.kbRetrieve === true },
+        { tool: PROJECT_KB_READ_TOOL, enabled: grants.kbRead, restored: restore?.kbRead === true },
+        { tool: PROJECT_ASSET_PULL_TOOL, enabled: grants.assetPull, restored: restore?.assetPull === true },
+        { tool: PROJECT_ASSET_PUSH_TOOL, enabled: grants.assetPush, restored: restore?.assetPush === true },
+      ]
+      for (const cand of candidates) {
+        if (!cand.enabled) continue
+        const disableRec = disabled.find(rec => rec.capability === cand.tool && rec.audience === 'private')
+        if (!disableRec) continue
+        if (disableRec.disabledAtSeq > revApprovedSeq || !cand.restored) {
+          return cand.tool
+        }
+      }
+    }
+    return null
   }
 
   private async linkAssignmentToPlanItemLocked(
@@ -3690,9 +3746,32 @@ export class CloudProjectWorkspaceService {
             : null
         ))
         : null
+      const linkedPlanItem = planItemId !== null
+        ? this.planStates.get(safeCode)?.items.find(item => item.itemId === planItemId)
+        : undefined
+      if (
+        linkedPlanItem !== undefined
+        && linkedPlanItem.privateTaskOwnerMemberId !== null
+        && linkedPlanItem.privateTaskOwnerMemberId !== device.memberId
+      ) {
+        throw new CloudProjectWorkspaceError(
+          'PRIVATE_TASK_OWNER_MISMATCH',
+          403,
+          `Plan card '${planItemId}' is linked to another member's private task`,
+        )
+      }
+      const planCardSnapshot = linkedPlanItem !== undefined
+        ? {
+          itemId: linkedPlanItem.itemId,
+          title: linkedPlanItem.title,
+          description: linkedPlanItem.description,
+          visibility: linkedPlanItem.visibility,
+        }
+        : null
       const payloadDigest = this.computeAssignmentPayloadDigest({
         projectCode: safeCode,
         planItemId,
+        planCardSnapshot,
         targetKind: input.targetKind,
         targetId: input.targetId,
         standingTeamTemplate: normalizedTemplate,
@@ -3708,14 +3787,23 @@ export class CloudProjectWorkspaceService {
             `Assignment '${assignmentId}' belongs to another member`,
           )
         }
-        if (existing.payloadDigest !== payloadDigest) {
-          throw new CloudProjectWorkspaceError(
-            'ASSIGNMENT_PAYLOAD_CONFLICT',
-            409,
-            `Assignment '${assignmentId}' was already admitted with a different payload digest`,
-          )
+        const suppressIfActiveLocked = async (code: string, reason: string): Promise<void> => {
+          if (existing.status === 'pending_admission' || existing.status === 'admitted' || existing.status === 'running') {
+            const activeCtrl = this.runningAssignmentControllers.get(existing.taskId)
+            activeCtrl?.controller.abort(new CloudProjectWorkspaceError(code, 403, reason))
+            this.assignmentCanceller?.(existing)
+            await this.assignments.put(key, {
+              ...existing,
+              status: 'suppressed',
+              resultSummary: null,
+              errorCode: code,
+              errorMessage: reason.slice(0, 1024),
+              updatedAt: this.nowIso(),
+            })
+          }
         }
-        // Reauthorize live access against the EXISTING pinned revision (never re-dispatch on a newer revision!).
+        // Reauthorize live access against the EXISTING pinned revision & membership sequence BEFORE
+        // checking payload equality or returning any replay (never re-dispatch on a newer revision or revive suppressed runs!).
         const replayAuth = resolver.authorizeAccess({
           point: 'admission',
           caller,
@@ -3728,25 +3816,61 @@ export class CloudProjectWorkspaceService {
             taskId: existing.taskId,
             tenantId: existing.tenantId,
             projectCode: existing.projectCode,
+            revisionId: existing.pinnedRevisionId,
             ownerMemberId: existing.ownerMemberId,
             ownerPersonKey: existing.ownerPersonKey,
+            pinnedMembershipAuthSeq: existing.pinnedMembershipAuthSeq,
+            capabilityRevoked: existing.status === 'suppressed',
           },
         })
         if (!replayAuth.allowed) {
-          if (existing.status === 'pending_admission' || existing.status === 'admitted' || existing.status === 'running') {
-            const activeCtrl = this.runningAssignmentControllers.get(existing.taskId)
-            activeCtrl?.controller.abort(new CloudProjectWorkspaceError(replayAuth.code, 403, replayAuth.reason))
-            this.assignmentCanceller?.(existing)
-            await this.assignments.put(key, {
-              ...existing,
-              status: 'suppressed',
-              resultSummary: null,
-              errorCode: replayAuth.code,
-              errorMessage: replayAuth.reason.slice(0, 1024),
-              updatedAt: this.nowIso(),
-            })
-          }
+          await suppressIfActiveLocked(replayAuth.code, replayAuth.reason)
           throw new CloudProjectWorkspaceError(replayAuth.code, 403, replayAuth.reason)
+        }
+        const disabledCap = this.findDisabledPrivateProjectCapabilityForRevision(
+          safeCode,
+          existing.targetId,
+          existing.pinnedRevisionId,
+        )
+        if (disabledCap !== null) {
+          const reason = `Granted capability '${disabledCap}' on revision '${existing.pinnedRevisionId}' has been disabled`
+          await suppressIfActiveLocked('CAPABILITY_DISABLED', reason)
+          throw new CloudProjectWorkspaceError('CAPABILITY_DISABLED', 403, reason)
+        }
+        if (existing.targetKind === 'standing_team') {
+          const readiness = this.getStandingTeamReadiness()
+          if (
+            !readiness.qualified
+            || existing.standingTeamTemplate === null
+            || !readiness.supportedTemplates.includes(existing.standingTeamTemplate)
+          ) {
+            const reason = `Standing team template '${existing.standingTeamTemplate ?? existing.targetId}' is no longer qualified on this Linux runtime`
+            await suppressIfActiveLocked('STANDING_TEAM_NOT_QUALIFIED', reason)
+            throw new CloudProjectWorkspaceError('STANDING_TEAM_NOT_QUALIFIED', 403, reason)
+          }
+        }
+        if (existing.payloadDigest !== payloadDigest) {
+          throw new CloudProjectWorkspaceError(
+            'ASSIGNMENT_PAYLOAD_CONFLICT',
+            409,
+            `Assignment '${assignmentId}' was already admitted with a different payload or linked Plan card`,
+          )
+        }
+        if (existing.planItemId !== null && linkedPlanItem !== undefined) {
+          const expectedAssigneeKind = existing.targetKind === 'standing_team' ? 'standing_team' : 'cloud_employee'
+          const linkedToDifferentTask = linkedPlanItem.privateTaskId !== null && linkedPlanItem.privateTaskId !== existing.taskId
+          const reassignedAfterLink = existing.status !== 'pending_admission'
+            && (linkedPlanItem.assigneeKind !== expectedAssigneeKind || linkedPlanItem.assigneeId !== existing.targetId)
+          const reassignedBeforeLink = existing.status === 'pending_admission'
+            && linkedPlanItem.assigneeKind !== 'unassigned'
+            && (linkedPlanItem.assigneeKind !== expectedAssigneeKind || linkedPlanItem.assigneeId !== existing.targetId)
+          if (linkedToDifferentTask || reassignedAfterLink || reassignedBeforeLink) {
+            throw new CloudProjectWorkspaceError(
+              'ASSIGNMENT_PAYLOAD_CONFLICT',
+              409,
+              `Linked Plan card '${existing.planItemId}' was reassigned or relinked since assignment '${assignmentId}' was admitted`,
+            )
+          }
         }
         const existingInFlight = this.inFlightExecutions.get(key)
         if (existingInFlight !== undefined) {
@@ -3946,8 +4070,10 @@ export class CloudProjectWorkspaceService {
           taskId: current.taskId,
           tenantId: current.tenantId,
           projectCode: current.projectCode,
+          revisionId: current.pinnedRevisionId,
           ownerMemberId: current.ownerMemberId,
           ownerPersonKey: current.ownerPersonKey,
+          pinnedMembershipAuthSeq: current.pinnedMembershipAuthSeq,
         },
       })
       const nowIso = this.nowIso()
@@ -4083,8 +4209,10 @@ export class CloudProjectWorkspaceService {
               taskId: cur.taskId,
               tenantId: cur.tenantId,
               projectCode: cur.projectCode,
+              revisionId: cur.pinnedRevisionId,
               ownerMemberId: cur.ownerMemberId,
               ownerPersonKey: cur.ownerPersonKey,
+              pinnedMembershipAuthSeq: cur.pinnedMembershipAuthSeq,
             },
           })
           const nowIso = this.nowIso()
@@ -4140,8 +4268,10 @@ export class CloudProjectWorkspaceService {
               taskId: cur.taskId,
               tenantId: cur.tenantId,
               projectCode: cur.projectCode,
+              revisionId: cur.pinnedRevisionId,
               ownerMemberId: cur.ownerMemberId,
               ownerPersonKey: cur.ownerPersonKey,
+              pinnedMembershipAuthSeq: cur.pinnedMembershipAuthSeq,
             },
           })
           if (!postAuth.allowed || isRevoked) {
@@ -4260,17 +4390,28 @@ export class CloudProjectWorkspaceService {
             taskId: rec.taskId,
             tenantId: rec.tenantId,
             projectCode: rec.projectCode,
+            revisionId: rec.pinnedRevisionId,
             ownerMemberId: rec.ownerMemberId,
             ownerPersonKey: rec.ownerPersonKey,
+            pinnedMembershipAuthSeq: rec.pinnedMembershipAuthSeq,
           },
         })
-        if (!decision.allowed) {
+        const disabledCapOnBoot = this.findDisabledPrivateProjectCapabilityForRevision(
+          rec.projectCode,
+          rec.targetId,
+          rec.pinnedRevisionId,
+        )
+        if (!decision.allowed || disabledCapOnBoot !== null) {
+          const code = !decision.allowed ? decision.code : 'CAPABILITY_DISABLED'
+          const reason = !decision.allowed
+            ? decision.reason
+            : `Granted capability '${disabledCapOnBoot}' on revision '${rec.pinnedRevisionId}' has been disabled`
           await this.assignments.put(rec.key, {
             ...rec,
             status: 'suppressed',
             resultSummary: null,
-            errorCode: decision.code,
-            errorMessage: decision.reason.slice(0, 1024),
+            errorCode: code,
+            errorMessage: reason.slice(0, 1024),
             updatedAt: nowIso,
           })
           suppressedIds.push(rec.assignmentId)
@@ -4427,8 +4568,11 @@ export class CloudProjectWorkspaceService {
         taskId: rec.taskId,
         tenantId: rec.tenantId,
         projectCode: rec.projectCode,
+        revisionId: rec.pinnedRevisionId,
         ownerMemberId: rec.ownerMemberId,
         ownerPersonKey: rec.ownerPersonKey,
+        pinnedMembershipAuthSeq: rec.pinnedMembershipAuthSeq,
+        capabilityRevoked: rec.status === 'suppressed',
       },
     })
     if (!decision.allowed) {
