@@ -35,8 +35,68 @@ const execFileAsync = promisify(execFile)
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '../..')
 
+/** Mandatory staged ESM runtime specifiers verified inside the disposable target-arch container. */
+export const IMPORT_CHECK_REQUIRED_SPECIFIERS = Object.freeze([
+  '@deepseek-ai/dsh-subprocess-local',
+  '@deepseek-ai/dsh-sandbox-local',
+  '@deepseek-ai/dsh-win32-process',
+  '@deepseek-ai/dsh-sandbox-windows-acl',
+  '@deepseek-ai/node-addon-system/landlock-run',
+  '@deepseek-ai/dsh-experimental-im-feishu',
+  '@deepseek-ai/dsh-experimental-im-feishu/runtime',
+])
+
+/** Per-step Docker command timeouts (ms) and post-timeout container lifetime buffer for step 3c. */
+export const IMPORT_CHECK_TIMEOUTS_MS = Object.freeze({
+  start: 60_000,
+  mkdir: 30_000,
+  cpBin: 120_000,
+  cpNodeModules: 180_000,
+  execImport: 120_000,
+  cleanup: 30_000,
+  lifetimeBuffer: 120_000,
+})
+
 /**
- * Run a child command and return trimmed stdout.
+ * Compute the disposable container backstop sleep lifetime in whole seconds so it strictly
+ * exceeds the additive duration of all post-start Docker steps (`mkdir`, `cp bin`,
+ * `cp node_modules`, and `exec` import verification) plus safety headroom.
+ *
+ * @param {typeof IMPORT_CHECK_TIMEOUTS_MS} [timeouts] - Per-step timeout budget in ms.
+ * @returns {number} Positive integer sleep duration in seconds.
+ */
+export function computeImportCheckContainerLifetimeSeconds(timeouts = IMPORT_CHECK_TIMEOUTS_MS) {
+  const totalMs = timeouts.mkdir
+    + timeouts.cpBin
+    + timeouts.cpNodeModules
+    + timeouts.execImport
+    + timeouts.lifetimeBuffer
+  return Math.max(1, Math.ceil(totalMs / 1000))
+}
+
+/**
+ * Build the ESM import verification snippet executed by the staged Linux Node binary.
+ *
+ * @param {readonly string[]} [requiredSpecifiers] - Module specifiers that must resolve and import cleanly.
+ * @returns {string} Node `--input-type=module` source string.
+ */
+export function buildImportCheckScript(requiredSpecifiers = IMPORT_CHECK_REQUIRED_SPECIFIERS) {
+  const specsJson = JSON.stringify([...requiredSpecifiers])
+  return `const required = ${specsJson};
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+const req = createRequire('/verify-release/node_modules/@deepseek-ai/dsh-experimental-im-feishu/package.json');
+const checked = [];
+for (const spec of required) {
+  const resolved = req.resolve(spec);
+  const mod = await import(pathToFileURL(resolved).href);
+  checked.push({ spec, exports: Object.keys(mod).length });
+}
+console.log(JSON.stringify({ ok: true, checked }));`
+}
+
+/**
+ * Run child command and return trimmed stdout.
  * @param {string} bin - Executable name/path.
  * @param {readonly string[]} args - Arguments.
  * @param {number} timeout - Timeout in milliseconds.
@@ -51,6 +111,101 @@ async function run(bin, args, timeout = 300_000, extraEnv = {}) {
     maxBuffer: 32 * 1024 * 1024,
   })
   return stdout.trim()
+}
+
+/**
+ * Verify that the staged Linux Node binary can cleanly import all mandatory runtime ESM modules
+ * inside a network-isolated disposable container matching `arch`, using portable `docker cp`
+ * (no host bind-mounts) and guaranteed cleanup on every success, timeout, or error path.
+ *
+ * @param {{
+ *   dockerContext: string,
+ *   dockerImage: string,
+ *   arch: 'arm64' | 'x64',
+ *   releaseDir: string,
+ *   containerName?: string,
+ *   timeouts?: typeof IMPORT_CHECK_TIMEOUTS_MS,
+ *   runCommand?: typeof run,
+ * }} options - Import verification options.
+ * @returns {Promise<{ ok: true, checked: readonly { spec: string, exports: number }[] }>} Parsed verification output.
+ */
+export async function verifyStagedReleaseImports(options) {
+  const {
+    dockerContext,
+    dockerImage,
+    arch,
+    releaseDir,
+    containerName = `octopus-import-check-${randomUUID().slice(0, 8)}`,
+    timeouts = IMPORT_CHECK_TIMEOUTS_MS,
+    runCommand = run,
+  } = options
+  const lifetimeSeconds = computeImportCheckContainerLifetimeSeconds(timeouts)
+  const importScript = buildImportCheckScript(IMPORT_CHECK_REQUIRED_SPECIFIERS)
+  let importCheckContainer = null
+  let startAttempted = false
+  let importCheckRaw = ''
+  try {
+    startAttempted = true
+    importCheckContainer = await runCommand('docker', [
+      '--context', dockerContext,
+      'run', '-d', '--name', containerName,
+      '--platform', arch === 'x64' ? 'linux/amd64' : 'linux/arm64',
+      '--network', 'none',
+      dockerImage, 'sleep', String(lifetimeSeconds),
+    ], timeouts.start)
+    await runCommand('docker', [
+      '--context', dockerContext,
+      'exec', importCheckContainer, 'mkdir', '-p', '/verify-release',
+    ], timeouts.mkdir)
+    await runCommand('docker', [
+      '--context', dockerContext,
+      'cp', join(releaseDir, 'bin'), `${importCheckContainer}:/verify-release/bin`,
+    ], timeouts.cpBin)
+    await runCommand('docker', [
+      '--context', dockerContext,
+      'cp', join(releaseDir, 'node_modules'), `${importCheckContainer}:/verify-release/node_modules`,
+    ], timeouts.cpNodeModules)
+    importCheckRaw = await runCommand('docker', [
+      '--context', dockerContext,
+      'exec', importCheckContainer,
+      '/verify-release/bin/node', '--input-type=module', '-e',
+      importScript,
+    ], timeouts.execImport)
+  } catch (err) {
+    throw createCodedError(
+      'RELEASE_IMPORT_CHECK_FAILED',
+      `Staged Linux release failed mandatory ESM runtime import verification: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  } finally {
+    const cleanupTarget = importCheckContainer || (startAttempted ? containerName : null)
+    if (cleanupTarget) {
+      await runCommand('docker', ['--context', dockerContext, 'rm', '-f', cleanupTarget], timeouts.cleanup).catch(() => {})
+    }
+  }
+  let importVerification
+  try {
+    importVerification = JSON.parse(importCheckRaw.split('\n').filter(Boolean).at(-1) ?? '{}')
+  } catch {
+    throw createCodedError(
+      'RELEASE_IMPORT_CHECK_FAILED',
+      `Unexpected import verification response: ${importCheckRaw}`,
+    )
+  }
+  const checkedSpecs = Array.isArray(importVerification?.checked)
+    ? new Set(
+      importVerification.checked
+        .filter(item => item && typeof item.spec === 'string' && typeof item.exports === 'number')
+        .map(item => item.spec),
+    )
+    : new Set()
+  const missingSpecs = IMPORT_CHECK_REQUIRED_SPECIFIERS.filter(spec => !checkedSpecs.has(spec))
+  if (importVerification?.ok !== true || missingSpecs.length > 0) {
+    throw createCodedError(
+      'RELEASE_IMPORT_CHECK_FAILED',
+      `Unexpected import verification response${missingSpecs.length > 0 ? ` (missing: ${missingSpecs.join(', ')})` : ''}: ${importCheckRaw}`,
+    )
+  }
+  return importVerification
 }
 
 async function main() {
@@ -197,70 +352,12 @@ async function main() {
 
     // 3c. Verify bundled Linux Node can cleanly import mandatory subprocess, sandbox, Landlock, and IM modules
     //     from the symlink-free staged release tree without host bind-mounts (portable across local and remote Docker).
-    let importCheckContainer = null
-    let importCheckRaw = ''
-    try {
-      const importContainerName = `octopus-import-check-${randomUUID().slice(0, 8)}`
-      importCheckContainer = await run('docker', [
-        '--context', dockerContext,
-        'run', '-d', '--name', importContainerName,
-        '--platform', arch === 'x64' ? 'linux/amd64' : 'linux/arm64',
-        '--network', 'none',
-        dockerImage, 'sleep', '180',
-      ], 60_000)
-      await run('docker', [
-        '--context', dockerContext,
-        'exec', importCheckContainer, 'mkdir', '-p', '/verify-release',
-      ], 30_000)
-      await run('docker', [
-        '--context', dockerContext,
-        'cp', join(releaseDir, 'bin'), `${importCheckContainer}:/verify-release/bin`,
-      ], 120_000)
-      await run('docker', [
-        '--context', dockerContext,
-        'cp', join(releaseDir, 'node_modules'), `${importCheckContainer}:/verify-release/node_modules`,
-      ], 180_000)
-      importCheckRaw = await run('docker', [
-        '--context', dockerContext,
-        'exec', importCheckContainer,
-        '/verify-release/bin/node', '--input-type=module', '-e',
-        `const required = [
-           '@deepseek-ai/dsh-subprocess-local',
-           '@deepseek-ai/dsh-sandbox-local',
-           '@deepseek-ai/dsh-win32-process',
-           '@deepseek-ai/dsh-sandbox-windows-acl',
-           '@deepseek-ai/node-addon-system/landlock-run',
-           '@deepseek-ai/dsh-experimental-im-feishu',
-           '@deepseek-ai/dsh-experimental-im-feishu/runtime',
-         ];
-         import { createRequire } from 'node:module';
-         import { pathToFileURL } from 'node:url';
-         const req = createRequire('/verify-release/node_modules/@deepseek-ai/dsh-experimental-im-feishu/package.json');
-         const checked = [];
-         for (const spec of required) {
-           const resolved = req.resolve(spec);
-           const mod = await import(pathToFileURL(resolved).href);
-           checked.push({ spec, exports: Object.keys(mod).length });
-         }
-         console.log(JSON.stringify({ ok: true, checked }));`,
-      ], 120_000)
-    } catch (err) {
-      throw createCodedError(
-        'RELEASE_IMPORT_CHECK_FAILED',
-        `Staged Linux release failed mandatory ESM runtime import verification: ${err instanceof Error ? err.message : String(err)}`,
-      )
-    } finally {
-      if (importCheckContainer) {
-        await run('docker', ['--context', dockerContext, 'rm', '-f', importCheckContainer], 30_000).catch(() => {})
-      }
-    }
-    const importVerification = JSON.parse(importCheckRaw.split('\n').filter(Boolean).at(-1) ?? '{}')
-    if (importVerification.ok !== true) {
-      throw createCodedError(
-        'RELEASE_IMPORT_CHECK_FAILED',
-        `Unexpected import verification response: ${importCheckRaw}`,
-      )
-    }
+    await verifyStagedReleaseImports({
+      dockerContext,
+      dockerImage,
+      arch,
+      releaseDir,
+    })
 
     // 4. Copy shipped systemd units, tmpfiles, and ingress/tenant profiles.
     const imExamples = join(REPO_ROOT, 'packages/experimental/im-feishu/examples')
@@ -455,6 +552,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  failWithError(error, 1)
-})
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    failWithError(error, 1)
+  })
+}
