@@ -168,7 +168,7 @@ it('wires employee and standing-team publish slots to typed desktopIm/getCloudOr
         audienceScope: 'narrow',
         savedAt: '2026-12-02T00:00:00.000Z',
       }],
-    ] satisfies Array<[typeof empEntry | typeof teamEntry, CloudPublishDraft]>) {
+    ] satisfies Array<[typeof empEntry, CloudPublishDraft]>) {
       const injected = entry.inject!()
       expect(isEntitySlotInjected(injected)).toBe(true)
       if (!isEntitySlotInjected(injected)) throw new Error('Missing entity slot operations')

@@ -628,8 +628,8 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
         respond(500, { code: 'UNEXPECTED_TRANSMISSION', message: `Unexpected HTTPS request to ${url}` })
       })
     })
-    await new Promise<void>(resolveListen => httpsServer.listen(0, '127.0.0.1', () => resolveListen()))
-    ctx.effect(() => () => new Promise<void>(resolveClose => httpsServer.close(() => resolveClose())), 'test-https-close')
+    await new Promise<void>((resolveListen) => { httpsServer.listen(0, '127.0.0.1', () => { resolveListen() }) })
+    ctx.effect(() => () => new Promise<void>((resolveClose) => { httpsServer.close(() => { resolveClose() }) }), 'test-https-close')
     const addr = httpsServer.address()
     if (!addr || typeof addr === 'string') throw new Error('Expected HTTPS port')
     const endpointUrl = `https://127.0.0.1:${addr.port}`
@@ -657,7 +657,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
       expectedBaseDigest: null,
       operationId: 'op-tainted-upload',
       sourceWorkspaceId: wsTainted.id,
-    })).rejects.toMatchObject({ message: expect.stringContaining('Personal-connector') })
+    })).rejects.toThrow(/Personal-connector/)
     expect(linuxHttpCalls).toBe(0)
 
     // 2. Tainted workspace & personal snippets blocked locally BEFORE transfer on previewCloudHandoff (`handoff_export`)!
@@ -669,7 +669,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
       deliverables: [],
       citations: [],
       sourceWorkspaceId: wsTainted.id,
-    })).rejects.toMatchObject({ message: expect.stringContaining('personal-connector') })
+    })).rejects.toThrow(/personal-connector/)
     await expect(ctx.desktopProjectWorkspace.previewCloudHandoff({
       sourceProjectCode: 'proj-alpha',
       destinationProjectCode: 'proj-beta',
@@ -678,7 +678,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
       deliverables: [],
       citations: [],
       rawPersonalConnectorSnippets: ['Private Gmail Thread #42'],
-    })).rejects.toMatchObject({ message: expect.stringContaining('Personal-connector') })
+    })).rejects.toThrow(/Personal-connector/)
     expect(linuxHttpCalls).toBe(0)
 
     // 3. Downloaded continuation asset modified locally on disk -> Desktop AUTOMATICALLY detects
@@ -699,7 +699,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
       operationId: 'op-edited-continuation',
       sourceWorkspaceId: wsClean.id,
       sourceLocalPath: downloaded.localPath,
-    })).rejects.toMatchObject({ message: expect.stringContaining('renewed manager publication review') })
+    })).rejects.toThrow(/renewed manager publication review/)
     expect(linuxHttpCalls).toBe(0)
 
     // 4. Clean newly authored file from clean wsClean uploads cleanly!

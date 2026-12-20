@@ -521,12 +521,12 @@ describe('Desktop Cloud Project Workspace UI (Milestone 3)', () => {
       target: { value: 'Analyze local draft on companion' },
     })
     expect(screen.getByTestId('cloud-local-unbound-notice')).toBeTruthy()
-    expect((screen.getByTestId('cloud-composer-send') as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-composer-send').disabled).toBe(true)
     expect(submitComposerSpy).not.toHaveBeenCalled()
 
     // Explicitly bind ws-1 to proj-alpha, then send!
     fireEvent.change(screen.getByTestId('cloud-local-ws-select'), { target: { value: 'ws-1' } })
-    expect((screen.getByTestId('cloud-composer-send') as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-composer-send').disabled).toBe(false)
     fireEvent.click(screen.getByTestId('cloud-composer-send'))
     await waitFor(() => {
       expect(submitComposerSpy).toHaveBeenCalledWith(expect.objectContaining({

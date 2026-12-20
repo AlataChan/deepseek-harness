@@ -137,12 +137,12 @@ async function startLoopbackModelEndpoint(
     })
   })
   await new Promise<void>((resolveListen) => {
-    server.listen(0, '127.0.0.1', () => resolveListen())
+    server.listen(0, '127.0.0.1', () => { resolveListen() })
   })
   const addr = server.address()
   if (!addr || typeof addr === 'string') throw new Error('Loopback model server failed to bind')
   const endpointUrl = `http://127.0.0.1:${addr.port}/v1/chat`
-  cleanups.push(() => new Promise<void>(resolveClose => server.close(() => resolveClose())))
+  cleanups.push(() => new Promise<void>((resolveClose) => { server.close(() => { resolveClose() }) }))
 
   class LoopbackHttpLlmAdapter extends LlmAdapter {
     override async listModels(): Promise<LlmModelInfo[]> {

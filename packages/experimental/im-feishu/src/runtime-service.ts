@@ -5572,8 +5572,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private requirePrivateIdentity(deliveryKey: string): { identity: IngressDeliveryIdentity; person: VerifiedPerson } {
     const identity = parseIngressDeliveryKey(deliveryKey)
     if (identity.chatType !== 'p2p') throw new TaskAdmissionError('insufficient-identity', 'Private conversation required')
-    const route = this.tasks?.route
-    if (!route || !this.tasks) throw new Error('Private route is not configured')
+    const tasks = this.tasks
+    const route = tasks?.route
+    if (!tasks || !route) throw new Error('Private route is not configured')
     const value = identity.senderIds?.[route.person.family]
     if (value === undefined) throw new TaskAdmissionError('insufficient-identity', 'Identifier family required')
     if (identity.provider !== 'feishu' || identity.appId !== route.person.appId
