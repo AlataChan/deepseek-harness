@@ -196,38 +196,64 @@ async function main() {
     await pruneDir(join(releaseDir, 'node_modules'))
 
     // 3c. Verify bundled Linux Node can cleanly import mandatory subprocess, sandbox, Landlock, and IM modules
-    //     from the symlink-free staged release tree (catching broken transitive pruning before packing).
-    const importCheckRaw = await run('docker', [
-      '--context', dockerContext,
-      'run', '--rm',
-      '-v', `${releaseDir}:/verify-release:ro`,
-      dockerImage,
-      '/verify-release/bin/node', '--input-type=module', '-e',
-      `const required = [
-         '@deepseek-ai/dsh-subprocess-local',
-         '@deepseek-ai/dsh-sandbox-local',
-         '@deepseek-ai/dsh-win32-process',
-         '@deepseek-ai/dsh-sandbox-windows-acl',
-         '@deepseek-ai/node-addon-system/landlock-run',
-         '@deepseek-ai/dsh-experimental-im-feishu',
-         '@deepseek-ai/dsh-experimental-im-feishu/runtime',
-       ];
-       import { createRequire } from 'node:module';
-       import { pathToFileURL } from 'node:url';
-       const req = createRequire('/verify-release/node_modules/@deepseek-ai/dsh-experimental-im-feishu/package.json');
-       const checked = [];
-       for (const spec of required) {
-         const resolved = req.resolve(spec);
-         const mod = await import(pathToFileURL(resolved).href);
-         checked.push({ spec, exports: Object.keys(mod).length });
-       }
-       console.log(JSON.stringify({ ok: true, checked }));`,
-    ], 120_000).catch((err) => {
+    //     from the symlink-free staged release tree without host bind-mounts (portable across local and remote Docker).
+    let importCheckContainer = null
+    let importCheckRaw = ''
+    try {
+      const importContainerName = `octopus-import-check-${randomUUID().slice(0, 8)}`
+      importCheckContainer = await run('docker', [
+        '--context', dockerContext,
+        'run', '-d', '--name', importContainerName,
+        '--platform', arch === 'x64' ? 'linux/amd64' : 'linux/arm64',
+        '--network', 'none',
+        dockerImage, 'sleep', '180',
+      ], 60_000)
+      await run('docker', [
+        '--context', dockerContext,
+        'exec', importCheckContainer, 'mkdir', '-p', '/verify-release',
+      ], 30_000)
+      await run('docker', [
+        '--context', dockerContext,
+        'cp', join(releaseDir, 'bin'), `${importCheckContainer}:/verify-release/bin`,
+      ], 120_000)
+      await run('docker', [
+        '--context', dockerContext,
+        'cp', join(releaseDir, 'node_modules'), `${importCheckContainer}:/verify-release/node_modules`,
+      ], 180_000)
+      importCheckRaw = await run('docker', [
+        '--context', dockerContext,
+        'exec', importCheckContainer,
+        '/verify-release/bin/node', '--input-type=module', '-e',
+        `const required = [
+           '@deepseek-ai/dsh-subprocess-local',
+           '@deepseek-ai/dsh-sandbox-local',
+           '@deepseek-ai/dsh-win32-process',
+           '@deepseek-ai/dsh-sandbox-windows-acl',
+           '@deepseek-ai/node-addon-system/landlock-run',
+           '@deepseek-ai/dsh-experimental-im-feishu',
+           '@deepseek-ai/dsh-experimental-im-feishu/runtime',
+         ];
+         import { createRequire } from 'node:module';
+         import { pathToFileURL } from 'node:url';
+         const req = createRequire('/verify-release/node_modules/@deepseek-ai/dsh-experimental-im-feishu/package.json');
+         const checked = [];
+         for (const spec of required) {
+           const resolved = req.resolve(spec);
+           const mod = await import(pathToFileURL(resolved).href);
+           checked.push({ spec, exports: Object.keys(mod).length });
+         }
+         console.log(JSON.stringify({ ok: true, checked }));`,
+      ], 120_000)
+    } catch (err) {
       throw createCodedError(
         'RELEASE_IMPORT_CHECK_FAILED',
         `Staged Linux release failed mandatory ESM runtime import verification: ${err instanceof Error ? err.message : String(err)}`,
       )
-    })
+    } finally {
+      if (importCheckContainer) {
+        await run('docker', ['--context', dockerContext, 'rm', '-f', importCheckContainer], 30_000).catch(() => {})
+      }
+    }
     const importVerification = JSON.parse(importCheckRaw.split('\n').filter(Boolean).at(-1) ?? '{}')
     if (importVerification.ok !== true) {
       throw createCodedError(
