@@ -208,12 +208,44 @@ function shouldReloadAfterActionError(stage: InboxActionStage, error: unknown): 
   return true
 }
 
+function isHandoffReviewRecord(record: Pick<CloudProjectPublicationRecordClient, 'deliveryKey'>): boolean {
+  return record.deliveryKey.startsWith('handoff:')
+}
+
+function isDisclosureReviewRecord(record: Pick<CloudProjectPublicationRecordClient, 'deliveryKey'>): boolean {
+  return record.deliveryKey.startsWith('disclosure:')
+}
+
+function resolveRecordAudienceScope(
+  record: Pick<CloudProjectPublicationRecordClient, 'destinationChatId' | 'destinationRouteId'>,
+): 'narrow' | 'project_members' | 'organization_wide' | undefined {
+  const fromChat = record.destinationChatId.startsWith('audience:')
+    ? record.destinationChatId.slice('audience:'.length)
+    : undefined
+  const routeParts = record.destinationRouteId.split(':')
+  const fromRoute = routeParts.length >= 3 ? routeParts[routeParts.length - 1] : undefined
+  const candidate = fromChat ?? fromRoute
+  if (candidate === 'narrow' || candidate === 'project_members' || candidate === 'organization_wide') {
+    return candidate
+  }
+  return undefined
+}
+
+function recordStateLocaleKey(record: CloudProjectPublicationRecordClient): ImLocaleKey {
+  if (record.state === 'sent') {
+    if (isHandoffReviewRecord(record)) return 'cloudProjPubStateHandoffDelivered'
+    if (isDisclosureReviewRecord(record)) return 'cloudProjPubStateDisclosureApproved'
+  }
+  return stateLocaleKey(record.state)
+}
+
 function buildConfirmationSpec(
   context: CloudProjectPublicationBrokerContext,
   action: ProjectPublicationConfirmationSpecClient['action'],
 ): ProjectPublicationConfirmationSpecClient {
   const { record, organizationName } = context
   const sources = record.sourceRefs.join(', ')
+  const audienceScope = resolveRecordAudienceScope(record)
   return {
     action,
     organizationName,
@@ -228,6 +260,7 @@ function buildConfirmationSpec(
     ...(record.artifactId !== null ? { artifactId: record.artifactId } : {}),
     ...(record.artifactVersion !== null ? { artifactVersion: record.artifactVersion } : {}),
     ...(record.artifactSha256 !== null ? { artifactSha256: record.artifactSha256 } : {}),
+    ...(audienceScope !== undefined ? { audienceScope } : {}),
     audienceSummary: `${record.destinationChatId} · ${sources}`,
   }
 }
@@ -408,13 +441,24 @@ export function CloudProjectPublicationInboxSection({
         throw parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
       }
       setStage('post_commit')
-      if (decision === 'approve' && dispatchAfterApprove) {
+      const isHandoff = isHandoffReviewRecord(record)
+      const isDisclosure = isDisclosureReviewRecord(record)
+      if (decision === 'approve' && dispatchAfterApprove && !isHandoff && !isDisclosure) {
         const dispatched = await actions.dispatchPublication(publicationId)
         if (mountedRef.current) {
-          setNotice(`${t('cloudProjPubDispatchResult')} ${t(stateLocaleKey(dispatched.record.state))}`)
+          setNotice(`${t('cloudProjPubDispatchResult')} ${t(recordStateLocaleKey(dispatched.record))}`)
         }
       } else if (mountedRef.current) {
-        setNotice(decision === 'approve' ? t('cloudProjPubApprovedNotice') : t('cloudProjPubRejectedNotice'))
+        if (decision === 'approve') {
+          const okKey: ImLocaleKey = isHandoff
+            ? 'cloudProjPubHandoffApprovedNotice'
+            : isDisclosure
+              ? 'cloudProjPubDisclosureApprovedNotice'
+              : 'cloudProjPubApprovedNotice'
+          setNotice(t(okKey))
+        } else {
+          setNotice(t('cloudProjPubRejectedNotice'))
+        }
       }
     })
 
@@ -541,20 +585,44 @@ export function CloudProjectPublicationInboxSection({
         <div className={css.fields}>
           {records.map((rec) => {
             const canDecide = rec.viewerRole === 'manager' || rec.viewerRole === 'both'
+            const isHandoff = isHandoffReviewRecord(rec)
+            const isDisclosure = isDisclosureReviewRecord(rec)
+            const isWorkspaceReview = isHandoff || isDisclosure
+            const kindLabel = isHandoff
+              ? t('cloudProjPubKindHandoff')
+              : isDisclosure
+                ? t('cloudProjPubKindDisclosure')
+                : t('cloudProjPubKindGroup')
+            const disclosureApprovalId = isDisclosure ? rec.deliveryKey.slice('disclosure:'.length) : null
             const payloadDigest = rec.payloadKind === 'artifact_version'
               ? `${rec.artifactFileName ?? rec.artifactId ?? ''}@v${rec.artifactVersion ?? 0} · ${(rec.artifactSha256 ?? '').slice(0, 16)}`
               : rec.summarySha256.slice(0, 16)
             return (
               <div key={rec.publicationId} className={css.manualSection} data-testid={`cloud-project-pub-card-${rec.publicationId}`}>
                 <div className={css.monoMeta}>
-                  {`${rec.publicationId} · ${rec.projectCode} · ${t(stateLocaleKey(rec.state))}`}
+                  {`${kindLabel} · ${rec.publicationId} · ${rec.projectCode} · ${t(recordStateLocaleKey(rec))}`}
                 </div>
                 <div className={css.monoMeta}>
                   {`${t('cloudProjPubBindingLabel')} ${rec.taskId} · ${rec.revisionId} · ${rec.destinationChatId} · ${payloadDigest}`}
                 </div>
+                {isWorkspaceReview && (
+                  <div className={css.monoMeta} data-testid={`cloud-project-pub-summary-${rec.publicationId}`}>
+                    {`${t('cloudProjPubSummaryLabel')} ${rec.summaryText}`}
+                  </div>
+                )}
                 <div className={css.monoMeta}>
                   {`${t('cloudTasksSourceRefsLabel')} ${rec.sourceRefs.join(', ')}`}
                 </div>
+                {rec.approval && (
+                  <div className={css.monoMeta} data-testid={`cloud-project-pub-approval-${rec.publicationId}`}>
+                    {`${t('cloudProjPubApprovalMetaLabel')} ${rec.approval.approvedByMemberId} · ${rec.approval.approvedAt}`}
+                  </div>
+                )}
+                {disclosureApprovalId !== null && rec.state === 'sent' && (
+                  <div className={css.monoMeta} data-testid={`cloud-project-pub-disclosure-id-${rec.publicationId}`}>
+                    {`${t('cloudProjPubApprovalIdLabel')} ${disclosureApprovalId}`}
+                  </div>
+                )}
                 {rec.denialCode && (
                   <div className={css.warningBox} role="note">
                     <span>{`${rec.denialCode}: ${rec.lastError ?? ''}`}</span>
@@ -579,24 +647,38 @@ export function CloudProjectPublicationInboxSection({
 
                 {canDecide && (rec.state === 'pending_approval' || rec.state === 'approval_suspended') && (
                   <div className={css.actions}>
-                    <button
-                      type="button"
-                      className={css.button}
-                      disabled={busy || !isolated}
-                      onClick={() => { void decideViaBroker(rec.publicationId, 'approve', true) }}
-                      data-testid={`cloud-project-pub-approve-dispatch-${rec.publicationId}`}
-                    >
-                      {t('cloudProjPubApproveDispatchBtn')}
-                    </button>
-                    <button
-                      type="button"
-                      className={css.button}
-                      disabled={busy || !isolated}
-                      onClick={() => { void decideViaBroker(rec.publicationId, 'approve', false) }}
-                      data-testid={`cloud-project-pub-approve-only-${rec.publicationId}`}
-                    >
-                      {t('cloudProjPubApproveOnlyBtn')}
-                    </button>
+                    {isWorkspaceReview ? (
+                      <button
+                        type="button"
+                        className={css.button}
+                        disabled={busy || !isolated}
+                        onClick={() => { void decideViaBroker(rec.publicationId, 'approve', false) }}
+                        data-testid={`cloud-project-pub-approve-only-${rec.publicationId}`}
+                      >
+                        {isHandoff ? t('cloudProjPubApproveHandoffBtn') : t('cloudProjPubApproveDisclosureBtn')}
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className={css.button}
+                          disabled={busy || !isolated}
+                          onClick={() => { void decideViaBroker(rec.publicationId, 'approve', true) }}
+                          data-testid={`cloud-project-pub-approve-dispatch-${rec.publicationId}`}
+                        >
+                          {t('cloudProjPubApproveDispatchBtn')}
+                        </button>
+                        <button
+                          type="button"
+                          className={css.button}
+                          disabled={busy || !isolated}
+                          onClick={() => { void decideViaBroker(rec.publicationId, 'approve', false) }}
+                          data-testid={`cloud-project-pub-approve-only-${rec.publicationId}`}
+                        >
+                          {t('cloudProjPubApproveOnlyBtn')}
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       className={css.button}
@@ -609,7 +691,8 @@ export function CloudProjectPublicationInboxSection({
                   </div>
                 )}
 
-                {(rec.state === 'approved_queued' || rec.state === 'suspended')
+                {!isWorkspaceReview
+                  && (rec.state === 'approved_queued' || rec.state === 'suspended')
                   && rec.decidedAt !== null
                   && rec.decidedByPersonKey !== null
                   && rec.approval !== null && (

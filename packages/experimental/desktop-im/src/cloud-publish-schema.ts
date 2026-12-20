@@ -489,9 +489,30 @@ export const cloudPreflightResultSchema = z.object({
 /** Desktop preflight derivation result returned to the UI. */
 export type CloudPreflightResult = z.infer<typeof cloudPreflightResultSchema>
 
+const cloudFileDisclosureInputSchema = z.object({
+  origin: z.enum([
+    'project_vault',
+    'local_authored',
+    'continuation_artifact',
+    'personal_connector',
+    'published_employee_output',
+    'derived_mixed',
+  ]).optional(),
+  containsPersonalConnectorOutput: z.boolean().optional(),
+  locallyModifiedContinuation: z.boolean().optional(),
+  sourceAudienceScope: z.enum(['narrow', 'project_members', 'organization_wide']).optional(),
+  sourceDigests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(64).optional(),
+  renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
+  renewedReviewBoundDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
 /** Input for staging a release revision on the Linux resident service. */
 export const cloudStageInputSchema = cloudPreflightInputSchema.extend({
   uploadRequestId: z.string().trim().min(1).max(128).optional(),
+  renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
+  explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
+  fileDisclosures: z.record(z.string().min(1), cloudFileDisclosureInputSchema).optional(),
 }).strict()
 
 /** Input accepted by `DesktopIm.stageCloudRelease`. */
@@ -1103,6 +1124,9 @@ export const cloudPublicationRequestSubmitInputSchema = cloudPreflightInputSchem
   audienceScope: cloudAudienceScopeSchema.default('narrow'),
   organizationWideConfirmed: z.boolean().default(false),
   baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
+  renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
+  explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
+  fileDisclosures: z.record(z.string().min(1), cloudFileDisclosureInputSchema).optional(),
 }).strict()
 
 /** Input accepted by `DesktopIm.submitCloudPublicationRequest`. */

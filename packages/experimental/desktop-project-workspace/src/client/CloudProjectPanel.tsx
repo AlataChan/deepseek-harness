@@ -3,7 +3,8 @@
  * Assets) with persistent local/cloud execution composer, authorized Plan edits
  * and card-linked cloud dispatch, on-demand verified Vault Assets, confined KB
  * search & verified source reading, digest-bound Handoff redaction preview &
- * live verified reading, and designated project manager review.
+ * live verified reading, and renewed disclosure review requests routed to the
+ * single enrolled-manager Project Review Inbox.
  * Never exposes SSH or Linux host administrator controls to ordinary members.
  * @module @deepseek-ai/dsh-experimental-desktop-project-workspace/client/CloudProjectPanel
  */
@@ -17,6 +18,7 @@ import type {
   CloudAudienceScope,
   CloudProjectAssignmentView,
   CloudProjectAuthorizedMember,
+  CloudProjectDisclosureApprovalView,
   CloudProjectHandoffCitation,
   CloudProjectHandoffPackageView,
   CloudProjectHandoffPreviewView,
@@ -62,7 +64,10 @@ export interface CloudProjectDraftState {
   readonly handoffDestProject: string
   readonly handoffAudience: CloudAudienceScope
   readonly handoffSummary: string
-  readonly reviewReasons: Readonly<Record<string, string>>
+  readonly handoffApprovalId: string
+  readonly disclosureDigest: string
+  readonly disclosureAudience: CloudAudienceScope
+  readonly disclosureReason: string
 }
 
 /**
@@ -177,7 +182,10 @@ export function createEmptyCloudProjectDraft(projectCode: string): CloudProjectD
     handoffDestProject: projectCode,
     handoffAudience: 'project_members',
     handoffSummary: '',
-    reviewReasons: {},
+    handoffApprovalId: '',
+    disclosureDigest: '',
+    disclosureAudience: 'project_members',
+    disclosureReason: '',
   }
 }
 
@@ -272,6 +280,19 @@ function cloudHandoffStatusLabel(
     case 'rejected': return t('cloud.handoffStatus.rejected')
     case 'delivered': return t('cloud.handoffStatus.delivered')
     case 'cancelled': return t('cloud.handoffStatus.cancelled')
+  }
+}
+
+function cloudDisclosureStatusLabel(
+  status: CloudProjectDisclosureApprovalView['status'],
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  switch (status) {
+    case 'pending_review': return t('cloud.disclosureStatus.pending_review')
+    case 'active': return t('cloud.disclosureStatus.active')
+    case 'rejected': return t('cloud.disclosureStatus.rejected')
+    case 'cancelled': return t('cloud.disclosureStatus.cancelled')
+    case 'revoked': return t('cloud.disclosureStatus.revoked')
   }
 }
 
@@ -611,7 +632,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       handoffReadSeqRef.current += 1
     }
     setDraftForScope(targetScopeKey, targetProjectCode, prev => (
-      Object.keys(prev.reviewReasons).length === 0 ? prev : { ...prev, reviewReasons: {} }
+      prev.handoffApprovalId.length === 0 ? prev : { ...prev, handoffApprovalId: '' }
     ))
     if (!mountedRef.current) return
     setOverviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
@@ -756,11 +777,6 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           }))
           showToastNotice(originScopeKey, tRef.current('cloud.assignmentRecoveredNotice', { taskId: matched.taskId }))
         }
-      }
-      if (!next.summary.isDesignatedManager) {
-        setDraftForScope(originScopeKey, code, prev => (
-          Object.keys(prev.reviewReasons).length === 0 ? prev : { ...prev, reviewReasons: {} }
-        ))
       }
       const activeAssetPaths = new Set(
         next.assets.filter(a => a.status === 'active').map(a => a.relativePath),
@@ -1035,12 +1051,6 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       return false
     })
   }, [activeMemberId, overview, projectCode])
-
-  const pendingManagerHandoffs = useMemo(() => (
-    overview?.summary.isDesignatedManager
-      ? visibleHandoffs.filter(h => h.status === 'pending_review' && h.sourceProjectCode === projectCode)
-      : []
-  ), [overview, projectCode, visibleHandoffs])
 
   const selectedDeliverablePaths = useMemo(() => {
     if (deliverablesState.scopeKey !== activeScopeKey) return []
@@ -1597,6 +1607,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     const originVisit = visitSeqRef.current
     const originDestProject = effectiveHandoffDestProject || originProjectCode
     const originAudience = currentDraft.handoffAudience
+    const originApprovalId = currentDraft.handoffApprovalId.trim()
     const originBoundLocalWsId = boundLocalWsId
     const originCitations = selectedCitations
     const deliverables = activeVaultAssets
@@ -1622,6 +1633,12 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         summary: content,
         deliverables,
         citations: originCitations,
+        ...(originApprovalId.length > 0
+          ? {
+            renewedReviewApprovalId: originApprovalId,
+            explicitReleaseApprovalId: originApprovalId,
+          }
+          : {}),
         ...(originBoundLocalWsId.length > 0 ? { sourceWorkspaceId: originBoundLocalWsId } : {}),
       })
       if (
@@ -1715,37 +1732,61 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     }
   }
 
-  const handleDecideHandoff = async (
-    handoff: CloudProjectHandoffPackageView,
-    decision: 'approve' | 'reject',
-  ) => {
-    if (!overview || !overview.summary.isDesignatedManager || handoff.sourceProjectCode !== projectCode) {
-      return
-    }
+  const handleRequestDisclosureReview = async () => {
+    const rawDigest = currentDraft.disclosureDigest
+    const trimmedDigest = rawDigest.trim().toLowerCase()
+    if (!overview || !trimmedDigest || cloudOps.requestDisclosureReview === undefined) return
     const originScopeKey = activeScopeKey
     const originProjectCode = projectCode
     const originTenantId = activeTenantId
     const originVisit = visitSeqRef.current
-    const reason = currentDraft.reviewReasons[handoff.handoffId]?.trim() || undefined
+    const originAudience = currentDraft.disclosureAudience
+    const rawReason = currentDraft.disclosureReason
+    const trimmedReason = rawReason.trim()
+    const matchedAsset = activeVaultAssets.find(asset => asset.currentDigest === trimmedDigest)
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    try {
+      await cloudOps.requestDisclosureReview({
+        projectCode: originProjectCode,
+        boundDigest: trimmedDigest,
+        destinationAudienceScope: originAudience,
+        ...(matchedAsset !== undefined ? { sourcePath: matchedAsset.relativePath } : {}),
+        ...(trimmedReason.length > 0 ? { reason: trimmedReason } : {}),
+      })
+      setDraftForScope(originScopeKey, originProjectCode, prev => ({
+        ...prev,
+        ...(prev.disclosureDigest === rawDigest ? { disclosureDigest: '' } : {}),
+        ...(prev.disclosureReason === rawReason ? { disclosureReason: '' } : {}),
+      }))
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        if (visitSeqRef.current === originVisit) {
+          showToastNotice(originScopeKey, t('cloud.disclosureRequested'))
+        }
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
+    } catch (error: unknown) {
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
+    } finally {
+      finish()
+    }
+  }
+
+  const handleCancelDisclosureReview = async (approvalId: string) => {
+    if (!overview || cloudOps.cancelDisclosureReview === undefined) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
     const finish = beginScopeWork(originScopeKey, 'busy')
     if (finish === null) return
 
     setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      await cloudOps.decideHandoff({
-        handoffId: handoff.handoffId,
-        decision,
-        expectedHandoffDigest: handoff.handoffDigest,
-        expectedDestinationProjectCode: handoff.destinationProjectCode,
-        expectedDestinationAudienceScope: handoff.destinationAudienceScope,
-        reason,
-      })
-      setDraftForScope(originScopeKey, originProjectCode, (prev) => {
-        if (!(handoff.handoffId in prev.reviewReasons)) return prev
-        const nextReasons = { ...prev.reviewReasons }
-        Reflect.deleteProperty(nextReasons, handoff.handoffId)
-        return { ...prev, reviewReasons: nextReasons }
-      })
+      await cloudOps.cancelDisclosureReview({ approvalId })
       if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
         await loadOverview(originProjectCode, originScopeKey, originTenantId)
       }
@@ -2302,7 +2343,6 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       </div>
                     )}
                   </section>
-
                   {boundLocalWsId.length > 0
                     && boundLocalPrivateSessions.length > 0
                     && ops.transitionSessionToCollaboration !== undefined && (
@@ -2354,64 +2394,6 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                           )
                         })}
                       </div>
-                    </section>
-                  )}
-
-                  {overview.summary.isDesignatedManager && (
-                    <section className={css.section} data-testid="cloud-manager-review">
-                      <div className={css.sectionHeader}>
-                        <h3 className={css.sectionTitle}>{t('cloud.managerReviewHeading')}</h3>
-                      </div>
-                      {pendingManagerHandoffs.length === 0 ? (
-                        <div className={css.muted}>{t('cloud.handoffListEmpty')}</div>
-                      ) : (
-                        <div className={css.list}>
-                          {pendingManagerHandoffs.map(handoff => (
-                            <div key={handoff.handoffId} className={css.listItem}>
-                              <div>
-                                <div>{handoff.summary}</div>
-                                <div className={css.muted}>
-                                  {t('cloud.handoffPreviewMeta', {
-                                    digest: handoff.handoffDigest.slice(0, 12),
-                                    count: handoff.redactionCount,
-                                  })}
-                                </div>
-                              </div>
-                              <div className={css.row}>
-                                <input
-                                  className={css.input}
-                                  placeholder={t('cloud.handoffReasonPlaceholder')}
-                                  value={currentDraft.reviewReasons[handoff.handoffId] ?? ''}
-                                  disabled={locked}
-                                  onChange={(e) => {
-                                    const nextVal = e.target.value
-                                    updateCurrentDraft(prev => ({
-                                      ...prev,
-                                      reviewReasons: { ...prev.reviewReasons, [handoff.handoffId]: nextVal },
-                                    }))
-                                  }}
-                                />
-                                <button
-                                  type="button"
-                                  className={clsx(css.btn, css.btnPrimary)}
-                                  disabled={locked}
-                                  onClick={() => { void handleDecideHandoff(handoff, 'approve') }}
-                                >
-                                  {t('cloud.managerApprove')}
-                                </button>
-                                <button
-                                  type="button"
-                                  className={css.btn}
-                                  disabled={locked}
-                                  onClick={() => { void handleDecideHandoff(handoff, 'reject') }}
-                                >
-                                  {t('cloud.managerReject')}
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
                     </section>
                   )}
                 </>
@@ -2665,6 +2647,18 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                           updateCurrentDraft(prev => ({ ...prev, handoffSummary: nextSummary }))
                         }}
                       />
+                      <input
+                        className={css.input}
+                        data-testid="cloud-handoff-approval-id-input"
+                        placeholder={t('cloud.handoffApprovalIdPlaceholder')}
+                        value={currentDraft.handoffApprovalId}
+                        disabled={locked}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          invalidateHandoffPreview()
+                          updateCurrentDraft(prev => ({ ...prev, handoffApprovalId: nextVal }))
+                        }}
+                      />
                       <button
                         type="button"
                         className={css.btn}
@@ -2673,6 +2667,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       >
                         {t('cloud.handoffPreviewBtn')}
                       </button>
+                    </div>
+                    <div className={css.muted} data-testid="cloud-handoff-single-inbox-note">
+                      {t('cloud.handoffSingleInboxHint')}
                     </div>
                     {handoffPreview !== null && (
                       <div className={css.noticeWarn} data-testid="cloud-handoff-preview">
@@ -2745,6 +2742,104 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                             {verifiedHandoffRead.handoffDigest.slice(0, 12)}
                           </div>
                         </div>
+                      </div>
+                    )}
+                    {cloudOps.requestDisclosureReview !== undefined && (
+                      <div className={css.list} data-testid="cloud-disclosure-review-section">
+                        <div className={css.sectionHeader}>
+                          <h4 className={css.sectionTitle}>{t('cloud.disclosureReviewHeading')}</h4>
+                        </div>
+                        <div className={css.row}>
+                          <input
+                            className={css.input}
+                            data-testid="cloud-disclosure-digest-input"
+                            placeholder={t('cloud.disclosureDigestPlaceholder')}
+                            value={currentDraft.disclosureDigest}
+                            disabled={locked}
+                            onChange={(e) => {
+                              const nextVal = e.target.value
+                              updateCurrentDraft(prev => ({ ...prev, disclosureDigest: nextVal }))
+                            }}
+                          />
+                          <select
+                            className={css.select}
+                            aria-label={t('cloud.handoffAudience')}
+                            data-testid="cloud-disclosure-audience-select"
+                            value={currentDraft.disclosureAudience}
+                            disabled={locked}
+                            onChange={(e) => {
+                              const nextVal = e.target.value as CloudAudienceScope
+                              updateCurrentDraft(prev => ({ ...prev, disclosureAudience: nextVal }))
+                            }}
+                          >
+                            <option value="project_members">{t('cloud.handoffAudienceProject')}</option>
+                            <option value="organization_wide">{t('cloud.handoffAudienceOrg')}</option>
+                            <option value="narrow">{t('cloud.handoffAudienceNarrow')}</option>
+                          </select>
+                          <input
+                            className={css.input}
+                            data-testid="cloud-disclosure-reason-input"
+                            placeholder={t('cloud.disclosureReasonPlaceholder')}
+                            value={currentDraft.disclosureReason}
+                            disabled={locked}
+                            onChange={(e) => {
+                              const nextVal = e.target.value
+                              updateCurrentDraft(prev => ({ ...prev, disclosureReason: nextVal }))
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className={css.btn}
+                            data-testid="cloud-disclosure-request-btn"
+                            disabled={locked || !currentDraft.disclosureDigest.trim()}
+                            onClick={() => { void handleRequestDisclosureReview() }}
+                          >
+                            {t('cloud.disclosureRequestBtn')}
+                          </button>
+                        </div>
+                        {(overview.disclosureApprovals ?? []).length > 0 && (
+                          <div className={css.list} data-testid="cloud-disclosure-approvals-list">
+                            {(overview.disclosureApprovals ?? []).map(appr => (
+                              <div key={appr.approvalId} className={css.listItem} data-testid={`cloud-disclosure-item-${appr.approvalId}`}>
+                                <div>
+                                  <div>{appr.approvalId} · {appr.destinationAudienceScope}</div>
+                                  <div className={css.muted}>
+                                    {appr.sourcePath ?? appr.boundDigest.slice(0, 16)}
+                                    {appr.approvedByMemberId !== null ? ` · ${appr.approvedByMemberId}` : ''}
+                                  </div>
+                                </div>
+                                <div className={css.row}>
+                                  <span className={css.badge}>{cloudDisclosureStatusLabel(appr.status, t)}</span>
+                                  {appr.status === 'active' && (
+                                    <button
+                                      type="button"
+                                      className={css.btn}
+                                      data-testid={`cloud-disclosure-use-${appr.approvalId}`}
+                                      disabled={locked}
+                                      onClick={() => {
+                                        invalidateHandoffPreview()
+                                        updateCurrentDraft(prev => ({ ...prev, handoffApprovalId: appr.approvalId }))
+                                      }}
+                                    >
+                                      {t('cloud.disclosureUseApprovalBtn')}
+                                    </button>
+                                  )}
+                                  {appr.status === 'pending_review' && cloudOps.cancelDisclosureReview !== undefined && (
+                                    <button
+                                      type="button"
+                                      className={css.btn}
+                                      data-testid={`cloud-disclosure-cancel-${appr.approvalId}`}
+                                      disabled={locked}
+                                      onClick={() => { void handleCancelDisclosureReview(appr.approvalId) }}
+                                    >
+                                      {t('cloud.handoffCancel')}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </section>

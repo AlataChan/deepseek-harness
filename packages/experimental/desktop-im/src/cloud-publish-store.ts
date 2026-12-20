@@ -43,6 +43,7 @@ import {
   type CloudWebReadinessSnapshot,
   type CloudWorkflowDescriptor,
   type DerivedCloudRelease,
+  type DisclosureMetadata,
   type LinuxCapabilityInventory,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import type { CloudAudienceScope, LocalDisclosureEvidence } from '@deepseek-ai/dsh-experimental-project-workspace'
@@ -630,18 +631,23 @@ export class CloudPublishStore {
       const filesToUpload = input.reviewedFiles !== undefined
         ? verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
         : derived.files
-      await this.enforceLocalDisclosureBeforeTransfer({
+      const localDisclosure = await this.enforceLocalDisclosureBeforeTransfer({
         route: 'employee_attachment',
         workspaceDir: input.workspaceDir,
         destinationAudienceScope: derived.manifest.desiredAudience.groupReadable ? 'project_members' : 'narrow',
         manifestDigest: derived.validation.manifestDigest,
         files: filesToUpload,
+        renewedReviewApprovalId: input.renewedReviewApprovalId,
+        explicitReleaseApprovalId: input.explicitReleaseApprovalId,
+        fileDisclosures: input.fileDisclosures,
       })
       const uploadRequestId = input.uploadRequestId ?? randomUUID()
       const staged = await this.callAdmin(() => client.stageRevision(token, {
         uploadRequestId,
         manifest: derived.manifest,
         files: filesToUpload,
+        ...(localDisclosure.fileDisclosures.size > 0 ? { fileDisclosures: localDisclosure.fileDisclosures } : {}),
+        ...(localDisclosure.manifestDisclosure !== undefined ? { disclosure: localDisclosure.manifestDisclosure } : {}),
       }))
       return {
         uploadRequestId,
@@ -1988,12 +1994,15 @@ export class CloudPublishStore {
       }
       const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
       const { derived, verifiedFiles } = await this.reviewedRelease(input)
-      await this.enforceLocalDisclosureBeforeTransfer({
+      const localDisclosure = await this.enforceLocalDisclosureBeforeTransfer({
         route: 'employee_attachment',
         workspaceDir: input.workspaceDir,
         destinationAudienceScope: input.audienceScope,
         manifestDigest: derived.validation.manifestDigest,
         files: verifiedFiles,
+        renewedReviewApprovalId: input.renewedReviewApprovalId,
+        explicitReleaseApprovalId: input.explicitReleaseApprovalId,
+        fileDisclosures: input.fileDisclosures,
       })
       const includeCapabilityDetails = this.supportsManifestV3()
       let submissionRequestId = input.submissionRequestId
@@ -2009,15 +2018,18 @@ export class CloudPublishStore {
         if (pending) submissionRequestId = pending.submissionRequestId
       }
       const includeConnectorDetails = this.supportsManifestV5()
+      const includeProjectDetails = this.supportsManifestV6()
       const submitted = await this.callAdmin(() => client.submitPublicationRequest(deviceToken, {
         submissionRequestId: submissionRequestId ?? randomUUID(),
         manifest: derived.manifest,
         files: verifiedFiles,
+        ...(localDisclosure.fileDisclosures.size > 0 ? { fileDisclosures: localDisclosure.fileDisclosures } : {}),
         audienceScope: input.audienceScope,
         organizationWideConfirmed: input.organizationWideConfirmed,
         ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
         ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
         ...(includeConnectorDetails ? { includeConnectorDetails: true } : {}),
+        ...(includeProjectDetails ? { includeProjectDetails: true } : {}),
       }))
       const { draft: _d, ...rest } = this.state
       this.state = { ...rest, schemaVersion: 2 }
@@ -2032,7 +2044,30 @@ export class CloudPublishStore {
     readonly destinationAudienceScope: CloudAudienceScope
     readonly manifestDigest: string
     readonly files: ReadonlyMap<string, Buffer>
-  }): Promise<void> {
+    readonly renewedReviewApprovalId?: string | undefined
+    readonly explicitReleaseApprovalId?: string | undefined
+    readonly fileDisclosures?: Readonly<Record<string, Partial<DisclosureMetadata>>> | undefined
+  }): Promise<{
+    readonly manifestDisclosure: Partial<DisclosureMetadata> | undefined
+    readonly fileDisclosures: ReadonlyMap<string, Partial<DisclosureMetadata>>
+  }> {
+    const scopeRank: Record<CloudAudienceScope, number> = {
+      narrow: 1,
+      project_members: 2,
+      organization_wide: 3,
+    }
+    const narrowestScope = (
+      ...scopes: readonly (CloudAudienceScope | undefined)[]
+    ): CloudAudienceScope | undefined => {
+      let best: CloudAudienceScope | undefined
+      for (const candidate of scopes) {
+        if (candidate === undefined) continue
+        if (best === undefined || scopeRank[candidate] < scopeRank[best]) {
+          best = candidate
+        }
+      }
+      return best
+    }
     const fileDigests = Array.from(input.files, ([relativePath, buffer]) => ({
       relativePath,
       sha256: createHash('sha256').update(buffer).digest('hex'),
@@ -2044,56 +2079,133 @@ export class CloudPublishStore {
       })
       : { workspacePersonalCredentialTainted: false, modifiedContinuationFiles: [] }
     const modifiedByRel = new Map(evidence.modifiedContinuationFiles.map(item => [item.relativePath, item]))
-    if (input.route === 'direct_publication') {
-      const directDecision = evaluateDisclosurePolicy({
-        route: 'direct_publication',
-        contentDigest: input.manifestDigest,
-        destinationAudienceScope: input.destinationAudienceScope,
-        metadata: disclosureMetadataSchema.parse({
-          origin: evidence.workspacePersonalCredentialTainted
-            ? 'personal_connector'
-            : evidence.modifiedContinuationFiles.length > 0
-              ? 'continuation_artifact'
-              : 'local_authored',
-          containsPersonalConnectorOutput: evidence.workspacePersonalCredentialTainted,
-          locallyModifiedContinuation: evidence.modifiedContinuationFiles.length > 0,
-          ...(evidence.restrictedSourceAudienceScope !== undefined
-            ? { sourceAudienceScope: evidence.restrictedSourceAudienceScope }
-            : {}),
-          sourceDigests: fileDigests.map(f => f.sha256),
-        }),
-      })
-      if (!directDecision.allowed) {
-        const err = new RemoteError('desktopIm/cloud-invalid-input', directDecision.reason, {})
-        throw Object.assign(err, { code: directDecision.code })
-      }
-    }
+    const resolvedFileDisclosures = new Map<string, Partial<DisclosureMetadata>>()
+    const nonEmptyApprovalVerifier = (id: string): boolean => id.trim().length > 0
+
+    let anyModified = evidence.modifiedContinuationFiles.length > 0
+    let anyPersonal = evidence.workspacePersonalCredentialTainted
+    let aggregatedSourceScope: CloudAudienceScope | undefined = evidence.restrictedSourceAudienceScope
+    let firstFileRenewedId = input.renewedReviewApprovalId
+    let firstFileExplicitId = input.explicitReleaseApprovalId
+    const aggregatedSourceDigests = new Set<string>(fileDigests.map(f => f.sha256))
+
     for (const file of fileDigests) {
       const mod = modifiedByRel.get(file.relativePath)
+      const callerDisc = input.fileDisclosures?.[file.relativePath]
+      const isPersonal = evidence.workspacePersonalCredentialTainted
+        || callerDisc?.containsPersonalConnectorOutput === true
+        || callerDisc?.origin === 'personal_connector'
+      const isModified = mod !== undefined || callerDisc?.locallyModifiedContinuation === true
+      const fileSourceScope = narrowestScope(
+        mod?.sourceAudienceScope,
+        evidence.restrictedSourceAudienceScope,
+        callerDisc?.sourceAudienceScope,
+      )
+      if (isPersonal) anyPersonal = true
+      if (isModified) anyModified = true
+      aggregatedSourceScope = narrowestScope(aggregatedSourceScope, fileSourceScope)
+      const renewedId = callerDisc?.renewedReviewApprovalId ?? input.renewedReviewApprovalId
+      const explicitId = callerDisc?.explicitReleaseApprovalId ?? input.explicitReleaseApprovalId
+      if (firstFileRenewedId === undefined && renewedId !== undefined) firstFileRenewedId = renewedId
+      if (firstFileExplicitId === undefined && explicitId !== undefined) firstFileExplicitId = explicitId
+      const fileSourceDigests = [
+        file.sha256,
+        ...(mod !== undefined ? [mod.downloadedDigest] : []),
+        ...(callerDisc?.sourceDigests ?? []),
+      ]
+      for (const digest of fileSourceDigests) aggregatedSourceDigests.add(digest)
+      const origin = isPersonal
+        ? 'personal_connector'
+        : isModified
+          ? 'continuation_artifact'
+          : (callerDisc?.origin ?? 'local_authored')
+      const fileMeta = disclosureMetadataSchema.parse({
+        origin,
+        containsPersonalConnectorOutput: isPersonal,
+        locallyModifiedContinuation: isModified,
+        ...(fileSourceScope !== undefined ? { sourceAudienceScope: fileSourceScope } : {}),
+        sourceDigests: [...new Set(fileSourceDigests)],
+        ...(renewedId !== undefined
+          ? {
+            renewedReviewApprovalId: renewedId,
+            renewedReviewBoundDigest: callerDisc?.renewedReviewBoundDigest ?? file.sha256,
+          }
+          : {}),
+        ...(explicitId !== undefined ? { explicitReleaseApprovalId: explicitId } : {}),
+      })
       const fileDecision = evaluateDisclosurePolicy({
         route: 'employee_attachment',
         contentDigest: file.sha256,
         destinationAudienceScope: input.destinationAudienceScope,
-        metadata: disclosureMetadataSchema.parse({
-          origin: evidence.workspacePersonalCredentialTainted
-            ? 'personal_connector'
-            : mod !== undefined
-              ? 'continuation_artifact'
-              : 'local_authored',
-          containsPersonalConnectorOutput: evidence.workspacePersonalCredentialTainted,
-          locallyModifiedContinuation: mod !== undefined,
-          ...(mod !== undefined
-            ? { sourceAudienceScope: mod.sourceAudienceScope }
-            : evidence.restrictedSourceAudienceScope !== undefined
-              ? { sourceAudienceScope: evidence.restrictedSourceAudienceScope }
-              : {}),
-          sourceDigests: [file.sha256],
-        }),
+        metadata: fileMeta,
+        verifyRenewedReviewApproval: nonEmptyApprovalVerifier,
+        verifyExplicitReleaseApproval: nonEmptyApprovalVerifier,
       })
       if (!fileDecision.allowed) {
         const err = new RemoteError('desktopIm/cloud-invalid-input', fileDecision.reason, {})
         throw Object.assign(err, { code: fileDecision.code })
       }
+      const needsWireDisclosure = isPersonal
+        || isModified
+        || fileSourceScope !== undefined
+        || renewedId !== undefined
+        || explicitId !== undefined
+        || callerDisc !== undefined
+      if (needsWireDisclosure) {
+        resolvedFileDisclosures.set(file.relativePath, fileMeta)
+      }
+    }
+
+    let manifestDisclosure: Partial<DisclosureMetadata> | undefined
+    if (input.route === 'direct_publication') {
+      const soleFileSha = fileDigests.length === 1 ? fileDigests[0]?.sha256 : undefined
+      const directBoundDigest = firstFileRenewedId !== undefined
+        ? (soleFileSha ?? input.manifestDigest)
+        : undefined
+      const directMeta = disclosureMetadataSchema.parse({
+        origin: anyPersonal
+          ? 'personal_connector'
+          : anyModified
+            ? 'continuation_artifact'
+            : 'local_authored',
+        containsPersonalConnectorOutput: anyPersonal,
+        locallyModifiedContinuation: anyModified,
+        ...(aggregatedSourceScope !== undefined ? { sourceAudienceScope: aggregatedSourceScope } : {}),
+        sourceDigests: [...aggregatedSourceDigests],
+        ...(firstFileRenewedId !== undefined
+          ? {
+            renewedReviewApprovalId: firstFileRenewedId,
+            renewedReviewBoundDigest: directBoundDigest,
+          }
+          : {}),
+        ...(firstFileExplicitId !== undefined ? { explicitReleaseApprovalId: firstFileExplicitId } : {}),
+      })
+      const directDecision = evaluateDisclosurePolicy({
+        route: 'direct_publication',
+        contentDigest: directBoundDigest ?? input.manifestDigest,
+        destinationAudienceScope: input.destinationAudienceScope,
+        metadata: directMeta,
+        verifyRenewedReviewApproval: nonEmptyApprovalVerifier,
+        verifyExplicitReleaseApproval: nonEmptyApprovalVerifier,
+      })
+      if (!directDecision.allowed) {
+        const err = new RemoteError('desktopIm/cloud-invalid-input', directDecision.reason, {})
+        throw Object.assign(err, { code: directDecision.code })
+      }
+      if (
+        anyPersonal
+        || anyModified
+        || aggregatedSourceScope !== undefined
+        || firstFileRenewedId !== undefined
+        || firstFileExplicitId !== undefined
+      ) {
+        manifestDisclosure = directMeta
+      }
+    }
+
+    return {
+      manifestDisclosure,
+      fileDisclosures: resolvedFileDisclosures,
     }
   }
 
@@ -2157,16 +2269,32 @@ export class CloudPublishStore {
       }
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
       const { derived, verifiedFiles } = await this.reviewedRelease(input)
-      await this.enforceLocalDisclosureBeforeTransfer({
+      const localDisclosure = await this.enforceLocalDisclosureBeforeTransfer({
         route: 'direct_publication',
         workspaceDir: input.workspaceDir,
         destinationAudienceScope: 'organization_wide',
         manifestDigest: derived.validation.manifestDigest,
         files: verifiedFiles,
+        renewedReviewApprovalId: input.renewedReviewApprovalId,
+        explicitReleaseApprovalId: input.explicitReleaseApprovalId,
+        fileDisclosures: input.fileDisclosures,
       })
-      const files = Array.from(verifiedFiles, ([relativePath, buffer]) => ({ relativePath, contentBase64: buffer.toString('base64') }))
+      const files = Array.from(verifiedFiles, ([relativePath, buffer]) => {
+        const fileDisclosure = localDisclosure.fileDisclosures.get(relativePath)
+        return {
+          relativePath,
+          contentBase64: buffer.toString('base64'),
+          ...(fileDisclosure !== undefined ? { disclosure: fileDisclosure } : {}),
+        }
+      })
       const published = await this.callAdmin(async () => sharedEmployeePublishResultSchema.parse(await client.sharedEmployeeRequest(
-        deviceToken, 'employees/publish', { manifest: derived.manifest, files },
+        deviceToken,
+        'employees/publish',
+        {
+          manifest: derived.manifest,
+          files,
+          ...(localDisclosure.manifestDisclosure !== undefined ? { disclosure: localDisclosure.manifestDisclosure } : {}),
+        },
       )))
       const { draft: _draft, ...rest } = this.state
       this.state = rest
@@ -2667,6 +2795,7 @@ export class CloudPublishStore {
     const requestFilter = {
       ...(filter?.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
       ...(filter?.state !== undefined ? { status: filter.state } : {}),
+      ...(this.supportsManifestV6() ? { includeProjectDetails: true } : {}),
     }
     const listed = await this.callAdmin(() => client.listProjectPublications(deviceToken, requestFilter))
     return listed.requests
@@ -2682,7 +2811,9 @@ export class CloudPublishStore {
     const trimmed = publicationId.trim()
     if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'publicationId is required', {})
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
-    return this.callAdmin(() => client.getProjectPublication(deviceToken, trimmed))
+    return this.callAdmin(() => client.getProjectPublication(deviceToken, trimmed, {
+      ...(this.supportsManifestV6() ? { includeProjectDetails: true } : {}),
+    }))
   }
 
   /**
@@ -2719,7 +2850,9 @@ export class CloudPublishStore {
     if (!endpointUrl || !caCertPem || !serverCertSha256) {
       throw new RemoteError('desktopIm/cloud-not-configured', 'Pinned Linux TLS trust anchor is required for native confirmation', {})
     }
-    const record = await this.callAdmin(() => client.getProjectPublication(deviceToken, input.publicationId))
+    const record = await this.callAdmin(() => client.getProjectPublication(deviceToken, input.publicationId, {
+      ...(this.supportsManifestV6() ? { includeProjectDetails: true } : {}),
+    }))
     if (record.viewerRole !== 'manager' && record.viewerRole !== 'both') {
       throw new RemoteError('desktopIm/cloud-admin-rejected', 'Only a designated project approver can decide or reconcile this project publication', {
         code: 'NOT_DESIGNATED_MANAGER',
@@ -2774,6 +2907,10 @@ export class CloudPublishStore {
 
   private supportsManifestV5(): boolean {
     return this.state.lastCapabilities?.manifestVersions.includes(5) === true
+  }
+
+  private supportsManifestV6(): boolean {
+    return this.state.lastCapabilities?.manifestVersions.includes(6) === true
   }
 
   private async fetchLivePhaseDReadinessLocked(): Promise<CloudPhaseDReadinessSnapshot | null> {

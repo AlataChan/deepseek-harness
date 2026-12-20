@@ -27,6 +27,7 @@ import {
   type CloudProjectAssetUploadRecord,
   type CloudProjectAssignmentRecord,
   type CloudProjectPlanItem,
+  type CloudProjectRenewedApprovalRecord,
   type JoinedCloudProjectSummary,
   type PlanMutationOp,
 } from './cloud-project-workspace.ts'
@@ -150,6 +151,7 @@ import {
   type DecideProjectPublicationInput,
   type IssueProjectPublicationChallengeInput,
   type ProjectPublicationActionChallenge,
+  type ProjectPublicationActionProof,
   type ProjectPublicationState,
   type ReconcileProjectPublicationInput,
   type SubmitProjectPublicationInput,
@@ -785,6 +787,7 @@ export class RemoteResidentAdminClient {
     readonly relativePath: string
     readonly sha256: string
     readonly mediaType: string
+    readonly sourceAudienceScope: PublicationAudienceScope
     readonly offset: number
     readonly totalBytes: number
     readonly dataBase64: string
@@ -795,17 +798,22 @@ export class RemoteResidentAdminClient {
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Downloading project asset chunk failed')
     }
-    return z.object({
+    const parsed = z.object({
       projectCode: z.string().min(1),
       relativePath: z.string().min(1),
       sha256: z.string().regex(/^[0-9a-f]{64}$/),
       mediaType: z.string().min(1),
+      sourceAudienceScope: publicationAudienceScopeSchema.optional(),
       offset: z.number().int().nonnegative(),
       totalBytes: z.number().int().nonnegative(),
       dataBase64: z.string(),
       nextOffset: z.number().int().nonnegative(),
       eof: z.boolean(),
     }).strict().parse(response.body)
+    return {
+      ...parsed,
+      sourceAudienceScope: parsed.sourceAudienceScope ?? 'project_members',
+    }
   }
 
   /**
@@ -815,7 +823,7 @@ export class RemoteResidentAdminClient {
    *
    * @param deviceToken - Active enrolled device bearer token.
    * @param input - Project code, asset path, local destination path, optional version digest & chunk size.
-   * @returns Verified downloaded file path, byte length, and SHA-256 digest.
+   * @returns Verified downloaded file path, byte length, SHA-256 digest, and authoritative vault `sourceAudienceScope`.
    */
   async downloadProjectAssetToLocal(deviceToken: string, input: {
     readonly projectCode: string
@@ -824,12 +832,18 @@ export class RemoteResidentAdminClient {
     readonly versionDigest?: string | undefined
     readonly chunkBytes?: number | undefined
     readonly onAfterChunk?: (chunkIndex: number) => Promise<void> | void
-  }): Promise<{ readonly destPath: string; readonly byteLength: number; readonly sha256: string }> {
+  }): Promise<{
+    readonly destPath: string
+    readonly byteLength: number
+    readonly sha256: string
+    readonly sourceAudienceScope: PublicationAudienceScope
+  }> {
     const dir = dirname(input.destPath)
     await mkdir(dir, { recursive: true })
     const tmpPath = `${input.destPath}.part-${randomUUID().slice(0, 8)}`
     const chunks: Buffer[] = []
     let expectedSha256 = ''
+    let resolvedAudienceScope: PublicationAudienceScope = 'project_members'
     let offset = 0
     let chunkIndex = 0
     try {
@@ -841,8 +855,10 @@ export class RemoteResidentAdminClient {
           offset,
           ...(input.chunkBytes !== undefined ? { length: input.chunkBytes } : {}),
         })
-        if (expectedSha256 === '') expectedSha256 = chunk.sha256
-        else if (expectedSha256 !== chunk.sha256) {
+        if (expectedSha256 === '') {
+          expectedSha256 = chunk.sha256
+          resolvedAudienceScope = chunk.sourceAudienceScope
+        } else if (expectedSha256 !== chunk.sha256) {
           throw new ResidentAdminClientError(409, 'DOWNLOAD_DIGEST_CHANGED', 'Asset version digest changed during download')
         }
         const buf = Buffer.from(chunk.dataBase64, 'base64')
@@ -872,8 +888,14 @@ export class RemoteResidentAdminClient {
       if (finalAuth.sha256 !== actualSha256) {
         throw new ResidentAdminClientError(409, 'DOWNLOAD_DIGEST_CHANGED', 'Asset version digest changed before local installation')
       }
+      resolvedAudienceScope = finalAuth.sourceAudienceScope
       await rename(tmpPath, input.destPath)
-      return { destPath: input.destPath, byteLength: full.length, sha256: actualSha256 }
+      return {
+        destPath: input.destPath,
+        byteLength: full.length,
+        sha256: actualSha256,
+        sourceAudienceScope: resolvedAudienceScope,
+      }
     } catch (error) {
       await unlink(tmpPath).catch(() => undefined)
       throw error
@@ -1018,20 +1040,27 @@ export class RemoteResidentAdminClient {
 
   /**
    * Approve or reject a pending handoff export as a designated project manager.
+   * Requires a server-verifiable single-use Ed25519 `actionProof` issued by
+   * `/v1/org/project-publications/challenge`.
    *
-   * @param deviceToken - Active enrolled device bearer token of a designated project manager.
-   * @param input - Handoff ID, decision, bound digest & destination, and optional reason.
+   * @param deviceToken - Optional enrolled device bearer token (must match `actionProof.deviceId` if supplied).
+   * @param input - Handoff ID, decision, bound digest & destination, `actionProof`, and optional reason.
    * @returns Updated handoff package and optional renewed-approval ID.
    */
-  async decideProjectHandoff(deviceToken: string, input: {
+  async decideProjectHandoff(deviceToken: string | undefined, input: {
     readonly handoffId: string
     readonly decision: 'approve' | 'reject'
     readonly expectedExportDigest: string
     readonly expectedDestinationProjectCode: string
     readonly expectedDestinationAudienceScope: PublicationAudienceScope
     readonly reason?: string | undefined
+    readonly actionProof?: ProjectPublicationActionProof | undefined
   }): Promise<{ readonly handoff: HandoffExportPackage; readonly renewedApprovalId: string | null }> {
-    const response = await this.postJson('/v1/org/projects/handoff/decide', input, `Bearer ${deviceToken}`)
+    const response = await this.postJson(
+      '/v1/org/projects/handoff/decide',
+      input,
+      deviceToken !== undefined && deviceToken.trim() !== '' ? `Bearer ${deviceToken}` : undefined,
+    )
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Deciding project handoff failed')
     }
@@ -1105,18 +1134,90 @@ export class RemoteResidentAdminClient {
   }
 
   /**
-   * Record a designated project manager's renewed publication review approval bound to an exact digest.
+   * Request a renewed disclosure or explicit audience release review through the single manager
+   * review inbox (`CloudProjectPublicationService`).
    *
-   * @param managerDeviceToken - Active enrolled device bearer token of a designated project manager.
-   * @param input - Project code, exact bound SHA-256 digest, and approved destination audience scope.
-   * @returns Persisted renewed-review approval receipt.
+   * @param deviceToken - Active enrolled device bearer token of an authorized project member.
+   * @param input - Project code, exact 64-hex SHA-256 content digest, target audience scope, and optional context.
+   * @returns Pending disclosure review record and linked single-inbox `publicationId`.
    */
-  async approveRenewedDisclosureReview(managerDeviceToken: string, input: {
+  async requestRenewedDisclosureReview(deviceToken: string, input: {
     readonly projectCode: string
     readonly boundDigest: string
     readonly destinationAudienceScope: PublicationAudienceScope
-  }): Promise<z.infer<typeof cloudProjectRenewedApprovalRecordSchema>> {
-    const response = await this.postJson('/v1/org/projects/disclosure/approve-review', input, `Bearer ${managerDeviceToken}`)
+    readonly sourcePath?: string | undefined
+    readonly reason?: string | undefined
+  }): Promise<{
+    readonly approval: CloudProjectRenewedApprovalRecord
+    readonly publicationId: string | null
+  }> {
+    const response = await this.postJson('/v1/org/projects/disclosure/request-review', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Requesting renewed disclosure review failed')
+    }
+    return z.object({
+      approval: cloudProjectRenewedApprovalRecordSchema,
+      publicationId: z.string().nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Cancel a pending renewed disclosure review request as the requester or a designated manager.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Approval identifier and optional cancellation reason.
+   * @returns Cancelled disclosure review record.
+   */
+  async cancelRenewedDisclosureReview(deviceToken: string, input: {
+    readonly approvalId: string
+    readonly reason?: string | undefined
+  }): Promise<CloudProjectRenewedApprovalRecord> {
+    const response = await this.postJson('/v1/org/projects/disclosure/cancel-review', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling renewed disclosure review failed')
+    }
+    return z.object({ approval: cloudProjectRenewedApprovalRecordSchema }).strict().parse(response.body).approval
+  }
+
+  /**
+   * List renewed disclosure review requests and active approvals visible to the caller on a project.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param projectCode - Project code filter.
+   * @returns Visible renewed disclosure review records ordered newest-first.
+   */
+  async listRenewedDisclosureApprovals(
+    deviceToken: string,
+    projectCode: string,
+  ): Promise<readonly CloudProjectRenewedApprovalRecord[]> {
+    const response = await this.postJson('/v1/org/projects/disclosure/list', { projectCode }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing renewed disclosure approvals failed')
+    }
+    return z.object({ approvals: z.array(cloudProjectRenewedApprovalRecordSchema) }).strict().parse(response.body).approvals
+  }
+
+  /**
+   * Approve a pending renewed disclosure review as a designated project manager using a
+   * challenge-bound single-use Ed25519 `actionProof`.
+   *
+   * @param managerDeviceToken - Optional enrolled device bearer token (must match `actionProof.deviceId` if supplied).
+   * @param input - Project code, exact bound SHA-256 digest, target audience scope, `approvalId`, and `actionProof`.
+   * @returns Approved renewed-review receipt.
+   */
+  async approveRenewedDisclosureReview(managerDeviceToken: string | undefined, input: {
+    readonly projectCode: string
+    readonly boundDigest: string
+    readonly destinationAudienceScope: PublicationAudienceScope
+    readonly approvalId?: string | undefined
+    readonly reason?: string | undefined
+    readonly actionProof?: ProjectPublicationActionProof | undefined
+  }): Promise<CloudProjectRenewedApprovalRecord> {
+    const response = await this.postJson(
+      '/v1/org/projects/disclosure/approve-review',
+      input,
+      managerDeviceToken !== undefined && managerDeviceToken.trim() !== '' ? `Bearer ${managerDeviceToken}` : undefined,
+    )
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Approving renewed disclosure review failed')
     }
@@ -1413,19 +1514,26 @@ export class RemoteResidentAdminClient {
     readonly uploadRequestId: string
     readonly manifest: CloudReleaseManifest
     readonly files: ReadonlyMap<string, Buffer>
+    readonly fileDisclosures?: ReadonlyMap<string, Partial<DisclosureMetadata>> | undefined
+    readonly disclosure?: Partial<DisclosureMetadata> | undefined
   }): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly validation: CloudReleaseValidationReport
     readonly idempotentReplay: boolean
   }> {
-    const encodedFiles = Array.from(input.files.entries()).map(([relativePath, buffer]) => ({
-      relativePath,
-      contentBase64: buffer.toString('base64'),
-    }))
+    const encodedFiles = Array.from(input.files.entries()).map(([relativePath, buffer]) => {
+      const fileDisclosure = input.fileDisclosures?.get(relativePath)
+      return {
+        relativePath,
+        contentBase64: buffer.toString('base64'),
+        ...(fileDisclosure !== undefined ? { disclosure: fileDisclosure } : {}),
+      }
+    })
     const response = await this.postJson('/v1/admin/deployments/stage', {
       uploadRequestId: input.uploadRequestId,
       manifest: input.manifest,
       files: encodedFiles,
+      ...(input.disclosure !== undefined ? { disclosure: input.disclosure } : {}),
     }, `Bearer ${adminToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Staging release revision failed')
@@ -2253,6 +2361,7 @@ export class RemoteResidentAdminClient {
     readonly submissionRequestId: string
     readonly manifest: CloudReleaseManifest
     readonly files: ReadonlyMap<string, Buffer>
+    readonly fileDisclosures?: ReadonlyMap<string, Partial<DisclosureMetadata>> | undefined
     readonly audienceScope?: PublicationAudienceScope | undefined
     readonly organizationWideConfirmed?: boolean | undefined
     readonly baseActiveRevisionId?: string | undefined
@@ -2265,10 +2374,14 @@ export class RemoteResidentAdminClient {
     readonly validation: CloudReleaseValidationReport
     readonly idempotentReplay: boolean
   }> {
-    const encodedFiles = Array.from(input.files.entries()).map(([relativePath, buffer]) => ({
-      relativePath,
-      contentBase64: buffer.toString('base64'),
-    }))
+    const encodedFiles = Array.from(input.files.entries()).map(([relativePath, buffer]) => {
+      const fileDisclosure = input.fileDisclosures?.get(relativePath)
+      return {
+        relativePath,
+        contentBase64: buffer.toString('base64'),
+        ...(fileDisclosure !== undefined ? { disclosure: fileDisclosure } : {}),
+      }
+    })
     const response = await this.postJson('/v1/org/requests/submit', {
       submissionRequestId: input.submissionRequestId,
       manifest: input.manifest,
@@ -2649,14 +2762,23 @@ export class RemoteResidentAdminClient {
    */
   async listProjectPublications(
     deviceToken: string,
-    filter?: { readonly status?: ProjectPublicationState | undefined; readonly projectCode?: string | undefined },
+    filter?: {
+      readonly status?: ProjectPublicationState | undefined
+      readonly projectCode?: string | undefined
+      readonly includeProjectDetails?: boolean | undefined
+    },
   ): Promise<{
     readonly requests: readonly (CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' })[]
     readonly pendingManagerCount: number
   }> {
+    const payload: Record<string, unknown> = {
+      ...(filter?.status !== undefined ? { status: filter.status } : {}),
+      ...(filter?.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
+      ...(filter?.includeProjectDetails === true ? { includeProjectDetails: true } : {}),
+    }
     const response = await this.postJson(
       '/v1/org/project-publications/list',
-      filter ?? {},
+      payload,
       `Bearer ${deviceToken}`,
     )
     if (response.statusCode !== 200) {
@@ -2673,15 +2795,20 @@ export class RemoteResidentAdminClient {
    *
    * @param deviceToken - Enrolled member device credential.
    * @param publicationId - Project publication UUID.
+   * @param options - Optional manifest `v6` project-detail negotiation flag.
    * @returns Matching project publication record and viewer role.
    */
   async getProjectPublication(
     deviceToken: string,
     publicationId: string,
+    options?: { readonly includeProjectDetails?: boolean | undefined },
   ): Promise<CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' }> {
     const response = await this.postJson(
       '/v1/org/project-publications/get',
-      { publicationId },
+      {
+        publicationId,
+        ...(options?.includeProjectDetails === true ? { includeProjectDetails: true } : {}),
+      },
       `Bearer ${deviceToken}`,
     )
     if (response.statusCode !== 200) {

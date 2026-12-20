@@ -1109,4 +1109,184 @@ describe('Phase B Desktop Client UI components', () => {
       expect(pendingCounts.at(-1)).toBe(1)
     })
   })
+
+  it('CloudProjectPublicationInboxSection renders handoff and renewed disclosure reviews in EN and ZH, routes approvals exclusively through broker.confirmProjectPublication without Feishu dispatch, and displays approval metadata and active disclosure ID', async () => {
+    const handoffDigest = 'a'.repeat(64)
+    const disclosureDigest = 'b'.repeat(64)
+    const handoffPending: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: '44444444-4444-4444-8444-444444444444',
+      clientRequestId: 'handoff:hnd-ui-1',
+      bindingDigest: handoffDigest,
+      projectCode: 'proj-alpha',
+      employeeId: 'project-handoff',
+      taskId: 'handoff:hnd-ui-1',
+      deliveryKey: 'handoff:hnd-ui-1',
+      revisionId: 'handoff-rev:hnd-ui-1',
+      payloadKind: 'text_summary',
+      summaryText: 'Redacted quarterly brief for proj-beta',
+      summarySha256: handoffDigest,
+      artifactId: null,
+      artifactVersion: null,
+      artifactFileName: null,
+      artifactSha256: null,
+      artifactBytes: null,
+      artifactKind: null,
+      sourceRefs: ['materials/brief.md', 'handoff:hnd-ui-1'],
+      destinationChatId: 'project:proj-beta',
+      destinationRouteId: 'handoff:proj-beta:project_members',
+      state: 'pending_approval',
+      approval: null,
+      viewerRole: 'manager',
+    }
+    const disclosurePending: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: '55555555-5555-4555-8555-555555555555',
+      clientRequestId: 'disclosure:rev-appr-ui01',
+      bindingDigest: disclosureDigest,
+      projectCode: 'proj-alpha',
+      employeeId: 'project-disclosure',
+      taskId: 'disclosure:rev-appr-ui01',
+      deliveryKey: 'disclosure:rev-appr-ui01',
+      revisionId: 'disclosure-rev:rev-appr-ui01',
+      payloadKind: 'text_summary',
+      summaryText: 'Renewed disclosure review (organization_wide) · source: guidelines.md',
+      summarySha256: disclosureDigest,
+      artifactId: null,
+      artifactVersion: null,
+      artifactFileName: null,
+      artifactSha256: null,
+      artifactBytes: null,
+      artifactKind: null,
+      sourceRefs: ['guidelines.md', 'disclosure:rev-appr-ui01'],
+      destinationChatId: 'audience:organization_wide',
+      destinationRouteId: 'disclosure:proj-alpha:organization_wide',
+      state: 'pending_approval',
+      approval: null,
+      viewerRole: 'manager',
+    }
+
+    let currentRecords: CloudProjectPublicationRecordClient[] = [handoffPending, disclosurePending]
+    const dispatchPublication = vi.fn()
+    const confirmProjectPublication = vi.fn().mockImplementation(async (args: { readonly body: Record<string, unknown> }) => {
+      const pubId = String(args.body.publicationId)
+      currentRecords = currentRecords.map((item) => {
+        if (item.publicationId !== pubId) return item
+        return {
+          ...item,
+          state: 'sent',
+          decidedAt: '2026-12-20T10:00:00.000Z',
+          decidedByMemberId: 'carol',
+          decidedByPersonKey: 'member:carol',
+          decisionSurface: 'desktop_broker',
+          sentAt: '2026-12-20T10:00:00.000Z',
+          approval: {
+            decision: 'approve',
+            bindingDigest: item.bindingDigest,
+            taskId: item.taskId,
+            revisionId: item.revisionId,
+            destinationChatId: item.destinationChatId,
+            destinationRouteId: item.destinationRouteId,
+            payloadKind: item.payloadKind,
+            summarySha256: item.summarySha256,
+            artifactId: null,
+            artifactVersion: null,
+            artifactSha256: null,
+            approvedByMemberId: 'carol',
+            approvedByPersonKey: 'member:carol',
+            surface: 'desktop_broker',
+            approvedAt: '2026-12-20T10:00:00.000Z',
+            approvedAudienceMemberKeys: ['member:dave'],
+            approvedAudienceDigest: 'c'.repeat(64),
+          },
+        }
+      })
+      return { statusCode: 200, body: { record: currentRecords.find(r => r.publicationId === pubId) } }
+    })
+    const actions: CloudProjectPublicationInboxActions = {
+      listPublications: vi.fn().mockImplementation(async () => currentRecords),
+      getPublication: vi.fn().mockImplementation(async (id: string) => currentRecords.find(r => r.publicationId === id)!),
+      dispatchPublication,
+      prepareBroker: vi.fn().mockImplementation(async (input: { readonly publicationId: string }) => {
+        const record = currentRecords.find(r => r.publicationId === input.publicationId)!
+        const ctx: CloudProjectPublicationBrokerContext = {
+          record,
+          organizationName: 'Octopus Phase B NGO',
+          endpointUrl: 'https://127.0.0.1:8444',
+          caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+          serverCertSha256: 'a'.repeat(64),
+          actionProof: {
+            deviceId: '11111111-1111-4111-8111-111111111111',
+            challengeId: '66666666-6666-4666-8666-666666666666',
+            signatureBase64: 'c2lnbmF0dXJlLWRlbW8tMTIzNDU2Nzg5MA==',
+            expiresAt: '2099-01-01T00:00:00.000Z',
+          },
+        }
+        return ctx
+      }),
+    }
+
+    // 1. Mount in Chinese locale and approve the handoff via native broker confirmation.
+    const { rerender } = render(
+      <CloudProjectPublicationInboxSection
+        orgStatus={MEMBER_ORG_STATUS}
+        isolation={{ isolated: true, hasActiveSession: false, session: null, brokerAvailable: true, nativeConfirmationAvailable: true }}
+        broker={makeMockBroker({ confirmProjectPublication })}
+        actions={actions}
+        t={tZh}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-card-${handoffPending.publicationId}`).textContent).toContain(zh.cloudProjPubKindHandoff)
+      expect(screen.getByTestId(`cloud-project-pub-card-${disclosurePending.publicationId}`).textContent).toContain(zh.cloudProjPubKindDisclosure)
+    })
+    expect(screen.queryByTestId(`cloud-project-pub-approve-dispatch-${handoffPending.publicationId}`)).toBeNull()
+    expect(screen.getByTestId(`cloud-project-pub-approve-only-${handoffPending.publicationId}`).textContent).toBe(zh.cloudProjPubApproveHandoffBtn)
+
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-only-${handoffPending.publicationId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-notice').textContent).toBe(zh.cloudProjPubHandoffApprovedNotice)
+      expect(screen.getByTestId(`cloud-project-pub-approval-${handoffPending.publicationId}`).textContent).toContain('carol')
+      expect(screen.getByTestId(`cloud-project-pub-card-${handoffPending.publicationId}`).textContent).toContain(zh.cloudProjPubStateHandoffDelivered)
+    })
+    const handoffCall = confirmProjectPublication.mock.calls[0]?.[0] as {
+      readonly path?: string
+      readonly confirmation?: { readonly audienceScope?: string; readonly destinationChatId?: string }
+    } | undefined
+    expect(handoffCall?.path).toBe('/v1/org/project-publications/decide')
+    expect(handoffCall?.confirmation?.audienceScope).toBe('project_members')
+    expect(handoffCall?.confirmation?.destinationChatId).toBe('project:proj-beta')
+    expect(dispatchPublication).not.toHaveBeenCalled()
+
+    // 2. Rerender in English locale and approve the renewed disclosure review -> displays active approvalId!
+    rerender(
+      <CloudProjectPublicationInboxSection
+        orgStatus={MEMBER_ORG_STATUS}
+        isolation={{ isolated: true, hasActiveSession: false, session: null, brokerAvailable: true, nativeConfirmationAvailable: true }}
+        broker={makeMockBroker({ confirmProjectPublication })}
+        actions={actions}
+        t={tEn}
+      />,
+    )
+    await waitFor(() => {
+      const btn = screen.getByTestId<HTMLButtonElement>(`cloud-project-pub-approve-only-${disclosurePending.publicationId}`)
+      expect(btn.textContent).toBe(en.cloudProjPubApproveDisclosureBtn)
+      expect(btn.disabled).toBe(false)
+    })
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-only-${disclosurePending.publicationId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-notice').textContent).toBe(en.cloudProjPubDisclosureApprovedNotice)
+      expect(screen.getByTestId(`cloud-project-pub-disclosure-id-${disclosurePending.publicationId}`).textContent).toContain('rev-appr-ui01')
+      expect(screen.getByTestId(`cloud-project-pub-card-${disclosurePending.publicationId}`).textContent).toContain(en.cloudProjPubStateDisclosureApproved)
+    })
+    const disclosureCall = confirmProjectPublication.mock.calls[1]?.[0] as {
+      readonly path?: string
+      readonly confirmation?: { readonly audienceScope?: string; readonly destinationChatId?: string }
+    } | undefined
+    expect(disclosureCall?.path).toBe('/v1/org/project-publications/decide')
+    expect(disclosureCall?.confirmation?.audienceScope).toBe('organization_wide')
+    expect(disclosureCall?.confirmation?.destinationChatId).toBe('audience:organization_wide')
+    expect(dispatchPublication).not.toHaveBeenCalled()
+  })
 })

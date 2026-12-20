@@ -867,17 +867,71 @@ try {
 } catch (e) { renewBlocked = e.code; }
 if (renewBlocked !== 'RENEWED_PUBLICATION_REVIEW_REQUIRED') throw new Error('Expected RENEWED_PUBLICATION_REVIEW_REQUIRED, got ' + renewBlocked);
 
+async function confirmInboxApproval(manager, publicationId, decision = 'approve', reason = 'Qualified in container') {
+  const rec = await client.getProjectPublication(manager.deviceToken, publicationId, {
+    includeProjectDetails: true,
+  });
+  const challenge = await client.issueProjectPublicationChallenge(manager.deviceToken, {
+    publicationId: rec.publicationId,
+    action: decision,
+    expectedTaskId: rec.taskId,
+    expectedRevisionId: rec.revisionId,
+    expectedDestinationChatId: rec.destinationChatId,
+    expectedBindingDigest: rec.bindingDigest,
+    expectedSummarySha256: rec.summarySha256,
+  });
+  return client.decideProjectPublication(undefined, {
+    publicationId: rec.publicationId,
+    decision,
+    expectedTaskId: rec.taskId,
+    expectedRevisionId: rec.revisionId,
+    expectedDestinationChatId: rec.destinationChatId,
+    expectedBindingDigest: rec.bindingDigest,
+    expectedSummarySha256: rec.summarySha256,
+    reason,
+    actionProof: {
+      deviceId: challenge.deviceId,
+      challengeId: challenge.challengeId,
+      signatureBase64: signDeviceProof(manager.privateKeyPem, challenge.proofPayload),
+    },
+  });
+}
+
+const renewReq = await client.requestRenewedDisclosureReview(bob.deviceToken, {
+  projectCode: 'proj-alpha',
+  boundDigest: modSha,
+  destinationAudienceScope: 'project_members',
+  sourcePath: 'reports/cont.md',
+});
+if (!renewReq.publicationId) throw new Error('Expected renewed disclosure review linked in single inbox');
+
+let plainRenewDenied = '';
+try {
+  await client.approveRenewedDisclosureReview(carol.deviceToken, {
+    projectCode: 'proj-alpha',
+    boundDigest: modSha,
+    destinationAudienceScope: 'project_members',
+    approvalId: renewReq.approval.approvalId,
+  });
+} catch (e) { plainRenewDenied = e.code ?? ''; }
+if (plainRenewDenied !== 'PROOF_REQUIRED') throw new Error('Expected PROOF_REQUIRED on unchallenged disclosure approval, got ' + plainRenewDenied);
+
 let hostAdminDenied = '';
 try {
-  await client.approveRenewedDisclosureReview(aliceDeviceToken, {
-    projectCode: 'proj-alpha', boundDigest: modSha, destinationAudienceScope: 'project_members',
+  await client.issueProjectPublicationChallenge(aliceDeviceToken, {
+    publicationId: renewReq.publicationId,
+    action: 'approve',
+    expectedTaskId: 'disclosure:' + renewReq.approval.approvalId,
+    expectedRevisionId: 'disclosure-rev:' + renewReq.approval.approvalId,
+    expectedDestinationChatId: 'audience:project_members',
+    expectedBindingDigest: modSha,
+    expectedSummarySha256: modSha,
   });
-} catch (e) { hostAdminDenied = e.code; }
+} catch (e) { hostAdminDenied = e.code ?? ''; }
 if (hostAdminDenied !== 'HOST_ADMIN_NOT_MANAGER') throw new Error('Expected HOST_ADMIN_NOT_MANAGER, got ' + hostAdminDenied);
 
-const approvedRenew = await client.approveRenewedDisclosureReview(carol.deviceToken, {
-  projectCode: 'proj-alpha', boundDigest: modSha, destinationAudienceScope: 'project_members',
-});
+await confirmInboxApproval(carol, renewReq.publicationId, 'approve', 'Approved continuation edit');
+const approvedRenew = renewReq.approval;
 const upMod = await client.beginProjectAssetUpload(bob.deviceToken, {
   projectCode: 'proj-alpha',
   relativePath: 'reports/cont.md',
@@ -961,35 +1015,48 @@ const hoffSub = await client.submitProjectHandoff(bob.deviceToken, {
 if (!hoffSub.linkedPublicationId) {
   throw new Error('Expected handoff submission to register inside existing CloudProjectPublicationService inbox');
 }
-const singleInbox = await client.listProjectPublications(carol.deviceToken, { projectCode: 'proj-alpha' });
+const legacyV5Inbox = await client.listProjectPublications(carol.deviceToken, { projectCode: 'proj-alpha' });
+if (legacyV5Inbox.requests.some(r => r.publicationId === hoffSub.linkedPublicationId)) {
+  throw new Error('Legacy v5 inbox list must not leak v6 handoff records: ' + JSON.stringify(legacyV5Inbox));
+}
+const singleInbox = await client.listProjectPublications(carol.deviceToken, {
+  projectCode: 'proj-alpha',
+  includeProjectDetails: true,
+});
 if (!singleInbox.requests.some(r => r.publicationId === hoffSub.linkedPublicationId)) {
   throw new Error('Expected linked handoff publication inside single project review inbox: ' + JSON.stringify(singleInbox));
 }
-let hostAdminHandoffDenied = '';
+let plainHandoffDenied = '';
 try {
-  await client.decideProjectHandoff(aliceDeviceToken, {
+  await client.decideProjectHandoff(carol.deviceToken, {
     handoffId: hoffSub.handoffId,
     decision: 'approve',
     expectedExportDigest: hoffSub.exportDigest,
     expectedDestinationProjectCode: 'proj-beta',
     expectedDestinationAudienceScope: 'project_members',
   });
+} catch (e) { plainHandoffDenied = e.code ?? ''; }
+if (plainHandoffDenied !== 'PROOF_REQUIRED') {
+  throw new Error('Expected PROOF_REQUIRED on plain-Bearer handoff decide, got ' + plainHandoffDenied);
+}
+let hostAdminHandoffDenied = '';
+try {
+  await client.issueProjectPublicationChallenge(aliceDeviceToken, {
+    publicationId: hoffSub.linkedPublicationId,
+    action: 'approve',
+    expectedTaskId: 'handoff:' + hoffSub.handoffId,
+    expectedRevisionId: 'handoff-rev:' + hoffSub.handoffId,
+    expectedDestinationChatId: 'project:proj-beta',
+    expectedBindingDigest: hoffSub.exportDigest,
+    expectedSummarySha256: hoffSub.exportDigest,
+  });
 } catch (e) { hostAdminHandoffDenied = e.code ?? ''; }
 if (hostAdminHandoffDenied !== 'HOST_ADMIN_NOT_MANAGER') {
-  throw new Error('Expected undesignated host admin Alice blocked on handoff approval, got ' + hostAdminHandoffDenied);
+  throw new Error('Expected undesignated host admin Alice blocked on handoff challenge, got ' + hostAdminHandoffDenied);
 }
-const hoffApp = await client.decideProjectHandoff(carol.deviceToken, {
-  handoffId: hoffSub.handoffId,
-  decision: 'approve',
-  expectedExportDigest: hoffSub.exportDigest,
-  expectedDestinationProjectCode: 'proj-beta',
-  expectedDestinationAudienceScope: 'project_members',
-});
-if (hoffApp.handoff.status !== 'delivered') {
-  throw new Error('Expected handoff delivered cleanly by designated manager Carol: ' + JSON.stringify(hoffApp));
-}
-const daveReadHandoff = await client.readProjectHandoff(dave.deviceToken, hoffApp.handoff.handoffId);
-if (daveReadHandoff.handoffId !== hoffApp.handoff.handoffId || daveReadHandoff.selectedDeliverables.length !== 1) {
+await confirmInboxApproval(carol, hoffSub.linkedPublicationId, 'approve', 'Approved handoff in single inbox');
+const daveReadHandoff = await client.readProjectHandoff(dave.deviceToken, hoffSub.handoffId);
+if (daveReadHandoff.handoffId !== hoffSub.handoffId || daveReadHandoff.selectedDeliverables.length !== 1) {
   throw new Error('Expected destination member Dave to read verified handoff: ' + JSON.stringify(daveReadHandoff));
 }
 
@@ -1030,13 +1097,7 @@ const citeSub = await client.submitProjectHandoff(bob.deviceToken, {
   expectedDestinationProjectCode: 'proj-beta',
   expectedDestinationAudienceScope: 'project_members',
 });
-await client.decideProjectHandoff(carol.deviceToken, {
-  handoffId: citeSub.handoffId,
-  decision: 'approve',
-  expectedExportDigest: citeSub.exportDigest,
-  expectedDestinationProjectCode: 'proj-beta',
-  expectedDestinationAudienceScope: 'project_members',
-});
+await confirmInboxApproval(carol, citeSub.linkedPublicationId, 'approve', 'Approved disposable cited handoff');
 await client.removeProjectAsset(carol.deviceToken, {
   projectCode: 'proj-alpha', relativePath: 'materials/handoff-cite.md', reason: 'Removed cited source',
 });

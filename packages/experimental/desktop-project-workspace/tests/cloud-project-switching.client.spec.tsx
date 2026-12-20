@@ -483,9 +483,6 @@ function createBaseCloudOps(
       handoffDigest: 'c'.repeat(64),
     })),
     submitHandoff: vi.fn<CloudProjectWorkbenchOps['submitHandoff']>(async () => alpha.handoffs[0]!),
-    decideHandoff: vi.fn<CloudProjectWorkbenchOps['decideHandoff']>(
-      async () => ({ ...alpha.handoffs[0]!, status: 'approved' as const }),
-    ),
     cancelHandoff: vi.fn<CloudProjectWorkbenchOps['cancelHandoff']>(
       async () => ({ ...alpha.handoffs[0]!, status: 'cancelled' as const }),
     ),
@@ -494,6 +491,37 @@ function createBaseCloudOps(
       handoffId,
       summary: `Live-verified handoff ${handoffId}`,
       status: 'delivered' as const,
+    })),
+    requestDisclosureReview: vi.fn<NonNullable<CloudProjectWorkbenchOps['requestDisclosureReview']>>(async req => ({
+      approval: {
+        approvalId: `appr-${req.projectCode}`,
+        projectCode: req.projectCode,
+        boundDigest: req.boundDigest,
+        destinationAudienceScope: req.destinationAudienceScope,
+        requestedByMemberId: 'carol',
+        requestedAt: '2026-12-20T00:00:00.000Z',
+        sourcePath: req.sourcePath ?? null,
+        reason: req.reason ?? null,
+        linkedPublicationId: `pub-disc-${req.projectCode}`,
+        approvedByMemberId: null,
+        approvedAt: null,
+        status: 'pending_review' as const,
+      },
+      publicationId: `pub-disc-${req.projectCode}`,
+    })),
+    cancelDisclosureReview: vi.fn<NonNullable<CloudProjectWorkbenchOps['cancelDisclosureReview']>>(async req => ({
+      approvalId: req.approvalId,
+      projectCode: 'proj-alpha',
+      boundDigest: 'a'.repeat(64),
+      destinationAudienceScope: 'project_members' as const,
+      requestedByMemberId: 'carol',
+      requestedAt: '2026-12-20T00:00:00.000Z',
+      sourcePath: null,
+      reason: null,
+      linkedPublicationId: 'pub-disc-proj-alpha',
+      approvedByMemberId: null,
+      approvedAt: null,
+      status: 'cancelled' as const,
     })),
     ...overrides,
   }
@@ -730,7 +758,7 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
     const pendingKbRead = Promise.withResolvers<undefined>()
     const pendingPreview = Promise.withResolvers<undefined>()
     const pendingReadHandoff = Promise.withResolvers<undefined>()
-    const pendingDecide = Promise.withResolvers<undefined>()
+    const pendingDisclosureReview = Promise.withResolvers<undefined>()
     const pendingPickDir = Promise.withResolvers<string | null>()
     let kbSearchSlow = true
 
@@ -788,9 +816,25 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
           summary: 'SECRET_HANDOFF_READ_ALPHA',
         }
       }),
-      decideHandoff: vi.fn<CloudProjectWorkbenchOps['decideHandoff']>(async () => {
-        await pendingDecide.promise
-        return { ...alphaWithDelivered.handoffs[0]!, status: 'approved' as const }
+      requestDisclosureReview: vi.fn<NonNullable<CloudProjectWorkbenchOps['requestDisclosureReview']>>(async (req) => {
+        await pendingDisclosureReview.promise
+        return {
+          approval: {
+            approvalId: 'appr-late-alpha',
+            projectCode: req.projectCode,
+            boundDigest: req.boundDigest,
+            destinationAudienceScope: req.destinationAudienceScope,
+            requestedByMemberId: 'carol',
+            requestedAt: '2026-12-20T00:00:00.000Z',
+            sourcePath: req.sourcePath ?? null,
+            reason: req.reason ?? null,
+            linkedPublicationId: 'pub-disc-late-alpha',
+            approvedByMemberId: null,
+            approvedAt: null,
+            status: 'pending_review' as const,
+          },
+          publicationId: 'pub-disc-late-alpha',
+        }
       }),
       downloadAssetToLocal: downloadAssetSpy,
     })
@@ -911,28 +955,33 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
     expect(screen.queryByTestId('cloud-handoff-read-view')).toBeNull()
     expect(document.body.textContent ?? '').not.toContain('SECRET_HANDOFF_READ_ALPHA')
 
-    // 6. Late manager review decision from A (manager) resolving while on B (ordinary member) must NOT overwrite B.
+    // 6. Late renewed disclosure review request from A resolving while on B must NOT overwrite B,
+    // and neither project renders a duplicate unconfirmed `cloud-manager-review` queue in Tasks.
     switchTo('cloud:proj-alpha')
     await waitFor(() => {
       expect(screen.getAllByText('docs/alpha.md').length).toBeGreaterThan(0)
     })
-    fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
-    await waitFor(() => {
-      expect(screen.getByTestId('cloud-manager-review')).toBeTruthy()
-    })
-    fireEvent.change(screen.getByPlaceholderText('Optional review note...'), { target: { value: 'LGTM Alpha' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    fireEvent.change(screen.getByTestId('cloud-disclosure-digest-input'), { target: { value: 'a'.repeat(64) } })
+    fireEvent.change(screen.getByTestId('cloud-disclosure-reason-input'), { target: { value: 'Alpha renewed review' } })
+    fireEvent.click(screen.getByTestId('cloud-disclosure-request-btn'))
     switchTo('cloud:proj-beta')
+    await waitFor(() => {
+      expect(screen.getAllByText('materials/beta.md').length).toBeGreaterThan(0)
+    })
+    // B keeps its own empty disclosure inputs while A's request is still in flight.
+    expect(screen.getByTestId<HTMLInputElement>('cloud-disclosure-digest-input').value).toBe('')
+    expect(screen.getByTestId<HTMLInputElement>('cloud-disclosure-reason-input').value).toBe('')
+    fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
     await waitFor(() => {
       expect(screen.getByTestId('cloud-view-tasks').textContent).toContain('Verified proj-beta stations.')
     })
     expect(screen.queryByTestId('cloud-manager-review')).toBeNull()
-    const callsBeforeDecide = getOverviewSpy.mock.calls.length
+    const callsBeforeDisclosureResolve = getOverviewSpy.mock.calls.length
     await act(async () => {
-      pendingDecide.resolve(undefined)
-      await pendingDecide.promise
+      pendingDisclosureReview.resolve(undefined)
+      await pendingDisclosureReview.promise
     })
-    expect(getOverviewSpy.mock.calls.length).toBe(callsBeforeDecide)
+    expect(getOverviewSpy.mock.calls.length).toBe(callsBeforeDisclosureResolve)
     expect(screen.queryByTestId('cloud-manager-review')).toBeNull()
     expect(screen.getByTestId('cloud-view-tasks').textContent).toContain('Verified proj-beta stations.')
 
@@ -1114,7 +1163,8 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
     expect(document.body.textContent ?? '').not.toContain('BOB_PRIVATE_ACTIVITY_SECRET')
 
     fireEvent.click(screen.getByRole('tab', { name: '任务' }))
-    expect(screen.getByTestId('cloud-manager-review')).toBeTruthy()
+    expect(screen.queryByTestId('cloud-manager-review')).toBeNull()
+    expect(screen.getByTestId('cloud-config-rail').textContent).toContain('项目负责人')
     expect(document.body.textContent ?? '').not.toContain('BOB_PRIVATE_PROMPT_SECRET')
 
     fireEvent.click(screen.getByRole('tab', { name: '资产' }))
@@ -1129,7 +1179,7 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
       expect(document.body.textContent ?? '').toContain('Verified passage for proj-alpha')
     })
 
-    // 2. Role downgrade on same project: manager review and manager cancel on Bob's handoff disappear; Carol's own stays.
+    // 2. Role downgrade on same project: manager role badge and manager cancel on Bob's handoff disappear; Carol's own stays.
     mode = 'demoted'
     fireEvent.click(screen.getByTestId('cloud-project-reload'))
     await waitFor(() => {
@@ -1137,6 +1187,7 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
     })
     expect(screen.queryByTestId('handoff-cancel-hoff-bob-pending')).toBeNull()
     expect(screen.getByTestId('handoff-cancel-hoff-carol-pending')).toBeTruthy()
+    expect(screen.getByTestId('cloud-config-rail').textContent).toContain('项目成员')
     fireEvent.click(screen.getByRole('tab', { name: '任务' }))
     expect(screen.queryByTestId('cloud-manager-review')).toBeNull()
 
@@ -1299,7 +1350,8 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
     fireEvent.click(screen.getByTestId('exec-mode-local'))
     expect(screen.getByTestId<HTMLSelectElement>('cloud-local-ws-select').value).toBe('')
     fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
-    expect(screen.getByTestId('cloud-manager-review')).toBeTruthy()
+    expect(screen.queryByTestId('cloud-manager-review')).toBeNull()
+    expect(screen.getByTestId('cloud-config-rail').textContent).toContain('Project Manager')
   })
 
   it('rejects a tenant-mismatched overview response and triggers discovery refresh rather than binding it under the old tenant scope', async () => {

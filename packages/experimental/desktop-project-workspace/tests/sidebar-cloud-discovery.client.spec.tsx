@@ -383,7 +383,6 @@ function makeMockCloudOps(overrides: Partial<CloudProjectWorkbenchOps> = {}): Cl
       handoffDigest: 'd'.repeat(64),
     })),
     submitHandoff: vi.fn(async () => { throw new Error('unused') }),
-    decideHandoff: vi.fn(async () => { throw new Error('unused') }),
     cancelHandoff: vi.fn(async () => { throw new Error('unused') }),
     ...overrides,
   }

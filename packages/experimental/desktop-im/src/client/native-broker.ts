@@ -153,6 +153,7 @@ export interface ProjectPublicationConfirmationSpecClient {
   readonly artifactVersion?: number | undefined
   readonly artifactSha256?: string | undefined
   readonly audienceSummary: string
+  readonly audienceScope?: 'narrow' | 'project_members' | 'organization_wide' | undefined
 }
 
 /** Structured response from a broker-executed HTTPS admin API request. */

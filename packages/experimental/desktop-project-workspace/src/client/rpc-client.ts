@@ -17,8 +17,11 @@ import type {
   CloudProjectAssignmentSubmitInput,
   CloudProjectAssignmentSubmitResult,
   CloudProjectAssignmentView,
+  CloudProjectDisclosureApprovalView,
+  CloudProjectDisclosureCancelInput,
+  CloudProjectDisclosureReviewRequestInput,
+  CloudProjectDisclosureReviewRequestResult,
   CloudProjectHandoffCancelInput,
-  CloudProjectHandoffDecideInput,
   CloudProjectHandoffInput,
   CloudProjectHandoffPackageView,
   CloudProjectHandoffPreviewView,
@@ -78,9 +81,11 @@ export interface CloudProjectWorkbenchOps {
   cancelAssignment(input: CloudProjectAssignmentCancelInput): Promise<CloudProjectAssignmentView>
   previewHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView>
   submitHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView>
-  decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView>
   cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView>
   readHandoff?(handoffId: string): Promise<CloudProjectHandoffPackageView>
+  requestDisclosureReview?(input: CloudProjectDisclosureReviewRequestInput): Promise<CloudProjectDisclosureReviewRequestResult>
+  cancelDisclosureReview?(input: CloudProjectDisclosureCancelInput): Promise<CloudProjectDisclosureApprovalView>
+  listDisclosureApprovals?(projectCode: string): Promise<readonly CloudProjectDisclosureApprovalView[]>
 }
 
 /** Browser operations consumed by the four-view Project Space workbench. */
@@ -240,9 +245,11 @@ export function createProjectWorkbenchOps(connection: ConnectionHandle): Project
       cancelAssignment: input => invoke<CloudProjectAssignmentView>('cancelCloudAssignment', input),
       previewHandoff: input => invoke<CloudProjectHandoffPreviewView>('previewCloudHandoff', input),
       submitHandoff: input => invoke<CloudProjectHandoffPackageView>('submitCloudHandoff', input),
-      decideHandoff: input => invoke<CloudProjectHandoffPackageView>('decideCloudHandoff', input),
       cancelHandoff: input => invoke<CloudProjectHandoffPackageView>('cancelCloudHandoff', input),
       readHandoff: handoffId => invoke<CloudProjectHandoffPackageView>('readCloudHandoff', { handoffId }),
+      requestDisclosureReview: input => invoke<CloudProjectDisclosureReviewRequestResult>('requestCloudDisclosureReview', input),
+      cancelDisclosureReview: input => invoke<CloudProjectDisclosureApprovalView>('cancelCloudDisclosureReview', input),
+      listDisclosureApprovals: projectCode => invoke<readonly CloudProjectDisclosureApprovalView[]>('listCloudDisclosureApprovals', { projectCode }),
     },
   }
 }

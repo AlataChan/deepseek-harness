@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`@deepseek-ai/dsh-experimental-desktop-project-workspace` implements `ctx.projectWorkspaces` for the Desktop profile. It stores offline local project bundles, transactional Plan cards, Activity entries, and project Session metadata in per-`WorkspaceId` SQLite databases under `$DSH_HOME/project-workspaces/`, registers `project_plan_query` and `project_plan_mutate` on `ctx.tools`, attaches ordered Ask Knowledge libraries through `ctx.askKnowledge`, and mounts the zero-modal four-view Project Space (`sidebar.panellist` + lazy `main` slot) with right-rail Project Configuration, joined cloud project discovery, persistent local/cloud `@` composer, on-demand cloud assets, private assignments, digest-bound handoff confirmation, and designated-manager review without exposing SSH controls to ordinary members.
+`@deepseek-ai/dsh-experimental-desktop-project-workspace` implements `ctx.projectWorkspaces` for Desktop. It persists offline project bundles, transactional Plan cards, Activity entries, and Session metadata in per-`WorkspaceId` SQLite stores under `$DSH_HOME/project-workspaces/`, registers `project_plan_query` and `project_plan_mutate`, attaches ordered Ask Knowledge libraries via `ctx.askKnowledge`, and mounts the zero-modal four-view Project Space with joined cloud project discovery, persistent local/cloud `@` composer, on-demand cloud assets recording vault `sourceAudienceScope`, private assignments, digest-bound handoffs, and renewed disclosure requests routed to the single Project Review Inbox without exposing duplicate manager queues or SSH controls.
 
 ## Table of Contents
 

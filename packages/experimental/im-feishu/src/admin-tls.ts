@@ -181,10 +181,12 @@ const orgProjectPubRequestBodySchema = z.object({
 const orgProjectPubListBodySchema = z.object({
   status: projectPublicationStateSchema.optional(),
   projectCode: z.string().trim().min(1).max(128).optional(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const orgProjectPubGetBodySchema = z.object({
   publicationId: z.uuid(),
+  includeProjectDetails: z.boolean().optional(),
 }).strict()
 
 const orgProjectPubChallengeBodySchema = z.object({
@@ -938,6 +940,7 @@ const projectHandoffDecideBodySchema = z.object({
   expectedDestinationProjectCode: z.string().trim().min(1).max(64),
   expectedDestinationAudienceScope: publicationAudienceScopeSchema,
   reason: z.string().trim().max(256).optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
 }).strict()
 
 const projectHandoffCancelBodySchema = z.object({
@@ -953,10 +956,26 @@ const projectCodeOnlyBodySchema = z.object({
   projectCode: z.string().trim().min(1).max(64),
 }).strict()
 
+const projectDisclosureRequestBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  boundDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  destinationAudienceScope: publicationAudienceScopeSchema,
+  sourcePath: z.string().trim().min(1).max(512).optional(),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+const projectDisclosureCancelBodySchema = z.object({
+  approvalId: z.string().trim().min(1).max(128),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
 const projectDisclosureApproveBodySchema = z.object({
   projectCode: z.string().trim().min(1).max(64),
   boundDigest: z.string().regex(/^[0-9a-f]{64}$/),
   destinationAudienceScope: publicationAudienceScopeSchema,
+  approvalId: z.string().trim().min(1).max(128).optional(),
+  reason: z.string().trim().max(512).optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
 }).strict()
 
 /** Optional Phase D handlers mounted on {@link ResidentAdminTlsServer}. */
@@ -1130,6 +1149,7 @@ const ORG_READ_ONLY_PATHS = new Set<string>([
   '/v1/org/projects/handoff/list',
   '/v1/org/projects/handoff/read',
   '/v1/org/projects/handoff/audit',
+  '/v1/org/projects/disclosure/list',
   '/v1/org/projects/joined/list',
   '/v1/org/projects/targets/list',
   '/v1/org/projects/assignments/list',
@@ -1453,12 +1473,15 @@ export class ResidentAdminTlsServer {
         return
       }
 
-      // Action-proof-authenticated project publication decide & reconcile endpoints:
+      // Action-proof-authenticated project publication decide, reconcile, handoff decide, and
+      // renewed disclosure approval endpoints:
       // NEVER accept host-admin `dsh-admsess.*` sessions and NEVER accept plain `Bearer dsh-dev.*`
       // without a server-verifiable single-use Ed25519/P-256 `actionProof` bound to actor & exact action.
       if (
         pathname === '/v1/org/project-publications/decide'
         || pathname === '/v1/org/project-publications/reconcile'
+        || pathname === '/v1/org/projects/handoff/decide'
+        || pathname === '/v1/org/projects/disclosure/approve-review'
       ) {
         if (!this.projectPublication) {
           sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
@@ -1503,6 +1526,128 @@ export class ResidentAdminTlsServer {
           const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
           const result = await this.projectPublication.decideByEnrolledManager(device, parsed.data)
           sendJson(res, 200, result)
+          return
+        }
+        if (pathname === '/v1/org/projects/handoff/decide') {
+          if (!this.projectWorkspace) {
+            sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+            return
+          }
+          const parsed = projectHandoffDecideBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project handoff decision payload' })
+            return
+          }
+          if (!parsed.data.actionProof) {
+            sendJson(res, 403, {
+              code: 'PROOF_REQUIRED',
+              message: 'Server-verifiable action-bound device proof is required to decide a project handoff',
+            })
+            return
+          }
+          if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+            sendJson(res, 403, {
+              code: 'PROOF_INVALID',
+              message: 'Authenticated device credential does not match actionProof.deviceId',
+            })
+            return
+          }
+          const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+          const existing = this.projectWorkspace.getHandoffById(parsed.data.handoffId)
+          if (!existing) {
+            sendJson(res, 404, { code: 'HANDOFF_NOT_FOUND', message: `Handoff '${parsed.data.handoffId}' was not found` })
+            return
+          }
+          if (existing.linkedPublicationId === null) {
+            sendJson(res, 403, {
+              code: 'DESTINATION_NOT_BOUND',
+              message: 'Handoff must be linked into the single manager review inbox before decision',
+            })
+            return
+          }
+          await this.projectPublication.decideByEnrolledManager(device, {
+            publicationId: existing.linkedPublicationId,
+            decision: parsed.data.decision,
+            expectedTaskId: `handoff:${existing.handoffId}`,
+            expectedRevisionId: `handoff-rev:${existing.handoffId}`,
+            expectedDestinationChatId: `project:${parsed.data.expectedDestinationProjectCode}`,
+            expectedBindingDigest: parsed.data.expectedExportDigest,
+            expectedSummarySha256: parsed.data.expectedExportDigest,
+            reason: parsed.data.reason,
+            actionProof: parsed.data.actionProof,
+          })
+          const updated = this.projectWorkspace.getHandoffById(existing.handoffId)
+          if (!updated) {
+            sendJson(res, 404, { code: 'HANDOFF_NOT_FOUND', message: `Handoff '${parsed.data.handoffId}' was not found` })
+            return
+          }
+          sendJson(res, 200, {
+            handoff: updated,
+            renewedApprovalId: updated.status === 'delivered' ? `hnd-appr-${updated.handoffId}` : null,
+          })
+          return
+        }
+        if (pathname === '/v1/org/projects/disclosure/approve-review') {
+          if (!this.projectWorkspace) {
+            sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+            return
+          }
+          const parsed = projectDisclosureApproveBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid disclosure review approval payload' })
+            return
+          }
+          if (!parsed.data.actionProof) {
+            sendJson(res, 403, {
+              code: 'PROOF_REQUIRED',
+              message: 'Server-verifiable action-bound device proof is required to approve a renewed disclosure review',
+            })
+            return
+          }
+          if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+            sendJson(res, 403, {
+              code: 'PROOF_INVALID',
+              message: 'Authenticated device credential does not match actionProof.deviceId',
+            })
+            return
+          }
+          const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+          if (!parsed.data.approvalId) {
+            sendJson(res, 400, {
+              code: 'INVALID_REQUEST',
+              message: 'approvalId from /v1/org/projects/disclosure/request-review is required for inbox-confirmed approval',
+            })
+            return
+          }
+          const existing = this.projectWorkspace.getRenewedDisclosureApprovalById(parsed.data.approvalId)
+          if (!existing) {
+            sendJson(res, 404, { code: 'DISCLOSURE_REVIEW_NOT_FOUND', message: `Disclosure review '${parsed.data.approvalId}' was not found` })
+            return
+          }
+          if (!existing.linkedPublicationId) {
+            sendJson(res, 403, {
+              code: 'DESTINATION_NOT_BOUND',
+              message: 'Disclosure review must be registered in the single manager review inbox before confirmation',
+            })
+            return
+          }
+          await this.projectPublication.decideByEnrolledManager(device, {
+            publicationId: existing.linkedPublicationId,
+            decision: 'approve',
+            expectedTaskId: `disclosure:${existing.approvalId}`,
+            expectedRevisionId: `disclosure-rev:${existing.approvalId}`,
+            expectedDestinationChatId: `audience:${parsed.data.destinationAudienceScope}`,
+            expectedBindingDigest: parsed.data.boundDigest,
+            expectedSummarySha256: parsed.data.boundDigest,
+            reason: parsed.data.reason,
+            actionProof: parsed.data.actionProof,
+          })
+          const updated = this.projectWorkspace.getRenewedDisclosureApprovalById(existing.approvalId)
+          if (!updated) {
+            sendJson(res, 404, { code: 'DISCLOSURE_REVIEW_NOT_FOUND', message: `Disclosure review '${parsed.data.approvalId}' was not found` })
+            return
+          }
+          sendJson(res, 200, { approval: updated })
           return
         }
         const parsed = orgProjectPubReconcileBodySchema.safeParse(parsedJson)
@@ -1670,12 +1815,13 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/projects/kb/read'
         || pathname === '/v1/org/projects/handoff/preview'
         || pathname === '/v1/org/projects/handoff/submit'
-        || pathname === '/v1/org/projects/handoff/decide'
         || pathname === '/v1/org/projects/handoff/cancel'
         || pathname === '/v1/org/projects/handoff/read'
         || pathname === '/v1/org/projects/handoff/list'
         || pathname === '/v1/org/projects/handoff/audit'
-        || pathname === '/v1/org/projects/disclosure/approve-review'
+        || pathname === '/v1/org/projects/disclosure/request-review'
+        || pathname === '/v1/org/projects/disclosure/cancel-review'
+        || pathname === '/v1/org/projects/disclosure/list'
         || pathname === '/v1/org/projects/joined/list'
         || pathname === '/v1/org/projects/targets/list'
         || pathname === '/v1/org/projects/targets/withdraw'
@@ -1838,6 +1984,7 @@ export class ResidentAdminTlsServer {
             const decodedFiles = parsed.data.files.map(file => ({
               relativePath: file.relativePath,
               content: Buffer.from(file.contentBase64, 'base64'),
+              ...(file.disclosure !== undefined ? { disclosure: file.disclosure } : {}),
             }))
             const includeDetails = parsed.data.includeCapabilityDetails === true
             const includeConnectorDetails = parsed.data.includeConnectorDetails === true
@@ -2106,7 +2253,9 @@ export class ResidentAdminTlsServer {
               sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'publicationId is required' })
               return
             }
-            const record = this.projectPublication.getPublicationForDevice(device, parsed.data.publicationId)
+            const record = this.projectPublication.getPublicationForDevice(device, parsed.data.publicationId, {
+              includeProjectDetails: parsed.data.includeProjectDetails,
+            })
             sendJson(res, 200, { record })
             return
           }
@@ -2515,19 +2664,6 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, { handoff: await this.projectWorkspace.submitHandoffExport(device, parsed.data) })
             return
           }
-          case '/v1/org/projects/handoff/decide': {
-            if (!this.projectWorkspace) {
-              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
-              return
-            }
-            const parsed = projectHandoffDecideBodySchema.safeParse(parsedJson)
-            if (!parsed.success) {
-              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project handoff decision payload' })
-              return
-            }
-            sendJson(res, 200, await this.projectWorkspace.decideHandoffExport(device, parsed.data))
-            return
-          }
           case '/v1/org/projects/handoff/cancel': {
             if (!this.projectWorkspace) {
               sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
@@ -2580,18 +2716,44 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, { audit: this.projectWorkspace.listHandoffAudit(device, parsed.data.projectCode) })
             return
           }
-          case '/v1/org/projects/disclosure/approve-review': {
+          case '/v1/org/projects/disclosure/request-review': {
             if (!this.projectWorkspace) {
               sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
               return
             }
-            const parsed = projectDisclosureApproveBodySchema.safeParse(parsedJson)
+            const parsed = projectDisclosureRequestBodySchema.safeParse(parsedJson)
             if (!parsed.success) {
-              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid disclosure review approval payload' })
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid disclosure review request payload' })
               return
             }
-            const approval = await this.projectWorkspace.recordRenewedPublicationReviewApproval(device, parsed.data)
+            sendJson(res, 200, await this.projectWorkspace.requestRenewedDisclosureReview(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/disclosure/cancel-review': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectDisclosureCancelBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid disclosure review cancel payload' })
+              return
+            }
+            const approval = await this.projectWorkspace.cancelRenewedDisclosureReview(device, parsed.data)
             sendJson(res, 200, { approval })
+            return
+          }
+          case '/v1/org/projects/disclosure/list': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectCodeOnlyBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, { approvals: this.projectWorkspace.listRenewedDisclosureApprovals(device, parsed.data.projectCode) })
             return
           }
           case '/v1/org/projects/joined/list': {

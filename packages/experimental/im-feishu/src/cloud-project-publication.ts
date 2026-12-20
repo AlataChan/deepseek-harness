@@ -86,6 +86,7 @@ export const projectPublicationDenialCodeSchema = z.enum([
   'MISSING_VERIFIED_FEISHU_BINDING',
   'NOT_TASK_OWNER',
   'NOT_DESIGNATED_MANAGER',
+  'HOST_ADMIN_NOT_MANAGER',
   'TASK_NOT_FOUND',
   'TASK_NOT_COMPLETED',
   'ARTIFACT_NOT_FOUND',
@@ -114,6 +115,7 @@ export const projectPublicationDenialCodeSchema = z.enum([
   'PROOF_INVALID',
   'PROOF_EXPIRED',
   'PROOF_REPLAYED',
+  'UNSUPPORTED_MANIFEST_VERSION',
 ])
 
 /** Closed denial code returned by {@link CloudProjectPublicationService}. */
@@ -315,6 +317,53 @@ export interface ManagerPrivateDmVerifier {
     readonly person: VerifiedPerson
     readonly chatId: string
   }): boolean
+}
+
+/** Input for registering a renewed disclosure or explicit audience release review in the single inbox. */
+export interface CloudProjectDisclosureReviewInput {
+  readonly approvalId: string
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly boundDigest: string
+  readonly destinationAudienceScope: PublicationAudienceScope
+  readonly sourcePath?: string | null | undefined
+  readonly reason?: string | null | undefined
+}
+
+/**
+ * Delegate attached by `CloudProjectWorkspaceService` so the single manager review inbox
+ * validates live handoff/disclosure eligibility at challenge time and commits the durable
+ * workspace review state inside `decideByEnrolledManager`.
+ */
+export interface CloudProjectWorkspaceReviewDelegate {
+  verifyInboxReviewEligible(
+    managerDevice: AuthenticatedOrgDevice,
+    input: {
+      readonly record: CloudProjectPublicationRecord
+      readonly action: 'approve' | 'reject'
+    },
+  ): Promise<void>
+  commitInboxReviewDecision(
+    managerDevice: AuthenticatedOrgDevice,
+    input: {
+      readonly record: CloudProjectPublicationRecord
+      readonly decision: 'approve' | 'reject'
+      readonly reason?: string | undefined
+    },
+  ): Promise<{
+    readonly approvedAudienceMemberKeys: readonly string[]
+  }>
+}
+
+/**
+ * Determine whether a durable publication record is a manifest `v6` project-workspace review item
+ * (`handoff:<handoffId>` or `disclosure:<approvalId>`) routed through the single manager inbox.
+ *
+ * @param record - Durable publication record or minimal object carrying `deliveryKey`.
+ * @returns True when `deliveryKey` starts with `handoff:` or `disclosure:`.
+ */
+export function isProjectWorkspaceReviewRecord(record: Pick<CloudProjectPublicationRecord, 'deliveryKey'>): boolean {
+  return record.deliveryKey.startsWith('handoff:') || record.deliveryKey.startsWith('disclosure:')
 }
 
 /** Default TTL for single-use action-bound project publication confirmation challenges (2 minutes). */
@@ -795,6 +844,7 @@ export class CloudProjectPublicationService {
   private approvalCardSender: ProjectPublicationApprovalCardSender | undefined
   private dingTalkOwnerResolver: ((memberId: string, projectCode: string) => readonly string[]) | undefined
   private cloudConnectorService: CloudConnectorService | undefined
+  private projectWorkspaceDelegate: CloudProjectWorkspaceReviewDelegate | undefined
   private serialTail: Promise<unknown> = Promise.resolve()
 
   /**
@@ -880,6 +930,16 @@ export class CloudProjectPublicationService {
    */
   attachApprovalCardSender(sender: ProjectPublicationApprovalCardSender | undefined): void {
     this.approvalCardSender = sender
+  }
+
+  /**
+   * Attach or replace the `CloudProjectWorkspaceService` delegate responsible for live validation
+   * and durable commit of `handoff:*` and `disclosure:*` items in this single manager inbox.
+   *
+   * @param delegate - Project workspace review delegate, or undefined to clear.
+   */
+  attachProjectWorkspaceReviewDelegate(delegate: CloudProjectWorkspaceReviewDelegate | undefined): void {
+    this.projectWorkspaceDelegate = delegate
   }
 
   /**
@@ -1230,6 +1290,15 @@ export class CloudProjectPublicationService {
       }
     }
 
+    // Readable-source evidence check: fail closed when missing, private-attachment-tainted, or outside groupReadableFiles.
+    if (input.hasPrivateAttachments || input.sourceRefs.some(ref => ref.startsWith('attachment:'))) {
+      return {
+        ok: false,
+        code: 'SOURCE_UNREADABLE',
+        reason: 'Output cites private inbound attachments that cannot be exposed to the destination group',
+      }
+    }
+
     // Unified disclosure policy check for `direct_publication` route before group exposure.
     const hasPersonalConnectorRef = input.sourceRefs.some(ref => ref.startsWith('personal_connector:'))
     const exposureDigest = createHash('sha256')
@@ -1243,7 +1312,7 @@ export class CloudProjectPublicationService {
         origin: hasPersonalConnectorRef ? 'personal_connector' : 'published_employee_output',
         containsPersonalConnectorOutput: hasPersonalConnectorRef,
         locallyModifiedContinuation: false,
-        sourceAudienceScope: input.hasPrivateAttachments ? 'narrow' : 'project_members',
+        sourceAudienceScope: 'project_members',
         sourceDigests: [],
       },
     })
@@ -1252,15 +1321,6 @@ export class CloudProjectPublicationService {
         ok: false,
         code: 'SOURCE_UNREADABLE',
         reason: disclosureCheck.reason,
-      }
-    }
-
-    // Readable-source evidence check: fail closed when missing, private-attachment-tainted, or outside groupReadableFiles.
-    if (input.hasPrivateAttachments || input.sourceRefs.some(ref => ref.startsWith('attachment:'))) {
-      return {
-        ok: false,
-        code: 'SOURCE_UNREADABLE',
-        reason: 'Output cites private inbound attachments that cannot be exposed to the destination group',
       }
     }
     if (input.sourceRefs.length === 0) {
@@ -1480,6 +1540,9 @@ export class CloudProjectPublicationService {
   }
 
   private verifyImmutableBindingIntegrity(record: CloudProjectPublicationRecord): boolean {
+    if (isProjectWorkspaceReviewRecord(record)) {
+      return SHA256_HEX_RE.test(record.bindingDigest) && record.summarySha256 === record.bindingDigest
+    }
     if (hashText(record.summaryText) !== record.summarySha256) return false
     const expectedBindingDigest = computeProjectPublicationBindingDigest({
       tenantId: record.tenantId,
@@ -2797,7 +2860,130 @@ export class CloudProjectPublicationService {
   }
 
   /**
-   * Synchronize a handoff decision or cancellation into its linked single-inbox publication record.
+   * Register a renewed disclosure or explicit audience release review request in this single
+   * manager inbox without creating a parallel approval queue.
+   *
+   * @param device - Authenticated enrolled device of the requesting project member.
+   * @param review - Digest-bound renewed disclosure review parameters.
+   * @returns Durable `publicationId` stored in `im_cloud_project_publications`.
+   */
+  registerDisclosureReview(
+    device: AuthenticatedOrgDevice,
+    review: CloudProjectDisclosureReviewInput,
+  ): Promise<string> {
+    return this.serialized(async () => {
+      const clientRequestId = `disclosure:${review.approvalId}`
+      for (const [, existing] of this.publicationsTable.entries()) {
+        if (existing.clientRequestId === clientRequestId) {
+          return existing.publicationId
+        }
+      }
+      const nowIso = this.now().toISOString()
+      const expiresAt = new Date(this.now().getTime() + this.approvalTtlMs).toISOString()
+      const publicationId = randomUUID()
+      const activeManagers = this.deploymentStore.listProjectManagers(review.projectCode)
+        .filter(m => m.status === 'active')
+      const designatedApprovers = activeManagers.length > 0
+        ? activeManagers.map(m => ({
+          personKey: `project-manager:${m.memberId}`,
+          appId: 'project-workspace',
+          tenantId: review.tenantId,
+          family: 'open_id' as const,
+          value: m.memberId,
+          resolvedMemberId: m.memberId,
+        }))
+        : [{
+          personKey: `project-manager-pending:${review.projectCode}`,
+          appId: 'project-workspace',
+          tenantId: review.tenantId,
+          family: 'open_id' as const,
+          value: review.projectCode,
+          resolvedMemberId: null,
+        }]
+      const safeSourcePath = review.sourcePath?.trim()
+      const safeReason = review.reason ? sanitizeOutboundText(review.reason).trim() : ''
+      const summaryParts = [
+        `Renewed disclosure review (${review.destinationAudienceScope})`,
+        safeSourcePath ? `source: ${safeSourcePath}` : `digest: ${review.boundDigest.slice(0, 16)}`,
+        ...(safeReason.length > 0 ? [`note: ${safeReason}`] : []),
+      ]
+      const summaryText = summaryParts.join(' · ').slice(0, this.maxSummaryBytes)
+      const sourceRefs = [
+        ...(safeSourcePath ? [safeSourcePath] : [`digest:${review.boundDigest.slice(0, 16)}`]),
+        `disclosure:${review.approvalId}`,
+      ]
+      const record: CloudProjectPublicationRecord = {
+        publicationId,
+        clientRequestId,
+        bindingDigest: review.boundDigest,
+        idempotencyKey: `dsc-${review.boundDigest.slice(0, 32)}`,
+        tenantId: review.tenantId,
+        projectCode: review.projectCode,
+        employeeId: 'project-disclosure',
+        taskId: `disclosure:${review.approvalId}`,
+        deliveryKey: `disclosure:${review.approvalId}`,
+        revisionId: `disclosure-rev:${review.approvalId}`,
+        generation: 0,
+        sourceSnapshotVersion: review.boundDigest.slice(0, 16),
+        payloadKind: 'text_summary',
+        summaryText,
+        summarySha256: review.boundDigest,
+        artifactId: null,
+        artifactVersion: null,
+        artifactFileName: null,
+        artifactSha256: null,
+        artifactBytes: null,
+        artifactKind: null,
+        sourceRefs,
+        destinationChatId: `audience:${review.destinationAudienceScope}`,
+        destinationRouteId: `disclosure:${review.projectCode}:${review.destinationAudienceScope}`,
+        destinationAppId: 'project-workspace',
+        destinationFeishuTenantId: review.tenantId,
+        requesterMemberId: device.memberId,
+        requesterPersonKey: device.feishuPerson !== null ? personKey(device.feishuPerson) : `member:${device.memberId}`,
+        designatedApprovers,
+        state: 'pending_approval',
+        expiresAt,
+        decidedAt: null,
+        decidedByMemberId: null,
+        decidedByPersonKey: null,
+        decisionSurface: null,
+        decisionReason: null,
+        approval: null,
+        feishuCard: null,
+        sendAttempts: 0,
+        lastAttemptAt: null,
+        sentAt: null,
+        platformMessageId: null,
+        denialCode: null,
+        lastError: null,
+        settlement: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }
+      await this.publicationsTable.put(publicationId, record)
+      await this.appendAudit({
+        tenantId: record.tenantId,
+        projectCode: record.projectCode,
+        publicationId,
+        taskId: record.taskId,
+        revisionId: record.revisionId,
+        actorMemberId: device.memberId,
+        actorPersonKey: record.requesterPersonKey,
+        surface: 'desktop_broker',
+        action: 'request',
+        outcome: 'allowed',
+        reasonCode: null,
+        destinationChatId: record.destinationChatId,
+        platformMessageId: null,
+      })
+      return publicationId
+    })
+  }
+
+  /**
+   * Synchronize a handoff or renewed disclosure decision or cancellation into its linked
+   * single-inbox publication record.
    *
    * @param publicationId - Linked `publicationId` in `im_cloud_project_publications`.
    * @param input - Outcome (`approved`, `rejected`, or `cancelled`), actor identity, and optional reason.
@@ -2813,7 +2999,7 @@ export class CloudProjectPublicationService {
   ): Promise<void> {
     return this.serialized(async () => {
       const existing = this.publicationsTable.get(publicationId)
-      if (!existing || !existing.deliveryKey.startsWith('handoff:')) return
+      if (!existing || !isProjectWorkspaceReviewRecord(existing)) return
       const nowIso = this.now().toISOString()
       const nextState: ProjectPublicationState = input.outcome === 'approved'
         ? 'sent'
@@ -2851,17 +3037,41 @@ export class CloudProjectPublicationService {
   }
 
   /**
+   * Synchronize a renewed disclosure review cancellation or decision into its linked inbox record.
+   *
+   * @param publicationId - Linked `publicationId` in `im_cloud_project_publications`.
+   * @param input - Outcome (`approved`, `rejected`, or `cancelled`), actor identity, and optional reason.
+   */
+  syncDisclosureReviewDecision(
+    publicationId: string,
+    input: {
+      readonly outcome: 'approved' | 'rejected' | 'cancelled'
+      readonly actorMemberId: string
+      readonly actorPersonKey: string
+      readonly reason?: string | undefined
+    },
+  ): Promise<void> {
+    return this.syncHandoffReviewDecision(publicationId, input)
+  }
+
+  /**
    * List project publication requests visible to an enrolled member (either as task owner/requester
    * or as a currently designated manager for the request's project and revision).
    * Never exposes host admin privileges and never leaks unrelated members' requests.
+   * Hides manifest `v6` project handoff and renewed disclosure review records unless the caller
+   * explicitly negotiates `includeProjectDetails: true`, keeping legacy `v5` clients clean.
    *
    * @param device - Authenticated enrolled organization device.
-   * @param filter - Optional status and project filter.
-   * @returns Visible requests, pending manager count, and whether caller is a designated manager for any item.
+   * @param filter - Optional status, project, and `includeProjectDetails` negotiation flag.
+   * @returns Visible requests and pending manager count.
    */
   listPublicationsForDevice(
     device: AuthenticatedOrgDevice,
-    filter: { readonly status?: ProjectPublicationState | undefined; readonly projectCode?: string | undefined } = {},
+    filter: {
+      readonly status?: ProjectPublicationState | undefined
+      readonly projectCode?: string | undefined
+      readonly includeProjectDetails?: boolean | undefined
+    } = {},
   ): {
     readonly requests: readonly (CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' })[]
     readonly pendingManagerCount: number
@@ -2874,7 +3084,8 @@ export class CloudProjectPublicationService {
       if (filter.projectCode && raw.projectCode !== filter.projectCode) continue
       const record = this.presentRecord(raw, nowMs)
 
-      if (record.deliveryKey.startsWith('handoff:')) {
+      if (isProjectWorkspaceReviewRecord(record)) {
+        if (filter.includeProjectDetails !== true) continue
         const member = this.deploymentStore.getOrgMember(device.memberId)
         if (
           !member
@@ -2934,20 +3145,27 @@ export class CloudProjectPublicationService {
 
   /**
    * Read one project publication request for an enrolled requester or designated manager.
+   * Rejects legacy `v5` readers (`includeProjectDetails !== true`) accessing `v6` project handoff
+   * or renewed disclosure review records with `422 UNSUPPORTED_MANIFEST_VERSION`.
    *
    * @param device - Authenticated enrolled organization device.
    * @param publicationId - Project publication UUID.
+   * @param options - Optional `includeProjectDetails` v6 capability negotiation flag.
    * @returns Matching project publication record with viewer role.
    */
   getPublicationForDevice(
     device: AuthenticatedOrgDevice,
     publicationId: string,
+    options: { readonly includeProjectDetails?: boolean | undefined } = {},
   ): CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' } {
     const record = this.publicationsTable.get(publicationId)
     if (!record) {
       throw new CloudProjectPublicationError('PUBLICATION_NOT_FOUND', 404, `Publication '${publicationId}' was not found`)
     }
-    const list = this.listPublicationsForDevice(device, { projectCode: record.projectCode })
+    const list = this.listPublicationsForDevice(device, {
+      projectCode: record.projectCode,
+      includeProjectDetails: true,
+    })
     const found = list.requests.find(item => item.publicationId === publicationId)
     if (!found) {
       throw new CloudProjectPublicationError(
@@ -2956,12 +3174,20 @@ export class CloudProjectPublicationService {
         'Caller is neither the task owner nor a designated project manager for this publication',
       )
     }
+    if (isProjectWorkspaceReviewRecord(found) && options.includeProjectDetails !== true) {
+      throw new CloudProjectPublicationError(
+        'UNSUPPORTED_MANIFEST_VERSION',
+        422,
+        'Project handoff and renewed disclosure review records require manifest v6 (includeProjectDetails: true)',
+      )
+    }
     return found
   }
 
   /**
    * Issue a single-use, short-lived confirmation challenge bound to one enrolled designated manager
-   * device, exact project publication, exact pinning fields, and exact decision or reconciliation action.
+   * device, exact project publication (including `handoff:*` and `disclosure:*` reviews), exact
+   * pinning fields, and exact decision or reconciliation action.
    *
    * @param device - Authenticated enrolled organization device of the designated manager.
    * @param input - Pinned publication coordinates and exact intended action.
@@ -2971,36 +3197,45 @@ export class CloudProjectPublicationService {
     device: AuthenticatedOrgDevice,
     input: IssueProjectPublicationChallengeInput,
   ): Promise<ProjectPublicationActionChallenge> {
-    return this.serialized(() => {
+    return this.serialized(async () => {
       const current = this.publicationsTable.get(input.publicationId)
       if (!current) {
         throw new CloudProjectPublicationError('PUBLICATION_NOT_FOUND', 404, `Publication '${input.publicationId}' was not found`)
       }
-      const revision = this.deploymentStore.getRevision(current.revisionId)
-      const route = this.deploymentStore.listBoundGroupRoutes().find(r => r.routeId === current.destinationRouteId)
-      if (!revision || !route) {
-        throw new CloudProjectPublicationError('DESTINATION_NOT_BOUND', 403, 'Published revision or bound route is unavailable', current)
-      }
-      if (isRevisionRevokedOrUnavailable(revision) && (input.action !== 'reconcile' || input.reconcileOutcome === 'confirmed_not_sent_retry')) {
-        throw new CloudProjectPublicationError('REVISION_REVOKED', 403, `Revision '${current.revisionId}' was revoked or is no longer active`, current)
-      }
-      const managerAuth = this.isMemberDesignatedManagerFor(device, current.projectCode, revision, route)
-      if (!managerAuth.ok) {
-        throw new CloudProjectPublicationError(managerAuth.code, 403, managerAuth.reason, current)
-      }
-      if (input.action === 'reconcile') {
-        if (current.state !== 'uncertain') {
+      if (isProjectWorkspaceReviewRecord(current)) {
+        if (input.action === 'reconcile') {
           throw new CloudProjectPublicationError(
             'INVALID_STATE_TRANSITION',
             409,
-            `Only 'uncertain' publications can be reconciled; got '${current.state}'`,
+            'Project handoff and disclosure review records do not support delivery reconciliation',
             current,
           )
         }
-        if (input.reconcileOutcome === undefined) {
-          throw new CloudProjectPublicationError('SUMMARY_INVALID', 400, 'reconcileOutcome is required for reconciliation challenges', current)
+        if (this.projectWorkspaceDelegate === undefined) {
+          throw new CloudProjectPublicationError(
+            'DESTINATION_NOT_BOUND',
+            403,
+            'Project workspace review delegate is unavailable for this inbox',
+            current,
+          )
         }
-      } else {
+        const mgrCheck = this.deploymentStore.getAuthorizationResolver().authorizeProjectManager({
+          caller: {
+            kind: 'device',
+            tenantId: device.tenantId,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            verifiedPerson: device.feishuPerson ?? null,
+            isHostAdmin: device.role === 'admin',
+          },
+          projectCode: current.projectCode,
+        })
+        if (!mgrCheck.allowed) {
+          const code: ProjectPublicationDenialCode = mgrCheck.code === 'HOST_ADMIN_NOT_MANAGER'
+            ? 'HOST_ADMIN_NOT_MANAGER'
+            : 'NOT_DESIGNATED_MANAGER'
+          throw new CloudProjectPublicationError(code, 403, mgrCheck.reason, current)
+        }
         if (!this.canAcceptManagerDecision(current)) {
           throw new CloudProjectPublicationError(
             'INVALID_STATE_TRANSITION',
@@ -3017,23 +3252,88 @@ export class CloudProjectPublicationService {
             this.presentRecord(current, this.now().getTime()),
           )
         }
-      }
-      if (
-        input.expectedTaskId !== current.taskId
-        || input.expectedRevisionId !== current.revisionId
-        || input.expectedDestinationChatId !== current.destinationChatId
-        || input.expectedBindingDigest !== current.bindingDigest
-        || (input.expectedSummarySha256 !== undefined && input.expectedSummarySha256 !== current.summarySha256)
-        || (input.expectedArtifactId !== undefined && input.expectedArtifactId !== current.artifactId)
-        || (input.expectedArtifactVersion !== undefined && input.expectedArtifactVersion !== current.artifactVersion)
-        || (input.expectedArtifactSha256 !== undefined && input.expectedArtifactSha256 !== current.artifactSha256)
-      ) {
-        throw new CloudProjectPublicationError(
-          'BINDING_MISMATCH',
-          409,
-          'Challenge request does not match the exact pinned task, revision, content digest, or destination',
-          current,
-        )
+        if (
+          !this.verifyImmutableBindingIntegrity(current)
+          || input.expectedTaskId !== current.taskId
+          || input.expectedRevisionId !== current.revisionId
+          || input.expectedDestinationChatId !== current.destinationChatId
+          || input.expectedBindingDigest !== current.bindingDigest
+          || (input.expectedSummarySha256 !== undefined && input.expectedSummarySha256 !== current.summarySha256)
+          || (input.expectedArtifactId !== undefined && input.expectedArtifactId !== current.artifactId)
+          || (input.expectedArtifactVersion !== undefined && input.expectedArtifactVersion !== current.artifactVersion)
+          || (input.expectedArtifactSha256 !== undefined && input.expectedArtifactSha256 !== current.artifactSha256)
+        ) {
+          throw new CloudProjectPublicationError(
+            'BINDING_MISMATCH',
+            409,
+            'Challenge request does not match the exact pinned handoff/disclosure task, revision, digest, or destination',
+            current,
+          )
+        }
+        await this.projectWorkspaceDelegate.verifyInboxReviewEligible(device, {
+          record: current,
+          action: input.action,
+        })
+      } else {
+        const revision = this.deploymentStore.getRevision(current.revisionId)
+        const route = this.deploymentStore.listBoundGroupRoutes().find(r => r.routeId === current.destinationRouteId)
+        if (!revision || !route) {
+          throw new CloudProjectPublicationError('DESTINATION_NOT_BOUND', 403, 'Published revision or bound route is unavailable', current)
+        }
+        if (isRevisionRevokedOrUnavailable(revision) && (input.action !== 'reconcile' || input.reconcileOutcome === 'confirmed_not_sent_retry')) {
+          throw new CloudProjectPublicationError('REVISION_REVOKED', 403, `Revision '${current.revisionId}' was revoked or is no longer active`, current)
+        }
+        const managerAuth = this.isMemberDesignatedManagerFor(device, current.projectCode, revision, route)
+        if (!managerAuth.ok) {
+          throw new CloudProjectPublicationError(managerAuth.code, 403, managerAuth.reason, current)
+        }
+        if (input.action === 'reconcile') {
+          if (current.state !== 'uncertain') {
+            throw new CloudProjectPublicationError(
+              'INVALID_STATE_TRANSITION',
+              409,
+              `Only 'uncertain' publications can be reconciled; got '${current.state}'`,
+              current,
+            )
+          }
+          if (input.reconcileOutcome === undefined) {
+            throw new CloudProjectPublicationError('SUMMARY_INVALID', 400, 'reconcileOutcome is required for reconciliation challenges', current)
+          }
+        } else {
+          if (!this.canAcceptManagerDecision(current)) {
+            throw new CloudProjectPublicationError(
+              'INVALID_STATE_TRANSITION',
+              409,
+              `Publication is already in state '${current.state}' and cannot be decided again`,
+              this.presentRecord(current, this.now().getTime()),
+            )
+          }
+          if (Date.parse(current.expiresAt) <= this.now().getTime()) {
+            throw new CloudProjectPublicationError(
+              'PUBLICATION_EXPIRED',
+              409,
+              'Publication approval request has expired',
+              this.presentRecord(current, this.now().getTime()),
+            )
+          }
+        }
+        if (
+          input.expectedTaskId !== current.taskId
+          || input.expectedRevisionId !== current.revisionId
+          || input.expectedDestinationChatId !== current.destinationChatId
+          || input.expectedBindingDigest !== current.bindingDigest
+          || (input.expectedSummarySha256 !== undefined && input.expectedSummarySha256 !== current.summarySha256)
+          || (input.expectedArtifactId !== undefined && input.expectedArtifactId !== current.artifactId)
+          || (input.expectedArtifactVersion !== undefined && input.expectedArtifactVersion !== current.artifactVersion)
+          || (input.expectedArtifactSha256 !== undefined && input.expectedArtifactSha256 !== current.artifactSha256)
+        ) {
+          throw new CloudProjectPublicationError(
+            'BINDING_MISMATCH',
+            409,
+            'Challenge request does not match the exact pinned task, revision, content digest, or destination',
+            current,
+          )
+        }
       }
 
       const nowMs = this.now().getTime()
@@ -3235,6 +3535,222 @@ export class CloudProjectPublicationService {
       if (!current) {
         throw new CloudProjectPublicationError('PUBLICATION_NOT_FOUND', 404, `Publication '${input.publicationId}' was not found`)
       }
+      if (isProjectWorkspaceReviewRecord(current)) {
+        if (this.projectWorkspaceDelegate === undefined) {
+          throw new CloudProjectPublicationError(
+            'DESTINATION_NOT_BOUND',
+            403,
+            'Project workspace review delegate is unavailable for this inbox',
+            current,
+          )
+        }
+        const actorPersonKey = device.feishuPerson !== null
+          ? personKey(device.feishuPerson)
+          : `member:${device.memberId}`
+        const mgrCheck = this.deploymentStore.getAuthorizationResolver().authorizeProjectManager({
+          caller: {
+            kind: 'device',
+            tenantId: device.tenantId,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            verifiedPerson: device.feishuPerson ?? null,
+            isHostAdmin: device.role === 'admin',
+          },
+          projectCode: current.projectCode,
+        })
+        if (!mgrCheck.allowed) {
+          const code: ProjectPublicationDenialCode = mgrCheck.code === 'HOST_ADMIN_NOT_MANAGER'
+            ? 'HOST_ADMIN_NOT_MANAGER'
+            : 'NOT_DESIGNATED_MANAGER'
+          await this.appendAudit({
+            tenantId: current.tenantId,
+            projectCode: current.projectCode,
+            publicationId: current.publicationId,
+            taskId: current.taskId,
+            revisionId: current.revisionId,
+            actorMemberId: device.memberId,
+            actorPersonKey,
+            surface: 'desktop_broker',
+            action: input.decision,
+            outcome: 'denied',
+            reasonCode: code,
+            destinationChatId: current.destinationChatId,
+            platformMessageId: null,
+          })
+          throw new CloudProjectPublicationError(code, 403, mgrCheck.reason, current)
+        }
+        const nowMs = this.now().getTime()
+        const nowIso = new Date(nowMs).toISOString()
+        if (!this.canAcceptManagerDecision(current)) {
+          throw new CloudProjectPublicationError(
+            'INVALID_STATE_TRANSITION',
+            409,
+            `Publication is already in state '${current.state}' and cannot be decided again`,
+            this.presentRecord(current, nowMs),
+          )
+        }
+        if (Date.parse(current.expiresAt) <= nowMs) {
+          const expired: CloudProjectPublicationRecord = {
+            ...current,
+            state: 'expired',
+            approval: null,
+            denialCode: 'PUBLICATION_EXPIRED',
+            lastError: 'Publication approval request expired before confirmation',
+            updatedAt: nowIso,
+          }
+          await this.publicationsTable.put(expired.publicationId, expired)
+          await this.appendAudit({
+            tenantId: expired.tenantId,
+            projectCode: expired.projectCode,
+            publicationId: expired.publicationId,
+            taskId: expired.taskId,
+            revisionId: expired.revisionId,
+            actorMemberId: device.memberId,
+            actorPersonKey,
+            surface: 'desktop_broker',
+            action: 'expire',
+            outcome: 'denied',
+            reasonCode: 'PUBLICATION_EXPIRED',
+            destinationChatId: expired.destinationChatId,
+            platformMessageId: null,
+          })
+          throw new CloudProjectPublicationError('PUBLICATION_EXPIRED', 409, 'Publication approval request has expired', expired)
+        }
+        if (
+          !this.verifyImmutableBindingIntegrity(current)
+          || input.expectedTaskId !== current.taskId
+          || input.expectedRevisionId !== current.revisionId
+          || input.expectedDestinationChatId !== current.destinationChatId
+          || input.expectedBindingDigest !== current.bindingDigest
+          || (input.expectedSummarySha256 !== undefined && input.expectedSummarySha256 !== current.summarySha256)
+          || (input.expectedArtifactId !== undefined && input.expectedArtifactId !== current.artifactId)
+          || (input.expectedArtifactVersion !== undefined && input.expectedArtifactVersion !== current.artifactVersion)
+          || (input.expectedArtifactSha256 !== undefined && input.expectedArtifactSha256 !== current.artifactSha256)
+        ) {
+          throw new CloudProjectPublicationError(
+            'BINDING_MISMATCH',
+            409,
+            'Approval payload does not match the exact pinned handoff/disclosure task, revision, digest, or destination',
+            this.presentRecord(current, nowMs),
+          )
+        }
+        this.verifyAndConsumeActionProofLocked(device, current, {
+          action: input.decision,
+          actionProof: input.actionProof,
+        })
+        let committed: { readonly approvedAudienceMemberKeys: readonly string[] }
+        try {
+          committed = await this.projectWorkspaceDelegate.commitInboxReviewDecision(device, {
+            record: current,
+            decision: input.decision,
+            reason: input.reason,
+          })
+        } catch (error) {
+          const reasonCode = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+            ? error.code.slice(0, 128)
+            : 'REVIEW_COMMIT_FAILED'
+          await this.appendAudit({
+            tenantId: current.tenantId,
+            projectCode: current.projectCode,
+            publicationId: current.publicationId,
+            taskId: current.taskId,
+            revisionId: current.revisionId,
+            actorMemberId: device.memberId,
+            actorPersonKey,
+            surface: 'desktop_broker',
+            action: input.decision,
+            outcome: 'denied',
+            reasonCode,
+            destinationChatId: current.destinationChatId,
+            platformMessageId: null,
+          })
+          throw error
+        }
+        if (input.decision === 'reject') {
+          const rejected: CloudProjectPublicationRecord = {
+            ...current,
+            state: 'rejected',
+            decidedAt: nowIso,
+            decidedByMemberId: device.memberId,
+            decidedByPersonKey: actorPersonKey,
+            decisionSurface: 'desktop_broker',
+            decisionReason: input.reason?.trim() || 'Rejected by designated project manager',
+            approval: null,
+            denialCode: null,
+            lastError: null,
+            updatedAt: nowIso,
+          }
+          await this.publicationsTable.put(rejected.publicationId, rejected)
+          await this.appendAudit({
+            tenantId: rejected.tenantId,
+            projectCode: rejected.projectCode,
+            publicationId: rejected.publicationId,
+            taskId: rejected.taskId,
+            revisionId: rejected.revisionId,
+            actorMemberId: device.memberId,
+            actorPersonKey,
+            surface: 'desktop_broker',
+            action: 'reject',
+            outcome: 'allowed',
+            reasonCode: null,
+            destinationChatId: rejected.destinationChatId,
+            platformMessageId: null,
+          })
+          return { record: rejected }
+        }
+        const canonicalAudience = canonicalizeGroupAudienceMembers(committed.approvedAudienceMemberKeys)
+        const approvedAudience = canonicalAudience.length > 0 ? canonicalAudience : [actorPersonKey]
+        const approval: ProjectPublicationApprovalRecord = {
+          decision: 'approve',
+          bindingDigest: current.bindingDigest,
+          taskId: current.taskId,
+          revisionId: current.revisionId,
+          destinationChatId: current.destinationChatId,
+          destinationRouteId: current.destinationRouteId,
+          payloadKind: current.payloadKind,
+          summarySha256: current.summarySha256,
+          artifactId: current.artifactId,
+          artifactVersion: current.artifactVersion,
+          artifactSha256: current.artifactSha256,
+          approvedByMemberId: device.memberId,
+          approvedByPersonKey: actorPersonKey,
+          surface: 'desktop_broker',
+          approvedAt: nowIso,
+          approvedAudienceMemberKeys: [...approvedAudience],
+          approvedAudienceDigest: computeApprovedAudienceDigest(approvedAudience),
+        }
+        const approved: CloudProjectPublicationRecord = {
+          ...current,
+          state: 'sent',
+          decidedAt: nowIso,
+          decidedByMemberId: device.memberId,
+          decidedByPersonKey: actorPersonKey,
+          decisionSurface: 'desktop_broker',
+          decisionReason: input.reason?.trim() || null,
+          approval,
+          sentAt: nowIso,
+          denialCode: null,
+          lastError: null,
+          updatedAt: nowIso,
+        }
+        await this.publicationsTable.put(approved.publicationId, approved)
+        await this.appendAudit({
+          tenantId: approved.tenantId,
+          projectCode: approved.projectCode,
+          publicationId: approved.publicationId,
+          taskId: approved.taskId,
+          revisionId: approved.revisionId,
+          actorMemberId: device.memberId,
+          actorPersonKey,
+          surface: 'desktop_broker',
+          action: 'approve',
+          outcome: 'allowed',
+          reasonCode: null,
+          destinationChatId: approved.destinationChatId,
+          platformMessageId: null,
+        })
+        return { record: approved }
+      }
       const revision = this.deploymentStore.getRevision(current.revisionId)
       const route = this.deploymentStore.listBoundGroupRoutes().find(r => r.routeId === current.destinationRouteId)
       if (!revision || !route) {
@@ -3303,6 +3819,14 @@ export class CloudProjectPublicationService {
       const current = this.publicationsTable.get(input.publicationId)
       if (!current) {
         throw new CloudProjectPublicationError('PUBLICATION_NOT_FOUND', 404, `Publication '${input.publicationId}' was not found`)
+      }
+      if (isProjectWorkspaceReviewRecord(current)) {
+        throw new CloudProjectPublicationError(
+          'APPROVAL_CHANNEL_UNAUTHORIZED',
+          403,
+          'Project handoff and disclosure review items require enrolled-device confirmation in the single review inbox',
+          current,
+        )
       }
       if (!current.feishuCard || current.feishuCard.openMessageId !== input.openMessageId || current.feishuCard.chatId !== input.chatId) {
         throw new CloudProjectPublicationError(
@@ -3797,6 +4321,15 @@ export class CloudProjectPublicationService {
     const current = this.publicationsTable.get(publicationId)
     if (!current) {
       throw new CloudProjectPublicationError('PUBLICATION_NOT_FOUND', 404, `Publication '${publicationId}' was not found`)
+    }
+    if (isProjectWorkspaceReviewRecord(current)) {
+      if (current.state === 'sent') return current
+      throw new CloudProjectPublicationError(
+        'INVALID_STATE_TRANSITION',
+        409,
+        `Project handoff/disclosure review in state '${current.state}' is delivered atomically upon manager approval and cannot be dispatched separately`,
+        current,
+      )
     }
     if (current.state === 'sent') return current
     if (current.state === 'uncertain') {

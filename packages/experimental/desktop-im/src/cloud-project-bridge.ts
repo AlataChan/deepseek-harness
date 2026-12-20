@@ -21,8 +21,11 @@ import type {
   CloudProjectAssignmentSubmitInput,
   CloudProjectAssignmentSubmitResult,
   CloudProjectAssignmentView,
+  CloudProjectDisclosureApprovalView,
+  CloudProjectDisclosureCancelInput,
+  CloudProjectDisclosureReviewRequestInput,
+  CloudProjectDisclosureReviewRequestResult,
   CloudProjectHandoffCancelInput,
-  CloudProjectHandoffDecideInput,
   CloudProjectHandoffInput,
   CloudProjectHandoffPackageView,
   CloudProjectHandoffPreviewView,
@@ -41,6 +44,7 @@ import {
   disclosureMetadataSchema,
   evaluateDisclosurePolicy,
   type CloudProjectAssetRecord,
+  type CloudProjectRenewedApprovalRecord,
   type HandoffExportPackage,
   type PlanMutationOp,
   type RemoteResidentAdminClient,
@@ -120,6 +124,23 @@ function mapHandoffPackage(pkg: HandoffExportPackage): CloudProjectHandoffPackag
     status: pkg.status,
     createdAt: pkg.createdAt,
     updatedAt: pkg.updatedAt,
+  }
+}
+
+function mapDisclosureApproval(rec: CloudProjectRenewedApprovalRecord): CloudProjectDisclosureApprovalView {
+  return {
+    approvalId: rec.approvalId,
+    projectCode: rec.projectCode,
+    boundDigest: rec.boundDigest,
+    destinationAudienceScope: rec.destinationAudienceScope,
+    requestedByMemberId: rec.requestedByMemberId ?? null,
+    requestedAt: rec.requestedAt ?? null,
+    sourcePath: rec.sourcePath ?? null,
+    reason: rec.reason ?? null,
+    linkedPublicationId: rec.linkedPublicationId ?? null,
+    approvedByMemberId: rec.approvedByMemberId,
+    approvedAt: rec.approvedAt,
+    status: rec.status,
   }
 }
 
@@ -203,13 +224,14 @@ export function createCloudProjectHubBridge(
     async getProjectOverview(projectCode: string): Promise<CloudProjectOverview> {
       const { client, deviceToken } = await requireEnrolled()
       try {
-        const [projects, plan, activity, assets, assignments, handoffs] = await Promise.all([
+        const [projects, plan, activity, assets, assignments, handoffs, disclosureApprovals] = await Promise.all([
           client.listJoinedCloudProjects(deviceToken),
           client.queryProjectPlan(deviceToken, { projectCode }),
           client.listProjectActivity(deviceToken, { projectCode, limit: 100 }),
           client.listProjectAssets(deviceToken, { projectCode }),
           client.listProjectAssignments(deviceToken, projectCode),
           client.listProjectHandoffs(deviceToken, projectCode),
+          client.listRenewedDisclosureApprovals(deviceToken, projectCode),
         ])
         const summary = projects.find(p => p.projectCode === projectCode)
         if (!summary) {
@@ -225,6 +247,7 @@ export function createCloudProjectHubBridge(
           assets: assets.map(mapAssetRecord),
           assignments,
           handoffs: handoffs.map(mapHandoffPackage),
+          disclosureApprovals: disclosureApprovals.map(mapDisclosureApproval),
         }
       } catch (error) {
         throw toBridgeError(error, `Failed to load cloud project '${projectCode}'`)
@@ -350,6 +373,7 @@ export function createCloudProjectHubBridge(
           localPath: downloaded.destPath,
           digest: downloaded.sha256,
           byteLength: downloaded.byteLength,
+          sourceAudienceScope: downloaded.sourceAudienceScope,
         }
       } catch (error) {
         throw toBridgeError(error, 'Failed to download cloud project asset')
@@ -495,23 +519,6 @@ export function createCloudProjectHubBridge(
       }
     },
 
-    async decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView> {
-      const { client, deviceToken } = await requireEnrolled()
-      try {
-        const res = await client.decideProjectHandoff(deviceToken, {
-          handoffId: input.handoffId,
-          decision: input.decision,
-          expectedExportDigest: input.expectedHandoffDigest,
-          expectedDestinationProjectCode: input.expectedDestinationProjectCode,
-          expectedDestinationAudienceScope: input.expectedDestinationAudienceScope,
-          ...(input.reason !== undefined ? { reason: input.reason } : {}),
-        })
-        return mapHandoffPackage(res.handoff)
-      } catch (error) {
-        throw toBridgeError(error, 'Failed to record designated project manager handoff decision')
-      }
-    },
-
     async cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView> {
       const { client, deviceToken } = await requireEnrolled()
       try {
@@ -529,6 +536,43 @@ export function createCloudProjectHubBridge(
         return mapHandoffPackage(pkg)
       } catch (error) {
         throw toBridgeError(error, 'Failed to read approved handoff export')
+      }
+    },
+
+    async requestDisclosureReview(
+      input: CloudProjectDisclosureReviewRequestInput,
+    ): Promise<CloudProjectDisclosureReviewRequestResult> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.requestRenewedDisclosureReview(deviceToken, input)
+        return {
+          approval: mapDisclosureApproval(res.approval),
+          publicationId: res.publicationId,
+        }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to request renewed disclosure review')
+      }
+    },
+
+    async cancelDisclosureReview(
+      input: CloudProjectDisclosureCancelInput,
+    ): Promise<CloudProjectDisclosureApprovalView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.cancelRenewedDisclosureReview(deviceToken, input)
+        return mapDisclosureApproval(res)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to cancel renewed disclosure review')
+      }
+    },
+
+    async listDisclosureApprovals(projectCode: string): Promise<readonly CloudProjectDisclosureApprovalView[]> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.listRenewedDisclosureApprovals(deviceToken, projectCode)
+        return res.map(mapDisclosureApproval)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to list renewed disclosure approvals')
       }
     },
   }
