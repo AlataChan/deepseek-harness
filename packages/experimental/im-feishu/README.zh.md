@@ -79,7 +79,7 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 | [`src/cloud-deployment-store.ts`](src/cloud-deployment-store.ts) | 单写者 `im_cloud_deployment` v6 SQLite 存储，负责单调架构升级、首台设备与成员注册、SSH 验证 `AdminSession` 换取、持久化上线申请、指定项目审批人、协商式 v6 项目授权、单调授权序号、CAS 激活回滚、多项目活跃目标指针、投递版本固定与飞书群引导绑定挑战 |
 | [`src/cloud-project-workspace.ts`](src/cloud-project-workspace.ts) | 单写者 `im_cloud_project_workspace` v1 Linux 项目中枢，提供事务型计划看板、按调用方与载荷绑定的幂等写入、可断点续传的分片资产库版本、已核验知识库读取、统一披露与摘要绑定项目交接及幂等私有员工与常设团队派单 |
 | [`src/cloud-disclosure-handoff.ts`](src/cloud-disclosure-handoff.ts) | 覆盖五条路径的统一披露策略，以及面向跨项目交接预览与管理员审批的确定性凭据、本机路径与个人连接器片段脱敏 |
-| [`src/project-kb-worker.ts`](src/project-kb-worker.ts) | 在 Linux Landlock 与 `prlimit` 内存上限约束下按项目隔离状态运行的一次性无头 `octopus-kb` 工作进程，强制原文引用核验 |
+| [`src/project-kb-worker.ts`](src/project-kb-worker.ts) | 在 Linux Landlock 与 `prlimit` 内存上限约束下按项目隔离状态运行的一次性无头 `octopus-kb` 工作进程，提供事务化原文删除与版本取代、有界分页检索及严格原文引用核验 |
 | [`src/admin-register.ts`](src/admin-register.ts) | 宿主独有的每租户管理员登记册（`/etc/dsh-im/tenants/<slug>/admin-register.json`），提供最后一名管理员保护、实时 SSH 授权判定与同步租户撤销围栏 |
 | [`src/admin-tls.ts`](src/admin-tls.ts) | 独立 TLS 1.3 常驻管理服务，强制实时宿主机管理员授权、短效 `AdminSession` 与跨 UID 入口专职飞书私信派发，拒绝旧版持有者令牌、成员凭证与浏览器 Cookie |
 | [`src/admin-client.ts`](src/admin-client.ts) | 支持证书指纹固定且在凭证交换前先协商协议的 TLS 1.3 桌面管理客户端 |

@@ -1747,9 +1747,11 @@ export class CloudProjectWorkspaceService {
         await unlink(tmpBlob).catch(() => undefined)
       }
 
-      let kbRawRelPath: string | null = existing?.kbRawRelPath ?? null
-      let kbRawDigest: string | null = existing?.kbRawDigest ?? null
+      const previousKbRawRelPath = existing?.status === 'active' ? existing.kbRawRelPath : null
+      let kbRawRelPath: string | null = null
+      let kbRawDigest: string | null = null
       let kbIndexed = false
+      const kbLibraryId = `project:${safeCode}`
       if (this.kbWorker.spec.mode !== 'unconfigured' && isSupportedProjectKbFile(upload.relativePath)) {
         const ingestSourcePath = join(dirs.tmpDir, upload.relativePath.replaceAll('/', '__'))
         await writeFile(ingestSourcePath, stagedBytes, { mode: 0o600 })
@@ -1760,12 +1762,30 @@ export class CloudProjectWorkspaceService {
             projectTmpDir: dirs.tmpDir,
             sourceFilePath: ingestSourcePath,
             originalRelativePath: upload.relativePath,
+            libraryId: kbLibraryId,
           })
           kbRawRelPath = indexed.rawRelPath
           kbRawDigest = indexed.sourceDigest
           kbIndexed = true
         } finally {
           await unlink(ingestSourcePath).catch(() => undefined)
+        }
+      }
+      if (
+        previousKbRawRelPath !== null
+        && previousKbRawRelPath !== kbRawRelPath
+        && this.kbWorker.spec.mode !== 'unconfigured'
+      ) {
+        const preserveRawRelPaths = this.collectActiveKbRawPaths(safeCode, upload.relativePath)
+        if (kbRawRelPath !== null) preserveRawRelPaths.add(kbRawRelPath)
+        if (!preserveRawRelPaths.has(previousKbRawRelPath)) {
+          await this.kbWorker.deleteSource({
+            projectKbRoot: dirs.kbRoot,
+            projectTmpDir: dirs.tmpDir,
+            rawRelPath: previousKbRawRelPath,
+            libraryId: kbLibraryId,
+            preserveRawRelPaths,
+          })
         }
       }
 
@@ -1866,12 +1886,17 @@ export class CloudProjectWorkspaceService {
       }
       await this.assets.put(key, updated)
       if (existing.kbRawRelPath !== null && this.kbWorker.spec.mode !== 'unconfigured') {
-        const dirs = await this.ensureProjectDirectories(safeCode)
-        await this.kbWorker.deleteSource({
-          projectKbRoot: dirs.kbRoot,
-          projectTmpDir: dirs.tmpDir,
-          rawRelPath: existing.kbRawRelPath,
-        })
+        const preserveRawRelPaths = this.collectActiveKbRawPaths(safeCode, safeRelPath)
+        if (!preserveRawRelPaths.has(existing.kbRawRelPath)) {
+          const dirs = await this.ensureProjectDirectories(safeCode)
+          await this.kbWorker.deleteSource({
+            projectKbRoot: dirs.kbRoot,
+            projectTmpDir: dirs.tmpDir,
+            rawRelPath: existing.kbRawRelPath,
+            libraryId: `project:${safeCode}`,
+            preserveRawRelPaths,
+          })
+        }
       }
       await this.appendActivityLocked({
         projectCode: safeCode,
@@ -1977,6 +2002,17 @@ export class CloudProjectWorkspaceService {
     }
   }
 
+  private collectActiveKbRawPaths(projectCode: string, excludeRelativePath?: string): Set<string> {
+    const active = new Set<string>()
+    for (const asset of tableValues(this.assets)) {
+      if (asset.projectCode !== projectCode) continue
+      if (asset.status !== 'active' || asset.kbRawRelPath === null) continue
+      if (excludeRelativePath !== undefined && asset.relativePath === excludeRelativePath) continue
+      active.add(asset.kbRawRelPath)
+    }
+    return active
+  }
+
   private buildKbVisibilitySets(projectCode: string): {
     readonly activeSourceDigestsByRawPath: Map<string, string>
     readonly expectedKbRawDigestsByRawPath: Map<string, string>
@@ -1997,6 +2033,9 @@ export class CloudProjectWorkspaceService {
         removedSourcePaths.add(asset.kbRawRelPath)
         removedSourcePaths.add(asset.relativePath)
       }
+    }
+    for (const activeRawPath of activeSourceDigestsByRawPath.keys()) {
+      removedSourcePaths.delete(activeRawPath)
     }
     return { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths }
   }

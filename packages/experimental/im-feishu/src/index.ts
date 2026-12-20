@@ -1352,17 +1352,22 @@ export type { ResidentAdminPhaseDHandlers } from './admin-tls.ts'
 
 export {
   SUPPORTED_PROJECT_KB_EXTENSIONS,
+  DEFAULT_PROJECT_KB_LIBRARY_ID,
+  DEFAULT_PROJECT_KB_RETRIEVE_LIMIT,
+  MAX_PROJECT_KB_RETRIEVE_LIMIT,
   projectKbWorkerConfigSchema,
   ProjectKbWorkerError,
   resolveProjectKbWorkerSpec,
   assertConfinedProjectPath,
   isSupportedProjectKbFile,
+  deriveProjectKbDocumentId,
   ProjectKbWorker,
   type ProjectKbWorkerConfigInput,
   type ResolvedProjectKbWorkerSpec,
   type AuthorizedProjectKbHit,
   type AuthorizedProjectKbRetrieveResult,
   type AuthorizedProjectKbReadResult,
+  type ProjectKbDeleteSourceResult,
   type ProjectKbReadinessReport,
 } from './project-kb-worker.ts'
 
