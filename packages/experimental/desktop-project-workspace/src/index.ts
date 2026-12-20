@@ -207,6 +207,7 @@ interface StagedKnowledgeLibraries {
 }
 
 interface PendingPostAttachFork {
+  readonly session: Session
   readonly workspaceId: WorkspaceId
   readonly title: string
   readonly isPrivate: boolean
@@ -1785,13 +1786,18 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         // promote the staged row into `project_sessions` + `project_activity`
         // only after durable session commit succeeds.
         await this.ctx.sessions.flush(existing)
+        const explicitRequestTitle = request.title?.trim() ?? ''
+        const existingAdoptedTitle = newlyBound && explicitRequestTitle.length === 0
+          ? await this.resolveLiveAdoptedTitle(existing, '')
+          : ''
         this.assertNotDisposed()
         this.assertSessionWorkspaceOwnership(workspace.id, canonicalWorkspacePath, existing.id, existing.header.cwd, existing)
         if (prompt.length > 0) {
           this.assertLiveAgentActive(existing.id, existingAgent as Agent)
         }
         if (newlyBound) {
-          const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
+          const promptSnippet = prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt
+          const sessionTitle = explicitRequestTitle || existingAdoptedTitle || promptSnippet || meta.title
           stagedRecord = {
             sessionId: existing.id,
             workspaceId: meta.workspaceId,
@@ -2549,6 +2555,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     workspace: Workspace,
     meta: ResolvedWorkspaceMeta,
   ): Promise<void> {
+    await this.awaitPendingPostAttachRegistrations(workspace.id)
     const inFlight = this.activeStagedRecoveries.get(workspace.id)
     if (inFlight !== undefined) {
       await inFlight
@@ -2772,7 +2779,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         const recorded = this.tryRecordAttachedSession(meta, {
           sessionId,
           workspaceId,
-          title: pendingFork.title,
+          title: this.liveAdoptedTitles.get(pendingFork.session)?.explicit ?? pendingFork.title,
           isPrivate: pendingFork.isPrivate,
           bundleRevision: pendingFork.bundleRevision,
           createdAt: pendingFork.createdAt,
@@ -2795,16 +2802,20 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         const binding = this.bindingOf(live)
         if (binding !== null && binding.workspaceId === workspaceId) {
           const trackedTitle = this.liveAdoptedTitles.get(live)
-          const recorded = this.tryRecordAttachedSession(meta, {
-            sessionId: live.id,
-            workspaceId,
-            title: trackedTitle?.explicit ?? trackedTitle?.firstPrompt ?? meta.title,
-            isPrivate: binding.isPrivate,
-            bundleRevision: binding.bundleRevision,
-            createdAt: resolveBoundSessionCreatedAt(live.header, binding.boundAt),
-          })
-          if (!recorded) {
-            failedRecordIds.add(sessionId)
+          if (trackedTitle !== undefined && trackedTitle.explicit !== null) {
+            const recorded = this.tryRecordAttachedSession(meta, {
+              sessionId: live.id,
+              workspaceId,
+              title: trackedTitle.explicit,
+              isPrivate: binding.isPrivate,
+              bundleRevision: binding.bundleRevision,
+              createdAt: resolveBoundSessionCreatedAt(live.header, binding.boundAt),
+            })
+            if (!recorded) {
+              failedRecordIds.add(sessionId)
+            }
+          } else {
+            this.scheduleColdPostAttachRegistration(workspaceId, meta, sessionId)
           }
         }
         continue
@@ -2900,6 +2911,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
               this.tryPromoteStagedProjectSession(forkMeta, forkRecord)
             } else {
               this.pendingPostAttachForks.set(session.id, {
+                session,
                 workspaceId: liveWorkspace.id,
                 title: forkTitle,
                 isPrivate: existingBinding.isPrivate,

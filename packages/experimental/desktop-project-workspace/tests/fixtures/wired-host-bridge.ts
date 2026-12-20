@@ -18,7 +18,7 @@ import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import SandboxedFileSystem from '@deepseek-ai/dsh-fs-sandbox'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
@@ -81,6 +81,8 @@ export async function bootWiredProjectHost(options: {
   readonly existingRoot?: string
   readonly mountSessionController?: boolean
   readonly createPreWorkspaceSession?: boolean
+  readonly preWorkspaceTitle?: string
+  readonly preWorkspacePrompt?: string
 } = {}): Promise<WiredProjectHostHandle> {
   const root = options.existingRoot ?? await realpath(await mkdtemp(join(tmpdir(), 'dsh-wired-workbench-')))
   const dshHome = join(root, 'dsh-home')
@@ -187,6 +189,25 @@ export async function bootWiredProjectHost(options: {
   if (options.createPreWorkspaceSession && options.mountSessionController) {
     const preCreated = await hostCtx.sessionController.create({ cwd: folder })
     preWorkspaceSessionId = preCreated.sessionId
+    const preSession = hostCtx.sessions.get(preWorkspaceSessionId)
+    if (preSession !== undefined) {
+      if (options.preWorkspacePrompt !== undefined) {
+        preSession.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: options.preWorkspacePrompt }],
+          source: { kind: 'user' },
+        }), { surfaceOp: 'append' })
+      }
+      if (options.preWorkspaceTitle !== undefined) {
+        preSession.append('session/title', {
+          title: options.preWorkspaceTitle,
+          messageSeqs: [],
+          source: { kind: 'user' },
+        })
+      }
+      if (options.preWorkspacePrompt !== undefined || options.preWorkspaceTitle !== undefined) {
+        await hostCtx.sessions.flush(preSession)
+      }
+    }
   }
 
   const ws = await hostCtx.workspaceRegistry.create(folder, 'Wired Local Project')

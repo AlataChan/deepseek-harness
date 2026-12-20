@@ -2307,6 +2307,11 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
       meta: { version: SESSION_FORMAT_VERSION, id: SessionId('live-reattach-locked'), cwd: wsDirA, isSeeded: true, createdAt: 30 },
     })
     ctx.sessions.enter(liveReattachBound)
+    liveReattachBound.append('session/title', {
+      title: 'Explicit Live Reattach Title',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
     const pendingForkForDelete = ctx.sessions.prepare(SessionId('fork-pending-ws-delete'), {
       seed: [{
         type: 'project/session-bound',

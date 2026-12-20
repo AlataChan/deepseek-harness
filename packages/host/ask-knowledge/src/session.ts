@@ -170,7 +170,10 @@ function firstBinding(bindings: readonly AskKnowledgeBinding[]): AskKnowledgeBin
 /**
  * Legacy single-library Session ask-knowledge projection. Deterministically
  * projects the first remaining library in `askKnowledgeBindings` order, or null
- * when empty.
+ * when empty. `stateVersion: 3` tracks the state-deterministic ordered-event
+ * fold so any prior `v1` or `v2` cached projection hints are invalidated and
+ * refolded cleanly from the authoritative session log while keeping `v1` logs
+ * and `v1 -> v3` upgrades valid.
  */
 export const askKnowledgeBindingProjectionDefinition = {
   key: 'askKnowledgeBinding',
@@ -196,7 +199,7 @@ export const askKnowledgeBindingProjectionDefinition = {
     }
   },
   wire: { viewSchema: askKnowledgeBindingSchema, view: state => state },
-  stateVersion: 2,
+  stateVersion: 3,
 } satisfies ProjectionDefinition<'askKnowledgeBinding', AskKnowledgeBinding | null>
 
 /**
