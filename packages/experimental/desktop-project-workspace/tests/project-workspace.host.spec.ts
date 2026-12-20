@@ -5324,4 +5324,393 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
     await boot2.ctx.fiber.dispose()
     contexts.splice(contexts.indexOf(boot2.ctx), 1)
   })
+
+  it('preserves adopted persisted user titles and opening-prompt titles across UI-style ordinary and mention-only first use, cold restart, and untitled fallbacks', async () => {
+    const home = join(tempRoot, 'adopted-title-continuity-home')
+    const folder = join(tempRoot, 'adopted-title-continuity-ws')
+    await mkdir(home, { recursive: true })
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'notes.md'), 'ADOPTED_TITLE_NOTE', 'utf8')
+    const sig = new AbortController().signal
+
+    // 1. Pre-workspace conversations:
+    //    (a) renamed conversation,
+    //    (b) renamed conversation bound later via mention-only (prompt: ''),
+    //    (c) prompt-only conversation (no explicit session/title),
+    //    (d) model-generated / automatic session/title (takes priority over original prompt + follow-up),
+    //    (e) genuinely untitled 0-turn conversation (prompt fallback),
+    //    (f) genuinely untitled 0-turn conversation bound via mention-only (workspace title fallback).
+    const bootPre = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountProjectWorkspace: false,
+    })
+    const ws = await bootPre.ctx.workspaceRegistry.create(folder, 'WorkspaceFolderTitle')
+
+    const sNamedFollowup = await bootPre.ctx.sessionController.create({ workspaceId: ws.id })
+    await bootPre.ctx.sessionController.prompt({
+      sessionId: sNamedFollowup.sessionId,
+      requestId: 'at-1' as SessionRequestId,
+      content: [{ type: 'text', text: 'Original opening research question' }],
+      mode: 'queue',
+    }, sig)
+    await waitAgentIdle(bootPre.ctx, sNamedFollowup.sessionId)
+    bootPre.ctx.sessions.get(sNamedFollowup.sessionId)!.append('session/title', {
+      title: 'Pre-Upgrade Research Chat',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    await bootPre.ctx.sessions.flush(bootPre.ctx.sessions.get(sNamedFollowup.sessionId)!)
+
+    const sNamedMention = await bootPre.ctx.sessionController.create({ workspaceId: ws.id })
+    await bootPre.ctx.sessionController.prompt({
+      sessionId: sNamedMention.sessionId,
+      requestId: 'at-2' as SessionRequestId,
+      content: [{ type: 'text', text: 'Second legacy conversation opening' }],
+      mode: 'queue',
+    }, sig)
+    await waitAgentIdle(bootPre.ctx, sNamedMention.sessionId)
+    bootPre.ctx.sessions.get(sNamedMention.sessionId)!.append('session/title', {
+      title: 'Budget Analysis 2026',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    await bootPre.ctx.sessions.flush(bootPre.ctx.sessions.get(sNamedMention.sessionId)!)
+
+    const sPromptOnly = await bootPre.ctx.sessionController.create({ workspaceId: ws.id })
+    await bootPre.ctx.sessionController.prompt({
+      sessionId: sPromptOnly.sessionId,
+      requestId: 'at-3' as SessionRequestId,
+      content: [{ type: 'text', text: 'Original opening prompt only' }],
+      mode: 'queue',
+    }, sig)
+    await waitAgentIdle(bootPre.ctx, sPromptOnly.sessionId)
+
+    const sAutoModelTitled = await bootPre.ctx.sessionController.create({ workspaceId: ws.id })
+    await bootPre.ctx.sessionController.prompt({
+      sessionId: sAutoModelTitled.sessionId,
+      requestId: 'at-4' as SessionRequestId,
+      content: [{ type: 'text', text: 'Original question replaced by model title' }],
+      mode: 'queue',
+    }, sig)
+    await waitAgentIdle(bootPre.ctx, sAutoModelTitled.sessionId)
+    type TitleProviderId = Extract<
+      Parameters<typeof bootPre.ctx.sessions.get>[0] extends never
+        ? never
+        : Extract<SessionEvent, { type: 'session/title' }>['data']['source'],
+      { kind: 'provider' }
+    >['provider']
+    const autoSession = bootPre.ctx.sessions.get(sAutoModelTitled.sessionId)!
+    const autoUserSeq = autoSession.snapshotEvents().find(e => e.type === 'user/message')!.seq
+    autoSession.append('session/title', {
+      title: 'Model Generated Summary Title',
+      messageSeqs: [autoUserSeq],
+      source: {
+        kind: 'provider',
+        provider: 'builtin-llm' as TitleProviderId,
+        model: { provider: 'mock', model: 'mock' },
+      },
+    })
+    await bootPre.ctx.sessions.flush(autoSession)
+
+    const sUntitledPrompt = await bootPre.ctx.sessionController.create({ workspaceId: ws.id })
+    await bootPre.ctx.sessions.flush(bootPre.ctx.sessions.get(sUntitledPrompt.sessionId)!)
+
+    const sUntitledMention = await bootPre.ctx.sessionController.create({ workspaceId: ws.id })
+    await bootPre.ctx.sessions.flush(bootPre.ctx.sessions.get(sUntitledMention.sessionId)!)
+
+    await bootPre.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(bootPre.ctx), 1)
+
+    // 2. Restart with Project Workspace enabled and submit UI-style requests (NO `title` field).
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountProjectWorkspace: true,
+    })
+    await boot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'ADOPTED_TITLE_RULES',
+    })
+
+    const beforeOv = await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+    expect(beforeOv.sessions.find(s => s.sessionId === sNamedFollowup.sessionId)?.title).toBe('Pre-Upgrade Research Chat')
+    expect(beforeOv.sessions.find(s => s.sessionId === sNamedMention.sessionId)?.title).toBe('Budget Analysis 2026')
+    expect(beforeOv.sessions.find(s => s.sessionId === sPromptOnly.sessionId)?.title).toBe('Original opening prompt only')
+    expect(beforeOv.sessions.find(s => s.sessionId === sAutoModelTitled.sessionId)?.title).toBe('Model Generated Summary Title')
+
+    // Also verify warm live explicit rename prior to first composer use takes priority over prior title.
+    await boot1.ctx.sessionController.resolveAgent(sNamedFollowup.sessionId)
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: sNamedFollowup.sessionId,
+      prompt: 'Also check appendix B please',
+    })
+    await waitAgentIdle(boot1.ctx, sNamedFollowup.sessionId)
+
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: sNamedMention.sessionId,
+      prompt: '',
+      explicitMentions: [{ kind: 'asset', target: 'notes.md' }],
+    })
+
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: sPromptOnly.sessionId,
+      prompt: 'Follow-up after opening prompt',
+    })
+    await waitAgentIdle(boot1.ctx, sPromptOnly.sessionId)
+
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: sAutoModelTitled.sessionId,
+      prompt: 'Go on to the second document',
+    })
+    await waitAgentIdle(boot1.ctx, sAutoModelTitled.sessionId)
+
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: sUntitledPrompt.sessionId,
+      prompt: 'First prompt on genuinely untitled session',
+    })
+    await waitAgentIdle(boot1.ctx, sUntitledPrompt.sessionId)
+
+    await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      sessionId: sUntitledMention.sessionId,
+      prompt: '',
+      explicitMentions: [{ kind: 'asset', target: 'notes.md' }],
+    })
+
+    const assertExpectedTitles = (ov: Awaited<ReturnType<typeof boot1.ctx.desktopProjectWorkspace.getOverview>>) => {
+      expect(ov.sessions.find(s => s.sessionId === sNamedFollowup.sessionId)).toMatchObject({
+        title: 'Pre-Upgrade Research Chat',
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      expect(ov.sessions.find(s => s.sessionId === sNamedMention.sessionId)).toMatchObject({
+        title: 'Budget Analysis 2026',
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      expect(ov.sessions.find(s => s.sessionId === sPromptOnly.sessionId)).toMatchObject({
+        title: 'Original opening prompt only',
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      expect(ov.sessions.find(s => s.sessionId === sAutoModelTitled.sessionId)).toMatchObject({
+        title: 'Model Generated Summary Title',
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      expect(ov.sessions.find(s => s.sessionId === sUntitledPrompt.sessionId)).toMatchObject({
+        title: 'First prompt on genuinely untitled session',
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      expect(ov.sessions.find(s => s.sessionId === sUntitledMention.sessionId)).toMatchObject({
+        title: 'WorkspaceFolderTitle',
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      // Immutable privacy preserved across all adopted sessions.
+      expect(ov.sharedSessions).toEqual([])
+      expect(ov.sharedActivity.filter(a => a.kind === 'session_created')).toEqual([])
+    }
+
+    assertExpectedTitles(await boot1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }))
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // 3. Cold restart and subsequent retrieval preserve every title and privacy boundary.
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+      mountProjectWorkspace: true,
+    })
+    assertExpectedTitles(await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }))
+    const listedOwner = await boot2.ctx.projectWorkspaces.listProjectSessions({
+      workspaceId: ws.id,
+      audience: 'local-owner',
+    })
+    expect(listedOwner.find(s => s.sessionId === sNamedFollowup.sessionId)?.title).toBe('Pre-Upgrade Research Chat')
+    expect(listedOwner.find(s => s.sessionId === sNamedMention.sessionId)?.title).toBe('Budget Analysis 2026')
+    expect(listedOwner.find(s => s.sessionId === sPromptOnly.sessionId)?.title).toBe('Original opening prompt only')
+    expect(listedOwner.find(s => s.sessionId === sAutoModelTitled.sessionId)?.title).toBe('Model Generated Summary Title')
+
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+  })
+
+  it('preserves fork prompt, cold rename, warm rename, and contended-fork resume titles across post-attach domain/changed and shared activity', { timeout: 35_000 }, async () => {
+    const home = join(tempRoot, 'post-attach-fork-titles-home')
+    const folder = join(tempRoot, 'post-attach-fork-titles-ws')
+    await mkdir(home, { recursive: true })
+    await mkdir(folder, { recursive: true })
+
+    const boot1 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+    })
+    const ws = await boot1.ctx.workspaceRegistry.create(folder, 'WorkspaceFolderTitle')
+    await boot1.ctx.desktopProjectWorkspace.updateBundle({
+      workspaceId: ws.id,
+      expectedRevision: 0,
+      instructions: 'FORK_TITLE_RULES',
+    })
+    const parent = await boot1.ctx.desktopProjectWorkspace.submitComposer({
+      workspaceId: ws.id,
+      isPrivate: false,
+      title: 'Custom Shared Parent Title',
+      prompt: 'Shared parent opening prompt',
+    })
+    await waitAgentIdle(boot1.ctx, parent.sessionId)
+
+    // 1. Fail attachSession on 4 forks: warm rename retry, cold prompt retry, cold rename retry,
+    //    and cold-resumed fork that receives a live session/title before unlocked workspace.attachSession.
+    const liveWs = boot1.ctx.workspaceRegistry.get(ws.id)!
+    const origAttach = liveWs.attachSession.bind(liveWs)
+    liveWs.attachSession = async () => { throw new Error('SIMULATED_ATTACH_FAIL') }
+    const extractFailedForkSessionId = (err: unknown): SessionId => {
+      const sid = (err as { readonly details?: { readonly sessionId?: SessionId } }).details?.sessionId
+      if (sid === undefined) throw new Error(`expected failed fork details.sessionId, got ${String(err)}`)
+      return sid
+    }
+    let warmRenamedForkId!: SessionId
+    let coldPromptForkId!: SessionId
+    let coldRenamedForkId!: SessionId
+    let coldResumedLiveTitleForkId!: SessionId
+    try {
+      try {
+        await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      } catch (err: unknown) {
+        warmRenamedForkId = extractFailedForkSessionId(err)
+      }
+      try {
+        await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      } catch (err: unknown) {
+        coldPromptForkId = extractFailedForkSessionId(err)
+      }
+      try {
+        await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      } catch (err: unknown) {
+        coldRenamedForkId = extractFailedForkSessionId(err)
+      }
+      try {
+        await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })
+      } catch (err: unknown) {
+        coldResumedLiveTitleForkId = extractFailedForkSessionId(err)
+      }
+    } finally {
+      liveWs.attachSession = origAttach
+    }
+    expect(warmRenamedForkId).toBeTruthy()
+    expect(coldPromptForkId).toBeTruthy()
+    expect(coldRenamedForkId).toBeTruthy()
+    expect(coldResumedLiveTitleForkId).toBeTruthy()
+
+    // Warm rename before retrying attachment via sessionController.create({ sessionId, workspaceId })!
+    boot1.ctx.sessions.get(warmRenamedForkId)!.append('session/title', {
+      title: 'Warm Renamed Fork',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    await boot1.ctx.sessions.flush(boot1.ctx.sessions.get(warmRenamedForkId)!)
+    await boot1.ctx.sessionController.create({ sessionId: warmRenamedForkId, workspaceId: ws.id })
+
+    // Persist rename on coldRenamedForkId before restart (unattached).
+    boot1.ctx.sessions.get(coldRenamedForkId)!.append('session/title', {
+      title: 'Cold Renamed Fork',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    await boot1.ctx.sessions.flush(boot1.ctx.sessions.get(coldRenamedForkId)!)
+
+    // Contended fork: SQLite locked during sessionController.fork!
+    const sqlitePath = await findWorkspaceSqlitePath(home)
+    const lockDb = new DatabaseSync(sqlitePath)
+    lockDb.exec('BEGIN IMMEDIATE')
+    let contendedForkId!: SessionId
+    try {
+      contendedForkId = (await boot1.ctx.sessionController.fork({ sessionId: parent.sessionId })).sessionId
+    } finally {
+      lockDb.exec('ROLLBACK')
+      lockDb.close()
+    }
+
+    await boot1.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot1.ctx), 1)
+
+    // 2. Restart cold: resume + detach/reattach contendedForkId BEFORE getOverview, and retry cold forks!
+    const boot2 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+    })
+    await boot2.ctx.sessionController.resolveAgent(contendedForkId)
+    const ws2 = boot2.ctx.workspaceRegistry.get(ws.id)!
+    await ws2.detachSession(contendedForkId)
+    await ws2.attachSession(contendedForkId)
+
+    await boot2.ctx.sessionController.create({ sessionId: coldPromptForkId, workspaceId: ws.id })
+    await boot2.ctx.sessionController.create({ sessionId: coldRenamedForkId, workspaceId: ws.id })
+
+    // Resume coldResumedLiveTitleForkId first, emit a live session/title, then attach unlocked!
+    await boot2.ctx.sessionController.resolveAgent(coldResumedLiveTitleForkId)
+    const resumedForkSession = boot2.ctx.sessions.get(coldResumedLiveTitleForkId)!
+    resumedForkSession.append('session/title', {
+      title: 'Live Title Before Reattach',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    await boot2.ctx.sessions.flush(resumedForkSession)
+    await ws2.attachSession(coldResumedLiveTitleForkId)
+
+    const assertForkTitlesAndActivity = (ov: Awaited<ReturnType<typeof boot2.ctx.desktopProjectWorkspace.getOverview>>) => {
+      const checks: ReadonlyArray<readonly [SessionId, string]> = [
+        [warmRenamedForkId, 'Warm Renamed Fork'],
+        [coldPromptForkId, 'Shared parent opening prompt'],
+        [coldRenamedForkId, 'Cold Renamed Fork'],
+        [coldResumedLiveTitleForkId, 'Live Title Before Reattach'],
+        [contendedForkId, 'Shared parent opening prompt'],
+      ]
+      for (const [sid, expectedTitle] of checks) {
+        const sess = ov.sharedSessions.find(s => s.sessionId === sid)
+        expect(sess?.title).toBe(expectedTitle)
+        const acts = ov.sharedActivity.filter(a => a.kind === 'session_created' && a.entityId === sid)
+        expect(acts).toHaveLength(1)
+        expect(acts[0]?.summary).toBe(`Started project session "${expectedTitle}"`)
+      }
+    }
+
+    assertForkTitlesAndActivity(await boot2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }))
+    await boot2.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot2.ctx), 1)
+
+    // 3. Another restart confirms durability and zero duplicate rows/activity.
+    const boot3 = await bootHost({
+      dshHome: home,
+      workspaceRoot: folder,
+      mountSessionController: true,
+    })
+    assertForkTitlesAndActivity(await boot3.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }))
+    const checkDb = new DatabaseSync(sqlitePath, { readOnly: true })
+    try {
+      for (const sid of [warmRenamedForkId, coldPromptForkId, coldRenamedForkId, coldResumedLiveTitleForkId, contendedForkId]) {
+        expect((checkDb.prepare('SELECT COUNT(*) AS n FROM project_sessions WHERE session_id = ?').get(sid) as { n: number }).n)
+          .toBe(1)
+      }
+    } finally {
+      checkDb.close()
+    }
+
+    await boot3.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(boot3.ctx), 1)
+  })
 })

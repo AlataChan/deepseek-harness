@@ -8,7 +8,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, FiberState } from '@deepseek-ai/cordis'
@@ -17,6 +17,10 @@ import { z } from 'zod'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
+import {
+  askKnowledgeBindingProjectionDefinition,
+  askKnowledgeBindingsProjectionDefinition,
+} from '@deepseek-ai/dsh-host-ask-knowledge'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-session'
@@ -795,5 +799,145 @@ describe('Session control projection frames', () => {
     // Frame seq aligns with the tail block's asOfSeq vocabulary (higher-seq-wins compatible).
     const tail = await opening(proxy, session.id)
     expect(tail.projections.asOfSeq).toBe(pushes.at(-1)?.seq)
+  })
+
+  it('invalidates incompatible v2 askKnowledgeBinding cache hints while preserving v1 logs and v1-to-current upgrades', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-api-projcache-ak-'))
+    const boot = async (): Promise<Context> => {
+      const ctx = new Context()
+      ownedContexts.add(ctx)
+      await ctx.plugin(Storage)
+      await ctx.plugin(StorageJson, { root })
+      await ctx.plugin(StorageDomain, { backend: 'json' })
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+      await ctx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
+      await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 100, writeIntervalMs: 60_000 })
+      return ctx
+    }
+    try {
+      const staleId = SessionId('session-ak-v2-stale-cache')
+      const legacyId = SessionId('session-ak-v1-legacy-cache')
+      const oldLib = { libraryId: 'lib-old', displayName: 'OLD_DETACHED_LIB' }
+      const projLib = { libraryId: 'lib-proj', displayName: 'PROJECT_APPENDED_LIB' }
+      const legacyLib = { libraryId: 'lib-v1', displayName: 'LEGACY_V1_LIB' }
+
+      // Boot 1 writes real projection cache checkpoints for both sessions, then we downgrade the
+      // stored checkpoint files on disk to simulate (a) a poisoned pre-release v2 hint and (b) a
+      // legacy v1 checkpoint before Boot 2 reads them.
+      const boot1 = await boot()
+      const staleSess = boot1.sessions.create(staleId, { meta: { createdAt: 100, cwd: '/workspace' } })
+      staleSess.append('ask-knowledge/bound', oldLib)
+      staleSess.append('ask-knowledge/binding-removed', { libraryId: 'lib-old', bindings: [] })
+      staleSess.append('ask-knowledge/binding-appended', { library: projLib, bindings: [oldLib, projLib] })
+      const staleHeader = staleSess.header
+      const staleEvents = staleSess.snapshotEvents()
+      await boot1.sessionProjectionCache.write(staleSess)
+
+      const legacySess = boot1.sessions.create(legacyId, { meta: { createdAt: 200, cwd: '/workspace' } })
+      legacySess.append('ask-knowledge/bound', legacyLib)
+      const legacyHeader = legacySess.header
+      const legacyEvents = legacySess.snapshotEvents()
+      await boot1.sessionProjectionCache.write(legacySess)
+
+      await boot1.fiber.dispose()
+      ownedContexts.delete(boot1)
+
+      const cacheDir = join(root, projectionCacheDomainSpec.name, 'sessions')
+      const stalePath = join(cacheDir, `${staleId}.json`)
+      const staleDoc = JSON.parse(await readFile(stalePath, 'utf8')) as {
+        version: number
+        record: { rows: Record<string, { ver: number; seq: number; val: unknown }> }
+      }
+      staleDoc.record.rows['askKnowledgeBinding'] = { ver: 2, seq: 2, val: oldLib }
+      await writeFile(stalePath, JSON.stringify(staleDoc), 'utf8')
+
+      const legacyPath = join(cacheDir, `${legacyId}.json`)
+      const legacyDoc = JSON.parse(await readFile(legacyPath, 'utf8')) as {
+        version: number
+        record: { rows: Record<string, { ver: number; seq: number; val: unknown }> }
+      }
+      legacyDoc.record.rows['askKnowledgeBinding'] = { ver: 1, seq: 0, val: legacyLib }
+      delete legacyDoc.record.rows['askKnowledgeBindings']
+      await writeFile(legacyPath, JSON.stringify(legacyDoc), 'utf8')
+
+      // Boot 2 opens the persisted cache at current stateVersion (3).
+      const ctx = await boot()
+      ctx.provide('sessionPersistence', {
+        list: async () => [
+          { header: staleHeader, revision: 'test:stale:1' },
+          { header: legacyHeader, revision: 'test:legacy:1' },
+        ],
+      } as never)
+      const gateway = remote(ctx)
+      await new Promise(resolve => setTimeout(resolve, 0))
+
+      const keys = ['askKnowledgeBinding', 'askKnowledgeBindings'] as const
+
+      // 1. Incompatible v2 and legacy v1 cached rows MUST be rejected by cachedSnapshot and list hints!
+      const staleCached = ctx.sessionProjectionCache.cachedSnapshot(staleHeader, keys)
+      expect(staleCached?.values.askKnowledgeBinding).toBeUndefined()
+      expect(staleCached?.values.askKnowledgeBindings).toEqual([projLib])
+
+      const legacyCached = ctx.sessionProjectionCache.cachedSnapshot(legacyHeader, keys)
+      expect(legacyCached).toBeUndefined()
+
+      const listed = await gateway.list(request({}))
+      if (!listed.ok) throw new Error('expected ok list response')
+      const staleRow = listed.value.items.find(item => item.sessionId === staleId)
+      expect(staleRow?.projections?.values.askKnowledgeBinding).toBeUndefined()
+      expect(staleRow?.projections?.values.askKnowledgeBindings).toEqual([projLib])
+      const legacyRow = listed.value.items.find(item => item.sessionId === legacyId)
+      expect(legacyRow?.projections?.values.askKnowledgeBinding).toBeUndefined()
+
+      // 2. coldSnapshot and restore refold past the incompatible v2 row and upgrade to stateVersion 3!
+      const staleCold = ctx.sessionProjectionCache.coldSnapshot(staleHeader, 0, staleEvents)
+      expect(staleCold.values.askKnowledgeBinding).toEqual(projLib)
+      expect(staleCold.values.askKnowledgeBindings).toEqual([projLib])
+
+      const restoredFromV2 = ctx.sessionProjections.restore(
+        {
+          askKnowledgeBinding: { ver: 2, seq: 2, val: oldLib },
+          askKnowledgeBindings: { ver: 2, seq: 2, val: [projLib] },
+        },
+        staleEvents,
+        0,
+        staleHeader,
+        0,
+      )
+      expect(restoredFromV2.checkpoint.askKnowledgeBinding?.ver).toBe(3)
+      expect(restoredFromV2.snapshot.values.askKnowledgeBinding).toEqual(projLib)
+      expect(restoredFromV2.snapshot.values.askKnowledgeBindings).toEqual([projLib])
+
+      // 3. Pure legacy v1 log (including legacy v1 checkpoint row) refolds cleanly and upgrades to stateVersion 3!
+      const legacyCold = ctx.sessionProjectionCache.coldSnapshot(legacyHeader, 0, legacyEvents)
+      expect(legacyCold.values.askKnowledgeBinding).toEqual(legacyLib)
+      expect(legacyCold.values.askKnowledgeBindings).toEqual([legacyLib])
+
+      const upgraded = ctx.sessionProjections.restore(
+        { askKnowledgeBinding: { ver: 1, seq: 0, val: legacyLib } },
+        legacyEvents,
+        0,
+        legacyHeader,
+        0,
+      )
+      expect(upgraded.checkpoint.askKnowledgeBinding?.ver).toBe(3)
+      expect(upgraded.snapshot.values.askKnowledgeBinding).toEqual(legacyLib)
+      expect(upgraded.snapshot.values.askKnowledgeBindings).toEqual([legacyLib])
+
+      // 4. Writing a fresh current-version checkpoint serves askKnowledgeBinding at stateVersion 3!
+      const liveSession = ctx.sessions.create(SessionId('session-ak-v3-fresh'), {
+        meta: { createdAt: 300, cwd: '/workspace' },
+      })
+      liveSession.append('ask-knowledge/bound', legacyLib)
+      await ctx.sessionProjectionCache.write(liveSession)
+      const freshCached = ctx.sessionProjectionCache.cachedSnapshot(liveSession.header, keys)
+      expect(freshCached?.values.askKnowledgeBinding).toEqual(legacyLib)
+      expect(ctx.sessionProjections.checkpoint(liveSession).askKnowledgeBinding?.ver).toBe(3)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

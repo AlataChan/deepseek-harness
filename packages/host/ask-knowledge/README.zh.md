@@ -37,4 +37,4 @@ None, as this Service Definition owns only the capability vocabulary and term sc
 <a id="dev-note"></a>
 ### 开发备注
 
-seam 拥有词汇而不是文案：中性错误码与 `ASK_KNOWLEDGE_TERMS_SCHEMA` 从这里导出，中文句子由 overlay 映射。遗留的 `ask-knowledge/bound`/`unbound` 以及有序事件 `ask-knowledge/binding-appended`/`bindings-reordered`/`binding-removed` 在此合并进 `SessionEventMap`（无 `@mode`）。Provider 注册有序列表投影 `askKnowledgeBindings` 与兼容投影 `askKnowledgeBinding`（`stateVersion: 2`，即便面对陈旧事件快照也确定性地投影首项剩余绑定或 `null`），可选提供 `withSessionLock` 将多事件持久提交与并发资料库变更串行化，并保持 `/client` 出口为纯类型以防浏览器聚合加载 Host 服务。
+seam 拥有词汇而不是文案：中性错误码与 `ASK_KNOWLEDGE_TERMS_SCHEMA` 从这里导出，中文句子由 overlay 映射。遗留的 `ask-knowledge/bound`/`unbound` 以及有序事件 `ask-knowledge/binding-appended`/`bindings-reordered`/`binding-removed` 在此合并进 `SessionEventMap`（无 `@mode`）。Provider 注册有序列表投影 `askKnowledgeBindings` 与兼容投影 `askKnowledgeBinding`（`stateVersion: 3`，即便面对陈旧事件快照也确定性地投影首项剩余绑定或 `null`，并使旧版 `v1`/`v2` 缓存提示失效同时保持 `v1` 日志回放有效），可选提供 `withSessionLock` 将多事件持久提交与并发资料库变更串行化，并保持 `/client` 出口为纯类型以防浏览器聚合加载 Host 服务。

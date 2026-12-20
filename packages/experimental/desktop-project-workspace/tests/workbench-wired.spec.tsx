@@ -452,4 +452,56 @@ describe('Wired Host -> TypertGatewayService -> createProjectWorkbenchOps -> Pro
     await clickReloadOverview()
     expect(host.readSqliteSessionCounts()).toEqual({ committed: 1, staged: 0, starts: 1 })
   })
+
+  it('preserves an adopted conversation user title across unmodified ProjectWorkbench first-use submit without title, reload, and private isolation', async () => {
+    const host = await bootWiredProjectHost({
+      mountSessionController: true,
+      createPreWorkspaceSession: true,
+      preWorkspacePrompt: 'Original pre-upgrade opening question',
+      preWorkspaceTitle: 'Pre-Upgrade Research Chat',
+    })
+    disposers.push(() => host.dispose())
+    const preWsId = host.preWorkspaceSessionId!
+    await host.attachWorkspaceSession(preWsId)
+
+    const connection = {
+      rpc: {
+        call: async (_path: string, endpoint: string, payload: unknown, signal?: AbortSignal) =>
+          host.callRpc(endpoint, payload, signal),
+      },
+    } as Pick<ConnectionHandle, 'rpc'> as ConnectionHandle
+
+    const { slots } = mountWiredClient(connection, host.workspace)
+    render(slots.renderSlot('root', {}) as ReactElement)
+
+    const composerDock = await screen.findByTestId('project-persistent-composer')
+    fireEvent.click(screen.getByRole('tab', { name: '任务' }))
+    const tasksView = screen.getByTestId('project-view-tasks')
+    await waitFor(() => {
+      expect(within(tasksView).getByText('Pre-Upgrade Research Chat')).toBeTruthy()
+      expect(within(tasksView).getByText('待绑定配置')).toBeTruthy()
+    })
+
+    // Unmodified UI existing-task submit sends no `title` field: adopted title MUST survive!
+    fireEvent.change(within(composerDock).getByLabelText('目标会话'), { target: { value: preWsId } })
+    const composerInput = screen.getByTestId<HTMLTextAreaElement>('project-composer-input')
+    fireEvent.change(composerInput, { target: { value: 'Also check appendix B please' } })
+    fireEvent.click(screen.getByTestId('project-composer-send'))
+    await waitFor(() => {
+      expect(composerInput.value).toBe('')
+    })
+    await host.waitAgentIdle(preWsId)
+    await clickReloadOverview()
+
+    await waitFor(() => {
+      expect(within(tasksView).queryByText('待绑定配置')).toBeNull()
+      expect(within(tasksView).getByText('配置 r0')).toBeTruthy()
+      expect(within(tasksView).getByText('Pre-Upgrade Research Chat')).toBeTruthy()
+      expect(within(tasksView).queryByText('Also check appendix B please')).toBeNull()
+    })
+
+    // Immutable privacy preserved: adopted task stays absent from Shared Preview.
+    fireEvent.click(within(tasksView).getByRole('button', { name: '共享预览' }))
+    expect(within(tasksView).queryByText('Pre-Upgrade Research Chat')).toBeNull()
+  })
 })

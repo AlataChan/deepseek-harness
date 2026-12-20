@@ -186,7 +186,7 @@ describe('AskKnowledge seam', () => {
     } as never)).toEqual(bound)
     expect(askKnowledgeBindingProjectionDefinition.wire.view(bound)).toEqual(bound)
     expect(askKnowledgeBindingProjectionDefinition.key).toBe('askKnowledgeBinding')
-    expect(askKnowledgeBindingProjectionDefinition.stateVersion).toBe(2)
+    expect(askKnowledgeBindingProjectionDefinition.stateVersion).toBe(3)
   })
 
   it('folds mixed legacy and ordered multi-library events with deterministic primary projection', () => {
