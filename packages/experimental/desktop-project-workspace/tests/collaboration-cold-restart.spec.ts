@@ -249,7 +249,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
       const overviewBefore = await ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
       expect(overviewBefore.sharedSessions.some(s => s.sessionId === collabSessionId)).toBe(false)
       expect(overviewBefore.sessionCredentialStatuses?.[collabSessionId]).toMatchObject({
-        mode: 'collaborative',
+        mode: 'cloud_project',
         epoch: 2,
         transitionedToCollaboration: true,
       })
@@ -278,7 +278,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
       expect(restoredCollab).toMatchObject({
         workspaceId,
         sessionId: collabSessionId,
-        mode: 'collaborative',
+        mode: 'cloud_project',
         epoch: 2,
         transitionedToCollaboration: true,
         personalCredentialTainted: false,
@@ -304,7 +304,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
       expect(restoredChildStatus).toMatchObject({
         workspaceId,
         sessionId: collabSessionId,
-        mode: 'collaborative',
+        mode: 'cloud_project',
         epoch: 2,
         transitionedToCollaboration: true,
       })
@@ -415,7 +415,7 @@ describe('Desktop Project Workspace cold-restart collaboration & disclosure pers
       const overviewAfter = await ctx.desktopProjectWorkspace.getOverview({ workspaceId })
       expect(overviewAfter.sharedSessions.some(s => s.sessionId === collabSessionId)).toBe(false)
       expect(overviewAfter.sessionCredentialStatuses?.[collabSessionId]).toMatchObject({
-        mode: 'collaborative',
+        mode: 'cloud_project',
         epoch: 2,
         transitionedToCollaboration: true,
       })

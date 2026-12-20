@@ -18,6 +18,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   CredentialAccessDeniedError,
   createCredentialTaskScope,
+  isModelProviderAuthContext,
   type LiveCredentialTaskScope,
 } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
@@ -557,7 +558,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     this.ctx.inject(['credentials'], (credCtx) => {
       credCtx.effect(
         () => credCtx.credentials.registerAccessGate((operation, target, activeTaskId) => {
-          if (activeTaskId === null) return
+          if (activeTaskId === null || isModelProviderAuthContext()) return
           const entry = this.sessionCredentialScopes.get(SessionId(activeTaskId))
           if (entry === undefined) return
           const liveWs = this.ctx.workspaceRegistry.get(entry.workspaceId)
@@ -572,7 +573,6 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           }
           if (
             entry.scope.mode === 'local_single_user'
-            && (operation === 'resolve' || operation === 'readRecord')
             && !entry.approvedIdentifiers.has(target)
           ) {
             entry.personalCredentialTainted = true
@@ -598,17 +598,38 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const detachChild = entry.scope.transitionedToCollaboration
         ? (): void => {}
         : entry.scope.attachChildAbortController(callController)
+      const upstreamSignal = options.signal
       const onCallerAbort = (): void => {
-        callController.abort(options.signal?.reason)
+        callController.abort(upstreamSignal?.reason)
       }
-      if (options.signal !== undefined) {
-        if (options.signal.aborted) {
-          callController.abort(options.signal.reason)
+      if (upstreamSignal !== undefined) {
+        if (upstreamSignal.aborted) {
+          callController.abort(upstreamSignal.reason)
         } else {
-          options.signal.addEventListener('abort', onCallerAbort, { once: true })
+          upstreamSignal.addEventListener('abort', onCallerAbort, { once: true })
         }
       }
+      const fusedSignal = upstreamSignal === undefined
+        ? callController.signal
+        : AbortSignal.any([upstreamSignal, callController.signal])
+      const hadSignalProp = Object.prototype.hasOwnProperty.call(options, 'signal')
+      const canAssignSignal = !Object.isFrozen(options)
+      const mutableOptions = options as { signal?: AbortSignal | undefined }
       return (async function* () {
+        if (entry.personalCredentialTainted && !entry.scope.isPersonalResultAdmissible(startedEpoch)) {
+          detachChild()
+          upstreamSignal?.removeEventListener('abort', onCallerAbort)
+          throw new CredentialAccessDeniedError(
+            'COLLABORATION_TRANSITION_CANCELLED',
+            'resolve',
+            'llm/stream',
+            entry.scope.taskId,
+            'Personal-tainted session cannot transmit model requests after transition to multi-member collaboration',
+          )
+        }
+        if (canAssignSignal) {
+          mutableOptions.signal = fusedSignal
+        }
         const inner = entry.scope.run(() => next())
         const iterator = entry.scope.run(() => inner[Symbol.asyncIterator]())
         try {
@@ -643,8 +664,18 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           }
         } finally {
           detachChild()
-          options.signal?.removeEventListener('abort', onCallerAbort)
-          await entry.scope.run(() => iterator.return?.())
+          upstreamSignal?.removeEventListener('abort', onCallerAbort)
+          try {
+            await entry.scope.run(() => iterator.return?.())
+          } finally {
+            if (canAssignSignal) {
+              if (hadSignalProp) {
+                mutableOptions.signal = upstreamSignal
+              } else {
+                Reflect.deleteProperty(mutableOptions, 'signal')
+              }
+            }
+          }
         }
       })()
     })
@@ -660,6 +691,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const detachChild = entry.scope.transitionedToCollaboration
         ? (): void => {}
         : entry.scope.attachChildAbortController(toolController)
+      const upstreamSignal = exec.signal
+      exec.signal = AbortSignal.any([upstreamSignal, toolController.signal])
       try {
         const result = await entry.scope.run(() => next())
         if (
@@ -685,6 +718,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         }
         return result
       } finally {
+        exec.signal = upstreamSignal
         detachChild()
       }
     })
@@ -711,8 +745,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         existing.personalCredentialTainted = true
         this.workspacePersonalTaint.add(meta.workspaceId)
       }
-      if (persisted.transitionedToCollaboration && !existing.scope.transitionedToCollaboration) {
-        existing.scope.transitionToCollaboration(persisted.transitionReason ?? undefined)
+      if (persisted.transitionedToCollaboration) {
+        const persistedTargetMode = persisted.mode === 'cloud_project' ? 'cloud_project' : 'collaborative'
+        if (!existing.scope.transitionedToCollaboration || (persistedTargetMode === 'cloud_project' && existing.scope.mode !== 'cloud_project')) {
+          existing.scope.transitionToCollaboration(persisted.transitionReason ?? undefined, persistedTargetMode)
+        }
       }
       return existing
     }
@@ -1055,6 +1092,9 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       }
     }
 
+    const targetMode: 'collaborative' | 'cloud_project' = request.targetMode === 'cloud_project'
+      ? 'cloud_project'
+      : 'collaborative'
     const nextEpoch = !entry.scope.transitionedToCollaboration || entry.scope.mode === 'local_single_user'
       ? entry.scope.epoch + 1
       : entry.scope.epoch
@@ -1063,7 +1103,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     // Persist the collaboration restriction and delegated child mappings durably BEFORE acknowledging.
     const persisted = this.store.persistSessionCredentialScope(meta, {
       rootSessionId: entry.rootSessionId,
-      mode: 'collaborative',
+      mode: targetMode,
       epoch: nextEpoch,
       transitionedToCollaboration: true,
       personalCredentialTainted: entry.personalCredentialTainted,
@@ -1073,7 +1113,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     })
 
     entry.transitionReason = persisted.transitionReason
-    const newEpoch = entry.scope.transitionToCollaboration(reason)
+    const effectiveMode = persisted.mode === 'cloud_project' ? 'cloud_project' : 'collaborative'
+    const newEpoch = entry.scope.transitionToCollaboration(reason, effectiveMode)
 
     let cancelledAgentCount = 0
     if (agents !== undefined) {

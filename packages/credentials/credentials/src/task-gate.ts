@@ -98,9 +98,10 @@ export interface LiveCredentialTaskScope {
    * advances the task epoch, and aborts the root signal plus every attached in-flight call or delegated seat.
    *
    * @param reason - Optional non-secret diagnostic reason attached to abort signals.
+   * @param targetMode - Collaborative target mode (`collaborative` or `cloud_project`, defaults to `collaborative`).
    * @returns New monotonic scope epoch after the transition.
    */
-  transitionToCollaboration(reason?: string): number
+  transitionToCollaboration(reason?: string, targetMode?: 'collaborative' | 'cloud_project'): number
   /**
    * Return whether a personal-connector result started at `startedEpoch` may still enter task state.
    *
@@ -135,6 +136,29 @@ interface InternalTaskScopeState {
 }
 
 const activeScopeStorage = new AsyncLocalStorage<InternalTaskScopeState>()
+const modelProviderAuthStorage = new AsyncLocalStorage<boolean>()
+
+/**
+ * Execute host LLM provider authentication (`resolve`, `readRecord`, `modifyRecord`) outside
+ * personal-connector blocking and taint accounting while preserving any active task scope for
+ * surrounding model and tool execution.
+ *
+ * @param fn - Provider authentication callback.
+ * @returns Callback result.
+ */
+export function runAsModelProviderAuth<T>(fn: () => T): T {
+  return modelProviderAuthStorage.run(true, fn)
+}
+
+/**
+ * Return whether the current `AsyncLocalStorage` context is executing registered host model
+ * provider authentication rather than a personal connector or tool credential access.
+ *
+ * @returns `true` inside {@link runAsModelProviderAuth}.
+ */
+export function isModelProviderAuthContext(): boolean {
+  return modelProviderAuthStorage.getStore() === true
+}
 
 function toStringSet(values: ReadonlySet<string> | readonly string[] | undefined): ReadonlySet<string> {
   if (values === undefined) return new Set<string>()
@@ -188,9 +212,12 @@ export function createCredentialTaskScope(input: CredentialAccessScopeInput): Li
       return activeScopeStorage.run(state, fn)
     },
 
-    transitionToCollaboration(reason = 'Task transitioned to multi-member collaboration'): number {
+    transitionToCollaboration(
+      reason = 'Task transitioned to multi-member collaboration',
+      targetMode: 'collaborative' | 'cloud_project' = 'collaborative',
+    ): number {
       if (!state.transitionedToCollaboration || state.mode === 'local_single_user') {
-        state.mode = 'collaborative'
+        state.mode = targetMode
         state.transitionedToCollaboration = true
         state.epoch += 1
         const abortReason = new CredentialAccessDeniedError(
@@ -205,6 +232,8 @@ export function createCredentialTaskScope(input: CredentialAccessScopeInput): Li
           child.abort(abortReason)
         }
         state.childControllers.clear()
+      } else if (targetMode === 'cloud_project' && state.mode !== 'cloud_project') {
+        state.mode = 'cloud_project'
       }
       return state.epoch
     },
@@ -253,6 +282,7 @@ export function assertActiveCredentialScopeAllows(
   operation: CredentialAccessOperation,
   target: string,
 ): void {
+  if (isModelProviderAuthContext()) return
   const scope = activeScopeStorage.getStore()
   if (scope === undefined || scope.mode === 'local_single_user') return
 

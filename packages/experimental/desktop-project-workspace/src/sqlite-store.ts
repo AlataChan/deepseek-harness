@@ -1351,9 +1351,16 @@ export class ProjectWorkspaceSqliteStore {
       const prior = priorRow !== undefined ? this.rowToSessionCredentialScope(meta.workspaceId, priorRow) : null
 
       const nextTransitioned = (prior?.transitionedToCollaboration ?? false) || input.transitionedToCollaboration
-      const nextMode: CredentialAccessMode = nextTransitioned
-        ? (input.mode === 'local_single_user' ? 'collaborative' : input.mode)
-        : (prior !== null && prior.mode !== 'local_single_user' ? prior.mode : input.mode)
+      const modeRank = (mode: CredentialAccessMode): number => (
+        mode === 'cloud_project' ? 2 : (mode === 'collaborative' ? 1 : 0)
+      )
+      const priorMode: CredentialAccessMode = prior?.mode ?? 'local_single_user'
+      const candidateMode: CredentialAccessMode = nextTransitioned && input.mode === 'local_single_user'
+        ? 'collaborative'
+        : input.mode
+      const nextMode: CredentialAccessMode = modeRank(priorMode) >= modeRank(candidateMode)
+        ? priorMode
+        : candidateMode
       const requestedEpoch = Math.max(1, Math.floor(input.epoch))
       const nextEpoch = Math.max(prior?.epoch ?? 1, requestedEpoch, nextTransitioned ? 2 : 1)
       const nextTainted = (prior?.personalCredentialTainted ?? false) || input.personalCredentialTainted

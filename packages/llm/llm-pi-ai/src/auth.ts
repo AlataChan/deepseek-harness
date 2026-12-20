@@ -15,6 +15,7 @@ import type { AuthContext, Credential, CredentialInfo, CredentialStore } from '@
 import type { Context } from '@deepseek-ai/cordis'
 import {
   credentialKey, credentialKeyId, credentialKeyScope, credentialRef, isCredentialKeySegment, isCredentialRefName,
+  runAsModelProviderAuth,
 } from '@deepseek-ai/dsh-credentials'
 import type { CredentialKey, CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
@@ -144,7 +145,7 @@ export function credentialStoreFrom(ctx: Context): CredentialStore {
       const credentials = ctx.get('credentials')
       if (credentials === undefined) return undefined
       if (!isCredentialKeySegment(providerId)) return undefined
-      return toPiCredential(await credentials.readRecord(recordKeyFor(providerId)))
+      return toPiCredential(await runAsModelProviderAuth(() => credentials.readRecord(recordKeyFor(providerId))))
     },
     async list(): Promise<readonly CredentialInfo[]> {
       const stored = await ctx.get('credentials')?.listRecords() ?? []
@@ -169,10 +170,13 @@ export function credentialStoreFrom(ctx: Context): CredentialStore {
           'UNSTORABLE_PROVIDER_ID',
         )
       }
-      const stored = await writableStore(ctx).modifyRecord(recordKeyFor(providerId), async (current) => {
-        const next = await mutate(toPiCredential(current))
-        return next === undefined ? undefined : toRecord(next)
-      })
+      const stored = await runAsModelProviderAuth(() => writableStore(ctx).modifyRecord(
+        recordKeyFor(providerId),
+        async (current) => {
+          const next = await mutate(toPiCredential(current))
+          return next === undefined ? undefined : toRecord(next)
+        },
+      ))
       return toPiCredential(stored)
     },
     // `async` so a missing service reaches the caller as a rejection: pi-ai's
@@ -208,7 +212,7 @@ export function authContextFrom(ctx: Context): AuthContext {
       // the seam would throw instead of answering "not set".
       if (isCredentialRefName(name)) {
         const credentials = ctx.get('credentials')
-        const hit = await credentials?.resolve(credentialRef(name))
+        const hit = await runAsModelProviderAuth(() => credentials?.resolve(credentialRef(name)))
         if (hit !== undefined) return hit.value
       }
       return launchEnvironmentOf(ctx).get(name)?.value

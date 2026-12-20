@@ -8,7 +8,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { DeepSeekAccount, installAccountTaskCancellation, mergePlatformCookies, platformClientHeaders, platformWireLocale, type AccountBonusBatch, type AccountBonusOrderId, type AccountClientMetadata, type AccountDetails, type AccountUserId, type AccountView, type PlatformSession, type SignInAttemptId, type SignInAttemptView } from '@deepseek-ai/dsh-deepseek-account'
-import { credentialKey } from '@deepseek-ai/dsh-credentials'
+import { credentialKey, runAsModelProviderAuth } from '@deepseek-ai/dsh-credentials'
 import type { AuthorizationSession } from '@deepseek-ai/dsh-authorization'
 import { profile, readAccountDetail, readUnnotifiedBonuses, sendBonusNotified } from './details.ts'
 import { revokeAccount, type LogoutRetryPolicy } from './logout.ts'
@@ -372,7 +372,7 @@ export class PlatformAccount extends DeepSeekAccount {
 
   private async readCurrentGrant(lifetime: AbortController): Promise<z.infer<typeof grant> | null> {
     if (this.closed) return null
-    const record = await this.ctx.credentials.readRecord(KEY)
+    const record = await runAsModelProviderAuth(() => this.ctx.credentials.readRecord(KEY))
     if (record === undefined || lifetime.signal.aborted) return null
     if (record.kind !== 'grant') throw new PlatformAuthError('storage')
     const parsed = grant.safeParse(record.payload)
@@ -386,7 +386,7 @@ export class PlatformAccount extends DeepSeekAccount {
     if (this.closed || this.removing !== undefined) return undefined
     const destination = new URL(url)
     if (destination.origin !== this.inferenceOrigin || destination.username || destination.password) return undefined
-    const record = await this.ctx.credentials.readRecord(KEY)
+    const record = await runAsModelProviderAuth(() => this.ctx.credentials.readRecord(KEY))
     if (record === undefined) return undefined
     if (record.kind !== 'grant') throw new PlatformAuthError('storage')
     const result = grant.safeParse(record.payload)

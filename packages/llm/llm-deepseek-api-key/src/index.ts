@@ -1,5 +1,6 @@
 /** API-key authentication and discovery for the official DeepSeek route. */
 import type { Context } from '@deepseek-ai/cordis'
+import { runAsModelProviderAuth } from '@deepseek-ai/dsh-credentials'
 import { assertUsableApiKey, LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
@@ -21,7 +22,7 @@ export function apply(ctx: Context, config: Config): void {
     const ref = connection.apiKeyEnv
     const credentials = ctx.get('credentials')
     if (credentials !== undefined) {
-      const hit = await credentials.resolve(ref)
+      const hit = await runAsModelProviderAuth(() => credentials.resolve(ref))
       if (hit !== undefined) return assertUsableApiKey(hit.value, 'llm-deepseek', ref)
     } else {
       const ambient = launchEnvironmentOf(ctx).get(ref)

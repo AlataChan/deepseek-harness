@@ -26,6 +26,8 @@ export {
   createCredentialTaskScope,
   CredentialAccessDeniedError,
   currentCredentialTaskId,
+  isModelProviderAuthContext,
+  runAsModelProviderAuth,
   type CredentialAccessDenialCode,
   type CredentialAccessGate,
   type CredentialAccessMode,

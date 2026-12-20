@@ -12,6 +12,7 @@
 
 import { execFile as execFileCb } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
+import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -27,6 +28,7 @@ import {
   credentialKey,
   credentialRef,
 } from '@deepseek-ai/dsh-credentials'
+import * as LlmDeepSeekApiKey from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import {
   LlmAdapter,
   ToolCallId,
@@ -339,7 +341,7 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
       workspaceId: wsA.id,
       sessionId: submitted.sessionId,
     })
-    expect(postTransitionStatus?.mode).toBe('collaborative')
+    expect(postTransitionStatus?.mode).toBe('cloud_project')
     expect(postTransitionStatus?.transitionedToCollaboration).toBe(true)
 
     // Direct provider call inside the transitioned session must fail closed BEFORE streaming!
@@ -842,5 +844,272 @@ describe('Desktop live credential task-scope transitions and pre-transfer disclo
     expect(linuxHttpCalls).toBe(callsBeforePublish)
 
     await publishStore.close()
+  })
+
+  it('allows normal LLM provider auth (DEEPSEEK_API_KEY) without tainting private turns or failing collaborative turns, tracks modifyRecord taint, and propagates transition abort signals', async () => {
+    const dshHome = join(tempRoot, 'dsh-home-f1')
+    const wsCleanDir = join(tempRoot, 'ws-f1-clean')
+    const wsModifyDir = join(tempRoot, 'ws-f1-modify')
+    const credsDir = join(dshHome, 'credentials')
+    await mkdir(wsCleanDir, { recursive: true })
+    await mkdir(wsModifyDir, { recursive: true })
+    await mkdir(credsDir, { recursive: true })
+    await writeFile(join(wsCleanDir, 'notes.md'), '# Clean Project Notes\n', 'utf8')
+
+    // Local synthetic DeepSeek Messages loopback server to exercise real `llm-deepseek-api-key` auth resolution.
+    let apiKeySeen: string | undefined
+    const loopbackServer = createHttpServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8') })
+      req.on('end', () => {
+        void raw
+        apiKeySeen = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const send = (data: Record<string, unknown>) => {
+          res.write(`event: ${String(data['type'])}\ndata: ${JSON.stringify(data)}\n\n`)
+        }
+        send({
+          type: 'message_start',
+          message: {
+            id: 'msg-f1',
+            type: 'message',
+            role: 'assistant',
+            model: 'deepseek-chat',
+            content: [],
+            usage: { input_tokens: 4, output_tokens: 0 },
+          },
+        })
+        send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+        send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Clean reply' } })
+        send({ type: 'content_block_stop', index: 0 })
+        send({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } })
+        send({ type: 'message_stop' })
+        res.end()
+      })
+    })
+    await new Promise<void>(resolveListen => loopbackServer.listen(0, '127.0.0.1', resolveListen))
+    const addr = loopbackServer.address()
+    if (addr === null || typeof addr === 'string') throw new Error('loopback server bind failed')
+    const baseURL = `http://127.0.0.1:${addr.port}`
+
+    const ctx = new Context()
+    contexts.push(ctx)
+    try {
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(Storage)
+      await ctx.plugin(StorageSqlite, { path: join(dshHome, 'storage.sqlite') })
+      await ctx.plugin(StorageDomain, { backend: 'sqlite', routes: {} })
+      await ctx.plugin(JsonlSessionPersistence, { root: join(dshHome, 'sessions') })
+      await ctx.plugin(WorkspaceRegistry)
+      await ctx.plugin(TypertRegistry)
+      await ctx.plugin(LocalCredentialProvider, {
+        path: join(credsDir, 'credentials.yaml'),
+        watch: false,
+      })
+      await ctx.credentials.set(credentialRef('DEEPSEEK_API_KEY'), 'sk-synthetic-model-provider-key')
+      await ctx.credentials.set(credentialRef('PERSONAL_CONNECTOR_KEY'), 'sk-personal-connector-secret')
+      await ctx.plugin(LlmDeepSeekApiKey, {
+        baseURL,
+        thinking: 'disabled',
+        retryPolicy: { mode: 'normal', maxRetries: 0 },
+      })
+      await ctx.plugin(AgentDefaultModelConfig, { provider: 'deepseek-official', model: 'deepseek-chat' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(DesktopProjectWorkspaceProvider, {
+        projectsRoot: join(dshHome, 'project-workspaces'),
+      })
+
+      const wsClean = await ctx.workspaceRegistry.create(wsCleanDir, 'Clean F1 Workspace')
+      const wsModify = await ctx.workspaceRegistry.create(wsModifyDir, 'ModifyRecord Taint Workspace')
+
+      // 1. Clean private turn using real `llm-deepseek-api-key` (`DEEPSEEK_API_KEY`) MUST NOT taint workspace!
+      const privSub = await ctx.projectWorkspaces.submitComposer({
+        workspaceId: wsClean.id,
+        prompt: 'Ordinary private question using default model API key',
+        isPrivate: true,
+      })
+      const privAgent = ctx.agents.get(privSub.sessionId)!
+      await privAgent.whenIdle()
+      expect(apiKeySeen).toBe('sk-synthetic-model-provider-key')
+
+      const cleanEvidence = await ctx.projectWorkspaces.inspectLocalDisclosureEvidence({ workspaceId: wsClean.id })
+      expect(cleanEvidence.workspacePersonalCredentialTainted).toBe(false)
+      const privStatus = await ctx.projectWorkspaces.getSessionCredentialStatus({
+        workspaceId: wsClean.id,
+        sessionId: privSub.sessionId,
+      })
+      expect(privStatus?.personalCredentialTainted).toBe(false)
+
+      // 2. Collaborative local turn (`isPrivate: false`) ALSO succeeds with `DEEPSEEK_API_KEY`,
+      //    while real personal-connector credentials stay strictly blocked!
+      const collabSub = await ctx.projectWorkspaces.submitComposer({
+        workspaceId: wsClean.id,
+        prompt: 'Collaborative turn using default model API key',
+        isPrivate: false,
+      })
+      const collabAgent = ctx.agents.get(collabSub.sessionId)!
+      await collabAgent.whenIdle()
+      await ctx.sessions.flush(collabAgent.session)
+      const collabHandle = await ctx.sessionPersistence.open(collabSub.sessionId, 'read')
+      const collabRead = await collabHandle.read()
+      await collabHandle.close()
+      expect(JSON.stringify(collabRead.events)).toContain('Clean reply')
+
+      let personalBlockedInCollab = false
+      ctx.tools.register(defineTool({
+        name: 'probe_personal_in_collab',
+        description: 'Attempt to read personal connector secret',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        isConcurrencySafe: () => true,
+        execute: async () => {
+          try {
+            await ctx.credentials.resolve(credentialRef('PERSONAL_CONNECTOR_KEY'))
+            return 'LEAKED'
+          } catch (error) {
+            if (error instanceof CredentialAccessDeniedError && error.code === 'PERSONAL_CREDENTIAL_BLOCKED') {
+              personalBlockedInCollab = true
+              return 'BLOCKED'
+            }
+            throw error
+          }
+        },
+      }))
+      const probeRes = await ctx.tools.execute({
+        name: 'probe_personal_in_collab',
+        arguments: {},
+        callId: ToolCallId('call-f1-collab-probe'),
+        agent: collabAgent,
+        signal: new AbortController().signal,
+      })
+      expect(probeRes.isError).not.toBe(true)
+      expect(personalBlockedInCollab).toBe(true)
+
+      // 3. `modifyRecord` on a personal OAuth connector key inside a private turn DOES taint the session & workspace!
+      ctx.tools.register(defineTool({
+        name: 'personal_oauth_refresh',
+        description: 'Refresh personal OAuth token via modifyRecord',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        isConcurrencySafe: () => true,
+        execute: async () => {
+          await ctx.credentials.modifyRecord(credentialKey('personal', 'oauth-refresh'), () => Promise.resolve({
+            kind: 'grant',
+            payload: { accessToken: 'refreshed-personal-tok' },
+          }))
+          return 'REFRESHED'
+        },
+      }))
+      const modSub = await ctx.projectWorkspaces.submitComposer({
+        workspaceId: wsModify.id,
+        prompt: 'Private session before OAuth refresh',
+        isPrivate: true,
+      })
+      const modAgent = ctx.agents.get(modSub.sessionId)!
+      await modAgent.whenIdle()
+      await ctx.tools.execute({
+        name: 'personal_oauth_refresh',
+        arguments: {},
+        callId: ToolCallId('call-f1-oauth-modify'),
+        agent: modAgent,
+        signal: new AbortController().signal,
+      })
+      const modEvidence = await ctx.projectWorkspaces.inspectLocalDisclosureEvidence({ workspaceId: wsModify.id })
+      expect(modEvidence.workspacePersonalCredentialTainted).toBe(true)
+      const modStatus = await ctx.projectWorkspaces.getSessionCredentialStatus({
+        workspaceId: wsModify.id,
+        sessionId: modSub.sessionId,
+      })
+      expect(modStatus?.personalCredentialTainted).toBe(true)
+
+      // 4. Live `options.signal` in `llm/stream` AND `exec.signal` in `tools/execute` are genuinely aborted
+      //    when `transitionSessionToCollaboration` fires!
+      let observedStreamSignal: AbortSignal | undefined
+      let streamEnteredResolve: (() => void) | undefined
+      const streamEntered = new Promise<void>((resolve) => { streamEnteredResolve = resolve })
+      let releaseStream: (() => void) | undefined
+      const streamGate = new Promise<void>((resolve) => { releaseStream = resolve })
+
+      class SignalCheckAdapter extends LlmAdapter {
+        override async listModels(): Promise<LlmModelInfo[]> {
+          return [{ id: 'sig-chat', name: 'Signal Chat', provider: 'sig-mock' }]
+        }
+
+        override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+          observedStreamSignal = options.signal
+          streamEnteredResolve?.()
+          await streamGate
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'late-chunk' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'late-chunk' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      ctx.llm.registerAdapter(['sig-mock'], new SignalCheckAdapter())
+
+      let observedToolSignal: AbortSignal | undefined
+      let toolEnteredResolve: (() => void) | undefined
+      const toolEntered = new Promise<void>((resolve) => { toolEnteredResolve = resolve })
+      let releaseTool: (() => void) | undefined
+      const toolGate = new Promise<void>((resolve) => { releaseTool = resolve })
+      ctx.tools.register(defineTool({
+        name: 'signal_check_tool',
+        description: 'Inspect exec.signal abort on transition',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        isConcurrencySafe: () => true,
+        execute: async (_args, execCtx) => {
+          observedToolSignal = execCtx.signal
+          toolEnteredResolve?.()
+          await toolGate
+          return 'late-tool-output'
+        },
+      }))
+
+      const directCallerOpts: GenerateOptions = {
+        provider: 'sig-mock',
+        model: 'sig-chat',
+        sessionId: privSub.sessionId,
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'Signal test' }], source: { kind: 'user' } })],
+      }
+      const streamPromise = (async () => {
+        for await (const _chunk of ctx.llm.stream(directCallerOpts)) {
+          // Wait for abort
+        }
+      })()
+      const toolPromise = ctx.tools.execute({
+        name: 'signal_check_tool',
+        arguments: {},
+        callId: ToolCallId('call-f1-signal-tool'),
+        agent: privAgent,
+        signal: new AbortController().signal,
+      })
+
+      await Promise.all([streamEntered, toolEntered])
+      expect(observedStreamSignal).toBeDefined()
+      expect(observedStreamSignal?.aborted).toBe(false)
+      expect(observedToolSignal).toBeDefined()
+      expect(observedToolSignal?.aborted).toBe(false)
+
+      await ctx.projectWorkspaces.transitionSessionToCollaboration({
+        workspaceId: wsClean.id,
+        sessionId: privSub.sessionId,
+        targetMode: 'cloud_project',
+        reason: 'Signal propagation test',
+      })
+      expect(observedStreamSignal?.aborted).toBe(true)
+      expect(observedToolSignal?.aborted).toBe(true)
+
+      releaseStream?.()
+      releaseTool?.()
+      await expect(streamPromise).rejects.toBeInstanceOf(CredentialAccessDeniedError)
+      const toolResult = await toolPromise
+      expect(toolResult.isError).toBe(true)
+      // Caller options object did not retain an injected signal property.
+      expect('signal' in directCallerOpts).toBe(false)
+    } finally {
+      loopbackServer.closeAllConnections()
+      await new Promise<void>((resolveClose) => { loopbackServer.close(() => { resolveClose() }) })
+    }
   })
 })

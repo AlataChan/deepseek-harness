@@ -6,6 +6,8 @@ import {
   credentialKey,
   credentialRef,
   currentCredentialTaskId,
+  isModelProviderAuthContext,
+  runAsModelProviderAuth,
 } from '../src/index.ts'
 import { MemoryCredentials } from './memory.ts'
 
@@ -215,5 +217,26 @@ describe('task-scoped pre-resolution credential gate', () => {
     expect(restoredDefaultEpoch.mode).toBe('collaborative')
     expect(restoredDefaultEpoch.transitionedToCollaboration).toBe(true)
     expect(restoredDefaultEpoch.epoch).toBe(2)
+
+    // Upgrading collaborative -> cloud_project monotonically updates mode without altering epoch.
+    expect(restoredDefaultEpoch.transitionToCollaboration('Moved to cloud project', 'cloud_project')).toBe(2)
+    expect(restoredDefaultEpoch.mode).toBe('cloud_project')
+    expect(restoredDefaultEpoch.transitionToCollaboration('Repeat cloud project', 'cloud_project')).toBe(2)
+    expect(restoredDefaultEpoch.mode).toBe('cloud_project')
+
+    // Host LLM provider auth runs outside personal-connector blocking while keeping personal creds blocked.
+    expect(isModelProviderAuthContext()).toBe(false)
+    await restoredDefaultEpoch.run(async () => {
+      expect(isModelProviderAuthContext()).toBe(false)
+      const apiKey = await runAsModelProviderAuth(async () => {
+        expect(isModelProviderAuthContext()).toBe(true)
+        return creds.resolve(credentialRef('PERSONAL_TOKEN'))
+      })
+      expect(apiKey?.value).toBe('secret-personal')
+      expect(isModelProviderAuthContext()).toBe(false)
+      await expect(creds.resolve(credentialRef('PERSONAL_TOKEN'))).rejects.toMatchObject({
+        code: 'COLLABORATION_TRANSITION_CANCELLED',
+      })
+    })
   })
 })
