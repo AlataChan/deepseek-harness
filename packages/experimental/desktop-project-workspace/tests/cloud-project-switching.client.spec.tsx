@@ -681,7 +681,7 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
 
     fireEvent.click(screen.getByRole('tab', { name: 'Assets' }))
     expect(screen.getByPlaceholderText<HTMLInputElement>(/Relative file path/).value).toBe('')
-    expect(screen.getByPlaceholderText<HTMLInputElement>(/Paste text or Markdown/).value).toBe('')
+    expect(screen.getByPlaceholderText<HTMLTextAreaElement>(/Paste text or Markdown/).value).toBe('')
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Upload to Vault' }).disabled).toBe(true)
     expect(screen.getByPlaceholderText<HTMLInputElement>('Search verified project sources...').value).toBe('')
     expect(screen.getByPlaceholderText<HTMLInputElement>('Summarize deliverables for manager review...').value).toBe('')
@@ -694,7 +694,7 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
       expect(screen.getAllByText('docs/alpha.md').length).toBeGreaterThan(0)
     })
     expect(screen.getByPlaceholderText<HTMLInputElement>(/Relative file path/).value).toBe('materials/alpha-only.md')
-    expect(screen.getByPlaceholderText<HTMLInputElement>(/Paste text or Markdown/).value).toBe('ALPHA-DRAFT-899')
+    expect(screen.getByPlaceholderText<HTMLTextAreaElement>(/Paste text or Markdown/).value).toBe('ALPHA-DRAFT-899')
     expect(screen.getByPlaceholderText<HTMLInputElement>('Search verified project sources...').value).toBe('alpha-kb')
     expect(screen.getByPlaceholderText<HTMLInputElement>('Summarize deliverables for manager review...').value).toBe('Alpha handoff note')
     expect(screen.getByPlaceholderText<HTMLTextAreaElement>(/Describe your task/).value).toBe('Alpha composer draft')
