@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Worker } from 'node:worker_threads'
 import { Context } from '@deepseek-ai/cordis'
 import {
   ProjectPlanCardId,
@@ -583,12 +584,15 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       upgradedStore.close()
     }
 
-    // Legacy v2 SQLite database migrates staged_project_sessions in place to v3 with `has_explicit_title`.
+    // Legacy v2 SQLite database migrates staged_project_sessions in place to v3 atomically:
+    // preexisting v2 staged rows retain their staged title verbatim (`has_explicit_title = 1`)
+    // while the added column keeps `DEFAULT 0` identical to fresh v3 databases.
     const v2Root = join(tempRoot, 'projects-v2-upgrade')
     await mkdir(v2Root, { recursive: true })
     const v2DbPath = join(v2Root, 'ws-v2.sqlite')
     const v2Db = new DatabaseSync(v2DbPath)
     v2Db.exec(`
+      PRAGMA journal_mode = WAL;
       CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE project_bundle (
         workspace_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, board_revision INTEGER NOT NULL,
@@ -641,7 +645,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
           bundleRevision: 3,
           createdAt: 2236,
           detachOnAbort: false,
-          hasExplicitTitle: false,
+          hasExplicitTitle: true,
         },
       ])
       upgradedV2Store.stageProjectSession(v2Meta, {
@@ -654,9 +658,39 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
         detachOnAbort: false,
         hasExplicitTitle: true,
       })
-      expect(upgradedV2Store.listStagedProjectSessions(v2Meta).find(s => s.sessionId === SessionId('v3-staged-explicit'))?.hasExplicitTitle)
-        .toBe(true)
+      upgradedV2Store.stageProjectSession(v2Meta, {
+        sessionId: SessionId('v3-staged-implicit'),
+        workspaceId: v2Meta.workspaceId,
+        title: 'Implicit v3 Title',
+        isPrivate: true,
+        bundleRevision: 3,
+        createdAt: 2238,
+        detachOnAbort: false,
+        hasExplicitTitle: false,
+      })
       upgradedV2Store.close()
+
+      // Fresh v3, v1->v3, and v2->v3 databases share identical `staged_project_sessions` column definitions.
+      const readStagedTableInfo = (path: string): unknown[] => {
+        const reader = new DatabaseSync(path, { readOnly: true })
+        try {
+          return reader.prepare('PRAGMA table_info(staged_project_sessions)').all().map(row => ({ ...row }))
+        } finally {
+          reader.close()
+        }
+      }
+      const freshCols = readStagedTableInfo(join(tempRoot, 'projects-rb', 'ws-rb.sqlite'))
+      const v1Cols = readStagedTableInfo(v1DbPath)
+      const v2Cols = readStagedTableInfo(v2DbPath)
+      expect(v1Cols).toEqual(freshCols)
+      expect(v2Cols).toEqual(freshCols)
+      expect(v2Cols).toContainEqual(expect.objectContaining({
+        name: 'has_explicit_title',
+        type: 'INTEGER',
+        notnull: 1,
+        dflt_value: '0',
+      }))
+
       const verifyV3FromV2 = new DatabaseSync(v2DbPath, { readOnly: true })
       try {
         expect((verifyV3FromV2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
@@ -666,18 +700,301 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       } finally {
         verifyV3FromV2.close()
       }
-      // Re-opening an already upgraded v3 database is idempotent and preserves both rows.
+
+      // Re-opening an already upgraded v3 database is idempotent and preserves both explicit and false v3 intent.
       const reopenedV3Store = new ProjectWorkspaceSqliteStore(v2Root, () => 7000)
       try {
         expect(reopenedV3Store.listStagedProjectSessions(v2Meta).map(s => [s.sessionId, s.hasExplicitTitle])).toEqual([
-          [SessionId('v2-staged-1'), false],
+          [SessionId('v2-staged-1'), true],
           [SessionId('v3-staged-explicit'), true],
+          [SessionId('v3-staged-implicit'), false],
         ])
       } finally {
         reopenedV3Store.close()
       }
+
+      // Opening an already initialized genuine v3 store for reads succeeds while another writer holds BEGIN IMMEDIATE.
+      const writerLock = new DatabaseSync(v2DbPath)
+      writerLock.exec('BEGIN IMMEDIATE')
+      const concurrentReadStore = new ProjectWorkspaceSqliteStore(v2Root, () => 7500)
+      try {
+        expect(concurrentReadStore.getBundle(v2Meta).instructions).toBe('Keep v2 instructions')
+        expect(concurrentReadStore.listStagedProjectSessions(v2Meta).map(s => [s.sessionId, s.hasExplicitTitle])).toEqual([
+          [SessionId('v2-staged-1'), true],
+          [SessionId('v3-staged-explicit'), true],
+          [SessionId('v3-staged-implicit'), false],
+        ])
+      } finally {
+        concurrentReadStore.close()
+        writerLock.exec('ROLLBACK')
+        writerLock.close()
+      }
     } finally {
       upgradedV2Store.close()
+    }
+  })
+
+  it('keeps v1/v2->v3 upgrades atomic on failure, preserves concurrent v3 false intent, and repairs incomplete v3 state without reclassifying rows', async () => {
+    const wsPath = join(tempRoot, 'folder-atomic')
+    await mkdir(wsPath, { recursive: true })
+
+    const createLegacyV2Schema = (db: DatabaseSync, workspaceId: string): void => {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE project_bundle (
+          workspace_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, board_revision INTEGER NOT NULL,
+          instructions TEXT NOT NULL, knowledge_library_ids_json TEXT NOT NULL, standing_team_id TEXT,
+          skill_names_json TEXT NOT NULL, credential_refs_json TEXT NOT NULL,
+          plan_export_enabled INTEGER NOT NULL, plan_export_digest TEXT, plan_export_revision INTEGER NOT NULL,
+          plan_export_cards_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE plan_cards (
+          card_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL,
+          title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL,
+          position INTEGER NOT NULL, assignee_kind TEXT NOT NULL, assignee_id TEXT, assignee_label TEXT,
+          linked_session_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE project_activity (
+          activity_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
+          actor TEXT NOT NULL, entity_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE project_sessions (
+          session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+          is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE staged_project_sessions (
+          session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+          is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL,
+          detach_on_abort INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE confirmed_credentials (
+          workspace_id TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, label TEXT,
+          confirmed_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, kind, identifier)
+        );
+        INSERT INTO project_bundle VALUES ('${workspaceId}', 2, 0, 'Atomic v2 instructions', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', 3000);
+        INSERT INTO project_sessions VALUES ('committed-v2', '${workspaceId}', 'Committed v2 Title', 1, 2, 3001);
+        INSERT INTO staged_project_sessions VALUES ('staged-v2', '${workspaceId}', 'Staged v2 Explicit Title', 1, 2, 3002, 0);
+        INSERT INTO meta VALUES ('schema_version', '2');
+        PRAGMA user_version = 2;
+      `)
+    }
+
+    // 1. Interrupted metadata write (RAISE ABORT) during v2 -> v3 leaves the entire v2 store untouched;
+    //    retrying after clearing the fault atomically upgrades to v3 and preserves v2 staged title retention.
+    const abortRoot = join(tempRoot, 'projects-v2-abort')
+    await mkdir(abortRoot, { recursive: true })
+    const abortDbPath = join(abortRoot, 'ws-v2-abort.sqlite')
+    const abortSeed = new DatabaseSync(abortDbPath)
+    createLegacyV2Schema(abortSeed, 'ws-v2-abort')
+    abortSeed.exec(
+      'CREATE TRIGGER fail_meta_v3 BEFORE INSERT ON meta WHEN NEW.key = \'schema_version\' AND NEW.value = \'3\' BEGIN SELECT RAISE(ABORT, \'simulated meta failure\'); END;',
+    )
+    abortSeed.close()
+
+    const abortMeta = makeMeta('ws-v2-abort', wsPath)
+    const failingV2Store = new ProjectWorkspaceSqliteStore(abortRoot, () => 8000)
+    try {
+      expect(() => failingV2Store.getBundle(abortMeta)).toThrow(/simulated meta failure/)
+    } finally {
+      failingV2Store.close()
+    }
+    const inspectAfterAbort = new DatabaseSync(abortDbPath)
+    try {
+      expect((inspectAfterAbort.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+      expect((inspectAfterAbort.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe('2')
+      expect((inspectAfterAbort.prepare('SELECT COUNT(*) AS n FROM pragma_table_info(\'staged_project_sessions\') WHERE name = \'has_explicit_title\'').get() as { n: number }).n).toBe(0)
+      expect((inspectAfterAbort.prepare('SELECT title FROM staged_project_sessions WHERE session_id = \'staged-v2\'').get() as { title: string }).title).toBe('Staged v2 Explicit Title')
+      expect((inspectAfterAbort.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check).toBe('ok')
+      inspectAfterAbort.exec('DROP TRIGGER fail_meta_v3')
+    } finally {
+      inspectAfterAbort.close()
+    }
+    const recoveredV2Store = new ProjectWorkspaceSqliteStore(abortRoot, () => 8001)
+    try {
+      expect(recoveredV2Store.listStagedProjectSessions(abortMeta)).toEqual([
+        expect.objectContaining({
+          sessionId: SessionId('staged-v2'),
+          title: 'Staged v2 Explicit Title',
+          hasExplicitTitle: true,
+        }),
+      ])
+    } finally {
+      recoveredV2Store.close()
+    }
+
+    // 2. Interrupted v1 -> v3 upgrade with SQLite auto-rollback (RAISE ROLLBACK) rolls back DDL cleanly
+    //    without masking the original SQLite error when `db.isTransaction` is already false.
+    const v1RollbackRoot = join(tempRoot, 'projects-v1-rollback')
+    await mkdir(v1RollbackRoot, { recursive: true })
+    const v1RollbackPath = join(v1RollbackRoot, 'ws-v1-rb.sqlite')
+    const v1Seed = new DatabaseSync(v1RollbackPath)
+    v1Seed.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE project_bundle (
+        workspace_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, board_revision INTEGER NOT NULL,
+        instructions TEXT NOT NULL, knowledge_library_ids_json TEXT NOT NULL, standing_team_id TEXT,
+        skill_names_json TEXT NOT NULL, credential_refs_json TEXT NOT NULL,
+        plan_export_enabled INTEGER NOT NULL, plan_export_digest TEXT, plan_export_revision INTEGER NOT NULL,
+        plan_export_cards_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE plan_cards (
+        card_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL,
+        position INTEGER NOT NULL, assignee_kind TEXT NOT NULL, assignee_id TEXT, assignee_label TEXT,
+        linked_session_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_activity (
+        activity_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
+        actor TEXT NOT NULL, entity_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_sessions (
+        session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+        is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE confirmed_credentials (
+        workspace_id TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, label TEXT,
+        confirmed_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, kind, identifier)
+      );
+      INSERT INTO project_bundle VALUES ('ws-v1-rb', 1, 0, 'Keep v1', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', 1000);
+      INSERT INTO meta VALUES ('schema_version', '1');
+      PRAGMA user_version = 1;
+      CREATE TRIGGER fail_v1_rollback BEFORE INSERT ON meta WHEN NEW.key = 'schema_version' AND NEW.value = '3' BEGIN SELECT RAISE(ROLLBACK, 'simulated v1 rollback'); END;
+    `)
+    v1Seed.close()
+    const v1RollbackStore = new ProjectWorkspaceSqliteStore(v1RollbackRoot, () => 8100)
+    try {
+      expect(() => v1RollbackStore.getBundle(makeMeta('ws-v1-rb', wsPath))).toThrow(/simulated v1 rollback/)
+    } finally {
+      v1RollbackStore.close()
+    }
+    const inspectV1 = new DatabaseSync(v1RollbackPath, { readOnly: true })
+    try {
+      expect((inspectV1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+      expect((inspectV1.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe('1')
+      expect((inspectV1.prepare('SELECT COUNT(*) AS n FROM sqlite_master WHERE type = \'table\' AND name = \'staged_project_sessions\'').get() as { n: number }).n).toBe(0)
+    } finally {
+      inspectV1.close()
+    }
+
+    // 3. Concurrent v2 -> v3 open: a second opener that observed `user_version = 2` before acquiring
+    //    `BEGIN IMMEDIATE` rechecks `user_version` inside the write transaction and does NOT misclassify
+    //    a newly inserted v3 pending row (`has_explicit_title = 0`).
+    const raceRoot = join(tempRoot, 'projects-v2-race')
+    await mkdir(raceRoot, { recursive: true })
+    const raceDbPath = join(raceRoot, 'ws-v2-race.sqlite')
+    const raceSeed = new DatabaseSync(raceDbPath)
+    createLegacyV2Schema(raceSeed, 'ws-v2-race')
+    raceSeed.close()
+
+    const sab = new SharedArrayBuffer(16)
+    const ctrl = new Int32Array(sab)
+    const worker = new Worker(`
+      const { workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const ctrl = new Int32Array(workerData.sab);
+      const db = new DatabaseSync(workerData.dbPath);
+      try {
+        db.exec('PRAGMA busy_timeout = 5000');
+        db.exec('BEGIN IMMEDIATE');
+        Atomics.store(ctrl, 0, 1);
+        Atomics.notify(ctrl, 0);
+        Atomics.wait(ctrl, 1, 0, 5000);
+        Atomics.wait(ctrl, 2, 0, 120);
+        db.exec('ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0');
+        db.exec('UPDATE staged_project_sessions SET has_explicit_title = 1');
+        db.exec('PRAGMA user_version = 3');
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run();
+        db.prepare(
+          'INSERT INTO staged_project_sessions (session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort, has_explicit_title) VALUES (?, ?, ?, 1, 2, 3003, 0, 0)',
+        ).run('v3-concurrent-implicit', 'ws-v2-race', 'Concurrent v3 Implicit');
+        db.exec('COMMIT');
+      } finally {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        db.close();
+      }
+    `, { eval: true, workerData: { sab, dbPath: raceDbPath } })
+    const workerDone = new Promise<void>((resolve, reject) => {
+      worker.once('error', reject)
+      worker.once('exit', (code) => {
+        if (code === 0) resolve()
+        else reject(new Error(`concurrent migration worker exited with code ${code}`))
+      })
+    })
+    const raceStore = new ProjectWorkspaceSqliteStore(raceRoot, () => 8200)
+    try {
+      while (Atomics.load(ctrl, 0) === 0) {
+        Atomics.wait(ctrl, 0, 0, 50)
+      }
+      Atomics.store(ctrl, 1, 1)
+      Atomics.notify(ctrl, 1)
+      const rows = raceStore.listStagedProjectSessions(makeMeta('ws-v2-race', wsPath))
+      expect(rows.map(r => [r.sessionId, r.hasExplicitTitle])).toEqual([
+        [SessionId('staged-v2'), true],
+        [SessionId('v3-concurrent-implicit'), false],
+      ])
+    } finally {
+      raceStore.close()
+      await workerDone
+    }
+
+    // 4. Incomplete v3 databases (missing table, missing column, stale meta, or missing bundle row)
+    //    fall through the fast path and repair atomically without reclassifying existing v3 rows.
+    const repairRoot = join(tempRoot, 'projects-v3-repair')
+    await mkdir(repairRoot, { recursive: true })
+
+    // 4a. user_version = 3 with missing tables.
+    const emptyV3 = new DatabaseSync(join(repairRoot, 'ws-v3-notables.sqlite'))
+    emptyV3.exec('PRAGMA user_version = 3')
+    emptyV3.close()
+    const repairStore = new ProjectWorkspaceSqliteStore(repairRoot, () => 8300)
+    try {
+      expect(repairStore.getBundle(makeMeta('ws-v3-notables', wsPath)).revision).toBe(0)
+
+      // 4b. user_version = 3 with all tables except `has_explicit_title` column.
+      const noColPath = join(repairRoot, 'ws-v3-nocol.sqlite')
+      const noColDb = new DatabaseSync(noColPath)
+      createLegacyV2Schema(noColDb, 'ws-v3-nocol')
+      noColDb.exec('PRAGMA user_version = 3; INSERT OR REPLACE INTO meta VALUES (\'schema_version\', \'3\');')
+      noColDb.close()
+      expect(repairStore.listStagedProjectSessions(makeMeta('ws-v3-nocol', wsPath))).toEqual([
+        expect.objectContaining({ sessionId: SessionId('staged-v2'), hasExplicitTitle: false }),
+      ])
+
+      // 4c. user_version = 3 with stale meta.schema_version = '2' and an implicit v3 row.
+      const staleMetaPath = join(repairRoot, 'ws-v3-stalemeta.sqlite')
+      const staleMetaDb = new DatabaseSync(staleMetaPath)
+      createLegacyV2Schema(staleMetaDb, 'ws-v3-stalemeta')
+      staleMetaDb.exec(`
+        ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0;
+        PRAGMA user_version = 3;
+      `)
+      staleMetaDb.close()
+      expect(repairStore.listStagedProjectSessions(makeMeta('ws-v3-stalemeta', wsPath))).toEqual([
+        expect.objectContaining({ sessionId: SessionId('staged-v2'), hasExplicitTitle: false }),
+      ])
+      const checkRepairedMeta = new DatabaseSync(staleMetaPath, { readOnly: true })
+      try {
+        expect((checkRepairedMeta.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe('3')
+      } finally {
+        checkRepairedMeta.close()
+      }
+
+      // 4d. user_version = 3, valid meta, missing project_bundle row for workspace.
+      const noBundlePath = join(repairRoot, 'ws-v3-nobundle.sqlite')
+      const noBundleDb = new DatabaseSync(noBundlePath)
+      createLegacyV2Schema(noBundleDb, 'ws-v3-nobundle')
+      noBundleDb.exec(`
+        ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0;
+        DELETE FROM project_bundle;
+        INSERT OR REPLACE INTO meta VALUES ('schema_version', '3');
+        PRAGMA user_version = 3;
+      `)
+      noBundleDb.close()
+      expect(repairStore.getBundle(makeMeta('ws-v3-nobundle', wsPath)).revision).toBe(0)
+    } finally {
+      repairStore.close()
     }
   })
 
