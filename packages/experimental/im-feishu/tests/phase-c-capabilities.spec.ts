@@ -30,7 +30,7 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import ScheduleService, { ScheduleId } from '@deepseek-ai/dsh-schedule'
+import ScheduleService, { ScheduleId, ScheduleInputError } from '@deepseek-ai/dsh-schedule'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -510,6 +510,8 @@ describe('Phase C Cap 6: Durable clarifications survive restart with exact-asker
 
 describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart dedupe, and uncertain delivery reconciliation', () => {
   it('reports honest unmounted vs mounted qualification, enforces stop conditions & single delivery across restart, and holds uncertain sends without auto-replay', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-15T00:00:00.000Z'))
     const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap9-'))
     cleanups.push(() => rm(dir, { recursive: true, force: true }))
     const dbPath = join(dir, 'cap9.sqlite')
@@ -694,6 +696,67 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
       note: 'Recipient confirmed receipt in DingTalk',
     }, 'admin-carol')
     expect(receiptConfirmed.occurrence.deliveryReceiptKind).toBe('recipient_confirmed')
+  })
+
+  it('enforces ScheduleService future-time validation for one-shot at schedules across future, boundary, and elapsed clocks', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-15T00:00:00.000Z'))
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap9-at-clock-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap9-at-clock.sqlite')
+
+    const { ctx, domains } = await createSqliteStorage(dbPath)
+    const scheduleSvc = new ScheduleService(ctx, {})
+    const domain = await domains.open(cloudSchedulesDomainSpec)
+    const service = new CloudScheduleService(domain, scheduleSvc, {
+      tenantId: 'tenant-qinghe',
+      isProjectAuthorized: () => true,
+      activeEmployeeId: () => 'emp-qinghe',
+      checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'rev-1', generation: 1 }),
+      executeScheduledRun: async () => ({ taskId: 't-at', sessionId: 's-at', replyText: 'ok' }),
+      sendOutboundMessage: async () => ({ kind: 'sent', messageId: 'om_at' }),
+    })
+    await service.reconcileStartup()
+    cleanups.push(async () => { await service.close() })
+
+    const baseInput = {
+      projectCode: 'proj-qinghe',
+      title: '钉钉单次定时简报',
+      prompt: '生成单次简报',
+      timing: { kind: 'at' as const, at: '2026-12-18T09:00:00.000Z' },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'dingtalk' as const,
+        appId: 'ding_app_1',
+        enterpriseId: 'corp_qinghe',
+        personKey: dingTalkPersonKey('ding_app_1', 'corp_qinghe', '$:LWCP:alice'),
+        memberId: 'member-alice',
+        destinationChatId: 'cid_dm_alice',
+        destinationType: 'p2p' as const,
+      },
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }
+
+    // Future date path (2026-12-15 < 2026-12-18): accepted and persisted.
+    const accepted = await service.createSchedule(baseInput, 'admin-carol')
+    expect(accepted.state).toBe('active')
+    expect(service.listSchedules()).toHaveLength(1)
+
+    // Exact boundary (2026-12-18T09:00:00.000Z === at): rejected as not strictly in the future.
+    vi.setSystemTime(new Date('2026-12-18T09:00:00.000Z'))
+    await expect(service.createSchedule(baseInput, 'admin-carol')).rejects.toMatchObject({
+      name: ScheduleInputError.name,
+      code: 'not_future',
+    })
+    expect(service.listSchedules()).toHaveLength(1)
+
+    // Elapsed date path (2026-12-20 > 2026-12-18): rejected as not strictly in the future.
+    vi.setSystemTime(new Date('2026-12-20T00:00:00.000Z'))
+    await expect(service.createSchedule(baseInput, 'admin-carol')).rejects.toMatchObject({
+      name: ScheduleInputError.name,
+      code: 'not_future',
+    })
+    expect(service.listSchedules()).toHaveLength(1)
   })
 
   it('completes timer and manual final runs via owning scheduler lifecycle without re-entrant deadlock across stop conditions, restart, and shutdown', async () => {

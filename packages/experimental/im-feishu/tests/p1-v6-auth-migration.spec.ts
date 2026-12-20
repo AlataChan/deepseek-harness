@@ -37,9 +37,13 @@ import {
   CLOUD_DEPLOYMENT_SCHEMA_V5,
   CLOUD_DEPLOYMENT_SCHEMA_V6,
   CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+  CLOUD_RELEASE_MANIFEST_V3,
+  CLOUD_RELEASE_MANIFEST_V4,
   CLOUD_RELEASE_MANIFEST_V5,
   CLOUD_RELEASE_MANIFEST_V6,
+  CLOUD_RELEASE_MANIFEST_VERSION,
   CloudDeploymentStore,
+  FEISHU_BASE_GET_RECORD_TOOL,
   PROJECT_ASSET_PULL_TOOL,
   PROJECT_ASSET_PUSH_TOOL,
   PROJECT_KB_READ_TOOL,
@@ -50,6 +54,7 @@ import {
   PRIVATE_PILOT_TOOLS,
   RemoteResidentAdminClient,
   ResidentAdminTlsServer,
+  SUPPORTED_CLOUD_WORKFLOWS,
   V6_CLOUD_RELEASE_MANIFEST_VERSIONS,
   createLinuxCapabilityInventory,
   decideTaskTool,
@@ -63,8 +68,10 @@ import {
   resolveEffectiveSeatCapabilities,
   signDeviceProof,
   validateCloudReleaseManifest,
+  type CloudPhaseDReadinessSnapshot,
   type CloudProjectWorkspaceReadinessSnapshot,
   type CloudReleaseManifest,
+  type CloudWebReadinessSnapshot,
   type VerifiedPerson,
 } from '../src/index.ts'
 import {
@@ -571,6 +578,449 @@ describe('P1 Commit 1 · Negotiated v6 project grants, v1-v5 interop, and readin
       new Set(['read', 'write', 'edit', PROJECT_PLAN_QUERY_TOOL]),
     )
     expect(allowedTool.kind).toBe('allow')
+  })
+
+  it('distinguishes unsupported manifestVersion from sparse newer inventories across v1-v6 without duplicate diagnostics or silent downgrades', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-p1-manifest-matrix-')))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const ws = await makeWorkspace(root, '# Matrix Guidelines\n')
+
+    const allTools = [
+      ...PRIVATE_PILOT_TOOLS,
+      ...PROJECT_MATERIAL_TOOLS,
+      'web_search',
+      'web_fetch',
+      FEISHU_BASE_GET_RECORD_TOOL,
+      PROJECT_PLAN_QUERY_TOOL,
+    ]
+    const makeInv = (manifestVersions: readonly number[], installedTools: readonly string[] = allTools) =>
+      createLinuxCapabilityInventory({
+        tenantId: 'tenant-matrix',
+        installedTools,
+        supportedStandingTeams: [],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-1'],
+        authorizedProjects: ['proj-alpha'],
+        manifestVersions,
+      })
+
+    const readyWeb: CloudWebReadinessSnapshot = {
+      search: {
+        capability: 'search',
+        toolRegistered: true,
+        ready: true,
+        providerId: 'deepseek-search-api',
+        configuredProviderId: 'deepseek-search-api',
+        registered: true,
+        configured: true,
+        credentialRequired: true,
+        credentialPresent: true,
+        credentialRef: 'DEEPSEEK_WEB_SEARCH_API_KEY',
+        code: null,
+        reason: null,
+        lastProbe: null,
+      },
+      fetch: {
+        capability: 'fetch',
+        toolRegistered: true,
+        ready: true,
+        providerId: 'http',
+        configuredProviderId: 'http',
+        registered: true,
+        configured: true,
+        credentialRequired: false,
+        credentialPresent: true,
+        credentialRef: null,
+        code: null,
+        reason: null,
+        lastProbe: null,
+      },
+      groupWebGrantsSupported: true,
+    }
+    const readyConn: CloudPhaseDReadinessSnapshot = {
+      version: 1,
+      tenantId: 'tenant-matrix',
+      connectorAuthSeq: 0,
+      providerCapabilities: {
+        supportsIdempotencyKey: false,
+        supportsCompareAndSet: false,
+        supportsFieldSchemaVerification: true,
+      },
+      tools: { getRecordRegistered: true, prepareUpdateRegistered: true, qualified: true },
+      resources: [{
+        resourceId: 'res-matrix-1',
+        connectorKind: 'feishu_base',
+        label: 'Matrix Base',
+        projectCode: 'proj-alpha',
+        feishuAppId: 'cli_matrix_app',
+        feishuTenantKey: 'tenant_matrix_feishu',
+        appToken: 'app_matrix_01',
+        tableId: 'tbl_matrix_01',
+        recordId: 'rec_matrix_01',
+        readProjectionFields: [{ fieldId: 'fld_key', fieldName: '记录编号' }],
+        writableField: { fieldId: 'fld_note', fieldName: '备注', fieldType: 'text', maxLength: 500 },
+        authMode: 'delegated_user_token',
+        status: 'active',
+        readEnabled: true,
+        writeEnabled: false,
+        allowedApproverMemberIds: ['admin-alice'],
+        callerCredentialConfigured: true,
+        callerCredentialExpired: false,
+        callerHasReadScope: true,
+        callerHasWriteScope: false,
+      }],
+      writeCounts: {
+        prepared: 0,
+        approved: 0,
+        submitted: 0,
+        settled: 0,
+        uncertain: 0,
+        failed: 0,
+        rejected: 0,
+        expired: 0,
+        cancelled: 0,
+      },
+      disabledCapabilities: [],
+    }
+    const webGrants = { private: { search: true, fetch: false }, group: { search: false, fetch: false } } as const
+    const connectorGrants = {
+      private: { resources: [{ resourceId: 'res-matrix-1', connectorKind: 'feishu_base' as const, readRecord: true, updateField: false }] },
+      group: { resources: [] },
+    }
+    const projectGrants = {
+      private: { planQuery: true, planMutate: false, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
+      group: { planQuery: false, planMutate: false, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
+    } as const
+    const workflow = SUPPORTED_CLOUD_WORKFLOWS[0]!
+    const fullInv = makeInv(V6_CLOUD_RELEASE_MANIFEST_VERSIONS)
+
+    const derivedPlain = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-matrix',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fullInv,
+    })
+    const derivedV3 = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-matrix',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fullInv,
+      webReadiness: readyWeb,
+      webGrants,
+    })
+    const derivedV4 = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'workflow', profile: EMPLOYEE, workflowId: workflow.workflowId, workflowVersion: workflow.workflowVersion },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-matrix',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fullInv,
+    })
+    const derivedV5 = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-matrix',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fullInv,
+      connectorReadiness: readyConn,
+      connectorGrants,
+    })
+    const derivedV6Only = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-matrix',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fullInv,
+      projectReadiness: FULL_PROJECT_READINESS,
+      projectGrants,
+    })
+    const derivedV6Combined = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-matrix',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: fullInv,
+      webReadiness: readyWeb,
+      connectorReadiness: readyConn,
+      projectReadiness: FULL_PROJECT_READINESS,
+      webGrants,
+      connectorGrants,
+      projectGrants,
+    })
+
+    // 1. Already unsupported manifest versions report a single UNSUPPORTED_MANIFEST_VERSION on manifestVersion
+    //    (no duplicate UNSUPPORTED_MANIFEST_VERSION on webGrants / workflow / connectorGrants), while keeping
+    //    orthogonal missing-tool and malformed-grant diagnostics intact.
+    const v3OnLegacy = validateCloudReleaseManifest(derivedV3.manifest, {
+      checkedBy: 'desktop-preflight',
+      inventory: makeInv([1, 2]),
+      webReadiness: readyWeb,
+    })
+    expect(v3OnLegacy.ok).toBe(false)
+    expect(v3OnLegacy.issues).toHaveLength(1)
+    expect(v3OnLegacy.issues[0]).toMatchObject({ code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'manifestVersion' })
+
+    const v3OnLegacyMissingTool = validateCloudReleaseManifest(derivedV3.manifest, {
+      checkedBy: 'desktop-preflight',
+      inventory: makeInv([1, 2], [...PRIVATE_PILOT_TOOLS]),
+    })
+    expect(v3OnLegacyMissingTool.ok).toBe(false)
+    expect(v3OnLegacyMissingTool.issues.filter(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION')).toHaveLength(1)
+    expect(v3OnLegacyMissingTool.issues.some(i => i.code === 'WEB_CAPABILITY_NOT_READY')).toBe(true)
+
+    const v3MalformedRestoreOnLegacy = validateCloudReleaseManifest({
+      ...derivedV3.manifest,
+      seats: [{
+        ...derivedV3.manifest.seats[0]!,
+        webGrants: {
+          private: { search: false, fetch: false },
+          group: { search: false, fetch: false },
+          restore: { private: { search: true, fetch: false } },
+        },
+      }],
+    }, {
+      checkedBy: 'desktop-preflight',
+      inventory: makeInv([1, 2]),
+      webReadiness: readyWeb,
+    })
+    expect(v3MalformedRestoreOnLegacy.ok).toBe(false)
+    expect(v3MalformedRestoreOnLegacy.issues.filter(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION')).toHaveLength(1)
+    expect(v3MalformedRestoreOnLegacy.issues.some(i => i.code === 'OPTIONAL_CAPABILITY_UNSUPPORTED' && i.field === 'webGrants.restore.private.search')).toBe(true)
+
+    const v4OnLegacy = validateCloudReleaseManifest(derivedV4.manifest, {
+      checkedBy: 'desktop-preflight',
+      inventory: makeInv([1, 2, 3]),
+    })
+    expect(v4OnLegacy.ok).toBe(false)
+    expect(v4OnLegacy.issues.filter(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION')).toHaveLength(1)
+    expect(v4OnLegacy.issues[0]).toMatchObject({ code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'manifestVersion' })
+
+    const v5OnLegacy = validateCloudReleaseManifest(derivedV5.manifest, {
+      checkedBy: 'desktop-preflight',
+      inventory: makeInv([1, 2, 3, 4]),
+      connectorReadiness: readyConn,
+    })
+    expect(v5OnLegacy.ok).toBe(false)
+    expect(v5OnLegacy.issues).toHaveLength(1)
+    expect(v5OnLegacy.issues[0]).toMatchObject({ code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'manifestVersion' })
+
+    const v5OnLegacyMissingTool = validateCloudReleaseManifest(derivedV5.manifest, {
+      checkedBy: 'desktop-preflight',
+      inventory: makeInv([1, 2, 3, 4], [...PRIVATE_PILOT_TOOLS]),
+    })
+    expect(v5OnLegacyMissingTool.ok).toBe(false)
+    expect(v5OnLegacyMissingTool.issues.filter(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION')).toHaveLength(1)
+    expect(v5OnLegacyMissingTool.issues.some(i => i.code === 'CONNECTOR_CAPABILITY_NOT_READY')).toBe(true)
+
+    // 2. Supported newer manifest versions on sparse inventories explicitly refuse each missing older feature.
+    const v4WebOnSparse = validateCloudReleaseManifest({
+      ...derivedV3.manifest,
+      manifestVersion: CLOUD_RELEASE_MANIFEST_V4,
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 4]),
+      webReadiness: readyWeb,
+    })
+    expect(v4WebOnSparse.ok).toBe(false)
+    expect(v4WebOnSparse.issues).toHaveLength(1)
+    expect(v4WebOnSparse.issues[0]).toMatchObject({ code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'webGrants' })
+
+    const v5WebOnSparse = validateCloudReleaseManifest({
+      ...derivedV5.manifest,
+      seats: [{ ...derivedV5.manifest.seats[0]!, webGrants }],
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 5]),
+      webReadiness: readyWeb,
+      connectorReadiness: readyConn,
+    })
+    expect(v5WebOnSparse.ok).toBe(false)
+    expect(v5WebOnSparse.issues).toHaveLength(1)
+    expect(v5WebOnSparse.issues[0]).toMatchObject({ code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'webGrants' })
+
+    const v5WorkflowOnSparse = validateCloudReleaseManifest({
+      ...derivedV4.manifest,
+      manifestVersion: CLOUD_RELEASE_MANIFEST_V5,
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 5]),
+    })
+    expect(v5WorkflowOnSparse.ok).toBe(false)
+    expect(v5WorkflowOnSparse.issues).toHaveLength(1)
+    expect(v5WorkflowOnSparse.issues[0]).toMatchObject({ code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'manifestVersion' })
+    expect(v5WorkflowOnSparse.issues[0]?.message).toContain('workflow manifestVersion 4')
+
+    const v6WorkflowOnSparse = validateCloudReleaseManifest({
+      ...derivedV4.manifest,
+      manifestVersion: CLOUD_RELEASE_MANIFEST_V6,
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 6]),
+    })
+    expect(v6WorkflowOnSparse.ok).toBe(false)
+    expect(v6WorkflowOnSparse.issues).toHaveLength(1)
+    expect(v6WorkflowOnSparse.issues[0]).toMatchObject({ code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'manifestVersion' })
+    expect(v6WorkflowOnSparse.issues[0]?.message).toContain('workflow manifestVersion 4')
+
+    const v6CombinedOnSparse = validateCloudReleaseManifest(derivedV6Combined.manifest, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 6]),
+      webReadiness: readyWeb,
+      connectorReadiness: readyConn,
+      projectReadiness: FULL_PROJECT_READINESS,
+    })
+    expect(v6CombinedOnSparse.ok).toBe(false)
+    expect(v6CombinedOnSparse.issues.map(i => ({ code: i.code, field: i.field }))).toEqual([
+      { code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'webGrants' },
+      { code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'connectorGrants' },
+    ])
+
+    const v6ConnectorOnSparseV3V6 = validateCloudReleaseManifest(derivedV6Combined.manifest, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 6]),
+      webReadiness: readyWeb,
+      connectorReadiness: readyConn,
+      projectReadiness: FULL_PROJECT_READINESS,
+    })
+    expect(v6ConnectorOnSparseV3V6.ok).toBe(false)
+    expect(v6ConnectorOnSparseV3V6.issues.map(i => ({ code: i.code, field: i.field }))).toEqual([
+      { code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'connectorGrants' },
+    ])
+
+    // Derivation against sparse [1, 2, 6] never silently downgrades or drops requested webGrants!
+    const derivedSparseReject = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-matrix',
+      projectCode: 'proj-alpha',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-1',
+      inventory: makeInv([1, 2, 6]),
+      webReadiness: readyWeb,
+      projectReadiness: FULL_PROJECT_READINESS,
+      webGrants,
+      projectGrants,
+    })
+    expect(derivedSparseReject.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_V6)
+    expect(derivedSparseReject.manifest.seats[0]?.webGrants).toBeDefined()
+    expect(derivedSparseReject.manifest.seats[0]?.projectGrants).toBeDefined()
+    expect(derivedSparseReject.validation.ok).toBe(false)
+    expect(derivedSparseReject.validation.issues.map(i => ({ code: i.code, field: i.field }))).toEqual([
+      { code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'webGrants' },
+    ])
+
+    // 3. Unsupported v6 grants retain explicit per-feature refusal on projectGrants without silent downgrade.
+    const v6OnLegacyV5 = validateCloudReleaseManifest(derivedV6Only.manifest, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 4, 5]),
+      projectReadiness: FULL_PROJECT_READINESS,
+    })
+    expect(v6OnLegacyV5.ok).toBe(false)
+    expect(v6OnLegacyV5.issues.map(i => ({ code: i.code, field: i.field }))).toEqual([
+      { code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'manifestVersion' },
+      { code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'projectGrants' },
+    ])
+
+    // 4. Malformed lower-version feature declarations are always rejected per feature.
+    const smuggledV2Web = validateCloudReleaseManifest({
+      ...derivedV3.manifest,
+      manifestVersion: CLOUD_RELEASE_MANIFEST_VERSION,
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1]),
+    })
+    expect(smuggledV2Web.ok).toBe(false)
+    expect(smuggledV2Web.issues.some(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION' && i.field === 'manifestVersion')).toBe(true)
+    expect(smuggledV2Web.issues.some(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION' && i.field === 'webGrants')).toBe(true)
+
+    const smuggledV3Workflow = validateCloudReleaseManifest({
+      ...derivedV4.manifest,
+      manifestVersion: CLOUD_RELEASE_MANIFEST_V3,
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 4]),
+    })
+    expect(smuggledV3Workflow.ok).toBe(false)
+    expect(smuggledV3Workflow.issues.some(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION' && i.message.includes('require manifestVersion 4'))).toBe(true)
+
+    const smuggledV4Conn = validateCloudReleaseManifest({
+      ...derivedV5.manifest,
+      manifestVersion: CLOUD_RELEASE_MANIFEST_V4,
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 4, 5]),
+    })
+    expect(smuggledV4Conn.ok).toBe(false)
+    expect(smuggledV4Conn.issues.some(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION' && i.field === 'connectorGrants')).toBe(true)
+
+    const smuggledV5Proj = validateCloudReleaseManifest({
+      ...derivedV6Only.manifest,
+      manifestVersion: CLOUD_RELEASE_MANIFEST_V5,
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 4, 5, 6]),
+    })
+    expect(smuggledV5Proj.ok).toBe(false)
+    expect(smuggledV5Proj.issues.some(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION' && i.field === 'projectGrants')).toBe(true)
+
+    // 5. Positive controls: plain compatible requests and compatible sparse v6 combinations pass cleanly.
+    expect(validateCloudReleaseManifest(derivedPlain.manifest, { checkedBy: 'linux-runtime', inventory: makeInv([1, 2]) }).ok).toBe(true)
+    expect(validateCloudReleaseManifest(derivedV3.manifest, { checkedBy: 'linux-runtime', inventory: makeInv([1, 2, 3]), webReadiness: readyWeb }).ok).toBe(true)
+    expect(validateCloudReleaseManifest(derivedV4.manifest, { checkedBy: 'linux-runtime', inventory: makeInv([1, 2, 3, 4]) }).ok).toBe(true)
+    expect(validateCloudReleaseManifest(derivedV5.manifest, { checkedBy: 'linux-runtime', inventory: makeInv([1, 2, 3, 4, 5]), connectorReadiness: readyConn }).ok).toBe(true)
+    expect(validateCloudReleaseManifest(derivedV6Only.manifest, { checkedBy: 'linux-runtime', inventory: makeInv([1, 2, 6]), projectReadiness: FULL_PROJECT_READINESS }).ok).toBe(true)
+    expect(validateCloudReleaseManifest({
+      ...derivedV6Only.manifest,
+      seats: [{ ...derivedV6Only.manifest.seats[0]!, webGrants }],
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 6]),
+      webReadiness: readyWeb,
+      projectReadiness: FULL_PROJECT_READINESS,
+    }).ok).toBe(true)
+    expect(validateCloudReleaseManifest({
+      ...derivedV6Only.manifest,
+      seats: [{ ...derivedV6Only.manifest.seats[0]!, connectorGrants }],
+    }, {
+      checkedBy: 'linux-runtime',
+      inventory: makeInv([1, 2, 3, 5, 6]),
+      connectorReadiness: readyConn,
+      projectReadiness: FULL_PROJECT_READINESS,
+    }).ok).toBe(true)
+    expect(validateCloudReleaseManifest(derivedV6Combined.manifest, {
+      checkedBy: 'linux-runtime',
+      inventory: fullInv,
+      webReadiness: readyWeb,
+      connectorReadiness: readyConn,
+      projectReadiness: FULL_PROJECT_READINESS,
+    }).ok).toBe(true)
   })
 
   it('enforces mixed-store v1-v5 vs v6 request/response negotiation and blocks legacy clients from reading, approving, activating, or rolling back v6 revisions even with guessed IDs', async () => {
