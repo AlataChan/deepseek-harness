@@ -6590,4 +6590,345 @@ describe('DesktopProjectWorkspaceProvider — real host integration', { timeout:
       contexts.splice(contexts.indexOf(verifyD.ctx), 1)
     }
   })
+
+  it('retains legacy v2 committed and staged titles across atomic v2->v3 upgrade, interrupted metadata write recovery, repeated reopen, and subsequent fresh v3 implicit intent', { timeout: 60_000 }, async () => {
+    const seedLegacyV2ProjectDb = (
+      dbPath: string,
+      workspaceId: WorkspaceId,
+      row:
+        | { readonly kind: 'committed'; readonly sessionId: SessionId; readonly title: string }
+        | { readonly kind: 'staged'; readonly sessionId: SessionId; readonly title: string },
+    ): void => {
+      const v2Db = new DatabaseSync(dbPath)
+      try {
+        v2Db.exec(`
+          PRAGMA journal_mode = WAL;
+          CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE project_bundle (
+            workspace_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, board_revision INTEGER NOT NULL,
+            instructions TEXT NOT NULL, knowledge_library_ids_json TEXT NOT NULL, standing_team_id TEXT,
+            skill_names_json TEXT NOT NULL, credential_refs_json TEXT NOT NULL, plan_export_enabled INTEGER NOT NULL,
+            plan_export_digest TEXT, plan_export_revision INTEGER NOT NULL, plan_export_cards_json TEXT NOT NULL DEFAULT '{}',
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE plan_cards (
+            card_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
+            description TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL, position INTEGER NOT NULL,
+            assignee_kind TEXT NOT NULL, assignee_id TEXT, assignee_label TEXT, linked_session_id TEXT,
+            is_private INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE project_activity (
+            activity_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
+            actor TEXT NOT NULL, entity_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL
+          );
+          CREATE TABLE project_sessions (
+            session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+            is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL
+          );
+          CREATE TABLE staged_project_sessions (
+            session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+            is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL,
+            detach_on_abort INTEGER NOT NULL DEFAULT 0
+          );
+          CREATE TABLE confirmed_credentials (
+            workspace_id TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, label TEXT,
+            confirmed_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, kind, identifier)
+          );
+          INSERT INTO meta VALUES ('schema_version', '2');
+          INSERT INTO project_bundle VALUES ('${workspaceId}', 1, 0, 'Track annual planning', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', 3000);
+          PRAGMA user_version = 2;
+        `)
+        if (row.kind === 'committed') {
+          v2Db.prepare(
+            'INSERT INTO project_sessions (session_id, workspace_id, title, is_private, bundle_revision, created_at) VALUES (?, ?, ?, 1, 1, 3000)',
+          ).run(row.sessionId, workspaceId, row.title)
+          v2Db.prepare(
+            'INSERT INTO project_activity (activity_id, workspace_id, kind, summary, actor, entity_id, is_private, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, 3000)',
+          ).run('act-v2-1', workspaceId, 'session_created', 'Started private session', 'local-owner', row.sessionId)
+        } else {
+          v2Db.prepare(
+            'INSERT INTO staged_project_sessions (session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort) VALUES (?, ?, ?, 1, 1, 3000, 0)',
+          ).run(row.sessionId, workspaceId, row.title)
+        }
+      } finally {
+        v2Db.close()
+      }
+    }
+
+    const lanes = [
+      {
+        name: 'ordinary',
+        staged: false,
+        concurrentRename: false,
+        stagedOrCommittedTitle: 'Name specified by composer',
+        expectedTitle: 'Name specified by composer',
+        injectMetaFailure: false,
+      },
+      {
+        name: 'explicit-diff',
+        staged: true,
+        concurrentRename: false,
+        stagedOrCommittedTitle: 'Name specified by composer',
+        expectedTitle: 'Name specified by composer',
+        injectMetaFailure: true,
+      },
+      {
+        name: 'explicit-rename',
+        staged: true,
+        concurrentRename: true,
+        stagedOrCommittedTitle: 'Name specified by composer',
+        expectedTitle: 'Name specified by composer',
+        injectMetaFailure: false,
+      },
+      {
+        name: 'explicit-identical',
+        staged: true,
+        concurrentRename: true,
+        stagedOrCommittedTitle: 'Prior working title explicit-identical',
+        expectedTitle: 'Prior working title explicit-identical',
+        injectMetaFailure: false,
+      },
+      {
+        name: 'explicit-workspace',
+        staged: true,
+        concurrentRename: true,
+        stagedOrCommittedTitle: 'Annual planning',
+        expectedTitle: 'Annual planning',
+        injectMetaFailure: false,
+      },
+      {
+        name: 'implicit',
+        staged: true,
+        concurrentRename: false,
+        stagedOrCommittedTitle: 'Prior working title implicit',
+        expectedTitle: 'Prior working title implicit',
+        injectMetaFailure: false,
+      },
+    ] as const
+
+    for (const lane of lanes) {
+      const home = join(tempRoot, `v2-upgrade-home-${lane.name}`)
+      const folder = join(tempRoot, `v2-upgrade-folder-${lane.name}`)
+      await mkdir(join(home, 'project-workspaces'), { recursive: true })
+      await mkdir(folder, { recursive: true })
+      const priorTitle = `Prior working title ${lane.name}`
+      const renamedTitle = `Verified updated title ${lane.name}`
+
+      // Seed real workspace + real JSONL session history with pre-bind title(s) and durable `project/session-bound`.
+      const pre = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        mountSessionController: true,
+        mountProjectWorkspace: false,
+      })
+      const ws = await pre.ctx.workspaceRegistry.create(folder, 'Annual planning')
+      const created = await pre.ctx.sessionController.create({ workspaceId: ws.id })
+      const live = pre.ctx.sessions.get(created.sessionId)!
+      live.append('session/title', { title: priorTitle, messageSeqs: [], source: { kind: 'user' } })
+      if (lane.concurrentRename) {
+        live.append('session/title', { title: renamedTitle, messageSeqs: [], source: { kind: 'user' } })
+      }
+      await pre.ctx.sessions.appendDurable(live, [
+        {
+          type: 'project/session-bound',
+          data: {
+            workspaceId: ws.id,
+            projectTitle: 'Annual planning',
+            bundleRevision: 1,
+            instructions: 'Track annual planning',
+            knowledgeLibraries: [],
+            skills: [],
+            approvedCredentialRefs: [],
+            isPrivate: true,
+            boundAt: 3000,
+          },
+        },
+        {
+          type: 'project/mentions',
+          data: {
+            workspaceId: ws.id,
+            mentions: [
+              {
+                kind: 'expert',
+                canonicalToken: '@expert:document',
+                inputToken: '@expert:document',
+                targetId: 'document',
+                label: '公文与材料班子',
+                resolvedContent: 'Standing Team / Expert: 公文与材料班子 (document)',
+              },
+            ],
+          },
+        },
+      ])
+      await pre.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(pre.ctx), 1)
+
+      const sqlitePath = join(home, 'project-workspaces', `${ws.id}.sqlite`)
+      seedLegacyV2ProjectDb(
+        sqlitePath,
+        ws.id,
+        lane.staged
+          ? { kind: 'staged', sessionId: created.sessionId, title: lane.stagedOrCommittedTitle }
+          : { kind: 'committed', sessionId: created.sessionId, title: lane.stagedOrCommittedTitle },
+      )
+
+      if (lane.injectMetaFailure) {
+        // Inject a deterministic metadata write failure during v2 -> v3 upgrade and verify complete rollback.
+        const faultDb = new DatabaseSync(sqlitePath)
+        try {
+          faultDb.exec(
+            'CREATE TRIGGER host_stop_v3_meta BEFORE INSERT ON meta WHEN NEW.key = \'schema_version\' AND NEW.value = \'3\' BEGIN SELECT RAISE(ABORT, \'injected host meta write failure\'); END;',
+          )
+        } finally {
+          faultDb.close()
+        }
+        const interrupted = await bootHost({
+          dshHome: home,
+          workspaceRoot: folder,
+          mountSessionController: true,
+          mountAskKnowledge: true,
+        })
+        await expect(interrupted.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id }))
+          .rejects.toThrow(/injected host meta write failure/)
+        await interrupted.ctx.fiber.dispose()
+        contexts.splice(contexts.indexOf(interrupted.ctx), 1)
+
+        const verifyIntactV2 = new DatabaseSync(sqlitePath)
+        try {
+          expect((verifyIntactV2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+          expect((verifyIntactV2.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe('2')
+          expect((verifyIntactV2.prepare('SELECT COUNT(*) AS n FROM pragma_table_info(\'staged_project_sessions\') WHERE name = \'has_explicit_title\'').get() as { n: number }).n).toBe(0)
+          expect((verifyIntactV2.prepare('SELECT title FROM staged_project_sessions WHERE session_id = ?').get(created.sessionId) as { title: string }).title).toBe(lane.stagedOrCommittedTitle)
+          expect((verifyIntactV2.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check).toBe('ok')
+          verifyIntactV2.exec('DROP TRIGGER host_stop_v3_meta')
+        } finally {
+          verifyIntactV2.close()
+        }
+      }
+
+      // Cold reopen upgrades v2 -> v3 and reconciles staged rows with conservative v2 retention semantics.
+      const upgraded = await bootHost({
+        dshHome: home,
+        workspaceRoot: folder,
+        mountSessionController: true,
+        mountAskKnowledge: true,
+      })
+      const ov = await upgraded.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+      const rows = ov.sessions.filter(s => s.sessionId === created.sessionId)
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({
+        title: lane.expectedTitle,
+        isPrivate: true,
+        bundleRevision: 1,
+      })
+      expect(ov.sharedSessions.some(s => s.sessionId === created.sessionId)).toBe(false)
+      const createdActs = ov.activity.filter(a => a.kind === 'session_created' && a.entityId === created.sessionId)
+      expect(createdActs).toHaveLength(1)
+      expect(createdActs[0]?.summary).toBe('Started private session')
+      expect(ov.sharedActivity.some(a => a.entityId === created.sessionId)).toBe(false)
+      expect(upgraded.captured).toHaveLength(0)
+
+      const inspectV3 = new DatabaseSync(sqlitePath, { readOnly: true })
+      try {
+        expect((inspectV3.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
+        expect((inspectV3.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value).toBe('3')
+        expect((inspectV3.prepare('SELECT title FROM project_sessions WHERE session_id = ?').get(created.sessionId) as { title: string }).title).toBe(lane.expectedTitle)
+        expect(inspectV3.prepare('SELECT session_id FROM staged_project_sessions WHERE session_id = ?').get(created.sessionId)).toBeUndefined()
+      } finally {
+        inspectV3.close()
+      }
+      await upgraded.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(upgraded.ctx), 1)
+
+      // Repeated reopen on `explicit-diff` plus a fresh v3 implicit composer submission (hasExplicitTitle: false)
+      // proves upgraded stores retain v3 rename-adoption intent on subsequent cold recovery.
+      if (lane.name === 'explicit-diff') {
+        const preV3 = await bootHost({
+          dshHome: home,
+          workspaceRoot: folder,
+          mountSessionController: true,
+          mountProjectWorkspace: false,
+        })
+        const adoptedV3 = await preV3.ctx.sessionController.create({ cwd: folder })
+        const adoptedSess = preV3.ctx.sessions.get(adoptedV3.sessionId)!
+        adoptedSess.append('session/title', { title: 'Fresh v3 prior title', messageSeqs: [], source: { kind: 'user' } })
+        await preV3.ctx.sessions.flush(adoptedSess)
+        await preV3.ctx.workspaceRegistry.get(ws.id)!.attachSession(adoptedV3.sessionId)
+        await preV3.ctx.fiber.dispose()
+        contexts.splice(contexts.indexOf(preV3.ctx), 1)
+
+        const reopen1 = await bootHost({
+          dshHome: home,
+          workspaceRoot: folder,
+          mountSessionController: true,
+          mountAskKnowledge: true,
+        })
+        const ovReopen1 = await reopen1.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(ovReopen1.sessions.find(s => s.sessionId === created.sessionId)?.title).toBe(lane.expectedTitle)
+        await reopen1.ctx.sessionController.create({ sessionId: adoptedV3.sessionId, workspaceId: ws.id })
+
+        let releaseAk!: () => void
+        let markAk!: () => void
+        const akEntered = new Promise<void>((resolve) => { markAk = resolve })
+        const akGate = new Promise<void>((resolve) => { releaseAk = resolve })
+        const akGuard = reopen1.ctx.askKnowledge.withSessionLock!(adoptedV3.sessionId, async () => {
+          markAk()
+          await akGate
+        })
+        await akEntered
+
+        const lockDb = new DatabaseSync(sqlitePath)
+        let locked = false
+        const submitV3 = reopen1.ctx.desktopProjectWorkspace.submitComposer({
+          workspaceId: ws.id,
+          sessionId: adoptedV3.sessionId,
+          prompt: '',
+          explicitMentions: [{ kind: 'expert', target: 'document' }],
+        })
+        try {
+          const deadline = Date.now() + 5_000
+          let stagedV3: { readonly has_explicit_title: number } | undefined
+          while (Date.now() < deadline && stagedV3 === undefined) {
+            const probe = new DatabaseSync(sqlitePath, { readOnly: true })
+            try {
+              stagedV3 = probe.prepare('SELECT has_explicit_title FROM staged_project_sessions WHERE session_id = ?').get(adoptedV3.sessionId) as
+                | { readonly has_explicit_title: number }
+                | undefined
+            } finally {
+              probe.close()
+            }
+            if (stagedV3 === undefined) await new Promise<void>(resolve => setTimeout(resolve, 15))
+          }
+          expect(stagedV3?.has_explicit_title).toBe(0)
+          const liveAdopted = reopen1.ctx.sessions.get(adoptedV3.sessionId)!
+          liveAdopted.append('session/title', { title: 'Fresh v3 concurrent rename', messageSeqs: [], source: { kind: 'user' } })
+          await reopen1.ctx.sessions.flush(liveAdopted)
+          lockDb.exec('BEGIN IMMEDIATE')
+          locked = true
+          releaseAk()
+          await akGuard
+          await submitV3
+          await reopen1.ctx.fiber.dispose()
+          contexts.splice(contexts.indexOf(reopen1.ctx), 1)
+        } finally {
+          releaseAk()
+          await akGuard.catch(() => undefined)
+          if (locked) lockDb.exec('ROLLBACK')
+          lockDb.close()
+        }
+
+        const reopen2 = await bootHost({
+          dshHome: home,
+          workspaceRoot: folder,
+          mountSessionController: true,
+          mountAskKnowledge: true,
+        })
+        const ovReopen2 = await reopen2.ctx.desktopProjectWorkspace.getOverview({ workspaceId: ws.id })
+        expect(ovReopen2.sessions.find(s => s.sessionId === created.sessionId)?.title).toBe(lane.expectedTitle)
+        expect(ovReopen2.sessions.find(s => s.sessionId === adoptedV3.sessionId)?.title).toBe('Fresh v3 concurrent rename')
+        await reopen2.ctx.fiber.dispose()
+        contexts.splice(contexts.indexOf(reopen2.ctx), 1)
+      }
+    }
+  })
 })

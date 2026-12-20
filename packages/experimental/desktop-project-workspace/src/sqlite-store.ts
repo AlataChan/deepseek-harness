@@ -46,6 +46,18 @@ const VALID_STATUSES: readonly ProjectPlanStatus[] = ['todo', 'in_progress', 're
 const VALID_PRIORITIES: readonly ProjectPlanPriority[] = ['low', 'medium', 'high']
 const VALID_CREDENTIAL_MODES: readonly CredentialAccessMode[] = ['local_single_user', 'collaborative', 'cloud_project']
 const VALID_AUDIENCE_SCOPES: readonly CloudAudienceScope[] = ['narrow', 'project_members', 'organization_wide']
+const REQUIRED_SCHEMA_TABLES = [
+  'meta',
+  'project_bundle',
+  'plan_cards',
+  'project_activity',
+  'project_sessions',
+  'staged_project_sessions',
+  'confirmed_credentials',
+  'session_credential_scopes',
+  'session_delegated_children',
+  'workspace_disclosure_state',
+] as const
 
 /** Durable credential restriction and personal-taint record persisted per root session in SQLite. */
 export interface PersistedSessionCredentialScope {
@@ -95,7 +107,11 @@ export interface CommittedProjectSessionRecord extends ProjectSessionSummary {
 export interface StagedProjectSessionRecord extends CommittedProjectSessionRecord {
   /** Whether recovery should detach an uncommitted empty session on abort. */
   readonly detachOnAbort: boolean
-  /** Whether `title` came from an explicit composer `title` override rather than an inherited or fallback title. */
+  /**
+   * Whether promotion retains `title` verbatim rather than adopting
+   * session-history titles (true for explicit composer `title` overrides and
+   * migrated schema v2 rows).
+   */
   readonly hasExplicitTitle: boolean
 }
 
@@ -276,6 +292,33 @@ export class ProjectWorkspaceSqliteStore {
     }
   }
 
+  private static assertSupportedSchemaVersion(dbPath: string, version: number): void {
+    if (version !== 0 && version !== 1 && version !== 2 && version !== PROJECT_WORKSPACE_SCHEMA_VERSION) {
+      throw new ProjectWorkspaceError(
+        'SCHEMA_INCOMPATIBLE',
+        `project workspace database "${dbPath}" has schema version ${version}; expected ${PROJECT_WORKSPACE_SCHEMA_VERSION}`,
+      )
+    }
+  }
+
+  private isInitializedCurrentSchema(db: DatabaseSync, workspaceKey: string): boolean {
+    const tables = db.prepare(
+      'SELECT name FROM sqlite_master WHERE type = \'table\'',
+    ).all() as Array<{ readonly name: string }>
+    const tableNames = new Set(tables.map(row => row.name))
+    if (!REQUIRED_SCHEMA_TABLES.every(name => tableNames.has(name))) return false
+    const stagedCols = db.prepare('PRAGMA table_info(staged_project_sessions)').all() as Array<{ readonly name: string }>
+    if (!stagedCols.some(col => col.name === 'has_explicit_title')) return false
+    const metaRow = db.prepare(
+      'SELECT 1 FROM meta WHERE key = \'schema_version\' AND value = ?',
+    ).get(String(PROJECT_WORKSPACE_SCHEMA_VERSION))
+    if (metaRow === undefined) return false
+    const bundleRow = db.prepare(
+      'SELECT 1 FROM project_bundle WHERE workspace_id = ?',
+    ).get(workspaceKey)
+    return bundleRow !== undefined
+  }
+
   /**
    * Ensure the workspace's SQLite database exists, runs any monotonic in-place
    * upgrade up to `PROJECT_WORKSPACE_SCHEMA_VERSION`, fails closed on future
@@ -290,20 +333,79 @@ export class ProjectWorkspaceSqliteStore {
     const dbPath = this.databasePathFor(meta.workspaceId)
     const db = new DatabaseSync(dbPath)
     try {
-      db.exec('PRAGMA journal_mode = WAL')
-      db.exec('PRAGMA foreign_keys = ON')
       db.exec('PRAGMA busy_timeout = 5000')
-      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number }
-      const onDisk = versionRow.user_version
-      if (onDisk < 0 || onDisk > PROJECT_WORKSPACE_SCHEMA_VERSION) {
-        throw new ProjectWorkspaceError(
-          'SCHEMA_INCOMPATIBLE',
-          `project workspace database "${dbPath}" has schema version ${onDisk}; expected <= ${PROJECT_WORKSPACE_SCHEMA_VERSION}`,
-        )
+      db.exec('PRAGMA foreign_keys = ON')
+      const initialVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+      ProjectWorkspaceSqliteStore.assertSupportedSchemaVersion(dbPath, initialVersion)
+
+      if (initialVersion === PROJECT_WORKSPACE_SCHEMA_VERSION && this.isInitializedCurrentSchema(db, key)) {
+        this.databases.set(key, db)
+        return db
       }
-      const now = this.clock()
-      const ensureV2Tables = (): void => {
+
+      const journalRow = db.prepare('PRAGMA journal_mode').get() as { readonly journal_mode: string }
+      if (journalRow.journal_mode.toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode = WAL')
+      }
+
+      this.runTransaction(db, () => {
+        const onDisk = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+        ProjectWorkspaceSqliteStore.assertSupportedSchemaVersion(dbPath, onDisk)
         db.exec(`
+          CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS project_bundle (
+            workspace_id TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL,
+            board_revision INTEGER NOT NULL,
+            instructions TEXT NOT NULL,
+            knowledge_library_ids_json TEXT NOT NULL,
+            standing_team_id TEXT,
+            skill_names_json TEXT NOT NULL,
+            credential_refs_json TEXT NOT NULL,
+            plan_export_enabled INTEGER NOT NULL,
+            plan_export_digest TEXT,
+            plan_export_revision INTEGER NOT NULL,
+            plan_export_cards_json TEXT NOT NULL DEFAULT '{}',
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS plan_cards (
+            card_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            status TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            assignee_kind TEXT NOT NULL,
+            assignee_id TEXT,
+            assignee_label TEXT,
+            linked_session_id TEXT,
+            is_private INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS project_activity (
+            activity_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            entity_id TEXT,
+            is_private INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS project_sessions (
+            session_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            is_private INTEGER NOT NULL,
+            bundle_revision INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS staged_project_sessions (
             session_id TEXT PRIMARY KEY,
             workspace_id TEXT NOT NULL,
@@ -313,6 +415,14 @@ export class ProjectWorkspaceSqliteStore {
             created_at INTEGER NOT NULL,
             detach_on_abort INTEGER NOT NULL DEFAULT 0,
             has_explicit_title INTEGER NOT NULL DEFAULT 0
+          );
+          CREATE TABLE IF NOT EXISTS confirmed_credentials (
+            workspace_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            identifier TEXT NOT NULL,
+            label TEXT,
+            confirmed_at INTEGER NOT NULL,
+            PRIMARY KEY (workspace_id, kind, identifier)
           );
           CREATE TABLE IF NOT EXISTS session_credential_scopes (
             session_id TEXT PRIMARY KEY,
@@ -338,100 +448,31 @@ export class ProjectWorkspaceSqliteStore {
             updated_at INTEGER NOT NULL
           );
         `)
-      }
-      if (onDisk === 0) {
-        this.runTransaction(db, () => {
-          db.exec(`
-            CREATE TABLE IF NOT EXISTS meta (
-              key TEXT PRIMARY KEY,
-              value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS project_bundle (
-              workspace_id TEXT PRIMARY KEY,
-              revision INTEGER NOT NULL,
-              board_revision INTEGER NOT NULL,
-              instructions TEXT NOT NULL,
-              knowledge_library_ids_json TEXT NOT NULL,
-              standing_team_id TEXT,
-              skill_names_json TEXT NOT NULL,
-              credential_refs_json TEXT NOT NULL,
-              plan_export_enabled INTEGER NOT NULL,
-              plan_export_digest TEXT,
-              plan_export_revision INTEGER NOT NULL,
-              plan_export_cards_json TEXT NOT NULL DEFAULT '{}',
-              updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS plan_cards (
-              card_id TEXT PRIMARY KEY,
-              workspace_id TEXT NOT NULL,
-              revision INTEGER NOT NULL,
-              title TEXT NOT NULL,
-              description TEXT NOT NULL,
-              status TEXT NOT NULL,
-              priority TEXT NOT NULL,
-              position INTEGER NOT NULL,
-              assignee_kind TEXT NOT NULL,
-              assignee_id TEXT,
-              assignee_label TEXT,
-              linked_session_id TEXT,
-              is_private INTEGER NOT NULL,
-              created_at INTEGER NOT NULL,
-              updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS project_activity (
-              activity_id TEXT PRIMARY KEY,
-              workspace_id TEXT NOT NULL,
-              kind TEXT NOT NULL,
-              summary TEXT NOT NULL,
-              actor TEXT NOT NULL,
-              entity_id TEXT,
-              is_private INTEGER NOT NULL,
-              created_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS project_sessions (
-              session_id TEXT PRIMARY KEY,
-              workspace_id TEXT NOT NULL,
-              title TEXT NOT NULL,
-              is_private INTEGER NOT NULL,
-              bundle_revision INTEGER NOT NULL,
-              created_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS confirmed_credentials (
-              workspace_id TEXT NOT NULL,
-              kind TEXT NOT NULL,
-              identifier TEXT NOT NULL,
-              label TEXT,
-              confirmed_at INTEGER NOT NULL,
-              PRIMARY KEY (workspace_id, kind, identifier)
-            );
-          `)
-          ensureV2Tables()
+        const stagedCols = db.prepare('PRAGMA table_info(staged_project_sessions)').all() as Array<{ readonly name: string }>
+        if (!stagedCols.some(col => col.name === 'has_explicit_title')) {
+          db.exec('ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0')
+        }
+        if (onDisk === 2) {
+          // Schema v2 omitted explicit-title intent on staged rows; mark preexisting
+          // v2 rows to retain their staged title verbatim on promotion.
+          db.exec('UPDATE staged_project_sessions SET has_explicit_title = 1')
+        }
+        if (onDisk < PROJECT_WORKSPACE_SCHEMA_VERSION) {
           db.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION}`)
-          db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
-            String(PROJECT_WORKSPACE_SCHEMA_VERSION),
-          )
-        })
-      } else if (onDisk < PROJECT_WORKSPACE_SCHEMA_VERSION) {
-        this.runTransaction(db, () => {
-          ensureV2Tables()
-          const stagedCols = db.prepare('PRAGMA table_info(staged_project_sessions)').all() as Array<{ readonly name: string }>
-          if (!stagedCols.some(col => col.name === 'has_explicit_title')) {
-            db.exec('ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0')
-          }
-          db.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION}`)
-          db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
-            String(PROJECT_WORKSPACE_SCHEMA_VERSION),
-          )
-        })
-      }
-      db.prepare(`
-        INSERT OR IGNORE INTO project_bundle (
-          workspace_id, revision, board_revision, instructions,
-          knowledge_library_ids_json, standing_team_id, skill_names_json,
-          credential_refs_json, plan_export_enabled, plan_export_digest,
-          plan_export_revision, plan_export_cards_json, updated_at
-        ) VALUES (?, 0, 0, '', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', ?)
-      `).run(key, now)
+        }
+        const now = this.clock()
+        db.prepare(`
+          INSERT OR IGNORE INTO project_bundle (
+            workspace_id, revision, board_revision, instructions,
+            knowledge_library_ids_json, standing_team_id, skill_names_json,
+            credential_refs_json, plan_export_enabled, plan_export_digest,
+            plan_export_revision, plan_export_cards_json, updated_at
+          ) VALUES (?, 0, 0, '', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', ?)
+        `).run(key, now)
+        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
+          String(PROJECT_WORKSPACE_SCHEMA_VERSION),
+        )
+      })
       this.databases.set(key, db)
       return db
     } catch (error) {
@@ -487,7 +528,9 @@ export class ProjectWorkspaceSqliteStore {
       db.exec('COMMIT')
       return value
     } catch (error) {
-      db.exec('ROLLBACK')
+      if (db.isTransaction) {
+        db.exec('ROLLBACK')
+      }
       throw error
     }
   }
