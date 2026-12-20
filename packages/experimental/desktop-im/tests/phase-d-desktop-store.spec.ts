@@ -588,4 +588,71 @@ describe('Phase D Desktop Host CloudPublishStore', () => {
       organizationWideConfirmed: false,
     })).rejects.toThrow()
   })
+
+  it('refuses missing older web grants explicitly on sparse v5 servers without dropping fields while keeping compatible v5 requests valid', async () => {
+    const fx = await createPhaseDDesktopFixture({ manifestVersions: [1, 2, 5] })
+
+    const listed = await fx.desktopStore.listWorkspaceReleaseFiles(fx.wsDir)
+    const guidelines = listed.files.find(f => f.relativePath === 'guidelines.md')!
+    const reviewed = [{ relativePath: guidelines.relativePath, bytes: guidelines.bytes, sha256: guidelines.sha256! }]
+    const connectorGrants = {
+      private: {
+        resources: [{ resourceId: 'feishu-base-desktop-01', connectorKind: 'feishu_base' as const, readRecord: true, updateField: false }],
+      },
+      group: { resources: [] },
+    }
+
+    const sparseCombined = await fx.desktopStore.preflightRelease({
+      sourceKind: 'employee',
+      sourceId: EMPLOYEE.id,
+      workspaceDir: listed.workspaceDir,
+      selectedRelativePaths: ['guidelines.md'],
+      reviewedFiles: reviewed,
+      guidelinesFile: 'guidelines.md',
+      projectCode: 'proj-phase-d',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      webGrants: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+      connectorGrants,
+    })
+    expect(sparseCombined.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_V5)
+    expect(sparseCombined.manifest.seats[0]?.webGrants).toBeDefined()
+    expect(sparseCombined.manifest.seats[0]?.connectorGrants).toBeDefined()
+    expect(sparseCombined.validation.ok).toBe(false)
+    expect(sparseCombined.validation.issues.map(i => ({ code: i.code, field: i.field }))).toEqual([
+      { code: 'UNSUPPORTED_MANIFEST_VERSION', field: 'webGrants' },
+    ])
+    await expect(fx.desktopStore.submitPublicationRequest({
+      sourceKind: 'employee',
+      sourceId: EMPLOYEE.id,
+      workspaceDir: listed.workspaceDir,
+      selectedRelativePaths: ['guidelines.md'],
+      reviewedFiles: reviewed,
+      guidelinesFile: 'guidelines.md',
+      projectCode: 'proj-phase-d',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      webGrants: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+      connectorGrants,
+      submissionRequestId: 'sparse-v5-web-reject-1',
+      expectedManifestDigest: sparseCombined.validation.manifestDigest,
+      audienceScope: 'narrow',
+      organizationWideConfirmed: false,
+    })).rejects.toMatchObject({ code: 'desktopIm/cloud-invalid-input' })
+
+    const compatibleV5 = await fx.desktopStore.preflightRelease({
+      sourceKind: 'employee',
+      sourceId: EMPLOYEE.id,
+      workspaceDir: listed.workspaceDir,
+      selectedRelativePaths: ['guidelines.md'],
+      reviewedFiles: reviewed,
+      guidelinesFile: 'guidelines.md',
+      projectCode: 'proj-phase-d',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      connectorGrants,
+    })
+    expect(compatibleV5.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_V5)
+    expect(compatibleV5.validation.ok, JSON.stringify(compatibleV5.validation.issues)).toBe(true)
+  })
 })

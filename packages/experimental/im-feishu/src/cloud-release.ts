@@ -1695,6 +1695,10 @@ export interface ValidateCloudReleaseOptions {
  * against a Linux capability inventory, supported rosters, tool/skill ceilings, model routes,
  * provisioned credential references, project grants, file limits, and digests.
  *
+ * Version checks distinguish an unsupported `manifestVersion` from a supported newer manifest
+ * whose sparse Linux inventory omits an older feature version (`v3` web, `v4` workflow, `v5`
+ * connector), while rejecting lower-version feature smuggling and unsupported `v6` project grants.
+ *
  * @param manifest - Portable release manifest to validate.
  * @param options - Validation context including Linux inventory and optional staged file buffers.
  * @returns Structured validation report with per-seat summaries and actionable issues.
@@ -1735,7 +1739,8 @@ export function validateCloudReleaseManifest(
       remediation: 'Align Desktop and Linux resident service versions before publishing.',
     })
   }
-  if (!inventory.manifestVersions.includes(manifest.manifestVersion)) {
+  const manifestVersionSupported = inventory.manifestVersions.includes(manifest.manifestVersion)
+  if (!manifestVersionSupported) {
     addIssue({
       severity: 'error',
       code: 'UNSUPPORTED_MANIFEST_VERSION',
@@ -1744,6 +1749,10 @@ export function validateCloudReleaseManifest(
       remediation: 'Regenerate the release manifest with a supported Octopus Desktop build.',
     })
   }
+  const isSparseUnsupportedOlderVersion = (requiredVersion: number): boolean =>
+    manifestVersionSupported
+    && manifest.manifestVersion > requiredVersion
+    && !inventory.manifestVersions.includes(requiredVersion)
 
   // 2. Tenant and project authorization checks.
   if (enforceTenantMatch && manifest.tenantId !== inventory.tenantId) {
@@ -1806,7 +1815,7 @@ export function validateCloudReleaseManifest(
       resolvedDispatchTarget = manifest.dispatchTarget
     }
   } else if (manifest.sourceKind === 'workflow') {
-    if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V4 || !inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_V4)) {
+    if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V4 || isSparseUnsupportedOlderVersion(CLOUD_RELEASE_MANIFEST_V4)) {
       addIssue({
         severity: 'error',
         code: 'UNSUPPORTED_MANIFEST_VERSION',
@@ -2048,7 +2057,7 @@ export function validateCloudReleaseManifest(
     }
 
     if (seat.webGrants !== undefined) {
-      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V3 || !inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_V3)) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V3 || isSparseUnsupportedOlderVersion(CLOUD_RELEASE_MANIFEST_V3)) {
         addIssue({
           severity: 'error',
           code: 'UNSUPPORTED_MANIFEST_VERSION',
@@ -2169,7 +2178,7 @@ export function validateCloudReleaseManifest(
       }
     }
     if (seat.connectorGrants !== undefined) {
-      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V5 || !inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_V5)) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V5 || isSparseUnsupportedOlderVersion(CLOUD_RELEASE_MANIFEST_V5)) {
         addIssue({
           severity: 'error',
           code: 'UNSUPPORTED_MANIFEST_VERSION',
