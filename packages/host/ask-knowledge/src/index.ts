@@ -267,6 +267,16 @@ export abstract class AskKnowledge extends Service {
   ): Promise<{ readonly binding: AskKnowledgeBinding; finalize(): Promise<void> }>
 
   /**
+   * Optional per-session mutex hook implemented by providers so multi-event
+   * durable commits can serialize against concurrent `attach`, `detach`, and
+   * `reorderBindings` mutations on the same Session without stale binding snapshots.
+   * @param sessionId - Target session identity.
+   * @param fn - Exclusive session work.
+   * @returns The callback result.
+   */
+  withSessionLock?<T>(sessionId: SessionId, fn: () => Promise<T>): Promise<T>
+
+  /**
    * Remove one library from a Session's ordered bindings when `libraryId` is
    * provided, or clear every binding when omitted.
    * @param request - session identity and optional target library id.

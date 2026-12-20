@@ -13,10 +13,14 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { ProjectWorkspaceError } from '@deepseek-ai/dsh-experimental-project-workspace'
-import { AskKnowledgeLibraryId } from '@deepseek-ai/dsh-host-ask-knowledge'
+import {
+  AskKnowledgeLibraryId,
+  askKnowledgeBindingProjectionDefinition,
+  askKnowledgeBindingsProjectionDefinition,
+} from '@deepseek-ai/dsh-host-ask-knowledge'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, type Session } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -1707,6 +1711,14 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
     const inspectGate = new Promise<void>((resolve) => {
       releaseInspect = resolve
     })
+    let markDisposeInspectEntered!: () => void
+    const disposeInspectEntered = new Promise<void>((resolve) => {
+      markDisposeInspectEntered = resolve
+    })
+    let releaseDisposeInspect!: () => void
+    const disposeInspectGate = new Promise<void>((resolve) => {
+      releaseDisposeInspect = resolve
+    })
     let inspectedOnce = false
     const coldSlowId = SessionId('cold-slow-attach-1')
     const coldMissingId = SessionId('cold-missing-staged-1')
@@ -1732,10 +1744,11 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
           }
         }
         if (id === coldDisposeId) {
-          await inspectGate
+          markDisposeInspectEntered()
+          await disposeInspectGate
           return { meta: { id, cwd: wsDirB, createdAt: 11 }, events: [] }
         }
-        throw new Error('NOT_FOUND')
+        throw new RemoteError('session/not-found', `session "${id}" not found`, { sessionId: id })
       },
     } as never)
 
@@ -1984,12 +1997,626 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
       stagedDbB2.close()
     }
     const recoveryPromise = provider.listProjectSessions({ workspaceId: wsBId })
-    // Yield a microtask so reconcileStagedProjectSessions enters inspectGate before dispose.
-    await Promise.resolve()
+    await disposeInspectEntered
     const disposePromise = ctx.fiber.dispose()
+    releaseDisposeInspect()
     releaseInspect()
     await disposePromise
     await recoveryPromise.catch(() => undefined)
     contexts.splice(contexts.indexOf(ctx), 1)
+  })
+
+  it('covers staged promotion/reconciliation defensive guards, schema errors, live history checks, mid-append invalidation, and standalone child KB sync failures', { timeout: 15_000 }, async () => {
+    const wsDirA = join(tempRoot, 'guard-edge-a')
+    const wsDirB = join(tempRoot, 'guard-edge-b')
+    const projectsRoot = join(tempRoot, 'guard-edge-projects')
+    await mkdir(wsDirA, { recursive: true })
+    await mkdir(wsDirB, { recursive: true })
+    await writeFile(join(wsDirA, 'note.md'), 'GUARD_NOTE', 'utf8')
+
+    const wsAId = WorkspaceId('ws-guard-a')
+    const wsBId = WorkspaceId('ws-guard-b')
+    const membersA: SessionId[] = []
+    const membersB: SessionId[] = []
+    const archivedIds: SessionId[] = []
+    let failDetachTarget: SessionId | undefined
+
+    const makeWs = (id: WorkspaceId, title: string, path: string, members: SessionId[]) => ({
+      id,
+      title,
+      path,
+      get sessionIds() { return members },
+      attachSession: async (sid: SessionId) => {
+        if (!members.includes(sid)) members.push(sid)
+      },
+      detachSession: async (sid: SessionId) => {
+        if (sid === failDetachTarget) throw new Error('DETACH_REFUSED')
+        const idx = members.indexOf(sid)
+        if (idx !== -1) members.splice(idx, 1)
+      },
+    })
+    const wsMap = new Map<WorkspaceId, ReturnType<typeof makeWs>>([
+      [wsAId, makeWs(wsAId, 'Guard A', wsDirA, membersA)],
+      [wsBId, makeWs(wsBId, 'Guard B', wsDirB, membersB)],
+    ])
+
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPromptService)
+
+    const liveAgents = new Map<SessionId, { readonly id: SessionId; readonly session: Session; followup: () => void }>()
+    ctx.provide('agents', {
+      get: (sid: SessionId) => liveAgents.get(sid),
+      create: async (opts: { readonly sessionId: SessionId; readonly meta?: { readonly cwd?: string } }) => {
+        const s = ctx.sessions.prepare(
+          opts.sessionId,
+          opts.meta?.cwd === undefined ? {} : { meta: { cwd: opts.meta.cwd } },
+        )
+        const detach = ctx.sessions.enter(s)
+        ctx.sessions.announce(s)
+        const ag = { id: s.id, session: s, followup: () => {} }
+        liveAgents.set(s.id, ag)
+        return {
+          agent: ag,
+          dispose: async () => {
+            liveAgents.delete(s.id)
+            detach()
+          },
+        }
+      },
+    } as never)
+
+    ctx.provide('workspaceRegistry', {
+      get: (id: WorkspaceId) => wsMap.get(id),
+      list: () => [...wsMap.values()],
+      get archivedSessionIds() { return archivedIds },
+    } as never)
+
+    class ApiSessionNotFound extends Error {}
+    const nonErrorThrowId = SessionId('cold-non-error-throw')
+    const apiNotFoundId = SessionId('cold-api-not-found')
+    const queryCodeNotFoundId = SessionId('cold-query-code-not-found')
+    const coldForeignBoundStagedId = SessionId('cold-foreign-bound-staged')
+    const coldBadDetachId = SessionId('cold-bad-detach-staged')
+    const coldDeleteWsBeforePromoteId = SessionId('cold-delete-ws-before-promote')
+    const wsDelId = WorkspaceId('ws-guard-del-promote')
+    const wsDelDir = join(tempRoot, 'guard-edge-del-promote')
+    await mkdir(wsDelDir, { recursive: true })
+    const membersDel: SessionId[] = []
+    wsMap.set(wsDelId, makeWs(wsDelId, 'Guard Del', wsDelDir, membersDel))
+    ctx.provide('sessionController', {
+      inspect: async (id: SessionId) => {
+        if (id === nonErrorThrowId) throw 'raw-string-error'
+        if (id === apiNotFoundId) throw new ApiSessionNotFound('gone')
+        if (id === queryCodeNotFoundId) throw Object.assign(new Error('gone'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+        if (id === coldDeleteWsBeforePromoteId) {
+          wsMap.delete(wsDelId)
+          return {
+            meta: { id, cwd: wsDelDir, createdAt: 10 },
+            events: [{
+              type: 'project/session-bound',
+              seq: 0,
+              time: 10,
+              data: {
+                workspaceId: wsDelId,
+                projectTitle: 'Guard Del',
+                isPrivate: true,
+                bundleRevision: 0,
+                boundAt: 10,
+              },
+            }],
+          }
+        }
+        if (id === coldForeignBoundStagedId) {
+          return {
+            meta: { id, cwd: wsDirA, createdAt: 10 },
+            events: [{
+              type: 'project/session-bound',
+              seq: 0,
+              time: 10,
+              data: {
+                workspaceId: wsBId,
+                projectTitle: 'Guard B',
+                isPrivate: true,
+                bundleRevision: 0,
+                boundAt: 10,
+              },
+            }],
+          }
+        }
+        if (id === coldBadDetachId) throw new ApiSessionNotFound('uncommitted-draft')
+        throw new ApiSessionNotFound('missing')
+      },
+      resolveAgent: async (id: SessionId) => ({ error: { message: `missing ${id}` } }),
+    } as never)
+
+    let failChildPrepareOnce = false
+    let onChildPrepare: (() => void) | undefined
+    const libAlpha = AskKnowledgeLibraryId('guard-lib-alpha')
+    const libBeta = AskKnowledgeLibraryId('guard-lib-beta')
+    ctx.provide('askKnowledge', {
+      listLibraries: async () => [
+        { id: libAlpha, displayName: 'Alpha' },
+        { id: libBeta, displayName: 'Beta' },
+      ],
+      prepareAppend: async ({ libraryId }: { libraryId: AskKnowledgeLibraryId }) => {
+        onChildPrepare?.()
+        if (failChildPrepareOnce) {
+          failChildPrepareOnce = false
+          throw new Error('PREPARE_APPEND_BOOM')
+        }
+        return {
+          binding: { libraryId, displayName: libraryId === libAlpha ? 'Alpha' : 'Beta' },
+          finalize: async () => {},
+        }
+      },
+    } as never)
+    await ctx.sessionProjections.register(askKnowledgeBindingsProjectionDefinition)
+    await ctx.sessionProjections.register(askKnowledgeBindingProjectionDefinition)
+
+    await ctx.plugin(DesktopProjectWorkspaceProvider, { projectsRoot })
+    const provider = ctx.projectWorkspaces
+    // Ensure both SQLite DBs exist.
+    await provider.getBundle(wsAId)
+    await provider.getBundle(wsBId)
+    const dbAPath = join(projectsRoot, `${wsAId}.sqlite`)
+
+    // 1. Live & cold staged edge cases:
+    //    - nonErrorThrowId (unreadable string throw -> preserved),
+    //    - apiNotFoundId & queryCodeNotFoundId (confirmed not-found -> deleted),
+    //    - coldForeignBoundStagedId (cold bound to wsB -> uncommitted with history),
+    //    - liveForeignStaged (live bound to wsB -> uncommitted with history),
+    //    - liveWithHistory (live unbound with turn/start -> hasLiveConversationHistory true),
+    //    - coldBadDetachId (uncommitted detachOnAbort=1 where detachSession throws -> staged row retained!).
+    const liveForeignStaged = ctx.sessions.prepare(SessionId('live-foreign-staged'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 10,
+        data: {
+          workspaceId: wsBId,
+          projectTitle: 'Guard B',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 10,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('live-foreign-staged'), cwd: wsDirA, isSeeded: true, createdAt: 10 },
+    })
+    ctx.sessions.enter(liveForeignStaged)
+
+    const liveWithHistory = ctx.sessions.prepare(SessionId('live-with-history'), {
+      meta: { id: SessionId('live-with-history'), cwd: wsDirA, createdAt: 11 },
+    })
+    ctx.sessions.enter(liveWithHistory)
+    liveWithHistory.append('session/title', { title: 'Non-turn event first', messageSeqs: [], source: { kind: 'user' } })
+    liveWithHistory.append('turn/start', { turn: 1 })
+    membersA.push(coldBadDetachId)
+    failDetachTarget = coldBadDetachId
+
+    const plantA = new DatabaseSync(dbAPath)
+    try {
+      const ins = plantA.prepare(`
+        INSERT OR REPLACE INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      ins.run(nonErrorThrowId, wsAId, 'NonErr', 1, 0, 1, 0)
+      ins.run(apiNotFoundId, wsAId, 'ApiNF', 1, 0, 2, 0)
+      ins.run(queryCodeNotFoundId, wsAId, 'QueryNF', 1, 0, 3, 0)
+      ins.run(coldForeignBoundStagedId, wsAId, 'ColdForeign', 1, 0, 4, 1)
+      ins.run(liveForeignStaged.id, wsAId, 'LiveForeign', 1, 0, 5, 1)
+      ins.run(liveWithHistory.id, wsAId, 'LiveHistory', 1, 0, 6, 1)
+      ins.run(coldBadDetachId, wsAId, 'BadDetach', 1, 0, 7, 1)
+    } finally {
+      plantA.close()
+    }
+    await provider.listProjectSessions({ workspaceId: wsAId })
+    // Clean up retained rows before next sub-cases.
+    failDetachTarget = undefined
+    const cleanA = new DatabaseSync(dbAPath)
+    try {
+      cleanA.exec('DELETE FROM staged_project_sessions')
+    } finally {
+      cleanA.close()
+    }
+    membersA.splice(0)
+
+    // 2. Submit already-bound session with mention -> archive mid-appendDurable hits reauthError with stagedSession=false!
+    const alreadyBound = ctx.sessions.prepare(SessionId('already-bound-reauth'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 20,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Guard A',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 20,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('already-bound-reauth'), cwd: wsDirA, isSeeded: true, createdAt: 20 },
+    })
+    ctx.sessions.enter(alreadyBound)
+    liveAgents.set(alreadyBound.id, { id: alreadyBound.id, session: alreadyBound, followup: () => {} })
+    membersA.push(alreadyBound.id)
+    const origAppend = ctx.sessions.appendDurable.bind(ctx.sessions)
+    ctx.sessions.appendDurable = async (s, entries) => {
+      const out = await origAppend(s, entries)
+      if (s.id === alreadyBound.id) {
+        archivedIds.push(alreadyBound.id)
+      }
+      return out
+    }
+    await expect(provider.submitComposer({
+      workspaceId: wsAId,
+      sessionId: alreadyBound.id,
+      prompt: 'Check @asset:note.md',
+    })).rejects.toThrow(/archived/)
+    ctx.sessions.appendDurable = origAppend
+
+    // 3. submitNewComposerSession: agent removed from ctx.agents mid-appendDurable -> throws agent inactive!
+    //    Also trigger concurrent getOverview while activeStagedCommits has sessionId!
+    let concurrentOverviewPromise: Promise<unknown> | undefined
+    ctx.sessions.appendDurable = async (s, entries) => {
+      const out = await origAppend(s, entries)
+      concurrentOverviewPromise = provider.listProjectSessions({ workspaceId: wsAId })
+      liveAgents.delete(s.id)
+      return out
+    }
+    await expect(provider.submitComposer({
+      workspaceId: wsAId,
+      prompt: 'New session agent vanishes mid-append',
+    })).rejects.toThrow(/no longer active/)
+    await concurrentOverviewPromise
+    ctx.sessions.appendDurable = origAppend
+
+    // 4. domain/changed: locked live bound session + pendingPostAttachForks + cross-workspace listActiveProjectSessions
+    //    + domain/changed operation='deleted' clearing pendingIndexPromotions & pendingPostAttachForks!
+    const liveReattachBound = ctx.sessions.prepare(SessionId('live-reattach-locked'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 30,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Guard A',
+          isPrivate: false,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 30,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('live-reattach-locked'), cwd: wsDirA, isSeeded: true, createdAt: 30 },
+    })
+    ctx.sessions.enter(liveReattachBound)
+    const pendingForkForDelete = ctx.sessions.prepare(SessionId('fork-pending-ws-delete'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 31,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Guard A',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 31,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-pending-ws-delete'), cwd: wsDirA, isSeeded: true, createdAt: 31 },
+    })
+    ctx.sessions.enter(pendingForkForDelete)
+    await ctx.serial('agent/created', { agent: { session: pendingForkForDelete } as never, source: 'startup' })
+
+    const lockA = new DatabaseSync(dbAPath)
+    lockA.exec('BEGIN IMMEDIATE')
+    try {
+      membersA.push(liveReattachBound.id)
+      ctx.emit('domain/changed', {
+        domain: 'workspace',
+        table: 'workspaces',
+        key: wsAId,
+        operation: 'put',
+        value: { title: 'Guard A', path: wsDirA, sessionIds: [...membersA] },
+      })
+      // Listing wsB while wsA has a pendingIndexPromotions entry covers the workspaceId mismatch branch!
+      await provider.listProjectSessions({ workspaceId: wsBId })
+    } finally {
+      lockA.exec('ROLLBACK')
+      lockA.close()
+    }
+    // Emit deleted for wsB (does not clear wsA entries) then deleted for wsA (clears wsA entries)!
+    ctx.emit('domain/changed', { domain: 'workspace', table: 'workspaces', key: wsBId, operation: 'deleted' })
+    ctx.emit('domain/changed', { domain: 'workspace', table: 'workspaces', key: wsAId, operation: 'deleted' })
+
+    // 5. forkTask archives session mid-flush; commitOrdinaryBinding loses workspace mid-appendDurable (attached=true & staged=true);
+    //    tryPromoteStagedProjectSession sees SCHEMA_INCOMPATIBLE; standalone session/created catches getBundle error!
+    const forkArchivedMidFlush = ctx.sessions.prepare(SessionId('fork-archived-mid-flush'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 40,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Guard A',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 40,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-archived-mid-flush'), cwd: wsDirA, isSeeded: true, createdAt: 40 },
+    })
+    ctx.sessions.enter(forkArchivedMidFlush)
+    const offArchiveFlush = ctx.on('session/flush', (s) => {
+      if (s.id === forkArchivedMidFlush.id) archivedIds.push(forkArchivedMidFlush.id)
+    })
+    await ctx.serial('agent/created', { agent: { session: forkArchivedMidFlush } as never, source: 'startup' })
+    offArchiveFlush()
+
+    // commitOrdinaryBinding: archive right after appendDurable when attachWorkspace=true -> cleans staged & detaches!
+    const ordLateArchive = ctx.sessions.prepare(SessionId('ord-late-archive'), {
+      meta: { id: SessionId('ord-late-archive'), cwd: wsDirA, createdAt: 41 },
+    })
+    ctx.sessions.enter(ordLateArchive)
+    ctx.sessions.appendDurable = async (s, entries) => {
+      const out = await origAppend(s, entries)
+      if (s.id === ordLateArchive.id) {
+        archivedIds.push(ordLateArchive.id)
+      }
+      return out
+    }
+    await ctx.serial('agent/created', { agent: { session: ordLateArchive } as never, source: 'startup' })
+    expect(membersA).not.toContain(ordLateArchive.id)
+    ctx.sessions.appendDurable = origAppend
+
+    // commitOrdinaryBinding: workspace deleted right after appendDurable -> tryDeleteStagedProjectSession early-returns!
+    const wsTempId = WorkspaceId('ws-guard-temp')
+    const wsTempDir = join(tempRoot, 'guard-edge-temp')
+    await mkdir(wsTempDir, { recursive: true })
+    const membersTemp: SessionId[] = []
+    wsMap.set(wsTempId, makeWs(wsTempId, 'Guard Temp', wsTempDir, membersTemp))
+    const ordWsVanished = ctx.sessions.prepare(SessionId('ord-ws-vanished'), {
+      meta: { id: SessionId('ord-ws-vanished'), cwd: wsTempDir, createdAt: 42 },
+    })
+    ctx.sessions.enter(ordWsVanished)
+    ctx.sessions.appendDurable = async (s, entries) => {
+      const out = await origAppend(s, entries)
+      if (s.id === ordWsVanished.id) wsMap.delete(wsTempId)
+      return out
+    }
+    await ctx.serial('agent/created', { agent: { session: ordWsVanished } as never, source: 'startup' })
+    ctx.sessions.appendDurable = origAppend
+
+    // commitOrdinaryBinding: appendDurable fails AND detachSession fails -> marks failedComposerSessions and keeps staged row!
+    const ordAttachFailDetach = ctx.sessions.prepare(SessionId('ord-attach-fail-detach'), {
+      meta: { id: SessionId('ord-attach-fail-detach'), cwd: wsDirA, createdAt: 43 },
+    })
+    ctx.sessions.enter(ordAttachFailDetach)
+    failDetachTarget = ordAttachFailDetach.id
+    ctx.sessions.appendDurable = async (s, entries) => {
+      if (s.id === ordAttachFailDetach.id) throw new Error('ORD_APPEND_BOOM')
+      return origAppend(s, entries)
+    }
+    await expect(
+      ctx.serial('agent/created', { agent: { session: ordAttachFailDetach } as never, source: 'startup' }),
+    ).rejects.toThrow(/ORD_APPEND_BOOM/)
+    failDetachTarget = undefined
+    ctx.sessions.appendDurable = origAppend
+
+    // 6. Delegated seeded child KB sync edge cases:
+    //    - parent not live (skips cleanly),
+    //    - standalone session/created where syncSeededChildAskKnowledge fails (logs warning, does not throw),
+    //    - session detached mid-sync (after awaitPendingAutoBind and after stageOrderedLibraries),
+    //    - child already converged during stageOrderedLibraries (entries.length === 0).
+    const orphanDelegated = ctx.sessions.prepare(SessionId('seeded-sub-missing-parent'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 50,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Guard A',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 50,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: {
+        version: SESSION_FORMAT_VERSION,
+        id: SessionId('seeded-sub-missing-parent'),
+        cwd: wsDirA,
+        isSeeded: true,
+        origin: 'subagent',
+        parentSession: SessionId('nonexistent-parent'),
+        createdAt: 50,
+      },
+    })
+    ctx.sessions.enter(orphanDelegated)
+    ctx.sessions.announce(orphanDelegated)
+
+    const liveParentForSync = ctx.sessions.prepare(SessionId('live-parent-for-sync'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 51,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Guard A',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 51,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('live-parent-for-sync'), cwd: wsDirA, isSeeded: true, createdAt: 51 },
+    })
+    ctx.sessions.enter(liveParentForSync)
+    liveParentForSync.append('ask-knowledge/binding-appended', {
+      library: { libraryId: libAlpha, displayName: 'Alpha' },
+      bindings: [{ libraryId: libAlpha, displayName: 'Alpha' }],
+    })
+
+    const makeSeededSub = (id: SessionId) => ctx.sessions.prepare(id, {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 52,
+        data: {
+          workspaceId: wsAId,
+          projectTitle: 'Guard A',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 52,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        cwd: wsDirA,
+        isSeeded: true,
+        origin: 'subagent',
+        parentSession: liveParentForSync.id,
+        createdAt: 52,
+      },
+    })
+
+    // 6a. Standalone session/created where prepareAppend throws -> caught & warned without unhandled rejection!
+    failChildPrepareOnce = true
+    const subFailStandalone = makeSeededSub(SessionId('sub-sync-fail-standalone'))
+    ctx.sessions.enter(subFailStandalone)
+    ctx.sessions.announce(subFailStandalone)
+    await provider.listProjectSessions({ workspaceId: wsAId })
+
+    // 6b. Child detached during stageOrderedLibraries -> returns cleanly without appending!
+    const subDetachedMidStage = makeSeededSub(SessionId('sub-sync-detached-mid-stage'))
+    const detachSubMidStage = ctx.sessions.enter(subDetachedMidStage)
+    onChildPrepare = () => { detachSubMidStage() }
+    await ctx.serial('agent/created', { agent: { session: subDetachedMidStage } as never, source: 'startup' })
+    onChildPrepare = undefined
+
+    // 6c. Child already converges before lock (append Alpha during prepareAppend -> entries.length === 0)!
+    const subConvergedMidStage = makeSeededSub(SessionId('sub-sync-converged-mid-stage'))
+    ctx.sessions.enter(subConvergedMidStage)
+    onChildPrepare = () => {
+      subConvergedMidStage.append('ask-knowledge/binding-appended', {
+        library: { libraryId: libAlpha, displayName: 'Alpha' },
+        bindings: [{ libraryId: libAlpha, displayName: 'Alpha' }],
+      })
+    }
+    await ctx.serial('agent/created', { agent: { session: subConvergedMidStage } as never, source: 'startup' })
+    onChildPrepare = undefined
+
+    // 6d. Child detached before sync finishes awaitPendingAutoBind (detach synchronously on session/created)!
+    const subDetachedEarly = makeSeededSub(SessionId('sub-sync-detached-early'))
+    const detachEarly = ctx.sessions.enter(subDetachedEarly)
+    ctx.sessions.announce(subDetachedEarly)
+    detachEarly()
+    await provider.listProjectSessions({ workspaceId: wsAId })
+
+    // 7. Standalone session/created on SCHEMA_INCOMPATIBLE DB catches and skips; tryPromoteStagedProjectSession
+    //    rethrows SCHEMA_INCOMPATIBLE when a pre-attached seeded fork promotes onto an unopened v99 SQLite DB,
+    //    and returns false cleanly when the workspace vanishes right before promotion!
+    const wsSchemaId = WorkspaceId('ws-guard-schema')
+    const wsSchemaDir = join(tempRoot, 'guard-edge-schema')
+    await mkdir(wsSchemaDir, { recursive: true })
+    const membersSchema: SessionId[] = []
+    wsMap.set(wsSchemaId, makeWs(wsSchemaId, 'Guard Schema', wsSchemaDir, membersSchema))
+    const dbSchemaPath = join(projectsRoot, `${wsSchemaId}.sqlite`)
+    const futureSchemaDb = new DatabaseSync(dbSchemaPath)
+    try {
+      futureSchemaDb.exec('PRAGMA user_version = 99')
+    } finally {
+      futureSchemaDb.close()
+    }
+
+    const forkOnFutureSchema = ctx.sessions.prepare(SessionId('fork-on-future-schema'), {
+      seed: [{
+        type: 'project/session-bound',
+        seq: 0 as never,
+        time: 60,
+        data: {
+          workspaceId: wsSchemaId,
+          projectTitle: 'Guard Schema',
+          isPrivate: true,
+          bundleRevision: 0,
+          instructions: '',
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          boundAt: 60,
+        },
+      }],
+      inheritedEventCount: SessionLogOffset(1),
+      meta: { version: SESSION_FORMAT_VERSION, id: SessionId('fork-on-future-schema'), cwd: wsSchemaDir, isSeeded: true, createdAt: 60 },
+    })
+    ctx.sessions.enter(forkOnFutureSchema)
+    membersSchema.push(forkOnFutureSchema.id)
+    await expect(
+      ctx.serial('agent/created', { agent: { session: forkOnFutureSchema } as never, source: 'startup' }),
+    ).rejects.toMatchObject({ code: 'SCHEMA_INCOMPATIBLE' })
+
+    // Standalone session/created (propagateError=false) on SCHEMA_INCOMPATIBLE workspace logs warning & skips!
+    const standaloneSchemaSkip = ctx.sessions.prepare(SessionId('standalone-schema-skip'), {
+      meta: { id: SessionId('standalone-schema-skip'), cwd: wsSchemaDir, createdAt: 61 },
+    })
+    ctx.sessions.enter(standaloneSchemaSkip)
+    ctx.sessions.announce(standaloneSchemaSkip)
+    expect(ctx.sessionProjections.snapshot(standaloneSchemaSkip, ['projectSessionBinding']).values.projectSessionBinding).toBeNull()
+
+    // Workspace vanishes during staged inspection right before tryPromoteStagedProjectSession runs -> returns false cleanly!
+    await provider.getBundle(wsDelId)
+    const dbDelPath = join(projectsRoot, `${wsDelId}.sqlite`)
+    const plantDel = new DatabaseSync(dbDelPath)
+    try {
+      plantDel.prepare(`
+        INSERT OR REPLACE INTO staged_project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(coldDeleteWsBeforePromoteId, wsDelId, 'Vanishing Ws', 1, 0, 70, 1)
+    } finally {
+      plantDel.close()
+    }
+    await expect(provider.listProjectSessions({ workspaceId: wsDelId })).resolves.toEqual([])
   })
 })

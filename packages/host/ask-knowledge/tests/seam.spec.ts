@@ -239,6 +239,56 @@ describe('AskKnowledge seam', () => {
     expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/binding-appended', data: null })).toEqual([a])
     expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/binding-removed', data: {} })).toEqual([a])
     expect(applyAskKnowledgeBindingsEvent([a], { type: 'ask-knowledge/bindings-reordered', data: {} })).toEqual([a])
+    expect(applyAskKnowledgeBindingsEvent([a], { type: 'session/title', data: { title: 'x' } })).toEqual([a])
     expect(askKnowledgeBindingsProjectionDefinition.wire.view([a])).toEqual([a])
+  })
+
+  it('keeps legacy askKnowledgeBinding aligned with askKnowledgeBindings[0] even on stale snapshots and edge transitions', () => {
+    const a = { libraryId: 'lib-a', displayName: 'A' }
+    const aRenamed = { libraryId: 'lib-a', displayName: 'A-Renamed' }
+    const b = { libraryId: 'lib-b', displayName: 'B' }
+    const foldPrimary = askKnowledgeBindingProjectionDefinition.apply
+    const foldOrdered = askKnowledgeBindingsProjectionDefinition.apply
+
+    // Stale data.bindings on append after primary was detached must still project the appended library, not the removed one.
+    const staleEvents = [
+      { type: 'ask-knowledge/bound', data: a },
+      { type: 'ask-knowledge/binding-removed', data: { libraryId: 'lib-a', bindings: [] } },
+      { type: 'ask-knowledge/binding-appended', data: { library: b, bindings: [a, b] } },
+    ]
+    let primary: ReturnType<typeof foldPrimary> = askKnowledgeBindingProjectionDefinition.init()
+    let ordered = askKnowledgeBindingsProjectionDefinition.init()
+    for (const event of staleEvents) {
+      primary = foldPrimary(primary, event as never)
+      ordered = foldOrdered(ordered, event as never)
+    }
+    expect(ordered).toEqual([b])
+    expect(primary).toEqual(b)
+
+    // Primary rename updates legacy projection; appending or removing non-primary keeps primary; removing/reordering null stays null.
+    expect(foldPrimary(a, {
+      type: 'ask-knowledge/binding-appended',
+      data: { library: aRenamed, bindings: [aRenamed, b] },
+    } as never)).toEqual(aRenamed)
+    expect(foldPrimary(a, {
+      type: 'ask-knowledge/binding-appended',
+      data: { library: b, bindings: [b, a] },
+    } as never)).toEqual(a)
+    expect(foldPrimary(a, {
+      type: 'ask-knowledge/binding-removed',
+      data: { libraryId: 'lib-b', bindings: [b] },
+    } as never)).toEqual(a)
+    expect(foldPrimary(a, {
+      type: 'ask-knowledge/binding-removed',
+      data: { libraryId: 'lib-a', bindings: [a, b] },
+    } as never)).toEqual(b)
+    expect(foldPrimary(null, {
+      type: 'ask-knowledge/binding-removed',
+      data: { libraryId: 'lib-a', bindings: [b] },
+    } as never)).toBeNull()
+    expect(foldPrimary(null, {
+      type: 'ask-knowledge/bindings-reordered',
+      data: { libraryIds: ['lib-b'], bindings: [b] },
+    } as never)).toBeNull()
   })
 })

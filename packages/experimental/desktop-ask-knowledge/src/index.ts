@@ -302,7 +302,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
    * @param fn - exclusive work.
    * @returns the work result.
    */
-  withSessionLock<T>(sessionId: SessionId, fn: () => Promise<T>): Promise<T> {
+  override withSessionLock<T>(sessionId: SessionId, fn: () => Promise<T>): Promise<T> {
     return withSessionLock(sessionId, fn)
   }
 

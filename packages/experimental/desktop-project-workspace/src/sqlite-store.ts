@@ -1258,19 +1258,28 @@ export class ProjectWorkspaceSqliteStore {
   /**
    * Record a project-bound session and safe activity entry inside one
    * synchronous transaction, returning a compensating rollback receipt.
+   * When `options.preserveExisting` is true and a row already exists for
+   * `record.sessionId`, existing committed metadata (such as an explicit
+   * session title and original creation timestamp) is preserved.
    * @param meta - Live resolved workspace metadata.
    * @param record - Session summary metadata.
+   * @param options - Optional upsert metadata preservation behavior.
    * @returns Receipt enabling exact compensating rollback if durable session commit fails.
    */
-  recordProjectSession(meta: ResolvedWorkspaceMeta, record: CommittedProjectSessionRecord): RecordedProjectSessionReceipt {
+  recordProjectSession(
+    meta: ResolvedWorkspaceMeta,
+    record: CommittedProjectSessionRecord,
+    options?: { readonly preserveExisting?: boolean },
+  ): RecordedProjectSessionReceipt {
     const db = this.openDb(meta)
-    return this.runTransaction(db, () => this.upsertProjectSessionInTx(db, meta, record))
+    return this.runTransaction(db, () => this.upsertProjectSessionInTx(db, meta, record, options))
   }
 
   private upsertProjectSessionInTx(
     db: DatabaseSync,
     meta: ResolvedWorkspaceMeta,
     record: CommittedProjectSessionRecord,
+    options?: { readonly preserveExisting?: boolean },
   ): RecordedProjectSessionReceipt {
     const key = String(meta.workspaceId)
     const prior = db.prepare(
@@ -1279,29 +1288,34 @@ export class ProjectWorkspaceSqliteStore {
     const previousSession: CommittedProjectSessionRecord | null = prior === undefined
       ? null
       : this.rowToCommittedSession(meta.workspaceId, prior)
-    db.prepare(`
-      INSERT OR REPLACE INTO project_sessions (
-        session_id, workspace_id, title, is_private, bundle_revision, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-      record.sessionId,
-      key,
-      record.title,
-      record.isPrivate ? 1 : 0,
-      record.bundleRevision,
-      record.createdAt,
-    )
+    const effectiveRecord = options?.preserveExisting && previousSession !== null
+      ? previousSession
+      : record
+    if (effectiveRecord === record) {
+      db.prepare(`
+        INSERT OR REPLACE INTO project_sessions (
+          session_id, workspace_id, title, is_private, bundle_revision, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        record.sessionId,
+        key,
+        record.title,
+        record.isPrivate ? 1 : 0,
+        record.bundleRevision,
+        record.createdAt,
+      )
+    }
     const existingActivity = db.prepare(
       'SELECT activity_id FROM project_activity WHERE workspace_id = ? AND kind = \'session_created\' AND entity_id = ? LIMIT 1',
     ).get(key, record.sessionId) as { activity_id: string } | undefined
     const activityId = existingActivity === undefined
       ? this.insertActivity(db, meta.workspaceId, {
         kind: 'session_created',
-        summary: record.isPrivate ? 'Started private session' : `Started project session "${record.title}"`,
+        summary: effectiveRecord.isPrivate ? 'Started private session' : `Started project session "${effectiveRecord.title}"`,
         actor: 'local-owner',
         entityId: record.sessionId,
-        isPrivate: record.isPrivate,
-        createdAt: record.createdAt,
+        isPrivate: effectiveRecord.isPrivate,
+        createdAt: effectiveRecord.createdAt,
       })
       : null
     return {

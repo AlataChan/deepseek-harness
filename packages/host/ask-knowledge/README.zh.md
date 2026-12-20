@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`ask-knowledge` 是 web GUI 宿主知识库目录、入库、仅本会话抽取、有序多库挂接／重排／解绑与检索的 capability seam：抽象 `AskKnowledge` 服务（`ctx.askKnowledge`）是 Service Definition，Provider 拥有 catalog 与 sidecar，官方 session remotes 是 Consumer。`beginIngest` / `finishIngest` 是上传路径；`beginExtract` / `finishExtract` 把一份文件转成文字给本会话看，不写户口本；`attach` 支持 `'replace'`（默认）与去重 `'append'` 模式并返回带回滚能力的同进程 lease，可选 `prepareAppend` 在不写会话事件的前提下校验资料库以便调用方按原子批次持久提交，`reorderBindings` 与单库 `detach({ libraryId })` 管理有序会话绑定。服务缺失时失败为 `session/ask-knowledge-unavailable`。
+`ask-knowledge` 是 web GUI 宿主知识库目录、入库、仅本会话抽取、有序多库绑定与检索的 capability seam：抽象 `AskKnowledge` 服务（`ctx.askKnowledge`）是 Service Definition，Provider 拥有 catalog 与 sidecar，官方 session remotes 是 Consumer。`beginIngest` / `finishIngest` 上传文件至资料库；`beginExtract` / `finishExtract` 把一份文件转成文字给本会话看，不写目录；`attach`（`'replace'` 或带回滚的去重 `'append'`）、用于原子持久批次的可选 `prepareAppend` 与 `withSessionLock`、`reorderBindings` 以及 `detach` 管理会话绑定。服务缺失时失败为 `session/ask-knowledge-unavailable`。
 
 ## 目录
 
@@ -37,4 +37,4 @@ None, as this Service Definition owns only the capability vocabulary and term sc
 <a id="dev-note"></a>
 ### 开发备注
 
-seam 拥有词汇而不是文案：中性错误码与 `ASK_KNOWLEDGE_TERMS_SCHEMA` 从这里导出，中文句子由 overlay 映射。遗留的 `ask-knowledge/bound`/`unbound` 以及有序事件 `ask-knowledge/binding-appended`/`bindings-reordered`/`binding-removed` 在此合并进 `SessionEventMap`（无 `@mode`）。Provider 注册有序列表投影 `askKnowledgeBindings` 与兼容投影 `askKnowledgeBinding`（`stateVersion: 2`，投影首项剩余绑定或 `null`）；`/client` 出口必须保持纯类型，浏览器聚合不得加载 Host 服务。
+seam 拥有词汇而不是文案：中性错误码与 `ASK_KNOWLEDGE_TERMS_SCHEMA` 从这里导出，中文句子由 overlay 映射。遗留的 `ask-knowledge/bound`/`unbound` 以及有序事件 `ask-knowledge/binding-appended`/`bindings-reordered`/`binding-removed` 在此合并进 `SessionEventMap`（无 `@mode`）。Provider 注册有序列表投影 `askKnowledgeBindings` 与兼容投影 `askKnowledgeBinding`（`stateVersion: 2`，即便面对陈旧事件快照也确定性地投影首项剩余绑定或 `null`），可选提供 `withSessionLock` 将多事件持久提交与并发资料库变更串行化，并保持 `/client` 出口为纯类型以防浏览器聚合加载 Host 服务。

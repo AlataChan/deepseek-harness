@@ -8,6 +8,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
@@ -63,6 +64,8 @@ export interface WiredProjectHostHandle {
   readonly unarchiveSession: (sessionId: SessionId) => Promise<void>
   readonly waitAgentIdle: (sessionId: SessionId) => Promise<void>
   readonly capturedModelRequests: () => readonly string[]
+  readonly armNextAfterAppendSqliteLock: () => { readonly release: () => void; readonly wasLocked: () => boolean }
+  readonly readSqliteSessionCounts: () => { readonly committed: number; readonly staged: number; readonly starts: number }
   readonly readExportedPlan: () => Promise<string>
   readonly writeExportedPlan: (text: string) => Promise<void>
   readonly dispose: (options?: { readonly keepFiles?: boolean }) => Promise<void>
@@ -239,6 +242,48 @@ export async function bootWiredProjectHost(options: {
       })
     },
     capturedModelRequests: () => [...modelRequests],
+    armNextAfterAppendSqliteLock: () => {
+      const dbPath = join(dshHome, 'projects', `${ws.id}.sqlite`)
+      let lockDb: DatabaseSync | undefined
+      let locked = false
+      const origAppend = hostCtx.sessions.appendDurable.bind(hostCtx.sessions)
+      hostCtx.sessions.appendDurable = async (...args) => {
+        const out = await origAppend(...args)
+        if (!locked && args[1].some(e => e.type === 'project/session-bound')) {
+          lockDb = new DatabaseSync(dbPath)
+          lockDb.exec('BEGIN IMMEDIATE')
+          locked = true
+          hostCtx.sessions.appendDurable = origAppend
+        }
+        return out
+      }
+      return {
+        wasLocked: () => locked,
+        release: () => {
+          hostCtx.sessions.appendDurable = origAppend
+          if (lockDb !== undefined) {
+            if (locked) {
+              lockDb.exec('ROLLBACK')
+              locked = false
+            }
+            lockDb.close()
+            lockDb = undefined
+          }
+        },
+      }
+    },
+    readSqliteSessionCounts: () => {
+      const dbPath = join(dshHome, 'projects', `${ws.id}.sqlite`)
+      const db = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        const committed = (db.prepare('SELECT COUNT(*) AS n FROM project_sessions').get() as { n: number }).n
+        const staged = (db.prepare('SELECT COUNT(*) AS n FROM staged_project_sessions').get() as { n: number }).n
+        const starts = (db.prepare("SELECT COUNT(*) AS n FROM project_activity WHERE kind = 'session_created'").get() as { n: number }).n
+        return { committed, staged, starts }
+      } finally {
+        db.close()
+      }
+    },
     readExportedPlan: () => readFile(diskPath, 'utf8'),
     writeExportedPlan: text => writeFile(diskPath, text, 'utf8'),
     dispose: async (disposeOptions = {}) => {
