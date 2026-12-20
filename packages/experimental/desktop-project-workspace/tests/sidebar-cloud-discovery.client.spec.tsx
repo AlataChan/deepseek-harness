@@ -23,11 +23,14 @@ import type { ILayout, MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/cli
 import { apply as applySidebar, inject as sidebarInject } from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type { PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
-import type {
-  CloudJoinedProjectsResult,
-  CloudProjectOverview,
-  CloudProjectSummary,
+import {
+  ProjectPlanCardId,
+  type CloudJoinedProjectsResult,
+  type CloudProjectOverview,
+  type CloudProjectPlanMutateResult,
+  type CloudProjectSummary,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -69,11 +72,14 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
+const FIXTURE_EPOCH_MS = 1_766_188_800_000
+
 function makeLocalWorkspace(id: string, title: string, path: string): WorkspaceView {
   return {
     workspaceId: WorkspaceId(id),
     title,
     path,
+    sessionIds: [],
     createdAt: '2026-12-20T00:00:00.000Z',
     updatedAt: '2026-12-20T00:00:00.000Z',
   }
@@ -83,6 +89,8 @@ function makeLocalOverview(ws: WorkspaceView): ProjectWorkspaceOverview {
   return {
     bundle: {
       workspaceId: ws.workspaceId,
+      title: ws.title,
+      workspacePath: ws.path,
       revision: 1,
       instructions: `Local instructions for ${ws.title}`,
       knowledgeLibraryIds: [],
@@ -90,25 +98,43 @@ function makeLocalOverview(ws: WorkspaceView): ProjectWorkspaceOverview {
       skillNames: [],
       credentialRefs: [],
       planExportEnabled: false,
-      updatedAt: '2026-12-20T00:00:00.000Z',
+      planExportDigest: null,
+      planExportRevision: 0,
+      updatedAt: FIXTURE_EPOCH_MS,
     },
     plan: {
       workspaceId: ws.workspaceId,
       boardRevision: 1,
+      audience: 'local-owner',
+      planExportEnabled: false,
+      planExportDigest: null,
+      planExportRevision: 0,
       cards: [{
-        cardId: `local-card-${ws.workspaceId}`,
+        cardId: ProjectPlanCardId(`local-card-${ws.workspaceId}`),
         workspaceId: ws.workspaceId,
         title: `Local Card ${ws.title}`,
         description: '',
         status: 'todo',
         priority: 'medium',
+        position: 0,
+        assigneeKind: 'unassigned',
+        assigneeId: null,
+        assigneeLabel: null,
         isPrivate: false,
         revision: 1,
-        createdAt: '2026-12-20T00:00:00.000Z',
-        updatedAt: '2026-12-20T00:00:00.000Z',
+        createdAt: FIXTURE_EPOCH_MS,
+        updatedAt: FIXTURE_EPOCH_MS,
       }],
     },
-    sharedPlan: { workspaceId: ws.workspaceId, boardRevision: 1, cards: [] },
+    sharedPlan: {
+      workspaceId: ws.workspaceId,
+      boardRevision: 1,
+      audience: 'shared',
+      planExportEnabled: false,
+      planExportDigest: null,
+      planExportRevision: 0,
+      cards: [],
+    },
     activity: [],
     sharedActivity: [],
     sessions: [],
@@ -118,7 +144,6 @@ function makeLocalOverview(ws: WorkspaceView): ProjectWorkspaceOverview {
     availableTeams: [],
     availableSkills: [],
     workspaceFiles: [],
-    exportState: null,
   }
 }
 
@@ -133,18 +158,34 @@ function makeCloudSummary(
     organizationName,
     projectCode,
     isDesignatedManager: false,
+    planRevision: 2,
+    planItemCount: 1,
+    assetCount: 1,
+    pendingHandoffCount: 0,
     standingTeamsQualified: true,
-    supportedStandingTeams: ['editorial-squad'],
+    supportedStandingTeams: ['document'],
     authorizedMembers: [
       { memberId: 'mem-alice', displayName: 'Alice Lin', isDesignatedManager: false },
     ],
     targets: [{
+      tenantId,
+      projectCode,
       publishedTargetId: `emp-${projectCode}`,
       sourceKind: 'employee',
       name: `Worker ${projectCode}`,
       activeRevisionId: 'rev-1',
+      previousRevisionId: null,
+      generation: 1,
       status: 'active',
       standingTeamTemplate: null,
+      audienceScope: 'project_members',
+      manifestVersion: 1,
+      approvedAtSeq: 1,
+      activatedAt: '2026-12-20T00:00:00.000Z',
+      withdrawnAt: null,
+      withdrawnReason: null,
+      seats: [],
+      pinnedAssetDigests: [],
     }],
   }
 }
@@ -155,6 +196,7 @@ function makeCloudOverview(summary: CloudProjectSummary): CloudProjectOverview {
     plan: {
       projectCode: summary.projectCode,
       revision: 2,
+      updatedAt: '2026-12-20T00:00:00.000Z',
       items: [{
         itemId: `item-${summary.projectCode}`,
         title: `Plan Item ${summary.projectCode}`,
@@ -163,10 +205,12 @@ function makeCloudOverview(summary: CloudProjectSummary): CloudProjectOverview {
         assigneeKind: 'cloud_employee',
         assigneeId: `emp-${summary.projectCode}`,
         assigneeLabel: `Worker ${summary.projectCode}`,
+        linkedAssetPaths: [],
         privateTaskId: null,
         privateTaskTitle: null,
         privateTaskOwnerMemberId: null,
         updatedAt: '2026-12-20T00:00:00.000Z',
+        updatedByMemberId: 'mem-alice',
       }],
     },
     activity: [
@@ -196,14 +240,23 @@ function makeCloudOverview(summary: CloudProjectSummary): CloudProjectOverview {
       },
     ],
     assets: [{
-      assetId: `asset-${summary.projectCode}`,
+      projectCode: summary.projectCode,
       relativePath: `materials/${summary.projectCode}.md`,
       status: 'active',
       currentVersion: 1,
       currentDigest: 'a'.repeat(64),
       byteLength: 42,
       contentType: 'text/markdown',
-      kbIndexed: true,
+      versions: [{
+        versionNumber: 1,
+        digest: 'a'.repeat(64),
+        byteLength: 42,
+        contentType: 'text/markdown',
+        committedByMemberId: 'mem-alice',
+        committedAt: '2026-12-20T00:00:00.000Z',
+        kbIndexed: true,
+      }],
+      kbRawRelPath: `raw/materials/${summary.projectCode}.md`,
       updatedAt: '2026-12-20T00:00:00.000Z',
     }],
     assignments: [],
@@ -317,21 +370,45 @@ async function mountDesktopShell(options: MountedDesktopShellOptions = {}) {
       return makeLocalOverview(found)
     }),
     updateBundle: vi.fn(async () => { throw new Error('unused') }),
-    confirmCredentialBinding: vi.fn(async () => ({ ok: true as const })),
+    confirmCredentialBinding: vi.fn<ProjectWorkbenchOps['confirmCredentialBinding']>(async input => ({
+      kind: input.kind,
+      identifier: input.identifier,
+      ...(input.label !== undefined ? { label: input.label } : {}),
+      confirmedAt: FIXTURE_EPOCH_MS,
+    })),
+    exportSnapshot: vi.fn(async () => { throw new Error('unused') }),
     createPlanCard: vi.fn(async () => { throw new Error('unused') }),
     updatePlanCard: vi.fn(async () => { throw new Error('unused') }),
     movePlanCard: vi.fn(async () => { throw new Error('unused') }),
-    deletePlanCard: vi.fn(async () => ({ deleted: true, boardRevision: 2 })),
-    exportPlanMarkdown: vi.fn(async () => ({ status: 'exported' as const, path: '/tmp/plan.md', digest: 'abc', boardRevision: 1 })),
-    submitComposer: options.onSubmitLocalComposer ?? vi.fn(async () => ({
-      sessionId: 'sess-local-companion-1',
-      dispatched: true,
-      createdSession: true,
-      bundleRevision: 1,
-      mentions: [],
+    deletePlanCard: vi.fn(async () => ({ boardRevision: 2 })),
+    exportPlanMarkdown: vi.fn(async () => ({
+      status: 'exported' as const,
+      filePath: '/tmp/plan.md',
+      digest: 'abc',
+      boardRevision: 1,
     })),
+    submitComposer: options.onSubmitLocalComposer ?? vi.fn<ProjectWorkbenchOps['submitComposer']>(async (input) => {
+      const ws = wsItems.find(item => item.workspaceId === input.workspaceId) ?? wsItems[0]
+      return {
+        sessionId: SessionId('sess-local-companion-1'),
+        createdSession: true,
+        dispatched: true,
+        binding: {
+          workspaceId: ws ? ws.workspaceId : WorkspaceId(input.workspaceId),
+          projectTitle: ws?.title ?? 'Local Folder 1',
+          bundleRevision: 1,
+          instructions: `Local instructions for ${ws?.title ?? 'Local Folder 1'}`,
+          knowledgeLibraries: [],
+          skills: [],
+          approvedCredentialRefs: [],
+          isPrivate: input.isPrivate ?? false,
+          boundAt: FIXTURE_EPOCH_MS,
+        },
+        resolvedMentions: [],
+      }
+    }),
     grantScopedPermission: vi.fn(async () => { throw new Error('unused') }),
-    revokeScopedPermission: vi.fn(async () => ({ revoked: true })),
+    revokeScopedPermission: vi.fn(async () => ({ revoked: true as const })),
     ...(options.cloudOps !== undefined ? { cloud: options.cloudOps } : {}),
   }
 
@@ -374,7 +451,7 @@ function makeMockCloudOps(overrides: Partial<CloudProjectWorkbenchOps> = {}): Cl
     removeAsset: vi.fn(async () => { throw new Error('unused') }),
     downloadAssetToLocal: vi.fn(async () => { throw new Error('unused') }),
     retrieveKb: vi.fn(async () => ({
-      layer: 'all',
+      layer: 'all' as const,
       hits: [],
       deniedUnverifiedCount: 0,
       deniedRemovedOrUnauthorizedCount: 0,
@@ -611,24 +688,24 @@ describe('Desktop Sidebar Direct Cloud Project Discovery & UI Polish (F11 + F9)'
       listJoinedProjects: vi.fn(async () => joined),
       getOverview: vi.fn(async (code: string) => makeCloudOverview(code === 'proj-b345' ? summaryB : summaryW)),
       retrieveKb: vi.fn(async () => ({
-        layer: 'all',
+        layer: 'all' as const,
         hits: [
           {
-            layer: 'raw',
+            layer: 'raw' as const,
             path: 'materials/brief.md',
             passageId: 'p-raw-1',
             text: 'Raw verified source passage',
             score: 0.98,
-            verification: 'source-verified',
+            verification: 'source-verified' as const,
             sourceDigest: 'b'.repeat(64),
           },
           {
-            layer: 'wiki',
+            layer: 'wiki' as const,
             path: 'wiki/overview.md',
             passageId: 'p-wiki-1',
             text: 'Wiki verified summary passage',
             score: 0.88,
-            verification: 'source-verified',
+            verification: 'source-verified' as const,
             sourceDigest: 'c'.repeat(64),
           },
         ],
@@ -756,21 +833,15 @@ describe('Desktop Sidebar Direct Cloud Project Discovery & UI Polish (F11 + F9)'
       projects: [summaryAlpha, summaryBeta],
     }
     let listCalls = 0
-    const pendingMutateAlpha = deferred<{
-      readonly plan: CloudProjectOverview['plan'] & { readonly updatedAt: string }
-      readonly idempotentReplay: boolean
-    }>()
-    const pendingMutateBeta = deferred<{
-      readonly plan: CloudProjectOverview['plan'] & { readonly updatedAt: string }
-      readonly idempotentReplay: boolean
-    }>()
+    const pendingMutateAlpha = deferred<CloudProjectPlanMutateResult>()
+    const pendingMutateBeta = deferred<CloudProjectPlanMutateResult>()
 
-    const mutatePlanSpy = vi.fn(async (input: { readonly projectCode: string }) => {
+    const mutatePlanSpy = vi.fn<CloudProjectWorkbenchOps['mutatePlan']>(async (input) => {
       if (input.projectCode === 'proj-alpha') return pendingMutateAlpha.promise
       if (input.projectCode === 'proj-beta') return pendingMutateBeta.promise
       throw new Error(`unexpected mutatePlan for ${input.projectCode}`)
     })
-    const cloudOps: CloudProjectWorkbenchOps = {
+    const cloudOps = makeMockCloudOps({
       listJoinedProjects: vi.fn(async () => {
         listCalls += 1
         return joined
@@ -783,19 +854,16 @@ describe('Desktop Sidebar Direct Cloud Project Discovery & UI Polish (F11 + F9)'
         return makeCloudOverview(match)
       }),
       mutatePlan: mutatePlanSpy,
-      uploadAsset: vi.fn(async () => { throw new Error('unused') }),
-      downloadAssetToLocal: vi.fn(async () => { throw new Error('unused') }),
-      removeAsset: vi.fn(async () => { throw new Error('unused') }),
-      retrieveKb: vi.fn(async () => ({ items: [], totalHits: 0, totalDenied: 0, truncated: false })),
-      readKb: vi.fn(async () => ({ relativePath: '', content: '', truncated: false, totalChars: 0 })),
-      submitAssignment: vi.fn(async () => { throw new Error('unused') }),
-      cancelAssignment: vi.fn(async () => { throw new Error('unused') }),
+      readKb: vi.fn(async () => ({
+        path: '',
+        text: '',
+        verification: 'source-verified' as const,
+        sourceDigest: null,
+      })),
       previewHandoff: vi.fn(async () => { throw new Error('unused') }),
-      submitHandoff: vi.fn(async () => { throw new Error('unused') }),
-      cancelHandoff: vi.fn(async () => { throw new Error('unused') }),
       requestDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
       cancelDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
-    }
+    })
 
     await mountDesktopShell({ locale: 'en', cloudOps, discoveryFocusCooldownMs: 60_000 })
 
@@ -926,27 +994,23 @@ describe('Desktop Sidebar Direct Cloud Project Discovery & UI Polish (F11 + F9)'
       projects: [],
     }
     const listJoinedProjectsSpy = vi.fn(async () => joined)
-    const cloudOps: CloudProjectWorkbenchOps = {
+    const cloudOps = makeMockCloudOps({
       listJoinedProjects: listJoinedProjectsSpy,
       getOverview: vi.fn(async (code: string) => {
         const match = joined.projects.find(p => p.projectCode === code)
         if (!match) throw new Error('unauthorized')
         return makeCloudOverview(match)
       }),
-      mutatePlan: vi.fn(async () => { throw new Error('unused') }),
-      uploadAsset: vi.fn(async () => { throw new Error('unused') }),
-      downloadAssetToLocal: vi.fn(async () => { throw new Error('unused') }),
-      removeAsset: vi.fn(async () => { throw new Error('unused') }),
-      retrieveKb: vi.fn(async () => ({ items: [], totalHits: 0, totalDenied: 0, truncated: false })),
-      readKb: vi.fn(async () => ({ relativePath: '', content: '', truncated: false, totalChars: 0 })),
-      submitAssignment: vi.fn(async () => { throw new Error('unused') }),
-      cancelAssignment: vi.fn(async () => { throw new Error('unused') }),
+      readKb: vi.fn(async () => ({
+        path: '',
+        text: '',
+        verification: 'source-verified' as const,
+        sourceDigest: null,
+      })),
       previewHandoff: vi.fn(async () => { throw new Error('unused') }),
-      submitHandoff: vi.fn(async () => { throw new Error('unused') }),
-      cancelHandoff: vi.fn(async () => { throw new Error('unused') }),
       requestDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
       cancelDisclosureReview: vi.fn(async () => { throw new Error('unused') }),
-    }
+    })
 
     await mountDesktopShell({ locale: 'en', cloudOps, discoveryFocusCooldownMs: 60_000 })
     const sidebar = screen.getByTestId('desktop-sidebar')

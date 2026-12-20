@@ -23,6 +23,7 @@ import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
   CloudJoinedProjectsResult,
+  CloudProjectAssignmentView,
   CloudProjectOverview,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import type { ProjectWorkspaceOverview } from '../src/remote-types.ts'
@@ -1655,6 +1656,7 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
         liveAssignments.unshift({
           assignmentId: req.assignmentId,
           taskId: 'ptask-lost-admitted',
+          tenantId: alpha.summary.tenantId,
           projectCode: 'proj-alpha',
           planItemId: null,
           targetKind: 'employee',
@@ -1678,9 +1680,10 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
         })
         throw new Error('Resident admin TLS request timed out after 15000ms')
       }
-      const created = {
+      const created: CloudProjectAssignmentView = {
         assignmentId: req.assignmentId,
         taskId: `ptask-${liveAssignments.length + 1}`,
+        tenantId: alpha.summary.tenantId,
         projectCode: 'proj-alpha',
         planItemId: req.planItemId ?? null,
         targetKind: req.targetKind,
@@ -1693,7 +1696,7 @@ describe('Cloud Project Workspace switching, concurrency, preservation, and iden
         pinnedAssetDigests: [],
         prompt: req.prompt,
         ownerMemberId: 'bob',
-        status: 'running' as const,
+        status: 'running',
         resultSummary: null,
         errorCode: null,
         errorMessage: null,
