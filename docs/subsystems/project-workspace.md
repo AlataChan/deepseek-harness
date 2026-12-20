@@ -27,7 +27,7 @@ Local project bundles admit only explicitly confirmed non-secret references (`Pr
 
 ## Joined Cloud Project Workspaces
 
-When an enrolled Desktop member registers a `CloudProjectHubBridge` through `registerCloudBridge` / `getCloudBridge`, `ctx.desktopProjectWorkspace` proxies organization-scoped cloud operations over pinned HTTPS without exposing host administration or SSH controls. Read models include `CloudJoinedProjectsResult`, `CloudProjectOverview`, and `CloudProjectAssetItemView`; structured mutations and workflows use `CloudProjectPlanMutateInput` / `CloudProjectPlanMutateResult`, `CloudProjectAssetUploadInput` / `CloudProjectAssetUploadResult`, `CloudProjectAssetDownloadInput` / `CloudProjectAssetDownloadResult`, `CloudProjectAssetRemoveInput`, `CloudProjectKbRetrieveInput` / `CloudProjectKbRetrieveView`, `CloudProjectKbReadInput` / `CloudProjectKbReadView`, `CloudProjectAssignmentSubmitInput` / `CloudProjectAssignmentSubmitResult`, `CloudProjectAssignmentCancelInput` / `CloudProjectAssignmentView`, `CloudProjectHandoffInput` / `CloudProjectHandoffPreviewView` / `CloudProjectHandoffSubmitInput` / `CloudProjectHandoffCancelInput` / `CloudProjectHandoffPackageView`, and `CloudProjectDisclosureReviewRequestInput` / `CloudProjectDisclosureReviewRequestResult` / `CloudProjectDisclosureCancelInput` / `CloudProjectDisclosureApprovalView`.
+When an enrolled Desktop member registers a `CloudProjectHubBridge` through `registerCloudBridge` / `getCloudBridge`, `ctx.desktopProjectWorkspace` proxies organization-scoped cloud operations over pinned HTTPS without exposing host administration or SSH controls. Read models include `CloudJoinedProjectsResult`, `CloudProjectOverview`, `CloudProjectAssetItemView`, and `CloudDownloadedContinuationView` (returned by `listDownloadedCloudContinuations` strictly from `_meta/cloud-disclosure.sqlite` without arbitrary directory reads so nested or multi-origin downloaded continuations keep an unambiguous verified source, preserve recorded `narrow` audience limits even when unchanged, enforce digest-bound renewed approval when modified, and fail closed on unverifiable browser file names); structured mutations and workflows use `CloudProjectPlanMutateInput` / `CloudProjectPlanMutateResult`, `CloudProjectAssetUploadInput` / `CloudProjectAssetUploadResult`, `CloudProjectAssetDownloadInput` / `CloudProjectAssetDownloadResult`, `CloudProjectAssetRemoveInput`, `CloudProjectKbRetrieveInput` / `CloudProjectKbRetrieveView`, `CloudProjectKbReadInput` / `CloudProjectKbReadView`, `CloudProjectAssignmentSubmitInput` / `CloudProjectAssignmentSubmitResult`, `CloudProjectAssignmentCancelInput` / `CloudProjectAssignmentView`, `CloudProjectHandoffInput` / `CloudProjectHandoffPreviewView` / `CloudProjectHandoffSubmitInput` / `CloudProjectHandoffCancelInput` / `CloudProjectHandoffPackageView`, and `CloudProjectDisclosureReviewRequestInput` / `CloudProjectDisclosureReviewRequestResult` / `CloudProjectDisclosureCancelInput` / `CloudProjectDisclosureApprovalView`.
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -164,9 +164,19 @@ Thin Typert RPC gateway exposing local Project Workspace operations to the Deskt
 @Remote getSessionCredentialStatus(input: { readonly workspaceId: string readonly sessionId: string }): Promise<ProjectSessionCredentialStatus | null>
 
 /**
+ * List locally recorded downloaded cloud continuations from `_meta/cloud-disclosure.sqlite`
+ * with live modification state and SHA-256 digest for unambiguous Desktop single-file re-upload.
+ * Never scans arbitrary directories or reads paths outside recorded downloads.
+ * @returns Recorded downloaded continuation entries ordered by most recent download first.
+ */
+@Remote listDownloadedCloudContinuations(): Promise<readonly CloudDownloadedContinuationView[]>
+
+/**
  * Upload an immutable asset into a joined cloud project vault via resumable chunked transfer.
- * Enforces live Desktop personal-credential taint and locally modified continuation evidence BEFORE transfer.
- * @param input - Base64 payload, expected base digest, and idempotent operation ID.
+ * Enforces live Desktop personal-credential taint, unchanged narrow-audience preservation,
+ * unambiguous recorded continuation resolution, and locally modified continuation evidence
+ * BEFORE transfer.
+ * @param input - Payload or verified recorded continuation path, expected base digest, and operation ID.
  * @returns Committed vault asset record and idempotent replay flag.
  */
 @Remote uploadCloudAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult>

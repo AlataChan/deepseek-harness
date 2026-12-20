@@ -378,6 +378,21 @@ export interface ProjectSessionCredentialStatus {
   readonly personalCredentialTainted: boolean
 }
 
+/** One recorded downloaded cloud continuation eligible for unambiguous Desktop re-upload. */
+export interface CloudDownloadedContinuationView {
+  readonly localPath: string
+  readonly fileName: string
+  readonly originProjectCode: string
+  readonly originRelativePath: string
+  readonly downloadedDigest: string
+  readonly sourceAudienceScope: CloudAudienceScope
+  readonly downloadedAt: number
+  readonly liveState: 'unchanged' | 'modified' | 'missing' | 'invalid_type' | 'too_large' | 'unreadable'
+  readonly currentDigest: string | null
+  readonly currentByteLength: number | null
+  readonly contentType: string | null
+}
+
 /** Input to upload an asset into a cloud project's immutable vault via chunked transfer. */
 export interface CloudProjectAssetUploadInput {
   readonly projectCode: string
@@ -390,6 +405,10 @@ export interface CloudProjectAssetUploadInput {
   readonly disclosure?: CloudProjectDisclosureEvidence | undefined
   readonly sourceWorkspaceId?: string | undefined
   readonly sourceLocalPath?: string | undefined
+  /** Browser-supplied bare file name from `<input type="file">`; never treated as a verified canonical path. */
+  readonly sourceFileName?: string | undefined
+  /** Exact live SHA-256 inspected by the user when uploading a verified recorded downloaded continuation directly. */
+  readonly expectedContinuationDigest?: string | undefined
 }
 
 /** Input to download an immutable vault asset to a local directory with atomic verification. */

@@ -6,6 +6,7 @@
 
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {
+  CloudDownloadedContinuationView,
   CloudJoinedProjectsResult,
   CloudProjectAssetDownloadInput,
   CloudProjectAssetDownloadResult,
@@ -74,6 +75,7 @@ export interface CloudProjectWorkbenchOps {
   mutatePlan(input: CloudProjectPlanMutateInput): Promise<CloudProjectPlanMutateResult>
   uploadAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult>
   downloadAssetToLocal(input: CloudProjectAssetDownloadInput): Promise<CloudProjectAssetDownloadResult>
+  listDownloadedCloudContinuations?(): Promise<readonly CloudDownloadedContinuationView[]>
   removeAsset(input: CloudProjectAssetRemoveInput): Promise<CloudProjectAssetItemView>
   retrieveKb(input: CloudProjectKbRetrieveInput): Promise<CloudProjectKbRetrieveView>
   readKb(input: CloudProjectKbReadInput): Promise<CloudProjectKbReadView>
@@ -238,6 +240,17 @@ export function createProjectWorkbenchOps(connection: ConnectionHandle): Project
       mutatePlan: input => invoke<CloudProjectPlanMutateResult>('mutateCloudPlan', input),
       uploadAsset: input => invoke<CloudProjectAssetUploadResult>('uploadCloudAsset', input),
       downloadAssetToLocal: input => invoke<CloudProjectAssetDownloadResult>('downloadCloudAssetToLocal', input),
+      listDownloadedCloudContinuations: async () => {
+        const result = await connection.rpc.call('/api', 'desktopProjectWorkspace/listDownloadedCloudContinuations', { args: {} })
+        if (!result.ok) {
+          throw new ProjectWorkbenchRpcError(
+            result.error.message,
+            result.error.code,
+            readProjectErrorCode(result.error.details),
+          )
+        }
+        return result.value as readonly CloudDownloadedContinuationView[]
+      },
       removeAsset: input => invoke<CloudProjectAssetItemView>('removeCloudAsset', input),
       retrieveKb: input => invoke<CloudProjectKbRetrieveView>('retrieveCloudKb', input),
       readKb: input => invoke<CloudProjectKbReadView>('readCloudKb', input),

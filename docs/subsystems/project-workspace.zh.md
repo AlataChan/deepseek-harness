@@ -27,7 +27,7 @@
 
 ## 已加入的云端项目工作区
 
-当已注册桌面成员通过 `registerCloudBridge` / `getCloudBridge` 注册 `CloudProjectHubBridge` 后，`ctx.desktopProjectWorkspace` 经由固定证书 HTTPS 代理组织作用域云端操作，而不暴露宿主机管理或 SSH 控制。只读模型包括 `CloudJoinedProjectsResult`、`CloudProjectOverview` 与 `CloudProjectAssetItemView`；结构化变更与工作流使用 `CloudProjectPlanMutateInput` / `CloudProjectPlanMutateResult`、`CloudProjectAssetUploadInput` / `CloudProjectAssetUploadResult`、`CloudProjectAssetDownloadInput` / `CloudProjectAssetDownloadResult`、`CloudProjectAssetRemoveInput`、`CloudProjectKbRetrieveInput` / `CloudProjectKbRetrieveView`、`CloudProjectKbReadInput` / `CloudProjectKbReadView`、`CloudProjectAssignmentSubmitInput` / `CloudProjectAssignmentSubmitResult`、`CloudProjectAssignmentCancelInput` / `CloudProjectAssignmentView`、`CloudProjectHandoffInput` / `CloudProjectHandoffPreviewView` / `CloudProjectHandoffSubmitInput` / `CloudProjectHandoffCancelInput` / `CloudProjectHandoffPackageView`，以及 `CloudProjectDisclosureReviewRequestInput` / `CloudProjectDisclosureReviewRequestResult` / `CloudProjectDisclosureCancelInput` / `CloudProjectDisclosureApprovalView`。
+当已注册桌面成员通过 `registerCloudBridge` / `getCloudBridge` 注册 `CloudProjectHubBridge` 后，`ctx.desktopProjectWorkspace` 经由固定证书 HTTPS 代理组织作用域云端操作，而不暴露宿主机管理或 SSH 控制。只读模型包括 `CloudJoinedProjectsResult`、`CloudProjectOverview`、`CloudProjectAssetItemView` 与 `CloudDownloadedContinuationView`（由 `listDownloadedCloudContinuations` 严格基于 `_meta/cloud-disclosure.sqlite` 返回且绝不读取未记录路径，确保嵌套或多来源已下载续作保持唯一核验来源、在未修改时同样保留已记录 `narrow` 受众范围、在修改时强制绑定摘要的负责人复审并在浏览器文件名无法核验来源时安全闭合拒绝）；结构化变更与工作流使用 `CloudProjectPlanMutateInput` / `CloudProjectPlanMutateResult`、`CloudProjectAssetUploadInput` / `CloudProjectAssetUploadResult`、`CloudProjectAssetDownloadInput` / `CloudProjectAssetDownloadResult`、`CloudProjectAssetRemoveInput`、`CloudProjectKbRetrieveInput` / `CloudProjectKbRetrieveView`、`CloudProjectKbReadInput` / `CloudProjectKbReadView`、`CloudProjectAssignmentSubmitInput` / `CloudProjectAssignmentSubmitResult`、`CloudProjectAssignmentCancelInput` / `CloudProjectAssignmentView`、`CloudProjectHandoffInput` / `CloudProjectHandoffPreviewView` / `CloudProjectHandoffSubmitInput` / `CloudProjectHandoffCancelInput` / `CloudProjectHandoffPackageView`，以及 `CloudProjectDisclosureReviewRequestInput` / `CloudProjectDisclosureReviewRequestResult` / `CloudProjectDisclosureCancelInput` / `CloudProjectDisclosureApprovalView`。
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -164,9 +164,19 @@ Thin Typert RPC gateway exposing local Project Workspace operations to the Deskt
 @Remote getSessionCredentialStatus(input: { readonly workspaceId: string readonly sessionId: string }): Promise<ProjectSessionCredentialStatus | null>
 
 /**
+ * List locally recorded downloaded cloud continuations from `_meta/cloud-disclosure.sqlite`
+ * with live modification state and SHA-256 digest for unambiguous Desktop single-file re-upload.
+ * Never scans arbitrary directories or reads paths outside recorded downloads.
+ * @returns Recorded downloaded continuation entries ordered by most recent download first.
+ */
+@Remote listDownloadedCloudContinuations(): Promise<readonly CloudDownloadedContinuationView[]>
+
+/**
  * Upload an immutable asset into a joined cloud project vault via resumable chunked transfer.
- * Enforces live Desktop personal-credential taint and locally modified continuation evidence BEFORE transfer.
- * @param input - Base64 payload, expected base digest, and idempotent operation ID.
+ * Enforces live Desktop personal-credential taint, unchanged narrow-audience preservation,
+ * unambiguous recorded continuation resolution, and locally modified continuation evidence
+ * BEFORE transfer.
+ * @param input - Payload or verified recorded continuation path, expected base digest, and operation ID.
  * @returns Committed vault asset record and idempotent replay flag.
  */
 @Remote uploadCloudAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult>

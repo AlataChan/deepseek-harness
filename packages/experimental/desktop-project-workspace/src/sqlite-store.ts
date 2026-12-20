@@ -1832,6 +1832,36 @@ export class ProjectWorkspaceSqliteStore {
     }
   }
 
+  /**
+   * List all durably recorded downloaded cloud artifacts ordered by most recent download first.
+   *
+   * @returns Persisted download disclosure records (empty when no downloads have been recorded).
+   */
+  listDownloadedCloudAssets(): readonly PersistedDownloadedCloudAsset[] {
+    if (this.disclosureDb === undefined && !existsSync(this.disclosureDatabasePath())) {
+      return []
+    }
+    const db = this.openDisclosureDb()
+    const rows = db.prepare(`
+      SELECT * FROM downloaded_cloud_assets
+      ORDER BY downloaded_at DESC, canonical_path ASC
+    `).all() as Record<string, unknown>[]
+    return rows.map((row) => {
+      const rawScope = String(row.source_audience_scope)
+      const sourceAudienceScope: CloudAudienceScope = VALID_AUDIENCE_SCOPES.includes(rawScope as CloudAudienceScope)
+        ? (rawScope as CloudAudienceScope)
+        : 'project_members'
+      return {
+        canonicalPath: String(row.canonical_path),
+        projectCode: String(row.project_code),
+        relativePath: String(row.relative_path),
+        downloadedDigest: String(row.downloaded_digest),
+        sourceAudienceScope,
+        downloadedAt: Number(row.downloaded_at),
+      }
+    })
+  }
+
   private rowToSessionCredentialScope(
     workspaceId: WorkspaceId,
     row: Record<string, unknown>,

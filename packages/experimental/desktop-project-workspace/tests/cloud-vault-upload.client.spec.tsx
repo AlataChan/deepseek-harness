@@ -15,6 +15,7 @@ import { LocaleRuntime, type TranslateNS } from '@deepseek-ai/dsh-client-locale/
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
+  CloudDownloadedContinuationView,
   CloudProjectAssetItemView,
   CloudProjectAssetUploadInput,
   CloudProjectAssetUploadResult,
@@ -283,6 +284,9 @@ describe('Cloud Project Vault multiline Markdown and single-file upload', () => 
       'cloud.assetUploadHint',
       'cloud.assetUploaded',
       'cloud.assetRenewedApprovalMissing',
+      'cloud.assetContinuationReleaseMissing',
+      'cloud.assetAmbiguousFileWarn',
+      'cloud.assetNarrowDigestWarn',
       'cloud.assetErrorInvalidPath',
       'cloud.assetErrorUnsupportedType',
       'cloud.assetErrorExtensionMismatch',
@@ -353,6 +357,9 @@ describe('Cloud Project Vault multiline Markdown and single-file upload', () => 
       expect(firstCall.relativePath).toBe('docs/overview.md')
       expect(firstCall.contentType).toBe('text/markdown')
       expect(firstCall.expectedBaseDigest).toBeNull()
+      // Destination relativePath is NEVER misclassified as a local source path or file name!
+      expect(firstCall.sourceLocalPath).toBeUndefined()
+      expect(firstCall.sourceFileName).toBeUndefined()
 
       await waitFor(() => {
         expect(screen.getByTestId<HTMLInputElement>('cloud-asset-path-input').value).toBe('')
@@ -465,7 +472,9 @@ describe('Cloud Project Vault multiline Markdown and single-file upload', () => 
     expect(pdfCall.contentType).toBe('application/pdf')
     expect(pdfCall.relativePath).toBe('field-report.pdf')
     expect(pdfCall.sourceWorkspaceId).toBe('ws-local-1')
-    expect(pdfCall.sourceLocalPath).toBe('field-report.pdf')
+    // Browser <input type="file"> sends bare sourceFileName and NEVER forges a canonical sourceLocalPath.
+    expect(pdfCall.sourceFileName).toBe('field-report.pdf')
+    expect(pdfCall.sourceLocalPath).toBeUndefined()
     await waitFor(() => {
       expect(screen.queryByTestId('cloud-asset-selected-file')).toBeNull()
     })
@@ -939,5 +948,234 @@ describe('Cloud Project Vault multiline Markdown and single-file upload', () => 
     await waitFor(() => {
       expect(onAuthOrTenantDrift).toHaveBeenCalledWith('proj-alpha', expect.stringContaining('Device certificate revoked'))
     })
+  })
+
+  it('handles recorded downloaded continuations unambiguously: unchanged narrow, modified nested, ambiguous browser picks, unavailable files, and switch clearing', async () => {
+    const narrowBytes = encodeUtf8Bytes('# Narrow Source\nConfidential allowlist content\n')
+    const narrowSha = sha256Node(narrowBytes)
+    const editedBytes = encodeUtf8Bytes('# Edited Nested Continuation\nRevised locally\n')
+    const editedSha = sha256Node(editedBytes)
+    const origNestedSha = sha256Node(encodeUtf8Bytes('# Original Nested Continuation\n'))
+
+    const continuations: readonly CloudDownloadedContinuationView[] = [
+      {
+        localPath: '/tmp/downloads/nested/narrow-brief.md',
+        fileName: 'narrow-brief.md',
+        originProjectCode: 'proj-alpha',
+        originRelativePath: 'vault/narrow-brief.md',
+        downloadedDigest: narrowSha,
+        sourceAudienceScope: 'narrow',
+        downloadedAt: 1_734_700_000_000,
+        liveState: 'unchanged',
+        currentDigest: narrowSha,
+        currentByteLength: narrowBytes.byteLength,
+        contentType: 'text/markdown',
+      },
+      {
+        localPath: '/tmp/downloads/deep/sub/plan-draft.md',
+        fileName: 'plan-draft.md',
+        originProjectCode: 'proj-alpha',
+        originRelativePath: 'reports/plan-draft.md',
+        downloadedDigest: origNestedSha,
+        sourceAudienceScope: 'project_members',
+        downloadedAt: 1_734_700_001_000,
+        liveState: 'modified',
+        currentDigest: editedSha,
+        currentByteLength: editedBytes.byteLength,
+        contentType: 'text/markdown',
+      },
+      {
+        localPath: '/tmp/downloads/gone/missing.md',
+        fileName: 'missing.md',
+        originProjectCode: 'proj-alpha',
+        originRelativePath: 'docs/missing.md',
+        downloadedDigest: 'c'.repeat(64),
+        sourceAudienceScope: 'project_members',
+        downloadedAt: 1_734_700_002_000,
+        liveState: 'missing',
+        currentDigest: null,
+        currentByteLength: null,
+        contentType: null,
+      },
+    ]
+
+    const activeEditedApproval: CloudProjectDisclosureApprovalView = {
+      approvalId: 'appr-nested-edited-1',
+      projectCode: 'proj-alpha',
+      boundDigest: editedSha,
+      destinationAudienceScope: 'project_members',
+      requestedByMemberId: 'alice',
+      requestedAt: '2026-12-20T09:00:00.000Z',
+      sourcePath: 'reports/plan-draft.md',
+      reason: 'Approved nested continuation edit',
+      linkedPublicationId: 'pub-nested-1',
+      approvedByMemberId: 'carol',
+      approvedAt: '2026-12-20T09:05:00.000Z',
+      status: 'active',
+    }
+    const alpha = makeCloudOverview({
+      projectCode: 'proj-alpha',
+      disclosureApprovals: [activeEditedApproval],
+    })
+    const beta = makeCloudOverview({ projectCode: 'proj-beta' })
+    const overviews: Record<string, CloudProjectOverview> = {
+      'proj-alpha': alpha,
+      'proj-beta': beta,
+    }
+    const baseCloudOps = createCloudOps(overviews)
+    const uploadCalls: CloudProjectAssetUploadInput[] = []
+    const uploadAssetSpy = vi.fn(async (input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult> => {
+      uploadCalls.push(input)
+      const bytes = input.expectedContinuationDigest === narrowSha ? narrowBytes : editedBytes
+      return {
+        asset: makeAssetRecord(input.projectCode, input.relativePath, bytes, input.contentType, 2),
+        idempotentReplay: false,
+      }
+    })
+    const listContinuationsSpy = vi.fn(async () => continuations)
+    const cloudOps: CloudProjectWorkbenchOps = {
+      ...baseCloudOps,
+      uploadAsset: uploadAssetSpy,
+      listDownloadedCloudContinuations: listContinuationsSpy,
+    }
+    const localOps = createStubLocalOps()
+    const tEn = createTranslator('en')
+
+    const { rerender } = render(
+      <CloudProjectPanel
+        projectCode="proj-alpha"
+        tenantId="tenant-ngo"
+        memberId="alice"
+        joinedProjects={[alpha.summary, beta.summary]}
+        localWorkspaces={[]}
+        activeView="assets"
+        t={tEn}
+        ops={localOps}
+        cloudOps={cloudOps}
+        onOpenSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-asset-continuation-select')).toBeTruthy()
+    })
+
+    // 1. Browser <input type="file"> picking a file whose bare name collides with a recorded nested download
+    // shows ambiguity warning and blocks Upload BEFORE calling RPC!
+    const fileInput = screen.getByTestId<HTMLInputElement>('cloud-asset-file-input')
+    fireEvent.change(fileInput, { target: { files: [makeBinaryFile('plan-draft.md', editedBytes, 'text/markdown')] } })
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-asset-ambiguous-file-warn')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('cloud-asset-file-consent'))
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(true)
+    expect(uploadAssetSpy).not.toHaveBeenCalled()
+
+    // 2. Browser <input type="file"> picking an unchanged narrow-audience file (even renamed!)
+    // shows narrow-digest warning and blocks silent widening!
+    fireEvent.change(fileInput, { target: { files: [makeBinaryFile('renamed-copy.md', narrowBytes, 'text/markdown')] } })
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-asset-narrow-digest-warn')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('cloud-asset-file-consent'))
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(true)
+    expect(uploadAssetSpy).not.toHaveBeenCalled()
+
+    // 3. Selecting the unchanged narrow continuation defaults to 'narrow' audience; widening requires explicit release ID!
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-select'), {
+      target: { value: '/tmp/downloads/nested/narrow-brief.md' },
+    })
+    const contCard = screen.getByTestId('cloud-asset-selected-continuation')
+    expect(contCard.getAttribute('data-source-audience')).toBe('narrow')
+    expect(contCard.getAttribute('data-sha256')).toBe(narrowSha)
+    expect(screen.getByTestId<HTMLSelectElement>('cloud-asset-continuation-audience-select').value).toBe('narrow')
+
+    fireEvent.click(screen.getByTestId('cloud-asset-continuation-consent'))
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-audience-select'), {
+      target: { value: 'project_members' },
+    })
+    expect(screen.getByTestId('cloud-asset-explicit-release-warn')).toBeTruthy()
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(true)
+
+    fireEvent.click(screen.getByTestId('cloud-asset-fill-disclosure-btn'))
+    expect(screen.getByTestId<HTMLInputElement>('cloud-disclosure-digest-input').value).toBe(narrowSha)
+
+    // Keeping 'narrow' audience allows upload with exact recorded sourceLocalPath and TOCTOU digest!
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-audience-select'), {
+      target: { value: 'narrow' },
+    })
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(false)
+    fireEvent.click(screen.getByTestId('cloud-asset-upload-btn'))
+    await waitFor(() => {
+      expect(uploadAssetSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(uploadCalls[0]).toMatchObject({
+      projectCode: 'proj-alpha',
+      relativePath: 'vault/narrow-brief.md',
+      contentBase64: '',
+      sourceLocalPath: '/tmp/downloads/nested/narrow-brief.md',
+      expectedContinuationDigest: narrowSha,
+      destinationAudienceScope: 'narrow',
+      disclosure: {
+        origin: 'continuation_artifact',
+        sourceAudienceScope: 'narrow',
+        sourceDigests: [narrowSha],
+      },
+    })
+
+    // 4. Selecting the locally modified nested continuation auto-matches active approval and sends full disclosure!
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-select'), {
+      target: { value: '/tmp/downloads/deep/sub/plan-draft.md' },
+    })
+    expect(screen.getByTestId<HTMLInputElement>('cloud-asset-renewed-approval-input').value).toBe('appr-nested-edited-1')
+    fireEvent.click(screen.getByTestId('cloud-asset-continuation-consent'))
+    fireEvent.click(screen.getByTestId('cloud-asset-upload-btn'))
+    await waitFor(() => {
+      expect(uploadAssetSpy).toHaveBeenCalledTimes(2)
+    })
+    expect(uploadCalls[1]).toMatchObject({
+      projectCode: 'proj-alpha',
+      relativePath: 'reports/plan-draft.md',
+      contentBase64: '',
+      sourceLocalPath: '/tmp/downloads/deep/sub/plan-draft.md',
+      expectedContinuationDigest: editedSha,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        locallyModifiedContinuation: true,
+        sourceAudienceScope: 'project_members',
+        sourceDigests: [origNestedSha],
+        renewedReviewApprovalId: 'appr-nested-edited-1',
+        renewedReviewBoundDigest: editedSha,
+      },
+    })
+
+    // 5. Selecting a missing recorded continuation displays unavailable warning and disables Upload.
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-select'), {
+      target: { value: '/tmp/downloads/gone/missing.md' },
+    })
+    expect(screen.getByTestId('cloud-asset-continuation-unavailable')).toBeTruthy()
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(true)
+
+    // 6. Switching project clears pending continuation selection cleanly!
+    rerender(
+      <CloudProjectPanel
+        projectCode="proj-beta"
+        tenantId="tenant-ngo"
+        memberId="alice"
+        joinedProjects={[alpha.summary, beta.summary]}
+        localWorkspaces={[]}
+        activeView="assets"
+        t={tEn}
+        ops={localOps}
+        cloudOps={cloudOps}
+        onOpenSession={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-view-assets')).toBeTruthy()
+    })
+    expect(screen.queryByTestId('cloud-asset-selected-continuation')).toBeNull()
+    expect(screen.getByTestId<HTMLInputElement>('cloud-asset-path-input').value).toBe('')
   })
 })

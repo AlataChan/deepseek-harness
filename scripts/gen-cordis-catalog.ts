@@ -1046,6 +1046,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   ScopedPermissionGrant: 'sandbox.md',
   SessionWorkspaceResolver: 'sandbox.md',
   WorkspaceIdentityResolver: 'sandbox.md',
+  CloudDownloadedContinuationView: 'project-workspace.md',
   CloudJoinedProjectsResult: 'project-workspace.md',
   CloudProjectAssetDownloadInput: 'project-workspace.md',
   CloudProjectAssetDownloadResult: 'project-workspace.md',

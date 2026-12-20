@@ -7,9 +7,9 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { realpathSync } from 'node:fs'
+import { constants as fsConstants, realpathSync } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { basename, extname, isAbsolute, join, relative, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { z as zod } from 'zod'
 import { FiberState, Service, type Context, type Fiber } from '@deepseek-ai/cordis'
@@ -80,6 +80,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 import type {
   CloudAudienceScope,
+  CloudDownloadedContinuationView,
   CloudJoinedProjectsResult,
   CloudProjectAssetDownloadInput,
   CloudProjectAssetDownloadResult,
@@ -93,6 +94,7 @@ import type {
   CloudProjectAssignmentView,
   CloudProjectDisclosureApprovalView,
   CloudProjectDisclosureCancelInput,
+  CloudProjectDisclosureEvidence,
   CloudProjectDisclosureReviewRequestInput,
   CloudProjectDisclosureReviewRequestResult,
   CloudProjectHandoffCancelInput,
@@ -120,6 +122,7 @@ import type {
 import {
   ProjectWorkspaceSqliteStore,
   type CommittedProjectSessionRecord,
+  type PersistedDownloadedCloudAsset,
   type PersistedSessionCredentialScope,
   type ResolvedWorkspaceMeta,
   type StagedProjectSessionRecord,
@@ -541,6 +544,51 @@ interface DownloadedCloudAssetRecord {
   readonly downloadedDigest: string
   readonly sourceAudienceScope: CloudAudienceScope
 }
+
+const AUDIENCE_SCOPE_RANK: Readonly<Record<CloudAudienceScope, number>> = {
+  narrow: 1,
+  project_members: 2,
+  organization_wide: 3,
+}
+
+const CONTINUATION_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+const CONTINUATION_CONTENT_TYPE_BY_EXT: Readonly<Record<string, string>> = {
+  '.md': 'text/markdown',
+  '.txt': 'text/plain',
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.pdf': 'application/pdf',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+}
+
+function narrowestAudienceScope(
+  ...scopes: readonly (CloudAudienceScope | undefined)[]
+): CloudAudienceScope | undefined {
+  let narrowest: CloudAudienceScope | undefined
+  for (const scope of scopes) {
+    if (scope === undefined) continue
+    if (narrowest === undefined || AUDIENCE_SCOPE_RANK[scope] < AUDIENCE_SCOPE_RANK[narrowest]) {
+      narrowest = scope
+    }
+  }
+  return narrowest
+}
+
+type VerifiedContinuationReadResult =
+  | {
+    readonly ok: true
+    readonly record: PersistedDownloadedCloudAsset
+    readonly bytes: Buffer
+    readonly sha256: string
+    readonly contentType: string
+  }
+  | {
+    readonly ok: false
+    readonly record: PersistedDownloadedCloudAsset
+    readonly liveState: 'missing' | 'invalid_type' | 'too_large' | 'unreadable'
+    readonly reason: string
+  }
 
 /**
  * Local offline implementation of `ctx.projectWorkspaces`.
@@ -1348,6 +1396,283 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   }
 
   /**
+   * Merge in-memory and durably persisted downloaded cloud continuation records without
+   * reading any filesystem path outside `_meta/cloud-disclosure.sqlite`.
+   * @returns Recorded downloaded cloud asset entries ordered by most recent download first.
+   */
+  listKnownDownloadedCloudAssets(): readonly PersistedDownloadedCloudAsset[] {
+    const byCanonical = new Map<string, PersistedDownloadedCloudAsset>()
+    for (const persisted of this.store.listDownloadedCloudAssets()) {
+      byCanonical.set(persisted.canonicalPath, persisted)
+    }
+    for (const [canonicalPath, mem] of this.downloadedCloudAssets.entries()) {
+      const existing = byCanonical.get(canonicalPath)
+      byCanonical.set(canonicalPath, {
+        canonicalPath,
+        projectCode: mem.projectCode,
+        relativePath: mem.relativePath,
+        downloadedDigest: mem.downloadedDigest,
+        sourceAudienceScope: mem.sourceAudienceScope,
+        downloadedAt: existing?.downloadedAt ?? this.clock(),
+      })
+    }
+    return [...byCanonical.values()].sort(
+      (a, b) => (b.downloadedAt - a.downloadedAt) || a.canonicalPath.localeCompare(b.canonicalPath),
+    )
+  }
+
+  /**
+   * Find a recorded downloaded cloud asset by exact absolute or workspace-relative path.
+   * Distinguishes an unresolvable relative path from a clean miss so callers can fail closed.
+   * @param sourceLocalPath - Absolute path or path relative to `workspaceId`.
+   * @param workspaceId - Optional registered workspace identifier when `sourceLocalPath` is relative.
+   * @returns Resolution outcome (`found`, `not_found`, or `unresolvable_relative`).
+   */
+  resolveDownloadedCloudAssetByPath(
+    sourceLocalPath: string,
+    workspaceId?: WorkspaceId,
+  ):
+    | { readonly kind: 'found'; readonly record: PersistedDownloadedCloudAsset }
+    | { readonly kind: 'not_found' }
+    | { readonly kind: 'unresolvable_relative' } {
+    let candidatePath: string | undefined
+    if (isAbsolute(sourceLocalPath)) {
+      candidatePath = sourceLocalPath
+    } else if (workspaceId !== undefined) {
+      const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+      if (workspace !== undefined) {
+        const canonicalRoot = safeRealpathSyncLocal(workspace.path) ?? workspace.path
+        candidatePath = join(canonicalRoot, sourceLocalPath)
+      }
+    }
+    if (candidatePath === undefined) {
+      return { kind: 'unresolvable_relative' }
+    }
+    const canonicalFile = safeRealpathSyncLocal(candidatePath) ?? candidatePath
+    const mem = this.downloadedCloudAssets.get(canonicalFile)
+    const persisted = this.store.getDownloadedCloudAsset(canonicalFile)
+    if (mem !== undefined) {
+      return {
+        kind: 'found',
+        record: {
+          canonicalPath: canonicalFile,
+          projectCode: mem.projectCode,
+          relativePath: mem.relativePath,
+          downloadedDigest: mem.downloadedDigest,
+          sourceAudienceScope: mem.sourceAudienceScope,
+          downloadedAt: persisted?.downloadedAt ?? this.clock(),
+        },
+      }
+    }
+    if (persisted !== null) {
+      return { kind: 'found', record: persisted }
+    }
+    return { kind: 'not_found' }
+  }
+
+  /**
+   * Find all recorded downloaded cloud assets matching an exact SHA-256 digest.
+   * @param sha256 - Lowercase 64-character hex SHA-256 digest.
+   * @returns Matching recorded downloads.
+   */
+  findDownloadedCloudAssetsByDigest(sha256: string): readonly PersistedDownloadedCloudAsset[] {
+    const normalized = sha256.toLowerCase()
+    return this.listKnownDownloadedCloudAssets().filter(item => item.downloadedDigest.toLowerCase() === normalized)
+  }
+
+  /**
+   * Find all recorded downloaded cloud assets sharing a browser-supplied bare file name
+   * with either their local canonical path or origin vault relative path.
+   * @param fileName - Bare file name from `<input type="file">`.
+   * @returns Matching recorded downloads.
+   */
+  findDownloadedCloudAssetsByFileName(fileName: string): readonly PersistedDownloadedCloudAsset[] {
+    const safeBase = basename(fileName.trim())
+    if (safeBase.length === 0) return []
+    return this.listKnownDownloadedCloudAssets().filter(item => (
+      basename(item.canonicalPath) === safeBase
+      || basename(item.relativePath) === safeBase
+    ))
+  }
+
+  /**
+   * Read raw bytes and live SHA-256 for ONE path that is ALREADY durably recorded in
+   * `downloaded_cloud_assets`, rejecting symlinks, symlink-swapped parents, unsupported
+   * extensions, empty files, and files exceeding 25 MiB. Never reads unrecorded paths.
+   * @param recorded - Verified recorded download entry from `_meta/cloud-disclosure.sqlite`.
+   * @returns Verified raw bytes and digest, or structured non-uploadable live state.
+   */
+  async readVerifiedRecordedContinuation(
+    recorded: PersistedDownloadedCloudAsset,
+  ): Promise<VerifiedContinuationReadResult> {
+    const ext = extname(recorded.canonicalPath).toLowerCase()
+    const contentType = CONTINUATION_CONTENT_TYPE_BY_EXT[ext]
+    if (contentType === undefined) {
+      return {
+        ok: false,
+        record: recorded,
+        liveState: 'invalid_type',
+        reason: `Recorded continuation extension '${ext || '(none)'}' is not in the bounded vault allowlist`,
+      }
+    }
+    let linkStat: Awaited<ReturnType<typeof lstat>>
+    try {
+      linkStat = await lstat(recorded.canonicalPath)
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' && 'code' in error ? String(error.code) : ''
+      return {
+        ok: false,
+        record: recorded,
+        liveState: code === 'ENOENT' ? 'missing' : 'unreadable',
+        reason: code === 'ENOENT'
+          ? 'Recorded downloaded file no longer exists on disk'
+          : 'Recorded downloaded file cannot be inspected',
+      }
+    }
+    if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
+      return {
+        ok: false,
+        record: recorded,
+        liveState: 'unreadable',
+        reason: 'Recorded downloaded continuation path is not a regular file',
+      }
+    }
+    let liveRealPath: string
+    try {
+      liveRealPath = await realpath(recorded.canonicalPath)
+    } catch (_realpathError) {
+      // Missing or broken parent chain makes the recorded path unverifiable.
+      return {
+        ok: false,
+        record: recorded,
+        liveState: 'unreadable',
+        reason: 'Recorded downloaded continuation canonical path cannot be verified',
+      }
+    }
+    if (liveRealPath !== recorded.canonicalPath) {
+      return {
+        ok: false,
+        record: recorded,
+        liveState: 'unreadable',
+        reason: 'Recorded downloaded continuation path resolved outside its recorded canonical location',
+      }
+    }
+    if (linkStat.size <= 0) {
+      return {
+        ok: false,
+        record: recorded,
+        liveState: 'unreadable',
+        reason: 'Recorded downloaded continuation file is empty',
+      }
+    }
+    if (linkStat.size > CONTINUATION_MAX_UPLOAD_BYTES) {
+      return {
+        ok: false,
+        record: recorded,
+        liveState: 'too_large',
+        reason: `Recorded downloaded continuation exceeds ${CONTINUATION_MAX_UPLOAD_BYTES} bytes`,
+      }
+    }
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0)
+    let handle: Awaited<ReturnType<typeof open>> | undefined
+    try {
+      handle = await open(recorded.canonicalPath, openFlags)
+      const fdStat = await handle.stat()
+      if (!fdStat.isFile() || fdStat.dev !== linkStat.dev || fdStat.ino !== linkStat.ino) {
+        return {
+          ok: false,
+          record: recorded,
+          liveState: 'unreadable',
+          reason: 'Recorded downloaded continuation changed identity while opening',
+        }
+      }
+      if (fdStat.size <= 0) {
+        return {
+          ok: false,
+          record: recorded,
+          liveState: 'unreadable',
+          reason: 'Recorded downloaded continuation file is empty',
+        }
+      }
+      if (fdStat.size > CONTINUATION_MAX_UPLOAD_BYTES) {
+        return {
+          ok: false,
+          record: recorded,
+          liveState: 'too_large',
+          reason: `Recorded downloaded continuation exceeds ${CONTINUATION_MAX_UPLOAD_BYTES} bytes`,
+        }
+      }
+      const bytes = await handle.readFile()
+      if (bytes.byteLength <= 0 || bytes.byteLength > CONTINUATION_MAX_UPLOAD_BYTES) {
+        return {
+          ok: false,
+          record: recorded,
+          liveState: bytes.byteLength > CONTINUATION_MAX_UPLOAD_BYTES ? 'too_large' : 'unreadable',
+          reason: 'Recorded downloaded continuation byte length is outside upload bounds',
+        }
+      }
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      return { ok: true, record: recorded, bytes, sha256, contentType }
+    } catch (_readError) {
+      // Surface unreadable state cleanly without exposing arbitrary OS internals.
+      return {
+        ok: false,
+        record: recorded,
+        liveState: 'unreadable',
+        reason: 'Recorded downloaded continuation could not be read',
+      }
+    } finally {
+      await handle?.close().catch((_closeError: unknown) => {
+        // Ignore close error after read completion or failure.
+      })
+    }
+  }
+
+  /**
+   * Return live metadata for every recorded downloaded cloud continuation on this Desktop.
+   * Only inspects paths already stored in `_meta/cloud-disclosure.sqlite`.
+   * @returns Recorded downloaded continuation views with live modification status and SHA-256.
+   */
+  async listDownloadedCloudContinuations(): Promise<readonly CloudDownloadedContinuationView[]> {
+    const known = this.listKnownDownloadedCloudAssets()
+    const results: CloudDownloadedContinuationView[] = []
+    for (const recorded of known) {
+      const checked = await this.readVerifiedRecordedContinuation(recorded)
+      if (!checked.ok) {
+        results.push({
+          localPath: recorded.canonicalPath,
+          fileName: basename(recorded.canonicalPath),
+          originProjectCode: recorded.projectCode,
+          originRelativePath: recorded.relativePath,
+          downloadedDigest: recorded.downloadedDigest,
+          sourceAudienceScope: recorded.sourceAudienceScope,
+          downloadedAt: recorded.downloadedAt,
+          liveState: checked.liveState,
+          currentDigest: null,
+          currentByteLength: null,
+          contentType: null,
+        })
+        continue
+      }
+      const modified = checked.sha256 !== recorded.downloadedDigest.toLowerCase()
+      results.push({
+        localPath: recorded.canonicalPath,
+        fileName: basename(recorded.canonicalPath),
+        originProjectCode: recorded.projectCode,
+        originRelativePath: recorded.relativePath,
+        downloadedDigest: recorded.downloadedDigest,
+        sourceAudienceScope: recorded.sourceAudienceScope,
+        downloadedAt: recorded.downloadedAt,
+        liveState: modified ? 'modified' : 'unchanged',
+        currentDigest: checked.sha256,
+        currentByteLength: checked.bytes.byteLength,
+        contentType: checked.contentType,
+      })
+    }
+    return results
+  }
+
+  /**
    * Inspect live and durably persisted Desktop personal-credential taint and downloaded-continuation
    * modification evidence for a local workspace and/or candidate files before transfer.
    */
@@ -1396,7 +1721,15 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       let restrictedSourceAudienceScope: CloudAudienceScope | undefined
       if (request.files !== undefined) {
         const canonicalRoot = rootPath !== undefined ? (safeRealpathSyncLocal(rootPath) ?? rootPath) : undefined
+        const knownDownloads = this.listKnownDownloadedCloudAssets()
         for (const file of request.files) {
+          const normalizedSha = file.sha256.toLowerCase()
+          for (const entry of knownDownloads) {
+            if (entry.downloadedDigest.toLowerCase() === normalizedSha && entry.sourceAudienceScope === 'narrow') {
+              restrictedSourceAudienceScope = 'narrow'
+            }
+          }
+          if (file.relativePath.length === 0) continue
           const candidatePath = isAbsolute(file.relativePath)
             ? file.relativePath
             : canonicalRoot !== undefined
@@ -1411,7 +1744,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           if (downloaded.sourceAudienceScope === 'narrow') {
             restrictedSourceAudienceScope = 'narrow'
           }
-          if (downloaded.downloadedDigest !== file.sha256) {
+          if (downloaded.downloadedDigest.toLowerCase() !== normalizedSha) {
             modifiedContinuationFiles.push({
               relativePath: file.relativePath,
               localPath: canonicalFile,
@@ -4110,40 +4443,187 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
   }
 
   /**
+   * List locally recorded downloaded cloud continuations from `_meta/cloud-disclosure.sqlite`
+   * with live modification state and SHA-256 digest for unambiguous Desktop single-file re-upload.
+   * Never scans arbitrary directories or reads paths outside recorded downloads.
+   * @returns Recorded downloaded continuation entries ordered by most recent download first.
+   */
+  @Remote
+  listDownloadedCloudContinuations(): Promise<readonly CloudDownloadedContinuationView[]> {
+    return this.run(() => this.provider.listDownloadedCloudContinuations())
+  }
+
+  /**
    * Upload an immutable asset into a joined cloud project vault via resumable chunked transfer.
-   * Enforces live Desktop personal-credential taint and locally modified continuation evidence BEFORE transfer.
-   * @param input - Base64 payload, expected base digest, and idempotent operation ID.
+   * Enforces live Desktop personal-credential taint, unchanged narrow-audience preservation,
+   * unambiguous recorded continuation resolution, and locally modified continuation evidence
+   * BEFORE transfer.
+   * @param input - Payload or verified recorded continuation path, expected base digest, and operation ID.
    * @returns Committed vault asset record and idempotent replay flag.
    */
   @Remote
   uploadCloudAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult> {
     return this.run(async () => {
       const bridge = this.requireCloudBridge()
-      const bytes = Buffer.from(input.contentBase64, 'base64')
-      const contentSha256 = createHash('sha256').update(bytes).digest('hex')
-      const evidence = await this.provider.inspectLocalDisclosureEvidence({
-        ...(input.sourceWorkspaceId !== undefined ? { workspaceId: WorkspaceId(input.sourceWorkspaceId) } : {}),
-        ...(input.sourceLocalPath !== undefined
-          ? {
-            files: [{ relativePath: input.sourceLocalPath, sha256: contentSha256 }],
+      const sourceWorkspaceId = input.sourceWorkspaceId !== undefined
+        ? WorkspaceId(input.sourceWorkspaceId)
+        : undefined
+      let contentSha256: string
+      let resolvedContentBase64 = input.contentBase64
+      let exactContinuation: PersistedDownloadedCloudAsset | undefined
+
+      if (input.expectedContinuationDigest !== undefined) {
+        if (input.sourceLocalPath === undefined || !isAbsolute(input.sourceLocalPath)) {
+          throw new RemoteError(
+            'desktopProjectWorkspace/failed',
+            'Recorded continuation upload requires an exact absolute recorded download path',
+            { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' },
+          )
+        }
+        const resolved = this.provider.resolveDownloadedCloudAssetByPath(input.sourceLocalPath)
+        if (resolved.kind !== 'found') {
+          throw new RemoteError(
+            'desktopProjectWorkspace/failed',
+            'Requested continuation path is not a recorded downloaded cloud asset',
+            { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' },
+          )
+        }
+        const targetExt = extname(input.relativePath.trim()).toLowerCase()
+        const sourceExt = extname(resolved.record.canonicalPath).toLowerCase()
+        if (targetExt !== sourceExt) {
+          throw new RemoteError(
+            'desktopProjectWorkspace/failed',
+            `Target path extension '${targetExt || '(none)'}' must match recorded continuation '${sourceExt}'`,
+            { code: 'UNSUPPORTED_ASSET_TYPE' },
+          )
+        }
+        const readResult = await this.provider.readVerifiedRecordedContinuation(resolved.record)
+        if (!readResult.ok) {
+          const errorCode = readResult.liveState === 'too_large'
+            ? 'UPLOAD_SIZE_EXCEEDED'
+            : readResult.liveState === 'invalid_type'
+              ? 'UNSUPPORTED_ASSET_TYPE'
+              : 'CONTINUATION_SOURCE_UNVERIFIABLE'
+          throw new RemoteError('desktopProjectWorkspace/failed', readResult.reason, { code: errorCode })
+        }
+        if (readResult.sha256 !== input.expectedContinuationDigest.toLowerCase()) {
+          throw new RemoteError(
+            'desktopProjectWorkspace/failed',
+            'Recorded downloaded file changed on disk since preview; re-select before uploading',
+            {
+              code: 'CONTINUATION_DIGEST_CHANGED',
+              expectedDigest: input.expectedContinuationDigest.toLowerCase(),
+              externalDigest: readResult.sha256,
+            },
+          )
+        }
+        if (input.contentBase64.length > 0) {
+          const suppliedBytes = Buffer.from(input.contentBase64, 'base64')
+          const suppliedSha = createHash('sha256').update(suppliedBytes).digest('hex')
+          if (suppliedSha !== readResult.sha256) {
+            throw new RemoteError(
+              'desktopProjectWorkspace/failed',
+              'Supplied bytes do not match the recorded continuation file on disk',
+              {
+                code: 'CONTINUATION_DIGEST_CHANGED',
+                expectedDigest: readResult.sha256,
+                externalDigest: suppliedSha,
+              },
+            )
           }
-          : {}),
-      })
-      const mod = evidence.modifiedContinuationFiles[0]
-      const mergedDisclosure = {
-        ...input.disclosure,
-        ...(evidence.workspacePersonalCredentialTainted
-          ? { origin: 'personal_connector' as const, containsPersonalConnectorOutput: true }
-          : mod !== undefined
-            ? {
-              origin: 'continuation_artifact' as const,
-              locallyModifiedContinuation: true,
-              sourceAudienceScope: mod.sourceAudienceScope,
-            }
-            : {}),
+        }
+        contentSha256 = readResult.sha256
+        resolvedContentBase64 = readResult.bytes.toString('base64')
+        exactContinuation = resolved.record
+      } else {
+        const decodedBytes = Buffer.from(input.contentBase64, 'base64')
+        contentSha256 = createHash('sha256').update(decodedBytes).digest('hex')
+        if (input.sourceLocalPath !== undefined) {
+          const resolved = this.provider.resolveDownloadedCloudAssetByPath(input.sourceLocalPath, sourceWorkspaceId)
+          if (resolved.kind === 'unresolvable_relative') {
+            throw new RemoteError(
+              'desktopProjectWorkspace/failed',
+              'Relative sourceLocalPath requires a registered sourceWorkspaceId to verify continuation origin',
+              { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' },
+            )
+          }
+          if (resolved.kind === 'found') {
+            exactContinuation = resolved.record
+          }
+        }
       }
+
+      const evidence = await this.provider.inspectLocalDisclosureEvidence({
+        ...(sourceWorkspaceId !== undefined ? { workspaceId: sourceWorkspaceId } : {}),
+        files: [{ relativePath: input.sourceLocalPath ?? '', sha256: contentSha256 }],
+      })
+      const digestMatches = this.provider.findDownloadedCloudAssetsByDigest(contentSha256)
+
+      // Browser <input type="file"> only exposes a bare File.name, never a canonical path.
+      // When no unambiguous sourceLocalPath was supplied and bytes do not match an unchanged
+      // recorded digest, any basename collision with recorded downloads is unverifiable and
+      // MUST fail closed before transfer so nested or ambiguous continuations cannot bypass review.
+      if (input.sourceLocalPath === undefined && input.sourceFileName !== undefined) {
+        const nameMatches = this.provider.findDownloadedCloudAssetsByFileName(input.sourceFileName)
+        if (digestMatches.length === 0 && nameMatches.length > 0) {
+          throw new RemoteError(
+            'desktopProjectWorkspace/failed',
+            `Cannot verify local origin for '${basename(input.sourceFileName)}' because ${nameMatches.length} recorded downloaded cloud asset(s) share that filename; select the exact recorded continuation source before uploading`,
+            { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' },
+          )
+        }
+      }
+
+      const mod = evidence.modifiedContinuationFiles[0]
+      const isPersonal = evidence.workspacePersonalCredentialTainted
+        || input.disclosure?.containsPersonalConnectorOutput === true
+        || input.disclosure?.origin === 'personal_connector'
+      const isModifiedContinuation = mod !== undefined
+        || input.disclosure?.locallyModifiedContinuation === true
+        || (exactContinuation !== undefined && exactContinuation.downloadedDigest.toLowerCase() !== contentSha256)
+      const effectiveSourceScope = narrowestAudienceScope(
+        input.disclosure?.sourceAudienceScope,
+        mod?.sourceAudienceScope,
+        evidence.restrictedSourceAudienceScope,
+        exactContinuation?.sourceAudienceScope,
+        ...digestMatches.map(item => item.sourceAudienceScope),
+      )
+      const sourceDigests = [...new Set([
+        ...(input.disclosure?.sourceDigests ?? []),
+        ...(exactContinuation !== undefined ? [exactContinuation.downloadedDigest] : []),
+        ...evidence.modifiedContinuationFiles.map(item => item.downloadedDigest),
+        ...digestMatches.map(item => item.downloadedDigest),
+      ])]
+      const hasRecordedContinuation = exactContinuation !== undefined
+        || digestMatches.length > 0
+        || evidence.restrictedSourceAudienceScope !== undefined
+
+      const mergedDisclosure: CloudProjectDisclosureEvidence = isPersonal
+        ? {
+          ...input.disclosure,
+          origin: 'personal_connector',
+          containsPersonalConnectorOutput: true,
+        }
+        : isModifiedContinuation
+          ? {
+            ...input.disclosure,
+            origin: 'continuation_artifact',
+            locallyModifiedContinuation: true,
+            ...(effectiveSourceScope !== undefined ? { sourceAudienceScope: effectiveSourceScope } : {}),
+            ...(sourceDigests.length > 0 ? { sourceDigests } : {}),
+          }
+          : hasRecordedContinuation
+            ? {
+              ...input.disclosure,
+              origin: input.disclosure?.origin ?? 'continuation_artifact',
+              ...(effectiveSourceScope !== undefined ? { sourceAudienceScope: effectiveSourceScope } : {}),
+              ...(sourceDigests.length > 0 ? { sourceDigests } : {}),
+            }
+            : { ...input.disclosure }
+
       return bridge.uploadAsset({
         ...input,
+        contentBase64: resolvedContentBase64,
         ...(Object.keys(mergedDisclosure).length > 0 ? { disclosure: mergedDisclosure } : {}),
       })
     })

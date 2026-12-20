@@ -3257,9 +3257,15 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Current credential scope status or null.',
       },
       {
+        signature: '@Remote listDownloadedCloudContinuations(): Promise<readonly CloudDownloadedContinuationView[]>',
+        description: 'List locally recorded downloaded cloud continuations from `_meta/cloud-disclosure.sqlite` with live modification state and SHA-256 digest for unambiguous Desktop single-file re-upload. Never scans arbitrary directories or reads paths outside recorded downloads.',
+        parameters: [],
+        returns: 'Recorded downloaded continuation entries ordered by most recent download first.',
+      },
+      {
         signature: '@Remote uploadCloudAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult>',
-        description: 'Upload an immutable asset into a joined cloud project vault via resumable chunked transfer. Enforces live Desktop personal-credential taint and locally modified continuation evidence BEFORE transfer.',
-        parameters: [{ name: 'input', description: 'Base64 payload, expected base digest, and idempotent operation ID.' }],
+        description: 'Upload an immutable asset into a joined cloud project vault via resumable chunked transfer. Enforces live Desktop personal-credential taint, unchanged narrow-audience preservation, unambiguous recorded continuation resolution, and locally modified continuation evidence BEFORE transfer.',
+        parameters: [{ name: 'input', description: 'Payload or verified recorded continuation path, expected base digest, and operation ID.' }],
         returns: 'Committed vault asset record and idempotent replay flag.',
       },
       {
@@ -8999,6 +9005,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export class CloudDingTalkStore {\n    constructor(domain: Domain<typeof cloudDingTalkDomainSpec>, private readonly tenantId: string, private readonly getOrganizationName: () => string, private readonly isProjectAuthorized: (projectCode: string) => boolean, options: {\n        readonly now?: (() => Date) | undefined;\n    } = {});\n    getRouteConfig(): CloudDingTalkRouteConfig | null;\n    async configureRoute(rawInput: ConfigureCloudDingTalkRouteInput, actorMemberId: string): Promise<CloudDingTalkRouteConfig>;\n    async beginMemberChallenge(input: {\n        readonly projectCode: string;\n        readonly label: string;\n        readonly memberId?: string | undefined;\n        readonly ttlMs?: number | undefined;\n    }, actorMemberId: string): Promise<{\n        readonly challenge: RedactedDingTalkParticipantChallenge;\n        readonly verificationCode: string;\n        readonly instruction: string;\n    }>;\n    async captureMemberChallenge(input: {\n        readonly clientId: string;\n        readonly corpId: string;\n        readonly conversationId: string;\n        readonly chatType: \'p2p\' | \'group\';\n        readonly senderId: string;\n        readonly senderStaffId?: string | undefined;\n        readonly text: string;\n        readonly eventId: string;\n    }): Promise<{\n        readonly matched: boolean;\n        readonly challengeId?: string | undefined;\n    }>;\n    async getMemberChallengeStatus(challengeId: string): Promise<RedactedDingTalkParticipantChallenge>;\n    async cancelMemberCh /* …truncated — full shape in source */',
   },
   {
+    name: 'CloudDownloadedContinuationView',
+    declaration: 'export interface CloudDownloadedContinuationView {\n    readonly localPath: string;\n    readonly fileName: string;\n    readonly originProjectCode: string;\n    readonly originRelativePath: string;\n    readonly downloadedDigest: string;\n    readonly sourceAudienceScope: CloudAudienceScope;\n    readonly downloadedAt: number;\n    readonly liveState: \'unchanged\' | \'modified\' | \'missing\' | \'invalid_type\' | \'too_large\' | \'unreadable\';\n    readonly currentDigest: string | null;\n    readonly currentByteLength: number | null;\n    readonly contentType: string | null;\n}',
+  },
+  {
     name: 'CloudFirstAdminBeginInput',
     declaration: 'export type CloudFirstAdminBeginInput = z.input<typeof cloudFirstAdminBeginInputSchema>;',
   },
@@ -9104,7 +9114,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectAssetUploadInput',
-    declaration: 'export interface CloudProjectAssetUploadInput {\n    readonly projectCode: string;\n    readonly relativePath: string;\n    readonly contentType: string;\n    readonly contentBase64: string;\n    readonly expectedBaseDigest: string | null;\n    readonly operationId: string;\n    readonly destinationAudienceScope?: CloudAudienceScope | undefined;\n    readonly disclosure?: CloudProjectDisclosureEvidence | undefined;\n    readonly sourceWorkspaceId?: string | undefined;\n    readonly sourceLocalPath?: string | undefined;\n}',
+    declaration: 'export interface CloudProjectAssetUploadInput {\n    readonly projectCode: string;\n    readonly relativePath: string;\n    readonly contentType: string;\n    readonly contentBase64: string;\n    readonly expectedBaseDigest: string | null;\n    readonly operationId: string;\n    readonly destinationAudienceScope?: CloudAudienceScope | undefined;\n    readonly disclosure?: CloudProjectDisclosureEvidence | undefined;\n    readonly sourceWorkspaceId?: string | undefined;\n    readonly sourceLocalPath?: string | undefined;\n    readonly sourceFileName?: string | undefined;\n    readonly expectedContinuationDigest?: string | undefined;\n}',
   },
   {
     name: 'CloudProjectAssetUploadResult',

@@ -16,6 +16,7 @@ import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 import { Toast } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   CloudAudienceScope,
+  CloudDownloadedContinuationView,
   CloudProjectAssignmentView,
   CloudProjectAuthorizedMember,
   CloudProjectDisclosureApprovalView,
@@ -307,6 +308,61 @@ function cloudDisclosureStatusLabel(
   }
 }
 
+const AUDIENCE_SCOPE_RANK: Readonly<Record<CloudAudienceScope, number>> = {
+  narrow: 1,
+  project_members: 2,
+  organization_wide: 3,
+}
+
+function localizeAudienceScope(
+  scope: CloudAudienceScope,
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  switch (scope) {
+    case 'narrow': return t('cloud.handoffAudienceNarrow')
+    case 'project_members': return t('cloud.handoffAudienceProject')
+    case 'organization_wide': return t('cloud.handoffAudienceOrg')
+  }
+}
+
+function localizeContinuationState(
+  state: CloudDownloadedContinuationView['liveState'],
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  switch (state) {
+    case 'unchanged': return t('cloud.assetContinuationState.unchanged')
+    case 'modified': return t('cloud.assetContinuationState.modified')
+    case 'missing': return t('cloud.assetContinuationState.missing')
+    case 'invalid_type': return t('cloud.assetContinuationState.invalid_type')
+    case 'too_large': return t('cloud.assetContinuationState.too_large')
+    case 'unreadable': return t('cloud.assetContinuationState.unreadable')
+  }
+}
+
+function formatContinuationOptionLabel(
+  item: CloudDownloadedContinuationView,
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  const audience = localizeAudienceScope(item.sourceAudienceScope, t)
+  const state = localizeContinuationState(item.liveState, t)
+  return `${item.fileName} — ${item.localPath} (${item.originProjectCode}: ${item.originRelativePath} · ${audience} · ${state})`
+}
+
+function findMatchingActiveApproval(
+  approvals: readonly CloudProjectDisclosureApprovalView[] | undefined,
+  sha256: string | null,
+  minAudience: CloudAudienceScope,
+): CloudProjectDisclosureApprovalView | undefined {
+  if (approvals === undefined || sha256 === null) return undefined
+  const normalized = sha256.toLowerCase()
+  const minRank = AUDIENCE_SCOPE_RANK[minAudience]
+  return approvals.find(approval => (
+    approval.status === 'active'
+    && approval.boundDigest.toLowerCase() === normalized
+    && AUDIENCE_SCOPE_RANK[approval.destinationAudienceScope] >= minRank
+  ))
+}
+
 let clientOpSeq = 0
 
 function makeClientOperationId(prefix: string): string {
@@ -414,6 +470,18 @@ interface PendingVaultFileSelection {
   readonly consentConfirmed: boolean
   readonly isLocallyEdited: boolean
   readonly renewedApprovalId: string
+}
+
+interface PendingVaultContinuationSelection {
+  readonly scopeKey: string
+  readonly visitSeq: number
+  readonly continuation: CloudDownloadedContinuationView
+  readonly extension: string
+  readonly defaultPath: string
+  readonly destinationAudienceScope: CloudAudienceScope
+  readonly consentConfirmed: boolean
+  readonly renewedApprovalId: string
+  readonly explicitReleaseApprovalId: string
 }
 
 interface ReadingLocalFileVisit {
@@ -551,13 +619,22 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const localOverviewSeqRef = useRef(0)
   const localOverviewControllerRef = useRef<AbortController | null>(null)
 
-  // Visit-scoped single-file vault selection & pre-transfer consent state: never crosses project/identity switches.
+  // Visit-scoped single-file & recorded continuation selection state: never crosses project/identity switches.
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const fileSelectSeqRef = useRef(0)
   const uploadSeqRef = useRef(0)
+  const continuationsSeqRef = useRef(0)
+  const [downloadedContinuationsState, setDownloadedContinuationsState] = useState<
+    VisitScopedValue<readonly CloudDownloadedContinuationView[]> | null
+  >(null)
   const [pendingFileSelection, setPendingFileSelection] = useState<PendingVaultFileSelection | null>(null)
   const pendingFileSelectionRef = useRef<PendingVaultFileSelection | null>(null)
   pendingFileSelectionRef.current = pendingFileSelection
+  const [pendingContinuationSelection, setPendingContinuationSelection] = useState<
+    PendingVaultContinuationSelection | null
+  >(null)
+  const pendingContinuationSelectionRef = useRef<PendingVaultContinuationSelection | null>(null)
+  pendingContinuationSelectionRef.current = pendingContinuationSelection
   const [readingFileVisit, setReadingFileVisit] = useState<ReadingLocalFileVisit | null>(null)
   const [textDisclosureState, setTextDisclosureState] = useState<TextUploadDisclosureState | null>(null)
 
@@ -598,6 +675,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       loadSeqRef.current += 1
       fileSelectSeqRef.current += 1
       uploadSeqRef.current += 1
+      continuationsSeqRef.current += 1
       localOverviewSeqRef.current += 1
       activeLoadControllerRef.current?.abort()
       activeLoadControllerRef.current = null
@@ -680,14 +758,19 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       handoffReadSeqRef.current += 1
       fileSelectSeqRef.current += 1
       uploadSeqRef.current += 1
+      continuationsSeqRef.current += 1
       if (fileInputRef.current !== null) fileInputRef.current.value = ''
     }
     const staleSelected = pendingFileSelectionRef.current?.scopeKey === targetScopeKey
       ? pendingFileSelectionRef.current
       : null
+    const staleContinuation = pendingContinuationSelectionRef.current?.scopeKey === targetScopeKey
+      ? pendingContinuationSelectionRef.current
+      : null
+    const staleAutoDefaultPath = staleSelected?.defaultPath ?? staleContinuation?.defaultPath ?? null
     setDraftForScope(targetScopeKey, targetProjectCode, (prev) => {
-      const clearAutoPath = staleSelected !== null
-        && prev.uploadPath === staleSelected.defaultPath
+      const clearAutoPath = staleAutoDefaultPath !== null
+        && prev.uploadPath === staleAutoDefaultPath
         && prev.uploadContent.length === 0
       if (prev.handoffApprovalId.length === 0 && !clearAutoPath) return prev
       return {
@@ -702,7 +785,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     setKbReadViewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setHandoffPreviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setVerifiedHandoffReadState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setDownloadedContinuationsState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setPendingFileSelection(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setPendingContinuationSelection(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setReadingFileVisit(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setTextDisclosureState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setDeliverablesState(prev => (
@@ -908,6 +993,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       handoffReadSeqRef.current += 1
       fileSelectSeqRef.current += 1
       uploadSeqRef.current += 1
+      continuationsSeqRef.current += 1
       if (fileInputRef.current !== null) fileInputRef.current.value = ''
       if (identityChanged && !hasExternalSessionStore) {
         setLocalDraftsByScope({})
@@ -916,9 +1002,13 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         const staleSelected = pendingFileSelectionRef.current?.scopeKey === previousScopeKey
           ? pendingFileSelectionRef.current
           : null
-        if (staleSelected !== null) {
+        const staleContinuation = pendingContinuationSelectionRef.current?.scopeKey === previousScopeKey
+          ? pendingContinuationSelectionRef.current
+          : null
+        const staleAutoDefaultPath = staleSelected?.defaultPath ?? staleContinuation?.defaultPath ?? null
+        if (staleAutoDefaultPath !== null) {
           setDraftForScope(previousScopeKey, previousProjectCode, prev => (
-            prev.uploadPath === staleSelected.defaultPath && prev.uploadContent.length === 0
+            prev.uploadPath === staleAutoDefaultPath && prev.uploadContent.length === 0
               ? { ...prev, uploadPath: '' }
               : prev
           ))
@@ -930,7 +1020,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       setKbReadViewState(null)
       setHandoffPreviewState(null)
       setVerifiedHandoffReadState(null)
+      setDownloadedContinuationsState(null)
       setPendingFileSelection(null)
+      setPendingContinuationSelection(null)
       setReadingFileVisit(null)
       setTextDisclosureState(null)
       setDeliverablesState({ scopeKey: activeScopeKey, visitSeq: visitSeqRef.current, data: [] })
@@ -979,10 +1071,20 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const verifiedHandoffRead = verifiedHandoffReadState !== null && verifiedHandoffReadState.scopeKey === activeScopeKey
     ? verifiedHandoffReadState.data
     : null
+  const activeDownloadedContinuations = downloadedContinuationsState !== null
+    && downloadedContinuationsState.scopeKey === activeScopeKey
+    && downloadedContinuationsState.visitSeq === activeVisitSeq
+    ? downloadedContinuationsState.data
+    : []
   const activeSelectedFile = pendingFileSelection !== null
     && pendingFileSelection.scopeKey === activeScopeKey
     && pendingFileSelection.visitSeq === activeVisitSeq
     ? pendingFileSelection
+    : null
+  const activeSelectedContinuation = pendingContinuationSelection !== null
+    && pendingContinuationSelection.scopeKey === activeScopeKey
+    && pendingContinuationSelection.visitSeq === activeVisitSeq
+    ? pendingContinuationSelection
     : null
   const readingLocalFile = readingFileVisit !== null
     && readingFileVisit.scopeKey === activeScopeKey
@@ -994,6 +1096,42 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     && textDisclosureState.visitSeq === activeVisitSeq
     ? textDisclosureState
     : null
+
+  const loadDownloadedContinuations = useCallback(async (
+    originScopeKey: string,
+    originVisit: number,
+  ): Promise<void> => {
+    const seq = ++continuationsSeqRef.current
+    try {
+      const items = await cloudOps.listDownloadedCloudContinuations?.()
+      if (items === undefined || !isVisitCurrent(originScopeKey, originVisit) || continuationsSeqRef.current !== seq) {
+        return
+      }
+      setDownloadedContinuationsState({ scopeKey: originScopeKey, visitSeq: originVisit, data: items })
+      setPendingContinuationSelection((prev) => {
+        if (prev === null || prev.scopeKey !== originScopeKey || prev.visitSeq !== originVisit) return prev
+        const refreshed = items.find(item => item.localPath === prev.continuation.localPath)
+        if (refreshed === undefined) return null
+        if (refreshed.currentDigest === prev.continuation.currentDigest && refreshed.liveState === prev.continuation.liveState) {
+          return { ...prev, continuation: refreshed }
+        }
+        return {
+          ...prev,
+          continuation: refreshed,
+          consentConfirmed: false,
+        }
+      })
+    } catch (_listError) {
+      // Non-fatal UI hint refresh; Host uploadCloudAsset still enforces disclosure fail-closed.
+    }
+  }, [cloudOps, isVisitCurrent])
+
+  useEffect(() => {
+    if (overview === null || activeView !== 'assets') {
+      return
+    }
+    void loadDownloadedContinuations(activeScopeKey, activeVisitSeq)
+  }, [overview, activeView, activeScopeKey, activeVisitSeq, loadDownloadedContinuations])
 
   const boundLocalWorkspace = useMemo(
     () => localWorkspaces.find(w => w.workspaceId === currentDraft.boundLocalWorkspaceId) ?? null,
@@ -1091,16 +1229,51 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     () => (safeUploadPath.length > 0 ? activeVaultAssets.find(asset => asset.relativePath === safeUploadPath) : undefined),
     [activeVaultAssets, safeUploadPath],
   )
-  const uploadNeedsRenewedApproval = activeSelectedFile !== null
-    ? (activeSelectedFile.isLocallyEdited && activeSelectedFile.renewedApprovalId.trim().length === 0)
-    : (activeTextDisclosure?.isLocallyEdited === true && activeTextDisclosure.renewedApprovalId.trim().length === 0)
+  const ambiguousSelectedFileMatches = useMemo(() => {
+    if (activeSelectedFile === null) return []
+    return activeDownloadedContinuations.filter((item) => {
+      const sameName = item.fileName === activeSelectedFile.fileName
+        || item.originRelativePath === activeSelectedFile.fileName
+        || item.originRelativePath.endsWith(`/${activeSelectedFile.fileName}`)
+      return sameName && item.downloadedDigest.toLowerCase() !== activeSelectedFile.sha256
+    })
+  }, [activeDownloadedContinuations, activeSelectedFile])
+  const narrowDigestSelectedFileMatches = useMemo(() => {
+    if (activeSelectedFile === null) return []
+    return activeDownloadedContinuations.filter(
+      item => item.downloadedDigest.toLowerCase() === activeSelectedFile.sha256 && item.sourceAudienceScope === 'narrow',
+    )
+  }, [activeDownloadedContinuations, activeSelectedFile])
+  const continuationIsUploadable = activeSelectedContinuation !== null
+    && (activeSelectedContinuation.continuation.liveState === 'unchanged'
+      || activeSelectedContinuation.continuation.liveState === 'modified')
+    && activeSelectedContinuation.continuation.currentDigest !== null
+    && activeSelectedContinuation.continuation.currentByteLength !== null
+  const continuationWidensAudience = activeSelectedContinuation !== null
+    && AUDIENCE_SCOPE_RANK[activeSelectedContinuation.destinationAudienceScope]
+      > AUDIENCE_SCOPE_RANK[activeSelectedContinuation.continuation.sourceAudienceScope]
+  const continuationNeedsRenewedApproval = activeSelectedContinuation !== null
+    && activeSelectedContinuation.continuation.liveState === 'modified'
+    && activeSelectedContinuation.renewedApprovalId.trim().length === 0
+  const continuationNeedsExplicitRelease = continuationWidensAudience
+    && activeSelectedContinuation.explicitReleaseApprovalId.trim().length === 0
+  const uploadNeedsRenewedApproval = activeSelectedContinuation !== null
+    ? continuationNeedsRenewedApproval
+    : activeSelectedFile !== null
+      ? (activeSelectedFile.isLocallyEdited && activeSelectedFile.renewedApprovalId.trim().length === 0)
+      : (activeTextDisclosure?.isLocallyEdited === true && activeTextDisclosure.renewedApprovalId.trim().length === 0)
   const uploadAssetDisabled = locked
     || readingLocalFile !== null
     || safeUploadPath.length === 0
     || uploadNeedsRenewedApproval
-    || (activeSelectedFile !== null
-      ? !activeSelectedFile.consentConfirmed
-      : currentDraft.uploadContent.length === 0)
+    || continuationNeedsExplicitRelease
+    || (activeSelectedContinuation !== null
+      ? (!continuationIsUploadable || !activeSelectedContinuation.consentConfirmed)
+      : activeSelectedFile !== null
+        ? (!activeSelectedFile.consentConfirmed
+          || ambiguousSelectedFileMatches.length > 0
+          || narrowDigestSelectedFileMatches.length > 0)
+        : currentDraft.uploadContent.length === 0)
 
   const visibleAssignments = useMemo(() => {
     const all = overview?.assignments ?? []
@@ -1576,7 +1749,10 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       )
       const previousDefault = pendingFileSelectionRef.current?.scopeKey === originScopeKey
         ? pendingFileSelectionRef.current.defaultPath
-        : null
+        : (pendingContinuationSelectionRef.current?.scopeKey === originScopeKey
+          ? pendingContinuationSelectionRef.current.defaultPath
+          : null)
+      setPendingContinuationSelection(prev => (prev?.scopeKey === originScopeKey ? null : prev))
       setPendingFileSelection({
         scopeKey: originScopeKey,
         visitSeq: originVisit,
@@ -1623,17 +1799,80 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     }
   }
 
+  const handleSelectRecordedContinuation = (localPath: string) => {
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    if (localPath.length === 0) {
+      handleClearSelectedFile()
+      return
+    }
+    const chosen = activeDownloadedContinuations.find(item => item.localPath === localPath)
+    if (chosen === undefined) return
+    fileSelectSeqRef.current += 1
+    if (fileInputRef.current !== null) {
+      fileInputRef.current.value = ''
+    }
+    setReadingFileVisit(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setPendingFileSelection(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+
+    const originRelCheck = validateVaultRelativePath(chosen.originRelativePath)
+    const fileNameCheck = validateVaultRelativePath(chosen.fileName)
+    const defaultPath = originRelCheck.ok
+      ? originRelCheck.relativePath
+      : (fileNameCheck.ok ? fileNameCheck.relativePath : chosen.fileName)
+    const sourceExt = fileNameCheck.ok ? fileNameCheck.extension : (originRelCheck.ok ? originRelCheck.extension : '')
+    const defaultAudience = chosen.sourceAudienceScope
+    const matchedRenewed = chosen.liveState === 'modified'
+      ? findMatchingActiveApproval(overview?.disclosureApprovals, chosen.currentDigest, defaultAudience)
+      : undefined
+    const previousDefault = pendingContinuationSelectionRef.current?.scopeKey === originScopeKey
+      ? pendingContinuationSelectionRef.current.defaultPath
+      : (pendingFileSelectionRef.current?.scopeKey === originScopeKey
+        ? pendingFileSelectionRef.current.defaultPath
+        : null)
+
+    setPendingContinuationSelection({
+      scopeKey: originScopeKey,
+      visitSeq: originVisit,
+      continuation: chosen,
+      extension: sourceExt,
+      defaultPath,
+      destinationAudienceScope: defaultAudience,
+      consentConfirmed: false,
+      renewedApprovalId: matchedRenewed?.approvalId ?? '',
+      explicitReleaseApprovalId: '',
+    })
+    setDraftForScope(originScopeKey, originProjectCode, (prev) => {
+      const trimmedExisting = prev.uploadPath.trim()
+      if (trimmedExisting.length === 0 || (previousDefault !== null && prev.uploadPath === previousDefault)) {
+        return { ...prev, uploadPath: defaultPath }
+      }
+      const existingCheck = validateVaultRelativePath(trimmedExisting)
+      if (!existingCheck.ok || (sourceExt.length > 0 && existingCheck.extension !== sourceExt)) {
+        return { ...prev, uploadPath: defaultPath }
+      }
+      return prev
+    })
+  }
+
   const handleClearSelectedFile = () => {
     fileSelectSeqRef.current += 1
     if (fileInputRef.current !== null) {
       fileInputRef.current.value = ''
     }
     const prevSelected = pendingFileSelectionRef.current
+    const prevContinuation = pendingContinuationSelectionRef.current
     setReadingFileVisit(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
     setPendingFileSelection(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
+    setPendingContinuationSelection(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
     setErrorState(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
-    if (prevSelected !== null && prevSelected.scopeKey === activeScopeKey) {
-      const staleDefault = prevSelected.defaultPath
+    const staleDefault = prevSelected?.scopeKey === activeScopeKey
+      ? prevSelected.defaultPath
+      : (prevContinuation?.scopeKey === activeScopeKey ? prevContinuation.defaultPath : null)
+    if (staleDefault !== null) {
       updateCurrentDraft(prev => (
         prev.uploadPath === staleDefault && prev.uploadContent.length === 0
           ? { ...prev, uploadPath: '' }
@@ -1663,6 +1902,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     const originTenantId = activeTenantId
     const originVisit = visitSeqRef.current
     const originBoundLocalWsId = boundLocalWsId
+    const selectedContinuation = activeSelectedContinuation
     const selectedFile = activeSelectedFile
     const rawContent = currentDraft.uploadContent
     const textDisclosure = activeTextDisclosure
@@ -1681,8 +1921,76 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     }
     const safePath = pathCheck.relativePath
 
-    if (selectedFile !== null) {
+    if (selectedContinuation !== null) {
+      const cont = selectedContinuation.continuation
+      if (
+        (cont.liveState !== 'unchanged' && cont.liveState !== 'modified')
+        || cont.currentDigest === null
+        || cont.currentByteLength === null
+      ) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetContinuationUnavailable', {
+            state: localizeContinuationState(cont.liveState, t),
+          }),
+          isQueryError: false,
+        })
+        return
+      }
+      if (!selectedContinuation.consentConfirmed) return
+      if (selectedContinuation.extension.length > 0 && pathCheck.extension !== selectedContinuation.extension) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetErrorExtensionMismatch', {
+            selectedExt: selectedContinuation.extension,
+            targetExt: pathCheck.extension,
+          }),
+          isQueryError: false,
+        })
+        return
+      }
+      if (cont.liveState === 'modified' && selectedContinuation.renewedApprovalId.trim().length === 0) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetRenewedApprovalMissing'),
+          isQueryError: false,
+        })
+        return
+      }
+      const widens = AUDIENCE_SCOPE_RANK[selectedContinuation.destinationAudienceScope]
+        > AUDIENCE_SCOPE_RANK[cont.sourceAudienceScope]
+      if (widens && selectedContinuation.explicitReleaseApprovalId.trim().length === 0) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetContinuationReleaseMissing', {
+            source: localizeAudienceScope(cont.sourceAudienceScope, t),
+            dest: localizeAudienceScope(selectedContinuation.destinationAudienceScope, t),
+          }),
+          isQueryError: false,
+        })
+        return
+      }
+    } else if (selectedFile !== null) {
       if (!selectedFile.consentConfirmed) return
+      if (ambiguousSelectedFileMatches.length > 0) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetAmbiguousFileWarn', {
+            name: selectedFile.fileName,
+            count: ambiguousSelectedFileMatches.length,
+          }),
+          isQueryError: false,
+        })
+        return
+      }
+      if (narrowDigestSelectedFileMatches.length > 0) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.assetNarrowDigestWarn'),
+          isQueryError: false,
+        })
+        return
+      }
       if (pathCheck.extension !== selectedFile.extension) {
         setErrorState({
           scopeKey: originScopeKey,
@@ -1714,7 +2022,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       }
     }
 
-    const textBytes = selectedFile === null ? encodeUtf8Bytes(rawContent) : null
+    const textBytes = selectedContinuation === null && selectedFile === null ? encodeUtf8Bytes(rawContent) : null
     if (textBytes !== null) {
       const sizeCheck = validateVaultByteLength(textBytes.byteLength)
       if (!sizeCheck.ok) {
@@ -1739,10 +2047,59 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       let expectedSha256: string
       let contentBase64: string
       let expectedByteLength: number
-      if (selectedFile !== null) {
+      let disclosure: CloudProjectDisclosureEvidence | undefined
+      let destinationAudienceScope: CloudAudienceScope | undefined
+      let sourceLocalPath: string | undefined
+      let sourceFileName: string | undefined
+      let expectedContinuationDigest: string | undefined
+
+      if (selectedContinuation !== null) {
+        const cont = selectedContinuation.continuation
+        if (cont.currentDigest === null || cont.currentByteLength === null) return
+        expectedSha256 = cont.currentDigest.toLowerCase()
+        contentBase64 = ''
+        expectedByteLength = cont.currentByteLength
+        destinationAudienceScope = selectedContinuation.destinationAudienceScope
+        sourceLocalPath = cont.localPath
+        expectedContinuationDigest = expectedSha256
+        const isModified = cont.liveState === 'modified'
+        const renewedApprovalId = selectedContinuation.renewedApprovalId.trim()
+        const explicitReleaseId = selectedContinuation.explicitReleaseApprovalId.trim()
+        const widens = AUDIENCE_SCOPE_RANK[selectedContinuation.destinationAudienceScope]
+          > AUDIENCE_SCOPE_RANK[cont.sourceAudienceScope]
+        disclosure = {
+          origin: 'continuation_artifact',
+          ...(isModified
+            ? {
+              locallyModifiedContinuation: true,
+              renewedReviewApprovalId: renewedApprovalId,
+              renewedReviewBoundDigest: expectedSha256,
+            }
+            : {}),
+          sourceAudienceScope: cont.sourceAudienceScope,
+          sourceDigests: [cont.downloadedDigest],
+          ...(widens && explicitReleaseId.length > 0 ? { explicitReleaseApprovalId: explicitReleaseId } : {}),
+        }
+      } else if (selectedFile !== null) {
         expectedSha256 = selectedFile.sha256
         contentBase64 = selectedFile.contentBase64
         expectedByteLength = selectedFile.byteLength
+        sourceFileName = selectedFile.fileName
+        const renewedApprovalId = selectedFile.renewedApprovalId.trim()
+        disclosure = selectedFile.isLocallyEdited
+          ? {
+            origin: 'continuation_artifact',
+            locallyModifiedContinuation: true,
+            renewedReviewApprovalId: renewedApprovalId,
+            renewedReviewBoundDigest: expectedSha256,
+          }
+          : renewedApprovalId.length > 0
+            ? {
+              origin: 'local_authored',
+              renewedReviewApprovalId: renewedApprovalId,
+              renewedReviewBoundDigest: expectedSha256,
+            }
+            : undefined
       } else {
         if (textBytes === null) return
         expectedSha256 = await computeSha256Hex(textBytes)
@@ -1751,34 +2108,36 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         }
         contentBase64 = encodeBytesBase64(textBytes)
         expectedByteLength = textBytes.byteLength
-      }
-      const isLocallyEdited = selectedFile !== null
-        ? selectedFile.isLocallyEdited
-        : textDisclosure?.isLocallyEdited === true
-      const renewedApprovalId = (selectedFile !== null
-        ? selectedFile.renewedApprovalId
-        : (textDisclosure?.renewedApprovalId ?? '')
-      ).trim()
-      const disclosure: CloudProjectDisclosureEvidence | undefined = isLocallyEdited
-        ? {
-          origin: 'continuation_artifact',
-          locallyModifiedContinuation: true,
-          renewedReviewApprovalId: renewedApprovalId,
-          renewedReviewBoundDigest: expectedSha256,
-        }
-        : renewedApprovalId.length > 0
+        const isLocallyEdited = textDisclosure?.isLocallyEdited === true
+        const renewedApprovalId = (textDisclosure?.renewedApprovalId ?? '').trim()
+        disclosure = isLocallyEdited
           ? {
-            origin: 'local_authored',
+            origin: 'continuation_artifact',
+            locallyModifiedContinuation: true,
             renewedReviewApprovalId: renewedApprovalId,
             renewedReviewBoundDigest: expectedSha256,
           }
-          : undefined
-      const sourceLocalPath = selectedFile !== null ? selectedFile.fileName : safePath
+          : renewedApprovalId.length > 0
+            ? {
+              origin: 'local_authored',
+              renewedReviewApprovalId: renewedApprovalId,
+              renewedReviewBoundDigest: expectedSha256,
+            }
+            : undefined
+      }
 
       const existing = overview.assets.find(a => a.relativePath === safePath && a.status === 'active')
       const baseDigest = existing?.currentDigest ?? null
       const slot = `asset-up:${originScopeKey}:${safePath}`
-      const fingerprint = JSON.stringify([originScopeKey, safePath, baseDigest, expectedSha256, disclosure ?? null])
+      const fingerprint = JSON.stringify([
+        originScopeKey,
+        safePath,
+        baseDigest,
+        expectedSha256,
+        destinationAudienceScope ?? null,
+        sourceLocalPath ?? null,
+        disclosure ?? null,
+      ])
       const opId = getRetryableId(originScopeKey, slot, 'asset-up', fingerprint)
 
       const result = await cloudOps.uploadAsset({
@@ -1788,10 +2147,12 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         contentBase64,
         expectedBaseDigest: baseDigest,
         operationId: opId,
+        ...(destinationAudienceScope !== undefined ? { destinationAudienceScope } : {}),
         ...(disclosure !== undefined ? { disclosure } : {}),
-        ...(originBoundLocalWsId.length > 0
-          ? { sourceWorkspaceId: originBoundLocalWsId, sourceLocalPath }
-          : {}),
+        ...(originBoundLocalWsId.length > 0 ? { sourceWorkspaceId: originBoundLocalWsId } : {}),
+        ...(sourceLocalPath !== undefined ? { sourceLocalPath } : {}),
+        ...(sourceFileName !== undefined ? { sourceFileName } : {}),
+        ...(expectedContinuationDigest !== undefined ? { expectedContinuationDigest } : {}),
       })
       const actualDigest = result.asset.currentDigest.toLowerCase()
       if (actualDigest !== expectedSha256) {
@@ -1821,7 +2182,18 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         return
       }
       clearRetryableId(slot, fingerprint)
-      if (selectedFile !== null) {
+      if (selectedContinuation !== null) {
+        setDraftForScope(originScopeKey, originProjectCode, prev => (
+          prev.uploadPath.trim() === safePath ? { ...prev, uploadPath: '' } : prev
+        ))
+        if (mountedRef.current) {
+          setPendingContinuationSelection(prev => (
+            prev !== null && prev.scopeKey === originScopeKey && prev.visitSeq === originVisit
+              ? null
+              : prev
+          ))
+        }
+      } else if (selectedFile !== null) {
         setDraftForScope(originScopeKey, originProjectCode, prev => (
           prev.uploadPath.trim() === safePath ? { ...prev, uploadPath: '' } : prev
         ))
@@ -1852,6 +2224,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           digest: expectedSha256.slice(0, 12),
         }))
         await loadOverview(originProjectCode, originScopeKey, originTenantId)
+        void loadDownloadedContinuations(originScopeKey, originVisit)
       }
     } catch (error: unknown) {
       handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
@@ -1896,6 +2269,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       })
       if (isVisitCurrent(originScopeKey, originVisit)) {
         showToastNotice(originScopeKey, t('cloud.assetDownloaded', { path: downloaded.localPath }))
+        void loadDownloadedContinuations(originScopeKey, originVisit)
       }
     } catch (error: unknown) {
       handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
@@ -2862,7 +3236,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                         >
                           {t('cloud.assetChooseFile')}
                         </button>
-                        {(activeSelectedFile !== null || readingLocalFile !== null) && (
+                        {(activeSelectedFile !== null || activeSelectedContinuation !== null || readingLocalFile !== null) && (
                           <button
                             type="button"
                             className={css.btn}
@@ -2875,13 +3249,263 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                         )}
                       </div>
 
+                      {activeDownloadedContinuations.length > 0 && (
+                        <div className={css.row} data-testid="cloud-asset-continuation-bar">
+                          <select
+                            className={css.select}
+                            data-testid="cloud-asset-continuation-select"
+                            aria-label={t('cloud.assetContinuationLabel')}
+                            value={activeSelectedContinuation?.continuation.localPath ?? ''}
+                            disabled={locked || readingLocalFile !== null}
+                            onChange={(e) => { handleSelectRecordedContinuation(e.target.value) }}
+                          >
+                            <option value="">{t('cloud.assetContinuationPlaceholder')}</option>
+                            {activeDownloadedContinuations.map(item => (
+                              <option key={item.localPath} value={item.localPath}>
+                                {formatContinuationOptionLabel(item, t)}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className={css.btn}
+                            data-testid="cloud-asset-continuation-refresh"
+                            disabled={locked || readingLocalFile !== null}
+                            onClick={() => { void loadDownloadedContinuations(activeScopeKey, activeVisitSeq) }}
+                          >
+                            {t('cloud.assetContinuationRefresh')}
+                          </button>
+                        </div>
+                      )}
+
                       {readingLocalFile !== null && (
                         <div className={css.muted} data-testid="cloud-asset-reading-status">
                           {t('cloud.assetReadingFile', { name: readingLocalFile.fileName })}
                         </div>
                       )}
 
-                      {activeSelectedFile !== null ? (
+                      {activeSelectedContinuation !== null ? (
+                        <div
+                          className={css.assetFileCard}
+                          data-testid="cloud-asset-selected-continuation"
+                          data-local-path={activeSelectedContinuation.continuation.localPath}
+                          data-sha256={activeSelectedContinuation.continuation.currentDigest ?? ''}
+                          data-source-audience={activeSelectedContinuation.continuation.sourceAudienceScope}
+                          data-live-state={activeSelectedContinuation.continuation.liveState}
+                        >
+                          <div className={css.assetFileHeader}>
+                            <div>
+                              {t('cloud.assetContinuationMeta', {
+                                path: activeSelectedContinuation.continuation.localPath,
+                              })}
+                            </div>
+                            <div className={css.row}>
+                              <span className={css.badge}>
+                                {localizeAudienceScope(activeSelectedContinuation.continuation.sourceAudienceScope, t)}
+                              </span>
+                              <span
+                                className={clsx(
+                                  css.badge,
+                                  activeSelectedContinuation.continuation.liveState === 'modified' && css.badgePrivate,
+                                )}
+                              >
+                                {localizeContinuationState(activeSelectedContinuation.continuation.liveState, t)}
+                              </span>
+                            </div>
+                          </div>
+                          <div className={css.muted}>
+                            {t('cloud.assetContinuationOrigin', {
+                              project: activeSelectedContinuation.continuation.originProjectCode,
+                              relPath: activeSelectedContinuation.continuation.originRelativePath,
+                              audience: localizeAudienceScope(activeSelectedContinuation.continuation.sourceAudienceScope, t),
+                            })}
+                          </div>
+                          {activeSelectedContinuation.continuation.currentDigest !== null
+                            && activeSelectedContinuation.continuation.currentByteLength !== null && (
+                            <div className={css.muted}>
+                              {t('cloud.assetSelectedFileMeta', {
+                                name: activeSelectedContinuation.continuation.fileName,
+                                size: formatByteSize(activeSelectedContinuation.continuation.currentByteLength),
+                                digest: activeSelectedContinuation.continuation.currentDigest.slice(0, 12),
+                              })}
+                            </div>
+                          )}
+                          <div className={css.muted} data-testid="cloud-asset-target-project">
+                            {t('cloud.assetTargetProject', {
+                              org: overview.summary.organizationName,
+                              project: overview.summary.projectCode,
+                            })}
+                          </div>
+                          {matchingExistingVaultAsset !== undefined && (
+                            <div className={css.muted} data-testid="cloud-asset-updating-version">
+                              {t('cloud.assetUpdatingVersion', {
+                                version: matchingExistingVaultAsset.currentVersion,
+                                digest: matchingExistingVaultAsset.currentDigest.slice(0, 12),
+                              })}
+                            </div>
+                          )}
+                          {!continuationIsUploadable ? (
+                            <div className={css.noticeWarn} data-testid="cloud-asset-continuation-unavailable">
+                              {t('cloud.assetContinuationUnavailable', {
+                                state: localizeContinuationState(activeSelectedContinuation.continuation.liveState, t),
+                              })}
+                            </div>
+                          ) : (
+                            <>
+                              <div className={css.row}>
+                                <span className={css.muted}>{t('cloud.assetContinuationAudienceLabel')}</span>
+                                <select
+                                  className={css.select}
+                                  data-testid="cloud-asset-continuation-audience-select"
+                                  aria-label={t('cloud.assetContinuationAudienceLabel')}
+                                  value={activeSelectedContinuation.destinationAudienceScope}
+                                  disabled={locked}
+                                  onChange={(e) => {
+                                    const nextAudience = e.target.value as CloudAudienceScope
+                                    setPendingContinuationSelection((prev) => {
+                                      if (prev === null || prev.scopeKey !== activeScopeKey || prev.visitSeq !== activeVisitSeq) {
+                                        return prev
+                                      }
+                                      const matched = findMatchingActiveApproval(
+                                        overview.disclosureApprovals,
+                                        prev.continuation.currentDigest,
+                                        nextAudience,
+                                      )
+                                      return {
+                                        ...prev,
+                                        destinationAudienceScope: nextAudience,
+                                        explicitReleaseApprovalId: prev.explicitReleaseApprovalId.trim().length > 0
+                                          ? prev.explicitReleaseApprovalId
+                                          : (matched?.approvalId ?? ''),
+                                      }
+                                    })
+                                  }}
+                                >
+                                  <option value="narrow">{t('cloud.handoffAudienceNarrow')}</option>
+                                  <option value="project_members">{t('cloud.handoffAudienceProject')}</option>
+                                  <option value="organization_wide">{t('cloud.handoffAudienceOrg')}</option>
+                                </select>
+                              </div>
+                              <label className={css.checkboxLabel}>
+                                <input
+                                  type="checkbox"
+                                  data-testid="cloud-asset-continuation-consent"
+                                  checked={activeSelectedContinuation.consentConfirmed}
+                                  disabled={locked}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked
+                                    setPendingContinuationSelection(prev => (
+                                      prev !== null && prev.scopeKey === activeScopeKey && prev.visitSeq === activeVisitSeq
+                                        ? { ...prev, consentConfirmed: checked }
+                                        : prev
+                                    ))
+                                  }}
+                                />
+                                <span>
+                                  {t('cloud.assetContinuationConsentLabel', {
+                                    org: overview.summary.organizationName,
+                                    project: overview.summary.projectCode,
+                                  })}
+                                </span>
+                              </label>
+                              {activeSelectedContinuation.continuation.liveState === 'modified' && (
+                                <>
+                                  <div className={css.row}>
+                                    <input
+                                      className={css.input}
+                                      data-testid="cloud-asset-renewed-approval-input"
+                                      placeholder={t('cloud.assetRenewedApprovalPlaceholder')}
+                                      value={activeSelectedContinuation.renewedApprovalId}
+                                      disabled={locked}
+                                      onChange={(e) => {
+                                        const nextVal = e.target.value
+                                        setPendingContinuationSelection(prev => (
+                                          prev !== null && prev.scopeKey === activeScopeKey && prev.visitSeq === activeVisitSeq
+                                            ? { ...prev, renewedApprovalId: nextVal }
+                                            : prev
+                                        ))
+                                      }}
+                                    />
+                                    {cloudOps.requestDisclosureReview !== undefined && (
+                                      <button
+                                        type="button"
+                                        className={css.btn}
+                                        data-testid="cloud-asset-fill-disclosure-btn"
+                                        disabled={locked}
+                                        onClick={() => {
+                                          const digest = activeSelectedContinuation.continuation.currentDigest
+                                          if (digest === null) return
+                                          updateCurrentDraft(prev => ({
+                                            ...prev,
+                                            disclosureDigest: digest,
+                                            disclosureAudience: activeSelectedContinuation.destinationAudienceScope,
+                                          }))
+                                        }}
+                                      >
+                                        {t('cloud.assetFillDisclosureReviewBtn')}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {continuationNeedsRenewedApproval && (
+                                    <div className={css.noticeWarn} data-testid="cloud-asset-renewed-approval-warn">
+                                      {t('cloud.assetRenewedApprovalMissing')}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                              {continuationWidensAudience && (
+                                <>
+                                  <div className={css.row}>
+                                    <input
+                                      className={css.input}
+                                      data-testid="cloud-asset-explicit-release-input"
+                                      placeholder={t('cloud.assetExplicitReleasePlaceholder')}
+                                      value={activeSelectedContinuation.explicitReleaseApprovalId}
+                                      disabled={locked}
+                                      onChange={(e) => {
+                                        const nextVal = e.target.value
+                                        setPendingContinuationSelection(prev => (
+                                          prev !== null && prev.scopeKey === activeScopeKey && prev.visitSeq === activeVisitSeq
+                                            ? { ...prev, explicitReleaseApprovalId: nextVal }
+                                            : prev
+                                        ))
+                                      }}
+                                    />
+                                    {cloudOps.requestDisclosureReview !== undefined
+                                      && activeSelectedContinuation.continuation.liveState !== 'modified' && (
+                                      <button
+                                        type="button"
+                                        className={css.btn}
+                                        data-testid="cloud-asset-fill-disclosure-btn"
+                                        disabled={locked}
+                                        onClick={() => {
+                                          const digest = activeSelectedContinuation.continuation.currentDigest
+                                          if (digest === null) return
+                                          updateCurrentDraft(prev => ({
+                                            ...prev,
+                                            disclosureDigest: digest,
+                                            disclosureAudience: activeSelectedContinuation.destinationAudienceScope,
+                                          }))
+                                        }}
+                                      >
+                                        {t('cloud.assetFillDisclosureReviewBtn')}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {continuationNeedsExplicitRelease && (
+                                    <div className={css.noticeWarn} data-testid="cloud-asset-explicit-release-warn">
+                                      {t('cloud.assetContinuationReleaseMissing', {
+                                        source: localizeAudienceScope(activeSelectedContinuation.continuation.sourceAudienceScope, t),
+                                        dest: localizeAudienceScope(activeSelectedContinuation.destinationAudienceScope, t),
+                                      })}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      ) : activeSelectedFile !== null ? (
                         <div
                           className={css.assetFileCard}
                           data-testid="cloud-asset-selected-file"
@@ -2910,6 +3534,19 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                 version: matchingExistingVaultAsset.currentVersion,
                                 digest: matchingExistingVaultAsset.currentDigest.slice(0, 12),
                               })}
+                            </div>
+                          )}
+                          {ambiguousSelectedFileMatches.length > 0 && (
+                            <div className={css.noticeWarn} data-testid="cloud-asset-ambiguous-file-warn">
+                              {t('cloud.assetAmbiguousFileWarn', {
+                                name: activeSelectedFile.fileName,
+                                count: ambiguousSelectedFileMatches.length,
+                              })}
+                            </div>
+                          )}
+                          {narrowDigestSelectedFileMatches.length > 0 && (
+                            <div className={css.noticeWarn} data-testid="cloud-asset-narrow-digest-warn">
+                              {t('cloud.assetNarrowDigestWarn')}
                             </div>
                           )}
                           <label className={css.checkboxLabel}>
