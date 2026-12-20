@@ -1470,7 +1470,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-project-workspace`
 
 - `inject`: `workspaceRegistry` · `sessions` · `sessionProjections` · `systemPrompt`
-- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:325`](../packages/experimental/desktop-project-workspace/src/index.ts)
+- `source`: [`packages/experimental/desktop-project-workspace/src/index.ts:381`](../packages/experimental/desktop-project-workspace/src/index.ts)
 
 ```ts config-catalog
 /** Validated configuration for {@link DesktopProjectWorkspaceProvider}. */

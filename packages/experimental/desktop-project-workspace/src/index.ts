@@ -122,6 +122,7 @@ import {
   type CommittedProjectSessionRecord,
   type PersistedSessionCredentialScope,
   type ResolvedWorkspaceMeta,
+  type StagedProjectSessionRecord,
 } from './sqlite-store.ts'
 import { registerProjectPlanTools } from './tools.ts'
 
@@ -181,15 +182,35 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
 interface AdoptedSessionTitleState {
   readonly explicit: string | null
   readonly firstPrompt: string | null
+  readonly boundSeen: boolean
+  readonly preBindExplicit: string | null
+  readonly preBindFirstPrompt: string | null
+  readonly postBindUserTitle: string | null
+}
+
+const INITIAL_ADOPTED_TITLE_STATE: AdoptedSessionTitleState = {
+  explicit: null,
+  firstPrompt: null,
+  boundSeen: false,
+  preBindExplicit: null,
+  preBindFirstPrompt: null,
+  postBindUserTitle: null,
 }
 
 const adoptedSessionTitleStateSchema: zod.ZodType<AdoptedSessionTitleState> = zod.object({
   explicit: zod.string().nullable(),
   firstPrompt: zod.string().nullable(),
+  boundSeen: zod.boolean(),
+  preBindExplicit: zod.string().nullable(),
+  preBindFirstPrompt: zod.string().nullable(),
+  postBindUserTitle: zod.string().nullable(),
 })
 
 const sessionTitlePayloadSchema = zod.object({
   title: zod.string().trim().min(1),
+  source: zod.object({
+    kind: zod.string(),
+  }).optional(),
 })
 
 const coldSessionBindingHeaderSchema = zod.object({
@@ -255,7 +276,7 @@ function resolveBoundSessionCreatedAt(
 }
 
 type StagedCommitStatus =
-  | { readonly kind: 'committed' }
+  | { readonly kind: 'committed'; readonly titleState: AdoptedSessionTitleState }
   | { readonly kind: 'uncommitted'; readonly hasConversationHistory: boolean }
   | { readonly kind: 'unreadable'; readonly error: unknown }
 
@@ -288,16 +309,29 @@ function foldAdoptedSessionTitle(
   event: SessionEvent,
 ): AdoptedSessionTitleState {
   const raw: { readonly type: string; readonly data?: unknown } = event
+  if (raw.type === 'project/session-bound') {
+    return coldSessionBindingHeaderSchema.safeParse(raw.data).success
+      ? { ...state, boundSeen: true }
+      : state
+  }
   if (raw.type === 'session/title') {
     const parsed = sessionTitlePayloadSchema.safeParse(raw.data)
-    if (parsed.success && parsed.data.title !== state.explicit) {
-      return { ...state, explicit: parsed.data.title }
+    if (!parsed.success) return state
+    const title = parsed.data.title
+    if (!state.boundSeen) {
+      return { ...state, explicit: title, preBindExplicit: title }
     }
-    return state
+    return parsed.data.source?.kind === 'user'
+      ? { ...state, explicit: title, postBindUserTitle: title }
+      : { ...state, explicit: title }
   }
   if (state.firstPrompt === null && event.type === 'user/message' && event.data.source.kind === 'user') {
     const snippet = firstUserTextSnippet(event.data.content)
-    if (snippet !== null) return { ...state, firstPrompt: snippet }
+    if (snippet !== null) {
+      return state.boundSeen
+        ? { ...state, firstPrompt: snippet }
+        : { ...state, firstPrompt: snippet, preBindFirstPrompt: snippet }
+    }
   }
   return state
 }
@@ -306,13 +340,35 @@ function resolveAdoptedTitle(state: AdoptedSessionTitleState, fallback: string):
   return state.explicit ?? state.firstPrompt ?? fallback
 }
 
+function resolveCommittedStagedTitle(
+  state: AdoptedSessionTitleState,
+  staged: StagedProjectSessionRecord,
+): string {
+  if (staged.hasExplicitTitle) return staged.title
+  return state.postBindUserTitle ?? state.preBindExplicit ?? state.preBindFirstPrompt ?? staged.title
+}
+
+function toPromotedStagedRecord(
+  staged: StagedProjectSessionRecord,
+  titleState: AdoptedSessionTitleState,
+): CommittedProjectSessionRecord {
+  return {
+    sessionId: staged.sessionId,
+    workspaceId: staged.workspaceId,
+    title: resolveCommittedStagedTitle(titleState, staged),
+    isPrivate: staged.isPrivate,
+    bundleRevision: staged.bundleRevision,
+    createdAt: staged.createdAt,
+  }
+}
+
 const projectAdoptedTitleProjectionDefinition = {
   key: 'projectAdoptedTitle',
   stateSchema: adoptedSessionTitleStateSchema,
-  init: (): AdoptedSessionTitleState => ({ explicit: null, firstPrompt: null }),
+  init: (): AdoptedSessionTitleState => INITIAL_ADOPTED_TITLE_STATE,
   apply: (state: AdoptedSessionTitleState, event: SessionEvent): AdoptedSessionTitleState =>
     foldAdoptedSessionTitle(state, event),
-  stateVersion: 1,
+  stateVersion: 2,
 } satisfies ProjectionDefinition<'projectAdoptedTitle', AdoptedSessionTitleState>
 
 declare module '@deepseek-ai/cordis' {
@@ -1799,7 +1855,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       let stagedSession = false
       let activeStagedTracked = false
       let appendCommitted = false
-      let stagedRecord: CommittedProjectSessionRecord | undefined
+      let stagedRow: StagedProjectSessionRecord | undefined
       try {
         // Run the session/flush durability barrier BEFORE staging SQLite or
         // mutating the live log, write a hidden staged intent before
@@ -1820,20 +1876,19 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         if (newlyBound) {
           const promptSnippet = prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt
           const sessionTitle = explicitRequestTitle || existingAdoptedTitle || promptSnippet || meta.title
-          stagedRecord = {
+          stagedRow = {
             sessionId: existing.id,
             workspaceId: meta.workspaceId,
             title: sessionTitle,
             isPrivate: effectivePrivate,
             bundleRevision: bundle.revision,
             createdAt: binding.boundAt,
+            detachOnAbort: false,
+            hasExplicitTitle: explicitRequestTitle.length > 0,
           }
           this.activeStagedCommits.add(existing.id)
           activeStagedTracked = true
-          this.store.stageProjectSession(meta, {
-            ...stagedRecord,
-            detachOnAbort: false,
-          })
+          this.store.stageProjectSession(meta, stagedRow)
           stagedSession = true
         }
         await this.withAskKnowledgeSessionLock(existing.id, async () => {
@@ -1868,14 +1923,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           throw reauthError
         }
 
-        if (stagedSession && stagedRecord !== undefined) {
-          const promotedRecord = explicitRequestTitle.length === 0
-            ? {
-              ...stagedRecord,
-              title: this.adoptedTitleOf(existing).explicit ?? stagedRecord.title,
-            }
-            : stagedRecord
-          this.tryPromoteStagedProjectSession(meta, promotedRecord)
+        if (stagedSession && stagedRow !== undefined) {
+          this.tryPromoteStagedProjectSession(
+            meta,
+            toPromotedStagedRecord(stagedRow, this.adoptedTitleOf(existing)),
+          )
         }
       } catch (commitError: unknown) {
         if (stagedSession && !appendCommitted) {
@@ -1934,7 +1986,8 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     const initialBinding = await this.buildImmutableSessionBinding(meta, bundle, isPrivate)
 
     const sessionId = SessionId(`session-${randomUUID()}`)
-    const sessionTitle = request.title?.trim() || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
+    const explicitRequestTitle = request.title?.trim() ?? ''
+    const sessionTitle = explicitRequestTitle || (prompt.length > 60 ? `${prompt.slice(0, 57)}...` : prompt) || meta.title
     // Fail fast on SQLite lock contention or read-only storage BEFORE creating
     // persisted session files, while deferring the durable `project_sessions`
     // and `session_created` activity insert until right after
@@ -1974,20 +2027,19 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       // `appendDurable` (never holding a SQLite lock across awaits, and never
       // inserting into `project_sessions` or `project_activity` before the
       // durable session log commits).
-      const stagedRecord: CommittedProjectSessionRecord = {
+      const stagedRow: StagedProjectSessionRecord = {
         sessionId,
         workspaceId: meta.workspaceId,
         title: sessionTitle,
         isPrivate,
         bundleRevision: bundle.revision,
         createdAt: binding.boundAt,
+        detachOnAbort: true,
+        hasExplicitTitle: explicitRequestTitle.length > 0,
       }
       this.activeStagedCommits.add(sessionId)
       activeStagedTracked = true
-      this.store.stageProjectSession(meta, {
-        ...stagedRecord,
-        detachOnAbort: true,
-      })
+      this.store.stageProjectSession(meta, stagedRow)
       stagedSession = true
 
       await workspace.attachSession(sessionId)
@@ -2026,7 +2078,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         throw reauthError
       }
 
-      this.tryPromoteStagedProjectSession(meta, stagedRecord)
+      this.tryPromoteStagedProjectSession(meta, toPromotedStagedRecord(stagedRow, this.adoptedTitleOf(session)))
       await stagedLibraries.finalize()
       assertNewSessionAuthorized()
 
@@ -2457,7 +2509,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     if (isDelegatedSubagentHeader(cold.header)) return { status: 'ineligible' }
     if (safeRealpathSyncLocal(cold.header.cwd) !== canonicalWorkspacePath) return { status: 'ineligible' }
 
-    let titleState: AdoptedSessionTitleState = { explicit: null, firstPrompt: null }
+    let titleState: AdoptedSessionTitleState = INITIAL_ADOPTED_TITLE_STATE
     let firstBound: zod.infer<typeof coldSessionBindingHeaderSchema> | undefined
     for (const event of cold.events) {
       titleState = foldAdoptedSessionTitle(titleState, event)
@@ -2648,9 +2700,11 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         if (this.isDisposed()) return
         switch (status.kind) {
           case 'committed': {
+            const liveAfter = this.ctx.sessions.get(staged.sessionId)
+            const effectiveTitleState = liveAfter === undefined ? status.titleState : this.adoptedTitleOf(liveAfter)
             this.tryPromoteStagedProjectSession(
               meta,
-              this.pendingIndexPromotions.get(staged.sessionId)?.record ?? staged,
+              toPromotedStagedRecord(staged, effectiveTitleState),
             )
             break
           }
@@ -2715,7 +2769,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       const binding = this.bindingOf(live)
       if (binding !== null) {
         return binding.workspaceId === workspaceId
-          ? { kind: 'committed' }
+          ? { kind: 'committed', titleState: this.adoptedTitleOf(live) }
           : { kind: 'uncommitted', hasConversationHistory: true }
       }
       return {
@@ -2731,19 +2785,26 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       return { kind: 'uncommitted', hasConversationHistory: false }
     }
     let hasConversationHistory = false
+    let committedForWorkspace = false
+    let titleState: AdoptedSessionTitleState = INITIAL_ADOPTED_TITLE_STATE
     for (const event of cold.events) {
+      titleState = foldAdoptedSessionTitle(titleState, event)
       const raw: { readonly type: string; readonly data?: unknown } = event
       if (raw.type === 'user/message' || raw.type === 'assistant/message' || raw.type === 'turn/start') {
         hasConversationHistory = true
-      } else if (raw.type === 'project/session-bound') {
+      } else if (!committedForWorkspace && raw.type === 'project/session-bound') {
         const parsed = coldSessionBindingHeaderSchema.safeParse(raw.data)
         if (parsed.success) {
           if (parsed.data.workspaceId === workspaceId) {
-            return { kind: 'committed' }
+            committedForWorkspace = true
+          } else {
+            return { kind: 'uncommitted', hasConversationHistory: true }
           }
-          hasConversationHistory = true
         }
       }
+    }
+    if (committedForWorkspace) {
+      return { kind: 'committed', titleState }
     }
     return { kind: 'uncommitted', hasConversationHistory }
   }
@@ -3096,22 +3157,21 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
       let activeStagedTracked = false
       try {
         const shouldRegister = options.attachWorkspace || liveWorkspace.sessionIds.includes(session.id)
-        const stagedRecord: CommittedProjectSessionRecord = {
+        const stagedRow: StagedProjectSessionRecord = {
           sessionId: session.id,
           workspaceId: meta.workspaceId,
           title: sessionTitle,
           isPrivate: true,
           bundleRevision: bundle.revision,
           createdAt: binding.boundAt,
+          detachOnAbort: options.attachWorkspace,
+          hasExplicitTitle: false,
         }
         try {
           if (shouldRegister) {
             this.activeStagedCommits.add(session.id)
             activeStagedTracked = true
-            this.store.stageProjectSession(meta, {
-              ...stagedRecord,
-              detachOnAbort: options.attachWorkspace,
-            })
+            this.store.stageProjectSession(meta, stagedRow)
             stagedSession = true
           }
           if (options.attachWorkspace) {
@@ -3149,7 +3209,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
           return
         }
         if (stagedSession) {
-          this.tryPromoteStagedProjectSession(meta, stagedRecord)
+          this.tryPromoteStagedProjectSession(meta, toPromotedStagedRecord(stagedRow, this.adoptedTitleOf(session)))
         }
         await stagedLibraries.finalize()
       } finally {

@@ -37,7 +37,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 
 /** Monotonic schema version stored in SQLite `PRAGMA user_version`. */
-export const PROJECT_WORKSPACE_SCHEMA_VERSION = 2
+export const PROJECT_WORKSPACE_SCHEMA_VERSION = 3
 
 /** Monotonic schema version for the sibling cloud continuation disclosure SQLite database. */
 export const CLOUD_DISCLOSURE_SCHEMA_VERSION = 1
@@ -95,6 +95,8 @@ export interface CommittedProjectSessionRecord extends ProjectSessionSummary {
 export interface StagedProjectSessionRecord extends CommittedProjectSessionRecord {
   /** Whether recovery should detach an uncommitted empty session on abort. */
   readonly detachOnAbort: boolean
+  /** Whether `title` came from an explicit composer `title` override rather than an inherited or fallback title. */
+  readonly hasExplicitTitle: boolean
 }
 
 /** Compensating rollback receipt returned by {@link ProjectWorkspaceSqliteStore.recordProjectSession}. */
@@ -309,7 +311,8 @@ export class ProjectWorkspaceSqliteStore {
             is_private INTEGER NOT NULL,
             bundle_revision INTEGER NOT NULL,
             created_at INTEGER NOT NULL,
-            detach_on_abort INTEGER NOT NULL DEFAULT 0
+            detach_on_abort INTEGER NOT NULL DEFAULT 0,
+            has_explicit_title INTEGER NOT NULL DEFAULT 0
           );
           CREATE TABLE IF NOT EXISTS session_credential_scopes (
             session_id TEXT PRIMARY KEY,
@@ -408,9 +411,13 @@ export class ProjectWorkspaceSqliteStore {
             String(PROJECT_WORKSPACE_SCHEMA_VERSION),
           )
         })
-      } else if (onDisk === 1) {
+      } else if (onDisk < PROJECT_WORKSPACE_SCHEMA_VERSION) {
         this.runTransaction(db, () => {
           ensureV2Tables()
+          const stagedCols = db.prepare('PRAGMA table_info(staged_project_sessions)').all() as Array<{ readonly name: string }>
+          if (!stagedCols.some(col => col.name === 'has_explicit_title')) {
+            db.exec('ALTER TABLE staged_project_sessions ADD COLUMN has_explicit_title INTEGER NOT NULL DEFAULT 0')
+          }
           db.exec(`PRAGMA user_version = ${PROJECT_WORKSPACE_SCHEMA_VERSION}`)
           db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (\'schema_version\', ?)').run(
             String(PROJECT_WORKSPACE_SCHEMA_VERSION),
@@ -1185,8 +1192,8 @@ export class ProjectWorkspaceSqliteStore {
     this.runTransaction(db, () => {
       db.prepare(`
         INSERT OR REPLACE INTO staged_project_sessions (
-          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          session_id, workspace_id, title, is_private, bundle_revision, created_at, detach_on_abort, has_explicit_title
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         record.sessionId,
         key,
@@ -1195,6 +1202,7 @@ export class ProjectWorkspaceSqliteStore {
         record.bundleRevision,
         record.createdAt,
         record.detachOnAbort ? 1 : 0,
+        record.hasExplicitTitle ? 1 : 0,
       )
     })
   }
@@ -1213,6 +1221,7 @@ export class ProjectWorkspaceSqliteStore {
     return rows.map(row => ({
       ...this.rowToCommittedSession(meta.workspaceId, row),
       detachOnAbort: Number(row.detach_on_abort) === 1,
+      hasExplicitTitle: Number(row.has_explicit_title) === 1,
     }))
   }
 

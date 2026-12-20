@@ -582,6 +582,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
         bundleRevision: 1,
         createdAt: 4010,
         detachOnAbort: true,
+        hasExplicitTitle: true,
       })
       rbStore.stageProjectSession(rbMeta, {
         sessionId: SessionId('staged-2'),
@@ -591,6 +592,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
         bundleRevision: 1,
         createdAt: 4011,
         detachOnAbort: false,
+        hasExplicitTitle: false,
       })
       expect(rbStore.listStagedProjectSessions(rbMeta)).toEqual([
         {
@@ -601,6 +603,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
           bundleRevision: 1,
           createdAt: 4010,
           detachOnAbort: true,
+          hasExplicitTitle: true,
         },
         {
           sessionId: SessionId('staged-2'),
@@ -610,6 +613,7 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
           bundleRevision: 1,
           createdAt: 4011,
           detachOnAbort: false,
+          hasExplicitTitle: false,
         },
       ])
       expect(rbStore.listProjectSessions(rbMeta).some(s => s.sessionId === SessionId('staged-1'))).toBe(false)
@@ -631,7 +635,8 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       rbStore.close()
     }
 
-    // Legacy v1 SQLite database upgrades seamlessly in place to PROJECT_WORKSPACE_SCHEMA_VERSION (v2).
+    // Legacy v1 SQLite database upgrades seamlessly in place to PROJECT_WORKSPACE_SCHEMA_VERSION (v3).
+    expect(PROJECT_WORKSPACE_SCHEMA_VERSION).toBe(3)
     const v1Root = join(tempRoot, 'projects-v1-upgrade')
     await mkdir(v1Root, { recursive: true })
     const v1StagedDbPath = join(v1Root, 'ws-v1.sqlite')
@@ -676,15 +681,112 @@ describe('ProjectWorkspaceSqliteStore behavioral & negative paths', () => {
       expect(upgradedStore.listProjectSessions(v1Meta)).toHaveLength(1)
       expect(upgradedStore.listStagedProjectSessions(v1Meta)).toEqual([])
       upgradedStore.close()
-      const verifyV2 = new DatabaseSync(v1StagedDbPath, { readOnly: true })
+      const verifyV3FromV1 = new DatabaseSync(v1StagedDbPath, { readOnly: true })
       try {
-        expect((verifyV2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+        expect((verifyV3FromV1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
           .toBe(PROJECT_WORKSPACE_SCHEMA_VERSION)
       } finally {
-        verifyV2.close()
+        verifyV3FromV1.close()
       }
     } finally {
       upgradedStore.close()
+    }
+
+    // Legacy v2 SQLite database migrates staged_project_sessions in place to v3 with `has_explicit_title`.
+    const v2Root = join(tempRoot, 'projects-v2-upgrade')
+    await mkdir(v2Root, { recursive: true })
+    const v2DbPath = join(v2Root, 'ws-v2.sqlite')
+    const v2Db = new DatabaseSync(v2DbPath)
+    v2Db.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE project_bundle (
+        workspace_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, board_revision INTEGER NOT NULL,
+        instructions TEXT NOT NULL, knowledge_library_ids_json TEXT NOT NULL, standing_team_id TEXT,
+        skill_names_json TEXT NOT NULL, credential_refs_json TEXT NOT NULL,
+        plan_export_enabled INTEGER NOT NULL, plan_export_digest TEXT, plan_export_revision INTEGER NOT NULL,
+        plan_export_cards_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE plan_cards (
+        card_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL,
+        position INTEGER NOT NULL, assignee_kind TEXT NOT NULL, assignee_id TEXT, assignee_label TEXT,
+        linked_session_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_activity (
+        activity_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
+        actor TEXT NOT NULL, entity_id TEXT, is_private INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE project_sessions (
+        session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+        is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE staged_project_sessions (
+        session_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+        is_private INTEGER NOT NULL, bundle_revision INTEGER NOT NULL, created_at INTEGER NOT NULL,
+        detach_on_abort INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE confirmed_credentials (
+        workspace_id TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, label TEXT,
+        confirmed_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, kind, identifier)
+      );
+      INSERT INTO project_bundle VALUES ('ws-v2', 3, 0, 'Keep v2 instructions', '[]', NULL, '[]', '[]', 0, NULL, 0, '{}', 2234);
+      INSERT INTO project_sessions VALUES ('v2-session-1', 'ws-v2', 'Committed v2 Session', 0, 3, 2235);
+      INSERT INTO staged_project_sessions VALUES ('v2-staged-1', 'ws-v2', 'Legacy Staged v2 Session', 1, 3, 2236, 0);
+      INSERT INTO meta VALUES ('schema_version', '2');
+      PRAGMA user_version = 2;
+    `)
+    v2Db.close()
+    const upgradedV2Store = new ProjectWorkspaceSqliteStore(v2Root, () => 6000)
+    try {
+      const v2Meta = makeMeta('ws-v2', wsPath)
+      expect(upgradedV2Store.getBundle(v2Meta).instructions).toBe('Keep v2 instructions')
+      expect(upgradedV2Store.listProjectSessions(v2Meta)).toHaveLength(1)
+      expect(upgradedV2Store.listStagedProjectSessions(v2Meta)).toEqual([
+        {
+          sessionId: SessionId('v2-staged-1'),
+          workspaceId: v2Meta.workspaceId,
+          title: 'Legacy Staged v2 Session',
+          isPrivate: true,
+          bundleRevision: 3,
+          createdAt: 2236,
+          detachOnAbort: false,
+          hasExplicitTitle: false,
+        },
+      ])
+      upgradedV2Store.stageProjectSession(v2Meta, {
+        sessionId: SessionId('v3-staged-explicit'),
+        workspaceId: v2Meta.workspaceId,
+        title: 'Explicit v3 Title',
+        isPrivate: true,
+        bundleRevision: 3,
+        createdAt: 2237,
+        detachOnAbort: false,
+        hasExplicitTitle: true,
+      })
+      expect(upgradedV2Store.listStagedProjectSessions(v2Meta).find(s => s.sessionId === SessionId('v3-staged-explicit'))?.hasExplicitTitle)
+        .toBe(true)
+      upgradedV2Store.close()
+      const verifyV3FromV2 = new DatabaseSync(v2DbPath, { readOnly: true })
+      try {
+        expect((verifyV3FromV2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+          .toBe(PROJECT_WORKSPACE_SCHEMA_VERSION)
+        expect((verifyV3FromV2.prepare('SELECT value FROM meta WHERE key = \'schema_version\'').get() as { value: string }).value)
+          .toBe(String(PROJECT_WORKSPACE_SCHEMA_VERSION))
+      } finally {
+        verifyV3FromV2.close()
+      }
+      // Re-opening an already upgraded v3 database is idempotent and preserves both rows.
+      const reopenedV3Store = new ProjectWorkspaceSqliteStore(v2Root, () => 7000)
+      try {
+        expect(reopenedV3Store.listStagedProjectSessions(v2Meta).map(s => [s.sessionId, s.hasExplicitTitle])).toEqual([
+          [SessionId('v2-staged-1'), false],
+          [SessionId('v3-staged-explicit'), true],
+        ])
+      } finally {
+        reopenedV3Store.close()
+      }
+    } finally {
+      upgradedV2Store.close()
     }
   })
 
