@@ -173,6 +173,7 @@ export interface CloudProjectAssetItemView {
   readonly byteLength: number
   readonly contentType: string
   readonly status: 'active' | 'removed'
+  readonly sourceAudienceScope?: CloudAudienceScope | undefined
   readonly versions: readonly CloudProjectAssetVersionView[]
   readonly kbRawRelPath: string | null
   readonly updatedAt: string
@@ -288,6 +289,7 @@ export interface CloudProjectHandoffPackageView {
 export interface CloudProjectDisclosureApprovalView {
   readonly approvalId: string
   readonly projectCode: string
+  readonly destinationProjectCode?: string | null | undefined
   readonly boundDigest: string
   readonly destinationAudienceScope: CloudAudienceScope
   readonly requestedByMemberId: string | null
@@ -303,6 +305,7 @@ export interface CloudProjectDisclosureApprovalView {
 /** Input to request a renewed disclosure or explicit audience release review through the single manager inbox. */
 export interface CloudProjectDisclosureReviewRequestInput {
   readonly projectCode: string
+  readonly destinationProjectCode?: string | undefined
   readonly boundDigest: string
   readonly destinationAudienceScope: CloudAudienceScope
   readonly sourcePath?: string | undefined
@@ -332,16 +335,35 @@ export interface CloudProjectOverview {
   readonly disclosureApprovals?: readonly CloudProjectDisclosureApprovalView[] | undefined
 }
 
+/** One source project and audience scope restriction contributing to shared content. */
+export interface CloudDisclosureSourceOrigin {
+  readonly projectCode: string
+  readonly audienceScope: CloudAudienceScope
+}
+
 /** Disclosure evidence attached by Desktop or a caller before crossing a sharing route. */
 export interface CloudProjectDisclosureEvidence {
   readonly origin?: 'project_vault' | 'local_authored' | 'continuation_artifact' | 'personal_connector' | 'published_employee_output' | 'derived_mixed' | undefined
   readonly containsPersonalConnectorOutput?: boolean | undefined
   readonly locallyModifiedContinuation?: boolean | undefined
   readonly sourceAudienceScope?: CloudAudienceScope | undefined
+  readonly sourceOrigins?: readonly CloudDisclosureSourceOrigin[] | undefined
   readonly sourceDigests?: readonly string[] | undefined
   readonly renewedReviewApprovalId?: string | undefined
   readonly renewedReviewBoundDigest?: string | undefined
   readonly explicitReleaseApprovalId?: string | undefined
+  readonly explicitReleaseApprovalIds?: readonly string[] | undefined
+}
+
+/** One matched downloaded continuation origin for an inspected local file. */
+export interface LocalDisclosureEvidenceFileMatch {
+  readonly relativePath: string
+  readonly localPath: string
+  readonly downloadedDigest: string
+  readonly currentDigest: string
+  readonly sourceProjectCode: string
+  readonly sourceAudienceScope: CloudAudienceScope
+  readonly modified: boolean
 }
 
 /** Local Desktop disclosure evidence inspected before uploading, attaching, or publishing files. */
@@ -356,6 +378,7 @@ export interface LocalDisclosureEvidence {
     readonly sourceAudienceScope: CloudAudienceScope
   }[]
   readonly restrictedSourceAudienceScope?: CloudAudienceScope | undefined
+  readonly matchedContinuationFiles?: readonly LocalDisclosureEvidenceFileMatch[] | undefined
 }
 
 /** Result of transitioning an active local project session into multi-member collaboration. */
@@ -507,6 +530,7 @@ export interface CloudProjectHandoffInput {
   readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
   readonly renewedReviewApprovalId?: string | undefined
   readonly explicitReleaseApprovalId?: string | undefined
+  readonly explicitReleaseApprovalIds?: readonly string[] | undefined
   readonly sourceWorkspaceId?: string | undefined
 }
 

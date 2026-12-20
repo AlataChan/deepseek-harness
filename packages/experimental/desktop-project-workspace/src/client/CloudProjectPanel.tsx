@@ -80,6 +80,8 @@ export interface CloudProjectDraftState {
   readonly disclosureDigest: string
   readonly disclosureAudience: CloudAudienceScope
   readonly disclosureReason: string
+  readonly disclosureSourceProject?: string | undefined
+  readonly disclosureDestProject?: string | undefined
 }
 
 /**
@@ -352,15 +354,67 @@ function findMatchingActiveApproval(
   approvals: readonly CloudProjectDisclosureApprovalView[] | undefined,
   sha256: string | null,
   minAudience: CloudAudienceScope,
+  expectedSourceProjectCode?: string,
+  expectedDestinationProjectCode?: string,
 ): CloudProjectDisclosureApprovalView | undefined {
   if (approvals === undefined || sha256 === null) return undefined
   const normalized = sha256.toLowerCase()
   const minRank = AUDIENCE_SCOPE_RANK[minAudience]
-  return approvals.find(approval => (
-    approval.status === 'active'
-    && approval.boundDigest.toLowerCase() === normalized
-    && AUDIENCE_SCOPE_RANK[approval.destinationAudienceScope] >= minRank
-  ))
+  return approvals.find((approval) => {
+    if (approval.status !== 'active') return false
+    if (approval.boundDigest.toLowerCase() !== normalized) return false
+    if (AUDIENCE_SCOPE_RANK[approval.destinationAudienceScope] < minRank) return false
+    if (expectedSourceProjectCode !== undefined && approval.projectCode !== expectedSourceProjectCode) return false
+    if (expectedDestinationProjectCode !== undefined) {
+      const approvedDest = approval.destinationProjectCode ?? approval.projectCode
+      if (approvedDest !== expectedDestinationProjectCode) return false
+    }
+    return true
+  })
+}
+
+function refreshApprovalIdForScope(
+  currentId: string,
+  approvals: readonly CloudProjectDisclosureApprovalView[] | undefined,
+  sha256: string | null,
+  nextAudience: CloudAudienceScope,
+  expectedSourceProjectCode: string | undefined,
+  expectedDestinationProjectCode: string | undefined,
+  shouldAutoFill: boolean,
+): string {
+  const trimmed = currentId.trim()
+  if (trimmed.length > 0 && approvals !== undefined) {
+    const known = approvals.find(item => item.approvalId === trimmed)
+    if (known !== undefined) {
+      const stillValid = known.status === 'active'
+        && sha256 !== null
+        && known.boundDigest.toLowerCase() === sha256.toLowerCase()
+        && AUDIENCE_SCOPE_RANK[known.destinationAudienceScope] >= AUDIENCE_SCOPE_RANK[nextAudience]
+        && (expectedSourceProjectCode === undefined || known.projectCode === expectedSourceProjectCode)
+        && (
+          expectedDestinationProjectCode === undefined
+          || (known.destinationProjectCode ?? known.projectCode) === expectedDestinationProjectCode
+        )
+      if (stillValid) return currentId
+      if (!shouldAutoFill) return ''
+      return findMatchingActiveApproval(
+        approvals,
+        sha256,
+        nextAudience,
+        expectedSourceProjectCode,
+        expectedDestinationProjectCode,
+      )?.approvalId ?? ''
+    }
+    return currentId
+  }
+  if (!shouldAutoFill) return currentId
+  return findMatchingActiveApproval(
+    approvals,
+    sha256,
+    nextAudience,
+    expectedSourceProjectCode,
+    expectedDestinationProjectCode,
+  )?.approvalId ?? ''
 }
 
 let clientOpSeq = 0
@@ -480,6 +534,7 @@ interface PendingVaultContinuationSelection {
   readonly defaultPath: string
   readonly destinationAudienceScope: CloudAudienceScope
   readonly consentConfirmed: boolean
+  readonly consentedAudienceScope: CloudAudienceScope | null
   readonly renewedApprovalId: string
   readonly explicitReleaseApprovalId: string
 }
@@ -627,6 +682,10 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const [downloadedContinuationsState, setDownloadedContinuationsState] = useState<
     VisitScopedValue<readonly CloudDownloadedContinuationView[]> | null
   >(null)
+  const [sourceApprovalsState, setSourceApprovalsState] = useState<
+    VisitScopedValue<Readonly<Record<string, readonly CloudProjectDisclosureApprovalView[]>>> | null
+  >(null)
+  const sourceApprovalsSeqRef = useRef(0)
   const [pendingFileSelection, setPendingFileSelection] = useState<PendingVaultFileSelection | null>(null)
   const pendingFileSelectionRef = useRef<PendingVaultFileSelection | null>(null)
   pendingFileSelectionRef.current = pendingFileSelection
@@ -759,6 +818,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       fileSelectSeqRef.current += 1
       uploadSeqRef.current += 1
       continuationsSeqRef.current += 1
+      sourceApprovalsSeqRef.current += 1
       if (fileInputRef.current !== null) fileInputRef.current.value = ''
     }
     const staleSelected = pendingFileSelectionRef.current?.scopeKey === targetScopeKey
@@ -786,6 +846,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     setHandoffPreviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setVerifiedHandoffReadState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setDownloadedContinuationsState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setSourceApprovalsState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setPendingFileSelection(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setPendingContinuationSelection(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
     setReadingFileVisit(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
@@ -994,6 +1055,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       fileSelectSeqRef.current += 1
       uploadSeqRef.current += 1
       continuationsSeqRef.current += 1
+      sourceApprovalsSeqRef.current += 1
       if (fileInputRef.current !== null) fileInputRef.current.value = ''
       if (identityChanged && !hasExternalSessionStore) {
         setLocalDraftsByScope({})
@@ -1238,24 +1300,46 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       return sameName && item.downloadedDigest.toLowerCase() !== activeSelectedFile.sha256
     })
   }, [activeDownloadedContinuations, activeSelectedFile])
-  const narrowDigestSelectedFileMatches = useMemo(() => {
+  const restrictedDigestSelectedFileMatches = useMemo(() => {
     if (activeSelectedFile === null) return []
     return activeDownloadedContinuations.filter(
-      item => item.downloadedDigest.toLowerCase() === activeSelectedFile.sha256 && item.sourceAudienceScope === 'narrow',
+      item => item.downloadedDigest.toLowerCase() === activeSelectedFile.sha256
+        && (
+          item.sourceAudienceScope === 'narrow'
+          || (item.originProjectCode !== projectCode && item.sourceAudienceScope !== 'organization_wide')
+        ),
     )
-  }, [activeDownloadedContinuations, activeSelectedFile])
+  }, [activeDownloadedContinuations, activeSelectedFile, projectCode])
+  const crossProjectDigestSelectedFileMatch = useMemo(
+    () => restrictedDigestSelectedFileMatches.find(
+      item => item.originProjectCode !== projectCode && item.sourceAudienceScope !== 'organization_wide',
+    ),
+    [projectCode, restrictedDigestSelectedFileMatches],
+  )
+  const activeSourceApprovalsByProject = sourceApprovalsState !== null
+    && sourceApprovalsState.scopeKey === activeScopeKey
+    && sourceApprovalsState.visitSeq === activeVisitSeq
+    ? sourceApprovalsState.data
+    : undefined
   const continuationIsUploadable = activeSelectedContinuation !== null
     && (activeSelectedContinuation.continuation.liveState === 'unchanged'
       || activeSelectedContinuation.continuation.liveState === 'modified')
     && activeSelectedContinuation.continuation.currentDigest !== null
     && activeSelectedContinuation.continuation.currentByteLength !== null
+  const continuationCrossesProject = activeSelectedContinuation !== null
+    && activeSelectedContinuation.continuation.originProjectCode !== projectCode
+    && activeSelectedContinuation.continuation.sourceAudienceScope !== 'organization_wide'
   const continuationWidensAudience = activeSelectedContinuation !== null
     && AUDIENCE_SCOPE_RANK[activeSelectedContinuation.destinationAudienceScope]
       > AUDIENCE_SCOPE_RANK[activeSelectedContinuation.continuation.sourceAudienceScope]
+  const continuationRequiresExplicitRelease = continuationWidensAudience || continuationCrossesProject
+  const continuationConsentIsCurrent = activeSelectedContinuation !== null
+    && activeSelectedContinuation.consentConfirmed
+    && activeSelectedContinuation.consentedAudienceScope === activeSelectedContinuation.destinationAudienceScope
   const continuationNeedsRenewedApproval = activeSelectedContinuation !== null
     && activeSelectedContinuation.continuation.liveState === 'modified'
     && activeSelectedContinuation.renewedApprovalId.trim().length === 0
-  const continuationNeedsExplicitRelease = continuationWidensAudience
+  const continuationNeedsExplicitRelease = continuationRequiresExplicitRelease
     && activeSelectedContinuation.explicitReleaseApprovalId.trim().length === 0
   const uploadNeedsRenewedApproval = activeSelectedContinuation !== null
     ? continuationNeedsRenewedApproval
@@ -1268,11 +1352,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     || uploadNeedsRenewedApproval
     || continuationNeedsExplicitRelease
     || (activeSelectedContinuation !== null
-      ? (!continuationIsUploadable || !activeSelectedContinuation.consentConfirmed)
+      ? (!continuationIsUploadable || !continuationConsentIsCurrent)
       : activeSelectedFile !== null
         ? (!activeSelectedFile.consentConfirmed
           || ambiguousSelectedFileMatches.length > 0
-          || narrowDigestSelectedFileMatches.length > 0)
+          || restrictedDigestSelectedFileMatches.length > 0)
         : currentDraft.uploadContent.length === 0)
 
   const visibleAssignments = useMemo(() => {
@@ -1744,8 +1828,12 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         return
       }
       const contentBase64 = encodeBytesBase64(bytes)
-      const matchingApproval = overview?.disclosureApprovals?.find(
-        approval => approval.status === 'active' && approval.boundDigest.toLowerCase() === sha256,
+      const matchingApproval = findMatchingActiveApproval(
+        overview?.disclosureApprovals,
+        sha256,
+        'project_members',
+        originProjectCode,
+        originProjectCode,
       )
       const previousDefault = pendingFileSelectionRef.current?.scopeKey === originScopeKey
         ? pendingFileSelectionRef.current.defaultPath
@@ -1825,8 +1913,31 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       : (fileNameCheck.ok ? fileNameCheck.relativePath : chosen.fileName)
     const sourceExt = fileNameCheck.ok ? fileNameCheck.extension : (originRelCheck.ok ? originRelCheck.extension : '')
     const defaultAudience = chosen.sourceAudienceScope
+    const isCrossProject = chosen.originProjectCode !== originProjectCode && chosen.sourceAudienceScope !== 'organization_wide'
+    const cachedOriginApprovals = chosen.originProjectCode === originProjectCode
+      ? overview?.disclosureApprovals
+      : activeSourceApprovalsByProject?.[chosen.originProjectCode]
+    const combinedRenewedApprovals = [
+      ...(overview?.disclosureApprovals ?? []),
+      ...(chosen.originProjectCode !== originProjectCode ? (cachedOriginApprovals ?? []) : []),
+    ]
     const matchedRenewed = chosen.liveState === 'modified'
-      ? findMatchingActiveApproval(overview?.disclosureApprovals, chosen.currentDigest, defaultAudience)
+      ? findMatchingActiveApproval(
+        combinedRenewedApprovals,
+        chosen.currentDigest,
+        defaultAudience,
+        undefined,
+        originProjectCode,
+      )
+      : undefined
+    const matchedRelease = isCrossProject
+      ? findMatchingActiveApproval(
+        cachedOriginApprovals,
+        chosen.currentDigest,
+        defaultAudience,
+        chosen.originProjectCode,
+        originProjectCode,
+      )
       : undefined
     const previousDefault = pendingContinuationSelectionRef.current?.scopeKey === originScopeKey
       ? pendingContinuationSelectionRef.current.defaultPath
@@ -1842,9 +1953,73 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       defaultPath,
       destinationAudienceScope: defaultAudience,
       consentConfirmed: false,
+      consentedAudienceScope: null,
       renewedApprovalId: matchedRenewed?.approvalId ?? '',
-      explicitReleaseApprovalId: '',
+      explicitReleaseApprovalId: matchedRelease?.approvalId ?? '',
     })
+    if (
+      chosen.originProjectCode !== originProjectCode
+      && cloudOps.listDisclosureApprovals !== undefined
+    ) {
+      const originCode = chosen.originProjectCode
+      const reqSeq = ++sourceApprovalsSeqRef.current
+      void cloudOps.listDisclosureApprovals(originCode)
+        .then((approvals) => {
+          if (!mountedRef.current || !isVisitCurrent(originScopeKey, originVisit) || sourceApprovalsSeqRef.current !== reqSeq) {
+            return
+          }
+          setSourceApprovalsState(prev => ({
+            scopeKey: originScopeKey,
+            visitSeq: originVisit,
+            data: {
+              ...(prev !== null && prev.scopeKey === originScopeKey && prev.visitSeq === originVisit ? prev.data : {}),
+              [originCode]: approvals,
+            },
+          }))
+          setPendingContinuationSelection((prev) => {
+            if (
+              prev === null
+              || prev.scopeKey !== originScopeKey
+              || prev.visitSeq !== originVisit
+              || prev.continuation.localPath !== chosen.localPath
+            ) {
+              return prev
+            }
+            const needsRelease = prev.continuation.originProjectCode !== originProjectCode
+              && prev.continuation.sourceAudienceScope !== 'organization_wide'
+              || AUDIENCE_SCOPE_RANK[prev.destinationAudienceScope]
+                > AUDIENCE_SCOPE_RANK[prev.continuation.sourceAudienceScope]
+            const allForRenewed = [...(overview?.disclosureApprovals ?? []), ...approvals]
+            const nextRenewed = refreshApprovalIdForScope(
+              prev.renewedApprovalId,
+              allForRenewed,
+              prev.continuation.currentDigest,
+              prev.destinationAudienceScope,
+              undefined,
+              originProjectCode,
+              prev.continuation.liveState === 'modified',
+            )
+            const nextRelease = refreshApprovalIdForScope(
+              prev.explicitReleaseApprovalId,
+              approvals,
+              prev.continuation.currentDigest,
+              prev.destinationAudienceScope,
+              originCode,
+              originProjectCode,
+              needsRelease,
+            )
+            if (nextRenewed === prev.renewedApprovalId && nextRelease === prev.explicitReleaseApprovalId) {
+              return prev
+            }
+            return {
+              ...prev,
+              renewedApprovalId: nextRenewed,
+              explicitReleaseApprovalId: nextRelease,
+            }
+          })
+        })
+        .catch(() => undefined)
+    }
     setDraftForScope(originScopeKey, originProjectCode, (prev) => {
       const trimmedExisting = prev.uploadPath.trim()
       if (trimmedExisting.length === 0 || (previousDefault !== null && prev.uploadPath === previousDefault)) {
@@ -1937,7 +2112,12 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         })
         return
       }
-      if (!selectedContinuation.consentConfirmed) return
+      if (
+        !selectedContinuation.consentConfirmed
+        || selectedContinuation.consentedAudienceScope !== selectedContinuation.destinationAudienceScope
+      ) {
+        return
+      }
       if (selectedContinuation.extension.length > 0 && pathCheck.extension !== selectedContinuation.extension) {
         setErrorState({
           scopeKey: originScopeKey,
@@ -1957,15 +2137,24 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         })
         return
       }
+      const crossesProject = cont.originProjectCode !== originProjectCode
+        && cont.sourceAudienceScope !== 'organization_wide'
       const widens = AUDIENCE_SCOPE_RANK[selectedContinuation.destinationAudienceScope]
         > AUDIENCE_SCOPE_RANK[cont.sourceAudienceScope]
-      if (widens && selectedContinuation.explicitReleaseApprovalId.trim().length === 0) {
+      if ((widens || crossesProject) && selectedContinuation.explicitReleaseApprovalId.trim().length === 0) {
         setErrorState({
           scopeKey: originScopeKey,
-          message: t('cloud.assetContinuationReleaseMissing', {
-            source: localizeAudienceScope(cont.sourceAudienceScope, t),
-            dest: localizeAudienceScope(selectedContinuation.destinationAudienceScope, t),
-          }),
+          message: crossesProject
+            ? t('cloud.assetContinuationCrossProjectReleaseMissing', {
+              sourceProject: cont.originProjectCode,
+              destProject: originProjectCode,
+              source: localizeAudienceScope(cont.sourceAudienceScope, t),
+              dest: localizeAudienceScope(selectedContinuation.destinationAudienceScope, t),
+            })
+            : t('cloud.assetContinuationReleaseMissing', {
+              source: localizeAudienceScope(cont.sourceAudienceScope, t),
+              dest: localizeAudienceScope(selectedContinuation.destinationAudienceScope, t),
+            }),
           isQueryError: false,
         })
         return
@@ -1983,10 +2172,15 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         })
         return
       }
-      if (narrowDigestSelectedFileMatches.length > 0) {
+      if (restrictedDigestSelectedFileMatches.length > 0) {
         setErrorState({
           scopeKey: originScopeKey,
-          message: t('cloud.assetNarrowDigestWarn'),
+          message: crossProjectDigestSelectedFileMatch !== undefined
+            ? t('cloud.assetCrossProjectDigestWarn', {
+              sourceProject: crossProjectDigestSelectedFileMatch.originProjectCode,
+              source: localizeAudienceScope(crossProjectDigestSelectedFileMatch.sourceAudienceScope, t),
+            })
+            : t('cloud.assetNarrowDigestWarn'),
           isQueryError: false,
         })
         return
@@ -2065,6 +2259,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         const isModified = cont.liveState === 'modified'
         const renewedApprovalId = selectedContinuation.renewedApprovalId.trim()
         const explicitReleaseId = selectedContinuation.explicitReleaseApprovalId.trim()
+        const crossesProject = cont.originProjectCode !== originProjectCode
+          && cont.sourceAudienceScope !== 'organization_wide'
         const widens = AUDIENCE_SCOPE_RANK[selectedContinuation.destinationAudienceScope]
           > AUDIENCE_SCOPE_RANK[cont.sourceAudienceScope]
         disclosure = {
@@ -2077,8 +2273,14 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
             }
             : {}),
           sourceAudienceScope: cont.sourceAudienceScope,
+          sourceOrigins: [{
+            projectCode: cont.originProjectCode,
+            audienceScope: cont.sourceAudienceScope,
+          }],
           sourceDigests: [cont.downloadedDigest],
-          ...(widens && explicitReleaseId.length > 0 ? { explicitReleaseApprovalId: explicitReleaseId } : {}),
+          ...((widens || crossesProject) && explicitReleaseId.length > 0
+            ? { explicitReleaseApprovalId: explicitReleaseId }
+            : {}),
         }
       } else if (selectedFile !== null) {
         expectedSha256 = selectedFile.sha256
@@ -2539,7 +2741,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     const originAudience = currentDraft.disclosureAudience
     const rawReason = currentDraft.disclosureReason
     const trimmedReason = rawReason.trim()
-    const matchedAsset = activeVaultAssets.find(asset => asset.currentDigest === trimmedDigest)
+    const targetReviewProject = (currentDraft.disclosureSourceProject ?? '').trim() || originProjectCode
+    const targetDestProject = (currentDraft.disclosureDestProject ?? '').trim() || originProjectCode
+    const matchedAsset = targetReviewProject === originProjectCode
+      ? activeVaultAssets.find(asset => asset.currentDigest === trimmedDigest)
+      : undefined
     const finish = beginScopeWork(originScopeKey, 'busy')
     if (finish === null) return
 
@@ -2547,7 +2753,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.requestDisclosureReview({
-        projectCode: originProjectCode,
+        projectCode: targetReviewProject,
+        ...(targetDestProject !== targetReviewProject ? { destinationProjectCode: targetDestProject } : {}),
         boundDigest: trimmedDigest,
         destinationAudienceScope: originAudience,
         ...(matchedAsset !== undefined ? { sourcePath: matchedAsset.relativePath } : {}),
@@ -2557,12 +2764,27 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         ...prev,
         ...(prev.disclosureDigest === rawDigest ? { disclosureDigest: '' } : {}),
         ...(prev.disclosureReason === rawReason ? { disclosureReason: '' } : {}),
+        disclosureSourceProject: undefined,
+        disclosureDestProject: undefined,
       }))
       if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
         if (visitSeqRef.current === originVisit) {
           showToastNotice(originScopeKey, t('cloud.disclosureRequested'))
         }
         await loadOverview(originProjectCode, originScopeKey, originTenantId)
+        if (targetReviewProject !== originProjectCode && cloudOps.listDisclosureApprovals !== undefined) {
+          const refreshed = await cloudOps.listDisclosureApprovals(targetReviewProject).catch(() => undefined)
+          if (refreshed !== undefined && isVisitCurrent(originScopeKey, originVisit)) {
+            setSourceApprovalsState(prev => ({
+              scopeKey: originScopeKey,
+              visitSeq: originVisit,
+              data: {
+                ...(prev !== null && prev.scopeKey === originScopeKey && prev.visitSeq === originVisit ? prev.data : {}),
+                [targetReviewProject]: refreshed,
+              },
+            }))
+          }
+        }
       }
     } catch (error: unknown) {
       handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
@@ -3204,6 +3426,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                     <div className={css.muted} data-testid="cloud-asset-upload-hint">
                       {t('cloud.assetUploadHint')}
                     </div>
+                    <div className={css.muted} data-testid="cloud-asset-vault-visibility-note">
+                      {t('cloud.assetVaultVisibilityNote', { project: overview.summary.projectCode })}
+                    </div>
                     <div className={css.assetUploadForm}>
                       <div className={css.row}>
                         <input
@@ -3366,17 +3591,40 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                       if (prev === null || prev.scopeKey !== activeScopeKey || prev.visitSeq !== activeVisitSeq) {
                                         return prev
                                       }
-                                      const matched = findMatchingActiveApproval(
-                                        overview.disclosureApprovals,
+                                      const originCode = prev.continuation.originProjectCode
+                                      const originApprovals = originCode === projectCode
+                                        ? overview.disclosureApprovals
+                                        : activeSourceApprovalsByProject?.[originCode]
+                                      const combinedApprovals = [
+                                        ...(overview.disclosureApprovals ?? []),
+                                        ...(originCode !== projectCode ? (originApprovals ?? []) : []),
+                                      ]
+                                      const nextRequiresRelease = AUDIENCE_SCOPE_RANK[nextAudience]
+                                        > AUDIENCE_SCOPE_RANK[prev.continuation.sourceAudienceScope]
+                                        || (originCode !== projectCode && prev.continuation.sourceAudienceScope !== 'organization_wide')
+                                      const nextRenewedApprovalId = refreshApprovalIdForScope(
+                                        prev.renewedApprovalId,
+                                        combinedApprovals,
                                         prev.continuation.currentDigest,
                                         nextAudience,
+                                        undefined,
+                                        projectCode,
+                                        prev.continuation.liveState === 'modified',
+                                      )
+                                      const nextExplicitReleaseApprovalId = refreshApprovalIdForScope(
+                                        prev.explicitReleaseApprovalId,
+                                        originApprovals,
+                                        prev.continuation.currentDigest,
+                                        nextAudience,
+                                        originCode,
+                                        projectCode,
+                                        nextRequiresRelease,
                                       )
                                       return {
                                         ...prev,
                                         destinationAudienceScope: nextAudience,
-                                        explicitReleaseApprovalId: prev.explicitReleaseApprovalId.trim().length > 0
-                                          ? prev.explicitReleaseApprovalId
-                                          : (matched?.approvalId ?? ''),
+                                        renewedApprovalId: nextRenewedApprovalId,
+                                        explicitReleaseApprovalId: nextExplicitReleaseApprovalId,
                                       }
                                     })
                                   }}
@@ -3386,26 +3634,43 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                   <option value="organization_wide">{t('cloud.handoffAudienceOrg')}</option>
                                 </select>
                               </div>
+                              <div className={css.muted} data-testid="cloud-asset-continuation-audience-hint">
+                                {t('cloud.assetContinuationAudienceHint', {
+                                  project: overview.summary.projectCode,
+                                })}
+                              </div>
                               <label className={css.checkboxLabel}>
                                 <input
                                   type="checkbox"
                                   data-testid="cloud-asset-continuation-consent"
-                                  checked={activeSelectedContinuation.consentConfirmed}
+                                  checked={continuationConsentIsCurrent}
                                   disabled={locked}
                                   onChange={(e) => {
                                     const checked = e.target.checked
                                     setPendingContinuationSelection(prev => (
                                       prev !== null && prev.scopeKey === activeScopeKey && prev.visitSeq === activeVisitSeq
-                                        ? { ...prev, consentConfirmed: checked }
+                                        ? {
+                                          ...prev,
+                                          consentConfirmed: checked,
+                                          consentedAudienceScope: checked ? prev.destinationAudienceScope : null,
+                                        }
                                         : prev
                                     ))
                                   }}
                                 />
                                 <span>
-                                  {t('cloud.assetContinuationConsentLabel', {
-                                    org: overview.summary.organizationName,
-                                    project: overview.summary.projectCode,
-                                  })}
+                                  {continuationCrossesProject
+                                    ? t('cloud.assetContinuationCrossProjectConsentLabel', {
+                                      sourceProject: activeSelectedContinuation.continuation.originProjectCode,
+                                      org: overview.summary.organizationName,
+                                      project: overview.summary.projectCode,
+                                      audience: localizeAudienceScope(activeSelectedContinuation.destinationAudienceScope, t),
+                                    })
+                                    : t('cloud.assetContinuationConsentLabel', {
+                                      org: overview.summary.organizationName,
+                                      project: overview.summary.projectCode,
+                                      audience: localizeAudienceScope(activeSelectedContinuation.destinationAudienceScope, t),
+                                    })}
                                 </span>
                               </label>
                               {activeSelectedContinuation.continuation.liveState === 'modified' && (
@@ -3439,6 +3704,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                             ...prev,
                                             disclosureDigest: digest,
                                             disclosureAudience: activeSelectedContinuation.destinationAudienceScope,
+                                            disclosureSourceProject: activeSelectedContinuation.continuation.originProjectCode,
+                                            disclosureDestProject: projectCode,
                                           }))
                                         }}
                                       >
@@ -3453,13 +3720,17 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                   )}
                                 </>
                               )}
-                              {continuationWidensAudience && (
+                              {continuationRequiresExplicitRelease && (
                                 <>
                                   <div className={css.row}>
                                     <input
                                       className={css.input}
                                       data-testid="cloud-asset-explicit-release-input"
-                                      placeholder={t('cloud.assetExplicitReleasePlaceholder')}
+                                      placeholder={continuationCrossesProject
+                                        ? t('cloud.assetExplicitReleaseCrossProjectPlaceholder', {
+                                          sourceProject: activeSelectedContinuation.continuation.originProjectCode,
+                                        })
+                                        : t('cloud.assetExplicitReleasePlaceholder')}
                                       value={activeSelectedContinuation.explicitReleaseApprovalId}
                                       disabled={locked}
                                       onChange={(e) => {
@@ -3485,6 +3756,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                             ...prev,
                                             disclosureDigest: digest,
                                             disclosureAudience: activeSelectedContinuation.destinationAudienceScope,
+                                            disclosureSourceProject: activeSelectedContinuation.continuation.originProjectCode,
+                                            disclosureDestProject: projectCode,
                                           }))
                                         }}
                                       >
@@ -3494,10 +3767,17 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                   </div>
                                   {continuationNeedsExplicitRelease && (
                                     <div className={css.noticeWarn} data-testid="cloud-asset-explicit-release-warn">
-                                      {t('cloud.assetContinuationReleaseMissing', {
-                                        source: localizeAudienceScope(activeSelectedContinuation.continuation.sourceAudienceScope, t),
-                                        dest: localizeAudienceScope(activeSelectedContinuation.destinationAudienceScope, t),
-                                      })}
+                                      {continuationCrossesProject
+                                        ? t('cloud.assetContinuationCrossProjectReleaseMissing', {
+                                          sourceProject: activeSelectedContinuation.continuation.originProjectCode,
+                                          destProject: projectCode,
+                                          source: localizeAudienceScope(activeSelectedContinuation.continuation.sourceAudienceScope, t),
+                                          dest: localizeAudienceScope(activeSelectedContinuation.destinationAudienceScope, t),
+                                        })
+                                        : t('cloud.assetContinuationReleaseMissing', {
+                                          source: localizeAudienceScope(activeSelectedContinuation.continuation.sourceAudienceScope, t),
+                                          dest: localizeAudienceScope(activeSelectedContinuation.destinationAudienceScope, t),
+                                        })}
                                     </div>
                                   )}
                                 </>
@@ -3544,9 +3824,14 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                               })}
                             </div>
                           )}
-                          {narrowDigestSelectedFileMatches.length > 0 && (
+                          {restrictedDigestSelectedFileMatches.length > 0 && (
                             <div className={css.noticeWarn} data-testid="cloud-asset-narrow-digest-warn">
-                              {t('cloud.assetNarrowDigestWarn')}
+                              {crossProjectDigestSelectedFileMatch !== undefined
+                                ? t('cloud.assetCrossProjectDigestWarn', {
+                                  sourceProject: crossProjectDigestSelectedFileMatch.originProjectCode,
+                                  source: localizeAudienceScope(crossProjectDigestSelectedFileMatch.sourceAudienceScope, t),
+                                })
+                                : t('cloud.assetNarrowDigestWarn')}
                             </div>
                           )}
                           <label className={css.checkboxLabel}>
@@ -3755,6 +4040,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                               </div>
                             </div>
                             <div className={css.row}>
+                              {asset.sourceAudienceScope !== undefined && (
+                                <span className={css.badge} data-testid={`cloud-asset-scope-badge-${asset.relativePath}`}>
+                                  {localizeAudienceScope(asset.sourceAudienceScope, t)}
+                                </span>
+                              )}
                               {asset.kbRawRelPath !== null && (
                                 <span className={css.badge}>{t('cloud.assetKbIndexed')}</span>
                               )}
@@ -4054,6 +4344,32 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                         <div className={css.sectionHeader}>
                           <h4 className={css.sectionTitle}>{t('cloud.disclosureReviewHeading')}</h4>
                         </div>
+                        {((currentDraft.disclosureSourceProject !== undefined && currentDraft.disclosureSourceProject !== projectCode)
+                          || (currentDraft.disclosureDestProject !== undefined && currentDraft.disclosureDestProject !== projectCode)) && (
+                          <div className={css.row} data-testid="cloud-disclosure-route-note">
+                            <span className={css.muted}>
+                              {t('cloud.disclosureRouteNote', {
+                                sourceProject: currentDraft.disclosureSourceProject ?? projectCode,
+                                destProject: currentDraft.disclosureDestProject ?? projectCode,
+                              })}
+                            </span>
+                            <button
+                              type="button"
+                              className={css.btn}
+                              data-testid="cloud-disclosure-route-reset"
+                              disabled={locked}
+                              onClick={() => {
+                                updateCurrentDraft(prev => ({
+                                  ...prev,
+                                  disclosureSourceProject: undefined,
+                                  disclosureDestProject: undefined,
+                                }))
+                              }}
+                            >
+                              {t('cloud.disclosureRouteResetBtn')}
+                            </button>
+                          </div>
+                        )}
                         <div className={css.row}>
                           <input
                             className={css.input}
@@ -4107,7 +4423,16 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                             {(overview.disclosureApprovals ?? []).map(appr => (
                               <div key={appr.approvalId} className={css.listItem} data-testid={`cloud-disclosure-item-${appr.approvalId}`}>
                                 <div>
-                                  <div>{appr.approvalId} · {appr.destinationAudienceScope}</div>
+                                  <div>
+                                    {appr.approvalId}
+                                    {appr.destinationProjectCode !== undefined
+                                      && appr.destinationProjectCode !== null
+                                      && appr.destinationProjectCode !== appr.projectCode
+                                      ? ` · ${appr.projectCode} → ${appr.destinationProjectCode}`
+                                      : ''}
+                                    {' · '}
+                                    {appr.destinationAudienceScope}
+                                  </div>
                                   <div className={css.muted}>
                                     {appr.sourcePath ?? appr.boundDigest.slice(0, 16)}
                                     {appr.approvedByMemberId !== null ? ` · ${appr.approvedByMemberId}` : ''}

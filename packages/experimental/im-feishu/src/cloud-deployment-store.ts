@@ -16,6 +16,8 @@ import {
   disclosureMetadataSchema,
   evaluateDisclosurePolicy,
   type DisclosureDenialCode,
+  type DisclosureMetadata,
+  type DisclosureSourceOrigin,
 } from './cloud-disclosure-handoff.ts'
 import {
   availableOptionalWebToolsFromReadiness,
@@ -1111,12 +1113,15 @@ export interface ProjectDisclosureVerifier {
     approvalId: string,
     contentDigest: string,
     destinationScope?: PublicationAudienceScope,
+    destinationProjectCode?: string,
+    allowedOriginProjectCodes?: readonly string[],
   ): boolean
   verifyExplicitReleaseApproval(
-    projectCode: string,
+    sourceProjectCode: string,
     approvalId: string,
     contentDigest: string,
     destinationScope: PublicationAudienceScope,
+    destinationProjectCode?: string,
   ): boolean
   resolveAuthoritativeSourceAudienceScope(
     projectCode: string,
@@ -1124,6 +1129,20 @@ export interface ProjectDisclosureVerifier {
     sourcePaths: readonly string[],
     claimedScope?: PublicationAudienceScope,
   ): PublicationAudienceScope | undefined
+  resolveAuthoritativeSourceOrigins?(
+    input: {
+      readonly destinationProjectCode: string
+      readonly destinationAudienceScope: PublicationAudienceScope
+      readonly contentDigest?: string | undefined
+      readonly sourceDigests: readonly string[]
+      readonly sourcePaths: readonly string[]
+      readonly claimedScope?: PublicationAudienceScope | undefined
+      readonly claimedSourceOrigins?: readonly DisclosureSourceOrigin[] | undefined
+    },
+  ): {
+    readonly sourceOrigins: readonly DisclosureSourceOrigin[]
+    readonly narrowestScope: PublicationAudienceScope | undefined
+  }
 }
 
 /** Optional crash-injection hooks used strictly by Milestone B recovery tests. */
@@ -2639,43 +2658,64 @@ export class CloudDeploymentStore implements AdminControlHandler {
     // Enforce unified disclosure policy (`employee_attachment`) on every attached release file before staging!
     const stagedDestinationScope: PublicationAudienceScope = input.audienceScope
       ?? (input.manifest.desiredAudience.groupReadable ? 'project_members' : 'narrow')
+    const validatedFileDisclosures: Record<string, DisclosureMetadata> = {}
     for (const file of input.files) {
       const fileSha = createHash('sha256').update(file.content).digest('hex')
       const parsedFileMeta = disclosureMetadataSchema.parse({
         origin: 'local_authored',
         ...file.disclosure,
       })
-      const authoritativeSourceScope = this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
-        input.manifest.projectCode,
-        [fileSha, ...parsedFileMeta.sourceDigests],
-        [file.relativePath],
-        parsedFileMeta.sourceAudienceScope,
-      ) ?? parsedFileMeta.sourceAudienceScope
-      const fileMeta = {
+      const resolvedOrigins = this.projectDisclosureVerifier?.resolveAuthoritativeSourceOrigins?.({
+        destinationProjectCode: input.manifest.projectCode,
+        destinationAudienceScope: stagedDestinationScope,
+        contentDigest: fileSha,
+        sourceDigests: parsedFileMeta.sourceDigests,
+        sourcePaths: [file.relativePath],
+        claimedScope: parsedFileMeta.sourceAudienceScope,
+        claimedSourceOrigins: parsedFileMeta.sourceOrigins,
+      })
+      const authoritativeSourceScope = resolvedOrigins !== undefined
+        ? resolvedOrigins.narrowestScope
+        : (this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
+          input.manifest.projectCode,
+          [fileSha, ...parsedFileMeta.sourceDigests],
+          [file.relativePath],
+          parsedFileMeta.sourceAudienceScope,
+        ) ?? parsedFileMeta.sourceAudienceScope)
+      const authoritativeSourceOrigins = resolvedOrigins?.sourceOrigins ?? parsedFileMeta.sourceOrigins
+      const fileMeta: DisclosureMetadata = {
         ...parsedFileMeta,
         ...(authoritativeSourceScope !== undefined ? { sourceAudienceScope: authoritativeSourceScope } : {}),
+        ...(authoritativeSourceOrigins !== undefined && authoritativeSourceOrigins.length > 0
+          ? { sourceOrigins: [...authoritativeSourceOrigins] }
+          : {}),
         ...(parsedFileMeta.renewedReviewApprovalId !== undefined && parsedFileMeta.renewedReviewBoundDigest === undefined
           ? { renewedReviewBoundDigest: fileSha }
           : {}),
       }
+      const allowedOriginProjects = fileMeta.sourceOrigins?.map(o => o.projectCode)
       const fileCheck = evaluateDisclosurePolicy({
         route: 'employee_attachment',
         contentDigest: fileSha,
+        destinationProjectCode: input.manifest.projectCode,
         destinationAudienceScope: stagedDestinationScope,
         metadata: fileMeta,
-        verifyRenewedReviewApproval: (approvalId, digest) =>
+        verifyRenewedReviewApproval: (approvalId, digest, scope, destProject) =>
           this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
             input.manifest.projectCode,
             approvalId,
             digest,
-            stagedDestinationScope,
+            scope ?? stagedDestinationScope,
+            destProject ?? input.manifest.projectCode,
+            allowedOriginProjects,
           ) ?? false,
-        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
+        verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
           this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
-            input.manifest.projectCode,
+            sourceProject ?? input.manifest.projectCode,
             approvalId,
             digest,
             scope,
+            destProject ?? input.manifest.projectCode,
           ) ?? false,
       })
       if (!fileCheck.allowed) {
@@ -2689,6 +2729,13 @@ export class CloudDeploymentStore implements AdminControlHandler {
           detail: `Disclosure policy denied attached file '${file.relativePath}': ${fileCheck.code}`,
         })
         throw new CloudDeploymentError(fileCheck.code, 403, fileCheck.reason)
+      }
+      if (
+        file.disclosure !== undefined
+        || (fileMeta.sourceOrigins !== undefined && fileMeta.sourceOrigins.length > 0)
+        || fileMeta.sourceAudienceScope !== undefined
+      ) {
+        validatedFileDisclosures[file.relativePath] = fileMeta
       }
     }
 
@@ -2783,6 +2830,15 @@ export class CloudDeploymentStore implements AdminControlHandler {
         lastError: null,
       }
       await this.revisions.put(revisionId, record)
+      if (Object.keys(validatedFileDisclosures).length > 0) {
+        const disclosuresDir = join(this.stateDirectory, 'deployments', 'disclosures')
+        await mkdir(disclosuresDir, { recursive: true, mode: 0o700 })
+        await writeFile(
+          join(disclosuresDir, `${revisionId}.json`),
+          JSON.stringify(validatedFileDisclosures),
+          { mode: 0o600 },
+        )
+      }
       await this.appendAudit({
         actorTokenId: actor.tokenId,
         action: 'deployment_stage',
@@ -6772,6 +6828,88 @@ export class CloudDeploymentStore implements AdminControlHandler {
         )
       }
       await this.verifyCandidateFilesUnmodifiedLocked(candidateRev.snapshotPath, record.fileDigests)
+      if (this.projectDisclosureVerifier !== undefined) {
+        let persistedDisclosures: Record<string, DisclosureMetadata> = {}
+        const disclosureSidecarPath = join(this.stateDirectory, 'deployments', 'disclosures', `${candidateRev.revisionId}.json`)
+        try {
+          const raw = await readFile(disclosureSidecarPath, 'utf8')
+          persistedDisclosures = z.record(z.string(), disclosureMetadataSchema).parse(JSON.parse(raw))
+        } catch (error: unknown) {
+          // Absent sidecar is normal for clean local-authored revisions; fail closed on malformed files.
+          const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
+          if (code !== 'ENOENT') {
+            throw new CloudDeploymentError(
+              'UNVERIFIABLE_SOURCE_DIGEST',
+              403,
+              `Cannot verify staged disclosure metadata for revision '${candidateRev.revisionId}'`,
+            )
+          }
+        }
+        for (const [relativePath, fileSha] of Object.entries(record.fileDigests)) {
+          const baseMeta = persistedDisclosures[relativePath] ?? disclosureMetadataSchema.parse({ origin: 'local_authored' })
+          const liveOrigins = this.projectDisclosureVerifier.resolveAuthoritativeSourceOrigins?.({
+            destinationProjectCode: record.projectCode,
+            destinationAudienceScope: record.audienceScope,
+            contentDigest: fileSha,
+            sourceDigests: baseMeta.sourceDigests,
+            sourcePaths: [relativePath],
+            claimedScope: baseMeta.sourceAudienceScope,
+            claimedSourceOrigins: baseMeta.sourceOrigins,
+          })
+          const liveScope = liveOrigins !== undefined
+            ? liveOrigins.narrowestScope
+            : (this.projectDisclosureVerifier.resolveAuthoritativeSourceAudienceScope(
+              record.projectCode,
+              [fileSha, ...baseMeta.sourceDigests],
+              [relativePath],
+              baseMeta.sourceAudienceScope,
+            ) ?? baseMeta.sourceAudienceScope)
+          const liveMeta: DisclosureMetadata = {
+            ...baseMeta,
+            ...(liveScope !== undefined ? { sourceAudienceScope: liveScope } : {}),
+            ...(liveOrigins !== undefined && liveOrigins.sourceOrigins.length > 0
+              ? { sourceOrigins: [...liveOrigins.sourceOrigins] }
+              : {}),
+          }
+          const allowedOriginProjects = liveMeta.sourceOrigins?.map(o => o.projectCode)
+          const liveCheck = evaluateDisclosurePolicy({
+            route: 'employee_attachment',
+            contentDigest: fileSha,
+            destinationProjectCode: record.projectCode,
+            destinationAudienceScope: record.audienceScope,
+            metadata: liveMeta,
+            verifyRenewedReviewApproval: (approvalId, digest, scope, destProject) =>
+              this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+                record.projectCode,
+                approvalId,
+                digest,
+                scope ?? record.audienceScope,
+                destProject ?? record.projectCode,
+                allowedOriginProjects,
+              ) ?? false,
+            verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
+              this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
+                sourceProject ?? record.projectCode,
+                approvalId,
+                digest,
+                scope,
+                destProject ?? record.projectCode,
+              ) ?? false,
+          })
+          if (!liveCheck.allowed) {
+            await this.appendAudit({
+              actorTokenId: actor.tokenId,
+              action: 'publication_request_decide',
+              tenantId: record.tenantId,
+              projectCode: record.projectCode,
+              revisionId: candidateRev.revisionId,
+              outcome: 'denied',
+              detail: `Live disclosure recheck denied '${relativePath}' at approval: ${liveCheck.code}`,
+            })
+            throw new CloudDeploymentError(liveCheck.code, 403, liveCheck.reason)
+          }
+        }
+      }
       const webReadiness = await this.resolveWebReadiness()
       const connectorReadiness = await this.resolveConnectorReadiness()
       const projectReadiness = await this.resolveProjectReadiness()
@@ -7255,41 +7393,126 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const employeeId = deterministicUuid(JSON.stringify([member.tenantId, member.memberId, manifest.target.id]))
       const existing = this.sharedEmployees.get(employeeId)
       const digest = computeCloudReleaseManifestDigest(manifest)
-      // Enforce unified disclosure policy on `direct_publication` AND every attached file (`employee_attachment`)!
+      // Enforce unified disclosure policy on every attached file (`employee_attachment`) AND `direct_publication`!
       const fileDigests = files.map(file => ({
         file,
         sha: createHash('sha256').update(file.content).digest('hex'),
       }))
+      const verifiedAttachedFileDigests = new Set<string>()
+      for (const { file, sha: fileSha } of fileDigests) {
+        const parsedFileMeta = disclosureMetadataSchema.parse({
+          origin: 'local_authored',
+          ...file.disclosure,
+        })
+        const fileResolvedOrigins = this.projectDisclosureVerifier?.resolveAuthoritativeSourceOrigins?.({
+          destinationProjectCode: manifest.projectCode,
+          destinationAudienceScope: 'organization_wide',
+          contentDigest: fileSha,
+          sourceDigests: parsedFileMeta.sourceDigests,
+          sourcePaths: [file.relativePath],
+          claimedScope: parsedFileMeta.sourceAudienceScope,
+          claimedSourceOrigins: parsedFileMeta.sourceOrigins,
+        })
+        const fileAuthoritativeScope = fileResolvedOrigins !== undefined
+          ? fileResolvedOrigins.narrowestScope
+          : (this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
+            manifest.projectCode,
+            [fileSha, ...parsedFileMeta.sourceDigests],
+            [file.relativePath],
+            parsedFileMeta.sourceAudienceScope,
+          ) ?? parsedFileMeta.sourceAudienceScope)
+        const fileOrigins = fileResolvedOrigins?.sourceOrigins ?? parsedFileMeta.sourceOrigins
+        const fileMeta: DisclosureMetadata = {
+          ...parsedFileMeta,
+          ...(fileAuthoritativeScope !== undefined ? { sourceAudienceScope: fileAuthoritativeScope } : {}),
+          ...(fileOrigins !== undefined && fileOrigins.length > 0 ? { sourceOrigins: [...fileOrigins] } : {}),
+          ...(parsedFileMeta.renewedReviewApprovalId !== undefined && parsedFileMeta.renewedReviewBoundDigest === undefined
+            ? { renewedReviewBoundDigest: fileSha }
+            : {}),
+        }
+        const fileAllowedOrigins = fileMeta.sourceOrigins?.map(o => o.projectCode)
+        const fileDecision = evaluateDisclosurePolicy({
+          route: 'employee_attachment',
+          contentDigest: fileSha,
+          destinationProjectCode: manifest.projectCode,
+          destinationAudienceScope: 'organization_wide',
+          metadata: fileMeta,
+          verifyRenewedReviewApproval: (approvalId, targetDigest, scope, destProject) =>
+            this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+              manifest.projectCode,
+              approvalId,
+              targetDigest,
+              scope ?? 'organization_wide',
+              destProject ?? manifest.projectCode,
+              fileAllowedOrigins,
+            ) ?? false,
+          verifyExplicitReleaseApproval: (approvalId, targetDigest, scope, sourceProject, destProject) =>
+            this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
+              sourceProject ?? manifest.projectCode,
+              approvalId,
+              targetDigest,
+              scope,
+              destProject ?? manifest.projectCode,
+            ) ?? false,
+        })
+        if (!fileDecision.allowed) {
+          throw new CloudDeploymentError(fileDecision.code, 403, fileDecision.reason)
+        }
+        verifiedAttachedFileDigests.add(fileSha)
+      }
+
       const parsedDirectMeta = disclosureMetadataSchema.parse({
         origin: 'local_authored',
         ...disclosure,
       })
-      const directAuthoritativeSourceScope = this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
-        manifest.projectCode,
-        [...parsedDirectMeta.sourceDigests, ...fileDigests.map(item => item.sha)],
-        fileDigests.map(item => item.file.relativePath),
-        parsedDirectMeta.sourceAudienceScope,
-      ) ?? parsedDirectMeta.sourceAudienceScope
-      // Allow a renewed review approval bound either to the manifest digest OR to the sole modified
-      // continuation file digest when all attached files are verified below for `organization_wide`.
       const soleFileSha = fileDigests.length === 1 ? fileDigests[0]?.sha : undefined
+      const extraDirectDigests = parsedDirectMeta.sourceDigests.filter(d => !verifiedAttachedFileDigests.has(d))
+      const directLookupDigests = soleFileSha !== undefined
+        ? [...new Set([...parsedDirectMeta.sourceDigests, soleFileSha])]
+        : extraDirectDigests
+      const directResolvedOrigins = this.projectDisclosureVerifier?.resolveAuthoritativeSourceOrigins?.({
+        destinationProjectCode: manifest.projectCode,
+        destinationAudienceScope: 'organization_wide',
+        sourceDigests: directLookupDigests,
+        sourcePaths: soleFileSha !== undefined ? fileDigests.map(item => item.file.relativePath) : [],
+        claimedScope: parsedDirectMeta.sourceAudienceScope,
+        claimedSourceOrigins: parsedDirectMeta.sourceOrigins,
+      })
+      const directAuthoritativeSourceScope = directResolvedOrigins !== undefined
+        ? directResolvedOrigins.narrowestScope
+        : (this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
+          manifest.projectCode,
+          directLookupDigests,
+          soleFileSha !== undefined ? fileDigests.map(item => item.file.relativePath) : [],
+          parsedDirectMeta.sourceAudienceScope,
+        ) ?? parsedDirectMeta.sourceAudienceScope)
+      const directSourceOrigins = directResolvedOrigins?.sourceOrigins ?? parsedDirectMeta.sourceOrigins
+      const directAllowedOrigins = directSourceOrigins?.map(o => o.projectCode)
+      const directReleaseCandidates = [
+        ...(parsedDirectMeta.explicitReleaseApprovalId !== undefined ? [parsedDirectMeta.explicitReleaseApprovalId] : []),
+        ...(parsedDirectMeta.explicitReleaseApprovalIds ?? []),
+      ]
+      const soleFileReleaseMatches = soleFileSha !== undefined && directReleaseCandidates.some((id) => {
+        const origins = directSourceOrigins ?? [{ projectCode: manifest.projectCode, audienceScope: 'project_members' as const }]
+        return origins.some(o => this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
+          o.projectCode,
+          id,
+          soleFileSha,
+          'organization_wide',
+          manifest.projectCode,
+        ) === true)
+      })
       const directCheckDigest = parsedDirectMeta.renewedReviewBoundDigest !== undefined
         && soleFileSha !== undefined
         && parsedDirectMeta.renewedReviewBoundDigest === soleFileSha
         ? soleFileSha
-        : (parsedDirectMeta.explicitReleaseApprovalId !== undefined
-          && soleFileSha !== undefined
-          && this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
-            manifest.projectCode,
-            parsedDirectMeta.explicitReleaseApprovalId,
-            soleFileSha,
-            'organization_wide',
-          ) === true
-          ? soleFileSha
-          : digest)
-      const directMeta = {
+        : (soleFileSha !== undefined && soleFileReleaseMatches ? soleFileSha : digest)
+      const directMeta: DisclosureMetadata = {
         ...parsedDirectMeta,
         ...(directAuthoritativeSourceScope !== undefined ? { sourceAudienceScope: directAuthoritativeSourceScope } : {}),
+        ...(directSourceOrigins !== undefined && directSourceOrigins.length > 0
+          ? { sourceOrigins: [...directSourceOrigins] }
+          : {}),
         ...(parsedDirectMeta.renewedReviewApprovalId !== undefined && parsedDirectMeta.renewedReviewBoundDigest === undefined
           ? {
             renewedReviewBoundDigest:
@@ -7299,6 +7522,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
                   parsedDirectMeta.renewedReviewApprovalId,
                   soleFileSha,
                   'organization_wide',
+                  manifest.projectCode,
+                  directAllowedOrigins,
                 ) === true
                 ? soleFileSha
                 : digest,
@@ -7311,67 +7536,41 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const directDecision = evaluateDisclosurePolicy({
         route: 'direct_publication',
         contentDigest: effectiveDirectDigest,
+        destinationProjectCode: manifest.projectCode,
         destinationAudienceScope: 'organization_wide',
         metadata: directMeta,
-        verifyRenewedReviewApproval: (approvalId, targetDigest) =>
-          this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+        verifyRenewedReviewApproval: (approvalId, targetDigest, scope, destProject) =>
+          (this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
             manifest.projectCode,
             approvalId,
             targetDigest,
-            'organization_wide',
-          ) ?? false,
-        verifyExplicitReleaseApproval: (approvalId, targetDigest, scope) =>
+            scope ?? 'organization_wide',
+            destProject ?? manifest.projectCode,
+            directAllowedOrigins,
+          ) ?? false)
+          || (
+            soleFileSha === undefined
+            && fileDigests.length > 1
+            && fileDigests.some(item => this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
+              manifest.projectCode,
+              approvalId,
+              item.sha,
+              scope ?? 'organization_wide',
+              destProject ?? manifest.projectCode,
+              directAllowedOrigins,
+            ) === true)
+          ),
+        verifyExplicitReleaseApproval: (approvalId, targetDigest, scope, sourceProject, destProject) =>
           this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
-            manifest.projectCode,
+            sourceProject ?? manifest.projectCode,
             approvalId,
             targetDigest,
             scope,
+            destProject ?? manifest.projectCode,
           ) ?? false,
       })
       if (!directDecision.allowed) {
         throw new CloudDeploymentError(directDecision.code, 403, directDecision.reason)
-      }
-      for (const { file, sha: fileSha } of fileDigests) {
-        const parsedFileMeta = disclosureMetadataSchema.parse({
-          origin: 'local_authored',
-          ...file.disclosure,
-        })
-        const fileAuthoritativeScope = this.projectDisclosureVerifier?.resolveAuthoritativeSourceAudienceScope(
-          manifest.projectCode,
-          [fileSha, ...parsedFileMeta.sourceDigests],
-          [file.relativePath],
-          parsedFileMeta.sourceAudienceScope,
-        ) ?? parsedFileMeta.sourceAudienceScope
-        const fileMeta = {
-          ...parsedFileMeta,
-          ...(fileAuthoritativeScope !== undefined ? { sourceAudienceScope: fileAuthoritativeScope } : {}),
-          ...(parsedFileMeta.renewedReviewApprovalId !== undefined && parsedFileMeta.renewedReviewBoundDigest === undefined
-            ? { renewedReviewBoundDigest: fileSha }
-            : {}),
-        }
-        const fileDecision = evaluateDisclosurePolicy({
-          route: 'employee_attachment',
-          contentDigest: fileSha,
-          destinationAudienceScope: 'organization_wide',
-          metadata: fileMeta,
-          verifyRenewedReviewApproval: (approvalId, targetDigest) =>
-            this.projectDisclosureVerifier?.verifyRenewedReviewApproval(
-              manifest.projectCode,
-              approvalId,
-              targetDigest,
-              'organization_wide',
-            ) ?? false,
-          verifyExplicitReleaseApproval: (approvalId, targetDigest, scope) =>
-            this.projectDisclosureVerifier?.verifyExplicitReleaseApproval(
-              manifest.projectCode,
-              approvalId,
-              targetDigest,
-              scope,
-            ) ?? false,
-        })
-        if (!fileDecision.allowed) {
-          throw new CloudDeploymentError(fileDecision.code, 403, fileDecision.reason)
-        }
       }
       const withdrawnRecord = this.withdrawnSharedPublications.get(employeeId)
       if (withdrawnRecord?.withdrawnManifestDigests.includes(digest)) {
@@ -7556,6 +7755,15 @@ export class CloudDeploymentStore implements AdminControlHandler {
    */
   attachProjectDisclosureVerifier(verifier: ProjectDisclosureVerifier | undefined): void {
     this.projectDisclosureVerifier = verifier
+  }
+
+  /**
+   * Return the attached authoritative project disclosure verifier, if mounted.
+   *
+   * @returns Attached {@link ProjectDisclosureVerifier} or undefined.
+   */
+  getProjectDisclosureVerifier(): ProjectDisclosureVerifier | undefined {
+    return this.projectDisclosureVerifier
   }
 
   /**

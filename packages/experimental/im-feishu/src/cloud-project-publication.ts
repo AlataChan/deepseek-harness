@@ -324,6 +324,7 @@ export interface CloudProjectDisclosureReviewInput {
   readonly approvalId: string
   readonly tenantId: string
   readonly projectCode: string
+  readonly destinationProjectCode?: string | null | undefined
   readonly boundDigest: string
   readonly destinationAudienceScope: PublicationAudienceScope
   readonly sourcePath?: string | null | undefined
@@ -943,6 +944,16 @@ export class CloudProjectPublicationService {
   }
 
   /**
+   * Return the durable cloud artifact store bound to this publication service so the sibling
+   * project workspace service can enforce private task deliverable disclosure ceilings.
+   *
+   * @returns Bound {@link CloudArtifactStore}.
+   */
+  getArtifactStore(): CloudArtifactStore {
+    return this.artifactStore
+  }
+
+  /**
    * Store a fresh authoritative Feishu group membership observation scoped to `(appId, feishuTenantId, chatId)`.
    *
    * @param input - App ID, Feishu tenant ID, group chat ID, and authoritative observation from ingress.
@@ -1307,12 +1318,14 @@ export class CloudProjectPublicationService {
     const disclosureCheck = evaluateDisclosurePolicy({
       route: 'direct_publication',
       contentDigest: exposureDigest,
+      destinationProjectCode: input.projectCode,
       destinationAudienceScope: 'project_members',
       metadata: {
         origin: hasPersonalConnectorRef ? 'personal_connector' : 'published_employee_output',
         containsPersonalConnectorOutput: hasPersonalConnectorRef,
         locallyModifiedContinuation: false,
         sourceAudienceScope: 'project_members',
+        sourceOrigins: [{ projectCode: input.projectCode, audienceScope: 'project_members' }],
         sourceDigests: [],
       },
     })
@@ -2902,8 +2915,12 @@ export class CloudProjectPublicationService {
         }]
       const safeSourcePath = review.sourcePath?.trim()
       const safeReason = review.reason ? sanitizeOutboundText(review.reason).trim() : ''
+      const targetProjectCode = review.destinationProjectCode?.trim() || review.projectCode
+      const isCrossProject = targetProjectCode !== review.projectCode
       const summaryParts = [
-        `Renewed disclosure review (${review.destinationAudienceScope})`,
+        isCrossProject
+          ? `Cross-project disclosure release (${review.projectCode} -> ${targetProjectCode}, ${review.destinationAudienceScope})`
+          : `Renewed disclosure review (${review.destinationAudienceScope})`,
         safeSourcePath ? `source: ${safeSourcePath}` : `digest: ${review.boundDigest.slice(0, 16)}`,
         ...(safeReason.length > 0 ? [`note: ${safeReason}`] : []),
       ]
@@ -2912,6 +2929,12 @@ export class CloudProjectPublicationService {
         ...(safeSourcePath ? [safeSourcePath] : [`digest:${review.boundDigest.slice(0, 16)}`]),
         `disclosure:${review.approvalId}`,
       ]
+      const destinationChatId = isCrossProject
+        ? `project:${targetProjectCode}:audience:${review.destinationAudienceScope}`
+        : `audience:${review.destinationAudienceScope}`
+      const destinationRouteId = isCrossProject
+        ? `disclosure:${review.projectCode}->${targetProjectCode}:${review.destinationAudienceScope}`
+        : `disclosure:${review.projectCode}:${review.destinationAudienceScope}`
       const record: CloudProjectPublicationRecord = {
         publicationId,
         clientRequestId,
@@ -2935,8 +2958,8 @@ export class CloudProjectPublicationService {
         artifactBytes: null,
         artifactKind: null,
         sourceRefs,
-        destinationChatId: `audience:${review.destinationAudienceScope}`,
-        destinationRouteId: `disclosure:${review.projectCode}:${review.destinationAudienceScope}`,
+        destinationChatId,
+        destinationRouteId,
         destinationAppId: 'project-workspace',
         destinationFeishuTenantId: review.tenantId,
         requesterMemberId: device.memberId,

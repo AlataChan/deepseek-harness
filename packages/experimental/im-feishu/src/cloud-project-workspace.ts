@@ -63,11 +63,17 @@ import {
   handoffCitationItemSchema,
   handoffDeliverableItemSchema,
   handoffExportPackageSchema,
+  mergeDisclosureSourceOrigins,
+  type DisclosureSourceOrigin,
   type HandoffAuditEntry,
   type HandoffCitationItem,
   type HandoffDeliverableItem,
   type HandoffExportPackage,
 } from './cloud-disclosure-handoff.ts'
+import {
+  deriveArtifactSourceAudienceScope,
+  type CloudArtifactStore,
+} from './cloud-artifact-store.ts'
 import type {
   CloudProjectDisclosureReviewInput,
   CloudProjectPublicationRecord,
@@ -248,6 +254,7 @@ export const cloudProjectRenewedApprovalRecordSchema = z.object({
   approvalId: z.string().min(1).max(128),
   tenantId: z.string().min(1).max(128),
   projectCode: z.string().regex(PROJECT_CODE_RE),
+  destinationProjectCode: z.string().regex(PROJECT_CODE_RE).nullable().optional(),
   boundDigest: z.string().regex(/^[0-9a-f]{64}$/),
   destinationAudienceScope: publicationAudienceScopeSchema,
   requestedByMemberId: z.string().min(1).max(128).nullable().optional(),
@@ -507,6 +514,7 @@ export interface CloudProjectHandoffReviewInbox {
   attachProjectWorkspaceReviewDelegate?(
     delegate: CloudProjectWorkspaceReviewDelegate | undefined,
   ): void
+  getArtifactStore?(): CloudArtifactStore
 }
 
 /** Options for creating {@link CloudProjectWorkspaceService}. */
@@ -529,6 +537,8 @@ export interface CloudProjectWorkspaceServiceOptions {
   readonly assignmentCanceller?: ProjectAssignmentCanceller | undefined
   /** Optional single-inbox publication service handling handoff review records with no duplicate inbox. */
   readonly handoffReviewInbox?: CloudProjectHandoffReviewInbox | undefined
+  /** Optional cloud task artifact store consulted for authoritative private-deliverable disclosure ceilings. */
+  readonly artifactStore?: CloudArtifactStore | undefined
   /**
    * Explicitly allow admission-only assignment tests without a mounted execution runner.
    * Production runtimes MUST leave this false so missing execution runners fail loud.
@@ -620,6 +630,7 @@ export class CloudProjectWorkspaceService {
   private assignmentReconciler: ProjectAssignmentReconciler | undefined
   private assignmentCanceller: ProjectAssignmentCanceller | undefined
   private handoffReviewInbox: CloudProjectHandoffReviewInbox | undefined
+  private artifactStore: CloudArtifactStore | undefined
   private lastKbReadiness: { readonly ready: boolean; readonly confinedWorkerReady: boolean } | null = null
   private inFlightKbReadinessProbe: Promise<Awaited<ReturnType<ProjectKbWorker['inspectReadiness']>>> | undefined
   private readonly allowAdmissionOnlyForTest: boolean
@@ -655,17 +666,53 @@ export class CloudProjectWorkspaceService {
     this.assignmentReconciler = options.assignmentReconciler
     this.assignmentCanceller = options.assignmentCanceller
     this.handoffReviewInbox = options.handoffReviewInbox
+    this.artifactStore = options.artifactStore
     this.allowAdmissionOnlyForTest = options.allowAdmissionOnlyForTest ?? false
     this.now = options.now ?? (() => new Date())
     this.deploymentStore.attachProjectDisclosureVerifier({
-      verifyRenewedReviewApproval: (projectCode, approvalId, contentDigest, destinationScope) =>
-        this.isRenewedApprovalValid(projectCode, approvalId, contentDigest, destinationScope),
-      verifyExplicitReleaseApproval: (projectCode, approvalId, contentDigest, destinationScope) =>
-        this.isExplicitReleaseValid(projectCode, approvalId, contentDigest, destinationScope),
+      verifyRenewedReviewApproval: (
+        projectCode,
+        approvalId,
+        contentDigest,
+        destinationScope,
+        destinationProjectCode,
+        allowedOriginProjectCodes,
+      ) => this.isRenewedApprovalValid(
+        projectCode,
+        approvalId,
+        contentDigest,
+        destinationScope,
+        destinationProjectCode,
+        allowedOriginProjectCodes,
+      ),
+      verifyExplicitReleaseApproval: (
+        sourceProjectCode,
+        approvalId,
+        contentDigest,
+        destinationScope,
+        destinationProjectCode,
+      ) => this.isExplicitReleaseValid(
+        sourceProjectCode,
+        approvalId,
+        contentDigest,
+        destinationScope,
+        destinationProjectCode,
+      ),
       resolveAuthoritativeSourceAudienceScope: (projectCode, sourceDigests, sourcePaths, claimedScope) =>
         this.resolveAuthoritativeSourceAudienceScope(projectCode, sourceDigests, sourcePaths, claimedScope),
+      resolveAuthoritativeSourceOrigins: input => this.resolveAuthoritativeSourceOrigins(input),
     })
     this.wireReviewInboxDelegate()
+  }
+
+  /**
+   * Attach or replace the cloud task artifact store consulted when deriving authoritative source
+   * origins for private and group-approved task deliverables.
+   *
+   * @param artifactStore - Cloud artifact store instance or undefined.
+   */
+  setArtifactStore(artifactStore: CloudArtifactStore | undefined): void {
+    this.artifactStore = artifactStore
   }
 
   /**
@@ -693,8 +740,7 @@ export class CloudProjectWorkspaceService {
 
   /**
    * Resolve the narrowest server-authoritative source audience scope across referenced vault
-   * assets (matching content digests across all projects in the tenant and paths in `projectCode`)
-   * plus any caller-supplied ceiling (`narrow` < `project_members` < `organization_wide`).
+   * assets, cloud task deliverables, paths in `projectCode`, and any caller-supplied ceiling.
    *
    * @param projectCode - Project code for relative path lookups.
    * @param sourceDigests - SHA-256 content digests referenced by the candidate payload.
@@ -708,46 +754,144 @@ export class CloudProjectWorkspaceService {
     sourcePaths: readonly string[],
     claimedScope?: PublicationAudienceScope,
   ): PublicationAudienceScope | undefined {
-    return this.computeAuthoritativeSourceAudienceScope(projectCode, sourceDigests, sourcePaths, claimedScope)
+    return this.computeAuthoritativeSourceOrigins({
+      destinationProjectCode: projectCode,
+      destinationAudienceScope: 'organization_wide',
+      sourceDigests,
+      sourcePaths,
+      claimedScope,
+    }).narrowestScope
   }
 
   /**
-   * Compute the narrowest server-authoritative source audience scope across referenced vault assets,
-   * paths, and any caller-supplied ceiling (`narrow` < `project_members` < `organization_wide`).
+   * Resolve server-authoritative `(projectCode, audienceScope)` source origins across vault assets,
+   * sealed cloud task deliverables, destination paths, and caller-supplied origin metadata.
+   *
+   * @param input - Destination project/scope, candidate digests, paths, and optional caller claims.
+   * @returns Deduplicated authoritative source origins and the narrowest audience scope ceiling.
    */
-  private computeAuthoritativeSourceAudienceScope(
-    projectCode: string,
-    sourceDigests: readonly string[],
-    sourcePaths: readonly string[],
-    claimedScope?: PublicationAudienceScope,
-  ): PublicationAudienceScope | undefined {
+  resolveAuthoritativeSourceOrigins(input: {
+    readonly destinationProjectCode: string
+    readonly destinationAudienceScope: PublicationAudienceScope
+    readonly contentDigest?: string | undefined
+    readonly sourceDigests: readonly string[]
+    readonly sourcePaths: readonly string[]
+    readonly claimedScope?: PublicationAudienceScope | undefined
+    readonly claimedSourceOrigins?: readonly DisclosureSourceOrigin[] | undefined
+  }): {
+    readonly sourceOrigins: readonly DisclosureSourceOrigin[]
+    readonly narrowestScope: PublicationAudienceScope | undefined
+  } {
+    return this.computeAuthoritativeSourceOrigins(input)
+  }
+
+  private computeAuthoritativeSourceOrigins(input: {
+    readonly destinationProjectCode: string
+    readonly destinationAudienceScope: PublicationAudienceScope
+    readonly contentDigest?: string | undefined
+    readonly sourceDigests: readonly string[]
+    readonly sourcePaths: readonly string[]
+    readonly claimedScope?: PublicationAudienceScope | undefined
+    readonly claimedSourceOrigins?: readonly DisclosureSourceOrigin[] | undefined
+  }): {
+    readonly sourceOrigins: readonly DisclosureSourceOrigin[]
+    readonly narrowestScope: PublicationAudienceScope | undefined
+  } {
     const rank: Record<PublicationAudienceScope, number> = {
       narrow: 1,
       project_members: 2,
       organization_wide: 3,
     }
-    let narrowest: PublicationAudienceScope | undefined = claimedScope
-    const tighten = (candidate: PublicationAudienceScope): void => {
-      if (narrowest === undefined || rank[candidate] < rank[narrowest]) {
-        narrowest = candidate
+    const collectedOrigins: DisclosureSourceOrigin[] = [...(input.claimedSourceOrigins ?? [])]
+    const allAssets = tableValues(this.assets)
+    const tenantId = this.tenantId()
+    const resolvedArtifactStore = this.artifactStore ?? this.handoffReviewInbox?.getArtifactStore?.()
+    const allArtifacts = resolvedArtifactStore !== undefined
+      ? resolvedArtifactStore.listAllArtifacts().filter(item => item.tenantId === tenantId)
+      : []
+
+    const pathSet = new Set(input.sourcePaths.filter(p => p.length > 0))
+    if (pathSet.size > 0) {
+      for (const asset of allAssets) {
+        if (asset.projectCode !== input.destinationProjectCode || asset.status !== 'active') continue
+        if (
+          pathSet.has(asset.relativePath)
+          || (asset.kbRawRelPath !== null && pathSet.has(asset.kbRawRelPath))
+        ) {
+          collectedOrigins.push({
+            projectCode: asset.projectCode,
+            audienceScope: asset.sourceAudienceScope,
+          })
+        }
       }
     }
-    const digestSet = new Set(sourceDigests)
-    const pathSet = new Set(sourcePaths)
-    if (digestSet.size === 0 && pathSet.size === 0) return narrowest
-    for (const asset of tableValues(this.assets)) {
-      const pathMatch = asset.projectCode === projectCode && (
-        pathSet.has(asset.relativePath)
-        || (asset.kbRawRelPath !== null && pathSet.has(asset.kbRawRelPath))
-      )
-      const digestMatch = digestSet.has(asset.currentDigest)
-        || asset.versions.some(v => digestSet.has(v.sha256))
-        || (typeof asset.kbRawDigest === 'string' && digestSet.has(asset.kbRawDigest))
-      if (pathMatch || digestMatch) {
-        tighten(asset.sourceAudienceScope)
+
+    const uniqueDigests = [...new Set([
+      ...(input.contentDigest !== undefined && input.contentDigest.length > 0 ? [input.contentDigest] : []),
+      ...input.sourceDigests.filter(d => d.length > 0),
+    ])]
+    for (const digest of uniqueDigests) {
+      const matchedOrigins: Array<{
+        readonly projectCode: string
+        readonly audienceScope: PublicationAudienceScope
+        readonly satisfiesDestLawfully: boolean
+      }> = []
+      for (const asset of allAssets) {
+        const digestMatch = asset.currentDigest === digest
+          || asset.versions.some(v => v.sha256 === digest)
+          || (typeof asset.kbRawDigest === 'string' && asset.kbRawDigest === digest)
+        if (!digestMatch) continue
+        matchedOrigins.push({
+          projectCode: asset.projectCode,
+          audienceScope: asset.sourceAudienceScope,
+          satisfiesDestLawfully: asset.projectCode === input.destinationProjectCode && asset.status === 'active',
+        })
+      }
+      for (const artifact of allArtifacts) {
+        if (artifact.sha256 !== digest) continue
+        const scope = deriveArtifactSourceAudienceScope(artifact)
+        matchedOrigins.push({
+          projectCode: artifact.projectCode,
+          audienceScope: scope,
+          satisfiesDestLawfully: artifact.projectCode === input.destinationProjectCode
+            && (artifact.originAudience === 'group' || artifact.approvedGroupChatIds.length > 0),
+        })
+      }
+      if (matchedOrigins.length === 0) continue
+
+      let highestActiveDestScope: PublicationAudienceScope | undefined
+      for (const match of matchedOrigins) {
+        if (!match.satisfiesDestLawfully) continue
+        if (highestActiveDestScope === undefined || rank[match.audienceScope] > rank[highestActiveDestScope]) {
+          highestActiveDestScope = match.audienceScope
+        }
+      }
+      if (
+        highestActiveDestScope !== undefined
+        && rank[highestActiveDestScope] >= rank[input.destinationAudienceScope]
+      ) {
+        collectedOrigins.push({
+          projectCode: input.destinationProjectCode,
+          audienceScope: highestActiveDestScope,
+        })
+      } else {
+        for (const match of matchedOrigins) {
+          collectedOrigins.push({
+            projectCode: match.projectCode,
+            audienceScope: match.audienceScope,
+          })
+        }
       }
     }
-    return narrowest
+
+    const sourceOrigins = mergeDisclosureSourceOrigins(collectedOrigins)
+    let narrowestScope: PublicationAudienceScope | undefined = input.claimedScope
+    for (const origin of sourceOrigins) {
+      if (narrowestScope === undefined || rank[origin.audienceScope] < rank[narrowestScope]) {
+        narrowestScope = origin.audienceScope
+      }
+    }
+    return { sourceOrigins, narrowestScope }
   }
 
   /**
@@ -1400,14 +1544,41 @@ export class CloudProjectWorkspaceService {
   }
 
   /**
-   * Verify whether a renewed publication review approval ID is active, manager-approved,
-   * bound to `contentDigest`, and authorized for `destinationScope` when specified.
+   * Check whether `memberId` is currently an active, non-removed designated project manager on
+   * `projectCode` with at least one unrevoked device.
+   */
+  private isLiveProjectManager(memberId: string, projectCode: string): boolean {
+    const tenantId = this.tenantId()
+    const member = this.deploymentStore.getOrgMember(memberId)
+    if (
+      !member
+      || member.tenantId !== tenantId
+      || member.status !== 'active'
+      || member.removedAt !== null
+      || !member.authorizedProjects.includes(projectCode)
+      || this.deploymentStore.hasAllDevicesRevoked(memberId)
+    ) {
+      return false
+    }
+    return this.deploymentStore.listProjectManagers(projectCode).some(
+      mgr => mgr.tenantId === tenantId
+        && mgr.projectCode === projectCode
+        && mgr.memberId === memberId
+        && mgr.status === 'active',
+    )
+  }
+
+  /**
+   * Verify whether a renewed publication review approval ID is active, live-manager-approved,
+   * bound to `contentDigest`, bound to `destinationProjectCode`, and authorized for `destinationScope`.
    */
   private isRenewedApprovalValid(
     projectCode: string,
     approvalId: string,
     contentDigest: string,
     destinationScope?: PublicationAudienceScope,
+    destinationProjectCode?: string,
+    allowedOriginProjectCodes?: readonly string[],
   ): boolean {
     const rec = this.renewedApprovals.get(approvalId)
     if (
@@ -1415,11 +1586,17 @@ export class CloudProjectWorkspaceService {
       || rec.status !== 'active'
       || rec.approvedByMemberId === null
       || rec.approvedAt === null
-      || rec.projectCode !== projectCode
       || rec.boundDigest !== contentDigest
     ) {
       return false
     }
+    const projectAllowed = rec.projectCode === projectCode
+      || (allowedOriginProjectCodes !== undefined && allowedOriginProjectCodes.includes(rec.projectCode))
+    if (!projectAllowed) return false
+    const effectiveDestProject = destinationProjectCode ?? projectCode
+    const approvedDestProject = rec.destinationProjectCode ?? rec.projectCode
+    if (approvedDestProject !== effectiveDestProject) return false
+    if (!this.isLiveProjectManager(rec.approvedByMemberId, rec.projectCode)) return false
     if (destinationScope === undefined) return true
     const rank: Record<PublicationAudienceScope, number> = {
       narrow: 1,
@@ -1429,11 +1606,17 @@ export class CloudProjectWorkspaceService {
     return rank[destinationScope] <= rank[rec.destinationAudienceScope]
   }
 
+  /**
+   * Verify whether an explicit release approval ID is active, approved by a live designated
+   * manager of `sourceProjectCode`, bound to exact `contentDigest`, exact `destinationProjectCode`,
+   * and an audience ceiling `>= destinationScope`.
+   */
   private isExplicitReleaseValid(
-    projectCode: string,
+    sourceProjectCode: string,
     approvalId: string,
     contentDigest: string,
     destinationScope: PublicationAudienceScope,
+    destinationProjectCode?: string,
   ): boolean {
     const rec = this.renewedApprovals.get(approvalId)
     if (
@@ -1441,11 +1624,15 @@ export class CloudProjectWorkspaceService {
       || rec.status !== 'active'
       || rec.approvedByMemberId === null
       || rec.approvedAt === null
-      || rec.projectCode !== projectCode
+      || rec.projectCode !== sourceProjectCode
       || rec.boundDigest !== contentDigest
     ) {
       return false
     }
+    const effectiveDestProject = destinationProjectCode ?? sourceProjectCode
+    const approvedDestProject = rec.destinationProjectCode ?? rec.projectCode
+    if (approvedDestProject !== effectiveDestProject) return false
+    if (!this.isLiveProjectManager(rec.approvedByMemberId, rec.projectCode)) return false
     const rank: Record<PublicationAudienceScope, number> = {
       narrow: 1,
       project_members: 2,
@@ -1488,6 +1675,7 @@ export class CloudProjectWorkspaceService {
     device: AuthenticatedOrgDevice,
     input: {
       readonly projectCode: string
+      readonly destinationProjectCode?: string | undefined
       readonly boundDigest: string
       readonly destinationAudienceScope: PublicationAudienceScope
       readonly sourcePath?: string | undefined
@@ -1498,6 +1686,9 @@ export class CloudProjectWorkspaceService {
     readonly publicationId: string | null
   }> {
     const safeCode = assertValidProjectCode(input.projectCode)
+    const safeDestCode = input.destinationProjectCode !== undefined
+      ? assertValidProjectCode(input.destinationProjectCode)
+      : safeCode
     if (!/^[0-9a-f]{64}$/.test(input.boundDigest)) {
       throw new CloudProjectWorkspaceError('INVALID_DIGEST', 400, 'boundDigest must be a 64-char hex SHA-256')
     }
@@ -1511,12 +1702,16 @@ export class CloudProjectWorkspaceService {
     const prepared = await this.mutate(async () => {
       this.authorizeDevice(device, safeCode, 'asset_push')
       this.assertAuthorizedHandoffDestination(safeCode)
+      if (safeDestCode !== safeCode) {
+        this.assertAuthorizedHandoffDestination(safeDestCode)
+      }
       const nowIso = this.nowIso()
       const approvalId = `rev-appr-${randomUUID().slice(0, 12)}`
       const record: CloudProjectRenewedApprovalRecord = {
         approvalId,
         tenantId: this.tenantId(),
         projectCode: safeCode,
+        destinationProjectCode: safeDestCode,
         boundDigest: input.boundDigest,
         destinationAudienceScope: input.destinationAudienceScope,
         requestedByMemberId: device.memberId,
@@ -1539,6 +1734,7 @@ export class CloudProjectWorkspaceService {
           approvalId: prepared.approvalId,
           tenantId: prepared.tenantId,
           projectCode: prepared.projectCode,
+          destinationProjectCode: prepared.destinationProjectCode ?? prepared.projectCode,
           boundDigest: prepared.boundDigest,
           destinationAudienceScope: prepared.destinationAudienceScope,
           sourcePath: prepared.sourcePath ?? null,
@@ -1718,7 +1914,11 @@ export class CloudProjectWorkspaceService {
       if (existing.requestedByMemberId) {
         this.assertRequesterStillActiveOnProject(existing.requestedByMemberId, existing.projectCode)
       }
-      const audienceKeys = this.assertAuthorizedHandoffDestination(existing.projectCode)
+      this.assertAuthorizedHandoffDestination(existing.projectCode)
+      const targetProjectCode = existing.destinationProjectCode ?? existing.projectCode
+      const audienceKeys = targetProjectCode !== existing.projectCode
+        ? this.assertAuthorizedHandoffDestination(targetProjectCode)
+        : this.assertAuthorizedHandoffDestination(existing.projectCode)
       const nowIso = this.nowIso()
       const approved: CloudProjectRenewedApprovalRecord = {
         ...existing,
@@ -1737,18 +1937,22 @@ export class CloudProjectWorkspaceService {
    * server-side tests; HTTP callers MUST confirm via the single inbox with Ed25519 `actionProof`).
    *
    * @param managerDevice - Authenticated device of a designated project manager (NOT undesignated host admin).
-   * @param input - Project code, exact bound SHA-256 content digest, and approved destination scope.
+   * @param input - Source project code, optional destination project code, bound SHA-256 digest, and target scope.
    * @returns Persisted approval receipt.
    */
   recordRenewedPublicationReviewApproval(
     managerDevice: AuthenticatedOrgDevice,
     input: {
       readonly projectCode: string
+      readonly destinationProjectCode?: string | undefined
       readonly boundDigest: string
       readonly destinationAudienceScope: PublicationAudienceScope
     },
   ): Promise<CloudProjectRenewedApprovalRecord> {
     const safeCode = assertValidProjectCode(input.projectCode)
+    const safeDestCode = input.destinationProjectCode !== undefined
+      ? assertValidProjectCode(input.destinationProjectCode)
+      : safeCode
     return this.mutate(async () => {
       const mgrCheck = this.deploymentStore.getAuthorizationResolver().authorizeProjectManager({
         caller: {
@@ -1772,6 +1976,7 @@ export class CloudProjectWorkspaceService {
         approvalId,
         tenantId: this.tenantId(),
         projectCode: safeCode,
+        destinationProjectCode: safeDestCode,
         boundDigest: input.boundDigest,
         destinationAudienceScope: input.destinationAudienceScope,
         requestedByMemberId: managerDevice.memberId,
@@ -1860,29 +2065,48 @@ export class CloudProjectWorkspaceService {
         origin: 'local_authored',
         ...input.disclosure,
       })
-      // Server-side authoritative source audience ceiling across referenced vault digests & base asset.
-      const authoritativeSourceAudience = this.computeAuthoritativeSourceAudienceScope(
-        safeCode,
-        [
-          input.expectedSha256,
+      // Server-side authoritative source origins & audience ceiling across vault assets, private deliverables, & base asset.
+      const authoritative = this.computeAuthoritativeSourceOrigins({
+        destinationProjectCode: safeCode,
+        destinationAudienceScope,
+        contentDigest: input.expectedSha256,
+        sourceDigests: [
           ...parsedDisclosure.sourceDigests,
           ...(input.expectedBaseDigest !== null ? [input.expectedBaseDigest] : []),
         ],
-        [safeRelPath],
-        parsedDisclosure.sourceAudienceScope,
-      )
-      const disclosure = authoritativeSourceAudience !== undefined
-        ? { ...parsedDisclosure, sourceAudienceScope: authoritativeSourceAudience }
-        : parsedDisclosure
+        sourcePaths: [safeRelPath],
+        claimedScope: parsedDisclosure.sourceAudienceScope,
+        claimedSourceOrigins: parsedDisclosure.sourceOrigins,
+      })
+      const disclosure = {
+        ...parsedDisclosure,
+        ...(authoritative.narrowestScope !== undefined ? { sourceAudienceScope: authoritative.narrowestScope } : {}),
+        ...(authoritative.sourceOrigins.length > 0 ? { sourceOrigins: [...authoritative.sourceOrigins] } : {}),
+      }
+      const allowedOriginProjects = authoritative.sourceOrigins.map(o => o.projectCode)
       const disclosureDecision = evaluateDisclosurePolicy({
         route: 'project_asset_push',
         contentDigest: input.expectedSha256,
+        destinationProjectCode: safeCode,
         destinationAudienceScope,
         metadata: disclosure,
-        verifyRenewedReviewApproval: (approvalId, digest) =>
-          this.isRenewedApprovalValid(safeCode, approvalId, digest, destinationAudienceScope),
-        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
-          this.isExplicitReleaseValid(safeCode, approvalId, digest, scope),
+        verifyRenewedReviewApproval: (approvalId, digest, scope, destProject) =>
+          this.isRenewedApprovalValid(
+            safeCode,
+            approvalId,
+            digest,
+            scope ?? destinationAudienceScope,
+            destProject ?? safeCode,
+            allowedOriginProjects,
+          ),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
+          this.isExplicitReleaseValid(
+            sourceProject ?? safeCode,
+            approvalId,
+            digest,
+            scope,
+            destProject ?? safeCode,
+          ),
       })
       if (!disclosureDecision.allowed) {
         throw new CloudProjectWorkspaceError(disclosureDecision.code, 403, disclosureDecision.reason)
@@ -1891,12 +2115,26 @@ export class CloudProjectWorkspaceService {
         const derivedDecision = evaluateDisclosurePolicy({
           route: 'derived_content',
           contentDigest: input.expectedSha256,
+          destinationProjectCode: safeCode,
           destinationAudienceScope,
           metadata: disclosure,
-          verifyRenewedReviewApproval: (approvalId, digest) =>
-            this.isRenewedApprovalValid(safeCode, approvalId, digest, destinationAudienceScope),
-          verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
-            this.isExplicitReleaseValid(safeCode, approvalId, digest, scope),
+          verifyRenewedReviewApproval: (approvalId, digest, scope, destProject) =>
+            this.isRenewedApprovalValid(
+              safeCode,
+              approvalId,
+              digest,
+              scope ?? destinationAudienceScope,
+              destProject ?? safeCode,
+              allowedOriginProjects,
+            ),
+          verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
+            this.isExplicitReleaseValid(
+              sourceProject ?? safeCode,
+              approvalId,
+              digest,
+              scope,
+              destProject ?? safeCode,
+            ),
         })
         if (!derivedDecision.allowed) {
           throw new CloudProjectWorkspaceError(derivedDecision.code, 403, derivedDecision.reason)
@@ -2142,32 +2380,81 @@ export class CloudProjectWorkspaceService {
       }
 
       // 3. Re-verify unified disclosure policy LIVE before commit!
-      const liveAuthoritativeSourceAudience = this.computeAuthoritativeSourceAudienceScope(
-        safeCode,
-        [
-          upload.expectedSha256,
+      const liveAuthoritative = this.computeAuthoritativeSourceOrigins({
+        destinationProjectCode: safeCode,
+        destinationAudienceScope: upload.destinationAudienceScope,
+        contentDigest: upload.expectedSha256,
+        sourceDigests: [
           ...upload.disclosure.sourceDigests,
           ...(upload.expectedBaseDigest !== null ? [upload.expectedBaseDigest] : []),
         ],
-        [upload.relativePath],
-        upload.disclosure.sourceAudienceScope,
-      )
-      const liveDisclosure = liveAuthoritativeSourceAudience !== undefined
-        ? { ...upload.disclosure, sourceAudienceScope: liveAuthoritativeSourceAudience }
-        : upload.disclosure
+        sourcePaths: [upload.relativePath],
+        claimedScope: upload.disclosure.sourceAudienceScope,
+        claimedSourceOrigins: upload.disclosure.sourceOrigins,
+      })
+      const liveDisclosure = {
+        ...upload.disclosure,
+        ...(liveAuthoritative.narrowestScope !== undefined ? { sourceAudienceScope: liveAuthoritative.narrowestScope } : {}),
+        ...(liveAuthoritative.sourceOrigins.length > 0 ? { sourceOrigins: [...liveAuthoritative.sourceOrigins] } : {}),
+      }
+      const liveAllowedOriginProjects = liveAuthoritative.sourceOrigins.map(o => o.projectCode)
       const disclosureDecision = evaluateDisclosurePolicy({
         route: 'project_asset_push',
         contentDigest: upload.expectedSha256,
+        destinationProjectCode: safeCode,
         destinationAudienceScope: upload.destinationAudienceScope,
         metadata: liveDisclosure,
-        verifyRenewedReviewApproval: (approvalId, digest) =>
-          this.isRenewedApprovalValid(safeCode, approvalId, digest, upload.destinationAudienceScope),
-        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
-          this.isExplicitReleaseValid(safeCode, approvalId, digest, scope),
+        verifyRenewedReviewApproval: (approvalId, digest, scope, destProject) =>
+          this.isRenewedApprovalValid(
+            safeCode,
+            approvalId,
+            digest,
+            scope ?? upload.destinationAudienceScope,
+            destProject ?? safeCode,
+            liveAllowedOriginProjects,
+          ),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
+          this.isExplicitReleaseValid(
+            sourceProject ?? safeCode,
+            approvalId,
+            digest,
+            scope,
+            destProject ?? safeCode,
+          ),
       })
       if (!disclosureDecision.allowed) {
         await abortAndCleanupStaging()
         throw new CloudProjectWorkspaceError(disclosureDecision.code, 403, disclosureDecision.reason)
+      }
+      if (liveDisclosure.origin === 'derived_mixed' || liveDisclosure.origin === 'published_employee_output') {
+        const liveDerivedDecision = evaluateDisclosurePolicy({
+          route: 'derived_content',
+          contentDigest: upload.expectedSha256,
+          destinationProjectCode: safeCode,
+          destinationAudienceScope: upload.destinationAudienceScope,
+          metadata: liveDisclosure,
+          verifyRenewedReviewApproval: (approvalId, digest, scope, destProject) =>
+            this.isRenewedApprovalValid(
+              safeCode,
+              approvalId,
+              digest,
+              scope ?? upload.destinationAudienceScope,
+              destProject ?? safeCode,
+              liveAllowedOriginProjects,
+            ),
+          verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
+            this.isExplicitReleaseValid(
+              sourceProject ?? safeCode,
+              approvalId,
+              digest,
+              scope,
+              destProject ?? safeCode,
+            ),
+        })
+        if (!liveDerivedDecision.allowed) {
+          await abortAndCleanupStaging()
+          throw new CloudProjectWorkspaceError(liveDerivedDecision.code, 403, liveDerivedDecision.reason)
+        }
       }
 
       // 4. Verify staged bytes & exact SHA-256 digest!
@@ -2660,6 +2947,7 @@ export class CloudProjectWorkspaceService {
       readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
       readonly renewedReviewApprovalId?: string | undefined
       readonly explicitReleaseApprovalId?: string | undefined
+      readonly explicitReleaseApprovalIds?: readonly string[] | undefined
     },
   ): Promise<HandoffExportPackage> {
     const srcCode = assertValidProjectCode(input.sourceProjectCode)
@@ -2669,17 +2957,19 @@ export class CloudProjectWorkspaceService {
       this.assertAuthorizedHandoffDestination(dstCode)
       const parsedDeliverables = input.selectedDeliverables.map(item => handoffDeliverableItemSchema.parse(item))
       const parsedCitations = input.permittedCitations.map(item => handoffCitationItemSchema.parse(item))
-      const authoritativeSourceAudience = this.computeAuthoritativeSourceAudienceScope(
-        srcCode,
-        [
+      const authoritative = this.computeAuthoritativeSourceOrigins({
+        destinationProjectCode: srcCode,
+        destinationAudienceScope: input.destinationAudienceScope,
+        sourceDigests: [
           ...parsedDeliverables.map(d => d.sha256),
           ...parsedCitations.map(c => c.sourceDigest),
         ],
-        [
+        sourcePaths: [
           ...parsedDeliverables.map(d => d.relativePath),
           ...parsedCitations.map(c => c.sourcePath),
         ],
-      )
+      })
+      const allowedOriginProjects = authoritative.sourceOrigins.map(o => o.projectCode)
       const handoffId = `hnd-${randomUUID().slice(0, 12)}`
       const built = buildHandoffExportPreview({
         handoffId,
@@ -2693,14 +2983,41 @@ export class CloudProjectWorkspaceService {
         selectedDeliverables: parsedDeliverables,
         permittedCitations: parsedCitations,
         rawPersonalConnectorSnippets: input.rawPersonalConnectorSnippets,
-        sourceAudienceScope: authoritativeSourceAudience,
+        sourceAudienceScope: authoritative.narrowestScope,
+        sourceOrigins: authoritative.sourceOrigins,
         explicitReleaseApprovalId: input.explicitReleaseApprovalId,
+        explicitReleaseApprovalIds: input.explicitReleaseApprovalIds,
         nowIso: this.nowIso(),
         renewedReviewApprovalId: input.renewedReviewApprovalId,
-        verifyRenewedReviewApproval: (approvalId, digest) =>
-          this.isRenewedApprovalValid(srcCode, approvalId, digest, input.destinationAudienceScope),
-        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
-          this.isExplicitReleaseValid(srcCode, approvalId, digest, scope),
+        verifyRenewedReviewApproval: (approvalId, digest, scope, destProject) =>
+          this.isRenewedApprovalValid(
+            srcCode,
+            approvalId,
+            digest,
+            scope ?? input.destinationAudienceScope,
+            destProject ?? dstCode,
+            allowedOriginProjects,
+          )
+          || this.isRenewedApprovalValid(
+            srcCode,
+            approvalId,
+            digest,
+            scope ?? input.destinationAudienceScope,
+            srcCode,
+            allowedOriginProjects,
+          ),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
+          this.isExplicitReleaseValid(
+            sourceProject ?? srcCode,
+            approvalId,
+            digest,
+            scope,
+            destProject ?? dstCode,
+          )
+          || (
+            (sourceProject ?? srcCode) === srcCode
+            && this.isExplicitReleaseValid(srcCode, approvalId, digest, scope, srcCode)
+          ),
       })
       if (!built.ok) {
         throw new CloudProjectWorkspaceError(built.code, 403, built.reason)
@@ -2907,10 +3224,13 @@ export class CloudProjectWorkspaceService {
         if (existing.status !== 'pending_review') {
           throw new CloudProjectWorkspaceError('DISCLOSURE_INVALID_STATE', 409, `Disclosure review '${existing.approvalId}' is '${existing.status}'`)
         }
+        const expectedDestChatId = (existing.destinationProjectCode && existing.destinationProjectCode !== existing.projectCode)
+          ? `project:${existing.destinationProjectCode}:audience:${existing.destinationAudienceScope}`
+          : `audience:${existing.destinationAudienceScope}`
         if (
           existing.boundDigest !== input.record.bindingDigest
           || existing.projectCode !== input.record.projectCode
-          || `audience:${existing.destinationAudienceScope}` !== input.record.destinationChatId
+          || expectedDestChatId !== input.record.destinationChatId
         ) {
           throw new CloudProjectWorkspaceError(
             'HANDOFF_BINDING_MISMATCH',
@@ -2923,6 +3243,9 @@ export class CloudProjectWorkspaceService {
             this.assertRequesterStillActiveOnProject(existing.requestedByMemberId, existing.projectCode)
           }
           this.assertAuthorizedHandoffDestination(existing.projectCode)
+          if (existing.destinationProjectCode && existing.destinationProjectCode !== existing.projectCode) {
+            this.assertAuthorizedHandoffDestination(existing.destinationProjectCode)
+          }
         }
         return Promise.resolve()
       }
@@ -3174,6 +3497,7 @@ export class CloudProjectWorkspaceService {
         approvalId: renewedApprovalId,
         tenantId: existing.tenantId,
         projectCode: existing.sourceProjectCode,
+        destinationProjectCode: existing.destinationProjectCode,
         boundDigest: existing.exportDigest,
         destinationAudienceScope: existing.destinationAudienceScope,
         requestedByMemberId: existing.authorMemberId,
@@ -3363,20 +3687,22 @@ export class CloudProjectWorkspaceService {
         })
         throw new CloudProjectWorkspaceError('SOURCE_UNAVAILABLE', 403, liveSources.reason)
       }
-      const readSourceAudience = this.computeAuthoritativeSourceAudienceScope(
-        existing.sourceProjectCode,
-        [
+      const readAuthoritative = this.computeAuthoritativeSourceOrigins({
+        destinationProjectCode: existing.sourceProjectCode,
+        destinationAudienceScope: existing.destinationAudienceScope,
+        sourceDigests: [
           ...existing.selectedDeliverables.map(d => d.sha256),
           ...existing.permittedCitations.map(c => c.sourceDigest),
         ],
-        [
+        sourcePaths: [
           ...existing.selectedDeliverables.map(d => d.relativePath),
           ...existing.permittedCitations.map(c => c.sourcePath),
         ],
-      )
+      })
       const readDisclosure = evaluateDisclosurePolicy({
         route: 'handoff_export',
         contentDigest: existing.exportDigest,
+        destinationProjectCode: existing.destinationProjectCode,
         destinationAudienceScope: existing.destinationAudienceScope,
         metadata: {
           origin: existing.selectedDeliverables.some(d => d.origin === 'personal_connector' || d.containsPersonalConnectorOutput)
@@ -3384,15 +3710,22 @@ export class CloudProjectWorkspaceService {
             : 'project_vault',
           containsPersonalConnectorOutput: existing.selectedDeliverables.some(d => d.containsPersonalConnectorOutput),
           locallyModifiedContinuation: false,
-          ...(readSourceAudience !== undefined ? { sourceAudienceScope: readSourceAudience } : {}),
+          ...(readAuthoritative.narrowestScope !== undefined ? { sourceAudienceScope: readAuthoritative.narrowestScope } : {}),
+          ...(readAuthoritative.sourceOrigins.length > 0 ? { sourceOrigins: [...readAuthoritative.sourceOrigins] } : {}),
           explicitReleaseApprovalId: `hnd-appr-${existing.handoffId}`,
           sourceDigests: [
             ...existing.selectedDeliverables.map(d => d.sha256),
             ...existing.permittedCitations.map(c => c.sourceDigest),
           ],
         },
-        verifyExplicitReleaseApproval: (approvalId, digest, scope) =>
-          this.isExplicitReleaseValid(existing.sourceProjectCode, approvalId, digest, scope),
+        verifyExplicitReleaseApproval: (approvalId, digest, scope, sourceProject, destProject) =>
+          this.isExplicitReleaseValid(
+            sourceProject ?? existing.sourceProjectCode,
+            approvalId,
+            digest,
+            scope,
+            destProject ?? existing.destinationProjectCode,
+          ),
       })
       if (!readDisclosure.allowed) {
         await this.appendHandoffAuditLocked({

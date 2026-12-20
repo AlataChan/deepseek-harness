@@ -501,10 +501,15 @@ const cloudFileDisclosureInputSchema = z.object({
   containsPersonalConnectorOutput: z.boolean().optional(),
   locallyModifiedContinuation: z.boolean().optional(),
   sourceAudienceScope: z.enum(['narrow', 'project_members', 'organization_wide']).optional(),
+  sourceOrigins: z.array(z.object({
+    projectCode: z.string().trim().min(1).max(64),
+    audienceScope: z.enum(['narrow', 'project_members', 'organization_wide']),
+  }).strict()).max(64).optional(),
   sourceDigests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(64).optional(),
   renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
   renewedReviewBoundDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
+  explicitReleaseApprovalIds: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
 }).strict()
 
 /** Input for staging a release revision on the Linux resident service. */
@@ -512,6 +517,7 @@ export const cloudStageInputSchema = cloudPreflightInputSchema.extend({
   uploadRequestId: z.string().trim().min(1).max(128).optional(),
   renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
   explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
+  explicitReleaseApprovalIds: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
   fileDisclosures: z.record(z.string().min(1), cloudFileDisclosureInputSchema).optional(),
 }).strict()
 
@@ -1126,6 +1132,7 @@ export const cloudPublicationRequestSubmitInputSchema = cloudPreflightInputSchem
   baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
   renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
   explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
+  explicitReleaseApprovalIds: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
   fileDisclosures: z.record(z.string().min(1), cloudFileDisclosureInputSchema).optional(),
 }).strict()
 
@@ -1442,6 +1449,7 @@ export const cloudContinuationReferenceClientSchema = z.object({
   bytes: z.number().int().nonnegative(),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
   sourceRefs: z.array(z.string().min(1)),
+  sourceAudienceScope: cloudAudienceScopeSchema.optional(),
   importedPath: z.string().min(1),
   importedAt: z.string(),
 }).strict()

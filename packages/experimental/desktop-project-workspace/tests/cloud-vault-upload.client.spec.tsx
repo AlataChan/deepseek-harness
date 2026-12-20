@@ -1178,4 +1178,269 @@ describe('Cloud Project Vault multiline Markdown and single-file upload', () => 
     expect(screen.queryByTestId('cloud-asset-selected-continuation')).toBeNull()
     expect(screen.getByTestId<HTMLInputElement>('cloud-asset-path-input').value).toBe('')
   })
+
+  it('enforces cross-project continuation release, vault visibility copy (en/zh), scope-change consent/approval refresh, and source-project review routing', async () => {
+    const alphaMembersBytes = encodeUtf8Bytes('# Alpha Confidential Brief\nOnly proj-alpha.\n')
+    const alphaMembersSha = sha256Node(alphaMembersBytes)
+    const editedNarrowOrigSha = sha256Node(encodeUtf8Bytes('# Alpha Narrow Original\n'))
+    const editedNarrowBytes = encodeUtf8Bytes('# Alpha Narrow Modified\n')
+    const editedNarrowSha = sha256Node(editedNarrowBytes)
+
+    const continuations: readonly CloudDownloadedContinuationView[] = [
+      {
+        localPath: '/tmp/downloads/alpha-members.md',
+        fileName: 'alpha-members.md',
+        originProjectCode: 'proj-alpha',
+        originRelativePath: 'vault/alpha-members.md',
+        downloadedDigest: alphaMembersSha,
+        sourceAudienceScope: 'project_members',
+        downloadedAt: 1_734_700_010_000,
+        liveState: 'unchanged',
+        currentDigest: alphaMembersSha,
+        currentByteLength: alphaMembersBytes.byteLength,
+        contentType: 'text/markdown',
+      },
+      {
+        localPath: '/tmp/downloads/alpha-narrow-edited.md',
+        fileName: 'alpha-narrow-edited.md',
+        originProjectCode: 'proj-alpha',
+        originRelativePath: 'vault/alpha-narrow-edited.md',
+        downloadedDigest: editedNarrowOrigSha,
+        sourceAudienceScope: 'narrow',
+        downloadedAt: 1_734_700_011_000,
+        liveState: 'modified',
+        currentDigest: editedNarrowSha,
+        currentByteLength: editedNarrowBytes.byteLength,
+        contentType: 'text/markdown',
+      },
+    ]
+
+    const narrowOnlyApproval: CloudProjectDisclosureApprovalView = {
+      approvalId: 'appr-narrow-only-1',
+      projectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-alpha',
+      boundDigest: editedNarrowSha,
+      destinationAudienceScope: 'narrow',
+      requestedByMemberId: 'bob',
+      requestedAt: '2026-12-20T10:00:00.000Z',
+      sourcePath: 'vault/alpha-narrow-edited.md',
+      reason: 'Narrow only edit approval',
+      linkedPublicationId: 'pub-narrow-only-1',
+      approvedByMemberId: 'carol',
+      approvedAt: '2026-12-20T10:01:00.000Z',
+      status: 'active',
+    }
+    const betaSelfApproval: CloudProjectDisclosureApprovalView = {
+      approvalId: 'appr-beta-self-1',
+      projectCode: 'proj-beta',
+      destinationProjectCode: 'proj-beta',
+      boundDigest: alphaMembersSha,
+      destinationAudienceScope: 'project_members',
+      requestedByMemberId: 'bob',
+      requestedAt: '2026-12-20T10:02:00.000Z',
+      sourcePath: 'vault/alpha-members.md',
+      reason: 'Wrong destination self-approval',
+      linkedPublicationId: 'pub-beta-self-1',
+      approvedByMemberId: 'dave',
+      approvedAt: '2026-12-20T10:03:00.000Z',
+      status: 'active',
+    }
+    const alphaToBetaRelease: CloudProjectDisclosureApprovalView = {
+      approvalId: 'appr-alpha-to-beta-ok',
+      projectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      boundDigest: alphaMembersSha,
+      destinationAudienceScope: 'project_members',
+      requestedByMemberId: 'bob',
+      requestedAt: '2026-12-20T10:04:00.000Z',
+      sourcePath: 'vault/alpha-members.md',
+      reason: 'Carol released alpha-members to proj-beta',
+      linkedPublicationId: 'pub-alpha-beta-1',
+      approvedByMemberId: 'carol',
+      approvedAt: '2026-12-20T10:05:00.000Z',
+      status: 'active',
+    }
+
+    const alpha = makeCloudOverview({
+      projectCode: 'proj-alpha',
+      disclosureApprovals: [narrowOnlyApproval],
+    })
+    const beta = makeCloudOverview({
+      projectCode: 'proj-beta',
+      disclosureApprovals: [betaSelfApproval],
+    })
+    const overviews: Record<string, CloudProjectOverview> = {
+      'proj-alpha': alpha,
+      'proj-beta': beta,
+    }
+    const baseCloudOps = createCloudOps(overviews)
+    const uploadCalls: CloudProjectAssetUploadInput[] = []
+    const uploadAssetSpy = vi.fn(async (input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult> => {
+      uploadCalls.push(input)
+      return {
+        asset: makeAssetRecord(input.projectCode, input.relativePath, alphaMembersBytes, input.contentType, 1),
+        idempotentReplay: false,
+      }
+    })
+    const requestDisclosureReviewSpy = vi.fn(async (input: Parameters<NonNullable<CloudProjectWorkbenchOps['requestDisclosureReview']>>[0]) => ({
+      approval: {
+        approvalId: 'appr-new-req',
+        projectCode: input.projectCode,
+        destinationProjectCode: input.destinationProjectCode ?? input.projectCode,
+        boundDigest: input.boundDigest,
+        destinationAudienceScope: input.destinationAudienceScope,
+        requestedByMemberId: 'bob',
+        requestedAt: '2026-12-20T10:06:00.000Z',
+        sourcePath: input.sourcePath ?? null,
+        reason: input.reason ?? null,
+        linkedPublicationId: 'pub-new-req',
+        approvedByMemberId: null,
+        approvedAt: null,
+        status: 'pending_review' as const,
+      },
+      publicationId: 'pub-new-req',
+    }))
+    let alphaApprovalsResponse: readonly CloudProjectDisclosureApprovalView[] = [narrowOnlyApproval]
+    const listDisclosureApprovalsSpy = vi.fn(async (code: string) => (
+      code === 'proj-alpha' ? alphaApprovalsResponse : [betaSelfApproval]
+    ))
+    const cloudOps: CloudProjectWorkbenchOps = {
+      ...baseCloudOps,
+      uploadAsset: uploadAssetSpy,
+      listDownloadedCloudContinuations: vi.fn(async () => continuations),
+      requestDisclosureReview: requestDisclosureReviewSpy,
+      listDisclosureApprovals: listDisclosureApprovalsSpy,
+    }
+    const localOps = createStubLocalOps()
+    const tEn = createTranslator('en')
+    const tZh = createTranslator('zh')
+
+    const { rerender } = render(
+      <CloudProjectPanel
+        projectCode="proj-beta"
+        tenantId="tenant-ngo"
+        memberId="bob"
+        joinedProjects={[alpha.summary, beta.summary]}
+        localWorkspaces={[]}
+        activeView="assets"
+        t={tEn}
+        ops={localOps}
+        cloudOps={cloudOps}
+        onOpenSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-asset-vault-visibility-note')).toBeTruthy()
+    })
+    // 1. UI clearly explains what authorized vault members see and what disclosure scope controls (EN + ZH).
+    expect(screen.getByTestId('cloud-asset-vault-visibility-note').textContent).toContain('Authorized members of proj-beta')
+    expect(screen.getByTestId('cloud-asset-vault-visibility-note').textContent).toContain('Disclosure scope controls')
+
+    // 2. Browser <input type="file"> picking unchanged proj-alpha project_members file inside proj-beta is blocked BEFORE RPC!
+    const fileInput = screen.getByTestId<HTMLInputElement>('cloud-asset-file-input')
+    fireEvent.change(fileInput, { target: { files: [makeBinaryFile('renamed-alpha.md', alphaMembersBytes, 'text/markdown')] } })
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-asset-narrow-digest-warn')).toBeTruthy()
+    })
+    expect(screen.getByTestId('cloud-asset-narrow-digest-warn').textContent).toContain('proj-alpha')
+    fireEvent.click(screen.getByTestId('cloud-asset-file-consent'))
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(true)
+    expect(uploadAssetSpy).not.toHaveBeenCalled()
+
+    // 3. Selecting proj-alpha continuation inside proj-beta requires source-project release EVEN with equal project_members scope,
+    //    never auto-fills proj-beta's self-approval, and routes Fill Digest in Review Form to proj-alpha -> proj-beta!
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-select'), {
+      target: { value: '/tmp/downloads/alpha-members.md' },
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-asset-explicit-release-warn')).toBeTruthy()
+    })
+    expect(screen.getByTestId<HTMLInputElement>('cloud-asset-explicit-release-input').value).toBe('')
+    expect(screen.getByTestId('cloud-asset-continuation-audience-hint').textContent).toContain('proj-beta')
+    fireEvent.click(screen.getByTestId('cloud-asset-continuation-consent'))
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(true)
+
+    fireEvent.click(screen.getByTestId('cloud-asset-fill-disclosure-btn'))
+    expect(screen.getByTestId('cloud-disclosure-route-note').textContent).toContain('proj-alpha')
+    expect(screen.getByTestId('cloud-disclosure-route-note').textContent).toContain('proj-beta')
+    fireEvent.click(screen.getByTestId('cloud-disclosure-request-btn'))
+    await waitFor(() => {
+      expect(requestDisclosureReviewSpy).toHaveBeenCalledWith(expect.objectContaining({
+        projectCode: 'proj-alpha',
+        destinationProjectCode: 'proj-beta',
+        boundDigest: alphaMembersSha,
+        destinationAudienceScope: 'project_members',
+      }))
+    })
+
+    // 4. Changing disclosure scope invalidates prior pre-transfer consent until re-confirmed for the new scope!
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-audience-select'), {
+      target: { value: 'organization_wide' },
+    })
+    expect(screen.getByTestId<HTMLInputElement>('cloud-asset-continuation-consent').checked).toBe(false)
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-audience-select'), {
+      target: { value: 'project_members' },
+    })
+
+    // 5. Once Carol's proj-alpha -> proj-beta release is active, selecting it auto-fills ONLY Carol's release and uploads cleanly!
+    alphaApprovalsResponse = [narrowOnlyApproval, alphaToBetaRelease]
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-select'), { target: { value: '' } })
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-select'), {
+      target: { value: '/tmp/downloads/alpha-members.md' },
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLInputElement>('cloud-asset-explicit-release-input').value).toBe('appr-alpha-to-beta-ok')
+    })
+    fireEvent.click(screen.getByTestId('cloud-asset-continuation-consent'))
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(false)
+    fireEvent.click(screen.getByTestId('cloud-asset-upload-btn'))
+    await waitFor(() => {
+      expect(uploadAssetSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(uploadCalls[0]).toMatchObject({
+      projectCode: 'proj-beta',
+      sourceLocalPath: '/tmp/downloads/alpha-members.md',
+      expectedContinuationDigest: alphaMembersSha,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        sourceAudienceScope: 'project_members',
+        sourceOrigins: [{ projectCode: 'proj-alpha', audienceScope: 'project_members' }],
+        explicitReleaseApprovalId: 'appr-alpha-to-beta-ok',
+      },
+    })
+
+    // 6. Low observation #1: widening modified narrow continuation on proj-alpha clears stale narrow-only renewedApprovalId!
+    rerender(
+      <CloudProjectPanel
+        projectCode="proj-alpha"
+        tenantId="tenant-ngo"
+        memberId="bob"
+        joinedProjects={[alpha.summary, beta.summary]}
+        localWorkspaces={[]}
+        activeView="assets"
+        t={tZh}
+        ops={localOps}
+        cloudOps={cloudOps}
+        onOpenSession={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-asset-vault-visibility-note').textContent).toContain('proj-alpha')
+    })
+    expect(screen.getByTestId('cloud-asset-vault-visibility-note').textContent).toContain('披露范围')
+
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-select'), {
+      target: { value: '/tmp/downloads/alpha-narrow-edited.md' },
+    })
+    expect(screen.getByTestId<HTMLInputElement>('cloud-asset-renewed-approval-input').value).toBe('appr-narrow-only-1')
+    fireEvent.change(screen.getByTestId('cloud-asset-continuation-audience-select'), {
+      target: { value: 'project_members' },
+    })
+    expect(screen.getByTestId<HTMLInputElement>('cloud-asset-renewed-approval-input').value).toBe('')
+    expect(screen.getByTestId('cloud-asset-renewed-approval-warn')).toBeTruthy()
+    expect(screen.getByTestId('cloud-asset-explicit-release-warn')).toBeTruthy()
+    expect(screen.getByTestId<HTMLButtonElement>('cloud-asset-upload-btn').disabled).toBe(true)
+  })
 })

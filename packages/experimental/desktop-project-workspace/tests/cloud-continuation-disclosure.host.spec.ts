@@ -122,7 +122,38 @@ async function bootMinimalHost(dshHome: string, workspaceRoot: string): Promise<
  * Policy-enforcing synthetic bridge matching `desktop-im`'s real preflight `evaluateDisclosurePolicy`
  * before any remote upload happens. Never performs network calls.
  */
-function createPolicyEnforcingBridge(approvedIds: ReadonlySet<string>) {
+interface TestApprovalGrant {
+  readonly approvalId: string
+  readonly projectCode: string
+  readonly destinationProjectCode: string
+  readonly destinationAudienceScope: 'narrow' | 'project_members' | 'organization_wide'
+}
+
+function createPolicyEnforcingBridge(approved: ReadonlySet<string> | readonly TestApprovalGrant[]) {
+  const rank: Record<'narrow' | 'project_members' | 'organization_wide', number> = {
+    narrow: 1,
+    project_members: 2,
+    organization_wide: 3,
+  }
+  const isGrantList = (
+    value: ReadonlySet<string> | readonly TestApprovalGrant[],
+  ): value is readonly TestApprovalGrant[] => Array.isArray(value)
+  const grants: readonly TestApprovalGrant[] | undefined = isGrantList(approved) ? approved : undefined
+  const idSet: ReadonlySet<string> | undefined = isGrantList(approved) ? undefined : approved
+  const matchesGrant = (
+    id: string,
+    expectedSourceProject: string | undefined,
+    expectedDestProject: string | undefined,
+    destScope: 'narrow' | 'project_members' | 'organization_wide' | undefined,
+  ): boolean => {
+    if (idSet !== undefined) return idSet.has(id)
+    return (grants ?? []).some(g => (
+      g.approvalId === id
+      && (expectedSourceProject === undefined || g.projectCode === expectedSourceProject)
+      && (expectedDestProject === undefined || g.destinationProjectCode === expectedDestProject)
+      && (destScope === undefined || rank[destScope] <= rank[g.destinationAudienceScope])
+    ))
+  }
   const acceptedUploads: CloudProjectAssetUploadInput[] = []
   const uploadAsset = vi.fn(async (input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult> => {
     const bytes = Buffer.from(input.contentBase64, 'base64')
@@ -135,10 +166,13 @@ function createPolicyEnforcingBridge(approvedIds: ReadonlySet<string>) {
     const decision = evaluateDisclosurePolicy({
       route: 'project_asset_push',
       contentDigest: expectedSha256,
+      destinationProjectCode: input.projectCode,
       destinationAudienceScope,
       metadata: disclosureMeta,
-      verifyRenewedReviewApproval: id => approvedIds.has(id),
-      verifyExplicitReleaseApproval: id => approvedIds.has(id),
+      verifyRenewedReviewApproval: (id, _digest, scope, destProject) =>
+        matchesGrant(id, undefined, destProject ?? input.projectCode, scope ?? destinationAudienceScope),
+      verifyExplicitReleaseApproval: (id, _digest, scope, sourceProject, destProject) =>
+        matchesGrant(id, sourceProject ?? input.projectCode, destProject ?? input.projectCode, scope),
     })
     if (!decision.allowed) {
       throw new RemoteError('desktopProjectWorkspace/failed', decision.reason, { code: decision.code })
@@ -189,8 +223,20 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
 
     const ctx = await bootMinimalHost(dshHome, root)
     try {
-      const approved = new Set(['appr-explicit-release-1'])
-      const { bridge, acceptedUploads } = createPolicyEnforcingBridge(approved)
+      const { bridge, acceptedUploads } = createPolicyEnforcingBridge([
+        {
+          approvalId: 'appr-alpha-to-beta-1',
+          projectCode: 'proj-alpha',
+          destinationProjectCode: 'proj-beta',
+          destinationAudienceScope: 'project_members',
+        },
+        {
+          approvalId: 'appr-beta-self-invalid',
+          projectCode: 'proj-beta',
+          destinationProjectCode: 'proj-beta',
+          destinationAudienceScope: 'project_members',
+        },
+      ])
       ctx.projectWorkspaces.registerCloudBridge(bridge)
 
       ctx.projectWorkspaces.recordDownloadedCloudAsset(narrowPath, {
@@ -200,7 +246,7 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
         sourceAudienceScope: 'narrow',
       })
 
-      // 1. Direct cross-project upload with sourceLocalPath (unchanged file!) MUST preserve narrow scope and block!
+      // 1. Direct cross-project upload with sourceLocalPath (unchanged file!) MUST preserve origin & narrow scope and block!
       await expect(ctx.desktopProjectWorkspace.uploadCloudAsset({
         projectCode: 'proj-beta',
         relativePath: 'reports/reused-narrow.md',
@@ -212,7 +258,34 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
         destinationAudienceScope: 'project_members',
       })).rejects.toMatchObject({ details: { code: 'AUDIENCE_ESCALATION_BLOCKED' } })
 
-      // 2. Browser <input type="file"> upload EVEN RENAMED with no sourceLocalPath MUST catch digest match and block!
+      // 2. Cross-project narrow -> narrow WITHOUT source-project release MUST ALSO block!
+      await expect(ctx.desktopProjectWorkspace.uploadCloudAsset({
+        projectCode: 'proj-beta',
+        relativePath: 'reports/cross-narrow-equal-scope.md',
+        contentType: 'text/markdown',
+        contentBase64: '',
+        expectedBaseDigest: null,
+        operationId: 'op-cross-narrow-equal-block',
+        sourceLocalPath: canonicalNarrowPath,
+        expectedContinuationDigest: narrowSha,
+        destinationAudienceScope: 'narrow',
+      })).rejects.toMatchObject({ details: { code: 'AUDIENCE_ESCALATION_BLOCKED' } })
+
+      // 2b. Destination manager self-approval on proj-beta MUST NOT unlock proj-alpha's file!
+      await expect(ctx.desktopProjectWorkspace.uploadCloudAsset({
+        projectCode: 'proj-beta',
+        relativePath: 'reports/cross-narrow-wrong-mgr.md',
+        contentType: 'text/markdown',
+        contentBase64: '',
+        expectedBaseDigest: null,
+        operationId: 'op-cross-narrow-wrong-mgr',
+        sourceLocalPath: canonicalNarrowPath,
+        expectedContinuationDigest: narrowSha,
+        destinationAudienceScope: 'project_members',
+        disclosure: { explicitReleaseApprovalId: 'appr-beta-self-invalid' },
+      })).rejects.toMatchObject({ details: { code: 'AUDIENCE_ESCALATION_BLOCKED' } })
+
+      // 3. Browser <input type="file"> upload EVEN RENAMED with no sourceLocalPath MUST catch digest match and block!
       await expect(ctx.desktopProjectWorkspace.uploadCloudAsset({
         projectCode: 'proj-beta',
         relativePath: 'reports/renamed-narrow.md',
@@ -223,7 +296,7 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
         sourceFileName: 'totally-unrelated-copy.md',
       })).rejects.toMatchObject({ details: { code: 'AUDIENCE_ESCALATION_BLOCKED' } })
 
-      // 3. Multiline text paste with identical narrow bytes MUST also preserve narrow scope and block!
+      // 4. Multiline text paste with identical narrow bytes MUST also preserve narrow scope and block!
       await expect(ctx.desktopProjectWorkspace.uploadCloudAsset({
         projectCode: 'proj-beta',
         relativePath: 'reports/pasted-narrow.md',
@@ -234,9 +307,9 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
       })).rejects.toMatchObject({ details: { code: 'AUDIENCE_ESCALATION_BLOCKED' } })
       expect(acceptedUploads).toHaveLength(0)
 
-      // 4. Keeping destinationAudienceScope: 'narrow' via recorded continuation succeeds preserving narrow scope!
+      // 5. Same-project proj-alpha narrow -> narrow via recorded continuation succeeds preserving origin & narrow scope!
       const narrowOk = await ctx.desktopProjectWorkspace.uploadCloudAsset({
-        projectCode: 'proj-beta',
+        projectCode: 'proj-alpha',
         relativePath: 'reports/kept-narrow.md',
         contentType: 'text/markdown',
         contentBase64: '',
@@ -250,9 +323,10 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
       expect(acceptedUploads[0]?.disclosure).toMatchObject({
         origin: 'continuation_artifact',
         sourceAudienceScope: 'narrow',
+        sourceOrigins: [{ projectCode: 'proj-alpha', audienceScope: 'narrow' }],
       })
 
-      // 5. Widening to project_members WITH an approved explicitReleaseApprovalId succeeds!
+      // 6. Cross-project proj-alpha -> proj-beta WITH source-project manager explicitReleaseApprovalId bound to proj-beta succeeds!
       const releaseOk = await ctx.desktopProjectWorkspace.uploadCloudAsset({
         projectCode: 'proj-beta',
         relativePath: 'reports/released-narrow.md',
@@ -264,7 +338,7 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
         expectedContinuationDigest: narrowSha,
         destinationAudienceScope: 'project_members',
         disclosure: {
-          explicitReleaseApprovalId: 'appr-explicit-release-1',
+          explicitReleaseApprovalId: 'appr-alpha-to-beta-1',
         },
       })
       expect(releaseOk.asset.currentDigest).toBe(narrowSha)
@@ -573,6 +647,119 @@ describe('DesktopProjectWorkspaceRemote downloaded-continuation disclosure and c
       expect(acceptedUploads).toHaveLength(2)
     } finally {
       await ctx.fiber.dispose()
+    }
+  }, 30_000)
+
+  it('rejects indirect symlinked continuation paths (leaf and ancestor) and preserves per-file project_members & narrow evidence across cold SQLite restart', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-cont-indirect-')))
+    tempDirs.push(root)
+    const dshHome = join(root, 'dsh-home')
+    const wsDir = join(root, 'ws')
+    const realDir = join(wsDir, 'real')
+    const linkDir = join(wsDir, 'link-dir')
+    await mkdir(realDir, { recursive: true })
+
+    const membersBuf = Buffer.from('# Alpha Members File\n', 'utf8')
+    const membersSha = sha256Hex(membersBuf)
+    const pathA = join(realDir, 'a.md')
+    const pathB = join(realDir, 'b.md')
+    const cleanBuf = Buffer.from('# Clean Independent File\n', 'utf8')
+    const cleanSha = sha256Hex(cleanBuf)
+    const cleanPath = join(wsDir, 'clean.md')
+    await writeFile(pathA, Buffer.from('# Record A original\n', 'utf8'))
+    await writeFile(pathB, membersBuf)
+    await writeFile(cleanPath, cleanBuf)
+    await symlink(realDir, linkDir)
+
+    const ctx1 = await bootMinimalHost(dshHome, wsDir)
+    try {
+      ctx1.projectWorkspaces.recordDownloadedCloudAsset(pathA, {
+        projectCode: 'proj-alpha',
+        relativePath: 'vault/a.md',
+        downloadedDigest: sha256Hex(Buffer.from('# Record A original\n', 'utf8')),
+        sourceAudienceScope: 'narrow',
+      })
+      ctx1.projectWorkspaces.recordDownloadedCloudAsset(pathB, {
+        projectCode: 'proj-alpha',
+        relativePath: 'vault/b.md',
+        downloadedDigest: membersSha,
+        sourceAudienceScope: 'project_members',
+      })
+    } finally {
+      await ctx1.fiber.dispose()
+    }
+
+    // Replace Recorded Path A with a symlink pointing to Recorded Path B!
+    await rm(pathA)
+    await symlink(pathB, pathA)
+
+    // Cold restart Desktop Host against the SAME $DSH_HOME SQLite!
+    const ctx2 = await bootMinimalHost(dshHome, wsDir)
+    try {
+      const { bridge, uploadAsset } = createPolicyEnforcingBridge(new Set())
+      ctx2.projectWorkspaces.registerCloudBridge(bridge)
+
+      // 1. Symlink placed at Recorded Path A pointing to Recorded Path B MUST fail closed immediately!
+      await expect(ctx2.desktopProjectWorkspace.uploadCloudAsset({
+        projectCode: 'proj-alpha',
+        relativePath: 'vault/a.md',
+        contentType: 'text/markdown',
+        contentBase64: '',
+        expectedBaseDigest: null,
+        operationId: 'op-indirect-leaf',
+        sourceLocalPath: pathA,
+        expectedContinuationDigest: membersSha,
+        destinationAudienceScope: 'project_members',
+      })).rejects.toMatchObject({ details: { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' } })
+
+      // 2. Indirect path through a symlinked parent directory MUST ALSO fail closed!
+      await expect(ctx2.desktopProjectWorkspace.uploadCloudAsset({
+        projectCode: 'proj-alpha',
+        relativePath: 'vault/b.md',
+        contentType: 'text/markdown',
+        contentBase64: '',
+        expectedBaseDigest: null,
+        operationId: 'op-indirect-parent',
+        sourceLocalPath: join(linkDir, 'b.md'),
+        expectedContinuationDigest: membersSha,
+        destinationAudienceScope: 'project_members',
+      })).rejects.toMatchObject({ details: { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' } })
+
+      // 3. Relative traversal escaping workspace MUST fail closed!
+      const ws = await ctx2.workspaceRegistry.create(wsDir, 'WS Indirect')
+      await expect(ctx2.desktopProjectWorkspace.uploadCloudAsset({
+        projectCode: 'proj-alpha',
+        relativePath: 'vault/b.md',
+        contentType: 'text/markdown',
+        contentBase64: membersBuf.toString('base64'),
+        expectedBaseDigest: null,
+        operationId: 'op-indirect-escape',
+        sourceWorkspaceId: ws.id,
+        sourceLocalPath: '../outside.md',
+      })).rejects.toMatchObject({ details: { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' } })
+      expect(uploadAsset).not.toHaveBeenCalled()
+
+      // 4. After cold restart, inspectLocalDisclosureEvidence preserves unchanged 'project_members' scope
+      //    and per-file sourceProjectCode WITHOUT falsely matching unrelated clean.md!
+      const evidence = await ctx2.projectWorkspaces.inspectLocalDisclosureEvidence({
+        workspaceId: ws.id,
+        files: [
+          { relativePath: 'clean.md', sha256: cleanSha },
+          { relativePath: 'real/b.md', sha256: membersSha },
+        ],
+      })
+      expect(evidence.restrictedSourceAudienceScope).toBe('project_members')
+      expect(evidence.matchedContinuationFiles?.filter(m => m.relativePath === 'clean.md')).toEqual([])
+      expect(evidence.matchedContinuationFiles?.filter(m => m.relativePath === 'real/b.md')).toEqual([
+        expect.objectContaining({
+          relativePath: 'real/b.md',
+          sourceProjectCode: 'proj-alpha',
+          sourceAudienceScope: 'project_members',
+          modified: false,
+        }),
+      ])
+    } finally {
+      await ctx2.fiber.dispose()
     }
   }, 30_000)
 })

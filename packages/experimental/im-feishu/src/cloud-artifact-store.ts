@@ -13,7 +13,10 @@ import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename } from '
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
-import { evaluateDisclosurePolicy } from './cloud-disclosure-handoff.ts'
+import {
+  evaluateDisclosurePolicy,
+  type DisclosureSourceOrigin,
+} from './cloud-disclosure-handoff.ts'
 import type { PublicationAudienceScope } from './cloud-org-schema.ts'
 import { inboundAttachmentKindSchema } from './inbound-attachments.ts'
 
@@ -191,6 +194,21 @@ export const publicTaskAttachmentViewSchema = cloudTaskAttachmentRecordSchema.om
 /** Public wire view of one task attachment record. */
 export type PublicTaskAttachmentView = z.infer<typeof publicTaskAttachmentViewSchema>
 
+/**
+ * Derive the authoritative disclosure audience scope for an immutable cloud task deliverable.
+ * Private task deliverables stay `'narrow'` until explicitly approved for a bound project group.
+ *
+ * @param record - Artifact version origin audience and approved group chat list.
+ * @returns `'project_members'` when group-originated or group-approved; otherwise `'narrow'`.
+ */
+export function deriveArtifactSourceAudienceScope(
+  record: Pick<CloudArtifactVersionRecord, 'originAudience' | 'approvedGroupChatIds'>,
+): PublicationAudienceScope {
+  return record.originAudience === 'group' || record.approvedGroupChatIds.length > 0
+    ? 'project_members'
+    : 'narrow'
+}
+
 /** Chunk payload returned by authenticated chunked artifact download. */
 export interface ArtifactDownloadChunkResult {
   readonly taskId: string
@@ -215,6 +233,8 @@ export interface ArtifactDownloadChunkResult {
   readonly generation: number
   readonly snapshotVersion: string
   readonly sourceRefs: readonly string[]
+  /** Authoritative disclosure scope (`narrow` for unapproved private deliverables, `project_members` when group-approved). */
+  readonly sourceAudienceScope?: PublicationAudienceScope | undefined
 }
 
 /** Closed error codes thrown by {@link CloudArtifactStore}. */
@@ -620,6 +640,7 @@ export class CloudArtifactStore {
     readonly sourceRefs: readonly string[]
     readonly hasPrivateAttachments?: boolean | undefined
     readonly sourceAudienceScope?: PublicationAudienceScope | undefined
+    readonly sourceOrigins?: readonly DisclosureSourceOrigin[] | undefined
     readonly artifactId?: string | undefined
     readonly actorMemberId?: string | null | undefined
   }): Promise<CloudArtifactVersionRecord> {
@@ -642,12 +663,16 @@ export class CloudArtifactStore {
     const disclosureDecision = evaluateDisclosurePolicy({
       route: 'derived_content',
       contentDigest: sha256,
+      destinationProjectCode: input.projectCode,
       destinationAudienceScope,
       metadata: {
         origin: hasPersonalConnectorRef ? 'personal_connector' : 'derived_mixed',
         containsPersonalConnectorOutput: hasPersonalConnectorRef,
         locallyModifiedContinuation: false,
         ...(effectiveSourceAudience !== undefined ? { sourceAudienceScope: effectiveSourceAudience } : {}),
+        ...(input.sourceOrigins !== undefined && input.sourceOrigins.length > 0
+          ? { sourceOrigins: [...input.sourceOrigins] }
+          : {}),
         sourceDigests: [],
       },
     })
@@ -902,6 +927,7 @@ export class CloudArtifactStore {
       generation: record.generation,
       snapshotVersion: record.snapshotVersion,
       sourceRefs: record.sourceRefs,
+      sourceAudienceScope: deriveArtifactSourceAudienceScope(record),
     }
   }
 

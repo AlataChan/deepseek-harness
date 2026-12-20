@@ -1190,7 +1190,7 @@ export default class DesktopIm extends TypertRemoteService {
       projectCode: imported.projectCode,
       relativePath: imported.fileName,
       downloadedDigest: imported.sha256,
-      sourceAudienceScope: 'project_members',
+      sourceAudienceScope: imported.sourceAudienceScope ?? 'narrow',
     })
     return imported
   }

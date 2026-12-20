@@ -9005,6 +9005,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export class CloudDingTalkStore {\n    constructor(domain: Domain<typeof cloudDingTalkDomainSpec>, private readonly tenantId: string, private readonly getOrganizationName: () => string, private readonly isProjectAuthorized: (projectCode: string) => boolean, options: {\n        readonly now?: (() => Date) | undefined;\n    } = {});\n    getRouteConfig(): CloudDingTalkRouteConfig | null;\n    async configureRoute(rawInput: ConfigureCloudDingTalkRouteInput, actorMemberId: string): Promise<CloudDingTalkRouteConfig>;\n    async beginMemberChallenge(input: {\n        readonly projectCode: string;\n        readonly label: string;\n        readonly memberId?: string | undefined;\n        readonly ttlMs?: number | undefined;\n    }, actorMemberId: string): Promise<{\n        readonly challenge: RedactedDingTalkParticipantChallenge;\n        readonly verificationCode: string;\n        readonly instruction: string;\n    }>;\n    async captureMemberChallenge(input: {\n        readonly clientId: string;\n        readonly corpId: string;\n        readonly conversationId: string;\n        readonly chatType: \'p2p\' | \'group\';\n        readonly senderId: string;\n        readonly senderStaffId?: string | undefined;\n        readonly text: string;\n        readonly eventId: string;\n    }): Promise<{\n        readonly matched: boolean;\n        readonly challengeId?: string | undefined;\n    }>;\n    async getMemberChallengeStatus(challengeId: string): Promise<RedactedDingTalkParticipantChallenge>;\n    async cancelMemberCh /* …truncated — full shape in source */',
   },
   {
+    name: 'CloudDisclosureSourceOrigin',
+    declaration: 'export interface CloudDisclosureSourceOrigin {\n    readonly projectCode: string;\n    readonly audienceScope: CloudAudienceScope;\n}',
+  },
+  {
     name: 'CloudDownloadedContinuationView',
     declaration: 'export interface CloudDownloadedContinuationView {\n    readonly localPath: string;\n    readonly fileName: string;\n    readonly originProjectCode: string;\n    readonly originRelativePath: string;\n    readonly downloadedDigest: string;\n    readonly sourceAudienceScope: CloudAudienceScope;\n    readonly downloadedAt: number;\n    readonly liveState: \'unchanged\' | \'modified\' | \'missing\' | \'invalid_type\' | \'too_large\' | \'unreadable\';\n    readonly currentDigest: string | null;\n    readonly currentByteLength: number | null;\n    readonly contentType: string | null;\n}',
   },
@@ -9106,7 +9110,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectAssetItemView',
-    declaration: 'export interface CloudProjectAssetItemView {\n    readonly projectCode: string;\n    readonly relativePath: string;\n    readonly currentDigest: string;\n    readonly currentVersion: number;\n    readonly byteLength: number;\n    readonly contentType: string;\n    readonly status: \'active\' | \'removed\';\n    readonly versions: readonly CloudProjectAssetVersionView[];\n    readonly kbRawRelPath: string | null;\n    readonly updatedAt: string;\n}',
+    declaration: 'export interface CloudProjectAssetItemView {\n    readonly projectCode: string;\n    readonly relativePath: string;\n    readonly currentDigest: string;\n    readonly currentVersion: number;\n    readonly byteLength: number;\n    readonly contentType: string;\n    readonly status: \'active\' | \'removed\';\n    readonly sourceAudienceScope?: CloudAudienceScope | undefined;\n    readonly versions: readonly CloudProjectAssetVersionView[];\n    readonly kbRawRelPath: string | null;\n    readonly updatedAt: string;\n}',
   },
   {
     name: 'CloudProjectAssetRemoveInput',
@@ -9150,7 +9154,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectDisclosureApprovalView',
-    declaration: 'export interface CloudProjectDisclosureApprovalView {\n    readonly approvalId: string;\n    readonly projectCode: string;\n    readonly boundDigest: string;\n    readonly destinationAudienceScope: CloudAudienceScope;\n    readonly requestedByMemberId: string | null;\n    readonly requestedAt: string | null;\n    readonly sourcePath: string | null;\n    readonly reason: string | null;\n    readonly linkedPublicationId: string | null;\n    readonly approvedByMemberId: string | null;\n    readonly approvedAt: string | null;\n    readonly status: \'active\' | \'revoked\' | \'pending_review\' | \'rejected\' | \'cancelled\';\n}',
+    declaration: 'export interface CloudProjectDisclosureApprovalView {\n    readonly approvalId: string;\n    readonly projectCode: string;\n    readonly destinationProjectCode?: string | null | undefined;\n    readonly boundDigest: string;\n    readonly destinationAudienceScope: CloudAudienceScope;\n    readonly requestedByMemberId: string | null;\n    readonly requestedAt: string | null;\n    readonly sourcePath: string | null;\n    readonly reason: string | null;\n    readonly linkedPublicationId: string | null;\n    readonly approvedByMemberId: string | null;\n    readonly approvedAt: string | null;\n    readonly status: \'active\' | \'revoked\' | \'pending_review\' | \'rejected\' | \'cancelled\';\n}',
   },
   {
     name: 'CloudProjectDisclosureCancelInput',
@@ -9158,11 +9162,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectDisclosureEvidence',
-    declaration: 'export interface CloudProjectDisclosureEvidence {\n    readonly origin?: \'project_vault\' | \'local_authored\' | \'continuation_artifact\' | \'personal_connector\' | \'published_employee_output\' | \'derived_mixed\' | undefined;\n    readonly containsPersonalConnectorOutput?: boolean | undefined;\n    readonly locallyModifiedContinuation?: boolean | undefined;\n    readonly sourceAudienceScope?: CloudAudienceScope | undefined;\n    readonly sourceDigests?: readonly string[] | undefined;\n    readonly renewedReviewApprovalId?: string | undefined;\n    readonly renewedReviewBoundDigest?: string | undefined;\n    readonly explicitReleaseApprovalId?: string | undefined;\n}',
+    declaration: 'export interface CloudProjectDisclosureEvidence {\n    readonly origin?: \'project_vault\' | \'local_authored\' | \'continuation_artifact\' | \'personal_connector\' | \'published_employee_output\' | \'derived_mixed\' | undefined;\n    readonly containsPersonalConnectorOutput?: boolean | undefined;\n    readonly locallyModifiedContinuation?: boolean | undefined;\n    readonly sourceAudienceScope?: CloudAudienceScope | undefined;\n    readonly sourceOrigins?: readonly CloudDisclosureSourceOrigin[] | undefined;\n    readonly sourceDigests?: readonly string[] | undefined;\n    readonly renewedReviewApprovalId?: string | undefined;\n    readonly renewedReviewBoundDigest?: string | undefined;\n    readonly explicitReleaseApprovalId?: string | undefined;\n    readonly explicitReleaseApprovalIds?: readonly string[] | undefined;\n}',
   },
   {
     name: 'CloudProjectDisclosureReviewRequestInput',
-    declaration: 'export interface CloudProjectDisclosureReviewRequestInput {\n    readonly projectCode: string;\n    readonly boundDigest: string;\n    readonly destinationAudienceScope: CloudAudienceScope;\n    readonly sourcePath?: string | undefined;\n    readonly reason?: string | undefined;\n}',
+    declaration: 'export interface CloudProjectDisclosureReviewRequestInput {\n    readonly projectCode: string;\n    readonly destinationProjectCode?: string | undefined;\n    readonly boundDigest: string;\n    readonly destinationAudienceScope: CloudAudienceScope;\n    readonly sourcePath?: string | undefined;\n    readonly reason?: string | undefined;\n}',
   },
   {
     name: 'CloudProjectDisclosureReviewRequestResult',
@@ -9182,7 +9186,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectHandoffInput',
-    declaration: 'export interface CloudProjectHandoffInput {\n    readonly sourceProjectCode: string;\n    readonly destinationProjectCode: string;\n    readonly destinationAudienceScope: CloudAudienceScope;\n    readonly summary: string;\n    readonly deliverables: readonly CloudProjectHandoffDeliverable[];\n    readonly citations: readonly CloudProjectHandoffCitation[];\n    readonly rawPersonalConnectorSnippets?: readonly string[] | undefined;\n    readonly renewedReviewApprovalId?: string | undefined;\n    readonly explicitReleaseApprovalId?: string | undefined;\n    readonly sourceWorkspaceId?: string | undefined;\n}',
+    declaration: 'export interface CloudProjectHandoffInput {\n    readonly sourceProjectCode: string;\n    readonly destinationProjectCode: string;\n    readonly destinationAudienceScope: CloudAudienceScope;\n    readonly summary: string;\n    readonly deliverables: readonly CloudProjectHandoffDeliverable[];\n    readonly citations: readonly CloudProjectHandoffCitation[];\n    readonly rawPersonalConnectorSnippets?: readonly string[] | undefined;\n    readonly renewedReviewApprovalId?: string | undefined;\n    readonly explicitReleaseApprovalId?: string | undefined;\n    readonly explicitReleaseApprovalIds?: readonly string[] | undefined;\n    readonly sourceWorkspaceId?: string | undefined;\n}',
   },
   {
     name: 'CloudProjectHandoffPackageView',
@@ -9270,7 +9274,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectPublicationService',
-    declaration: 'export class CloudProjectPublicationService {\n    constructor(domain: Domain<typeof cloudProjectPublicationsDomainSpec>, private readonly deploymentStore: CloudDeploymentStore, private readonly artifactStore: CloudArtifactStore, private readonly audienceReader?: GroupAudienceObservationReader, options: CloudProjectPublicationOptions = {});\n    attachOutboundSender(sender: ProjectPublicationOutboundSender | undefined): void;\n    attachManagerDmVerifier(verifier: ManagerPrivateDmVerifier | undefined): void;\n    attachCloudConnectorService(connectorService: CloudConnectorService | undefined): void;\n    attachDingTalkOwnerResolver(resolver: ((memberId: string, projectCode: string) => readonly string[]) | undefined): void;\n    attachAudienceRefresher(refresher: GroupAudienceRefresher | undefined): void;\n    attachApprovalCardSender(sender: ProjectPublicationApprovalCardSender | undefined): void;\n    attachProjectWorkspaceReviewDelegate(delegate: CloudProjectWorkspaceReviewDelegate | undefined): void;\n    recordGroupObservation(input: {\n        readonly appId: string;\n        readonly feishuTenantId: string;\n        readonly chatId: string;\n        readonly observation: GroupMembershipObservation;\n    }): void;\n    clearGroupObservation(appId: string, feishuTenantId: string, chatId: string): void;\n    resolveVerifiedFeishuPersonsForMember(device: AuthenticatedOrgDevice, projectCode: string): readonly VerifiedPerson[];\n    async evaluateEnrolledDeviceReadAccess(device: Authenticated /* …truncated — full shape in source */',
+    declaration: 'export class CloudProjectPublicationService {\n    constructor(domain: Domain<typeof cloudProjectPublicationsDomainSpec>, private readonly deploymentStore: CloudDeploymentStore, private readonly artifactStore: CloudArtifactStore, private readonly audienceReader?: GroupAudienceObservationReader, options: CloudProjectPublicationOptions = {});\n    attachOutboundSender(sender: ProjectPublicationOutboundSender | undefined): void;\n    attachManagerDmVerifier(verifier: ManagerPrivateDmVerifier | undefined): void;\n    attachCloudConnectorService(connectorService: CloudConnectorService | undefined): void;\n    attachDingTalkOwnerResolver(resolver: ((memberId: string, projectCode: string) => readonly string[]) | undefined): void;\n    attachAudienceRefresher(refresher: GroupAudienceRefresher | undefined): void;\n    attachApprovalCardSender(sender: ProjectPublicationApprovalCardSender | undefined): void;\n    attachProjectWorkspaceReviewDelegate(delegate: CloudProjectWorkspaceReviewDelegate | undefined): void;\n    getArtifactStore(): CloudArtifactStore;\n    recordGroupObservation(input: {\n        readonly appId: string;\n        readonly feishuTenantId: string;\n        readonly chatId: string;\n        readonly observation: GroupMembershipObservation;\n    }): void;\n    clearGroupObservation(appId: string, feishuTenantId: string, chatId: string): void;\n    resolveVerifiedFeishuPersonsForMember(device: AuthenticatedOrgDevice, projectCode: string): readonly VerifiedPerson[];\n    async evaluateEn /* …truncated — full shape in source */',
   },
   {
     name: 'CloudProjectPublicationStateClient',
@@ -11130,7 +11134,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'LocalDisclosureEvidence',
-    declaration: 'export interface LocalDisclosureEvidence {\n    readonly workspacePersonalCredentialTainted: boolean;\n    readonly modifiedContinuationFiles: readonly {\n        readonly relativePath: string;\n        readonly localPath: string;\n        readonly downloadedDigest: string;\n        readonly currentDigest: string;\n        readonly sourceProjectCode: string;\n        readonly sourceAudienceScope: CloudAudienceScope;\n    }[];\n    readonly restrictedSourceAudienceScope?: CloudAudienceScope | undefined;\n}',
+    declaration: 'export interface LocalDisclosureEvidence {\n    readonly workspacePersonalCredentialTainted: boolean;\n    readonly modifiedContinuationFiles: readonly {\n        readonly relativePath: string;\n        readonly localPath: string;\n        readonly downloadedDigest: string;\n        readonly currentDigest: string;\n        readonly sourceProjectCode: string;\n        readonly sourceAudienceScope: CloudAudienceScope;\n    }[];\n    readonly restrictedSourceAudienceScope?: CloudAudienceScope | undefined;\n    readonly matchedContinuationFiles?: readonly LocalDisclosureEvidenceFileMatch[] | undefined;\n}',
+  },
+  {
+    name: 'LocalDisclosureEvidenceFileMatch',
+    declaration: 'export interface LocalDisclosureEvidenceFileMatch {\n    readonly relativePath: string;\n    readonly localPath: string;\n    readonly downloadedDigest: string;\n    readonly currentDigest: string;\n    readonly sourceProjectCode: string;\n    readonly sourceAudienceScope: CloudAudienceScope;\n    readonly modified: boolean;\n}',
   },
   {
     name: 'LocalizedText',

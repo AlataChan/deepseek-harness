@@ -53,6 +53,15 @@ export const disclosureOriginSchema = z.enum([
 /** Origin classification tag. */
 export type DisclosureOrigin = z.infer<typeof disclosureOriginSchema>
 
+/** One source project and audience scope restriction contributing to shared content. */
+export const disclosureSourceOriginSchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  audienceScope: publicationAudienceScopeSchema,
+}).strict()
+
+/** Parsed source project and audience scope restriction. */
+export type DisclosureSourceOrigin = z.infer<typeof disclosureSourceOriginSchema>
+
 /** Structured disclosure metadata submitted by a caller or carried by an artifact. */
 export const disclosureMetadataSchema = z.object({
   /** Primary origin classification of the content. */
@@ -63,14 +72,18 @@ export const disclosureMetadataSchema = z.object({
   locallyModifiedContinuation: z.boolean().default(false),
   /** Original source audience ceiling restricting onward sharing unless explicitly approved. */
   sourceAudienceScope: publicationAudienceScopeSchema.optional(),
+  /** Source project and audience scope origins contributing to this content. */
+  sourceOrigins: z.array(disclosureSourceOriginSchema).max(64).optional(),
   /** Source asset/task/artifact SHA-256 digests referenced by this content. */
   sourceDigests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).default([]),
   /** Optional renewed publication/review ID explicitly approving this exact content digest. */
   renewedReviewApprovalId: z.string().min(1).max(128).optional(),
   /** Exact SHA-256 digest bound to `renewedReviewApprovalId` (verified server-side). */
   renewedReviewBoundDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-  /** Explicit audience release approval ID when sharing beyond `sourceAudienceScope`. */
+  /** Explicit audience release approval ID when sharing beyond `sourceAudienceScope` or changing project. */
   explicitReleaseApprovalId: z.string().min(1).max(128).optional(),
+  /** Additional explicit release approval IDs when mixed/derived content spans multiple restricted source projects. */
+  explicitReleaseApprovalIds: z.array(z.string().min(1).max(128)).max(64).optional(),
 }).strict()
 
 /** Parsed disclosure metadata. */
@@ -88,20 +101,34 @@ export interface DisclosureEvaluationInput {
   readonly route: DisclosureRoute
   readonly contentDigest: string
   readonly destinationAudienceScope: PublicationAudienceScope
+  /** Target project code receiving this content (required to detect cross-project transfers). */
+  readonly destinationProjectCode?: string | undefined
+  /**
+   * Source project currently submitting a `handoff_export` preview for that source project's
+   * designated manager approval (still enforces scope widening and third-project origins).
+   */
+  readonly pendingHandoffSourceProjectCode?: string | undefined
   readonly metadata: DisclosureMetadata
   /**
    * Optional server-side verifier proving `renewedReviewApprovalId` is an active approved
-   * manager review bound to `(contentDigest, destinationAudienceScope)`.
+   * manager review bound to `(contentDigest, destinationProjectCode, destinationAudienceScope)`.
    */
-  readonly verifyRenewedReviewApproval?: (approvalId: string, contentDigest: string) => boolean
+  readonly verifyRenewedReviewApproval?: (
+    approvalId: string,
+    contentDigest: string,
+    destinationScope?: PublicationAudienceScope,
+    destinationProjectCode?: string,
+  ) => boolean
   /**
-   * Optional server-side verifier proving `explicitReleaseApprovalId` is an active approved
-   * manager release bound to `(contentDigest, destinationAudienceScope)`.
+   * Optional server-side verifier proving an explicit release approval ID is an active approved
+   * live source-project manager release bound to `(sourceProjectCode, contentDigest, destinationProjectCode, destinationAudienceScope)`.
    */
   readonly verifyExplicitReleaseApproval?: (
     approvalId: string,
     contentDigest: string,
     destinationScope: PublicationAudienceScope,
+    sourceProjectCode?: string,
+    destinationProjectCode?: string,
   ) => boolean
 }
 
@@ -117,10 +144,34 @@ const AUDIENCE_RANK: Record<PublicationAudienceScope, number> = {
 }
 
 /**
+ * Deduplicate disclosure source origins by `projectCode`, retaining the narrowest audience scope
+ * recorded for each distinct origin project.
+ *
+ * @param origins - Contributing `(projectCode, audienceScope)` pairs.
+ * @returns Deterministically sorted deduplicated source origins.
+ */
+export function mergeDisclosureSourceOrigins(
+  origins: readonly DisclosureSourceOrigin[],
+): readonly DisclosureSourceOrigin[] {
+  const byProject = new Map<string, PublicationAudienceScope>()
+  for (const item of origins) {
+    const code = item.projectCode.trim()
+    if (code.length === 0) continue
+    const existing = byProject.get(code)
+    if (existing === undefined || AUDIENCE_RANK[item.audienceScope] < AUDIENCE_RANK[existing]) {
+      byProject.set(code, item.audienceScope)
+    }
+  }
+  return [...byProject.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([projectCode, audienceScope]) => ({ projectCode, audienceScope }))
+}
+
+/**
  * Evaluate the unified disclosure policy BEFORE upload, publication, attachment, or handoff.
  * Fails closed without relying on warnings or secret scanning alone.
  *
- * @param input - Route, exact content digest, destination audience, metadata, and live approval verifiers.
+ * @param input - Route, exact content digest, destination project & audience, metadata, and live approval verifiers.
  * @returns Structured allow/deny decision.
  */
 export function evaluateDisclosurePolicy(input: DisclosureEvaluationInput): DisclosureDecision {
@@ -151,7 +202,12 @@ export function evaluateDisclosurePolicy(input: DisclosureEvaluationInput): Disc
       && digestMatches
       && (input.verifyRenewedReviewApproval === undefined
         ? false
-        : input.verifyRenewedReviewApproval(approvalId, input.contentDigest))
+        : input.verifyRenewedReviewApproval(
+          approvalId,
+          input.contentDigest,
+          input.destinationAudienceScope,
+          input.destinationProjectCode,
+        ))
     if (!verified) {
       return {
         allowed: false,
@@ -161,17 +217,85 @@ export function evaluateDisclosurePolicy(input: DisclosureEvaluationInput): Disc
     }
   }
 
-  // 3. Restricted source audience limits persist unless an eligible release is explicitly approved.
-  if (input.metadata.sourceAudienceScope !== undefined) {
+  // 3. Restricted source audience and project limits persist unless each restricted source project's
+  //    live designated manager explicitly approves release bound to digest, destination project, and scope.
+  const candidateReleaseIds = [...new Set([
+    ...(input.metadata.explicitReleaseApprovalId !== undefined && input.metadata.explicitReleaseApprovalId.trim().length > 0
+      ? [input.metadata.explicitReleaseApprovalId.trim()]
+      : []),
+    ...(input.metadata.explicitReleaseApprovalIds ?? [])
+      .map(id => id.trim())
+      .filter(id => id.length > 0),
+  ])]
+  const verifyExplicit = input.verifyExplicitReleaseApproval
+  const verifyReleaseForSource = (sourceProjectCode: string | undefined): boolean => {
+    if (candidateReleaseIds.length === 0 || verifyExplicit === undefined) {
+      return false
+    }
+    return candidateReleaseIds.some(releaseId => verifyExplicit(
+      releaseId,
+      input.contentDigest,
+      input.destinationAudienceScope,
+      sourceProjectCode,
+      input.destinationProjectCode,
+    ))
+  }
+
+  const dstRank = AUDIENCE_RANK[input.destinationAudienceScope]
+  const mergedOrigins = mergeDisclosureSourceOrigins(input.metadata.sourceOrigins ?? [])
+  if (mergedOrigins.length > 0) {
+    let narrowestOriginRank = Number.POSITIVE_INFINITY
+    for (const origin of mergedOrigins) {
+      const srcRank = AUDIENCE_RANK[origin.audienceScope]
+      if (srcRank < narrowestOriginRank) narrowestOriginRank = srcRank
+      const widensScope = dstRank > srcRank
+      const isPendingOwnHandoffSource = input.route === 'handoff_export'
+        && input.pendingHandoffSourceProjectCode !== undefined
+        && origin.projectCode === input.pendingHandoffSourceProjectCode
+      const changesProject = !isPendingOwnHandoffSource
+        && input.destinationProjectCode !== undefined
+        && origin.projectCode !== input.destinationProjectCode
+        && origin.audienceScope !== 'organization_wide'
+      if (widensScope || changesProject) {
+        if (!verifyReleaseForSource(origin.projectCode)) {
+          if (changesProject) {
+            return {
+              allowed: false,
+              code: 'AUDIENCE_ESCALATION_BLOCKED',
+              reason: `Cannot transfer restricted '${origin.audienceScope}' content from project '${origin.projectCode}' to project '${input.destinationProjectCode}' ('${input.destinationAudienceScope}') on '${input.route}' without an active source-project manager explicit release`,
+            }
+          }
+          return {
+            allowed: false,
+            code: 'AUDIENCE_ESCALATION_BLOCKED',
+            reason: `Cannot widen restricted '${origin.audienceScope}' content from project '${origin.projectCode}' to '${input.destinationAudienceScope}' on '${input.route}' without an approved explicit release`,
+          }
+        }
+      }
+    }
+    if (
+      input.metadata.sourceAudienceScope !== undefined
+      && AUDIENCE_RANK[input.metadata.sourceAudienceScope] < narrowestOriginRank
+      && dstRank > AUDIENCE_RANK[input.metadata.sourceAudienceScope]
+    ) {
+      const fallbackSourceProject = input.route === 'handoff_export' && input.pendingHandoffSourceProjectCode !== undefined
+        ? input.pendingHandoffSourceProjectCode
+        : input.destinationProjectCode
+      if (!verifyReleaseForSource(fallbackSourceProject)) {
+        return {
+          allowed: false,
+          code: 'AUDIENCE_ESCALATION_BLOCKED',
+          reason: `Cannot widen restricted '${input.metadata.sourceAudienceScope}' content to '${input.destinationAudienceScope}' on '${input.route}' without an approved explicit release`,
+        }
+      }
+    }
+  } else if (input.metadata.sourceAudienceScope !== undefined) {
     const srcRank = AUDIENCE_RANK[input.metadata.sourceAudienceScope]
-    const dstRank = AUDIENCE_RANK[input.destinationAudienceScope]
     if (dstRank > srcRank) {
-      const releaseId = input.metadata.explicitReleaseApprovalId
-      const verifiedRelease = releaseId !== undefined
-        && (input.verifyExplicitReleaseApproval === undefined
-          ? false
-          : input.verifyExplicitReleaseApproval(releaseId, input.contentDigest, input.destinationAudienceScope))
-      if (!verifiedRelease) {
+      const fallbackSourceProject = input.route === 'handoff_export' && input.pendingHandoffSourceProjectCode !== undefined
+        ? input.pendingHandoffSourceProjectCode
+        : input.destinationProjectCode
+      if (!verifyReleaseForSource(fallbackSourceProject)) {
         return {
           allowed: false,
           code: 'AUDIENCE_ESCALATION_BLOCKED',
@@ -357,13 +481,22 @@ export function buildHandoffExportPreview(input: {
   readonly permittedCitations: readonly HandoffCitationItem[]
   readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
   readonly sourceAudienceScope?: PublicationAudienceScope | undefined
+  readonly sourceOrigins?: readonly DisclosureSourceOrigin[] | undefined
   readonly explicitReleaseApprovalId?: string | undefined
+  readonly explicitReleaseApprovalIds?: readonly string[] | undefined
   readonly nowIso: string
-  readonly verifyRenewedReviewApproval?: (approvalId: string, contentDigest: string) => boolean
+  readonly verifyRenewedReviewApproval?: (
+    approvalId: string,
+    contentDigest: string,
+    destinationScope?: PublicationAudienceScope,
+    destinationProjectCode?: string,
+  ) => boolean
   readonly verifyExplicitReleaseApproval?: (
     approvalId: string,
     contentDigest: string,
     destinationScope: PublicationAudienceScope,
+    sourceProjectCode?: string,
+    destinationProjectCode?: string,
   ) => boolean
   readonly renewedReviewApprovalId?: string | undefined
 }):
@@ -382,18 +515,24 @@ export function buildHandoffExportPreview(input: {
   }
 
   // Reject ANY personal-connector deliverable, locally modified continuation lacking renewed review,
-  // or restricted-source audience widening without explicit release approval.
+  // or restricted-source audience widening / third-project transfer without explicit release approval.
   for (const item of input.selectedDeliverables) {
     const check = evaluateDisclosurePolicy({
       route: 'handoff_export',
       contentDigest: item.sha256,
+      destinationProjectCode: input.destinationProjectCode,
+      pendingHandoffSourceProjectCode: input.sourceProjectCode,
       destinationAudienceScope: input.destinationAudienceScope,
       metadata: {
         origin: item.origin,
         containsPersonalConnectorOutput: item.containsPersonalConnectorOutput,
         locallyModifiedContinuation: item.locallyModifiedContinuation,
         ...(input.sourceAudienceScope !== undefined ? { sourceAudienceScope: input.sourceAudienceScope } : {}),
+        ...(input.sourceOrigins !== undefined && input.sourceOrigins.length > 0 ? { sourceOrigins: [...input.sourceOrigins] } : {}),
         ...(input.explicitReleaseApprovalId !== undefined ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId } : {}),
+        ...(input.explicitReleaseApprovalIds !== undefined && input.explicitReleaseApprovalIds.length > 0
+          ? { explicitReleaseApprovalIds: [...input.explicitReleaseApprovalIds] }
+          : {}),
         sourceDigests: [item.sha256],
         ...(input.renewedReviewApprovalId !== undefined
           ? {
@@ -456,17 +595,23 @@ export function buildHandoffExportPreview(input: {
     permittedCitations: redactedCitations,
   })
 
-  // Enforce package-level source audience ceiling across summary + citations + deliverables.
+  // Enforce package-level source audience and origin ceiling across summary + citations + deliverables.
   const packageCheck = evaluateDisclosurePolicy({
     route: 'handoff_export',
     contentDigest: exportDigest,
+    destinationProjectCode: input.destinationProjectCode,
+    pendingHandoffSourceProjectCode: input.sourceProjectCode,
     destinationAudienceScope: input.destinationAudienceScope,
     metadata: {
       origin: input.selectedDeliverables.length > 0 ? 'derived_mixed' : 'project_vault',
       containsPersonalConnectorOutput: false,
       locallyModifiedContinuation: false,
       ...(input.sourceAudienceScope !== undefined ? { sourceAudienceScope: input.sourceAudienceScope } : {}),
+      ...(input.sourceOrigins !== undefined && input.sourceOrigins.length > 0 ? { sourceOrigins: [...input.sourceOrigins] } : {}),
       ...(input.explicitReleaseApprovalId !== undefined ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId } : {}),
+      ...(input.explicitReleaseApprovalIds !== undefined && input.explicitReleaseApprovalIds.length > 0
+        ? { explicitReleaseApprovalIds: [...input.explicitReleaseApprovalIds] }
+        : {}),
       sourceDigests: [
         ...input.selectedDeliverables.map(d => d.sha256),
         ...input.permittedCitations.map(c => c.sourceDigest),

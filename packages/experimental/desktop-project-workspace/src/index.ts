@@ -7,9 +7,9 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { constants as fsConstants, realpathSync } from 'node:fs'
+import { constants as fsConstants, lstatSync, realpathSync } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
-import { basename, extname, isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { z as zod } from 'zod'
 import { FiberState, Service, type Context, type Fiber } from '@deepseek-ai/cordis'
@@ -53,6 +53,7 @@ import {
   type CreateProjectPlanCardRequest,
   type DeleteProjectPlanCardRequest,
   type LocalDisclosureEvidence,
+  type LocalDisclosureEvidenceFileMatch,
   type MoveProjectPlanCardRequest,
   type ParsedProjectMention,
   type ProjectActivityEntry,
@@ -80,6 +81,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 import type {
   CloudAudienceScope,
+  CloudDisclosureSourceOrigin,
   CloudDownloadedContinuationView,
   CloudJoinedProjectsResult,
   CloudProjectAssetDownloadInput,
@@ -1422,11 +1424,12 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   }
 
   /**
-   * Find a recorded downloaded cloud asset by exact absolute or workspace-relative path.
-   * Distinguishes an unresolvable relative path from a clean miss so callers can fail closed.
-   * @param sourceLocalPath - Absolute path or path relative to `workspaceId`.
+   * Find a recorded downloaded cloud asset by exact direct absolute or workspace-relative path.
+   * Rejects symlinks, symlinked ancestor directories, and workspace-escaping traversal (`indirect_path`),
+   * and distinguishes an unresolvable relative path from a clean miss so callers fail closed.
+   * @param sourceLocalPath - Direct absolute path or path relative to `workspaceId`.
    * @param workspaceId - Optional registered workspace identifier when `sourceLocalPath` is relative.
-   * @returns Resolution outcome (`found`, `not_found`, or `unresolvable_relative`).
+   * @returns Resolution outcome (`found`, `not_found`, `indirect_path`, or `unresolvable_relative`).
    */
   resolveDownloadedCloudAssetByPath(
     sourceLocalPath: string,
@@ -1434,6 +1437,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
   ):
     | { readonly kind: 'found'; readonly record: PersistedDownloadedCloudAsset }
     | { readonly kind: 'not_found' }
+    | { readonly kind: 'indirect_path' }
     | { readonly kind: 'unresolvable_relative' } {
     let candidatePath: string | undefined
     if (isAbsolute(sourceLocalPath)) {
@@ -1441,14 +1445,22 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
     } else if (workspaceId !== undefined) {
       const workspace = this.ctx.workspaceRegistry.get(workspaceId)
       if (workspace !== undefined) {
-        const canonicalRoot = safeRealpathSyncLocal(workspace.path) ?? workspace.path
-        candidatePath = join(canonicalRoot, sourceLocalPath)
+        const canonicalRoot = safeRealpathSyncLocal(workspace.path) ?? resolve(workspace.path)
+        const joined = resolve(canonicalRoot, sourceLocalPath)
+        const rel = relative(canonicalRoot, joined)
+        if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+          return { kind: 'indirect_path' }
+        }
+        candidatePath = joined
       }
     }
     if (candidatePath === undefined) {
       return { kind: 'unresolvable_relative' }
     }
-    const canonicalFile = safeRealpathSyncLocal(candidatePath) ?? candidatePath
+    if (hasIndirectSymlinkSegment(candidatePath)) {
+      return { kind: 'indirect_path' }
+    }
+    const canonicalFile = safeRealpathSyncLocal(candidatePath) ?? resolve(candidatePath)
     const mem = this.downloadedCloudAssets.get(canonicalFile)
     const persisted = this.store.getDownloadedCloudAsset(canonicalFile)
     if (mem !== undefined) {
@@ -1718,15 +1730,38 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         readonly sourceProjectCode: string
         readonly sourceAudienceScope: CloudAudienceScope
       }> = []
+      const matchedContinuationFiles: LocalDisclosureEvidenceFileMatch[] = []
+      const seenMatchKeys = new Set<string>()
       let restrictedSourceAudienceScope: CloudAudienceScope | undefined
+      const recordMatchedContinuation = (match: LocalDisclosureEvidenceFileMatch): void => {
+        const key = `${match.relativePath}\0${match.localPath}\0${match.sourceProjectCode}\0${match.sourceAudienceScope}\0${match.modified ? '1' : '0'}`
+        if (!seenMatchKeys.has(key)) {
+          seenMatchKeys.add(key)
+          matchedContinuationFiles.push(match)
+        }
+        if (match.sourceAudienceScope !== 'organization_wide') {
+          restrictedSourceAudienceScope = narrowestAudienceScope(
+            restrictedSourceAudienceScope,
+            match.sourceAudienceScope,
+          )
+        }
+      }
       if (request.files !== undefined) {
         const canonicalRoot = rootPath !== undefined ? (safeRealpathSyncLocal(rootPath) ?? rootPath) : undefined
         const knownDownloads = this.listKnownDownloadedCloudAssets()
         for (const file of request.files) {
           const normalizedSha = file.sha256.toLowerCase()
           for (const entry of knownDownloads) {
-            if (entry.downloadedDigest.toLowerCase() === normalizedSha && entry.sourceAudienceScope === 'narrow') {
-              restrictedSourceAudienceScope = 'narrow'
+            if (entry.downloadedDigest.toLowerCase() === normalizedSha) {
+              recordMatchedContinuation({
+                relativePath: file.relativePath,
+                localPath: entry.canonicalPath,
+                downloadedDigest: entry.downloadedDigest,
+                currentDigest: file.sha256,
+                sourceProjectCode: entry.projectCode,
+                sourceAudienceScope: entry.sourceAudienceScope,
+                modified: false,
+              })
             }
           }
           if (file.relativePath.length === 0) continue
@@ -1741,10 +1776,17 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
             ?? this.store.getDownloadedCloudAsset(canonicalFile)
             ?? undefined
           if (downloaded === undefined) continue
-          if (downloaded.sourceAudienceScope === 'narrow') {
-            restrictedSourceAudienceScope = 'narrow'
-          }
-          if (downloaded.downloadedDigest.toLowerCase() !== normalizedSha) {
+          const isModified = downloaded.downloadedDigest.toLowerCase() !== normalizedSha
+          recordMatchedContinuation({
+            relativePath: file.relativePath,
+            localPath: canonicalFile,
+            downloadedDigest: downloaded.downloadedDigest,
+            currentDigest: file.sha256,
+            sourceProjectCode: downloaded.projectCode,
+            sourceAudienceScope: downloaded.sourceAudienceScope,
+            modified: isModified,
+          })
+          if (isModified) {
             modifiedContinuationFiles.push({
               relativePath: file.relativePath,
               localPath: canonicalFile,
@@ -1760,6 +1802,7 @@ export default class DesktopProjectWorkspaceProvider extends ProjectWorkspaceSer
         workspacePersonalCredentialTainted,
         modifiedContinuationFiles,
         ...(restrictedSourceAudienceScope !== undefined ? { restrictedSourceAudienceScope } : {}),
+        matchedContinuationFiles,
       }
     })
   }
@@ -4484,7 +4527,9 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
         if (resolved.kind !== 'found') {
           throw new RemoteError(
             'desktopProjectWorkspace/failed',
-            'Requested continuation path is not a recorded downloaded cloud asset',
+            resolved.kind === 'indirect_path'
+              ? 'Recorded continuation path must be a direct non-symlink path without traversal'
+              : 'Requested continuation path is not a recorded downloaded cloud asset',
             { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' },
           )
         }
@@ -4547,6 +4592,13 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
               { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' },
             )
           }
+          if (resolved.kind === 'indirect_path') {
+            throw new RemoteError(
+              'desktopProjectWorkspace/failed',
+              'Continuation sourceLocalPath must be a direct non-symlink path inside the workspace',
+              { code: 'CONTINUATION_SOURCE_UNVERIFIABLE' },
+            )
+          }
           if (resolved.kind === 'found') {
             exactContinuation = resolved.record
           }
@@ -4581,12 +4633,31 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
       const isModifiedContinuation = mod !== undefined
         || input.disclosure?.locallyModifiedContinuation === true
         || (exactContinuation !== undefined && exactContinuation.downloadedDigest.toLowerCase() !== contentSha256)
+      const collectedSourceOrigins: CloudDisclosureSourceOrigin[] = [
+        ...(input.disclosure?.sourceOrigins ?? []),
+        ...(exactContinuation !== undefined
+          ? [{ projectCode: exactContinuation.projectCode, audienceScope: exactContinuation.sourceAudienceScope }]
+          : [
+            ...(evidence.matchedContinuationFiles ?? []).map(item => ({
+              projectCode: item.sourceProjectCode,
+              audienceScope: item.sourceAudienceScope,
+            })),
+            ...digestMatches.map(item => ({
+              projectCode: item.projectCode,
+              audienceScope: item.sourceAudienceScope,
+            })),
+          ]),
+        ...evidence.modifiedContinuationFiles.map(item => ({
+          projectCode: item.sourceProjectCode,
+          audienceScope: item.sourceAudienceScope,
+        })),
+      ]
+      const mergedSourceOrigins = mergeCloudSourceOrigins(collectedSourceOrigins)
       const effectiveSourceScope = narrowestAudienceScope(
         input.disclosure?.sourceAudienceScope,
         mod?.sourceAudienceScope,
-        evidence.restrictedSourceAudienceScope,
-        exactContinuation?.sourceAudienceScope,
-        ...digestMatches.map(item => item.sourceAudienceScope),
+        exactContinuation !== undefined ? exactContinuation.sourceAudienceScope : evidence.restrictedSourceAudienceScope,
+        ...mergedSourceOrigins.map(item => item.audienceScope),
       )
       const sourceDigests = [...new Set([
         ...(input.disclosure?.sourceDigests ?? []),
@@ -4596,6 +4667,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
       ])]
       const hasRecordedContinuation = exactContinuation !== undefined
         || digestMatches.length > 0
+        || mergedSourceOrigins.length > 0
         || evidence.restrictedSourceAudienceScope !== undefined
 
       const mergedDisclosure: CloudProjectDisclosureEvidence = isPersonal
@@ -4610,6 +4682,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
             origin: 'continuation_artifact',
             locallyModifiedContinuation: true,
             ...(effectiveSourceScope !== undefined ? { sourceAudienceScope: effectiveSourceScope } : {}),
+            ...(mergedSourceOrigins.length > 0 ? { sourceOrigins: mergedSourceOrigins } : {}),
             ...(sourceDigests.length > 0 ? { sourceDigests } : {}),
           }
           : hasRecordedContinuation
@@ -4617,6 +4690,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
               ...input.disclosure,
               origin: input.disclosure?.origin ?? 'continuation_artifact',
               ...(effectiveSourceScope !== undefined ? { sourceAudienceScope: effectiveSourceScope } : {}),
+              ...(mergedSourceOrigins.length > 0 ? { sourceOrigins: mergedSourceOrigins } : {}),
               ...(sourceDigests.length > 0 ? { sourceDigests } : {}),
             }
             : { ...input.disclosure }
@@ -4720,6 +4794,31 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
           )
         }
       }
+      const hasExplicitRelease = (input.explicitReleaseApprovalId !== undefined && input.explicitReleaseApprovalId.trim().length > 0)
+        || (input.explicitReleaseApprovalIds ?? []).some(id => id.trim().length > 0)
+      if (!hasExplicitRelease) {
+        const rank: Record<CloudAudienceScope, number> = { narrow: 1, project_members: 2, organization_wide: 3 }
+        for (const item of input.deliverables) {
+          const digestMatches = this.provider.findDownloadedCloudAssetsByDigest(item.sha256)
+          const sameSourceActive = digestMatches.some(
+            m => m.projectCode === input.sourceProjectCode && rank[m.sourceAudienceScope] >= rank[input.destinationAudienceScope],
+          )
+          for (const match of digestMatches) {
+            if (
+              !sameSourceActive
+              && match.projectCode !== input.sourceProjectCode
+              && match.projectCode !== input.destinationProjectCode
+              && match.sourceAudienceScope !== 'organization_wide'
+            ) {
+              throw new RemoteError(
+                'desktopProjectWorkspace/failed',
+                `Deliverable '${item.relativePath}' matches restricted '${match.sourceAudienceScope}' content from project '${match.projectCode}' and requires an active source-project manager explicit release`,
+                { code: 'AUDIENCE_ESCALATION_BLOCKED' },
+              )
+            }
+          }
+        }
+      }
       return this.requireCloudBridge().previewHandoff(input)
     })
   }
@@ -4814,6 +4913,48 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
       return bridge.listDisclosureApprovals(input.projectCode)
     })
   }
+}
+
+function mergeCloudSourceOrigins(
+  origins: readonly CloudDisclosureSourceOrigin[],
+): readonly CloudDisclosureSourceOrigin[] {
+  const rank: Record<CloudAudienceScope, number> = {
+    narrow: 1,
+    project_members: 2,
+    organization_wide: 3,
+  }
+  const byProject = new Map<string, CloudAudienceScope>()
+  for (const item of origins) {
+    const code = item.projectCode.trim()
+    if (code.length === 0) continue
+    const existing = byProject.get(code)
+    if (existing === undefined || rank[item.audienceScope] < rank[existing]) {
+      byProject.set(code, item.audienceScope)
+    }
+  }
+  return [...byProject.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([projectCode, audienceScope]) => ({ projectCode, audienceScope }))
+}
+
+function hasIndirectSymlinkSegment(candidatePath: string): boolean {
+  let current = resolve(candidatePath)
+  while (true) {
+    const isDarwinSystemRootAlias = process.platform === 'darwin'
+      && (current === '/var' || current === '/tmp' || current === '/etc')
+    if (!isDarwinSystemRootAlias) {
+      try {
+        if (lstatSync(current).isSymbolicLink()) return true
+      } catch (error: unknown) {
+        // Missing leaves are handled by recorded lookup; keep checking existing parent segments.
+        void error
+      }
+    }
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return false
 }
 
 function safeRealpathSyncLocal(path: string | undefined): string | undefined {

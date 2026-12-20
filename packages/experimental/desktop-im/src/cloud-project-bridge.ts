@@ -78,6 +78,7 @@ function mapAssetRecord(asset: CloudProjectAssetRecord): CloudProjectAssetItemVi
     byteLength: asset.currentByteLength,
     contentType: asset.mediaType,
     status: asset.status === 'active' ? 'active' : 'removed',
+    sourceAudienceScope: asset.sourceAudienceScope,
     versions: asset.versions.map(v => ({
       versionNumber: v.versionNumber,
       digest: v.sha256,
@@ -130,6 +131,7 @@ function mapDisclosureApproval(rec: CloudProjectRenewedApprovalRecord): CloudPro
   return {
     approvalId: rec.approvalId,
     projectCode: rec.projectCode,
+    destinationProjectCode: rec.destinationProjectCode ?? null,
     boundDigest: rec.boundDigest,
     destinationAudienceScope: rec.destinationAudienceScope,
     requestedByMemberId: rec.requestedByMemberId ?? null,
@@ -289,6 +291,9 @@ export function createCloudProjectHubBridge(
           ...(input.disclosure?.sourceAudienceScope !== undefined
             ? { sourceAudienceScope: input.disclosure.sourceAudienceScope }
             : {}),
+          ...(input.disclosure?.sourceOrigins !== undefined && input.disclosure.sourceOrigins.length > 0
+            ? { sourceOrigins: input.disclosure.sourceOrigins.map(o => ({ projectCode: o.projectCode, audienceScope: o.audienceScope })) }
+            : {}),
           ...(input.disclosure?.sourceDigests !== undefined ? { sourceDigests: [...input.disclosure.sourceDigests] } : {}),
           ...(input.disclosure?.renewedReviewApprovalId !== undefined
             ? {
@@ -299,13 +304,18 @@ export function createCloudProjectHubBridge(
           ...(input.disclosure?.explicitReleaseApprovalId !== undefined
             ? { explicitReleaseApprovalId: input.disclosure.explicitReleaseApprovalId }
             : {}),
+          ...(input.disclosure?.explicitReleaseApprovalIds !== undefined && input.disclosure.explicitReleaseApprovalIds.length > 0
+            ? { explicitReleaseApprovalIds: [...input.disclosure.explicitReleaseApprovalIds] }
+            : {}),
         })
         // Local Desktop pre-transfer disclosure gate (fails closed BEFORE sending any bytes to Linux!).
         // Server still verifies approval IDs live; locally we block unconditional denials (personal connector,
-        // modified continuation missing an approval ID, or audience widening missing an explicit release ID).
+        // modified continuation missing an approval ID, cross-project restricted transfer or audience widening
+        // missing an explicit release ID).
         const preflight = evaluateDisclosurePolicy({
           route: 'project_asset_push',
           contentDigest: expectedSha256,
+          destinationProjectCode: input.projectCode,
           destinationAudienceScope,
           metadata: disclosureMeta,
           verifyRenewedReviewApproval: id => id.trim().length > 0,
@@ -446,6 +456,8 @@ export function createCloudProjectHubBridge(
           const check = evaluateDisclosurePolicy({
             route: 'handoff_export',
             contentDigest: item.sha256,
+            destinationProjectCode: input.destinationProjectCode,
+            pendingHandoffSourceProjectCode: input.sourceProjectCode,
             destinationAudienceScope: input.destinationAudienceScope,
             metadata: disclosureMetadataSchema.parse({
               origin: item.origin,
@@ -460,6 +472,9 @@ export function createCloudProjectHubBridge(
                 : {}),
               ...(input.explicitReleaseApprovalId !== undefined
                 ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId }
+                : {}),
+              ...(input.explicitReleaseApprovalIds !== undefined && input.explicitReleaseApprovalIds.length > 0
+                ? { explicitReleaseApprovalIds: [...input.explicitReleaseApprovalIds] }
                 : {}),
             }),
             verifyRenewedReviewApproval: id => id.trim().length > 0,
@@ -490,6 +505,9 @@ export function createCloudProjectHubBridge(
           })),
           ...(input.renewedReviewApprovalId !== undefined ? { renewedReviewApprovalId: input.renewedReviewApprovalId } : {}),
           ...(input.explicitReleaseApprovalId !== undefined ? { explicitReleaseApprovalId: input.explicitReleaseApprovalId } : {}),
+          ...(input.explicitReleaseApprovalIds !== undefined && input.explicitReleaseApprovalIds.length > 0
+            ? { explicitReleaseApprovalIds: [...input.explicitReleaseApprovalIds] }
+            : {}),
         })
         const mapped = mapHandoffPackage(pkg)
         return {

@@ -28,6 +28,7 @@ import {
   isSafeRelativeReleasePath,
   isSupportedStandingTeamId,
   linuxCapabilityInventorySchema,
+  mergeDisclosureSourceOrigins,
   RemoteResidentAdminClient,
   ResidentAdminClientError,
   seatRequestsConnectorGrants,
@@ -44,6 +45,7 @@ import {
   type CloudWorkflowDescriptor,
   type DerivedCloudRelease,
   type DisclosureMetadata,
+  type DisclosureSourceOrigin,
   type LinuxCapabilityInventory,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import type { CloudAudienceScope, LocalDisclosureEvidence } from '@deepseek-ai/dsh-experimental-project-workspace'
@@ -634,11 +636,13 @@ export class CloudPublishStore {
       const localDisclosure = await this.enforceLocalDisclosureBeforeTransfer({
         route: 'employee_attachment',
         workspaceDir: input.workspaceDir,
+        destinationProjectCode: derived.manifest.projectCode,
         destinationAudienceScope: derived.manifest.desiredAudience.groupReadable ? 'project_members' : 'narrow',
         manifestDigest: derived.validation.manifestDigest,
         files: filesToUpload,
         renewedReviewApprovalId: input.renewedReviewApprovalId,
         explicitReleaseApprovalId: input.explicitReleaseApprovalId,
+        explicitReleaseApprovalIds: input.explicitReleaseApprovalIds,
         fileDisclosures: input.fileDisclosures,
       })
       const uploadRequestId = input.uploadRequestId ?? randomUUID()
@@ -1997,11 +2001,13 @@ export class CloudPublishStore {
       const localDisclosure = await this.enforceLocalDisclosureBeforeTransfer({
         route: 'employee_attachment',
         workspaceDir: input.workspaceDir,
+        destinationProjectCode: derived.manifest.projectCode,
         destinationAudienceScope: input.audienceScope,
         manifestDigest: derived.validation.manifestDigest,
         files: verifiedFiles,
         renewedReviewApprovalId: input.renewedReviewApprovalId,
         explicitReleaseApprovalId: input.explicitReleaseApprovalId,
+        explicitReleaseApprovalIds: input.explicitReleaseApprovalIds,
         fileDisclosures: input.fileDisclosures,
       })
       const includeCapabilityDetails = this.supportsManifestV3()
@@ -2041,11 +2047,13 @@ export class CloudPublishStore {
   private async enforceLocalDisclosureBeforeTransfer(input: {
     readonly route: 'direct_publication' | 'employee_attachment'
     readonly workspaceDir: string
+    readonly destinationProjectCode: string
     readonly destinationAudienceScope: CloudAudienceScope
     readonly manifestDigest: string
     readonly files: ReadonlyMap<string, Buffer>
     readonly renewedReviewApprovalId?: string | undefined
     readonly explicitReleaseApprovalId?: string | undefined
+    readonly explicitReleaseApprovalIds?: readonly string[] | undefined
     readonly fileDisclosures?: Readonly<Record<string, {
       readonly [K in keyof DisclosureMetadata]?: DisclosureMetadata[K] | undefined
     }>> | undefined
@@ -2081,44 +2089,84 @@ export class CloudPublishStore {
       })
       : { workspacePersonalCredentialTainted: false, modifiedContinuationFiles: [] }
     const modifiedByRel = new Map(evidence.modifiedContinuationFiles.map(item => [item.relativePath, item]))
+    const matchedByRel = new Map<string, Array<{
+      readonly downloadedDigest: string
+      readonly sourceProjectCode: string
+      readonly sourceAudienceScope: CloudAudienceScope
+      readonly modified: boolean
+    }>>()
+    for (const item of evidence.matchedContinuationFiles ?? []) {
+      const list = matchedByRel.get(item.relativePath) ?? []
+      list.push(item)
+      matchedByRel.set(item.relativePath, list)
+    }
+    const hasPerFileMatches = evidence.matchedContinuationFiles !== undefined
     const resolvedFileDisclosures = new Map<string, Partial<DisclosureMetadata>>()
     const nonEmptyApprovalVerifier = (id: string): boolean => id.trim().length > 0
 
     let anyModified = evidence.modifiedContinuationFiles.length > 0
     let anyPersonal = evidence.workspacePersonalCredentialTainted
-    let aggregatedSourceScope: CloudAudienceScope | undefined = evidence.restrictedSourceAudienceScope
+    let singleFileSourceScope: CloudAudienceScope | undefined
+    let singleFileSourceOrigins: readonly DisclosureSourceOrigin[] = []
     let firstFileRenewedId = input.renewedReviewApprovalId
     let firstFileExplicitId = input.explicitReleaseApprovalId
+    const aggregatedExplicitIds = new Set<string>(
+      (input.explicitReleaseApprovalIds ?? []).map(id => id.trim()).filter(id => id.length > 0),
+    )
     const aggregatedSourceDigests = new Set<string>(fileDigests.map(f => f.sha256))
 
     for (const file of fileDigests) {
       const mod = modifiedByRel.get(file.relativePath)
+      const fileMatches = matchedByRel.get(file.relativePath) ?? []
       const callerDisc = input.fileDisclosures?.[file.relativePath]
       const isPersonal = evidence.workspacePersonalCredentialTainted
         || callerDisc?.containsPersonalConnectorOutput === true
         || callerDisc?.origin === 'personal_connector'
-      const isModified = mod !== undefined || callerDisc?.locallyModifiedContinuation === true
+      const isModified = mod !== undefined
+        || fileMatches.some(item => item.modified)
+        || callerDisc?.locallyModifiedContinuation === true
+      const isMatchedContinuation = isModified || fileMatches.length > 0
+      const fileSourceOrigins = mergeDisclosureSourceOrigins([
+        ...(mod !== undefined
+          ? [{ projectCode: mod.sourceProjectCode, audienceScope: mod.sourceAudienceScope }]
+          : []),
+        ...fileMatches.map(item => ({
+          projectCode: item.sourceProjectCode,
+          audienceScope: item.sourceAudienceScope,
+        })),
+        ...(callerDisc?.sourceOrigins ?? []),
+      ])
       const fileSourceScope = narrowestScope(
         mod?.sourceAudienceScope,
-        evidence.restrictedSourceAudienceScope,
+        ...fileSourceOrigins.map(item => item.audienceScope),
+        !hasPerFileMatches ? evidence.restrictedSourceAudienceScope : undefined,
         callerDisc?.sourceAudienceScope,
       )
       if (isPersonal) anyPersonal = true
       if (isModified) anyModified = true
-      aggregatedSourceScope = narrowestScope(aggregatedSourceScope, fileSourceScope)
+      if (fileDigests.length === 1) {
+        singleFileSourceScope = fileSourceScope
+        singleFileSourceOrigins = fileSourceOrigins
+      }
       const renewedId = callerDisc?.renewedReviewApprovalId ?? input.renewedReviewApprovalId
       const explicitId = callerDisc?.explicitReleaseApprovalId ?? input.explicitReleaseApprovalId
+      const fileExplicitIds = [...new Set([
+        ...(callerDisc?.explicitReleaseApprovalIds ?? []),
+        ...(input.explicitReleaseApprovalIds ?? []),
+      ].map(id => id.trim()).filter(id => id.length > 0))]
       if (firstFileRenewedId === undefined && renewedId !== undefined) firstFileRenewedId = renewedId
       if (firstFileExplicitId === undefined && explicitId !== undefined) firstFileExplicitId = explicitId
+      for (const id of fileExplicitIds) aggregatedExplicitIds.add(id)
       const fileSourceDigests = [
         file.sha256,
         ...(mod !== undefined ? [mod.downloadedDigest] : []),
+        ...fileMatches.map(item => item.downloadedDigest),
         ...(callerDisc?.sourceDigests ?? []),
       ]
       for (const digest of fileSourceDigests) aggregatedSourceDigests.add(digest)
       const origin = isPersonal
         ? 'personal_connector'
-        : isModified
+        : isMatchedContinuation
           ? 'continuation_artifact'
           : (callerDisc?.origin ?? 'local_authored')
       const fileMeta = disclosureMetadataSchema.parse({
@@ -2126,6 +2174,7 @@ export class CloudPublishStore {
         containsPersonalConnectorOutput: isPersonal,
         locallyModifiedContinuation: isModified,
         ...(fileSourceScope !== undefined ? { sourceAudienceScope: fileSourceScope } : {}),
+        ...(fileSourceOrigins.length > 0 ? { sourceOrigins: [...fileSourceOrigins] } : {}),
         sourceDigests: [...new Set(fileSourceDigests)],
         ...(renewedId !== undefined
           ? {
@@ -2134,10 +2183,12 @@ export class CloudPublishStore {
           }
           : {}),
         ...(explicitId !== undefined ? { explicitReleaseApprovalId: explicitId } : {}),
+        ...(fileExplicitIds.length > 0 ? { explicitReleaseApprovalIds: fileExplicitIds } : {}),
       })
       const fileDecision = evaluateDisclosurePolicy({
         route: 'employee_attachment',
         contentDigest: file.sha256,
+        destinationProjectCode: input.destinationProjectCode,
         destinationAudienceScope: input.destinationAudienceScope,
         metadata: fileMeta,
         verifyRenewedReviewApproval: nonEmptyApprovalVerifier,
@@ -2148,10 +2199,12 @@ export class CloudPublishStore {
         throw Object.assign(err, { code: fileDecision.code })
       }
       const needsWireDisclosure = isPersonal
-        || isModified
+        || isMatchedContinuation
         || fileSourceScope !== undefined
+        || fileSourceOrigins.length > 0
         || renewedId !== undefined
         || explicitId !== undefined
+        || fileExplicitIds.length > 0
         || callerDisc !== undefined
       if (needsWireDisclosure) {
         resolvedFileDisclosures.set(file.relativePath, fileMeta)
@@ -2164,6 +2217,14 @@ export class CloudPublishStore {
       const directBoundDigest = firstFileRenewedId !== undefined
         ? (soleFileSha ?? input.manifestDigest)
         : undefined
+      const directExplicitIds = [...aggregatedExplicitIds]
+      // For multi-file releases, every attached file already passed per-file `employee_attachment`
+      // verification with its own origins and approvals; carry single-file origins on the manifest
+      // when there is one file so single-file approvals bind identically on `direct_publication`.
+      const directSourceScope = fileDigests.length === 1
+        ? singleFileSourceScope
+        : (!hasPerFileMatches ? evidence.restrictedSourceAudienceScope : undefined)
+      const directSourceOrigins = fileDigests.length === 1 ? singleFileSourceOrigins : []
       const directMeta = disclosureMetadataSchema.parse({
         origin: anyPersonal
           ? 'personal_connector'
@@ -2172,7 +2233,8 @@ export class CloudPublishStore {
             : 'local_authored',
         containsPersonalConnectorOutput: anyPersonal,
         locallyModifiedContinuation: anyModified,
-        ...(aggregatedSourceScope !== undefined ? { sourceAudienceScope: aggregatedSourceScope } : {}),
+        ...(directSourceScope !== undefined ? { sourceAudienceScope: directSourceScope } : {}),
+        ...(directSourceOrigins.length > 0 ? { sourceOrigins: [...directSourceOrigins] } : {}),
         sourceDigests: [...aggregatedSourceDigests],
         ...(firstFileRenewedId !== undefined
           ? {
@@ -2181,10 +2243,12 @@ export class CloudPublishStore {
           }
           : {}),
         ...(firstFileExplicitId !== undefined ? { explicitReleaseApprovalId: firstFileExplicitId } : {}),
+        ...(directExplicitIds.length > 0 ? { explicitReleaseApprovalIds: directExplicitIds } : {}),
       })
       const directDecision = evaluateDisclosurePolicy({
         route: 'direct_publication',
         contentDigest: directBoundDigest ?? input.manifestDigest,
+        destinationProjectCode: input.destinationProjectCode,
         destinationAudienceScope: input.destinationAudienceScope,
         metadata: directMeta,
         verifyRenewedReviewApproval: nonEmptyApprovalVerifier,
@@ -2197,9 +2261,11 @@ export class CloudPublishStore {
       if (
         anyPersonal
         || anyModified
-        || aggregatedSourceScope !== undefined
+        || directSourceScope !== undefined
+        || directSourceOrigins.length > 0
         || firstFileRenewedId !== undefined
         || firstFileExplicitId !== undefined
+        || directExplicitIds.length > 0
       ) {
         manifestDisclosure = directMeta
       }
@@ -2274,11 +2340,13 @@ export class CloudPublishStore {
       const localDisclosure = await this.enforceLocalDisclosureBeforeTransfer({
         route: 'direct_publication',
         workspaceDir: input.workspaceDir,
+        destinationProjectCode: derived.manifest.projectCode,
         destinationAudienceScope: 'organization_wide',
         manifestDigest: derived.validation.manifestDigest,
         files: verifiedFiles,
         renewedReviewApprovalId: input.renewedReviewApprovalId,
         explicitReleaseApprovalId: input.explicitReleaseApprovalId,
+        explicitReleaseApprovalIds: input.explicitReleaseApprovalIds,
         fileDisclosures: input.fileDisclosures,
       })
       const files = Array.from(verifiedFiles, ([relativePath, buffer]) => {
@@ -2574,7 +2642,10 @@ export class CloudPublishStore {
       collisionPolicy: input.collisionPolicy,
       fetchChunk: params => client.readCloudArtifactChunk(deviceToken, params),
     }))
-    const parsedRef = cloudContinuationReferenceClientSchema.parse(reference)
+    const parsedRef = cloudContinuationReferenceClientSchema.parse({
+      ...reference,
+      sourceAudienceScope: reference.sourceAudienceScope ?? 'narrow',
+    })
     const record: StoredCloudContinuation = storedCloudContinuationSchema.parse({
       ...parsedRef,
       continuationId: randomUUID(),

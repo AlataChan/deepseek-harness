@@ -923,6 +923,7 @@ const projectHandoffPreviewBodySchema = z.object({
   rawPersonalConnectorSnippets: z.array(z.string().max(4000)).max(32).optional(),
   renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
   explicitReleaseApprovalId: z.string().trim().min(1).max(128).optional(),
+  explicitReleaseApprovalIds: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
 }).strict()
 
 const projectHandoffSubmitBodySchema = z.object({
@@ -958,6 +959,7 @@ const projectCodeOnlyBodySchema = z.object({
 
 const projectDisclosureRequestBodySchema = z.object({
   projectCode: z.string().trim().min(1).max(64),
+  destinationProjectCode: z.string().trim().min(1).max(64).optional(),
   boundDigest: z.string().regex(/^[0-9a-f]{64}$/),
   destinationAudienceScope: publicationAudienceScopeSchema,
   sourcePath: z.string().trim().min(1).max(512).optional(),
@@ -971,6 +973,7 @@ const projectDisclosureCancelBodySchema = z.object({
 
 const projectDisclosureApproveBodySchema = z.object({
   projectCode: z.string().trim().min(1).max(64),
+  destinationProjectCode: z.string().trim().min(1).max(64).optional(),
   boundDigest: z.string().regex(/^[0-9a-f]{64}$/),
   destinationAudienceScope: publicationAudienceScopeSchema,
   approvalId: z.string().trim().min(1).max(128).optional(),
@@ -1631,12 +1634,16 @@ export class ResidentAdminTlsServer {
             })
             return
           }
+          const targetProjectCode = parsed.data.destinationProjectCode ?? existing.destinationProjectCode ?? existing.projectCode
+          const expectedDestChatId = targetProjectCode !== existing.projectCode
+            ? `project:${targetProjectCode}:audience:${parsed.data.destinationAudienceScope}`
+            : `audience:${parsed.data.destinationAudienceScope}`
           await this.projectPublication.decideByEnrolledManager(device, {
             publicationId: existing.linkedPublicationId,
             decision: 'approve',
             expectedTaskId: `disclosure:${existing.approvalId}`,
             expectedRevisionId: `disclosure-rev:${existing.approvalId}`,
-            expectedDestinationChatId: `audience:${parsed.data.destinationAudienceScope}`,
+            expectedDestinationChatId: expectedDestChatId,
             expectedBindingDigest: parsed.data.boundDigest,
             expectedSummarySha256: parsed.data.boundDigest,
             reason: parsed.data.reason,

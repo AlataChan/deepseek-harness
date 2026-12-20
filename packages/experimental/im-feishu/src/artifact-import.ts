@@ -22,6 +22,7 @@ import {
   type ArtifactDownloadChunkResult,
   type ArtifactKind,
 } from './cloud-artifact-store.ts'
+import type { PublicationAudienceScope } from './cloud-org-schema.ts'
 
 /** Explicit local file collision policy during artifact import. */
 export const artifactCollisionPolicySchema = z.enum(['fail', 'rename', 'overwrite'])
@@ -48,6 +49,8 @@ export interface CloudContinuationReference {
   readonly bytes: number
   readonly sha256: string
   readonly sourceRefs: readonly string[]
+  /** Authoritative disclosure ceiling (`narrow` fail-closed when omitted by older servers). */
+  readonly sourceAudienceScope?: PublicationAudienceScope | undefined
   readonly importedPath: string
   readonly importedAt: string
 }
@@ -235,7 +238,11 @@ export async function downloadAndImportCloudArtifact(
       }
       if (!firstMeta) {
         firstMeta = chunk
-      } else if (chunk.totalBytes !== firstMeta.totalBytes || chunk.fileName !== firstMeta.fileName) {
+      } else if (
+        chunk.totalBytes !== firstMeta.totalBytes
+        || chunk.fileName !== firstMeta.fileName
+        || chunk.sourceAudienceScope !== firstMeta.sourceAudienceScope
+      ) {
         throw new ArtifactImportError('CHUNK_MISMATCH', 'Artifact metadata changed across chunks')
       }
       const raw = Buffer.from(chunk.dataBase64, 'base64')
@@ -320,6 +327,7 @@ export async function downloadAndImportCloudArtifact(
       bytes: firstMeta.totalBytes,
       sha256: finalSha256,
       sourceRefs: [...firstMeta.sourceRefs],
+      sourceAudienceScope: firstMeta.sourceAudienceScope ?? 'narrow',
       importedPath: finalPath,
       importedAt: new Date().toISOString(),
     }

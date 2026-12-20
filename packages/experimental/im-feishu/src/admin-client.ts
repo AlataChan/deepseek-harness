@@ -237,6 +237,7 @@ const artifactDownloadChunkSchema = z.object({
   generation: z.number().int().nonnegative(),
   snapshotVersion: z.string().min(1),
   sourceRefs: z.array(z.string().min(1)),
+  sourceAudienceScope: publicationAudienceScopeSchema.optional(),
 }).strict()
 
 const projectPublicationViewerSchema = cloudProjectPublicationRecordSchema.extend({
@@ -997,6 +998,7 @@ export class RemoteResidentAdminClient {
     readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
     readonly renewedReviewApprovalId?: string | undefined
     readonly explicitReleaseApprovalId?: string | undefined
+    readonly explicitReleaseApprovalIds?: readonly string[] | undefined
   }): Promise<HandoffExportPackage> {
     const hasPersonalSnippets = (input.rawPersonalConnectorSnippets ?? []).some(s => s.trim().length > 0)
     const hasPersonalDeliverable = input.selectedDeliverables.some(
@@ -1143,6 +1145,7 @@ export class RemoteResidentAdminClient {
    */
   async requestRenewedDisclosureReview(deviceToken: string, input: {
     readonly projectCode: string
+    readonly destinationProjectCode?: string | undefined
     readonly boundDigest: string
     readonly destinationAudienceScope: PublicationAudienceScope
     readonly sourcePath?: string | undefined
@@ -1207,6 +1210,7 @@ export class RemoteResidentAdminClient {
    */
   async approveRenewedDisclosureReview(managerDeviceToken: string | undefined, input: {
     readonly projectCode: string
+    readonly destinationProjectCode?: string | undefined
     readonly boundDigest: string
     readonly destinationAudienceScope: PublicationAudienceScope
     readonly approvalId?: string | undefined

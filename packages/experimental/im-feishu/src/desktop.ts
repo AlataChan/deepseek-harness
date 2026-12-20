@@ -162,6 +162,7 @@ export {
 } from './artifact-import.ts'
 export {
   artifactKindSchema,
+  deriveArtifactSourceAudienceScope,
   publicArtifactVersionViewSchema,
   publicTaskAttachmentViewSchema,
   type ArtifactKind,
@@ -215,7 +216,9 @@ export {
 } from './cloud-project-workspace.ts'
 export {
   disclosureMetadataSchema,
+  disclosureSourceOriginSchema,
   evaluateDisclosurePolicy,
+  mergeDisclosureSourceOrigins,
   handoffDeliverableItemSchema,
   handoffCitationItemSchema,
   handoffExportPackageSchema,
@@ -226,6 +229,7 @@ export {
   type DisclosureMetadata,
   type DisclosureOrigin,
   type DisclosureRoute,
+  type DisclosureSourceOrigin,
   type HandoffDeliverableItem,
   type HandoffCitationItem,
   type HandoffExportPackage,

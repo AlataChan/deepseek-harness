@@ -4058,14 +4058,30 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         const imageQualified = (await this.isModelRouteImageQualified?.(leadExec.modelRoute)) === true
         for (const ref of request.attachments) {
           const isPersonalRef = ref.fileName.startsWith('personal_connector:')
+          const attachDestScope = audience === 'group' ? 'project_members' as const : 'narrow' as const
+          const verifier = this.cloudDeploymentStore.getProjectDisclosureVerifier()
+          const resolvedAttachOrigins = verifier?.resolveAuthoritativeSourceOrigins?.({
+            destinationProjectCode: pinnedSpec.projectCode,
+            destinationAudienceScope: attachDestScope,
+            contentDigest: ref.sha256,
+            sourceDigests: [ref.sha256],
+            sourcePaths: [],
+          })
           const attachDisclosure = evaluateDisclosurePolicy({
             route: 'employee_attachment',
             contentDigest: ref.sha256,
-            destinationAudienceScope: audience === 'group' ? 'project_members' : 'narrow',
+            destinationProjectCode: pinnedSpec.projectCode,
+            destinationAudienceScope: attachDestScope,
             metadata: {
               origin: isPersonalRef ? 'personal_connector' : 'local_authored',
               containsPersonalConnectorOutput: isPersonalRef,
               locallyModifiedContinuation: false,
+              ...(resolvedAttachOrigins?.narrowestScope !== undefined
+                ? { sourceAudienceScope: resolvedAttachOrigins.narrowestScope }
+                : {}),
+              ...(resolvedAttachOrigins !== undefined && resolvedAttachOrigins.sourceOrigins.length > 0
+                ? { sourceOrigins: [...resolvedAttachOrigins.sourceOrigins] }
+                : {}),
               sourceDigests: [ref.sha256],
             },
           })

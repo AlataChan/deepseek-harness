@@ -2473,4 +2473,458 @@ else:
     await expect(fx.client.readProjectHandoff(dave.deviceToken, gammaSub.handoffId))
       .rejects.toMatchObject({ statusCode: 403, code: 'HANDOFF_NOT_DELIVERED' })
   })
+
+  it('enforces cross-project origin isolation, live source-manager release bound to destination project/scope/digest, final-commit rechecks, mixed sources, and private artifact ceilings', async () => {
+    const fx = await createHubHarness({ authorizedProjects: ['proj-alpha', 'proj-beta', 'proj-gamma'] })
+    const alice = await fx.enrollFirstAdmin()
+    const adminSession = alice.adminSession.sessionToken
+    const bob = await fx.enrollMember(adminSession, 'bob', 'Bob Multi-Project', ['proj-alpha', 'proj-beta', 'proj-gamma'])
+    const carol = await fx.enrollMember(adminSession, 'carol', 'Carol Alpha Manager', ['proj-alpha'])
+    const dave = await fx.enrollMember(adminSession, 'dave', 'Dave Beta Manager', ['proj-beta'])
+    const eve = await fx.enrollMember(adminSession, 'eve', 'Eve Gamma Manager', ['proj-gamma'])
+
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-alpha', memberId: 'carol', status: 'active' })
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-beta', memberId: 'dave', status: 'active' })
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-gamma', memberId: 'eve', status: 'active' })
+
+    const pushVaultFile = async (
+      deviceToken: string,
+      projectCode: string,
+      relativePath: string,
+      bytes: Buffer,
+      destinationAudienceScope: 'narrow' | 'project_members' | 'organization_wide',
+      operationId: string,
+      disclosure?: Record<string, unknown>,
+    ) => {
+      const sha = sha256Hex(bytes)
+      const begun = await fx.client.beginProjectAssetUpload(deviceToken, {
+        projectCode,
+        relativePath,
+        mediaType: 'text/markdown',
+        expectedByteLength: bytes.length,
+        expectedSha256: sha,
+        expectedBaseDigest: null,
+        destinationAudienceScope,
+        ...(disclosure !== undefined ? { disclosure } : {}),
+      })
+      await fx.client.uploadProjectAssetChunk(deviceToken, {
+        projectCode,
+        uploadId: begun.uploadId,
+        offset: 0,
+        dataBase64: bytes.toString('base64'),
+      })
+      return fx.client.commitProjectAssetUpload(deviceToken, {
+        projectCode,
+        uploadId: begun.uploadId,
+        expectedBaseDigest: null,
+        operationId,
+      })
+    }
+
+    // 1. Seed proj-alpha project_members, narrow, and organization_wide assets + proj-gamma narrow asset.
+    const alphaMembersBuf = Buffer.from('# Alpha Members Confidential\nOnly proj-alpha.\n', 'utf8')
+    const alphaMembersSha = sha256Hex(alphaMembersBuf)
+    await pushVaultFile(bob.deviceToken, 'proj-alpha', 'vault/alpha-members.md', alphaMembersBuf, 'project_members', 'op-seed-am')
+
+    const alphaNarrowBuf = Buffer.from('# Alpha Narrow Allowlist\nRestricted allowlist.\n', 'utf8')
+    const alphaNarrowSha = sha256Hex(alphaNarrowBuf)
+    await pushVaultFile(bob.deviceToken, 'proj-alpha', 'vault/alpha-narrow.md', alphaNarrowBuf, 'narrow', 'op-seed-an')
+
+    const alphaOrgWideBuf = Buffer.from('# Alpha Public Policy\nApproved organization-wide.\n', 'utf8')
+    await pushVaultFile(bob.deviceToken, 'proj-alpha', 'vault/alpha-orgwide.md', alphaOrgWideBuf, 'organization_wide', 'op-seed-ao')
+
+    const gammaNarrowBuf = Buffer.from('# Gamma Narrow Source\nOnly proj-gamma.\n', 'utf8')
+    const gammaNarrowSha = sha256Hex(gammaNarrowBuf)
+    await pushVaultFile(bob.deviceToken, 'proj-gamma', 'vault/gamma-narrow.md', gammaNarrowBuf, 'narrow', 'op-seed-gn')
+
+    // 2. Cross-project unchanged upload of project_members OR narrow fails closed EVEN WITH EQUAL SCOPE NAMES!
+    const crossCases: readonly (readonly [string, Buffer, 'narrow' | 'project_members'])[] = [
+      ['members-to-members', alphaMembersBuf, 'project_members'],
+      ['members-to-narrow', alphaMembersBuf, 'narrow'],
+      ['narrow-to-narrow', alphaNarrowBuf, 'narrow'],
+      ['narrow-to-members', alphaNarrowBuf, 'project_members'],
+    ]
+    for (const [label, buf, destScope] of crossCases) {
+      await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+        projectCode: 'proj-beta',
+        relativePath: `leaked/${label}.md`,
+        mediaType: 'text/markdown',
+        expectedByteLength: buf.length,
+        expectedSha256: sha256Hex(buf),
+        expectedBaseDigest: null,
+        destinationAudienceScope: destScope,
+      })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+    }
+
+    // 3. Organization-wide source and brand-new independent material upload cleanly without cross-project release!
+    const orgWideCopy = await pushVaultFile(bob.deviceToken, 'proj-beta', 'shared/orgwide-copy.md', alphaOrgWideBuf, 'project_members', 'op-orgwide-copy')
+    expect(orgWideCopy.asset.currentDigest).toBe(sha256Hex(alphaOrgWideBuf))
+    const independentBuf = Buffer.from('# Brand New Beta Material\nCompletely independent.\n', 'utf8')
+    const indepCommitted = await pushVaultFile(bob.deviceToken, 'proj-beta', 'vault/independent.md', independentBuf, 'project_members', 'op-indep-1')
+    expect(indepCommitted.asset.currentDigest).toBe(sha256Hex(independentBuf))
+
+    // 4. Destination manager Dave's self-approval on proj-beta MUST NOT unlock proj-alpha's material!
+    const daveSelfReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      boundDigest: alphaNarrowSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Invalid destination self-approval',
+    })
+    await fx.confirmSingleInboxDecision(dave, daveSelfReq.publicationId!, 'approve')
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'leaked/dave-self.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: alphaNarrowBuf.length,
+      expectedSha256: alphaNarrowSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        explicitReleaseApprovalId: daveSelfReq.approval.approvalId,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // 5. Source manager Carol's same-project approval (or approval targeting proj-gamma) MUST NOT unlock proj-beta!
+    const carolSameProjReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      boundDigest: alphaNarrowSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Same-project release only',
+    })
+    await fx.confirmSingleInboxDecision(carol, carolSameProjReq.publicationId!, 'approve')
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'leaked/same-proj-reuse.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: alphaNarrowBuf.length,
+      expectedSha256: alphaNarrowSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        explicitReleaseApprovalId: carolSameProjReq.approval.approvalId,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    const carolWrongDestReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-gamma',
+      boundDigest: alphaNarrowSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Bound to proj-gamma only',
+    })
+    await fx.confirmSingleInboxDecision(carol, carolWrongDestReq.publicationId!, 'approve')
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'leaked/wrong-dest.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: alphaNarrowBuf.length,
+      expectedSha256: alphaNarrowSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        explicitReleaseApprovalId: carolWrongDestReq.approval.approvalId,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // 6. Legitimate source-project release bound to (proj-alpha -> proj-beta, project_members, alphaMembersSha) succeeds!
+    const carolBetaReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      boundDigest: alphaMembersSha,
+      destinationAudienceScope: 'project_members',
+      sourcePath: 'vault/alpha-members.md',
+      reason: 'Approved release to proj-beta',
+    })
+    expect(carolBetaReq.approval.destinationProjectCode).toBe('proj-beta')
+    const carolInboxRec = await fx.client.getProjectPublication(carol.deviceToken, carolBetaReq.publicationId!, {
+      includeProjectDetails: true,
+    })
+    expect(carolInboxRec.destinationChatId).toBe('project:proj-beta:audience:project_members')
+    await fx.confirmSingleInboxDecision(carol, carolBetaReq.publicationId!, 'approve')
+
+    // Widening beyond approved project_members -> organization_wide is STILL blocked!
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'released/alpha-orgwide.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: alphaMembersBuf.length,
+      expectedSha256: alphaMembersSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'organization_wide',
+      disclosure: {
+        origin: 'continuation_artifact',
+        explicitReleaseApprovalId: carolBetaReq.approval.approvalId,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Exact approved (proj-beta, project_members) succeeds, and subsequent same-project proj-beta usage by Dave works!
+    const releasedToBeta = await pushVaultFile(
+      bob.deviceToken,
+      'proj-beta',
+      'released/alpha-members.md',
+      alphaMembersBuf,
+      'project_members',
+      'op-rel-beta-1',
+      {
+        origin: 'continuation_artifact',
+        sourceOrigins: [{ projectCode: 'proj-alpha', audienceScope: 'project_members' }],
+        explicitReleaseApprovalId: carolBetaReq.approval.approvalId,
+      },
+    )
+    expect(releasedToBeta.asset.currentDigest).toBe(alphaMembersSha)
+    const daveSameBetaReuse = await pushVaultFile(
+      dave.deviceToken,
+      'proj-beta',
+      'copies/dave-same-beta.md',
+      alphaMembersBuf,
+      'project_members',
+      'op-dave-same-beta',
+    )
+    expect(daveSameBetaReuse.asset.currentDigest).toBe(alphaMembersSha)
+
+    // 7. Live manager revocation BEFORE final commitAssetUpload fails closed and leaves vault unchanged!
+    const carolRevokeTestReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      boundDigest: alphaNarrowSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Release before manager revocation',
+    })
+    await fx.confirmSingleInboxDecision(carol, carolRevokeTestReq.publicationId!, 'approve')
+    const begunBeforeRevoke = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'released/revoked-at-commit.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: alphaNarrowBuf.length,
+      expectedSha256: alphaNarrowSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        explicitReleaseApprovalId: carolRevokeTestReq.approval.approvalId,
+      },
+    })
+    await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      uploadId: begunBeforeRevoke.uploadId,
+      offset: 0,
+      dataBase64: alphaNarrowBuf.toString('base64'),
+    })
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-alpha', memberId: 'carol', status: 'revoked' })
+    await expect(fx.client.commitProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      uploadId: begunBeforeRevoke.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'op-commit-after-mgr-revoke',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+    const betaAssetsAfterRevoke = await fx.client.listProjectAssets(dave.deviceToken, { projectCode: 'proj-beta' })
+    expect(betaAssetsAfterRevoke.some(a => a.relativePath === 'released/revoked-at-commit.md')).toBe(false)
+
+    // Restore Carol as proj-alpha manager for remaining checks.
+    await fx.client.setProjectManager(adminSession, { projectCode: 'proj-alpha', memberId: 'carol', status: 'active' })
+
+    // 8. Mixed multi-project derived content requires BOTH proj-alpha AND proj-gamma manager releases!
+    const mixedDerivedBuf = Buffer.from('# Combined Alpha + Gamma Synthesis\nDerived summary.\n', 'utf8')
+    const mixedDerivedSha = sha256Hex(mixedDerivedBuf)
+    const carolMixedReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      boundDigest: mixedDerivedSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Alpha half of mixed synthesis',
+    })
+    await fx.confirmSingleInboxDecision(carol, carolMixedReq.publicationId!, 'approve')
+
+    // Only Carol approved (missing Eve on proj-gamma) -> BLOCKED!
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'derived/mixed-synthesis.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: mixedDerivedBuf.length,
+      expectedSha256: mixedDerivedSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'derived_mixed',
+        sourceDigests: [alphaNarrowSha, gammaNarrowSha],
+        explicitReleaseApprovalIds: [carolMixedReq.approval.approvalId],
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Once Eve (proj-gamma manager) also approves for proj-beta -> SUCCEEDS!
+    const eveMixedReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-gamma',
+      destinationProjectCode: 'proj-beta',
+      boundDigest: mixedDerivedSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Gamma half of mixed synthesis',
+    })
+    await fx.confirmSingleInboxDecision(eve, eveMixedReq.publicationId!, 'approve')
+    const mixedOk = await pushVaultFile(
+      bob.deviceToken,
+      'proj-beta',
+      'derived/mixed-synthesis.md',
+      mixedDerivedBuf,
+      'project_members',
+      'op-mixed-ok',
+      {
+        origin: 'derived_mixed',
+        sourceDigests: [alphaNarrowSha, gammaNarrowSha],
+        explicitReleaseApprovalIds: [carolMixedReq.approval.approvalId, eveMixedReq.approval.approvalId],
+      },
+    )
+    expect(mixedOk.asset.currentDigest).toBe(mixedDerivedSha)
+
+    // 9. Separate renewed review on edits for cross-project modified continuation!
+    const editedCrossBuf = Buffer.from('# Edited Alpha Continuation for Beta\n', 'utf8')
+    const editedCrossSha = sha256Hex(editedCrossBuf)
+    const carolEditRelReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      destinationProjectCode: 'proj-beta',
+      boundDigest: editedCrossSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Cross-project release of edited alpha file',
+    })
+    await fx.confirmSingleInboxDecision(carol, carolEditRelReq.publicationId!, 'approve')
+
+    // Missing renewedReviewApprovalId (only explicitReleaseApprovalId) -> RENEWED_PUBLICATION_REVIEW_REQUIRED!
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'edited/from-alpha.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: editedCrossBuf.length,
+      expectedSha256: editedCrossSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+      disclosure: {
+        origin: 'continuation_artifact',
+        locallyModifiedContinuation: true,
+        sourceOrigins: [{ projectCode: 'proj-alpha', audienceScope: 'project_members' }],
+        sourceDigests: [alphaMembersSha],
+        explicitReleaseApprovalId: carolEditRelReq.approval.approvalId,
+      },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'RENEWED_PUBLICATION_REVIEW_REQUIRED' })
+
+    // Destination manager renewed review + source manager explicit release -> SUCCEEDS!
+    const daveRenewReq = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      boundDigest: editedCrossSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Renewed review on proj-beta for edited continuation',
+    })
+    await fx.confirmSingleInboxDecision(dave, daveRenewReq.publicationId!, 'approve')
+    const editedCrossOk = await pushVaultFile(
+      bob.deviceToken,
+      'proj-beta',
+      'edited/from-alpha.md',
+      editedCrossBuf,
+      'project_members',
+      'op-edited-cross-ok',
+      {
+        origin: 'continuation_artifact',
+        locallyModifiedContinuation: true,
+        sourceOrigins: [{ projectCode: 'proj-alpha', audienceScope: 'project_members' }],
+        sourceDigests: [alphaMembersSha],
+        renewedReviewApprovalId: daveRenewReq.approval.approvalId,
+        renewedReviewBoundDigest: editedCrossSha,
+        explicitReleaseApprovalId: carolEditRelReq.approval.approvalId,
+      },
+    )
+    expect(editedCrossOk.asset.currentDigest).toBe(editedCrossSha)
+
+    // 10. Private cloud task deliverable (CloudArtifactStore) preserves 'narrow' scope on chunk download AND server push!
+    const privBuf = Buffer.from('# Unapproved Private Task Deliverable\nStrictly private to Bob.\n', 'utf8')
+    const privSha = sha256Hex(privBuf)
+    await fx.artifactStore.recordTaskAdmitted({
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      taskId: 'task-priv-deliverable-1',
+      deliveryKey: 'del-priv-deliverable-1',
+      employeeId: 'emp-alpha',
+      revisionId: 'rev-priv-1',
+      generation: 1,
+      snapshotVersion: 'snap-priv-1',
+      ownerPersonKey: 'person-bob',
+      ownerMemberId: 'bob',
+      originAudience: 'private',
+      recipientPolicy: 'dm_only',
+      boundGroupChatId: null,
+      title: 'Private Task Deliverable',
+    })
+    const sealedPrivate = await fx.artifactStore.sealArtifactVersion({
+      tenantId: fx.tenantId,
+      projectCode: 'proj-alpha',
+      taskId: 'task-priv-deliverable-1',
+      deliveryKey: 'del-priv-deliverable-1',
+      employeeId: 'emp-alpha',
+      revisionId: 'rev-priv-1',
+      generation: 1,
+      snapshotVersion: 'snap-priv-1',
+      kind: 'report',
+      title: 'Private Memo',
+      fileName: 'private-memo.md',
+      mimeType: 'text/markdown',
+      content: privBuf,
+      ownerPersonKey: 'person-bob',
+      ownerMemberId: 'bob',
+      originAudience: 'private',
+      boundGroupChatId: null,
+      sourceRefs: [],
+    })
+    const privChunk = await fx.artifactStore.readVerifiedChunk({
+      artifactId: sealedPrivate.artifactId,
+      version: sealedPrivate.version,
+      expectedSha256: privSha,
+      offset: 0,
+      length: privBuf.length,
+    })
+    expect(privChunk.sourceAudienceScope).toBe('narrow')
+
+    // Uploading unchanged private deliverable straight into shared proj-alpha vault MUST FAIL CLOSED even with zero disclosure claims!
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'shared/leaked-private-deliverable.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: privBuf.length,
+      expectedSha256: privSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'project_members',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Uploading into proj-beta even as narrow MUST FAIL CLOSED!
+    await expect(fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-beta',
+      relativePath: 'shared/leaked-private-beta.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: privBuf.length,
+      expectedSha256: privSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'narrow',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'AUDIENCE_ESCALATION_BLOCKED' })
+
+    // Once Carol approves explicit release on proj-alpha -> proj-alpha (project_members), upload succeeds!
+    const carolPrivRelease = await fx.client.requestRenewedDisclosureReview(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      boundDigest: privSha,
+      destinationAudienceScope: 'project_members',
+      reason: 'Promote private task deliverable to project vault',
+    })
+    await fx.confirmSingleInboxDecision(carol, carolPrivRelease.publicationId!, 'approve')
+    const privPromoted = await pushVaultFile(
+      bob.deviceToken,
+      'proj-alpha',
+      'shared/approved-private-deliverable.md',
+      privBuf,
+      'project_members',
+      'op-priv-promoted',
+      {
+        origin: 'continuation_artifact',
+        explicitReleaseApprovalId: carolPrivRelease.approval.approvalId,
+      },
+    )
+    expect(privPromoted.asset.currentDigest).toBe(privSha)
+  })
 })
