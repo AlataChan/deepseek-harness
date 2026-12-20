@@ -193,6 +193,37 @@ export {
   PROJECT_MATERIAL_TOOLS,
 } from './project-material.ts'
 export {
+  cloudProjectPlanItemSchema,
+  cloudProjectActivityRecordSchema,
+  cloudProjectAssetRecordSchema,
+  cloudProjectAssetUploadRecordSchema,
+  planMutationOpSchema,
+  type CloudProjectPlanItem,
+  type CloudProjectPlanState,
+  type CloudProjectActivityRecord,
+  type CloudProjectAssetRecord,
+  type CloudProjectAssetUploadRecord,
+  type PlanMutationOp,
+} from './cloud-project-workspace.ts'
+export {
+  disclosureMetadataSchema,
+  handoffDeliverableItemSchema,
+  handoffCitationItemSchema,
+  handoffExportPackageSchema,
+  handoffAuditEntrySchema,
+  type DisclosureMetadata,
+  type DisclosureOrigin,
+  type HandoffDeliverableItem,
+  type HandoffCitationItem,
+  type HandoffExportPackage,
+  type HandoffAuditEntry,
+} from './cloud-disclosure-handoff.ts'
+export type {
+  AuthorizedProjectKbHit,
+  AuthorizedProjectKbReadResult,
+  AuthorizedProjectKbRetrieveResult,
+} from './project-kb-worker.ts'
+export {
   audienceCapabilityDiffSchema,
   publicationCapabilityDiffsSchema,
   computeAudienceDigest,

@@ -1,0 +1,170 @@
+import { describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import {
+  CredentialAccessDeniedError,
+  createCredentialTaskScope,
+  credentialKey,
+  credentialRef,
+  currentCredentialTaskId,
+} from '../src/index.ts'
+import { MemoryCredentials } from './memory.ts'
+
+describe('task-scoped pre-resolution credential gate', () => {
+  it('blocks personal refs and records in collaborative and cloud tasks unless explicitly locally confirmed', async () => {
+    const ctx = new Context()
+    const creds = new MemoryCredentials(ctx, {
+      PERSONAL_API_KEY: 'secret-personal',
+      SHARED_APPROVED_REF: 'secret-confirmed',
+      SHARED_UNCONFIRMED_REF: 'secret-unconfirmed',
+    })
+    const personalKey = credentialKey('connector', 'personal-feishu')
+    const confirmedKey = credentialKey('connector', 'project-confirmed')
+    const unconfirmedKey = credentialKey('connector', 'project-unconfirmed')
+    await creds.modifyRecord(personalKey, () => Promise.resolve({ kind: 'grant', payload: { accessToken: 'tok-p' } }))
+    await creds.modifyRecord(confirmedKey, () => Promise.resolve({ kind: 'grant', payload: { accessToken: 'tok-c' } }))
+    await creds.modifyRecord(unconfirmedKey, () => Promise.resolve({ kind: 'grant', payload: { accessToken: 'tok-u' } }))
+
+    expect(currentCredentialTaskId()).toBeNull()
+
+    const cloudScope = createCredentialTaskScope({
+      taskId: 'task-cloud-1',
+      mode: 'cloud_project',
+      allowedRefs: ['SHARED_APPROVED_REF', 'SHARED_UNCONFIRMED_REF'],
+      explicitLocalConfirmedRefs: new Set(['SHARED_APPROVED_REF']),
+      allowedKeys: [confirmedKey, unconfirmedKey],
+      explicitLocalConfirmedKeys: [confirmedKey],
+    })
+    expect(cloudScope.taskId).toBe('task-cloud-1')
+    expect(cloudScope.mode).toBe('cloud_project')
+    expect(cloudScope.transitionedToCollaboration).toBe(false)
+    expect(cloudScope.epoch).toBe(1)
+
+    await cloudScope.run(async () => {
+      expect(currentCredentialTaskId()).toBe('task-cloud-1')
+
+      // Confirmed shared ref & record succeed.
+      expect((await creds.resolve(credentialRef('SHARED_APPROVED_REF')))?.value).toBe('secret-confirmed')
+      expect(await creds.readRecord(confirmedKey)).toEqual({ kind: 'grant', payload: { accessToken: 'tok-c' } })
+      await creds.modifyRecord(confirmedKey, () => Promise.resolve({ kind: 'grant', payload: { accessToken: 'tok-c2' } }))
+
+      // Unconfirmed shared project ref & record fail closed.
+      await expect(creds.resolve(credentialRef('SHARED_UNCONFIRMED_REF'))).rejects.toMatchObject({
+        name: 'CredentialAccessDeniedError',
+        code: 'UNCONFIRMED_SHARED_CREDENTIAL',
+        operation: 'resolve',
+        target: 'SHARED_UNCONFIRMED_REF',
+        taskId: 'task-cloud-1',
+      })
+      await expect(creds.readRecord(unconfirmedKey)).rejects.toMatchObject({
+        code: 'UNCONFIRMED_SHARED_CREDENTIAL',
+        operation: 'readRecord',
+      })
+      await expect(creds.modifyRecord(unconfirmedKey, () => Promise.resolve(undefined))).rejects.toMatchObject({
+        code: 'UNCONFIRMED_SHARED_CREDENTIAL',
+        operation: 'modifyRecord',
+      })
+
+      // Personal ref & record fail closed.
+      await expect(creds.resolve(credentialRef('PERSONAL_API_KEY'))).rejects.toMatchObject({
+        code: 'PERSONAL_CREDENTIAL_BLOCKED',
+      })
+      await expect(creds.readRecord(personalKey)).rejects.toMatchObject({
+        code: 'PERSONAL_CREDENTIAL_BLOCKED',
+      })
+      await expect(creds.modifyRecord(personalKey, () => Promise.resolve(undefined))).rejects.toMatchObject({
+        code: 'PERSONAL_CREDENTIAL_BLOCKED',
+      })
+
+      // Non-local task personal results are never admissible.
+      expect(cloudScope.isPersonalResultAdmissible(1)).toBe(false)
+      expect(cloudScope.containPersonalResult(1, 'leaked')).toEqual({
+        admitted: false,
+        code: 'PERSONAL_CREDENTIAL_BLOCKED',
+      })
+    })
+  })
+
+  it('aborts in-flight personal calls and delegated seats on collaboration transition and contains late completions', async () => {
+    const ctx = new Context()
+    const creds = new MemoryCredentials(ctx, { PERSONAL_TOKEN: 'tok-local' })
+    const grantKey = credentialKey('connector', 'personal-mail')
+    await creds.modifyRecord(grantKey, () => Promise.resolve({ kind: 'grant', payload: { token: 'r1' } }))
+
+    const localScope = createCredentialTaskScope({
+      taskId: 'task-local-1',
+      mode: 'local_single_user',
+    })
+    const startedEpoch = localScope.epoch
+    const inFlightController = new AbortController()
+    const delegatedSeatController = new AbortController()
+    const detachedController = new AbortController()
+    const detachUnused = localScope.attachChildAbortController(detachedController)
+    detachUnused()
+    localScope.attachChildAbortController(inFlightController)
+    localScope.attachChildAbortController(delegatedSeatController)
+
+    await localScope.run(async () => {
+      // Single-user local task resolves & admits personal results cleanly before transition.
+      expect((await creds.resolve(credentialRef('PERSONAL_TOKEN')))?.value).toBe('tok-local')
+      expect(await creds.readRecord(grantKey)).toEqual({ kind: 'grant', payload: { token: 'r1' } })
+      expect(localScope.isPersonalResultAdmissible(startedEpoch)).toBe(true)
+      expect(localScope.containPersonalResult(startedEpoch, 'private-ok')).toEqual({
+        admitted: true,
+        value: 'private-ok',
+      })
+
+      // Transition into collaboration cancels root signal + attached calls/delegated seats.
+      const nextEpoch = localScope.transitionToCollaboration('Shared with team')
+      expect(nextEpoch).toBe(startedEpoch + 1)
+      expect(localScope.transitionToCollaboration()).toBe(nextEpoch)
+      expect(localScope.signal.aborted).toBe(true)
+      expect(inFlightController.signal.aborted).toBe(true)
+      expect(delegatedSeatController.signal.aborted).toBe(true)
+      expect(detachedController.signal.aborted).toBe(false)
+
+      // Late child controller attached after transition aborts immediately.
+      const lateChild = new AbortController()
+      const detachLate = localScope.attachChildAbortController(lateChild)
+      expect(lateChild.signal.aborted).toBe(true)
+      detachLate()
+
+      // Late completion from pre-transition call is contained and never admitted.
+      expect(localScope.isPersonalResultAdmissible(startedEpoch)).toBe(false)
+      expect(localScope.containPersonalResult(startedEpoch, 'late-personal-secret')).toEqual({
+        admitted: false,
+        code: 'COLLABORATION_TRANSITION_CANCELLED',
+      })
+
+      // Subsequent resolution/read/modify fails closed immediately.
+      await expect(creds.resolve(credentialRef('PERSONAL_TOKEN'))).rejects.toBeInstanceOf(CredentialAccessDeniedError)
+      await expect(creds.readRecord(grantKey)).rejects.toMatchObject({
+        code: 'COLLABORATION_TRANSITION_CANCELLED',
+      })
+      await expect(creds.modifyRecord(grantKey, () => Promise.resolve(undefined))).rejects.toMatchObject({
+        code: 'COLLABORATION_TRANSITION_CANCELLED',
+      })
+    })
+  })
+
+  it('supports registered external access gates via disposer', async () => {
+    const ctx = new Context()
+    const creds = new MemoryCredentials(ctx, { API_KEY: 'abc' })
+    const dispose = creds.registerAccessGate((op, target, taskId) => {
+      throw new CredentialAccessDeniedError(
+        'PERSONAL_CREDENTIAL_BLOCKED',
+        op,
+        target,
+        taskId,
+        'External gate denied access',
+      )
+    })
+
+    await expect(creds.resolve(credentialRef('API_KEY'))).rejects.toMatchObject({
+      code: 'PERSONAL_CREDENTIAL_BLOCKED',
+      taskId: null,
+    })
+
+    dispose()
+    expect((await creds.resolve(credentialRef('API_KEY')))?.value).toBe('abc')
+  })
+})

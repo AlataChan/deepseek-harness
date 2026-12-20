@@ -11,10 +11,28 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CredentialInfo, CredentialKey, CredentialRecord, CredentialRef } from './types.ts'
+import {
+  assertActiveCredentialScopeAllows,
+  currentCredentialTaskId,
+  type CredentialAccessGate,
+  type CredentialAccessOperation,
+} from './task-gate.ts'
 
 export type {
   ApiKeyRecord, CredentialInfo, CredentialKey, CredentialRecord, CredentialRef, GrantRecord,
 } from './types.ts'
+export {
+  assertActiveCredentialScopeAllows,
+  createCredentialTaskScope,
+  CredentialAccessDeniedError,
+  currentCredentialTaskId,
+  type CredentialAccessDenialCode,
+  type CredentialAccessGate,
+  type CredentialAccessMode,
+  type CredentialAccessOperation,
+  type CredentialAccessScopeInput,
+  type LiveCredentialTaskScope,
+} from './task-gate.ts'
 
 const REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 
@@ -169,8 +187,42 @@ declare module '@deepseek-ai/cordis' {
  * one lock).
  */
 export abstract class CredentialProvider extends Service {
+  private readonly accessGates = new Set<CredentialAccessGate>()
+
   constructor(ctx: Context) {
     super(ctx, 'credentials')
+  }
+
+  /**
+   * Register a pre-resolution access gate invoked ahead of `resolve()`, `readRecord()`, and
+   * `modifyRecord()`. Returns a disposer suitable for `ctx.effect()`.
+   *
+   * @param gate - Callback that throws when the current operation must be denied.
+   * @returns Disposer unregistering the gate.
+   */
+  registerAccessGate(gate: CredentialAccessGate): () => void {
+    this.accessGates.add(gate)
+    return () => {
+      this.accessGates.delete(gate)
+    }
+  }
+
+  /**
+   * Enforce the active `AsyncLocalStorage` task credential scope and every registered external
+   * access gate before resolving, reading, or mutating any secret value.
+   *
+   * @param operation - Guarded provider operation (`resolve`, `readRecord`, or `modifyRecord`).
+   * @param target - Requested `CredentialRef` or `CredentialKey` identifier.
+   */
+  protected assertCredentialAccess(
+    operation: CredentialAccessOperation,
+    target: CredentialRef | CredentialKey,
+  ): void {
+    assertActiveCredentialScopeAllows(operation, target)
+    const activeTaskId = currentCredentialTaskId()
+    for (const gate of this.accessGates) {
+      gate(operation, target, activeTaskId)
+    }
   }
 
   /**

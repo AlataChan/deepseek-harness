@@ -1,7 +1,8 @@
 /** Tenant process lifetime: durable sessions, receipt reconciliation and one explicit IPC transport. */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, realpath, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
@@ -36,7 +37,13 @@ import {
   OPTIONAL_PROJECT_TOOLS,
   OPTIONAL_WEB_TOOLS,
   PRIVATE_PILOT_TOOLS,
+  PROJECT_ASSET_PULL_TOOL,
+  PROJECT_ASSET_PUSH_TOOL,
+  PROJECT_KB_READ_TOOL,
+  PROJECT_KB_RETRIEVE_TOOL,
   PROJECT_MATERIAL_TOOLS,
+  PROJECT_PLAN_MUTATE_TOOL,
+  PROJECT_PLAN_QUERY_TOOL,
   TEAM_LEAD_PILOT_TOOLS,
   TEAM_SEAT_PILOT_TOOLS,
 } from './task-tool-gate.ts'
@@ -88,6 +95,15 @@ import {
   CloudConnectorService,
   cloudConnectorsDomainSpec,
 } from './cloud-connector-service.ts'
+import {
+  CloudProjectWorkspaceService,
+  cloudProjectWorkspaceDomainSpec,
+  cloudProjectWorkspaceLimitsSchema,
+  planMutationOpSchema,
+  type ProjectEmployeeExecutionContext,
+} from './cloud-project-workspace.ts'
+import { projectKbWorkerConfigSchema } from './project-kb-worker.ts'
+import { disclosureMetadataSchema } from './cloud-disclosure-handoff.ts'
 import { FeishuBaseCredentialStore } from './feishu-base-credentials.ts'
 import {
   FeishuBaseProvider,
@@ -120,6 +136,7 @@ import {
 import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
+  type AuthenticatedOrgDevice,
 } from './cloud-deployment-store.ts'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import {
@@ -222,6 +239,7 @@ declare module '@deepseek-ai/cordis' {
     imCloudSchedules?: CloudScheduleService
     imCloudDingTalk?: CloudDingTalkStore
     imCloudConnectors?: CloudConnectorService
+    imCloudProjectWorkspace?: CloudProjectWorkspaceService
     imConnectorFeishuBaseProvider?: FeishuBaseProvider
     imConnectorFeishuBaseFetch?: HttpFetchFn
     imCloudScheduleSender?: CloudScheduleRuntimeHooks['sendOutboundMessage']
@@ -360,6 +378,11 @@ export const runtimePluginConfigSchema = z.object({
     attachmentLimits: inboundAttachmentLimitsSchema.optional(),
     /** Optional approval lifetime in milliseconds for distinct Phase B project-owner publications. */
     projectPublicationTtlMs: z.number().int().positive().max(86_400_000).optional(),
+    /** Optional P1 Linux Project Hub limits and confined headless `octopus-kb` worker settings. */
+    projectWorkspace: z.object({
+      limits: cloudProjectWorkspaceLimitsSchema.optional(),
+      kbWorker: projectKbWorkerConfigSchema.optional(),
+    }).strict().optional(),
   }).strict().superRefine((admin, ctx) => {
     const policyFields = [
       admin.ingressRouteSocketRoot,
@@ -588,7 +611,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         return
       }
       if (!config.assistant) return
-      const allowed = assistantCatalog(ctx)?.getEffectiveCapabilities?.(agent.session.id)?.allowedTools
+      const allowed = assistantCatalog(ctx)?.getEffectiveCapabilities?.(agent.session.id).allowedTools
       if (tools === undefined) {
         if (allowed !== undefined) throw new TaskAdmissionError('insufficient-identity', 'Tool registry is not available')
         return
@@ -1695,6 +1718,36 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           ...(config.team?.audienceMaxAgeMs !== undefined ? { audienceMaxAgeMs: config.team.audienceMaxAgeMs } : {}),
         },
       )
+      const detectedBundledKbRoot = (() => {
+        if (adminConfig.projectWorkspace?.kbWorker !== undefined) return undefined
+        const candidate = resolve(dirname(process.execPath), '..', 'kb-runtime')
+        return existsSync(join(candidate, 'usr/bin/python3.11')) && existsSync(join(candidate, 'sidecar/sidecar.py'))
+          ? candidate
+          : undefined
+      })()
+      const projectWorkspaceService = new CloudProjectWorkspaceService({
+        domain: await facility.open(cloudProjectWorkspaceDomainSpec),
+        deploymentStore,
+        projectsRoot: join(config.stateDirectory, 'projects'),
+        ...(adminConfig.projectWorkspace?.limits !== undefined ? { limits: adminConfig.projectWorkspace.limits } : {}),
+        ...(adminConfig.projectWorkspace?.kbWorker !== undefined
+          ? { kbWorker: adminConfig.projectWorkspace.kbWorker }
+          : (detectedBundledKbRoot !== undefined ? { kbWorker: { kbRuntimeRoot: detectedBundledKbRoot } } : {})),
+      })
+      registerResidentProjectWorkspaceTools(ctx, service, deploymentStore, projectWorkspaceService)
+      deploymentStore.attachProjectReadinessHook(() => {
+        const regTools = new Set<string>(OPTIONAL_PROJECT_TOOLS.filter(t => ctx.tools.get(t) !== undefined))
+        const standingTeamsQualified = isReservedProvisioner(ctx.get('agentTeams'))
+          && ctx.tools.get('read') !== undefined
+          && ctx.tools.get('write') !== undefined
+          && ctx.tools.get('edit') !== undefined
+          && hasTeamToolSuite(ctx)
+        return projectWorkspaceService.inspectReadiness({
+          standingTeamsQualified,
+          supportedStandingTeams: standingTeamsQualified ? [...SUPPORTED_STANDING_TEAM_IDS] : [],
+          registeredTools: regTools,
+        })
+      })
       await projectPublication.recoverInterruptedDispatches()
       projectPublication.attachManagerDmVerifier({
         verifyPrivateDm: ({ person, chatId }) => {
@@ -2204,9 +2257,10 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
         }
       }
+      const isWorkerAborted = () => workerAbort.signal.aborted
       await runNotificationPass()
       notificationWorkerPromise = (async () => {
-        while (!workerAbort.signal.aborted) {
+        while (!isWorkerAborted()) {
           await new Promise<void>((resolveWait) => {
             const timer = setTimeout(() => {
               pendingWake = undefined
@@ -2224,7 +2278,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               resolveWait()
             }
           })
-          if (workerAbort.signal.aborted) break
+          if (isWorkerAborted()) break
           await runNotificationPass()
         }
       })()
@@ -2554,7 +2608,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
           return cloudConnectorService.listAuditEntries(100)
         },
-      })
+      }, projectWorkspaceService)
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
       ctx.provide('imCloudArtifacts', artifactStore)
@@ -2564,6 +2618,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       ctx.provide('imCloudSchedules', boundCloudSchedules)
       ctx.provide('imCloudDingTalk', cloudDingTalkStore)
       ctx.provide('imCloudConnectors', cloudConnectorService)
+      ctx.provide('imCloudProjectWorkspace', projectWorkspaceService)
       ctx.provide('imAdminTlsAddress', adminAddress)
     }
     if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {
@@ -3244,4 +3299,269 @@ function registerPhaseDConnectorTools(
       }, null, 2)
     },
   })), 'IM resident feishu_base_prepare_record_update tool')
+}
+
+function registerResidentProjectWorkspaceTools(
+  ctx: Context,
+  service: TenantRuntimeService,
+  deploymentStore: CloudDeploymentStore,
+  projectWorkspace: CloudProjectWorkspaceService,
+): void {
+  const resolvePinnedProjectExec = (exec: {
+    readonly sessionId?: string | undefined
+    readonly agent?: {
+      readonly session: {
+        readonly id: string
+        readonly header: { readonly parentSession?: string | undefined }
+      }
+    } | undefined
+  }): {
+    readonly pinned: PinnedSessionExecution
+    readonly device: AuthenticatedOrgDevice
+    readonly employeeCtx: ProjectEmployeeExecutionContext
+  } => {
+    const sid = exec.agent?.session.id ?? exec.sessionId
+    const parentSid = exec.agent?.session.header.parentSession
+    if (!sid) {
+      throw new TaskAdmissionError('insufficient-identity', 'Project workspace tools require an active pinned session')
+    }
+    const pinned = service.resolvePinnedSession(sid, parentSid)
+    if (!pinned) {
+      throw new TaskAdmissionError('insufficient-identity', 'Project workspace tools are only available to pinned published tasks')
+    }
+    const liveAccess = service.verifyLivePinnedTaskAccess(pinned)
+    if (!liveAccess.allowed) {
+      throw new TaskAdmissionError('revoked', liveAccess.reason)
+    }
+    const memberId = pinned.ownerMemberId
+    if (!memberId) {
+      throw new TaskAdmissionError('grant-mismatch', 'Project workspace tools require an enrolled organization member identity')
+    }
+    const member = deploymentStore.getOrgMember(memberId)
+    if (!member || member.status !== 'active') {
+      throw new TaskAdmissionError('revoked', `Organization member '${memberId}' is not active`)
+    }
+    const activeDevice = deploymentStore.listOrgDevicesForMember(memberId).find(d => d.status === 'active')
+    if (!activeDevice) {
+      throw new TaskAdmissionError('revoked', `Member '${memberId}' has no active enrolled device`)
+    }
+    const rev = deploymentStore.getRevision(pinned.revisionId)
+    const pinnedAssetDigests = new Set<string>(
+      (rev?.manifest?.files ?? []).map(f => f.sha256.toLowerCase()),
+    )
+    return {
+      pinned,
+      device: {
+        tenantId: member.tenantId,
+        organizationName: member.organizationName,
+        memberId: member.memberId,
+        displayName: member.displayName,
+        role: member.role,
+        deviceId: activeDevice.deviceId,
+        deviceLabel: activeDevice.label,
+        publicKeyFingerprint: activeDevice.publicKeyFingerprint,
+        authorizedProjects: member.authorizedProjects,
+        feishuPerson: member.feishuPerson ?? null,
+      },
+      employeeCtx: {
+        revisionId: pinned.revisionId,
+        audience: pinned.audience,
+        pinnedAssetDigests,
+      },
+    }
+  }
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_PLAN_QUERY_TOOL,
+    description: 'Query the authoritative project Plan board items for the active project.',
+    parameters: {
+      status: { type: 'string', description: 'Optional status filter: todo, in_progress, blocked, review, or done.' },
+      assigneeId: { type: 'string', description: 'Optional assignee identifier filter.' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    isConcurrencySafe: () => true,
+    execute(args, exec) {
+      const { pinned, device, employeeCtx } = resolvePinnedProjectExec(exec)
+      const parsed = z.object({
+        status: z.enum(['todo', 'in_progress', 'blocked', 'review', 'done']).optional(),
+        assigneeId: z.string().min(1).optional(),
+      }).strict().parse(args)
+      return Promise.resolve(JSON.stringify(projectWorkspace.queryPlan(device, {
+        projectCode: pinned.projectCode,
+        ...parsed,
+        employeeCtx,
+      }), null, 2))
+    },
+  })), 'IM resident project_plan_query tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_PLAN_MUTATE_TOOL,
+    description: 'Apply an optimistic-concurrency mutation to the project Plan board using expectedRevision.',
+    parameters: {
+      expectedRevision: { type: 'number', required: true, description: 'Expected current Plan revision integer.' },
+      operationId: { type: 'string', required: true, description: 'Idempotent operation identifier.' },
+      operationsJson: { type: 'string', required: true, description: 'JSON array of Plan mutation operations.' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const { pinned, device, employeeCtx } = resolvePinnedProjectExec(exec)
+      const parsed = z.object({
+        expectedRevision: z.number().int().nonnegative(),
+        operationId: z.string().min(1).max(128),
+        operationsJson: z.string().min(2),
+      }).strict().parse(args)
+      const ops = z.array(planMutationOpSchema).min(1).max(100).parse(JSON.parse(parsed.operationsJson))
+      const res = await projectWorkspace.mutatePlan(device, {
+        projectCode: pinned.projectCode,
+        expectedRevision: parsed.expectedRevision,
+        operationId: parsed.operationId,
+        operations: ops,
+        employeeCtx,
+      })
+      return JSON.stringify(res, null, 2)
+    },
+  })), 'IM resident project_plan_mutate tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_KB_RETRIEVE_TOOL,
+    description: 'Search the confined project Knowledge Base using explicit raw or all layer intersected with pinned snapshot assets.',
+    parameters: {
+      query: { type: 'string', required: true, description: 'Search query text.' },
+      layer: { type: 'string', description: 'Explicit search layer: raw or all (default raw).' },
+      limit: { type: 'number', description: 'Optional maximum hit count.' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const { pinned, device, employeeCtx } = resolvePinnedProjectExec(exec)
+      const parsed = z.object({
+        query: z.string().min(1).max(512),
+        layer: z.enum(['raw', 'all']).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      }).strict().parse(args)
+      const res = await projectWorkspace.retrieveKb(device, {
+        projectCode: pinned.projectCode,
+        ...parsed,
+        employeeCtx,
+      })
+      return JSON.stringify(res, null, 2)
+    },
+  })), 'IM resident project_kb_retrieve tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_KB_READ_TOOL,
+    description: 'Read a source-verified passage or document from the confined project Knowledge Base.',
+    parameters: {
+      path: { type: 'string', description: 'Verified raw relative path inside the KB vault.' },
+      passageId: { type: 'string', description: 'Verified passage ID returned by project_kb_retrieve.' },
+      maxChars: { type: 'number', description: 'Optional max character excerpt limit.' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const { pinned, device, employeeCtx } = resolvePinnedProjectExec(exec)
+      const parsed = z.object({
+        path: z.string().min(1).max(256).optional(),
+        passageId: z.string().min(1).max(256).optional(),
+        maxChars: z.number().int().min(256).max(64_000).optional(),
+      }).strict().parse(args)
+      const res = await projectWorkspace.readKbSource(device, {
+        projectCode: pinned.projectCode,
+        ...parsed,
+        employeeCtx,
+      })
+      return JSON.stringify(res, null, 2)
+    },
+  })), 'IM resident project_kb_read tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_ASSET_PULL_TOOL,
+    description: 'List or pull an approved immutable asset from the pinned project snapshot.',
+    parameters: {
+      relativePath: { type: 'string', description: 'Optional relative asset path to read; omitted lists pinned assets.' },
+      offset: { type: 'number', description: 'Optional byte offset when pulling a file chunk.' },
+      length: { type: 'number', description: 'Optional chunk byte length.' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const { pinned, device, employeeCtx } = resolvePinnedProjectExec(exec)
+      const parsed = z.object({
+        relativePath: z.string().min(1).max(256).optional(),
+        offset: z.number().int().nonnegative().optional(),
+        length: z.number().int().positive().max(512 * 1024).optional(),
+      }).strict().parse(args)
+      if (parsed.relativePath === undefined) {
+        return JSON.stringify({
+          assets: projectWorkspace.listAssets(device, { projectCode: pinned.projectCode, employeeCtx }),
+        }, null, 2)
+      }
+      const chunk = await projectWorkspace.downloadAssetChunk(device, {
+        projectCode: pinned.projectCode,
+        relativePath: parsed.relativePath,
+        offset: parsed.offset ?? 0,
+        length: parsed.length,
+        employeeCtx,
+      })
+      return JSON.stringify(chunk, null, 2)
+    },
+  })), 'IM resident project_asset_pull tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_ASSET_PUSH_TOOL,
+    description: 'Atomically push a UTF-8 asset into the project vault via expectedBaseDigest CAS and unified disclosure checks.',
+    parameters: {
+      relativePath: { type: 'string', required: true, description: 'Safe vault relative path (e.g., reports/summary.md).' },
+      mediaType: { type: 'string', required: true, description: 'MIME media type (e.g., text/markdown).' },
+      content: { type: 'string', required: true, description: 'UTF-8 content to upload.' },
+      expectedBaseDigest: { type: 'string', description: 'Expected prior SHA-256 hex digest, or omitted for a new file.' },
+      operationId: { type: 'string', description: 'Optional idempotent operation identifier.' },
+      disclosureJson: { type: 'string', description: 'Optional JSON disclosure metadata.' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const { pinned, device, employeeCtx } = resolvePinnedProjectExec(exec)
+      const parsed = z.object({
+        relativePath: z.string().min(1).max(256),
+        mediaType: z.string().min(1).max(128),
+        content: z.string(),
+        expectedBaseDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+        operationId: z.string().min(1).max(128).optional(),
+        disclosureJson: z.string().optional(),
+      }).strict().parse(args)
+      const bytes = Buffer.from(parsed.content, 'utf8')
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      const expectedBaseDigest = parsed.expectedBaseDigest ?? null
+      const disclosure = parsed.disclosureJson !== undefined
+        ? disclosureMetadataSchema.partial().parse(JSON.parse(parsed.disclosureJson))
+        : { origin: 'published_employee_output' as const }
+      const upload = await projectWorkspace.beginAssetUpload(device, {
+        projectCode: pinned.projectCode,
+        relativePath: parsed.relativePath,
+        mediaType: parsed.mediaType,
+        expectedByteLength: bytes.length,
+        expectedSha256: sha256,
+        expectedBaseDigest,
+        disclosure,
+        employeeCtx,
+      })
+      await projectWorkspace.uploadAssetChunk(device, {
+        projectCode: pinned.projectCode,
+        uploadId: upload.uploadId,
+        offset: 0,
+        dataBase64: bytes.toString('base64'),
+        employeeCtx,
+      })
+      const committed = await projectWorkspace.commitAssetUpload(device, {
+        projectCode: pinned.projectCode,
+        uploadId: upload.uploadId,
+        expectedBaseDigest,
+        operationId: parsed.operationId ?? `tool-push-${randomUUID().slice(0, 10)}`,
+        employeeCtx,
+      })
+      return JSON.stringify(committed, null, 2)
+    },
+  })), 'IM resident project_asset_push tool')
 }

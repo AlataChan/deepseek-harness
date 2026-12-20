@@ -611,13 +611,16 @@ export class LocalCredentialProvider extends CredentialProvider {
   }
 
   override resolve(ref: CredentialRef): Promise<ResolvedCredential | undefined> {
-    const stored = this.values.get(ref)
-    if (stored !== undefined) return Promise.resolve({ value: stored, source: 'file' })
-    const inherited = this.inherited(ref)
-    if (inherited !== undefined) return Promise.resolve({ value: inherited, source: 'env' })
-    const fallback = this.dotenvFallback(ref)
-    if (fallback !== undefined) return Promise.resolve({ value: fallback.value, source: fallback.source })
-    return Promise.resolve(undefined)
+    return Promise.resolve().then(() => {
+      this.assertCredentialAccess('resolve', ref)
+      const stored = this.values.get(ref)
+      if (stored !== undefined) return { value: stored, source: 'file' }
+      const inherited = this.inherited(ref)
+      if (inherited !== undefined) return { value: inherited, source: 'env' }
+      const fallback = this.dotenvFallback(ref)
+      if (fallback !== undefined) return { value: fallback.value, source: fallback.source }
+      return undefined
+    })
   }
 
   override describe(ref: CredentialRef): Promise<CredentialInfo> {
@@ -643,7 +646,10 @@ export class LocalCredentialProvider extends CredentialProvider {
   }
 
   override readRecord(key: CredentialKey): Promise<CredentialRecord | undefined> {
-    return Promise.resolve(this.records.get(key))
+    return Promise.resolve().then(() => {
+      this.assertCredentialAccess('readRecord', key)
+      return this.records.get(key)
+    })
   }
 
   override describeRecord(key: CredentialKey): Promise<CredentialRecordInfo> {
@@ -668,17 +674,20 @@ export class LocalCredentialProvider extends CredentialProvider {
     key: CredentialKey,
     mutate: (current: CredentialRecord | undefined) => Promise<CredentialRecord | undefined>,
   ): Promise<CredentialRecord | undefined> {
+    this.assertCredentialAccess('modifyRecord', key)
     if (this.isClosed()) throw new Error(`credentials-local is disposed: cannot modify "${key}"`)
     return this.enqueue(async () => {
       if (this.isClosed()) {
         throw new Error(`credentials-local was disposed before the queued "${key}" modify ran`)
       }
+      this.assertCredentialAccess('modifyRecord', key)
       await mkdir(dirname(this.spec.filename), { recursive: true, mode: 0o700 })
       return withFileLock(this.spec.filename, async () => {
         // Read-modify-write: `mutate` must decide against the record as it
         // stands now, not as this process last saw it — another process may
         // have rotated it since.
         await this.reconcileFromDisk()
+        this.assertCredentialAccess('modifyRecord', key)
         const current = this.records.get(key)
         const next = await mutate(current)
         if (next === undefined) return current

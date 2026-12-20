@@ -24,10 +24,13 @@ export class MemoryCredentials extends CredentialProvider {
   }
 
   override resolve(ref: CredentialRef): Promise<ResolvedCredential | undefined> {
-    const value = this.store.get(ref)
-    return Promise.resolve(value === undefined || value.length === 0
-      ? undefined
-      : { value, source: 'memory' })
+    return Promise.resolve().then(() => {
+      this.assertCredentialAccess('resolve', ref)
+      const value = this.store.get(ref)
+      return value === undefined || value.length === 0
+        ? undefined
+        : { value, source: 'memory' }
+    })
   }
 
   override describe(ref: CredentialRef): Promise<CredentialInfo> {
@@ -57,7 +60,10 @@ export class MemoryCredentials extends CredentialProvider {
   }
 
   override readRecord(key: CredentialKey): Promise<CredentialRecord | undefined> {
-    return Promise.resolve(this.records.get(key))
+    return Promise.resolve().then(() => {
+      this.assertCredentialAccess('readRecord', key)
+      return this.records.get(key)
+    })
   }
 
   override describeRecord(key: CredentialKey): Promise<CredentialRecordInfo> {
@@ -75,6 +81,7 @@ export class MemoryCredentials extends CredentialProvider {
     key: CredentialKey,
     mutate: (current: CredentialRecord | undefined) => Promise<CredentialRecord | undefined>,
   ): Promise<CredentialRecord | undefined> {
+    this.assertCredentialAccess('modifyRecord', key)
     const current = this.records.get(key)
     const next = await mutate(current)
     if (next === undefined) return current

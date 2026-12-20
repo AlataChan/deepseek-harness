@@ -18,6 +18,7 @@ import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { reuseSignedPlatform } from './reuse-signed-platform.mjs'
+import { assembleLinuxKbRuntime } from './build-linux-kb-runtime.mjs'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import {
@@ -59,6 +60,7 @@ async function main() {
   const outDir = resolve(optionalStringFlag(flags, 'out-dir') ?? join(REPO_ROOT, 'dist/linux-release'))
   const signingKeyPath = optionalStringFlag(flags, 'signing-key')
   const writeSigningKeyPath = optionalStringFlag(flags, 'write-signing-key')
+  const kbCacheDir = optionalStringFlag(flags, 'kb-cache-dir') ?? process.env.OCTOPUS_KB_OFFLINE_CACHE_DIR
   const ephemeralQaKey = flags['ephemeral-qa-key'] === true
   const allowDirtyQa = flags['allow-dirty-qa'] === true
 
@@ -225,9 +227,28 @@ async function main() {
     }
 
     const buildId = `${gitSha}-${randomUUID().slice(0, 6)}`
+    let kbRuntimeSummary = null
+    if (kbCacheDir) {
+      kbRuntimeSummary = await assembleLinuxKbRuntime({
+        arch,
+        kbCacheDir: resolve(kbCacheDir),
+        destDir: join(releaseDir, 'kb-runtime'),
+        dockerContext,
+        dockerImage,
+      })
+    }
+
     await fs.writeFile(
       join(releaseDir, 'release-meta.json'),
-      `${JSON.stringify({ version, arch, nodeVersion, gitSha, buildId, builtAt: new Date().toISOString() }, null, 2)}\n`,
+      `${JSON.stringify({
+        version,
+        arch,
+        nodeVersion,
+        gitSha,
+        buildId,
+        builtAt: new Date().toISOString(),
+        ...(kbRuntimeSummary ? { kbRuntime: { runtimeId: kbRuntimeSummary.runtimeId, pythonVersion: kbRuntimeSummary.pythonVersion, manifestSha256: kbRuntimeSummary.manifestSha256 } } : {}),
+      }, null, 2)}\n`,
       'utf8',
     )
 
@@ -239,14 +260,18 @@ async function main() {
     const tarFlags = process.platform === 'darwin'
       ? ['--no-xattrs', '--no-mac-metadata', '-czf']
       : ['-czf']
-    await run('tar', [
-      ...tarFlags, tarballPath,
-      '-C', stageRoot,
+    const tarEntries = [
       'release/bin',
       'release/scripts',
       'release/release-meta.json',
       'release/examples',
       'release/node_modules',
+      ...(kbRuntimeSummary ? ['release/kb-runtime'] : []),
+    ]
+    await run('tar', [
+      ...tarFlags, tarballPath,
+      '-C', stageRoot,
+      ...tarEntries,
     ], 300_000, { COPYFILE_DISABLE: '1' })
     const tarballStat = await fs.stat(tarballPath)
     const bundleSha256 = await sha256File(tarballPath)
@@ -300,6 +325,20 @@ async function main() {
         landlockProbe: nativePrep.probe ?? null,
       },
       scripts: scriptDigests,
+      kbRuntime: kbRuntimeSummary
+        ? {
+            runtimeId: kbRuntimeSummary.runtimeId,
+            pythonVersion: kbRuntimeSummary.pythonVersion,
+            multiarch: kbRuntimeSummary.multiarch,
+            supportedConverters: kbRuntimeSummary.supportedConverters,
+            fileCount: kbRuntimeSummary.fileCount,
+            unpackedBytes: kbRuntimeSummary.unpackedBytes,
+            pythonSha256: kbRuntimeSummary.pythonSha256,
+            sidecarSha256: kbRuntimeSummary.sidecarSha256,
+            manifestSha256: kbRuntimeSummary.manifestSha256,
+            noticesSha256: kbRuntimeSummary.noticesSha256,
+          }
+        : null,
     }
     const manifestBytes = Buffer.from(`${JSON.stringify(manifestObj, null, 2)}\n`, 'utf8')
     const manifestSha256 = sha256Buffer(manifestBytes)

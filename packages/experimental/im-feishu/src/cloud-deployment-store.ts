@@ -2029,6 +2029,17 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * List enrolled device records belonging to a specific organization member.
+   *
+   * @param memberId - Organization member identifier.
+   * @returns Enrolled device records owned by `memberId`.
+   */
+  listOrgDevicesForMember(memberId: string): readonly OrgDeviceRecord[] {
+    const tenantId = this.getInventory().tenantId
+    return tableValues(this.orgDevices).filter(d => d.tenantId === tenantId && d.memberId === memberId)
+  }
+
+  /**
    * Authenticate an enrolled organization member device bearer token (`dsh-dev.<deviceId>.<secret>`).
    * Rejects removed members (invalidating all their devices), revoked single devices (leaving other
    * devices usable), wrong-tenant tokens, legacy tokens, and participant room credentials.

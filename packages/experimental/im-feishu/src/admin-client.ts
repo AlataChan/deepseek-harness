@@ -9,9 +9,36 @@
  */
 
 import { request as httpsRequest, type RequestOptions } from 'node:https'
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { checkServerIdentity } from 'node:tls'
 import { z } from 'zod'
+import {
+  cloudProjectActivityRecordSchema,
+  cloudProjectAssetRecordSchema,
+  cloudProjectAssetUploadRecordSchema,
+  cloudProjectPlanItemSchema,
+  cloudProjectRenewedApprovalRecordSchema,
+  type CloudProjectActivityRecord,
+  type CloudProjectAssetRecord,
+  type CloudProjectAssetUploadRecord,
+  type CloudProjectPlanItem,
+  type PlanMutationOp,
+} from './cloud-project-workspace.ts'
+import {
+  handoffAuditEntrySchema,
+  handoffExportPackageSchema,
+  type DisclosureMetadata,
+  type HandoffAuditEntry,
+  type HandoffCitationItem,
+  type HandoffDeliverableItem,
+  type HandoffExportPackage,
+} from './cloud-disclosure-handoff.ts'
+import type {
+  AuthorizedProjectKbReadResult,
+  AuthorizedProjectKbRetrieveResult,
+} from './project-kb-worker.ts'
 import {
   capabilityDisableStateSchema,
   cloudPhaseCReadinessSchema,
@@ -550,6 +577,508 @@ export class RemoteResidentAdminClient {
       throw this.toError(response.statusCode, response.body, 'Reading project workspace capabilities failed')
     }
     return cloudProjectWorkspaceReadinessSchema.parse(response.body)
+  }
+
+  /**
+   * Query the authoritative Linux Project Hub Plan board for a project.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code and optional status/assignee filter.
+   * @returns Current Plan revision and visible items.
+   */
+  async queryProjectPlan(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly status?: CloudProjectPlanItem['status'] | undefined
+    readonly assigneeId?: string | undefined
+  }): Promise<{
+    readonly projectCode: string
+    readonly revision: number
+    readonly items: readonly CloudProjectPlanItem[]
+    readonly updatedAt: string | null
+  }> {
+    const response = await this.postJson('/v1/org/projects/plan/query', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Querying project plan failed')
+    }
+    return z.object({
+      projectCode: z.string().min(1),
+      revision: z.number().int().nonnegative(),
+      items: z.array(cloudProjectPlanItemSchema),
+      updatedAt: z.iso.datetime().nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Apply transactional Plan mutations guarded by `expectedRevision` and idempotent `operationId`.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, expected revision, operation ID, and mutation list.
+   * @returns Updated Plan state and idempotency flag.
+   */
+  async mutateProjectPlan(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly expectedRevision: number
+    readonly operationId: string
+    readonly operations: readonly PlanMutationOp[]
+  }): Promise<{
+    readonly projectCode: string
+    readonly revision: number
+    readonly items: readonly CloudProjectPlanItem[]
+    readonly idempotentReplay: boolean
+    readonly updatedAt: string
+  }> {
+    const response = await this.postJson('/v1/org/projects/plan/mutate', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Mutating project plan failed')
+    }
+    return z.object({
+      projectCode: z.string().min(1),
+      revision: z.number().int().nonnegative(),
+      items: z.array(cloudProjectPlanItemSchema),
+      idempotentReplay: z.boolean(),
+      updatedAt: z.iso.datetime(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List per-project Activity events visible to the enrolled caller.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code and optional limit/pagination/own-private flags.
+   * @returns Filtered activity events ordered newest-first.
+   */
+  async listProjectActivity(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly limit?: number | undefined
+    readonly beforeSeq?: number | undefined
+    readonly includeOwnPrivate?: boolean | undefined
+  }): Promise<readonly CloudProjectActivityRecord[]> {
+    const response = await this.postJson('/v1/org/projects/activity/list', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project activity failed')
+    }
+    return z.object({ events: z.array(cloudProjectActivityRecordSchema) }).strict().parse(response.body).events
+  }
+
+  /**
+   * List immutable vault assets for a project.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code and optional `includeRemoved` flag.
+   * @returns Visible vault asset records.
+   */
+  async listProjectAssets(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly includeRemoved?: boolean | undefined
+  }): Promise<readonly CloudProjectAssetRecord[]> {
+    const response = await this.postJson('/v1/org/projects/assets/list', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project assets failed')
+    }
+    return z.object({ assets: z.array(cloudProjectAssetRecordSchema) }).strict().parse(response.body).assets
+  }
+
+  /**
+   * Start a resumable chunked upload into a project's immutable vault.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Target asset path, expected byte length, SHA-256, `expectedBaseDigest`, and disclosure metadata.
+   * @returns Created upload staging record.
+   */
+  async beginProjectAssetUpload(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly relativePath: string
+    readonly mediaType: string
+    readonly expectedByteLength: number
+    readonly expectedSha256: string
+    readonly expectedBaseDigest: string | null
+    readonly destinationAudienceScope?: PublicationAudienceScope | undefined
+    readonly disclosure?: Partial<DisclosureMetadata> | undefined
+  }): Promise<CloudProjectAssetUploadRecord> {
+    const response = await this.postJson('/v1/org/projects/assets/upload/begin', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Starting project asset upload failed')
+    }
+    return z.object({ upload: cloudProjectAssetUploadRecordSchema }).strict().parse(response.body).upload
+  }
+
+  /**
+   * Upload or resume one bounded chunk for an in-progress vault upload.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, upload ID, byte offset, and base64 chunk bytes.
+   * @returns Updated upload progress record.
+   */
+  async uploadProjectAssetChunk(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly uploadId: string
+    readonly offset: number
+    readonly dataBase64: string
+  }): Promise<CloudProjectAssetUploadRecord> {
+    const response = await this.postJson('/v1/org/projects/assets/upload/chunk', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Uploading project asset chunk failed')
+    }
+    return z.object({ upload: cloudProjectAssetUploadRecordSchema }).strict().parse(response.body).upload
+  }
+
+  /**
+   * Atomically commit a completed chunked vault upload via `expectedBaseDigest` CAS.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, upload ID, `expectedBaseDigest`, and idempotent `operationId`.
+   * @returns Committed immutable asset record, replay flag, and KB indexing flag.
+   */
+  async commitProjectAssetUpload(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly uploadId: string
+    readonly expectedBaseDigest: string | null
+    readonly operationId: string
+  }): Promise<{
+    readonly asset: CloudProjectAssetRecord
+    readonly idempotentReplay: boolean
+    readonly kbIndexed: boolean
+  }> {
+    const response = await this.postJson('/v1/org/projects/assets/upload/commit', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Committing project asset upload failed')
+    }
+    return z.object({
+      asset: cloudProjectAssetRecordSchema,
+      idempotentReplay: z.boolean(),
+      kbIndexed: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Download one chunk of an immutable project vault asset.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, asset path, optional version SHA-256, byte offset, and chunk length.
+   * @returns Base64 chunk payload, full SHA-256, total size, next offset, and EOF flag.
+   */
+  async downloadProjectAssetChunk(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly relativePath: string
+    readonly versionDigest?: string | undefined
+    readonly offset: number
+    readonly length?: number | undefined
+  }): Promise<{
+    readonly projectCode: string
+    readonly relativePath: string
+    readonly sha256: string
+    readonly mediaType: string
+    readonly offset: number
+    readonly totalBytes: number
+    readonly dataBase64: string
+    readonly nextOffset: number
+    readonly eof: boolean
+  }> {
+    const response = await this.postJson('/v1/org/projects/assets/download/chunk', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Downloading project asset chunk failed')
+    }
+    return z.object({
+      projectCode: z.string().min(1),
+      relativePath: z.string().min(1),
+      sha256: z.string().regex(/^[0-9a-f]{64}$/),
+      mediaType: z.string().min(1),
+      offset: z.number().int().nonnegative(),
+      totalBytes: z.number().int().nonnegative(),
+      dataBase64: z.string(),
+      nextOffset: z.number().int().nonnegative(),
+      eof: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Download an immutable project vault asset in chunks into `destPath`, verifying full SHA-256
+   * before atomic rename and immediately discarding any incomplete temporary file on mid-download
+   * revocation or verification failure.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, asset path, local destination path, optional version digest & chunk size.
+   * @returns Verified downloaded file path, byte length, and SHA-256 digest.
+   */
+  async downloadProjectAssetToLocal(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly relativePath: string
+    readonly destPath: string
+    readonly versionDigest?: string | undefined
+    readonly chunkBytes?: number | undefined
+    readonly onAfterChunk?: (chunkIndex: number) => Promise<void> | void
+  }): Promise<{ readonly destPath: string; readonly byteLength: number; readonly sha256: string }> {
+    const dir = dirname(input.destPath)
+    await mkdir(dir, { recursive: true })
+    const tmpPath = `${input.destPath}.part-${randomUUID().slice(0, 8)}`
+    const chunks: Buffer[] = []
+    let expectedSha256 = ''
+    let offset = 0
+    let chunkIndex = 0
+    try {
+      while (true) {
+        const chunk = await this.downloadProjectAssetChunk(deviceToken, {
+          projectCode: input.projectCode,
+          relativePath: input.relativePath,
+          ...(input.versionDigest !== undefined ? { versionDigest: input.versionDigest } : {}),
+          offset,
+          ...(input.chunkBytes !== undefined ? { length: input.chunkBytes } : {}),
+        })
+        if (expectedSha256 === '') expectedSha256 = chunk.sha256
+        else if (expectedSha256 !== chunk.sha256) {
+          throw new ResidentAdminClientError(409, 'DOWNLOAD_DIGEST_CHANGED', 'Asset version digest changed during download')
+        }
+        const buf = Buffer.from(chunk.dataBase64, 'base64')
+        chunks.push(buf)
+        await writeFile(tmpPath, Buffer.concat(chunks), { mode: 0o600 })
+        offset = chunk.nextOffset
+        if (input.onAfterChunk !== undefined) {
+          await input.onAfterChunk(chunkIndex)
+        }
+        chunkIndex += 1
+        if (chunk.eof) break
+      }
+      const full = Buffer.concat(chunks)
+      const actualSha256 = createHash('sha256').update(full).digest('hex')
+      if (actualSha256 !== expectedSha256) {
+        throw new ResidentAdminClientError(422, 'DOWNLOAD_DIGEST_MISMATCH', 'Downloaded asset SHA-256 verification failed')
+      }
+      await rename(tmpPath, input.destPath)
+      return { destPath: input.destPath, byteLength: full.length, sha256: actualSha256 }
+    } catch (error) {
+      await unlink(tmpPath).catch(() => undefined)
+      throw error
+    }
+  }
+
+  /**
+   * Mark a project vault asset `source-removed` and invalidate its KB derivatives.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, relative path, and optional reason.
+   * @returns Updated asset record.
+   */
+  async removeProjectAsset(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly relativePath: string
+    readonly reason?: string | undefined
+  }): Promise<CloudProjectAssetRecord> {
+    const response = await this.postJson('/v1/org/projects/assets/remove', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Removing project asset failed')
+    }
+    return z.object({ asset: cloudProjectAssetRecordSchema }).strict().parse(response.body).asset
+  }
+
+  /**
+   * Search a project's confined headless `octopus-kb` using explicit `raw` or `all` layer.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, query text, explicit layer, and optional limit.
+   * @returns Strictly visibility-filtered KB hits and denial counters.
+   */
+  async retrieveProjectKb(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly query: string
+    readonly layer?: 'raw' | 'all' | undefined
+    readonly limit?: number | undefined
+  }): Promise<AuthorizedProjectKbRetrieveResult> {
+    const response = await this.postJson('/v1/org/projects/kb/retrieve', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Searching project KB failed')
+    }
+    return z.object({
+      layer: z.enum(['raw', 'all']),
+      hits: z.array(z.object({
+        passageId: z.string(),
+        path: z.string(),
+        text: z.string(),
+        verification: z.literal('source-verified'),
+        sourceDigest: z.string().regex(/^[0-9a-f]{64}$/),
+        score: z.number().nullable(),
+        layer: z.enum(['raw', 'wiki']),
+      }).strict()),
+      deniedUnverifiedCount: z.number().int().nonnegative(),
+      deniedRemovedOrUnauthorizedCount: z.number().int().nonnegative(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read one verified passage or source document from a project's confined `octopus-kb`.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Project code, passage ID or raw path, and optional maxChars.
+   * @returns Verified source excerpt.
+   */
+  async readProjectKb(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly path?: string | undefined
+    readonly passageId?: string | undefined
+    readonly maxChars?: number | undefined
+  }): Promise<AuthorizedProjectKbReadResult> {
+    const response = await this.postJson('/v1/org/projects/kb/read', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project KB source failed')
+    }
+    return z.object({
+      path: z.string(),
+      sourceDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      text: z.string(),
+      verification: z.literal('source-verified'),
+      truncated: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Generate a digest-bound redaction preview for a candidate handoff export package.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Candidate handoff fields.
+   * @returns Persisted `preview` handoff export package.
+   */
+  async previewProjectHandoff(deviceToken: string, input: {
+    readonly sourceProjectCode: string
+    readonly destinationProjectCode: string
+    readonly destinationAudienceScope: PublicationAudienceScope
+    readonly rawSummary: string
+    readonly selectedDeliverables: readonly HandoffDeliverableItem[]
+    readonly permittedCitations: readonly HandoffCitationItem[]
+    readonly rawPersonalConnectorSnippets?: readonly string[] | undefined
+    readonly renewedReviewApprovalId?: string | undefined
+  }): Promise<HandoffExportPackage> {
+    const response = await this.postJson('/v1/org/projects/handoff/preview', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Previewing project handoff failed')
+    }
+    return z.object({ handoff: handoffExportPackageSchema }).strict().parse(response.body).handoff
+  }
+
+  /**
+   * Submit a previewed handoff export package into manager review, bound to exact digest & destination.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Handoff ID, expected export digest, and expected destination.
+   * @returns Updated `pending_review` handoff export package.
+   */
+  async submitProjectHandoff(deviceToken: string, input: {
+    readonly handoffId: string
+    readonly expectedExportDigest: string
+    readonly expectedDestinationProjectCode: string
+    readonly expectedDestinationAudienceScope: PublicationAudienceScope
+    readonly linkedPublicationId?: string | undefined
+  }): Promise<HandoffExportPackage> {
+    const response = await this.postJson('/v1/org/projects/handoff/submit', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Submitting project handoff failed')
+    }
+    return z.object({ handoff: handoffExportPackageSchema }).strict().parse(response.body).handoff
+  }
+
+  /**
+   * Approve or reject a pending handoff export as a designated project manager.
+   *
+   * @param deviceToken - Active enrolled device bearer token of a designated project manager.
+   * @param input - Handoff ID, decision, bound digest & destination, and optional reason.
+   * @returns Updated handoff package and optional renewed-approval ID.
+   */
+  async decideProjectHandoff(deviceToken: string, input: {
+    readonly handoffId: string
+    readonly decision: 'approve' | 'reject'
+    readonly expectedExportDigest: string
+    readonly expectedDestinationProjectCode: string
+    readonly expectedDestinationAudienceScope: PublicationAudienceScope
+    readonly reason?: string | undefined
+  }): Promise<{ readonly handoff: HandoffExportPackage; readonly renewedApprovalId: string | null }> {
+    const response = await this.postJson('/v1/org/projects/handoff/decide', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Deciding project handoff failed')
+    }
+    return z.object({
+      handoff: handoffExportPackageSchema,
+      renewedApprovalId: z.string().nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Cancel a preview or pending-review handoff export.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Handoff ID and optional reason.
+   * @returns Cancelled handoff package.
+   */
+  async cancelProjectHandoff(deviceToken: string, input: {
+    readonly handoffId: string
+    readonly reason?: string | undefined
+  }): Promise<HandoffExportPackage> {
+    const response = await this.postJson('/v1/org/projects/handoff/cancel', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling project handoff failed')
+    }
+    return z.object({ handoff: handoffExportPackageSchema }).strict().parse(response.body).handoff
+  }
+
+  /**
+   * Read an approved & delivered handoff export (live recipient + source reauthorization on every read).
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param handoffId - Handoff identifier.
+   * @returns Authorized immutable handoff package.
+   */
+  async readProjectHandoff(deviceToken: string, handoffId: string): Promise<HandoffExportPackage> {
+    const response = await this.postJson('/v1/org/projects/handoff/read', { handoffId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project handoff failed')
+    }
+    return z.object({ handoff: handoffExportPackageSchema }).strict().parse(response.body).handoff
+  }
+
+  /**
+   * List handoff exports visible to the caller for a project.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param projectCode - Project code.
+   * @returns Visible handoff packages.
+   */
+  async listProjectHandoffs(deviceToken: string, projectCode: string): Promise<readonly HandoffExportPackage[]> {
+    const response = await this.postJson('/v1/org/projects/handoff/list', { projectCode }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project handoffs failed')
+    }
+    return z.object({ handoffs: z.array(handoffExportPackageSchema) }).strict().parse(response.body).handoffs
+  }
+
+  /**
+   * List redacted handoff audit log entries for a project.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param projectCode - Project code.
+   * @returns Redacted handoff audit entries.
+   */
+  async listProjectHandoffAudit(deviceToken: string, projectCode: string): Promise<readonly HandoffAuditEntry[]> {
+    const response = await this.postJson('/v1/org/projects/handoff/audit', { projectCode }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project handoff audit failed')
+    }
+    return z.object({ audit: z.array(handoffAuditEntrySchema) }).strict().parse(response.body).audit
+  }
+
+  /**
+   * Record a designated project manager's renewed publication review approval bound to an exact digest.
+   *
+   * @param managerDeviceToken - Active enrolled device bearer token of a designated project manager.
+   * @param input - Project code, exact bound SHA-256 digest, and approved destination audience scope.
+   * @returns Persisted renewed-review approval receipt.
+   */
+  async approveRenewedDisclosureReview(managerDeviceToken: string, input: {
+    readonly projectCode: string
+    readonly boundDigest: string
+    readonly destinationAudienceScope: PublicationAudienceScope
+  }): Promise<z.infer<typeof cloudProjectRenewedApprovalRecordSchema>> {
+    const response = await this.postJson('/v1/org/projects/disclosure/approve-review', input, `Bearer ${managerDeviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Approving renewed disclosure review failed')
+    }
+    return z.object({ approval: cloudProjectRenewedApprovalRecordSchema }).strict().parse(response.body).approval
   }
 
   /**

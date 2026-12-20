@@ -43,6 +43,17 @@ import {
   MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES,
 } from './cloud-artifact-store.ts'
 import {
+  CloudProjectWorkspaceError,
+  planMutationOpSchema,
+  type CloudProjectWorkspaceService,
+} from './cloud-project-workspace.ts'
+import {
+  disclosureMetadataSchema,
+  handoffCitationItemSchema,
+  handoffDeliverableItemSchema,
+} from './cloud-disclosure-handoff.ts'
+import { ProjectKbWorkerError } from './project-kb-worker.ts'
+import {
   cloudClarificationStateSchema,
   type CloudClarificationRecord,
   type CloudClarificationState,
@@ -810,6 +821,131 @@ const adminConnectorRevokeCredentialBodySchema = z.object({
   memberId: z.string().trim().min(1).max(128).nullable().optional(),
 }).strict()
 
+const projectPlanQueryBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  status: z.enum(['todo', 'in_progress', 'blocked', 'review', 'done']).optional(),
+  assigneeId: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const projectPlanMutateBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  expectedRevision: z.number().int().nonnegative(),
+  operationId: z.string().trim().min(1).max(128),
+  operations: z.array(planMutationOpSchema).min(1).max(100),
+}).strict()
+
+const projectActivityListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  limit: z.number().int().min(1).max(200).optional(),
+  beforeSeq: z.number().int().positive().optional(),
+  includeOwnPrivate: z.boolean().optional(),
+}).strict()
+
+const projectAssetsListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  includeRemoved: z.boolean().optional(),
+}).strict()
+
+const projectAssetUploadBeginBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  relativePath: z.string().trim().min(1).max(256),
+  mediaType: z.string().trim().min(1).max(128),
+  expectedByteLength: z.number().int().positive(),
+  expectedSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedBaseDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  destinationAudienceScope: publicationAudienceScopeSchema.optional(),
+  disclosure: disclosureMetadataSchema.partial().optional(),
+}).strict()
+
+const projectAssetUploadChunkBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  uploadId: z.string().trim().min(1).max(128),
+  offset: z.number().int().nonnegative(),
+  dataBase64: z.string().min(1),
+}).strict()
+
+const projectAssetUploadCommitBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  uploadId: z.string().trim().min(1).max(128),
+  expectedBaseDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  operationId: z.string().trim().min(1).max(128),
+}).strict()
+
+const projectAssetDownloadChunkBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  relativePath: z.string().trim().min(1).max(256),
+  versionDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  offset: z.number().int().nonnegative(),
+  length: z.number().int().positive().max(4 * 1024 * 1024).optional(),
+}).strict()
+
+const projectAssetRemoveBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  relativePath: z.string().trim().min(1).max(256),
+  reason: z.string().trim().max(256).optional(),
+}).strict()
+
+const projectKbRetrieveBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  query: z.string().trim().min(1).max(512),
+  layer: z.enum(['raw', 'all']).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+}).strict()
+
+const projectKbReadBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  path: z.string().trim().min(1).max(256).optional(),
+  passageId: z.string().trim().min(1).max(256).optional(),
+  maxChars: z.number().int().min(256).max(64_000).optional(),
+}).strict()
+
+const projectHandoffPreviewBodySchema = z.object({
+  sourceProjectCode: z.string().trim().min(1).max(64),
+  destinationProjectCode: z.string().trim().min(1).max(64),
+  destinationAudienceScope: publicationAudienceScopeSchema,
+  rawSummary: z.string().max(16_000),
+  selectedDeliverables: z.array(handoffDeliverableItemSchema).max(64),
+  permittedCitations: z.array(handoffCitationItemSchema).max(128),
+  rawPersonalConnectorSnippets: z.array(z.string().max(4000)).max(32).optional(),
+  renewedReviewApprovalId: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const projectHandoffSubmitBodySchema = z.object({
+  handoffId: z.string().trim().min(1).max(128),
+  expectedExportDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedDestinationProjectCode: z.string().trim().min(1).max(64),
+  expectedDestinationAudienceScope: publicationAudienceScopeSchema,
+  linkedPublicationId: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const projectHandoffDecideBodySchema = z.object({
+  handoffId: z.string().trim().min(1).max(128),
+  decision: z.enum(['approve', 'reject']),
+  expectedExportDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedDestinationProjectCode: z.string().trim().min(1).max(64),
+  expectedDestinationAudienceScope: publicationAudienceScopeSchema,
+  reason: z.string().trim().max(256).optional(),
+}).strict()
+
+const projectHandoffCancelBodySchema = z.object({
+  handoffId: z.string().trim().min(1).max(128),
+  reason: z.string().trim().max(256).optional(),
+}).strict()
+
+const projectHandoffReadBodySchema = z.object({
+  handoffId: z.string().trim().min(1).max(128),
+}).strict()
+
+const projectCodeOnlyBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+}).strict()
+
+const projectDisclosureApproveBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(64),
+  boundDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  destinationAudienceScope: publicationAudienceScopeSchema,
+}).strict()
+
 /** Optional Phase D handlers mounted on {@link ResidentAdminTlsServer}. */
 export interface ResidentAdminPhaseDHandlers {
   readonly getPhaseDReadiness?: (options: {
@@ -965,6 +1101,7 @@ export class ResidentAdminTlsServer {
    * @param projectPublication - Optional Phase B project publication and task/artifact download service.
    * @param phaseC - Optional Phase C readiness, clarification, schedule, and DingTalk handlers.
    * @param phaseD - Optional Phase D institution-authorized connector handlers.
+   * @param projectWorkspace - Optional P1 transactional Linux Project Hub service.
    */
   constructor(
     rawConfig: ResidentAdminTlsRawConfig,
@@ -974,6 +1111,7 @@ export class ResidentAdminTlsServer {
     private readonly projectPublication?: CloudProjectPublicationService,
     private readonly phaseC?: ResidentAdminPhaseCHandlers,
     private readonly phaseD?: ResidentAdminPhaseDHandlers,
+    private readonly projectWorkspace?: CloudProjectWorkspaceService,
   ) {
     this.config = residentAdminTlsConfigSchema.parse(rawConfig)
   }
@@ -1454,6 +1592,25 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/connectors/writes/execute'
         || pathname === '/v1/org/projects/managers/list'
         || pathname === '/v1/org/projects/capabilities'
+        || pathname === '/v1/org/projects/plan/query'
+        || pathname === '/v1/org/projects/plan/mutate'
+        || pathname === '/v1/org/projects/activity/list'
+        || pathname === '/v1/org/projects/assets/list'
+        || pathname === '/v1/org/projects/assets/upload/begin'
+        || pathname === '/v1/org/projects/assets/upload/chunk'
+        || pathname === '/v1/org/projects/assets/upload/commit'
+        || pathname === '/v1/org/projects/assets/download/chunk'
+        || pathname === '/v1/org/projects/assets/remove'
+        || pathname === '/v1/org/projects/kb/retrieve'
+        || pathname === '/v1/org/projects/kb/read'
+        || pathname === '/v1/org/projects/handoff/preview'
+        || pathname === '/v1/org/projects/handoff/submit'
+        || pathname === '/v1/org/projects/handoff/decide'
+        || pathname === '/v1/org/projects/handoff/cancel'
+        || pathname === '/v1/org/projects/handoff/read'
+        || pathname === '/v1/org/projects/handoff/list'
+        || pathname === '/v1/org/projects/handoff/audit'
+        || pathname === '/v1/org/projects/disclosure/approve-review'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -2085,6 +2242,254 @@ export class ResidentAdminTlsServer {
             }
             const executed = await this.phaseD.executeWrite(device, parsed.data)
             sendJson(res, 200, { write: executed.record, idempotentReplay: executed.idempotentReplay })
+            return
+          }
+          case '/v1/org/projects/plan/query': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectPlanQueryBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project plan query payload' })
+              return
+            }
+            sendJson(res, 200, this.projectWorkspace.queryPlan(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/plan/mutate': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectPlanMutateBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project plan mutation payload' })
+              return
+            }
+            sendJson(res, 200, await this.projectWorkspace.mutatePlan(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/activity/list': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectActivityListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project activity query payload' })
+              return
+            }
+            sendJson(res, 200, { events: this.projectWorkspace.listActivity(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/assets/list': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectAssetsListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project assets list payload' })
+              return
+            }
+            sendJson(res, 200, { assets: this.projectWorkspace.listAssets(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/assets/upload/begin': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectAssetUploadBeginBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project asset upload initiation payload' })
+              return
+            }
+            sendJson(res, 200, { upload: await this.projectWorkspace.beginAssetUpload(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/assets/upload/chunk': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectAssetUploadChunkBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project asset upload chunk payload' })
+              return
+            }
+            sendJson(res, 200, { upload: await this.projectWorkspace.uploadAssetChunk(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/assets/upload/commit': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectAssetUploadCommitBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project asset upload commit payload' })
+              return
+            }
+            sendJson(res, 200, await this.projectWorkspace.commitAssetUpload(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/assets/download/chunk': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectAssetDownloadChunkBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project asset download chunk payload' })
+              return
+            }
+            sendJson(res, 200, await this.projectWorkspace.downloadAssetChunk(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/assets/remove': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectAssetRemoveBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project asset remove payload' })
+              return
+            }
+            sendJson(res, 200, { asset: await this.projectWorkspace.removeAsset(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/kb/retrieve': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectKbRetrieveBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project KB retrieve payload' })
+              return
+            }
+            sendJson(res, 200, await this.projectWorkspace.retrieveKb(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/kb/read': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectKbReadBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project KB read payload' })
+              return
+            }
+            sendJson(res, 200, await this.projectWorkspace.readKbSource(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/handoff/preview': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectHandoffPreviewBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project handoff preview payload' })
+              return
+            }
+            sendJson(res, 200, { handoff: await this.projectWorkspace.previewHandoffExport(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/handoff/submit': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectHandoffSubmitBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project handoff submit payload' })
+              return
+            }
+            sendJson(res, 200, { handoff: await this.projectWorkspace.submitHandoffExport(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/handoff/decide': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectHandoffDecideBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project handoff decision payload' })
+              return
+            }
+            sendJson(res, 200, await this.projectWorkspace.decideHandoffExport(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/handoff/cancel': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectHandoffCancelBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project handoff cancel payload' })
+              return
+            }
+            sendJson(res, 200, { handoff: await this.projectWorkspace.cancelHandoffExport(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/handoff/read': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectHandoffReadBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project handoff read payload' })
+              return
+            }
+            sendJson(res, 200, { handoff: await this.projectWorkspace.readHandoffExport(device, parsed.data.handoffId) })
+            return
+          }
+          case '/v1/org/projects/handoff/list': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectCodeOnlyBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, { handoffs: this.projectWorkspace.listHandoffs(device, parsed.data.projectCode) })
+            return
+          }
+          case '/v1/org/projects/handoff/audit': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectCodeOnlyBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, { audit: this.projectWorkspace.listHandoffAudit(device, parsed.data.projectCode) })
+            return
+          }
+          case '/v1/org/projects/disclosure/approve-review': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectDisclosureApproveBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid disclosure review approval payload' })
+              return
+            }
+            const approval = await this.projectWorkspace.recordRenewedPublicationReviewApproval(device, parsed.data)
+            sendJson(res, 200, { approval })
             return
           }
         }
@@ -2797,6 +3202,26 @@ export class ResidentAdminTlsServer {
           sendJson(res, 404, { code: 'NOT_FOUND', message: 'Unknown administration operation' })
       }
     } catch (error) {
+      if (error instanceof CloudProjectWorkspaceError) {
+        sendJson(res, error.statusCode, {
+          code: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        })
+        return
+      }
+      if (error instanceof ProjectKbWorkerError) {
+        const statusCode = error.code === 'KB_UNCONFIGURED'
+          ? 503
+          : (error.code === 'KB_UNVERIFIED_WIKI_DENIED'
+            || error.code === 'KB_SOURCE_REMOVED_DENIED'
+            || error.code === 'KB_SOURCE_UNAUTHORIZED'
+            || error.code === 'KB_CONFINEMENT_VIOLATION')
+            ? 403
+            : 422
+        sendJson(res, statusCode, { code: error.code, message: error.message })
+        return
+      }
       if (error instanceof SharedChatError) {
         sendJson(res, error.status, { code: error.code, message: error.message })
         return
