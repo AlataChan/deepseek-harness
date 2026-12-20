@@ -14,12 +14,13 @@
  *   in packaged text files or manifests.
  * - Writes `THIRD_PARTY_NOTICES.txt` and `kb-runtime-manifest.json` with verified digests.
  */
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import {
@@ -225,10 +226,23 @@ export async function assembleLinuxKbRuntime(options) {
   }
 
   const workDir = await fs.mkdtemp(join(tmpdir(), `octopus-kb-assemble-${arch}-`))
-  const cleanSrcDir = join(workDir, 'clean-src')
+  const inStageDir = join(workDir, 'in-stage')
+  const cleanSrcDir = join(inStageDir, 'src')
+  const inTar = join(workDir, 'kb-inputs.tar')
   const outTar = join(workDir, 'kb-runtime.tar')
   const containerName = `octopus-kb-build-${arch}-${randomUUID().slice(0, 8)}`
   try {
+    // Stage verified debs, wheels, and clean vendored Python source into one portable input tar
+    // streamed over container stdin so builds work identically across local Docker Desktop,
+    // remote `--docker-context` hosts, and native Linux `0700` temp directories without host mounts.
+    await fs.mkdir(join(inStageDir, 'debs'), { recursive: true })
+    await fs.mkdir(join(inStageDir, 'wheels'), { recursive: true })
+    for (const deb of archSpec.debs) {
+      await fs.copyFile(join(archDir, 'debs', deb.filename), join(inStageDir, 'debs', deb.filename))
+    }
+    for (const wheel of archSpec.wheels) {
+      await fs.copyFile(join(archDir, 'wheels', wheel.filename), join(inStageDir, 'wheels', wheel.filename))
+    }
     // Copy vendored Python source cleanly without SOURCE.txt (which may contain non-release developer path notes)
     // and without any __pycache__ directories.
     await fs.cp(VENDORED_KB_SRC, cleanSrcDir, {
@@ -241,13 +255,21 @@ export async function assembleLinuxKbRuntime(options) {
         return true
       },
     })
+    const hostTarArgs = process.platform === 'darwin'
+      ? ['--no-mac-metadata', '--no-xattrs', '-cf', inTar, '-C', inStageDir, '.']
+      : ['-cf', inTar, '-C', inStageDir, '.']
+    await execFileAsync('tar', hostTarArgs, {
+      timeout: 120_000,
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    })
 
     const containerScript = [
       'set -eu',
       'cd /tmp',
-      'mkdir -p kb kb/site',
-      'for deb in /artifacts/debs/*.deb; do dpkg-deb -x "$deb" kb; done',
-      'cp -R /src kb/sidecar',
+      'mkdir -p in kb kb/site',
+      'tar -xf - -C /tmp/in',
+      'for deb in /tmp/in/debs/*.deb; do dpkg-deb -x "$deb" kb; done',
+      'cp -R /tmp/in/src kb/sidecar',
       'rm -f kb/usr/lib/python3.11/sitecustomize.py',
       'test -z "$(find kb -type l -lname "/*" -print -quit)"',
       'cp -RL kb payload',
@@ -258,7 +280,7 @@ export async function assembleLinuxKbRuntime(options) {
       'export PYTHONHOME=/tmp/kb/usr PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp TMPDIR=/tmp',
       '/tmp/kb/usr/bin/python3.11 -B -s -S -c "',
       'import pathlib, zipfile',
-      'files = sorted(pathlib.Path(\\"/artifacts/wheels\\").glob(\\"*.whl\\"))',
+      'files = sorted(pathlib.Path(\\"/tmp/in/wheels\\").glob(\\"*.whl\\"))',
       `assert len(files) == ${archSpec.wheels.length}`,
       'for path in files:',
       '    with zipfile.ZipFile(path) as w:',
@@ -266,6 +288,7 @@ export async function assembleLinuxKbRuntime(options) {
       '            assert not n.startswith(\\"/\\") and \\"..\\" not in pathlib.Path(n).parts and \\".data/\\" not in n',
       '        w.extractall(\\"/tmp/kb/site\\")',
       '"',
+      'rm -rf /tmp/in',
       'find kb -name "__pycache__" -type d -exec rm -rf {} +',
       'find kb/site -path "*.dist-info/sboms" -type d -exec rm -rf {} +',
       'find kb -name "*.pyc" -o -name "*.pyo" -delete',
@@ -278,14 +301,14 @@ export async function assembleLinuxKbRuntime(options) {
       'mkdir -p /tmp/selftest-vault',
       'SELF_OUT=$(printf \'{"command":"self-test","vault":"/tmp/selftest-vault"}\' | /tmp/kb/usr/bin/python3.11 -B -s -S /tmp/kb/sidecar/sidecar.py)',
       'RT_OUT=$(printf \'{"command":"runtime-check","vault":"/tmp/selftest-vault"}\' | /tmp/kb/usr/bin/python3.11 -B -s -S /tmp/kb/sidecar/sidecar.py)',
-      'echo "SELF_TEST_JSON=$SELF_OUT"',
-      'echo "RUNTIME_CHECK_JSON=$RT_OUT"',
-      'tar --sort=name --mtime=@0 --owner=0 --group=0 -cf /out/kb-runtime.tar -C /tmp/kb .',
+      'echo "SELF_TEST_JSON=$SELF_OUT" >&2',
+      'echo "RUNTIME_CHECK_JSON=$RT_OUT" >&2',
+      'tar --sort=name --mtime=@0 --owner=0 --group=0 -cf - -C /tmp/kb .',
     ].join('\n')
 
-    const { stdout } = await execFileAsync('docker', [
+    const dockerArgs = [
       '--context', dockerContext,
-      'run', '--rm',
+      'run', '-i', '--rm',
       '--name', containerName,
       '--platform', archSpec.dockerPlatform,
       '--pull', 'never',
@@ -293,25 +316,71 @@ export async function assembleLinuxKbRuntime(options) {
       '--read-only',
       '--cap-drop', 'ALL',
       '--security-opt=no-new-privileges',
-      '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=300m',
+      '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=420m',
       '--pids-limit', '64',
       '--cpus', '2',
       '--memory', '512m',
       '--user', '65534:65534',
       '--entrypoint', '/bin/sh',
-      '--mount', `type=bind,src=${archDir},dst=/artifacts,readonly`,
-      '--mount', `type=bind,src=${cleanSrcDir},dst=/src,readonly`,
-      '--mount', `type=bind,src=${workDir},dst=/out`,
       dockerImage,
       '-ec', containerScript,
-    ], {
-      cwd: REPO_ROOT,
-      timeout: 240_000,
-      maxBuffer: 16 * 1024 * 1024,
+    ]
+    const stderr = await new Promise((resolveRun, rejectRun) => {
+      const child = spawn('docker', dockerArgs, {
+        cwd: REPO_ROOT,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      const stderrChunks = []
+      let settled = false
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          child.kill('SIGKILL')
+          rejectRun(createCodedError('KB_BUILD_TIMEOUT', `Offline KB container build timed out after 240s (${arch})`))
+        }
+      }, 240_000)
+      child.stderr.on('data', chunk => stderrChunks.push(chunk))
+      const outPromise = pipeline(child.stdout, createWriteStream(outTar))
+      const inPromise = pipeline(createReadStream(inTar), child.stdin).catch((err) => {
+        // Ignore EPIPE on stdin if the container exited early; the exit handler reports stderr.
+        if (err && typeof err === 'object' && 'code' in err && err.code === 'EPIPE') return
+        throw err
+      })
+      child.once('error', (error) => {
+        clearTimeout(timer)
+        if (!settled) {
+          settled = true
+          rejectRun(error)
+        }
+      })
+      child.once('close', async (code, signal) => {
+        clearTimeout(timer)
+        try {
+          await Promise.all([outPromise, inPromise])
+        } catch (pipeError) {
+          if (!settled && code === 0) {
+            settled = true
+            rejectRun(pipeError)
+            return
+          }
+        }
+        const stderrText = Buffer.concat(stderrChunks).toString('utf8')
+        if (!settled) {
+          settled = true
+          if (code !== 0) {
+            rejectRun(createCodedError(
+              'KB_BUILD_FAILED',
+              `Offline KB container build exited with code ${String(code)} (signal=${String(signal)}): ${stderrText.slice(-1200)}`,
+            ))
+            return
+          }
+          resolveRun(stderrText)
+        }
+      })
     })
 
-    const selfLine = stdout.split('\n').find(l => l.startsWith('SELF_TEST_JSON='))
-    const rtLine = stdout.split('\n').find(l => l.startsWith('RUNTIME_CHECK_JSON='))
+    const selfLine = stderr.split('\n').find(l => l.startsWith('SELF_TEST_JSON='))
+    const rtLine = stderr.split('\n').find(l => l.startsWith('RUNTIME_CHECK_JSON='))
     if (!selfLine || !rtLine) {
       throw createCodedError('KB_SELF_TEST_MISSING', 'Offline KB container build did not emit self-test and runtime-check JSON')
     }

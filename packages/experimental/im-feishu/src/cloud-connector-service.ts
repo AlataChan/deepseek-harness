@@ -3784,7 +3784,7 @@ export class CloudConnectorService {
    * @param limit - Maximum entries to return (default 50).
    * @returns Redacted audit log entries.
    */
-  listAuditEntries(limit = 50): CloudConnectorAuditEntry[] {
+  listAuditEntries(limit: number = 50): CloudConnectorAuditEntry[] {
     const out = [...this.auditTable.entries()].map(([, entry]) => entry)
     return out.sort((a, b) => b.seq - a.seq).slice(0, Math.max(1, Math.min(limit, 200)))
   }

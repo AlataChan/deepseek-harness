@@ -763,7 +763,7 @@ export class OwnerNoticeHandoffService {
    * @param nowMs - Optional current epoch milliseconds for deterministic testing.
    * @returns Counts of newly queued, deduplicated, rejected, and dispatched notices.
    */
-  pollOnce(nowMs = Date.now()): Promise<OwnerNoticePollSummary> {
+  pollOnce(nowMs: number = Date.now()): Promise<OwnerNoticePollSummary> {
     if (this.inFlight) return this.inFlight
     if (this.options.shouldStop?.()) {
       return Promise.resolve({ ingested: 0, skippedDuplicates: 0, rejected: 0, dispatched: [] })

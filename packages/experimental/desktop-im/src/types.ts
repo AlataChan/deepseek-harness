@@ -53,6 +53,67 @@ export interface ConfirmPairingInput {
   readonly model: string
 }
 
+/** Trusted HTTPS addressing for an invitation delivered to a member. */
+export interface MemberEndpoint {
+  readonly endpointUrl: string
+  readonly serverCertSha256: string
+  readonly caCertPem?: string | undefined
+}
+
+/** Organization directory entry for a shared employee. */
+export interface SharedEmployeeSummary {
+  readonly employeeId: string
+  readonly name: string
+  readonly ownerMemberId: string
+  readonly revisionId: string
+  readonly sourceRevision: number
+  readonly updatedAt: string
+}
+
+/** Current direct-publish policy and listed employees. */
+export interface SharedEmployeeCatalog {
+  readonly directPublishEnabled: boolean
+  readonly employees: SharedEmployeeSummary[]
+}
+
+/** Published employee and its active revision. */
+export interface SharedEmployeePublishResult {
+  readonly employee: SharedEmployeeSummary
+}
+
+/** Member-owned cloud conversation with its immutable employee revision. */
+export interface SharedEmployeeChat {
+  readonly conversationId: string
+  readonly employeeId: string
+  readonly revisionId: string
+  readonly messages: Array<{ readonly role: 'user' | 'assistant'; readonly text: string }>
+}
+
+/** Conversation titles for the authenticated member and requested employee. */
+export interface SharedEmployeeChats {
+  readonly conversations: Array<{
+    readonly conversationId: string
+    readonly employeeId: string
+    readonly revisionId: string
+    readonly title: string
+    readonly updatedAt: string
+  }>
+}
+
+/** Identifiers used to open one private cloud conversation. */
+export interface ReadSharedEmployeeChat {
+  readonly employeeId: string
+  readonly conversationId: string
+}
+
+/** Member-authored cloud turn input. */
+export interface SendSharedEmployeeMessage {
+  readonly employeeId: string
+  readonly conversationId?: string | undefined
+  readonly requestId: string
+  readonly text: string
+}
+
 /** Redacted connection status returned over the desktop Remote gateway. */
 export interface ImSnapshot {
   channel: ImChannel

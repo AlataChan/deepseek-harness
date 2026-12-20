@@ -66,6 +66,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     assistants: AssistantLocaleKey
   }
   interface SlotMap {
+    /**
+     * Header action buttons rendered alongside the assistant directory toolbar.
+     * Pass an `id` and optional `order`; registrants receive standard slot runtime
+     * props and own their dialogs, copy, and failure states. Absence leaves only
+     * the built-in directory controls.
+     */
     'assistants.directory.actions': { kind: 'list'; scope: 'root'; owner: Record<never, never> }
     /** Cross-plugin action buttons/badges rendered inside an employee profile detail drawer. */
     'assistants.detail.actions': {

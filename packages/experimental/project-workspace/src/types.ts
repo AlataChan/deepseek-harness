@@ -8,6 +8,8 @@ import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
+export type * from './cloud-types.ts'
+
 /** Stable identifier of one transactional project Plan card. */
 export type ProjectPlanCardId = Branded<'ProjectPlanCardId'>
 

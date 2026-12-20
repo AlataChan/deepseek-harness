@@ -6,6 +6,30 @@
 
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {
+  CloudJoinedProjectsResult,
+  CloudProjectAssetDownloadInput,
+  CloudProjectAssetDownloadResult,
+  CloudProjectAssetItemView,
+  CloudProjectAssetRemoveInput,
+  CloudProjectAssetUploadInput,
+  CloudProjectAssetUploadResult,
+  CloudProjectAssignmentCancelInput,
+  CloudProjectAssignmentSubmitInput,
+  CloudProjectAssignmentSubmitResult,
+  CloudProjectAssignmentView,
+  CloudProjectHandoffCancelInput,
+  CloudProjectHandoffDecideInput,
+  CloudProjectHandoffInput,
+  CloudProjectHandoffPackageView,
+  CloudProjectHandoffPreviewView,
+  CloudProjectHandoffSubmitInput,
+  CloudProjectKbReadInput,
+  CloudProjectKbReadView,
+  CloudProjectKbRetrieveInput,
+  CloudProjectKbRetrieveView,
+  CloudProjectOverview,
+  CloudProjectPlanMutateInput,
+  CloudProjectPlanMutateResult,
   ProjectBundle,
   ProjectCredentialBinding,
   ProjectMentionKind,
@@ -38,8 +62,28 @@ export class ProjectWorkbenchRpcError extends Error {
   }
 }
 
+/** Browser operations for joined Cloud Project Workspaces over enrolled-device HTTPS. */
+export interface CloudProjectWorkbenchOps {
+  listJoinedProjects(signal?: AbortSignal): Promise<CloudJoinedProjectsResult>
+  getOverview(projectCode: string, signal?: AbortSignal): Promise<CloudProjectOverview>
+  mutatePlan(input: CloudProjectPlanMutateInput): Promise<CloudProjectPlanMutateResult>
+  uploadAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult>
+  downloadAssetToLocal(input: CloudProjectAssetDownloadInput): Promise<CloudProjectAssetDownloadResult>
+  removeAsset(input: CloudProjectAssetRemoveInput): Promise<CloudProjectAssetItemView>
+  retrieveKb(input: CloudProjectKbRetrieveInput): Promise<CloudProjectKbRetrieveView>
+  readKb(input: CloudProjectKbReadInput): Promise<CloudProjectKbReadView>
+  submitAssignment(input: CloudProjectAssignmentSubmitInput): Promise<CloudProjectAssignmentSubmitResult>
+  cancelAssignment(input: CloudProjectAssignmentCancelInput): Promise<CloudProjectAssignmentView>
+  previewHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView>
+  submitHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView>
+  decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView>
+  cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView>
+}
+
 /** Browser operations consumed by the four-view Project Space workbench. */
 export interface ProjectWorkbenchOps {
+  /** Optional joined Cloud Project Hub RPC operations (absent in pure offline test doubles). */
+  readonly cloud?: CloudProjectWorkbenchOps | undefined
   getOverview(workspaceId: string, signal?: AbortSignal): Promise<ProjectWorkspaceOverview>
   updateBundle(input: {
     readonly workspaceId: string
@@ -158,5 +202,31 @@ export function createProjectWorkbenchOps(connection: ConnectionHandle): Project
     submitComposer: input => invoke<SubmitProjectComposerResult>('submitComposer', input),
     grantScopedPermission: input => invoke<ProjectScopedGrantItem>('grantScopedPermission', input),
     revokeScopedPermission: grantId => invoke<{ readonly revoked: true }>('revokeScopedPermission', { grantId }),
+    cloud: {
+      listJoinedProjects: async (signal) => {
+        const result = await connection.rpc.call('/api', 'desktopProjectWorkspace/listJoinedCloudProjects', { args: {} }, signal)
+        if (!result.ok) {
+          throw new ProjectWorkbenchRpcError(
+            result.error.message,
+            result.error.code,
+            readProjectErrorCode(result.error.details),
+          )
+        }
+        return result.value as CloudJoinedProjectsResult
+      },
+      getOverview: (projectCode, signal) => invoke<CloudProjectOverview>('getCloudProjectOverview', { projectCode }, signal),
+      mutatePlan: input => invoke<CloudProjectPlanMutateResult>('mutateCloudPlan', input),
+      uploadAsset: input => invoke<CloudProjectAssetUploadResult>('uploadCloudAsset', input),
+      downloadAssetToLocal: input => invoke<CloudProjectAssetDownloadResult>('downloadCloudAssetToLocal', input),
+      removeAsset: input => invoke<CloudProjectAssetItemView>('removeCloudAsset', input),
+      retrieveKb: input => invoke<CloudProjectKbRetrieveView>('retrieveCloudKb', input),
+      readKb: input => invoke<CloudProjectKbReadView>('readCloudKb', input),
+      submitAssignment: input => invoke<CloudProjectAssignmentSubmitResult>('submitCloudAssignment', input),
+      cancelAssignment: input => invoke<CloudProjectAssignmentView>('cancelCloudAssignment', input),
+      previewHandoff: input => invoke<CloudProjectHandoffPreviewView>('previewCloudHandoff', input),
+      submitHandoff: input => invoke<CloudProjectHandoffPackageView>('submitCloudHandoff', input),
+      decideHandoff: input => invoke<CloudProjectHandoffPackageView>('decideCloudHandoff', input),
+      cancelHandoff: input => invoke<CloudProjectHandoffPackageView>('cancelCloudHandoff', input),
+    },
   }
 }

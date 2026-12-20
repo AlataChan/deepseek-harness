@@ -36,6 +36,11 @@ export {
 } from './PersistentComposer.tsx'
 export { RightConfigRail, type ConfigRailTab, type RightConfigRailProps } from './RightConfigRail.tsx'
 export {
+  CloudProjectPanel,
+  type CloudProjectPanelProps,
+  type CloudProjectView,
+} from './CloudProjectPanel.tsx'
+export {
   ProjectWorkbench,
   type ProjectSpaceView,
   type ProjectWorkbenchInjected,
@@ -44,6 +49,7 @@ export {
 export {
   createProjectWorkbenchOps,
   ProjectWorkbenchRpcError,
+  type CloudProjectWorkbenchOps,
   type ProjectWorkbenchOps,
 } from './rpc-client.ts'
 
@@ -101,6 +107,7 @@ export function apply(ctx: ClientContext, options?: MountProjectWorkspaceOptions
         const created = await workspaces.create({ path: picked })
         return created.workspaceId
       },
+      onPickDownloadDir: () => uiWorkspace.pickDirectory(),
       onOpenSession: (sessionId) => {
         uiWorkspace.openSession(SessionId(sessionId))
       },

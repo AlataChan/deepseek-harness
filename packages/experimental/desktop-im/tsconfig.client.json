@@ -45,6 +45,9 @@
       "path": "../../client/ui-workspace"
     },
     {
+      "path": "../client-ui-assistants"
+    },
+    {
       "path": "../../core/session"
     }
   ]

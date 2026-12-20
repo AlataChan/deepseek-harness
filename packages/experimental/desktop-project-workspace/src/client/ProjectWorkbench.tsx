@@ -9,12 +9,14 @@ import clsx from 'clsx'
 import type { WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
+  CloudJoinedProjectsResult,
   ProjectMentionKind,
   ProjectPlanCard,
   ProjectPlanPriority,
   ProjectPlanStatus,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import type { ProjectWorkspaceOverview } from '../remote-types.ts'
+import { CloudProjectPanel } from './CloudProjectPanel.tsx'
 import {
   filterActiveVisibleGrants,
   formatGrantExpiryLabel,
@@ -40,6 +42,7 @@ export interface ProjectWorkbenchInjected {
   }
   readonly ops: ProjectWorkbenchOps
   readonly onAddLocalFolder: () => Promise<string | null>
+  readonly onPickDownloadDir?: () => Promise<string | null>
   readonly onOpenSession: (sessionId: string) => void
 }
 
@@ -97,10 +100,42 @@ const EMPTY_COMPOSER_STATE: WorkspaceComposerState = {
  * @returns Project Space panel element.
  */
 export function ProjectWorkbench(props: ProjectWorkbenchProps) {
-  const { t, ops, onAddLocalFolder, onOpenSession } = props
+  const { t, ops, onAddLocalFolder, onPickDownloadDir, onOpenSession } = props
   const locale = props.useActiveLocale(value => value)
   const workspaceSnapshot = props.useProjectWorkspaces(state => state)
   const workspaces = workspaceSnapshot.items
+
+  const [cloudDiscovery, setCloudDiscovery] = useState<CloudJoinedProjectsResult | null>(null)
+  const [selectedCloudProjectCode, setSelectedCloudProjectCode] = useState<string | null>(null)
+  const joinedCloudProjects = useMemo(
+    () => (cloudDiscovery?.enrolled ? cloudDiscovery.projects : []),
+    [cloudDiscovery],
+  )
+  const isCloudMode = selectedCloudProjectCode !== null && ops.cloud !== undefined
+
+  useEffect(() => {
+    const cloudOps = ops.cloud
+    if (cloudOps === undefined) return
+    const controller = new AbortController()
+    void cloudOps.listJoinedProjects(controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return
+        setCloudDiscovery(res)
+        if (res.enrolled && res.projects.length > 0) {
+          setSelectedCloudProjectCode(prev => (
+            prev !== null && res.projects.some(p => p.projectCode === prev)
+              ? prev
+              : (workspaces.length === 0 ? (res.projects[0]?.projectCode ?? null) : prev)
+          ))
+        } else {
+          setSelectedCloudProjectCode(null)
+        }
+      })
+      .catch(() => {
+        // Offline or un-enrolled desktop stays quietly in P0 local mode.
+      })
+    return () => { controller.abort() }
+  }, [ops.cloud, workspaces.length])
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(workspaces[0]?.workspaceId ?? '')
   const activeWorkspaceRef = useRef<string>(selectedWorkspaceId)
@@ -508,20 +543,45 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
           <select
             className={css.workspaceSelect}
             aria-label={t('workspaceLabel')}
-            value={selectedWorkspaceId}
+            value={selectedCloudProjectCode !== null ? `cloud:${selectedCloudProjectCode}` : selectedWorkspaceId}
             onChange={(event) => {
-              const nextWs = event.target.value
-              if (nextWs === selectedWorkspaceId) return
+              const nextVal = event.target.value
+              if (nextVal.startsWith('cloud:')) {
+                const code = nextVal.slice('cloud:'.length)
+                setSelectedCloudProjectCode(code)
+                return
+              }
+              setSelectedCloudProjectCode(null)
+              if (nextVal === selectedWorkspaceId) return
               resetTransientWorkspaceState()
               setOverview(null)
               setSending(false)
               setBusy(false)
-              setSelectedWorkspaceId(nextWs)
+              setSelectedWorkspaceId(nextVal)
             }}
           >
-            {workspaces.map(ws => (
-              <option key={ws.workspaceId} value={ws.workspaceId}>{ws.title}</option>
-            ))}
+            {joinedCloudProjects.length > 0 ? (
+              <>
+                <optgroup label={t('cloud.groupCloudProjects')}>
+                  {joinedCloudProjects.map(proj => (
+                    <option key={`cloud:${proj.projectCode}`} value={`cloud:${proj.projectCode}`}>
+                      {proj.organizationName} / {proj.projectCode}
+                    </option>
+                  ))}
+                </optgroup>
+                {workspaces.length > 0 && (
+                  <optgroup label={t('cloud.groupLocalFolders')}>
+                    {workspaces.map(ws => (
+                      <option key={ws.workspaceId} value={ws.workspaceId}>{ws.title}</option>
+                    ))}
+                  </optgroup>
+                )}
+              </>
+            ) : (
+              workspaces.map(ws => (
+                <option key={ws.workspaceId} value={ws.workspaceId}>{ws.title}</option>
+              ))
+            )}
           </select>
           <button
             type="button"
@@ -530,10 +590,10 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
           >
             {t('addFolder')}
           </button>
-          <span className={css.offlineBadge}>{t('offlineBadge')}</span>
+          <span className={css.offlineBadge}>{isCloudMode ? t('cloud.badge') : t('offlineBadge')}</span>
         </div>
         <div className={css.headerRight}>
-          {selectedWorkspaceId.length > 0 && (
+          {!isCloudMode && selectedWorkspaceId.length > 0 && (
             <button
               type="button"
               className={css.btn}
@@ -543,20 +603,50 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
               {t('reload')}
             </button>
           )}
-          <button
-            type="button"
-            className={css.btn}
-            aria-expanded={railOpen}
-            aria-controls="project-config-rail"
-            data-testid="toggle-config-rail"
-            onClick={() => { setRailOpen(open => !open) }}
-          >
-            {railOpen ? t('closeConfigRail') : t('toggleConfigRail')}
-          </button>
+          {!isCloudMode && (
+            <button
+              type="button"
+              className={css.btn}
+              aria-expanded={railOpen}
+              aria-controls="project-config-rail"
+              data-testid="toggle-config-rail"
+              onClick={() => { setRailOpen(open => !open) }}
+            >
+              {railOpen ? t('closeConfigRail') : t('toggleConfigRail')}
+            </button>
+          )}
         </div>
       </header>
 
-      {workspaces.length === 0 ? (
+      {isCloudMode ? (
+        <>
+          <nav className={css.navBar} role="tablist" aria-label={t('panelTitle')}>
+            {navItems.map(item => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={activeView === item.id}
+                className={clsx(css.navTab, activeView === item.id && css.navTabActive)}
+                onClick={() => { setActiveView(item.id) }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+          <CloudProjectPanel
+            projectCode={selectedCloudProjectCode}
+            joinedProjects={joinedCloudProjects}
+            localWorkspaces={workspaces}
+            activeView={activeView}
+            t={t}
+            ops={ops}
+            cloudOps={ops.cloud}
+            onOpenSession={onOpenSession}
+            onPickDownloadDir={onPickDownloadDir}
+          />
+        </>
+      ) : workspaces.length === 0 ? (
         <div className={css.emptyState}>
           {errorBanner !== null && (
             <div className={css.noticeError} role="alert">

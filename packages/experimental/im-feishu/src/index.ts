@@ -778,6 +778,7 @@ export {
   type ProjectCapabilityDisableOpRecord,
   type ProjectManagerRecord,
   type ProjectPublishedTargetRecord,
+  type ProjectPublishedTargetView,
   type WebDispatchAuditRecord,
   type WithdrawnSharedPublicationRecord,
   type BoundFeishuGroupRoute,
@@ -1390,6 +1391,7 @@ export {
 } from './cloud-disclosure-handoff.ts'
 
 export {
+  APPROVED_STANDING_TEAM_TEMPLATES,
   CLOUD_PROJECT_WORKSPACE_DOMAIN_NAME,
   CLOUD_PROJECT_WORKSPACE_SCHEMA_VERSION,
   SUPPORTED_PROJECT_ASSET_EXTENSIONS,
@@ -1404,10 +1406,17 @@ export {
   cloudProjectAssetCommitOpSchema,
   cloudProjectRenewedApprovalRecordSchema,
   cloudProjectActivitySeqSchema,
+  pinnedAssignmentSeatSchema,
+  cloudProjectAssignmentRecordSchema,
   cloudProjectWorkspaceDomainSpec,
   planMutationOpSchema,
   CloudProjectWorkspaceError,
   CloudProjectWorkspaceService,
+  type ApprovedStandingTeamTemplate,
+  type StandingTeamReadiness,
+  type CloudProjectAssignmentRecord,
+  type JoinedCloudProjectSummary,
+  type ProjectAssignmentRunner,
   type CloudProjectWorkspaceLimitsInput,
   type CloudProjectWorkspaceLimits,
   type CloudProjectPlanItem,

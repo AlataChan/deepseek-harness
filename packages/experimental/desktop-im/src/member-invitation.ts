@@ -1,6 +1,9 @@
 /** Public connection details carried with an administrator-issued one-time invitation. */
 import { z } from 'zod'
 import { residentAdminEndpointUrlClientSchema, residentAdminSha256ClientSchema } from './cloud-publish-schema.ts'
+import type { MemberEndpoint } from './types.ts'
+
+export type { MemberEndpoint } from './types.ts'
 
 const prefix = 'OCTOPUS-JOIN-1:'
 
@@ -17,10 +20,7 @@ export const memberEndpointSchema = z.object({
   serverCertSha256: residentAdminSha256ClientSchema,
   caCertPem: z.string().trim().max(32768)
     .regex(/^(?:-----BEGIN CERTIFICATE-----\s+[a-zA-Z0-9+/=\s]+-----END CERTIFICATE-----\s*)+$/).optional(),
-}).strict()
-
-/** Trusted HTTPS addressing for an invitation delivered to a member. */
-export type MemberEndpoint = z.infer<typeof memberEndpointSchema>
+}).strict() satisfies z.ZodType<MemberEndpoint>
 
 const portableSchema = memberEndpointSchema.extend({ inviteCode: z.string().trim().min(4).max(256) })
 

@@ -19,8 +19,14 @@ import { chmod, mkdir, open, readFile, realpath, rm, stat, unlink, writeFile } f
 import { extname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
-import type { CloudDeploymentStore, AuthenticatedOrgDevice } from './cloud-deployment-store.ts'
+import { createCredentialTaskScope } from '@deepseek-ai/dsh-credentials'
+import type {
+  CloudDeploymentStore,
+  AuthenticatedOrgDevice,
+  ProjectPublishedTargetView,
+} from './cloud-deployment-store.ts'
 import type { CloudAuthorizationCaller } from './cloud-auth-resolver.ts'
+import { personKey } from './person-identity.ts'
 import {
   PROJECT_ASSET_PULL_TOOL,
   PROJECT_ASSET_PUSH_TOOL,
@@ -127,6 +133,7 @@ export const cloudProjectPlanOpRecordSchema = z.object({
   projectCode: z.string().regex(PROJECT_CODE_RE),
   resultingRevision: z.number().int().nonnegative(),
   actorMemberId: z.string().min(1).max(128),
+  requestFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   committedAt: z.iso.datetime(),
 }).strict()
 
@@ -180,6 +187,7 @@ export const cloudProjectAssetRecordSchema = z.object({
   currentByteLength: z.number().int().nonnegative(),
   mediaType: z.string().min(1).max(128),
   kbRawRelPath: z.string().min(1).max(256).nullable(),
+  kbRawDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   sourceAudienceScope: publicationAudienceScopeSchema,
   versions: z.array(cloudProjectAssetVersionSchema).min(1),
   createdAt: z.iso.datetime(),
@@ -222,6 +230,10 @@ export const cloudProjectAssetCommitOpSchema = z.object({
   relativePath: z.string().min(1).max(256),
   committedDigest: z.string().regex(/^[0-9a-f]{64}$/),
   versionNumber: z.number().int().positive(),
+  actorMemberId: z.string().min(1).max(128).optional(),
+  uploadId: z.string().min(1).max(128).optional(),
+  expectedBaseDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  requestFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   committedAt: z.iso.datetime(),
 }).strict()
 
@@ -243,6 +255,87 @@ export const cloudProjectActivitySeqSchema = z.object({
   lastSeq: z.number().int().nonnegative(),
 }).strict()
 
+/** Approved standing team template identifiers eligible for cloud project execution when qualified. */
+export const APPROVED_STANDING_TEAM_TEMPLATES = ['document', 'case', 'comms'] as const
+
+/** One approved standing team template identifier. */
+export type ApprovedStandingTeamTemplate = (typeof APPROVED_STANDING_TEAM_TEMPLATES)[number]
+
+/** Live standing-team provisioner qualification state supplied by the Linux runtime. */
+export interface StandingTeamReadiness {
+  readonly qualified: boolean
+  readonly supportedTemplates: readonly ApprovedStandingTeamTemplate[]
+}
+
+/** Pinned immutable seat and model route recorded at private project-task admission. */
+export const pinnedAssignmentSeatSchema = z.object({
+  seatId: z.string().min(1).max(128),
+  role: z.enum(['lead', 'seat']),
+  name: z.string().min(1).max(128),
+  modelRoute: z.object({
+    provider: z.string().min(1).max(128),
+    model: z.string().min(1).max(128),
+  }).strict(),
+  modelCredentialRef: z.string().min(1).max(128),
+}).strict()
+
+/** Durable private project-task assignment record separate from IM delivery keys and tool-free shared chat. */
+export const cloudProjectAssignmentRecordSchema = z.object({
+  key: z.string().min(1).max(256),
+  assignmentId: z.string().trim().min(1).max(128),
+  taskId: z.string().min(1).max(128),
+  tenantId: z.string().min(1).max(128),
+  projectCode: z.string().regex(PROJECT_CODE_RE),
+  planItemId: z.string().trim().min(1).max(128).nullable(),
+  targetKind: z.enum(['employee', 'standing_team']),
+  targetId: z.string().trim().min(1).max(128),
+  targetName: z.string().min(1).max(256),
+  standingTeamTemplate: z.enum(APPROVED_STANDING_TEAM_TEMPLATES).nullable(),
+  pinnedRevisionId: z.string().min(1).max(128),
+  pinnedTargetGeneration: z.number().int().nonnegative(),
+  pinnedSeats: z.array(pinnedAssignmentSeatSchema).min(1),
+  pinnedAssetDigests: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
+  pinnedAuthorizationSeq: z.number().int().nonnegative(),
+  pinnedMembershipAuthSeq: z.number().int().nonnegative(),
+  payloadDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  prompt: z.string().min(1).max(32_000),
+  ownerMemberId: z.string().min(1).max(128),
+  ownerDeviceId: z.string().min(1).max(128),
+  ownerPersonKey: z.string().min(1).max(512).nullable(),
+  status: z.enum(['pending_admission', 'admitted', 'running', 'completed', 'failed', 'cancelled', 'suppressed']),
+  resultSummary: z.string().max(64_000).nullable(),
+  errorCode: z.string().max(128).nullable(),
+  errorMessage: z.string().max(1024).nullable(),
+  createdAt: z.iso.datetime(),
+  admittedAt: z.iso.datetime().nullable(),
+  completedAt: z.iso.datetime().nullable(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable private project-task assignment record. */
+export type CloudProjectAssignmentRecord = z.infer<typeof cloudProjectAssignmentRecordSchema>
+
+/** Non-SSH joined cloud project summary returned to an enrolled member device. */
+export interface JoinedCloudProjectSummary {
+  readonly tenantId: string
+  readonly organizationName: string
+  readonly projectCode: string
+  readonly isDesignatedManager: boolean
+  readonly planRevision: number
+  readonly planItemCount: number
+  readonly assetCount: number
+  readonly pendingHandoffCount: number
+  readonly standingTeamsQualified: boolean
+  readonly supportedStandingTeams: readonly ApprovedStandingTeamTemplate[]
+  readonly targets: readonly ProjectPublishedTargetView[]
+}
+
+/** Optional runtime executor invoked for admitted private cloud project assignments. */
+export type ProjectAssignmentRunner = (
+  assignment: CloudProjectAssignmentRecord,
+  signal: AbortSignal,
+) => Promise<{ readonly resultSummary: string }>
+
 /** SQLite domain specification for `im_cloud_project_workspace` v1. */
 export const cloudProjectWorkspaceDomainSpec = defineDomain({
   name: CLOUD_PROJECT_WORKSPACE_DOMAIN_NAME,
@@ -261,6 +354,7 @@ export const cloudProjectWorkspaceDomainSpec = defineDomain({
     renewed_approvals: domainTable<string, z.infer<typeof cloudProjectRenewedApprovalRecordSchema>>(
       cloudProjectRenewedApprovalRecordSchema,
     ),
+    project_assignments: domainTable<string, CloudProjectAssignmentRecord>(cloudProjectAssignmentRecordSchema),
   },
 })
 
@@ -330,6 +424,10 @@ export interface CloudProjectWorkspaceServiceOptions {
   readonly limits?: CloudProjectWorkspaceLimitsInput | undefined
   /** Optional headless `octopus-kb` worker config or pre-constructed worker. */
   readonly kbWorker?: ProjectKbWorker | ProjectKbWorkerConfigInput | undefined
+  /** Optional live standing-team provisioner qualification hook (fail-closed false when omitted). */
+  readonly getStandingTeamReadiness?: (() => StandingTeamReadiness) | undefined
+  /** Optional runtime executor for admitted private project assignments. */
+  readonly assignmentRunner?: ProjectAssignmentRunner | undefined
   /** Optional deterministic clock for tests. */
   readonly now?: (() => Date) | undefined
 }
@@ -404,12 +502,16 @@ export class CloudProjectWorkspaceService {
   private readonly handoffs: KvTable<string, HandoffExportPackage>
   private readonly handoffAudit: KvTable<string, HandoffAuditEntry>
   private readonly renewedApprovals: KvTable<string, z.infer<typeof cloudProjectRenewedApprovalRecordSchema>>
+  private readonly assignments: KvTable<string, CloudProjectAssignmentRecord>
   private readonly deploymentStore: CloudDeploymentStore
   private readonly projectsRoot: string
   /** Resolved per-project upload, chunk, and storage limits. */
   readonly limits: CloudProjectWorkspaceLimits
   /** Confined per-project headless `octopus-kb` worker instance. */
   readonly kbWorker: ProjectKbWorker
+  private readonly getStandingTeamReadiness: () => StandingTeamReadiness
+  private assignmentRunner: ProjectAssignmentRunner | undefined
+  private readonly runningAssignmentControllers = new Map<string, AbortController>()
   private readonly now: () => Date
   private mutex: Promise<void> = Promise.resolve()
 
@@ -424,13 +526,25 @@ export class CloudProjectWorkspaceService {
     this.handoffs = options.domain.table('handoffs')
     this.handoffAudit = options.domain.table('handoff_audit')
     this.renewedApprovals = options.domain.table('renewed_approvals')
+    this.assignments = options.domain.table('project_assignments')
     this.deploymentStore = options.deploymentStore
     this.projectsRoot = resolve(options.projectsRoot)
     this.limits = cloudProjectWorkspaceLimitsSchema.parse(options.limits ?? {})
     this.kbWorker = options.kbWorker instanceof ProjectKbWorker
       ? options.kbWorker
       : new ProjectKbWorker(options.kbWorker)
+    this.getStandingTeamReadiness = options.getStandingTeamReadiness ?? (() => ({ qualified: false, supportedTemplates: [] }))
+    this.assignmentRunner = options.assignmentRunner
     this.now = options.now ?? (() => new Date())
+  }
+
+  /**
+   * Attach or replace the runtime executor used to run admitted private project assignments.
+   *
+   * @param runner - Assignment execution callback or undefined to leave assignments in admitted state.
+   */
+  setAssignmentRunner(runner: ProjectAssignmentRunner | undefined): void {
+    this.assignmentRunner = runner
   }
 
   private mutate<T>(fn: () => Promise<T>): Promise<T> {
@@ -505,13 +619,16 @@ export class CloudProjectWorkspaceService {
     const kbReport = await this.kbWorker.inspectReadiness(probeDir)
     const reg = options?.registeredTools
     const hasTool = (name: OptionalProjectTool) => (reg === undefined ? true : reg.has(name))
+    const requiresLinuxLandlock = process.platform === 'linux'
+      && (kbReport.mode === 'packaged' || this.kbWorker.spec.landlockRunPath !== null)
+    const confinedWorkerReady = kbReport.ready && (!requiresLinuxLandlock || kbReport.landlockEnforced)
     return {
       version: 1,
       tenantId: this.tenantId(),
       planServiceMounted: true,
       vaultServiceMounted: true,
       kbProviderReady: kbReport.ready,
-      confinedWorkerReady: true,
+      confinedWorkerReady,
       standingTeamsQualified: options?.standingTeamsQualified ?? false,
       supportedStandingTeams: [...(options?.supportedStandingTeams ?? [])],
       tools: {
@@ -563,6 +680,8 @@ export class CloudProjectWorkspaceService {
         const role = revision.manifest.sourceKind === 'standing_team'
           ? (seat.role === 'lead' ? 'team-lead' : 'team-seat')
           : 'private'
+        const stReadiness = this.getStandingTeamReadiness()
+        const kbConfigured = this.kbWorker.spec.mode !== 'unconfigured'
         seatCheck = {
           seat,
           role,
@@ -572,10 +691,10 @@ export class CloudProjectWorkspaceService {
             tenantId: this.tenantId(),
             planServiceMounted: true,
             vaultServiceMounted: true,
-            kbProviderReady: true,
-            confinedWorkerReady: true,
-            standingTeamsQualified: false,
-            supportedStandingTeams: [],
+            kbProviderReady: kbConfigured,
+            confinedWorkerReady: kbConfigured,
+            standingTeamsQualified: stReadiness.qualified,
+            supportedStandingTeams: [...stReadiness.supportedTemplates],
             tools: {
               planQueryRegistered: true,
               planMutateRegistered: true,
@@ -751,9 +870,25 @@ export class CloudProjectWorkspaceService {
         input.employeeCtx,
         input.employeeCtx !== undefined ? PROJECT_PLAN_MUTATE_TOOL : undefined,
       )
-      const opKey = `${safeCode}:${input.operationId}`
+      const parsedOps = input.operations.map(rawOp => planMutationOpSchema.parse(rawOp))
+      const requestFingerprint = createHash('sha256').update(JSON.stringify({
+        actorMemberId: device.memberId,
+        projectCode: safeCode,
+        expectedRevision: input.expectedRevision,
+        operations: parsedOps,
+      })).digest('hex')
+      const opKey = `${safeCode}:${device.memberId}:${input.operationId}`
+      const legacyOp = this.planOps.get(`${safeCode}:${input.operationId}`)
       const priorOp = this.planOps.get(opKey)
+        ?? (legacyOp?.actorMemberId === device.memberId ? legacyOp : undefined)
       if (priorOp !== undefined) {
+        if (priorOp.requestFingerprint !== undefined && priorOp.requestFingerprint !== requestFingerprint) {
+          throw new CloudProjectWorkspaceError(
+            'OPERATION_CONFLICT',
+            409,
+            `Plan operation '${input.operationId}' was already committed with a different mutation payload`,
+          )
+        }
         const current = this.planStates.get(safeCode)
         return {
           projectCode: safeCode,
@@ -782,8 +917,7 @@ export class CloudProjectWorkspaceService {
 
       const nowIso = this.nowIso()
       const nextItems = [...current.items]
-      for (const rawOp of input.operations) {
-        const op = planMutationOpSchema.parse(rawOp)
+      for (const op of parsedOps) {
         if (op.kind === 'add_item') {
           if (nextItems.length >= this.limits.maxPlanItemsPerProject) {
             throw new CloudProjectWorkspaceError('PLAN_LIMIT_EXCEEDED', 422, 'Project plan item limit reached')
@@ -851,6 +985,7 @@ export class CloudProjectWorkspaceService {
         projectCode: safeCode,
         resultingRevision: nextRevision,
         actorMemberId: device.memberId,
+        requestFingerprint,
         committedAt: nowIso,
       })
       await this.appendActivityLocked({
@@ -1273,24 +1408,54 @@ export class CloudProjectWorkspaceService {
         throw error
       }
 
-      // 2. Idempotent commit replay check.
-      const opKey = `${safeCode}:${input.operationId}`
-      const priorOp = this.assetCommitOps.get(opKey)
-      if (priorOp !== undefined) {
-        const existingAsset = this.assets.get(assetRecordKey(safeCode, priorOp.relativePath))
-        if (existingAsset !== undefined) {
-          return { asset: existingAsset, idempotentReplay: true, kbIndexed: existingAsset.kbRawRelPath !== null }
-        }
-      }
-
+      // 2. Verify upload ownership before idempotent commit replay check (never acknowledge another caller's upload).
       if (!upload || upload.projectCode !== safeCode) {
         throw new CloudProjectWorkspaceError('UPLOAD_NOT_FOUND', 404, `Upload '${input.uploadId}' was not found`)
       }
-      if (upload.status !== 'uploading') {
-        throw new CloudProjectWorkspaceError('UPLOAD_CLOSED', 409, `Upload '${input.uploadId}' is '${upload.status}'`)
-      }
       if (upload.authorMemberId !== device.memberId || upload.authorDeviceId !== device.deviceId) {
         throw new CloudProjectWorkspaceError('UPLOAD_OWNER_MISMATCH', 403, 'Upload belongs to another enrolled device')
+      }
+
+      const requestFingerprint = createHash('sha256').update(JSON.stringify({
+        actorMemberId: device.memberId,
+        projectCode: safeCode,
+        relativePath: upload.relativePath,
+        expectedSha256: upload.expectedSha256,
+        expectedBaseDigest: input.expectedBaseDigest,
+      })).digest('hex')
+      const opKey = `${safeCode}:${device.memberId}:${input.operationId}`
+      const legacyOp = this.assetCommitOps.get(`${safeCode}:${input.operationId}`)
+      const matchesLegacyActor = legacyOp !== undefined
+        && (legacyOp.actorMemberId === undefined || legacyOp.actorMemberId === device.memberId)
+      const priorOp = this.assetCommitOps.get(opKey) ?? (matchesLegacyActor ? legacyOp : undefined)
+      if (priorOp !== undefined) {
+        const samePayload = priorOp.relativePath === upload.relativePath
+          && priorOp.committedDigest === upload.expectedSha256
+          && (priorOp.expectedBaseDigest === undefined || priorOp.expectedBaseDigest === input.expectedBaseDigest)
+          && (priorOp.requestFingerprint === undefined || priorOp.requestFingerprint === requestFingerprint)
+        if (!samePayload) {
+          await abortAndCleanupStaging()
+          throw new CloudProjectWorkspaceError(
+            'OPERATION_CONFLICT',
+            409,
+            `Asset commit operation '${input.operationId}' was already committed with a different path, digest, or base version`,
+          )
+        }
+        if (upload.status === 'uploading') {
+          await abortAndCleanupStaging()
+        }
+        const existingAsset = this.assets.get(assetRecordKey(safeCode, priorOp.relativePath))
+        if (existingAsset !== undefined) {
+          return {
+            asset: existingAsset,
+            idempotentReplay: true,
+            kbIndexed: existingAsset.status === 'active' && existingAsset.kbRawRelPath !== null,
+          }
+        }
+      }
+
+      if (upload.status !== 'uploading') {
+        throw new CloudProjectWorkspaceError('UPLOAD_CLOSED', 409, `Upload '${input.uploadId}' is '${upload.status}'`)
       }
       if (upload.expectedBaseDigest !== input.expectedBaseDigest) {
         throw new CloudProjectWorkspaceError(
@@ -1373,6 +1538,7 @@ export class CloudProjectWorkspaceService {
       }
 
       let kbRawRelPath: string | null = existing?.kbRawRelPath ?? null
+      let kbRawDigest: string | null = existing?.kbRawDigest ?? null
       let kbIndexed = false
       if (this.kbWorker.spec.mode !== 'unconfigured' && isSupportedProjectKbFile(upload.relativePath)) {
         const ingestSourcePath = join(dirs.tmpDir, upload.relativePath.replaceAll('/', '__'))
@@ -1386,6 +1552,7 @@ export class CloudProjectWorkspaceService {
             originalRelativePath: upload.relativePath,
           })
           kbRawRelPath = indexed.rawRelPath
+          kbRawDigest = indexed.sourceDigest
           kbIndexed = true
         } finally {
           await unlink(ingestSourcePath).catch(() => undefined)
@@ -1414,6 +1581,7 @@ export class CloudProjectWorkspaceService {
         currentByteLength: stagedBytes.length,
         mediaType: upload.mediaType,
         kbRawRelPath,
+        kbRawDigest,
         sourceAudienceScope: upload.destinationAudienceScope,
         versions: [...(existing?.versions ?? []), versionEntry],
         createdAt: existing?.createdAt ?? nowIso,
@@ -1433,6 +1601,10 @@ export class CloudProjectWorkspaceService {
         relativePath: upload.relativePath,
         committedDigest: actualSha256,
         versionNumber,
+        actorMemberId: device.memberId,
+        uploadId: upload.uploadId,
+        expectedBaseDigest: input.expectedBaseDigest,
+        requestFingerprint,
         committedAt: nowIso,
       })
       await unlink(stagingAbsPath).catch(() => undefined)
@@ -1597,21 +1769,26 @@ export class CloudProjectWorkspaceService {
 
   private buildKbVisibilitySets(projectCode: string): {
     readonly activeSourceDigestsByRawPath: Map<string, string>
+    readonly expectedKbRawDigestsByRawPath: Map<string, string>
     readonly removedSourcePaths: Set<string>
   } {
     const activeSourceDigestsByRawPath = new Map<string, string>()
+    const expectedKbRawDigestsByRawPath = new Map<string, string>()
     const removedSourcePaths = new Set<string>()
     for (const asset of tableValues(this.assets)) {
       if (asset.projectCode !== projectCode) continue
       if (asset.kbRawRelPath === null) continue
       if (asset.status === 'active') {
         activeSourceDigestsByRawPath.set(asset.kbRawRelPath, asset.currentDigest)
+        if (typeof asset.kbRawDigest === 'string' && asset.kbRawDigest.length > 0) {
+          expectedKbRawDigestsByRawPath.set(asset.kbRawRelPath, asset.kbRawDigest)
+        }
       } else {
         removedSourcePaths.add(asset.kbRawRelPath)
         removedSourcePaths.add(asset.relativePath)
       }
     }
-    return { activeSourceDigestsByRawPath, removedSourcePaths }
+    return { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths }
   }
 
   /**
@@ -1642,7 +1819,7 @@ export class CloudProjectWorkspaceService {
       input.employeeCtx !== undefined ? PROJECT_KB_RETRIEVE_TOOL : undefined,
     )
     const dirs = await this.ensureProjectDirectories(safeCode)
-    const { activeSourceDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(safeCode)
+    const { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(safeCode)
     return this.kbWorker.retrieve({
       projectKbRoot: dirs.kbRoot,
       projectTmpDir: dirs.tmpDir,
@@ -1650,6 +1827,7 @@ export class CloudProjectWorkspaceService {
       layer: input.layer ?? 'raw',
       limit: input.limit,
       activeSourceDigestsByRawPath,
+      expectedKbRawDigestsByRawPath,
       removedSourcePaths,
       pinnedAssetDigests: input.employeeCtx?.pinnedAssetDigests,
     })
@@ -1681,7 +1859,7 @@ export class CloudProjectWorkspaceService {
       input.employeeCtx !== undefined ? PROJECT_KB_READ_TOOL : undefined,
     )
     const dirs = await this.ensureProjectDirectories(safeCode)
-    const { activeSourceDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(safeCode)
+    const { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(safeCode)
     return this.kbWorker.readVerifiedSource({
       projectKbRoot: dirs.kbRoot,
       projectTmpDir: dirs.tmpDir,
@@ -1689,6 +1867,7 @@ export class CloudProjectWorkspaceService {
       passageId: input.passageId,
       maxChars: input.maxChars,
       activeSourceDigestsByRawPath,
+      expectedKbRawDigestsByRawPath,
       removedSourcePaths,
       pinnedAssetDigests: input.employeeCtx?.pinnedAssetDigests,
     })
@@ -2243,6 +2422,772 @@ export class CloudProjectWorkspaceService {
       const abs = await assertConfinedProjectPath(dirs.projectRoot, upload.stagingRelPath).catch(() => null)
       if (abs !== null) await rm(abs, { force: true }).catch(() => undefined)
       await this.assetUploads.put(uploadId, { ...upload, status: 'aborted', updatedAt: this.nowIso() })
+    })
+  }
+
+  /**
+   * Discover every joined cloud project authorized for `device` without exposing SSH endpoints
+   * or host administrator controls.
+   *
+   * @param device - Authenticated enrolled member device.
+   * @returns Joined cloud project summaries sorted by projectCode.
+   */
+  listJoinedProjects(device: AuthenticatedOrgDevice): readonly JoinedCloudProjectSummary[] {
+    const resolver = this.deploymentStore.getAuthorizationResolver()
+    const member = this.deploymentStore.getOrgMember(device.memberId)
+    if (!member || member.status !== 'active' || member.tenantId !== device.tenantId) {
+      throw new CloudProjectWorkspaceError('MEMBER_REMOVED', 403, `Member '${device.memberId}' is not active`)
+    }
+    const readiness = this.getStandingTeamReadiness()
+    const caller: CloudAuthorizationCaller = {
+      kind: 'device',
+      tenantId: device.tenantId,
+      memberId: device.memberId,
+      deviceId: device.deviceId,
+      verifiedPerson: device.feishuPerson ?? null,
+      isHostAdmin: device.role === 'admin',
+    }
+    const summaries: JoinedCloudProjectSummary[] = []
+    for (const rawProjectCode of [...member.authorizedProjects].sort()) {
+      if (!PROJECT_CODE_RE.test(rawProjectCode)) continue
+      const access = resolver.authorizeAccess({
+        point: 'cached_view',
+        caller,
+        projectCode: rawProjectCode,
+        requireProjectMembership: true,
+      })
+      if (!access.allowed) continue
+      const managerCheck = resolver.authorizeProjectManager({
+        caller,
+        projectCode: rawProjectCode,
+      })
+      const plan = this.planStates.get(rawProjectCode)
+      const assetCount = tableValues(this.assets).filter(
+        a => a.projectCode === rawProjectCode && a.status === 'active',
+      ).length
+      const pendingHandoffCount = managerCheck.allowed
+        ? tableValues(this.handoffs).filter(
+          h => (h.sourceProjectCode === rawProjectCode || h.destinationProjectCode === rawProjectCode)
+            && h.status === 'pending_review',
+        ).length
+        : 0
+      const targets = this.deploymentStore.listAuthorizedProjectTargets(device, rawProjectCode)
+      summaries.push({
+        tenantId: member.tenantId,
+        organizationName: member.organizationName,
+        projectCode: rawProjectCode,
+        isDesignatedManager: managerCheck.allowed,
+        planRevision: plan?.revision ?? 0,
+        planItemCount: plan?.items.length ?? 0,
+        assetCount,
+        pendingHandoffCount,
+        standingTeamsQualified: readiness.qualified,
+        supportedStandingTeams: readiness.qualified ? [...readiness.supportedTemplates] : [],
+        targets,
+      })
+    }
+    return summaries
+  }
+
+  private computeAssignmentPayloadDigest(input: {
+    readonly projectCode: string
+    readonly planItemId: string | null
+    readonly targetKind: 'employee' | 'standing_team'
+    readonly targetId: string
+    readonly standingTeamTemplate: ApprovedStandingTeamTemplate | null
+    readonly prompt: string
+    readonly pinnedAssetDigests: readonly string[]
+  }): string {
+    return createHash('sha256').update(JSON.stringify({
+      projectCode: input.projectCode,
+      planItemId: input.planItemId,
+      targetKind: input.targetKind,
+      targetId: input.targetId,
+      standingTeamTemplate: input.standingTeamTemplate,
+      prompt: input.prompt,
+      pinnedAssetDigests: [...input.pinnedAssetDigests].sort(),
+    })).digest('hex')
+  }
+
+  private async linkAssignmentToPlanItemLocked(
+    projectCode: string,
+    planItemId: string,
+    assignment: CloudProjectAssignmentRecord,
+  ): Promise<void> {
+    const plan = this.planStates.get(projectCode)
+    if (!plan) return
+    const idx = plan.items.findIndex(item => item.itemId === planItemId)
+    if (idx < 0) return
+    const existing = plan.items[idx]
+    if (!existing) return
+    const nextItems = [...plan.items]
+    nextItems[idx] = {
+      ...existing,
+      assigneeKind: assignment.targetKind === 'standing_team' ? 'standing_team' : 'cloud_employee',
+      assigneeId: assignment.targetId,
+      assigneeLabel: assignment.targetName,
+      privateTaskOwnerMemberId: assignment.ownerMemberId,
+      privateTaskId: assignment.taskId,
+      privateTaskTitle: assignment.prompt.slice(0, 120),
+      updatedAt: this.nowIso(),
+      updatedByMemberId: assignment.ownerMemberId,
+    }
+    await this.planStates.put(projectCode, {
+      ...plan,
+      revision: plan.revision + 1,
+      items: nextItems,
+      updatedAt: this.nowIso(),
+    })
+  }
+
+  /**
+   * Admit one private single-employee or qualified standing-team project task idempotently,
+   * bound to `(projectCode, assignmentId)` and content digest, strictly separate from IM
+   * delivery keys and tool-free shared chat.
+   *
+   * @param device - Authenticated enrolled member device (server derives owner from this identity).
+   * @param input - Assignment parameters, target identity, prompt, and optional pinned asset digests.
+   * @param hooks - Optional crash-injection hook between durable pending intent and admission commit.
+   * @returns Admitted assignment record and idempotent replay flag.
+   */
+  async submitProjectAssignment(
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly projectCode: string
+      readonly assignmentId: string
+      readonly planItemId?: string | null | undefined
+      readonly targetKind: 'employee' | 'standing_team'
+      readonly targetId: string
+      readonly standingTeamTemplate?: ApprovedStandingTeamTemplate | null | undefined
+      readonly prompt: string
+      readonly pinnedAssetDigests?: readonly string[] | undefined
+      readonly requesterMemberId?: string | undefined
+      readonly ownerMemberId?: string | undefined
+    },
+    hooks?: { readonly onAfterPendingBeforeAdmit?: (() => Promise<void> | void) | undefined },
+  ): Promise<{
+    readonly assignment: CloudProjectAssignmentRecord
+    readonly idempotentReplay: boolean
+  }> {
+    if (input.requesterMemberId !== undefined || input.ownerMemberId !== undefined) {
+      throw new CloudProjectWorkspaceError(
+        'FORGED_OWNERSHIP_REJECTED',
+        403,
+        'Caller-supplied task ownership fields are rejected; ownership is derived strictly by the server',
+      )
+    }
+    const safeCode = assertValidProjectCode(input.projectCode)
+    const assignmentId = input.assignmentId.trim()
+    if (assignmentId.length === 0 || assignmentId.length > 128) {
+      throw new CloudProjectWorkspaceError('INVALID_ASSIGNMENT_ID', 400, 'assignmentId must be 1..128 characters')
+    }
+    const prompt = input.prompt.trim()
+    if (prompt.length === 0 || prompt.length > 32_000) {
+      throw new CloudProjectWorkspaceError('INVALID_ASSIGNMENT_PROMPT', 400, 'Assignment prompt must be 1..32000 characters')
+    }
+    const planItemId = input.planItemId?.trim() ? input.planItemId.trim() : null
+    const requestedDigests = [...new Set(input.pinnedAssetDigests ?? [])].sort()
+
+    // Phase 1: Validate live authorization, check idempotent/conflicting assignment, and write durable pending_admission.
+    const phase1 = await this.mutate(async () => {
+      const caller: CloudAuthorizationCaller = {
+        kind: 'device',
+        tenantId: device.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        verifiedPerson: device.feishuPerson ?? null,
+        isHostAdmin: device.role === 'admin',
+      }
+      const resolver = this.deploymentStore.getAuthorizationResolver()
+      const baseDecision = resolver.authorizeAccess({
+        point: 'admission',
+        caller,
+        projectCode: safeCode,
+        requireProjectMembership: true,
+      })
+      if (!baseDecision.allowed) {
+        throw new CloudProjectWorkspaceError(baseDecision.code, 403, baseDecision.reason)
+      }
+
+      const key = `${safeCode}:${assignmentId}`
+      const existing = this.assignments.get(key)
+      const normalizedTemplate: ApprovedStandingTeamTemplate | null = input.targetKind === 'standing_team'
+        ? (input.standingTeamTemplate ?? (
+          input.targetId === 'document' || input.targetId === 'case' || input.targetId === 'comms'
+            ? input.targetId
+            : null
+        ))
+        : null
+      const payloadDigest = this.computeAssignmentPayloadDigest({
+        projectCode: safeCode,
+        planItemId,
+        targetKind: input.targetKind,
+        targetId: input.targetId,
+        standingTeamTemplate: normalizedTemplate,
+        prompt,
+        pinnedAssetDigests: requestedDigests,
+      })
+
+      if (existing !== undefined) {
+        if (existing.ownerMemberId !== device.memberId) {
+          throw new CloudProjectWorkspaceError(
+            'PRIVATE_TASK_OWNER_MISMATCH',
+            403,
+            `Assignment '${assignmentId}' belongs to another member`,
+          )
+        }
+        if (existing.payloadDigest !== payloadDigest) {
+          throw new CloudProjectWorkspaceError(
+            'ASSIGNMENT_PAYLOAD_CONFLICT',
+            409,
+            `Assignment '${assignmentId}' was already admitted with a different payload digest`,
+          )
+        }
+        // Reauthorize live access against the EXISTING pinned revision (never re-dispatch on a newer revision!).
+        const replayAuth = resolver.authorizeAccess({
+          point: 'admission',
+          caller,
+          projectCode: safeCode,
+          revisionId: existing.pinnedRevisionId,
+          audience: 'private',
+          requireProjectMembership: true,
+          requirePrivateOwner: true,
+          serverOwnedTask: {
+            taskId: existing.taskId,
+            tenantId: existing.tenantId,
+            projectCode: existing.projectCode,
+            ownerMemberId: existing.ownerMemberId,
+            ownerPersonKey: existing.ownerPersonKey,
+          },
+        })
+        if (!replayAuth.allowed) {
+          if (existing.status === 'pending_admission' || existing.status === 'admitted' || existing.status === 'running') {
+            await this.assignments.put(key, {
+              ...existing,
+              status: 'suppressed',
+              errorCode: replayAuth.code,
+              errorMessage: replayAuth.reason.slice(0, 1024),
+              updatedAt: this.nowIso(),
+            })
+          }
+          throw new CloudProjectWorkspaceError(replayAuth.code, 403, replayAuth.reason)
+        }
+        if (existing.status === 'pending_admission') {
+          const nowIso = this.nowIso()
+          const admitted: CloudProjectAssignmentRecord = {
+            ...existing,
+            status: 'admitted',
+            admittedAt: nowIso,
+            updatedAt: nowIso,
+          }
+          await this.assignments.put(key, admitted)
+          if (admitted.planItemId !== null) {
+            await this.linkAssignmentToPlanItemLocked(safeCode, admitted.planItemId, admitted)
+          }
+          return { kind: 'replay' as const, assignment: admitted }
+        }
+        return { kind: 'replay' as const, assignment: existing }
+      }
+
+      // Resolve authoritative multi-project target pointer for `(tenantId, projectCode, targetId)`.
+      const targetPtr = this.deploymentStore.getProjectTarget(safeCode, input.targetId)
+      if (!targetPtr) {
+        throw new CloudProjectWorkspaceError(
+          'PUBLISHED_TARGET_NOT_FOUND',
+          404,
+          `No active published target '${input.targetId}' exists in project '${safeCode}'`,
+        )
+      }
+      if (targetPtr.status !== 'active') {
+        throw new CloudProjectWorkspaceError(
+          'TARGET_WITHDRAWN',
+          403,
+          `Published target '${input.targetId}' in project '${safeCode}' is withdrawn`,
+        )
+      }
+      const rev = this.deploymentStore.getRevision(targetPtr.activeRevisionId)
+      if (!rev || !rev.manifest || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
+        throw new CloudProjectWorkspaceError(
+          'REVISION_REVOKED',
+          403,
+          `Active revision '${targetPtr.activeRevisionId}' for target '${input.targetId}' is unavailable or revoked`,
+        )
+      }
+      if (rev.manifest.projectCode !== safeCode || rev.manifest.target.id !== input.targetId) {
+        throw new CloudProjectWorkspaceError(
+          'TARGET_MISMATCH',
+          422,
+          `Revision '${rev.revisionId}' does not match project '${safeCode}' target '${input.targetId}'`,
+        )
+      }
+      if (input.targetKind === 'standing_team') {
+        if (rev.manifest.sourceKind !== 'standing_team') {
+          throw new CloudProjectWorkspaceError(
+            'TARGET_KIND_MISMATCH',
+            422,
+            `Published target '${input.targetId}' is '${rev.manifest.sourceKind}', not a standing_team`,
+          )
+        }
+        const readiness = this.getStandingTeamReadiness()
+        if (
+          !readiness.qualified
+          || normalizedTemplate === null
+          || !readiness.supportedTemplates.includes(normalizedTemplate)
+        ) {
+          throw new CloudProjectWorkspaceError(
+            'STANDING_TEAM_NOT_QUALIFIED',
+            422,
+            `Standing team template '${normalizedTemplate ?? input.targetId}' is not qualified on this Linux runtime`,
+          )
+        }
+      } else if (rev.manifest.sourceKind !== 'employee') {
+        throw new CloudProjectWorkspaceError(
+          'TARGET_KIND_MISMATCH',
+          422,
+          `Published target '${input.targetId}' is '${rev.manifest.sourceKind}', not a single employee`,
+        )
+      }
+
+      // Authorize caller against the target's active revision using the single shared resolver!
+      const revDecision = resolver.authorizeAccess({
+        point: 'admission',
+        caller,
+        projectCode: safeCode,
+        revisionId: rev.revisionId,
+        audience: 'private',
+        requireProjectMembership: true,
+      })
+      if (!revDecision.allowed) {
+        throw new CloudProjectWorkspaceError(revDecision.code, 403, revDecision.reason)
+      }
+
+      // Validate any explicitly requested pinned vault digests exist as active assets in this project.
+      const activeVaultDigests = new Set(
+        tableValues(this.assets)
+          .filter(a => a.projectCode === safeCode && a.status === 'active')
+          .map(a => a.currentDigest),
+      )
+      for (const digest of requestedDigests) {
+        if (!activeVaultDigests.has(digest)) {
+          throw new CloudProjectWorkspaceError(
+            'ASSET_DIGEST_NOT_FOUND',
+            404,
+            `Requested pinned vault digest '${digest}' is not an active asset in project '${safeCode}'`,
+          )
+        }
+      }
+      const pinnedAssetDigests = [...new Set([
+        ...rev.manifest.files.map(f => f.sha256),
+        ...requestedDigests,
+      ])].sort()
+
+      const nowIso = this.nowIso()
+      const pendingRecord: CloudProjectAssignmentRecord = {
+        key,
+        assignmentId,
+        taskId: `ptask_${randomUUID().replaceAll('-', '').slice(0, 16)}`,
+        tenantId: this.tenantId(),
+        projectCode: safeCode,
+        planItemId,
+        targetKind: input.targetKind,
+        targetId: input.targetId,
+        targetName: rev.manifest.target.name,
+        standingTeamTemplate: normalizedTemplate,
+        pinnedRevisionId: rev.revisionId,
+        pinnedTargetGeneration: targetPtr.generation,
+        pinnedSeats: rev.manifest.seats.map(s => ({
+          seatId: s.seatId,
+          role: s.role,
+          name: s.name,
+          modelRoute: { ...s.modelRoute },
+          modelCredentialRef: s.modelCredentialRef,
+        })),
+        pinnedAssetDigests,
+        pinnedAuthorizationSeq: revDecision.authorizationSeq,
+        pinnedMembershipAuthSeq: revDecision.membershipAuthSeq,
+        payloadDigest,
+        prompt,
+        ownerMemberId: device.memberId,
+        ownerDeviceId: device.deviceId,
+        ownerPersonKey: device.feishuPerson !== null ? personKey(device.feishuPerson) : null,
+        status: 'pending_admission',
+        resultSummary: null,
+        errorCode: null,
+        errorMessage: null,
+        createdAt: nowIso,
+        admittedAt: null,
+        completedAt: null,
+        updatedAt: nowIso,
+      }
+      await this.assignments.put(key, pendingRecord)
+      return { kind: 'pending' as const, assignment: pendingRecord }
+    })
+
+    if (phase1.kind === 'replay') {
+      return { assignment: phase1.assignment, idempotentReplay: true }
+    }
+
+    if (hooks?.onAfterPendingBeforeAdmit) {
+      await hooks.onAfterPendingBeforeAdmit()
+    }
+
+    // Phase 2: Reauthorize and atomically commit `pending_admission` -> `admitted`.
+    const admitted = await this.mutate(async () => {
+      const current = this.assignments.get(phase1.assignment.key)
+      if (!current) {
+        throw new CloudProjectWorkspaceError('ASSIGNMENT_NOT_FOUND', 404, `Assignment '${assignmentId}' disappeared`)
+      }
+      if (current.status !== 'pending_admission') {
+        return current
+      }
+      const caller: CloudAuthorizationCaller = {
+        kind: 'device',
+        tenantId: device.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        verifiedPerson: device.feishuPerson ?? null,
+        isHostAdmin: device.role === 'admin',
+      }
+      const recheck = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
+        point: 'admission',
+        caller,
+        projectCode: safeCode,
+        revisionId: current.pinnedRevisionId,
+        audience: 'private',
+        requireProjectMembership: true,
+        requirePrivateOwner: true,
+        serverOwnedTask: {
+          taskId: current.taskId,
+          tenantId: current.tenantId,
+          projectCode: current.projectCode,
+          ownerMemberId: current.ownerMemberId,
+          ownerPersonKey: current.ownerPersonKey,
+        },
+      })
+      const nowIso = this.nowIso()
+      if (!recheck.allowed) {
+        const suppressed: CloudProjectAssignmentRecord = {
+          ...current,
+          status: 'suppressed',
+          errorCode: recheck.code,
+          errorMessage: recheck.reason.slice(0, 1024),
+          updatedAt: nowIso,
+        }
+        await this.assignments.put(current.key, suppressed)
+        throw new CloudProjectWorkspaceError(recheck.code, 403, recheck.reason)
+      }
+      const next: CloudProjectAssignmentRecord = {
+        ...current,
+        status: 'admitted',
+        admittedAt: nowIso,
+        updatedAt: nowIso,
+      }
+      await this.assignments.put(current.key, next)
+      if (next.planItemId !== null) {
+        await this.linkAssignmentToPlanItemLocked(safeCode, next.planItemId, next)
+      }
+      await this.appendActivityLocked({
+        projectCode: safeCode,
+        kind: 'private_task_event',
+        visibility: 'private',
+        ownerMemberId: next.ownerMemberId,
+        actorMemberId: next.ownerMemberId,
+        summary: `Admitted private ${next.targetKind} task '${next.targetName}' (${next.taskId})`,
+        targetRef: next.taskId,
+      })
+      return next
+    })
+
+    // Optional execution runner runs strictly inside a collaboration-mode CredentialTaskScope
+    // so personal credentials are blocked before resolution, and rechecks live authorization before storing results!
+    if (this.assignmentRunner !== undefined && admitted.status === 'admitted') {
+      const runner = this.assignmentRunner
+      const controller = new AbortController()
+      this.runningAssignmentControllers.set(admitted.taskId, controller)
+      try {
+        await this.mutate(async () => {
+          const cur = this.assignments.get(admitted.key)
+          if (cur && cur.status === 'admitted') {
+            await this.assignments.put(cur.key, { ...cur, status: 'running', updatedAt: this.nowIso() })
+          }
+        })
+        const scope = createCredentialTaskScope({
+          taskId: admitted.taskId,
+          mode: 'cloud_project',
+        })
+        controller.signal.addEventListener('abort', () => {
+          scope.transitionToCollaboration('cloud_project')
+        }, { once: true })
+        const runOutput = await scope.run(() => runner(admitted, controller.signal))
+        const finished = await this.mutate(async () => {
+          const cur = this.assignments.get(admitted.key)
+          if (!cur || cur.status === 'cancelled' || cur.status === 'suppressed') return cur ?? admitted
+          const caller: CloudAuthorizationCaller = {
+            kind: 'device',
+            tenantId: device.tenantId,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            verifiedPerson: device.feishuPerson ?? null,
+            isHostAdmin: device.role === 'admin',
+          }
+          const postAuth = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
+            point: 'result_delivery',
+            caller,
+            projectCode: safeCode,
+            revisionId: cur.pinnedRevisionId,
+            audience: 'private',
+            requireProjectMembership: true,
+            requirePrivateOwner: true,
+            serverOwnedTask: {
+              taskId: cur.taskId,
+              tenantId: cur.tenantId,
+              projectCode: cur.projectCode,
+              ownerMemberId: cur.ownerMemberId,
+              ownerPersonKey: cur.ownerPersonKey,
+            },
+          })
+          const nowIso = this.nowIso()
+          if (!postAuth.allowed) {
+            const suppressed: CloudProjectAssignmentRecord = {
+              ...cur,
+              status: 'suppressed',
+              resultSummary: null,
+              errorCode: postAuth.code,
+              errorMessage: postAuth.reason.slice(0, 1024),
+              updatedAt: nowIso,
+            }
+            await this.assignments.put(cur.key, suppressed)
+            return suppressed
+          }
+          const done: CloudProjectAssignmentRecord = {
+            ...cur,
+            status: 'completed',
+            resultSummary: runOutput.resultSummary.slice(0, 64_000),
+            completedAt: nowIso,
+            updatedAt: nowIso,
+          }
+          await this.assignments.put(cur.key, done)
+          return done
+        })
+        return { assignment: finished, idempotentReplay: false }
+      } catch (error) {
+        const failed = await this.mutate(async () => {
+          const cur = this.assignments.get(admitted.key)
+          if (!cur || cur.status === 'cancelled' || cur.status === 'suppressed') return cur ?? admitted
+          const nowIso = this.nowIso()
+          const msg = error instanceof Error ? error.message : String(error)
+          const code = error instanceof CloudProjectWorkspaceError ? error.code : 'ASSIGNMENT_EXECUTION_FAILED'
+          const next: CloudProjectAssignmentRecord = {
+            ...cur,
+            status: 'failed',
+            errorCode: code,
+            errorMessage: msg.slice(0, 1024),
+            updatedAt: nowIso,
+          }
+          await this.assignments.put(cur.key, next)
+          return next
+        })
+        return { assignment: failed, idempotentReplay: false }
+      } finally {
+        this.runningAssignmentControllers.delete(admitted.taskId)
+      }
+    }
+
+    return { assignment: admitted, idempotentReplay: false }
+  }
+
+  /**
+   * Deterministically reconcile any `pending_admission` assignments left by a process crash
+   * on startup: re-validates live authorization, target non-withdrawal, and standing-team
+   * readiness, either committing `'admitted'` once or marking `'suppressed'`.
+   *
+   * @returns Counts of reconciled and suppressed pending assignments.
+   */
+  reconcilePendingAssignments(): Promise<{
+    readonly admittedIds: readonly string[]
+    readonly suppressedIds: readonly string[]
+  }> {
+    return this.mutate(async () => {
+      const admittedIds: string[] = []
+      const suppressedIds: string[] = []
+      const resolver = this.deploymentStore.getAuthorizationResolver()
+      const readiness = this.getStandingTeamReadiness()
+      for (const rec of tableValues(this.assignments)) {
+        if (rec.status !== 'pending_admission') continue
+        const member = this.deploymentStore.getOrgMember(rec.ownerMemberId)
+        const device = this.deploymentStore.getOrgDevice(rec.ownerDeviceId)
+        const standingTeamUnqualified = rec.targetKind === 'standing_team' && (
+          !readiness.qualified
+          || rec.standingTeamTemplate === null
+          || !readiness.supportedTemplates.includes(rec.standingTeamTemplate)
+        )
+        const nowIso = this.nowIso()
+        if (!member || !device || standingTeamUnqualified) {
+          await this.assignments.put(rec.key, {
+            ...rec,
+            status: 'suppressed',
+            errorCode: standingTeamUnqualified ? 'STANDING_TEAM_NOT_QUALIFIED' : 'MEMBER_OR_DEVICE_UNAVAILABLE',
+            errorMessage: standingTeamUnqualified
+              ? 'Standing team provisioner is not qualified on startup recovery'
+              : 'Owner member or enrolled device is no longer active on startup recovery',
+            updatedAt: nowIso,
+          })
+          suppressedIds.push(rec.assignmentId)
+          continue
+        }
+        const decision = resolver.authorizeAccess({
+          point: 'admission',
+          caller: {
+            kind: 'device',
+            tenantId: device.tenantId,
+            memberId: member.memberId,
+            deviceId: device.deviceId,
+            verifiedPerson: member.feishuPerson ?? null,
+            isHostAdmin: member.role === 'admin',
+          },
+          projectCode: rec.projectCode,
+          revisionId: rec.pinnedRevisionId,
+          audience: 'private',
+          requireProjectMembership: true,
+          requirePrivateOwner: true,
+          serverOwnedTask: {
+            taskId: rec.taskId,
+            tenantId: rec.tenantId,
+            projectCode: rec.projectCode,
+            ownerMemberId: rec.ownerMemberId,
+            ownerPersonKey: rec.ownerPersonKey,
+          },
+        })
+        if (!decision.allowed) {
+          await this.assignments.put(rec.key, {
+            ...rec,
+            status: 'suppressed',
+            errorCode: decision.code,
+            errorMessage: decision.reason.slice(0, 1024),
+            updatedAt: nowIso,
+          })
+          suppressedIds.push(rec.assignmentId)
+          continue
+        }
+        const committed: CloudProjectAssignmentRecord = {
+          ...rec,
+          status: 'admitted',
+          admittedAt: nowIso,
+          updatedAt: nowIso,
+        }
+        await this.assignments.put(rec.key, committed)
+        if (committed.planItemId !== null) {
+          await this.linkAssignmentToPlanItemLocked(committed.projectCode, committed.planItemId, committed)
+        }
+        admittedIds.push(committed.assignmentId)
+      }
+      return { admittedIds, suppressedIds }
+    })
+  }
+
+  /**
+   * List private project assignments strictly owned by `device.memberId` inside `projectCode`.
+   *
+   * @param device - Authenticated enrolled member device.
+   * @param projectCode - Project code.
+   * @returns Owner-scoped private assignments sorted newest first.
+   */
+  listProjectAssignments(
+    device: AuthenticatedOrgDevice,
+    projectCode: string,
+  ): readonly CloudProjectAssignmentRecord[] {
+    const safeCode = assertValidProjectCode(projectCode)
+    this.authorizeDevice(device, safeCode, 'cached_view')
+    return tableValues(this.assignments)
+      .filter(a => a.projectCode === safeCode && a.ownerMemberId === device.memberId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.assignmentId.localeCompare(b.assignmentId))
+  }
+
+  /**
+   * Read one private project assignment after live ownership and revision reauthorization.
+   *
+   * @param device - Authenticated enrolled member device.
+   * @param projectCode - Project code.
+   * @param assignmentId - Assignment identifier.
+   * @returns Authorized private assignment record.
+   */
+  getProjectAssignment(
+    device: AuthenticatedOrgDevice,
+    projectCode: string,
+    assignmentId: string,
+  ): CloudProjectAssignmentRecord {
+    const safeCode = assertValidProjectCode(projectCode)
+    this.authorizeDevice(device, safeCode, 'cached_view')
+    const rec = this.assignments.get(`${safeCode}:${assignmentId}`)
+    if (!rec) {
+      throw new CloudProjectWorkspaceError('ASSIGNMENT_NOT_FOUND', 404, `Assignment '${assignmentId}' was not found`)
+    }
+    const decision = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
+      point: 'cached_view',
+      caller: {
+        kind: 'device',
+        tenantId: device.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        verifiedPerson: device.feishuPerson ?? null,
+        isHostAdmin: device.role === 'admin',
+      },
+      projectCode: safeCode,
+      revisionId: rec.pinnedRevisionId,
+      audience: 'private',
+      requireProjectMembership: true,
+      requirePrivateOwner: true,
+      serverOwnedTask: {
+        taskId: rec.taskId,
+        tenantId: rec.tenantId,
+        projectCode: rec.projectCode,
+        ownerMemberId: rec.ownerMemberId,
+        ownerPersonKey: rec.ownerPersonKey,
+      },
+    })
+    if (!decision.allowed) {
+      throw new CloudProjectWorkspaceError(decision.code, 403, decision.reason)
+    }
+    return rec
+  }
+
+  /**
+   * Cancel one owner-scoped private project assignment and abort any active execution.
+   *
+   * @param device - Authenticated enrolled member device owning the assignment.
+   * @param projectCode - Project code.
+   * @param assignmentId - Assignment identifier.
+   * @param reason - Optional cancellation reason.
+   * @returns Updated cancelled assignment record.
+   */
+  cancelProjectAssignment(
+    device: AuthenticatedOrgDevice,
+    projectCode: string,
+    assignmentId: string,
+    reason?: string,
+  ): Promise<CloudProjectAssignmentRecord> {
+    const safeCode = assertValidProjectCode(projectCode)
+    return this.mutate(async () => {
+      this.authorizeDevice(device, safeCode, 'cached_view')
+      const key = `${safeCode}:${assignmentId}`
+      const rec = this.assignments.get(key)
+      if (!rec) {
+        throw new CloudProjectWorkspaceError('ASSIGNMENT_NOT_FOUND', 404, `Assignment '${assignmentId}' was not found`)
+      }
+      if (rec.ownerMemberId !== device.memberId) {
+        throw new CloudProjectWorkspaceError('PRIVATE_TASK_OWNER_MISMATCH', 403, 'Only the task owner may cancel this assignment')
+      }
+      const ctrl = this.runningAssignmentControllers.get(rec.taskId)
+      if (ctrl) ctrl.abort()
+      const updated: CloudProjectAssignmentRecord = {
+        ...rec,
+        status: 'cancelled',
+        errorCode: 'CANCELLED_BY_OWNER',
+        errorMessage: reason?.trim().slice(0, 512) ?? 'Cancelled by owner',
+        updatedAt: this.nowIso(),
+      }
+      await this.assignments.put(key, updated)
+      return updated
     })
   }
 }

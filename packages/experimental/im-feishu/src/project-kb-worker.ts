@@ -21,7 +21,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants as fsConstants, existsSync } from 'node:fs'
 import { access, lstat, mkdir, readFile, realpath } from 'node:fs/promises'
-import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 
 /** Explicit bounded document extensions accepted by the headless Linux `octopus-kb` closure. */
@@ -99,6 +99,8 @@ export interface ProjectKbReadinessReport {
   readonly trigram: boolean
   readonly pypdf: boolean
   readonly xlsx: boolean
+  readonly landlockEnforced: boolean
+  readonly memoryLimitEnforced: boolean
   readonly reason: string | null
 }
 
@@ -256,6 +258,47 @@ function containsUnauthorizedWikiReference(
   return false
 }
 
+function resolveLinuxPrlimitBin(): string | null {
+  if (process.platform !== 'linux') return null
+  for (const candidate of ['/usr/bin/prlimit', '/bin/prlimit']) {
+    if (existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+/**
+ * Verify that `itemDigest` from `sidecar.py` matches either the caller-recorded normalized KB
+ * raw page digest (`expectedKbRawDigest`), the canonical asset digest (`canonicalDigest`), or
+ * (when caller did not supply `expectedKbRawDigest`) the live SHA-256 of the confined `raw/`
+ * page on disk inside `projectKbRoot`.
+ */
+async function verifyKbRawDigest(input: {
+  readonly projectKbRoot: string
+  readonly itemPath: string
+  readonly itemDigest: string | null
+  readonly canonicalDigest: string
+  readonly expectedKbRawDigest?: string | undefined
+  readonly fileDigestCache?: Map<string, string | null> | undefined
+}): Promise<boolean> {
+  if (input.expectedKbRawDigest !== undefined) {
+    return input.itemDigest !== null && input.itemDigest === input.expectedKbRawDigest
+  }
+  if (input.itemDigest === null) return true
+  if (input.itemDigest === input.canonicalDigest) return true
+  let actualDigest = input.fileDigestCache?.get(input.itemPath)
+  if (actualDigest === undefined) {
+    try {
+      const confined = await assertConfinedProjectPath(input.projectKbRoot, input.itemPath)
+      const bytes = await readFile(confined)
+      actualDigest = createHash('sha256').update(bytes).digest('hex')
+    } catch {
+      actualDigest = null
+    }
+    input.fileDigestCache?.set(input.itemPath, actualDigest)
+  }
+  return actualDigest !== null && input.itemDigest === actualDigest
+}
+
 /**
  * Server-side confined `octopus-kb` worker enforcing per-project isolation, explicit
  * `raw`/`all` layer invocation, and strict source-visibility / digest filtering.
@@ -275,12 +318,14 @@ export class ProjectKbWorker {
    * @param projectKbRoot - Per-project isolated KB vault directory.
    * @param projectTmpDir - Per-project isolated temp directory.
    * @param payload - JSON request sent on stdin to `sidecar.py`.
+   * @param extraReadOnlyPaths - Optional confined source paths granted read-only for this call.
    * @returns Parsed JSON response object from `sidecar.py`.
    */
   private async invokeSidecar(
     projectKbRoot: string,
     projectTmpDir: string,
     payload: Record<string, unknown>,
+    extraReadOnlyPaths?: readonly string[],
   ): Promise<Record<string, unknown>> {
     if (this.spec.mode === 'unconfigured' || this.spec.pythonBin === null || this.spec.sidecarPath === null) {
       throw new ProjectKbWorkerError('KB_UNCONFIGURED', 'Headless octopus-kb runtime is not configured on this host')
@@ -325,21 +370,40 @@ export class ProjectKbWorker {
     let execBin = this.spec.pythonBin
     let execArgs = pythonArgs
     if (this.spec.landlockRunPath !== null && process.platform === 'linux' && existsSync(this.spec.landlockRunPath)) {
-      const roPaths = [
-        resolve(this.spec.sidecarPath, '../..'),
+      const runtimeRoRoots = this.spec.mode === 'packaged'
+        ? [resolve(this.spec.sidecarPath, '../..')]
+        : [dirname(this.spec.sidecarPath), dirname(this.spec.pythonBin)]
+      const roPaths = [...new Set([
+        ...runtimeRoRoots,
         '/usr/lib',
         '/lib',
+        '/lib64',
         '/etc/ld.so.cache',
-      ].filter(p => existsSync(p))
+        '/etc/ld.so.conf',
+        '/etc/ld.so.conf.d',
+        '/dev/urandom',
+        '/dev/zero',
+        ...(extraReadOnlyPaths ?? []),
+      ])].filter(p => existsSync(p))
+      const rwPaths = [
+        canonicalVault,
+        canonicalTmp,
+        ...(existsSync('/dev/null') ? ['/dev/null'] : []),
+      ]
       execBin = this.spec.landlockRunPath
       execArgs = [
         ...roPaths.flatMap(p => ['--ro', p]),
-        '--rw', canonicalVault,
-        '--rw', canonicalTmp,
+        ...rwPaths.flatMap(p => ['--rw', p]),
         '--',
         this.spec.pythonBin,
         ...pythonArgs,
       ]
+    }
+    const prlimitBin = resolveLinuxPrlimitBin()
+    if (prlimitBin !== null) {
+      const limitBytes = String(this.spec.memoryLimitMb * 1024 * 1024)
+      execArgs = [`--as=${limitBytes}`, '--', execBin, ...execArgs]
+      execBin = prlimitBin
     }
 
     const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolveProc, rejectProc) => {
@@ -400,6 +464,7 @@ export class ProjectKbWorker {
    * @returns Structured readiness summary.
    */
   async inspectReadiness(probeDir: string): Promise<ProjectKbReadinessReport> {
+    const memoryLimitEnforced = resolveLinuxPrlimitBin() !== null
     if (this.spec.mode === 'unconfigured' || this.spec.pythonBin === null || this.spec.sidecarPath === null) {
       return {
         ready: false,
@@ -409,12 +474,34 @@ export class ProjectKbWorker {
         trigram: false,
         pypdf: false,
         xlsx: false,
+        landlockEnforced: false,
+        memoryLimitEnforced,
         reason: 'Headless octopus-kb runtime is not configured',
       }
     }
     try {
       await access(this.spec.pythonBin, fsConstants.X_OK)
       await access(this.spec.sidecarPath, fsConstants.R_OK)
+      let landlockEnforced = false
+      const landlockBin = this.spec.landlockRunPath
+      if (landlockBin !== null && process.platform === 'linux' && existsSync(landlockBin)) {
+        const probeLine = await new Promise<string>((resolveProbe, rejectProbe) => {
+          execFile(
+            landlockBin,
+            ['--probe'],
+            { timeout: 10_000, encoding: 'utf8' },
+            (error, out, err) => {
+              if (error) {
+                rejectProbe(new ProjectKbWorkerError('KB_WORKER_FAILED', `landlock-run --probe failed: ${err || error.message}`))
+                return
+              }
+              resolveProbe(out.trim())
+            },
+          )
+        })
+        landlockEnforced = probeLine.startsWith('landlock: fully enforced')
+          || probeLine.startsWith('landlock: partially enforced')
+      }
       const self = await this.invokeSidecar(join(probeDir, 'vault'), join(probeDir, 'tmp'), { command: 'self-test' })
       const rt = await this.invokeSidecar(join(probeDir, 'vault'), join(probeDir, 'tmp'), { command: 'runtime-check' })
       const fts5 = rt['fts5'] === true
@@ -434,6 +521,8 @@ export class ProjectKbWorker {
         trigram,
         pypdf,
         xlsx,
+        landlockEnforced: ok && landlockEnforced,
+        memoryLimitEnforced,
         reason: ok ? null : 'KB runtime self-test reported missing required capabilities',
       }
     } catch (error) {
@@ -445,6 +534,8 @@ export class ProjectKbWorker {
         trigram: false,
         pypdf: false,
         xlsx: false,
+        landlockEnforced: false,
+        memoryLimitEnforced,
         reason: error instanceof Error ? error.message : 'KB readiness probe failed',
       }
     }
@@ -471,10 +562,15 @@ export class ProjectKbWorker {
     }
     const confinedSource = await assertConfinedProjectPath(input.projectRoot, input.sourceFilePath)
     await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, { command: 'bootstrap' })
-    const ingested = await this.invokeSidecar(input.projectKbRoot, input.projectTmpDir, {
-      command: 'ingest-file',
-      path: confinedSource,
-    })
+    const ingested = await this.invokeSidecar(
+      input.projectKbRoot,
+      input.projectTmpDir,
+      {
+        command: 'ingest-file',
+        path: confinedSource,
+      },
+      [confinedSource],
+    )
     const rawRelPath = typeof ingested['rawRelPath'] === 'string' ? ingested['rawRelPath'] : ''
     if (!rawRelPath.startsWith('raw/')) {
       throw new ProjectKbWorkerError('KB_WORKER_FAILED', `Unexpected rawRelPath '${rawRelPath}' from ingest-file`)
@@ -529,6 +625,8 @@ export class ProjectKbWorker {
     readonly limit?: number | undefined
     /** Active vault SHA-256 digests currently authorized for this project (maps rawRelPath -> sha256). */
     readonly activeSourceDigestsByRawPath: ReadonlyMap<string, string>
+    /** Optional normalized KB raw-page SHA-256 digests persisted at ingest time (maps rawRelPath -> sha256). */
+    readonly expectedKbRawDigestsByRawPath?: ReadonlyMap<string, string> | undefined
     /** Raw relative paths that have been removed (`source-removed`). */
     readonly removedSourcePaths: ReadonlySet<string>
     /**
@@ -545,6 +643,7 @@ export class ProjectKbWorker {
     })
     const rawItems = Array.isArray(rawResp['items']) ? rawResp['items'] : []
     const authorizedDigests = new Set<string>(input.activeSourceDigestsByRawPath.values())
+    const fileDigestCache = new Map<string, string | null>()
 
     const hits: AuthorizedProjectKbHit[] = []
     let deniedUnverifiedCount = 0
@@ -574,10 +673,33 @@ export class ProjectKbWorker {
         continue
       }
 
-      const resolvedDigest = itemDigest ?? input.activeSourceDigestsByRawPath.get(itemPath) ?? null
-      if (resolvedDigest === null || !authorizedDigests.has(resolvedDigest)) {
-        deniedRemovedOrUnauthorizedCount += 1
-        continue
+      let resolvedDigest: string | null = null
+      if (itemPath.startsWith('raw/')) {
+        const canonicalDigest = input.activeSourceDigestsByRawPath.get(itemPath)
+        if (canonicalDigest === undefined) {
+          deniedRemovedOrUnauthorizedCount += 1
+          continue
+        }
+        const digestOk = await verifyKbRawDigest({
+          projectKbRoot: input.projectKbRoot,
+          itemPath,
+          itemDigest,
+          canonicalDigest,
+          expectedKbRawDigest: input.expectedKbRawDigestsByRawPath?.get(itemPath),
+          fileDigestCache,
+        })
+        if (!digestOk) {
+          deniedRemovedOrUnauthorizedCount += 1
+          continue
+        }
+        resolvedDigest = canonicalDigest
+      } else {
+        const candidate = itemDigest ?? input.activeSourceDigestsByRawPath.get(itemPath) ?? null
+        if (candidate === null || !authorizedDigests.has(candidate)) {
+          deniedRemovedOrUnauthorizedCount += 1
+          continue
+        }
+        resolvedDigest = candidate
       }
 
       // Intersect strictly with pinnedAssetDigests during published employee execution!
@@ -620,6 +742,7 @@ export class ProjectKbWorker {
     readonly passageId?: string | undefined
     readonly maxChars?: number | undefined
     readonly activeSourceDigestsByRawPath: ReadonlyMap<string, string>
+    readonly expectedKbRawDigestsByRawPath?: ReadonlyMap<string, string> | undefined
     readonly removedSourcePaths: ReadonlySet<string>
     readonly pinnedAssetDigests?: ReadonlySet<string> | undefined
   }): Promise<AuthorizedProjectKbReadResult> {
@@ -636,12 +759,22 @@ export class ProjectKbWorker {
         throw new ProjectKbWorkerError('KB_SOURCE_UNAUTHORIZED', `Passage '${input.passageId}' was not found`)
       }
       const itemPath = typeof first['path'] === 'string' ? first['path'] : ''
-      const verification = typeof first['verification'] === 'string' ? first['verification'] : ''
+      const kind = typeof first['kind'] === 'string' ? first['kind'] : ''
+      const explicitVerification = typeof first['verification'] === 'string' ? first['verification'] : null
       const itemText = typeof first['text'] === 'string' ? first['text'] : ''
-      if (verification !== 'source-verified') {
+      // Real sidecar.py `passage-read` omits `verification` on raw passages and emits `kind: 'raw_passage'`
+      // with `path: 'raw/...'` and `sourceRevision: 'sha256:...'`. Deny every wiki/concept/index item
+      // or explicit non-verified status unconditionally!
+      if (
+        itemPath.startsWith('wiki/')
+        || !itemPath.startsWith('raw/')
+        || kind === 'concept'
+        || kind === 'index'
+        || (explicitVerification !== null && explicitVerification !== 'source-verified')
+      ) {
         throw new ProjectKbWorkerError(
           'KB_UNVERIFIED_WIKI_DENIED',
-          `Passage '${input.passageId}' is unverified ('${verification || 'unknown'}') and cannot be read`,
+          `Passage '${input.passageId}' is unverified ('${explicitVerification ?? (kind || 'wiki')}') and cannot be read`,
         )
       }
       if (
@@ -650,19 +783,28 @@ export class ProjectKbWorker {
       ) {
         throw new ProjectKbWorkerError('KB_SOURCE_REMOVED_DENIED', `Source '${itemPath}' has been removed`)
       }
-      const digest = normalizeSourceDigest(first['sourceRevision'])
-        ?? input.activeSourceDigestsByRawPath.get(itemPath)
-        ?? null
-      if (digest === null || !new Set(input.activeSourceDigestsByRawPath.values()).has(digest)) {
+      const canonicalDigest = input.activeSourceDigestsByRawPath.get(itemPath)
+      if (canonicalDigest === undefined) {
         throw new ProjectKbWorkerError('KB_SOURCE_UNAUTHORIZED', `Source '${itemPath}' is not authorized`)
       }
-      if (input.pinnedAssetDigests !== undefined && !input.pinnedAssetDigests.has(digest)) {
+      const itemDigest = normalizeSourceDigest(first['sourceRevision'])
+      const digestOk = await verifyKbRawDigest({
+        projectKbRoot: input.projectKbRoot,
+        itemPath,
+        itemDigest,
+        canonicalDigest,
+        expectedKbRawDigest: input.expectedKbRawDigestsByRawPath?.get(itemPath),
+      })
+      if (!digestOk) {
+        throw new ProjectKbWorkerError('KB_SOURCE_UNAUTHORIZED', `Source '${itemPath}' digest verification failed`)
+      }
+      if (input.pinnedAssetDigests !== undefined && !input.pinnedAssetDigests.has(canonicalDigest)) {
         throw new ProjectKbWorkerError('KB_SOURCE_UNAUTHORIZED', `Source '${itemPath}' is outside pinned employee snapshot`)
       }
       const truncated = itemText.length > maxChars
       return {
         path: itemPath,
-        sourceDigest: digest,
+        sourceDigest: canonicalDigest,
         text: truncated ? itemText.slice(0, maxChars) : itemText,
         verification: 'source-verified',
         truncated,
@@ -687,7 +829,15 @@ export class ProjectKbWorker {
       throw new ProjectKbWorkerError('KB_SOURCE_UNAUTHORIZED', `Source '${reqPath}' is outside pinned employee snapshot`)
     }
     const confinedPath = await assertConfinedProjectPath(input.projectKbRoot, reqPath)
-    const rawText = await readFile(confinedPath, 'utf8')
+    const rawBytes = await readFile(confinedPath)
+    const expectedKbRawDigest = input.expectedKbRawDigestsByRawPath?.get(reqPath)
+    if (expectedKbRawDigest !== undefined) {
+      const actualRawSha = createHash('sha256').update(rawBytes).digest('hex')
+      if (actualRawSha !== expectedKbRawDigest) {
+        throw new ProjectKbWorkerError('KB_SOURCE_UNAUTHORIZED', `Source '${reqPath}' normalized KB digest mismatch`)
+      }
+    }
+    const rawText = rawBytes.toString('utf8')
     const truncated = rawText.length > maxChars
     return {
       path: reqPath,

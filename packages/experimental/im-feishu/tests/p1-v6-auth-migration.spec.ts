@@ -234,12 +234,12 @@ async function createLiveHarness(options?: {
     async activateParticipantDmBinding(cmd: {
       readonly appId: string
       readonly feishuTenantId: string
-      readonly chatId: string
+      readonly dmChatId: string
       readonly senderId: string
     }) {
       return {
-        activated: true as const,
-        bindingKey: `feishu:${cmd.appId}:${cmd.feishuTenantId}:${cmd.chatId}:${cmd.senderId}`,
+        status: 'activated' as const,
+        bindingKey: `feishu:${cmd.appId}:${cmd.feishuTenantId}:${cmd.dmChatId}:${cmd.senderId}`,
       }
     },
     async revokeParticipantDmBinding() {
@@ -269,7 +269,7 @@ async function createLiveHarness(options?: {
     const artifactStore = new CloudArtifactStore(await facility.open(cloudArtifactsDomainSpec), publishRoot)
     store.attachDurableTaskOwnershipResolver((taskId) => {
       const task = artifactStore.getTask(taskId)
-      if (!task) return null
+      if (!task) return undefined
       const pin = store.findPinnedDeliveryByTaskId(taskId)
       return {
         taskId: task.taskId,
@@ -299,7 +299,6 @@ async function createLiveHarness(options?: {
       store,
       undefined,
       undefined,
-      artifactStore,
       publicationService,
     )
     const addr = await server.listen()
@@ -483,7 +482,7 @@ describe('P1 Commit 1 · Negotiated v6 project grants, v1-v5 interop, and readin
 
     // Partial readiness: plan + kbRetrieve ready, assetPull blocked (assetsReady: false) -> PROJECT_CAPABILITY_NOT_READY.
     const validationPartial = validateCloudReleaseManifest(derivedV6.manifest, {
-      checkedBy: 'linux',
+      checkedBy: 'linux-runtime',
       inventory: v6InventoryNoCD,
       projectReadiness: partialProjectReadiness,
     })
@@ -535,7 +534,7 @@ describe('P1 Commit 1 · Negotiated v6 project grants, v1-v5 interop, and readin
       manifestVersion: CLOUD_RELEASE_MANIFEST_V5,
     }
     const smuggledReport = validateCloudReleaseManifest(smuggledV5, {
-      checkedBy: 'linux',
+      checkedBy: 'linux-runtime',
       inventory: createLinuxCapabilityInventory({
         tenantId: 'tenant-matrix',
         installedTools: ['read', 'write', 'edit', PROJECT_PLAN_QUERY_TOOL],
@@ -639,7 +638,7 @@ describe('P1 Commit 1 · Negotiated v6 project grants, v1-v5 interop, and readin
     await expect(fx.runtime.store.stageRevision(aliceActor, {
       uploadRequestId: 'stage-v6-rejected',
       manifest: derivedV6.manifest,
-      files: derivedV6.files,
+      files: [...derivedV6.files.entries()].map(([relativePath, content]) => ({ relativePath, content })),
     })).rejects.toMatchObject({ statusCode: 422 })
 
     // v6 client submits with includeProjectDetails: true.
@@ -1310,14 +1309,14 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
           readonly assetPush: boolean
         }
         readonly restore?: {
-          readonly private?: Partial<{
+          readonly private?: {
             readonly planQuery: boolean
             readonly planMutate: boolean
             readonly kbRetrieve: boolean
             readonly kbRead: boolean
             readonly assetPull: boolean
             readonly assetPush: boolean
-          }>
+          }
         }
       },
     ) => deriveCloudReleaseFromLocalAuthoring({
@@ -1521,8 +1520,9 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
       displayName: 'Carol Member',
       deviceId: carol.device.deviceId,
       deviceLabel: 'Carol Mac',
+      publicKeyFingerprint: carol.device.publicKeyFingerprint,
       authorizedProjects: ['proj-alpha'],
-      isAdmin: false,
+      role: 'member',
       feishuPerson: CAROL_PERSON,
     }, 'task-carol-private-1')).rejects.toThrow()
 
@@ -1608,14 +1608,21 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
     expect(disabledMutate.record.disabledAtSeq).toBeGreaterThan(preRevokeSeq)
 
     // Pre-transmission check for deliv-pre-revoke-1 MUST DENY (revocation between reservation and transmission)!
+    const rev1Record = fx.runtime.store.getRevision(rev1Id)
+    const rev1Seat = rev1Record?.manifest?.seats[0]
+    if (!rev1Seat) throw new Error('Expected rev1 seat')
     const preTransmitDenied = resolver().authorizeAccess({
-      point: 'pre_transmission',
+      point: 'pre_transmit',
       caller: { kind: 'channel_person', tenantId: fx.tenantId, person: CAROL_PERSON, linkedMemberId: 'carol' },
       projectCode: 'proj-alpha',
       revisionId: rev1Id,
       audience: 'private',
-      requiredProjectTool: PROJECT_PLAN_MUTATE_TOOL,
-      requiredMinAuthorizationSeq: disabledMutate.record.disabledAtSeq,
+      seatCheck: {
+        seat: rev1Seat,
+        role: 'private',
+        requiredTools: [PROJECT_PLAN_MUTATE_TOOL],
+        projectReadiness: FULL_PROJECT_READINESS,
+      },
       serverOwnedTask: {
         taskId: 'task-pre-revoke-1',
         deliveryKey: 'deliv-pre-revoke-1',
@@ -1678,7 +1685,9 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
     // ONLY a newly submitted & approved revision WITH explicit restore (`approvedAtSeq > disabledAtSeq`) restores it!
     const d5Restore = await deriveV6(5, [CAROL_PERSON], {
       ...baseGrants,
-      restore: { private: { planMutate: true } },
+      restore: {
+        private: { planQuery: false, planMutate: true, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
+      },
     })
     const sub5 = await fx.runtime.client.submitPublicationRequest(carolDev2.deviceToken, {
       submissionRequestId: 'sub-g1-5-restore',
@@ -1731,6 +1740,7 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
     const convStore = new CloudConversationStore(await fx.runtime.facility.open(cloudConversationsDomainSpec))
     const scope = {
       tenantId: fx.tenantId,
+      enterpriseId: fx.tenantId,
       projectCode: 'proj-alpha',
       employeeId: EMPLOYEE.id,
       channel: 'feishu' as const,
@@ -1743,8 +1753,11 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
       scope,
       deliveryKey: 'deliv-cached-1',
       taskId: 'task-cached-1',
+      sessionId: 'sess-cached-1',
+      projectCode: 'proj-alpha',
       revisionId: rev1Id,
       generation: 1,
+      snapshotVersion: 'snap-1',
       question: 'What is in the project plan?',
       reply: 'Project plan item 1.',
       sourceRefs: ['project:plan/item-1'],
@@ -1752,8 +1765,7 @@ describe('P1 Commit 1 · Shared CloudAuthorizationResolver and complete Acceptan
       topicEpoch: 0,
       parentDeliveryKey: null,
       groupAudienceDigest: null,
-      messageId: 'om_cached_1',
-      settledAt: '2026-12-19T12:05:00.000Z',
+      replyMessageId: 'om_cached_1',
     })
     // Before revoking rev-1, cached turn is eligible when authorized.
     const selBefore = convStore.selectContinuationTurns({

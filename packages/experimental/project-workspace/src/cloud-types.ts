@@ -1,0 +1,423 @@
+/**
+ * Pure browser-safe types and Host capability bridge interface for joined Cloud
+ * Project Workspaces discovered over enrolled-device HTTPS.
+ * @module @deepseek-ai/dsh-experimental-project-workspace/types
+ */
+
+/** Approved standing team template identifiers eligible for cloud project execution. */
+export type CloudStandingTeamTemplate = 'document' | 'case' | 'comms'
+
+/** Publication audience scope for cloud revisions and handoffs. */
+export type CloudAudienceScope = 'narrow' | 'project_members' | 'organization_wide'
+
+/** One pinned seat declared on a published cloud employee or standing team revision. */
+export interface CloudPublishedSeatView {
+  readonly seatId: string
+  readonly role: 'lead' | 'seat'
+  readonly name: string
+  readonly responsibility: string
+  readonly modelRoute: { readonly provider: string; readonly model: string }
+  readonly modelCredentialRef: string
+}
+
+/** One active or withdrawn published employee or standing team target in a cloud project. */
+export interface CloudProjectPublishedTarget {
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly publishedTargetId: string
+  readonly name: string
+  readonly sourceKind: 'employee' | 'standing_team' | 'workflow'
+  readonly standingTeamTemplate: CloudStandingTeamTemplate | null
+  readonly activeRevisionId: string
+  readonly previousRevisionId: string | null
+  readonly generation: number
+  readonly status: 'active' | 'withdrawn'
+  readonly audienceScope: CloudAudienceScope
+  readonly manifestVersion: number
+  readonly approvedAtSeq: number | null
+  readonly activatedAt: string
+  readonly withdrawnAt: string | null
+  readonly withdrawnReason: string | null
+  readonly seats: readonly CloudPublishedSeatView[]
+  readonly pinnedAssetDigests: readonly string[]
+}
+
+/** Summary of one joined cloud project authorized for the enrolled desktop device. */
+export interface CloudProjectSummary {
+  readonly tenantId: string
+  readonly organizationName: string
+  readonly projectCode: string
+  readonly isDesignatedManager: boolean
+  readonly planRevision: number
+  readonly planItemCount: number
+  readonly assetCount: number
+  readonly pendingHandoffCount: number
+  readonly standingTeamsQualified: boolean
+  readonly supportedStandingTeams: readonly CloudStandingTeamTemplate[]
+  readonly targets: readonly CloudProjectPublishedTarget[]
+}
+
+/** Result of discovering joined cloud projects on the Desktop Host. */
+export interface CloudJoinedProjectsResult {
+  readonly enrolled: boolean
+  readonly organizationName: string | null
+  readonly memberId: string | null
+  readonly projects: readonly CloudProjectSummary[]
+}
+
+/** One transactional cloud project Plan item projected for the authenticated member. */
+export interface CloudProjectPlanItemView {
+  readonly itemId: string
+  readonly title: string
+  readonly description: string
+  readonly status: 'todo' | 'in_progress' | 'blocked' | 'review' | 'done'
+  readonly assigneeKind: 'unassigned' | 'human' | 'cloud_employee' | 'standing_team'
+  readonly assigneeId: string | null
+  readonly assigneeLabel: string | null
+  readonly linkedAssetPaths: readonly string[]
+  readonly privateTaskOwnerMemberId: string | null
+  readonly privateTaskId: string | null
+  readonly privateTaskTitle: string | null
+  readonly updatedAt: string
+  readonly updatedByMemberId: string
+}
+
+/** Transactional cloud project Plan snapshot. */
+export interface CloudProjectPlanBoardView {
+  readonly projectCode: string
+  readonly revision: number
+  readonly items: readonly CloudProjectPlanItemView[]
+  readonly updatedAt: string
+}
+
+/** One structured Plan mutation operation sent to the Linux Project Hub. */
+export type CloudProjectPlanMutationOp =
+  | {
+    readonly kind: 'add_item'
+    readonly itemId?: string | undefined
+    readonly title: string
+    readonly description?: string | undefined
+    readonly status?: CloudProjectPlanItemView['status'] | undefined
+    readonly assigneeKind?: CloudProjectPlanItemView['assigneeKind'] | undefined
+    readonly assigneeId?: string | null | undefined
+    readonly assigneeLabel?: string | null | undefined
+    readonly linkedAssetPaths?: readonly string[] | undefined
+    readonly privateTaskId?: string | null | undefined
+    readonly privateTaskTitle?: string | null | undefined
+  }
+  | {
+    readonly kind: 'update_item'
+    readonly itemId: string
+    readonly title?: string | undefined
+    readonly description?: string | undefined
+    readonly status?: CloudProjectPlanItemView['status'] | undefined
+    readonly assigneeKind?: CloudProjectPlanItemView['assigneeKind'] | undefined
+    readonly assigneeId?: string | null | undefined
+    readonly assigneeLabel?: string | null | undefined
+    readonly linkedAssetPaths?: readonly string[] | undefined
+  }
+  | {
+    readonly kind: 'remove_item'
+    readonly itemId: string
+  }
+
+/** One chronological cloud project Activity entry projected for the authenticated member. */
+export interface CloudProjectActivityItemView {
+  readonly seq: number
+  readonly eventId: string
+  readonly projectCode: string
+  readonly kind: 'plan_updated' | 'asset_committed' | 'asset_removed' | 'handoff_submitted' | 'handoff_decided' | 'handoff_cancelled' | 'private_task_event'
+  readonly visibility: 'shared' | 'private'
+  readonly ownerMemberId: string | null
+  readonly actorMemberId: string
+  readonly summary: string
+  readonly targetRef: string | null
+  readonly createdAt: string
+}
+
+/** One immutable vault asset version record. */
+export interface CloudProjectAssetVersionView {
+  readonly versionNumber: number
+  readonly digest: string
+  readonly byteLength: number
+  readonly contentType: string
+  readonly committedByMemberId: string
+  readonly committedAt: string
+  readonly kbIndexed: boolean
+}
+
+/** One immutable digest-addressed cloud project Asset Vault entry. */
+export interface CloudProjectAssetItemView {
+  readonly projectCode: string
+  readonly relativePath: string
+  readonly currentDigest: string
+  readonly currentVersion: number
+  readonly byteLength: number
+  readonly contentType: string
+  readonly status: 'active' | 'removed'
+  readonly versions: readonly CloudProjectAssetVersionView[]
+  readonly kbRawRelPath: string | null
+  readonly updatedAt: string
+}
+
+/** One source-verified KB retrieval hit returned by the confined Linux worker. */
+export interface CloudProjectKbHitView {
+  readonly layer: 'raw' | 'wiki'
+  readonly path: string
+  readonly passageId: string
+  readonly text: string
+  readonly score: number
+  readonly verification: 'source-verified'
+  readonly sourceDigest: string | null
+}
+
+/** Response from confined project KB retrieval. */
+export interface CloudProjectKbRetrieveView {
+  readonly layer: 'raw' | 'all'
+  readonly hits: readonly CloudProjectKbHitView[]
+  readonly deniedUnverifiedCount: number
+  readonly deniedRemovedOrUnauthorizedCount: number
+}
+
+/** Response from confined project KB source read. */
+export interface CloudProjectKbReadView {
+  readonly path: string
+  readonly text: string
+  readonly verification: 'source-verified'
+  readonly sourceDigest: string | null
+}
+
+/** One owner-scoped private cloud project task assignment. */
+export interface CloudProjectAssignmentView {
+  readonly assignmentId: string
+  readonly taskId: string
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly planItemId: string | null
+  readonly targetKind: 'employee' | 'standing_team'
+  readonly targetId: string
+  readonly targetName: string
+  readonly standingTeamTemplate: CloudStandingTeamTemplate | null
+  readonly pinnedRevisionId: string
+  readonly pinnedTargetGeneration: number
+  readonly pinnedSeats: readonly {
+    readonly seatId: string
+    readonly role: 'lead' | 'seat'
+    readonly name: string
+    readonly modelRoute: { readonly provider: string; readonly model: string }
+    readonly modelCredentialRef: string
+  }[]
+  readonly pinnedAssetDigests: readonly string[]
+  readonly prompt: string
+  readonly ownerMemberId: string
+  readonly status: 'pending_admission' | 'admitted' | 'running' | 'completed' | 'failed' | 'cancelled' | 'suppressed'
+  readonly resultSummary: string | null
+  readonly errorCode: string | null
+  readonly errorMessage: string | null
+  readonly createdAt: string
+  readonly admittedAt: string | null
+  readonly completedAt: string | null
+  readonly updatedAt: string
+}
+
+/** One deliverable item inside a digest-bound handoff package. */
+export interface CloudProjectHandoffDeliverable {
+  readonly relativePath: string
+  readonly sha256: string
+  readonly byteLength: number
+  readonly mediaType: string
+  readonly origin: 'project_vault' | 'local_authored' | 'continuation_artifact' | 'personal_connector' | 'published_employee_output' | 'derived_mixed'
+  readonly containsPersonalConnectorOutput?: boolean | undefined
+  readonly locallyModifiedContinuation?: boolean | undefined
+}
+
+/** One source citation inside a digest-bound handoff package. */
+export interface CloudProjectHandoffCitation {
+  readonly sourcePath: string
+  readonly sourceDigest: string
+  readonly excerpt: string
+}
+
+/** Redacted preview and server-persisted handoff identity computed before confirmation. */
+export interface CloudProjectHandoffPreviewView {
+  readonly handoffId: string
+  readonly redactedSummary: string
+  readonly redactionCount: number
+  readonly handoffDigest: string
+}
+
+/** Durable digest-bound handoff package routed through designated project manager review. */
+export interface CloudProjectHandoffPackageView {
+  readonly handoffId: string
+  readonly tenantId: string
+  readonly sourceProjectCode: string
+  readonly destinationProjectCode: string
+  readonly destinationAudienceScope: CloudAudienceScope
+  readonly submittedByMemberId: string
+  readonly summary: string
+  readonly deliverables: readonly CloudProjectHandoffDeliverable[]
+  readonly citations: readonly CloudProjectHandoffCitation[]
+  readonly handoffDigest: string
+  readonly redactionCount: number
+  readonly status: 'preview' | 'pending_review' | 'approved' | 'delivered' | 'rejected' | 'cancelled'
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Complete read model for one joined cloud project rendered in the Project Space workbench. */
+export interface CloudProjectOverview {
+  readonly summary: CloudProjectSummary
+  readonly plan: CloudProjectPlanBoardView
+  readonly activity: readonly CloudProjectActivityItemView[]
+  readonly assets: readonly CloudProjectAssetItemView[]
+  readonly assignments: readonly CloudProjectAssignmentView[]
+  readonly handoffs: readonly CloudProjectHandoffPackageView[]
+}
+
+/** Input to upload an asset into a cloud project's immutable vault via chunked transfer. */
+export interface CloudProjectAssetUploadInput {
+  readonly projectCode: string
+  readonly relativePath: string
+  readonly contentType: string
+  readonly contentBase64: string
+  readonly expectedBaseDigest: string | null
+  readonly operationId: string
+}
+
+/** Input to download an immutable vault asset to a local directory with atomic verification. */
+export interface CloudProjectAssetDownloadInput {
+  readonly projectCode: string
+  readonly relativePath: string
+  readonly destinationDir: string
+  readonly expectedDigest?: string | undefined
+}
+
+/** Result of downloading a cloud project asset to a local path. */
+export interface CloudProjectAssetDownloadResult {
+  readonly localPath: string
+  readonly digest: string
+  readonly byteLength: number
+}
+
+/** Input to mutate a cloud project's transactional Plan board under optimistic concurrency. */
+export interface CloudProjectPlanMutateInput {
+  readonly projectCode: string
+  readonly expectedRevision: number
+  readonly operationId: string
+  readonly operations: readonly CloudProjectPlanMutationOp[]
+}
+
+/** Result of mutating a cloud project's Plan board. */
+export interface CloudProjectPlanMutateResult {
+  readonly plan: CloudProjectPlanBoardView
+  readonly idempotentReplay: boolean
+}
+
+/** Result of uploading an asset to a cloud project's immutable vault. */
+export interface CloudProjectAssetUploadResult {
+  readonly asset: CloudProjectAssetItemView
+  readonly idempotentReplay: boolean
+}
+
+/** Input to remove an asset from a cloud project's vault. */
+export interface CloudProjectAssetRemoveInput {
+  readonly projectCode: string
+  readonly relativePath: string
+  readonly reason?: string | undefined
+}
+
+/** Input to search a cloud project's confined headless knowledge base. */
+export interface CloudProjectKbRetrieveInput {
+  readonly projectCode: string
+  readonly query: string
+  readonly layer?: 'raw' | 'all' | undefined
+  readonly limit?: number | undefined
+}
+
+/** Input to read one verified source excerpt from a cloud project's knowledge base. */
+export interface CloudProjectKbReadInput {
+  readonly projectCode: string
+  readonly path?: string | undefined
+  readonly passageId?: string | undefined
+  readonly maxChars?: number | undefined
+}
+
+/** Input to admit an idempotent content-bound private cloud project assignment. */
+export interface CloudProjectAssignmentSubmitInput {
+  readonly projectCode: string
+  readonly assignmentId: string
+  readonly planItemId?: string | null | undefined
+  readonly targetKind: 'employee' | 'standing_team'
+  readonly targetId: string
+  readonly standingTeamTemplate?: CloudStandingTeamTemplate | null | undefined
+  readonly prompt: string
+  readonly pinnedAssetDigests?: readonly string[] | undefined
+}
+
+/** Result of admitting a private cloud project assignment. */
+export interface CloudProjectAssignmentSubmitResult {
+  readonly assignment: CloudProjectAssignmentView
+  readonly idempotentReplay: boolean
+}
+
+/** Input to cancel an owner-scoped private cloud project assignment. */
+export interface CloudProjectAssignmentCancelInput {
+  readonly projectCode: string
+  readonly assignmentId: string
+  readonly reason?: string | undefined
+}
+
+/** Input to preview or submit a digest-bound cloud project handoff. */
+export interface CloudProjectHandoffInput {
+  readonly sourceProjectCode: string
+  readonly destinationProjectCode: string
+  readonly destinationAudienceScope: CloudAudienceScope
+  readonly summary: string
+  readonly deliverables: readonly CloudProjectHandoffDeliverable[]
+  readonly citations: readonly CloudProjectHandoffCitation[]
+}
+
+/** Input to submit a confirmed digest-bound cloud project handoff for manager review. */
+export interface CloudProjectHandoffSubmitInput {
+  readonly handoffId: string
+  readonly expectedHandoffDigest: string
+  readonly expectedDestinationProjectCode: string
+  readonly expectedDestinationAudienceScope: CloudAudienceScope
+}
+
+/** Input for a designated project manager to approve or reject a handoff package. */
+export interface CloudProjectHandoffDecideInput {
+  readonly handoffId: string
+  readonly decision: 'approve' | 'reject'
+  readonly expectedHandoffDigest: string
+  readonly expectedDestinationProjectCode: string
+  readonly expectedDestinationAudienceScope: CloudAudienceScope
+  readonly reason?: string | undefined
+}
+
+/** Input to cancel a pending cloud project handoff package. */
+export interface CloudProjectHandoffCancelInput {
+  readonly handoffId: string
+  readonly reason?: string | undefined
+}
+
+/**
+ * Optional Host capability bridge connecting `ctx.projectWorkspaces` to the enrolled
+ * organization member's pinned HTTPS Linux Project Hub without exposing SSH or host admin controls.
+ */
+export interface CloudProjectHubBridge {
+  listJoinedProjects(): Promise<CloudJoinedProjectsResult>
+  getProjectOverview(projectCode: string): Promise<CloudProjectOverview>
+  mutatePlan(input: CloudProjectPlanMutateInput): Promise<CloudProjectPlanMutateResult>
+  uploadAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult>
+  downloadAssetToLocal(input: CloudProjectAssetDownloadInput): Promise<CloudProjectAssetDownloadResult>
+  removeAsset(input: CloudProjectAssetRemoveInput): Promise<CloudProjectAssetItemView>
+  retrieveKb(input: CloudProjectKbRetrieveInput): Promise<CloudProjectKbRetrieveView>
+  readKb(input: CloudProjectKbReadInput): Promise<CloudProjectKbReadView>
+  submitAssignment(input: CloudProjectAssignmentSubmitInput): Promise<CloudProjectAssignmentSubmitResult>
+  cancelAssignment(input: CloudProjectAssignmentCancelInput): Promise<CloudProjectAssignmentView>
+  previewHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView>
+  submitHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView>
+  decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView>
+  cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView>
+}

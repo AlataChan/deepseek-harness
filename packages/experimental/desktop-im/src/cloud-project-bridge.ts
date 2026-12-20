@@ -1,0 +1,452 @@
+/**
+ * Enrolled-device HTTPS Cloud Project Hub bridge connecting `ctx.projectWorkspaces`
+ * to the organization's pinned TLS 1.3 Linux Project Hub without exposing SSH
+ * or host administrator controls to ordinary members.
+ * @module @deepseek-ai/dsh-experimental-desktop-im
+ */
+
+import { createHash } from 'node:crypto'
+import { mkdir, realpath, stat } from 'node:fs/promises'
+import { basename, isAbsolute, join, resolve } from 'node:path'
+import type {
+  CloudJoinedProjectsResult,
+  CloudProjectActivityItemView,
+  CloudProjectAssetDownloadInput,
+  CloudProjectAssetDownloadResult,
+  CloudProjectAssetItemView,
+  CloudProjectAssetRemoveInput,
+  CloudProjectAssetUploadInput,
+  CloudProjectAssetUploadResult,
+  CloudProjectAssignmentCancelInput,
+  CloudProjectAssignmentSubmitInput,
+  CloudProjectAssignmentSubmitResult,
+  CloudProjectAssignmentView,
+  CloudProjectHandoffCancelInput,
+  CloudProjectHandoffDecideInput,
+  CloudProjectHandoffInput,
+  CloudProjectHandoffPackageView,
+  CloudProjectHandoffPreviewView,
+  CloudProjectHandoffSubmitInput,
+  CloudProjectHubBridge,
+  CloudProjectKbReadInput,
+  CloudProjectKbReadView,
+  CloudProjectKbRetrieveInput,
+  CloudProjectKbRetrieveView,
+  CloudProjectOverview,
+  CloudProjectPlanBoardView,
+  CloudProjectPlanMutateInput,
+  CloudProjectPlanMutateResult,
+} from '@deepseek-ai/dsh-experimental-project-workspace'
+import type {
+  CloudProjectAssetRecord,
+  HandoffExportPackage,
+  PlanMutationOp,
+  RemoteResidentAdminClient,
+} from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+
+/** Enrolled-device connection handle supplied by {@link CloudPublishStore}. */
+export interface EnrolledProjectClientHandle {
+  readonly client: RemoteResidentAdminClient
+  readonly deviceToken: string
+  readonly memberId: string
+  readonly organizationName: string
+}
+
+/** Provider callback returning the enrolled member's pinned HTTPS client or null when offline/un-enrolled. */
+export type EnrolledProjectClientResolver = () => Promise<EnrolledProjectClientHandle | null>
+
+function createCodedBridgeError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code })
+}
+
+function toBridgeError(error: unknown, fallback: string): Error {
+  if (error instanceof Error) return error
+  return createCodedBridgeError('CLOUD_PROJECT_ERROR', fallback)
+}
+
+function mapAssetRecord(asset: CloudProjectAssetRecord): CloudProjectAssetItemView {
+  return {
+    projectCode: asset.projectCode,
+    relativePath: asset.relativePath,
+    currentDigest: asset.currentDigest,
+    currentVersion: asset.versions.length,
+    byteLength: asset.currentByteLength,
+    contentType: asset.mediaType,
+    status: asset.status === 'active' ? 'active' : 'removed',
+    versions: asset.versions.map(v => ({
+      versionNumber: v.versionNumber,
+      digest: v.sha256,
+      byteLength: v.byteLength,
+      contentType: v.mediaType,
+      committedByMemberId: v.uploadedByMemberId,
+      committedAt: v.uploadedAt,
+      kbIndexed: asset.kbRawRelPath !== null,
+    })),
+    kbRawRelPath: asset.kbRawRelPath,
+    updatedAt: asset.updatedAt,
+  }
+}
+
+function mapHandoffPackage(pkg: HandoffExportPackage): CloudProjectHandoffPackageView {
+  const redactionCount = pkg.redactionPreview.strippedCredentialMatches
+    + pkg.redactionPreview.strippedPrivateLocalPaths
+    + pkg.redactionPreview.strippedPersonalConnectorItems
+  return {
+    handoffId: pkg.handoffId,
+    tenantId: pkg.tenantId,
+    sourceProjectCode: pkg.sourceProjectCode,
+    destinationProjectCode: pkg.destinationProjectCode,
+    destinationAudienceScope: pkg.destinationAudienceScope,
+    submittedByMemberId: pkg.authorMemberId,
+    summary: pkg.approvedSummary,
+    deliverables: pkg.selectedDeliverables.map(item => ({
+      relativePath: item.relativePath,
+      sha256: item.sha256,
+      byteLength: item.byteLength,
+      mediaType: item.mediaType,
+      origin: item.origin,
+      containsPersonalConnectorOutput: item.containsPersonalConnectorOutput,
+      locallyModifiedContinuation: item.locallyModifiedContinuation,
+    })),
+    citations: pkg.permittedCitations.map(c => ({
+      sourcePath: c.sourcePath,
+      sourceDigest: c.sourceDigest,
+      excerpt: c.excerpt,
+    })),
+    handoffDigest: pkg.exportDigest,
+    redactionCount,
+    status: pkg.status,
+    createdAt: pkg.createdAt,
+    updatedAt: pkg.updatedAt,
+  }
+}
+
+function mapPlanOps(ops: CloudProjectPlanMutateInput['operations']): PlanMutationOp[] {
+  return ops.map((op): PlanMutationOp => {
+    if (op.kind === 'remove_item') {
+      return { kind: 'remove_item', itemId: op.itemId }
+    }
+    if (op.kind === 'update_item') {
+      return {
+        kind: 'update_item',
+        itemId: op.itemId,
+        ...(op.title !== undefined ? { title: op.title } : {}),
+        ...(op.description !== undefined ? { description: op.description } : {}),
+        ...(op.status !== undefined ? { status: op.status } : {}),
+        ...(op.assigneeKind !== undefined ? { assigneeKind: op.assigneeKind } : {}),
+        ...(op.assigneeId !== undefined ? { assigneeId: op.assigneeId } : {}),
+        ...(op.assigneeLabel !== undefined ? { assigneeLabel: op.assigneeLabel } : {}),
+        ...(op.linkedAssetPaths !== undefined ? { linkedAssetPaths: [...op.linkedAssetPaths] } : {}),
+      }
+    }
+    return {
+      kind: 'add_item',
+      title: op.title,
+      ...(op.itemId !== undefined ? { itemId: op.itemId } : {}),
+      ...(op.description !== undefined ? { description: op.description } : {}),
+      ...(op.status !== undefined ? { status: op.status } : {}),
+      ...(op.assigneeKind !== undefined ? { assigneeKind: op.assigneeKind } : {}),
+      ...(op.assigneeId !== undefined ? { assigneeId: op.assigneeId } : {}),
+      ...(op.assigneeLabel !== undefined ? { assigneeLabel: op.assigneeLabel } : {}),
+      ...(op.linkedAssetPaths !== undefined ? { linkedAssetPaths: [...op.linkedAssetPaths] } : {}),
+      ...(op.privateTaskId !== undefined ? { privateTaskId: op.privateTaskId } : {}),
+      ...(op.privateTaskTitle !== undefined ? { privateTaskTitle: op.privateTaskTitle } : {}),
+    }
+  })
+}
+
+const DEFAULT_UPLOAD_CHUNK_BYTES = 128 * 1024
+
+/**
+ * Create a {@link CloudProjectHubBridge} backed by the enrolled desktop member's pinned
+ * HTTPS `RemoteResidentAdminClient`. Returns `{ enrolled: false, projects: [] }` offline
+ * when the desktop has not joined an organization.
+ *
+ * @param resolveClient - Callback returning the enrolled member device handle or null.
+ * @returns Live enrolled-device Cloud Project Hub bridge.
+ */
+export function createCloudProjectHubBridge(
+  resolveClient: EnrolledProjectClientResolver,
+): CloudProjectHubBridge {
+  const requireEnrolled = async (): Promise<EnrolledProjectClientHandle> => {
+    const handle = await resolveClient()
+    if (handle === null) {
+      throw createCodedBridgeError(
+        'CLOUD_NOT_ENROLLED',
+        'Connect this desktop to an organization before accessing cloud projects',
+      )
+    }
+    return handle
+  }
+
+  return {
+    async listJoinedProjects(): Promise<CloudJoinedProjectsResult> {
+      const handle = await resolveClient()
+      if (handle === null) {
+        return { enrolled: false, organizationName: null, memberId: null, projects: [] }
+      }
+      try {
+        const projects = await handle.client.listJoinedCloudProjects(handle.deviceToken)
+        return {
+          enrolled: true,
+          organizationName: handle.organizationName,
+          memberId: handle.memberId,
+          projects,
+        }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to discover joined cloud projects')
+      }
+    },
+
+    async getProjectOverview(projectCode: string): Promise<CloudProjectOverview> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const [projects, plan, activity, assets, assignments, handoffs] = await Promise.all([
+          client.listJoinedCloudProjects(deviceToken),
+          client.queryProjectPlan(deviceToken, { projectCode }),
+          client.listProjectActivity(deviceToken, { projectCode, limit: 100 }),
+          client.listProjectAssets(deviceToken, { projectCode }),
+          client.listProjectAssignments(deviceToken, projectCode),
+          client.listProjectHandoffs(deviceToken, projectCode),
+        ])
+        const summary = projects.find(p => p.projectCode === projectCode)
+        if (!summary) {
+          throw createCodedBridgeError(
+            'PROJECT_NOT_AUTHORIZED',
+            `Cloud project '${projectCode}' is not authorized for this member`,
+          )
+        }
+        return {
+          summary,
+          plan: plan as CloudProjectPlanBoardView,
+          activity: activity as readonly CloudProjectActivityItemView[],
+          assets: assets.map(mapAssetRecord),
+          assignments,
+          handoffs: handoffs.map(mapHandoffPackage),
+        }
+      } catch (error) {
+        throw toBridgeError(error, `Failed to load cloud project '${projectCode}'`)
+      }
+    },
+
+    async mutatePlan(input: CloudProjectPlanMutateInput): Promise<CloudProjectPlanMutateResult> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.mutateProjectPlan(deviceToken, {
+          projectCode: input.projectCode,
+          expectedRevision: input.expectedRevision,
+          operationId: input.operationId,
+          operations: mapPlanOps(input.operations),
+        })
+        return {
+          plan: {
+            projectCode: res.projectCode,
+            revision: res.revision,
+            items: res.items,
+            updatedAt: res.updatedAt,
+          },
+          idempotentReplay: res.idempotentReplay,
+        }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to update cloud project plan')
+      }
+    },
+
+    async uploadAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const bytes = Buffer.from(input.contentBase64, 'base64')
+        const expectedSha256 = createHash('sha256').update(bytes).digest('hex')
+        const begun = await client.beginProjectAssetUpload(deviceToken, {
+          projectCode: input.projectCode,
+          relativePath: input.relativePath,
+          mediaType: input.contentType,
+          expectedByteLength: bytes.byteLength,
+          expectedSha256,
+          expectedBaseDigest: input.expectedBaseDigest,
+        })
+        for (let offset = 0; offset < bytes.byteLength; offset += DEFAULT_UPLOAD_CHUNK_BYTES) {
+          const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + DEFAULT_UPLOAD_CHUNK_BYTES))
+          await client.uploadProjectAssetChunk(deviceToken, {
+            projectCode: input.projectCode,
+            uploadId: begun.uploadId,
+            offset,
+            dataBase64: slice.toString('base64'),
+          })
+        }
+        const committed = await client.commitProjectAssetUpload(deviceToken, {
+          projectCode: input.projectCode,
+          uploadId: begun.uploadId,
+          expectedBaseDigest: input.expectedBaseDigest,
+          operationId: input.operationId,
+        })
+        return { asset: mapAssetRecord(committed.asset), idempotentReplay: committed.idempotentReplay }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to upload cloud project asset')
+      }
+    },
+
+    async downloadAssetToLocal(input: CloudProjectAssetDownloadInput): Promise<CloudProjectAssetDownloadResult> {
+      const { client, deviceToken } = await requireEnrolled()
+      if (!isAbsolute(input.destinationDir)) {
+        throw createCodedBridgeError('INVALID_DESTINATION_DIR', 'Destination directory must be an absolute path')
+      }
+      try {
+        await mkdir(input.destinationDir, { recursive: true })
+        const canonicalDest = await realpath(input.destinationDir)
+        const info = await stat(canonicalDest)
+        if (!info.isDirectory()) {
+          throw createCodedBridgeError('INVALID_DESTINATION_DIR', 'Destination must be a directory')
+        }
+        const safeName = basename(input.relativePath)
+        const targetPath = resolve(canonicalDest, safeName)
+        if (!targetPath.startsWith(join(canonicalDest, '')) && targetPath !== canonicalDest) {
+          throw createCodedBridgeError('INVALID_ASSET_PATH', 'Unsafe local download path')
+        }
+        const downloaded = await client.downloadProjectAssetToLocal(deviceToken, {
+          projectCode: input.projectCode,
+          relativePath: input.relativePath,
+          destPath: targetPath,
+          ...(input.expectedDigest !== undefined ? { versionDigest: input.expectedDigest } : {}),
+        })
+        return {
+          localPath: downloaded.destPath,
+          digest: downloaded.sha256,
+          byteLength: downloaded.byteLength,
+        }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to download cloud project asset')
+      }
+    },
+
+    async removeAsset(input: CloudProjectAssetRemoveInput): Promise<CloudProjectAssetItemView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.removeProjectAsset(deviceToken, input)
+        return mapAssetRecord(res)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to remove cloud project asset')
+      }
+    },
+
+    async retrieveKb(input: CloudProjectKbRetrieveInput): Promise<CloudProjectKbRetrieveView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.retrieveProjectKb(deviceToken, input)
+        return res as CloudProjectKbRetrieveView
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to search cloud project knowledge base')
+      }
+    },
+
+    async readKb(input: CloudProjectKbReadInput): Promise<CloudProjectKbReadView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.readProjectKb(deviceToken, input)
+        return res
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to read cloud project knowledge source')
+      }
+    },
+
+    async submitAssignment(input: CloudProjectAssignmentSubmitInput): Promise<CloudProjectAssignmentSubmitResult> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.submitProjectAssignment(deviceToken, input)
+        return {
+          assignment: res.assignment,
+          idempotentReplay: res.idempotentReplay,
+        }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to submit cloud project assignment')
+      }
+    },
+
+    async cancelAssignment(input: CloudProjectAssignmentCancelInput): Promise<CloudProjectAssignmentView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.cancelProjectAssignment(deviceToken, input)
+        return res
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to cancel cloud project assignment')
+      }
+    },
+
+    async previewHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const pkg = await client.previewProjectHandoff(deviceToken, {
+          sourceProjectCode: input.sourceProjectCode,
+          destinationProjectCode: input.destinationProjectCode,
+          destinationAudienceScope: input.destinationAudienceScope,
+          rawSummary: input.summary,
+          selectedDeliverables: input.deliverables.map(item => ({
+            relativePath: item.relativePath,
+            sha256: item.sha256,
+            byteLength: item.byteLength,
+            mediaType: item.mediaType,
+            origin: item.origin,
+            containsPersonalConnectorOutput: item.containsPersonalConnectorOutput ?? false,
+            locallyModifiedContinuation: item.locallyModifiedContinuation ?? false,
+          })),
+          permittedCitations: input.citations.map(c => ({
+            sourcePath: c.sourcePath,
+            sourceDigest: c.sourceDigest,
+            excerpt: c.excerpt,
+          })),
+        })
+        const mapped = mapHandoffPackage(pkg)
+        return {
+          handoffId: mapped.handoffId,
+          redactedSummary: mapped.summary,
+          redactionCount: mapped.redactionCount,
+          handoffDigest: mapped.handoffDigest,
+        }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to preview redacted handoff export')
+      }
+    },
+
+    async submitHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const pkg = await client.submitProjectHandoff(deviceToken, {
+          handoffId: input.handoffId,
+          expectedExportDigest: input.expectedHandoffDigest,
+          expectedDestinationProjectCode: input.expectedDestinationProjectCode,
+          expectedDestinationAudienceScope: input.expectedDestinationAudienceScope,
+        })
+        return mapHandoffPackage(pkg)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to submit digest-bound handoff export')
+      }
+    },
+
+    async decideHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.decideProjectHandoff(deviceToken, {
+          handoffId: input.handoffId,
+          decision: input.decision,
+          expectedExportDigest: input.expectedHandoffDigest,
+          expectedDestinationProjectCode: input.expectedDestinationProjectCode,
+          expectedDestinationAudienceScope: input.expectedDestinationAudienceScope,
+          ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        })
+        return mapHandoffPackage(res.handoff)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to record designated project manager handoff decision')
+      }
+    },
+
+    async cancelHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const pkg = await client.cancelProjectHandoff(deviceToken, input)
+        return mapHandoffPackage(pkg)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to cancel handoff export')
+      }
+    },
+  }
+}

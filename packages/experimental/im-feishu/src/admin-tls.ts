@@ -43,6 +43,7 @@ import {
   MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES,
 } from './cloud-artifact-store.ts'
 import {
+  APPROVED_STANDING_TEAM_TEMPLATES,
   CloudProjectWorkspaceError,
   planMutationOpSchema,
   type CloudProjectWorkspaceService,
@@ -1611,6 +1612,14 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/projects/handoff/list'
         || pathname === '/v1/org/projects/handoff/audit'
         || pathname === '/v1/org/projects/disclosure/approve-review'
+        || pathname === '/v1/org/projects/joined/list'
+        || pathname === '/v1/org/projects/targets/list'
+        || pathname === '/v1/org/projects/targets/withdraw'
+        || pathname === '/v1/org/projects/targets/rollback'
+        || pathname === '/v1/org/projects/assignments/submit'
+        || pathname === '/v1/org/projects/assignments/list'
+        || pathname === '/v1/org/projects/assignments/get'
+        || pathname === '/v1/org/projects/assignments/cancel'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -2490,6 +2499,136 @@ export class ResidentAdminTlsServer {
             }
             const approval = await this.projectWorkspace.recordRenewedPublicationReviewApproval(device, parsed.data)
             sendJson(res, 200, { approval })
+            return
+          }
+          case '/v1/org/projects/joined/list': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Joined projects endpoint accepts an empty object' })
+              return
+            }
+            sendJson(res, 200, { projects: this.projectWorkspace.listJoinedProjects(device) })
+            return
+          }
+          case '/v1/org/projects/targets/list': {
+            const parsed = projectCodeOnlyBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, { targets: this.store.listAuthorizedProjectTargets(device, parsed.data.projectCode) })
+            return
+          }
+          case '/v1/org/projects/targets/withdraw': {
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(64),
+              publishedTargetId: z.string().trim().min(1).max(128),
+              reason: z.string().trim().min(1).max(512),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project target withdrawal payload' })
+              return
+            }
+            const target = await this.store.withdrawProjectTarget(device, parsed.data)
+            sendJson(res, 200, { target })
+            return
+          }
+          case '/v1/org/projects/targets/rollback': {
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(64),
+              publishedTargetId: z.string().trim().min(1).max(128),
+              targetRevisionId: z.string().trim().min(1).max(128),
+              expectedActiveRevisionId: z.string().trim().min(1).max(128),
+              reason: z.string().trim().min(1).max(512),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project target rollback payload' })
+              return
+            }
+            const target = await this.store.rollbackProjectTarget(device, parsed.data)
+            sendJson(res, 200, { target })
+            return
+          }
+          case '/v1/org/projects/assignments/submit': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(64),
+              assignmentId: z.string().trim().min(1).max(128),
+              planItemId: z.string().trim().min(1).max(128).nullable().optional(),
+              targetKind: z.enum(['employee', 'standing_team']),
+              targetId: z.string().trim().min(1).max(128),
+              standingTeamTemplate: z.enum(APPROVED_STANDING_TEAM_TEMPLATES).nullable().optional(),
+              prompt: z.string().min(1).max(32_000),
+              pinnedAssetDigests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(256).optional(),
+              requesterMemberId: z.string().optional(),
+              ownerMemberId: z.string().optional(),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project assignment submission payload' })
+              return
+            }
+            const result = await this.projectWorkspace.submitProjectAssignment(device, parsed.data)
+            sendJson(res, 200, result)
+            return
+          }
+          case '/v1/org/projects/assignments/list': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = projectCodeOnlyBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, { assignments: this.projectWorkspace.listProjectAssignments(device, parsed.data.projectCode) })
+            return
+          }
+          case '/v1/org/projects/assignments/get': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(64),
+              assignmentId: z.string().trim().min(1).max(128),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode and assignmentId are required' })
+              return
+            }
+            sendJson(res, 200, {
+              assignment: this.projectWorkspace.getProjectAssignment(device, parsed.data.projectCode, parsed.data.assignmentId),
+            })
+            return
+          }
+          case '/v1/org/projects/assignments/cancel': {
+            if (!this.projectWorkspace) {
+              sendJson(res, 503, { code: 'PROJECT_HUB_UNAVAILABLE', message: 'Project workspace hub service is unavailable' })
+              return
+            }
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(64),
+              assignmentId: z.string().trim().min(1).max(128),
+              reason: z.string().max(512).optional(),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid assignment cancellation payload' })
+              return
+            }
+            const assignment = await this.projectWorkspace.cancelProjectAssignment(
+              device,
+              parsed.data.projectCode,
+              parsed.data.assignmentId,
+              parsed.data.reason,
+            )
+            sendJson(res, 200, { assignment })
             return
           }
         }

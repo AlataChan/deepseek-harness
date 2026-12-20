@@ -1350,11 +1350,11 @@ it('contains async EPIPE/ECONNRESET on refused secondary connections without ter
       submitCalls += 1
       return {
         id: req.id,
-        type: 'submit_delivery_ack',
+        type: 'submit_delivery_ack' as const,
         deliveryKey: req.deliveryKey,
         sessionId: `sess-${submitCalls}`,
         requestId: req.requestId,
-        status: 'admitted',
+        status: 'admitted' as const,
       }
     }),
     handleGetDelivery: vi.fn(),

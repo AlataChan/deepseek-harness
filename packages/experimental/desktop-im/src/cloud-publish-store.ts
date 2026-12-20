@@ -2905,6 +2905,31 @@ export class CloudPublishStore {
     await this.persist()
   }
 
+  /**
+   * Return the enrolled member's pinned HTTPS client and device bearer credential for
+   * Cloud Project Hub operations, or null when the desktop is offline or un-enrolled.
+   * Never exposes SSH credentials or host administrator tokens.
+   *
+   * @returns Enrolled member device handle or null.
+   */
+  async getEnrolledProjectClient(): Promise<{
+    readonly client: RemoteResidentAdminClient
+    readonly deviceToken: string
+    readonly memberId: string
+    readonly organizationName: string
+  } | null> {
+    if (!this.client) return null
+    const member = this.state.orgMember
+    const deviceToken = await this.owner.getOrgDeviceToken?.()
+    if (!member || !deviceToken?.trim()) return null
+    return {
+      client: this.client,
+      deviceToken,
+      memberId: member.memberId,
+      organizationName: this.state.organizationName ?? 'Organization',
+    }
+  }
+
   private async requireEnrolledDeviceLocked(): Promise<{
     readonly client: RemoteResidentAdminClient
     readonly privateKeyPem: string | undefined

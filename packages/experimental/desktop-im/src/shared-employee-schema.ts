@@ -45,7 +45,12 @@ export const sendSharedEmployeeMessageSchema = z.object({
   employeeId: id, conversationId: z.uuid().optional(), requestId: z.uuid(), text: z.string().trim().min(1),
 }).strict()
 
-/** Identifiers used to open one private cloud conversation. */
-export type ReadSharedEmployeeChat = z.infer<typeof readSharedEmployeeChatSchema>
-/** Member-authored cloud turn input. */
-export type SendSharedEmployeeMessage = z.infer<typeof sendSharedEmployeeMessageSchema>
+export type {
+  ReadSharedEmployeeChat,
+  SendSharedEmployeeMessage,
+  SharedEmployeeCatalog,
+  SharedEmployeeChat,
+  SharedEmployeeChats,
+  SharedEmployeePublishResult,
+  SharedEmployeeSummary,
+} from './types.ts'

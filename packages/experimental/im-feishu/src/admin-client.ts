@@ -18,12 +18,16 @@ import {
   cloudProjectActivityRecordSchema,
   cloudProjectAssetRecordSchema,
   cloudProjectAssetUploadRecordSchema,
+  cloudProjectAssignmentRecordSchema,
   cloudProjectPlanItemSchema,
   cloudProjectRenewedApprovalRecordSchema,
+  type ApprovedStandingTeamTemplate,
   type CloudProjectActivityRecord,
   type CloudProjectAssetRecord,
   type CloudProjectAssetUploadRecord,
+  type CloudProjectAssignmentRecord,
   type CloudProjectPlanItem,
+  type JoinedCloudProjectSummary,
   type PlanMutationOp,
 } from './cloud-project-workspace.ts'
 import {
@@ -87,6 +91,7 @@ import {
   deploymentRevisionRecordSchema,
   feishuParticipantGrantRecordSchema,
   projectManagerRecordSchema,
+  projectPublishedTargetRecordSchema,
   redactedGroupBindingChallengeSchema,
   redactedParticipantChallengeSchema,
   type ActiveDeploymentState,
@@ -97,6 +102,8 @@ import {
   type FeishuParticipantGrantRecord,
   type IngressNotificationDeliveryResult,
   type ProjectManagerRecord,
+  type ProjectPublishedTargetRecord,
+  type ProjectPublishedTargetView,
   type RedactedGroupBindingChallenge,
   type RedactedParticipantChallenge,
 } from './cloud-deployment-store.ts'
@@ -843,6 +850,18 @@ export class RemoteResidentAdminClient {
       if (actualSha256 !== expectedSha256) {
         throw new ResidentAdminClientError(422, 'DOWNLOAD_DIGEST_MISMATCH', 'Downloaded asset SHA-256 verification failed')
       }
+      // Live pre-install reauthorization: reject late revocations or asset removals that landed
+      // after the final chunk was transferred, before atomically replacing the local destination.
+      const finalAuth = await this.downloadProjectAssetChunk(deviceToken, {
+        projectCode: input.projectCode,
+        relativePath: input.relativePath,
+        versionDigest: expectedSha256,
+        offset,
+        length: 1,
+      })
+      if (finalAuth.sha256 !== actualSha256) {
+        throw new ResidentAdminClientError(409, 'DOWNLOAD_DIGEST_CHANGED', 'Asset version digest changed before local installation')
+      }
       await rename(tmpPath, input.destPath)
       return { destPath: input.destPath, byteLength: full.length, sha256: actualSha256 }
     } catch (error) {
@@ -1079,6 +1098,170 @@ export class RemoteResidentAdminClient {
       throw this.toError(response.statusCode, response.body, 'Approving renewed disclosure review failed')
     }
     return z.object({ approval: cloudProjectRenewedApprovalRecordSchema }).strict().parse(response.body).approval
+  }
+
+  /**
+   * Discover all joined cloud projects authorized for the enrolled member device without exposing SSH or host admin controls.
+   *
+   * @param deviceToken - Active enrolled member device bearer token.
+   * @returns Joined cloud project summaries with active published targets and standing-team readiness.
+   */
+  async listJoinedCloudProjects(deviceToken: string): Promise<readonly JoinedCloudProjectSummary[]> {
+    const response = await this.postJson('/v1/org/projects/joined/list', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Discovering joined cloud projects failed')
+    }
+    const body = response.body as { readonly projects?: unknown }
+    if (!Array.isArray(body?.projects)) {
+      throw this.toError(502, response.body, 'Invalid joined cloud projects response')
+    }
+    return body.projects as JoinedCloudProjectSummary[]
+  }
+
+  /**
+   * List published employee and standing-team targets authorized for the device inside one project.
+   *
+   * @param deviceToken - Active enrolled member device bearer token.
+   * @param projectCode - Target project code.
+   * @returns Authorized published target views.
+   */
+  async listProjectPublishedTargets(
+    deviceToken: string,
+    projectCode: string,
+  ): Promise<readonly ProjectPublishedTargetView[]> {
+    const response = await this.postJson('/v1/org/projects/targets/list', { projectCode }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project published targets failed')
+    }
+    const body = response.body as { readonly targets?: unknown }
+    if (!Array.isArray(body?.targets)) {
+      throw this.toError(502, response.body, 'Invalid project targets response')
+    }
+    return body.targets as ProjectPublishedTargetView[]
+  }
+
+  /**
+   * Withdraw a published project target as a designated project manager.
+   *
+   * @param managerDeviceToken - Active enrolled device token of a designated project manager.
+   * @param input - Project code, published target ID, and withdrawal reason.
+   * @returns Updated withdrawn target record.
+   */
+  async withdrawProjectTarget(managerDeviceToken: string, input: {
+    readonly projectCode: string
+    readonly publishedTargetId: string
+    readonly reason: string
+  }): Promise<ProjectPublishedTargetRecord> {
+    const response = await this.postJson('/v1/org/projects/targets/withdraw', input, `Bearer ${managerDeviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Withdrawing project target failed')
+    }
+    return z.object({ target: projectPublishedTargetRecordSchema }).strict().parse(response.body).target
+  }
+
+  /**
+   * Roll back a published project target to a verified prior revision as a designated project manager.
+   *
+   * @param managerDeviceToken - Active enrolled device token of a designated project manager.
+   * @param input - Project code, published target ID, target prior revision, expected active revision, and reason.
+   * @returns Updated rolled-back target record.
+   */
+  async rollbackProjectTarget(managerDeviceToken: string, input: {
+    readonly projectCode: string
+    readonly publishedTargetId: string
+    readonly targetRevisionId: string
+    readonly expectedActiveRevisionId: string
+    readonly reason: string
+  }): Promise<ProjectPublishedTargetRecord> {
+    const response = await this.postJson('/v1/org/projects/targets/rollback', input, `Bearer ${managerDeviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Rolling back project target failed')
+    }
+    return z.object({ target: projectPublishedTargetRecordSchema }).strict().parse(response.body).target
+  }
+
+  /**
+   * Admit one private single-employee or qualified standing-team project task idempotently.
+   *
+   * @param deviceToken - Active enrolled member device bearer token.
+   * @param input - Project code, idempotent assignment ID, target identity, prompt, and optional pinned vault digests.
+   * @returns Admitted assignment record and idempotent replay flag.
+   */
+  async submitProjectAssignment(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly assignmentId: string
+    readonly planItemId?: string | null | undefined
+    readonly targetKind: 'employee' | 'standing_team'
+    readonly targetId: string
+    readonly standingTeamTemplate?: ApprovedStandingTeamTemplate | null | undefined
+    readonly prompt: string
+    readonly pinnedAssetDigests?: readonly string[] | undefined
+    readonly requesterMemberId?: string | undefined
+    readonly ownerMemberId?: string | undefined
+  }): Promise<{ readonly assignment: CloudProjectAssignmentRecord; readonly idempotentReplay: boolean }> {
+    const response = await this.postJson('/v1/org/projects/assignments/submit', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Submitting project assignment failed')
+    }
+    return z.object({
+      assignment: cloudProjectAssignmentRecordSchema,
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List owner-scoped private project assignments for the authenticated member inside one project.
+   *
+   * @param deviceToken - Active enrolled member device bearer token.
+   * @param projectCode - Target project code.
+   * @returns Owner-scoped private assignment records.
+   */
+  async listProjectAssignments(
+    deviceToken: string,
+    projectCode: string,
+  ): Promise<readonly CloudProjectAssignmentRecord[]> {
+    const response = await this.postJson('/v1/org/projects/assignments/list', { projectCode }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project assignments failed')
+    }
+    return z.object({ assignments: z.array(cloudProjectAssignmentRecordSchema) }).strict().parse(response.body).assignments
+  }
+
+  /**
+   * Read one owner-scoped private project assignment after live authorization.
+   *
+   * @param deviceToken - Active enrolled member device bearer token.
+   * @param input - Project code and assignment ID.
+   * @returns Authorized private assignment record.
+   */
+  async getProjectAssignment(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly assignmentId: string
+  }): Promise<CloudProjectAssignmentRecord> {
+    const response = await this.postJson('/v1/org/projects/assignments/get', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project assignment failed')
+    }
+    return z.object({ assignment: cloudProjectAssignmentRecordSchema }).strict().parse(response.body).assignment
+  }
+
+  /**
+   * Cancel one owner-scoped private project assignment.
+   *
+   * @param deviceToken - Active enrolled member device bearer token.
+   * @param input - Project code, assignment ID, and optional reason.
+   * @returns Cancelled assignment record.
+   */
+  async cancelProjectAssignment(deviceToken: string, input: {
+    readonly projectCode: string
+    readonly assignmentId: string
+    readonly reason?: string | undefined
+  }): Promise<CloudProjectAssignmentRecord> {
+    const response = await this.postJson('/v1/org/projects/assignments/cancel', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling project assignment failed')
+    }
+    return z.object({ assignment: cloudProjectAssignmentRecordSchema }).strict().parse(response.body).assignment
   }
 
   /**

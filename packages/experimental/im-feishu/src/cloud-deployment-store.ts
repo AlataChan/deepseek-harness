@@ -641,6 +641,35 @@ export const projectPublishedTargetRecordSchema = z.object({
 /** Durable multi-project active target record. */
 export type ProjectPublishedTargetRecord = z.infer<typeof projectPublishedTargetRecordSchema>
 
+/** Authorized read view of one active or withdrawn published project target including pinned seats. */
+export interface ProjectPublishedTargetView {
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly publishedTargetId: string
+  readonly name: string
+  readonly sourceKind: 'employee' | 'standing_team' | 'workflow'
+  readonly standingTeamTemplate: 'document' | 'case' | 'comms' | null
+  readonly activeRevisionId: string
+  readonly previousRevisionId: string | null
+  readonly generation: number
+  readonly status: 'active' | 'withdrawn'
+  readonly audienceScope: PublicationAudienceScope
+  readonly manifestVersion: number
+  readonly approvedAtSeq: number | null
+  readonly activatedAt: string
+  readonly withdrawnAt: string | null
+  readonly withdrawnReason: string | null
+  readonly seats: readonly {
+    readonly seatId: string
+    readonly role: 'lead' | 'seat'
+    readonly name: string
+    readonly responsibility: string
+    readonly modelRoute: { readonly provider: string; readonly model: string }
+    readonly modelCredentialRef: string
+  }[]
+  readonly pinnedAssetDigests: readonly string[]
+}
+
 /** Storage domain for tenant deployments, organization membership, and the shared employee directory. */
 export const cloudDeploymentDomainSpec = defineDomain({
   name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
@@ -5707,7 +5736,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
   revokeOwnDevice(
     actor: AuthenticatedOrgDevice,
     targetDeviceId: string,
-    reason = 'member_revoked_own_device',
+    reason: string = 'member_revoked_own_device',
   ): Promise<RedactedOrgDevice> {
     return this.mutate(async () => {
       const target = this.orgDevices.get(targetDeviceId)
@@ -5729,7 +5758,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
   revokeDeviceAsAdmin(
     actor: AuthenticatedAdmin,
     targetDeviceId: string,
-    reason = 'admin_revoked_device',
+    reason: string = 'admin_revoked_device',
   ): Promise<RedactedOrgDevice> {
     return this.mutate(async () => {
       const { entry } = await this.assertPrivilegedAdminLocked(actor)
@@ -5753,7 +5782,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
   removeMemberAsAdmin(
     actor: AuthenticatedAdmin,
     targetMemberId: string,
-    reason = 'admin_removed_member',
+    reason: string = 'admin_removed_member',
   ): Promise<{
     readonly member: OrgMemberRecord
     readonly revokedDeviceIds: readonly string[]
@@ -6084,7 +6113,15 @@ export class CloudDeploymentStore implements AdminControlHandler {
       }
 
       const active = this.currentActiveState()
-      const baseActiveRevisionId = input.baseActiveRevisionId ?? active.activeRevisionId
+      const targetKey = `${input.manifest.tenantId}:${input.manifest.projectCode}:${input.manifest.target.id}`
+      const existingTarget = this.projectTargets.get(targetKey)
+      const currentActiveRev = this.revisions.get(active.activeRevisionId)
+      const sameProjectAndTargetAsLegacyActive = currentActiveRev?.projectCode === input.manifest.projectCode
+        && currentActiveRev?.manifest?.target.id === input.manifest.target.id
+      const defaultBaseRevisionId = input.manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V6
+        ? (existingTarget?.activeRevisionId ?? (sameProjectAndTargetAsLegacyActive ? active.activeRevisionId : 'rev-0'))
+        : active.activeRevisionId
+      const baseActiveRevisionId = input.baseActiveRevisionId ?? defaultBaseRevisionId
       const baseRevision = this.revisions.get(baseActiveRevisionId) ?? null
       const webReadiness = await this.resolveWebReadiness()
       const connectorReadiness = await this.resolveConnectorReadiness()
@@ -6453,18 +6490,27 @@ export class CloudDeploymentStore implements AdminControlHandler {
           `Request author '${record.authorMemberId}' was removed; stale publication request cannot be approved`,
         )
       }
-      const active = this.currentActiveState()
-      if (active.activeRevisionId !== record.baseActiveRevisionId) {
-        throw new CloudDeploymentError(
-          'BASE_REVISION_MISMATCH',
-          409,
-          `Online revision changed from '${record.baseActiveRevisionId}' to '${active.activeRevisionId}'; revise and resubmit`,
-          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
-        )
-      }
       const candidateRev = this.revisions.get(record.candidateRevisionId)
       if (!candidateRev || !candidateRev.manifest || !candidateRev.snapshotPath) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Candidate revision '${record.candidateRevisionId}' is missing`)
+      }
+      const active = this.currentActiveState()
+      const isMultiProjectV6 = candidateRev.manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V6
+      const currentTargetKey = `${record.tenantId}:${record.projectCode}:${record.targetId}`
+      const currentTargetPtr = this.projectTargets.get(currentTargetKey)
+      const currentActiveRev = this.revisions.get(active.activeRevisionId)
+      const sameLegacyTarget = currentActiveRev?.projectCode === record.projectCode
+        && currentActiveRev?.manifest?.target.id === record.targetId
+      const expectedOnlineBaseRevId = isMultiProjectV6
+        ? (currentTargetPtr?.activeRevisionId ?? (sameLegacyTarget ? active.activeRevisionId : 'rev-0'))
+        : active.activeRevisionId
+      if (expectedOnlineBaseRevId !== record.baseActiveRevisionId) {
+        throw new CloudDeploymentError(
+          'BASE_REVISION_MISMATCH',
+          409,
+          `Online revision changed from '${record.baseActiveRevisionId}' to '${expectedOnlineBaseRevId}'; revise and resubmit`,
+          { currentActiveRevisionId: expectedOnlineBaseRevId, currentGeneration: currentTargetPtr?.generation ?? active.generation },
+        )
       }
       await this.verifyCandidateFilesUnmodifiedLocked(candidateRev.snapshotPath, record.fileDigests)
       const webReadiness = await this.resolveWebReadiness()
@@ -6694,8 +6740,20 @@ export class CloudDeploymentStore implements AdminControlHandler {
         )
       }
       const active = this.currentActiveState()
-      // Recovery: if this activationRequestId already won on the active revision, reconcile without double activation!
-      if (target.lastActivationRequestId === activationRequestId && active.activeRevisionId === target.revisionId) {
+      const isMultiProjectV6 = target.manifest !== null && target.manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V6
+      const targetKey = `${record.tenantId}:${record.projectCode}:${record.targetId}`
+      const existingTargetPtr = this.projectTargets.get(targetKey)
+      const currentActiveRev = this.revisions.get(active.activeRevisionId)
+      const sameLegacyTarget = currentActiveRev?.projectCode === record.projectCode
+        && currentActiveRev?.manifest?.target.id === record.targetId
+      const expectedOnlineBaseRevId = isMultiProjectV6
+        ? (existingTargetPtr?.activeRevisionId ?? (sameLegacyTarget ? active.activeRevisionId : 'rev-0'))
+        : active.activeRevisionId
+      // Recovery: if this activationRequestId already won on the target or active revision, reconcile without double activation!
+      if (
+        target.lastActivationRequestId === activationRequestId
+        && (active.activeRevisionId === target.revisionId || existingTargetPtr?.activeRevisionId === target.revisionId)
+      ) {
         const synced: PublicationRequestRecord = {
           ...record,
           status: 'activated',
@@ -6705,30 +6763,29 @@ export class CloudDeploymentStore implements AdminControlHandler {
             activatedAt: target.activatedAt ?? nowIso,
             outcome: 'succeeded',
             error: null,
-            activeRevisionId: active.activeRevisionId,
-            generation: active.generation,
+            activeRevisionId: target.revisionId,
+            generation: existingTargetPtr?.generation ?? active.generation,
           },
           updatedAt: nowIso,
         }
         await this.publicationRequests.put(record.requestId, synced)
         return { request: synced, active, revision: target, idempotentReplay: true }
       }
-      if (active.activeRevisionId !== record.baseActiveRevisionId) {
+      if (expectedOnlineBaseRevId !== record.baseActiveRevisionId) {
         throw new CloudDeploymentError(
           'BASE_REVISION_MISMATCH',
           409,
-          `Online revision changed from '${record.baseActiveRevisionId}' to '${active.activeRevisionId}' before activation`,
-          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+          `Online revision changed from '${record.baseActiveRevisionId}' to '${expectedOnlineBaseRevId}' before activation`,
+          { currentActiveRevisionId: expectedOnlineBaseRevId, currentGeneration: existingTargetPtr?.generation ?? active.generation },
         )
       }
       if (target.snapshotPath !== null) {
         await this.verifyCandidateFilesUnmodifiedLocked(target.snapshotPath, record.fileDigests)
       }
 
-      const currentActiveRev = this.revisions.get(active.activeRevisionId)
       const currentIngressActive = currentActiveRev?.ingressEnabled === true
         || this.activeRouteForProject(target.projectCode) !== null
-      const enableIngress = options?.enableIngress ?? currentIngressActive
+      const enableIngress = options?.enableIngress ?? (isMultiProjectV6 ? false : currentIngressActive)
       if (enableIngress && this.ingressCoordinator === undefined) {
         throw new CloudDeploymentError(
           'INGRESS_PREPARE_FAILED',
@@ -6738,12 +6795,87 @@ export class CloudDeploymentStore implements AdminControlHandler {
         )
       }
 
-      const promoted = await this.promoteRevisionLocked(actor, target, active, {
-        activationRequestId,
-        expectedActiveRevisionId: record.baseActiveRevisionId,
-        enableIngress,
-        actionName: 'deployment_activate',
-      }, hooks)
+      const shouldPromoteLegacySingleActive = !isMultiProjectV6
+        || enableIngress
+        || active.activeRevisionId === 'rev-0'
+        || sameLegacyTarget
+
+      let promoted: {
+        readonly active: ActiveDeploymentState
+        readonly revision: DeploymentRevisionRecord
+        readonly idempotentReplay: boolean
+      }
+      if (shouldPromoteLegacySingleActive) {
+        promoted = await this.promoteRevisionLocked(actor, target, active, {
+          activationRequestId,
+          expectedActiveRevisionId: active.activeRevisionId,
+          enableIngress,
+          actionName: 'deployment_activate',
+        }, hooks)
+      } else {
+        // Multi-project target promotion isolated to `(tenantId, projectCode, publishedTargetId)`:
+        // supersedes ONLY the prior revision of this same target without disturbing any other
+        // project's or target's active revision or the legacy single-IM pointer.
+        const nextGen = (existingTargetPtr?.generation ?? 0) + 1
+        const priorRevId = existingTargetPtr?.activeRevisionId ?? null
+        if (priorRevId !== null && priorRevId !== target.revisionId) {
+          const priorRev = this.revisions.get(priorRevId)
+          if (priorRev !== undefined && priorRev.status === 'active') {
+            await this.revisions.put(priorRevId, {
+              ...priorRev,
+              status: 'superseded',
+              supersededAt: nowIso,
+            })
+          }
+        }
+        const activatedRev: DeploymentRevisionRecord = {
+          ...target,
+          status: 'active',
+          generation: nextGen,
+          ingressEnabled: false,
+          activatedAt: nowIso,
+          supersededAt: null,
+          lastActivationRequestId: activationRequestId,
+          approvedAtSeq: record.decision.approvedAtSeq ?? target.approvedAtSeq ?? this.currentAuthorizationSeq(),
+        }
+        await this.revisions.put(activatedRev.revisionId, activatedRev)
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'deployment_activate',
+          tenantId: record.tenantId,
+          projectCode: record.projectCode,
+          revisionId: activatedRev.revisionId,
+          outcome: 'ok',
+          detail: `Activated multi-project target ${record.projectCode}/${record.targetId} at ${activatedRev.revisionId} (generation ${nextGen})`,
+        })
+        promoted = { active, revision: activatedRev, idempotentReplay: false }
+      }
+
+      // Always maintain the authoritative multi-project target pointer for `(tenantId, projectCode, publishedTargetId)`.
+      if (target.manifest !== null) {
+        const nextTargetGen = (existingTargetPtr?.generation ?? 0) + 1
+        const prevRevId = existingTargetPtr?.activeRevisionId
+        const previousRevisionId = prevRevId !== undefined && prevRevId !== promoted.revision.revisionId
+          ? prevRevId
+          : (existingTargetPtr?.previousRevisionId ?? null)
+        await this.projectTargets.put(targetKey, {
+          key: targetKey,
+          tenantId: record.tenantId,
+          projectCode: record.projectCode,
+          publishedTargetId: record.targetId,
+          sourceKind: record.sourceKind,
+          activeRevisionId: promoted.revision.revisionId,
+          previousRevisionId,
+          generation: nextTargetGen,
+          status: 'active',
+          activatedAt: promoted.revision.activatedAt ?? nowIso,
+          activatedByMemberId: actor.memberId ?? actor.tokenId,
+          withdrawnAt: null,
+          withdrawnByMemberId: null,
+          withdrawnReason: null,
+          updatedAt: nowIso,
+        })
+      }
 
       const successNotice: RequestNotificationRecord = {
         notificationId: `notif:${record.requestId}:${record.authorMemberId}:activation_succeeded`,
@@ -7345,6 +7477,303 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Look up one authoritative multi-project target pointer by `(projectCode, publishedTargetId)`.
+   *
+   * @param projectCode - Target project code.
+   * @param publishedTargetId - Published employee or standing-team target ID.
+   * @returns Stored target pointer or undefined.
+   */
+  getProjectTarget(projectCode: string, publishedTargetId: string): ProjectPublishedTargetRecord | undefined {
+    const tenantId = this.getInventory().tenantId
+    return this.projectTargets.get(`${tenantId}:${projectCode}:${publishedTargetId}`)
+  }
+
+  /**
+   * List published targets authorized for one enrolled member device inside `projectCode`,
+   * including pinned seat rosters and asset digests from each target's active revision manifest.
+   *
+   * @param device - Authenticated enrolled member device.
+   * @param projectCode - Target project code.
+   * @returns Authorized published target views for the project.
+   */
+  listAuthorizedProjectTargets(
+    device: AuthenticatedOrgDevice,
+    projectCode: string,
+  ): readonly ProjectPublishedTargetView[] {
+    const decision = this.getAuthorizationResolver().authorizeAccess({
+      point: 'cached_view',
+      caller: {
+        kind: 'device',
+        tenantId: device.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        verifiedPerson: device.feishuPerson ?? null,
+        isHostAdmin: device.role === 'admin',
+      },
+      projectCode,
+      requireProjectMembership: true,
+    })
+    if (!decision.allowed) {
+      throw new CloudDeploymentError('PROJECT_NOT_AUTHORIZED', 403, decision.reason)
+    }
+    const tenantId = this.getInventory().tenantId
+    const out: ProjectPublishedTargetView[] = []
+    for (const ptr of tableValues(this.projectTargets)) {
+      if (ptr.tenantId !== tenantId || ptr.projectCode !== projectCode) continue
+      const rev = this.revisions.get(ptr.activeRevisionId)
+      if (!rev || !rev.manifest) continue
+      const revRevoked = rev.revokedAt !== undefined && rev.revokedAt !== null
+      const standingTemplate = rev.manifest.sourceKind === 'standing_team'
+        ? (rev.manifest.target.id === 'document' || rev.manifest.target.id === 'case' || rev.manifest.target.id === 'comms'
+          ? rev.manifest.target.id
+          : null)
+        : null
+      out.push({
+        tenantId: ptr.tenantId,
+        projectCode: ptr.projectCode,
+        publishedTargetId: ptr.publishedTargetId,
+        name: rev.manifest.target.name,
+        sourceKind: ptr.sourceKind,
+        standingTeamTemplate: standingTemplate,
+        activeRevisionId: ptr.activeRevisionId,
+        previousRevisionId: ptr.previousRevisionId,
+        generation: ptr.generation,
+        status: revRevoked ? 'withdrawn' : ptr.status,
+        audienceScope: rev.audienceScope ?? 'narrow',
+        manifestVersion: rev.manifest.manifestVersion,
+        approvedAtSeq: rev.approvedAtSeq ?? null,
+        activatedAt: ptr.activatedAt,
+        withdrawnAt: revRevoked ? (rev.revokedAt ?? ptr.withdrawnAt) : ptr.withdrawnAt,
+        withdrawnReason: revRevoked ? (ptr.withdrawnReason ?? 'Revision revoked') : ptr.withdrawnReason,
+        seats: rev.manifest.seats.map(seat => ({
+          seatId: seat.seatId,
+          role: seat.role,
+          name: seat.name,
+          responsibility: seat.responsibility,
+          modelRoute: { ...seat.modelRoute },
+          modelCredentialRef: seat.modelCredentialRef,
+        })),
+        pinnedAssetDigests: rev.manifest.files.map(f => f.sha256),
+      })
+    }
+    return out.sort((a, b) => a.publishedTargetId.localeCompare(b.publishedTargetId))
+  }
+
+  /**
+   * Withdraw one published project target as a designated project manager, immediately blocking
+   * new assignments and suppressing tool dispatch, delivery, and context reuse for pinned runs
+   * without affecting other projects or targets.
+   *
+   * @param device - Authenticated enrolled device of a designated project manager.
+   * @param input - Target project, publishedTargetId, and withdrawal reason.
+   * @returns Updated withdrawn target record.
+   */
+  withdrawProjectTarget(
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly projectCode: string
+      readonly publishedTargetId: string
+      readonly reason: string
+    },
+  ): Promise<ProjectPublishedTargetRecord> {
+    return this.mutate(async () => {
+      const tenantId = this.getInventory().tenantId
+      const targetKey = `${tenantId}:${input.projectCode}:${input.publishedTargetId}`
+      const existing = this.projectTargets.get(targetKey)
+      if (!existing) {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_FOUND',
+          404,
+          `Published target '${input.publishedTargetId}' was not found in project '${input.projectCode}'`,
+        )
+      }
+      const mgr = this.getAuthorizationResolver().authorizeProjectManager({
+        caller: {
+          kind: 'device',
+          tenantId: device.tenantId,
+          memberId: device.memberId,
+          deviceId: device.deviceId,
+          verifiedPerson: device.feishuPerson ?? null,
+          isHostAdmin: device.role === 'admin',
+        },
+        projectCode: input.projectCode,
+        revisionId: existing.activeRevisionId,
+      })
+      if (!mgr.allowed) {
+        throw new CloudDeploymentError('PROJECT_NOT_AUTHORIZED', 403, mgr.reason)
+      }
+      const nowIso = this.nowIso()
+      const updated: ProjectPublishedTargetRecord = {
+        ...existing,
+        status: 'withdrawn',
+        withdrawnAt: nowIso,
+        withdrawnByMemberId: device.memberId,
+        withdrawnReason: input.reason.trim().slice(0, 512) || 'Withdrawn by designated project manager',
+        updatedAt: nowIso,
+      }
+      await this.projectTargets.put(targetKey, updated)
+      await this.bumpAuthorizationSeqLocked(tenantId)
+      await this.appendAudit({
+        actorTokenId: `member:${device.memberId}:${device.deviceId}`,
+        action: 'deployment_rollback',
+        tenantId,
+        projectCode: input.projectCode,
+        revisionId: existing.activeRevisionId,
+        outcome: 'ok',
+        detail: `Designated manager ${device.memberId} withdrew target ${input.projectCode}/${input.publishedTargetId}: ${updated.withdrawnReason}`,
+      })
+      return updated
+    })
+  }
+
+  /**
+   * Roll back one published project target to a verified prior revision without lifting any
+   * active revocations, disabled capabilities, or un-pinning admitted runs.
+   *
+   * @param device - Authenticated enrolled device of a designated project manager.
+   * @param input - Project code, target ID, prior targetRevisionId, expectedActiveRevisionId, and reason.
+   * @returns Updated project target record pointing at `targetRevisionId`.
+   */
+  rollbackProjectTarget(
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly projectCode: string
+      readonly publishedTargetId: string
+      readonly targetRevisionId: string
+      readonly expectedActiveRevisionId: string
+      readonly reason: string
+    },
+  ): Promise<ProjectPublishedTargetRecord> {
+    return this.mutate(async () => {
+      const tenantId = this.getInventory().tenantId
+      const targetKey = `${tenantId}:${input.projectCode}:${input.publishedTargetId}`
+      const existing = this.projectTargets.get(targetKey)
+      if (!existing) {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_FOUND',
+          404,
+          `Published target '${input.publishedTargetId}' was not found in project '${input.projectCode}'`,
+        )
+      }
+      const mgr = this.getAuthorizationResolver().authorizeProjectManager({
+        caller: {
+          kind: 'device',
+          tenantId: device.tenantId,
+          memberId: device.memberId,
+          deviceId: device.deviceId,
+          verifiedPerson: device.feishuPerson ?? null,
+          isHostAdmin: device.role === 'admin',
+        },
+        projectCode: input.projectCode,
+        revisionId: existing.activeRevisionId,
+      })
+      if (!mgr.allowed) {
+        throw new CloudDeploymentError('PROJECT_NOT_AUTHORIZED', 403, mgr.reason)
+      }
+      if (existing.activeRevisionId !== input.expectedActiveRevisionId) {
+        throw new CloudDeploymentError(
+          'BASE_REVISION_MISMATCH',
+          409,
+          `Active target revision is '${existing.activeRevisionId}', not '${input.expectedActiveRevisionId}'`,
+        )
+      }
+      const priorRev = this.revisions.get(input.targetRevisionId)
+      if (!priorRev || !priorRev.manifest || priorRev.tenantId !== tenantId || priorRev.projectCode !== input.projectCode) {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_FOUND',
+          404,
+          `Rollback target revision '${input.targetRevisionId}' does not exist in project '${input.projectCode}'`,
+        )
+      }
+      if (priorRev.manifest.target.id !== input.publishedTargetId) {
+        throw new CloudDeploymentError(
+          'MANIFEST_VALIDATION_FAILED',
+          422,
+          `Revision '${input.targetRevisionId}' belongs to target '${priorRev.manifest.target.id}', not '${input.publishedTargetId}'`,
+        )
+      }
+      if (priorRev.revokedAt !== undefined && priorRev.revokedAt !== null) {
+        throw new CloudDeploymentError(
+          'GRANT_REVOKED',
+          403,
+          `Revision '${input.targetRevisionId}' was revoked and cannot be rolled back to`,
+        )
+      }
+      if (priorRev.snapshotPath !== null) {
+        const expectedDigests: Record<string, string> = {}
+        for (const f of priorRev.manifest.files) expectedDigests[f.relativePath] = f.sha256
+        await this.verifyCandidateFilesUnmodifiedLocked(priorRev.snapshotPath, expectedDigests)
+      }
+      const webReadiness = await this.resolveWebReadiness()
+      const connectorReadiness = await this.resolveConnectorReadiness()
+      const projectReadiness = await this.resolveProjectReadiness()
+      const recheck = validateCloudReleaseManifest(priorRev.manifest, {
+        checkedBy: 'linux-runtime',
+        inventory: this.getInventory(),
+        ...(webReadiness !== undefined ? { webReadiness } : {}),
+        ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+        ...(projectReadiness !== undefined ? { projectReadiness } : {}),
+        enforceTenantMatch: true,
+        enforceProjectGrant: true,
+        enforceProvisionedCredentialRefs: true,
+      })
+      if (!recheck.ok) {
+        throw new CloudDeploymentError(
+          'MANIFEST_VALIDATION_FAILED',
+          422,
+          `Rollback revision '${input.targetRevisionId}' failed live revalidation`,
+          { validation: recheck },
+        )
+      }
+
+      const nowIso = this.nowIso()
+      const nextGen = existing.generation + 1
+      if (existing.activeRevisionId !== priorRev.revisionId) {
+        const oldRev = this.revisions.get(existing.activeRevisionId)
+        if (oldRev && oldRev.status === 'active') {
+          await this.revisions.put(oldRev.revisionId, {
+            ...oldRev,
+            status: 'superseded',
+            supersededAt: nowIso,
+          })
+        }
+      }
+      // Preserve priorRev.approvedAtSeq & approvedAtMembershipSeq so rollback NEVER lifts any newer capability disable or revocation!
+      await this.revisions.put(priorRev.revisionId, {
+        ...priorRev,
+        status: 'active',
+        generation: nextGen,
+        activatedAt: nowIso,
+        supersededAt: null,
+      })
+      const updated: ProjectPublishedTargetRecord = {
+        ...existing,
+        activeRevisionId: priorRev.revisionId,
+        previousRevisionId: existing.activeRevisionId,
+        generation: nextGen,
+        status: 'active',
+        activatedAt: nowIso,
+        activatedByMemberId: device.memberId,
+        withdrawnAt: null,
+        withdrawnByMemberId: null,
+        withdrawnReason: null,
+        updatedAt: nowIso,
+      }
+      await this.projectTargets.put(targetKey, updated)
+      await this.appendAudit({
+        actorTokenId: `member:${device.memberId}:${device.deviceId}`,
+        action: 'deployment_rollback',
+        tenantId,
+        projectCode: input.projectCode,
+        revisionId: priorRev.revisionId,
+        outcome: 'ok',
+        detail: `Designated manager ${device.memberId} rolled back ${input.projectCode}/${input.publishedTargetId} from ${existing.activeRevisionId} to ${priorRev.revisionId}: ${input.reason.slice(0, 120)}`,
+      })
+      return updated
+    })
+  }
+
+  /**
    * Return the ONE shared server-side authorization resolver backed by this deployment store.
    *
    * @param hooks - Optional static TaskAuthority / revocation hooks for channel runtime paths.
@@ -7798,6 +8227,18 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const nowIso = this.nowIso()
       const updated: DeploymentRevisionRecord = { ...rev, revokedAt: nowIso }
       await this.revisions.put(revisionId, updated)
+      for (const ptr of tableValues(this.projectTargets)) {
+        if (ptr.tenantId === rev.tenantId && ptr.activeRevisionId === revisionId && ptr.status !== 'withdrawn') {
+          await this.projectTargets.put(ptr.key, {
+            ...ptr,
+            status: 'withdrawn',
+            withdrawnAt: nowIso,
+            withdrawnByMemberId: actor.memberId ?? actor.tokenId,
+            withdrawnReason: reason?.slice(0, 512) ?? 'Active revision revoked',
+            updatedAt: nowIso,
+          })
+        }
+      }
       await this.bumpAuthorizationSeqLocked(rev.tenantId)
       await this.appendAudit({
         actorTokenId: actor.tokenId,

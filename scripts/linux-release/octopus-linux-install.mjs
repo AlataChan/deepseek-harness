@@ -517,6 +517,9 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
     runCmd('chmod', ['-R', 'a+rX', stage])
     await fs.chmod(stage, 0o755)
     await fs.chmod(stageNode, 0o755)
+    if (existsSync(join(stage, 'kb-runtime/usr/bin/python3.11'))) {
+      await fs.chmod(join(stage, 'kb-runtime/usr/bin/python3.11'), 0o755)
+    }
     await fs.access(stageNode, fsConstants.X_OK)
     await fs.access(join(stage, 'scripts/octopus-first-admin.mjs'))
     await fs.access(stageRecoveryScript)
@@ -549,7 +552,7 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
     runCmd('systemctl', ['stop', unit])
     servicesStopped = true
 
-    // Take a root-owned SHA-256 verified pre-upgrade backup and stamp v4 -> v5 using embedded Node.
+    // Take a root-owned SHA-256 verified pre-upgrade backup and advance schema version using embedded Node.
     if (existsSync(residentSqlite)) {
       const backupRoot = await ensureRootOnlyBackupRoot(slug)
       sqliteBackupDir = join(backupRoot, `pre-upgrade-${tag}-${Date.now()}`)
@@ -744,6 +747,9 @@ async function main() {
   }
   runCmd('chmod', ['-R', 'a+rX', targetReleaseDir])
   await fs.chmod(join(targetReleaseDir, 'bin/node'), 0o755)
+  if (existsSync(join(targetReleaseDir, 'kb-runtime/usr/bin/python3.11'))) {
+    await fs.chmod(join(targetReleaseDir, 'kb-runtime/usr/bin/python3.11'), 0o755)
+  }
   await atomicSymlink(targetReleaseDir, join(installRoot, 'current'))
 
   await writeNodeWrapper(

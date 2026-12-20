@@ -1,5 +1,13 @@
 /** Fork-owned desktop IM settings and single-user connection supervisor. */
-import type { MemberEndpoint } from './member-invitation.ts'
+import type {
+  MemberEndpoint,
+  ReadSharedEmployeeChat,
+  SendSharedEmployeeMessage,
+  SharedEmployeeCatalog,
+  SharedEmployeeChat,
+  SharedEmployeeChats,
+  SharedEmployeePublishResult,
+} from './types.ts'
 import { mkdir, realpath, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
@@ -34,6 +42,8 @@ import {
   CloudPublishStore,
   isDesktopAssistantRegistry,
 } from './cloud-publish-store.ts'
+import { createCloudProjectHubBridge } from './cloud-project-bridge.ts'
+import type {} from '@deepseek-ai/dsh-experimental-project-workspace'
 import type {
   CloudActivateInput,
   CloudActivateResult,
@@ -96,7 +106,6 @@ import type {
   ResidentAdminStatus,
   WorkspaceReleaseFileListResult,
 } from './cloud-publish-schema.ts'
-import type { ReadSharedEmployeeChat, SendSharedEmployeeMessage } from './shared-employee-schema.ts'
 import { ImConnectionController } from './controller.ts'
 import {
   channelSchema,
@@ -452,6 +461,16 @@ export default class DesktopIm extends TypertRemoteService {
       })
       this.controllers.set(channel, controller)
     }
+    ctx.inject(['projectWorkspaces'], (injected) => {
+      const bridge = createCloudProjectHubBridge(async () => {
+        await this.ensureReady()
+        return this.cloudPublishStore.getEnrolledProjectClient()
+      })
+      injected.effect(
+        () => injected.projectWorkspaces.registerCloudBridge(bridge),
+        'desktop-im: cloud project workspace bridge',
+      )
+    })
     ctx.effect(() => async () => {
       this.closed = true
       const results = await Promise.allSettled([
@@ -1029,7 +1048,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The tenant catalog.
    */
   @Remote
-  async listSharedEmployees(): Promise<ReturnType<CloudPublishStore['listSharedEmployees']> extends Promise<infer T> ? T : never> {
+  async listSharedEmployees(): Promise<SharedEmployeeCatalog> {
     await this.ensureReady()
     return this.cloudPublishStore.listSharedEmployees()
   }
@@ -1040,7 +1059,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The active employee revision.
    */
   @Remote
-  async publishSharedEmployee(input: CloudPublicationRequestSubmitInput): Promise<ReturnType<CloudPublishStore['publishSharedEmployee']> extends Promise<infer T> ? T : never> {
+  async publishSharedEmployee(input: CloudPublicationRequestSubmitInput): Promise<SharedEmployeePublishResult> {
     await this.ensureReady()
     return this.cloudPublishStore.publishSharedEmployee(input)
   }
@@ -1051,7 +1070,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns Member-owned conversation titles.
    */
   @Remote
-  async listSharedEmployeeChats(employeeId: string): Promise<ReturnType<CloudPublishStore['listSharedEmployeeChats']> extends Promise<infer T> ? T : never> {
+  async listSharedEmployeeChats(employeeId: string): Promise<SharedEmployeeChats> {
     await this.ensureReady()
     return this.cloudPublishStore.listSharedEmployeeChats(employeeId)
   }
@@ -1062,7 +1081,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The conversation transcript.
    */
   @Remote
-  async readSharedEmployeeChat(input: ReadSharedEmployeeChat): Promise<ReturnType<CloudPublishStore['readSharedEmployeeChat']> extends Promise<infer T> ? T : never> {
+  async readSharedEmployeeChat(input: ReadSharedEmployeeChat): Promise<SharedEmployeeChat> {
     await this.ensureReady()
     return this.cloudPublishStore.readSharedEmployeeChat(input)
   }
@@ -1073,7 +1092,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The updated transcript.
    */
   @Remote
-  async sendSharedEmployeeMessage(input: SendSharedEmployeeMessage): Promise<ReturnType<CloudPublishStore['sendSharedEmployeeMessage']> extends Promise<infer T> ? T : never> {
+  async sendSharedEmployeeMessage(input: SendSharedEmployeeMessage): Promise<SharedEmployeeChat> {
     await this.ensureReady()
     return this.cloudPublishStore.sendSharedEmployeeMessage(input)
   }

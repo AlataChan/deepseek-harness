@@ -10,6 +10,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type {
+  CloudProjectHubBridge,
   ProjectActivityEntry,
   ProjectBundle,
   ProjectCredentialBinding,
@@ -163,11 +164,36 @@ declare module '@deepseek-ai/cordis' {
  * storage and runtime integration, and mount the provider plugin.
  */
 export abstract class ProjectWorkspaceService extends Service {
+  private cloudBridge: CloudProjectHubBridge | undefined
+
   /**
    * @param ctx - Host context that registers `ctx.projectWorkspaces`.
    */
   constructor(ctx: Context) {
     super(ctx, 'projectWorkspaces')
+  }
+
+  /**
+   * Register the enrolled-device Cloud Project Hub bridge on this Host context.
+   * Returns a disposer suitable for `ctx.effect()`.
+   * @param bridge - Enrolled-device HTTPS Cloud Project Hub bridge implementation.
+   * @returns Disposer restoring the offline-only state.
+   */
+  registerCloudBridge(bridge: CloudProjectHubBridge): () => void {
+    this.cloudBridge = bridge
+    return () => {
+      if (this.cloudBridge === bridge) {
+        this.cloudBridge = undefined
+      }
+    }
+  }
+
+  /**
+   * Return the active Cloud Project Hub bridge when enrolled, or undefined in offline mode.
+   * @returns Active cloud bridge or undefined.
+   */
+  getCloudBridge(): CloudProjectHubBridge | undefined {
+    return this.cloudBridge
   }
 
   /**

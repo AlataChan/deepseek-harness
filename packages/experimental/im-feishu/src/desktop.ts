@@ -193,16 +193,21 @@ export {
   PROJECT_MATERIAL_TOOLS,
 } from './project-material.ts'
 export {
+  APPROVED_STANDING_TEAM_TEMPLATES,
   cloudProjectPlanItemSchema,
   cloudProjectActivityRecordSchema,
   cloudProjectAssetRecordSchema,
   cloudProjectAssetUploadRecordSchema,
+  cloudProjectAssignmentRecordSchema,
   planMutationOpSchema,
+  type ApprovedStandingTeamTemplate,
   type CloudProjectPlanItem,
   type CloudProjectPlanState,
   type CloudProjectActivityRecord,
   type CloudProjectAssetRecord,
   type CloudProjectAssetUploadRecord,
+  type CloudProjectAssignmentRecord,
+  type JoinedCloudProjectSummary,
   type PlanMutationOp,
 } from './cloud-project-workspace.ts'
 export {
@@ -249,6 +254,8 @@ export type {
   CloudAuditLogEntry,
   CloudFeishuListenerSnapshot,
   DeploymentRevisionRecord,
+  ProjectPublishedTargetRecord,
+  ProjectPublishedTargetView,
   RedactedGroupBindingChallenge,
   ReleasedFeishuAppRecord,
 } from './cloud-deployment-store.ts'

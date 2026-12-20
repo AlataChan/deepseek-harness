@@ -69,6 +69,32 @@ import {
   type UpdateProjectBundleRequest,
   type UpdateProjectPlanCardRequest,
 } from '@deepseek-ai/dsh-experimental-project-workspace'
+import type {
+  CloudJoinedProjectsResult,
+  CloudProjectAssetDownloadInput,
+  CloudProjectAssetDownloadResult,
+  CloudProjectAssetItemView,
+  CloudProjectAssetRemoveInput,
+  CloudProjectAssetUploadInput,
+  CloudProjectAssetUploadResult,
+  CloudProjectAssignmentCancelInput,
+  CloudProjectAssignmentSubmitInput,
+  CloudProjectAssignmentSubmitResult,
+  CloudProjectAssignmentView,
+  CloudProjectHandoffCancelInput,
+  CloudProjectHandoffDecideInput,
+  CloudProjectHandoffInput,
+  CloudProjectHandoffPackageView,
+  CloudProjectHandoffPreviewView,
+  CloudProjectHandoffSubmitInput,
+  CloudProjectKbReadInput,
+  CloudProjectKbReadView,
+  CloudProjectKbRetrieveInput,
+  CloudProjectKbRetrieveView,
+  CloudProjectOverview,
+  CloudProjectPlanMutateInput,
+  CloudProjectPlanMutateResult,
+} from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import { runProjectPlanExport } from './plan-export.ts'
 import type {
   ProjectAssetFileItem,
@@ -2335,6 +2361,164 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
       await this.provider.revokeScopedPermission(input.grantId)
       return { revoked: true as const }
     })
+  }
+
+  private requireCloudBridge() {
+    const bridge = this.provider.getCloudBridge()
+    if (bridge === undefined) {
+      throw new RemoteError(
+        'desktopProjectWorkspace/failed',
+        'Cloud project hub is unavailable in offline mode',
+        { code: 'CLOUD_NOT_ENROLLED' },
+      )
+    }
+    return bridge
+  }
+
+  /**
+   * Discover joined cloud projects over the enrolled member device without exposing SSH or host admin controls.
+   * Returns `{ enrolled: false, projects: [] }` offline when no cloud bridge is registered.
+   * @returns Joined cloud project discovery snapshot.
+   */
+  @Remote
+  listJoinedCloudProjects(): Promise<CloudJoinedProjectsResult> {
+    return this.run(async () => {
+      const bridge = this.provider.getCloudBridge()
+      if (bridge === undefined) {
+        return { enrolled: false, organizationName: null, memberId: null, projects: [] }
+      }
+      return bridge.listJoinedProjects()
+    })
+  }
+
+  /**
+   * Load the complete authorized read model for one joined cloud project.
+   * @param input - Target project code.
+   * @returns Joined cloud project overview (summary, plan, activity, assets, assignments, handoffs).
+   */
+  @Remote
+  getCloudProjectOverview(input: { readonly projectCode: string }): Promise<CloudProjectOverview> {
+    return this.run(() => this.requireCloudBridge().getProjectOverview(input.projectCode))
+  }
+
+  /**
+   * Apply transactional Plan edits to a joined cloud project under `expectedRevision`.
+   * @param input - Cloud plan mutation payload.
+   * @returns Updated plan board and idempotent replay flag.
+   */
+  @Remote
+  mutateCloudPlan(input: CloudProjectPlanMutateInput): Promise<CloudProjectPlanMutateResult> {
+    return this.run(() => this.requireCloudBridge().mutatePlan(input))
+  }
+
+  /**
+   * Upload an immutable asset into a joined cloud project vault via resumable chunked transfer.
+   * @param input - Base64 payload, expected base digest, and idempotent operation ID.
+   * @returns Committed vault asset record and idempotent replay flag.
+   */
+  @Remote
+  uploadCloudAsset(input: CloudProjectAssetUploadInput): Promise<CloudProjectAssetUploadResult> {
+    return this.run(() => this.requireCloudBridge().uploadAsset(input))
+  }
+
+  /**
+   * Download an immutable cloud vault asset on demand into a local directory with SHA-256 verification.
+   * @param input - Project code, relative path, destination directory, and optional expected digest.
+   * @returns Verified local path, digest, and byte length.
+   */
+  @Remote
+  downloadCloudAssetToLocal(input: CloudProjectAssetDownloadInput): Promise<CloudProjectAssetDownloadResult> {
+    return this.run(() => this.requireCloudBridge().downloadAssetToLocal(input))
+  }
+
+  /**
+   * Remove an asset from a cloud project vault and invalidate its KB derivatives.
+   * @param input - Project code, relative path, and optional reason.
+   * @returns Updated removed asset record.
+   */
+  @Remote
+  removeCloudAsset(input: CloudProjectAssetRemoveInput): Promise<CloudProjectAssetItemView> {
+    return this.run(() => this.requireCloudBridge().removeAsset(input))
+  }
+
+  /**
+   * Search a joined cloud project's confined headless knowledge base using explicit `raw` or `all` layers.
+   * @param input - Project code, search query, explicit layer, and limit.
+   * @returns Source-verified retrieval hits and denied unverified/removed counts.
+   */
+  @Remote
+  retrieveCloudKb(input: CloudProjectKbRetrieveInput): Promise<CloudProjectKbRetrieveView> {
+    return this.run(() => this.requireCloudBridge().retrieveKb(input))
+  }
+
+  /**
+   * Read one verified source document or passage from a joined cloud project's knowledge base.
+   * @param input - Project code, raw path or passage ID, and maxChars.
+   * @returns Source-verified excerpt and digest.
+   */
+  @Remote
+  readCloudKb(input: CloudProjectKbReadInput): Promise<CloudProjectKbReadView> {
+    return this.run(() => this.requireCloudBridge().readKb(input))
+  }
+
+  /**
+   * Admit an idempotent content-bound private cloud assignment to a published employee or qualified standing team.
+   * @param input - Assignment parameters, target identity, prompt, and optional pinned vault digests.
+   * @returns Admitted assignment record and idempotent replay flag.
+   */
+  @Remote
+  submitCloudAssignment(input: CloudProjectAssignmentSubmitInput): Promise<CloudProjectAssignmentSubmitResult> {
+    return this.run(() => this.requireCloudBridge().submitAssignment(input))
+  }
+
+  /**
+   * Cancel one owner-scoped private cloud project assignment.
+   * @param input - Project code, assignment ID, and optional reason.
+   * @returns Updated cancelled assignment record.
+   */
+  @Remote
+  cancelCloudAssignment(input: CloudProjectAssignmentCancelInput): Promise<CloudProjectAssignmentView> {
+    return this.run(() => this.requireCloudBridge().cancelAssignment(input))
+  }
+
+  /**
+   * Preview redacted handoff deliverables, citations, and exact digest before confirmation.
+   * @param input - Handoff source, destination, summary, deliverables, and citations.
+   * @returns Redacted preview, redaction count, and bound SHA-256 digest.
+   */
+  @Remote
+  previewCloudHandoff(input: CloudProjectHandoffInput): Promise<CloudProjectHandoffPreviewView> {
+    return this.run(() => this.requireCloudBridge().previewHandoff(input))
+  }
+
+  /**
+   * Submit a confirmed digest-bound handoff package for designated project manager review.
+   * @param input - Handoff payload bound to `expectedHandoffDigest`.
+   * @returns Persisted handoff package awaiting manager review.
+   */
+  @Remote
+  submitCloudHandoff(input: CloudProjectHandoffSubmitInput): Promise<CloudProjectHandoffPackageView> {
+    return this.run(() => this.requireCloudBridge().submitHandoff(input))
+  }
+
+  /**
+   * Approve or reject a pending handoff package as a designated project manager.
+   * @param input - Handoff ID, decision, bound digest, destination project/audience, and optional reason.
+   * @returns Decided handoff package.
+   */
+  @Remote
+  decideCloudHandoff(input: CloudProjectHandoffDecideInput): Promise<CloudProjectHandoffPackageView> {
+    return this.run(() => this.requireCloudBridge().decideHandoff(input))
+  }
+
+  /**
+   * Cancel a pending handoff package.
+   * @param input - Handoff ID and optional reason.
+   * @returns Cancelled handoff package.
+   */
+  @Remote
+  cancelCloudHandoff(input: CloudProjectHandoffCancelInput): Promise<CloudProjectHandoffPackageView> {
+    return this.run(() => this.requireCloudBridge().cancelHandoff(input))
   }
 }
 

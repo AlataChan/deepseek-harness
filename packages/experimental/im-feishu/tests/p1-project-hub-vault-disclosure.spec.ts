@@ -273,15 +273,43 @@ describe('P1 Commit 2 · Transactional Plan, private metadata hiding, per-projec
     expect(m1.idempotentReplay).toBe(false)
     expect(m1.items[0]?.privateTaskTitle).toBe('Bob secret draft title')
 
-    // Idempotent operationId replay returns same revision without duplicating.
+    // True idempotent operationId replay with identical payload returns same revision without duplicating.
     const m1Replay = await fx.client.mutateProjectPlan(bob.deviceToken, {
       projectCode: 'proj-alpha',
       expectedRevision: 0,
       operationId: 'op-plan-1',
-      operations: [{ kind: 'add_item', title: 'Ignored replay' }],
+      operations: [{
+        kind: 'add_item',
+        itemId: 'card-1',
+        title: 'Publish shoreline survey',
+        status: 'in_progress',
+        assigneeKind: 'human',
+        assigneeId: 'bob',
+        assigneeLabel: 'Bob Alpha',
+        privateTaskId: 'priv-task-bob-99',
+        privateTaskTitle: 'Bob secret draft title',
+      }],
     })
     expect(m1Replay.idempotentReplay).toBe(true)
     expect(m1Replay.revision).toBe(1)
+
+    // Reusing the same operationId with a CHANGED payload MUST fail closed with 409 OPERATION_CONFLICT!
+    await expect(fx.client.mutateProjectPlan(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: 0,
+      operationId: 'op-plan-1',
+      operations: [{ kind: 'add_item', title: 'Conflicting mutated payload' }],
+    })).rejects.toMatchObject({ statusCode: 409, code: 'OPERATION_CONFLICT' })
+
+    // Independent second caller (Carol) using the exact same operationId ('op-plan-1') MUST NOT collide!
+    const carolOwnOp = await fx.client.mutateProjectPlan(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      expectedRevision: 1,
+      operationId: 'op-plan-1',
+      operations: [{ kind: 'add_item', itemId: 'card-carol-1', title: 'Carol independent item' }],
+    })
+    expect(carolOwnOp.idempotentReplay).toBe(false)
+    expect(carolOwnOp.revision).toBe(2)
 
     // Stale expectedRevision fails closed with 409 PLAN_REVISION_CONFLICT.
     await expect(fx.client.mutateProjectPlan(carol.deviceToken, {
@@ -502,6 +530,107 @@ describe('P1 Commit 2 · Transactional Plan, private metadata hiding, per-projec
     expect(existsSync(destFile)).toBe(false)
     const remainingFiles = existsSync(localImportDir) ? await readdir(localImportDir) : []
     expect(remainingFiles).toEqual([])
+
+    // 5. Independent callers reusing asset commit operationId ('upload-1') NEVER collide,
+    //    reusing operationId for changed path/digest rejects 409 OPERATION_CONFLICT,
+    //    and late revocation AFTER the final chunk preserves any existing locally owned destination!
+    const docQ1 = Buffer.from('# Q1 Summary\n', 'utf8')
+    const docQ2 = Buffer.from('# Q2 Summary\n', 'utf8')
+    const upQ1 = await fx.client.beginProjectAssetUpload(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'reports/q1.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: docQ1.length,
+      expectedSha256: sha256Hex(docQ1),
+      expectedBaseDigest: null,
+    })
+    await fx.client.uploadProjectAssetChunk(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upQ1.uploadId,
+      offset: 0,
+      dataBase64: docQ1.toString('base64'),
+    })
+    const commitQ1 = await fx.client.commitProjectAssetUpload(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upQ1.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'upload-1',
+    })
+    expect(commitQ1.idempotentReplay).toBe(false)
+    // True idempotent retry by Carol for the exact same committed upload succeeds.
+    const commitQ1Retry = await fx.client.commitProjectAssetUpload(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upQ1.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'upload-1',
+    })
+    expect(commitQ1Retry.idempotentReplay).toBe(true)
+    expect(commitQ1Retry.asset.currentDigest).toBe(sha256Hex(docQ1))
+
+    // Carol reusing 'upload-1' on a DIFFERENT file MUST fail closed with 409 OPERATION_CONFLICT!
+    const upQ2Carol = await fx.client.beginProjectAssetUpload(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'reports/q2-conflict.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: docQ2.length,
+      expectedSha256: sha256Hex(docQ2),
+      expectedBaseDigest: null,
+    })
+    await fx.client.uploadProjectAssetChunk(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upQ2Carol.uploadId,
+      offset: 0,
+      dataBase64: docQ2.toString('base64'),
+    })
+    await expect(fx.client.commitProjectAssetUpload(carol.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upQ2Carol.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'upload-1',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'OPERATION_CONFLICT' })
+
+    // Independent member Bob using the exact same operationId ('upload-1') commits his own file cleanly!
+    const upQ2Bob = await fx.client.beginProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'reports/q2.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: docQ2.length,
+      expectedSha256: sha256Hex(docQ2),
+      expectedBaseDigest: null,
+    })
+    await fx.client.uploadProjectAssetChunk(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upQ2Bob.uploadId,
+      offset: 0,
+      dataBase64: docQ2.toString('base64'),
+    })
+    const commitQ2Bob = await fx.client.commitProjectAssetUpload(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      uploadId: upQ2Bob.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'upload-1',
+    })
+    expect(commitQ2Bob.idempotentReplay).toBe(false)
+    expect(commitQ2Bob.asset.relativePath).toBe('reports/q2.md')
+    expect(commitQ2Bob.asset.currentDigest).toBe(sha256Hex(docQ2))
+
+    // Late revocation AFTER final chunk (chunkIdx === 3 of 4x64B) MUST reject before rename & preserve existing file!
+    const existingLocalFile = join(localImportDir, 'owned-existing.txt')
+    await mkdir(localImportDir, { recursive: true })
+    await writeFile(existingLocalFile, 'ORIGINAL_LOCAL_CONTENT', 'utf8')
+    await expect(fx.client.downloadProjectAssetToLocal(bob.deviceToken, {
+      projectCode: 'proj-alpha',
+      relativePath: 'docs/large.txt',
+      destPath: existingLocalFile,
+      chunkBytes: 64,
+      onAfterChunk: async (chunkIdx) => {
+        if (chunkIdx === 3) {
+          await fx.client.revokeDeviceAsAdmin(adminSession, bob.device.deviceId, 'Revoked after final chunk')
+        }
+      },
+    })).rejects.toMatchObject({ statusCode: 401 })
+    expect(await readFile(existingLocalFile, 'utf8')).toBe('ORIGINAL_LOCAL_CONTENT')
+    expect(await readdir(localImportDir)).toEqual(['owned-existing.txt'])
   })
 })
 
@@ -923,10 +1052,11 @@ else:
           id: 'emp-alpha-kb',
           name: 'Alpha KB Researcher',
           responsibility: 'Search project KB safely',
-          prompt: 'Cite verified sources only',
-          modelRoute: ROUTE,
-          requiredTools: [...PRIVATE_PILOT_TOOLS],
-          requiredSkills: [],
+          instructions: 'Cite verified sources only',
+          defaultModel: ROUTE,
+          capabilities: {
+            allowedTools: [...PRIVATE_PILOT_TOOLS],
+          },
           revision: 1,
         },
       },
@@ -974,6 +1104,7 @@ else:
       includeProjectDetails: true,
       autoActivate: true,
     })
+    if (!v6Approved.revision) throw new Error('Expected approved v6 revision')
     const activeV6RevId = v6Approved.revision.revisionId
 
     const bobAuthDevice = fx.store.authenticateDeviceToken(bob.deviceToken)

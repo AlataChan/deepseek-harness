@@ -896,7 +896,7 @@ export class IpcSecondWriterRefusedError extends Error {
   /**
    * @param message - Server explanation; the code stays in the text so logs remain classifiable.
    */
-  constructor(message = 'A client is already connected or draining on this tenant runtime socket') {
+  constructor(message: string = 'A client is already connected or draining on this tenant runtime socket') {
     super(`ERR_SECOND_WRITER_REFUSED: ${message}`)
     this.name = 'IpcSecondWriterRefusedError'
   }

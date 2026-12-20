@@ -27,8 +27,8 @@
 
 - id: web-deepseek-api
   config:
-    apiKeyEnv: !!js "process.env.DSH_WEB_SEARCH_API_KEY_ENV ?? 'DEEPSEEK_WEB_SEARCH_API_KEY'"
-    baseURL: !!js "process.env.DEEPSEEK_SEARCH_API_BASE_URL ?? 'https://api.deepseek.com/v1/tools'"
+    apiKeyEnv: DEEPSEEK_WEB_SEARCH_API_KEY
+    baseURL: https://api.deepseek.com/v1/tools
     sendOriginalQuestion: false
 
 - id: tool-web

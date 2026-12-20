@@ -12,6 +12,7 @@
 import { useEffect, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-experimental-client-ui-assistants/client'
 import type {
   CloudOrgConnectionSummary,
   CloudPublishDraft,
@@ -22,32 +23,6 @@ import { CloudReleaseReviewForm, type CloudReleaseReviewActions } from './CloudR
 import type { SharedEmployeeActions } from './SharedEmployeeDirectory.tsx'
 import type { ImLocaleKey, NS } from './locales.ts'
 import css from './ImSettings.module.css'
-
-declare module '@deepseek-ai/dsh-client-ui-slots' {
-  interface SlotMap {
-    'assistants.directory.actions': { kind: 'list'; scope: 'root'; owner: Record<never, never> }
-    'assistants.detail.actions': {
-      kind: 'list'
-      scope: 'root'
-      owner: {
-        readonly profileId: string
-        readonly profileName: string
-        readonly revision: number
-      }
-    }
-    'assistants.team.header.actions': {
-      kind: 'list'
-      scope: 'root'
-      owner: {
-        readonly teamId: string
-        readonly teamName: string
-        readonly revision: number
-        readonly templateId?: string | undefined
-        readonly sharedWorkspaceId?: string | undefined
-      }
-    }
-  }
-}
 
 /** Host operations injected into the cross-plugin cloud publish entry buttons. */
 export interface CloudEntitySlotInjected {

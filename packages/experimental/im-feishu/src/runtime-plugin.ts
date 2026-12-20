@@ -1725,22 +1725,55 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           ? candidate
           : undefined
       })()
+      const detectedLandlockRunPath = (() => {
+        if (process.platform !== 'linux') return undefined
+        const releaseRoot = resolve(dirname(process.execPath), '..')
+        const candidates = [
+          join(releaseRoot, 'bin', 'landlock-run'),
+          join(releaseRoot, `node_modules/@deepseek-ai/node-addon-system-linux-${process.arch}/bin/landlock-run`),
+        ]
+        return candidates.find(candidate => existsSync(candidate))
+      })()
+      const resolvedKbWorkerConfig = (() => {
+        if (adminConfig.projectWorkspace?.kbWorker !== undefined) {
+          return {
+            ...adminConfig.projectWorkspace.kbWorker,
+            ...(adminConfig.projectWorkspace.kbWorker.landlockRunPath === undefined && detectedLandlockRunPath !== undefined
+              ? { landlockRunPath: detectedLandlockRunPath }
+              : {}),
+          }
+        }
+        if (detectedBundledKbRoot !== undefined) {
+          return {
+            kbRuntimeRoot: detectedBundledKbRoot,
+            ...(detectedLandlockRunPath !== undefined ? { landlockRunPath: detectedLandlockRunPath } : {}),
+          }
+        }
+        return undefined
+      })()
+      const getStandingTeamReadiness = () => {
+        const qualified = isReservedProvisioner(ctx.get('agentTeams'))
+          && ctx.tools.get('read') !== undefined
+          && ctx.tools.get('write') !== undefined
+          && ctx.tools.get('edit') !== undefined
+        return {
+          qualified,
+          supportedTemplates: qualified ? (['document', 'case', 'comms'] as const) : ([] as const),
+        }
+      }
       const projectWorkspaceService = new CloudProjectWorkspaceService({
         domain: await facility.open(cloudProjectWorkspaceDomainSpec),
         deploymentStore,
         projectsRoot: join(config.stateDirectory, 'projects'),
+        getStandingTeamReadiness,
         ...(adminConfig.projectWorkspace?.limits !== undefined ? { limits: adminConfig.projectWorkspace.limits } : {}),
-        ...(adminConfig.projectWorkspace?.kbWorker !== undefined
-          ? { kbWorker: adminConfig.projectWorkspace.kbWorker }
-          : (detectedBundledKbRoot !== undefined ? { kbWorker: { kbRuntimeRoot: detectedBundledKbRoot } } : {})),
+        ...(resolvedKbWorkerConfig !== undefined ? { kbWorker: resolvedKbWorkerConfig } : {}),
       })
       registerResidentProjectWorkspaceTools(ctx, service, deploymentStore, projectWorkspaceService)
       deploymentStore.attachProjectReadinessHook(() => {
         const regTools = new Set<string>(OPTIONAL_PROJECT_TOOLS.filter(t => ctx.tools.get(t) !== undefined))
-        const standingTeamsQualified = isReservedProvisioner(ctx.get('agentTeams'))
-          && ctx.tools.get('read') !== undefined
-          && ctx.tools.get('write') !== undefined
-          && ctx.tools.get('edit') !== undefined
+        const stReadiness = getStandingTeamReadiness()
+        const standingTeamsQualified = stReadiness.qualified
           && hasTeamToolSuite(ctx)
         return projectWorkspaceService.inspectReadiness({
           standingTeamsQualified,
@@ -2229,6 +2262,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       await service.settleDurableReceipts()
       await boundCloudSchedules.reconcileStartup()
       await service.reconcileOrgClarificationsStartup()
+      await projectWorkspaceService.reconcilePendingAssignments()
       if (adminConfig.adminControlSocketPath !== undefined) {
         adminControlServer = new AdminControlIpcServer(
           adminConfig.adminControlSocketPath,
