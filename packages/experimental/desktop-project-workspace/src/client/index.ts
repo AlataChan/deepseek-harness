@@ -36,9 +36,15 @@ export {
 } from './PersistentComposer.tsx'
 export { RightConfigRail, type ConfigRailTab, type RightConfigRailProps } from './RightConfigRail.tsx'
 export {
+  buildCloudProjectScopeKey,
   CloudProjectPanel,
+  createEmptyCloudProjectDraft,
+  isCloudAuthOrDisconnectError,
+  type CloudProjectDraftState,
   type CloudProjectPanelProps,
+  type CloudProjectSessionStore,
   type CloudProjectView,
+  type CloudRetrySlot,
 } from './CloudProjectPanel.tsx'
 export {
   ProjectWorkbench,

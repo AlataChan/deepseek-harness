@@ -27,19 +27,71 @@ import type {
   CloudProjectPublishedTarget,
   CloudProjectSummary,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
-import type { CloudProjectWorkbenchOps, ProjectWorkbenchOps } from './rpc-client.ts'
+import {
+  ProjectWorkbenchRpcError,
+  type CloudProjectWorkbenchOps,
+  type ProjectWorkbenchOps,
+} from './rpc-client.ts'
 import css from './ProjectWorkbench.module.css'
 
 /** One of the four primary Project Space views shared with local workspaces. */
 export type CloudProjectView = 'activity' | 'plan' | 'tasks' | 'assets'
 
+/** One retry-stable idempotency slot mapping a request fingerprint to its client operation ID. */
+export interface CloudRetrySlot {
+  readonly scopeKey: string
+  readonly fingerprint: string
+  readonly id: string
+}
+
+/** Per-cloud-project user-authored drafts and explicit choices preserved across view changes. */
+export interface CloudProjectDraftState {
+  readonly composerDraft: string
+  readonly execMode: 'cloud' | 'local'
+  readonly boundLocalWorkspaceId: string
+  readonly selectedTargetKey: string
+  readonly selectedPlanItemId: string
+  readonly newCardTitle: string
+  readonly newCardDesc: string
+  readonly newCardAssignee: string
+  readonly uploadPath: string
+  readonly uploadContent: string
+  readonly kbQuery: string
+  readonly kbLayer: 'raw' | 'all'
+  readonly handoffDestProject: string
+  readonly handoffAudience: CloudAudienceScope
+  readonly handoffSummary: string
+  readonly reviewReasons: Readonly<Record<string, string>>
+}
+
+/**
+ * Shared cloud project session cache keyed by full `(tenantId, memberId, projectCode)` scope key.
+ * Preserves valid drafts, explicit local folder choices, and retry-stable operation IDs across
+ * view and mode switches while isolating distinct projects, tenants, and member accounts.
+ */
+export interface CloudProjectSessionStore {
+  readonly draftsByScope: Readonly<Record<string, CloudProjectDraftState>>
+  readonly setDraftForScope: (
+    scopeKey: string,
+    defaultProjectCode: string,
+    updater: (prev: CloudProjectDraftState) => CloudProjectDraftState,
+  ) => void
+  readonly retrySlotsRef: { readonly current: Record<string, CloudRetrySlot> }
+}
+
 /** Props accepted by {@link CloudProjectPanel}. */
 export interface CloudProjectPanelProps {
   readonly projectCode: string
+  readonly tenantId?: string | undefined
+  readonly memberId?: string | undefined
   readonly joinedProjects: readonly CloudProjectSummary[]
   readonly localWorkspaces: readonly WorkspaceView[]
   readonly activeView: CloudProjectView
   readonly railOpen?: boolean | undefined
+  readonly reloadNonce?: number | undefined
+  readonly sessionStore?: CloudProjectSessionStore | undefined
+  readonly onAuthOrTenantDrift?: ((projectCode: string, message: string) => void) | undefined
+  readonly onRequestReload?: (() => Promise<void> | void) | undefined
   readonly t: TranslateNS<'desktop-project-workspace'>
   readonly ops: ProjectWorkbenchOps
   readonly cloudOps: CloudProjectWorkbenchOps
@@ -54,6 +106,94 @@ const CLOUD_PLAN_STATUSES: readonly CloudProjectPlanItemView['status'][] = [
   'review',
   'done',
 ]
+
+const AUTH_OR_DISCONNECT_CODES = new Set([
+  'CLOUD_NOT_ENROLLED',
+  'PROJECT_NOT_AUTHORIZED',
+  'MEMBER_REMOVED',
+  'DEVICE_REVOKED',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+  'ACCESS_DENIED',
+  'NOT_AUTHORIZED',
+  'NOT_ENROLLED',
+  'DISCONNECTED',
+  'REVOKED',
+])
+
+const AUTH_OR_DISCONNECT_MESSAGE_RE = new RegExp(
+  [
+    '\\b(unauthori[sz]ed|not authorized|forbidden|access denied',
+    'device revoked|member removed|revoked|not enrolled|disconnect(?:ed)?)\\b',
+  ].join('|') + '|未授权|无权|已撤销|已移除|已断开|未连接',
+  'i',
+)
+
+/**
+ * Build a collision-free scope key for one joined cloud project across tenant
+ * and member-account changes so repeated `projectCode` values never share cached
+ * drafts, bound local folders, or retry IDs.
+ * @param tenantId - Owning organization tenant identifier when known.
+ * @param memberId - Authenticated enrolled member identifier when known.
+ * @param projectCode - Cloud project code within the tenant.
+ * @returns Scope key string.
+ */
+export function buildCloudProjectScopeKey(
+  tenantId: string | null | undefined,
+  memberId: string | null | undefined,
+  projectCode: string,
+): string {
+  return `${tenantId ?? ''}\u0000${memberId ?? ''}\u0000${projectCode}`
+}
+
+/**
+ * Create an empty per-project draft record seeded with the project's default handoff destination.
+ * @param projectCode - Active cloud project code.
+ * @returns Initial empty draft state for that project.
+ */
+export function createEmptyCloudProjectDraft(projectCode: string): CloudProjectDraftState {
+  return {
+    composerDraft: '',
+    execMode: 'cloud',
+    boundLocalWorkspaceId: '',
+    selectedTargetKey: '',
+    selectedPlanItemId: '',
+    newCardTitle: '',
+    newCardDesc: '',
+    newCardAssignee: 'unassigned',
+    uploadPath: '',
+    uploadContent: '',
+    kbQuery: '',
+    kbLayer: 'all',
+    handoffDestProject: projectCode,
+    handoffAudience: 'project_members',
+    handoffSummary: '',
+    reviewReasons: {},
+  }
+}
+
+/**
+ * Report whether an error from a cloud RPC indicates missing enrollment,
+ * disconnection, revocation, or unauthorized project access rather than a
+ * transient failure.
+ * @param error - Thrown error value.
+ * @returns True when cached project data must be cleared immediately.
+ */
+export function isCloudAuthOrDisconnectError(error: unknown): boolean {
+  if (error instanceof ProjectWorkbenchRpcError) {
+    const projectCode = error.projectCode?.toUpperCase()
+    if (projectCode !== undefined && AUTH_OR_DISCONNECT_CODES.has(projectCode)) return true
+    if (AUTH_OR_DISCONNECT_CODES.has(error.code.toUpperCase())) return true
+  }
+  if (error instanceof Error && 'code' in error) {
+    const rawCode = (error as { readonly code?: unknown }).code
+    if (typeof rawCode === 'string' && AUTH_OR_DISCONNECT_CODES.has(rawCode.toUpperCase())) {
+      return true
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return AUTH_OR_DISCONNECT_MESSAGE_RE.test(message)
+}
 
 function cloudPlanStatusLabel(
   status: CloudProjectPlanItemView['status'],
@@ -74,6 +214,7 @@ function cloudActivityKindLabel(
 ): string {
   switch (kind) {
     case 'plan_updated': return t('cloud.activityKind.plan_updated')
+    case 'asset_committed':
     case 'asset_uploaded': return t('cloud.activityKind.asset_uploaded')
     case 'asset_removed': return t('cloud.activityKind.asset_removed')
     case 'assignment_submitted': return t('cloud.activityKind.assignment_submitted')
@@ -81,6 +222,7 @@ function cloudActivityKindLabel(
     case 'handoff_submitted': return t('cloud.activityKind.handoff_submitted')
     case 'handoff_approved': return t('cloud.activityKind.handoff_approved')
     case 'handoff_rejected': return t('cloud.activityKind.handoff_rejected')
+    case 'handoff_cancelled': return t('cloud.handoffStatus.cancelled')
     case 'private_task_event': return t('cloud.activityKind.private_task_event')
     default: return t('cloud.activityKind.other')
   }
@@ -185,6 +327,29 @@ function decodePlanItemAssignee(
   return { assigneeKind: 'unassigned', assigneeId: null, assigneeLabel: null }
 }
 
+interface ScopedValue<T> {
+  readonly scopeKey: string
+  readonly data: T
+}
+
+interface VisitScopedValue<T> {
+  readonly scopeKey: string
+  readonly visitSeq: number
+  readonly data: T
+}
+
+interface ScopedErrorState {
+  readonly scopeKey: string
+  readonly message: string
+  readonly isQueryError: boolean
+}
+
+interface ScopedNoticeState {
+  readonly scopeKey: string
+  readonly text: string
+  readonly seq: number
+}
+
 /**
  * Render one joined Cloud Project Space across Activity, Plan, Tasks, and Assets
  * with the persistent cross-view local/cloud execution composer.
@@ -194,10 +359,16 @@ function decodePlanItemAssignee(
 export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const {
     projectCode,
+    tenantId: propTenantId,
+    memberId: propMemberId,
     joinedProjects,
     localWorkspaces,
     activeView,
     railOpen = false,
+    reloadNonce = 0,
+    sessionStore,
+    onAuthOrTenantDrift,
+    onRequestReload,
     t,
     ops,
     cloudOps,
@@ -205,111 +376,415 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     onPickDownloadDir,
   } = props
 
-  const [overview, setOverview] = useState<CloudProjectOverview | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [errorBanner, setErrorBanner] = useState<string | null>(null)
-  const [noticeBanner, setNoticeBanner] = useState<string | null>(null)
-  const [toastSeq, setToastSeq] = useState(0)
-  const [planViewMode, setPlanViewMode] = useState<'table' | 'kanban'>('table')
-  const loadSeqRef = useRef(0)
+  const matchedSummary = useMemo(
+    () => joinedProjects.find(p => p.projectCode === projectCode) ?? null,
+    [joinedProjects, projectCode],
+  )
+  const activeTenantId = propTenantId ?? matchedSummary?.tenantId ?? ''
+  const activeMemberId = propMemberId ?? ''
+  const activeScopeKey = buildCloudProjectScopeKey(activeTenantId, activeMemberId, projectCode)
 
-  const showToastNotice = useCallback((message: string): void => {
-    setNoticeBanner(message)
-    setToastSeq(seq => seq + 1)
+  // Standalone fallback store when mounted outside ProjectWorkbench.
+  const [localDraftsByScope, setLocalDraftsByScope] = useState<Readonly<Record<string, CloudProjectDraftState>>>({})
+  const localRetrySlotsRef = useRef<Record<string, CloudRetrySlot>>({})
+  const setLocalDraftForScope = useCallback((
+    scopeKey: string,
+    defaultProjectCode: string,
+    updater: (prev: CloudProjectDraftState) => CloudProjectDraftState,
+  ) => {
+    setLocalDraftsByScope(prev => ({
+      ...prev,
+      [scopeKey]: updater(prev[scopeKey] ?? createEmptyCloudProjectDraft(defaultProjectCode)),
+    }))
   }, [])
 
-  // Retry-stable idempotency slots: reuse the exact operationId/assignmentId when retrying
-  // identical request inputs after a transient failure; mint a fresh ID when inputs change or commit.
-  const retrySlotsRef = useRef<Record<string, { readonly fingerprint: string; readonly id: string }>>({})
-  const getRetryableId = useCallback((slot: string, prefix: string, fingerprint: string): string => {
+  const draftsByScope = sessionStore?.draftsByScope ?? localDraftsByScope
+  const setDraftForScope = sessionStore?.setDraftForScope ?? setLocalDraftForScope
+  const retrySlotsRef = sessionStore?.retrySlotsRef ?? localRetrySlotsRef
+
+  const currentDraft = useMemo(
+    () => draftsByScope[activeScopeKey] ?? createEmptyCloudProjectDraft(projectCode),
+    [draftsByScope, activeScopeKey, projectCode],
+  )
+  const updateCurrentDraft = useCallback((
+    updater: (prev: CloudProjectDraftState) => CloudProjectDraftState,
+  ) => {
+    setDraftForScope(activeScopeKey, projectCode, updater)
+  }, [activeScopeKey, projectCode, setDraftForScope])
+
+  const getRetryableId = useCallback((
+    scopeKey: string,
+    slot: string,
+    prefix: string,
+    fingerprint: string,
+  ): string => {
     const existing = retrySlotsRef.current[slot]
-    if (existing !== undefined && existing.fingerprint === fingerprint) {
+    if (existing !== undefined && existing.scopeKey === scopeKey && existing.fingerprint === fingerprint) {
       return existing.id
     }
     const id = makeClientOperationId(prefix)
-    retrySlotsRef.current[slot] = { fingerprint, id }
+    retrySlotsRef.current[slot] = { scopeKey, fingerprint, id }
     return id
-  }, [])
-  const clearRetryableId = useCallback((slot: string): void => {
-    Reflect.deleteProperty(retrySlotsRef.current, slot)
-  }, [])
+  }, [retrySlotsRef])
 
-  // Persistent composer state partitioned per cloud projectCode across all 4 views.
-  // Explicit per-project local folder binding starts UNBOUND (never silently targeting an unrelated folder!).
-  const [draftByProject, setDraftByProject] = useState<Record<string, string>>({})
-  const [execMode, setExecMode] = useState<'cloud' | 'local'>('cloud')
-  const [boundLocalWsByProject, setBoundLocalWsByProject] = useState<Record<string, string>>({})
-  const [selectedTargetKey, setSelectedTargetKey] = useState<string>('')
-  const [selectedPlanItemId, setSelectedPlanItemId] = useState<string>('')
-  const [sending, setSending] = useState(false)
-
-  // Plan form state.
-  const [newCardTitle, setNewCardTitle] = useState('')
-  const [newCardDesc, setNewCardDesc] = useState('')
-  const [newCardAssignee, setNewCardAssignee] = useState<string>('unassigned')
-
-  // Assets upload, KB search, & verified KB source reading state.
-  const [uploadPath, setUploadPath] = useState('')
-  const [uploadContent, setUploadContent] = useState('')
-  const [kbQuery, setKbQuery] = useState('')
-  const [kbLayer, setKbLayer] = useState<'raw' | 'all'>('all')
-  const [kbResult, setKbResult] = useState<CloudProjectKbRetrieveView | null>(null)
-  const [kbReadView, setKbReadView] = useState<CloudProjectKbReadView | null>(null)
-
-  // Digest-bound Handoff preview, real deliverable/citation selection, verified read, & manager review state.
-  const [handoffDestProject, setHandoffDestProject] = useState<string>(projectCode)
-  const [handoffAudience, setHandoffAudience] = useState<CloudAudienceScope>('project_members')
-  const [handoffSummary, setHandoffSummary] = useState('')
-  const [selectedDeliverablePaths, setSelectedDeliverablePaths] = useState<readonly string[]>([])
-  const [selectedCitations, setSelectedCitations] = useState<readonly CloudProjectHandoffCitation[]>([])
-  const [handoffPreview, setHandoffPreview] = useState<CloudProjectHandoffPreviewView | null>(null)
-  const [verifiedHandoffRead, setVerifiedHandoffRead] = useState<CloudProjectHandoffPackageView | null>(null)
-  const [reviewReasons, setReviewReasons] = useState<Record<string, string>>({})
-
-  const draft = draftByProject[projectCode] ?? ''
-  const rawBoundLocalWsId = boundLocalWsByProject[projectCode] ?? ''
-  const boundLocalWorkspace = useMemo(
-    () => localWorkspaces.find(w => w.workspaceId === rawBoundLocalWsId) ?? null,
-    [localWorkspaces, rawBoundLocalWsId],
-  )
-  const boundLocalWsId = boundLocalWorkspace?.workspaceId ?? ''
-  const locked = busy || sending
-
-  const loadOverview = useCallback(async (code: string, signal?: AbortSignal) => {
-    const seq = ++loadSeqRef.current
-    setLoading(true)
-    setErrorBanner(null)
-    try {
-      const next = await cloudOps.getOverview(code, signal)
-      if (signal?.aborted || loadSeqRef.current !== seq) return
-      setOverview(next)
-    } catch (error: unknown) {
-      if (signal?.aborted || loadSeqRef.current !== seq) return
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
-    } finally {
-      if (!signal?.aborted && loadSeqRef.current === seq) {
-        setLoading(false)
-      }
+  const clearRetryableId = useCallback((slot: string, expectedFingerprint: string): void => {
+    const existing = retrySlotsRef.current[slot]
+    if (existing !== undefined && existing.fingerprint === expectedFingerprint) {
+      Reflect.deleteProperty(retrySlotsRef.current, slot)
     }
-  }, [cloudOps, t])
+  }, [retrySlotsRef])
+
+  const [overviewState, setOverviewState] = useState<ScopedValue<CloudProjectOverview> | null>(null)
+  const [settledScopeKey, setSettledScopeKey] = useState<string | null>(null)
+  const [loadingScopeKey, setLoadingScopeKey] = useState<string | null>(null)
+  const [errorState, setErrorState] = useState<ScopedErrorState | null>(null)
+  const [noticeState, setNoticeState] = useState<ScopedNoticeState | null>(null)
+  const [planViewMode, setPlanViewMode] = useState<'table' | 'kanban'>('table')
+
+  // Visit-scoped server read/preview states: never bleed across project switches or visits.
+  const [kbResultState, setKbResultState] = useState<VisitScopedValue<CloudProjectKbRetrieveView> | null>(null)
+  const [kbReadViewState, setKbReadViewState] = useState<VisitScopedValue<CloudProjectKbReadView> | null>(null)
+  const [handoffPreviewState, setHandoffPreviewState] = useState<VisitScopedValue<CloudProjectHandoffPreviewView> | null>(null)
+  const [verifiedHandoffReadState, setVerifiedHandoffReadState] = useState<VisitScopedValue<CloudProjectHandoffPackageView> | null>(null)
+  const [deliverablesState, setDeliverablesState] = useState<VisitScopedValue<readonly string[]>>(() => ({
+    scopeKey: activeScopeKey,
+    visitSeq: 1,
+    data: [],
+  }))
+  const [citationsState, setCitationsState] = useState<VisitScopedValue<readonly CloudProjectHandoffCitation[]>>(() => ({
+    scopeKey: activeScopeKey,
+    visitSeq: 1,
+    data: [],
+  }))
+
+  // Per-scope mutation counters keep Project B interactive while Project A settles, and
+  // per-visit read counters ensure abandoned reads from an earlier visit never lock a return visit.
+  const busyCountRef = useRef<Map<string, number>>(new Map())
+  const sendingCountRef = useRef<Map<string, number>>(new Map())
+  const readBusyCountRef = useRef<Map<string, number>>(new Map())
+  const [busyCountByScope, setBusyCountByScope] = useState<Readonly<Record<string, number>>>({})
+  const [sendingCountByScope, setSendingCountByScope] = useState<Readonly<Record<string, number>>>({})
+  const [readBusyCountByVisit, setReadBusyCountByVisit] = useState<Readonly<Record<string, number>>>({})
+
+  const mountedRef = useRef(true)
+  const tRef = useRef(t)
+  tRef.current = t
+  const activeScopeKeyRef = useRef(activeScopeKey)
+  activeScopeKeyRef.current = activeScopeKey
+  const prevScopeKeyRef = useRef(activeScopeKey)
+  const visitSeqRef = useRef(1)
+  const [activeVisitSeq, setActiveVisitSeq] = useState(1)
+  const loadSeqRef = useRef(0)
+  const activeLoadControllerRef = useRef<AbortController | null>(null)
+  const kbSearchSeqRef = useRef(0)
+  const kbReadSeqRef = useRef(0)
+  const handoffPreviewSeqRef = useRef(0)
+  const handoffReadSeqRef = useRef(0)
+  const tenantDriftRequestedForRef = useRef<string | null>(null)
+  const toastSeqRef = useRef(0)
 
   useEffect(() => {
-    setNoticeBanner(null)
-    setErrorBanner(null)
-    setKbResult(null)
-    setKbReadView(null)
-    setHandoffPreview(null)
-    setVerifiedHandoffRead(null)
-    setSelectedDeliverablePaths([])
-    setSelectedCitations([])
-    setSelectedPlanItemId('')
-    setHandoffDestProject(projectCode)
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      visitSeqRef.current += 1
+      loadSeqRef.current += 1
+      activeLoadControllerRef.current?.abort()
+      activeLoadControllerRef.current = null
+    }
+  }, [])
+
+  const beginScopeWork = useCallback((
+    scopeKey: string,
+    kind: 'busy' | 'sending' | 'read',
+    visitSeq?: number,
+  ): (() => void) | null => {
+    const effectiveVisit = visitSeq ?? visitSeqRef.current
+    const visitKey = `${scopeKey}\u0001${effectiveVisit}`
+    const inFlightTotal = (busyCountRef.current.get(scopeKey) ?? 0)
+      + (sendingCountRef.current.get(scopeKey) ?? 0)
+      + (readBusyCountRef.current.get(visitKey) ?? 0)
+    if (inFlightTotal > 0) return null
+    const key = kind === 'read' ? visitKey : scopeKey
+    const mapRef = kind === 'sending'
+      ? sendingCountRef
+      : kind === 'read'
+        ? readBusyCountRef
+        : busyCountRef
+    const setMap = kind === 'sending'
+      ? setSendingCountByScope
+      : kind === 'read'
+        ? setReadBusyCountByVisit
+        : setBusyCountByScope
+    const nextCount = (mapRef.current.get(key) ?? 0) + 1
+    mapRef.current.set(key, nextCount)
+    if (mountedRef.current) {
+      setMap(prev => ({ ...prev, [key]: nextCount }))
+    }
+    let finished = false
+    return () => {
+      if (finished) return
+      finished = true
+      const remaining = Math.max(0, (mapRef.current.get(key) ?? 1) - 1)
+      if (remaining === 0) {
+        mapRef.current.delete(key)
+      } else {
+        mapRef.current.set(key, remaining)
+      }
+      if (mountedRef.current) {
+        setMap((prev) => {
+          if (remaining === 0) {
+            const next = { ...prev }
+            Reflect.deleteProperty(next, key)
+            return next
+          }
+          return { ...prev, [key]: remaining }
+        })
+      }
+    }
+  }, [])
+
+  const isVisitCurrent = useCallback((scopeKey: string, visitSeq: number): boolean => (
+    mountedRef.current && activeScopeKeyRef.current === scopeKey && visitSeqRef.current === visitSeq
+  ), [])
+
+  const showToastNotice = useCallback((scopeKey: string, message: string): void => {
+    if (!mountedRef.current || activeScopeKeyRef.current !== scopeKey) return
+    toastSeqRef.current += 1
+    setNoticeState({ scopeKey, text: message, seq: toastSeqRef.current })
+  }, [])
+
+  const clearVisitServerState = useCallback((targetScopeKey: string, targetProjectCode: string): void => {
+    if (activeScopeKeyRef.current === targetScopeKey) {
+      visitSeqRef.current += 1
+      if (mountedRef.current) setActiveVisitSeq(visitSeqRef.current)
+      kbSearchSeqRef.current += 1
+      kbReadSeqRef.current += 1
+      handoffPreviewSeqRef.current += 1
+      handoffReadSeqRef.current += 1
+    }
+    setDraftForScope(targetScopeKey, targetProjectCode, prev => (
+      Object.keys(prev.reviewReasons).length === 0 ? prev : { ...prev, reviewReasons: {} }
+    ))
+    if (!mountedRef.current) return
+    setOverviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setKbResultState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setKbReadViewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setHandoffPreviewState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setVerifiedHandoffReadState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+    setDeliverablesState(prev => (
+      prev.scopeKey === targetScopeKey
+        ? { scopeKey: targetScopeKey, visitSeq: visitSeqRef.current, data: [] }
+        : prev
+    ))
+    setCitationsState(prev => (
+      prev.scopeKey === targetScopeKey
+        ? { scopeKey: targetScopeKey, visitSeq: visitSeqRef.current, data: [] }
+        : prev
+    ))
+    setNoticeState(prev => (prev?.scopeKey === targetScopeKey ? null : prev))
+  }, [setDraftForScope])
+
+  const handleScopedError = useCallback((
+    originScopeKey: string,
+    originProjectCode: string,
+    originVisit: number,
+    error: unknown,
+    isQueryError: boolean,
+  ): void => {
+    const message = error instanceof Error ? error.message : String(error)
+    if (isCloudAuthOrDisconnectError(error)) {
+      clearVisitServerState(originScopeKey, originProjectCode)
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: tRef.current('error.generic', { message }),
+          isQueryError: true,
+        })
+        onAuthOrTenantDrift?.(originProjectCode, message)
+      }
+      return
+    }
+    if (
+      mountedRef.current
+      && activeScopeKeyRef.current === originScopeKey
+      && (isQueryError || visitSeqRef.current === originVisit)
+    ) {
+      setErrorState({
+        scopeKey: originScopeKey,
+        message: tRef.current('error.generic', { message }),
+        isQueryError,
+      })
+    }
+  }, [clearVisitServerState, onAuthOrTenantDrift])
+
+  const loadOverview = useCallback(async (
+    code: string,
+    originScopeKey: string,
+    originTenantId: string,
+    controller?: AbortController,
+  ) => {
+    const ownedController = controller ?? new AbortController()
+    if (controller === undefined) {
+      activeLoadControllerRef.current?.abort()
+      activeLoadControllerRef.current = ownedController
+    }
+    const { signal } = ownedController
+    const seq = ++loadSeqRef.current
+    const originVisit = visitSeqRef.current
+    if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+      setLoadingScopeKey(originScopeKey)
+      setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    }
+    try {
+      const next = await cloudOps.getOverview(code, signal)
+      if (!mountedRef.current || signal.aborted || loadSeqRef.current !== seq || activeScopeKeyRef.current !== originScopeKey) {
+        return
+      }
+      if (next.summary.projectCode !== code) {
+        clearVisitServerState(originScopeKey, code)
+        setSettledScopeKey(originScopeKey)
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: tRef.current('cloud.projectMismatch'),
+          isQueryError: true,
+        })
+        return
+      }
+      if (originTenantId.length > 0 && next.summary.tenantId !== originTenantId) {
+        clearVisitServerState(originScopeKey, code)
+        setSettledScopeKey(originScopeKey)
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: tRef.current('cloud.projectMismatch'),
+          isQueryError: true,
+        })
+        if (onAuthOrTenantDrift !== undefined && tenantDriftRequestedForRef.current !== originScopeKey) {
+          tenantDriftRequestedForRef.current = originScopeKey
+          onAuthOrTenantDrift(code, tRef.current('cloud.projectMismatch'))
+        }
+        return
+      }
+      setOverviewState({ scopeKey: originScopeKey, data: next })
+      setSettledScopeKey(originScopeKey)
+      if (!next.summary.isDesignatedManager) {
+        setDraftForScope(originScopeKey, code, prev => (
+          Object.keys(prev.reviewReasons).length === 0 ? prev : { ...prev, reviewReasons: {} }
+        ))
+      }
+      const activeAssetPaths = new Set(
+        next.assets.filter(a => a.status === 'active').map(a => a.relativePath),
+      )
+      const removedAssetDigests = new Set(
+        next.assets.filter(a => a.status === 'removed').map(a => a.currentDigest),
+      )
+      setDeliverablesState((prev) => {
+        if (prev.scopeKey !== originScopeKey) return prev
+        const filtered = prev.data.filter(path => activeAssetPaths.has(path))
+        if (filtered.length !== prev.data.length) {
+          handoffPreviewSeqRef.current += 1
+          setHandoffPreviewState(p => (p?.scopeKey === originScopeKey ? null : p))
+        }
+        return filtered.length === prev.data.length ? prev : { ...prev, data: filtered }
+      })
+      setCitationsState((prev) => {
+        if (prev.scopeKey !== originScopeKey) return prev
+        const filtered = prev.data.filter(c => !removedAssetDigests.has(c.sourceDigest))
+        if (filtered.length !== prev.data.length) {
+          handoffPreviewSeqRef.current += 1
+          setHandoffPreviewState(p => (p?.scopeKey === originScopeKey ? null : p))
+        }
+        return filtered.length === prev.data.length ? prev : { ...prev, data: filtered }
+      })
+      setVerifiedHandoffReadState((prev) => {
+        if (prev === null || prev.scopeKey !== originScopeKey) return prev
+        const stillReadable = next.handoffs.some(h => (
+          h.handoffId === prev.data.handoffId
+          && (h.status === 'delivered' || h.status === 'approved')
+        ))
+        return stillReadable ? prev : null
+      })
+    } catch (error: unknown) {
+      if (!mountedRef.current || signal.aborted || loadSeqRef.current !== seq || activeScopeKeyRef.current !== originScopeKey) {
+        return
+      }
+      setSettledScopeKey(originScopeKey)
+      handleScopedError(originScopeKey, code, originVisit, error, true)
+    } finally {
+      if (activeLoadControllerRef.current === ownedController) {
+        activeLoadControllerRef.current = null
+      }
+      if (mountedRef.current && !signal.aborted && loadSeqRef.current === seq) {
+        setLoadingScopeKey(prev => (prev === originScopeKey ? null : prev))
+      }
+    }
+  }, [clearVisitServerState, cloudOps, handleScopedError, onAuthOrTenantDrift, setDraftForScope])
+
+  useEffect(() => {
+    const scopeChanged = prevScopeKeyRef.current !== activeScopeKey
+    if (scopeChanged) {
+      prevScopeKeyRef.current = activeScopeKey
+      visitSeqRef.current += 1
+      setActiveVisitSeq(visitSeqRef.current)
+      kbSearchSeqRef.current += 1
+      kbReadSeqRef.current += 1
+      handoffPreviewSeqRef.current += 1
+      handoffReadSeqRef.current += 1
+      tenantDriftRequestedForRef.current = null
+      setOverviewState(null)
+      setKbResultState(null)
+      setKbReadViewState(null)
+      setHandoffPreviewState(null)
+      setVerifiedHandoffReadState(null)
+      setDeliverablesState({ scopeKey: activeScopeKey, visitSeq: visitSeqRef.current, data: [] })
+      setCitationsState({ scopeKey: activeScopeKey, visitSeq: visitSeqRef.current, data: [] })
+      setErrorState(null)
+      setNoticeState(null)
+    }
     const controller = new AbortController()
-    void loadOverview(projectCode, controller.signal)
-    return () => { controller.abort() }
-  }, [projectCode, loadOverview])
+    activeLoadControllerRef.current?.abort()
+    activeLoadControllerRef.current = controller
+    void loadOverview(projectCode, activeScopeKey, activeTenantId, controller)
+    return () => {
+      controller.abort()
+      if (activeLoadControllerRef.current === controller) {
+        activeLoadControllerRef.current = null
+      }
+    }
+  }, [activeScopeKey, projectCode, activeTenantId, reloadNonce, loadOverview])
+
+  // Strict synchronous ownership projection: previous project data can never render even for one frame.
+  const overview = overviewState !== null
+    && overviewState.scopeKey === activeScopeKey
+    && overviewState.data.summary.projectCode === projectCode
+    && (activeTenantId.length === 0 || overviewState.data.summary.tenantId === activeTenantId)
+    ? overviewState.data
+    : null
+
+  const loading = loadingScopeKey === activeScopeKey
+  const activeError = errorState !== null && errorState.scopeKey === activeScopeKey ? errorState : null
+  const activeNotice = noticeState !== null && noticeState.scopeKey === activeScopeKey ? noticeState : null
+  const showLoadingSpinner = overview === null && activeError === null && (loading || settledScopeKey !== activeScopeKey)
+
+  const activeVisitKey = `${activeScopeKey}\u0001${activeVisitSeq}`
+  const busy = (busyCountByScope[activeScopeKey] ?? 0) > 0 || (readBusyCountByVisit[activeVisitKey] ?? 0) > 0
+  const sending = (sendingCountByScope[activeScopeKey] ?? 0) > 0
+  const locked = busy || sending
+
+  const kbResult = kbResultState !== null && kbResultState.scopeKey === activeScopeKey ? kbResultState.data : null
+  const kbReadView = kbReadViewState !== null && kbReadViewState.scopeKey === activeScopeKey ? kbReadViewState.data : null
+  const handoffPreview = handoffPreviewState !== null && handoffPreviewState.scopeKey === activeScopeKey
+    ? handoffPreviewState.data
+    : null
+  const verifiedHandoffRead = verifiedHandoffReadState !== null && verifiedHandoffReadState.scopeKey === activeScopeKey
+    ? verifiedHandoffReadState.data
+    : null
+
+  const boundLocalWorkspace = useMemo(
+    () => localWorkspaces.find(w => w.workspaceId === currentDraft.boundLocalWorkspaceId) ?? null,
+    [localWorkspaces, currentDraft.boundLocalWorkspaceId],
+  )
+  const boundLocalWsId = boundLocalWorkspace?.workspaceId ?? ''
 
   const authorizedMembers = useMemo<readonly CloudProjectAuthorizedMember[]>(
     () => overview?.summary.authorizedMembers ?? [],
@@ -339,23 +814,94 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     [overview],
   )
 
-  useEffect(() => {
-    if (selectableTargets.length === 0) {
-      setSelectedTargetKey('')
-      return
-    }
-    if (!selectableTargets.some(target => `${target.sourceKind}:${target.publishedTargetId}` === selectedTargetKey)) {
-      const first = selectableTargets[0]
-      if (first) setSelectedTargetKey(`${first.sourceKind}:${first.publishedTargetId}`)
-    }
-  }, [selectableTargets, selectedTargetKey])
+  const visibleAssignments = useMemo(() => {
+    const all = overview?.assignments ?? []
+    if (activeMemberId.length === 0) return all
+    return all.filter(item => item.ownerMemberId === activeMemberId)
+  }, [activeMemberId, overview])
 
-  useEffect(() => {
-    if (selectedPlanItemId.length === 0 || !overview) return
-    if (!overview.plan.items.some(item => item.itemId === selectedPlanItemId)) {
-      setSelectedPlanItemId('')
+  const visibleActivity = useMemo(() => {
+    const all = overview?.activity ?? []
+    if (activeMemberId.length === 0) return all
+    return all.filter(item => (
+      item.visibility !== 'private'
+      || item.ownerMemberId === null
+      || item.ownerMemberId === activeMemberId
+    ))
+  }, [activeMemberId, overview])
+
+  const visibleHandoffs = useMemo(() => {
+    if (overview === null) return []
+    return overview.handoffs.filter((h) => {
+      if (h.sourceProjectCode === projectCode) {
+        return activeMemberId.length === 0
+          || h.submittedByMemberId === activeMemberId
+          || overview.summary.isDesignatedManager
+      }
+      if (h.destinationProjectCode === projectCode) {
+        return h.status === 'delivered' || h.status === 'approved'
+      }
+      return false
+    })
+  }, [activeMemberId, overview, projectCode])
+
+  const pendingManagerHandoffs = useMemo(() => (
+    overview?.summary.isDesignatedManager
+      ? visibleHandoffs.filter(h => h.status === 'pending_review' && h.sourceProjectCode === projectCode)
+      : []
+  ), [overview, projectCode, visibleHandoffs])
+
+  const selectedDeliverablePaths = useMemo(() => {
+    if (deliverablesState.scopeKey !== activeScopeKey) return []
+    const activePaths = new Set(activeVaultAssets.map(a => a.relativePath))
+    return deliverablesState.data.filter(path => activePaths.has(path))
+  }, [activeScopeKey, activeVaultAssets, deliverablesState])
+
+  const selectedCitations = useMemo(() => (
+    citationsState.scopeKey === activeScopeKey ? citationsState.data : []
+  ), [activeScopeKey, citationsState])
+
+  const effectiveSelectedTargetKey = useMemo(() => {
+    if (selectableTargets.length === 0) return ''
+    if (selectableTargets.some(target => `${target.sourceKind}:${target.publishedTargetId}` === currentDraft.selectedTargetKey)) {
+      return currentDraft.selectedTargetKey
     }
-  }, [overview, selectedPlanItemId])
+    const first = selectableTargets[0]
+    return first !== undefined ? `${first.sourceKind}:${first.publishedTargetId}` : ''
+  }, [currentDraft.selectedTargetKey, selectableTargets])
+
+  const effectiveSelectedPlanItemId = useMemo(() => {
+    if (currentDraft.selectedPlanItemId.length === 0 || overview === null) return ''
+    return overview.plan.items.some(item => item.itemId === currentDraft.selectedPlanItemId)
+      ? currentDraft.selectedPlanItemId
+      : ''
+  }, [currentDraft.selectedPlanItemId, overview])
+
+  const effectiveNewCardAssignee = useMemo(() => {
+    const raw = currentDraft.newCardAssignee
+    if (raw === 'unassigned') return 'unassigned'
+    if (raw === 'human') return authorizedMembers.length === 0 ? 'human' : 'unassigned'
+    if (raw.startsWith('member:')) {
+      const id = raw.slice('member:'.length)
+      return authorizedMembers.some(m => m.memberId === id) ? raw : 'unassigned'
+    }
+    if (raw.startsWith('employee:') || raw.startsWith('standing_team:')) {
+      return selectableTargets.some(item => `${item.sourceKind}:${item.publishedTargetId}` === raw)
+        ? raw
+        : 'unassigned'
+    }
+    return 'unassigned'
+  }, [authorizedMembers, currentDraft.newCardAssignee, selectableTargets])
+
+  const effectiveHandoffDestProject = useMemo(() => {
+    if (joinedProjects.some(p => p.projectCode === currentDraft.handoffDestProject)) {
+      return currentDraft.handoffDestProject
+    }
+    if (joinedProjects.some(p => p.projectCode === projectCode)) {
+      return projectCode
+    }
+    return joinedProjects[0]?.projectCode ?? projectCode
+  }, [currentDraft.handoffDestProject, joinedProjects, projectCode])
 
   const hasUnqualifiedStandingTeam = useMemo(() => (
     overview !== null
@@ -371,48 +917,74 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     return map
   }, [overview])
 
-  const renderAssigneeOptions = () => (
-    <>
-      <option value="unassigned">{t('cloud.planAssigneeUnassigned')}</option>
-      {authorizedMembers.length > 0 ? (
-        authorizedMembers.map(member => (
-          <option key={`member:${member.memberId}`} value={`member:${member.memberId}`}>
-            {t('cloud.targetMember', { name: member.displayName })}
+  const canCancelHandoff = useCallback((h: CloudProjectHandoffPackageView): boolean => (
+    overview !== null
+    && (h.status === 'pending_review' || h.status === 'preview')
+    && h.sourceProjectCode === projectCode
+    && (activeMemberId.length === 0 || h.submittedByMemberId === activeMemberId || overview.summary.isDesignatedManager)
+  ), [activeMemberId, overview, projectCode])
+
+  const invalidateHandoffPreview = useCallback(() => {
+    handoffPreviewSeqRef.current += 1
+    setHandoffPreviewState(prev => (prev?.scopeKey === activeScopeKey ? null : prev))
+  }, [activeScopeKey])
+
+  const renderAssigneeOptions = (currentValue?: string, currentLabel?: string | null) => {
+    const hasCurrentInSelectable = currentValue === undefined
+      || currentValue === 'unassigned'
+      || (currentValue === 'human' && authorizedMembers.length === 0)
+      || (currentValue.startsWith('member:') && authorizedMembers.some(m => `member:${m.memberId}` === currentValue))
+      || selectableTargets.some(target => `${target.sourceKind}:${target.publishedTargetId}` === currentValue)
+    return (
+      <>
+        <option value="unassigned">{t('cloud.planAssigneeUnassigned')}</option>
+        {!hasCurrentInSelectable && (
+          <option value={currentValue} disabled>{currentLabel ?? currentValue}</option>
+        )}
+        {authorizedMembers.length > 0 ? (
+          authorizedMembers.map(member => (
+            <option key={`member:${member.memberId}`} value={`member:${member.memberId}`}>
+              {t('cloud.targetMember', { name: member.displayName })}
+            </option>
+          ))
+        ) : (
+          <option value="human">{t('cloud.planAssigneeHuman')}</option>
+        )}
+        {selectableTargets.map(target => (
+          <option
+            key={`${target.sourceKind}:${target.publishedTargetId}`}
+            value={`${target.sourceKind}:${target.publishedTargetId}`}
+          >
+            {target.sourceKind === 'standing_team'
+              ? t('cloud.targetStandingTeam', { name: target.name, rev: target.activeRevisionId })
+              : t('cloud.targetEmployee', { name: target.name, rev: target.activeRevisionId })}
           </option>
-        ))
-      ) : (
-        <option value="human">{t('cloud.planAssigneeHuman')}</option>
-      )}
-      {selectableTargets.map(target => (
-        <option
-          key={`${target.sourceKind}:${target.publishedTargetId}`}
-          value={`${target.sourceKind}:${target.publishedTargetId}`}
-        >
-          {target.sourceKind === 'standing_team'
-            ? t('cloud.targetStandingTeam', { name: target.name, rev: target.activeRevisionId })
-            : t('cloud.targetEmployee', { name: target.name, rev: target.activeRevisionId })}
-        </option>
-      ))}
-    </>
-  )
+        ))}
+      </>
+    )
+  }
 
   const handlePlanAdd = async () => {
-    if (!overview || !newCardTitle.trim() || locked) return
-    const trimmedTitle = newCardTitle.trim()
-    const trimmedDesc = newCardDesc.trim()
-    const assignee = decodePlanItemAssignee(newCardAssignee, authorizedMembers, activeTargets)
-    const slot = `plan-add:${projectCode}`
-    const opId = getRetryableId(
-      slot,
-      'plan-add',
-      JSON.stringify([projectCode, overview.plan.revision, trimmedTitle, trimmedDesc, assignee]),
-    )
-    setBusy(true)
-    setErrorBanner(null)
-    setNoticeBanner(null)
+    const trimmedTitle = currentDraft.newCardTitle.trim()
+    if (!overview || !trimmedTitle) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    const trimmedDesc = currentDraft.newCardDesc.trim()
+    const assignee = decodePlanItemAssignee(effectiveNewCardAssignee, authorizedMembers, activeTargets)
+    const slot = `plan-add:${originScopeKey}`
+    const fingerprint = JSON.stringify([originScopeKey, overview.plan.revision, trimmedTitle, trimmedDesc, assignee])
+    const opId = getRetryableId(originScopeKey, slot, 'plan-add', fingerprint)
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.mutatePlan({
-        projectCode,
+        projectCode: originProjectCode,
         expectedRevision: overview.plan.revision,
         operationId: opId,
         operations: [{
@@ -425,31 +997,39 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           assigneeLabel: assignee.assigneeLabel,
         }],
       })
-      clearRetryableId(slot)
-      setNewCardTitle('')
-      setNewCardDesc('')
-      await loadOverview(projectCode)
+      clearRetryableId(slot, fingerprint)
+      setDraftForScope(originScopeKey, originProjectCode, prev => (
+        prev.newCardTitle.trim() === trimmedTitle && prev.newCardDesc.trim() === trimmedDesc
+          ? { ...prev, newCardTitle: '', newCardDesc: '' }
+          : prev
+      ))
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handlePlanStatusChange = async (item: CloudProjectPlanItemView, nextStatus: CloudProjectPlanItemView['status']) => {
-    if (!overview || locked) return
-    const slot = `plan-status:${projectCode}:${item.itemId}`
-    const opId = getRetryableId(
-      slot,
-      'plan-status',
-      JSON.stringify([projectCode, overview.plan.revision, item.itemId, nextStatus]),
-    )
-    setBusy(true)
-    setErrorBanner(null)
+    if (!overview) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    const slot = `plan-status:${originScopeKey}:${item.itemId}`
+    const fingerprint = JSON.stringify([originScopeKey, overview.plan.revision, item.itemId, nextStatus])
+    const opId = getRetryableId(originScopeKey, slot, 'plan-status', fingerprint)
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.mutatePlan({
-        projectCode,
+        projectCode: originProjectCode,
         expectedRevision: overview.plan.revision,
         operationId: opId,
         operations: [{
@@ -458,30 +1038,35 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           status: nextStatus,
         }],
       })
-      clearRetryableId(slot)
-      await loadOverview(projectCode)
+      clearRetryableId(slot, fingerprint)
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handlePlanAssigneeChange = async (item: CloudProjectPlanItemView, nextAssigneeValue: string) => {
-    if (!overview || locked) return
+    if (!overview) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
     const assignee = decodePlanItemAssignee(nextAssigneeValue, authorizedMembers, activeTargets)
-    const slot = `plan-assign:${projectCode}:${item.itemId}`
-    const opId = getRetryableId(
-      slot,
-      'plan-assign',
-      JSON.stringify([projectCode, overview.plan.revision, item.itemId, assignee]),
-    )
-    setBusy(true)
-    setErrorBanner(null)
+    const slot = `plan-assign:${originScopeKey}:${item.itemId}`
+    const fingerprint = JSON.stringify([originScopeKey, overview.plan.revision, item.itemId, assignee])
+    const opId = getRetryableId(originScopeKey, slot, 'plan-assign', fingerprint)
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.mutatePlan({
-        projectCode,
+        projectCode: originProjectCode,
         expectedRevision: overview.plan.revision,
         operationId: opId,
         operations: [{
@@ -492,18 +1077,19 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           assigneeLabel: assignee.assigneeLabel,
         }],
       })
-      clearRetryableId(slot)
-      await loadOverview(projectCode)
+      clearRetryableId(slot, fingerprint)
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleRunPlanCardOnCloud = async (item: CloudProjectPlanItemView) => {
-    if (!overview || locked) return
+    if (!overview) return
     const targetKind = item.assigneeKind === 'standing_team'
       ? 'standing_team'
       : item.assigneeKind === 'cloud_employee'
@@ -514,24 +1100,28 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       target => target.sourceKind === targetKind && target.publishedTargetId === item.assigneeId,
     )
     if (!chosen) {
-      setErrorBanner(t('cloud.noTargets'))
+      setErrorState({ scopeKey: activeScopeKey, message: t('cloud.noTargets'), isQueryError: false })
       return
     }
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'sending')
+    if (finish === null) return
+
     const cardPrompt = item.description.trim().length > 0
       ? `${item.title}\n\n${item.description.trim()}`
       : item.title
-    const slot = `assign-card:${projectCode}:${item.itemId}`
-    const assignmentId = getRetryableId(
-      slot,
-      'assign-card',
-      JSON.stringify([projectCode, item.itemId, targetKind, chosen.publishedTargetId, cardPrompt]),
-    )
-    setSending(true)
-    setErrorBanner(null)
-    setNoticeBanner(null)
+    const slot = `assign-card:${originScopeKey}:${item.itemId}`
+    const fingerprint = JSON.stringify([originScopeKey, item.itemId, targetKind, chosen.publishedTargetId, cardPrompt])
+    const assignmentId = getRetryableId(originScopeKey, slot, 'assign-card', fingerprint)
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       const res = await cloudOps.submitAssignment({
-        projectCode,
+        projectCode: originProjectCode,
         assignmentId,
         planItemId: item.itemId,
         targetKind,
@@ -539,390 +1129,579 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         standingTeamTemplate: targetKind === 'standing_team' ? chosen.standingTeamTemplate : null,
         prompt: cardPrompt,
       })
-      clearRetryableId(slot)
-      showToastNotice(t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
-      await loadOverview(projectCode)
+      clearRetryableId(slot, fingerprint)
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        if (visitSeqRef.current === originVisit) {
+          showToastNotice(originScopeKey, t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
+        }
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setSending(false)
+      finish()
     }
   }
 
   const handlePlanRemove = async (itemId: string) => {
-    if (!overview || locked) return
-    const slot = `plan-del:${projectCode}:${itemId}`
-    const opId = getRetryableId(
-      slot,
-      'plan-del',
-      JSON.stringify([projectCode, overview.plan.revision, itemId]),
-    )
-    setBusy(true)
-    setErrorBanner(null)
+    if (!overview) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    const slot = `plan-del:${originScopeKey}:${itemId}`
+    const fingerprint = JSON.stringify([originScopeKey, overview.plan.revision, itemId])
+    const opId = getRetryableId(originScopeKey, slot, 'plan-del', fingerprint)
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.mutatePlan({
-        projectCode,
+        projectCode: originProjectCode,
         expectedRevision: overview.plan.revision,
         operationId: opId,
         operations: [{ kind: 'remove_item', itemId }],
       })
-      clearRetryableId(slot)
-      await loadOverview(projectCode)
+      clearRetryableId(slot, fingerprint)
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleUploadAsset = async () => {
-    if (!overview || !uploadPath.trim() || !uploadContent || locked) return
-    const safePath = uploadPath.trim()
+    const safePath = currentDraft.uploadPath.trim()
+    const rawContent = currentDraft.uploadContent
+    if (!overview || !safePath || !rawContent) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const originBoundLocalWsId = boundLocalWsId
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
     const existing = overview.assets.find(a => a.relativePath === safePath && a.status === 'active')
     const baseDigest = existing?.currentDigest ?? null
-    const contentBase64 = encodeUtf8Base64(uploadContent)
-    const slot = `asset-up:${projectCode}:${safePath}`
-    const opId = getRetryableId(
-      slot,
-      'asset-up',
-      JSON.stringify([projectCode, safePath, baseDigest, contentBase64]),
-    )
-    setBusy(true)
-    setErrorBanner(null)
-    setNoticeBanner(null)
+    const contentBase64 = encodeUtf8Base64(rawContent)
+    const slot = `asset-up:${originScopeKey}:${safePath}`
+    const fingerprint = JSON.stringify([originScopeKey, safePath, baseDigest, contentBase64])
+    const opId = getRetryableId(originScopeKey, slot, 'asset-up', fingerprint)
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.uploadAsset({
-        projectCode,
+        projectCode: originProjectCode,
         relativePath: safePath,
         contentType: safePath.endsWith('.md') ? 'text/markdown' : 'text/plain',
         contentBase64,
         expectedBaseDigest: baseDigest,
         operationId: opId,
-        ...(boundLocalWsId.length > 0 ? { sourceWorkspaceId: boundLocalWsId } : {}),
+        ...(originBoundLocalWsId.length > 0 ? { sourceWorkspaceId: originBoundLocalWsId } : {}),
       })
-      clearRetryableId(slot)
-      setUploadPath('')
-      setUploadContent('')
-      await loadOverview(projectCode)
+      clearRetryableId(slot, fingerprint)
+      setDraftForScope(originScopeKey, originProjectCode, prev => (
+        prev.uploadPath.trim() === safePath && prev.uploadContent === rawContent
+          ? { ...prev, uploadPath: '', uploadContent: '' }
+          : prev
+      ))
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleDownloadAsset = async (relativePath: string, expectedDigest: string) => {
-    if (locked) return
-    setBusy(true)
-    setErrorBanner(null)
-    setNoticeBanner(null)
+    if (!overview) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    const originBoundPath = boundLocalWorkspace?.path ?? null
+    const finish = beginScopeWork(originScopeKey, 'read', originVisit)
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      // Never silently download into an unrelated local workspace! Require explicit picker or
-      // an explicitly bound local companion folder for THIS cloud project.
+      // Never silently download into an unrelated local workspace: require explicit picker or
+      // the explicitly bound local companion folder for this cloud project.
       const destDir = onPickDownloadDir !== undefined
         ? await onPickDownloadDir()
-        : (boundLocalWorkspace?.path ?? null)
+        : originBoundPath
+      if (!isVisitCurrent(originScopeKey, originVisit)) {
+        return
+      }
       if (!destDir) {
-        setErrorBanner(t('cloud.noLocalFolderForLocalMode'))
+        setErrorState({
+          scopeKey: originScopeKey,
+          message: t('cloud.noLocalFolderForLocalMode'),
+          isQueryError: false,
+        })
         return
       }
       const downloaded = await cloudOps.downloadAssetToLocal({
-        projectCode,
+        projectCode: originProjectCode,
         relativePath,
         destinationDir: destDir,
         expectedDigest,
       })
-      showToastNotice(t('cloud.assetDownloaded', { path: downloaded.localPath }))
+      if (isVisitCurrent(originScopeKey, originVisit)) {
+        showToastNotice(originScopeKey, t('cloud.assetDownloaded', { path: downloaded.localPath }))
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleRemoveAsset = async (relativePath: string) => {
-    if (locked) return
-    setBusy(true)
-    setErrorBanner(null)
+    if (!overview) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      await cloudOps.removeAsset({ projectCode, relativePath })
-      setSelectedDeliverablePaths(prev => prev.filter(p => p !== relativePath))
-      setHandoffPreview(null)
-      await loadOverview(projectCode)
+      await cloudOps.removeAsset({ projectCode: originProjectCode, relativePath })
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        setDeliverablesState(prev => (
+          prev.scopeKey === originScopeKey
+            ? { ...prev, data: prev.data.filter(p => p !== relativePath) }
+            : prev
+        ))
+        handoffPreviewSeqRef.current += 1
+        setHandoffPreviewState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleKbSearch = async () => {
-    if (!kbQuery.trim() || locked) return
-    setBusy(true)
-    setErrorBanner(null)
-    setKbReadView(null)
+    const query = currentDraft.kbQuery.trim()
+    if (!overview || !query) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    const originLayer = currentDraft.kbLayer
+    const finish = beginScopeWork(originScopeKey, 'read', originVisit)
+    if (finish === null) return
+
+    const searchSeq = ++kbSearchSeqRef.current
+    kbReadSeqRef.current += 1
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setKbReadViewState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       const res = await cloudOps.retrieveKb({
-        projectCode,
-        query: kbQuery.trim(),
-        layer: kbLayer,
+        projectCode: originProjectCode,
+        query,
+        layer: originLayer,
         limit: 10,
       })
-      setKbResult(res)
+      if (
+        !mountedRef.current
+        || activeScopeKeyRef.current !== originScopeKey
+        || visitSeqRef.current !== originVisit
+        || kbSearchSeqRef.current !== searchSeq
+      ) {
+        return
+      }
+      setKbResultState({ scopeKey: originScopeKey, visitSeq: originVisit, data: res })
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleKbRead = async (passageId: string, path: string) => {
-    if (locked) return
-    setBusy(true)
-    setErrorBanner(null)
+    if (!overview) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'read', originVisit)
+    if (finish === null) return
+
+    const readSeq = ++kbReadSeqRef.current
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      const read = await cloudOps.readKb({ projectCode, passageId, path })
-      setKbReadView(read)
+      const read = await cloudOps.readKb({ projectCode: originProjectCode, passageId, path })
+      if (
+        !mountedRef.current
+        || activeScopeKeyRef.current !== originScopeKey
+        || visitSeqRef.current !== originVisit
+        || kbReadSeqRef.current !== readSeq
+      ) {
+        return
+      }
+      setKbReadViewState({ scopeKey: originScopeKey, visitSeq: originVisit, data: read })
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const toggleDeliverableSelection = (relativePath: string) => {
-    setHandoffPreview(null)
-    setSelectedDeliverablePaths(prev => (
-      prev.includes(relativePath) ? prev.filter(p => p !== relativePath) : [...prev, relativePath]
-    ))
+    invalidateHandoffPreview()
+    const visitSeq = visitSeqRef.current
+    setDeliverablesState((prev) => {
+      const cur = prev.scopeKey === activeScopeKey ? prev.data : []
+      const next = cur.includes(relativePath) ? cur.filter(p => p !== relativePath) : [...cur, relativePath]
+      return { scopeKey: activeScopeKey, visitSeq, data: next }
+    })
   }
 
   const toggleCitationSelection = (citation: CloudProjectHandoffCitation) => {
-    setHandoffPreview(null)
-    setSelectedCitations((prev) => {
-      const exists = prev.some(c => c.sourcePath === citation.sourcePath && c.sourceDigest === citation.sourceDigest)
-      return exists
-        ? prev.filter(c => !(c.sourcePath === citation.sourcePath && c.sourceDigest === citation.sourceDigest))
-        : [...prev, citation]
+    invalidateHandoffPreview()
+    const visitSeq = visitSeqRef.current
+    setCitationsState((prev) => {
+      const cur = prev.scopeKey === activeScopeKey ? prev.data : []
+      const exists = cur.some(c => c.sourcePath === citation.sourcePath && c.sourceDigest === citation.sourceDigest)
+      const next = exists
+        ? cur.filter(c => !(c.sourcePath === citation.sourcePath && c.sourceDigest === citation.sourceDigest))
+        : [...cur, citation]
+      return { scopeKey: activeScopeKey, visitSeq, data: next }
     })
   }
 
   const handlePreviewHandoff = async () => {
-    if (!handoffSummary.trim() || locked) return
-    setBusy(true)
-    setErrorBanner(null)
-    setNoticeBanner(null)
+    const content = currentDraft.handoffSummary.trim()
+    if (!overview || !content) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    const originDestProject = effectiveHandoffDestProject || originProjectCode
+    const originAudience = currentDraft.handoffAudience
+    const originBoundLocalWsId = boundLocalWsId
+    const originCitations = selectedCitations
+    const deliverables = activeVaultAssets
+      .filter(asset => selectedDeliverablePaths.includes(asset.relativePath))
+      .map(asset => ({
+        relativePath: asset.relativePath,
+        sha256: asset.currentDigest,
+        byteLength: asset.byteLength,
+        mediaType: asset.contentType,
+        origin: 'project_vault' as const,
+      }))
+    const finish = beginScopeWork(originScopeKey, 'read', originVisit)
+    if (finish === null) return
+
+    const previewSeq = ++handoffPreviewSeqRef.current
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      const content = handoffSummary.trim()
-      const deliverables = activeVaultAssets
-        .filter(asset => selectedDeliverablePaths.includes(asset.relativePath))
-        .map(asset => ({
-          relativePath: asset.relativePath,
-          sha256: asset.currentDigest,
-          byteLength: asset.byteLength,
-          mediaType: asset.contentType,
-          origin: 'project_vault' as const,
-        }))
       const preview = await cloudOps.previewHandoff({
-        sourceProjectCode: projectCode,
-        destinationProjectCode: handoffDestProject || projectCode,
-        destinationAudienceScope: handoffAudience,
+        sourceProjectCode: originProjectCode,
+        destinationProjectCode: originDestProject,
+        destinationAudienceScope: originAudience,
         summary: content,
         deliverables,
-        citations: selectedCitations,
-        ...(boundLocalWsId.length > 0 ? { sourceWorkspaceId: boundLocalWsId } : {}),
+        citations: originCitations,
+        ...(originBoundLocalWsId.length > 0 ? { sourceWorkspaceId: originBoundLocalWsId } : {}),
       })
-      setHandoffPreview(preview)
+      if (
+        !mountedRef.current
+        || activeScopeKeyRef.current !== originScopeKey
+        || visitSeqRef.current !== originVisit
+        || handoffPreviewSeqRef.current !== previewSeq
+      ) {
+        return
+      }
+      setHandoffPreviewState({ scopeKey: originScopeKey, visitSeq: originVisit, data: preview })
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleConfirmHandoff = async () => {
-    if (!handoffPreview || !handoffSummary.trim() || locked) return
-    setBusy(true)
-    setErrorBanner(null)
-    setNoticeBanner(null)
+    const content = currentDraft.handoffSummary.trim()
+    if (!overview || !handoffPreview || !content) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const originPreview = handoffPreview
+    const originDestProject = effectiveHandoffDestProject || originProjectCode
+    const originAudience = currentDraft.handoffAudience
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.submitHandoff({
-        handoffId: handoffPreview.handoffId,
-        expectedHandoffDigest: handoffPreview.handoffDigest,
-        expectedDestinationProjectCode: handoffDestProject || projectCode,
-        expectedDestinationAudienceScope: handoffAudience,
+        handoffId: originPreview.handoffId,
+        expectedHandoffDigest: originPreview.handoffDigest,
+        expectedDestinationProjectCode: originDestProject,
+        expectedDestinationAudienceScope: originAudience,
       })
-      setHandoffSummary('')
-      setSelectedDeliverablePaths([])
-      setSelectedCitations([])
-      setHandoffPreview(null)
-      showToastNotice(t('cloud.handoffSubmitted'))
-      await loadOverview(projectCode)
+      setDraftForScope(originScopeKey, originProjectCode, prev => (
+        prev.handoffSummary.trim() === content ? { ...prev, handoffSummary: '' } : prev
+      ))
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        setDeliverablesState({ scopeKey: originScopeKey, visitSeq: visitSeqRef.current, data: [] })
+        setCitationsState({ scopeKey: originScopeKey, visitSeq: visitSeqRef.current, data: [] })
+        handoffPreviewSeqRef.current += 1
+        setHandoffPreviewState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+        if (visitSeqRef.current === originVisit) {
+          showToastNotice(originScopeKey, t('cloud.handoffSubmitted'))
+        }
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleReadHandoff = async (handoffId: string) => {
-    if (locked || cloudOps.readHandoff === undefined) return
-    setBusy(true)
-    setErrorBanner(null)
+    if (!overview || cloudOps.readHandoff === undefined) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'read', originVisit)
+    if (finish === null) return
+
+    const readSeq = ++handoffReadSeqRef.current
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       const pkg = await cloudOps.readHandoff(handoffId)
-      setVerifiedHandoffRead(pkg)
+      if (
+        !mountedRef.current
+        || activeScopeKeyRef.current !== originScopeKey
+        || visitSeqRef.current !== originVisit
+        || handoffReadSeqRef.current !== readSeq
+      ) {
+        return
+      }
+      setVerifiedHandoffReadState({ scopeKey: originScopeKey, visitSeq: originVisit, data: pkg })
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleDecideHandoff = async (
-    handoffId: string,
+    handoff: CloudProjectHandoffPackageView,
     decision: 'approve' | 'reject',
-    handoffDigest: string,
-    destinationProjectCode: string,
-    destinationAudienceScope: CloudAudienceScope,
   ) => {
-    if (locked) return
-    setBusy(true)
-    setErrorBanner(null)
+    if (!overview || !overview.summary.isDesignatedManager || handoff.sourceProjectCode !== projectCode) {
+      return
+    }
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const reason = currentDraft.reviewReasons[handoff.handoffId]?.trim() || undefined
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
       await cloudOps.decideHandoff({
-        handoffId,
+        handoffId: handoff.handoffId,
         decision,
-        expectedHandoffDigest: handoffDigest,
-        expectedDestinationProjectCode: destinationProjectCode,
-        expectedDestinationAudienceScope: destinationAudienceScope,
-        reason: reviewReasons[handoffId]?.trim() || undefined,
+        expectedHandoffDigest: handoff.handoffDigest,
+        expectedDestinationProjectCode: handoff.destinationProjectCode,
+        expectedDestinationAudienceScope: handoff.destinationAudienceScope,
+        reason,
       })
-      await loadOverview(projectCode)
+      setDraftForScope(originScopeKey, originProjectCode, (prev) => {
+        if (!(handoff.handoffId in prev.reviewReasons)) return prev
+        const nextReasons = { ...prev.reviewReasons }
+        Reflect.deleteProperty(nextReasons, handoff.handoffId)
+        return { ...prev, reviewReasons: nextReasons }
+      })
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
-  const handleCancelHandoff = async (handoffId: string) => {
-    if (locked) return
-    setBusy(true)
-    setErrorBanner(null)
+  const handleCancelHandoff = async (handoff: CloudProjectHandoffPackageView) => {
+    if (!canCancelHandoff(handoff)) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      await cloudOps.cancelHandoff({ handoffId })
-      await loadOverview(projectCode)
+      await cloudOps.cancelHandoff({ handoffId: handoff.handoffId })
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
-  const handleCancelAssignment = async (assignmentId: string) => {
-    if (locked) return
-    setBusy(true)
-    setErrorBanner(null)
+  const handleCancelAssignment = async (assignment: CloudProjectAssignmentView) => {
+    if (!overview || (activeMemberId.length > 0 && assignment.ownerMemberId !== activeMemberId)) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const finish = beginScopeWork(originScopeKey, 'busy')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      await cloudOps.cancelAssignment({ projectCode, assignmentId })
-      await loadOverview(projectCode)
+      await cloudOps.cancelAssignment({ projectCode: originProjectCode, assignmentId: assignment.assignmentId })
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setBusy(false)
+      finish()
     }
   }
 
   const handleComposerSubmit = async () => {
-    if (!draft.trim() || locked) return
-    const trimmedPrompt = draft.trim()
-    setSending(true)
-    setErrorBanner(null)
-    setNoticeBanner(null)
+    const trimmedPrompt = currentDraft.composerDraft.trim()
+    if (!overview || !trimmedPrompt) return
+    const originScopeKey = activeScopeKey
+    const originProjectCode = projectCode
+    const originTenantId = activeTenantId
+    const originVisit = visitSeqRef.current
+    const originExecMode = currentDraft.execMode
+    const originBoundLocalWsId = boundLocalWsId
+    const originLinkedPlanItemId = effectiveSelectedPlanItemId.length > 0 ? effectiveSelectedPlanItemId : null
+    const chosenTarget = selectableTargets.find(
+      target => `${target.sourceKind}:${target.publishedTargetId}` === effectiveSelectedTargetKey,
+    )
+
+    if (originExecMode === 'local' && !originBoundLocalWsId) {
+      setErrorState({
+        scopeKey: originScopeKey,
+        message: t('cloud.noLocalFolderForLocalMode'),
+        isQueryError: false,
+      })
+      return
+    }
+    if (originExecMode === 'cloud' && !chosenTarget) {
+      setErrorState({
+        scopeKey: originScopeKey,
+        message: t('cloud.noTargets'),
+        isQueryError: false,
+      })
+      return
+    }
+
+    const finish = beginScopeWork(originScopeKey, 'sending')
+    if (finish === null) return
+
+    setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
+    setNoticeState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     try {
-      if (execMode === 'local') {
-        if (!boundLocalWsId) {
-          setErrorBanner(t('cloud.noLocalFolderForLocalMode'))
-          return
-        }
+      if (originExecMode === 'local') {
         const submitted = await ops.submitComposer({
-          workspaceId: boundLocalWsId,
+          workspaceId: originBoundLocalWsId,
           prompt: trimmedPrompt,
           isPrivate: true,
         })
-        setDraftByProject(prev => ({ ...prev, [projectCode]: '' }))
-        showToastNotice(t('composer.sentSuccess'))
-        onOpenSession(String(submitted.sessionId))
+        setDraftForScope(originScopeKey, originProjectCode, prev => (
+          prev.composerDraft.trim() === trimmedPrompt ? { ...prev, composerDraft: '' } : prev
+        ))
+        if (mountedRef.current && activeScopeKeyRef.current === originScopeKey && visitSeqRef.current === originVisit) {
+          showToastNotice(originScopeKey, t('composer.sentSuccess'))
+          onOpenSession(String(submitted.sessionId))
+        }
         return
       }
-      const chosen = selectableTargets.find(
-        target => `${target.sourceKind}:${target.publishedTargetId}` === selectedTargetKey,
-      )
-      if (!chosen) {
-        setErrorBanner(t('cloud.noTargets'))
-        return
-      }
-      const linkedPlanItemId = selectedPlanItemId.length > 0 ? selectedPlanItemId : null
-      const slot = `assign-composer:${projectCode}`
-      const assignmentId = getRetryableId(
-        slot,
-        'assign',
-        JSON.stringify([projectCode, linkedPlanItemId, chosen.sourceKind, chosen.publishedTargetId, trimmedPrompt]),
-      )
+
+      const chosen = chosenTarget as CloudProjectPublishedTarget
+      const slot = `assign-composer:${originScopeKey}`
+      const fingerprint = JSON.stringify([
+        originScopeKey,
+        originLinkedPlanItemId,
+        chosen.sourceKind,
+        chosen.publishedTargetId,
+        trimmedPrompt,
+      ])
+      const assignmentId = getRetryableId(originScopeKey, slot, 'assign', fingerprint)
       const res = await cloudOps.submitAssignment({
-        projectCode,
+        projectCode: originProjectCode,
         assignmentId,
-        ...(linkedPlanItemId !== null ? { planItemId: linkedPlanItemId } : {}),
+        ...(originLinkedPlanItemId !== null ? { planItemId: originLinkedPlanItemId } : {}),
         targetKind: chosen.sourceKind === 'standing_team' ? 'standing_team' : 'employee',
         targetId: chosen.publishedTargetId,
         standingTeamTemplate: chosen.sourceKind === 'standing_team' ? chosen.standingTeamTemplate : null,
         prompt: trimmedPrompt,
       })
-      clearRetryableId(slot)
-      setDraftByProject(prev => ({ ...prev, [projectCode]: '' }))
-      setSelectedPlanItemId('')
-      showToastNotice(t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
-      await loadOverview(projectCode)
+      clearRetryableId(slot, fingerprint)
+      setDraftForScope(originScopeKey, originProjectCode, prev => ({
+        ...prev,
+        ...(prev.composerDraft.trim() === trimmedPrompt ? { composerDraft: '' } : {}),
+        ...(prev.selectedPlanItemId === (originLinkedPlanItemId ?? '') ? { selectedPlanItemId: '' } : {}),
+      }))
+      if (mountedRef.current && activeScopeKeyRef.current === originScopeKey) {
+        if (visitSeqRef.current === originVisit) {
+          showToastNotice(originScopeKey, t('cloud.assignmentSubmitted', { taskId: res.assignment.taskId }))
+        }
+        await loadOverview(originProjectCode, originScopeKey, originTenantId)
+      }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error)
-      setErrorBanner(t('error.generic', { message }))
+      handleScopedError(originScopeKey, originProjectCode, originVisit, error, false)
     } finally {
-      setSending(false)
+      finish()
     }
   }
 
-  const pendingManagerHandoffs = useMemo(() => (
-    overview?.handoffs.filter(h => h.status === 'pending_review') ?? []
-  ), [overview])
-
   const insertMentionToken = useCallback((token: string): void => {
-    setDraftByProject((prev) => {
-      const cur = prev[projectCode] ?? ''
+    updateCurrentDraft((prev) => {
+      const cur = prev.composerDraft
       const sep = cur.length > 0 && !cur.endsWith(' ') ? ' ' : ''
-      return { ...prev, [projectCode]: `${cur}${sep}${token} ` }
+      return { ...prev, composerDraft: `${cur}${sep}${token} ` }
     })
-  }, [projectCode])
+  }, [updateCurrentDraft])
 
   const renderPlanCard = (item: CloudProjectPlanItemView, compact: boolean) => {
     const itemAssigneeValue = encodePlanItemAssignee(item)
-    const linkedAssignment = overview?.assignments.find(a => (
+    const canSeePrivateCardTask = item.privateTaskTitle !== null
+      && (activeMemberId.length === 0 || item.privateTaskOwnerMemberId === null || item.privateTaskOwnerMemberId === activeMemberId)
+    const matchingAssignments = visibleAssignments.filter(a => (
       a.planItemId === item.itemId
-      || (item.privateTaskId !== null && a.taskId === item.privateTaskId)
+      || (canSeePrivateCardTask && item.privateTaskId !== null && a.taskId === item.privateTaskId)
     ))
+    let linkedAssignment: CloudProjectAssignmentView | undefined
+    for (const candidate of matchingAssignments) {
+      if (linkedAssignment === undefined || candidate.updatedAt > linkedAssignment.updatedAt) {
+        linkedAssignment = candidate
+      }
+    }
     const runnableTarget = (item.assigneeKind === 'cloud_employee' || item.assigneeKind === 'standing_team')
       && item.assigneeId !== null
       && selectableTargets.some(target => (
@@ -939,7 +1718,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
           <div>{item.title}</div>
           {item.description.length > 0 && <div className={css.muted}>{item.description}</div>}
           {item.assigneeLabel !== null && <div className={css.muted}>{item.assigneeLabel}</div>}
-          {item.privateTaskTitle !== null && (
+          {canSeePrivateCardTask && (
             <span className={clsx(css.badge, css.badgePrivate)}>{item.privateTaskTitle}</span>
           )}
           {linkedAssignment !== undefined && (
@@ -967,7 +1746,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
             disabled={locked}
             onChange={(e) => { void handlePlanAssigneeChange(item, e.target.value) }}
           >
-            {renderAssigneeOptions()}
+            {renderAssigneeOptions(itemAssigneeValue, item.assigneeLabel)}
           </select>
           {runnableTarget && (
             <button
@@ -1008,23 +1787,44 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
 
   return (
     <>
-      {noticeBanner !== null && (
+      {activeNotice !== null && (
         <Toast
-          key={toastSeq}
-          text={noticeBanner}
+          key={activeNotice.seq}
+          text={activeNotice.text}
           tone="success"
-          onDone={() => { setNoticeBanner(null) }}
+          onDone={() => {
+            if (mountedRef.current) {
+              setNoticeState(prev => (prev?.seq === activeNotice.seq ? null : prev))
+            }
+          }}
         />
       )}
       <div className={css.body} data-testid="cloud-project-panel">
         <main className={css.mainPane}>
-          {errorBanner !== null && (
+          {activeError !== null && (
             <div className={css.noticeError} role="alert" data-testid="cloud-project-error">
-              <span>{errorBanner}</span>
+              <span>{activeError.message}</span>
+              {activeError.isQueryError && (
+                <button
+                  type="button"
+                  className={css.btn}
+                  data-testid="cloud-project-retry"
+                  disabled={loading}
+                  onClick={() => {
+                    if (onRequestReload !== undefined) {
+                      void onRequestReload()
+                    } else {
+                      void loadOverview(projectCode, activeScopeKey, activeTenantId)
+                    }
+                  }}
+                >
+                  {t('retry')}
+                </button>
+              )}
             </div>
           )}
 
-          {loading && overview === null ? (
+          {showLoadingSpinner ? (
             <div className={css.loadingCenter} role="status" aria-label={t('loading')}>
               <span className={css.spinner} />
             </div>
@@ -1038,11 +1838,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       {overview.summary.isDesignatedManager ? t('cloud.managerBadge') : t('cloud.memberBadge')}
                     </span>
                   </div>
-                  {overview.activity.length === 0 ? (
+                  {visibleActivity.length === 0 ? (
                     <div className={css.muted}>{t('activity.empty')}</div>
                   ) : (
                     <div className={css.list}>
-                      {overview.activity.map(item => (
+                      {visibleActivity.map(item => (
                         <div key={item.eventId} className={css.listItem}>
                           <div>
                             <div>{item.summary}</div>
@@ -1089,30 +1889,39 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                     <input
                       className={css.input}
                       placeholder={t('plan.newCardTitle')}
-                      value={newCardTitle}
+                      value={currentDraft.newCardTitle}
                       disabled={locked}
-                      onChange={(e) => { setNewCardTitle(e.target.value) }}
+                      onChange={(e) => {
+                        const nextVal = e.target.value
+                        updateCurrentDraft(prev => ({ ...prev, newCardTitle: nextVal }))
+                      }}
                     />
                     <input
                       className={css.input}
                       placeholder={t('plan.newCardDesc')}
-                      value={newCardDesc}
+                      value={currentDraft.newCardDesc}
                       disabled={locked}
-                      onChange={(e) => { setNewCardDesc(e.target.value) }}
+                      onChange={(e) => {
+                        const nextVal = e.target.value
+                        updateCurrentDraft(prev => ({ ...prev, newCardDesc: nextVal }))
+                      }}
                     />
                     <select
                       className={css.select}
                       aria-label={t('cloud.selectTarget')}
-                      value={newCardAssignee}
+                      value={effectiveNewCardAssignee}
                       disabled={locked}
-                      onChange={(e) => { setNewCardAssignee(e.target.value) }}
+                      onChange={(e) => {
+                        const nextVal = e.target.value
+                        updateCurrentDraft(prev => ({ ...prev, newCardAssignee: nextVal }))
+                      }}
                     >
                       {renderAssigneeOptions()}
                     </select>
                     <button
                       type="button"
                       className={clsx(css.btn, css.btnPrimary)}
-                      disabled={locked || !newCardTitle.trim()}
+                      disabled={locked || !currentDraft.newCardTitle.trim()}
                       onClick={() => { void handlePlanAdd() }}
                     >
                       {t('plan.addCard')}
@@ -1149,11 +1958,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                     <div className={css.sectionHeader}>
                       <h3 className={css.sectionTitle}>{t('cloud.assignmentsHeading')}</h3>
                     </div>
-                    {overview.assignments.length === 0 ? (
+                    {visibleAssignments.length === 0 ? (
                       <div className={css.muted}>{t('cloud.assignmentsEmpty')}</div>
                     ) : (
                       <div className={css.list}>
-                        {overview.assignments.map((item) => {
+                        {visibleAssignments.map((item) => {
                           const linkedCard = item.planItemId !== null ? planItemsById.get(item.planItemId) : undefined
                           return (
                             <div key={item.assignmentId} className={css.listItem}>
@@ -1185,7 +1994,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                     type="button"
                                     className={css.btn}
                                     disabled={locked}
-                                    onClick={() => { void handleCancelAssignment(item.assignmentId) }}
+                                    onClick={() => { void handleCancelAssignment(item) }}
                                   >
                                     {t('cloud.assignmentCancel')}
                                   </button>
@@ -1222,25 +2031,21 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                 <input
                                   className={css.input}
                                   placeholder={t('cloud.handoffReasonPlaceholder')}
-                                  value={reviewReasons[handoff.handoffId] ?? ''}
+                                  value={currentDraft.reviewReasons[handoff.handoffId] ?? ''}
                                   disabled={locked}
                                   onChange={(e) => {
-                                    setReviewReasons(prev => ({ ...prev, [handoff.handoffId]: e.target.value }))
+                                    const nextVal = e.target.value
+                                    updateCurrentDraft(prev => ({
+                                      ...prev,
+                                      reviewReasons: { ...prev.reviewReasons, [handoff.handoffId]: nextVal },
+                                    }))
                                   }}
                                 />
                                 <button
                                   type="button"
                                   className={clsx(css.btn, css.btnPrimary)}
                                   disabled={locked}
-                                  onClick={() => {
-                                    void handleDecideHandoff(
-                                      handoff.handoffId,
-                                      'approve',
-                                      handoff.handoffDigest,
-                                      handoff.destinationProjectCode,
-                                      handoff.destinationAudienceScope,
-                                    )
-                                  }}
+                                  onClick={() => { void handleDecideHandoff(handoff, 'approve') }}
                                 >
                                   {t('cloud.managerApprove')}
                                 </button>
@@ -1248,15 +2053,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                   type="button"
                                   className={css.btn}
                                   disabled={locked}
-                                  onClick={() => {
-                                    void handleDecideHandoff(
-                                      handoff.handoffId,
-                                      'reject',
-                                      handoff.handoffDigest,
-                                      handoff.destinationProjectCode,
-                                      handoff.destinationAudienceScope,
-                                    )
-                                  }}
+                                  onClick={() => { void handleDecideHandoff(handoff, 'reject') }}
                                 >
                                   {t('cloud.managerReject')}
                                 </button>
@@ -1280,31 +2077,37 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       <input
                         className={css.input}
                         placeholder={t('cloud.assetPathPlaceholder')}
-                        value={uploadPath}
+                        value={currentDraft.uploadPath}
                         disabled={locked}
-                        onChange={(e) => { setUploadPath(e.target.value) }}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          updateCurrentDraft(prev => ({ ...prev, uploadPath: nextVal }))
+                        }}
                       />
                       <input
                         className={css.input}
                         placeholder={t('cloud.assetContentPlaceholder')}
-                        value={uploadContent}
+                        value={currentDraft.uploadContent}
                         disabled={locked}
-                        onChange={(e) => { setUploadContent(e.target.value) }}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          updateCurrentDraft(prev => ({ ...prev, uploadContent: nextVal }))
+                        }}
                       />
                       <button
                         type="button"
                         className={clsx(css.btn, css.btnPrimary)}
-                        disabled={locked || !uploadPath.trim() || !uploadContent}
+                        disabled={locked || !currentDraft.uploadPath.trim() || !currentDraft.uploadContent}
                         onClick={() => { void handleUploadAsset() }}
                       >
                         {t('cloud.assetUpload')}
                       </button>
                     </div>
-                    {overview.assets.length === 0 ? (
+                    {activeVaultAssets.length === 0 ? (
                       <div className={css.muted}>{t('cloud.assetsVaultEmpty')}</div>
                     ) : (
                       <div className={css.list}>
-                        {overview.assets.map(asset => (
+                        {activeVaultAssets.map(asset => (
                           <div key={asset.relativePath} className={css.listItem}>
                             <div>
                               <div>{asset.relativePath}</div>
@@ -1349,16 +2152,22 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       <input
                         className={css.input}
                         placeholder={t('cloud.kbQueryPlaceholder')}
-                        value={kbQuery}
+                        value={currentDraft.kbQuery}
                         disabled={locked}
-                        onChange={(e) => { setKbQuery(e.target.value) }}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          updateCurrentDraft(prev => ({ ...prev, kbQuery: nextVal }))
+                        }}
                       />
                       <select
                         className={css.select}
                         aria-label={t('cloud.kbHeading')}
-                        value={kbLayer}
+                        value={currentDraft.kbLayer}
                         disabled={locked}
-                        onChange={(e) => { setKbLayer(e.target.value as 'raw' | 'all') }}
+                        onChange={(e) => {
+                          const nextLayer = e.target.value as 'raw' | 'all'
+                          updateCurrentDraft(prev => ({ ...prev, kbLayer: nextLayer }))
+                        }}
                       >
                         <option value="raw">{t('cloud.kbLayerRaw')}</option>
                         <option value="all">{t('cloud.kbLayerAll')}</option>
@@ -1366,7 +2175,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       <button
                         type="button"
                         className={css.btn}
-                        disabled={locked || !kbQuery.trim()}
+                        disabled={locked || !currentDraft.kbQuery.trim()}
                         onClick={() => { void handleKbSearch() }}
                       >
                         {t('cloud.kbSearch')}
@@ -1468,20 +2277,28 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       <select
                         className={css.select}
                         aria-label={t('cloud.handoffDestProject')}
-                        value={handoffDestProject}
+                        value={effectiveHandoffDestProject}
                         disabled={locked}
-                        onChange={(e) => { setHandoffDestProject(e.target.value); setHandoffPreview(null) }}
+                        onChange={(e) => {
+                          const nextDest = e.target.value
+                          invalidateHandoffPreview()
+                          updateCurrentDraft(prev => ({ ...prev, handoffDestProject: nextDest }))
+                        }}
                       >
                         {joinedProjects.map(p => (
-                          <option key={p.projectCode} value={p.projectCode}>{p.projectCode}</option>
+                          <option key={`${p.tenantId}:${p.projectCode}`} value={p.projectCode}>{p.projectCode}</option>
                         ))}
                       </select>
                       <select
                         className={css.select}
                         aria-label={t('cloud.handoffAudience')}
-                        value={handoffAudience}
+                        value={currentDraft.handoffAudience}
                         disabled={locked}
-                        onChange={(e) => { setHandoffAudience(e.target.value as CloudAudienceScope); setHandoffPreview(null) }}
+                        onChange={(e) => {
+                          const nextAudience = e.target.value as CloudAudienceScope
+                          invalidateHandoffPreview()
+                          updateCurrentDraft(prev => ({ ...prev, handoffAudience: nextAudience }))
+                        }}
                       >
                         <option value="project_members">{t('cloud.handoffAudienceProject')}</option>
                         <option value="organization_wide">{t('cloud.handoffAudienceOrg')}</option>
@@ -1490,14 +2307,18 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                       <input
                         className={css.input}
                         placeholder={t('cloud.handoffSummaryPlaceholder')}
-                        value={handoffSummary}
+                        value={currentDraft.handoffSummary}
                         disabled={locked}
-                        onChange={(e) => { setHandoffSummary(e.target.value); setHandoffPreview(null) }}
+                        onChange={(e) => {
+                          const nextSummary = e.target.value
+                          invalidateHandoffPreview()
+                          updateCurrentDraft(prev => ({ ...prev, handoffSummary: nextSummary }))
+                        }}
                       />
                       <button
                         type="button"
                         className={css.btn}
-                        disabled={locked || !handoffSummary.trim()}
+                        disabled={locked || !currentDraft.handoffSummary.trim()}
                         onClick={() => { void handlePreviewHandoff() }}
                       >
                         {t('cloud.handoffPreviewBtn')}
@@ -1524,9 +2345,9 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                         </button>
                       </div>
                     )}
-                    {overview.handoffs.length > 0 && (
+                    {visibleHandoffs.length > 0 && (
                       <div className={css.list}>
-                        {overview.handoffs.map(h => (
+                        {visibleHandoffs.map(h => (
                           <div key={h.handoffId} className={css.listItem}>
                             <div>
                               <div>{h.summary}</div>
@@ -1547,12 +2368,13 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                                   {t('cloud.handoffReadBtn')}
                                 </button>
                               )}
-                              {h.status === 'pending_review' && (
+                              {canCancelHandoff(h) && (
                                 <button
                                   type="button"
                                   className={css.btn}
+                                  data-testid={`handoff-cancel-${h.handoffId}`}
                                   disabled={locked}
-                                  onClick={() => { void handleCancelHandoff(h.handoffId) }}
+                                  onClick={() => { void handleCancelHandoff(h) }}
                                 >
                                   {t('cloud.handoffCancel')}
                                 </button>
@@ -1629,102 +2451,108 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       </div>
 
       {/* Persistent cross-view composer with explicit Cloud Linux vs Local Companion switch */}
-      <footer className={css.composerBar} data-testid="cloud-persistent-composer">
-        <div className={css.row}>
-          <span className={css.muted}>{t('cloud.execModeLabel')}</span>
-          <button
-            type="button"
-            className={clsx(css.btn, execMode === 'cloud' && css.btnPrimary)}
-            data-testid="exec-mode-cloud"
-            disabled={locked}
-            onClick={() => { setExecMode('cloud') }}
-          >
-            {t('cloud.execModeCloud')}
-          </button>
-          <button
-            type="button"
-            className={clsx(css.btn, execMode === 'local' && css.btnPrimary)}
-            data-testid="exec-mode-local"
-            disabled={locked}
-            onClick={() => { setExecMode('local') }}
-          >
-            {t('cloud.execModeLocal')}
-          </button>
+      {overview !== null && (
+        <footer className={css.composerDock} data-testid="cloud-persistent-composer">
+          <div className={css.row}>
+            <span className={css.muted}>{t('cloud.execModeLabel')}</span>
+            <button
+              type="button"
+              className={clsx(css.btn, currentDraft.execMode === 'cloud' && css.btnPrimary)}
+              data-testid="exec-mode-cloud"
+              disabled={locked}
+              onClick={() => { updateCurrentDraft(prev => ({ ...prev, execMode: 'cloud' })) }}
+            >
+              {t('cloud.execModeCloud')}
+            </button>
+            <button
+              type="button"
+              className={clsx(css.btn, currentDraft.execMode === 'local' && css.btnPrimary)}
+              data-testid="exec-mode-local"
+              disabled={locked}
+              onClick={() => { updateCurrentDraft(prev => ({ ...prev, execMode: 'local' })) }}
+            >
+              {t('cloud.execModeLocal')}
+            </button>
 
-          {execMode === 'cloud' ? (
-            <>
-              <select
-                className={css.select}
-                aria-label={t('cloud.selectTarget')}
-                data-testid="cloud-target-select"
-                value={selectedTargetKey}
-                disabled={locked || selectableTargets.length === 0}
-                onChange={(e) => { setSelectedTargetKey(e.target.value) }}
-              >
-                {selectableTargets.length === 0 ? (
-                  <option value="">{t('cloud.noTargets')}</option>
-                ) : (
-                  selectableTargets.map(target => (
-                    <option
-                      key={`${target.sourceKind}:${target.publishedTargetId}`}
-                      value={`${target.sourceKind}:${target.publishedTargetId}`}
-                    >
-                      {target.sourceKind === 'standing_team'
-                        ? t('cloud.targetStandingTeam', { name: target.name, rev: target.activeRevisionId })
-                        : t('cloud.targetEmployee', { name: target.name, rev: target.activeRevisionId })}
-                    </option>
-                  ))
-                )}
-              </select>
-              {overview !== null && overview.plan.items.length > 0 && (
+            {currentDraft.execMode === 'cloud' ? (
+              <>
                 <select
                   className={css.select}
-                  aria-label={t('cloud.planLinkedCardLabel')}
-                  data-testid="cloud-composer-card-select"
-                  value={selectedPlanItemId}
-                  disabled={locked}
-                  onChange={(e) => { setSelectedPlanItemId(e.target.value) }}
+                  aria-label={t('cloud.selectTarget')}
+                  data-testid="cloud-target-select"
+                  value={effectiveSelectedTargetKey}
+                  disabled={locked || selectableTargets.length === 0}
+                  onChange={(e) => {
+                    const nextTarget = e.target.value
+                    updateCurrentDraft(prev => ({ ...prev, selectedTargetKey: nextTarget }))
+                  }}
                 >
-                  <option value="">{t('cloud.planNoLinkedCard')}</option>
-                  {overview.plan.items.map(card => (
-                    <option key={card.itemId} value={card.itemId}>{card.title}</option>
-                  ))}
+                  {selectableTargets.length === 0 ? (
+                    <option value="">{t('cloud.noTargets')}</option>
+                  ) : (
+                    selectableTargets.map(target => (
+                      <option
+                        key={`${target.sourceKind}:${target.publishedTargetId}`}
+                        value={`${target.sourceKind}:${target.publishedTargetId}`}
+                      >
+                        {target.sourceKind === 'standing_team'
+                          ? t('cloud.targetStandingTeam', { name: target.name, rev: target.activeRevisionId })
+                          : t('cloud.targetEmployee', { name: target.name, rev: target.activeRevisionId })}
+                      </option>
+                    ))
+                  )}
                 </select>
-              )}
-            </>
-          ) : (
-            <select
-              className={css.select}
-              aria-label={t('cloud.selectLocalFolder')}
-              data-testid="cloud-local-ws-select"
-              value={boundLocalWsId}
-              disabled={locked || localWorkspaces.length === 0}
-              onChange={(e) => {
-                const nextWsId = e.target.value
-                setBoundLocalWsByProject(prev => ({ ...prev, [projectCode]: nextWsId }))
-              }}
-            >
-              <option value="">{t('cloud.selectBoundLocalFolderPlaceholder')}</option>
-              {localWorkspaces.map(ws => (
-                <option key={ws.workspaceId} value={ws.workspaceId}>{ws.title}</option>
-              ))}
-            </select>
+                {overview.plan.items.length > 0 && (
+                  <select
+                    className={css.select}
+                    aria-label={t('cloud.planLinkedCardLabel')}
+                    data-testid="cloud-composer-card-select"
+                    value={effectiveSelectedPlanItemId}
+                    disabled={locked}
+                    onChange={(e) => {
+                      const nextPlanId = e.target.value
+                      updateCurrentDraft(prev => ({ ...prev, selectedPlanItemId: nextPlanId }))
+                    }}
+                  >
+                    <option value="">{t('cloud.planNoLinkedCard')}</option>
+                    {overview.plan.items.map(card => (
+                      <option key={card.itemId} value={card.itemId}>{card.title}</option>
+                    ))}
+                  </select>
+                )}
+              </>
+            ) : (
+              <select
+                className={css.select}
+                aria-label={t('cloud.selectLocalFolder')}
+                data-testid="cloud-local-ws-select"
+                value={boundLocalWsId}
+                disabled={locked || localWorkspaces.length === 0}
+                onChange={(e) => {
+                  const nextWsId = e.target.value
+                  updateCurrentDraft(prev => ({ ...prev, boundLocalWorkspaceId: nextWsId }))
+                }}
+              >
+                <option value="">{t('cloud.selectBoundLocalFolderPlaceholder')}</option>
+                {localWorkspaces.map(ws => (
+                  <option key={ws.workspaceId} value={ws.workspaceId}>{ws.title}</option>
+                ))}
+              </select>
+            )}
+          </div>
+          {currentDraft.execMode === 'local' && !boundLocalWsId && (
+            <div className={css.muted} data-testid="cloud-local-unbound-notice">
+              {t('cloud.noLocalFolderForLocalMode')}
+            </div>
           )}
-        </div>
-        {execMode === 'local' && !boundLocalWsId && (
-          <div className={css.muted} data-testid="cloud-local-unbound-notice">
-            {t('cloud.noLocalFolderForLocalMode')}
-          </div>
-        )}
-        {hasUnqualifiedStandingTeam && (
-          <div className={css.muted} data-testid="standing-team-unqualified-notice">
-            {t('cloud.standingTeamUnqualified')}
-          </div>
-        )}
-        {overview !== null && (
+          {hasUnqualifiedStandingTeam && (
+            <div className={css.muted} data-testid="standing-team-unqualified-notice">
+              {t('cloud.standingTeamUnqualified')}
+            </div>
+          )}
           <div className={css.row} data-testid="cloud-composer-mentions">
             <span className={css.muted}>{t('cloud.mentionInsertLabel')}</span>
-            {overview.assets.slice(0, 3).map(asset => (
+            {activeVaultAssets.slice(0, 3).map(asset => (
               <button
                 key={`mention-asset:${asset.relativePath}`}
                 type="button"
@@ -1761,30 +2589,35 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
               </button>
             ))}
           </div>
-        )}
-        <div className={css.row}>
-          <textarea
-            className={css.textarea}
-            rows={2}
-            placeholder={t('cloud.composerPlaceholder')}
-            value={draft}
-            disabled={locked}
-            onChange={(e) => {
-              const nextVal = e.target.value
-              setDraftByProject(prev => ({ ...prev, [projectCode]: nextVal }))
-            }}
-          />
-          <button
-            type="button"
-            className={clsx(css.btn, css.btnPrimary)}
-            data-testid="cloud-composer-send"
-            disabled={locked || !draft.trim() || (execMode === 'local' && !boundLocalWsId)}
-            onClick={() => { void handleComposerSubmit() }}
-          >
-            {sending ? t('composer.sending') : t('composer.send')}
-          </button>
-        </div>
-      </footer>
+          <div className={css.row}>
+            <textarea
+              className={css.textarea}
+              rows={2}
+              placeholder={t('cloud.composerPlaceholder')}
+              value={currentDraft.composerDraft}
+              disabled={locked}
+              onChange={(e) => {
+                const nextVal = e.target.value
+                updateCurrentDraft(prev => ({ ...prev, composerDraft: nextVal }))
+              }}
+            />
+            <button
+              type="button"
+              className={clsx(css.btn, css.btnPrimary)}
+              data-testid="cloud-composer-send"
+              disabled={
+                locked
+                || !currentDraft.composerDraft.trim()
+                || (currentDraft.execMode === 'local' && !boundLocalWsId)
+                || (currentDraft.execMode === 'cloud' && selectableTargets.length === 0)
+              }
+              onClick={() => { void handleComposerSubmit() }}
+            >
+              {sending ? t('composer.sending') : t('composer.send')}
+            </button>
+          </div>
+        </footer>
+      )}
     </>
   )
 }

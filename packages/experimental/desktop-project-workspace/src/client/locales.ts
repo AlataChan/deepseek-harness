@@ -16,6 +16,7 @@ export const en = {
   noWorkspacesBody: 'Add a local folder to create an offline project space with its own instructions, plan board, knowledge libraries, and expiring execution grants.',
   offlineBadge: 'Offline Local Mode',
   reload: 'Reload',
+  retry: 'Retry',
   loading: 'Loading project space...',
   toggleConfigRail: 'Project Config',
   closeConfigRail: 'Close Config',
@@ -257,6 +258,7 @@ export const en = {
   'cloud.handoffCancel': 'Cancel',
   'cloud.handoffReasonPlaceholder': 'Optional review note...',
   'cloud.composerPlaceholder': 'Describe your task for this cloud project, or switch to Local Companion...',
+  'cloud.projectMismatch': 'Returned data did not match the selected cloud project.',
   'error.generic': 'Action failed: {message}',
 } as const
 
@@ -272,6 +274,7 @@ export const zh: Record<ProjectWorkspaceKey, string> = {
   noWorkspacesBody: '添加一个本地文件夹即可创建离线项目空间，独立管理项目指令、计划看板、多知识库绑定和定时权限授权。',
   offlineBadge: '离线本地模式',
   reload: '刷新',
+  retry: '重试',
   loading: '正在加载项目空间...',
   toggleConfigRail: '项目配置',
   closeConfigRail: '收起配置',
@@ -513,5 +516,6 @@ export const zh: Record<ProjectWorkspaceKey, string> = {
   'cloud.handoffCancel': '撤回',
   'cloud.handoffReasonPlaceholder': '审核意见（可选）...',
   'cloud.composerPlaceholder': '向当前云端项目派发任务，或切换至本地桌面执行...',
+  'cloud.projectMismatch': '返回的项目数据与当前选中的云端项目不一致',
   'error.generic': '操作失败：{message}',
 }

@@ -250,6 +250,9 @@ function isMissingLibraryError(error: unknown): boolean {
 }
 
 function mapProjectError(error: unknown): never {
+  if (error instanceof RemoteError) {
+    throw error
+  }
   if (error instanceof ProjectWorkspaceError) {
     throw new RemoteError('desktopProjectWorkspace/failed', error.message, {
       code: error.code,
@@ -259,10 +262,13 @@ function mapProjectError(error: unknown): never {
       ...error.details.externalDigest === undefined ? {} : { externalDigest: error.details.externalDigest },
     })
   }
+  const errorCode = error instanceof Error && 'code' in error && typeof (error as { readonly code?: unknown }).code === 'string'
+    ? (error as { readonly code: string }).code.trim()
+    : ''
   throw new RemoteError(
     'desktopProjectWorkspace/failed',
     error instanceof Error ? error.message : String(error),
-    { code: 'INTERNAL' },
+    { code: errorCode.length > 0 ? errorCode : 'INTERNAL' },
   )
 }
 

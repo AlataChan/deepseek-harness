@@ -1011,6 +1011,20 @@ describe('DesktopProjectWorkspaceProvider edge & negative paths', () => {
         externalDigest: 'sha256:external',
       },
     })
+
+    // mapProjectError preserves RemoteError details (e.g. CLOUD_NOT_ENROLLED) and coded bridge errors.
+    await expect(remote.getCloudProjectOverview({ projectCode: 'proj-alpha' })).rejects.toMatchObject({
+      code: 'desktopProjectWorkspace/failed',
+      details: { code: 'CLOUD_NOT_ENROLLED' },
+    })
+    vi.spyOn(provider, 'exportSnapshot').mockRejectedValueOnce(
+      Object.assign(new Error('not authorized for proj-alpha'), { code: 'PROJECT_NOT_AUTHORIZED' }),
+    )
+    await expect(remote.exportSnapshot({ workspaceId: ws.id })).rejects.toMatchObject({
+      code: 'desktopProjectWorkspace/failed',
+      message: 'not authorized for proj-alpha',
+      details: { code: 'PROJECT_NOT_AUTHORIZED' },
+    })
   })
 
   it('mounts agentPresets directly when sessionController is absent and binds seeded subagent_fork children to their parent workspace', async () => {
