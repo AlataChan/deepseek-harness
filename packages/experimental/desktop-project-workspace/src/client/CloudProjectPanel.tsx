@@ -130,6 +130,21 @@ export interface CloudProjectPanelProps {
 const DEFAULT_ACTIVE_ASSIGNMENT_POLL_MS = 2500
 const DEFAULT_PROJECT_SYNC_FRESHNESS_MS = 5000
 
+/**
+ * Compute a bounded open-only reconciliation delay with request + paint headroom so
+ * server-side writes arriving right after a refresh settles still become visible within
+ * `freshnessMs`, without aggressive polling.
+ */
+function computeFreshnessSyncDelayMs(freshnessMs: number, lastRequestDurationMs: number): number {
+  const baseHeadroom = Math.min(1500, Math.max(250, Math.round(freshnessMs * 0.3)))
+  const adaptiveHeadroom = Math.min(
+    Math.round(freshnessMs * 0.5),
+    Math.max(baseHeadroom, Math.round(lastRequestDurationMs * 1.5 + 250)),
+  )
+  const minFloor = Math.min(freshnessMs, Math.max(200, Math.round(freshnessMs * 0.5)))
+  return Math.max(minFloor, freshnessMs - adaptiveHeadroom)
+}
+
 function isActiveCloudAssignmentStatus(status: CloudProjectAssignmentView['status']): boolean {
   return status === 'pending_admission' || status === 'admitted' || status === 'running'
 }
@@ -748,6 +763,18 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const [activeVisitSeq, setActiveVisitSeq] = useState(1)
   const loadSeqRef = useRef(0)
   const activeLoadControllerRef = useRef<AbortController | null>(null)
+  const overviewInFlightRef = useRef<{ readonly seq: number; readonly promise: Promise<void> } | null>(null)
+  const queuedSyncNowRef = useRef<{
+    readonly code: string
+    readonly originScopeKey: string
+    readonly originTenantId: string
+  } | null>(null)
+  const lastSyncDurationMsRef = useRef(0)
+  const lastSyncOutcomeRef = useRef<{
+    readonly ok: boolean
+    readonly aborted: boolean
+    readonly durationMs: number
+  }>({ ok: true, aborted: false, durationMs: 0 })
   const kbSearchSeqRef = useRef(0)
   const kbReadSeqRef = useRef(0)
   const handoffPreviewSeqRef = useRef(0)
@@ -927,13 +954,13 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     }
   }, [clearVisitServerState, onAuthOrTenantDrift])
 
-  const loadOverview = useCallback(async (
+  const loadOverview = useCallback((
     code: string,
     originScopeKey: string,
     originTenantId: string,
     controller?: AbortController,
     options?: { readonly quiet?: boolean },
-  ) => {
+  ): Promise<void> => {
     const quiet = options?.quiet === true
     const ownedController = controller ?? new AbortController()
     if (controller === undefined) {
@@ -943,129 +970,167 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     const { signal } = ownedController
     const seq = ++loadSeqRef.current
     const originVisit = visitSeqRef.current
+    const startedAt = Date.now()
     if (mountedRef.current && activeScopeKeyRef.current === originScopeKey && !quiet) {
       setLoadingScopeKey(originScopeKey)
       setErrorState(prev => (prev?.scopeKey === originScopeKey ? null : prev))
     }
-    try {
-      const next = await cloudOps.getOverview(code, signal)
-      if (!mountedRef.current || signal.aborted || loadSeqRef.current !== seq || activeScopeKeyRef.current !== originScopeKey) {
-        return
-      }
-      if (next.summary.projectCode !== code) {
-        clearVisitServerState(originScopeKey, code)
+    const runPromise: Promise<void> = (async () => {
+      let ok = false
+      let aborted = false
+      try {
+        const next = await cloudOps.getOverview(code, signal)
+        if (!mountedRef.current || signal.aborted || loadSeqRef.current !== seq || activeScopeKeyRef.current !== originScopeKey) {
+          aborted = true
+          return
+        }
+        if (next.summary.projectCode !== code) {
+          clearVisitServerState(originScopeKey, code)
+          setSettledScopeKey(originScopeKey)
+          setErrorState({
+            scopeKey: originScopeKey,
+            message: tRef.current('cloud.projectMismatch'),
+            isQueryError: true,
+          })
+          return
+        }
+        if (originTenantId.length > 0 && next.summary.tenantId !== originTenantId) {
+          clearVisitServerState(originScopeKey, code)
+          setSettledScopeKey(originScopeKey)
+          setErrorState({
+            scopeKey: originScopeKey,
+            message: tRef.current('cloud.projectMismatch'),
+            isQueryError: true,
+          })
+          if (onAuthOrTenantDrift !== undefined && tenantDriftRequestedForRef.current !== originScopeKey) {
+            tenantDriftRequestedForRef.current = originScopeKey
+            onAuthOrTenantDrift(code, tRef.current('cloud.projectMismatch'))
+          }
+          return
+        }
+        ok = true
+        setOverviewState({ scopeKey: originScopeKey, data: next })
+        setLastSyncedAtState({ scopeKey: originScopeKey, data: Date.now() })
         setSettledScopeKey(originScopeKey)
-        setErrorState({
-          scopeKey: originScopeKey,
-          message: tRef.current('cloud.projectMismatch'),
-          isQueryError: true,
+        if (quiet) {
+          setErrorState(prev => (prev?.scopeKey === originScopeKey && prev.isQueryError ? null : prev))
+        }
+        // Reconcile any uncertain or retry-cached assignment submissions that Linux already admitted.
+        const assignmentsById = new Map(next.assignments.map(item => [item.assignmentId, item]))
+        const slots = retrySlotsRef.current
+        for (const [slotKey, entry] of Object.entries(slots)) {
+          if (entry.scopeKey !== originScopeKey) continue
+          if (!slotKey.startsWith('assign-composer:') && !slotKey.startsWith('assign-card:')) continue
+          if (assignmentsById.has(entry.id)) {
+            Reflect.deleteProperty(slots, slotKey)
+          }
+        }
+        const recoveredItems: Array<{
+          readonly item: UncertainAssignmentSubmission
+          readonly matched: CloudProjectAssignmentView
+        }> = []
+        for (const item of uncertainAssignmentsRef.current) {
+          if (item.scopeKey !== originScopeKey) continue
+          const matched = assignmentsById.get(item.assignmentId)
+          if (matched !== undefined) {
+            recoveredItems.push({ item, matched })
+          }
+        }
+        if (recoveredItems.length > 0) {
+          const recoveredIds = new Set(recoveredItems.map(r => r.item.assignmentId))
+          setUncertainAssignments(prev => prev.filter(
+            u => !(u.scopeKey === originScopeKey && recoveredIds.has(u.assignmentId)),
+          ))
+          for (const { item, matched } of recoveredItems) {
+            setDraftForScope(originScopeKey, code, draftPrev => ({
+              ...draftPrev,
+              ...(draftPrev.composerDraft.trim() === item.promptText ? { composerDraft: '' } : {}),
+              ...(item.linkedPlanItemId !== null && draftPrev.selectedPlanItemId === item.linkedPlanItemId
+                ? { selectedPlanItemId: '' }
+                : {}),
+            }))
+            showToastNotice(originScopeKey, tRef.current('cloud.assignmentRecoveredNotice', { taskId: matched.taskId }))
+          }
+        }
+        const activeAssetPaths = new Set(
+          next.assets.filter(a => a.status === 'active').map(a => a.relativePath),
+        )
+        const removedAssetDigests = new Set(
+          next.assets.filter(a => a.status === 'removed').map(a => a.currentDigest),
+        )
+        setDeliverablesState((prev) => {
+          if (prev.scopeKey !== originScopeKey) return prev
+          const filtered = prev.data.filter(path => activeAssetPaths.has(path))
+          if (filtered.length !== prev.data.length) {
+            handoffPreviewSeqRef.current += 1
+            setHandoffPreviewState(p => (p?.scopeKey === originScopeKey ? null : p))
+          }
+          return filtered.length === prev.data.length ? prev : { ...prev, data: filtered }
         })
-        return
-      }
-      if (originTenantId.length > 0 && next.summary.tenantId !== originTenantId) {
-        clearVisitServerState(originScopeKey, code)
+        setCitationsState((prev) => {
+          if (prev.scopeKey !== originScopeKey) return prev
+          const filtered = prev.data.filter(c => !removedAssetDigests.has(c.sourceDigest))
+          if (filtered.length !== prev.data.length) {
+            handoffPreviewSeqRef.current += 1
+            setHandoffPreviewState(p => (p?.scopeKey === originScopeKey ? null : p))
+          }
+          return filtered.length === prev.data.length ? prev : { ...prev, data: filtered }
+        })
+        setVerifiedHandoffReadState((prev) => {
+          if (prev === null || prev.scopeKey !== originScopeKey) return prev
+          const stillReadable = next.handoffs.some(h => (
+            h.handoffId === prev.data.handoffId
+            && (h.status === 'delivered' || h.status === 'approved')
+          ))
+          return stillReadable ? prev : null
+        })
+      } catch (error: unknown) {
+        if (!mountedRef.current || signal.aborted || loadSeqRef.current !== seq || activeScopeKeyRef.current !== originScopeKey) {
+          aborted = true
+          return
+        }
         setSettledScopeKey(originScopeKey)
-        setErrorState({
-          scopeKey: originScopeKey,
-          message: tRef.current('cloud.projectMismatch'),
-          isQueryError: true,
-        })
-        if (onAuthOrTenantDrift !== undefined && tenantDriftRequestedForRef.current !== originScopeKey) {
-          tenantDriftRequestedForRef.current = originScopeKey
-          onAuthOrTenantDrift(code, tRef.current('cloud.projectMismatch'))
+        handleScopedError(originScopeKey, code, originVisit, error, true)
+      } finally {
+        const durationMs = Math.max(0, Date.now() - startedAt)
+        lastSyncOutcomeRef.current = { ok, aborted, durationMs }
+        if (ok) {
+          lastSyncDurationMsRef.current = durationMs
         }
-        return
-      }
-      setOverviewState({ scopeKey: originScopeKey, data: next })
-      setLastSyncedAtState({ scopeKey: originScopeKey, data: Date.now() })
-      setSettledScopeKey(originScopeKey)
-      if (quiet) {
-        setErrorState(prev => (prev?.scopeKey === originScopeKey && prev.isQueryError ? null : prev))
-      }
-      // Reconcile any uncertain or retry-cached assignment submissions that Linux already admitted.
-      const assignmentsById = new Map(next.assignments.map(item => [item.assignmentId, item]))
-      const slots = retrySlotsRef.current
-      for (const [slotKey, entry] of Object.entries(slots)) {
-        if (entry.scopeKey !== originScopeKey) continue
-        if (!slotKey.startsWith('assign-composer:') && !slotKey.startsWith('assign-card:')) continue
-        if (assignmentsById.has(entry.id)) {
-          Reflect.deleteProperty(slots, slotKey)
+        if (activeLoadControllerRef.current === ownedController) {
+          activeLoadControllerRef.current = null
+        }
+        if (overviewInFlightRef.current?.seq === seq) {
+          overviewInFlightRef.current = null
+        }
+        if (mountedRef.current && !signal.aborted && loadSeqRef.current === seq && !quiet) {
+          setLoadingScopeKey(prev => (prev === originScopeKey ? null : prev))
+        }
+        if (!aborted && mountedRef.current && queuedSyncNowRef.current !== null) {
+          const queued = queuedSyncNowRef.current
+          queuedSyncNowRef.current = null
+          if (activeScopeKeyRef.current === queued.originScopeKey) {
+            void loadOverview(queued.code, queued.originScopeKey, queued.originTenantId, undefined, { quiet: true })
+          }
         }
       }
-      const recoveredItems: Array<{
-        readonly item: UncertainAssignmentSubmission
-        readonly matched: CloudProjectAssignmentView
-      }> = []
-      for (const item of uncertainAssignmentsRef.current) {
-        if (item.scopeKey !== originScopeKey) continue
-        const matched = assignmentsById.get(item.assignmentId)
-        if (matched !== undefined) {
-          recoveredItems.push({ item, matched })
-        }
-      }
-      if (recoveredItems.length > 0) {
-        const recoveredIds = new Set(recoveredItems.map(r => r.item.assignmentId))
-        setUncertainAssignments(prev => prev.filter(
-          u => !(u.scopeKey === originScopeKey && recoveredIds.has(u.assignmentId)),
-        ))
-        for (const { item, matched } of recoveredItems) {
-          setDraftForScope(originScopeKey, code, draftPrev => ({
-            ...draftPrev,
-            ...(draftPrev.composerDraft.trim() === item.promptText ? { composerDraft: '' } : {}),
-            ...(item.linkedPlanItemId !== null && draftPrev.selectedPlanItemId === item.linkedPlanItemId
-              ? { selectedPlanItemId: '' }
-              : {}),
-          }))
-          showToastNotice(originScopeKey, tRef.current('cloud.assignmentRecoveredNotice', { taskId: matched.taskId }))
-        }
-      }
-      const activeAssetPaths = new Set(
-        next.assets.filter(a => a.status === 'active').map(a => a.relativePath),
-      )
-      const removedAssetDigests = new Set(
-        next.assets.filter(a => a.status === 'removed').map(a => a.currentDigest),
-      )
-      setDeliverablesState((prev) => {
-        if (prev.scopeKey !== originScopeKey) return prev
-        const filtered = prev.data.filter(path => activeAssetPaths.has(path))
-        if (filtered.length !== prev.data.length) {
-          handoffPreviewSeqRef.current += 1
-          setHandoffPreviewState(p => (p?.scopeKey === originScopeKey ? null : p))
-        }
-        return filtered.length === prev.data.length ? prev : { ...prev, data: filtered }
-      })
-      setCitationsState((prev) => {
-        if (prev.scopeKey !== originScopeKey) return prev
-        const filtered = prev.data.filter(c => !removedAssetDigests.has(c.sourceDigest))
-        if (filtered.length !== prev.data.length) {
-          handoffPreviewSeqRef.current += 1
-          setHandoffPreviewState(p => (p?.scopeKey === originScopeKey ? null : p))
-        }
-        return filtered.length === prev.data.length ? prev : { ...prev, data: filtered }
-      })
-      setVerifiedHandoffReadState((prev) => {
-        if (prev === null || prev.scopeKey !== originScopeKey) return prev
-        const stillReadable = next.handoffs.some(h => (
-          h.handoffId === prev.data.handoffId
-          && (h.status === 'delivered' || h.status === 'approved')
-        ))
-        return stillReadable ? prev : null
-      })
-    } catch (error: unknown) {
-      if (!mountedRef.current || signal.aborted || loadSeqRef.current !== seq || activeScopeKeyRef.current !== originScopeKey) {
-        return
-      }
-      setSettledScopeKey(originScopeKey)
-      handleScopedError(originScopeKey, code, originVisit, error, true)
-    } finally {
-      if (activeLoadControllerRef.current === ownedController) {
-        activeLoadControllerRef.current = null
-      }
-      if (mountedRef.current && !signal.aborted && loadSeqRef.current === seq && !quiet) {
-        setLoadingScopeKey(prev => (prev === originScopeKey ? null : prev))
-      }
-    }
+    })()
+    overviewInFlightRef.current = { seq, promise: runPromise }
+    return runPromise
   }, [clearVisitServerState, cloudOps, handleScopedError, onAuthOrTenantDrift, retrySlotsRef, setDraftForScope, showToastNotice])
+
+  const requestSingleFlightQuietRefresh = useCallback((
+    code: string,
+    originScopeKey: string,
+    originTenantId: string,
+  ): Promise<void> => {
+    const inFlight = overviewInFlightRef.current
+    if (inFlight !== null) {
+      queuedSyncNowRef.current = { code, originScopeKey, originTenantId }
+      return inFlight.promise
+    }
+    return loadOverview(code, originScopeKey, originTenantId, undefined, { quiet: true })
+  }, [loadOverview])
 
   useEffect(() => {
     const scopeChanged = prevScopeKeyRef.current !== activeScopeKey
@@ -1122,6 +1187,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       setBoundLocalOverviewState(null)
       setErrorState(null)
       setNoticeState(null)
+      queuedSyncNowRef.current = null
+      lastSyncDurationMsRef.current = 0
     }
     const controller = new AbortController()
     activeLoadControllerRef.current?.abort()
@@ -1442,26 +1509,28 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
       const visible = document.visibilityState !== 'hidden'
       setPageVisible(visible)
       if (visible && mountedRef.current && activeScopeKeyRef.current === activeScopeKey && !locked) {
-        void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+        void requestSingleFlightQuietRefresh(projectCode, activeScopeKey, activeTenantId)
       }
     }
     document.addEventListener('visibilitychange', handleVisibility)
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility)
     }
-  }, [activeScopeKey, activeTenantId, loadOverview, locked, projectCode])
+  }, [activeScopeKey, activeTenantId, locked, projectCode, requestSingleFlightQuietRefresh])
 
   const lastSyncedAt = lastSyncedAtState?.scopeKey === activeScopeKey ? lastSyncedAtState.data : null
+  const hasOverview = overview !== null
 
-  // Bounded open-only freshness reconciliation (reconciles Plan, Assets, Activity, and Schedules
-  // within configured `projectSyncFreshnessMs` without clobbering user drafts; stops when hidden/unmounted/locked).
+  // Bounded open-only single-flight freshness reconciliation with request+paint headroom so
+  // server-side writes landing right after a refresh settles still become visible within
+  // `projectSyncFreshnessMs`, recovering promptly after transient fetch failures without overlap.
   useEffect(() => {
     const taskPollerCovers = activeView === 'tasks'
       && hasActiveCloudAssignments
       && activeAssignmentPollMs > 0
       && activeAssignmentPollMs <= projectSyncFreshnessMs
     if (
-      overview === null
+      !hasOverview
       || !pageVisible
       || locked
       || projectSyncFreshnessMs <= 0
@@ -1469,25 +1538,62 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     ) {
       return
     }
-    let cancelled = false
-    const timer = setTimeout(() => {
+    const loopController = new AbortController()
+    const isCancelled = (): boolean => loopController.signal.aborted
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let consecutiveFailures = 0
+
+    const scheduleNext = (delayMs: number): void => {
+      if (isCancelled()) return
+      timer = setTimeout(() => {
+        timer = null
+        void tick()
+      }, delayMs)
+    }
+
+    const tick = async (): Promise<void> => {
       if (
-        cancelled
+        isCancelled()
         || !mountedRef.current
         || activeScopeKeyRef.current !== activeScopeKey
         || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
       ) {
         return
       }
-      void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
-    }, projectSyncFreshnessMs)
+      if (overviewInFlightRef.current !== null) {
+        await overviewInFlightRef.current.promise.catch(() => undefined)
+        if (isCancelled()) return
+        scheduleNext(computeFreshnessSyncDelayMs(projectSyncFreshnessMs, lastSyncDurationMsRef.current))
+        return
+      }
+      await loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+      if (isCancelled()) return
+      const outcome = lastSyncOutcomeRef.current
+      if (outcome.aborted) {
+        scheduleNext(computeFreshnessSyncDelayMs(projectSyncFreshnessMs, lastSyncDurationMsRef.current))
+        return
+      }
+      if (outcome.ok) {
+        consecutiveFailures = 0
+        scheduleNext(computeFreshnessSyncDelayMs(projectSyncFreshnessMs, outcome.durationMs))
+      } else {
+        consecutiveFailures += 1
+        const baseDelay = computeFreshnessSyncDelayMs(projectSyncFreshnessMs, lastSyncDurationMsRef.current)
+        const retryDelay = Math.min(
+          baseDelay,
+          Math.max(250, Math.round(projectSyncFreshnessMs * 0.25) * Math.min(4, consecutiveFailures)),
+        )
+        scheduleNext(retryDelay)
+      }
+    }
+
+    scheduleNext(computeFreshnessSyncDelayMs(projectSyncFreshnessMs, lastSyncDurationMsRef.current))
     return () => {
-      cancelled = true
-      clearTimeout(timer)
+      loopController.abort()
+      if (timer !== null) clearTimeout(timer)
     }
   }, [
-    overview,
-    lastSyncedAt,
+    hasOverview,
     pageVisible,
     locked,
     projectSyncFreshnessMs,
@@ -3269,7 +3375,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                   data-testid="cloud-project-sync-refresh"
                   disabled={locked}
                   onClick={() => {
-                    void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+                    void requestSingleFlightQuietRefresh(projectCode, activeScopeKey, activeTenantId)
                   }}
                 >
                   {t('cloud.sync.refreshBtn')}
@@ -4642,6 +4748,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                 projectCode={projectCode}
                 isDesignatedManager={overview.summary.isDesignatedManager}
                 schedulesOverview={overview.schedules}
+                targets={overview.summary.targets}
+                authorizedMembers={overview.summary.authorizedMembers}
                 locked={locked}
                 cloudOps={cloudOps}
                 onRefresh={() => loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })}

@@ -814,4 +814,318 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
 
     unmount()
   })
+
+  it('supports designated-manager target selection, timing modes, ceiling-checked budgets, and inline edit/rebind including suspended recipient-drift schedules', async () => {
+    const baseOverview = makeOverview({ isDesignatedManager: true })
+    const targets = [
+      {
+        tenantId: 'tenant-p2',
+        projectCode: 'proj-river',
+        publishedTargetId: 'emp-river',
+        name: 'River Analyst',
+        sourceKind: 'employee' as const,
+        standingTeamTemplate: null,
+        activeRevisionId: 'rev-river-1',
+        previousRevisionId: null,
+        generation: 1,
+        status: 'active' as const,
+        audienceScope: 'project_members' as const,
+        manifestVersion: 6,
+        approvedAtSeq: 1,
+        activatedAt: '2026-12-18T00:00:00.000Z',
+        withdrawnAt: null,
+        withdrawnReason: null,
+        seats: [],
+        pinnedAssetDigests: [],
+      },
+      {
+        tenantId: 'tenant-p2',
+        projectCode: 'proj-river',
+        publishedTargetId: 'emp-river-v2',
+        name: 'River Coordinator v2',
+        sourceKind: 'employee' as const,
+        standingTeamTemplate: null,
+        activeRevisionId: 'rev-river-2',
+        previousRevisionId: null,
+        generation: 2,
+        status: 'active' as const,
+        audienceScope: 'project_members' as const,
+        manifestVersion: 6,
+        approvedAtSeq: 2,
+        activatedAt: '2026-12-19T00:00:00.000Z',
+        withdrawnAt: null,
+        withdrawnReason: null,
+        seats: [],
+        pinnedAssetDigests: [],
+      },
+    ]
+    const identityWithTwoTargets: CloudProjectAgentIdentityView = {
+      ...makeIdentity('active'),
+      acl: {
+        projectCode: 'proj-river',
+        hostAdmin: false,
+        allowedTools: ['project_plan_query', 'project_kb_retrieve'],
+        allowedChannels: ['feishu', 'dingtalk'],
+        allowedTargetIds: ['emp-river', 'emp-river-v2'],
+      },
+    }
+    const activeRule = baseOverview.schedules!.schedules[0]!
+    const suspendedDriftRule: CloudProjectScheduleView = {
+      ...activeRule,
+      scheduleRuleId: '77777777-7777-4777-8777-777777777777',
+      dispatchId: 'river-drift-suspended',
+      title: '挂起的接收人漂移任务',
+      state: 'suspended',
+      circuitBreakerState: 'closed',
+      stopReason: 'Recipient authorization drifted; manager rebind required',
+    }
+    const overview: CloudProjectOverview = {
+      ...baseOverview,
+      summary: {
+        ...baseOverview.summary,
+        targets,
+      },
+      schedules: {
+        ...baseOverview.schedules!,
+        identity: identityWithTwoTargets,
+        schedules: [activeRule, suspendedDriftRule],
+      },
+    }
+
+    const preparedBodies: Array<{ readonly action: string; readonly payload: CloudJsonObject }> = []
+    const prepareProjectScheduleBroker = vi.fn(async (input: {
+      readonly projectCode: string
+      readonly action: 'create_project_schedule' | 'update_project_schedule' | 'stop_project_schedule' | 'trigger_project_schedule' | 'reconcile_project_schedule'
+      readonly payload: CloudJsonObject
+    }): Promise<CloudProjectScheduleBrokerPrepared> => {
+      preparedBodies.push({ action: input.action, payload: input.payload })
+      const rawTarget = input.payload.dispatchId ?? input.payload.scheduleRuleId
+      const targetId = typeof rawTarget === 'string' && rawTarget.length > 0 ? rawTarget : input.projectCode
+      return {
+        organizationName: 'Qinghe P2 NGO',
+        endpointUrl: 'https://127.0.0.1:8444',
+        caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+        serverCertSha256: 'c'.repeat(64),
+        path: input.action === 'create_project_schedule'
+          ? '/v1/org/projects/schedules/create'
+          : '/v1/org/projects/schedules/update',
+        body: { ...input.payload, projectCode: input.projectCode },
+        bindingDigest: 'e'.repeat(64),
+        targetId,
+        actionProof: {
+          deviceId: '33333333-3333-4333-8333-333333333333',
+          challengeId: '44444444-4444-4444-8444-444444444444',
+          signatureBase64: 'YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=',
+          expiresAt: '2027-01-01T00:00:00.000Z',
+        },
+      }
+    })
+    const confirmProjectSchedule = vi.fn<NonNullable<ProjectScheduleNativeBroker['confirmProjectSchedule']>>(
+      async () => ({ statusCode: 200, body: {} }),
+    )
+    const cloudOps = makeStubCloudOps({
+      getOverview: vi.fn(async () => overview),
+      prepareProjectScheduleBroker,
+    })
+
+    render(
+      <CloudProjectPanel
+        projectCode="proj-river"
+        tenantId="tenant-p2"
+        memberId="carol-mgr"
+        joinedProjects={[overview.summary]}
+        localWorkspaces={[]}
+        activeView="activity"
+        railOpen
+        projectSyncFreshnessMs={0}
+        nativeScheduleBroker={{ confirmProjectSchedule }}
+        t={tZh}
+        ops={makeStubOps(cloudOps)}
+        cloudOps={cloudOps}
+        onOpenSession={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(await screen.findByTestId('cloud-rail-tab-schedules'))
+
+    // 1. Client-side ceiling validation blocks over-ceiling steps WITHOUT invoking native broker!
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dispatch-id'), { target: { value: 'cron-budget-sched' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-title'), { target: { value: '预算与目标定时任务' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-target'), { target: { value: 'emp-river-v2' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-prompt'), { target: { value: '生成流域周报' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-timing-kind'), { target: { value: 'cron' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-cron'), { target: { value: '0 9 * * 1' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-member-id'), { target: { value: 'carol-mgr' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-app-id'), { target: { value: 'cli_river' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-enterprise-id'), { target: { value: 'ent_river' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-person-key'), { target: { value: 'feishu:cli_river:ent_river:open_id:ou_carol' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dest-chat'), { target: { value: 'oc_group_river' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-steps'), { target: { value: '99' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect((await screen.findByTestId('cloud-project-schedules-error')).textContent).toContain('10')
+    expect(confirmProjectSchedule).toHaveBeenCalledTimes(0)
+
+    // 2. Valid budget within ceilings + explicit target + cron + linked memberId succeeds via native confirmation!
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-steps'), { target: { value: '6' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-retries'), { target: { value: '1' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-failures'), { target: { value: '2' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-tokens-run'), { target: { value: '8000' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-tokens-total'), { target: { value: '50000' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    await waitFor(() => { expect(confirmProjectSchedule).toHaveBeenCalledTimes(1) })
+    expect(preparedBodies[0]).toMatchObject({
+      action: 'create_project_schedule',
+      payload: {
+        dispatchId: 'cron-budget-sched',
+        targetId: 'emp-river-v2',
+        timing: { kind: 'cron', cron: { expression: '0 9 * * 1' } },
+        recipient: { memberId: 'carol-mgr' },
+        budget: {
+          maxStepsPerRun: 6,
+          maxRetriesPerOccurrence: 1,
+          maxConsecutiveFailures: 2,
+          maxTokensPerRun: 8000,
+          maxTokensPerScheduleTotal: 50000,
+        },
+      },
+    })
+
+    // 3. Inline Edit / Rebind on suspended recipient-drift schedule rebinds recipient + target + budget and resumes!
+    const suspId = suspendedDriftRule.scheduleRuleId
+    fireEvent.click(screen.getByTestId(`cloud-proj-sched-edit-${suspId}`))
+    expect(screen.getByTestId(`cloud-proj-sched-edit-form-${suspId}`)).toBeTruthy()
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-target-${suspId}`), { target: { value: 'emp-river-v2' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-channel-${suspId}`), { target: { value: 'dingtalk' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-dest-type-${suspId}`), { target: { value: 'p2p' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-member-id-${suspId}`), { target: { value: 'bob-member' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-app-id-${suspId}`), { target: { value: 'ding_river' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-enterprise-id-${suspId}`), { target: { value: 'corp_river' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-person-key-${suspId}`), { target: { value: 'dingtalk:ding_river:corp_river:dt_bob' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-dest-chat-${suspId}`), { target: { value: 'cid_dm_bob' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-budget-steps-${suspId}`), { target: { value: '5' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-budget-tokens-run-${suspId}`), { target: { value: '4000' } })
+    fireEvent.click(screen.getByTestId(`cloud-proj-sched-edit-save-${suspId}`))
+
+    await waitFor(() => { expect(confirmProjectSchedule).toHaveBeenCalledTimes(2) })
+    expect(preparedBodies[1]).toMatchObject({
+      action: 'update_project_schedule',
+      payload: {
+        scheduleRuleId: suspId,
+        targetId: 'emp-river-v2',
+        state: 'active',
+        recipient: {
+          channel: 'dingtalk',
+          destinationType: 'p2p',
+          memberId: 'bob-member',
+          appId: 'ding_river',
+          enterpriseId: 'corp_river',
+          personKey: 'dingtalk:ding_river:corp_river:dt_bob',
+          destinationChatId: 'cid_dm_bob',
+        },
+        budget: {
+          maxStepsPerRun: 5,
+          maxTokensPerRun: 4000,
+        },
+      },
+    })
+  })
+
+  it('meets <= 5000ms freshness budget under nonzero request latency without overlapping refreshes, recovers promptly after fetch failure, and queues Sync Now cleanly', async () => {
+    vi.useFakeTimers()
+    let version = 1
+    let failNext = false
+    let inFlight = 0
+    let maxConcurrent = 0
+    const requestLatencyMs = 350
+
+    const getOverview = vi.fn(async (): Promise<CloudProjectOverview> => {
+      inFlight += 1
+      maxConcurrent = Math.max(maxConcurrent, inFlight)
+      try {
+        await new Promise<void>((resolve) => { setTimeout(resolve, requestLatencyMs) })
+        if (failNext) {
+          failNext = false
+          throw new Error('Transient local resident timeout')
+        }
+        return makeOverview({
+          isDesignatedManager: false,
+          planRevision: version,
+          planTitles: version === 1
+            ? ['Initial Task']
+            : version === 2
+              ? ['Initial Task', 'Post-Settle Board Write']
+              : ['Initial Task', 'Post-Settle Board Write', 'Recovered After Failure'],
+        })
+      } finally {
+        inFlight -= 1
+      }
+    })
+    const cloudOps = makeStubCloudOps({ getOverview })
+    const summary = makeOverview({ isDesignatedManager: false }).summary
+
+    const { unmount } = render(
+      <CloudProjectPanel
+        projectCode="proj-river"
+        tenantId="tenant-p2"
+        memberId="bob-member"
+        joinedProjects={[summary]}
+        localWorkspaces={[]}
+        activeView="plan"
+        railOpen={false}
+        projectSyncFreshnessMs={5000}
+        t={tZh}
+        ops={makeStubOps(cloudOps)}
+        cloudOps={cloudOps}
+        onOpenSession={vi.fn()}
+      />,
+    )
+
+    // Initial load settles after 350ms
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400)
+    })
+    expect(getOverview).toHaveBeenCalledTimes(1)
+    expect(within(screen.getByTestId('cloud-view-plan')).getByText('Initial Task')).toBeTruthy()
+
+    // User edits a local draft; board write lands immediately AFTER previous sync settled!
+    const titleInput = screen.getByPlaceholderText(zh['plan.newCardTitle']) as HTMLInputElement
+    fireEvent.change(titleInput, { target: { value: 'My unsaved draft' } })
+    const writeTime = Date.now()
+    version = 2
+
+    // Advance strictly <= 4900ms (with 350ms request delay): new card MUST already be visible inside 5000ms!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4500)
+    })
+    const elapsedMs = Date.now() - writeTime
+    expect(elapsedMs).toBeLessThanOrEqual(5000)
+    expect(within(screen.getByTestId('cloud-view-plan')).getByText('Post-Settle Board Write')).toBeTruthy()
+    expect(titleInput.value).toBe('My unsaved draft')
+    expect(maxConcurrent).toBe(1)
+
+    // Simulate a transient fetch failure followed by a new board write -> auto-sync MUST recover promptly (never stall)!
+    failNext = true
+    version = 3
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3900) // Triggers failing quiet sync + settles
+    })
+    // Wait prompt retry delay (~1250ms + 350ms latency) -> recovers automatically!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(within(screen.getByTestId('cloud-view-plan')).getByText('Recovered After Failure')).toBeTruthy()
+    expect(maxConcurrent).toBe(1)
+
+    // Clicking Sync Now while a quiet sync is in-flight queues cleanly without overlapping fetches!
+    const callsBeforeSync = getOverview.mock.calls.length
+    fireEvent.click(screen.getByTestId('cloud-project-sync-refresh'))
+    fireEvent.click(screen.getByTestId('cloud-project-sync-refresh'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800)
+    })
+    expect(getOverview.mock.calls.length).toBeGreaterThanOrEqual(callsBeforeSync + 2)
+    expect(maxConcurrent).toBe(1)
+
+    unmount()
+  })
 })

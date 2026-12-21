@@ -729,10 +729,12 @@ describe('Desktop Sidebar Direct Cloud Project Discovery & UI Polish (F11 + F9)'
       expect(screen.getByTestId('cloud-plan-card-item-proj-b345')).toBeTruthy()
     })
 
-    // Right config rail uses structured header + scrollable body (not flush unpadded cards).
+    // Right config rail uses structured header + Overview/Schedules tabs + scrollable body (not flush unpadded cards).
     const rail = screen.getByTestId('cloud-config-rail')
     expect(rail.querySelector('h3')?.textContent).toBe(zh['cloud.railHeading'])
-    expect(rail.children).toHaveLength(2)
+    expect(rail.children).toHaveLength(3)
+    expect(within(rail).getByTestId('cloud-rail-tab-overview')).toBeTruthy()
+    expect(within(rail).getByTestId('cloud-rail-tab-schedules')).toBeTruthy()
 
     // Activity view renders localized badges for wire kinds `asset_published` and `handoff_cancelled` in zh & en.
     fireEvent.click(screen.getByRole('tab', { name: zh['nav.activity'] }))

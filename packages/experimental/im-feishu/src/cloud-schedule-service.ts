@@ -608,6 +608,7 @@ export type UpdateCloudScheduleInput = z.input<typeof updateCloudScheduleInputSc
 export const updateProjectScheduleInputSchema = z.object({
   projectCode: z.string().trim().min(1).max(128),
   scheduleRuleId: z.uuid(),
+  targetId: z.string().trim().min(1).max(128).optional(),
   title: z.string().trim().min(1).max(120).optional(),
   prompt: z.string().trim().min(1).max(8000).optional(),
   timing: scheduledTimingSchema.optional(),
@@ -2383,7 +2384,10 @@ export class CloudScheduleService {
       throw new CloudScheduleError('PROJECT_SCHEDULER_DISABLED', 503, 'Linux project schedule dispatcher is disabled by host administrator ceilings')
     }
     const existing = this.projectScheduleRecord(storedExisting).record
-    if (existing.state === 'stopped' || existing.state === 'completed' || existing.state === 'suspended') {
+    const isRecoverableSuspended = existing.state === 'suspended'
+      && existing.stoppedByMemberId === null
+      && (existing.circuitBreakerState ?? 'closed') === 'closed'
+    if (existing.state === 'stopped' || existing.state === 'completed' || (existing.state === 'suspended' && !isRecoverableSuspended)) {
       const healed = await this.withRuleLock(input.scheduleRuleId, () => this.reconcileRuleAccountingLocked(input.scheduleRuleId))
       await this.deactivateInScheduleService(healed.deactivateServiceId)
       throw new CloudScheduleError('SCHEDULE_ALREADY_STOPPED', 409, `Schedule '${existing.scheduleRuleId}' is already ${existing.state}`)
@@ -2396,7 +2400,7 @@ export class CloudScheduleService {
     if (!ceilings.allowedChannels.includes(nextRecipient.channel)) {
       throw new CloudScheduleError('CEILING_EXCEEDED', 403, `Channel '${nextRecipient.channel}' is not permitted by tenant schedule ceilings`)
     }
-    const nextState = input.state ?? existing.state
+    const nextState: 'active' | 'paused' = input.state ?? (existing.state === 'suspended' ? 'active' : existing.state)
     if (nextState === 'active' && existing.state !== 'active') {
       this.assertActiveScheduleCeilings(existing.projectCode, ceilings, existing.scheduleRuleId)
     }
@@ -2411,12 +2415,39 @@ export class CloudScheduleService {
     if (!idCheck.identity.allowedChannels.includes(nextRecipient.channel)) {
       throw new CloudScheduleError('RECIPIENT_NOT_AUTHORIZED', 403, `Project agent identity ACL does not allow channel '${nextRecipient.channel}'`)
     }
+    let resolvedTargetId = existing.targetId ?? existing.employeeId
+    if (input.targetId !== undefined) {
+      const candidateTarget = this.hooks.resolveProjectTargetId
+        ? this.hooks.resolveProjectTargetId(existing.projectCode, input.targetId)
+        : input.targetId
+      if (candidateTarget === null) {
+        throw new CloudScheduleError(
+          'INVALID_SCHEDULE_INPUT',
+          404,
+          `Published target '${input.targetId}' is not active in project '${existing.projectCode}'`,
+        )
+      }
+      if (
+        idCheck.identity.allowedTargetIds !== null
+        && !idCheck.identity.allowedTargetIds.includes(candidateTarget)
+      ) {
+        throw new CloudScheduleError(
+          'TARGET_NOT_AUTHORIZED',
+          403,
+          `Project agent identity ACL does not permit target '${candidateTarget}'`,
+        )
+      }
+      resolvedTargetId = candidateTarget
+    }
     const nextRecipientFingerprint = computeScheduleRecipientFingerprint(nextRecipient)
     const oldRecipientFingerprint = existing.pinnedRecipientFingerprint ?? computeScheduleRecipientFingerprint(existing.recipient)
     const recipientChanged = nextRecipientFingerprint !== oldRecipientFingerprint
+    const clearingSuspended = existing.state === 'suspended'
 
     const preview: CloudScheduleRecord = {
       ...existing,
+      targetId: resolvedTargetId,
+      employeeId: resolvedTargetId,
       title: input.title ?? existing.title,
       prompt: input.prompt ?? existing.prompt,
       timing: nextTiming,
@@ -2425,6 +2456,7 @@ export class CloudScheduleService {
       stopCondition: input.stopCondition ?? existing.stopCondition,
       budget: nextBudget,
       state: nextState,
+      ...(clearingSuspended ? { stopReason: null, stoppedAt: null } : {}),
       pinnedRecipientFingerprint: nextRecipientFingerprint,
       recipientRevision: recipientChanged ? (existing.recipientRevision ?? 1) + 1 : (existing.recipientRevision ?? 1),
       updatedByMemberId: actorMemberId,
@@ -2439,17 +2471,41 @@ export class CloudScheduleService {
         throw new CloudScheduleError('RECIPIENT_NOT_AUTHORIZED', 403, auth.reason)
       }
     }
-    if (existing.scheduleServiceId !== null) {
-      await this.scheduleService.edit({
-        id: ScheduleId(existing.scheduleServiceId),
-        action: 'update',
-        patch: {
+    let nextScheduleServiceId = existing.scheduleServiceId
+    if (nextScheduleServiceId !== null) {
+      const viewExisting = await this.scheduleService.view({ id: ScheduleId(nextScheduleServiceId) })
+      if (!('code' in viewExisting)) {
+        await this.scheduleService.edit({
+          id: ScheduleId(nextScheduleServiceId),
+          action: 'update',
+          patch: {
+            title: preview.title,
+            prompt: preview.prompt,
+            timing: preview.timing,
+            active: preview.state === 'active',
+          },
+        })
+      } else if (preview.state === 'active') {
+        const created = await this.scheduleService.create({
           title: preview.title,
           prompt: preview.prompt,
           timing: preview.timing,
-          active: preview.state === 'active',
-        },
+          target: { kind: 'new' },
+          dispatcherId: PROJECT_SCHEDULE_DISPATCHER_ID,
+        })
+        nextScheduleServiceId = created.id
+        this.ruleIdByServiceId.set(created.id, existing.scheduleRuleId)
+      }
+    } else if (preview.state === 'active') {
+      const created = await this.scheduleService.create({
+        title: preview.title,
+        prompt: preview.prompt,
+        timing: preview.timing,
+        target: { kind: 'new' },
+        dispatcherId: PROJECT_SCHEDULE_DISPATCHER_ID,
       })
+      nextScheduleServiceId = created.id
+      this.ruleIdByServiceId.set(created.id, existing.scheduleRuleId)
     }
     const merged = await this.withRuleLock(input.scheduleRuleId, async () => {
       const reconciled = await this.reconcileRuleAccountingLocked(input.scheduleRuleId)
@@ -2457,13 +2513,19 @@ export class CloudScheduleService {
       if (!latest) {
         throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${input.scheduleRuleId}' was not found`)
       }
-      if (latest.state === 'stopped' || latest.state === 'completed' || latest.state === 'suspended') {
+      const latestRecoverableSuspended = latest.state === 'suspended'
+        && latest.stoppedByMemberId === null
+        && (latest.circuitBreakerState ?? 'closed') === 'closed'
+      if (latest.state === 'stopped' || latest.state === 'completed' || (latest.state === 'suspended' && !latestRecoverableSuspended)) {
         return { status: 'already_stopped' as const, latest }
       }
       const latestOldFp = latest.pinnedRecipientFingerprint ?? computeScheduleRecipientFingerprint(latest.recipient)
       const latestRecipChanged = nextRecipientFingerprint !== latestOldFp
       const updated: CloudScheduleRecord = {
         ...latest,
+        scheduleServiceId: nextScheduleServiceId,
+        targetId: resolvedTargetId,
+        employeeId: resolvedTargetId,
         title: input.title ?? latest.title,
         prompt: input.prompt ?? latest.prompt,
         timing: nextTiming,
@@ -2472,6 +2534,7 @@ export class CloudScheduleService {
         stopCondition: input.stopCondition ?? latest.stopCondition,
         budget: nextBudget,
         state: nextState,
+        ...(latest.state === 'suspended' ? { stopReason: null, stoppedAt: null } : {}),
         pinnedRecipientFingerprint: nextRecipientFingerprint,
         recipientRevision: latestRecipChanged ? (latest.recipientRevision ?? 1) + 1 : (latest.recipientRevision ?? 1),
         updatedByMemberId: actorMemberId,

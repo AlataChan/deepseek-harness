@@ -1272,10 +1272,31 @@ describe('P2 Octopus Project Workspace schedules, identities, separate delivery 
     )
     expect(reapproved.occurrence.deliveryStatus).toBe('sent')
 
-    // 8. Project target withdrawal immediately suspends active schedules!
+    // 8. Project target withdrawal immediately suspends active schedules; designated manager can
+    //    rebind a non-host-admin suspended schedule to an active target/recipient & resume, while
+    //    host-admin emergencyDisableSchedule CANNOT be reactivated by a project manager!
     await boot4.svc.handleLiveRevocation({ kind: 'target_withdrawn', projectCode: 'proj-alpha', targetId: 'proj-alpha-emp' })
     expect(boot4.svc.getSchedule(driftSched2.scheduleRuleId)?.schedule.state).toBe('suspended')
     expect(boot4.svc.getSchedule(driftSched2.scheduleRuleId)?.schedule.stopReason?.toLowerCase()).toContain('withdrawn')
+
+    const reboundResumed = await boot4.svc.updateProjectSchedule({
+      projectCode: 'proj-alpha',
+      scheduleRuleId: driftSched2.scheduleRuleId,
+      targetId: 'proj-alpha-emp',
+      title: 'Rebound & Resumed Schedule',
+      state: 'active',
+    }, 'mgr-alice')
+    expect(reboundResumed.state).toBe('active')
+    expect(reboundResumed.stopReason).toBeNull()
+    expect(reboundResumed.title).toBe('Rebound & Resumed Schedule')
+
+    // Host-admin emergencyDisableSchedule MUST remain unrecoverable by project manager updateProjectSchedule!
+    await boot4.svc.emergencyDisableSchedule(driftSched2.scheduleRuleId, 'host-admin', 'Emergency kill switch')
+    await expect(boot4.svc.updateProjectSchedule({
+      projectCode: 'proj-alpha',
+      scheduleRuleId: driftSched2.scheduleRuleId,
+      state: 'active',
+    }, 'mgr-alice')).rejects.toMatchObject({ code: 'SCHEDULE_ALREADY_STOPPED' })
 
     // 9. Permanent revocation of project agent identity cannot be re-enabled!
     await boot4.svc.revokeProjectIdentity({

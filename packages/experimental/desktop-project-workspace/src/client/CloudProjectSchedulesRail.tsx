@@ -5,10 +5,11 @@
  * lifecycle status, host-configured tenant ceilings, project schedules, and
  * execution/delivery history to all authorized project members.
  *
- * Designated project managers can create, pause/resume, trigger, stop, and
- * reconcile project schedules through single-use Ed25519 `actionProof` + OS
- * native confirmation (`confirmProjectSchedule`) without ever touching SSH or
- * Linux host-admin sessions. Ordinary members see strictly read-only views.
+ * Designated project managers can create, modify (timing/prompt/target/budget),
+ * rebind recipients (including suspended recipient-drift schedules), pause/resume,
+ * trigger, stop, and reconcile project schedules through single-use Ed25519
+ * `actionProof` + OS native confirmation (`confirmProjectSchedule`) without ever
+ * touching SSH or Linux host-admin sessions. Ordinary members see strictly read-only views.
  *
  * @module @deepseek-ai/dsh-experimental-desktop-project-workspace/client/CloudProjectSchedulesRail
  */
@@ -19,11 +20,15 @@ import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 import type {
   CloudJsonObject,
   CloudProjectAgentIdentityView,
+  CloudProjectAuthorizedMember,
+  CloudProjectPublishedTarget,
   CloudProjectScheduleActionKind,
   CloudProjectScheduleBrokerPrepared,
   CloudProjectScheduleOccurrenceView,
   CloudProjectSchedulesOverview,
+  CloudProjectScheduleTimingView,
   CloudProjectScheduleView,
+  CloudTenantScheduleCeilingsView,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import type { CloudProjectWorkbenchOps } from './rpc-client.ts'
 import css from './ProjectWorkbench.module.css'
@@ -53,12 +58,40 @@ export interface CloudProjectSchedulesRailProps {
   readonly projectCode: string
   readonly isDesignatedManager: boolean
   readonly schedulesOverview: CloudProjectSchedulesOverview | undefined
+  readonly targets?: readonly CloudProjectPublishedTarget[] | undefined
+  readonly authorizedMembers?: readonly CloudProjectAuthorizedMember[] | undefined
   readonly locked: boolean
   readonly cloudOps: CloudProjectWorkbenchOps
   readonly onRefresh: () => Promise<void>
   readonly onNotice: (text: string) => void
   readonly nativeBroker?: ProjectScheduleNativeBroker | undefined
   readonly t: TranslateNS<'desktop-project-workspace'>
+}
+
+type TimingKindChoice = 'every' | 'cron' | 'at'
+
+interface ScheduleFormDraft {
+  readonly title: string
+  readonly prompt: string
+  readonly targetId: string
+  readonly timingKind: TimingKindChoice
+  readonly intervalSeconds: string
+  readonly cronExpression: string
+  readonly atTimestamp: string
+  readonly maxRunsText: string
+  readonly channel: 'feishu' | 'dingtalk'
+  readonly destinationType: 'p2p' | 'group'
+  readonly memberId: string
+  readonly appId: string
+  readonly enterpriseId: string
+  readonly personKey: string
+  readonly destinationChatId: string
+  readonly maxStepsPerRun: string
+  readonly maxRetriesPerOccurrence: string
+  readonly maxConsecutiveFailures: string
+  readonly maxTokensPerRun: string
+  readonly maxTokensPerScheduleTotal: string
+  readonly state: 'active' | 'paused'
 }
 
 function getWindowProjectScheduleBroker(): ProjectScheduleNativeBroker | undefined {
@@ -130,6 +163,210 @@ function receiptKindLabel(
   }
 }
 
+function extractTimingFields(timing: CloudProjectScheduleTimingView): {
+  readonly timingKind: TimingKindChoice
+  readonly intervalSeconds: string
+  readonly cronExpression: string
+  readonly atTimestamp: string
+} {
+  if (timing.kind === 'cron') {
+    return { timingKind: 'cron', intervalSeconds: '300', cronExpression: timing.cron.expression, atTimestamp: '' }
+  }
+  if (timing.kind === 'at') {
+    const rawAt = typeof timing.at === 'string'
+      ? timing.at
+      : 'date_time' in timing.at
+        ? timing.at.date_time
+        : `${timing.at.date}T${timing.at.time}`
+    return { timingKind: 'at', intervalSeconds: '300', cronExpression: '0 9 * * 1-5', atTimestamp: rawAt }
+  }
+  if (timing.kind === 'every') {
+    return {
+      timingKind: 'every',
+      intervalSeconds: String(timing.every_seconds),
+      cronExpression: '0 9 * * 1-5',
+      atTimestamp: '',
+    }
+  }
+  return { timingKind: 'every', intervalSeconds: '300', cronExpression: '0 9 * * 1-5', atTimestamp: '' }
+}
+
+function makeEditDraftFromRule(
+  rule: CloudProjectScheduleView,
+  ceilings: CloudTenantScheduleCeilingsView | undefined,
+): ScheduleFormDraft {
+  const timingFields = extractTimingFields(rule.timing)
+  return {
+    title: rule.title,
+    prompt: rule.prompt,
+    targetId: rule.targetId ?? rule.employeeId,
+    ...timingFields,
+    maxRunsText: rule.stopCondition.maxRuns !== null ? String(rule.stopCondition.maxRuns) : '',
+    channel: rule.recipient.channel,
+    destinationType: rule.recipient.destinationType,
+    memberId: rule.recipient.memberId ?? '',
+    appId: rule.recipient.appId,
+    enterpriseId: rule.recipient.enterpriseId,
+    personKey: rule.recipient.personKey,
+    destinationChatId: rule.recipient.destinationChatId,
+    maxStepsPerRun: String(rule.budget?.maxStepsPerRun ?? Math.min(8, ceilings?.maxStepsPerRun ?? 8)),
+    maxRetriesPerOccurrence: String(rule.budget?.maxRetriesPerOccurrence ?? Math.min(2, ceilings?.maxRetriesPerOccurrence ?? 2)),
+    maxConsecutiveFailures: String(rule.budget?.maxConsecutiveFailures ?? Math.min(3, ceilings?.maxConsecutiveFailures ?? 3)),
+    maxTokensPerRun: String(rule.budget?.maxTokensPerRun ?? Math.min(12000, ceilings?.maxTokensPerRun ?? 12000)),
+    maxTokensPerScheduleTotal: String(
+      rule.budget?.maxTokensPerScheduleTotal ?? Math.min(100000, ceilings?.maxTokensPerScheduleTotal ?? 100000),
+    ),
+    state: rule.state === 'paused' ? 'paused' : 'active',
+  }
+}
+
+function parseStrictInt(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const num = Number.parseInt(trimmed, 10)
+  return Number.isSafeInteger(num) ? num : null
+}
+
+function buildValidatedTimingAndBudget(
+  draft: {
+    readonly timingKind: TimingKindChoice
+    readonly intervalSeconds: string
+    readonly cronExpression: string
+    readonly atTimestamp: string
+    readonly channel: 'feishu' | 'dingtalk'
+    readonly maxStepsPerRun: string
+    readonly maxRetriesPerOccurrence: string
+    readonly maxConsecutiveFailures: string
+    readonly maxTokensPerRun: string
+    readonly maxTokensPerScheduleTotal: string
+  },
+  tz: string,
+  ceilings: CloudTenantScheduleCeilingsView | undefined,
+  t: TranslateNS<'desktop-project-workspace'>,
+):
+  | {
+    readonly ok: true
+    readonly timing: CloudJsonObject
+    readonly budget: CloudJsonObject
+  }
+  | { readonly ok: false; readonly error: string } {
+  const minInterval = ceilings?.minIntervalSeconds ?? 60
+  let timing: CloudJsonObject
+  if (draft.timingKind === 'every') {
+    const parsedInterval = draft.intervalSeconds.trim().length > 0
+      ? (parseStrictInt(draft.intervalSeconds) ?? Math.max(minInterval, 300))
+      : Math.max(minInterval, 300)
+    if (parsedInterval < minInterval) {
+      return { ok: false, error: t('cloud.schedules.validationIntervalMin', { min: minInterval }) }
+    }
+    timing = { kind: 'every', every_seconds: parsedInterval }
+  } else if (draft.timingKind === 'cron') {
+    const expr = draft.cronExpression.trim()
+    if (expr.length === 0) {
+      return { ok: false, error: t('cloud.schedules.validationCronRequired') }
+    }
+    timing = { kind: 'cron', cron: { expression: expr, time_zone: tz } }
+  } else {
+    const atVal = draft.atTimestamp.trim()
+    if (atVal.length === 0 || !Number.isFinite(Date.parse(atVal))) {
+      return { ok: false, error: t('cloud.schedules.validationAtRequired') }
+    }
+    timing = { kind: 'at', at: atVal }
+  }
+
+  if (ceilings !== undefined && !ceilings.allowedChannels.includes(draft.channel)) {
+    return { ok: false, error: t('cloud.schedules.validationChannelDisallowed', { channel: draft.channel }) }
+  }
+
+  const maxStepsCeil = ceilings?.maxStepsPerRun ?? 20
+  const maxRetriesCeil = ceilings?.maxRetriesPerOccurrence ?? 5
+  const maxFailuresCeil = ceilings?.maxConsecutiveFailures ?? 10
+  const maxTokRunCeil = ceilings?.maxTokensPerRun ?? 64000
+  const maxTokTotalCeil = ceilings?.maxTokensPerScheduleTotal ?? 500000
+
+  const steps = draft.maxStepsPerRun.trim().length > 0
+    ? parseStrictInt(draft.maxStepsPerRun)
+    : Math.min(8, maxStepsCeil)
+  if (steps === null || steps < 1 || steps > maxStepsCeil) {
+    return {
+      ok: false,
+      error: t('cloud.schedules.validationBudgetRange', {
+        field: t('cloud.schedules.budgetFieldSteps'),
+        min: 1,
+        max: maxStepsCeil,
+      }),
+    }
+  }
+
+  const retries = draft.maxRetriesPerOccurrence.trim().length > 0
+    ? parseStrictInt(draft.maxRetriesPerOccurrence)
+    : Math.min(2, maxRetriesCeil)
+  if (retries === null || retries < 0 || retries > maxRetriesCeil) {
+    return {
+      ok: false,
+      error: t('cloud.schedules.validationBudgetRange', {
+        field: t('cloud.schedules.budgetFieldRetries'),
+        min: 0,
+        max: maxRetriesCeil,
+      }),
+    }
+  }
+
+  const failures = draft.maxConsecutiveFailures.trim().length > 0
+    ? parseStrictInt(draft.maxConsecutiveFailures)
+    : Math.min(3, maxFailuresCeil)
+  if (failures === null || failures < 1 || failures > maxFailuresCeil) {
+    return {
+      ok: false,
+      error: t('cloud.schedules.validationBudgetRange', {
+        field: t('cloud.schedules.budgetFieldFailures'),
+        min: 1,
+        max: maxFailuresCeil,
+      }),
+    }
+  }
+
+  const tokensRun = draft.maxTokensPerRun.trim().length > 0
+    ? parseStrictInt(draft.maxTokensPerRun)
+    : Math.min(12000, maxTokRunCeil)
+  if (tokensRun === null || tokensRun < 100 || tokensRun > maxTokRunCeil) {
+    return {
+      ok: false,
+      error: t('cloud.schedules.validationBudgetRange', {
+        field: t('cloud.schedules.budgetFieldTokensRun'),
+        min: 100,
+        max: maxTokRunCeil,
+      }),
+    }
+  }
+
+  const tokensTotal = draft.maxTokensPerScheduleTotal.trim().length > 0
+    ? parseStrictInt(draft.maxTokensPerScheduleTotal)
+    : Math.min(100000, maxTokTotalCeil)
+  if (tokensTotal === null || tokensTotal < 1000 || tokensTotal > maxTokTotalCeil) {
+    return {
+      ok: false,
+      error: t('cloud.schedules.validationBudgetRange', {
+        field: t('cloud.schedules.budgetFieldTokensTotal'),
+        min: 1000,
+        max: maxTokTotalCeil,
+      }),
+    }
+  }
+
+  return {
+    ok: true,
+    timing,
+    budget: {
+      maxStepsPerRun: steps,
+      maxRetriesPerOccurrence: retries,
+      maxConsecutiveFailures: failures,
+      maxTokensPerRun: tokensRun,
+      maxTokensPerScheduleTotal: tokensTotal,
+    },
+  }
+}
+
 /**
  * Render the project schedules, visible identity ACL/lifecycle, tenant ceilings,
  * execution history, and designated-manager native-confirmed controls inside the right rail.
@@ -140,6 +377,8 @@ export function CloudProjectSchedulesRail({
   projectCode,
   isDesignatedManager,
   schedulesOverview,
+  targets = [],
+  authorizedMembers = [],
   locked,
   cloudOps,
   onRefresh,
@@ -147,34 +386,56 @@ export function CloudProjectSchedulesRail({
   nativeBroker,
   t,
 }: CloudProjectSchedulesRailProps) {
+  const ceilings = schedulesOverview?.ceilings
+  const identity = schedulesOverview?.identity ?? null
+  const activeTargets = targets.filter((target) => {
+    if (target.status !== 'active') return false
+    if (identity?.acl.allowedTargetIds !== null && identity?.acl.allowedTargetIds !== undefined) {
+      return identity.acl.allowedTargetIds.includes(target.publishedTargetId)
+    }
+    return true
+  })
+
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [dispatchId, setDispatchId] = useState('')
   const [title, setTitle] = useState('')
   const [prompt, setPrompt] = useState('')
+  const [targetId, setTargetId] = useState('')
+  const [timingKind, setTimingKind] = useState<TimingKindChoice>('every')
   const [intervalSeconds, setIntervalSeconds] = useState('300')
+  const [cronExpression, setCronExpression] = useState('0 9 * * 1-5')
+  const [atTimestamp, setAtTimestamp] = useState('')
   const [channel, setChannel] = useState<'feishu' | 'dingtalk'>('feishu')
   const [destinationType, setDestinationType] = useState<'p2p' | 'group'>('group')
+  const [memberId, setMemberId] = useState('')
   const [appId, setAppId] = useState('')
   const [enterpriseId, setEnterpriseId] = useState('')
   const [personKey, setPersonKey] = useState('')
   const [destinationChatId, setDestinationChatId] = useState('')
   const [maxRunsText, setMaxRunsText] = useState('')
+  const [budgetSteps, setBudgetSteps] = useState('')
+  const [budgetRetries, setBudgetRetries] = useState('')
+  const [budgetFailures, setBudgetFailures] = useState('')
+  const [budgetTokensRun, setBudgetTokensRun] = useState('')
+  const [budgetTokensTotal, setBudgetTokensTotal] = useState('')
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null)
+  const [editDraft, setEditDraft] = useState<ScheduleFormDraft | null>(null)
 
   const runConfirmedManagerAction = async (
     action: CloudProjectScheduleActionKind,
     payload: CloudJsonObject,
     audienceSummary: string,
     successNotice: string,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     if (!cloudOps.prepareProjectScheduleBroker) {
       setActionError(t('cloud.schedules.brokerUnavailable'))
-      return
+      return false
     }
     const broker = nativeBroker ?? getWindowProjectScheduleBroker()
     if (!broker?.confirmProjectSchedule) {
       setActionError(t('cloud.schedules.nativeConfirmRequired'))
-      return
+      return false
     }
     setBusy(true)
     setActionError(null)
@@ -211,51 +472,123 @@ export function CloudProjectSchedulesRail({
       }
       onNotice(successNotice)
       await onRefresh()
+      return true
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
       setActionError(t('error.generic', { message }))
+      return false
     } finally {
       setBusy(false)
     }
   }
 
   const handleCreateSchedule = async (): Promise<void> => {
-    const parsedInterval = Math.max(60, Number.parseInt(intervalSeconds.trim(), 10) || 300)
-    const parsedMaxRuns = maxRunsText.trim().length > 0 ? Number.parseInt(maxRunsText.trim(), 10) : null
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
-    await runConfirmedManagerAction(
+    const validated = buildValidatedTimingAndBudget(
+      {
+        timingKind,
+        intervalSeconds,
+        cronExpression,
+        atTimestamp,
+        channel,
+        maxStepsPerRun: budgetSteps,
+        maxRetriesPerOccurrence: budgetRetries,
+        maxConsecutiveFailures: budgetFailures,
+        maxTokensPerRun: budgetTokensRun,
+        maxTokensPerScheduleTotal: budgetTokensTotal,
+      },
+      tz,
+      ceilings,
+      t,
+    )
+    if (!validated.ok) {
+      setActionError(validated.error)
+      return
+    }
+    const parsedMaxRuns = maxRunsText.trim().length > 0 ? parseStrictInt(maxRunsText) : null
+    const trimmedTargetId = targetId.trim()
+    const trimmedMemberId = memberId.trim()
+    const succeeded = await runConfirmedManagerAction(
       'create_project_schedule',
       {
         dispatchId: dispatchId.trim(),
+        ...(trimmedTargetId.length > 0 ? { targetId: trimmedTargetId } : {}),
         title: title.trim(),
         prompt: prompt.trim(),
-        timing: { kind: 'every', every_seconds: parsedInterval },
+        timing: validated.timing,
         clientTimeZone: tz,
         recipient: {
           channel,
           appId: appId.trim(),
           enterpriseId: enterpriseId.trim(),
           personKey: personKey.trim(),
-          memberId: null,
+          memberId: trimmedMemberId.length > 0 ? trimmedMemberId : null,
           destinationChatId: destinationChatId.trim(),
           destinationType,
         },
         stopCondition: {
-          maxRuns: parsedMaxRuns !== null && Number.isInteger(parsedMaxRuns) && parsedMaxRuns > 0 ? parsedMaxRuns : null,
+          maxRuns: parsedMaxRuns !== null && parsedMaxRuns > 0 ? parsedMaxRuns : null,
           endAt: null,
           stopOnFailure: false,
         },
+        budget: validated.budget,
       },
       `${dispatchId.trim()} · ${title.trim()} · ${channel}/${destinationType}`,
       t('cloud.schedules.createdNotice'),
     )
-    setDispatchId('')
-    setTitle('')
-    setPrompt('')
+    if (succeeded) {
+      setDispatchId('')
+      setTitle('')
+      setPrompt('')
+    }
   }
 
-  const identity = schedulesOverview?.identity ?? null
-  const ceilings = schedulesOverview?.ceilings
+  const handleSaveEditSchedule = async (rule: CloudProjectScheduleView): Promise<void> => {
+    if (editDraft === null) return
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+    const validated = buildValidatedTimingAndBudget(editDraft, tz, ceilings, t)
+    if (!validated.ok) {
+      setActionError(validated.error)
+      return
+    }
+    const parsedMaxRuns = editDraft.maxRunsText.trim().length > 0 ? parseStrictInt(editDraft.maxRunsText) : null
+    const trimmedTargetId = editDraft.targetId.trim()
+    const trimmedMemberId = editDraft.memberId.trim()
+    const succeeded = await runConfirmedManagerAction(
+      'update_project_schedule',
+      {
+        scheduleRuleId: rule.scheduleRuleId,
+        ...(trimmedTargetId.length > 0 ? { targetId: trimmedTargetId } : {}),
+        title: editDraft.title.trim(),
+        prompt: editDraft.prompt.trim(),
+        timing: validated.timing,
+        clientTimeZone: tz,
+        recipient: {
+          channel: editDraft.channel,
+          appId: editDraft.appId.trim(),
+          enterpriseId: editDraft.enterpriseId.trim(),
+          personKey: editDraft.personKey.trim(),
+          memberId: trimmedMemberId.length > 0 ? trimmedMemberId : null,
+          destinationChatId: editDraft.destinationChatId.trim(),
+          destinationType: editDraft.destinationType,
+        },
+        stopCondition: {
+          maxRuns: parsedMaxRuns !== null && parsedMaxRuns > 0 ? parsedMaxRuns : null,
+          endAt: rule.stopCondition.endAt,
+          stopOnFailure: rule.stopCondition.stopOnFailure,
+        },
+        budget: validated.budget,
+        state: editDraft.state,
+      },
+      `${editDraft.title.trim()} · ${editDraft.channel}/${editDraft.destinationType} -> ${editDraft.state}`,
+      t('cloud.schedules.updatedNotice'),
+    )
+    if (succeeded) {
+      setEditingRuleId(null)
+      setEditDraft(null)
+    }
+  }
+
   const schedules = schedulesOverview?.schedules ?? []
   const occurrences = schedulesOverview?.occurrences ?? []
   const disabled = locked || busy
@@ -359,6 +692,21 @@ export function CloudProjectSchedulesRail({
                 onChange={(e) => { setTitle(e.target.value) }}
                 data-testid="cloud-proj-sched-title"
               />
+              <select
+                className={css.select}
+                aria-label={t('cloud.schedules.targetLabel')}
+                value={targetId}
+                disabled={disabled}
+                onChange={(e) => { setTargetId(e.target.value) }}
+                data-testid="cloud-proj-sched-target"
+              >
+                <option value="">{t('cloud.schedules.targetDefault')}</option>
+                {activeTargets.map(target => (
+                  <option key={target.publishedTargetId} value={target.publishedTargetId}>
+                    {`${target.name} (${target.publishedTargetId})`}
+                  </option>
+                ))}
+              </select>
               <textarea
                 className={css.textarea}
                 rows={2}
@@ -369,14 +717,48 @@ export function CloudProjectSchedulesRail({
                 data-testid="cloud-proj-sched-prompt"
               />
               <div className={css.row}>
-                <input
-                  className={css.input}
-                  placeholder={t('cloud.schedules.intervalPlaceholder')}
-                  value={intervalSeconds}
+                <select
+                  className={css.select}
+                  value={timingKind}
                   disabled={disabled}
-                  onChange={(e) => { setIntervalSeconds(e.target.value) }}
-                  data-testid="cloud-proj-sched-interval"
-                />
+                  onChange={(e) => {
+                    const next = e.target.value
+                    setTimingKind(next === 'cron' ? 'cron' : next === 'at' ? 'at' : 'every')
+                  }}
+                  data-testid="cloud-proj-sched-timing-kind"
+                >
+                  <option value="every">{t('cloud.schedules.timingKindEvery')}</option>
+                  <option value="cron">{t('cloud.schedules.timingKindCron')}</option>
+                  <option value="at">{t('cloud.schedules.timingKindAt')}</option>
+                </select>
+                {timingKind === 'every' ? (
+                  <input
+                    className={css.input}
+                    placeholder={t('cloud.schedules.intervalPlaceholder')}
+                    value={intervalSeconds}
+                    disabled={disabled}
+                    onChange={(e) => { setIntervalSeconds(e.target.value) }}
+                    data-testid="cloud-proj-sched-interval"
+                  />
+                ) : timingKind === 'cron' ? (
+                  <input
+                    className={css.input}
+                    placeholder={t('cloud.schedules.cronPlaceholder')}
+                    value={cronExpression}
+                    disabled={disabled}
+                    onChange={(e) => { setCronExpression(e.target.value) }}
+                    data-testid="cloud-proj-sched-cron"
+                  />
+                ) : (
+                  <input
+                    className={css.input}
+                    placeholder={t('cloud.schedules.atPlaceholder')}
+                    value={atTimestamp}
+                    disabled={disabled}
+                    onChange={(e) => { setAtTimestamp(e.target.value) }}
+                    data-testid="cloud-proj-sched-at"
+                  />
+                )}
                 <input
                   className={css.input}
                   placeholder={t('cloud.schedules.maxRunsPlaceholder')}
@@ -408,6 +790,22 @@ export function CloudProjectSchedulesRail({
                   <option value="p2p">{t('cloud.schedules.destDm')}</option>
                 </select>
               </div>
+              {authorizedMembers.length > 0 && (
+                <select
+                  className={css.select}
+                  value={memberId}
+                  disabled={disabled}
+                  onChange={(e) => { setMemberId(e.target.value) }}
+                  data-testid="cloud-proj-sched-member-id"
+                >
+                  <option value="">{t('cloud.schedules.memberOptional')}</option>
+                  {authorizedMembers.map(member => (
+                    <option key={member.memberId} value={member.memberId}>
+                      {`${member.displayName} (${member.memberId})`}
+                    </option>
+                  ))}
+                </select>
+              )}
               <input
                 className={css.input}
                 placeholder={t('cloud.schedules.appIdPlaceholder')}
@@ -440,6 +838,51 @@ export function CloudProjectSchedulesRail({
                 onChange={(e) => { setDestinationChatId(e.target.value) }}
                 data-testid="cloud-proj-sched-dest-chat"
               />
+              <div className={css.muted}>{t('cloud.schedules.budgetHeading')}</div>
+              <div className={css.row}>
+                <input
+                  className={css.input}
+                  placeholder={t('cloud.schedules.budgetStepsPlaceholder', { max: ceilings?.maxStepsPerRun ?? 20 })}
+                  value={budgetSteps}
+                  disabled={disabled}
+                  onChange={(e) => { setBudgetSteps(e.target.value) }}
+                  data-testid="cloud-proj-sched-budget-steps"
+                />
+                <input
+                  className={css.input}
+                  placeholder={t('cloud.schedules.budgetRetriesPlaceholder', { max: ceilings?.maxRetriesPerOccurrence ?? 5 })}
+                  value={budgetRetries}
+                  disabled={disabled}
+                  onChange={(e) => { setBudgetRetries(e.target.value) }}
+                  data-testid="cloud-proj-sched-budget-retries"
+                />
+              </div>
+              <div className={css.row}>
+                <input
+                  className={css.input}
+                  placeholder={t('cloud.schedules.budgetFailuresPlaceholder', { max: ceilings?.maxConsecutiveFailures ?? 10 })}
+                  value={budgetFailures}
+                  disabled={disabled}
+                  onChange={(e) => { setBudgetFailures(e.target.value) }}
+                  data-testid="cloud-proj-sched-budget-failures"
+                />
+                <input
+                  className={css.input}
+                  placeholder={t('cloud.schedules.budgetTokensRunPlaceholder', { max: ceilings?.maxTokensPerRun ?? 64000 })}
+                  value={budgetTokensRun}
+                  disabled={disabled}
+                  onChange={(e) => { setBudgetTokensRun(e.target.value) }}
+                  data-testid="cloud-proj-sched-budget-tokens-run"
+                />
+              </div>
+              <input
+                className={css.input}
+                placeholder={t('cloud.schedules.budgetTokensTotalPlaceholder', { max: ceilings?.maxTokensPerScheduleTotal ?? 500000 })}
+                value={budgetTokensTotal}
+                disabled={disabled}
+                onChange={(e) => { setBudgetTokensTotal(e.target.value) }}
+                data-testid="cloud-proj-sched-budget-tokens-total"
+              />
               <button
                 type="button"
                 className={clsx(css.btn, css.btnPrimary)}
@@ -470,92 +913,381 @@ export function CloudProjectSchedulesRail({
               <div className={css.muted}>{t('cloud.schedules.empty')}</div>
             ) : (
               <div className={css.list}>
-                {schedules.map(rule => (
-                  <div
-                    key={rule.scheduleRuleId}
-                    className={css.listItem}
-                    data-testid={`cloud-proj-sched-row-${rule.scheduleRuleId}`}
-                  >
-                    <div>
-                      <div>{rule.title}</div>
-                      <div className={css.muted}>
-                        {`${rule.dispatchId ?? rule.scheduleRuleId} · ${rule.recipient.channel}/${rule.recipient.destinationType}`}
-                      </div>
-                      <div className={css.row}>
-                        <span className={css.badge}>{scheduleStateLabel(rule.state, t)}</span>
-                        {rule.circuitBreakerState !== undefined && rule.circuitBreakerState !== 'closed' && (
-                          <span className={clsx(css.badge, css.badgePrivate)}>
-                            {rule.circuitBreakerState}
+                {schedules.map((rule) => {
+                  const canEditOrRebind = isDesignatedManager && (
+                    rule.state === 'active'
+                    || rule.state === 'paused'
+                    || (
+                      rule.state === 'suspended'
+                      && (rule.circuitBreakerState === undefined || rule.circuitBreakerState === 'closed')
+                    )
+                  )
+                  const isEditingThis = editingRuleId === rule.scheduleRuleId && editDraft !== null
+                  return (
+                    <div
+                      key={rule.scheduleRuleId}
+                      className={css.listItem}
+                      data-testid={`cloud-proj-sched-row-${rule.scheduleRuleId}`}
+                    >
+                      <div>
+                        <div>{rule.title}</div>
+                        <div className={css.muted}>
+                          {`${rule.dispatchId ?? rule.scheduleRuleId} · ${rule.targetId ?? rule.employeeId} · ${rule.recipient.channel}/${rule.recipient.destinationType}`}
+                        </div>
+                        <div className={css.row}>
+                          <span className={css.badge}>{scheduleStateLabel(rule.state, t)}</span>
+                          {rule.circuitBreakerState !== undefined && rule.circuitBreakerState !== 'closed' && (
+                            <span className={clsx(css.badge, css.badgePrivate)}>
+                              {rule.circuitBreakerState}
+                            </span>
+                          )}
+                          <span className={css.muted}>
+                            {t('cloud.schedules.runsAndTokens', {
+                              runs: rule.runCount,
+                              tokens: rule.totalTokensUsed ?? 0,
+                            })}
                           </span>
+                        </div>
+                        {rule.budget !== undefined && (
+                          <div className={css.muted}>
+                            {t('cloud.schedules.budgetSummary', {
+                              steps: rule.budget.maxStepsPerRun,
+                              retries: rule.budget.maxRetriesPerOccurrence,
+                              tokensRun: rule.budget.maxTokensPerRun,
+                              tokensTotal: rule.budget.maxTokensPerScheduleTotal,
+                            })}
+                          </div>
                         )}
-                        <span className={css.muted}>
-                          {t('cloud.schedules.runsAndTokens', {
-                            runs: rule.runCount,
-                            tokens: rule.totalTokensUsed ?? 0,
-                          })}
-                        </span>
+                        {rule.stopReason !== null && (
+                          <div className={css.muted}>{rule.stopReason}</div>
+                        )}
                       </div>
-                      {rule.stopReason !== null && (
-                        <div className={css.muted}>{rule.stopReason}</div>
+                      {isDesignatedManager && (rule.state === 'active' || rule.state === 'paused' || canEditOrRebind) && (
+                        <div className={css.row}>
+                          {canEditOrRebind && (
+                            <button
+                              type="button"
+                              className={css.btn}
+                              disabled={disabled}
+                              data-testid={`cloud-proj-sched-edit-${rule.scheduleRuleId}`}
+                              onClick={() => {
+                                if (isEditingThis) {
+                                  setEditingRuleId(null)
+                                  setEditDraft(null)
+                                } else {
+                                  setActionError(null)
+                                  setEditingRuleId(rule.scheduleRuleId)
+                                  setEditDraft(makeEditDraftFromRule(rule, ceilings))
+                                }
+                              }}
+                            >
+                              {rule.state === 'suspended' ? t('cloud.schedules.rebindResumeBtn') : t('cloud.schedules.editBtn')}
+                            </button>
+                          )}
+                          {(rule.state === 'active' || rule.state === 'paused') && (
+                            <button
+                              type="button"
+                              className={css.btn}
+                              disabled={disabled}
+                              data-testid={`cloud-proj-sched-toggle-${rule.scheduleRuleId}`}
+                              onClick={() => {
+                                const nextState = rule.state === 'active' ? 'paused' : 'active'
+                                void runConfirmedManagerAction(
+                                  'update_project_schedule',
+                                  { scheduleRuleId: rule.scheduleRuleId, state: nextState },
+                                  `${rule.title} -> ${nextState}`,
+                                  t('cloud.schedules.updatedNotice'),
+                                )
+                              }}
+                            >
+                              {rule.state === 'active' ? t('cloud.schedules.pauseBtn') : t('cloud.schedules.resumeBtn')}
+                            </button>
+                          )}
+                          {rule.state === 'active' && (
+                            <button
+                              type="button"
+                              className={css.btn}
+                              disabled={disabled}
+                              data-testid={`cloud-proj-sched-trigger-${rule.scheduleRuleId}`}
+                              onClick={() => {
+                                void runConfirmedManagerAction(
+                                  'trigger_project_schedule',
+                                  { scheduleRuleId: rule.scheduleRuleId },
+                                  `${rule.title} (${rule.scheduleRuleId})`,
+                                  t('cloud.schedules.triggeredNotice'),
+                                )
+                              }}
+                            >
+                              {t('cloud.schedules.triggerBtn')}
+                            </button>
+                          )}
+                          {(rule.state === 'active' || rule.state === 'paused') && (
+                            <button
+                              type="button"
+                              className={clsx(css.btn, css.btnDanger)}
+                              disabled={disabled}
+                              data-testid={`cloud-proj-sched-stop-${rule.scheduleRuleId}`}
+                              onClick={() => {
+                                void runConfirmedManagerAction(
+                                  'stop_project_schedule',
+                                  { scheduleRuleId: rule.scheduleRuleId, reason: 'Stopped by designated project manager' },
+                                  `${rule.title} (${rule.scheduleRuleId})`,
+                                  t('cloud.schedules.stoppedNotice'),
+                                )
+                              }}
+                            >
+                              {t('cloud.schedules.stopBtn')}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {editingRuleId === rule.scheduleRuleId && editDraft !== null && (
+                        <div
+                          className={css.section}
+                          data-testid={`cloud-proj-sched-edit-form-${rule.scheduleRuleId}`}
+                        >
+                          <span className={css.sectionTitle}>{t('cloud.schedules.editHeading')}</span>
+                          <input
+                            className={css.input}
+                            placeholder={t('cloud.schedules.titlePlaceholder')}
+                            value={editDraft.title}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, title: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-title-${rule.scheduleRuleId}`}
+                          />
+                          <select
+                            className={css.select}
+                            aria-label={t('cloud.schedules.targetLabel')}
+                            value={editDraft.targetId}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, targetId: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-target-${rule.scheduleRuleId}`}
+                          >
+                            {!activeTargets.some(tgt => tgt.publishedTargetId === editDraft.targetId) && editDraft.targetId.length > 0 && (
+                              <option value={editDraft.targetId}>{editDraft.targetId}</option>
+                            )}
+                            {activeTargets.map(target => (
+                              <option key={target.publishedTargetId} value={target.publishedTargetId}>
+                                {`${target.name} (${target.publishedTargetId})`}
+                              </option>
+                            ))}
+                          </select>
+                          <textarea
+                            className={css.textarea}
+                            rows={2}
+                            placeholder={t('cloud.schedules.promptPlaceholder')}
+                            value={editDraft.prompt}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, prompt: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-prompt-${rule.scheduleRuleId}`}
+                          />
+                          <div className={css.row}>
+                            <select
+                              className={css.select}
+                              value={editDraft.timingKind}
+                              disabled={disabled}
+                              onChange={(e) => {
+                                const next = e.target.value
+                                setEditDraft({
+                                  ...editDraft,
+                                  timingKind: next === 'cron' ? 'cron' : next === 'at' ? 'at' : 'every',
+                                })
+                              }}
+                              data-testid={`cloud-proj-sched-edit-timing-kind-${rule.scheduleRuleId}`}
+                            >
+                              <option value="every">{t('cloud.schedules.timingKindEvery')}</option>
+                              <option value="cron">{t('cloud.schedules.timingKindCron')}</option>
+                              <option value="at">{t('cloud.schedules.timingKindAt')}</option>
+                            </select>
+                            {editDraft.timingKind === 'every' ? (
+                              <input
+                                className={css.input}
+                                placeholder={t('cloud.schedules.intervalPlaceholder')}
+                                value={editDraft.intervalSeconds}
+                                disabled={disabled}
+                                onChange={(e) => { setEditDraft({ ...editDraft, intervalSeconds: e.target.value }) }}
+                                data-testid={`cloud-proj-sched-edit-interval-${rule.scheduleRuleId}`}
+                              />
+                            ) : editDraft.timingKind === 'cron' ? (
+                              <input
+                                className={css.input}
+                                placeholder={t('cloud.schedules.cronPlaceholder')}
+                                value={editDraft.cronExpression}
+                                disabled={disabled}
+                                onChange={(e) => { setEditDraft({ ...editDraft, cronExpression: e.target.value }) }}
+                                data-testid={`cloud-proj-sched-edit-cron-${rule.scheduleRuleId}`}
+                              />
+                            ) : (
+                              <input
+                                className={css.input}
+                                placeholder={t('cloud.schedules.atPlaceholder')}
+                                value={editDraft.atTimestamp}
+                                disabled={disabled}
+                                onChange={(e) => { setEditDraft({ ...editDraft, atTimestamp: e.target.value }) }}
+                                data-testid={`cloud-proj-sched-edit-at-${rule.scheduleRuleId}`}
+                              />
+                            )}
+                          </div>
+                          <div className={css.row}>
+                            <select
+                              className={css.select}
+                              value={editDraft.channel}
+                              disabled={disabled}
+                              onChange={(e) => {
+                                setEditDraft({
+                                  ...editDraft,
+                                  channel: e.target.value === 'dingtalk' ? 'dingtalk' : 'feishu',
+                                })
+                              }}
+                              data-testid={`cloud-proj-sched-edit-channel-${rule.scheduleRuleId}`}
+                            >
+                              <option value="feishu">{t('cloud.channel.feishu')}</option>
+                              <option value="dingtalk">{t('cloud.channel.dingtalk')}</option>
+                            </select>
+                            <select
+                              className={css.select}
+                              value={editDraft.destinationType}
+                              disabled={disabled}
+                              onChange={(e) => {
+                                setEditDraft({
+                                  ...editDraft,
+                                  destinationType: e.target.value === 'p2p' ? 'p2p' : 'group',
+                                })
+                              }}
+                              data-testid={`cloud-proj-sched-edit-dest-type-${rule.scheduleRuleId}`}
+                            >
+                              <option value="group">{t('cloud.schedules.destGroup')}</option>
+                              <option value="p2p">{t('cloud.schedules.destDm')}</option>
+                            </select>
+                          </div>
+                          {authorizedMembers.length > 0 && (
+                            <select
+                              className={css.select}
+                              value={editDraft.memberId}
+                              disabled={disabled}
+                              onChange={(e) => { setEditDraft({ ...editDraft, memberId: e.target.value }) }}
+                              data-testid={`cloud-proj-sched-edit-member-id-${rule.scheduleRuleId}`}
+                            >
+                              <option value="">{t('cloud.schedules.memberOptional')}</option>
+                              {authorizedMembers.map(member => (
+                                <option key={member.memberId} value={member.memberId}>
+                                  {`${member.displayName} (${member.memberId})`}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <input
+                            className={css.input}
+                            placeholder={t('cloud.schedules.appIdPlaceholder')}
+                            value={editDraft.appId}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, appId: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-app-id-${rule.scheduleRuleId}`}
+                          />
+                          <input
+                            className={css.input}
+                            placeholder={t('cloud.schedules.enterpriseIdPlaceholder')}
+                            value={editDraft.enterpriseId}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, enterpriseId: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-enterprise-id-${rule.scheduleRuleId}`}
+                          />
+                          <input
+                            className={css.input}
+                            placeholder={t('cloud.schedules.personKeyPlaceholder')}
+                            value={editDraft.personKey}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, personKey: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-person-key-${rule.scheduleRuleId}`}
+                          />
+                          <input
+                            className={css.input}
+                            placeholder={t('cloud.schedules.destChatPlaceholder')}
+                            value={editDraft.destinationChatId}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, destinationChatId: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-dest-chat-${rule.scheduleRuleId}`}
+                          />
+                          <div className={css.row}>
+                            <input
+                              className={css.input}
+                              placeholder={t('cloud.schedules.budgetStepsPlaceholder', { max: ceilings?.maxStepsPerRun ?? 20 })}
+                              value={editDraft.maxStepsPerRun}
+                              disabled={disabled}
+                              onChange={(e) => { setEditDraft({ ...editDraft, maxStepsPerRun: e.target.value }) }}
+                              data-testid={`cloud-proj-sched-edit-budget-steps-${rule.scheduleRuleId}`}
+                            />
+                            <input
+                              className={css.input}
+                              placeholder={t('cloud.schedules.budgetRetriesPlaceholder', { max: ceilings?.maxRetriesPerOccurrence ?? 5 })}
+                              value={editDraft.maxRetriesPerOccurrence}
+                              disabled={disabled}
+                              onChange={(e) => { setEditDraft({ ...editDraft, maxRetriesPerOccurrence: e.target.value }) }}
+                              data-testid={`cloud-proj-sched-edit-budget-retries-${rule.scheduleRuleId}`}
+                            />
+                          </div>
+                          <div className={css.row}>
+                            <input
+                              className={css.input}
+                              placeholder={t('cloud.schedules.budgetFailuresPlaceholder', { max: ceilings?.maxConsecutiveFailures ?? 10 })}
+                              value={editDraft.maxConsecutiveFailures}
+                              disabled={disabled}
+                              onChange={(e) => { setEditDraft({ ...editDraft, maxConsecutiveFailures: e.target.value }) }}
+                              data-testid={`cloud-proj-sched-edit-budget-failures-${rule.scheduleRuleId}`}
+                            />
+                            <input
+                              className={css.input}
+                              placeholder={t('cloud.schedules.budgetTokensRunPlaceholder', { max: ceilings?.maxTokensPerRun ?? 64000 })}
+                              value={editDraft.maxTokensPerRun}
+                              disabled={disabled}
+                              onChange={(e) => { setEditDraft({ ...editDraft, maxTokensPerRun: e.target.value }) }}
+                              data-testid={`cloud-proj-sched-edit-budget-tokens-run-${rule.scheduleRuleId}`}
+                            />
+                          </div>
+                          <input
+                            className={css.input}
+                            placeholder={t('cloud.schedules.budgetTokensTotalPlaceholder', { max: ceilings?.maxTokensPerScheduleTotal ?? 500000 })}
+                            value={editDraft.maxTokensPerScheduleTotal}
+                            disabled={disabled}
+                            onChange={(e) => { setEditDraft({ ...editDraft, maxTokensPerScheduleTotal: e.target.value }) }}
+                            data-testid={`cloud-proj-sched-edit-budget-tokens-total-${rule.scheduleRuleId}`}
+                          />
+                          <div className={css.row}>
+                            <button
+                              type="button"
+                              className={clsx(css.btn, css.btnPrimary)}
+                              disabled={
+                                disabled
+                                || !editDraft.title.trim()
+                                || !editDraft.prompt.trim()
+                                || !editDraft.appId.trim()
+                                || !editDraft.enterpriseId.trim()
+                                || !editDraft.personKey.trim()
+                                || !editDraft.destinationChatId.trim()
+                              }
+                              data-testid={`cloud-proj-sched-edit-save-${rule.scheduleRuleId}`}
+                              onClick={() => { void handleSaveEditSchedule(rule) }}
+                            >
+                              {t('cloud.schedules.saveEditBtn')}
+                            </button>
+                            <button
+                              type="button"
+                              className={css.btn}
+                              disabled={disabled}
+                              data-testid={`cloud-proj-sched-edit-cancel-${rule.scheduleRuleId}`}
+                              onClick={() => {
+                                setEditingRuleId(null)
+                                setEditDraft(null)
+                              }}
+                            >
+                              {t('cloud.schedules.cancelEditBtn')}
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                    {isDesignatedManager && (rule.state === 'active' || rule.state === 'paused') && (
-                      <div className={css.row}>
-                        <button
-                          type="button"
-                          className={css.btn}
-                          disabled={disabled}
-                          data-testid={`cloud-proj-sched-toggle-${rule.scheduleRuleId}`}
-                          onClick={() => {
-                            const nextState = rule.state === 'active' ? 'paused' : 'active'
-                            void runConfirmedManagerAction(
-                              'update_project_schedule',
-                              { scheduleRuleId: rule.scheduleRuleId, state: nextState },
-                              `${rule.title} -> ${nextState}`,
-                              t('cloud.schedules.updatedNotice'),
-                            )
-                          }}
-                        >
-                          {rule.state === 'active' ? t('cloud.schedules.pauseBtn') : t('cloud.schedules.resumeBtn')}
-                        </button>
-                        {rule.state === 'active' && (
-                          <button
-                            type="button"
-                            className={css.btn}
-                            disabled={disabled}
-                            data-testid={`cloud-proj-sched-trigger-${rule.scheduleRuleId}`}
-                            onClick={() => {
-                              void runConfirmedManagerAction(
-                                'trigger_project_schedule',
-                                { scheduleRuleId: rule.scheduleRuleId },
-                                `${rule.title} (${rule.scheduleRuleId})`,
-                                t('cloud.schedules.triggeredNotice'),
-                              )
-                            }}
-                          >
-                            {t('cloud.schedules.triggerBtn')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={clsx(css.btn, css.btnDanger)}
-                          disabled={disabled}
-                          data-testid={`cloud-proj-sched-stop-${rule.scheduleRuleId}`}
-                          onClick={() => {
-                            void runConfirmedManagerAction(
-                              'stop_project_schedule',
-                              { scheduleRuleId: rule.scheduleRuleId, reason: 'Stopped by designated project manager' },
-                              `${rule.title} (${rule.scheduleRuleId})`,
-                              t('cloud.schedules.stoppedNotice'),
-                            )
-                          }}
-                        >
-                          {t('cloud.schedules.stopBtn')}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </div>
