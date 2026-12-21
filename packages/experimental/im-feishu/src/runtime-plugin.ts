@@ -244,6 +244,7 @@ declare module '@deepseek-ai/cordis' {
     imConnectorFeishuBaseProvider?: FeishuBaseProvider
     imConnectorFeishuBaseFetch?: HttpFetchFn
     imCloudScheduleSender?: CloudScheduleRuntimeHooks['sendOutboundMessage']
+    imCloudProjectScheduleSender?: CloudScheduleRuntimeHooks['sendOutboundMessage']
     imProjectPublicationSender?: ProjectPublicationOutboundSender
     imAdminTlsAddress?: { readonly host: string; readonly port: number }
   }
@@ -383,6 +384,8 @@ export const runtimePluginConfigSchema = z.object({
     projectWorkspace: z.object({
       limits: cloudProjectWorkspaceLimitsSchema.optional(),
       kbWorker: projectKbWorkerConfigSchema.optional(),
+      /** Enable P2 project-owned 24x7 schedule dispatch on Linux (also governable live by SSH host admin ceilings). */
+      projectSchedulerEnabled: z.boolean().default(true),
     }).strict().optional(),
   }).strict().superRefine((admin, ctx) => {
     const policyFields = [
@@ -1879,13 +1882,27 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       })
       projectWorkspaceRef.current = projectWorkspaceService
       projectWorkspace = projectWorkspaceService
+      service.attachCloudProjectWorkspaceService(projectWorkspaceService)
       ctx.effect(
         () => boundDeploymentStore.registerRevocationListener((event) => {
           projectWorkspaceService.abortActiveAssignmentsMatching(event)
+          if (cloudScheduleService !== undefined) {
+            void cloudScheduleService.handleLiveRevocation(event).catch((err: unknown) => {
+              ctx.logger.warn('Failed to propagate live revocation to cloud schedule service', err)
+            })
+          }
         }),
-        'IM project assignment live revocation abort',
+        'IM project assignment and schedule live revocation abort',
       )
-      registerResidentProjectWorkspaceTools(ctx, service, deploymentStore, projectWorkspaceService, artifactStore)
+      registerResidentProjectWorkspaceTools(
+        ctx,
+        service,
+        deploymentStore,
+        projectWorkspaceService,
+        artifactStore,
+        () => cloudScheduleService,
+        () => liveDingTalkStore,
+      )
       deploymentStore.attachProjectReadinessHook(() => {
         const regTools = new Set<string>(OPTIONAL_PROJECT_TOOLS.filter(t => ctx.tools.get(t) !== undefined))
         const stReadiness = getStandingTeamReadiness()
@@ -2050,53 +2067,108 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           tenantId: config.tenantId,
           isProjectAuthorized: projectCode => authorizedProjects.includes(projectCode),
           activeEmployeeId: () => boundDeploymentStore.currentActiveRevision().manifest?.target.id ?? null,
-          checkRecipientLiveAuthorization: (schedule) => {
-            const activeState = boundDeploymentStore.currentActiveState()
+          resolveProjectTargetId: (projectCode, preferredTargetId) => {
+            if (preferredTargetId !== undefined && preferredTargetId !== null) {
+              const direct = boundDeploymentStore.getProjectTarget(projectCode, preferredTargetId)
+              if (direct !== undefined && direct.status === 'active') return direct.publishedTargetId
+              const activeRev = boundDeploymentStore.currentActiveRevision()
+              if (
+                activeRev.projectCode === projectCode
+                && (activeRev.revokedAt === undefined || activeRev.revokedAt === null)
+                && activeRev.manifest?.target.id === preferredTargetId
+              ) {
+                return preferredTargetId
+              }
+              return null
+            }
+            const activeTarget = boundDeploymentStore.listProjectTargets(projectCode).find(t => t.status === 'active')
+            if (activeTarget !== undefined) return activeTarget.publishedTargetId
             const activeRev = boundDeploymentStore.currentActiveRevision()
-            if ((activeRev.revokedAt !== undefined && activeRev.revokedAt !== null) || !activeRev.manifest) {
-              return { allowed: false, reason: 'No active non-revoked published revision is available for scheduled execution' }
+            if (activeRev.projectCode === projectCode && (activeRev.revokedAt === undefined || activeRev.revokedAt === null)) {
+              return activeRev.manifest?.target.id ?? null
             }
-            if (activeRev.projectCode !== schedule.projectCode) {
-              return {
-                allowed: false,
-                reason: `Active revision belongs to project '${activeRev.projectCode}', not '${schedule.projectCode}'`,
+            return null
+          },
+          getAuthorizationSeqs: () => ({
+            authorizationSeq: boundDeploymentStore.currentAuthorizationSeq(),
+            membershipAuthSeq: boundDeploymentStore.currentMembershipAuthSeq(),
+          }),
+          checkRecipientLiveAuthorization: (schedule, checkOptions) => {
+            const activeState = boundDeploymentStore.currentActiveState()
+            const effectiveRecipient = checkOptions?.recipientOverride ?? schedule.recipient
+            const targetKey = schedule.targetId ?? schedule.employeeId
+            const projectTarget = boundDeploymentStore.getProjectTarget(schedule.projectCode, targetKey)
+            let resolvedRev = boundDeploymentStore.currentActiveRevision()
+            let resolvedGen = activeState.generation
+            if (projectTarget !== undefined) {
+              if (projectTarget.status !== 'active') {
+                return {
+                  allowed: false,
+                  reason: `Published target '${targetKey}' on project '${schedule.projectCode}' has been withdrawn`,
+                }
+              }
+              const targetRev = boundDeploymentStore.getRevision(projectTarget.activeRevisionId)
+              if (!targetRev || (targetRev.revokedAt !== undefined && targetRev.revokedAt !== null) || !targetRev.manifest) {
+                return { allowed: false, reason: `Published revision '${projectTarget.activeRevisionId}' is revoked or missing` }
+              }
+              resolvedRev = targetRev
+              resolvedGen = projectTarget.generation
+            } else {
+              if ((resolvedRev.revokedAt !== undefined && resolvedRev.revokedAt !== null) || !resolvedRev.manifest) {
+                return { allowed: false, reason: 'No active non-revoked published revision is available for scheduled execution' }
+              }
+              if (resolvedRev.projectCode !== schedule.projectCode) {
+                return {
+                  allowed: false,
+                  reason: `Active revision belongs to project '${resolvedRev.projectCode}', not '${schedule.projectCode}'`,
+                }
+              }
+              if (resolvedRev.manifest.target.id !== schedule.employeeId) {
+                return {
+                  allowed: false,
+                  reason: `Scheduled employee '${schedule.employeeId}' is no longer the active published employee`,
+                }
               }
             }
-            if (activeRev.manifest.target.id !== schedule.employeeId) {
-              return {
-                allowed: false,
-                reason: `Scheduled employee '${schedule.employeeId}' is no longer the active published employee`,
-              }
-            }
-            if (schedule.recipient.memberId !== null) {
+            if (effectiveRecipient.memberId !== null) {
               const activeMember = boundDeploymentStore.listActiveOrgMembers().find(
-                m => m.memberId === schedule.recipient.memberId && m.authorizedProjects.includes(schedule.projectCode),
+                m => m.memberId === effectiveRecipient.memberId && m.authorizedProjects.includes(schedule.projectCode),
               )
               if (!activeMember) {
-                return { allowed: false, reason: `Member '${schedule.recipient.memberId}' is no longer authorized on project '${schedule.projectCode}'` }
+                return {
+                  allowed: false,
+                  reason: `Member '${effectiveRecipient.memberId}' is no longer authorized on project '${schedule.projectCode}'`,
+                }
+              }
+              const memberDevices = boundDeploymentStore.listOrgDevicesForMember(activeMember.memberId)
+              if (memberDevices.length > 0 && memberDevices.every(d => d.status !== 'active')) {
+                return {
+                  allowed: false,
+                  reason: `All enrolled devices for recipient member '${activeMember.memberId}' have been revoked`,
+                }
               }
             }
-            if (schedule.recipient.channel === 'feishu') {
-              if (schedule.recipient.destinationType === 'group') {
+            if (effectiveRecipient.channel === 'feishu') {
+              if (effectiveRecipient.destinationType === 'group') {
                 const activeGroup = boundDeploymentStore.listBoundGroupRoutes().find(route => (
                   route.enabled
                   && route.disabledAt === null
                   && route.projectCode === schedule.projectCode
-                  && route.appId === schedule.recipient.appId
-                  && route.chatId === schedule.recipient.destinationChatId
+                  && route.appId === effectiveRecipient.appId
+                  && route.chatId === effectiveRecipient.destinationChatId
                 ))
                 if (!activeGroup) {
-                  return { allowed: false, reason: `Bound Feishu group '${schedule.recipient.destinationChatId}' is no longer active` }
+                  return { allowed: false, reason: `Bound Feishu group '${effectiveRecipient.destinationChatId}' is no longer active` }
                 }
-                return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+                return { allowed: true, revisionId: resolvedRev.revisionId, generation: resolvedGen }
               }
               const allGrants = boundDeploymentStore.listFeishuParticipantGrants({ projectCode: schedule.projectCode })
-              const personGrants = allGrants.filter(grant => personKey(grant.person) === schedule.recipient.personKey)
+              const personGrants = allGrants.filter(grant => personKey(grant.person) === effectiveRecipient.personKey)
               const activeGrant = personGrants.find(grant => (
                 grant.status === 'active'
-                && grant.appId === schedule.recipient.appId
-                && grant.person.tenantId === schedule.recipient.enterpriseId
-                && grant.dmChatId === schedule.recipient.destinationChatId
+                && grant.appId === effectiveRecipient.appId
+                && grant.person.tenantId === effectiveRecipient.enterpriseId
+                && grant.dmChatId === effectiveRecipient.destinationChatId
               ))
               if (personGrants.length > 0 && !activeGrant) {
                 return { allowed: false, reason: 'Feishu participant grant for this scheduled recipient has been revoked' }
@@ -2105,15 +2177,15 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
                 member.authorizedProjects.includes(schedule.projectCode)
                 && member.feishuPerson !== null
                 && member.feishuPerson !== undefined
-                && personKey(member.feishuPerson) === schedule.recipient.personKey
+                && personKey(member.feishuPerson) === effectiveRecipient.personKey
               ))
               const staticMatch = tasks !== undefined
                 && tasks.route.projectCode === schedule.projectCode
-                && tasks.grantKeys().includes(schedule.recipient.personKey)
+                && tasks.grantKeys().includes(effectiveRecipient.personKey)
               if (!activeGrant && !activeMemberMatch && !staticMatch) {
                 return { allowed: false, reason: 'Scheduled Feishu recipient has no active verified project grant' }
               }
-              return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+              return { allowed: true, revisionId: resolvedRev.revisionId, generation: resolvedGen }
             }
             const dtRouteConfig = cloudDingTalkStore.getRouteConfig()
             if (!dtRouteConfig || !dtRouteConfig.enabled || !dtRouteConfig.proactiveDeliveryQualified) {
@@ -2122,46 +2194,66 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
                 reason: 'DingTalk scheduled delivery requires a separately qualified DingTalk proactive delivery route',
               }
             }
-            if (schedule.recipient.destinationType === 'group') {
+            if (effectiveRecipient.destinationType === 'group') {
               const dtGroup = cloudDingTalkStore.findActiveGroupRoute({
                 projectCode: schedule.projectCode,
-                clientId: schedule.recipient.appId,
-                corpId: schedule.recipient.enterpriseId,
-                conversationId: schedule.recipient.destinationChatId,
+                clientId: effectiveRecipient.appId,
+                corpId: effectiveRecipient.enterpriseId,
+                conversationId: effectiveRecipient.destinationChatId,
               })
               if (!dtGroup) {
-                return { allowed: false, reason: `Bound DingTalk group '${schedule.recipient.destinationChatId}' is no longer active` }
+                return { allowed: false, reason: `Bound DingTalk group '${effectiveRecipient.destinationChatId}' is no longer active` }
               }
-              return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+              return { allowed: true, revisionId: resolvedRev.revisionId, generation: resolvedGen }
             }
-            const dtGrant = cloudDingTalkStore.findActiveGrantByPersonKey(schedule.projectCode, schedule.recipient.personKey)
+            const dtGrant = cloudDingTalkStore.findActiveGrantByPersonKey(schedule.projectCode, effectiveRecipient.personKey)
             if (
               !dtGrant
-              || dtGrant.clientId !== schedule.recipient.appId
-              || dtGrant.corpId !== schedule.recipient.enterpriseId
-              || dtGrant.conversationId !== schedule.recipient.destinationChatId
+              || dtGrant.clientId !== effectiveRecipient.appId
+              || dtGrant.corpId !== effectiveRecipient.enterpriseId
+              || dtGrant.conversationId !== effectiveRecipient.destinationChatId
             ) {
               return { allowed: false, reason: 'DingTalk scheduled recipient grant is missing or revoked' }
             }
-            return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+            return { allowed: true, revisionId: resolvedRev.revisionId, generation: resolvedGen }
           },
           executeScheduledRun: input => service.executePublishedScheduledRun(input),
           verifyScheduledDelivery: input => service.verifyPublishedScheduledDelivery(input),
           sendOutboundMessage: async ({ schedule, occurrence, text }) => {
-            const injectedSender = ctx.get('imCloudScheduleSender')
+            const isProjectOwned = schedule.ownershipKind === 'project_owned'
+            const injectedProjectSender = isProjectOwned ? ctx.get('imCloudProjectScheduleSender') : undefined
+            const injectedSender = injectedProjectSender ?? ctx.get('imCloudScheduleSender')
             if (injectedSender !== undefined) {
               return injectedSender({ schedule, occurrence, text })
             }
             if (ingressCoordinator !== undefined) {
               try {
+                const targetRecip = occurrence.pinnedRecipient ?? schedule.recipient
+                if (isProjectOwned) {
+                  return await ingressCoordinator.dispatchProjectScheduledDelivery({
+                    tenantId: config.tenantId,
+                    projectCode: schedule.projectCode,
+                    dispatchId: occurrence.dispatchId ?? schedule.dispatchId ?? schedule.scheduleRuleId,
+                    occurrenceKey: occurrence.occurrenceKey,
+                    executionIdentityId: occurrence.executionIdentityId ?? schedule.executionIdentityId ?? 'unassigned',
+                    channel: targetRecip.channel,
+                    appId: targetRecip.appId,
+                    enterpriseId: targetRecip.enterpriseId,
+                    destinationChatId: targetRecip.destinationChatId,
+                    destinationType: targetRecip.destinationType,
+                    recipientPersonKey: targetRecip.personKey,
+                    idempotencyKey: createHash('sha256').update(occurrence.deliveryKey).digest('hex'),
+                    text,
+                  })
+                }
                 return await ingressCoordinator.dispatchScheduledDelivery({
                   tenantId: config.tenantId,
-                  channel: schedule.recipient.channel,
-                  appId: schedule.recipient.appId,
-                  enterpriseId: schedule.recipient.enterpriseId,
-                  destinationChatId: schedule.recipient.destinationChatId,
-                  destinationType: schedule.recipient.destinationType,
-                  recipientPersonKey: schedule.recipient.personKey,
+                  channel: targetRecip.channel,
+                  appId: targetRecip.appId,
+                  enterpriseId: targetRecip.enterpriseId,
+                  destinationChatId: targetRecip.destinationChatId,
+                  destinationType: targetRecip.destinationType,
+                  recipientPersonKey: targetRecip.personKey,
                   idempotencyKey: createHash('sha256').update(occurrence.deliveryKey).digest('hex'),
                   text,
                 })
@@ -2177,7 +2269,35 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             }
             return { kind: 'definite_failure', error: 'No scheduled outbound sender or ingress route IPC is configured' }
           },
-          onOccurrenceUpdated: occurrence => service.syncScheduledOccurrenceDeliveryToArtifact(occurrence),
+          onOccurrenceUpdated: async (occurrence) => {
+            await service.syncScheduledOccurrenceDeliveryToArtifact(occurrence)
+            if (
+              occurrence.ingressKind === 'project_schedule'
+              && (
+                occurrence.deliveryStatus === 'sent'
+                || occurrence.deliveryStatus === 'platform_accepted'
+                || occurrence.deliveryStatus === 'suppressed'
+                || occurrence.deliveryStatus === 'failed'
+                || occurrence.deliveryStatus === 'uncertain'
+              )
+            ) {
+              const kind = occurrence.deliveryStatus === 'suppressed'
+                ? 'schedule_suppressed' as const
+                : 'schedule_executed' as const
+              await projectWorkspaceService.recordScheduledActivity({
+                projectCode: occurrence.projectCode,
+                kind,
+                executionIdentityId: occurrence.executionIdentityId ?? null,
+                dispatchId: occurrence.dispatchId ?? occurrence.scheduleRuleId,
+                occurrenceKey: occurrence.occurrenceKey,
+                summary: `Project schedule ${occurrence.dispatchId ?? occurrence.scheduleRuleId}: exec=${occurrence.executionStatus}, delivery=${occurrence.deliveryStatus}${occurrence.reason ? ` (${occurrence.reason.slice(0, 140)})` : ''}`,
+              }).catch(() => undefined)
+            }
+          },
+        },
+        {
+          sqlitePath,
+          projectDispatcherEnabled: adminConfig.projectWorkspace?.projectSchedulerEnabled ?? true,
         },
       )
       service.attachCloudScheduleService(cloudScheduleService)
@@ -2533,6 +2653,327 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Reconciling schedule deliveries requires an SSH-verified admin session')
           }
           return boundCloudSchedules.reconcileOccurrence(input, actor.memberId ?? actor.tokenId)
+        },
+        getTenantScheduleCeilings: (actor) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Inspecting tenant schedule ceilings requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.getTenantCeilings()
+        },
+        setTenantScheduleCeilings: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Updating tenant schedule ceilings requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.setTenantCeilings(input, actor.memberId ?? actor.tokenId)
+        },
+        listProjectIdentities: (actor) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Listing project agent identities requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.listProjectIdentities()
+        },
+        provisionProjectIdentity: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Provisioning project agent identities requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.provisionProjectIdentity(input, actor.memberId ?? actor.tokenId)
+        },
+        rotateProjectIdentity: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Rotating project agent identities requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.rotateProjectIdentity(input, actor.memberId ?? actor.tokenId)
+        },
+        renewProjectIdentity: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Renewing project agent identities requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.renewProjectIdentity(input, actor.memberId ?? actor.tokenId)
+        },
+        disableProjectIdentity: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Disabling project agent identities requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.disableProjectIdentity(input, actor.memberId ?? actor.tokenId)
+        },
+        enableProjectIdentity: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Enabling project agent identities requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.enableProjectIdentity(input, actor.memberId ?? actor.tokenId)
+        },
+        revokeProjectIdentity: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Revoking project agent identities requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.revokeProjectIdentity(input, actor.memberId ?? actor.tokenId)
+        },
+        emergencyDisableSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Emergency-disabling schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.emergencyDisableSchedule(input.scheduleRuleId, actor.memberId ?? actor.tokenId, input.reason)
+        },
+        listProjectSchedules: (device, input) => {
+          const auth = boundDeploymentStore.getAuthorizationResolver().authorizeAccess({
+            point: 'project_read',
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+            requireProjectMembership: true,
+          })
+          if (!auth.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, auth.reason)
+          }
+          return {
+            schedules: boundCloudSchedules.listSchedules({
+              projectCode: input.projectCode,
+              ownershipKind: 'project_owned',
+              ...(input.state !== undefined ? { state: input.state } : {}),
+            }),
+            identity: boundCloudSchedules.getProjectIdentity(input.projectCode),
+            ceilings: boundCloudSchedules.getTenantCeilings(),
+            dispatcherEnabled: boundCloudSchedules.isProjectDispatcherEnabled(),
+          }
+        },
+        getProjectSchedule: (device, input) => {
+          const auth = boundDeploymentStore.getAuthorizationResolver().authorizeAccess({
+            point: 'project_read',
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+            requireProjectMembership: true,
+          })
+          if (!auth.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, auth.reason)
+          }
+          const found = boundCloudSchedules.getSchedule(input.scheduleRuleId)
+          if (!found || found.schedule.projectCode !== input.projectCode || found.schedule.ownershipKind !== 'project_owned') {
+            throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Project schedule '${input.scheduleRuleId}' was not found`)
+          }
+          return {
+            ...found,
+            identity: boundCloudSchedules.getProjectIdentity(input.projectCode),
+          }
+        },
+        listProjectScheduleOccurrences: (device, input) => {
+          const auth = boundDeploymentStore.getAuthorizationResolver().authorizeAccess({
+            point: 'project_read',
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+            requireProjectMembership: true,
+          })
+          if (!auth.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, auth.reason)
+          }
+          return boundCloudSchedules.listOccurrences({
+            projectCode: input.projectCode,
+            ...(input.scheduleRuleId !== undefined ? { scheduleRuleId: input.scheduleRuleId } : {}),
+            ...(input.deliveryStatus !== undefined ? { deliveryStatus: input.deliveryStatus } : {}),
+          })
+        },
+        getProjectScheduleIdentity: (device, projectCode) => {
+          const auth = boundDeploymentStore.getAuthorizationResolver().authorizeAccess({
+            point: 'project_read',
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode,
+            requireProjectMembership: true,
+          })
+          if (!auth.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, auth.reason)
+          }
+          return {
+            identity: boundCloudSchedules.getProjectIdentity(projectCode),
+            ceilings: boundCloudSchedules.getTenantCeilings(),
+            dispatcherEnabled: boundCloudSchedules.isProjectDispatcherEnabled(),
+          }
+        },
+        issueProjectScheduleActionChallenge: (device, input) => {
+          const mgr = boundDeploymentStore.getAuthorizationResolver().authorizeProjectManager({
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+          })
+          if (!mgr.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, `${mgr.code}: ${mgr.reason}`)
+          }
+          return boundCloudSchedules.issueProjectScheduleActionChallenge({
+            projectCode: input.projectCode,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            action: input.action,
+            payload: input.payload,
+          })
+        },
+        createProjectSchedule: async (device, devicePublicKeyPem, input, rawPayload) => {
+          const mgr = boundDeploymentStore.getAuthorizationResolver().authorizeProjectManager({
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+          })
+          if (!mgr.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, `${mgr.code}: ${mgr.reason}`)
+          }
+          await boundCloudSchedules.verifyAndConsumeProjectScheduleActionProof({
+            projectCode: input.projectCode,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            devicePublicKeyPem,
+            action: 'create_project_schedule',
+            payload: rawPayload,
+            actionProof: input.actionProof,
+          })
+          return boundCloudSchedules.createProjectSchedule(input, device.memberId)
+        },
+        updateProjectSchedule: async (device, devicePublicKeyPem, input, rawPayload) => {
+          const mgr = boundDeploymentStore.getAuthorizationResolver().authorizeProjectManager({
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+          })
+          if (!mgr.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, `${mgr.code}: ${mgr.reason}`)
+          }
+          await boundCloudSchedules.verifyAndConsumeProjectScheduleActionProof({
+            projectCode: input.projectCode,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            devicePublicKeyPem,
+            action: 'update_project_schedule',
+            payload: rawPayload,
+            actionProof: input.actionProof,
+          })
+          return boundCloudSchedules.updateProjectSchedule(input, device.memberId)
+        },
+        stopProjectSchedule: async (device, devicePublicKeyPem, input, rawPayload) => {
+          const mgr = boundDeploymentStore.getAuthorizationResolver().authorizeProjectManager({
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+          })
+          if (!mgr.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, `${mgr.code}: ${mgr.reason}`)
+          }
+          await boundCloudSchedules.verifyAndConsumeProjectScheduleActionProof({
+            projectCode: input.projectCode,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            devicePublicKeyPem,
+            action: 'stop_project_schedule',
+            payload: rawPayload,
+            actionProof: input.actionProof,
+          })
+          return boundCloudSchedules.stopProjectSchedule(input.scheduleRuleId, input.projectCode, device.memberId, input.reason)
+        },
+        triggerProjectSchedule: async (device, devicePublicKeyPem, input, rawPayload) => {
+          const mgr = boundDeploymentStore.getAuthorizationResolver().authorizeProjectManager({
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+          })
+          if (!mgr.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, `${mgr.code}: ${mgr.reason}`)
+          }
+          await boundCloudSchedules.verifyAndConsumeProjectScheduleActionProof({
+            projectCode: input.projectCode,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            devicePublicKeyPem,
+            action: 'trigger_project_schedule',
+            payload: rawPayload,
+            actionProof: input.actionProof,
+          })
+          return boundCloudSchedules.triggerProjectScheduleNow(
+            input.scheduleRuleId,
+            input.projectCode,
+            input.occurrenceAtOverride,
+          )
+        },
+        reconcileProjectScheduleOccurrence: async (device, devicePublicKeyPem, input, rawPayload) => {
+          const mgr = boundDeploymentStore.getAuthorizationResolver().authorizeProjectManager({
+            caller: {
+              kind: 'device',
+              tenantId: device.tenantId,
+              memberId: device.memberId,
+              deviceId: device.deviceId,
+              verifiedPerson: device.feishuPerson ?? null,
+              isHostAdmin: device.role === 'admin',
+            },
+            projectCode: input.projectCode,
+          })
+          if (!mgr.allowed) {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, `${mgr.code}: ${mgr.reason}`)
+          }
+          await boundCloudSchedules.verifyAndConsumeProjectScheduleActionProof({
+            projectCode: input.projectCode,
+            memberId: device.memberId,
+            deviceId: device.deviceId,
+            devicePublicKeyPem,
+            action: 'reconcile_project_schedule',
+            payload: rawPayload,
+            actionProof: input.actionProof,
+          })
+          return boundCloudSchedules.reconcileProjectOccurrence(
+            { occurrenceKey: input.occurrenceKey, action: input.action, ...(input.note !== undefined ? { note: input.note } : {}) },
+            input.projectCode,
+            device.memberId,
+          )
         },
         getDingTalkStatus: async (device) => {
           const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
@@ -3459,6 +3900,8 @@ function registerResidentProjectWorkspaceTools(
   deploymentStore: CloudDeploymentStore,
   projectWorkspace: CloudProjectWorkspaceService,
   artifactStore: CloudArtifactStore,
+  getScheduleService?: () => CloudScheduleService | undefined,
+  getDingTalkStore?: () => CloudDingTalkStore | undefined,
 ): void {
   const assertPostToolLiveAccess = (pinned: PinnedSessionExecution): void => {
     const postAccess = service.verifyLivePinnedTaskAccess(pinned)
@@ -3493,6 +3936,116 @@ function registerResidentProjectWorkspaceTools(
     if (!liveAccess.allowed) {
       throw new TaskAdmissionError('revoked', liveAccess.reason)
     }
+    const rev = deploymentStore.getRevision(pinned.revisionId)
+    const seat = rev?.manifest?.seats.find(s => s.seatId === pinned.seatId) ?? rev?.manifest?.seats[0]
+    const seatPinnedDigests = Object.values(seat?.projectGrants?.pinnedAssetDigests ?? {})
+    const manifestFileDigests = (rev?.manifest?.files ?? []).map(f => f.sha256)
+    const pinnedAssetDigests = new Set<string>(
+      (pinned.pinnedAssetDigests !== undefined
+        ? [...pinned.pinnedAssetDigests, ...seatPinnedDigests]
+        : [...manifestFileDigests, ...seatPinnedDigests]
+      ).map(d => d.toLowerCase()),
+    )
+
+    // Dedicated least-privilege project agent identity path for 24x7 project schedules
+    // (continues running even after the human creator is removed; immediately blocked if identity is disabled/revoked).
+    if (pinned.executionOrigin === 'project_schedule' && pinned.executionIdentityId !== undefined) {
+      const schedSvc = getScheduleService?.()
+      const idCheck = schedSvc?.verifyProjectIdentityLive(pinned.executionIdentityId, pinned.projectCode, 'execution')
+      if (!idCheck || !idCheck.allowed) {
+        throw new TaskAdmissionError('revoked', idCheck?.reason ?? 'Project agent execution identity is unavailable')
+      }
+      const identity = idCheck.identity
+      return {
+        pinned,
+        device: {
+          tenantId: identity.tenantId,
+          organizationName: deploymentStore.currentOrgState().organizationName,
+          memberId: `project-agent:${identity.identityId}`,
+          displayName: identity.displayName,
+          role: 'member',
+          deviceId: `project-agent-identity:${identity.identityId}`,
+          deviceLabel: identity.displayName,
+          publicKeyFingerprint: identity.credentialFingerprint,
+          authorizedProjects: [identity.projectCode],
+          feishuPerson: null,
+        },
+        employeeCtx: {
+          revisionId: pinned.revisionId,
+          audience: pinned.audience,
+          seatId: pinned.seatId,
+          pinnedAssetDigests,
+          sourceChannel: 'project_schedule',
+          executionIdentity: {
+            identityId: identity.identityId,
+            tenantId: identity.tenantId,
+            projectCode: identity.projectCode,
+            allowedTools: new Set(identity.allowedTools),
+            verifyLive: () => {
+              const live = schedSvc?.verifyProjectIdentityLive(identity.identityId, pinned.projectCode, 'execution')
+              if (!live || !live.allowed) {
+                return { allowed: false, reason: live?.reason ?? 'Project agent execution identity is no longer active' }
+              }
+              return { allowed: true }
+            },
+          },
+        },
+      }
+    }
+
+    // Verified DingTalk IM participant co-entry path (does not require an enrolled Desktop device).
+    if (pinned.identity.provider === 'dingtalk') {
+      const dtStore = getDingTalkStore?.()
+      const linkedMember = pinned.ownerMemberId
+        ? deploymentStore.getOrgMember(pinned.ownerMemberId)
+        : undefined
+      if (linkedMember !== undefined && linkedMember.status !== 'active') {
+        throw new TaskAdmissionError('revoked', `Organization member '${linkedMember.memberId}' is not active`)
+      }
+      return {
+        pinned,
+        device: {
+          tenantId: deploymentStore.currentOrgState().tenantId,
+          organizationName: linkedMember?.organizationName ?? deploymentStore.currentOrgState().organizationName,
+          memberId: linkedMember?.memberId ?? pinned.actorId,
+          displayName: linkedMember?.displayName ?? pinned.actorId,
+          role: linkedMember?.role ?? 'member',
+          deviceId: `im-session:dingtalk:${pinned.identity.senderId}`,
+          deviceLabel: 'Verified DingTalk IM Session',
+          publicKeyFingerprint: 'im-session-dingtalk',
+          authorizedProjects: linkedMember?.authorizedProjects ?? [pinned.projectCode],
+          feishuPerson: linkedMember?.feishuPerson ?? null,
+        },
+        employeeCtx: {
+          revisionId: pinned.revisionId,
+          audience: pinned.audience,
+          seatId: pinned.seatId,
+          pinnedAssetDigests,
+          sourceChannel: 'dingtalk',
+          imChannelParticipant: {
+            channel: 'dingtalk',
+            personKey: pinned.actorId,
+            linkedMemberId: pinned.ownerMemberId ?? null,
+            verifyLive: () => {
+              if (!dtStore) return { allowed: false, reason: 'DingTalk channel store is unavailable' }
+              const verdict = dtStore.evaluateLiveAccess({
+                projectCode: pinned.projectCode,
+                clientId: pinned.identity.appId,
+                corpId: pinned.identity.tenantId,
+                conversationId: pinned.identity.chatId,
+                senderId: pinned.identity.senderId,
+                chatType: pinned.audience === 'group' ? 'group' : 'p2p',
+                isOrgMemberActive: (mid, pCode) => deploymentStore.listActiveOrgMembers().some(
+                  m => m.memberId === mid && m.authorizedProjects.includes(pCode),
+                ),
+              })
+              return verdict.allowed ? { allowed: true } : { allowed: false, reason: verdict.reason }
+            },
+          },
+        },
+      }
+    }
+
     const memberId = pinned.ownerMemberId
     if (!memberId) {
       throw new TaskAdmissionError('grant-mismatch', 'Project workspace tools require an enrolled organization member identity')
@@ -3515,16 +4068,6 @@ function registerResidentProjectWorkspaceTools(
     if (!activeDevice && pinned.person === undefined) {
       throw new TaskAdmissionError('revoked', `Member '${memberId}' has no active enrolled device or verified IM identity`)
     }
-    const rev = deploymentStore.getRevision(pinned.revisionId)
-    const seat = rev?.manifest?.seats.find(s => s.seatId === pinned.seatId) ?? rev?.manifest?.seats[0]
-    const seatPinnedDigests = Object.values(seat?.projectGrants?.pinnedAssetDigests ?? {})
-    const manifestFileDigests = (rev?.manifest?.files ?? []).map(f => f.sha256)
-    const pinnedAssetDigests = new Set<string>(
-      (pinned.pinnedAssetDigests !== undefined
-        ? [...pinned.pinnedAssetDigests, ...seatPinnedDigests]
-        : [...manifestFileDigests, ...seatPinnedDigests]
-      ).map(d => d.toLowerCase()),
-    )
     return {
       pinned,
       device: {
@@ -3544,6 +4087,20 @@ function registerResidentProjectWorkspaceTools(
         audience: pinned.audience,
         seatId: pinned.seatId,
         pinnedAssetDigests,
+        ...(pinned.executionOrigin !== 'project_assignment' ? { sourceChannel: 'feishu' as const } : {}),
+        ...(!activeDevice && pinned.person !== undefined
+          ? {
+            imChannelParticipant: {
+              channel: 'feishu' as const,
+              personKey: pinned.actorId,
+              linkedMemberId: member.memberId,
+              verifyLive: () => {
+                const post = service.verifyLivePinnedTaskAccess(pinned)
+                return post.allowed ? { allowed: true } : { allowed: false, reason: post.reason }
+              },
+            },
+          }
+          : {}),
       },
     }
   }

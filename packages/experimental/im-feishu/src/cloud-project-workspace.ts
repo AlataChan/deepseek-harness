@@ -36,10 +36,11 @@ import {
   PROJECT_PLAN_MUTATE_TOOL,
   PROJECT_PLAN_QUERY_TOOL,
 } from './task-tool-gate.ts'
-import type {
-  CapabilityAudience,
-  CloudProjectWorkspaceReadinessSnapshot,
-  OptionalProjectTool,
+import {
+  resolveEffectiveSeatCapabilities,
+  type CapabilityAudience,
+  type CloudProjectWorkspaceReadinessSnapshot,
+  type OptionalProjectTool,
 } from './cloud-release.ts'
 import {
   publicationAudienceScopeSchema,
@@ -164,6 +165,9 @@ export const cloudProjectActivityRecordSchema = z.object({
     'handoff_rejected',
     'handoff_cancelled',
     'private_task_event',
+    'schedule_executed',
+    'schedule_suppressed',
+    'im_coentry_event',
   ]),
   visibility: z.enum(['shared', 'private']),
   ownerMemberId: z.string().min(1).max(128).nullable(),
@@ -171,6 +175,8 @@ export const cloudProjectActivityRecordSchema = z.object({
   summary: z.string().max(512),
   targetRef: z.string().max(256).nullable(),
   createdAt: z.iso.datetime(),
+  sourceChannel: z.enum(['desktop', 'feishu', 'dingtalk', 'project_schedule']).optional(),
+  executionIdentityId: z.string().min(1).max(128).nullable().optional(),
 }).strict()
 
 /** Persisted activity event. */
@@ -460,6 +466,25 @@ export const planMutationOpSchema = z.discriminatedUnion('kind', [
 /** One Plan mutation operation. */
 export type PlanMutationOp = z.infer<typeof planMutationOpSchema>
 
+/** Dedicated project agent execution identity context for scheduled project runs (independent of human creator). */
+export interface ProjectAgentExecutionContext {
+  readonly identityId: string
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly allowedTools: ReadonlySet<string>
+  /** Live recheck confirming identity is active and neither disabled nor revoked. */
+  readonly verifyLive: () => { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+}
+
+/** Verified IM channel participant context (Feishu or DingTalk) for live group/DM co-entry. */
+export interface VerifiedImChannelExecutionContext {
+  readonly channel: 'feishu' | 'dingtalk'
+  readonly personKey: string
+  readonly linkedMemberId: string | null
+  /** Live recheck confirming the IM channel participant grant and route are still active. */
+  readonly verifyLive: () => { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+}
+
 /** Optional employee execution pinning context enforcing snapshot isolation and tool grants. */
 export interface ProjectEmployeeExecutionContext {
   readonly revisionId: string
@@ -468,6 +493,12 @@ export interface ProjectEmployeeExecutionContext {
   readonly seatId?: string | undefined
   /** Immutable snapshot file SHA-256 digests approved on this employee revision. */
   readonly pinnedAssetDigests: ReadonlySet<string>
+  /** Optional source channel attributing Plan/Asset/Activity mutations to IM or scheduled execution. */
+  readonly sourceChannel?: 'desktop' | 'feishu' | 'dingtalk' | 'project_schedule' | undefined
+  /** Optional dedicated project agent execution identity for 24x7 project schedules. */
+  readonly executionIdentity?: ProjectAgentExecutionContext | undefined
+  /** Optional verified IM participant context (Feishu or DingTalk) for IM co-entry. */
+  readonly imChannelParticipant?: VerifiedImChannelExecutionContext | undefined
 }
 
 /** Error raised by {@link CloudProjectWorkspaceService} with HTTP status & machine code. */
@@ -1108,14 +1139,6 @@ export class CloudProjectWorkspaceService {
     requiredProjectTool?: OptionalProjectTool,
   ): void {
     const safeCode = assertValidProjectCode(projectCode)
-    const caller: CloudAuthorizationCaller = {
-      kind: 'device',
-      tenantId: device.tenantId,
-      memberId: device.memberId,
-      deviceId: device.deviceId,
-      verifiedPerson: device.feishuPerson ?? null,
-      isHostAdmin: device.role === 'admin',
-    }
     let seatCheck: Parameters<ReturnType<CloudDeploymentStore['getAuthorizationResolver']>['authorizeAccess']>[0]['seatCheck']
     if (employeeCtx !== undefined) {
       const revision = this.deploymentStore.getRevision(employeeCtx.revisionId)
@@ -1172,6 +1195,121 @@ export class CloudProjectWorkspaceService {
           },
         }
       }
+
+      // Dedicated least-privilege project agent execution identity path (decoupled from removed human creator).
+      if (employeeCtx.executionIdentity !== undefined) {
+        const execId = employeeCtx.executionIdentity
+        if (execId.tenantId !== this.tenantId() || execId.projectCode !== safeCode) {
+          throw new CloudProjectWorkspaceError(
+            'PROJECT_NOT_AUTHORIZED',
+            403,
+            `Project agent identity '${execId.identityId}' is not scoped to project '${safeCode}'`,
+          )
+        }
+        const liveId = execId.verifyLive()
+        if (!liveId.allowed) {
+          throw new CloudProjectWorkspaceError('IDENTITY_DISABLED', 403, liveId.reason)
+        }
+        if (requiredProjectTool !== undefined && !execId.allowedTools.has(requiredProjectTool)) {
+          throw new CloudProjectWorkspaceError(
+            'CAPABILITY_DISABLED',
+            403,
+            `Project agent identity '${execId.identityId}' ACL does not permit tool '${requiredProjectTool}'`,
+          )
+        }
+        if (revision.revokedAt !== undefined && revision.revokedAt !== null) {
+          throw new CloudProjectWorkspaceError('REVISION_REVOKED', 403, `Revision '${revision.revisionId}' has been revoked`)
+        }
+        const targetId = revision.manifest.target.id
+        if (this.deploymentStore.isTargetWithdrawn(safeCode, targetId, revision.revisionId)) {
+          throw new CloudProjectWorkspaceError(
+            'TARGET_WITHDRAWN',
+            403,
+            `Published target '${targetId}' on project '${safeCode}' has been withdrawn`,
+          )
+        }
+        if (seatCheck !== undefined && requiredProjectTool !== undefined) {
+          const eff = resolveEffectiveSeatCapabilities({
+            manifestVersion: revision.manifest.manifestVersion,
+            sourceKind: revision.manifest.sourceKind,
+            seat: seatCheck.seat,
+            role: seatCheck.role,
+            audience: employeeCtx.audience,
+            revisionApprovedAtSeq: revision.approvedAtSeq ?? null,
+            projectReadiness: seatCheck.projectReadiness,
+            disabledProjectCapabilities: this.deploymentStore.listDisabledProjectCapabilities(targetId, safeCode),
+          })
+          if (!eff.effectiveTools.has(requiredProjectTool)) {
+            throw new CloudProjectWorkspaceError(
+              'CAPABILITY_DISABLED',
+              403,
+              `Tool '${requiredProjectTool}' is disabled or ungranted on revision '${revision.revisionId}' (${employeeCtx.audience})`,
+            )
+          }
+        }
+        return
+      }
+
+      // Verified IM channel participant path (Feishu or DingTalk co-entry without requiring an enrolled Desktop device).
+      if (employeeCtx.imChannelParticipant !== undefined) {
+        const imPart = employeeCtx.imChannelParticipant
+        const liveIm = imPart.verifyLive()
+        if (!liveIm.allowed) {
+          throw new CloudProjectWorkspaceError('PARTICIPANT_GRANT_REVOKED', 403, liveIm.reason)
+        }
+        if (imPart.linkedMemberId !== null) {
+          const linked = this.deploymentStore.getOrgMember(imPart.linkedMemberId)
+          if (!linked || linked.status !== 'active') {
+            throw new CloudProjectWorkspaceError('MEMBER_REMOVED', 403, `Organization member '${imPart.linkedMemberId}' has been removed`)
+          }
+          if (!linked.authorizedProjects.includes(safeCode)) {
+            throw new CloudProjectWorkspaceError('PROJECT_NOT_AUTHORIZED', 403, `Member '${linked.memberId}' is not authorized for project '${safeCode}'`)
+          }
+          const memberDevices = this.deploymentStore.listOrgDevicesForMember(linked.memberId)
+          if (memberDevices.length > 0 && memberDevices.every(d => d.status !== 'active')) {
+            throw new CloudProjectWorkspaceError('DEVICE_REVOKED', 403, `All enrolled devices for member '${linked.memberId}' have been revoked`)
+          }
+        }
+        if (revision.revokedAt !== undefined && revision.revokedAt !== null) {
+          throw new CloudProjectWorkspaceError('REVISION_REVOKED', 403, `Revision '${revision.revisionId}' has been revoked`)
+        }
+        const targetId = revision.manifest.target.id
+        if (this.deploymentStore.isTargetWithdrawn(safeCode, targetId, revision.revisionId)) {
+          throw new CloudProjectWorkspaceError(
+            'TARGET_WITHDRAWN',
+            403,
+            `Published target '${targetId}' on project '${safeCode}' has been withdrawn`,
+          )
+        }
+        if (seatCheck !== undefined && requiredProjectTool !== undefined) {
+          const eff = resolveEffectiveSeatCapabilities({
+            manifestVersion: revision.manifest.manifestVersion,
+            sourceKind: revision.manifest.sourceKind,
+            seat: seatCheck.seat,
+            role: seatCheck.role,
+            audience: employeeCtx.audience,
+            revisionApprovedAtSeq: revision.approvedAtSeq ?? null,
+            projectReadiness: seatCheck.projectReadiness,
+            disabledProjectCapabilities: this.deploymentStore.listDisabledProjectCapabilities(targetId, safeCode),
+          })
+          if (!eff.effectiveTools.has(requiredProjectTool)) {
+            throw new CloudProjectWorkspaceError(
+              'CAPABILITY_DISABLED',
+              403,
+              `Tool '${requiredProjectTool}' is disabled or ungranted on revision '${revision.revisionId}' (${employeeCtx.audience})`,
+            )
+          }
+        }
+        return
+      }
+    }
+    const caller: CloudAuthorizationCaller = {
+      kind: 'device',
+      tenantId: device.tenantId,
+      memberId: device.memberId,
+      deviceId: device.deviceId,
+      verifiedPerson: device.feishuPerson ?? null,
+      isHostAdmin: device.role === 'admin',
     }
     const decision = this.deploymentStore.getAuthorizationResolver().authorizeAccess({
       point,
@@ -1199,6 +1337,8 @@ export class CloudProjectWorkspaceService {
     readonly actorMemberId: string
     readonly summary: string
     readonly targetRef: string | null
+    readonly sourceChannel?: 'desktop' | 'feishu' | 'dingtalk' | 'project_schedule' | undefined
+    readonly executionIdentityId?: string | null | undefined
   }): Promise<CloudProjectActivityRecord> {
     const prev = this.activitySeq.get(input.projectCode)?.lastSeq ?? 0
     const seq = prev + 1
@@ -1215,6 +1355,8 @@ export class CloudProjectWorkspaceService {
       summary: input.summary.slice(0, 512),
       targetRef: input.targetRef,
       createdAt: this.nowIso(),
+      ...(input.sourceChannel !== undefined ? { sourceChannel: input.sourceChannel } : {}),
+      ...(input.executionIdentityId !== undefined ? { executionIdentityId: input.executionIdentityId } : {}),
     }
     await this.activityEvents.put(`${input.projectCode}:${String(seq).padStart(12, '0')}`, record)
     return record
@@ -1254,6 +1396,64 @@ export class CloudProjectWorkspaceService {
       actorMemberId: input.ownerMemberId,
       summary: input.privateTitle,
       targetRef: `private-task:${input.taskId}`,
+    }))
+  }
+
+  /**
+   * Record a redacted shared project schedule activity event attributed to the dedicated
+   * project agent execution identity (never exposes private prompts or credentials).
+   *
+   * @param input - Schedule execution or suppression event details.
+   * @returns Persisted activity record.
+   */
+  recordScheduledActivity(input: {
+    readonly projectCode: string
+    readonly kind: 'schedule_executed' | 'schedule_suppressed'
+    readonly executionIdentityId: string | null
+    readonly dispatchId: string
+    readonly occurrenceKey: string
+    readonly summary: string
+  }): Promise<CloudProjectActivityRecord> {
+    const safeCode = assertValidProjectCode(input.projectCode)
+    const actor = input.executionIdentityId !== null
+      ? `project-agent:${input.executionIdentityId}`
+      : 'cloud-scheduler'
+    return this.mutate(() => this.appendActivityLocked({
+      projectCode: safeCode,
+      kind: input.kind,
+      visibility: 'shared',
+      ownerMemberId: null,
+      actorMemberId: actor,
+      summary: input.summary,
+      targetRef: `schedule:${input.dispatchId}:${input.occurrenceKey}`,
+      sourceChannel: 'project_schedule',
+      executionIdentityId: input.executionIdentityId,
+    }))
+  }
+
+  /**
+   * Record a shared IM group/DM co-entry activity event attributed to its verified channel.
+   *
+   * @param input - Channel, actor, summary, and target reference.
+   * @returns Persisted activity record.
+   */
+  recordImCoentryActivity(input: {
+    readonly projectCode: string
+    readonly channel: 'feishu' | 'dingtalk'
+    readonly actorMemberId: string
+    readonly summary: string
+    readonly targetRef: string | null
+  }): Promise<CloudProjectActivityRecord> {
+    const safeCode = assertValidProjectCode(input.projectCode)
+    return this.mutate(() => this.appendActivityLocked({
+      projectCode: safeCode,
+      kind: 'im_coentry_event',
+      visibility: 'shared',
+      ownerMemberId: null,
+      actorMemberId: input.actorMemberId,
+      summary: input.summary,
+      targetRef: input.targetRef,
+      sourceChannel: input.channel,
     }))
   }
 
@@ -1461,6 +1661,10 @@ export class CloudProjectWorkspaceService {
         actorMemberId: device.memberId,
         summary: `Plan updated to revision ${nextRevision} (${input.operations.length} change(s))`,
         targetRef: `plan:rev:${nextRevision}`,
+        sourceChannel: input.employeeCtx?.sourceChannel ?? 'desktop',
+        ...(input.employeeCtx?.executionIdentity !== undefined
+          ? { executionIdentityId: input.employeeCtx.executionIdentity.identityId }
+          : {}),
       })
       return {
         projectCode: safeCode,
@@ -1488,10 +1692,11 @@ export class CloudProjectWorkspaceService {
       readonly limit?: number | undefined
       readonly beforeSeq?: number | undefined
       readonly includeOwnPrivate?: boolean | undefined
+      readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
     },
   ): readonly CloudProjectActivityRecord[] {
     const safeCode = assertValidProjectCode(input.projectCode)
-    this.authorizeDevice(device, safeCode, 'cached_view')
+    this.authorizeDevice(device, safeCode, 'cached_view', input.employeeCtx)
     const limit = Math.min(Math.max(input.limit ?? 50, 1), 200)
     const rows = tableValues(this.activityEvents)
       .filter((row) => {

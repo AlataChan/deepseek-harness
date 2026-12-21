@@ -959,6 +959,33 @@ export interface IngressRouteCoordinator {
     | { readonly kind: 'uncertain'; readonly error: string }
     | { readonly kind: 'definite_failure'; readonly error: string }
   >
+  /** Dispatch a P2 project-owned scheduled outbound delivery via the separate project delivery ingress path. */
+  dispatchProjectScheduledDelivery?(command: {
+    readonly tenantId: string
+    readonly projectCode: string
+    readonly dispatchId: string
+    readonly occurrenceKey: string
+    readonly executionIdentityId: string
+    readonly channel: 'feishu' | 'dingtalk'
+    readonly appId: string
+    readonly enterpriseId: string
+    readonly destinationChatId: string
+    readonly destinationType: 'p2p' | 'group'
+    readonly recipientPersonKey: string
+    readonly idempotencyKey: string
+    readonly text: string
+  }): Promise<
+    | { readonly kind: 'sent'; readonly messageId: string }
+    | { readonly kind: 'platform_accepted'; readonly processQueryKey: string | null }
+    | { readonly kind: 'uncertain'; readonly error: string }
+    | { readonly kind: 'definite_failure'; readonly error: string }
+  >
+  /** Persist or revoke a bound multi-project Feishu group route on ingress without disturbing other projects. */
+  syncFeishuGroupRoute?(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly route: BoundFeishuGroupRoute
+  }): Promise<{ readonly synced: true }>
   /** Persist or revoke a bound DingTalk group route on ingress without touching Feishu group routes. */
   syncDingTalkGroupRoute?(command: {
     readonly tenantId: string
@@ -1608,6 +1635,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
   previewDeliveryPin(
     deliveryKey: string,
     requestedGeneration?: number,
+    options?: {
+      readonly projectCodeOverride?: string | undefined
+    },
   ): PinnedDeliveryRecord {
     const existing = this.pinnedDeliveries.get(deliveryKey)
     if (existing) {
@@ -1624,7 +1654,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       }
       return existing
     }
-    return this.buildDeliveryPinRecord(deliveryKey, requestedGeneration)
+    return this.buildDeliveryPinRecord(deliveryKey, requestedGeneration, options)
   }
 
   private buildDeliveryPinRecord(
@@ -1635,21 +1665,53 @@ export class CloudDeploymentStore implements AdminControlHandler {
       readonly taskId?: string | undefined
       readonly ownerMemberId?: string | null | undefined
       readonly ownerPersonKey?: string | null | undefined
+      readonly projectCodeOverride?: string | undefined
     },
   ): PinnedDeliveryRecord {
     const active = this.currentActiveState()
     const targetSnapshot = this.resolveGenerationForAdmission(active, requestedGeneration)
-    const revision = this.revisions.get(targetSnapshot.revisionId)
+    let revision = this.revisions.get(targetSnapshot.revisionId)
+    let route = targetSnapshot.boundRoute
+    let snapshotVersion = targetSnapshot.snapshotVersion
+    let snapshotPath = targetSnapshot.snapshotPath
+    let groupReadable = targetSnapshot.groupReadable
+    let routeId = targetSnapshot.routeId
+    let boundGroupChatId = targetSnapshot.boundGroupChatId
+    let recipientPolicy = targetSnapshot.recipientPolicy
+      ?? route?.recipientPolicy
+      ?? revision?.manifest?.desiredAudience.groupDeliveryPolicy
+      ?? null
+    let audienceScope: PublicationAudienceScope | undefined = targetSnapshot.audienceScope
+
+    if (
+      options?.projectCodeOverride !== undefined
+      && revision?.projectCode !== options.projectCodeOverride
+    ) {
+      const overrideTarget = this.listProjectTargets(options.projectCodeOverride)
+        .find(ptr => ptr.status === 'active')
+      if (overrideTarget !== undefined) {
+        const overrideRev = this.revisions.get(overrideTarget.activeRevisionId)
+        if (overrideRev !== undefined && (overrideRev.revokedAt === undefined || overrideRev.revokedAt === null)) {
+          revision = overrideRev
+          snapshotVersion = overrideRev.snapshotVersion
+          snapshotPath = overrideRev.snapshotPath
+          const projectRoute = this.activeBoundGroupRoute(options.projectCodeOverride)
+          route = projectRoute
+          routeId = projectRoute?.routeId ?? null
+          boundGroupChatId = projectRoute?.chatId ?? null
+          groupReadable = projectRoute?.groupReadable ?? overrideRev.manifest?.desiredAudience.groupReadable ?? false
+          recipientPolicy = projectRoute?.recipientPolicy
+            ?? overrideRev.manifest?.desiredAudience.groupDeliveryPolicy
+            ?? null
+          audienceScope = overrideRev.audienceScope
+        }
+      }
+    }
+
     if (!revision) {
       throw new Error(`Deployment revision '${targetSnapshot.revisionId}' is missing during admission`)
     }
-    const route = targetSnapshot.boundRoute
-    const recipientPolicy = targetSnapshot.recipientPolicy
-      ?? route?.recipientPolicy
-      ?? revision.manifest?.desiredAudience.groupDeliveryPolicy
-      ?? null
-    const groupReadable = targetSnapshot.groupReadable
-    const audienceScope: PublicationAudienceScope = targetSnapshot.audienceScope
+    const resolvedAudienceScope: PublicationAudienceScope = audienceScope
       ?? revision.audienceScope
       ?? ((revision.manifest?.desiredAudience.readers.length ?? 0) > 0
         || (revision.manifest?.desiredAudience.approvers.length ?? 0) > 0
@@ -1662,17 +1724,17 @@ export class CloudDeploymentStore implements AdminControlHandler {
       projectCode: revision.projectCode,
       revisionId: revision.revisionId,
       generation: targetSnapshot.generation,
-      snapshotVersion: targetSnapshot.snapshotVersion,
-      snapshotPath: targetSnapshot.snapshotPath,
+      snapshotVersion,
+      snapshotPath,
       groupReadable,
-      routeId: targetSnapshot.routeId,
-      boundGroupChatId: targetSnapshot.boundGroupChatId,
+      routeId,
+      boundGroupChatId,
       recipientPolicy,
       boundRoute: route,
       requesterDmChatId: options?.requesterDmChatId ?? null,
       resultDeliveryStatus: 'pending',
       groupNoticeStatus: 'pending',
-      audienceScope,
+      audienceScope: resolvedAudienceScope,
       resultMessageId: null,
       resultDestination: null,
       webCapabilityRevoked: false,
@@ -1704,6 +1766,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       readonly taskId?: string | undefined
       readonly ownerMemberId?: string | null | undefined
       readonly ownerPersonKey?: string | null | undefined
+      readonly projectCodeOverride?: string | undefined
     },
   ): Promise<PinnedDeliveryRecord> {
     return this.mutate(async () => {
@@ -3176,11 +3239,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
           { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
         )
       }
-      if (target.revisionId !== active.activeRevisionId || target.status !== 'active') {
+      const isProjectTargetActive = this.isRevisionActiveForProjectLocked(input.projectCode, target.revisionId)
+      if (!isProjectTargetActive) {
         throw new CloudDeploymentError(
           'REVISION_NOT_ACTIVE',
           409,
-          `Group binding requires the currently active revision ('${active.activeRevisionId}'), not '${target.revisionId}'`,
+          `Group binding requires the currently active revision ('${active.activeRevisionId}') or an active project target revision, not '${target.revisionId}'`,
           { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
         )
       }
@@ -3318,7 +3382,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
           return { matched: false, reason: `Challenge ${record.challengeId} is no longer pending (${record.status})` }
         }
         const currentActive = this.currentActiveState()
-        if (record.targetRevisionId !== currentActive.activeRevisionId) {
+        if (!this.isRevisionActiveForProjectLocked(record.projectCode, record.targetRevisionId)) {
           return {
             matched: false,
             reason: `Challenge ${record.challengeId} targets inactive revision '${record.targetRevisionId}' (active is '${currentActive.activeRevisionId}')`,
@@ -3515,7 +3579,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (!revision) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Target revision '${record.targetRevisionId}' is missing`)
       }
-      if (record.targetRevisionId !== active.activeRevisionId || revision.status !== 'active') {
+      const isPrimaryActive = record.targetRevisionId === active.activeRevisionId && revision.status === 'active'
+      const isSecondaryProjectActive = !isPrimaryActive
+        && this.isRevisionActiveForProjectLocked(record.projectCode, record.targetRevisionId)
+      if (!isPrimaryActive && !isSecondaryProjectActive) {
         throw new CloudDeploymentError(
           'REVISION_NOT_ACTIVE',
           409,
@@ -3574,6 +3641,52 @@ export class CloudDeploymentStore implements AdminControlHandler {
         confirmedByTokenId: actor.tokenId,
         confirmedAt: nowIso,
         disabledAt: null,
+      }
+
+      if (isSecondaryProjectActive && this.ingressCoordinator.syncFeishuGroupRoute !== undefined) {
+        await this.ingressCoordinator.syncFeishuGroupRoute({
+          tenantId: record.tenantId,
+          action: 'activate',
+          route,
+        })
+        for (const existing of tableValues(this.feishuRoutes)) {
+          if (
+            existing.projectCode === route.projectCode
+            && existing.routeId !== route.routeId
+            && existing.enabled
+            && existing.disabledAt === null
+          ) {
+            const disabledExisting: BoundFeishuGroupRoute = {
+              ...existing,
+              enabled: false,
+              disabledAt: nowIso,
+            }
+            await this.feishuRoutes.put(existing.routeId, disabledExisting)
+            await this.ingressCoordinator.syncFeishuGroupRoute({
+              tenantId: record.tenantId,
+              action: 'revoke',
+              route: disabledExisting,
+            })
+          }
+        }
+        await this.feishuRoutes.put(route.routeId, route)
+        const confirmedSecondary: GroupBindingChallengeRecord = {
+          ...record,
+          status: 'confirmed',
+          confirmedAt: nowIso,
+        }
+        await this.groupChallenges.put(record.challengeId, confirmedSecondary)
+        await this.revisions.put(revision.revisionId, { ...revision, ingressEnabled: true })
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'feishu_group_binding_confirm',
+          tenantId: record.tenantId,
+          projectCode: record.projectCode,
+          revisionId: record.targetRevisionId,
+          outcome: 'ok',
+          detail: `Bound multi-project Feishu group route ${route.routeId} for project ${record.projectCode}`,
+        })
+        return { route, challenge: redactChallenge(confirmedSecondary) }
       }
 
       const pendingPrepare: PendingActivationRecord = {
@@ -8072,6 +8185,33 @@ export class CloudDeploymentStore implements AdminControlHandler {
     return tableValues(this.projectManagers).filter(
       record => record.tenantId === tenantId && (projectCode === undefined || record.projectCode === projectCode),
     )
+  }
+
+  /**
+   * Check whether `revisionId` is currently active for `projectCode` either as the primary tenant
+   * active revision or as an active multi-project `ProjectPublishedTargetRecord` pointer.
+   */
+  private isRevisionActiveForProjectLocked(projectCode: string, revisionId: string): boolean {
+    const rev = this.revisions.get(revisionId)
+    if (!rev || rev.status !== 'active' || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
+      return false
+    }
+    const active = this.currentActiveState()
+    if (active.activeRevisionId === revisionId && rev.projectCode === projectCode) {
+      return true
+    }
+    const tenantId = this.getInventory().tenantId
+    for (const ptr of tableValues(this.projectTargets)) {
+      if (
+        ptr.tenantId === tenantId
+        && ptr.projectCode === projectCode
+        && ptr.status === 'active'
+        && ptr.activeRevisionId === revisionId
+      ) {
+        return true
+      }
+    }
+    return false
   }
 
   /**

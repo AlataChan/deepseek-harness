@@ -94,6 +94,18 @@ const PRIVILEGED_REJECTED_VERBS = new Set([
   'schedule-stop',
   'schedule-trigger',
   'schedule-reconcile',
+  'project-schedule-create',
+  'project-schedule-update',
+  'project-schedule-stop',
+  'project-schedule-trigger',
+  'project-schedule-reconcile',
+  'project-identity-provision',
+  'project-identity-rotate',
+  'project-identity-renew',
+  'project-identity-disable',
+  'project-identity-revoke',
+  'schedule-ceilings-set',
+  'schedule-emergency-disable',
   'dingtalk-configure',
   'dingtalk-participant-confirm',
   'dingtalk-participant-revoke',
@@ -159,6 +171,9 @@ const USAGE_TEXT = [
   '  schedules-list    [--project <code>] [--state active|paused|stopped|completed]',
   '  schedule-get      --schedule-id <uuid>',
   '  schedule-occurrences [--schedule-id <uuid>] [--project <code>] [--delivery-status <status>]',
+  '  project-schedule-list --project <code> [--state active|paused|stopped|completed]',
+  '  project-schedule-identity --project <code>',
+  '  project-schedule-occurrences --project <code> [--schedule-id <uuid>] [--delivery-status <status>]',
   '  dingtalk-status',
   '  capabilities-phase-d',
   '  connectors-list   [--project <code>]',
@@ -536,6 +551,9 @@ export async function runCloudCliCommand(
     case 'schedules-list':
     case 'schedule-get':
     case 'schedule-occurrences':
+    case 'project-schedule-list':
+    case 'project-schedule-identity':
+    case 'project-schedule-occurrences':
     case 'dingtalk-status':
     case 'capabilities-phase-d':
     case 'connectors-list':
@@ -849,6 +867,53 @@ export async function runCloudCliCommand(
         const listed = await client.listOrgScheduleOccurrences(deviceToken, {
           ...(scheduleRuleId !== undefined ? { scheduleRuleId } : {}),
           ...(projectCode !== undefined ? { projectCode } : {}),
+          ...(deliveryStatus !== undefined ? { deliveryStatus } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...listed } }
+      }
+
+      if (command === 'project-schedule-list') {
+        const projectCode = typeof values.project === 'string' ? values.project.trim() : ''
+        if (!projectCode) throw new CloudCliError(2, 'PROJECT_REQUIRED', '--project is required')
+        const rawState = typeof values.state === 'string' && values.state.trim() !== '' ? values.state.trim() : undefined
+        let state: z.infer<typeof cloudScheduleStateSchema> | undefined
+        if (rawState !== undefined) {
+          const parsedState = cloudScheduleStateSchema.safeParse(rawState)
+          if (!parsedState.success) throw new CloudCliError(2, 'INVALID_STATE_FILTER', `Invalid --state '${rawState}'`)
+          state = parsedState.data
+        }
+        const listed = await client.listProjectSchedules(deviceToken, {
+          projectCode,
+          ...(state !== undefined ? { state } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...listed } }
+      }
+
+      if (command === 'project-schedule-identity') {
+        const projectCode = typeof values.project === 'string' ? values.project.trim() : ''
+        if (!projectCode) throw new CloudCliError(2, 'PROJECT_REQUIRED', '--project is required')
+        const info = await client.getProjectScheduleIdentity(deviceToken, projectCode)
+        return { exitCode: 0, output: { ok: true, command, ...info } }
+      }
+
+      if (command === 'project-schedule-occurrences') {
+        const projectCode = typeof values.project === 'string' ? values.project.trim() : ''
+        if (!projectCode) throw new CloudCliError(2, 'PROJECT_REQUIRED', '--project is required')
+        const scheduleRuleId = typeof values['schedule-id'] === 'string' && values['schedule-id'].trim() !== ''
+          ? values['schedule-id'].trim()
+          : undefined
+        const rawDelivery = typeof values['delivery-status'] === 'string' && values['delivery-status'].trim() !== ''
+          ? values['delivery-status'].trim()
+          : undefined
+        let deliveryStatus: z.infer<typeof cloudScheduleDeliveryStatusSchema> | undefined
+        if (rawDelivery !== undefined) {
+          const parsedDelivery = cloudScheduleDeliveryStatusSchema.safeParse(rawDelivery)
+          if (!parsedDelivery.success) throw new CloudCliError(2, 'INVALID_DELIVERY_STATUS', `Invalid --delivery-status '${rawDelivery}'`)
+          deliveryStatus = parsedDelivery.data
+        }
+        const listed = await client.listProjectScheduleOccurrences(deviceToken, {
+          projectCode,
+          ...(scheduleRuleId !== undefined ? { scheduleRuleId } : {}),
           ...(deliveryStatus !== undefined ? { deliveryStatus } : {}),
         })
         return { exitCode: 0, output: { ok: true, command, ...listed } }

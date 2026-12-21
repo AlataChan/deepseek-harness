@@ -55,7 +55,14 @@ import type {
   CloudScheduleOutboundOutcome,
   CloudScheduleRecord,
   CloudScheduleService,
+  ExecutedScheduledRunResult,
+  ProjectAgentIdentityRecord,
 } from './cloud-schedule-service.ts'
+import type { CloudProjectWorkspaceService } from './cloud-project-workspace.ts'
+import {
+  executeImProjectCoentryCommand,
+  parseImProjectCoentryCommand,
+} from './im-project-coentry.ts'
 import {
   dingTalkPersonKey,
   type CloudDingTalkStore,
@@ -250,8 +257,10 @@ export interface PinnedSessionExecution {
   readonly topicEpoch?: number | undefined
   readonly parentDeliveryKey?: string | null | undefined
   readonly promptText?: string | undefined
-  /** Distinguishes project-workspace enrolled-device assignments from IM ingress deliveries. */
-  readonly executionOrigin?: 'im' | 'project_assignment' | undefined
+  /** Distinguishes project-workspace enrolled-device assignments and project schedules from IM ingress deliveries. */
+  readonly executionOrigin?: 'im' | 'project_assignment' | 'project_schedule' | undefined
+  /** Dedicated least-privilege project agent execution identity UUID for `project_schedule` runs. */
+  readonly executionIdentityId?: string | undefined
   /** Exact enrolled device ID owning a `project_assignment` execution. */
   readonly ownerDeviceId?: string | undefined
   /** Assignment identifier for a `project_assignment` execution. */
@@ -373,6 +382,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly clarificationResumptions = new Map<string, Promise<OrgClarificationAnswerOutcome>>()
   private cloudScheduleService: CloudScheduleService | undefined
   private cloudDingTalkStore: CloudDingTalkStore | undefined
+  private cloudProjectWorkspaceService: CloudProjectWorkspaceService | undefined
+  private readonly imSelectedProjectByConversation = new Map<string, string>()
   private cloudConnectorService: CloudConnectorService | undefined
   private lastConnectorReadiness: CloudPhaseDReadinessSnapshot | undefined
   private lastProjectReadiness: CloudProjectWorkspaceReadinessSnapshot | undefined
@@ -640,6 +651,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getCloudDingTalkStore(): CloudDingTalkStore | undefined {
     return this.cloudDingTalkStore
+  }
+
+  /**
+   * Attach the sole Linux P1/P2 `CloudProjectWorkspaceService` so verified IM group co-entry
+   * commands and scheduled project runs update the same Plan board, Assets vault, and Activity feed.
+   *
+   * @param workspaceService - Sole transactional Linux project workspace service.
+   */
+  attachCloudProjectWorkspaceService(workspaceService: CloudProjectWorkspaceService | undefined): void {
+    this.cloudProjectWorkspaceService = workspaceService
+  }
+
+  /**
+   * Read the attached `CloudProjectWorkspaceService` when configured.
+   *
+   * @returns Attached project workspace service or `undefined`.
+   */
+  getCloudProjectWorkspaceService(): CloudProjectWorkspaceService | undefined {
+    return this.cloudProjectWorkspaceService
   }
 
   /**
@@ -1182,11 +1212,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     readonly occurrenceAt: string
     readonly revisionId: string
     readonly generation: number
-  }): Promise<{
-    readonly taskId: string
-    readonly sessionId: string
-    readonly replyText: string
-  }> {
+    readonly executionIdentity?: ProjectAgentIdentityRecord | undefined
+    readonly maxStepsPerRun?: number | undefined
+    readonly maxTokensPerRun?: number | undefined
+    readonly attemptNumber?: number | undefined
+    readonly signal?: AbortSignal | undefined
+  }): Promise<ExecutedScheduledRunResult> {
+    input.signal?.throwIfAborted()
     if (!this.cloudDeploymentStore) {
       throw new TaskAdmissionError('insufficient-identity', 'Cloud deployment store is not configured')
     }
@@ -1197,6 +1229,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const revision = this.cloudDeploymentStore.getRevision(input.revisionId)
     if (!revision || (revision.revokedAt !== undefined && revision.revokedAt !== null)) {
       throw new TaskAdmissionError('revoked', `Published revision '${input.revisionId}' is revoked or missing`)
+    }
+    if (input.executionIdentity !== undefined) {
+      const targetId = revision.manifest?.target.id
+      if (targetId !== undefined && this.cloudDeploymentStore.isTargetWithdrawn(revision.projectCode, targetId, revision.revisionId)) {
+        throw new TaskAdmissionError('revoked', `Published target '${targetId}' on project '${revision.projectCode}' has been withdrawn`)
+      }
     }
     const boundGroupChatId = input.schedule.recipient.destinationType === 'group'
       ? input.schedule.recipient.destinationChatId
@@ -1314,12 +1352,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       eventId: input.occurrenceKey,
     }
     const reservedSessionId = deterministicPublishedSessionId(pinnedSpec.revisionId, input.occurrenceKey)
+    const identityAllowedTools = input.executionIdentity !== undefined
+      ? new Set(
+        [...effectiveResolution.effectiveTools].filter(
+          toolName => !toolName.startsWith('project_') || input.executionIdentity?.allowedTools.includes(
+            toolName as ProjectAgentIdentityRecord['allowedTools'][number],
+          ) === true,
+        ),
+      )
+      : effectiveResolution.effectiveTools
     const leadExec: PinnedSessionExecution = {
       deliveryKey: input.deliveryKey,
       taskId: input.occurrenceKey,
       employeeId: pinnedSpec.manifest.target.id,
-      actorId: input.schedule.recipient.personKey,
-      ownerMemberId: input.schedule.recipient.memberId,
+      actorId: input.executionIdentity !== undefined
+        ? `project-agent:${input.executionIdentity.identityId}`
+        : input.schedule.recipient.personKey,
+      ownerMemberId: input.executionIdentity !== undefined
+        ? null
+        : input.schedule.recipient.memberId,
       revisionId: pinnedSpec.revisionId,
       generation: input.generation,
       projectCode: pinnedSpec.projectCode,
@@ -1332,7 +1383,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
           : {}),
       },
-      allowedTools: effectiveResolution.effectiveTools,
+      allowedTools: identityAllowedTools,
       snapshotVersion: pinnedSpec.snapshotVersion,
       snapshotPath: pinnedSpec.snapshotPath,
       draftPath,
@@ -1347,6 +1398,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       identity,
       approvers: pinnedSpec.approvers,
       readers: pinnedSpec.readers,
+      ...(input.executionIdentity !== undefined
+        ? {
+          executionOrigin: 'project_schedule' as const,
+          executionIdentityId: input.executionIdentity.identityId,
+        }
+        : {}),
     }
     if (this.artifactStore !== undefined) {
       await this.artifactStore.recordTaskAdmitted({
@@ -1492,6 +1549,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       requestId: scheduledRequestId,
       operatorId,
     })
+    const onAbort = () => {
+      try {
+        agent.cancel({ kind: 'user' })
+      } catch (_cancelErr) {
+        // Agent already settled or closed.
+      }
+    }
+    input.signal?.addEventListener('abort', onAbort, { once: true })
+    if (input.signal?.aborted) {
+      onAbort()
+      throw new TaskAdmissionError('revoked', 'Scheduled execution aborted before model dispatch')
+    }
     this.activeAgents.set(input.deliveryKey, agent)
     agent.followup(createUserMessage({
       content: [{ type: 'text', text }],
@@ -1500,16 +1569,46 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const admitted = this.receiptStorage.markAdmitted(input.deliveryKey)
     const completion = this.finishDelivery(input.deliveryKey, agent, admitted)
     this.completions.set(input.deliveryKey, completion)
-    await admitted
-    await completion
+    try {
+      await admitted
+      await completion
+    } finally {
+      input.signal?.removeEventListener('abort', onAbort)
+    }
+    input.signal?.throwIfAborted()
     const finalReceipt = this.receiptStorage.getReceipt(input.deliveryKey)
     if (!finalReceipt || finalReceipt.status !== 'completed') {
       throw new Error(finalReceipt?.error ?? 'Scheduled execution did not complete')
+    }
+    let stepsUsed = 1
+    let tokensUsed = 0
+    try {
+      const logSnap = await this.agentProvider.readSessionLog(agent.session.id)
+      if (logSnap) {
+        const observedSteps = logSnap.events.filter(ev => ev.type === 'step/start').length
+        if (observedSteps > 0) stepsUsed = observedSteps
+        for (const ev of logSnap.events) {
+          if (ev.type !== 'assistant/message') continue
+          const usage = ev.data.usage
+          if (!usage) continue
+          if (typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)) {
+            tokensUsed += Math.max(0, Math.trunc(usage.totalTokens))
+          } else {
+            const inp = Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
+            const out = Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
+            tokensUsed += Math.max(0, Math.trunc(inp + out))
+          }
+        }
+      }
+    } catch (_logErr) {
+      // Session log metrics fallback safely to default stepsUsed=1, tokensUsed=0.
     }
     return {
       taskId: input.occurrenceKey,
       sessionId: agent.session.id,
       replyText: finalReceipt.resultText ?? '已完成本次定时任务。',
+      stepsUsed,
+      tokensUsed,
     }
   }
 
@@ -2704,6 +2803,34 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
       return { allowed: true }
     }
+    if (pinned.executionOrigin === 'project_schedule') {
+      if (!pinned.executionIdentityId) {
+        return { allowed: false, reason: 'Project scheduled execution lacks a dedicated project agent identity' }
+      }
+      if (!this.cloudScheduleService) {
+        return { allowed: false, reason: 'Cloud schedule service is unavailable to validate project agent identity' }
+      }
+      if (!this.cloudScheduleService.isProjectDispatcherEnabled()) {
+        return { allowed: false, reason: 'PROJECT_SCHEDULER_DISABLED: Linux project schedule dispatcher is disabled' }
+      }
+      const idCheck = this.cloudScheduleService.verifyProjectIdentityLive(
+        pinned.executionIdentityId,
+        pinned.projectCode,
+        'execution',
+      )
+      if (!idCheck.allowed) {
+        return { allowed: false, reason: idCheck.reason }
+      }
+      const rev = this.cloudDeploymentStore.getRevision(pinned.revisionId)
+      if (!rev || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
+        return { allowed: false, reason: `Published revision '${pinned.revisionId}' is revoked or missing` }
+      }
+      const targetId = rev.manifest?.target.id ?? pinned.employeeId
+      if (this.cloudDeploymentStore.isTargetWithdrawn(pinned.projectCode, targetId, pinned.revisionId)) {
+        return { allowed: false, reason: `Published target '${targetId}' on project '${pinned.projectCode}' has been withdrawn` }
+      }
+      return { allowed: true }
+    }
     if (pinned.identity.provider === 'dingtalk' && this.cloudDingTalkStore?.getRouteConfig() !== null && this.cloudDingTalkStore !== undefined) {
       const rev = this.cloudDeploymentStore.getRevision(pinned.revisionId)
       if (!rev || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
@@ -3550,17 +3677,56 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return this.acknowledge(request.id, existing)
     }
     if (this.cloudDeploymentStore !== undefined) {
+      const identityForRoute = parseIngressDeliveryKey(request.deliveryKey)
+      const parsedCoentry = parseImProjectCoentryCommand(request.prompt)
+      let boundGroupProjectCode: string | undefined
+      if (identityForRoute.chatType === 'group') {
+        if (identityForRoute.provider === 'dingtalk') {
+          boundGroupProjectCode = this.cloudDingTalkStore?.listGroupRoutes({ enabled: true }).find(route => (
+            route.clientId === identityForRoute.appId
+            && route.corpId === identityForRoute.tenantId
+            && route.conversationId === identityForRoute.chatId
+          ))?.projectCode
+        } else {
+          boundGroupProjectCode = this.cloudDeploymentStore.listBoundGroupRoutes().find(route => (
+            route.enabled
+            && route.disabledAt === null
+            && route.appId === identityForRoute.appId
+            && route.chatId === identityForRoute.chatId
+          ))?.projectCode
+        }
+        if (parsedCoentry !== null) {
+          const requestedProj = parsedCoentry.projectCode
+          if (requestedProj !== undefined && boundGroupProjectCode !== undefined && requestedProj !== boundGroupProjectCode) {
+            throw new TaskAdmissionError(
+              'grant-mismatch',
+              `Group chat '${identityForRoute.chatId}' is bound exclusively to project '${boundGroupProjectCode}' and cannot target project '${requestedProj}'`,
+            )
+          }
+        }
+      }
+      let dmSelectedProjectCode: string | undefined
+      if (identityForRoute.chatType !== 'group') {
+        const requestedProj = parsedCoentry?.projectCode
+        dmSelectedProjectCode = requestedProj ?? this.imSelectedProjectByConversation.get(conversationKey)
+      }
+      const projectCodeOverride = boundGroupProjectCode ?? dmSelectedProjectCode
       const previewPin = this.cloudDeploymentStore.previewDeliveryPin(
         request.deliveryKey,
         request.deploymentGeneration,
+        projectCodeOverride !== undefined ? { projectCodeOverride } : undefined,
       )
       const previewSpec = this.cloudDeploymentStore.resolvePinnedExecution(previewPin)
       if (previewSpec !== undefined) {
-        return this.admitPublishedDelivery(request, operatorId, previewSpec)
+        return this.admitPublishedDelivery(request, operatorId, previewSpec, {
+          conversationKey,
+          ...(projectCodeOverride !== undefined ? { projectCodeOverride } : {}),
+        })
       }
       await this.cloudDeploymentStore.pinDeliveryForAdmission(
         request.deliveryKey,
         request.deploymentGeneration,
+        projectCodeOverride !== undefined ? { projectCodeOverride } : undefined,
       )
     }
     const prepared = this.tasks || this.teams ? await this.prepareAdmission(request) : undefined
@@ -3690,6 +3856,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     request: SubmitDeliveryRequest,
     operatorId: OperatorId,
     pinnedSpec: PinnedManifestExecution,
+    routingContext?: {
+      readonly conversationKey: string
+      readonly projectCodeOverride?: string | undefined
+    },
   ): Promise<SubmitDeliveryResponse> {
     if (this.cloudDeploymentStore === undefined) {
       throw new Error('Cloud deployment store is not configured')
@@ -3800,6 +3970,149 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       personKey: actorId,
       employeeId: pinnedSpec.manifest.target.id,
     }
+    const parsedCoentryCmd = parseImProjectCoentryCommand(request.prompt)
+    if (parsedCoentryCmd !== null && this.cloudProjectWorkspaceService !== undefined) {
+      if (parsedCoentryCmd.kind === 'select_project') {
+        if (audience === 'group' && parsedCoentryCmd.projectCode !== pinnedSpec.projectCode) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Bound group chat cannot switch to project '${parsedCoentryCmd.projectCode}' (bound to '${pinnedSpec.projectCode}')`,
+          )
+        }
+        const canAccessSelected = parsedCoentryCmd.projectCode === pinnedSpec.projectCode
+          || (ownerMember !== null && this.cloudDeploymentStore.listActiveOrgMembers().some(
+            m => m.memberId === ownerMember && m.authorizedProjects.includes(parsedCoentryCmd.projectCode),
+          ))
+        if (!canAccessSelected) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Caller is not authorized for project '${parsedCoentryCmd.projectCode}'`,
+          )
+        }
+        if (routingContext?.conversationKey !== undefined && audience !== 'group') {
+          this.imSelectedProjectByConversation.set(routingContext.conversationKey, parsedCoentryCmd.projectCode)
+        }
+        const selectSessionId = `im-coentry:${request.requestId}`
+        const selectReceipt = await this.receiptStorage.recordAdmitting({
+          deliveryKey: request.deliveryKey,
+          sessionId: selectSessionId,
+          requestId: request.requestId,
+          operatorId,
+        })
+        await this.receiptStorage.markAdmitted(request.deliveryKey)
+        await this.receiptStorage.markCompleted(
+          request.deliveryKey,
+          `已选择项目工作区：${parsedCoentryCmd.projectCode}`,
+        )
+        return {
+          id: request.id,
+          type: 'submit_delivery_ack',
+          deliveryKey: request.deliveryKey,
+          sessionId: selectSessionId,
+          requestId: selectReceipt.requestId,
+          status: 'completed',
+        }
+      }
+
+      const coentryMember = ownerMember !== null ? this.cloudDeploymentStore.getOrgMember(ownerMember) : undefined
+      const coentryDevice: AuthenticatedOrgDevice = {
+        tenantId: pinnedSpec.revision.tenantId,
+        organizationName: coentryMember?.organizationName ?? 'Organization',
+        memberId: coentryMember?.memberId ?? actorId,
+        displayName: coentryMember?.displayName ?? dingTalkGrant?.label ?? actorId,
+        role: coentryMember?.role ?? 'member',
+        deviceId: `im-coentry:${identity.provider}:${identity.senderId}`,
+        deviceLabel: `Verified ${identity.provider} IM co-entry`,
+        publicKeyFingerprint: 'im-coentry',
+        authorizedProjects: coentryMember?.authorizedProjects ?? [pinnedSpec.projectCode],
+        feishuPerson: coentryMember?.feishuPerson ?? person ?? null,
+      }
+      const seatPinnedDigests = Object.values(pinnedSpec.leadSeat.projectGrants?.pinnedAssetDigests ?? {})
+      const manifestFileDigests = pinnedSpec.manifest.files.map(f => f.sha256)
+      const pinnedAssetDigests = new Set<string>(
+        [...manifestFileDigests, ...seatPinnedDigests].map(d => d.toLowerCase()),
+      )
+      const imChannelParticipant = {
+        channel: identity.provider,
+        personKey: actorId,
+        linkedMemberId: ownerMember,
+        verifyLive: () => {
+          if (identity.provider === 'dingtalk' && this.cloudDingTalkStore !== undefined) {
+            const verdict = this.cloudDingTalkStore.evaluateLiveAccess({
+              projectCode: pinnedSpec.projectCode,
+              clientId: identity.appId,
+              corpId: identity.tenantId,
+              conversationId: identity.chatId,
+              senderId: identity.senderId,
+              chatType: audience === 'group' ? 'group' : 'p2p',
+              isOrgMemberActive: (memberId, projectCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+                m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+              ) ?? false,
+            })
+            return verdict.allowed ? { allowed: true as const } : { allowed: false as const, reason: verdict.reason }
+          }
+          const feishuAuth = this.cloudDeploymentStore?.evaluateLivePublishedParticipantAuthorization({
+            revisionId: pinnedSpec.revisionId,
+            projectCode: pinnedSpec.projectCode,
+            audienceScope: pinnedSpec.audienceScope,
+            audience,
+            publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
+            boundGroupChatId: pinnedSpec.boundRoute?.chatId ?? null,
+            boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+            identity,
+            hasStaticTaskAuthorityGrant: this.tasks !== undefined
+              && pinnedSpec.projectCode === this.tasks.route.projectCode
+              && person !== undefined
+              && this.tasks.roleInProject(person) !== 'absent',
+          })
+          if (!feishuAuth || !feishuAuth.allowed) {
+            return { allowed: false as const, reason: feishuAuth?.reason ?? 'Participant authorization revoked' }
+          }
+          return { allowed: true as const }
+        },
+      }
+      await this.cloudDeploymentStore.pinDeliveryForAdmission(
+        request.deliveryKey,
+        request.deploymentGeneration,
+        {
+          ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
+          ...(routingContext?.projectCodeOverride !== undefined ? { projectCodeOverride: routingContext.projectCodeOverride } : {}),
+        },
+      )
+      const replyText = await executeImProjectCoentryCommand({
+        command: parsedCoentryCmd,
+        projectCode: pinnedSpec.projectCode,
+        deliveryKey: request.deliveryKey,
+        channel: identity.provider,
+        device: coentryDevice,
+        employeeCtx: {
+          revisionId: pinnedSpec.revisionId,
+          audience,
+          seatId: pinnedSpec.leadSeat.seatId,
+          pinnedAssetDigests,
+          sourceChannel: identity.provider,
+          imChannelParticipant,
+        },
+        projectWorkspace: this.cloudProjectWorkspaceService,
+      })
+      const coentrySessionId = `im-coentry:${request.requestId}`
+      const coentryReceipt = await this.receiptStorage.recordAdmitting({
+        deliveryKey: request.deliveryKey,
+        sessionId: coentrySessionId,
+        requestId: request.requestId,
+        operatorId,
+      })
+      await this.receiptStorage.markAdmitted(request.deliveryKey)
+      await this.receiptStorage.markCompleted(request.deliveryKey, replyText)
+      return {
+        id: request.id,
+        type: 'submit_delivery_ack',
+        deliveryKey: request.deliveryKey,
+        sessionId: coentrySessionId,
+        requestId: coentryReceipt.requestId,
+        status: 'completed',
+      }
+    }
     const isTopicReset = isPublishedTopicReset(request.prompt)
     const parsedWebCommand = parseFeishuPublicWebCommand(request.prompt)
     let pinnedTaskId = pinnedSpec.pin.taskId ?? request.deliveryKey
@@ -3905,9 +4218,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const pinOptions: {
         readonly requesterDmChatId?: string | undefined
         readonly taskId?: string | undefined
+        readonly projectCodeOverride?: string | undefined
       } = {
         ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
         ...(resumedClarification !== undefined ? { taskId: resumedClarification.taskId } : {}),
+        ...(routingContext?.projectCodeOverride !== undefined ? { projectCodeOverride: routingContext.projectCodeOverride } : {}),
       }
       const durablePin = await this.cloudDeploymentStore.pinDeliveryForAdmission(
         request.deliveryKey,

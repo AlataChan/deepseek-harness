@@ -1510,6 +1510,14 @@ export {
   type CloudProjectAssetUploadRecord,
   type CloudProjectRenewedApprovalRecord,
   type PlanMutationOp,
+  type ProjectAgentExecutionContext,
+  type VerifiedImChannelExecutionContext,
   type ProjectEmployeeExecutionContext,
   type CloudProjectWorkspaceServiceOptions,
 } from './cloud-project-workspace.ts'
+
+export {
+  parseImProjectCoentryCommand,
+  executeImProjectCoentryCommand,
+  type ImProjectCoentryCommand,
+} from './im-project-coentry.ts'

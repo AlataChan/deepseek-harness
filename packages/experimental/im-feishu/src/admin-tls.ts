@@ -64,14 +64,34 @@ import {
   cloudScheduleDeliveryStatusSchema,
   cloudScheduleStateSchema,
   createCloudScheduleInputSchema,
+  createProjectScheduleInputSchema,
+  projectIdentityLifecycleMutationSchema,
+  projectScheduleActionKindSchema,
+  projectScheduleActionProofSchema,
+  provisionProjectIdentityInputSchema,
   reconcileCloudScheduleOccurrenceInputSchema,
+  renewProjectIdentityInputSchema,
+  rotateProjectIdentityInputSchema,
   updateCloudScheduleInputSchema,
+  updateProjectScheduleInputSchema,
+  updateTenantScheduleCeilingsInputSchema,
   type CloudScheduleOccurrenceRecord,
   type CloudScheduleRecord,
   type CloudScheduleState,
   type CreateCloudScheduleInput,
+  type CreateProjectScheduleInput,
+  type ProjectIdentityLifecycleMutationInput,
+  type ProjectScheduleActionKind,
+  type ProjectScheduleActionProof,
+  type ProvisionProjectIdentityInput,
+  type PublicProjectAgentIdentityView,
   type ReconcileCloudScheduleOccurrenceInput,
+  type RenewProjectIdentityInput,
+  type RotateProjectIdentityInput,
+  type TenantScheduleCeilingsRecord,
   type UpdateCloudScheduleInput,
+  type UpdateProjectScheduleInput,
+  type UpdateTenantScheduleCeilingsInput,
 } from './cloud-schedule-service.ts'
 import {
   CloudDingTalkError,
@@ -633,6 +653,132 @@ export interface ResidentAdminPhaseCHandlers {
     readonly occurrence: CloudScheduleOccurrenceRecord
     readonly schedule: CloudScheduleRecord | null
   }>
+  readonly getTenantScheduleCeilings?: (actor: AuthenticatedAdmin) => TenantScheduleCeilingsRecord
+  readonly setTenantScheduleCeilings?: (
+    actor: AuthenticatedAdmin,
+    input: UpdateTenantScheduleCeilingsInput,
+  ) => Promise<TenantScheduleCeilingsRecord>
+  readonly listProjectIdentities?: (actor: AuthenticatedAdmin) => readonly PublicProjectAgentIdentityView[]
+  readonly provisionProjectIdentity?: (
+    actor: AuthenticatedAdmin,
+    input: ProvisionProjectIdentityInput,
+  ) => Promise<PublicProjectAgentIdentityView>
+  readonly rotateProjectIdentity?: (
+    actor: AuthenticatedAdmin,
+    input: RotateProjectIdentityInput,
+  ) => Promise<PublicProjectAgentIdentityView>
+  readonly renewProjectIdentity?: (
+    actor: AuthenticatedAdmin,
+    input: RenewProjectIdentityInput,
+  ) => Promise<PublicProjectAgentIdentityView>
+  readonly disableProjectIdentity?: (
+    actor: AuthenticatedAdmin,
+    input: ProjectIdentityLifecycleMutationInput,
+  ) => Promise<PublicProjectAgentIdentityView>
+  readonly enableProjectIdentity?: (
+    actor: AuthenticatedAdmin,
+    input: ProjectIdentityLifecycleMutationInput,
+  ) => Promise<PublicProjectAgentIdentityView>
+  readonly revokeProjectIdentity?: (
+    actor: AuthenticatedAdmin,
+    input: ProjectIdentityLifecycleMutationInput,
+  ) => Promise<PublicProjectAgentIdentityView>
+  readonly emergencyDisableSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly scheduleRuleId: string; readonly reason?: string | undefined },
+  ) => Promise<CloudScheduleRecord>
+  readonly listProjectSchedules?: (
+    device: AuthenticatedOrgDevice,
+    input: { readonly projectCode: string; readonly state?: CloudScheduleState | undefined },
+  ) => {
+    readonly schedules: readonly CloudScheduleRecord[]
+    readonly identity: PublicProjectAgentIdentityView | null
+    readonly ceilings: TenantScheduleCeilingsRecord
+    readonly dispatcherEnabled: boolean
+  }
+  readonly getProjectSchedule?: (
+    device: AuthenticatedOrgDevice,
+    input: { readonly projectCode: string; readonly scheduleRuleId: string },
+  ) => {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
+    readonly identity: PublicProjectAgentIdentityView | null
+  }
+  readonly listProjectScheduleOccurrences?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly projectCode: string
+      readonly scheduleRuleId?: string | undefined
+      readonly deliveryStatus?: CloudScheduleOccurrenceRecord['deliveryStatus'] | undefined
+    },
+  ) => readonly CloudScheduleOccurrenceRecord[]
+  readonly getProjectScheduleIdentity?: (
+    device: AuthenticatedOrgDevice,
+    projectCode: string,
+  ) => {
+    readonly identity: PublicProjectAgentIdentityView | null
+    readonly ceilings: TenantScheduleCeilingsRecord
+    readonly dispatcherEnabled: boolean
+  }
+  readonly issueProjectScheduleActionChallenge?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly projectCode: string
+      readonly action: ProjectScheduleActionKind
+      readonly payload: Readonly<Record<string, unknown>>
+    },
+  ) => Promise<{
+    readonly challengeId: string
+    readonly bindingDigest: string
+    readonly payloadToSign: string
+    readonly expiresAt: string
+  }>
+  readonly createProjectSchedule?: (
+    device: AuthenticatedOrgDevice,
+    devicePublicKeyPem: string,
+    input: CreateProjectScheduleInput & { readonly actionProof: ProjectScheduleActionProof },
+    rawPayload: Readonly<Record<string, unknown>>,
+  ) => Promise<CloudScheduleRecord>
+  readonly updateProjectSchedule?: (
+    device: AuthenticatedOrgDevice,
+    devicePublicKeyPem: string,
+    input: UpdateProjectScheduleInput & { readonly actionProof: ProjectScheduleActionProof },
+    rawPayload: Readonly<Record<string, unknown>>,
+  ) => Promise<CloudScheduleRecord>
+  readonly stopProjectSchedule?: (
+    device: AuthenticatedOrgDevice,
+    devicePublicKeyPem: string,
+    input: {
+      readonly projectCode: string
+      readonly scheduleRuleId: string
+      readonly reason?: string | undefined
+      readonly actionProof: ProjectScheduleActionProof
+    },
+    rawPayload: Readonly<Record<string, unknown>>,
+  ) => Promise<CloudScheduleRecord>
+  readonly triggerProjectSchedule?: (
+    device: AuthenticatedOrgDevice,
+    devicePublicKeyPem: string,
+    input: {
+      readonly projectCode: string
+      readonly scheduleRuleId: string
+      readonly occurrenceAtOverride?: string | undefined
+      readonly actionProof: ProjectScheduleActionProof
+    },
+    rawPayload: Readonly<Record<string, unknown>>,
+  ) => Promise<CloudScheduleOccurrenceRecord>
+  readonly reconcileProjectScheduleOccurrence?: (
+    device: AuthenticatedOrgDevice,
+    devicePublicKeyPem: string,
+    input: ReconcileCloudScheduleOccurrenceInput & {
+      readonly projectCode: string
+      readonly actionProof: ProjectScheduleActionProof
+    },
+    rawPayload: Readonly<Record<string, unknown>>,
+  ) => Promise<{
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly schedule: CloudScheduleRecord | null
+  }>
   readonly getDingTalkStatus?: (
     device: AuthenticatedOrgDevice,
   ) => Promise<{
@@ -1157,6 +1303,10 @@ const ORG_READ_ONLY_PATHS = new Set<string>([
   '/v1/org/projects/targets/list',
   '/v1/org/projects/assignments/list',
   '/v1/org/projects/assignments/get',
+  '/v1/org/projects/schedules/list',
+  '/v1/org/projects/schedules/get',
+  '/v1/org/projects/schedules/occurrences/list',
+  '/v1/org/projects/schedules/identity/get',
 ])
 
 /**
@@ -1765,6 +1915,173 @@ export class ResidentAdminTlsServer {
         return
       }
 
+      // Action-proof-authenticated P2 designated project manager schedule mutations:
+      // Strictly separated from host-admin SSH sessions (`dsh-admsess.*` rejected) and requires
+      // a server-verifiable single-use Ed25519 `actionProof` signed by an enrolled designated manager.
+      if (
+        pathname === '/v1/org/projects/schedules/create'
+        || pathname === '/v1/org/projects/schedules/update'
+        || pathname === '/v1/org/projects/schedules/stop'
+        || pathname === '/v1/org/projects/schedules/trigger'
+        || pathname === '/v1/org/projects/schedules/reconcile'
+      ) {
+        if (!this.phaseC?.createProjectSchedule) {
+          sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedule service is unavailable' })
+          return
+        }
+        if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Organization rate limit exceeded' })
+          return
+        }
+        const rawAuth = req.headers.authorization?.trim() ?? ''
+        let optionalBearerDevice: AuthenticatedOrgDevice | undefined
+        if (rawAuth.length > 0) {
+          if (rawAuth.startsWith('Bearer dsh-admsess.')) {
+            sendJson(res, 403, {
+              code: 'NON_DEVICE_TOKEN_REJECTED',
+              message: 'Host administrator sessions are not accepted on designated project manager schedule endpoints',
+            })
+            return
+          }
+          optionalBearerDevice = this.authenticateDeviceRequest(req)
+        }
+        const rawRecord = z.record(z.string(), z.unknown()).safeParse(parsedJson)
+        if (!rawRecord.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'JSON object payload is required' })
+          return
+        }
+        const verifyProofDevice = (proof: ProjectScheduleActionProof | undefined) => {
+          if (!proof) {
+            sendJson(res, 403, {
+              code: 'PROOF_REQUIRED',
+              message: 'Server-verifiable action-bound device proof is required for project schedule mutations',
+            })
+            return null
+          }
+          if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== proof.deviceId) {
+            sendJson(res, 403, {
+              code: 'PROOF_INVALID',
+              message: 'Authenticated device credential does not match actionProof.deviceId',
+            })
+            return null
+          }
+          const verifiedDevice = this.store.authenticateActiveDeviceForProof(proof.deviceId)
+          return { ...verifiedDevice, proof }
+        }
+        if (pathname === '/v1/org/projects/schedules/create') {
+          const parsed = createProjectScheduleInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid project schedule create payload' })
+            return
+          }
+          const verified = verifyProofDevice(parsed.data.actionProof)
+          if (!verified) return
+          const schedule = await this.phaseC.createProjectSchedule(
+            verified.device,
+            verified.publicKeyPem,
+            { ...parsed.data, actionProof: verified.proof },
+            rawRecord.data,
+          )
+          sendJson(res, 200, { schedule })
+          return
+        }
+        if (pathname === '/v1/org/projects/schedules/update') {
+          if (!this.phaseC.updateProjectSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedule update is unavailable' })
+            return
+          }
+          const parsed = updateProjectScheduleInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid project schedule update payload' })
+            return
+          }
+          const verified = verifyProofDevice(parsed.data.actionProof)
+          if (!verified) return
+          const schedule = await this.phaseC.updateProjectSchedule(
+            verified.device,
+            verified.publicKeyPem,
+            { ...parsed.data, actionProof: verified.proof },
+            rawRecord.data,
+          )
+          sendJson(res, 200, { schedule })
+          return
+        }
+        if (pathname === '/v1/org/projects/schedules/stop') {
+          if (!this.phaseC.stopProjectSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedule stop is unavailable' })
+            return
+          }
+          const parsed = z.object({
+            projectCode: z.string().trim().min(1).max(128),
+            scheduleRuleId: z.uuid(),
+            reason: z.string().trim().max(512).optional(),
+            actionProof: projectScheduleActionProofSchema.optional(),
+          }).strict().safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode and scheduleRuleId are required' })
+            return
+          }
+          const verified = verifyProofDevice(parsed.data.actionProof)
+          if (!verified) return
+          const schedule = await this.phaseC.stopProjectSchedule(
+            verified.device,
+            verified.publicKeyPem,
+            { ...parsed.data, actionProof: verified.proof },
+            rawRecord.data,
+          )
+          sendJson(res, 200, { schedule })
+          return
+        }
+        if (pathname === '/v1/org/projects/schedules/trigger') {
+          if (!this.phaseC.triggerProjectSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedule trigger is unavailable' })
+            return
+          }
+          const parsed = z.object({
+            projectCode: z.string().trim().min(1).max(128),
+            scheduleRuleId: z.uuid(),
+            occurrenceAtOverride: z.iso.datetime().optional(),
+            actionProof: projectScheduleActionProofSchema.optional(),
+          }).strict().safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode and scheduleRuleId are required' })
+            return
+          }
+          const verified = verifyProofDevice(parsed.data.actionProof)
+          if (!verified) return
+          const occurrence = await this.phaseC.triggerProjectSchedule(
+            verified.device,
+            verified.publicKeyPem,
+            { ...parsed.data, actionProof: verified.proof },
+            rawRecord.data,
+          )
+          sendJson(res, 200, { occurrence })
+          return
+        }
+        if (!this.phaseC.reconcileProjectScheduleOccurrence) {
+          sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedule reconciliation is unavailable' })
+          return
+        }
+        const parsed = reconcileCloudScheduleOccurrenceInputSchema.extend({
+          projectCode: z.string().trim().min(1).max(128),
+          actionProof: projectScheduleActionProofSchema.optional(),
+        }).strict().safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid project schedule reconciliation payload' })
+          return
+        }
+        const verified = verifyProofDevice(parsed.data.actionProof)
+        if (!verified) return
+        const result = await this.phaseC.reconcileProjectScheduleOccurrence(
+          verified.device,
+          verified.publicKeyPem,
+          { ...parsed.data, actionProof: verified.proof },
+          rawRecord.data,
+        )
+        sendJson(res, 200, result)
+        return
+      }
+
       // Enrolled organization member-device routes (`Bearer dsh-dev.<deviceId>.<secret>`).
       if (
         pathname === '/v1/org/status'
@@ -1837,6 +2154,11 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/projects/assignments/list'
         || pathname === '/v1/org/projects/assignments/get'
         || pathname === '/v1/org/projects/assignments/cancel'
+        || pathname === '/v1/org/projects/schedules/list'
+        || pathname === '/v1/org/projects/schedules/get'
+        || pathname === '/v1/org/projects/schedules/occurrences/list'
+        || pathname === '/v1/org/projects/schedules/identity/get'
+        || pathname === '/v1/org/projects/schedules/action-challenge'
       ) {
         const device = this.authenticateDeviceRequest(req)
         const isReadOnlyOrgPath = ORG_READ_ONLY_PATHS.has(pathname)
@@ -2893,6 +3215,85 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, { assignment })
             return
           }
+          case '/v1/org/projects/schedules/list': {
+            if (!this.phaseC?.listProjectSchedules) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedules service is unavailable' })
+              return
+            }
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(128),
+              state: cloudScheduleStateSchema.optional(),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, this.phaseC.listProjectSchedules(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/schedules/get': {
+            if (!this.phaseC?.getProjectSchedule) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedules service is unavailable' })
+              return
+            }
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(128),
+              scheduleRuleId: z.uuid(),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode and scheduleRuleId are required' })
+              return
+            }
+            sendJson(res, 200, this.phaseC.getProjectSchedule(device, parsed.data))
+            return
+          }
+          case '/v1/org/projects/schedules/occurrences/list': {
+            if (!this.phaseC?.listProjectScheduleOccurrences) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedules service is unavailable' })
+              return
+            }
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(128),
+              scheduleRuleId: z.uuid().optional(),
+              deliveryStatus: cloudScheduleDeliveryStatusSchema.optional(),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, { occurrences: this.phaseC.listProjectScheduleOccurrences(device, parsed.data) })
+            return
+          }
+          case '/v1/org/projects/schedules/identity/get': {
+            if (!this.phaseC?.getProjectScheduleIdentity) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedule identity service is unavailable' })
+              return
+            }
+            const parsed = projectCodeOnlyBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode is required' })
+              return
+            }
+            sendJson(res, 200, this.phaseC.getProjectScheduleIdentity(device, parsed.data.projectCode))
+            return
+          }
+          case '/v1/org/projects/schedules/action-challenge': {
+            if (!this.phaseC?.issueProjectScheduleActionChallenge) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project schedules service is unavailable' })
+              return
+            }
+            const parsed = z.object({
+              projectCode: z.string().trim().min(1).max(128),
+              action: projectScheduleActionKindSchema,
+              payload: z.record(z.string(), z.unknown()),
+            }).strict().safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid projectCode, action, and payload are required' })
+              return
+            }
+            sendJson(res, 200, await this.phaseC.issueProjectScheduleActionChallenge(device, parsed.data))
+            return
+          }
         }
       }
 
@@ -3381,6 +3782,142 @@ export class ResidentAdminTlsServer {
           }
           const result = await this.phaseC.reconcileScheduleOccurrence(actor, parsed.data)
           sendJson(res, 200, result)
+          return
+        }
+        case '/v1/admin/schedules/ceilings/get': {
+          if (!this.phaseC?.getTenantScheduleCeilings) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Ceilings read endpoint accepts an empty object' })
+            return
+          }
+          sendJson(res, 200, { ceilings: this.phaseC.getTenantScheduleCeilings(actor) })
+          return
+        }
+        case '/v1/admin/schedules/ceilings/set': {
+          if (!this.phaseC?.setTenantScheduleCeilings) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = updateTenantScheduleCeilingsInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid schedule ceilings payload' })
+            return
+          }
+          const ceilings = await this.phaseC.setTenantScheduleCeilings(actor, parsed.data)
+          sendJson(res, 200, { ceilings })
+          return
+        }
+        case '/v1/admin/schedules/identities/list': {
+          if (!this.phaseC?.listProjectIdentities) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project identity service is unavailable' })
+            return
+          }
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Identities list endpoint accepts an empty object' })
+            return
+          }
+          sendJson(res, 200, { identities: this.phaseC.listProjectIdentities(actor) })
+          return
+        }
+        case '/v1/admin/schedules/identities/provision': {
+          if (!this.phaseC?.provisionProjectIdentity) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project identity service is unavailable' })
+            return
+          }
+          const parsed = provisionProjectIdentityInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid identity provision payload' })
+            return
+          }
+          const identity = await this.phaseC.provisionProjectIdentity(actor, parsed.data)
+          sendJson(res, 200, { identity })
+          return
+        }
+        case '/v1/admin/schedules/identities/rotate': {
+          if (!this.phaseC?.rotateProjectIdentity) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project identity service is unavailable' })
+            return
+          }
+          const parsed = rotateProjectIdentityInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid identityId is required' })
+            return
+          }
+          const identity = await this.phaseC.rotateProjectIdentity(actor, parsed.data)
+          sendJson(res, 200, { identity })
+          return
+        }
+        case '/v1/admin/schedules/identities/renew': {
+          if (!this.phaseC?.renewProjectIdentity) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project identity service is unavailable' })
+            return
+          }
+          const parsed = renewProjectIdentityInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid identity renewal payload' })
+            return
+          }
+          const identity = await this.phaseC.renewProjectIdentity(actor, parsed.data)
+          sendJson(res, 200, { identity })
+          return
+        }
+        case '/v1/admin/schedules/identities/disable': {
+          if (!this.phaseC?.disableProjectIdentity) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project identity service is unavailable' })
+            return
+          }
+          const parsed = projectIdentityLifecycleMutationSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid identityId is required' })
+            return
+          }
+          const identity = await this.phaseC.disableProjectIdentity(actor, parsed.data)
+          sendJson(res, 200, { identity })
+          return
+        }
+        case '/v1/admin/schedules/identities/enable': {
+          if (!this.phaseC?.enableProjectIdentity) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project identity service is unavailable' })
+            return
+          }
+          const parsed = projectIdentityLifecycleMutationSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid identityId is required' })
+            return
+          }
+          const identity = await this.phaseC.enableProjectIdentity(actor, parsed.data)
+          sendJson(res, 200, { identity })
+          return
+        }
+        case '/v1/admin/schedules/identities/revoke': {
+          if (!this.phaseC?.revokeProjectIdentity) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Project identity service is unavailable' })
+            return
+          }
+          const parsed = projectIdentityLifecycleMutationSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid identityId is required' })
+            return
+          }
+          const identity = await this.phaseC.revokeProjectIdentity(actor, parsed.data)
+          sendJson(res, 200, { identity })
+          return
+        }
+        case '/v1/admin/schedules/emergency-disable': {
+          if (!this.phaseC?.emergencyDisableSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = adminScheduleStopBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid scheduleRuleId is required' })
+            return
+          }
+          const schedule = await this.phaseC.emergencyDisableSchedule(actor, parsed.data)
+          sendJson(res, 200, { schedule })
           return
         }
         case '/v1/admin/dingtalk/route/configure': {

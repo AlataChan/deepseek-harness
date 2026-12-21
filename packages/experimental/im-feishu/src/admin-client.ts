@@ -116,12 +116,25 @@ import {
 import {
   cloudScheduleOccurrenceRecordSchema,
   cloudScheduleRecordSchema,
+  publicProjectAgentIdentityViewSchema,
+  tenantScheduleCeilingsSchema,
   type CloudScheduleOccurrenceRecord,
   type CloudScheduleRecord,
   type CloudScheduleState,
   type CreateCloudScheduleInput,
+  type CreateProjectScheduleInput,
+  type ProjectIdentityLifecycleMutationInput,
+  type ProjectScheduleActionKind,
+  type ProjectScheduleActionProof,
+  type ProvisionProjectIdentityInput,
+  type PublicProjectAgentIdentityView,
   type ReconcileCloudScheduleOccurrenceInput,
+  type RenewProjectIdentityInput,
+  type RotateProjectIdentityInput,
+  type TenantScheduleCeilingsRecord,
   type UpdateCloudScheduleInput,
+  type UpdateProjectScheduleInput,
+  type UpdateTenantScheduleCeilingsInput,
 } from './cloud-schedule-service.ts'
 import {
   boundDingTalkGroupRouteSchema,
@@ -3109,6 +3122,448 @@ export class RemoteResidentAdminClient {
     const response = await this.postJson('/v1/admin/schedules/reconcile', input, `Bearer ${adminSessionToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Reconciling scheduled delivery failed')
+    }
+    return z.object({
+      occurrence: cloudScheduleOccurrenceRecordSchema,
+      schedule: cloudScheduleRecordSchema.nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read host-administrator tenant-wide schedule ceilings and project dispatcher enablement.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @returns Current tenant schedule ceilings record.
+   */
+  async getTenantScheduleCeilings(
+    adminSessionToken: string,
+  ): Promise<{ readonly ceilings: TenantScheduleCeilingsRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/ceilings/get', {}, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading tenant schedule ceilings failed')
+    }
+    return z.object({ ceilings: tenantScheduleCeilingsSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Update host-administrator tenant-wide schedule ceilings and Linux project dispatcher enablement.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Partial ceiling and dispatcher updates.
+   * @returns Updated tenant schedule ceilings record.
+   */
+  async setTenantScheduleCeilings(
+    adminSessionToken: string,
+    input: UpdateTenantScheduleCeilingsInput,
+  ): Promise<{ readonly ceilings: TenantScheduleCeilingsRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/ceilings/set', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Updating tenant schedule ceilings failed')
+    }
+    return z.object({ ceilings: tenantScheduleCeilingsSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * List all provisioned dedicated project agent execution identities as an SSH-verified host admin.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @returns Array of visible project agent identity views.
+   */
+  async listAdminProjectIdentities(
+    adminSessionToken: string,
+  ): Promise<{ readonly identities: readonly PublicProjectAgentIdentityView[] }> {
+    const response = await this.postJson('/v1/admin/schedules/identities/list', {}, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project agent identities failed')
+    }
+    return z.object({ identities: z.array(publicProjectAgentIdentityViewSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Provision a dedicated least-privilege project agent execution identity as an SSH-verified host admin.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Project code, visible ACL, and delegation expiry.
+   * @returns Public view of the newly provisioned identity.
+   */
+  async provisionProjectIdentity(
+    adminSessionToken: string,
+    input: ProvisionProjectIdentityInput,
+  ): Promise<{ readonly identity: PublicProjectAgentIdentityView }> {
+    const response = await this.postJson('/v1/admin/schedules/identities/provision', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Provisioning project agent identity failed')
+    }
+    return z.object({ identity: publicProjectAgentIdentityViewSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Rotate a dedicated project agent execution identity credential generation as an SSH-verified host admin.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Identity UUID and optional reason.
+   * @returns Updated public identity view.
+   */
+  async rotateProjectIdentity(
+    adminSessionToken: string,
+    input: RotateProjectIdentityInput,
+  ): Promise<{ readonly identity: PublicProjectAgentIdentityView }> {
+    const response = await this.postJson('/v1/admin/schedules/identities/rotate', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Rotating project agent identity failed')
+    }
+    return z.object({ identity: publicProjectAgentIdentityViewSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Renew a dedicated project agent execution identity delegation expiry as an SSH-verified host admin.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Identity UUID and renewed expiry/TTL.
+   * @returns Updated public identity view.
+   */
+  async renewProjectIdentity(
+    adminSessionToken: string,
+    input: RenewProjectIdentityInput,
+  ): Promise<{ readonly identity: PublicProjectAgentIdentityView }> {
+    const response = await this.postJson('/v1/admin/schedules/identities/renew', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Renewing project agent identity failed')
+    }
+    return z.object({ identity: publicProjectAgentIdentityViewSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Independently disable a dedicated project agent execution identity as an SSH-verified host admin.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Identity UUID and optional reason.
+   * @returns Updated disabled identity view.
+   */
+  async disableProjectIdentity(
+    adminSessionToken: string,
+    input: ProjectIdentityLifecycleMutationInput,
+  ): Promise<{ readonly identity: PublicProjectAgentIdentityView }> {
+    const response = await this.postJson('/v1/admin/schedules/identities/disable', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Disabling project agent identity failed')
+    }
+    return z.object({ identity: publicProjectAgentIdentityViewSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Re-enable a previously disabled (never revoked) project agent identity as an SSH-verified host admin.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Identity UUID.
+   * @returns Updated active identity view.
+   */
+  async enableProjectIdentity(
+    adminSessionToken: string,
+    input: ProjectIdentityLifecycleMutationInput,
+  ): Promise<{ readonly identity: PublicProjectAgentIdentityView }> {
+    const response = await this.postJson('/v1/admin/schedules/identities/enable', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Enabling project agent identity failed')
+    }
+    return z.object({ identity: publicProjectAgentIdentityViewSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Permanently revoke a dedicated project agent execution identity as an SSH-verified host admin.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Identity UUID and optional reason.
+   * @returns Updated revoked identity view.
+   */
+  async revokeProjectIdentity(
+    adminSessionToken: string,
+    input: ProjectIdentityLifecycleMutationInput,
+  ): Promise<{ readonly identity: PublicProjectAgentIdentityView }> {
+    const response = await this.postJson('/v1/admin/schedules/identities/revoke', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking project agent identity failed')
+    }
+    return z.object({ identity: publicProjectAgentIdentityViewSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Emergency-disable any project schedule as an SSH-verified host administrator.
+   *
+   * @param adminSessionToken - SSH-verified host administrator session token.
+   * @param input - Schedule UUID and optional reason.
+   * @returns Updated suspended schedule record.
+   */
+  async emergencyDisableSchedule(
+    adminSessionToken: string,
+    input: { readonly scheduleRuleId: string; readonly reason?: string | undefined },
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/emergency-disable', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Emergency-disabling schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * List P2 project-owned schedules, dedicated project agent identity, and tenant ceilings for
+   * an authorized project member.
+   *
+   * @param deviceToken - Enrolled organization member device credential.
+   * @param input - Target project code and optional state filter.
+   * @returns Project schedules, visible identity ACL/status, ceilings, and dispatcher status.
+   */
+  async listProjectSchedules(
+    deviceToken: string,
+    input: { readonly projectCode: string; readonly state?: CloudScheduleState | undefined },
+  ): Promise<{
+    readonly schedules: readonly CloudScheduleRecord[]
+    readonly identity: PublicProjectAgentIdentityView | null
+    readonly ceilings: TenantScheduleCeilingsRecord
+    readonly dispatcherEnabled: boolean
+  }> {
+    const response = await this.postJson('/v1/org/projects/schedules/list', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project schedules failed')
+    }
+    return z.object({
+      schedules: z.array(cloudScheduleRecordSchema),
+      identity: publicProjectAgentIdentityViewSchema.nullable(),
+      ceilings: tenantScheduleCeilingsSchema,
+      dispatcherEnabled: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read one P2 project-owned schedule, its occurrence history, and its project agent identity.
+   *
+   * @param deviceToken - Enrolled organization member device credential.
+   * @param input - Project code and schedule UUID.
+   * @returns Schedule detail, occurrence history, and project agent identity.
+   */
+  async getProjectSchedule(
+    deviceToken: string,
+    input: { readonly projectCode: string; readonly scheduleRuleId: string },
+  ): Promise<{
+    readonly schedule: CloudScheduleRecord
+    readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
+    readonly identity: PublicProjectAgentIdentityView | null
+  }> {
+    const response = await this.postJson('/v1/org/projects/schedules/get', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project schedule detail failed')
+    }
+    return z.object({
+      schedule: cloudScheduleRecordSchema,
+      occurrences: z.array(cloudScheduleOccurrenceRecordSchema),
+      identity: publicProjectAgentIdentityViewSchema.nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List occurrence execution history for a project's schedules visible to an enrolled member.
+   *
+   * @param deviceToken - Enrolled organization member device credential.
+   * @param input - Project code and optional schedule or delivery status filter.
+   * @returns Ordered project schedule occurrence history.
+   */
+  async listProjectScheduleOccurrences(
+    deviceToken: string,
+    input: {
+      readonly projectCode: string
+      readonly scheduleRuleId?: string | undefined
+      readonly deliveryStatus?: CloudScheduleOccurrenceRecord['deliveryStatus'] | undefined
+    },
+  ): Promise<{ readonly occurrences: readonly CloudScheduleOccurrenceRecord[] }> {
+    const response = await this.postJson('/v1/org/projects/schedules/occurrences/list', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project schedule occurrences failed')
+    }
+    return z.object({ occurrences: z.array(cloudScheduleOccurrenceRecordSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the visible project agent identity ACL, lifecycle status, and tenant ceilings for a project.
+   *
+   * @param deviceToken - Enrolled organization member device credential.
+   * @param projectCode - Target project code.
+   * @returns Project agent identity view, ceilings, and dispatcher enablement.
+   */
+  async getProjectScheduleIdentity(
+    deviceToken: string,
+    projectCode: string,
+  ): Promise<{
+    readonly identity: PublicProjectAgentIdentityView | null
+    readonly ceilings: TenantScheduleCeilingsRecord
+    readonly dispatcherEnabled: boolean
+  }> {
+    const response = await this.postJson('/v1/org/projects/schedules/identity/get', { projectCode }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project schedule identity failed')
+    }
+    return z.object({
+      identity: publicProjectAgentIdentityViewSchema.nullable(),
+      ceilings: tenantScheduleCeilingsSchema,
+      dispatcherEnabled: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Request a single-use Ed25519 signing challenge for a designated project manager schedule mutation.
+   *
+   * @param deviceToken - Enrolled designated project manager device credential.
+   * @param input - Project code, action kind, and exact canonical payload.
+   * @returns Challenge ID, binding digest, canonical `payloadToSign`, and expiry timestamp.
+   */
+  async requestProjectScheduleActionChallenge(
+    deviceToken: string,
+    input: {
+      readonly projectCode: string
+      readonly action: ProjectScheduleActionKind
+      readonly payload: Readonly<Record<string, unknown>>
+    },
+  ): Promise<{
+    readonly challengeId: string
+    readonly bindingDigest: string
+    readonly payloadToSign: string
+    readonly expiresAt: string
+  }> {
+    const response = await this.postJson('/v1/org/projects/schedules/action-challenge', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Requesting project schedule action challenge failed')
+    }
+    return z.object({
+      challengeId: z.uuid(),
+      bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      payloadToSign: z.string().min(1),
+      expiresAt: z.iso.datetime(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Create a P2 project-owned schedule as a designated project manager using a signed single-use `actionProof`.
+   *
+   * @param deviceToken - Optional enrolled manager device bearer token (must match `actionProof.deviceId` if supplied).
+   * @param input - Create payload including `actionProof`.
+   * @returns Persisted project-owned schedule record.
+   */
+  async createProjectSchedule(
+    deviceToken: string | undefined,
+    input: CreateProjectScheduleInput & { readonly actionProof: ProjectScheduleActionProof },
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson(
+      '/v1/org/projects/schedules/create',
+      input,
+      deviceToken !== undefined ? `Bearer ${deviceToken}` : undefined,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Creating project schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Update a P2 project-owned schedule as a designated project manager using a signed single-use `actionProof`.
+   *
+   * @param deviceToken - Optional enrolled manager device bearer token.
+   * @param input - Update payload including `actionProof`.
+   * @returns Updated project-owned schedule record.
+   */
+  async updateProjectSchedule(
+    deviceToken: string | undefined,
+    input: UpdateProjectScheduleInput & { readonly actionProof: ProjectScheduleActionProof },
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson(
+      '/v1/org/projects/schedules/update',
+      input,
+      deviceToken !== undefined ? `Bearer ${deviceToken}` : undefined,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Updating project schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Stop a P2 project-owned schedule as a designated project manager using a signed single-use `actionProof`.
+   *
+   * @param deviceToken - Optional enrolled manager device bearer token.
+   * @param input - Project code, schedule UUID, optional reason, and `actionProof`.
+   * @returns Stopped project-owned schedule record.
+   */
+  async stopProjectSchedule(
+    deviceToken: string | undefined,
+    input: {
+      readonly projectCode: string
+      readonly scheduleRuleId: string
+      readonly reason?: string | undefined
+      readonly actionProof: ProjectScheduleActionProof
+    },
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson(
+      '/v1/org/projects/schedules/stop',
+      input,
+      deviceToken !== undefined ? `Bearer ${deviceToken}` : undefined,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Stopping project schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Trigger a P2 project-owned schedule occurrence as a designated project manager using `actionProof`.
+   *
+   * @param deviceToken - Optional enrolled manager device bearer token.
+   * @param input - Project code, schedule UUID, optional deterministic occurrence timestamp, and `actionProof`.
+   * @returns Persisted occurrence record.
+   */
+  async triggerProjectSchedule(
+    deviceToken: string | undefined,
+    input: {
+      readonly projectCode: string
+      readonly scheduleRuleId: string
+      readonly occurrenceAtOverride?: string | undefined
+      readonly actionProof: ProjectScheduleActionProof
+    },
+  ): Promise<{ readonly occurrence: CloudScheduleOccurrenceRecord }> {
+    const response = await this.postJson(
+      '/v1/org/projects/schedules/trigger',
+      input,
+      deviceToken !== undefined ? `Bearer ${deviceToken}` : undefined,
+      this.config.chatTimeoutMs,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Triggering project schedule failed')
+    }
+    return z.object({ occurrence: cloudScheduleOccurrenceRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Reconcile an uncertain, platform-accepted, or recipient-drifted project schedule occurrence as a
+   * designated project manager using `actionProof`.
+   *
+   * @param deviceToken - Optional enrolled manager device bearer token.
+   * @param input - Project code, occurrence key, action, optional note, and `actionProof`.
+   * @returns Updated occurrence and refreshed schedule record.
+   */
+  async reconcileProjectScheduleOccurrence(
+    deviceToken: string | undefined,
+    input: ReconcileCloudScheduleOccurrenceInput & {
+      readonly projectCode: string
+      readonly actionProof: ProjectScheduleActionProof
+    },
+  ): Promise<{
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly schedule: CloudScheduleRecord | null
+  }> {
+    const response = await this.postJson(
+      '/v1/org/projects/schedules/reconcile',
+      input,
+      deviceToken !== undefined ? `Bearer ${deviceToken}` : undefined,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reconciling project schedule occurrence failed')
     }
     return z.object({
       occurrence: cloudScheduleOccurrenceRecordSchema,
