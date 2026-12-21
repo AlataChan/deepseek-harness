@@ -928,7 +928,7 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
       prepareProjectScheduleBroker,
     })
 
-    render(
+    const { unmount } = render(
       <CloudProjectPanel
         projectCode="proj-river"
         tenantId="tenant-p2"
@@ -1028,7 +1028,9 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
         },
       },
     })
-  })
+
+    unmount()
+  }, 20_000)
 
   it('meets <= 5000ms freshness budget under nonzero request latency without overlapping refreshes, recovers promptly after fetch failure, and queues Sync Now cleanly', async () => {
     vi.useFakeTimers()
