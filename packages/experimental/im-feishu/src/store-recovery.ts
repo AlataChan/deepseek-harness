@@ -76,6 +76,17 @@ import {
   type ProjectCapabilityDisableState,
 } from './cloud-release.ts'
 import {
+  CLOUD_SCHEDULES_DOMAIN_NAME,
+  CLOUD_SCHEDULES_SCHEMA_V1,
+  CLOUD_SCHEDULES_SCHEMA_V2,
+  cloudScheduleOccurrenceRecordSchema,
+  cloudScheduleRecordSchema,
+  projectAgentIdentityRecordSchema,
+  type CloudScheduleOccurrenceRecord,
+  type CloudScheduleRecord,
+  type ProjectAgentIdentityRecord,
+} from './cloud-schedule-service.ts'
+import {
   INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
   INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION,
   ingressPreparedRequestSchema,
@@ -7703,5 +7714,204 @@ export async function recoverStoreForBinaryRollback(options: {
     ...(ingressReconciliation !== undefined ? { ingressReconciliation } : {}),
     snapshotReconciliation,
     ...(connectorReconciliation !== undefined ? { connectorReconciliation } : {}),
+  }
+}
+
+/** Input options for recovering an `im_cloud_schedules` v2 SQLite store back to a verified v1 backup. */
+export interface ScheduleRollbackRecoveryOptions {
+  /** Verified pre-upgrade v1 SQLite backup file path. */
+  readonly backupSqlitePath: string
+  /** Current v2 SQLite file containing newer records, revocations, or disabled identities. */
+  readonly currentSqlitePath: string
+  /** Target output SQLite path for the recovered v1 store. */
+  readonly outputSqlitePath: string
+  /** Target JSON path where preserved v2 revocations and reconciliation findings are recorded. */
+  readonly carryForwardLedgerPath: string
+  /** Explicit operator confirmation acknowledging binary downgrade and manual reconciliation. */
+  readonly operatorConfirmed: boolean
+}
+
+/** Summary emitted by {@link recoverScheduleStoreForBinaryRollback}. */
+export interface ScheduleRollbackRecoveryResult {
+  readonly restoredSqlitePath: string
+  readonly restoredSchemaVersion: number
+  readonly carryForwardLedgerPath: string
+  readonly carryForwardLedgerSha256: string
+  readonly preservedDisabledIdentityIds: readonly string[]
+  readonly preservedRevokedIdentityIds: readonly string[]
+  readonly preservedStoppedOrSuspendedScheduleIds: readonly string[]
+  readonly preservedUncertainOccurrenceKeys: readonly string[]
+  readonly newerProjectScheduleIdsRequiringReconciliation: readonly string[]
+}
+
+/**
+ * Operator-confirmed recovery of an `im_cloud_schedules` v2 store back to a verified v1 pre-upgrade
+ * backup. Fails closed without explicit `operatorConfirmed: true`, refuses non-v1 backups, preserves
+ * acknowledged stops/suspensions and uncertain occurrence holds onto matching v1 rows, and writes a
+ * durable carry-forward ledger of disabled/revoked identities and newer v2 project schedules requiring
+ * reconciliation on re-upgrade.
+ *
+ * @param options - Pre-upgrade v1 backup, current v2 store, output paths, and operator confirmation.
+ * @returns Structured recovery summary with preserved revocations and reconciliation items.
+ */
+export async function recoverScheduleStoreForBinaryRollback(
+  options: ScheduleRollbackRecoveryOptions,
+): Promise<ScheduleRollbackRecoveryResult> {
+  if (!options.operatorConfirmed) {
+    throw new Error('OPERATOR_CONFIRMATION_REQUIRED: Explicit operator confirmation is required to recover a v2 schedule store to v1')
+  }
+  await mkdir(dirname(options.outputSqlitePath), { recursive: true, mode: 0o700 })
+  const stagingPath = `${options.outputSqlitePath}.recovering-${randomUUID().slice(0, 8)}`
+  await copyFile(options.backupSqlitePath, stagingPath)
+  await chmod(stagingPath, 0o600)
+
+  const disabledIdentityIds: string[] = []
+  const revokedIdentityIds: string[] = []
+  const stoppedOrSuspendedScheduleIds: string[] = []
+  const uncertainOccurrenceKeys: string[] = []
+  const newerProjectScheduleIds: string[] = []
+  const currentSchedulesById = new Map<string, CloudScheduleRecord>()
+  const currentUncertainOccurrences = new Map<string, CloudScheduleOccurrenceRecord>()
+  const currentIdentities: ProjectAgentIdentityRecord[] = []
+
+  const curDb = new DatabaseSync(options.currentSqlitePath, { readOnly: true, timeout: 5000 })
+  try {
+    const curUnit = curDb.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_SCHEDULES_DOMAIN_NAME)
+    if (curUnit !== undefined && typeof curUnit.version === 'number' && curUnit.version > CLOUD_SCHEDULES_SCHEMA_V2) {
+      throw new Error(`Unsupported schedule store version v${curUnit.version} (max v${CLOUD_SCHEDULES_SCHEMA_V2})`)
+    }
+    const idRows = curDb.prepare(
+      'SELECT value FROM kv WHERE unit = ? AND tbl = ?',
+    ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'identities')
+    for (const row of idRows) {
+      if (typeof row.value !== 'string') continue
+      const parsed = projectAgentIdentityRecordSchema.safeParse(JSON.parse(row.value))
+      if (!parsed.success) continue
+      currentIdentities.push(parsed.data)
+      if (parsed.data.status === 'disabled') disabledIdentityIds.push(parsed.data.identityId)
+      if (parsed.data.status === 'revoked') revokedIdentityIds.push(parsed.data.identityId)
+    }
+    const schedRows = curDb.prepare(
+      'SELECT value FROM kv WHERE unit = ? AND tbl = ?',
+    ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
+    for (const row of schedRows) {
+      if (typeof row.value !== 'string') continue
+      const parsed = cloudScheduleRecordSchema.safeParse(JSON.parse(row.value))
+      if (!parsed.success) continue
+      currentSchedulesById.set(parsed.data.scheduleRuleId, parsed.data)
+      if (parsed.data.state === 'stopped' || parsed.data.state === 'suspended') {
+        stoppedOrSuspendedScheduleIds.push(parsed.data.scheduleRuleId)
+      }
+      if (parsed.data.ownershipKind === 'project_owned') {
+        newerProjectScheduleIds.push(parsed.data.scheduleRuleId)
+      }
+    }
+    const occRows = curDb.prepare(
+      'SELECT value FROM kv WHERE unit = ? AND tbl = ?',
+    ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences')
+    for (const row of occRows) {
+      if (typeof row.value !== 'string') continue
+      const parsed = cloudScheduleOccurrenceRecordSchema.safeParse(JSON.parse(row.value))
+      if (!parsed.success) continue
+      if (parsed.data.deliveryStatus === 'uncertain' || parsed.data.deliveryStatus === 'sending') {
+        uncertainOccurrenceKeys.push(parsed.data.occurrenceKey)
+        currentUncertainOccurrences.set(parsed.data.occurrenceKey, parsed.data)
+      }
+    }
+  } finally {
+    curDb.close()
+  }
+
+  const outDb = new DatabaseSync(stagingPath, { timeout: 5000 })
+  try {
+    const backupUnit = outDb.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_SCHEDULES_DOMAIN_NAME)
+    if (backupUnit === undefined || backupUnit.version !== CLOUD_SCHEDULES_SCHEMA_V1) {
+      throw new Error(
+        `BACKUP_SCHEMA_INVALID: Expected verified v${CLOUD_SCHEDULES_SCHEMA_V1} backup for '${CLOUD_SCHEDULES_DOMAIN_NAME}', got v${String(backupUnit?.version ?? 'missing')}`,
+      )
+    }
+    outDb.exec('BEGIN IMMEDIATE')
+    try {
+      // Carry forward acknowledged stops/suspensions onto any overlapping v1 schedules so rollback never revives stopped schedules.
+      const backupSchedRows = outDb.prepare(
+        'SELECT key, value FROM kv WHERE unit = ? AND tbl = ?',
+      ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
+      for (const row of backupSchedRows) {
+        if (typeof row.key !== 'string' || typeof row.value !== 'string') continue
+        const current = currentSchedulesById.get(row.key)
+        if (!current) continue
+        if (current.state === 'stopped' || current.state === 'suspended') {
+          const parsedBackup = z.record(z.string(), z.unknown()).parse(JSON.parse(row.value))
+          parsedBackup.state = 'stopped'
+          parsedBackup.stopReason = current.stopReason ?? 'Stopped or suspended before binary rollback'
+          parsedBackup.stoppedAt = current.stoppedAt ?? new Date().toISOString()
+          parsedBackup.updatedAt = new Date().toISOString()
+          outDb.prepare('UPDATE kv SET value = ? WHERE unit = ? AND tbl = ? AND key = ?').run(
+            JSON.stringify(parsedBackup),
+            CLOUD_SCHEDULES_DOMAIN_NAME,
+            'schedules',
+            row.key,
+          )
+        }
+      }
+      // Preserve uncertain occurrence holds onto overlapping v1 occurrence keys so rollback never auto-replays uncertain sends.
+      for (const [occKey, occ] of currentUncertainOccurrences.entries()) {
+        const existingBackupOcc = outDb.prepare(
+          'SELECT value FROM kv WHERE unit = ? AND tbl = ? AND key = ?',
+        ).get(CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences', occKey)
+        if (!existingBackupOcc || typeof existingBackupOcc.value !== 'string') continue
+        const parsedBackupOcc = z.record(z.string(), z.unknown()).parse(JSON.parse(existingBackupOcc.value))
+        parsedBackupOcc.deliveryStatus = 'uncertain'
+        parsedBackupOcc.reason = occ.reason ?? 'Held uncertain before binary rollback'
+        parsedBackupOcc.updatedAt = new Date().toISOString()
+        outDb.prepare('UPDATE kv SET value = ? WHERE unit = ? AND tbl = ? AND key = ?').run(
+          JSON.stringify(parsedBackupOcc),
+          CLOUD_SCHEDULES_DOMAIN_NAME,
+          'occurrences',
+          occKey,
+        )
+      }
+      outDb.exec('COMMIT')
+    } catch (error) {
+      try {
+        outDb.exec('ROLLBACK')
+      } catch {
+        // Already rolled back.
+      }
+      throw error
+    }
+  } finally {
+    outDb.close()
+  }
+
+  await rename(stagingPath, options.outputSqlitePath)
+  const sortedDisabled = [...new Set(disabledIdentityIds)].sort()
+  const sortedRevoked = [...new Set(revokedIdentityIds)].sort()
+  const sortedStopped = [...new Set(stoppedOrSuspendedScheduleIds)].sort()
+  const sortedUncertain = [...new Set(uncertainOccurrenceKeys)].sort()
+  const sortedNewerProject = [...new Set(newerProjectScheduleIds)].sort()
+  const carryForwardLedgerSha256 = await writeAtomicJson(options.carryForwardLedgerPath, {
+    version: 1,
+    domain: CLOUD_SCHEDULES_DOMAIN_NAME,
+    restoredSchemaVersion: CLOUD_SCHEDULES_SCHEMA_V1,
+    recordedAt: new Date().toISOString(),
+    preservedDisabledIdentityIds: sortedDisabled,
+    preservedRevokedIdentityIds: sortedRevoked,
+    preservedStoppedOrSuspendedScheduleIds: sortedStopped,
+    preservedUncertainOccurrenceKeys: sortedUncertain,
+    newerProjectScheduleIdsRequiringReconciliation: sortedNewerProject,
+    preservedIdentities: currentIdentities.filter(i => i.status !== 'active'),
+  }, 0o600)
+
+  return {
+    restoredSqlitePath: options.outputSqlitePath,
+    restoredSchemaVersion: CLOUD_SCHEDULES_SCHEMA_V1,
+    carryForwardLedgerPath: options.carryForwardLedgerPath,
+    carryForwardLedgerSha256,
+    preservedDisabledIdentityIds: sortedDisabled,
+    preservedRevokedIdentityIds: sortedRevoked,
+    preservedStoppedOrSuspendedScheduleIds: sortedStopped,
+    preservedUncertainOccurrenceKeys: sortedUncertain,
+    newerProjectScheduleIdsRequiringReconciliation: sortedNewerProject,
   }
 }

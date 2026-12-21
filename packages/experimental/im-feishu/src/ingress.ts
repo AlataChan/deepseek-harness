@@ -19,6 +19,7 @@ import type { PublicationIngressBridge } from './publication-ingress.ts'
 import type {
   IngressDeploymentRouteStore,
   IngressGenerationSnapshot,
+  IngressProjectScheduledDeliveryStore,
   IngressScheduledDeliveryStore,
 } from './ingress-route-state.ts'
 import type { BoundFeishuGroupRoute } from './cloud-deployment-store.ts'
@@ -214,6 +215,7 @@ export class IngressService implements IngressDurableAcceptor {
   private participantVerificationChallengeIntake: ParticipantVerificationChallengeIntake | undefined
   private deploymentRouteStore: IngressDeploymentRouteStore | undefined
   private scheduledDeliveryStore: IngressScheduledDeliveryStore | undefined
+  private projectScheduledDeliveryStore: IngressProjectScheduledDeliveryStore | undefined
   private tenantDefaultOperators: Readonly<Record<string, string>> = {}
   private managedDingTalkBinding: OperatorBindingRecord | undefined
   private attachmentDownloader: IngressAttachmentDownloader | undefined
@@ -271,14 +273,17 @@ export class IngressService implements IngressDurableAcceptor {
    * @param store - Durable ingress deployment route store.
    * @param defaultOperators - Optional map of DSH `targetTenantId` -> authorized fallback `operatorId` for bound group routes.
    * @param scheduledDeliveryStore - Optional durable scheduled/clarification outbound store for verifying quoted bot replies.
+   * @param projectScheduledDeliveryStore - Optional separate P2 project scheduled outbound store.
    */
   attachDeploymentRouteStore(
     store: IngressDeploymentRouteStore | undefined,
     defaultOperators?: Readonly<Record<string, string>>,
     scheduledDeliveryStore?: IngressScheduledDeliveryStore,
+    projectScheduledDeliveryStore?: IngressProjectScheduledDeliveryStore,
   ): void {
     this.deploymentRouteStore = store
     this.scheduledDeliveryStore = scheduledDeliveryStore
+    this.projectScheduledDeliveryStore = projectScheduledDeliveryStore
     this.tenantDefaultOperators = defaultOperators ? { ...defaultOperators } : {}
   }
 
@@ -363,7 +368,10 @@ export class IngressService implements IngressDurableAcceptor {
       if (
         quoted !== undefined
         && dynamic.recipientPolicy === 'group_reply'
-        && this.scheduledDeliveryStore?.hasSentMessageToChat(converted.targetTenantId, 'feishu', message.chatId, quoted) === true
+        && (
+          this.scheduledDeliveryStore?.hasSentMessageToChat(converted.targetTenantId, 'feishu', message.chatId, quoted) === true
+          || this.projectScheduledDeliveryStore?.hasSentMessageToChat(converted.targetTenantId, 'feishu', message.chatId, quoted) === true
+        )
       ) {
         return { ...converted, verifiedBotReplyId: quoted }
       }

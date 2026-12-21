@@ -42,6 +42,12 @@ export const INGRESS_SCHEDULED_DELIVERY_DOMAIN_NAME = 'im_ingress_scheduled_deli
 /** Monotonic schema version for the ingress scheduled outbound delivery domain. */
 export const INGRESS_SCHEDULED_DELIVERY_SCHEMA_VERSION = 1
 
+/** Storage domain name for separate P2 project-scoped scheduled outbound dispatch attempts. */
+export const INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME = 'im_ingress_project_scheduled_deliveries'
+
+/** Monotonic schema version for the separate P2 project-scoped scheduled delivery domain. */
+export const INGRESS_PROJECT_SCHEDULED_DELIVERY_SCHEMA_VERSION = 1
+
 /** Wire protocol version for tenant-to-ingress route coordination IPC. */
 export const ROUTE_IPC_PROTOCOL_VERSION = 1
 
@@ -94,6 +100,8 @@ export const ingressTenantRouteStateSchema = z.object({
   releasedFeishuApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema).default({}),
   /** Map of DingTalk routeId -> active bound DingTalk group route (separate from Feishu). */
   dingTalkGroupRoutes: z.record(z.string().min(1), ingressDingTalkGroupRouteSchema).default({}),
+  /** Map of Feishu routeId -> active bound Feishu group routes for multi-project co-entry. */
+  feishuGroupRoutes: z.record(z.string().min(1), boundFeishuGroupRouteSchema).default({}),
   updatedAt: z.iso.datetime(),
 }).strict()
 
@@ -171,6 +179,302 @@ export const ingressScheduledDeliveryDomainSpec = defineDomain({
   },
 })
 
+const ingressProjectScheduledDeliveryAttemptSchema = z.object({
+  key: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  dispatchId: z.string().min(1),
+  occurrenceKey: z.string().min(1),
+  executionIdentityId: z.string().min(1),
+  channel: z.enum(['feishu', 'dingtalk']),
+  idempotencyKey: z.string().min(1),
+  destinationChatId: z.string().min(1),
+  destinationType: z.enum(['p2p', 'group']),
+  status: z.enum(['sending', 'sent', 'platform_accepted', 'uncertain', 'failed']),
+  messageId: z.string().min(1).nullable(),
+  error: z.string().max(1024).nullable(),
+  startedAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable ingress-side record of one P2 project-scoped scheduled delivery attempt. */
+export type IngressProjectScheduledDeliveryAttemptRecord = z.infer<typeof ingressProjectScheduledDeliveryAttemptSchema>
+
+/** Storage domain spec for the separate P2 project-scoped scheduled delivery ingress store. */
+export const ingressProjectScheduledDeliveryDomainSpec = defineDomain({
+  name: INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME,
+  version: INGRESS_PROJECT_SCHEDULED_DELIVERY_SCHEMA_VERSION,
+  compatibleVersions: [],
+  tables: {
+    attempts: domainTable<string, IngressProjectScheduledDeliveryAttemptRecord>(
+      ingressProjectScheduledDeliveryAttemptSchema,
+    ),
+  },
+})
+
+/**
+ * Separate sole-writer ingress store for P2 project-owned scheduled outbound deliveries,
+ * strictly isolated from Phase C tenant-admin scheduled deliveries and inbound IM delivery keys.
+ * Persists pre-send intent (`sending`) keyed by `(tenantId, projectCode, dispatchId, occurrenceKey)`
+ * before calling any provider API so restarts settle conservatively to `uncertain` without auto-replay.
+ */
+export class IngressProjectScheduledDeliveryStore {
+  private readonly attempts: KvTable<string, IngressProjectScheduledDeliveryAttemptRecord>
+  private readonly inFlight = new Map<string, Promise<IngressScheduledDeliveryOutcome>>()
+
+  /**
+   * @param domain - Open `im_ingress_project_scheduled_deliveries` domain owned by ingress.
+   * @param now - Optional deterministic clock for tests.
+   */
+  constructor(
+    domain: Domain<typeof ingressProjectScheduledDeliveryDomainSpec>,
+    private readonly now: () => Date = () => new Date(),
+  ) {
+    this.attempts = domain.table('attempts')
+  }
+
+  /**
+   * Compute the canonical storage key for one project-scoped scheduled delivery attempt.
+   *
+   * @param tenantId - Owning tenant identifier.
+   * @param projectCode - Owning project code.
+   * @param dispatchId - Tenant-unique dispatch identifier.
+   * @param occurrenceKey - Project-scoped canonical occurrence key.
+   * @returns Stable unique key.
+   */
+  static encodeAttemptKey(
+    tenantId: string,
+    projectCode: string,
+    dispatchId: string,
+    occurrenceKey: string,
+  ): string {
+    return `${tenantId}:${projectCode}:${dispatchId}:${occurrenceKey}`
+  }
+
+  /**
+   * Read an existing project-scoped scheduled delivery attempt record.
+   *
+   * @param tenantId - Owning tenant identifier.
+   * @param projectCode - Owning project code.
+   * @param dispatchId - Tenant-unique dispatch identifier.
+   * @param occurrenceKey - Project-scoped canonical occurrence key.
+   * @returns Stored attempt record or undefined.
+   */
+  getAttempt(
+    tenantId: string,
+    projectCode: string,
+    dispatchId: string,
+    occurrenceKey: string,
+  ): IngressProjectScheduledDeliveryAttemptRecord | undefined {
+    return this.attempts.get(
+      IngressProjectScheduledDeliveryStore.encodeAttemptKey(tenantId, projectCode, dispatchId, occurrenceKey),
+    )
+  }
+
+  /**
+   * List all stored project-scoped scheduled delivery attempts.
+   *
+   * @returns Array of attempt records.
+   */
+  listAttempts(): readonly IngressProjectScheduledDeliveryAttemptRecord[] {
+    return [...this.attempts.entries()].map(([, record]) => record)
+  }
+
+  /**
+   * Check whether a settled outbound project-scheduled message with `messageId` was sent
+   * to the exact tenant, channel, and chat.
+   *
+   * @param tenantId - Target tenant ID.
+   * @param channel - Channel (`feishu` or `dingtalk`).
+   * @param destinationChatId - Destination chat ID.
+   * @param messageId - Provider reply message ID.
+   * @returns True when a settled attempt matches all four fields.
+   */
+  hasSentMessageToChat(
+    tenantId: string,
+    channel: 'feishu' | 'dingtalk',
+    destinationChatId: string,
+    messageId: string,
+  ): boolean {
+    return hasSettledDeliveryAttempt(this.attempts.entries(), tenantId, channel, destinationChatId, messageId)
+  }
+
+  /**
+   * Execute a project-scoped scheduled provider send once per `(tenantId, projectCode, dispatchId, occurrenceKey)`
+   * with durable pre-send persistence. Already-started or ambiguous attempts never invoke `performSend` again.
+   *
+   * @param input - Project-scoped scheduled delivery identity and metadata.
+   * @param performSend - Provider HTTP send invoked only when no prior durable send intent exists.
+   * @returns Settled or conservatively held outbound outcome.
+   */
+  async runGuardedSend(
+    input: {
+      readonly tenantId: string
+      readonly projectCode: string
+      readonly dispatchId: string
+      readonly occurrenceKey: string
+      readonly executionIdentityId: string
+      readonly channel: 'feishu' | 'dingtalk'
+      readonly idempotencyKey: string
+      readonly destinationChatId: string
+      readonly destinationType: 'p2p' | 'group'
+    },
+    performSend: () => Promise<IngressScheduledDeliveryOutcome>,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    const key = IngressProjectScheduledDeliveryStore.encodeAttemptKey(
+      input.tenantId,
+      input.projectCode,
+      input.dispatchId,
+      input.occurrenceKey,
+    )
+    const running = this.inFlight.get(key)
+    if (running !== undefined) return running
+    const task = this.executeGuardedSend(key, input, performSend)
+    this.inFlight.set(key, task)
+    try {
+      return await task
+    } finally {
+      if (this.inFlight.get(key) === task) this.inFlight.delete(key)
+    }
+  }
+
+  private async executeGuardedSend(
+    key: string,
+    input: {
+      readonly tenantId: string
+      readonly projectCode: string
+      readonly dispatchId: string
+      readonly occurrenceKey: string
+      readonly executionIdentityId: string
+      readonly channel: 'feishu' | 'dingtalk'
+      readonly idempotencyKey: string
+      readonly destinationChatId: string
+      readonly destinationType: 'p2p' | 'group'
+    },
+    performSend: () => Promise<IngressScheduledDeliveryOutcome>,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    const existing = this.attempts.get(key)
+    if (existing !== undefined) {
+      if (existing.status === 'sent' && existing.messageId !== null) {
+        return { kind: 'sent', messageId: existing.messageId }
+      }
+      if (existing.status === 'platform_accepted') {
+        return { kind: 'platform_accepted', processQueryKey: existing.messageId }
+      }
+      if (existing.status === 'failed') {
+        return { kind: 'definite_failure', error: existing.error ?? 'Prior project scheduled send failed' }
+      }
+      if (existing.status === 'sending') {
+        const uncertain: IngressProjectScheduledDeliveryAttemptRecord = {
+          ...existing,
+          status: 'uncertain',
+          error: 'Ingress restarted or retried while project scheduled provider send was already in flight; refusing automatic replay',
+          updatedAt: this.now().toISOString(),
+        }
+        await this.attempts.put(key, uncertain)
+        return { kind: 'uncertain', error: uncertain.error ?? 'Project scheduled send status is uncertain' }
+      }
+      return {
+        kind: 'uncertain',
+        error: existing.error ?? 'Project scheduled provider send is in an uncertain state; refusing automatic replay',
+      }
+    }
+
+    const startedAt = this.now().toISOString()
+    const sendingRecord: IngressProjectScheduledDeliveryAttemptRecord = {
+      key,
+      tenantId: input.tenantId,
+      projectCode: input.projectCode,
+      dispatchId: input.dispatchId,
+      occurrenceKey: input.occurrenceKey,
+      executionIdentityId: input.executionIdentityId,
+      channel: input.channel,
+      idempotencyKey: input.idempotencyKey,
+      destinationChatId: input.destinationChatId,
+      destinationType: input.destinationType,
+      status: 'sending',
+      messageId: null,
+      error: null,
+      startedAt,
+      updatedAt: startedAt,
+    }
+    await this.attempts.put(key, sendingRecord)
+
+    let outcome: IngressScheduledDeliveryOutcome
+    try {
+      outcome = await performSend()
+    } catch (error) {
+      outcome = {
+        kind: 'uncertain',
+        error: error instanceof Error ? error.message : 'Uncertain project scheduled provider dispatch failure',
+      }
+    }
+
+    const updatedAt = this.now().toISOString()
+    if (outcome.kind === 'sent') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'sent',
+        messageId: outcome.messageId,
+        error: null,
+        updatedAt,
+      })
+    } else if (outcome.kind === 'platform_accepted') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'platform_accepted',
+        messageId: outcome.processQueryKey,
+        error: null,
+        updatedAt,
+      })
+    } else if (outcome.kind === 'definite_failure') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'failed',
+        error: outcome.error.slice(0, 1024),
+        updatedAt,
+      })
+    } else {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'uncertain',
+        error: outcome.error.slice(0, 1024),
+        updatedAt,
+      })
+    }
+    return outcome
+  }
+}
+
+interface SettledDeliveryAttemptLike {
+  readonly tenantId: string
+  readonly channel: 'feishu' | 'dingtalk'
+  readonly destinationChatId: string
+  readonly messageId: string | null
+  readonly status: 'sending' | 'sent' | 'platform_accepted' | 'uncertain' | 'failed'
+}
+
+function hasSettledDeliveryAttempt(
+  entries: Iterable<[string, SettledDeliveryAttemptLike]>,
+  tenantId: string,
+  channel: 'feishu' | 'dingtalk',
+  destinationChatId: string,
+  messageId: string,
+): boolean {
+  for (const [, attempt] of entries) {
+    if (
+      attempt.tenantId === tenantId
+      && attempt.channel === channel
+      && attempt.destinationChatId === destinationChatId
+      && attempt.messageId === messageId
+      && (attempt.status === 'sent' || attempt.status === 'platform_accepted')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * Sole-writer ingress store persisting scheduled outbound send intent BEFORE invoking any provider API.
  * Prevents duplicate sends across ingress or resident restarts on non-idempotent channels such as DingTalk OpenAPI.
@@ -217,18 +521,7 @@ export class IngressScheduledDeliveryStore {
     destinationChatId: string,
     messageId: string,
   ): boolean {
-    for (const [, attempt] of this.attempts.entries()) {
-      if (
-        attempt.tenantId === tenantId
-        && attempt.channel === channel
-        && attempt.destinationChatId === destinationChatId
-        && attempt.messageId === messageId
-        && (attempt.status === 'sent' || attempt.status === 'platform_accepted')
-      ) {
-        return true
-      }
-    }
-    return false
+    return hasSettledDeliveryAttempt(this.attempts.entries(), tenantId, channel, destinationChatId, messageId)
   }
 
   /**
@@ -482,6 +775,22 @@ export interface IngressScheduledDeliveryHooks {
   readonly dispatchScheduledDelivery: (command: IngressScheduledDeliveryCommand) => Promise<IngressScheduledDeliveryOutcome>
 }
 
+/** Separate P2 project-scoped scheduled delivery command routed over local ingress IPC. */
+export interface IngressProjectScheduledDeliveryCommand extends IngressScheduledDeliveryCommand {
+  readonly projectCode: string
+  readonly dispatchId: string
+  readonly occurrenceKey: string
+  readonly executionIdentityId: string
+}
+
+/** Ingress-owned separate P2 project scheduled delivery hooks. */
+export interface IngressProjectScheduledDeliveryHooks {
+  /** Dispatch one project-owned scheduled delivery through the separate project delivery ingress store. */
+  readonly dispatchProjectScheduledDelivery: (
+    command: IngressProjectScheduledDeliveryCommand,
+  ) => Promise<IngressScheduledDeliveryOutcome>
+}
+
 /**
  * Sole-writer ingress route store handling idempotent prepare/commit commands,
  * admission generation tagging, previous-generation retention for in-flight deliveries,
@@ -498,6 +807,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private dmBindingHooks: IngressDmBindingHooks | undefined
   private projectPublicationHooks: IngressProjectPublicationHooks | undefined
   private scheduledDeliveryHooks: IngressScheduledDeliveryHooks | undefined
+  private projectScheduledDeliveryHooks: IngressProjectScheduledDeliveryHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   /**
@@ -570,6 +880,15 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   }
 
   /**
+   * Attach ingress-owned separate P2 project-scoped scheduled delivery hooks.
+   *
+   * @param hooks - Project-scoped outbound scheduled delivery callback.
+   */
+  setProjectScheduledDeliveryHooks(hooks: IngressProjectScheduledDeliveryHooks | undefined): void {
+    this.projectScheduledDeliveryHooks = hooks
+  }
+
+  /**
    * Dispatch one tenant-scoped scheduled delivery through ingress-owned channel credentials.
    *
    * @param command - Channel, bound destination, idempotency key, and rendered body.
@@ -583,6 +902,73 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
       }
     }
     return this.scheduledDeliveryHooks.dispatchScheduledDelivery(command)
+  }
+
+  /**
+   * Dispatch one P2 project-owned scheduled delivery through the separate project delivery ingress path.
+   *
+   * @param command - Project-scoped channel, destination, dispatchId, occurrenceKey, executionIdentityId, and body.
+   * @returns Delivery outcome distinguishing Feishu message ID, DingTalk platform acceptance, uncertain, or definite failure.
+   */
+  async dispatchProjectScheduledDelivery(
+    command: IngressProjectScheduledDeliveryCommand,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    if (!this.projectScheduledDeliveryHooks) {
+      return {
+        kind: 'definite_failure',
+        error: 'Ingress project scheduled outbound sender is not configured',
+      }
+    }
+    return this.projectScheduledDeliveryHooks.dispatchProjectScheduledDelivery(command)
+  }
+
+  /**
+   * Persist or revoke a bound multi-project Feishu group route on ingress without disturbing other projects.
+   *
+   * @param command - Tenant-scoped Feishu group route activation or revocation.
+   * @returns Confirmation once durably stored.
+   */
+  syncFeishuGroupRoute(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly route: BoundFeishuGroupRoute
+  }): Promise<{ readonly synced: true }> {
+    return this.mutate(async () => {
+      const nowIso = this.nowIso()
+      const existing = this.activeRoutes.get(command.tenantId)
+      const nextRoutes: Record<string, BoundFeishuGroupRoute> = command.action === 'activate'
+        ? {
+          ...(existing?.feishuGroupRoutes ?? {}),
+          [command.route.routeId]: command.route,
+        }
+        : Object.fromEntries(
+          Object.entries(existing?.feishuGroupRoutes ?? {}).filter(([key]) => key !== command.route.routeId),
+        )
+      const nextState: IngressTenantRouteState = existing
+        ? {
+          ...existing,
+          feishuGroupRoutes: nextRoutes,
+          updatedAt: nowIso,
+        }
+        : {
+          tenantId: command.tenantId,
+          activeRevisionId: 'rev-0',
+          activeGeneration: 0,
+          activeIngressEnabled: true,
+          activeGroupRoute: command.action === 'activate' ? command.route : null,
+          previousRevisionId: null,
+          previousGeneration: null,
+          previousGroupRoute: null,
+          retainedGenerations: {},
+          inFlightDeliveryGenerations: {},
+          releasedFeishuApps: {},
+          dingTalkGroupRoutes: {},
+          feishuGroupRoutes: nextRoutes,
+          updatedAt: nowIso,
+        }
+      await this.activeRoutes.put(command.tenantId, nextState)
+      return { synced: true }
+    })
   }
 
   /**
@@ -643,6 +1029,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
           inFlightDeliveryGenerations: {},
           releasedFeishuApps: {},
           dingTalkGroupRoutes: currentRoutes,
+          feishuGroupRoutes: {},
           updatedAt: nowIso,
         }
       await this.activeRoutes.put(command.tenantId, nextState)
@@ -672,6 +1059,26 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
       }
     }
     return undefined
+  }
+
+  /**
+   * Find an active bound DingTalk group route matching `(clientId, corpId, conversationId, projectCode)`.
+   *
+   * @param clientId - DingTalk application Client ID.
+   * @param corpId - DingTalk enterprise `corpId`.
+   * @param conversationId - DingTalk group `conversationId`.
+   * @param projectCode - Required project code.
+   * @returns Matching active group route or `undefined`.
+   */
+  findActiveDingTalkGroupRouteForProject(
+    clientId: string,
+    corpId: string,
+    conversationId: string,
+    projectCode: string,
+  ): IngressDingTalkGroupRoute | undefined {
+    const route = this.findActiveDingTalkGroupRoute(clientId, corpId, conversationId)
+    if (!route || route.projectCode !== projectCode) return undefined
+    return route
   }
 
   /**
@@ -1018,6 +1425,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         inFlightDeliveryGenerations: {},
         releasedFeishuApps: {},
         dingTalkGroupRoutes: {},
+        feishuGroupRoutes: input.groupRoute ? { [input.groupRoute.routeId]: input.groupRoute } : {},
         updatedAt: this.nowIso(),
       }
       await this.activeRoutes.put(input.tenantId, seeded)
@@ -1167,6 +1575,10 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         inFlightDeliveryGenerations: { ...previousInFlight },
         releasedFeishuApps: nextReleasedApps,
         dingTalkGroupRoutes: { ...(current?.dingTalkGroupRoutes ?? {}) },
+        feishuGroupRoutes: {
+          ...(current?.feishuGroupRoutes ?? {}),
+          ...(command.groupRoute !== null ? { [command.groupRoute.routeId]: command.groupRoute } : {}),
+        },
         updatedAt: nowIso,
       }
       await this.activeRoutes.put(command.tenantId, nextState)
@@ -1433,15 +1845,24 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    * @returns Enabled active Feishu group routes.
    */
   listActiveGroupRoutes(): readonly BoundFeishuGroupRoute[] {
+    const seen = new Set<string>()
     const routes: BoundFeishuGroupRoute[] = []
     for (const state of this.listTenantStates()) {
+      if (!state.activeIngressEnabled) continue
       if (
-        state.activeIngressEnabled
-        && state.activeGroupRoute !== null
+        state.activeGroupRoute !== null
         && state.activeGroupRoute.enabled
         && state.activeGroupRoute.disabledAt === null
+        && !seen.has(state.activeGroupRoute.routeId)
       ) {
+        seen.add(state.activeGroupRoute.routeId)
         routes.push(state.activeGroupRoute)
+      }
+      for (const route of Object.values(state.feishuGroupRoutes)) {
+        if (route.enabled && route.disabledAt === null && !seen.has(route.routeId)) {
+          seen.add(route.routeId)
+          routes.push(route)
+        }
       }
     }
     return routes
@@ -1456,6 +1877,24 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   findActiveGroupRoute(appId: string, chatId: string): BoundFeishuGroupRoute | undefined {
     return this.listActiveGroupRoutes().find(route => route.appId === appId && route.chatId === chatId)
+  }
+
+  /**
+   * Find an active enabled Feishu group route matching `(appId, chatId, projectCode)`.
+   *
+   * @param appId - Feishu application ID.
+   * @param chatId - Feishu group chat ID.
+   * @param projectCode - Required project code.
+   * @returns Matching active group route, or undefined.
+   */
+  findActiveGroupRouteForProject(
+    appId: string,
+    chatId: string,
+    projectCode: string,
+  ): BoundFeishuGroupRoute | undefined {
+    return this.listActiveGroupRoutes().find(
+      route => route.appId === appId && route.chatId === chatId && route.projectCode === projectCode,
+    )
   }
 
   /**
@@ -1496,6 +1935,9 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     for (const state of this.listTenantStates()) {
       if (state.activeGroupRoute?.appId === appId && state.activeGroupRoute.chatId === chatId) return true
       if (state.previousGroupRoute?.appId === appId && state.previousGroupRoute.chatId === chatId) return true
+      for (const route of Object.values(state.feishuGroupRoutes)) {
+        if (route.enabled && route.disabledAt === null && route.appId === appId && route.chatId === chatId) return true
+      }
       for (const snapshot of Object.values(state.retainedGenerations)) {
         if (snapshot.groupRoute?.appId === appId && snapshot.groupRoute.chatId === chatId) return true
       }
@@ -1677,6 +2119,25 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
   }).strict(),
   z.object({
     id: z.string().min(1),
+    type: z.literal('dispatch_project_scheduled_delivery'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      projectCode: z.string().min(1),
+      dispatchId: z.string().min(1),
+      occurrenceKey: z.string().min(1),
+      executionIdentityId: z.string().min(1),
+      channel: z.enum(['feishu', 'dingtalk']),
+      appId: z.string().min(1),
+      enterpriseId: z.string().min(1),
+      destinationChatId: z.string().min(1),
+      destinationType: z.enum(['p2p', 'group']),
+      recipientPersonKey: z.string().min(1),
+      idempotencyKey: z.string().min(1).max(512),
+      text: z.string().min(1).max(16_384),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
     type: z.literal('sync_dingtalk_group_route'),
     command: z.object({
       tenantId: z.string().min(1),
@@ -1688,6 +2149,15 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
       projectCode: z.string().min(1),
       recipientPolicy: z.enum(['dm_only', 'group_reply']),
       groupReadable: z.boolean(),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('sync_feishu_group_route'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      action: z.enum(['activate', 'revoke']),
+      route: boundFeishuGroupRouteSchema,
     }).strict(),
   }).strict(),
 ])
@@ -1810,7 +2280,22 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
   }).strict(),
   z.object({
     id: z.string().min(1),
+    type: z.literal('dispatch_project_scheduled_delivery_ack'),
+    outcome: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('sent'), messageId: z.string().min(1) }).strict(),
+      z.object({ kind: z.literal('platform_accepted'), processQueryKey: z.string().min(1).nullable() }).strict(),
+      z.object({ kind: z.literal('uncertain'), error: z.string() }).strict(),
+      z.object({ kind: z.literal('definite_failure'), error: z.string() }).strict(),
+    ]),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
     type: z.literal('sync_dingtalk_group_route_ack'),
+    synced: z.literal(true),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('sync_feishu_group_route_ack'),
     synced: z.literal(true),
   }).strict(),
   z.object({
@@ -2304,6 +2789,19 @@ export class IngressRouteIpcServer {
         })
         return
       }
+      if (frame.type === 'dispatch_project_scheduled_delivery') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on dispatch_project_scheduled_delivery' })
+          return
+        }
+        const outcome = await this.store.dispatchProjectScheduledDelivery(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'dispatch_project_scheduled_delivery_ack',
+          outcome,
+        })
+        return
+      }
       if (frame.type === 'sync_dingtalk_group_route') {
         if (frame.command.tenantId !== this.expectedTenantId) {
           writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on sync_dingtalk_group_route' })
@@ -2313,6 +2811,19 @@ export class IngressRouteIpcServer {
         writeFrame(socket, {
           id: frame.id,
           type: 'sync_dingtalk_group_route_ack',
+          synced: synced.synced,
+        })
+        return
+      }
+      if (frame.type === 'sync_feishu_group_route') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on sync_feishu_group_route' })
+          return
+        }
+        const synced = await this.store.syncFeishuGroupRoute(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'sync_feishu_group_route_ack',
           synced: synced.synced,
         })
         return
@@ -2619,6 +3130,26 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
   }
 
   /**
+   * Dispatch a P2 project-owned scheduled outbound delivery through the separate project delivery
+   * ingress store and channel credentials.
+   *
+   * @param command - Project-scoped channel, destination, dispatchId, occurrenceKey, executionIdentityId, and body.
+   * @returns Delivery outcome distinguishing message ID, platform acceptance, uncertain, or definite failure.
+   */
+  async dispatchProjectScheduledDelivery(
+    command: IngressProjectScheduledDeliveryCommand,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'dispatch_project_scheduled_delivery', command })
+    if (res.type !== 'dispatch_project_scheduled_delivery_ack') {
+      throw new IngressRouteIpcError(
+        'server_error',
+        res.type === 'error' ? res.message : 'Unexpected dispatch_project_scheduled_delivery response',
+      )
+    }
+    return res.outcome
+  }
+
+  /**
    * Synchronize a bound DingTalk group route activation or revocation onto ingress.
    *
    * @param command - DingTalk group route command.
@@ -2638,6 +3169,24 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
     const res = await this.roundTrip({ id: randomUUID(), type: 'sync_dingtalk_group_route', command })
     if (res.type !== 'sync_dingtalk_group_route_ack') {
       throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected sync_dingtalk_group_route response')
+    }
+    return { synced: true }
+  }
+
+  /**
+   * Synchronize a bound multi-project Feishu group route activation or revocation onto ingress.
+   *
+   * @param command - Feishu group route command.
+   * @returns Confirmation once durably stored on ingress.
+   */
+  async syncFeishuGroupRoute(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly route: BoundFeishuGroupRoute
+  }): Promise<{ readonly synced: true }> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'sync_feishu_group_route', command })
+    if (res.type !== 'sync_feishu_group_route_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected sync_feishu_group_route response')
     }
     return { synced: true }
   }

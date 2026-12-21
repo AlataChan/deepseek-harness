@@ -54,9 +54,11 @@ import { extractGroupChallengeCode, extractParticipantChallengeCode } from './cl
 import { extractDingTalkGroupChallengeCode, extractDingTalkParticipantChallengeCode } from './cloud-dingtalk-store.ts'
 import {
   IngressDeploymentRouteStore,
+  IngressProjectScheduledDeliveryStore,
   IngressRouteIpcServer,
   IngressScheduledDeliveryStore,
   ingressDeploymentRouteDomainSpec,
+  ingressProjectScheduledDeliveryDomainSpec,
   ingressScheduledDeliveryDomainSpec,
   type IngressNotificationDeliveryHooks,
 } from './ingress-route-state.ts'
@@ -391,6 +393,9 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     const storage = openedStorage.storage
     const deploymentRouteStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
     const scheduledDeliveryStore = new IngressScheduledDeliveryStore(await facility.open(ingressScheduledDeliveryDomainSpec))
+    const projectScheduledDeliveryStore = new IngressProjectScheduledDeliveryStore(
+      await facility.open(ingressProjectScheduledDeliveryDomainSpec),
+    )
     const defaultOperators: Record<string, string> = {}
     const routeCoordinatedTenants: string[] = []
     for (const [tenantId, endpoint] of Object.entries(config.tenants)) {
@@ -961,6 +966,182 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         )
       },
     })
+    deploymentRouteStore.setProjectScheduledDeliveryHooks({
+      dispatchProjectScheduledDelivery: async (command) => {
+        if (command.channel === 'feishu') {
+          if (!notificationSender) {
+            return { kind: 'definite_failure', error: 'Feishu outbound sender is not configured on ingress' }
+          }
+          if (configuredFeishuAppId !== null && command.appId !== configuredFeishuAppId) {
+            return {
+              kind: 'definite_failure',
+              error: `Feishu appId '${command.appId}' does not match configured ingress application`,
+            }
+          }
+          if (command.destinationType === 'group') {
+            const matchedGroup = deploymentRouteStore.findActiveGroupRouteForProject(
+              command.appId,
+              command.destinationChatId,
+              command.projectCode,
+            )
+            if (!matchedGroup) {
+              return {
+                kind: 'definite_failure',
+                error: `Feishu group '${command.destinationChatId}' is not an active bound group route for project '${command.projectCode}' on ingress`,
+              }
+            }
+          } else {
+            const matchedBinding = storage.listBindings().find(row => (
+              row.provider === 'feishu'
+              && row.revokedAt === null
+              && row.verifiedChatType !== 'group'
+              && row.targetTenantId === command.tenantId
+              && row.appId === command.appId
+              && row.tenantId === command.enterpriseId
+              && row.chatId === command.destinationChatId
+              && !isCloudGroupChat(row.appId, row.chatId)
+              && !storage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)
+            ))
+            if (!matchedBinding) {
+              return {
+                kind: 'definite_failure',
+                error: `Private DM '${command.destinationChatId}' is not an active verified Feishu binding on ingress`,
+              }
+            }
+          }
+          return projectScheduledDeliveryStore.runGuardedSend(
+            {
+              tenantId: command.tenantId,
+              projectCode: command.projectCode,
+              dispatchId: command.dispatchId,
+              occurrenceKey: command.occurrenceKey,
+              executionIdentityId: command.executionIdentityId,
+              channel: 'feishu',
+              idempotencyKey: command.idempotencyKey,
+              destinationChatId: command.destinationChatId,
+              destinationType: command.destinationType,
+            },
+            async () => {
+              try {
+                const feishuUuid = createHash('sha256').update(command.idempotencyKey).digest('hex').slice(0, 36)
+                const sent = await notificationSender.sendTextMessage({
+                  chatId: command.destinationChatId,
+                  text: command.text,
+                  uuid: feishuUuid,
+                })
+                return { kind: 'sent', messageId: sent.messageId }
+              } catch (error) {
+                if (error instanceof FeishuAmbiguousTimeoutError) {
+                  return { kind: 'uncertain', error: error.message }
+                }
+                if (error instanceof FeishuOutboundError) {
+                  return { kind: 'definite_failure', error: error.message }
+                }
+                return {
+                  kind: 'uncertain',
+                  error: error instanceof Error ? error.message : 'Ambiguous Feishu project scheduled delivery failure',
+                }
+              }
+            },
+          )
+        }
+        if (!activeDingTalkTransport || !activeDingTalkTransport.isProactiveQualified()) {
+          return {
+            kind: 'definite_failure',
+            error: 'DingTalk proactive delivery is not qualified or configured on ingress',
+          }
+        }
+        if (command.destinationType === 'group') {
+          const matchedDtGroup = deploymentRouteStore.findActiveDingTalkGroupRouteForProject(
+            command.appId,
+            command.enterpriseId,
+            command.destinationChatId,
+            command.projectCode,
+          )
+          if (!matchedDtGroup) {
+            return {
+              kind: 'definite_failure',
+              error: `DingTalk group '${command.destinationChatId}' is not an active bound group route for project '${command.projectCode}' on ingress`,
+            }
+          }
+          return projectScheduledDeliveryStore.runGuardedSend(
+            {
+              tenantId: command.tenantId,
+              projectCode: command.projectCode,
+              dispatchId: command.dispatchId,
+              occurrenceKey: command.occurrenceKey,
+              executionIdentityId: command.executionIdentityId,
+              channel: 'dingtalk',
+              idempotencyKey: command.idempotencyKey,
+              destinationChatId: command.destinationChatId,
+              destinationType: 'group',
+            },
+            async () => {
+              try {
+                const accepted = await activeDingTalkTransport.sendProactiveGroupMessage(command.destinationChatId, command.text)
+                return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
+              } catch (error) {
+                if (error instanceof DingTalkAmbiguousTimeoutError) {
+                  return { kind: 'uncertain', error: error.message }
+                }
+                if (error instanceof DingTalkOutboundError) {
+                  return { kind: 'definite_failure', error: error.message }
+                }
+                return {
+                  kind: 'uncertain',
+                  error: error instanceof Error ? error.message : 'Ambiguous DingTalk project scheduled delivery failure',
+                }
+              }
+            },
+          )
+        }
+        const matchedBinding = storage.listBindings().find(row => (
+          row.provider === 'dingtalk'
+          && row.revokedAt === null
+          && row.verifiedChatType !== 'group'
+          && row.targetTenantId === command.tenantId
+          && row.appId === command.appId
+          && row.tenantId === command.enterpriseId
+          && row.chatId === command.destinationChatId
+        ))
+        if (!matchedBinding) {
+          return {
+            kind: 'definite_failure',
+            error: `DingTalk private DM '${command.destinationChatId}' is not an active verified binding on ingress`,
+          }
+        }
+        return projectScheduledDeliveryStore.runGuardedSend(
+          {
+            tenantId: command.tenantId,
+            projectCode: command.projectCode,
+            dispatchId: command.dispatchId,
+            occurrenceKey: command.occurrenceKey,
+            executionIdentityId: command.executionIdentityId,
+            channel: 'dingtalk',
+            idempotencyKey: command.idempotencyKey,
+            destinationChatId: command.destinationChatId,
+            destinationType: 'p2p',
+          },
+          async () => {
+            try {
+              const accepted = await activeDingTalkTransport.sendProactivePrivateMessage([matchedBinding.senderId], command.text)
+              return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
+            } catch (error) {
+              if (error instanceof DingTalkAmbiguousTimeoutError) {
+                return { kind: 'uncertain', error: error.message }
+              }
+              if (error instanceof DingTalkOutboundError) {
+                return { kind: 'definite_failure', error: error.message }
+              }
+              return {
+                kind: 'uncertain',
+                error: error instanceof Error ? error.message : 'Ambiguous DingTalk project scheduled delivery failure',
+              }
+            }
+          },
+        )
+      },
+    })
     if (config.publication || (feishuChannel !== undefined && routeCoordinatedTenants.length > 0)) {
       if (!feishuChannel) throw new Error('Stage 3 publication requires the Feishu channel')
       const channel = feishuChannel
@@ -1002,7 +1183,12 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       maxEventAgeMs: config.maxEventAgeMs, maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
-    ingress.attachDeploymentRouteStore(deploymentRouteStore, defaultOperators, scheduledDeliveryStore)
+    ingress.attachDeploymentRouteStore(
+      deploymentRouteStore,
+      defaultOperators,
+      scheduledDeliveryStore,
+      projectScheduledDeliveryStore,
+    )
     if (feishuChannel) {
       ingress.attachAttachmentDownloader(
         feishuChannel,

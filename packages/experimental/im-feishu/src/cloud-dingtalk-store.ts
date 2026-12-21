@@ -232,6 +232,7 @@ export type CloudDingTalkErrorCode =
   | 'GRANT_NOT_FOUND'
   | 'ROUTE_NOT_FOUND'
   | 'GROUP_REPLY_NOT_ENABLED'
+  | 'DM_VERIFICATION_REQUIRED'
   | 'INVALID_DINGTALK_INPUT'
 
 /** Typed error with HTTP status raised by {@link CloudDingTalkStore}. */
@@ -616,6 +617,17 @@ export class CloudDingTalkStore {
         'DingTalk group original-reply mode must be explicitly enabled before binding a group_reply route',
       )
     }
+    const hasVerifiedDmParticipant = this.listParticipantGrants({
+      projectCode: input.projectCode,
+      status: 'active',
+    }).some(grant => grant.clientId === route.clientId && grant.corpId === route.corpId)
+    if (!hasVerifiedDmParticipant) {
+      throw new CloudDingTalkError(
+        'DM_VERIFICATION_REQUIRED',
+        409,
+        `At least one DingTalk 1:1 DM participant must be verified for project '${input.projectCode}' before binding a group route`,
+      )
+    }
     const nowMs = this.now().getTime()
     const ttlMs = Math.min(Math.max(input.ttlMs ?? DEFAULT_DINGTALK_CHALLENGE_TTL_MS, 5_000), 900_000)
     const verificationCode = `DING-GROUP-${randomBytes(6).toString('hex').toUpperCase()}`
@@ -759,11 +771,24 @@ export class CloudDingTalkStore {
         'DingTalk group original-reply mode is disabled on this tenant',
       )
     }
-    if (existing.status !== 'captured' || existing.capturedConversationId === null) {
+    if (existing.status !== 'captured' || existing.capturedConversationId === null || existing.capturedSenderId === null) {
       throw new CloudDingTalkError(
         'CHALLENGE_NOT_CAPTURED',
         409,
         `DingTalk group challenge '${challengeId}' has not captured a verified group message yet`,
+      )
+    }
+    const verifiedSender = this.findActiveParticipantGrant({
+      projectCode: existing.projectCode,
+      clientId: existing.clientId,
+      corpId: existing.corpId,
+      senderId: existing.capturedSenderId,
+    })
+    if (!verifiedSender) {
+      throw new CloudDingTalkError(
+        'DM_VERIFICATION_REQUIRED',
+        409,
+        `Captured DingTalk sender '${existing.capturedSenderId}' no longer holds an active 1:1 DM verification grant for project '${existing.projectCode}'`,
       )
     }
     const nowIso = this.now().toISOString()
