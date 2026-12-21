@@ -10,6 +10,7 @@ import { createServer, createConnection, type Server, type Socket } from 'node:n
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
 import {
@@ -33,8 +34,14 @@ import { NdjsonLineBuffer, MAX_FRAME_BYTES } from './ipc.ts'
 /** Storage domain name for ingress-owned deployment route generations. */
 export const INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME = 'im_ingress_deployment_routes'
 
+/** Legacy P1 / Phase C schema version for the ingress deployment route storage domain. */
+export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2 = 2
+
+/** P2 schema version adding multi-project Feishu group routes and project scheduled delivery gating. */
+export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3 = 3
+
 /** Monotonic schema version for the ingress deployment route storage domain. */
-export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION = 2
+export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION = INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3
 
 /** Storage domain name for durable ingress-side scheduled outbound dispatch attempts. */
 export const INGRESS_SCHEDULED_DELIVERY_DOMAIN_NAME = 'im_ingress_scheduled_deliveries'
@@ -82,8 +89,8 @@ const ingressDingTalkGroupRouteSchema = z.object({
 /** Ingress-side projection of a bound DingTalk group route. */
 export type IngressDingTalkGroupRoute = z.infer<typeof ingressDingTalkGroupRouteSchema>
 
-/** Strict Zod schema for one tenant's durable ingress deployment route state. */
-export const ingressTenantRouteStateSchema = z.object({
+/** Strict v2 (P1 / Phase C) Zod schema for one tenant's durable ingress deployment route state. */
+export const ingressTenantRouteStateV2Schema = z.object({
   tenantId: z.string().min(1),
   activeRevisionId: z.string().min(1),
   activeGeneration: z.number().int().nonnegative(),
@@ -100,9 +107,13 @@ export const ingressTenantRouteStateSchema = z.object({
   releasedFeishuApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema).default({}),
   /** Map of DingTalk routeId -> active bound DingTalk group route (separate from Feishu). */
   dingTalkGroupRoutes: z.record(z.string().min(1), ingressDingTalkGroupRouteSchema).default({}),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Strict v3 (P2) Zod schema for one tenant's durable ingress deployment route state. */
+export const ingressTenantRouteStateSchema = ingressTenantRouteStateV2Schema.extend({
   /** Map of Feishu routeId -> active bound Feishu group routes for multi-project co-entry. */
   feishuGroupRoutes: z.record(z.string().min(1), boundFeishuGroupRouteSchema).default({}),
-  updatedAt: z.iso.datetime(),
 }).strict()
 
 /** Durable ingress route state for one tenant, preserving all outstanding generation mappings while in-flight work settles. */
@@ -146,13 +157,81 @@ export type IngressNotificationDeliveryRecord = z.infer<typeof ingressNotificati
 export const ingressDeploymentRouteDomainSpec = defineDomain({
   name: INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
   version: INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION,
-  compatibleVersions: [1],
+  compatibleVersions: [1, INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2],
   tables: {
     active_routes: domainTable<string, IngressTenantRouteState>(ingressTenantRouteStateSchema),
     prepared_requests: domainTable<string, IngressPreparedRequestRecord>(ingressPreparedRequestSchema),
     notification_deliveries: domainTable<string, IngressNotificationDeliveryRecord>(ingressNotificationDeliveryRecordSchema),
   },
 })
+
+/**
+ * Atomically advance the `im_ingress_deployment_routes` SQLite `units.version` stamp to `targetVersion`
+ * so downgraded P1/Phase C binaries fail closed whenever P2 route fields or project scheduled delivery
+ * records are written to an upgraded ingress database.
+ *
+ * @param sqlitePath - Absolute SQLite database path for the ingress store.
+ * @param targetVersion - Target schema version (defaults to {@link INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION}).
+ * @returns Previous and resulting schema version.
+ */
+export function ensureIngressDeploymentRouteStoreUpgraded(
+  sqlitePath: string,
+  targetVersion: number = INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION,
+): { readonly previousVersion: number | null; readonly currentVersion: number | null; readonly upgraded: boolean } {
+  if (sqlitePath === ':memory:') {
+    return { previousVersion: targetVersion, currentVersion: targetVersion, upgraded: false }
+  }
+  const db = new DatabaseSync(sqlitePath, { timeout: 5000 })
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const tableExists = db.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'units'",
+      ).get() as { readonly name: string } | undefined
+      if (!tableExists) {
+        db.exec('COMMIT')
+        return { previousVersion: null, currentVersion: null, upgraded: false }
+      }
+      const row = db.prepare('SELECT version FROM units WHERE name = ?').get(INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME) as
+        | { readonly version: number }
+        | undefined
+      if (row === undefined) {
+        db.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run(
+          INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+          targetVersion,
+        )
+        db.exec('COMMIT')
+        return { previousVersion: null, currentVersion: targetVersion, upgraded: true }
+      }
+      if (row.version > targetVersion) {
+        db.exec('ROLLBACK')
+        throw new Error(
+          `STORE_VERSION_NEWER: Ingress route store schema v${row.version} is newer than supported v${targetVersion}`,
+        )
+      }
+      if (row.version < targetVersion) {
+        db.prepare('UPDATE units SET version = ? WHERE name = ? AND version < ?').run(
+          targetVersion,
+          INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+          targetVersion,
+        )
+        db.exec('COMMIT')
+        return { previousVersion: row.version, currentVersion: targetVersion, upgraded: true }
+      }
+      db.exec('COMMIT')
+      return { previousVersion: row.version, currentVersion: row.version, upgraded: false }
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch (_rollbackErr) {
+        // Already rolled back or committed.
+      }
+      throw error
+    }
+  } finally {
+    db.close()
+  }
+}
 
 const ingressScheduledDeliveryAttemptSchema = z.object({
   key: z.string().min(1),
@@ -179,7 +258,8 @@ export const ingressScheduledDeliveryDomainSpec = defineDomain({
   },
 })
 
-const ingressProjectScheduledDeliveryAttemptSchema = z.object({
+/** Strict Zod schema for one P2 project-scoped scheduled delivery attempt stored on ingress. */
+export const ingressProjectScheduledDeliveryAttemptSchema = z.object({
   key: z.string().min(1),
   tenantId: z.string().min(1),
   projectCode: z.string().min(1),
@@ -221,16 +301,27 @@ export const ingressProjectScheduledDeliveryDomainSpec = defineDomain({
 export class IngressProjectScheduledDeliveryStore {
   private readonly attempts: KvTable<string, IngressProjectScheduledDeliveryAttemptRecord>
   private readonly inFlight = new Map<string, Promise<IngressScheduledDeliveryOutcome>>()
+  private readonly sqlitePath: string | undefined
+  private schemaStampedToV3 = false
 
   /**
    * @param domain - Open `im_ingress_project_scheduled_deliveries` domain owned by ingress.
    * @param now - Optional deterministic clock for tests.
+   * @param options - Optional SQLite path used to stamp `im_ingress_deployment_routes` to v3 before P2 writes.
    */
   constructor(
     domain: Domain<typeof ingressProjectScheduledDeliveryDomainSpec>,
     private readonly now: () => Date = () => new Date(),
+    options: { readonly sqlitePath?: string | undefined } = {},
   ) {
     this.attempts = domain.table('attempts')
+    this.sqlitePath = options.sqlitePath
+  }
+
+  private stampIngressV3SchemaIfNeeded(): void {
+    if (this.schemaStampedToV3 || this.sqlitePath === undefined || this.sqlitePath === ':memory:') return
+    ensureIngressDeploymentRouteStoreUpgraded(this.sqlitePath, INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION)
+    this.schemaStampedToV3 = true
   }
 
   /**
@@ -398,6 +489,7 @@ export class IngressProjectScheduledDeliveryStore {
       startedAt,
       updatedAt: startedAt,
     }
+    this.stampIngressV3SchemaIfNeeded()
     await this.attempts.put(key, sendingRecord)
 
     let outcome: IngressScheduledDeliveryOutcome
@@ -809,19 +901,32 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private scheduledDeliveryHooks: IngressScheduledDeliveryHooks | undefined
   private projectScheduledDeliveryHooks: IngressProjectScheduledDeliveryHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
+  private readonly sqlitePath: string | undefined
+  private schemaStampedToV3 = false
 
   /**
    * @param domain - Ingress-owned `im_ingress_deployment_routes` storage domain.
    * @param now - Optional clock for deterministic tests.
+   * @param options - Optional SQLite path used to stamp v3 atomically on successor route writes.
    */
   constructor(
     domain: Domain<typeof ingressDeploymentRouteDomainSpec>,
     now: () => number = Date.now,
+    options: { readonly sqlitePath?: string | undefined } = {},
   ) {
     this.activeRoutes = domain.table('active_routes')
     this.preparedRequests = domain.table('prepared_requests')
     this.notificationDeliveries = domain.table('notification_deliveries')
     this.now = now
+    this.sqlitePath = options.sqlitePath
+  }
+
+  private async putActiveRoute(tenantId: string, state: IngressTenantRouteState): Promise<void> {
+    if (!this.schemaStampedToV3 && this.sqlitePath !== undefined && this.sqlitePath !== ':memory:') {
+      ensureIngressDeploymentRouteStoreUpgraded(this.sqlitePath, INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION)
+      this.schemaStampedToV3 = true
+    }
+    await this.activeRoutes.put(tenantId, state)
   }
 
   /**
@@ -966,7 +1071,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
           feishuGroupRoutes: nextRoutes,
           updatedAt: nowIso,
         }
-      await this.activeRoutes.put(command.tenantId, nextState)
+      await this.putActiveRoute(command.tenantId, nextState)
       return { synced: true }
     })
   }
@@ -1032,7 +1137,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
           feishuGroupRoutes: {},
           updatedAt: nowIso,
         }
-      await this.activeRoutes.put(command.tenantId, nextState)
+      await this.putActiveRoute(command.tenantId, nextState)
       return { synced: true }
     })
   }
@@ -1428,7 +1533,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         feishuGroupRoutes: input.groupRoute ? { [input.groupRoute.routeId]: input.groupRoute } : {},
         updatedAt: this.nowIso(),
       }
-      await this.activeRoutes.put(input.tenantId, seeded)
+      await this.putActiveRoute(input.tenantId, seeded)
       return seeded
     })
   }
@@ -1581,7 +1686,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         },
         updatedAt: nowIso,
       }
-      await this.activeRoutes.put(command.tenantId, nextState)
+      await this.putActiveRoute(command.tenantId, nextState)
       await this.preparedRequests.put(command.requestId, { ...prepared, committedAt: nowIso })
       if (releaseAppId !== null) {
         await this.enforceFeishuAppStopped(releaseAppId)
@@ -1638,7 +1743,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         const nextReleased = Object.fromEntries(
           Object.entries(state.releasedFeishuApps).filter(([key]) => key !== appId),
         )
-        await this.activeRoutes.put(tenantId, {
+        await this.putActiveRoute(tenantId, {
           ...state,
           releasedFeishuApps: nextReleased,
           updatedAt: this.nowIso(),
@@ -1751,7 +1856,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
           [deliveryKey]: pinnedGen,
         }
         const latestPrior = latestRetainedNonActiveSnapshot(retained, current.activeGeneration)
-        await this.activeRoutes.put(tenantId, {
+        await this.putActiveRoute(tenantId, {
           ...current,
           previousRevisionId: latestPrior?.revisionId ?? null,
           previousGeneration: latestPrior?.generation ?? null,
@@ -1801,7 +1906,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         previousGroupRoute: latestPrior?.groupRoute ?? null,
         updatedAt: this.nowIso(),
       }
-      await this.activeRoutes.put(tenantId, next)
+      await this.putActiveRoute(tenantId, next)
       return next
     })
   }

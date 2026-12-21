@@ -302,6 +302,35 @@ export type ProjectIdentityLifecycleMutationInput = z.infer<typeof projectIdenti
 /** Ownership kind separating Phase C tenant-admin schedules from P2 project-owned schedules. */
 export const cloudScheduleOwnershipKindSchema = z.enum(['tenant_admin', 'project_owned'])
 
+/** Strict P1 / Phase C v1 schedule state enum (without P2 `suspended`). */
+export const cloudScheduleStateV1Schema = z.enum(['active', 'paused', 'stopped', 'completed'])
+
+/** Strict P1 / Phase C v1 cloud schedule record schema for lossless controlled rollback projection. */
+export const cloudScheduleRecordV1Schema = z.object({
+  scheduleRuleId: z.uuid(),
+  scheduleServiceId: z.string().min(1).nullable(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  title: z.string().min(1).max(120),
+  prompt: z.string().min(1).max(8000),
+  timing: scheduledTimingSchema,
+  clientTimeZone: z.string().min(1).default('UTC'),
+  recipient: cloudScheduleRecipientSchema,
+  stopCondition: cloudScheduleStopConditionSchema,
+  state: cloudScheduleStateV1Schema,
+  runCount: z.number().int().nonnegative(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  stopReason: z.string().max(512).nullable(),
+  createdByMemberId: z.string().min(1),
+  updatedByMemberId: z.string().min(1),
+  stoppedByMemberId: z.string().min(1).nullable(),
+  stoppedAt: z.iso.datetime().nullable(),
+  lastOccurrenceAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
 /** Circuit-breaker state tracked durably per schedule across restarts. */
 export const cloudScheduleCircuitBreakerStateSchema = z.enum(['closed', 'open_retry', 'open_token'])
 
@@ -380,6 +409,37 @@ export const cloudScheduleReceiptKindSchema = z.enum([
   'platform_accepted',
   'recipient_confirmed',
 ])
+
+/** Strict P1 / Phase C v1 occurrence record schema for lossless controlled rollback projection. */
+export const cloudScheduleOccurrenceRecordV1Schema = z.object({
+  occurrenceKey: z.string().min(1),
+  scheduleRuleId: z.uuid(),
+  scheduleServiceId: z.string().min(1).nullable(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  occurrenceAt: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  taskId: z.string().min(1).nullable(),
+  sessionId: z.string().min(1).nullable(),
+  revisionId: z.string().min(1).nullable(),
+  generation: z.number().int().nonnegative().nullable(),
+  executionStatus: cloudScheduleExecutionStatusSchema,
+  deliveryStatus: cloudScheduleDeliveryStatusSchema,
+  deliveryChannel: cloudConversationChannelSchema,
+  deliveryReceiptKind: cloudScheduleReceiptKindSchema,
+  sentMessageId: z.string().min(1).nullable(),
+  sendStartedAt: z.iso.datetime().nullable().default(null),
+  recipientConfirmedAt: z.iso.datetime().nullable(),
+  resultText: z.string().nullable(),
+  reason: z.string().max(1024).nullable(),
+  reconciliationAction: z.enum(['confirm_delivered', 'mark_failed', 'confirm_recipient_receipt']).nullable(),
+  reconciliationNote: z.string().max(512).nullable(),
+  reconciledByMemberId: z.string().min(1).nullable(),
+  reconciledAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
 
 /** Action kinds accepted during occurrence reconciliation. */
 export const cloudScheduleReconciliationActionSchema = z.enum([
@@ -1004,6 +1064,26 @@ function defaultTenantCeilings(tenantId: string, nowIso: string, projectScheduli
   }
 }
 
+function stampKvTableWrites<K extends string, V>(table: KvTable<K, V>, stamp: () => void): KvTable<K, V> {
+  return {
+    get: key => table.get(key),
+    entries: () => table.entries(),
+    keys: () => table.keys(),
+    get size() {
+      return table.size
+    },
+    put: async (key, value) => {
+      stamp()
+      return table.put(key, value)
+    },
+    delete: key => table.delete(key),
+    update: async (key, fn) => {
+      stamp()
+      return table.update(key, fn)
+    },
+  }
+}
+
 /**
  * Sole-writer lifecycle-managed cloud scheduler bound to the single mounted `@deepseek-ai/dsh-schedule`
  * instance, supporting both Phase C tenant-admin schedules and P2 project-owned schedules under
@@ -1046,11 +1126,12 @@ export class CloudScheduleService {
       readonly projectDispatcherEnabled?: boolean | undefined
     } = {},
   ) {
-    this.schedules = domain.table('schedules')
-    this.occurrences = domain.table('occurrences')
-    this.identities = domain.table('identities')
-    this.tenantCeilings = domain.table('tenant_ceilings')
-    this.actionChallenges = domain.table('action_challenges')
+    const stamp = () => { this.stampV2SchemaIfNeeded() }
+    this.schedules = stampKvTableWrites(domain.table('schedules'), stamp)
+    this.occurrences = stampKvTableWrites(domain.table('occurrences'), stamp)
+    this.identities = stampKvTableWrites(domain.table('identities'), stamp)
+    this.tenantCeilings = stampKvTableWrites(domain.table('tenant_ceilings'), stamp)
+    this.actionChallenges = stampKvTableWrites(domain.table('action_challenges'), stamp)
     this.now = options.now ?? (() => new Date())
     this.sqlitePath = options.sqlitePath
     this.configProjectDispatcherEnabled = options.projectDispatcherEnabled ?? true

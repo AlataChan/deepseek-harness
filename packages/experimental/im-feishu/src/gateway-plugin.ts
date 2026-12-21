@@ -13,6 +13,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-cmdline'
@@ -610,7 +611,11 @@ export async function apply(
     unregisterBackend = openedStorage.unregisterBackend
     const facility = openedStorage.facility
     storage = openedStorage.storage
-    const deploymentRouteStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+    const deploymentRouteStore = new IngressDeploymentRouteStore(
+      await facility.open(ingressDeploymentRouteDomainSpec),
+      Date.now,
+      { sqlitePath: join(config.ingressStateDirectory, 'ingress.sqlite') },
+    )
     const cloudDeployment = runtime.getCloudDeploymentStore()
     const cloudCoordinated = config.routeIpcSocketPath !== undefined || cloudDeployment !== undefined
     if (cloudCoordinated) {

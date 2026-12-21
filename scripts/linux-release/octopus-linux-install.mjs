@@ -485,7 +485,9 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
   const tenantBase = `/var/lib/dsh-im/${slug}`
   const tenantProfileDir = join(tenantBase, 'home/profiles/tenant-a-resident')
   const residentSqlite = join(tenantBase, 'state/tenant-runtime.sqlite')
-  const ingressSqlite = '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'
+  const ingressSqlite = existsSync('/var/lib/dsh-im/ingress/ingress.sqlite')
+    ? '/var/lib/dsh-im/ingress/ingress.sqlite'
+    : '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'
   const ingressEnvPath = '/etc/dsh-im/ingress.env'
   const ingressProfileDir = '/var/lib/dsh-im/ingress/home/profiles/im-ingress'
   const hasIngressEnv = existsSync(ingressEnvPath)
@@ -499,7 +501,15 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
   let sqlitePreviousVersion = null
   let sqliteNewVersion = null
   let sqliteVersionChanged = false
+  let schedulePreviousVersion = null
+  let scheduleNewVersion = null
+  let scheduleVersionChanged = false
+  let ingressBackupDir = null
+  let ingressPreviousVersion = null
+  let ingressNewVersion = null
+  let ingressVersionChanged = false
   let sqliteUpgrade = null
+  let ingressUpgrade = null
   let switched = false
   let preserveStageForOperatorRecovery = false
   let restoreRouteConfig
@@ -573,6 +583,34 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
         sqliteVersionChanged = typeof sqliteUpgrade.previousSchemaVersion === 'number'
           && typeof sqliteUpgrade.newSchemaVersion === 'number'
           && sqliteUpgrade.previousSchemaVersion < sqliteUpgrade.newSchemaVersion
+        if (typeof sqliteUpgrade.schedulePreviousSchemaVersion === 'number') {
+          schedulePreviousVersion = sqliteUpgrade.schedulePreviousSchemaVersion
+        }
+        if (typeof sqliteUpgrade.scheduleNewSchemaVersion === 'number') {
+          scheduleNewVersion = sqliteUpgrade.scheduleNewSchemaVersion
+        }
+        scheduleVersionChanged = sqliteUpgrade.scheduleVersionChanged === true
+      }
+    }
+
+    if (existsSync(ingressSqlite)) {
+      const backupRoot = await ensureRootOnlyBackupRoot(slug)
+      ingressBackupDir = join(backupRoot, `pre-upgrade-ingress-${tag}-${Date.now()}`)
+      ingressUpgrade = runStoreRecoveryJson(stageNode, stageRecoveryScript, [
+        'upgrade',
+        '--domain', 'im_ingress_deployment_routes',
+        '--sqlite', ingressSqlite,
+        '--backup-dir', ingressBackupDir,
+        '--owner', 'dsh-im-ingress:dsh-im-ingress',
+        '--require-stopped-unit', 'dsh-im-ingress.service',
+        '--release-dir', stage,
+      ])
+      if (!ingressUpgrade.skipped) {
+        ingressPreviousVersion = ingressUpgrade.previousSchemaVersion
+        ingressNewVersion = ingressUpgrade.newSchemaVersion
+        ingressVersionChanged = typeof ingressUpgrade.previousSchemaVersion === 'number'
+          && typeof ingressUpgrade.newSchemaVersion === 'number'
+          && ingressUpgrade.previousSchemaVersion < ingressUpgrade.newSchemaVersion
       }
     }
 
@@ -618,6 +656,7 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
       upgraded: true,
       ...status,
       ...(sqliteUpgrade ? { sqliteUpgrade } : {}),
+      ...(ingressUpgrade ? { ingressUpgrade } : {}),
     }) + '\n')
   } catch (error) {
     try {
@@ -637,15 +676,21 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
         await restoreProfileSnapshot(ingressProfileDir, previousIngressProfile, 'dsh-im-ingress:dsh-im-ingress')
           .catch(() => { /* best effort rollback */ })
       }
-      const irreversibleV6Migration = sqliteVersionChanged
+      const irreversibleSchemaMigration = (sqliteVersionChanged
         && typeof sqliteNewVersion === 'number'
-        && sqliteNewVersion >= 6
+        && sqliteNewVersion >= 6)
+        || (scheduleVersionChanged
+          && typeof scheduleNewVersion === 'number'
+          && scheduleNewVersion >= 2)
+        || (ingressVersionChanged
+          && typeof ingressNewVersion === 'number'
+          && ingressNewVersion >= 3)
 
-      if (irreversibleV6Migration) {
-        // Plan requirement: once an irreversible v6+ schema migration has stamped the store,
-        // NEVER unilaterally roll back the store or restart an older binary. Fail closed with
-        // service stopped, preserve the v6 store, verified backup, and v6 recovery tool, and
-        // require explicit operator-confirmed recovery.
+      if (irreversibleSchemaMigration) {
+        // Plan requirement: once an irreversible v6+ deployment, v2+ schedule, or v3+ ingress
+        // schema migration has stamped the store, NEVER unilaterally roll back the store or restart
+        // an older binary. Fail closed with services stopped, preserve the upgraded store, verified
+        // backups, and recovery tool, and require explicit operator-confirmed recovery.
         preserveStageForOperatorRecovery = true
         if (switched) {
           await atomicSymlink(previous, current)
@@ -658,7 +703,10 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
           '--backup-dir', sqliteBackupDir ?? '',
           '--newer-sqlite', residentSqlite,
           '--output-sqlite', residentSqlite,
-          '--target-schema-version', String(sqlitePreviousVersion),
+          '--target-schema-version', String(sqlitePreviousVersion ?? 6),
+          ...(schedulePreviousVersion !== null ? ['--target-schedule-schema-version', String(schedulePreviousVersion)] : []),
+          ...(ingressPreviousVersion !== null ? ['--target-ingress-schema-version', String(ingressPreviousVersion)] : []),
+          '--target-release-dir', previous,
           '--expected-tenant-id', tenantId,
           '--owner', tenantOwner,
           '--require-stopped-unit', unit,
@@ -672,7 +720,12 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
           unit,
           schemaMigratedFrom: sqlitePreviousVersion,
           schemaMigratedTo: sqliteNewVersion,
+          scheduleMigratedFrom: schedulePreviousVersion,
+          scheduleMigratedTo: scheduleNewVersion,
+          ingressMigratedFrom: ingressPreviousVersion,
+          ingressMigratedTo: ingressNewVersion,
           backupDir: sqliteBackupDir,
+          ingressBackupDir,
           newerSqlite: residentSqlite,
           recoveryTool: recoveryHelper,
           preservedStageDir: stage,

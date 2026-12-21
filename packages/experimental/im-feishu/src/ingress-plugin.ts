@@ -62,6 +62,7 @@ import {
   ingressScheduledDeliveryDomainSpec,
   type IngressNotificationDeliveryHooks,
 } from './ingress-route-state.ts'
+import { applyIngressP2CarryForwardLedgerIfPresent } from './store-recovery.ts'
 import { FeishuAmbiguousTimeoutError, FeishuOutboundError } from './feishu-outbound.ts'
 import {
   OWNER_NOTICE_CAPABILITY_VERSION,
@@ -381,6 +382,8 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   ctx.effect(() => cleanup, 'IM ingress ownership')
 
   try {
+    const ingressSqlitePath = join(config.stateDirectory, 'ingress.sqlite')
+    await applyIngressP2CarryForwardLedgerIfPresent({ sqlitePath: ingressSqlitePath })
     const openedStorage = await openIngressStorage(
       ctx,
       config.stateDirectory,
@@ -391,10 +394,16 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     unregisterBackend = openedStorage.unregisterBackend
     const facility = openedStorage.facility
     const storage = openedStorage.storage
-    const deploymentRouteStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+    const deploymentRouteStore = new IngressDeploymentRouteStore(
+      await facility.open(ingressDeploymentRouteDomainSpec),
+      Date.now,
+      { sqlitePath: ingressSqlitePath },
+    )
     const scheduledDeliveryStore = new IngressScheduledDeliveryStore(await facility.open(ingressScheduledDeliveryDomainSpec))
     const projectScheduledDeliveryStore = new IngressProjectScheduledDeliveryStore(
       await facility.open(ingressProjectScheduledDeliveryDomainSpec),
+      () => new Date(),
+      { sqlitePath: ingressSqlitePath },
     )
     const defaultOperators: Record<string, string> = {}
     const routeCoordinatedTenants: string[] = []
@@ -562,7 +571,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     const notificationSender = feishuChannel ?? deps.ownerNoticeSender
     if (notificationSender) {
       deploymentRouteStore.setNotificationDeliveryHooks({
-        resolveRecipientDmChat: async (query) => {
+        resolveRecipientDmChat: (query) => {
           const bindings = storage.listBindings().filter(row => row.targetTenantId === query.tenantId)
           const targetPerson = query.recipientFeishuPerson
           const matchByPerson = targetPerson
@@ -574,12 +583,18 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
           const matchByMember = bindings.find(row => row.operatorId === query.recipientMemberId)
           const matched = matchByPerson ?? matchByMember
           if (!matched) {
-            return { status: 'unbound', reason: `No verified private Feishu DM binding for recipient '${query.recipientMemberId}'` }
+            return Promise.resolve({
+              status: 'unbound' as const,
+              reason: `No verified private Feishu DM binding for recipient '${query.recipientMemberId}'`,
+            })
           }
           if (matched.revokedAt !== null) {
-            return { status: 'ineligible', reason: `Private Feishu DM binding for '${query.recipientMemberId}' was revoked on ingress` }
+            return Promise.resolve({
+              status: 'ineligible' as const,
+              reason: `Private Feishu DM binding for '${query.recipientMemberId}' was revoked on ingress`,
+            })
           }
-          return { status: 'bound', chatId: matched.chatId }
+          return Promise.resolve({ status: 'bound' as const, chatId: matched.chatId })
         },
         sendPrivateDm: async (input) => {
           try {

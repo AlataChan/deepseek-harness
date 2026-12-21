@@ -37,9 +37,13 @@ const UNIT_NAME_RE = /^[a-zA-Z0-9_.@-]+\.service$/
 const OWNER_SPEC_RE = /^[a-z0-9_-]+:[a-z0-9_-]+$/
 const LINUX_TENANT_SQLITE_RE = /^\/var\/lib\/dsh-im\/([a-z0-9][a-z0-9_-]{0,63})\/state\/tenant-runtime\.sqlite$/
 const DEFAULT_INGRESS_SQLITE = '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'
+const SERVICE_INGRESS_SQLITE = '/var/lib/dsh-im/ingress/ingress.sqlite'
+const CANONICAL_INGRESS_SQLITES = [SERVICE_INGRESS_SQLITE, DEFAULT_INGRESS_SQLITE]
 const DEFAULT_INGRESS_OWNER = 'dsh-im-ingress:dsh-im-ingress'
 const DEFAULT_INGRESS_UNIT = 'dsh-im-ingress.service'
 const WEB_SEARCH_DROPIN_NAME = '85-octopus-web-search.conf'
+const SCHEDULE_CARRY_FORWARD_FILENAME = 'schedule-revocations-carryforward.json'
+const INGRESS_P2_CARRY_FORWARD_FILENAME = 'ingress-p2-carryforward.json'
 
 /**
  * Parse an optional positive integer CLI flag.
@@ -422,8 +426,8 @@ async function validateLiveAwareSqliteInput(sqlitePath, domainName, installRoot)
     const protectedLiveRoots = await resolveProtectedLiveRoots(installRoot)
     const matchedRoot = protectedLiveRoots.find(root => isSameOrWithinPath(canonicalSqlite, root))
     if (matchedRoot !== undefined) {
-      const canonicalDefaultIngress = await canonicalTargetPath(DEFAULT_INGRESS_SQLITE)
-      const isAllowedLiveIngress = canonicalSqlite === canonicalDefaultIngress
+      const canonicalDefaultIngresses = await Promise.all(CANONICAL_INGRESS_SQLITES.map(p => canonicalTargetPath(p)))
+      const isAllowedLiveIngress = canonicalDefaultIngresses.includes(canonicalSqlite)
         && domainName === 'im_ingress_deployment_routes'
       if (detectedSlug === undefined && !isAllowedLiveIngress) {
         throw createCodedError(
@@ -594,7 +598,7 @@ async function inspectReleaseSchemaVersion(resolvedDir) {
       [
         '--input-type=module',
         '-e',
-        'const mod = await import(process.argv[1]); process.stdout.write(JSON.stringify({ schemaVersion: mod.CLOUD_DEPLOYMENT_SCHEMA_VERSION }));',
+        'const mod = await import(process.argv[1]); process.stdout.write(JSON.stringify({ schemaVersion: mod.CLOUD_DEPLOYMENT_SCHEMA_VERSION, scheduleSchemaVersion: typeof mod.CLOUD_SCHEDULES_SCHEMA_VERSION === "number" ? mod.CLOUD_SCHEDULES_SCHEMA_VERSION : 1, ingressSchemaVersion: typeof mod.INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION === "number" ? mod.INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION : 2 }));',
         pathToFileURL(imFeishuIndex).href,
       ],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 },
@@ -615,7 +619,15 @@ async function inspectReleaseSchemaVersion(resolvedDir) {
   if (!parsed || typeof parsed.schemaVersion !== 'number' || !Number.isInteger(parsed.schemaVersion) || parsed.schemaVersion < 1) {
     throw createCodedError('INVALID_RELEASE', `Target release '${resolvedDir}' does not export a valid CLOUD_DEPLOYMENT_SCHEMA_VERSION`)
   }
-  return parsed.schemaVersion
+  return {
+    schemaVersion: parsed.schemaVersion,
+    scheduleSchemaVersion: typeof parsed.scheduleSchemaVersion === 'number' && Number.isInteger(parsed.scheduleSchemaVersion)
+      ? parsed.scheduleSchemaVersion
+      : 1,
+    ingressSchemaVersion: typeof parsed.ingressSchemaVersion === 'number' && Number.isInteger(parsed.ingressSchemaVersion)
+      ? parsed.ingressSchemaVersion
+      : 2,
+  }
 }
 
 /**
@@ -624,7 +636,7 @@ async function inspectReleaseSchemaVersion(resolvedDir) {
  * @param {string} candidateDir - Candidate release tree path.
  * @param {number} targetSchemaVersion - Requested rollback target schema version.
  * @param {string} sourceLabel - Human-readable label for diagnostics.
- * @returns {Promise<{ resolvedDir: string, schemaVersion: number }>} Validated canonical release identity.
+ * @returns {Promise<{ resolvedDir: string, schemaVersion: number, scheduleSchemaVersion: number, ingressSchemaVersion: number }>} Validated canonical release identity.
  */
 async function validateTargetReleaseDir(candidateDir, targetSchemaVersion, sourceLabel) {
   const resolvedDir = await fs.realpath(resolve(candidateDir)).catch(() => null)
@@ -653,7 +665,8 @@ async function validateTargetReleaseDir(candidateDir, targetSchemaVersion, sourc
       )
     }
   }
-  const observedSchemaVersion = await inspectReleaseSchemaVersion(resolvedDir)
+  const observedVersions = await inspectReleaseSchemaVersion(resolvedDir)
+  const observedSchemaVersion = observedVersions.schemaVersion
   if (observedSchemaVersion !== targetSchemaVersion) {
     throw createCodedError(
       'TARGET_RELEASE_INCOMPATIBLE',
@@ -669,7 +682,12 @@ async function validateTargetReleaseDir(candidateDir, targetSchemaVersion, sourc
       )
     }
   }
-  return { resolvedDir, schemaVersion: observedSchemaVersion }
+  return {
+    resolvedDir,
+    schemaVersion: observedSchemaVersion,
+    scheduleSchemaVersion: observedVersions.scheduleSchemaVersion,
+    ingressSchemaVersion: observedVersions.ingressSchemaVersion,
+  }
 }
 
 /**
@@ -769,6 +787,8 @@ async function preflightHostRollbackPlan(input) {
     ? {
         targetReleaseDir: validated.resolvedDir,
         observedSchemaVersion: validated.schemaVersion,
+        observedScheduleSchemaVersion: validated.scheduleSchemaVersion,
+        observedIngressSchemaVersion: validated.ingressSchemaVersion,
         switchCurrentSymlink,
       }
     : undefined
@@ -907,6 +927,8 @@ async function main() {
     await validateBackupDirDestination(backupDir, canonicalBackupDir, dirname(canonicalSqlite), installRoot, isLiveStore)
     await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'revocations-carryforward.json'), 'revocations-carryforward.json')
     await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'), 'connector-revocations-carryforward.json')
+    await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'schedule-revocations-carryforward.json'), 'schedule-revocations-carryforward.json')
+    await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'ingress-p2-carryforward.json'), 'ingress-p2-carryforward.json')
     assertUnitStoppedIfRequested(requireStoppedUnit)
     const expectedTenantId = await resolveEffectiveExpectedTenantId(
       detectedSlug,
@@ -928,7 +950,15 @@ async function main() {
         [
           join(dirname(canonicalSqlite), 'revocations-carryforward.json'),
           join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'),
+          join(dirname(canonicalSqlite), 'schedule-revocations-carryforward.json'),
         ],
+        priorOwner,
+      )
+    } else if (domainName === 'im_ingress_deployment_routes') {
+      await restoreStorePermissions(
+        canonicalSqlite,
+        owner,
+        [join(dirname(canonicalSqlite), 'ingress-p2-carryforward.json')],
         priorOwner,
       )
     }
@@ -949,6 +979,8 @@ async function main() {
     await validateBackupDirDestination(backupDir, canonicalBackupDir, dirname(canonicalSqlite), installRoot, isLiveStore)
     await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'revocations-carryforward.json'), 'revocations-carryforward.json')
     await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'), 'connector-revocations-carryforward.json')
+    await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), SCHEDULE_CARRY_FORWARD_FILENAME), SCHEDULE_CARRY_FORWARD_FILENAME)
+    await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), INGRESS_P2_CARRY_FORWARD_FILENAME), INGRESS_P2_CARRY_FORWARD_FILENAME)
     assertUnitStoppedIfRequested(requireStoppedUnit)
     const expectedTenantId = await resolveEffectiveExpectedTenantId(
       detectedSlug,
@@ -960,6 +992,21 @@ async function main() {
       return
     }
     const priorOwner = await captureFileOwner(canonicalSqlite)
+    if (domainName === 'im_ingress_deployment_routes') {
+      const result = await recovery.upgradeIngressStoreWithVerifiedBackup({
+        sqlitePath: canonicalSqlite,
+        backupDir,
+        ...(targetSchemaVersion !== undefined ? { targetSchemaVersion } : {}),
+      })
+      await restoreStorePermissions(
+        canonicalSqlite,
+        owner,
+        [join(dirname(canonicalSqlite), INGRESS_P2_CARRY_FORWARD_FILENAME)],
+        priorOwner,
+      )
+      process.stdout.write(`${JSON.stringify({ ok: true, action, domain: domainName, skipped: false, backupDir, ...result })}\n`)
+      return
+    }
     const result = await recovery.upgradeStoreWithVerifiedBackup({
       sqlitePath: canonicalSqlite,
       backupDir,
@@ -973,6 +1020,7 @@ async function main() {
       [
         join(dirname(canonicalSqlite), 'revocations-carryforward.json'),
         join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'),
+        join(dirname(canonicalSqlite), SCHEDULE_CARRY_FORWARD_FILENAME),
       ],
       priorOwner,
     )
@@ -985,6 +1033,8 @@ async function main() {
     const newerSqlitePath = resolve(requireStringFlag(flags, 'newer-sqlite'))
     const outputSqlitePath = resolve(requireStringFlag(flags, 'output-sqlite'))
     const targetSchemaVersion = parsePositiveIntFlag(flags, 'target-schema-version', true)
+    const explicitTargetScheduleVersion = parsePositiveIntFlag(flags, 'target-schedule-schema-version', false)
+    const explicitTargetIngressVersion = parsePositiveIntFlag(flags, 'target-ingress-schema-version', false)
     const installRoot = resolve(optionalStringFlag(flags, 'install-root') ?? '/opt/octopus')
     const skipHostReconcile = flags['skip-host-reconcile'] === true
     const acknowledgeConnectorReconciliation = flags['acknowledge-connector-reconciliation'] === true
@@ -1040,7 +1090,8 @@ async function main() {
       : undefined
     const canonicalResolvedPublishRoot = canonicalPublishRoot
       ?? await canonicalTargetPath(join(dirname(outputSqlitePath), 'deployments', 'snapshots'))
-    const canonicalDefaultIngress = await canonicalTargetPath(DEFAULT_INGRESS_SQLITE)
+    const canonicalDefaultIngresses = await Promise.all(CANONICAL_INGRESS_SQLITES.map(p => canonicalTargetPath(p)))
+    const isCanonicalDefaultIngress = (candidate) => canonicalDefaultIngresses.includes(candidate)
 
     if (newerSqlitePath !== outputSqlitePath && canonicalNewer === canonicalOutput) {
       throw createCodedError(
@@ -1075,10 +1126,12 @@ async function main() {
     const pointerBackupPath = join(recoveryArtifactDir, 'publish-current-pre-rollback.txt')
     const outputLedgerPath = join(dirname(outputSqlitePath), 'revocations-carryforward.json')
     const outputConnectorLedgerPath = join(dirname(outputSqlitePath), 'connector-revocations-carryforward.json')
+    const outputScheduleLedgerPath = join(dirname(outputSqlitePath), SCHEDULE_CARRY_FORWARD_FILENAME)
     await assertDirNotSymlinkIfPresent(ingressBackupDirPath, 'ingress-pre-rollback')
     await assertOutputNotSymlinkIfPresent(pointerBackupPath, 'publish-current-pre-rollback.txt')
     await assertOutputNotSymlinkIfPresent(outputLedgerPath, 'revocations-carryforward.json')
     await assertOutputNotSymlinkIfPresent(outputConnectorLedgerPath, 'connector-revocations-carryforward.json')
+    await assertOutputNotSymlinkIfPresent(outputScheduleLedgerPath, SCHEDULE_CARRY_FORWARD_FILENAME)
     const canonicalIngressBackupDir = await canonicalTargetPath(ingressBackupDirPath)
 
     // Validate `--backup-dir` against live service roots (allowing `/var/lib/dsh-im/backups/...`
@@ -1179,7 +1232,7 @@ async function main() {
       }
       if (canonicalIngress !== undefined) {
         const ingressProtectedRoot = matchingProtectedRoot(canonicalIngress)
-        if (ingressProtectedRoot !== undefined || canonicalIngress === canonicalDefaultIngress) {
+        if (ingressProtectedRoot !== undefined || isCanonicalDefaultIngress(canonicalIngress)) {
           throw createCodedError(
             'INVALID_ARGUMENT',
             `Out-of-place --output-sqlite cannot mutate live host ingress store '${explicitIngressSqlite}'; omit --ingress-sqlite or pass an isolated copy. No files were modified.`,
@@ -1203,7 +1256,7 @@ async function main() {
         }
         if (canonicalIngress !== undefined) {
           const ingressProtectedRoot = matchingProtectedRoot(canonicalIngress)
-          if (ingressProtectedRoot !== undefined || canonicalIngress === canonicalDefaultIngress) {
+          if (ingressProtectedRoot !== undefined || isCanonicalDefaultIngress(canonicalIngress)) {
             throw createCodedError(
               'INVALID_ARGUMENT',
               `Offline in-place recovery cannot mutate live host ingress store '${explicitIngressSqlite}'; omit --ingress-sqlite or pass an isolated offline copy. No files were modified.`,
@@ -1224,10 +1277,10 @@ async function main() {
         }
       } else if (canonicalIngress !== undefined) {
         const ingressProtectedRoot = matchingProtectedRoot(canonicalIngress)
-        if (ingressProtectedRoot !== undefined && canonicalIngress !== canonicalDefaultIngress) {
+        if (ingressProtectedRoot !== undefined && !isCanonicalDefaultIngress(canonicalIngress)) {
           throw createCodedError(
             'INVALID_ARGUMENT',
-            `Installed in-place --ingress-sqlite '${explicitIngressSqlite}' under live root '${ingressProtectedRoot}' must resolve to canonical '${DEFAULT_INGRESS_SQLITE}'. No files were modified.`,
+            `Installed in-place --ingress-sqlite '${explicitIngressSqlite}' under live root '${ingressProtectedRoot}' must resolve to canonical '${SERVICE_INGRESS_SQLITE}' or '${DEFAULT_INGRESS_SQLITE}'. No files were modified.`,
           )
         }
       }
@@ -1240,11 +1293,12 @@ async function main() {
     )
 
     const hostReconcileSlug = isInstalledInPlace ? outputSlug : undefined
+    const detectedLiveIngressSqlite = CANONICAL_INGRESS_SQLITES.find(candidate => existsSync(candidate))
     const ingressSqlitePath = explicitIngressSqlite !== undefined
       ? resolve(explicitIngressSqlite)
-      : (isInstalledInPlace && existsSync(DEFAULT_INGRESS_SQLITE) ? DEFAULT_INGRESS_SQLITE : undefined)
+      : (isInstalledInPlace && detectedLiveIngressSqlite !== undefined ? detectedLiveIngressSqlite : undefined)
     const usesDefaultIngress = ingressSqlitePath !== undefined
-      && (await canonicalTargetPath(ingressSqlitePath)) === canonicalDefaultIngress
+      && isCanonicalDefaultIngress(await canonicalTargetPath(ingressSqlitePath))
     const ingressOwner = explicitIngressOwner
       ?? (usesDefaultIngress ? DEFAULT_INGRESS_OWNER : undefined)
     const effectiveIngressUnit = explicitIngressUnit
@@ -1273,6 +1327,10 @@ async function main() {
       backupDir,
     })
 
+    const effectiveTargetScheduleSchemaVersion = explicitTargetScheduleVersion
+      ?? hostRollbackPlan?.observedScheduleSchemaVersion
+    const effectiveTargetIngressSchemaVersion = explicitTargetIngressVersion
+      ?? hostRollbackPlan?.observedIngressSchemaVersion
     const effectiveNewerSqlitePath = isInstalledInPlace ? canonicalNewer : newerSqlitePath
     const effectiveOutputSqlitePath = isInstalledInPlace ? canonicalOutput : outputSqlitePath
     const priorOwner = await captureFileOwner(effectiveOutputSqlitePath)
@@ -1281,6 +1339,12 @@ async function main() {
       newerSqlitePath: effectiveNewerSqlitePath,
       outputSqlitePath: effectiveOutputSqlitePath,
       targetSchemaVersion,
+      ...(effectiveTargetScheduleSchemaVersion !== undefined
+        ? { targetScheduleSchemaVersion: effectiveTargetScheduleSchemaVersion }
+        : {}),
+      ...(effectiveTargetIngressSchemaVersion !== undefined
+        ? { targetIngressSchemaVersion: effectiveTargetIngressSchemaVersion }
+        : {}),
       domainName,
       ...(expectedTenantId !== undefined ? { expectedTenantId } : {}),
       ...(ingressSqlitePath !== undefined ? { ingressSqlitePath } : {}),
@@ -1291,12 +1355,18 @@ async function main() {
     if (result.connectorReconciliation?.carryForwardLedgerPath) {
       extraTenantFiles.push(result.connectorReconciliation.carryForwardLedgerPath)
     }
+    if (result.scheduleReconciliation?.carryForwardLedgerPath) {
+      extraTenantFiles.push(result.scheduleReconciliation.carryForwardLedgerPath)
+    }
     if (result.snapshotReconciliation?.currentPointerUpdated && result.snapshotReconciliation.currentPointerPath) {
       extraTenantFiles.push(result.snapshotReconciliation.currentPointerPath)
     }
     await restoreStorePermissions(effectiveOutputSqlitePath, owner, extraTenantFiles, priorOwner)
     if (ingressSqlitePath !== undefined) {
-      await restoreStorePermissions(ingressSqlitePath, ingressOwner)
+      const extraIngressFiles = result.ingressReconciliation?.carryForwardLedgerPath
+        ? [result.ingressReconciliation.carryForwardLedgerPath]
+        : []
+      await restoreStorePermissions(ingressSqlitePath, ingressOwner, extraIngressFiles)
     }
 
     const hostRollback = skipHostReconcile || !isInstalledInPlace

@@ -57,6 +57,7 @@ import {
   CLOUD_DEPLOYMENT_SCHEMA_V5,
   CLOUD_DEPLOYMENT_SCHEMA_V6,
   CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+  boundFeishuGroupRouteSchema,
   capabilityDisableOpRecordSchema,
   projectCapabilityDisableOpRecordSchema,
   type BoundFeishuGroupRoute,
@@ -79,19 +80,31 @@ import {
   CLOUD_SCHEDULES_DOMAIN_NAME,
   CLOUD_SCHEDULES_SCHEMA_V1,
   CLOUD_SCHEDULES_SCHEMA_V2,
+  CLOUD_SCHEDULES_SCHEMA_VERSION,
   cloudScheduleOccurrenceRecordSchema,
+  cloudScheduleOccurrenceRecordV1Schema,
   cloudScheduleRecordSchema,
+  cloudScheduleRecordV1Schema,
   projectAgentIdentityRecordSchema,
+  tenantScheduleCeilingsSchema,
   type CloudScheduleOccurrenceRecord,
   type CloudScheduleRecord,
   type ProjectAgentIdentityRecord,
+  type TenantScheduleCeilingsRecord,
 } from './cloud-schedule-service.ts'
 import {
   INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+  INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2,
+  INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3,
   INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION,
+  INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME,
+  INGRESS_PROJECT_SCHEDULED_DELIVERY_SCHEMA_VERSION,
   ingressPreparedRequestSchema,
+  ingressProjectScheduledDeliveryAttemptSchema,
   ingressTenantRouteStateSchema,
+  ingressTenantRouteStateV2Schema,
   type IngressGenerationSnapshot,
+  type IngressProjectScheduledDeliveryAttemptRecord,
   type IngressTenantRouteState,
 } from './ingress-route-state.ts'
 import { TENANT_RECEIPT_DOMAIN_NAME } from './storage.ts'
@@ -116,6 +129,8 @@ const TEAM_EXECUTION_DOMAIN_NAME = 'im_team_execution'
 const CLARIFICATION_DOMAIN_NAME = 'im_dm_clarification'
 const LINUX_TENANT_SQLITE_RE = /^\/var\/lib\/dsh-im\/([a-z0-9][a-z0-9_-]{0,63})\/state\/tenant-runtime\.sqlite$/
 const LINUX_DEFAULT_INGRESS_SQLITE = '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'
+const LINUX_SERVICE_INGRESS_SQLITE = '/var/lib/dsh-im/ingress/ingress.sqlite'
+const LINUX_CANONICAL_INGRESS_SQLITES = [LINUX_SERVICE_INGRESS_SQLITE, LINUX_DEFAULT_INGRESS_SQLITE] as const
 const LINUX_ETC_ROOT = '/etc/dsh-im'
 const LINUX_SYSTEMD_ROOT = '/etc/systemd/system'
 const REVOKED_AT_LAST_ERROR_RE = /^Revoked before binary rollback \(revokedAt:\s*([^)]+)\)/
@@ -123,6 +138,15 @@ const ACTIVE_REVOKED_DEMOTION_LAST_ERROR = 'Active revision revoked before binar
 const RECOVERY_LINEAGE_TABLE = 'octopus_store_recovery_lineage'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 const CONNECTOR_CARRY_FORWARD_FILENAME = 'connector-revocations-carryforward.json'
+const SCHEDULE_CARRY_FORWARD_FILENAME = 'schedule-revocations-carryforward.json'
+const INGRESS_P2_CARRY_FORWARD_FILENAME = 'ingress-p2-carryforward.json'
+const SCHEDULE_DOMAIN_TABLES = [
+  'schedules',
+  'occurrences',
+  'identities',
+  'tenant_ceilings',
+  'action_challenges',
+] as const
 const CONNECTOR_DOMAIN_TABLES = [
   'meta',
   'resources',
@@ -234,6 +258,26 @@ export interface IngressRollbackReconciliationSummary {
   readonly purgedGenerations: readonly number[]
   readonly purgedInFlightDeliveryKeys: readonly string[]
   readonly removedPreparedRequestIds: readonly string[]
+  readonly downgradedFromSchemaVersion?: number | undefined
+  readonly restoredIngressSchemaVersion?: number | undefined
+  readonly carryForwardLedgerPath?: string | undefined
+  readonly carryForwardLedgerSha256?: string | undefined
+  readonly preservedFeishuGroupRouteIds?: readonly string[] | undefined
+  readonly preservedProjectScheduledDeliveryKeys?: readonly string[] | undefined
+}
+
+/** Summary of P2 `im_cloud_schedules` preservation, v2 -> v1 rollback projection, and carry-forward ledger. */
+export interface ScheduleRollbackReconciliationSummary {
+  readonly carryForwardLedgerPath: string
+  readonly carryForwardLedgerSha256: string
+  readonly previousSchemaVersion: number | null
+  readonly restoredSchemaVersion: number | null
+  readonly preservedDisabledIdentityIds: readonly string[]
+  readonly preservedRevokedIdentityIds: readonly string[]
+  readonly preservedStoppedOrSuspendedScheduleIds: readonly string[]
+  readonly preservedUncertainOccurrenceKeys: readonly string[]
+  readonly newerProjectScheduleIdsRequiringReconciliation: readonly string[]
+  readonly projectedIntoRestoredStore: boolean
 }
 
 /** Summary of snapshot version allocation and on-disk pointer reconciliation during binary rollback. */
@@ -281,6 +325,7 @@ export interface BinaryRollbackRecoveryResult {
   readonly ingressReconciliation?: IngressRollbackReconciliationSummary | undefined
   readonly snapshotReconciliation: SnapshotRollbackReconciliationSummary
   readonly connectorReconciliation?: ConnectorRollbackReconciliationSummary | undefined
+  readonly scheduleReconciliation?: ScheduleRollbackReconciliationSummary | undefined
 }
 
 async function sha256File(path: string): Promise<{ readonly sha256: string; readonly bytes: number }> {
@@ -828,6 +873,12 @@ const rollbackIngressReconciliationSchema = z.object({
   purgedGenerations: z.array(z.number().int()),
   purgedInFlightDeliveryKeys: z.array(z.string()),
   removedPreparedRequestIds: z.array(z.string()),
+  downgradedFromSchemaVersion: z.number().int().positive().optional(),
+  restoredIngressSchemaVersion: z.number().int().positive().optional(),
+  carryForwardLedgerPath: z.string().min(1).optional(),
+  carryForwardLedgerSha256: z.string().regex(SHA256_HEX_RE).optional(),
+  preservedFeishuGroupRouteIds: z.array(z.string()).optional(),
+  preservedProjectScheduledDeliveryKeys: z.array(z.string()).optional(),
 }).strict()
 
 const rollbackCarryForwardLedgerSchema = z.object({
@@ -1957,6 +2008,592 @@ export async function applyConnectorCarryForwardLedgerIfPresent(options: {
     consumedAt: nowIso,
   }, 0o600)
   return { applied: true, ledgerPath }
+}
+
+const scheduleStopCarryRecordSchema = z.object({
+  scheduleRuleId: z.string().min(1),
+  state: z.enum(['stopped', 'suspended']),
+  stopReason: z.string().max(512).nullable(),
+  stoppedByMemberId: z.string().min(1).nullable(),
+  stoppedAt: z.iso.datetime().nullable(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+const scheduleCarryForwardLedgerSchema = z.object({
+  version: z.literal(1),
+  domain: z.literal(CLOUD_SCHEDULES_DOMAIN_NAME),
+  lifecycleState: z.enum(['active_rollback', 'consumed_by_upgrade']).default('active_rollback'),
+  consumedAt: z.iso.datetime().optional(),
+  verifiedBackupSha256: z.string().regex(SHA256_HEX_RE).optional(),
+  restoredSchemaVersion: z.number().int().nonnegative(),
+  recordedAt: z.iso.datetime(),
+  preservedDisabledIdentityIds: z.array(z.string().min(1)),
+  preservedRevokedIdentityIds: z.array(z.string().min(1)),
+  preservedStoppedOrSuspendedScheduleIds: z.array(z.string().min(1)),
+  preservedUncertainOccurrenceKeys: z.array(z.string().min(1)),
+  newerProjectScheduleIdsRequiringReconciliation: z.array(z.string().min(1)),
+  preservedIdentities: z.array(projectAgentIdentityRecordSchema).default([]),
+  preservedCeilings: tenantScheduleCeilingsSchema.nullable().optional(),
+  preservedScheduleStops: z.array(scheduleStopCarryRecordSchema).default([]),
+  preservedUncertainOccurrences: z.array(cloudScheduleOccurrenceRecordSchema).default([]),
+  newerProjectSchedules: z.array(cloudScheduleRecordSchema).default([]),
+}).strict()
+
+type ScheduleCarryForwardLedger = z.infer<typeof scheduleCarryForwardLedgerSchema>
+
+const ingressP2CarryForwardLedgerSchema = z.object({
+  version: z.literal(1),
+  domain: z.literal(INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME),
+  lifecycleState: z.enum(['active_rollback', 'consumed_by_upgrade']).default('active_rollback'),
+  consumedAt: z.iso.datetime().optional(),
+  restoredSchemaVersion: z.number().int().positive(),
+  downgradedFromSchemaVersion: z.number().int().positive(),
+  recordedAt: z.iso.datetime(),
+  feishuGroupRoutesByTenant: z.record(
+    z.string().min(1),
+    z.record(z.string().min(1), boundFeishuGroupRouteSchema),
+  ).default({}),
+  projectScheduledDeliveries: z.array(ingressProjectScheduledDeliveryAttemptSchema).default([]),
+}).strict()
+
+type IngressP2CarryForwardLedger = z.infer<typeof ingressP2CarryForwardLedgerSchema>
+
+function projectScheduleRecordToV1(
+  rawBackup: Readonly<Record<string, unknown>>,
+  stopOverride: {
+    readonly state: 'stopped' | 'suspended'
+    readonly stopReason: string | null
+    readonly stoppedByMemberId: string | null
+    readonly stoppedAt: string | null
+    readonly updatedAt: string
+  } | undefined,
+  fallbackIso: string,
+): z.infer<typeof cloudScheduleRecordV1Schema> {
+  const baseState = stopOverride !== undefined
+    ? 'stopped'
+    : (rawBackup.state === 'suspended' ? 'stopped' : rawBackup.state)
+  const candidate = {
+    scheduleRuleId: rawBackup.scheduleRuleId,
+    scheduleServiceId: rawBackup.scheduleServiceId ?? null,
+    tenantId: rawBackup.tenantId,
+    projectCode: rawBackup.projectCode,
+    employeeId: rawBackup.employeeId,
+    title: rawBackup.title,
+    prompt: rawBackup.prompt,
+    timing: rawBackup.timing,
+    clientTimeZone: typeof rawBackup.clientTimeZone === 'string' && rawBackup.clientTimeZone.length > 0
+      ? rawBackup.clientTimeZone
+      : 'UTC',
+    recipient: rawBackup.recipient,
+    stopCondition: rawBackup.stopCondition,
+    state: baseState,
+    runCount: rawBackup.runCount,
+    consecutiveFailures: rawBackup.consecutiveFailures,
+    stopReason: stopOverride !== undefined
+      ? (stopOverride.stopReason ?? 'Stopped or suspended before binary rollback').slice(0, 512)
+      : (typeof rawBackup.stopReason === 'string' ? rawBackup.stopReason.slice(0, 512) : null),
+    createdByMemberId: rawBackup.createdByMemberId,
+    updatedByMemberId: rawBackup.updatedByMemberId,
+    stoppedByMemberId: stopOverride !== undefined
+      ? (stopOverride.stoppedByMemberId ?? (typeof rawBackup.stoppedByMemberId === 'string' ? rawBackup.stoppedByMemberId : null))
+      : (typeof rawBackup.stoppedByMemberId === 'string' ? rawBackup.stoppedByMemberId : null),
+    stoppedAt: stopOverride !== undefined
+      ? (stopOverride.stoppedAt ?? (typeof rawBackup.stoppedAt === 'string' ? rawBackup.stoppedAt : stopOverride.updatedAt))
+      : (typeof rawBackup.stoppedAt === 'string' ? rawBackup.stoppedAt : null),
+    lastOccurrenceAt: typeof rawBackup.lastOccurrenceAt === 'string' ? rawBackup.lastOccurrenceAt : null,
+    createdAt: rawBackup.createdAt,
+    updatedAt: stopOverride !== undefined ? stopOverride.updatedAt : (typeof rawBackup.updatedAt === 'string' ? rawBackup.updatedAt : fallbackIso),
+  }
+  return cloudScheduleRecordV1Schema.parse(candidate)
+}
+
+function projectOccurrenceRecordToV1(
+  occ: CloudScheduleOccurrenceRecord,
+  fallbackIso: string,
+): z.infer<typeof cloudScheduleOccurrenceRecordV1Schema> {
+  const deliveryStatus = occ.deliveryStatus === 'sending' ? 'uncertain' : occ.deliveryStatus
+  const v1ReconciliationAction = occ.reconciliationAction === 'reapprove_recipient_drift'
+    ? null
+    : occ.reconciliationAction
+  return cloudScheduleOccurrenceRecordV1Schema.parse({
+    occurrenceKey: occ.occurrenceKey,
+    scheduleRuleId: occ.scheduleRuleId,
+    scheduleServiceId: occ.scheduleServiceId,
+    tenantId: occ.tenantId,
+    projectCode: occ.projectCode,
+    employeeId: occ.employeeId,
+    occurrenceAt: occ.occurrenceAt,
+    deliveryKey: occ.deliveryKey,
+    taskId: occ.taskId,
+    sessionId: occ.sessionId,
+    revisionId: occ.revisionId,
+    generation: occ.generation,
+    executionStatus: occ.executionStatus,
+    deliveryStatus,
+    deliveryChannel: occ.deliveryChannel,
+    deliveryReceiptKind: occ.deliveryReceiptKind,
+    sentMessageId: occ.sentMessageId,
+    sendStartedAt: occ.sendStartedAt,
+    recipientConfirmedAt: occ.recipientConfirmedAt,
+    resultText: occ.resultText,
+    reason: (occ.reason ?? 'Held uncertain before binary rollback').slice(0, 1024),
+    reconciliationAction: v1ReconciliationAction,
+    reconciliationNote: occ.reconciliationNote,
+    reconciledByMemberId: occ.reconciledByMemberId,
+    reconciledAt: occ.reconciledAt,
+    createdAt: occ.createdAt,
+    updatedAt: occ.updatedAt || fallbackIso,
+  })
+}
+
+function stripIngressRouteToV2(
+  route: Readonly<Record<string, unknown>>,
+): z.infer<typeof ingressTenantRouteStateV2Schema> {
+  const { feishuGroupRoutes: _dropped, ...v2Candidate } = route
+  return ingressTenantRouteStateV2Schema.parse(v2Candidate)
+}
+
+async function readExistingScheduleCarryForwardLedgerStrict(
+  ledgerPath: string,
+): Promise<{ readonly path: string; readonly ledger: ScheduleCarryForwardLedger } | undefined> {
+  const st = await lstat(ledgerPath).catch((error: unknown) => {
+    if (isErrnoCode(error, 'ENOENT')) return null
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing schedule carry-forward ledger '${ledgerPath}' could not be inspected: ${formatErrorMessage(error)}. No files were modified.`,
+    )
+  })
+  if (st === null) return undefined
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing schedule carry-forward ledger '${ledgerPath}' must be a regular file, not a symlink or directory. No files were modified.`,
+    )
+  }
+  let rawJson: unknown
+  try {
+    rawJson = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  } catch (error) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing schedule carry-forward ledger '${ledgerPath}' contains invalid JSON: ${formatErrorMessage(error)}. No files were modified.`,
+    )
+  }
+  const parsed = scheduleCarryForwardLedgerSchema.safeParse(rawJson)
+  if (!parsed.success) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing schedule carry-forward ledger '${ledgerPath}' failed strict schema validation. No files were modified.`,
+    )
+  }
+  return { path: ledgerPath, ledger: parsed.data }
+}
+
+async function readExistingIngressP2CarryForwardLedgerStrict(
+  ledgerPath: string,
+): Promise<{ readonly path: string; readonly ledger: IngressP2CarryForwardLedger } | undefined> {
+  const st = await lstat(ledgerPath).catch((error: unknown) => {
+    if (isErrnoCode(error, 'ENOENT')) return null
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing ingress carry-forward ledger '${ledgerPath}' could not be inspected: ${formatErrorMessage(error)}. No files were modified.`,
+    )
+  })
+  if (st === null) return undefined
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing ingress carry-forward ledger '${ledgerPath}' must be a regular file, not a symlink or directory. No files were modified.`,
+    )
+  }
+  let rawJson: unknown
+  try {
+    rawJson = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  } catch (error) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing ingress carry-forward ledger '${ledgerPath}' contains invalid JSON: ${formatErrorMessage(error)}. No files were modified.`,
+    )
+  }
+  const parsed = ingressP2CarryForwardLedgerSchema.safeParse(rawJson)
+  if (!parsed.success) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing ingress carry-forward ledger '${ledgerPath}' failed strict schema validation. No files were modified.`,
+    )
+  }
+  return { path: ledgerPath, ledger: parsed.data }
+}
+
+function ensureScheduleV2DomainMaterialized(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS units (
+      name    TEXT PRIMARY KEY,
+      version INTEGER NOT NULL
+    ) STRICT
+  `)
+  const existing = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_SCHEDULES_DOMAIN_NAME) as
+    | { readonly version: number }
+    | undefined
+  if (existing === undefined) {
+    db.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run(
+      CLOUD_SCHEDULES_DOMAIN_NAME,
+      CLOUD_SCHEDULES_SCHEMA_V2,
+    )
+  } else if (existing.version < CLOUD_SCHEDULES_SCHEMA_V2) {
+    db.prepare('UPDATE units SET version = ? WHERE name = ? AND version < ?').run(
+      CLOUD_SCHEDULES_SCHEMA_V2,
+      CLOUD_SCHEDULES_DOMAIN_NAME,
+      CLOUD_SCHEDULES_SCHEMA_V2,
+    )
+  }
+  for (const table of SCHEDULE_DOMAIN_TABLES) {
+    ensureDomainTable(db, CLOUD_SCHEDULES_DOMAIN_NAME, table)
+  }
+}
+
+function applyScheduleCarryForwardToDb(
+  db: DatabaseSync,
+  ledger: ScheduleCarryForwardLedger,
+  nowIso: string,
+): void {
+  ensureScheduleV2DomainMaterialized(db)
+
+  // 1. Restore preserved project agent identities — disabled/revoked identities NEVER revive!
+  const existingIdentities = readTableEntries(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'identities')
+  const disabledSet = new Set(ledger.preservedDisabledIdentityIds)
+  const revokedSet = new Set(ledger.preservedRevokedIdentityIds)
+  for (const identity of ledger.preservedIdentities) {
+    const existingRaw = existingIdentities.get(identity.identityId)
+    const existingParsed = existingRaw !== undefined ? projectAgentIdentityRecordSchema.safeParse(existingRaw) : null
+    const existing = existingParsed?.success ? existingParsed.data : undefined
+    const effectiveStatus: ProjectAgentIdentityRecord['status'] =
+      existing?.status === 'revoked' || identity.status === 'revoked' || revokedSet.has(identity.identityId)
+        ? 'revoked'
+        : (existing?.status === 'disabled' || identity.status === 'disabled' || disabledSet.has(identity.identityId)
+          ? 'disabled'
+          : identity.status)
+    const merged: ProjectAgentIdentityRecord = {
+      ...identity,
+      status: effectiveStatus,
+      identityAuthSeq: Math.max(identity.identityAuthSeq, existing?.identityAuthSeq ?? 0),
+      rotationGeneration: Math.max(identity.rotationGeneration, existing?.rotationGeneration ?? 1),
+      disabledAt: effectiveStatus === 'disabled'
+        ? (existing?.disabledAt ?? identity.disabledAt ?? nowIso)
+        : identity.disabledAt,
+      disabledReason: effectiveStatus === 'disabled'
+        ? (existing?.disabledReason ?? identity.disabledReason ?? 'Disabled before binary rollback')
+        : identity.disabledReason,
+      revokedAt: effectiveStatus === 'revoked'
+        ? (existing?.revokedAt ?? identity.revokedAt ?? nowIso)
+        : identity.revokedAt,
+      revokedReason: effectiveStatus === 'revoked'
+        ? (existing?.revokedReason ?? identity.revokedReason ?? 'Revoked before binary rollback')
+        : identity.revokedReason,
+      updatedAt: nowIso,
+    }
+    upsertTableRowIfExists(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'identities', merged.identityId, merged)
+  }
+
+  // 2. Restore preserved tenant schedule ceilings (never lift an emergency projectSchedulingEnabled=false).
+  if (ledger.preservedCeilings !== undefined && ledger.preservedCeilings !== null) {
+    const existingCeilingsRaw = readTableEntries(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'tenant_ceilings').get('current')
+    const existingCeilings = existingCeilingsRaw !== undefined
+      ? tenantScheduleCeilingsSchema.safeParse(existingCeilingsRaw)
+      : null
+    if (!existingCeilings?.success) {
+      upsertTableRowIfExists(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'tenant_ceilings', 'current', ledger.preservedCeilings)
+    } else if (!ledger.preservedCeilings.projectSchedulingEnabled && existingCeilings.data.projectSchedulingEnabled) {
+      upsertTableRowIfExists(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'tenant_ceilings', 'current', {
+        ...existingCeilings.data,
+        projectSchedulingEnabled: false,
+        updatedAt: nowIso,
+      })
+    }
+  }
+
+  // 3. Re-apply preserved stops/suspensions onto any overlapping schedules.
+  const existingSchedules = readTableEntries(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
+  for (const stop of ledger.preservedScheduleStops) {
+    const rawExisting = existingSchedules.get(stop.scheduleRuleId)
+    if (rawExisting === undefined) continue
+    const parsed = cloudScheduleRecordSchema.safeParse(rawExisting)
+    if (!parsed.success) continue
+    if (parsed.data.state === 'stopped' || parsed.data.state === 'completed') continue
+    const next: CloudScheduleRecord = {
+      ...parsed.data,
+      state: stop.state,
+      stopReason: stop.stopReason ?? parsed.data.stopReason ?? 'Stopped or suspended before binary rollback',
+      stoppedByMemberId: stop.stoppedByMemberId ?? parsed.data.stoppedByMemberId,
+      stoppedAt: stop.stoppedAt ?? parsed.data.stoppedAt ?? nowIso,
+      updatedAt: nowIso,
+    }
+    upsertTableRowIfExists(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules', next.scheduleRuleId, next)
+    existingSchedules.set(next.scheduleRuleId, next)
+  }
+
+  // 4. Carry forward newer P2 project schedules as suspended (or stopped/completed if already terminal)
+  //    so they remain visible for explicit designated-manager reconciliation without silently auto-firing.
+  for (const projSched of ledger.newerProjectSchedules) {
+    const existingRaw = existingSchedules.get(projSched.scheduleRuleId)
+    if (existingRaw !== undefined) continue
+    const restoredState: CloudScheduleRecord['state'] =
+      projSched.state === 'stopped' || projSched.state === 'completed'
+        ? projSched.state
+        : 'suspended'
+    const restored: CloudScheduleRecord = {
+      ...projSched,
+      scheduleServiceId: null,
+      state: restoredState,
+      stopReason: restoredState === 'suspended'
+        ? (projSched.stopReason ?? 'Carried across binary rollback; requires designated-manager reconciliation before resuming')
+        : projSched.stopReason,
+      updatedAt: nowIso,
+    }
+    upsertTableRowIfExists(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules', restored.scheduleRuleId, restored)
+  }
+
+  // 5. Preserve uncertain occurrences without overwriting already-reconciled records.
+  const existingOccurrences = readTableEntries(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences')
+  for (const occ of ledger.preservedUncertainOccurrences) {
+    const existingRaw = existingOccurrences.get(occ.occurrenceKey)
+    const existingParsed = existingRaw !== undefined ? cloudScheduleOccurrenceRecordSchema.safeParse(existingRaw) : null
+    if (
+      existingParsed?.success
+      && (
+        existingParsed.data.deliveryStatus === 'sent'
+        || existingParsed.data.deliveryStatus === 'platform_accepted'
+        || existingParsed.data.deliveryStatus === 'failed'
+        || existingParsed.data.deliveryStatus === 'suppressed'
+      )
+    ) {
+      continue
+    }
+    const normalized: CloudScheduleOccurrenceRecord = {
+      ...occ,
+      deliveryStatus: 'uncertain',
+      reason: occ.reason ?? 'Held uncertain across binary rollback; manual reconciliation required',
+      updatedAt: existingParsed?.success ? existingParsed.data.updatedAt : occ.updatedAt,
+    }
+    upsertTableRowIfExists(db, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences', normalized.occurrenceKey, normalized)
+  }
+}
+
+/**
+ * Re-apply any active P2 `schedule-revocations-carryforward.json` ledger into `im_cloud_schedules` v2
+ * upon re-upgrade or resident startup, preserving disabled/revoked project agent identities, schedule
+ * stops/suspensions, uncertain occurrence holds, and newer P2 project schedules awaiting reconciliation.
+ *
+ * @param options - Tenant SQLite database path.
+ * @returns Whether an active schedule carry-forward ledger was applied and marked consumed.
+ */
+export async function applyScheduleCarryForwardLedgerIfPresent(options: {
+  readonly sqlitePath: string
+}): Promise<{ readonly applied: boolean; readonly ledgerPath?: string | undefined }> {
+  const ledgerPath = join(dirname(options.sqlitePath), SCHEDULE_CARRY_FORWARD_FILENAME)
+  const existing = await readExistingScheduleCarryForwardLedgerStrict(ledgerPath)
+  if (existing === undefined || existing.ledger.lifecycleState !== 'active_rollback') {
+    return { applied: false }
+  }
+  const nowIso = new Date().toISOString()
+  const db = new DatabaseSync(options.sqlitePath)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    applyScheduleCarryForwardToDb(db, existing.ledger, nowIso)
+    checkpointWalBestEffort(db)
+  } finally {
+    db.close()
+  }
+  await writeAtomicJson(ledgerPath, {
+    ...existing.ledger,
+    lifecycleState: 'consumed_by_upgrade',
+    consumedAt: nowIso,
+  }, 0o600)
+  return { applied: true, ledgerPath }
+}
+
+function applyIngressP2CarryForwardToDb(
+  db: DatabaseSync,
+  ledger: IngressP2CarryForwardLedger,
+  nowIso: string,
+): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS units (
+      name    TEXT PRIMARY KEY,
+      version INTEGER NOT NULL
+    ) STRICT
+  `)
+  const routeUnit = db.prepare('SELECT version FROM units WHERE name = ?').get(INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME) as
+    | { readonly version: number }
+    | undefined
+  if (routeUnit === undefined) {
+    db.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run(
+      INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+      INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3,
+    )
+  } else if (routeUnit.version < INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3) {
+    db.prepare('UPDATE units SET version = ? WHERE name = ? AND version < ?').run(
+      INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3,
+      INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+      INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3,
+    )
+  }
+
+  // Merge carried Feishu multi-project group routes into each tenant's active_routes row.
+  ensureDomainTable(db, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes')
+  const existingRoutes = readTableEntries(db, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes')
+  for (const [tenantKey, carriedRoutes] of Object.entries(ledger.feishuGroupRoutesByTenant)) {
+    const rawExisting = existingRoutes.get(tenantKey)
+    if (rawExisting === undefined) continue
+    const parsed = ingressTenantRouteStateSchema.safeParse(rawExisting)
+    if (!parsed.success) continue
+    const mergedFeishuRoutes: Record<string, BoundFeishuGroupRoute> = {
+      ...carriedRoutes,
+      ...parsed.data.feishuGroupRoutes,
+    }
+    upsertTableRowIfExists(db, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', tenantKey, {
+      ...parsed.data,
+      feishuGroupRoutes: mergedFeishuRoutes,
+      updatedAt: nowIso,
+    })
+  }
+
+  // Restore project-scheduled delivery attempts (normalizing sending -> uncertain; never clobbering settled rows).
+  if (ledger.projectScheduledDeliveries.length > 0) {
+    const projUnit = db.prepare('SELECT version FROM units WHERE name = ?').get(INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME) as
+      | { readonly version: number }
+      | undefined
+    if (projUnit === undefined) {
+      db.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run(
+        INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME,
+        INGRESS_PROJECT_SCHEDULED_DELIVERY_SCHEMA_VERSION,
+      )
+    }
+    ensureDomainTable(db, INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME, 'attempts')
+    const existingAttempts = readTableEntries(db, INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME, 'attempts')
+    for (const attempt of ledger.projectScheduledDeliveries) {
+      const existingRaw = existingAttempts.get(attempt.key)
+      const existingParsed = existingRaw !== undefined
+        ? ingressProjectScheduledDeliveryAttemptSchema.safeParse(existingRaw)
+        : null
+      if (
+        existingParsed?.success
+        && (existingParsed.data.status === 'sent' || existingParsed.data.status === 'platform_accepted')
+      ) {
+        continue
+      }
+      const normalized: IngressProjectScheduledDeliveryAttemptRecord = attempt.status === 'sending'
+        ? {
+          ...attempt,
+          status: 'uncertain',
+          error: attempt.error ?? 'Project scheduled delivery interrupted before binary rollback; refusing automatic replay',
+          updatedAt: nowIso,
+        }
+        : attempt
+      upsertTableRowIfExists(db, INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME, 'attempts', normalized.key, normalized)
+    }
+  }
+}
+
+/**
+ * Re-apply any active P2 `ingress-p2-carryforward.json` ledger into the ingress SQLite database
+ * upon re-upgrade or ingress startup, restoring multi-project Feishu group routes and P2 project
+ * scheduled delivery holds/idempotency records and stamping `im_ingress_deployment_routes` to v3.
+ *
+ * @param options - Ingress SQLite database path.
+ * @returns Whether an active ingress carry-forward ledger was applied and marked consumed.
+ */
+export async function applyIngressP2CarryForwardLedgerIfPresent(options: {
+  readonly sqlitePath: string
+}): Promise<{ readonly applied: boolean; readonly ledgerPath?: string | undefined }> {
+  const ledgerPath = join(dirname(options.sqlitePath), INGRESS_P2_CARRY_FORWARD_FILENAME)
+  const existing = await readExistingIngressP2CarryForwardLedgerStrict(ledgerPath)
+  if (existing === undefined || existing.ledger.lifecycleState !== 'active_rollback') {
+    return { applied: false }
+  }
+  const nowIso = new Date().toISOString()
+  const db = new DatabaseSync(options.sqlitePath)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    applyIngressP2CarryForwardToDb(db, existing.ledger, nowIso)
+    checkpointWalBestEffort(db)
+  } finally {
+    db.close()
+  }
+  await writeAtomicJson(ledgerPath, {
+    ...existing.ledger,
+    lifecycleState: 'consumed_by_upgrade',
+    consumedAt: nowIso,
+  }, 0o600)
+  return { applied: true, ledgerPath }
+}
+
+/**
+ * Upgrade an ingress SQLite database (`im_ingress_deployment_routes`) monotonically after taking a
+ * verified SHA-256 pre-upgrade backup, and re-apply any active `ingress-p2-carryforward.json` ledger.
+ *
+ * @param options - Ingress SQLite path, verified backup directory, and optional target schema version.
+ * @returns Previous and new ingress schema versions, verified backup manifest, and carry-forward flag.
+ */
+export async function upgradeIngressStoreWithVerifiedBackup(options: {
+  readonly sqlitePath: string
+  readonly backupDir: string
+  readonly targetSchemaVersion?: number | undefined
+}): Promise<{
+  readonly previousSchemaVersion: number
+  readonly newSchemaVersion: number
+  readonly backup: StoreBackupManifest
+  readonly carryForwardApplied: boolean
+}> {
+  const targetSchemaVersion = options.targetSchemaVersion ?? INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION
+  await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
+  const observedVersion = await withReadOnlySqliteInspection(
+    options.sqlitePath,
+    probeDb => readUnitVersion(probeDb, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME),
+  )
+  if (observedVersion > targetSchemaVersion) {
+    throw new StoreRecoveryError(
+      'STORE_VERSION_NEWER',
+      `Ingress SQLite unit '${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}' is stamped version ${observedVersion}, newer than binary schema version ${targetSchemaVersion}; run explicit operator rollback recovery instead`,
+    )
+  }
+  const { manifest } = await createVerifiedStoreBackup({
+    sqlitePath: options.sqlitePath,
+    backupDir: options.backupDir,
+    domainName: INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+  })
+  const db = new DatabaseSync(options.sqlitePath)
+  let previousSchemaVersion: number
+  let newSchemaVersion: number
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    previousSchemaVersion = readUnitVersion(db, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME)
+    if (previousSchemaVersion > targetSchemaVersion) {
+      throw new StoreRecoveryError(
+        'STORE_VERSION_NEWER',
+        `Ingress SQLite unit '${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}' advanced to version ${previousSchemaVersion}, newer than binary schema version ${targetSchemaVersion}`,
+      )
+    }
+    newSchemaVersion = Math.max(previousSchemaVersion, targetSchemaVersion)
+    if (previousSchemaVersion < targetSchemaVersion) {
+      db.prepare('UPDATE units SET version = ? WHERE name = ?').run(
+        targetSchemaVersion,
+        INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+      )
+    }
+    checkpointWalBestEffort(db)
+  } finally {
+    db.close()
+  }
+  const carryResult = targetSchemaVersion >= INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3
+    ? await applyIngressP2CarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
+    : { applied: false }
+  return {
+    previousSchemaVersion,
+    newSchemaVersion,
+    backup: manifest,
+    carryForwardApplied: carryResult.applied,
+  }
 }
 
 async function verifyExistingStoreBackupIfPresent(
@@ -3122,31 +3759,44 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   readonly sqlitePath: string
   readonly backupDir: string
   readonly targetSchemaVersion?: number | undefined
+  readonly targetScheduleSchemaVersion?: number | undefined
   readonly domainName?: string | undefined
   readonly expectedTenantId?: string | undefined
 }): Promise<{
   readonly previousSchemaVersion: number
   readonly newSchemaVersion: number
+  readonly schedulePreviousSchemaVersion?: number | undefined
+  readonly scheduleNewSchemaVersion?: number | undefined
+  readonly scheduleVersionChanged?: boolean | undefined
+  readonly scheduleCarryForwardApplied?: boolean | undefined
   readonly backup: StoreBackupManifest
 }> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
   const targetSchemaVersion = options.targetSchemaVersion ?? CLOUD_DEPLOYMENT_SCHEMA_VERSION
+  const targetScheduleSchemaVersion = options.targetScheduleSchemaVersion ?? CLOUD_SCHEDULES_SCHEMA_VERSION
   await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
   const ledgerPath = join(dirname(options.sqlitePath), 'revocations-carryforward.json')
   const existingLedgerEntry = await readExistingCarryForwardLedgerStrict(ledgerPath, domainName)
-  const { observedVersion, sqliteLineage, storeIdentity } = await withReadOnlySqliteInspection(
+  const { observedVersion, observedScheduleVersion, sqliteLineage, storeIdentity } = await withReadOnlySqliteInspection(
     options.sqlitePath,
     (probeDb) => {
       const ver = readUnitVersion(probeDb, domainName)
+      const schedVer = readOptionalUnitVersion(probeDb, CLOUD_SCHEDULES_DOMAIN_NAME)
       const lineage = readRecoveryLineageFromDb(probeDb, domainName, `SQLite store '${options.sqlitePath}'`)
       const id = extractStoreOwnershipIdentity(probeDb, domainName, `SQLite store '${options.sqlitePath}'`, lineage)
-      return { observedVersion: ver, sqliteLineage: lineage, storeIdentity: id }
+      return { observedVersion: ver, observedScheduleVersion: schedVer, sqliteLineage: lineage, storeIdentity: id }
     },
   )
   if (observedVersion > targetSchemaVersion) {
     throw new StoreRecoveryError(
       'STORE_VERSION_NEWER',
       `SQLite unit '${domainName}' is stamped version ${observedVersion}, newer than binary schema version ${targetSchemaVersion}; run explicit operator rollback recovery instead`,
+    )
+  }
+  if (observedScheduleVersion !== undefined && observedScheduleVersion > targetScheduleSchemaVersion) {
+    throw new StoreRecoveryError(
+      'STORE_VERSION_NEWER',
+      `SQLite unit '${CLOUD_SCHEDULES_DOMAIN_NAME}' is stamped version ${observedScheduleVersion}, newer than binary schema version ${targetScheduleSchemaVersion}; run explicit operator rollback recovery instead`,
     )
   }
   if (options.expectedTenantId !== undefined) {
@@ -3189,6 +3839,8 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   const db = new DatabaseSync(options.sqlitePath)
   let previousSchemaVersion: number
   let newSchemaVersion: number
+  let schedulePreviousSchemaVersion: number | undefined
+  let scheduleNewSchemaVersion: number | undefined
   let nextLineage: UpgradeLineage
   try {
     const current = readUnitVersion(db, domainName)
@@ -3200,6 +3852,17 @@ export async function upgradeStoreWithVerifiedBackup(options: {
     }
     previousSchemaVersion = current
     newSchemaVersion = Math.max(current, targetSchemaVersion)
+    const currentScheduleVersion = readOptionalUnitVersion(db, CLOUD_SCHEDULES_DOMAIN_NAME)
+    if (currentScheduleVersion !== undefined && currentScheduleVersion > targetScheduleSchemaVersion) {
+      throw new StoreRecoveryError(
+        'STORE_VERSION_NEWER',
+        `SQLite unit '${CLOUD_SCHEDULES_DOMAIN_NAME}' advanced to version ${currentScheduleVersion}, newer than binary schema version ${targetScheduleSchemaVersion}`,
+      )
+    }
+    schedulePreviousSchemaVersion = currentScheduleVersion
+    scheduleNewSchemaVersion = currentScheduleVersion !== undefined
+      ? Math.max(currentScheduleVersion, targetScheduleSchemaVersion)
+      : undefined
     const retiredSet = new Set<string>(prevLineage?.retiredBackupSha256s ?? [])
     const nextActiveBackups: Record<string, VerifiedUpgradeBackupRecord> = {}
     if (previousSchemaVersion < newSchemaVersion) {
@@ -3249,6 +3912,18 @@ export async function upgradeStoreWithVerifiedBackup(options: {
       db.prepare('UPDATE units SET version = ? WHERE name = ?').run(targetSchemaVersion, domainName)
     }
     if (
+      schedulePreviousSchemaVersion !== undefined
+      && scheduleNewSchemaVersion !== undefined
+      && schedulePreviousSchemaVersion < scheduleNewSchemaVersion
+    ) {
+      ensureScheduleV2DomainMaterialized(db)
+      db.prepare('UPDATE units SET version = ? WHERE name = ? AND version < ?').run(
+        scheduleNewSchemaVersion,
+        CLOUD_SCHEDULES_DOMAIN_NAME,
+        scheduleNewSchemaVersion,
+      )
+    }
+    if (
       targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5
       && existingLedgerEntry !== undefined
       && (
@@ -3268,6 +3943,15 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   }
   if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
     await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
+  }
+  let scheduleCarryForwardApplied = false
+  if (targetScheduleSchemaVersion >= CLOUD_SCHEDULES_SCHEMA_V2) {
+    const schedCarry = await applyScheduleCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
+    scheduleCarryForwardApplied = schedCarry.applied
+    if (schedCarry.applied) {
+      if (schedulePreviousSchemaVersion === undefined) schedulePreviousSchemaVersion = CLOUD_SCHEDULES_SCHEMA_V1
+      scheduleNewSchemaVersion = CLOUD_SCHEDULES_SCHEMA_V2
+    }
   }
   if (existingLedgerEntry !== undefined) {
     await writeAtomicJson(ledgerPath, {
@@ -3289,9 +3973,17 @@ export async function upgradeStoreWithVerifiedBackup(options: {
       reconciliation: existingLedgerEntry.ledger.reconciliation,
     }, 0o600)
   }
+  const scheduleVersionChanged = schedulePreviousSchemaVersion !== undefined
+    && scheduleNewSchemaVersion !== undefined
+    && schedulePreviousSchemaVersion < scheduleNewSchemaVersion
   return {
     previousSchemaVersion,
     newSchemaVersion,
+    ...(schedulePreviousSchemaVersion !== undefined ? { schedulePreviousSchemaVersion } : {}),
+    ...(scheduleNewSchemaVersion !== undefined ? { scheduleNewSchemaVersion } : {}),
+    ...(schedulePreviousSchemaVersion !== undefined || scheduleCarryForwardApplied
+      ? { scheduleVersionChanged, scheduleCarryForwardApplied }
+      : {}),
     backup: manifest,
   }
 }
@@ -3331,17 +4023,48 @@ export async function ensureCloudDeploymentStoreUpgraded(options: {
     return { migrated: false, reason: 'store_absent' }
   }
   await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
-  const current = await withReadOnlySqliteInspection(
+  const { current, currentScheduleVersion } = await withReadOnlySqliteInspection(
     options.sqlitePath,
-    probeDb => readOptionalUnitVersion(probeDb, domainName),
+    probeDb => ({
+      current: readOptionalUnitVersion(probeDb, domainName),
+      currentScheduleVersion: readOptionalUnitVersion(probeDb, CLOUD_SCHEDULES_DOMAIN_NAME),
+    }),
   )
   if (current === undefined) {
     return { migrated: false, reason: 'unit_absent' }
   }
+  if (currentScheduleVersion !== undefined && currentScheduleVersion > CLOUD_SCHEDULES_SCHEMA_VERSION) {
+    throw new StoreRecoveryError(
+      'STORE_VERSION_NEWER',
+      `SQLite unit '${CLOUD_SCHEDULES_DOMAIN_NAME}' is stamped version ${currentScheduleVersion}, newer than binary schema version ${CLOUD_SCHEDULES_SCHEMA_VERSION}; fail closed and run explicit operator rollback recovery`,
+    )
+  }
   if (current === targetSchemaVersion) {
+    if (currentScheduleVersion !== undefined && currentScheduleVersion < CLOUD_SCHEDULES_SCHEMA_VERSION) {
+      const backupDir = join(
+        options.backupParentDir,
+        `pre-upgrade-schedules-v${currentScheduleVersion}-to-v${CLOUD_SCHEDULES_SCHEMA_VERSION}-${Date.now()}-${randomUUID().slice(0, 8)}`,
+      )
+      const upgraded = await upgradeStoreWithVerifiedBackup({
+        sqlitePath: options.sqlitePath,
+        backupDir,
+        targetSchemaVersion,
+        targetScheduleSchemaVersion: CLOUD_SCHEDULES_SCHEMA_VERSION,
+        domainName,
+        ...(options.expectedTenantId !== undefined ? { expectedTenantId: options.expectedTenantId } : {}),
+      })
+      return {
+        migrated: true,
+        previousSchemaVersion: upgraded.previousSchemaVersion,
+        newSchemaVersion: upgraded.newSchemaVersion,
+        backupDir,
+        backup: upgraded.backup,
+      }
+    }
     if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_V5) {
       await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
     }
+    await applyScheduleCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
     return { migrated: false, reason: 'already_current', schemaVersion: current }
   }
   if (current > targetSchemaVersion) {
@@ -3747,6 +4470,8 @@ export async function recoverStoreForBinaryRollback(options: {
   readonly newerSqlitePath: string
   readonly outputSqlitePath: string
   readonly targetSchemaVersion: number
+  readonly targetScheduleSchemaVersion?: number | undefined
+  readonly targetIngressSchemaVersion?: number | undefined
   readonly domainName?: string | undefined
   readonly expectedTenantId?: string | undefined
   readonly ingressSqlitePath?: string | undefined
@@ -3843,9 +4568,10 @@ export async function recoverStoreForBinaryRollback(options: {
       canonicalizeTargetPath(LINUX_SYSTEMD_ROOT),
     ])
     : []
-  const canonicalDefaultIngress = process.platform === 'linux'
-    ? await canonicalizeTargetPath(LINUX_DEFAULT_INGRESS_SQLITE)
-    : undefined
+  const canonicalDefaultIngresses = process.platform === 'linux'
+    ? await Promise.all(LINUX_CANONICAL_INGRESS_SQLITES.map(p => canonicalizeTargetPath(p)))
+    : []
+  const isCanonicalDefaultIngress = (candidate: string): boolean => canonicalDefaultIngresses.includes(candidate)
   const matchingProtectedLiveRoot = (candidate: string): string | undefined => canonicalProtectedLiveRoots.find(
     root => isSameOrWithinPath(candidate, root) || isSameOrWithinPath(root, candidate),
   )
@@ -3935,7 +4661,7 @@ export async function recoverStoreForBinaryRollback(options: {
       }
       if (canonicalIngress !== undefined) {
         const ingressLiveRoot = matchingProtectedLiveRoot(canonicalIngress)
-        if (ingressLiveRoot !== undefined || canonicalIngress === canonicalDefaultIngress) {
+        if (ingressLiveRoot !== undefined || isCanonicalDefaultIngress(canonicalIngress)) {
           throw new StoreRecoveryError(
             'ROLLBACK_PROJECTION_UNSAFE',
             `Offline in-place recovery cannot mutate live host ingress store '${options.ingressSqlitePath}'. No files were modified.`,
@@ -3953,10 +4679,10 @@ export async function recoverStoreForBinaryRollback(options: {
       }
     } else if (canonicalIngress !== undefined) {
       const ingressLiveRoot = matchingProtectedLiveRoot(canonicalIngress)
-      if (ingressLiveRoot !== undefined && canonicalIngress !== canonicalDefaultIngress) {
+      if (ingressLiveRoot !== undefined && !isCanonicalDefaultIngress(canonicalIngress)) {
         throw new StoreRecoveryError(
           'ROLLBACK_PROJECTION_UNSAFE',
-          `Installed in-place ingress SQLite '${options.ingressSqlitePath}' under '${ingressLiveRoot}' must resolve to canonical '${LINUX_DEFAULT_INGRESS_SQLITE}'. No files were modified.`,
+          `Installed in-place ingress SQLite '${options.ingressSqlitePath}' under '${ingressLiveRoot}' must resolve to canonical '${LINUX_SERVICE_INGRESS_SQLITE}' or '${LINUX_DEFAULT_INGRESS_SQLITE}'. No files were modified.`,
         )
       }
     }
@@ -3966,6 +4692,8 @@ export async function recoverStoreForBinaryRollback(options: {
   const newerLedgerPath = join(dirname(options.newerSqlitePath), 'revocations-carryforward.json')
   const outputConnectorLedgerPath = join(dirname(options.outputSqlitePath), CONNECTOR_CARRY_FORWARD_FILENAME)
   const newerConnectorLedgerPath = join(dirname(options.newerSqlitePath), CONNECTOR_CARRY_FORWARD_FILENAME)
+  const outputScheduleLedgerPath = join(dirname(options.outputSqlitePath), SCHEDULE_CARRY_FORWARD_FILENAME)
+  const newerScheduleLedgerPath = join(dirname(options.newerSqlitePath), SCHEDULE_CARRY_FORWARD_FILENAME)
   const existingLedgerRecords: Array<{ readonly path: string; readonly ledger: RollbackCarryForwardLedger }> = []
   const outputExistingLedger = await readExistingCarryForwardLedgerStrict(outputLedgerPath, domainName)
   if (outputExistingLedger !== undefined) {
@@ -3986,6 +4714,17 @@ export async function recoverStoreForBinaryRollback(options: {
     const newerExistingConnectorLedger = await readExistingConnectorCarryForwardLedgerStrict(newerConnectorLedgerPath)
     if (newerExistingConnectorLedger !== undefined) {
       existingConnectorLedgers.push(newerExistingConnectorLedger)
+    }
+  }
+  const existingScheduleLedgers: Array<{ readonly path: string; readonly ledger: ScheduleCarryForwardLedger }> = []
+  const outputExistingScheduleLedger = await readExistingScheduleCarryForwardLedgerStrict(outputScheduleLedgerPath)
+  if (outputExistingScheduleLedger !== undefined) {
+    existingScheduleLedgers.push(outputExistingScheduleLedger)
+  }
+  if (newerScheduleLedgerPath !== outputScheduleLedgerPath) {
+    const newerExistingScheduleLedger = await readExistingScheduleCarryForwardLedgerStrict(newerScheduleLedgerPath)
+    if (newerExistingScheduleLedger !== undefined) {
+      existingScheduleLedgers.push(newerExistingScheduleLedger)
     }
   }
 
@@ -4086,6 +4825,8 @@ export async function recoverStoreForBinaryRollback(options: {
     backupConnectorResources,
     backupConnectorWrites,
     backupConnectorAudit,
+    backupScheduleVersion,
+    backupSchedules,
   } = await withReadOnlySqliteInspection(sqliteBackupPath, (backupDb) => {
     const backupVersion = readUnitVersion(backupDb, domainName)
     if (backupVersion !== manifest.schemaVersion) {
@@ -4118,6 +4859,8 @@ export async function recoverStoreForBinaryRollback(options: {
       backupConnectorResources: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'resources'),
       backupConnectorWrites: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'write_intents'),
       backupConnectorAudit: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'audit_log'),
+      backupScheduleVersion: readOptionalUnitVersion(backupDb, CLOUD_SCHEDULES_DOMAIN_NAME),
+      backupSchedules: readTableEntries(backupDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules'),
     }
   }, 'BACKUP_MISSING')
 
@@ -4160,6 +4903,11 @@ export async function recoverStoreForBinaryRollback(options: {
     newerConnectorDisableOps,
     newerConnectorWrites,
     newerConnectorAudit,
+    newerScheduleVersion,
+    newerSchedules,
+    newerScheduleOccurrences,
+    newerScheduleIdentities,
+    newerScheduleCeilings,
   } = await withReadOnlySqliteInspection(options.newerSqlitePath, (newerDb) => {
     const unitVer = readUnitVersion(newerDb, domainName)
     const stateSha = computeSqliteLogicalStateDigest(newerDb)
@@ -4204,6 +4952,11 @@ export async function recoverStoreForBinaryRollback(options: {
       newerConnectorDisableOps: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'disable_ops'),
       newerConnectorWrites: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'write_intents'),
       newerConnectorAudit: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'audit_log'),
+      newerScheduleVersion: readOptionalUnitVersion(newerDb, CLOUD_SCHEDULES_DOMAIN_NAME),
+      newerSchedules: readTableEntries(newerDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules'),
+      newerScheduleOccurrences: readTableEntries(newerDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences'),
+      newerScheduleIdentities: readTableEntries(newerDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'identities'),
+      newerScheduleCeilings: readTableEntries(newerDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'tenant_ceilings'),
     }
   })
 
@@ -4835,6 +5588,116 @@ export async function recoverStoreForBinaryRollback(options: {
     || connectorNewerAuditCount > 0
   )
 
+  // Extract, validate, and merge P2 `im_cloud_schedules` v2 state (disabled/revoked project agent
+  // identities, tenant ceilings, stopped/suspended schedules, uncertain/sending occurrences, and
+  // newer P2 project schedules requiring explicit reconciliation on re-upgrade).
+  const activeScheduleLedgers = existingScheduleLedgers.filter(
+    entry => entry.ledger.lifecycleState === 'active_rollback',
+  )
+  const effectiveTargetScheduleSchemaVersion = options.targetScheduleSchemaVersion !== undefined
+    ? options.targetScheduleSchemaVersion
+    : (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V6
+      ? CLOUD_SCHEDULES_SCHEMA_V1
+      : (backupScheduleVersion !== undefined && backupScheduleVersion < CLOUD_SCHEDULES_SCHEMA_V2
+        ? backupScheduleVersion
+        : (backupScheduleVersion === undefined && (newerScheduleVersion ?? 0) >= CLOUD_SCHEDULES_SCHEMA_V2
+          ? CLOUD_SCHEDULES_SCHEMA_V1
+          : (newerScheduleVersion ?? CLOUD_SCHEDULES_SCHEMA_V1))))
+  if (backupScheduleVersion !== undefined && backupScheduleVersion > effectiveTargetScheduleSchemaVersion) {
+    throw new StoreRecoveryError(
+      'BACKUP_VERSION_INCOMPATIBLE',
+      `Backup schedule schema version ${backupScheduleVersion} exceeds target schedule version ${effectiveTargetScheduleSchemaVersion}`,
+    )
+  }
+  const scheduleIdentitiesById = new Map<string, ProjectAgentIdentityRecord>()
+  const scheduleDisabledIdentityIds = new Set<string>()
+  const scheduleRevokedIdentityIds = new Set<string>()
+  let scheduleCeilingsCarry: TenantScheduleCeilingsRecord | null = null
+  const scheduleStopsById = new Map<string, z.infer<typeof scheduleStopCarryRecordSchema>>()
+  const scheduleUncertainByKey = new Map<string, CloudScheduleOccurrenceRecord>()
+  const newerProjectSchedulesById = new Map<string, CloudScheduleRecord>()
+
+  for (const rawId of newerScheduleIdentities.values()) {
+    const parsed = projectAgentIdentityRecordSchema.safeParse(rawId)
+    if (!parsed.success) continue
+    scheduleIdentitiesById.set(parsed.data.identityId, parsed.data)
+    if (parsed.data.status === 'disabled') scheduleDisabledIdentityIds.add(parsed.data.identityId)
+    if (parsed.data.status === 'revoked') scheduleRevokedIdentityIds.add(parsed.data.identityId)
+  }
+  const rawNewerCeilings = newerScheduleCeilings.get('current')
+  if (rawNewerCeilings !== undefined) {
+    const parsedCeilings = tenantScheduleCeilingsSchema.safeParse(rawNewerCeilings)
+    if (parsedCeilings.success) scheduleCeilingsCarry = parsedCeilings.data
+  }
+  for (const rawSched of newerSchedules.values()) {
+    const parsed = cloudScheduleRecordSchema.safeParse(rawSched)
+    if (!parsed.success) continue
+    if (parsed.data.state === 'stopped' || parsed.data.state === 'suspended') {
+      scheduleStopsById.set(parsed.data.scheduleRuleId, {
+        scheduleRuleId: parsed.data.scheduleRuleId,
+        state: parsed.data.state,
+        stopReason: parsed.data.stopReason,
+        stoppedByMemberId: parsed.data.stoppedByMemberId,
+        stoppedAt: parsed.data.stoppedAt,
+        updatedAt: parsed.data.updatedAt,
+      })
+    }
+    if (parsed.data.ownershipKind === 'project_owned') {
+      newerProjectSchedulesById.set(parsed.data.scheduleRuleId, parsed.data)
+    }
+  }
+  for (const rawOcc of newerScheduleOccurrences.values()) {
+    const parsed = cloudScheduleOccurrenceRecordSchema.safeParse(rawOcc)
+    if (!parsed.success) continue
+    if (parsed.data.deliveryStatus === 'uncertain' || parsed.data.deliveryStatus === 'sending') {
+      const normalized: CloudScheduleOccurrenceRecord = parsed.data.deliveryStatus === 'uncertain'
+        ? parsed.data
+        : {
+          ...parsed.data,
+          deliveryStatus: 'uncertain',
+          reason: parsed.data.reason ?? 'Scheduled send was in flight before binary rollback; manual reconciliation required',
+        }
+      scheduleUncertainByKey.set(normalized.occurrenceKey, normalized)
+    }
+  }
+  for (const { ledger: sLedger } of activeScheduleLedgers) {
+    for (const id of sLedger.preservedDisabledIdentityIds) scheduleDisabledIdentityIds.add(id)
+    for (const id of sLedger.preservedRevokedIdentityIds) scheduleRevokedIdentityIds.add(id)
+    for (const ident of sLedger.preservedIdentities) {
+      const existing = scheduleIdentitiesById.get(ident.identityId)
+      if (existing === undefined || ident.identityAuthSeq > existing.identityAuthSeq) {
+        scheduleIdentitiesById.set(ident.identityId, ident)
+      }
+    }
+    if (scheduleCeilingsCarry === null && sLedger.preservedCeilings !== undefined && sLedger.preservedCeilings !== null) {
+      scheduleCeilingsCarry = sLedger.preservedCeilings
+    }
+    for (const stop of sLedger.preservedScheduleStops) {
+      if (!scheduleStopsById.has(stop.scheduleRuleId)) {
+        scheduleStopsById.set(stop.scheduleRuleId, stop)
+      }
+    }
+    for (const occ of sLedger.preservedUncertainOccurrences) {
+      if (!scheduleUncertainByKey.has(occ.occurrenceKey)) {
+        scheduleUncertainByKey.set(occ.occurrenceKey, occ)
+      }
+    }
+    for (const projSched of sLedger.newerProjectSchedules) {
+      if (!newerProjectSchedulesById.has(projSched.scheduleRuleId)) {
+        newerProjectSchedulesById.set(projSched.scheduleRuleId, projSched)
+      }
+    }
+  }
+  const hasScheduleRecoveryState = (
+    (newerScheduleVersion ?? 0) >= CLOUD_SCHEDULES_SCHEMA_V2
+    || activeScheduleLedgers.length > 0
+    || scheduleIdentitiesById.size > 0
+    || scheduleStopsById.size > 0
+    || scheduleUncertainByKey.size > 0
+    || newerProjectSchedulesById.size > 0
+    || (scheduleCeilingsCarry !== null && !scheduleCeilingsCarry.projectSchedulingEnabled)
+  )
+
   // When re-running recovery against an already-recovered target-version store, verify that the
   // SQLite state agrees with the carry-forward ledger's cryptographic state identity and contains
   // no live post-rollback updates that restoring from the pre-upgrade backup would clobber.
@@ -5069,10 +5932,13 @@ export async function recoverStoreForBinaryRollback(options: {
   // Pre-flight inspect and validate shared ingress-routes.sqlite scoped strictly to target tenantId
   // so sibling tenants' mutations neither get clobbered nor falsely block safe retries.
   let existingIngressRoute: IngressTenantRouteState | undefined
+  let observedIngressVersion: number | undefined
   let observedIngressStateSha256: string | undefined
   let preservedPriorIngressStateSha256: string | undefined
   let preservedPriorIngressReconciliation: IngressRollbackReconciliationSummary | undefined
   const existingIngressPrepared = new Map<string, z.infer<typeof ingressPreparedRequestSchema>>()
+  const existingIngressAllRoutes = new Map<string, IngressTenantRouteState>()
+  const existingIngressProjectDeliveries: IngressProjectScheduledDeliveryAttemptRecord[] = []
   if (options.ingressSqlitePath !== undefined) {
     if (tenantId === null) {
       throw new StoreRecoveryError(
@@ -5088,8 +5954,20 @@ export async function recoverStoreForBinaryRollback(options: {
           `Ingress route SQLite unit '${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}' is version ${ingressVersion}, newer than supported version ${INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION}`,
         )
       }
+      observedIngressVersion = ingressVersion
       observedIngressStateSha256 = computeTenantScopedIngressStateDigest(ingressProbe, tenantId)
       const rawRoutes = readTableEntriesStrict(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', 'Ingress store')
+      for (const [routeTenantKey, rawRoute] of rawRoutes) {
+        const parsedAnyRoute = ingressTenantRouteStateSchema.safeParse(rawRoute)
+        if (parsedAnyRoute.success) {
+          existingIngressAllRoutes.set(routeTenantKey, parsedAnyRoute.data)
+        } else if (routeTenantKey === tenantId) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Ingress active_routes entry for tenant '${tenantId}' failed schema validation and cannot be safely projected`,
+          )
+        }
+      }
       const rawTenantRoute = rawRoutes.get(tenantId)
       if (rawTenantRoute !== undefined) {
         const parsedRoute = ingressTenantRouteStateSchema.safeParse(rawTenantRoute)
@@ -5112,6 +5990,13 @@ export async function recoverStoreForBinaryRollback(options: {
           )
         }
         existingIngressPrepared.set(reqId, parsedReq.data)
+      }
+      const rawProjDeliveries = readTableEntries(ingressProbe, INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME, 'attempts')
+      for (const rawAttempt of rawProjDeliveries.values()) {
+        const parsedAttempt = ingressProjectScheduledDeliveryAttemptSchema.safeParse(rawAttempt)
+        if (parsedAttempt.success) {
+          existingIngressProjectDeliveries.push(parsedAttempt.data)
+        }
       }
     })
     if (isAlreadyRecoveredInput) {
@@ -5167,7 +6052,7 @@ export async function recoverStoreForBinaryRollback(options: {
       if (isOfflineLinuxTarget) {
         const canonicalPriorIngress = await canonicalizeTargetPath(priorIngressPath)
         const priorLiveRoot = matchingProtectedLiveRoot(canonicalPriorIngress)
-        if (priorLiveRoot !== undefined || canonicalPriorIngress === canonicalDefaultIngress) {
+        if (priorLiveRoot !== undefined || isCanonicalDefaultIngress(canonicalPriorIngress)) {
           throw new StoreRecoveryError(
             'ROLLBACK_PROJECTION_UNSAFE',
             `Earlier verified ingress store '${priorIngressPath}' recorded in '${ledgerPath}' resolves under live host root while retrying offline recovery. No files were modified.`,
@@ -7225,6 +8110,29 @@ export async function recoverStoreForBinaryRollback(options: {
         )
       }
 
+      if (
+        hasScheduleRecoveryState
+        && backupScheduleVersion !== undefined
+        && effectiveTargetScheduleSchemaVersion <= CLOUD_SCHEDULES_SCHEMA_V1
+      ) {
+        // Carry forward stops/suspensions AND post-backup uncertain occurrence holds onto the restored
+        // v1 `im_cloud_schedules` tables strictly conforming to P1/Phase C v1 schemas!
+        for (const [ruleId, rawBackupSched] of backupSchedules) {
+          const stopOverride = scheduleStopsById.get(ruleId)
+          if (stopOverride !== undefined) {
+            const v1Sched = projectScheduleRecordToV1(rawBackupSched, stopOverride, nowIso)
+            upsertTableRowIfExists(restoredDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules', ruleId, v1Sched)
+          }
+        }
+        if (tableExists(restoredDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences')) {
+          for (const [occKey, occ] of scheduleUncertainByKey) {
+            if (!backupSchedules.has(occ.scheduleRuleId)) continue
+            const v1Occ = projectOccurrenceRecordToV1(occ, nowIso)
+            upsertTableRowIfExists(restoredDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences', occKey, v1Occ)
+          }
+        }
+      }
+
       if (nextRollbackLineage !== undefined) {
         writeRecoveryLineageToDb(restoredDb, domainName, nextRollbackLineage)
       }
@@ -7268,7 +8176,25 @@ export async function recoverStoreForBinaryRollback(options: {
     // Reconcile ingress-routes.sqlite into a staged temp file before committing either output atomically.
     // Staging via VACUUM INTO preserves sibling tenants' WAL-committed rows; idempotent retries verify
     // target-tenant state without replacing the shared file.
+    let pendingIngressP2CarryForwardWrite: {
+      readonly path: string
+      readonly payload: Record<string, unknown>
+    } | undefined
     if (options.ingressSqlitePath !== undefined && tenantId !== null) {
+      const candidateIngressLedgerPath = join(dirname(options.ingressSqlitePath), INGRESS_P2_CARRY_FORWARD_FILENAME)
+      const ingLedgerStat = await lstat(candidateIngressLedgerPath).catch((error: unknown) => {
+        if (isErrnoCode(error, 'ENOENT')) return null
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Ingress carry-forward ledger '${candidateIngressLedgerPath}' could not be inspected: ${formatErrorMessage(error)}. No files were modified.`,
+        )
+      })
+      if (ingLedgerStat !== null && (ingLedgerStat.isSymbolicLink() || !ingLedgerStat.isFile())) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Ingress carry-forward ledger '${candidateIngressLedgerPath}' must be a regular file, not a symlink or directory. No files were modified.`,
+        )
+      }
       const ingressBackup = existingIngressBackup ?? await createVerifiedStoreBackup({
         sqlitePath: options.ingressSqlitePath,
         backupDir: ingressBackupDir,
@@ -7289,8 +8215,80 @@ export async function recoverStoreForBinaryRollback(options: {
       let finalIngressActiveRevId: string | null = existingIngressRoute?.activeRevisionId ?? null
       let finalIngressActiveGen: number | null = existingIngressRoute?.activeGeneration ?? null
       let finalIngressEnabled: boolean | null = existingIngressRoute?.activeIngressEnabled ?? null
+      const effectiveTargetIngressSchemaVersion = options.targetIngressSchemaVersion !== undefined
+        ? options.targetIngressSchemaVersion
+        : (
+          options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_V6
+          || effectiveTargetScheduleSchemaVersion < CLOUD_SCHEDULES_SCHEMA_V2
+          || (
+            (observedIngressVersion ?? INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2) > INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2
+            && (backupScheduleVersion === undefined || backupScheduleVersion < CLOUD_SCHEDULES_SCHEMA_V2)
+          )
+            ? INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2
+            : (observedIngressVersion ?? INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2)
+        )
+      const downgradeIngressToV2 = effectiveTargetIngressSchemaVersion <= INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2
+      const downgradedFromIngressV3 = downgradeIngressToV2
+        && (observedIngressVersion ?? INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2) > INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2
+      let ingressCarryForwardLedgerPath: string | undefined
+      let ingressCarryForwardLedgerSha256: string | undefined
+      const preservedFeishuGroupRouteIds: string[] = []
+      const preservedProjectScheduledDeliveryKeys: string[] = []
+      const carriedFeishuGroupRoutesByTenant: Record<string, Record<string, BoundFeishuGroupRoute>> = {}
+      const carriedProjectScheduledDeliveries: IngressProjectScheduledDeliveryAttemptRecord[] = []
 
       try {
+        if (downgradedFromIngressV3) {
+          // Lossless controlled downgrade v3 -> v2:
+          // 1. Capture every tenant's multi-project feishuGroupRoutes and strip the v3-only key from all active_routes rows.
+          for (const [routeTenantKey, routeState] of existingIngressAllRoutes) {
+            const routeIds = Object.keys(routeState.feishuGroupRoutes).sort()
+            if (routeIds.length > 0) {
+              carriedFeishuGroupRoutesByTenant[routeTenantKey] = routeState.feishuGroupRoutes
+              for (const rid of routeIds) preservedFeishuGroupRouteIds.push(`${routeTenantKey}:${rid}`)
+            }
+            if (routeTenantKey !== tenantId) {
+              const strippedSibling = stripIngressRouteToV2(routeState)
+              upsertTableRowIfExists(
+                ingressDb,
+                INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+                'active_routes',
+                routeTenantKey,
+                strippedSibling,
+              )
+            }
+          }
+          // 2. Capture all P2 project scheduled deliveries, normalizing in-flight `sending` -> `uncertain`.
+          for (const attempt of existingIngressProjectDeliveries) {
+            const normalizedAttempt: IngressProjectScheduledDeliveryAttemptRecord = attempt.status === 'sending'
+              ? {
+                ...attempt,
+                status: 'uncertain',
+                error: attempt.error ?? 'Project scheduled delivery was in flight before binary rollback; refusing automatic replay',
+                updatedAt: nowIso,
+              }
+              : attempt
+            carriedProjectScheduledDeliveries.push(normalizedAttempt)
+            preservedProjectScheduledDeliveryKeys.push(normalizedAttempt.key)
+            if (attempt.status === 'sending') {
+              upsertTableRowIfExists(
+                ingressDb,
+                INGRESS_PROJECT_SCHEDULED_DELIVERY_DOMAIN_NAME,
+                'attempts',
+                normalizedAttempt.key,
+                normalizedAttempt,
+              )
+            }
+          }
+          // 3. Downgrade the SQLite unit stamp to v2 so P1/Phase C opens it cleanly.
+          ingressDb.prepare('UPDATE units SET version = ? WHERE name = ? AND version > ?').run(
+            INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2,
+            INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+            INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2,
+          )
+          ingressUpdated = true
+        }
+
         if (existingIngressRoute !== undefined && restoredActiveRevId !== null && restoredActiveGen !== null) {
           const suppressedSet = new Set(suppressedPinnedDeliveryKeys)
           const nextRetained: Record<string, IngressGenerationSnapshot> = {}
@@ -7330,18 +8328,38 @@ export async function recoverStoreForBinaryRollback(options: {
             inFlightDeliveryGenerations: nextInFlight,
             updatedAt: nowIso,
           }
-          const validatedRoute = ingressTenantRouteStateSchema.safeParse(reconciledRoute)
-          if (!validatedRoute.success) {
-            throw new StoreRecoveryError(
-              'ROLLBACK_PROJECTION_UNSAFE',
-              `Reconciled ingress route state for tenant '${tenantId}' failed strict schema validation`,
-            )
+          if (downgradeIngressToV2) {
+            const { feishuGroupRoutes: _dropped, ...v2Candidate } = reconciledRoute
+            const validatedV2 = ingressTenantRouteStateV2Schema.safeParse(v2Candidate)
+            if (!validatedV2.success) {
+              throw new StoreRecoveryError(
+                'ROLLBACK_PROJECTION_UNSAFE',
+                `Reconciled v2 ingress route state for tenant '${tenantId}' failed strict schema validation`,
+              )
+            }
+            upsertTableRowIfExists(ingressDb, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', tenantId, validatedV2.data)
+            ingressUpdated = true
+            finalIngressActiveRevId = validatedV2.data.activeRevisionId
+            finalIngressActiveGen = validatedV2.data.activeGeneration
+            finalIngressEnabled = validatedV2.data.activeIngressEnabled
+          } else {
+            const validatedRoute = ingressTenantRouteStateSchema.safeParse(reconciledRoute)
+            if (!validatedRoute.success) {
+              throw new StoreRecoveryError(
+                'ROLLBACK_PROJECTION_UNSAFE',
+                `Reconciled ingress route state for tenant '${tenantId}' failed strict schema validation`,
+              )
+            }
+            upsertTableRowIfExists(ingressDb, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', tenantId, validatedRoute.data)
+            ingressUpdated = true
+            finalIngressActiveRevId = validatedRoute.data.activeRevisionId
+            finalIngressActiveGen = validatedRoute.data.activeGeneration
+            finalIngressEnabled = validatedRoute.data.activeIngressEnabled
           }
-          upsertTableRowIfExists(ingressDb, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', tenantId, validatedRoute.data)
+        } else if (downgradedFromIngressV3 && existingIngressRoute !== undefined) {
+          const strippedTarget = stripIngressRouteToV2(existingIngressRoute)
+          upsertTableRowIfExists(ingressDb, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', tenantId, strippedTarget)
           ingressUpdated = true
-          finalIngressActiveRevId = validatedRoute.data.activeRevisionId
-          finalIngressActiveGen = validatedRoute.data.activeGeneration
-          finalIngressEnabled = validatedRoute.data.activeIngressEnabled
         }
 
         for (const [reqId, req] of existingIngressPrepared) {
@@ -7373,6 +8391,23 @@ export async function recoverStoreForBinaryRollback(options: {
         ingressDb.close()
       }
 
+      if (downgradedFromIngressV3) {
+        ingressCarryForwardLedgerPath = join(dirname(options.ingressSqlitePath), INGRESS_P2_CARRY_FORWARD_FILENAME)
+        pendingIngressP2CarryForwardWrite = {
+          path: ingressCarryForwardLedgerPath,
+          payload: {
+            version: 1,
+            domain: INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+            lifecycleState: 'active_rollback',
+            restoredSchemaVersion: INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2,
+            downgradedFromSchemaVersion: observedIngressVersion ?? INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3,
+            recordedAt: nowIso,
+            feishuGroupRoutesByTenant: carriedFeishuGroupRoutesByTenant,
+            projectScheduledDeliveries: carriedProjectScheduledDeliveries.sort((a, b) => a.key.localeCompare(b.key)),
+          },
+        }
+      }
+
       ingressReconciliation = {
         ingressSqlitePath: options.ingressSqlitePath,
         backupDir: ingressBackupDir,
@@ -7385,6 +8420,16 @@ export async function recoverStoreForBinaryRollback(options: {
         purgedGenerations: [...new Set(purgedIngressGens)].sort((a, b) => a - b),
         purgedInFlightDeliveryKeys: purgedInFlight.sort(),
         removedPreparedRequestIds: removedPrepared.sort(),
+        ...(downgradedFromIngressV3
+          ? {
+            downgradedFromSchemaVersion: observedIngressVersion ?? INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V3,
+            restoredIngressSchemaVersion: INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2,
+            ...(ingressCarryForwardLedgerPath !== undefined ? { carryForwardLedgerPath: ingressCarryForwardLedgerPath } : {}),
+            ...(ingressCarryForwardLedgerSha256 !== undefined ? { carryForwardLedgerSha256: ingressCarryForwardLedgerSha256 } : {}),
+            preservedFeishuGroupRouteIds: [...new Set(preservedFeishuGroupRouteIds)].sort(),
+            preservedProjectScheduledDeliveryKeys: [...new Set(preservedProjectScheduledDeliveryKeys)].sort(),
+          }
+          : {}),
       }
     }
 
@@ -7462,6 +8507,20 @@ export async function recoverStoreForBinaryRollback(options: {
       } else {
         await rename(tempIngressOutput, options.ingressSqlitePath)
         await removeWalSidecars(options.ingressSqlitePath)
+      }
+    }
+    if (pendingIngressP2CarryForwardWrite !== undefined) {
+      const ledgerSha = await writeAtomicJson(
+        pendingIngressP2CarryForwardWrite.path,
+        pendingIngressP2CarryForwardWrite.payload,
+        0o600,
+      )
+      if (ingressReconciliation !== undefined) {
+        ingressReconciliation = {
+          ...ingressReconciliation,
+          carryForwardLedgerPath: pendingIngressP2CarryForwardWrite.path,
+          carryForwardLedgerSha256: ledgerSha,
+        }
       }
     }
     if (needsCurrentPointerChange) {
@@ -7703,6 +8762,50 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
+  let scheduleReconciliation: ScheduleRollbackReconciliationSummary | undefined
+  if (hasScheduleRecoveryState) {
+    const sortedDisabledIdentities = [...scheduleDisabledIdentityIds].sort()
+    const sortedRevokedIdentities = [...scheduleRevokedIdentityIds].sort()
+    const sortedStops = [...scheduleStopsById.values()].sort((a, b) => a.scheduleRuleId.localeCompare(b.scheduleRuleId))
+    const sortedStoppedIds = sortedStops.map(s => s.scheduleRuleId)
+    const sortedUncertainOccs = [...scheduleUncertainByKey.values()].sort((a, b) => a.occurrenceKey.localeCompare(b.occurrenceKey))
+    const sortedUncertainKeys = sortedUncertainOccs.map(o => o.occurrenceKey)
+    const sortedNewerProjScheds = [...newerProjectSchedulesById.values()].sort((a, b) => a.scheduleRuleId.localeCompare(b.scheduleRuleId))
+    const sortedNewerProjIds = sortedNewerProjScheds.map(s => s.scheduleRuleId)
+    const sortedIdentities = [...scheduleIdentitiesById.values()].sort((a, b) => a.identityId.localeCompare(b.identityId))
+    const restoredScheduleVersion = backupScheduleVersion ?? effectiveTargetScheduleSchemaVersion
+    const scheduleLedgerSha256 = await writeAtomicJson(outputScheduleLedgerPath, {
+      version: 1,
+      domain: CLOUD_SCHEDULES_DOMAIN_NAME,
+      lifecycleState: 'active_rollback',
+      verifiedBackupSha256: manifest.sha256,
+      restoredSchemaVersion: restoredScheduleVersion,
+      recordedAt: nowIso,
+      preservedDisabledIdentityIds: sortedDisabledIdentities,
+      preservedRevokedIdentityIds: sortedRevokedIdentities,
+      preservedStoppedOrSuspendedScheduleIds: sortedStoppedIds,
+      preservedUncertainOccurrenceKeys: sortedUncertainKeys,
+      newerProjectScheduleIdsRequiringReconciliation: sortedNewerProjIds,
+      preservedIdentities: sortedIdentities,
+      preservedCeilings: scheduleCeilingsCarry,
+      preservedScheduleStops: sortedStops,
+      preservedUncertainOccurrences: sortedUncertainOccs,
+      newerProjectSchedules: sortedNewerProjScheds,
+    }, 0o600)
+    scheduleReconciliation = {
+      carryForwardLedgerPath: outputScheduleLedgerPath,
+      carryForwardLedgerSha256: scheduleLedgerSha256,
+      previousSchemaVersion: newerScheduleVersion ?? null,
+      restoredSchemaVersion: backupScheduleVersion ?? null,
+      preservedDisabledIdentityIds: sortedDisabledIdentities,
+      preservedRevokedIdentityIds: sortedRevokedIdentities,
+      preservedStoppedOrSuspendedScheduleIds: sortedStoppedIds,
+      preservedUncertainOccurrenceKeys: sortedUncertainKeys,
+      newerProjectScheduleIdsRequiringReconciliation: sortedNewerProjIds,
+      projectedIntoRestoredStore: backupScheduleVersion !== undefined && effectiveTargetScheduleSchemaVersion <= CLOUD_SCHEDULES_SCHEMA_V1,
+    }
+  }
+
   return {
     restoredSqlitePath: options.outputSqlitePath,
     restoredSchemaVersion: manifest.schemaVersion,
@@ -7714,6 +8817,7 @@ export async function recoverStoreForBinaryRollback(options: {
     ...(ingressReconciliation !== undefined ? { ingressReconciliation } : {}),
     snapshotReconciliation,
     ...(connectorReconciliation !== undefined ? { connectorReconciliation } : {}),
+    ...(scheduleReconciliation !== undefined ? { scheduleReconciliation } : {}),
   }
 }
 
@@ -7837,41 +8941,41 @@ export async function recoverScheduleStoreForBinaryRollback(
     try {
       const outSchedTable = `u_${CLOUD_SCHEDULES_DOMAIN_NAME}_schedules`
       const outOccTable = `u_${CLOUD_SCHEDULES_DOMAIN_NAME}_occurrences`
+      const nowIso = new Date().toISOString()
+      const backupScheduleIds = new Set<string>()
       // Carry forward acknowledged stops/suspensions onto any overlapping v1 schedules so rollback never revives stopped schedules.
       const backupSchedRows = tableExists(outDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
         ? outDb.prepare(`SELECT key, value FROM "${outSchedTable}"`).all()
         : []
       for (const row of backupSchedRows) {
         if (typeof row.key !== 'string' || typeof row.value !== 'string') continue
+        backupScheduleIds.add(row.key)
         const current = currentSchedulesById.get(row.key)
         if (!current) continue
         if (current.state === 'stopped' || current.state === 'suspended') {
           const parsedBackup = z.record(z.string(), z.unknown()).parse(JSON.parse(row.value))
-          parsedBackup.state = 'stopped'
-          parsedBackup.stopReason = current.stopReason ?? 'Stopped or suspended before binary rollback'
-          parsedBackup.stoppedAt = current.stoppedAt ?? new Date().toISOString()
-          parsedBackup.updatedAt = new Date().toISOString()
+          const projectedV1 = projectScheduleRecordToV1(parsedBackup, {
+            state: current.state,
+            stopReason: current.stopReason,
+            stoppedByMemberId: current.stoppedByMemberId,
+            stoppedAt: current.stoppedAt,
+            updatedAt: current.updatedAt,
+          }, nowIso)
           outDb.prepare(`UPDATE "${outSchedTable}" SET value = ? WHERE key = ?`).run(
-            JSON.stringify(parsedBackup),
+            JSON.stringify(projectedV1),
             row.key,
           )
         }
       }
-      // Preserve uncertain occurrence holds onto overlapping v1 occurrence keys so rollback never auto-replays uncertain sends.
+      // Preserve uncertain occurrence holds onto overlapping AND post-backup occurrences for surviving v1 schedules
+      // so rollback never auto-replays uncertain sends!
       if (tableExists(outDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences')) {
         for (const [occKey, occ] of currentUncertainOccurrences.entries()) {
-          const existingBackupOcc = outDb.prepare(
-            `SELECT value FROM "${outOccTable}" WHERE key = ?`,
-          ).get(occKey)
-          if (!existingBackupOcc || typeof existingBackupOcc.value !== 'string') continue
-          const parsedBackupOcc = z.record(z.string(), z.unknown()).parse(JSON.parse(existingBackupOcc.value))
-          parsedBackupOcc.deliveryStatus = 'uncertain'
-          parsedBackupOcc.reason = occ.reason ?? 'Held uncertain before binary rollback'
-          parsedBackupOcc.updatedAt = new Date().toISOString()
-          outDb.prepare(`UPDATE "${outOccTable}" SET value = ? WHERE key = ?`).run(
-            JSON.stringify(parsedBackupOcc),
-            occKey,
-          )
+          if (!backupScheduleIds.has(occ.scheduleRuleId)) continue
+          const projectedV1Occ = projectOccurrenceRecordToV1(occ, nowIso)
+          outDb.prepare(
+            `INSERT INTO "${outOccTable}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          ).run(occKey, JSON.stringify(projectedV1Occ))
         }
       }
       outDb.exec('COMMIT')
@@ -7896,6 +9000,7 @@ export async function recoverScheduleStoreForBinaryRollback(
   const carryForwardLedgerSha256 = await writeAtomicJson(options.carryForwardLedgerPath, {
     version: 1,
     domain: CLOUD_SCHEDULES_DOMAIN_NAME,
+    lifecycleState: 'active_rollback',
     restoredSchemaVersion: CLOUD_SCHEDULES_SCHEMA_V1,
     recordedAt: new Date().toISOString(),
     preservedDisabledIdentityIds: sortedDisabled,
@@ -7903,7 +9008,19 @@ export async function recoverScheduleStoreForBinaryRollback(
     preservedStoppedOrSuspendedScheduleIds: sortedStopped,
     preservedUncertainOccurrenceKeys: sortedUncertain,
     newerProjectScheduleIdsRequiringReconciliation: sortedNewerProject,
-    preservedIdentities: currentIdentities.filter(i => i.status !== 'active'),
+    preservedIdentities: currentIdentities,
+    preservedScheduleStops: [...currentSchedulesById.values()]
+      .filter(s => s.state === 'stopped' || s.state === 'suspended')
+      .map(s => ({
+        scheduleRuleId: s.scheduleRuleId,
+        state: s.state as 'stopped' | 'suspended',
+        stopReason: s.stopReason,
+        stoppedByMemberId: s.stoppedByMemberId,
+        stoppedAt: s.stoppedAt,
+        updatedAt: s.updatedAt,
+      })),
+    preservedUncertainOccurrences: [...currentUncertainOccurrences.values()],
+    newerProjectSchedules: [...currentSchedulesById.values()].filter(s => s.ownershipKind === 'project_owned'),
   }, 0o600)
 
   return {
