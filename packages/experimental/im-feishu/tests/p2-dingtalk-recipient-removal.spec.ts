@@ -201,7 +201,7 @@ describe('P2 Blocker 4: DingTalk recipient removal, null memberId in-flight abor
     await deployStore.setProjectManager(adminActor, {
       projectCode: 'proj-alpha',
       memberId: 'mgr-alice',
-      designated: true,
+      status: 'active',
     })
 
     // Publish an active v6 employee revision for proj-alpha.

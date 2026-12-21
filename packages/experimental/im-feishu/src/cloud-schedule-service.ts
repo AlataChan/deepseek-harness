@@ -685,6 +685,22 @@ export type CloudScheduleOutboundOutcome =
   | { readonly kind: 'uncertain'; readonly error: string }
   | { readonly kind: 'definite_failure'; readonly error: string }
 
+/** Error thrown by a failed scheduled run while preserving observed step and token usage. */
+export class ScheduledRunExecutionError extends Error {
+  constructor(
+    message: string,
+    readonly usage: {
+      readonly stepsUsed: number
+      readonly tokensUsed: number
+      readonly ceilingExceeded?: 'step' | 'token' | undefined
+    },
+    options?: { readonly cause?: unknown },
+  ) {
+    super(message, options)
+    this.name = 'ScheduledRunExecutionError'
+  }
+}
+
 /** Result returned by `executeScheduledRun` including optional step and token accounting. */
 export interface ExecutedScheduledRunResult {
   readonly taskId: string
@@ -700,6 +716,9 @@ export interface CloudScheduleRuntimeHooks {
   readonly isProjectAuthorized: (projectCode: string) => boolean
   readonly activeEmployeeId: () => string | null
   readonly resolveProjectTargetId?: ((projectCode: string, preferredTargetId?: string | null) => string | null) | undefined
+  readonly checkScheduleTargetLive?: ((
+    schedule: CloudScheduleRecord,
+  ) => { readonly allowed: true } | { readonly allowed: false; readonly reason: string }) | undefined
   readonly resolveRecipientMemberId?: ((projectCode: string, recipient: CloudScheduleRecipient) => string | null) | undefined
   readonly getAuthorizationSeqs?: (() => { readonly authorizationSeq: number; readonly membershipAuthSeq: number }) | undefined
   readonly checkRecipientLiveAuthorization: (
@@ -1844,9 +1863,12 @@ export class CloudScheduleService {
 
     for (const [, schedule] of this.schedules.entries()) {
       let current = schedule
-      // Evaluate persisted stop conditions on startup so expired or exhausted schedules never fire after restart.
-      if (current.state === 'active') {
-        const stopReason = this.evaluateStopConditionReason(current, nowMs)
+      // Evaluate persisted stop conditions, project authorization, and live target/revision validity
+      // on startup so expired, withdrawn, or revoked schedules never re-arm timers after restart.
+      if (current.state === 'active' || current.state === 'paused') {
+        const stopReason = current.state === 'active'
+          ? this.evaluateStopConditionReason(current, nowMs)
+          : null
         if (stopReason !== null) {
           current = {
             ...current,
@@ -1861,9 +1883,22 @@ export class CloudScheduleService {
             ...current,
             state: 'suspended',
             stopReason: 'Project authorization revoked before startup reconciliation',
+            stoppedAt: nowIso,
             updatedAt: nowIso,
           }
           await this.schedules.put(current.scheduleRuleId, current)
+        } else if (current.ownershipKind === 'project_owned' && this.hooks.checkScheduleTargetLive !== undefined) {
+          const targetCheck = this.hooks.checkScheduleTargetLive(current)
+          if (!targetCheck.allowed) {
+            current = {
+              ...current,
+              state: 'suspended',
+              stopReason: `Target or revision unavailable on startup: ${targetCheck.reason}`,
+              stoppedAt: nowIso,
+              updatedAt: nowIso,
+            }
+            await this.schedules.put(current.scheduleRuleId, current)
+          }
         }
       }
 
@@ -3743,7 +3778,32 @@ export class CloudScheduleService {
           }
           break
         } catch (error) {
+          if (error instanceof ScheduledRunExecutionError) {
+            accumulatedSteps += Math.max(0, Math.trunc(error.usage.stepsUsed))
+            accumulatedTokens += Math.max(0, Math.trunc(error.usage.tokensUsed))
+          } else if (typeof error === 'object' && error !== null) {
+            const maybeSteps = (error as { readonly stepsUsed?: unknown }).stepsUsed
+            const maybeTokens = (error as { readonly tokensUsed?: unknown }).tokensUsed
+            if (typeof maybeSteps === 'number' && Number.isFinite(maybeSteps)) {
+              accumulatedSteps += Math.max(0, Math.trunc(maybeSteps))
+            }
+            if (typeof maybeTokens === 'number' && Number.isFinite(maybeTokens)) {
+              accumulatedTokens += Math.max(0, Math.trunc(maybeTokens))
+            }
+          }
+          const effectiveMaxTokensPerSchedule = Math.min(
+            budget.maxTokensPerScheduleTotal,
+            ceilings.maxTokensPerScheduleTotal,
+          )
+          const exceededInFlight = error instanceof ScheduledRunExecutionError
+            && error.usage.ceilingExceeded !== undefined
+          const tokenBudgetExhausted = isProjectOwned && (
+            accumulatedTokens >= maxTokensPerRun
+            || (liveSchedule.totalTokensUsed ?? 0) + accumulatedTokens >= effectiveMaxTokensPerSchedule
+          )
           const isNonRetryable = error instanceof CloudScheduleError
+            || exceededInFlight
+            || tokenBudgetExhausted
             || abortController.signal.aborted
             || attempt > maxRetries
           if (!isNonRetryable) {

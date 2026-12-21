@@ -837,9 +837,30 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     if (tasks !== undefined || config.adminTls !== undefined) {
       const authority = tasks
       const boundTeams = teamExecution
+      ctx.effect(() => ctx.on('agent/pre-step', (payload, next) => {
+        const preStepCheck = runtime?.checkScheduledRunPreStep(
+          payload.agent.session.id,
+          payload.agent.session.header.parentSession,
+        )
+        if (preStepCheck && !preStepCheck.allowed) {
+          return Promise.resolve({ kind: 'reject' as const })
+        }
+        return next()
+      }), 'IM scheduled run step and token ceiling gate')
+      ctx.effect(() => ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+        runtime?.recordScheduledRunStreamFrame(
+          agent.session.id,
+          agent.session.header.parentSession,
+          frame,
+        )
+      }), 'IM scheduled run live token usage monitor')
       ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
         const sessionId = exec.agent?.session.id
         const parentId = exec.agent?.session.header.parentSession
+        const budgetCheck = runtime?.checkScheduledRunPreTool(sessionId, parentId)
+        if (budgetCheck && !budgetCheck.allowed) {
+          return { kind: 'deny', reason: budgetCheck.reason }
+        }
         const pinned = sessionId === undefined ? undefined : runtime?.resolvePinnedSession(sessionId, parentId)
         if (pinned !== undefined) {
           if (authority !== undefined && pinned.projectCode === authority.route.projectCode) {
@@ -2101,6 +2122,37 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               return activeRev.manifest?.target.id ?? null
             }
             return null
+          },
+          checkScheduleTargetLive: (schedule) => {
+            const targetKey = schedule.targetId ?? schedule.employeeId
+            const projectTarget = boundDeploymentStore.getProjectTarget(schedule.projectCode, targetKey)
+            if (projectTarget !== undefined) {
+              if (projectTarget.status !== 'active') {
+                return {
+                  allowed: false,
+                  reason: `Published target '${targetKey}' on project '${schedule.projectCode}' has been withdrawn`,
+                }
+              }
+              const targetRev = boundDeploymentStore.getRevision(projectTarget.activeRevisionId)
+              if (!targetRev || (targetRev.revokedAt !== undefined && targetRev.revokedAt !== null) || !targetRev.manifest) {
+                return {
+                  allowed: false,
+                  reason: `Published revision '${projectTarget.activeRevisionId}' is revoked or missing`,
+                }
+              }
+              return { allowed: true }
+            }
+            const activeRev = boundDeploymentStore.currentActiveRevision()
+            if ((activeRev.revokedAt !== undefined && activeRev.revokedAt !== null) || !activeRev.manifest) {
+              return { allowed: false, reason: 'No active non-revoked published revision is available for scheduled execution' }
+            }
+            if (activeRev.projectCode !== schedule.projectCode || activeRev.manifest.target.id !== targetKey) {
+              return {
+                allowed: false,
+                reason: `Scheduled target '${targetKey}' on project '${schedule.projectCode}' is no longer active`,
+              }
+            }
+            return { allowed: true }
           },
           resolveRecipientMemberId: (projectCode, recipient) => {
             if (recipient.memberId !== null) return recipient.memberId

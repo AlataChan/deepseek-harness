@@ -6,10 +6,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import { createCredentialTaskScope, type LiveCredentialTaskScope } from '@deepseek-ai/dsh-credentials'
 import { evaluateDisclosurePolicy } from './cloud-disclosure-handoff.ts'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, lastAssistantStreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
@@ -50,13 +50,14 @@ import {
   type CloudClarificationRecord,
   type CloudClarificationStore,
 } from './cloud-clarification-store.ts'
-import type {
-  CloudScheduleOccurrenceRecord,
-  CloudScheduleOutboundOutcome,
-  CloudScheduleRecord,
-  CloudScheduleService,
-  ExecutedScheduledRunResult,
-  ProjectAgentIdentityRecord,
+import {
+  ScheduledRunExecutionError,
+  type CloudScheduleOccurrenceRecord,
+  type CloudScheduleOutboundOutcome,
+  type CloudScheduleRecord,
+  type CloudScheduleService,
+  type ExecutedScheduledRunResult,
+  type ProjectAgentIdentityRecord,
 } from './cloud-schedule-service.ts'
 import type { CloudProjectWorkspaceService } from './cloud-project-workspace.ts'
 import {
@@ -342,6 +343,29 @@ export interface ChecklistFlowRuntimeHooks {
   readonly crashObserver?: FlowCrashObserver | undefined
 }
 
+interface ActiveScheduledRunBudgetState {
+  readonly maxStepsPerRun: number | null
+  readonly maxTokensPerRun: number | null
+  stepsStarted: number
+  readonly tokensByAttempt: Map<string, number>
+  tokensObserved: number
+  violation: {
+    readonly kind: 'step' | 'token'
+    readonly reason: string
+  } | null
+  cancelAgent?: (() => void) | undefined
+}
+
+function extractUsageTokenCount(usage: TokenUsage | undefined): number {
+  if (!usage) return 0
+  if (typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)) {
+    return Math.max(0, Math.trunc(usage.totalTokens))
+  }
+  const inp = Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
+  const out = Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
+  return Math.max(0, Math.trunc(inp + out))
+}
+
 /** Race-safe tenant admission using public Agent and Session methods. */
 export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly lifetime = new AbortController()
@@ -352,6 +376,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly reservedDeliveries = new Set<string>()
   private readonly completions = new Map<string, Promise<void>>()
   private readonly pinnedSessions = new Map<string, PinnedSessionExecution>()
+  private readonly scheduledRunBudgets = new Map<string, ActiveScheduledRunBudgetState>()
   private readonly credentialScopes = new Map<string, LiveCredentialTaskScope>()
   private readonly projectAssignmentSeatSessions = new Map<string, Set<string>>()
   private readonly spawningSeatByLead = new Map<string, string>()
@@ -538,6 +563,135 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     this.attachmentStaging = services.attachmentStaging
     this.attachmentLimits = services.attachmentLimits
     this.isModelRouteImageQualified = services.isModelRouteImageQualified
+  }
+
+  private resolveScheduledRunBudget(
+    sessionId: string | undefined,
+    parentSessionId?: string,
+  ): ActiveScheduledRunBudgetState | undefined {
+    if (sessionId !== undefined) {
+      const direct = this.scheduledRunBudgets.get(sessionId)
+      if (direct !== undefined) return direct
+    }
+    if (parentSessionId !== undefined) {
+      return this.scheduledRunBudgets.get(parentSessionId)
+    }
+    return undefined
+  }
+
+  /**
+   * Enforce per-run step and token ceilings BEFORE a scheduled AgentLoop step begins.
+   *
+   * @param sessionId - Current agent session ID.
+   * @param parentSessionId - Optional parent session ID for standing-team seat sessions.
+   * @returns Allow decision or ceiling-exceeded denial reason.
+   */
+  checkScheduledRunPreStep(
+    sessionId: string | undefined,
+    parentSessionId?: string,
+  ): { readonly allowed: true } | { readonly allowed: false; readonly reason: string } {
+    const budget = this.resolveScheduledRunBudget(sessionId, parentSessionId)
+    if (!budget) return { allowed: true }
+    if (budget.violation !== null) {
+      budget.cancelAgent?.()
+      return { allowed: false, reason: budget.violation.reason }
+    }
+    if (budget.maxTokensPerRun !== null && budget.tokensObserved > budget.maxTokensPerRun) {
+      budget.violation = {
+        kind: 'token',
+        reason: `TOKEN_CEILING_EXCEEDED: Scheduled execution used ${budget.tokensObserved} tokens (ceiling ${budget.maxTokensPerRun})`,
+      }
+      budget.cancelAgent?.()
+      return { allowed: false, reason: budget.violation.reason }
+    }
+    const nextStep = budget.stepsStarted + 1
+    if (budget.maxStepsPerRun !== null && nextStep > budget.maxStepsPerRun) {
+      budget.violation = {
+        kind: 'step',
+        reason: `STEP_CEILING_EXCEEDED: Scheduled execution attempted step ${nextStep} (ceiling ${budget.maxStepsPerRun})`,
+      }
+      budget.cancelAgent?.()
+      return { allowed: false, reason: budget.violation.reason }
+    }
+    budget.stepsStarted = nextStep
+    return { allowed: true }
+  }
+
+  /**
+   * Enforce per-run step and token ceilings BEFORE any tool (including side-effecting project
+   * tools) executes inside a scheduled run.
+   *
+   * @param sessionId - Current agent session ID.
+   * @param parentSessionId - Optional parent session ID for standing-team seat sessions.
+   * @returns Allow decision or ceiling-exceeded denial reason.
+   */
+  checkScheduledRunPreTool(
+    sessionId: string | undefined,
+    parentSessionId?: string,
+  ): { readonly allowed: true } | { readonly allowed: false; readonly reason: string } {
+    const budget = this.resolveScheduledRunBudget(sessionId, parentSessionId)
+    if (!budget) return { allowed: true }
+    if (budget.violation !== null) {
+      budget.cancelAgent?.()
+      return { allowed: false, reason: budget.violation.reason }
+    }
+    if (budget.maxTokensPerRun !== null && budget.tokensObserved > budget.maxTokensPerRun) {
+      budget.violation = {
+        kind: 'token',
+        reason: `TOKEN_CEILING_EXCEEDED: Scheduled execution used ${budget.tokensObserved} tokens (ceiling ${budget.maxTokensPerRun})`,
+      }
+      budget.cancelAgent?.()
+      return { allowed: false, reason: budget.violation.reason }
+    }
+    // Executing a tool on the final permitted step requires an additional post-tool step to finish;
+    // deny BEFORE executing side effects so maxStepsPerRun is strictly enforced in-flight.
+    if (budget.maxStepsPerRun !== null && budget.stepsStarted >= budget.maxStepsPerRun) {
+      budget.violation = {
+        kind: 'step',
+        reason: `STEP_CEILING_EXCEEDED: Scheduled execution reached step ceiling (${budget.maxStepsPerRun}) before tool execution`,
+      }
+      budget.cancelAgent?.()
+      return { allowed: false, reason: budget.violation.reason }
+    }
+    return { allowed: true }
+  }
+
+  /**
+   * Observe live assistant-stream usage frames for an active scheduled run and cancel in-flight
+   * immediately when `maxTokensPerRun` is exceeded.
+   *
+   * @param sessionId - Current agent session ID.
+   * @param parentSessionId - Optional parent session ID for standing-team seat sessions.
+   * @param frame - Assistant stream publication emitted by AgentLoop.
+   */
+  recordScheduledRunStreamFrame(
+    sessionId: string | undefined,
+    parentSessionId: string | undefined,
+    frame: AssistantStreamFrame,
+  ): void {
+    const budget = this.resolveScheduledRunBudget(sessionId, parentSessionId)
+    if (!budget) return
+    if (frame.type !== 'chunk' || frame.chunk.type !== 'usage') return
+    const attemptKey = String(frame.attemptId)
+    const count = extractUsageTokenCount(frame.chunk.usage)
+    const prior = budget.tokensByAttempt.get(attemptKey) ?? 0
+    if (count > prior) {
+      budget.tokensByAttempt.set(attemptKey, count)
+      let total = 0
+      for (const value of budget.tokensByAttempt.values()) total += value
+      budget.tokensObserved = total
+    }
+    if (
+      budget.violation === null
+      && budget.maxTokensPerRun !== null
+      && budget.tokensObserved > budget.maxTokensPerRun
+    ) {
+      budget.violation = {
+        kind: 'token',
+        reason: `TOKEN_CEILING_EXCEEDED: Scheduled execution used ${budget.tokensObserved} tokens (ceiling ${budget.maxTokensPerRun})`,
+      }
+      budget.cancelAgent?.()
+    }
   }
 
   /**
@@ -1351,7 +1505,14 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       ...(parsedSenderFamily !== undefined ? { senderFamily: parsedSenderFamily } : {}),
       eventId: input.occurrenceKey,
     }
-    const reservedSessionId = deterministicPublishedSessionId(pinnedSpec.revisionId, input.occurrenceKey)
+    const attemptNumber = input.attemptNumber ?? 1
+    const attemptDeliveryKey = attemptNumber > 1
+      ? `${input.deliveryKey}:attempt:${attemptNumber}`
+      : input.deliveryKey
+    const attemptSessionSeed = attemptNumber > 1
+      ? `${input.occurrenceKey}:attempt:${attemptNumber}`
+      : input.occurrenceKey
+    const reservedSessionId = deterministicPublishedSessionId(pinnedSpec.revisionId, attemptSessionSeed)
     const identityAllowedTools = input.executionIdentity !== undefined
       ? new Set(
         [...effectiveResolution.effectiveTools].filter(
@@ -1362,7 +1523,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       )
       : effectiveResolution.effectiveTools
     const leadExec: PinnedSessionExecution = {
-      deliveryKey: input.deliveryKey,
+      deliveryKey: attemptDeliveryKey,
       taskId: input.occurrenceKey,
       employeeId: pinnedSpec.manifest.target.id,
       actorId: input.executionIdentity !== undefined
@@ -1424,9 +1585,22 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         deliveryChannel: input.schedule.recipient.channel,
       })
     }
+    const budgetState: ActiveScheduledRunBudgetState = {
+      maxStepsPerRun: typeof input.maxStepsPerRun === 'number' && Number.isFinite(input.maxStepsPerRun) && input.maxStepsPerRun > 0
+        ? Math.trunc(input.maxStepsPerRun)
+        : null,
+      maxTokensPerRun: typeof input.maxTokensPerRun === 'number' && Number.isFinite(input.maxTokensPerRun) && input.maxTokensPerRun > 0
+        ? Math.trunc(input.maxTokensPerRun)
+        : null,
+      stepsStarted: 0,
+      tokensByAttempt: new Map<string, number>(),
+      tokensObserved: 0,
+      violation: null,
+    }
     this.pinnedSessions.set(reservedSessionId, leadExec)
+    this.scheduledRunBudgets.set(reservedSessionId, budgetState)
     const agent = await this.agentProvider.getOrCreateAgent(
-      `cloud-schedule:${input.schedule.scheduleRuleId}:${input.occurrenceKey}`,
+      `cloud-schedule:${input.schedule.scheduleRuleId}:${attemptSessionSeed}`,
       operatorId,
       this.lifetime.signal,
       reservedSessionId,
@@ -1434,182 +1608,220 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       leadExec.modelRoute,
     )
     this.pinnedSessions.set(agent.session.id, leadExec)
-    if (pinnedSpec.manifest.dispatchTarget.kind === 'standing_team') {
-      const teamTarget = pinnedSpec.manifest.dispatchTarget
-      if (!isSupportedStandingTeamId(teamTarget.teamId)) {
-        throw new TaskAdmissionError(
-          'grant-mismatch',
-          `Unsupported standing team '${teamTarget.teamId}' (supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')})`,
-        )
-      }
-      const hooks = this.teamHooks ?? this.standaloneTeamHooks
-      if (!hooks) {
-        throw new TaskAdmissionError(
-          'insufficient-identity',
-          'Standing team provisioner is not available for scheduled team revision',
-        )
-      }
-      const publishedSeats = [...pinnedSpec.seatMap.values()].map(seat => ({
-        name: seat.seatId,
-        provider: seat.modelRoute.provider,
-        model: seat.modelRoute.model,
-        ...(seat.prompt.trim() !== '' ? { prompt: seat.prompt } : {}),
-      }))
-      await hooks.spawnSeats(
-        agent.session.id,
-        publishedSeats,
-        (spawned) => {
-          this.registerPinnedSeatSession(agent.session.id, spawned.name, spawned.sessionId)
-          return Promise.resolve()
-        },
-        teamTarget.teamId,
-      )
-      await hooks.waitForRosterReady?.(agent.session.id, this.lifetime.signal)
-    }
-    if (pinnedSpec.manifest.dispatchTarget.kind === 'flow') {
-      if (!this.checklistFlow) {
-        throw new TaskAdmissionError(
-          'insufficient-identity',
-          'Declarative workflow runner is not available for scheduled flow revision',
-        )
-      }
-      const flowTarget = pinnedSpec.manifest.dispatchTarget
-      if (flowTarget.workflowId !== QINGHE_CHECKLIST_WORKFLOW_ID || flowTarget.workflowVersion !== QINGHE_CHECKLIST_WORKFLOW_VERSION) {
-        throw new TaskAdmissionError(
-          'grant-mismatch',
-          `Unsupported workflow target '${flowTarget.workflowId}@${flowTarget.workflowVersion}'`,
-        )
-      }
-      const runId = deterministicPublishedFlowRunId(input.occurrenceKey)
-      const runOutDir = join(draftPath, 'flow-runs', runId)
-      const scheduledRequestId = deterministicPublishedRequestUuid('cloud-schedule', input.occurrenceKey)
-      const receipt = await this.receiptStorage.recordAdmitting({
-        deliveryKey: input.deliveryKey,
-        sessionId: agent.session.id,
-        requestId: scheduledRequestId,
-        operatorId,
-        executionMode: 'checklist_flow',
-      })
-      await this.receiptStorage.markAdmitted(input.deliveryKey)
-      await this.artifactStore?.recordTaskWorkflowState(input.occurrenceKey, {
-        workflowRunId: runId,
-        workflowStep: 'snapshot_inventory',
-        workflowState: 'running',
-      })
-      const outcome = await this.checklistFlow.runner.start({
-        runId,
-        deliveryKey: input.deliveryKey,
-        taskId: input.occurrenceKey,
-        projectCode: pinnedSpec.projectCode,
-        snapshotVersion: pinnedSpec.snapshotVersion,
-        snapshotPath: pinnedSpec.snapshotPath,
-        guidelinesFile: pinnedSpec.manifest.guidelinesFile,
-        runOutDir,
-        personKey: input.schedule.recipient.personKey,
-        prompt: input.schedule.prompt,
-        agent,
-        promptSource: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
-        signal: this.lifetime.signal,
-      })
-      await this.settleFlowOutcome(input.deliveryKey, receipt, outcome)
-      if (outcome.status !== 'completed') {
-        throw new Error(outcome.reason)
-      }
-      return {
-        taskId: input.occurrenceKey,
-        sessionId: agent.session.id,
-        replyText: outcome.finalMarkdown,
-      }
-    }
-    const scheduledRequestId = deterministicPublishedRequestUuid('cloud-schedule', input.occurrenceKey)
-    const syntheticRequest: SubmitDeliveryRequest = {
-      id: scheduledRequestId,
-      type: 'submit_delivery',
-      deliveryKey: input.deliveryKey,
-      requestId: scheduledRequestId,
-      operatorId,
-      sessionId: agent.session.id,
-      prompt: input.schedule.prompt,
-      deploymentGeneration: input.generation,
-    }
-    const text = await buildPublishedPrompt(
-      pinnedSpec,
-      syntheticRequest,
-      draftPath,
-      audience,
-      readableSnapshotFiles,
-      [],
-      effectiveResolution.effectiveTools,
-      effectiveResolution.effectiveWebCapabilities,
-      false,
-    )
-    const receipt = await this.receiptStorage.recordAdmitting({
-      deliveryKey: input.deliveryKey,
-      sessionId: agent.session.id,
-      requestId: scheduledRequestId,
-      operatorId,
-    })
-    const onAbort = () => {
+    this.scheduledRunBudgets.set(agent.session.id, budgetState)
+    budgetState.cancelAgent = () => {
       try {
         agent.cancel({ kind: 'user' })
       } catch (_cancelErr) {
         // Agent already settled or closed.
       }
     }
-    input.signal?.addEventListener('abort', onAbort, { once: true })
-    if (input.signal?.aborted) {
-      onAbort()
-      throw new TaskAdmissionError('revoked', 'Scheduled execution aborted before model dispatch')
-    }
-    this.activeAgents.set(input.deliveryKey, agent)
-    agent.followup(createUserMessage({
-      content: [{ type: 'text', text }],
-      source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
-    }))
-    const admitted = this.receiptStorage.markAdmitted(input.deliveryKey)
-    const completion = this.finishDelivery(input.deliveryKey, agent, admitted)
-    this.completions.set(input.deliveryKey, completion)
-    try {
-      await admitted
-      await completion
-    } finally {
-      input.signal?.removeEventListener('abort', onAbort)
-    }
-    input.signal?.throwIfAborted()
-    const finalReceipt = this.receiptStorage.getReceipt(input.deliveryKey)
-    if (!finalReceipt || finalReceipt.status !== 'completed') {
-      throw new Error(finalReceipt?.error ?? 'Scheduled execution did not complete')
-    }
-    let stepsUsed = 1
-    let tokensUsed = 0
-    try {
-      await this.agentProvider.flushSessions()
-      const logSnap = await this.agentProvider.readSessionLog(agent.session.id)
-      if (logSnap) {
-        const observedSteps = logSnap.events.filter(ev => ev.type === 'step/start').length
-        if (observedSteps > 0) stepsUsed = observedSteps
-        for (const ev of logSnap.events) {
-          if (ev.type !== 'assistant/message') continue
-          const usage = ev.data.usage
-          if (!usage) continue
-          if (typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)) {
-            tokensUsed += Math.max(0, Math.trunc(usage.totalTokens))
-          } else {
-            const inp = Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
-            const out = Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
-            tokensUsed += Math.max(0, Math.trunc(inp + out))
+    const collectRunUsage = async (): Promise<{ readonly stepsUsed: number; readonly tokensUsed: number }> => {
+      let logSteps = 0
+      let logTokens = 0
+      try {
+        await this.agentProvider.flushSessions()
+        const logSnap = await this.agentProvider.readSessionLog(agent.session.id)
+        if (logSnap) {
+          logSteps = logSnap.events.filter(ev => ev.type === 'step/start').length
+          for (const ev of logSnap.events) {
+            if (ev.type === 'assistant/message') {
+              logTokens += extractUsageTokenCount(ev.data.usage)
+            } else if (ev.type === 'assistant/attempt') {
+              const attemptUsage = lastAssistantStreamChunk(ev.data.stream, 'usage')
+              if (attemptUsage !== undefined) {
+                logTokens += extractUsageTokenCount(attemptUsage.usage)
+              }
+            }
           }
         }
+      } catch (_logErr) {
+        // Fall back to live observed budget counters when log inspection fails.
       }
-    } catch (_logErr) {
-      // Session log metrics fallback safely to default stepsUsed=1, tokensUsed=0.
+      return {
+        stepsUsed: Math.max(logSteps, budgetState.stepsStarted),
+        tokensUsed: Math.max(logTokens, budgetState.tokensObserved),
+      }
     }
-    return {
-      taskId: input.occurrenceKey,
-      sessionId: agent.session.id,
-      replyText: finalReceipt.resultText ?? '已完成本次定时任务。',
-      stepsUsed,
-      tokensUsed,
+    const cleanupBudget = () => {
+      this.scheduledRunBudgets.delete(reservedSessionId)
+      this.scheduledRunBudgets.delete(agent.session.id)
+    }
+    try {
+      if (pinnedSpec.manifest.dispatchTarget.kind === 'standing_team') {
+        const teamTarget = pinnedSpec.manifest.dispatchTarget
+        if (!isSupportedStandingTeamId(teamTarget.teamId)) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Unsupported standing team '${teamTarget.teamId}' (supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')})`,
+          )
+        }
+        const hooks = this.teamHooks ?? this.standaloneTeamHooks
+        if (!hooks) {
+          throw new TaskAdmissionError(
+            'insufficient-identity',
+            'Standing team provisioner is not available for scheduled team revision',
+          )
+        }
+        const publishedSeats = [...pinnedSpec.seatMap.values()].map(seat => ({
+          name: seat.seatId,
+          provider: seat.modelRoute.provider,
+          model: seat.modelRoute.model,
+          ...(seat.prompt.trim() !== '' ? { prompt: seat.prompt } : {}),
+        }))
+        await hooks.spawnSeats(
+          agent.session.id,
+          publishedSeats,
+          (spawned) => {
+            this.registerPinnedSeatSession(agent.session.id, spawned.name, spawned.sessionId)
+            return Promise.resolve()
+          },
+          teamTarget.teamId,
+        )
+        await hooks.waitForRosterReady?.(agent.session.id, this.lifetime.signal)
+      }
+      if (pinnedSpec.manifest.dispatchTarget.kind === 'flow') {
+        if (!this.checklistFlow) {
+          throw new TaskAdmissionError(
+            'insufficient-identity',
+            'Declarative workflow runner is not available for scheduled flow revision',
+          )
+        }
+        const flowTarget = pinnedSpec.manifest.dispatchTarget
+        if (flowTarget.workflowId !== QINGHE_CHECKLIST_WORKFLOW_ID || flowTarget.workflowVersion !== QINGHE_CHECKLIST_WORKFLOW_VERSION) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Unsupported workflow target '${flowTarget.workflowId}@${flowTarget.workflowVersion}'`,
+          )
+        }
+        const runId = deterministicPublishedFlowRunId(attemptSessionSeed)
+        const runOutDir = join(draftPath, 'flow-runs', runId)
+        const scheduledRequestId = deterministicPublishedRequestUuid('cloud-schedule', attemptSessionSeed)
+        const receipt = await this.receiptStorage.recordAdmitting({
+          deliveryKey: attemptDeliveryKey,
+          sessionId: agent.session.id,
+          requestId: scheduledRequestId,
+          operatorId,
+          executionMode: 'checklist_flow',
+        })
+        await this.receiptStorage.markAdmitted(attemptDeliveryKey)
+        await this.artifactStore?.recordTaskWorkflowState(input.occurrenceKey, {
+          workflowRunId: runId,
+          workflowStep: 'snapshot_inventory',
+          workflowState: 'running',
+        })
+        const outcome = await this.checklistFlow.runner.start({
+          runId,
+          deliveryKey: attemptDeliveryKey,
+          taskId: input.occurrenceKey,
+          projectCode: pinnedSpec.projectCode,
+          snapshotVersion: pinnedSpec.snapshotVersion,
+          snapshotPath: pinnedSpec.snapshotPath,
+          guidelinesFile: pinnedSpec.manifest.guidelinesFile,
+          runOutDir,
+          personKey: input.schedule.recipient.personKey,
+          prompt: input.schedule.prompt,
+          agent,
+          promptSource: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+          signal: this.lifetime.signal,
+        })
+        await this.settleFlowOutcome(attemptDeliveryKey, receipt, outcome)
+        const usage = await collectRunUsage()
+        if (budgetState.violation !== null) {
+          throw new ScheduledRunExecutionError(budgetState.violation.reason, {
+            stepsUsed: usage.stepsUsed,
+            tokensUsed: usage.tokensUsed,
+            ceilingExceeded: budgetState.violation.kind,
+          })
+        }
+        if (outcome.status !== 'completed') {
+          throw new ScheduledRunExecutionError(outcome.reason, usage)
+        }
+        return {
+          taskId: input.occurrenceKey,
+          sessionId: agent.session.id,
+          replyText: outcome.finalMarkdown,
+          stepsUsed: Math.max(1, usage.stepsUsed),
+          tokensUsed: usage.tokensUsed,
+        }
+      }
+      const scheduledRequestId = deterministicPublishedRequestUuid('cloud-schedule', attemptSessionSeed)
+      const syntheticRequest: SubmitDeliveryRequest = {
+        id: scheduledRequestId,
+        type: 'submit_delivery',
+        deliveryKey: attemptDeliveryKey,
+        requestId: scheduledRequestId,
+        operatorId,
+        sessionId: agent.session.id,
+        prompt: input.schedule.prompt,
+        deploymentGeneration: input.generation,
+      }
+      const text = await buildPublishedPrompt(
+        pinnedSpec,
+        syntheticRequest,
+        draftPath,
+        audience,
+        readableSnapshotFiles,
+        [],
+        effectiveResolution.effectiveTools,
+        effectiveResolution.effectiveWebCapabilities,
+        false,
+      )
+      const receipt = await this.receiptStorage.recordAdmitting({
+        deliveryKey: attemptDeliveryKey,
+        sessionId: agent.session.id,
+        requestId: scheduledRequestId,
+        operatorId,
+      })
+      const onAbort = () => {
+        budgetState.cancelAgent?.()
+      }
+      input.signal?.addEventListener('abort', onAbort, { once: true })
+      if (input.signal?.aborted) {
+        onAbort()
+        throw new TaskAdmissionError('revoked', 'Scheduled execution aborted before model dispatch')
+      }
+      this.activeAgents.set(attemptDeliveryKey, agent)
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text }],
+        source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+      }))
+      const admitted = this.receiptStorage.markAdmitted(attemptDeliveryKey)
+      const completion = this.finishDelivery(attemptDeliveryKey, agent, admitted)
+      this.completions.set(attemptDeliveryKey, completion)
+      try {
+        await admitted
+        await completion
+      } finally {
+        input.signal?.removeEventListener('abort', onAbort)
+      }
+      const usage = await collectRunUsage()
+      if (budgetState.violation !== null) {
+        throw new ScheduledRunExecutionError(budgetState.violation.reason, {
+          stepsUsed: usage.stepsUsed,
+          tokensUsed: usage.tokensUsed,
+          ceilingExceeded: budgetState.violation.kind,
+        })
+      }
+      if (input.signal?.aborted) {
+        throw new ScheduledRunExecutionError('Scheduled execution aborted during run', usage)
+      }
+      const finalReceipt = this.receiptStorage.getReceipt(attemptDeliveryKey)
+      if (!finalReceipt || finalReceipt.status !== 'completed') {
+        throw new ScheduledRunExecutionError(
+          finalReceipt?.error ?? 'Scheduled execution did not complete',
+          usage,
+        )
+      }
+      return {
+        taskId: input.occurrenceKey,
+        sessionId: agent.session.id,
+        replyText: finalReceipt.resultText ?? '已完成本次定时任务。',
+        stepsUsed: Math.max(1, usage.stepsUsed),
+        tokensUsed: usage.tokensUsed,
+      }
+    } finally {
+      cleanupBudget()
     }
   }
 

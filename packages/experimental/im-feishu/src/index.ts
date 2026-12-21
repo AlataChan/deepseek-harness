@@ -1248,6 +1248,7 @@ export {
   updateProjectScheduleInputSchema,
   reconcileCloudScheduleOccurrenceInputSchema,
   CloudScheduleError,
+  ScheduledRunExecutionError,
   encodeCloudScheduleOccurrenceKey,
   encodeProjectScheduleOccurrenceKey,
   computeScheduleRecipientFingerprint,
