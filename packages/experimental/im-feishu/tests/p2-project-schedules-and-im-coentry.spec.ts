@@ -23,7 +23,7 @@
  */
 
 import { execFile as execFileCb } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -1768,6 +1768,25 @@ else:
       publicKeyFingerprint: 'im-session-dingtalk',
     }
 
+    const feishuGroupCoentryCtx = {
+      channel: 'feishu' as const,
+      audience: 'group' as const,
+      personKey: personKey(ALICE_FEISHU),
+      linkedMemberId: 'mgr-alice',
+      groupReadable: true,
+      chatId: 'oc_group_alpha',
+      verifyLive: () => ({ allowed: true as const }),
+    }
+    const dtGroupCoentryCtx = {
+      channel: 'dingtalk' as const,
+      audience: 'group' as const,
+      personKey: dingTalkPersonKey(DINGTALK_CLIENT_ID, DINGTALK_CORP_ID, 'dt_alice_01'),
+      linkedMemberId: 'mgr-alice',
+      groupReadable: true,
+      chatId: 'cid_group_alpha',
+      verifyLive: () => ({ allowed: true as const }),
+    }
+
     // Feishu group adds a plan item AND pushes an asset!
     const addCmd = parseImProjectCoentryCommand('新增计划：撰写湿地保护月报 | 状态：进行中')
     expect(addCmd?.kind).toBe('plan_add')
@@ -1778,19 +1797,7 @@ else:
       deliveryKey: 'im:feishu:add-plan-1',
       channel: 'feishu',
       command: addCmd! as Exclude<NonNullable<typeof addCmd>, { readonly kind: 'select_project' }>,
-      employeeCtx: {
-        revisionId: publishedRevId,
-        audience: 'group',
-        seatId: 'lead',
-        pinnedAssetDigests: new Set<string>(),
-        sourceChannel: 'feishu',
-        imChannelParticipant: {
-          channel: 'feishu',
-          personKey: personKey(ALICE_FEISHU),
-          linkedMemberId: 'mgr-alice',
-          verifyLive: () => ({ allowed: true }),
-        },
-      },
+      imCoentryCtx: feishuGroupCoentryCtx,
     })
     expect(feishuAddReply).toContain('撰写湿地保护月报')
 
@@ -1803,21 +1810,206 @@ else:
       deliveryKey: 'im:feishu:push-asset-1',
       channel: 'feishu',
       command: pushCmd! as Exclude<NonNullable<typeof pushCmd>, { readonly kind: 'select_project' }>,
-      employeeCtx: {
-        revisionId: publishedRevId,
-        audience: 'group',
-        seatId: 'lead',
-        pinnedAssetDigests: new Set<string>(),
-        sourceChannel: 'feishu',
-        imChannelParticipant: {
-          channel: 'feishu',
-          personKey: personKey(ALICE_FEISHU),
-          linkedMemberId: 'mgr-alice',
-          verifyLive: () => ({ allowed: true }),
-        },
-      },
+      imCoentryCtx: feishuGroupCoentryCtx,
     })
     expect(feishuPushReply).toContain('notes/feishu-meeting.md')
+    expect(feishuPushReply).toContain('(v1')
+
+    // Real CloudProjectWorkspaceService + KB: Feishu & DingTalk human IM co-entry IMMEDIATELY see
+    // the shared asset, can read it, search it in KB, and push a v2 update without 409 ASSET_CONFLICT!
+    const feishuListAssetsReply = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:list-assets-1',
+      channel: 'feishu',
+      command: { kind: 'assets_list' },
+      imCoentryCtx: feishuGroupCoentryCtx,
+    })
+    expect(feishuListAssetsReply).toContain('notes/feishu-meeting.md')
+    expect(feishuListAssetsReply).toContain('(v1')
+
+    const dtKbSearchV1 = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceDingTalkDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:dingtalk:kb-1',
+      channel: 'dingtalk',
+      command: { kind: 'kb_search', query: 'Wetland milestone' },
+      imCoentryCtx: dtGroupCoentryCtx,
+    })
+    expect(dtKbSearchV1).toContain('Wetland milestone confirmed.')
+
+    const dtPushV2Reply = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceDingTalkDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:dingtalk:push-asset-v2',
+      channel: 'dingtalk',
+      command: {
+        kind: 'asset_push',
+        relativePath: 'notes/feishu-meeting.md',
+        content: '# Meeting Notes v2\nDingTalk updated hydrology threshold.',
+      },
+      imCoentryCtx: dtGroupCoentryCtx,
+    })
+    expect(dtPushV2Reply).toContain('notes/feishu-meeting.md')
+    expect(dtPushV2Reply).toContain('(v2')
+
+    const feishuReadV2 = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:read-asset-v2',
+      channel: 'feishu',
+      command: { kind: 'asset_read', relativePath: 'notes/feishu-meeting.md' },
+      imCoentryCtx: feishuGroupCoentryCtx,
+    })
+    expect(feishuReadV2).toContain('hydrology threshold')
+
+    const feishuKbV2 = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:kb-v2',
+      channel: 'feishu',
+      command: { kind: 'kb_search', query: 'hydrology threshold' },
+      imCoentryCtx: feishuGroupCoentryCtx,
+    })
+    expect(feishuKbV2).toContain('hydrology threshold')
+
+    // Plan line 57 invariant: Published employee/model execution MUST STILL enforce pinnedAssetDigests!
+    const empCtxWithoutNewVaultAsset = {
+      revisionId: publishedRevId,
+      audience: 'group' as const,
+      seatId: 'lead',
+      pinnedAssetDigests: new Set<string>(derived.manifest.files.map(f => f.sha256.toLowerCase())),
+      sourceChannel: 'feishu' as const,
+      imChannelParticipant: {
+        channel: 'feishu' as const,
+        personKey: personKey(ALICE_FEISHU),
+        linkedMemberId: 'mgr-alice',
+        verifyLive: () => ({ allowed: true as const }),
+      },
+    }
+    expect(projectSvc.listAssets(aliceFeishuDevice, {
+      projectCode: 'proj-alpha',
+      employeeCtx: empCtxWithoutNewVaultAsset,
+    })).toHaveLength(0)
+    await expect(projectSvc.downloadAssetChunk(aliceFeishuDevice, {
+      projectCode: 'proj-alpha',
+      relativePath: 'notes/feishu-meeting.md',
+      offset: 0,
+      employeeCtx: empCtxWithoutNewVaultAsset,
+    })).rejects.toMatchObject({ code: 'ASSET_OUTSIDE_PINNED_SNAPSHOT' })
+    const empKbRes = await projectSvc.retrieveKb(aliceFeishuDevice, {
+      projectCode: 'proj-alpha',
+      query: 'hydrology threshold',
+      layer: 'raw',
+      employeeCtx: empCtxWithoutNewVaultAsset,
+    })
+    expect(empKbRes.hits).toHaveLength(0)
+    // Combining employeeCtx and imCoentryCtx MUST fail closed!
+    expect(() => projectSvc.listAssets(aliceFeishuDevice, {
+      projectCode: 'proj-alpha',
+      employeeCtx: empCtxWithoutNewVaultAsset,
+      imCoentryCtx: feishuGroupCoentryCtx,
+    })).toThrow(/Cannot combine employeeCtx and imCoentryCtx/)
+
+    // Bound group with groupReadable=false MUST fail closed on /assets, /asset read, and /kb!
+    const nonReadableGroupCtx = { ...feishuGroupCoentryCtx, groupReadable: false }
+    await expect(executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:list-denied',
+      channel: 'feishu',
+      command: { kind: 'assets_list' },
+      imCoentryCtx: nonReadableGroupCtx,
+    })).rejects.toMatchObject({ code: 'GROUP_READ_DISABLED' })
+    await expect(executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:kb-denied',
+      channel: 'feishu',
+      command: { kind: 'kb_search', query: 'hydrology' },
+      imCoentryCtx: nonReadableGroupCtx,
+    })).rejects.toMatchObject({ code: 'GROUP_READ_DISABLED' })
+
+    // Narrow-audience Desktop asset MUST remain hidden from bound group /assets, /asset read, /kb, and overwrite!
+    const narrowBytes = Buffer.from('# Narrow Secret\nRestricted donor contact sheet.\n', 'utf8')
+    const narrowSha = createHash('sha256').update(narrowBytes).digest('hex')
+    const narrowUpload = await projectSvc.beginAssetUpload(aliceAuthDev, {
+      projectCode: 'proj-alpha',
+      relativePath: 'notes/narrow-secret.md',
+      mediaType: 'text/markdown',
+      expectedByteLength: narrowBytes.length,
+      expectedSha256: narrowSha,
+      expectedBaseDigest: null,
+      destinationAudienceScope: 'narrow',
+      disclosure: {
+        origin: 'local_authored',
+        containsPersonalConnectorOutput: false,
+        locallyModifiedContinuation: false,
+        sourceAudienceScope: 'narrow',
+        sourceOrigins: [{ projectCode: 'proj-alpha', audienceScope: 'narrow' }],
+        sourceDigests: [],
+      },
+    })
+    await projectSvc.uploadAssetChunk(aliceAuthDev, {
+      projectCode: 'proj-alpha',
+      uploadId: narrowUpload.uploadId,
+      offset: 0,
+      dataBase64: narrowBytes.toString('base64'),
+    })
+    await projectSvc.commitAssetUpload(aliceAuthDev, {
+      projectCode: 'proj-alpha',
+      uploadId: narrowUpload.uploadId,
+      expectedBaseDigest: null,
+      operationId: 'op-narrow-secret-1',
+    })
+    const groupAssetsAfterNarrow = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:list-no-narrow',
+      channel: 'feishu',
+      command: { kind: 'assets_list' },
+      imCoentryCtx: feishuGroupCoentryCtx,
+    })
+    expect(groupAssetsAfterNarrow).toContain('notes/feishu-meeting.md')
+    expect(groupAssetsAfterNarrow).not.toContain('notes/narrow-secret.md')
+    const groupKbNarrow = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:kb-no-narrow',
+      channel: 'feishu',
+      command: { kind: 'kb_search', query: 'Restricted donor' },
+      imCoentryCtx: feishuGroupCoentryCtx,
+    })
+    expect(groupKbNarrow).toContain('未命中')
+    await expect(executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:read-narrow-denied',
+      channel: 'feishu',
+      command: { kind: 'asset_read', relativePath: 'notes/narrow-secret.md' },
+      imCoentryCtx: feishuGroupCoentryCtx,
+    })).rejects.toMatchObject({ code: 'AUDIENCE_SCOPE_DENIED' })
+    // Verified private DM of enrolled human CAN see narrow asset!
+    const dmListAssets = await executeImProjectCoentryCommand({
+      projectWorkspace: projectSvc,
+      device: aliceFeishuDevice,
+      projectCode: 'proj-alpha',
+      deliveryKey: 'im:feishu:dm-list-narrow',
+      channel: 'feishu',
+      command: { kind: 'assets_list' },
+      imCoentryCtx: { ...feishuGroupCoentryCtx, audience: 'private', groupReadable: true },
+    })
+    expect(dmListAssets).toContain('notes/narrow-secret.md')
 
     // DingTalk bound group reads the EXACT SAME Plan & Assets and marks the Feishu-created item DONE!
     const planNow = projectSvc.queryPlan(aliceAuthDev, { projectCode: 'proj-alpha' })
@@ -1833,27 +2025,16 @@ else:
       deliveryKey: 'im:dingtalk:done-plan-1',
       channel: 'dingtalk',
       command: dtDoneCmd! as Exclude<NonNullable<typeof dtDoneCmd>, { readonly kind: 'select_project' }>,
-      employeeCtx: {
-        revisionId: publishedRevId,
-        audience: 'group',
-        seatId: 'lead',
-        pinnedAssetDigests: new Set<string>(),
-        sourceChannel: 'dingtalk',
-        imChannelParticipant: {
-          channel: 'dingtalk',
-          personKey: dingTalkPersonKey(DINGTALK_CLIENT_ID, DINGTALK_CORP_ID, 'dt_alice_01'),
-          linkedMemberId: 'mgr-alice',
-          verifyLive: () => ({ allowed: true }),
-        },
-      },
+      imCoentryCtx: dtGroupCoentryCtx,
     })
     expect(dtDoneReply).toContain('done')
 
-    // Desktop read confirms unified Plan, Assets, and Activity with both feishu and dingtalk channel attribution!
+    // Desktop read confirms unified Plan, Assets (v2), KB, and Activity with both feishu and dingtalk channel attribution!
     const unifiedPlan = projectSvc.queryPlan(aliceAuthDev, { projectCode: 'proj-alpha' })
     expect(unifiedPlan.items[0]?.status).toBe('done')
     const unifiedAssets = projectSvc.listAssets(aliceAuthDev, { projectCode: 'proj-alpha' })
-    expect(unifiedAssets.some(a => a.relativePath === 'notes/feishu-meeting.md')).toBe(true)
+    const meetingAsset = unifiedAssets.find(a => a.relativePath === 'notes/feishu-meeting.md')
+    expect(meetingAsset?.versions).toHaveLength(2)
     const unifiedActivity = projectSvc.listActivity(aliceAuthDev, { projectCode: 'proj-alpha', limit: 20 })
     expect(unifiedActivity.some(ev => ev.sourceChannel === 'feishu')).toBe(true)
     expect(unifiedActivity.some(ev => ev.sourceChannel === 'dingtalk')).toBe(true)
@@ -1879,7 +2060,7 @@ else:
         `CLI verb '${verb}' should fail with exitCode 3`,
       ).rejects.toMatchObject({ exitCode: 3, code: 'CLI_ROLE_RESTRICTED' })
     }
-  })
+  }, 30_000)
 
   it('exercises all IM co-entry command parser forms and executor branches across empty, populated, KB, asset media types, and activity views', async () => {
     // Parser variants
@@ -2025,12 +2206,13 @@ else:
       membershipAuthSeq: 1,
       feishuPerson: null,
     }
-    const fakeEmpCtx = {
-      revisionId: 'rev-1',
+    const fakeCoentryCtx = {
+      channel: 'feishu' as const,
       audience: 'group' as const,
-      seatId: 'lead',
-      pinnedAssetDigests: new Set<string>(),
-      sourceChannel: 'feishu' as const,
+      personKey: 'feishu:cli:ent:open_id:ou_alice',
+      linkedMemberId: 'mgr-alice',
+      groupReadable: true,
+      verifyLive: () => ({ allowed: true as const }),
     }
     const runExec = (
       command: Exclude<NonNullable<ReturnType<typeof parseImProjectCoentryCommand>>, { readonly kind: 'select_project' }>,
@@ -2041,7 +2223,7 @@ else:
       deliveryKey: `dk:${channel}:${command.kind}:${Math.random()}`,
       channel,
       device: fakeDevice,
-      employeeCtx: fakeEmpCtx,
+      imCoentryCtx: { ...fakeCoentryCtx, channel },
       projectWorkspace: stubWs as never,
     })
 

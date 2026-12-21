@@ -15,7 +15,7 @@ import type { AuthenticatedOrgDevice } from './cloud-deployment-store.ts'
 import type {
   CloudProjectPlanItem,
   CloudProjectWorkspaceService,
-  ProjectEmployeeExecutionContext,
+  ImHumanCoentryContext,
 } from './cloud-project-workspace.ts'
 
 /** One parsed deterministic IM project workspace co-entry command. */
@@ -37,6 +37,11 @@ export type ImProjectCoentryCommand =
     readonly title?: string | undefined
   }
   | { readonly kind: 'assets_list'; readonly projectCode?: string | undefined }
+  | {
+    readonly kind: 'asset_read'
+    readonly projectCode?: string | undefined
+    readonly relativePath: string
+  }
   | {
     readonly kind: 'asset_push'
     readonly projectCode?: string | undefined
@@ -180,6 +185,15 @@ export function parseImProjectCoentryCommand(text: string): ImProjectCoentryComm
     return { kind: 'assets_list', ...(projectCode !== undefined ? { projectCode } : {}) }
   }
 
+  // Asset read
+  const assetReadMatch = /^(?:\/asset\s+read\s+|读取资产[:：]\s*)([^\n]+)$/iu.exec(rest)
+  if (assetReadMatch?.[1]) {
+    const relativePath = assetReadMatch[1].trim()
+    if (relativePath.length > 0) {
+      return { kind: 'asset_read', ...(projectCode !== undefined ? { projectCode } : {}), relativePath }
+    }
+  }
+
   // Asset push
   const assetPushMatch = /^(?:\/asset\s+push\s+|上传资产[:：]\s*)([^|\n]+?)\s*\|\s*([\s\S]+)$/iu.exec(rest)
   if (assetPushMatch?.[1] && assetPushMatch[2]) {
@@ -223,14 +237,14 @@ export async function executeImProjectCoentryCommand(input: {
   readonly deliveryKey: string
   readonly channel: 'feishu' | 'dingtalk'
   readonly device: AuthenticatedOrgDevice
-  readonly employeeCtx: ProjectEmployeeExecutionContext
+  readonly imCoentryCtx: ImHumanCoentryContext
   readonly projectWorkspace: CloudProjectWorkspaceService
 }): Promise<string> {
-  const { command, projectCode, deliveryKey, channel, device, employeeCtx, projectWorkspace } = input
+  const { command, projectCode, deliveryKey, channel, device, imCoentryCtx, projectWorkspace } = input
   const channelLabel = channel === 'feishu' ? '飞书' : '钉钉'
 
   if (command.kind === 'plan_query') {
-    const plan = projectWorkspace.queryPlan(device, { projectCode, employeeCtx })
+    const plan = projectWorkspace.queryPlan(device, { projectCode, imCoentryCtx })
     if (plan.items.length === 0) {
       return `[项目计划 · ${projectCode}]（版本 v${plan.revision}）\n当前暂无计划卡片。`
     }
@@ -241,7 +255,7 @@ export async function executeImProjectCoentryCommand(input: {
   }
 
   if (command.kind === 'plan_add') {
-    const current = projectWorkspace.queryPlan(device, { projectCode, employeeCtx })
+    const current = projectWorkspace.queryPlan(device, { projectCode, imCoentryCtx })
     const opId = `im-plan-add:${createHash('sha256').update(deliveryKey).digest('hex').slice(0, 24)}`
     const updated = await projectWorkspace.mutatePlan(device, {
       projectCode,
@@ -253,7 +267,7 @@ export async function executeImProjectCoentryCommand(input: {
         ...(command.description !== undefined ? { description: command.description } : {}),
         ...(command.status !== undefined ? { status: command.status } : {}),
       }],
-      employeeCtx,
+      imCoentryCtx,
     })
     const added = updated.items[updated.items.length - 1]
     const addedId = added?.itemId
@@ -268,7 +282,7 @@ export async function executeImProjectCoentryCommand(input: {
   }
 
   if (command.kind === 'plan_update') {
-    const current = projectWorkspace.queryPlan(device, { projectCode, employeeCtx })
+    const current = projectWorkspace.queryPlan(device, { projectCode, imCoentryCtx })
     const opId = `im-plan-upd:${createHash('sha256').update(deliveryKey).digest('hex').slice(0, 24)}`
     const updated = await projectWorkspace.mutatePlan(device, {
       projectCode,
@@ -280,7 +294,7 @@ export async function executeImProjectCoentryCommand(input: {
         ...(command.status !== undefined ? { status: command.status } : {}),
         ...(command.title !== undefined ? { title: command.title } : {}),
       }],
-      employeeCtx,
+      imCoentryCtx,
     })
     const card = updated.items.find(item => item.itemId === command.itemId)
     await projectWorkspace.recordImCoentryActivity({
@@ -295,7 +309,7 @@ export async function executeImProjectCoentryCommand(input: {
   }
 
   if (command.kind === 'assets_list') {
-    const assets = projectWorkspace.listAssets(device, { projectCode, employeeCtx })
+    const assets = projectWorkspace.listAssets(device, { projectCode, imCoentryCtx })
     if (assets.length === 0) {
       return `[项目资产 · ${projectCode}]\n当前授权范围内暂无可见资产。`
     }
@@ -305,10 +319,23 @@ export async function executeImProjectCoentryCommand(input: {
     return `[项目资产 · ${projectCode}]（共 ${assets.length} 项）\n${lines.join('\n')}`
   }
 
+  if (command.kind === 'asset_read') {
+    const chunk = await projectWorkspace.downloadAssetChunk(device, {
+      projectCode,
+      relativePath: command.relativePath,
+      offset: 0,
+      length: 4096,
+      imCoentryCtx,
+    })
+    const text = Buffer.from(chunk.dataBase64, 'base64').toString('utf8')
+    const suffix = chunk.eof ? '' : '\n...(内容已截断)'
+    return `[项目资产正文 · ${projectCode}] ${chunk.relativePath} (sha256:${chunk.sha256.slice(0, 12)})\n${text}${suffix}`
+  }
+
   if (command.kind === 'asset_push') {
     const bytes = Buffer.from(command.content, 'utf8')
     const sha256 = createHash('sha256').update(bytes).digest('hex')
-    const existingAssets = projectWorkspace.listAssets(device, { projectCode, employeeCtx })
+    const existingAssets = projectWorkspace.listAssets(device, { projectCode, imCoentryCtx })
     const existing = existingAssets.find(a => a.relativePath === command.relativePath)
     const expectedBaseDigest = existing?.currentDigest ?? null
     const mediaType = command.relativePath.endsWith('.json')
@@ -334,14 +361,14 @@ export async function executeImProjectCoentryCommand(input: {
         sourceOrigins: [{ projectCode, audienceScope: 'project_members' }],
         sourceDigests: [],
       },
-      employeeCtx,
+      imCoentryCtx,
     })
     await projectWorkspace.uploadAssetChunk(device, {
       projectCode,
       uploadId: begun.uploadId,
       offset: 0,
       dataBase64: bytes.toString('base64'),
-      employeeCtx,
+      imCoentryCtx,
     })
     const opId = `im-asset-push:${createHash('sha256').update(deliveryKey).digest('hex').slice(0, 24)}`
     const committed = await projectWorkspace.commitAssetUpload(device, {
@@ -349,7 +376,7 @@ export async function executeImProjectCoentryCommand(input: {
       uploadId: begun.uploadId,
       expectedBaseDigest,
       operationId: opId,
-      employeeCtx,
+      imCoentryCtx,
     })
     await projectWorkspace.recordImCoentryActivity({
       projectCode,
@@ -367,7 +394,7 @@ export async function executeImProjectCoentryCommand(input: {
       query: command.query,
       layer: 'raw',
       limit: 5,
-      employeeCtx,
+      imCoentryCtx,
     })
     if (retrieved.hits.length === 0) {
       return `[项目知识检索 · ${projectCode}]\n未命中授权范围内的匹配内容。`
@@ -383,7 +410,7 @@ export async function executeImProjectCoentryCommand(input: {
     projectCode,
     limit: command.limit ?? 15,
     includeOwnPrivate: false,
-    employeeCtx,
+    imCoentryCtx,
   })
   if (activity.length === 0) {
     return `[项目动态 · ${projectCode}]\n暂无共享项目动态。`

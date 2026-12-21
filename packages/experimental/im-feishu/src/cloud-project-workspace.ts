@@ -485,6 +485,27 @@ export interface VerifiedImChannelExecutionContext {
   readonly verifyLive: () => { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
 }
 
+/**
+ * Verified human IM co-entry context (Feishu or DingTalk DM or bound group), strictly separated
+ * from immutable published-employee execution (`ProjectEmployeeExecutionContext`).
+ *
+ * Human co-entry observes and mutates authorized live shared project Plan, Assets, KB, and
+ * Activity subject to live participant, org-member, device, and bound-group audience checks,
+ * while employee/model execution ALWAYS enforces `pinnedAssetDigests` and seat tool grants.
+ */
+export interface ImHumanCoentryContext {
+  readonly channel: 'feishu' | 'dingtalk'
+  readonly audience: CapabilityAudience
+  readonly personKey: string
+  readonly linkedMemberId: string | null
+  /** Whether a bound group chat is authorized for shared reads (always `true` in verified private DMs). */
+  readonly groupReadable: boolean
+  /** Optional chat identifier for audit correlation. */
+  readonly chatId?: string | undefined
+  /** Live recheck confirming the IM channel participant grant and route are still active. */
+  readonly verifyLive: () => { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+}
+
 /** Optional employee execution pinning context enforcing snapshot isolation and tool grants. */
 export interface ProjectEmployeeExecutionContext {
   readonly revisionId: string
@@ -1137,8 +1158,55 @@ export class CloudProjectWorkspaceService {
     point: 'cached_view' | 'tool_execute' | 'download' | 'asset_push',
     employeeCtx?: ProjectEmployeeExecutionContext,
     requiredProjectTool?: OptionalProjectTool,
+    imCoentryCtx?: ImHumanCoentryContext,
   ): void {
     const safeCode = assertValidProjectCode(projectCode)
+    if (employeeCtx !== undefined && imCoentryCtx !== undefined) {
+      throw new CloudProjectWorkspaceError(
+        'INVALID_EXECUTION_CONTEXT',
+        400,
+        'Cannot combine employeeCtx and imCoentryCtx on the same project workspace operation',
+      )
+    }
+    if (imCoentryCtx !== undefined) {
+      if (device.tenantId !== this.tenantId()) {
+        throw new CloudProjectWorkspaceError('TENANT_MISMATCH', 403, `Device tenant '${device.tenantId}' does not match '${this.tenantId()}'`)
+      }
+      const authorizedProjects = this.deploymentStore.capabilities().authorizedProjects
+      if (authorizedProjects.length > 0 && !authorizedProjects.includes(safeCode)) {
+        throw new CloudProjectWorkspaceError('PROJECT_NOT_AUTHORIZED', 403, `Project '${safeCode}' is not authorized on this tenant`)
+      }
+      const liveIm = imCoentryCtx.verifyLive()
+      if (!liveIm.allowed) {
+        throw new CloudProjectWorkspaceError('PARTICIPANT_GRANT_REVOKED', 403, liveIm.reason)
+      }
+      if (imCoentryCtx.linkedMemberId !== null) {
+        const linked = this.deploymentStore.getOrgMember(imCoentryCtx.linkedMemberId)
+        if (!linked || linked.tenantId !== this.tenantId() || linked.status !== 'active') {
+          throw new CloudProjectWorkspaceError('MEMBER_REMOVED', 403, `Organization member '${imCoentryCtx.linkedMemberId}' has been removed`)
+        }
+        if (device.memberId !== linked.memberId) {
+          throw new CloudProjectWorkspaceError('MEMBER_MISMATCH', 403, 'Verified IM human co-entry member does not match device identity')
+        }
+        if (!linked.authorizedProjects.includes(safeCode)) {
+          throw new CloudProjectWorkspaceError('PROJECT_NOT_AUTHORIZED', 403, `Member '${linked.memberId}' is not authorized for project '${safeCode}'`)
+        }
+        const memberDevices = this.deploymentStore.listOrgDevicesForMember(linked.memberId)
+        if (memberDevices.length > 0 && memberDevices.every(d => d.status !== 'active')) {
+          throw new CloudProjectWorkspaceError('DEVICE_REVOKED', 403, `All enrolled devices for member '${linked.memberId}' have been revoked`)
+        }
+      } else if (!device.authorizedProjects.includes(safeCode)) {
+        throw new CloudProjectWorkspaceError('PROJECT_NOT_AUTHORIZED', 403, `Verified IM participant is not authorized for project '${safeCode}'`)
+      }
+      if (point === 'download' && imCoentryCtx.audience === 'group' && !imCoentryCtx.groupReadable) {
+        throw new CloudProjectWorkspaceError(
+          'GROUP_READ_DISABLED',
+          403,
+          'Shared asset downloads are not enabled on this bound group route',
+        )
+      }
+      return
+    }
     let seatCheck: Parameters<ReturnType<CloudDeploymentStore['getAuthorizationResolver']>['authorizeAccess']>[0]['seatCheck']
     if (employeeCtx !== undefined) {
       const revision = this.deploymentStore.getRevision(employeeCtx.revisionId)
@@ -1472,6 +1540,7 @@ export class CloudProjectWorkspaceService {
       readonly status?: CloudProjectPlanItem['status'] | undefined
       readonly assigneeId?: string | undefined
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): {
     readonly projectCode: string
@@ -1486,10 +1555,12 @@ export class CloudProjectWorkspaceService {
       input.employeeCtx !== undefined ? 'tool_execute' : 'cached_view',
       input.employeeCtx,
       input.employeeCtx !== undefined ? PROJECT_PLAN_QUERY_TOOL : undefined,
+      input.imCoentryCtx,
     )
     const state = this.planStates.get(safeCode)
     const rawItems = state?.items ?? []
-    const visible = redactPlanItemsForViewer(rawItems, device.memberId).filter((item) => {
+    const viewerMemberId = input.imCoentryCtx?.audience === 'group' ? '' : device.memberId
+    const visible = redactPlanItemsForViewer(rawItems, viewerMemberId).filter((item) => {
       if (input.status !== undefined && item.status !== input.status) return false
       if (input.assigneeId !== undefined && item.assigneeId !== input.assigneeId) return false
       return true
@@ -1518,6 +1589,7 @@ export class CloudProjectWorkspaceService {
       readonly operationId: string
       readonly operations: readonly PlanMutationOp[]
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): Promise<{
     readonly projectCode: string
@@ -1527,6 +1599,7 @@ export class CloudProjectWorkspaceService {
     readonly updatedAt: string
   }> {
     const safeCode = assertValidProjectCode(input.projectCode)
+    const viewerMemberId = input.imCoentryCtx?.audience === 'group' ? '' : device.memberId
     return this.mutate(async () => {
       this.authorizeDevice(
         device,
@@ -1534,6 +1607,7 @@ export class CloudProjectWorkspaceService {
         'tool_execute',
         input.employeeCtx,
         input.employeeCtx !== undefined ? PROJECT_PLAN_MUTATE_TOOL : undefined,
+        input.imCoentryCtx,
       )
       const parsedOps = input.operations.map(rawOp => planMutationOpSchema.parse(rawOp))
       const requestFingerprint = createHash('sha256').update(JSON.stringify({
@@ -1558,7 +1632,7 @@ export class CloudProjectWorkspaceService {
         return {
           projectCode: safeCode,
           revision: current?.revision ?? priorOp.resultingRevision,
-          items: redactPlanItemsForViewer(current?.items ?? [], device.memberId),
+          items: redactPlanItemsForViewer(current?.items ?? [], viewerMemberId),
           idempotentReplay: true,
           updatedAt: current?.updatedAt ?? priorOp.committedAt,
         }
@@ -1661,7 +1735,7 @@ export class CloudProjectWorkspaceService {
         actorMemberId: device.memberId,
         summary: `Plan updated to revision ${nextRevision} (${input.operations.length} change(s))`,
         targetRef: `plan:rev:${nextRevision}`,
-        sourceChannel: input.employeeCtx?.sourceChannel ?? 'desktop',
+        sourceChannel: input.imCoentryCtx?.channel ?? input.employeeCtx?.sourceChannel ?? 'desktop',
         ...(input.employeeCtx?.executionIdentity !== undefined
           ? { executionIdentityId: input.employeeCtx.executionIdentity.identityId }
           : {}),
@@ -1669,7 +1743,7 @@ export class CloudProjectWorkspaceService {
       return {
         projectCode: safeCode,
         revision: nextRevision,
-        items: redactPlanItemsForViewer(nextItems, device.memberId),
+        items: redactPlanItemsForViewer(nextItems, viewerMemberId),
         idempotentReplay: false,
         updatedAt: nowIso,
       }
@@ -1693,17 +1767,19 @@ export class CloudProjectWorkspaceService {
       readonly beforeSeq?: number | undefined
       readonly includeOwnPrivate?: boolean | undefined
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): readonly CloudProjectActivityRecord[] {
     const safeCode = assertValidProjectCode(input.projectCode)
-    this.authorizeDevice(device, safeCode, 'cached_view', input.employeeCtx)
+    this.authorizeDevice(device, safeCode, 'cached_view', input.employeeCtx, undefined, input.imCoentryCtx)
     const limit = Math.min(Math.max(input.limit ?? 50, 1), 200)
+    const allowOwnPrivate = input.includeOwnPrivate === true && input.imCoentryCtx === undefined
     const rows = tableValues(this.activityEvents)
       .filter((row) => {
         if (row.projectCode !== safeCode) return false
         if (input.beforeSeq !== undefined && row.seq >= input.beforeSeq) return false
         if (row.visibility === 'private') {
-          return input.includeOwnPrivate === true && row.ownerMemberId === device.memberId
+          return allowOwnPrivate && row.ownerMemberId === device.memberId
         }
         return true
       })
@@ -1713,11 +1789,12 @@ export class CloudProjectWorkspaceService {
 
   /**
    * List assets in a project's immutable vault.
-   * Enrolled-member direct access sees all active project assets; published employee execution
+   * Enrolled-member direct access and verified human IM co-entry see authorized active project assets
+   * (bound groups require `groupReadable` and exclude `narrow` assets); published employee execution
    * intersects strictly with `employeeCtx.pinnedAssetDigests` so newly uploaded files never leak!
    *
    * @param device - Authenticated enrolled member device.
-   * @param input - Project code, optional `includeRemoved` flag, and optional employee pinning context.
+   * @param input - Project code, optional `includeRemoved` flag, and optional employee or IM co-entry context.
    * @returns Visible vault asset records.
    */
   listAssets(
@@ -1726,6 +1803,7 @@ export class CloudProjectWorkspaceService {
       readonly projectCode: string
       readonly includeRemoved?: boolean | undefined
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): readonly CloudProjectAssetRecord[] {
     const safeCode = assertValidProjectCode(input.projectCode)
@@ -1735,12 +1813,23 @@ export class CloudProjectWorkspaceService {
       input.employeeCtx !== undefined ? 'tool_execute' : 'cached_view',
       input.employeeCtx,
       input.employeeCtx !== undefined ? PROJECT_ASSET_PULL_TOOL : undefined,
+      input.imCoentryCtx,
     )
+    if (input.imCoentryCtx?.audience === 'group' && !input.imCoentryCtx.groupReadable) {
+      throw new CloudProjectWorkspaceError(
+        'GROUP_READ_DISABLED',
+        403,
+        'Shared project asset listing is not enabled on this bound group route',
+      )
+    }
     return tableValues(this.assets)
       .filter((row) => {
         if (row.projectCode !== safeCode) return false
         if (input.includeRemoved !== true && row.status !== 'active') return false
         if (input.employeeCtx !== undefined && !input.employeeCtx.pinnedAssetDigests.has(row.currentDigest)) {
+          return false
+        }
+        if (input.imCoentryCtx?.audience === 'group' && row.sourceAudienceScope === 'narrow') {
           return false
         }
         return true
@@ -2219,6 +2308,7 @@ export class CloudProjectWorkspaceService {
       readonly destinationAudienceScope?: PublicationAudienceScope | undefined
       readonly disclosure?: Record<string, unknown> | undefined
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): Promise<CloudProjectAssetUploadRecord> {
     const safeCode = assertValidProjectCode(input.projectCode)
@@ -2230,7 +2320,25 @@ export class CloudProjectWorkspaceService {
         'asset_push',
         input.employeeCtx,
         input.employeeCtx !== undefined ? PROJECT_ASSET_PUSH_TOOL : undefined,
+        input.imCoentryCtx,
       )
+      if (input.imCoentryCtx?.audience === 'group') {
+        if ((input.destinationAudienceScope ?? 'project_members') === 'organization_wide') {
+          throw new CloudProjectWorkspaceError(
+            'AUDIENCE_SCOPE_DENIED',
+            403,
+            'Bound group co-entry cannot push organization_wide assets',
+          )
+        }
+        const existingForGroup = this.assets.get(assetRecordKey(safeCode, safeRelPath))
+        if (existingForGroup?.status === 'active' && existingForGroup.sourceAudienceScope === 'narrow') {
+          throw new CloudProjectWorkspaceError(
+            'AUDIENCE_SCOPE_DENIED',
+            403,
+            `Bound group co-entry cannot overwrite narrow-audience asset '${safeRelPath}'`,
+          )
+        }
+      }
       const ext = extname(safeRelPath).toLowerCase()
       if (!(SUPPORTED_PROJECT_ASSET_EXTENSIONS as readonly string[]).includes(ext)) {
         throw new CloudProjectWorkspaceError(
@@ -2393,6 +2501,7 @@ export class CloudProjectWorkspaceService {
       readonly offset: number
       readonly dataBase64: string
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): Promise<CloudProjectAssetUploadRecord> {
     const safeCode = assertValidProjectCode(input.projectCode)
@@ -2403,6 +2512,7 @@ export class CloudProjectWorkspaceService {
         'asset_push',
         input.employeeCtx,
         input.employeeCtx !== undefined ? PROJECT_ASSET_PUSH_TOOL : undefined,
+        input.imCoentryCtx,
       )
       const upload = this.assetUploads.get(input.uploadId)
       if (!upload || upload.projectCode !== safeCode) {
@@ -2478,6 +2588,7 @@ export class CloudProjectWorkspaceService {
       readonly expectedBaseDigest: string | null
       readonly operationId: string
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): Promise<{
     readonly asset: CloudProjectAssetRecord
@@ -2512,6 +2623,7 @@ export class CloudProjectWorkspaceService {
           'asset_push',
           input.employeeCtx,
           input.employeeCtx !== undefined ? PROJECT_ASSET_PUSH_TOOL : undefined,
+          input.imCoentryCtx,
         )
       } catch (error) {
         await abortAndCleanupStaging()
@@ -2811,6 +2923,10 @@ export class CloudProjectWorkspaceService {
         actorMemberId: device.memberId,
         summary: `Published asset '${upload.relativePath}' (v${versionNumber})`,
         targetRef: `asset:${upload.relativePath}@${actualSha256.slice(0, 12)}`,
+        sourceChannel: input.imCoentryCtx?.channel ?? input.employeeCtx?.sourceChannel ?? 'desktop',
+        ...(input.employeeCtx?.executionIdentity !== undefined
+          ? { executionIdentityId: input.employeeCtx.executionIdentity.identityId }
+          : {}),
       })
       return { asset: committedAsset, idempotentReplay: false, kbIndexed }
     })
@@ -2893,6 +3009,7 @@ export class CloudProjectWorkspaceService {
       readonly offset: number
       readonly length?: number | undefined
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): Promise<{
     readonly projectCode: string
@@ -2915,6 +3032,7 @@ export class CloudProjectWorkspaceService {
       'download',
       input.employeeCtx,
       input.employeeCtx !== undefined ? PROJECT_ASSET_PULL_TOOL : undefined,
+      input.imCoentryCtx,
     )
     const asset = this.assets.get(assetRecordKey(safeCode, safeRelPath))
     if (!asset) {
@@ -2922,6 +3040,13 @@ export class CloudProjectWorkspaceService {
     }
     if (asset.status !== 'active') {
       throw new CloudProjectWorkspaceError('ASSET_REMOVED', 403, `Asset '${safeRelPath}' has been removed`)
+    }
+    if (input.imCoentryCtx?.audience === 'group' && asset.sourceAudienceScope === 'narrow') {
+      throw new CloudProjectWorkspaceError(
+        'AUDIENCE_SCOPE_DENIED',
+        403,
+        `Asset '${safeRelPath}' is restricted to narrow audience and cannot be read in a bound group`,
+      )
     }
     const targetDigest = input.versionDigest ?? asset.currentDigest
     const version = asset.versions.find(v => v.sha256 === targetDigest)
@@ -2980,7 +3105,10 @@ export class CloudProjectWorkspaceService {
     return active
   }
 
-  private buildKbVisibilitySets(projectCode: string): {
+  private buildKbVisibilitySets(
+    projectCode: string,
+    options?: { readonly excludeNarrow?: boolean | undefined },
+  ): {
     readonly activeSourceDigestsByRawPath: Map<string, string>
     readonly expectedKbRawDigestsByRawPath: Map<string, string>
     readonly removedSourcePaths: Set<string>
@@ -2988,10 +3116,11 @@ export class CloudProjectWorkspaceService {
     const activeSourceDigestsByRawPath = new Map<string, string>()
     const expectedKbRawDigestsByRawPath = new Map<string, string>()
     const removedSourcePaths = new Set<string>()
+    const excludeNarrow = options?.excludeNarrow === true
     for (const asset of tableValues(this.assets)) {
       if (asset.projectCode !== projectCode) continue
       if (asset.kbRawRelPath === null) continue
-      if (asset.status === 'active') {
+      if (asset.status === 'active' && (!excludeNarrow || asset.sourceAudienceScope !== 'narrow')) {
         activeSourceDigestsByRawPath.set(asset.kbRawRelPath, asset.currentDigest)
         if (typeof asset.kbRawDigest === 'string' && asset.kbRawDigest.length > 0) {
           expectedKbRawDigestsByRawPath.set(asset.kbRawRelPath, asset.kbRawDigest)
@@ -3013,7 +3142,7 @@ export class CloudProjectWorkspaceService {
    * any source outside `employeeCtx.pinnedAssetDigests`.
    *
    * @param device - Authenticated enrolled member device.
-   * @param input - Project code, query text, explicit layer (`raw` or `all`), limit, and employee context.
+   * @param input - Project code, query text, explicit layer (`raw` or `all`), limit, and employee or IM co-entry context.
    * @returns Strictly visibility-filtered retrieval hits and denial counts.
    */
   async retrieveKb(
@@ -3024,6 +3153,7 @@ export class CloudProjectWorkspaceService {
       readonly layer?: 'raw' | 'all' | undefined
       readonly limit?: number | undefined
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): Promise<AuthorizedProjectKbRetrieveResult> {
     const safeCode = assertValidProjectCode(input.projectCode)
@@ -3033,9 +3163,20 @@ export class CloudProjectWorkspaceService {
       input.employeeCtx !== undefined ? 'tool_execute' : 'cached_view',
       input.employeeCtx,
       input.employeeCtx !== undefined ? PROJECT_KB_RETRIEVE_TOOL : undefined,
+      input.imCoentryCtx,
     )
+    if (input.imCoentryCtx?.audience === 'group' && !input.imCoentryCtx.groupReadable) {
+      throw new CloudProjectWorkspaceError(
+        'GROUP_READ_DISABLED',
+        403,
+        'Shared project KB retrieval is not enabled on this bound group route',
+      )
+    }
     const dirs = await this.ensureProjectDirectories(safeCode)
-    const { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(safeCode)
+    const { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(
+      safeCode,
+      { excludeNarrow: input.imCoentryCtx?.audience === 'group' },
+    )
     return this.kbWorker.retrieve({
       projectKbRoot: dirs.kbRoot,
       projectTmpDir: dirs.tmpDir,
@@ -3053,7 +3194,7 @@ export class CloudProjectWorkspaceService {
    * Read one verified source document or passage from a project's confined `octopus-kb`.
    *
    * @param device - Authenticated enrolled member device.
-   * @param input - Project code, passage ID or raw path, maxChars, and optional employee context.
+   * @param input - Project code, passage ID or raw path, maxChars, and optional employee or IM co-entry context.
    * @returns Authorized source-verified excerpt.
    */
   async readKbSource(
@@ -3064,6 +3205,7 @@ export class CloudProjectWorkspaceService {
       readonly passageId?: string | undefined
       readonly maxChars?: number | undefined
       readonly employeeCtx?: ProjectEmployeeExecutionContext | undefined
+      readonly imCoentryCtx?: ImHumanCoentryContext | undefined
     },
   ): Promise<AuthorizedProjectKbReadResult> {
     const safeCode = assertValidProjectCode(input.projectCode)
@@ -3073,9 +3215,20 @@ export class CloudProjectWorkspaceService {
       input.employeeCtx !== undefined ? 'tool_execute' : 'cached_view',
       input.employeeCtx,
       input.employeeCtx !== undefined ? PROJECT_KB_READ_TOOL : undefined,
+      input.imCoentryCtx,
     )
+    if (input.imCoentryCtx?.audience === 'group' && !input.imCoentryCtx.groupReadable) {
+      throw new CloudProjectWorkspaceError(
+        'GROUP_READ_DISABLED',
+        403,
+        'Shared project KB reading is not enabled on this bound group route',
+      )
+    }
     const dirs = await this.ensureProjectDirectories(safeCode)
-    const { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(safeCode)
+    const { activeSourceDigestsByRawPath, expectedKbRawDigestsByRawPath, removedSourcePaths } = this.buildKbVisibilitySets(
+      safeCode,
+      { excludeNarrow: input.imCoentryCtx?.audience === 'group' },
+    )
     return this.kbWorker.readVerifiedSource({
       projectKbRoot: dirs.kbRoot,
       projectTmpDir: dirs.tmpDir,

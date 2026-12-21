@@ -903,6 +903,129 @@ export function apply(ctx, config) {
     const planAfterDt = await boot1.adminClient.queryProjectPlan(bob.deviceToken, { projectCode: 'proj-p2-alpha' })
     expect(planAfterDt.items[0]?.status).toBe('done')
 
+    // Shared Assets & KB across Feishu group, DingTalk group, and Desktop (real CloudProjectWorkspaceService + KB)!
+    const feishuAssetPushKey = encodeIngressDeliveryKey({
+      provider: 'feishu',
+      appId: FEISHU_APP_ID,
+      tenantId: FEISHU_TENANT,
+      chatId: 'oc_grp_p2_alpha',
+      chatType: 'group',
+      senderFamily: 'open_id',
+      senderId: ALICE.value,
+      eventId: 'ev_feishu_asset_push_v1',
+    })
+    await boot1.ipc.submitDelivery({
+      deliveryKey: feishuAssetPushKey,
+      requestId: randomUUID(),
+      operatorId: 'operator-feishu-a',
+      prompt: '/asset push notes/shared-field-log.md | # Field Log v1\nStationAlpha baseline reading 42.',
+      sessionId: null,
+      groupAudience: feishuGroupAudience,
+    })
+    const feishuAssetPushRes = await boot1.waitDone(feishuAssetPushKey)
+    expect(feishuAssetPushRes.state).toBe('completed')
+    if (feishuAssetPushRes.state === 'completed') {
+      expect(feishuAssetPushRes.resultText).toContain('notes/shared-field-log.md')
+      expect(feishuAssetPushRes.resultText).toContain('(v1')
+    }
+
+    const dtListAssetsKey = encodeIngressDeliveryKey({
+      provider: 'dingtalk',
+      appId: DINGTALK_CLIENT_ID,
+      tenantId: DINGTALK_CORP_ID,
+      chatId: 'cid_dt_grp_alpha',
+      chatType: 'group',
+      senderFamily: 'open_id',
+      senderId: 'dt_alice_rep',
+      eventId: 'ev_dt_assets_list_v1',
+    })
+    await boot1.ipc.submitDelivery({
+      deliveryKey: dtListAssetsKey,
+      requestId: randomUUID(),
+      operatorId: 'operator-feishu-a',
+      prompt: '/assets',
+      sessionId: null,
+    })
+    const dtListAssetsRes = await boot1.waitDone(dtListAssetsKey)
+    expect(dtListAssetsRes.state).toBe('completed')
+    if (dtListAssetsRes.state === 'completed') {
+      expect(dtListAssetsRes.resultText).toContain('notes/shared-field-log.md')
+    }
+
+    const dtKbKey = encodeIngressDeliveryKey({
+      provider: 'dingtalk',
+      appId: DINGTALK_CLIENT_ID,
+      tenantId: DINGTALK_CORP_ID,
+      chatId: 'cid_dt_grp_alpha',
+      chatType: 'group',
+      senderFamily: 'open_id',
+      senderId: 'dt_alice_rep',
+      eventId: 'ev_dt_kb_v1',
+    })
+    await boot1.ipc.submitDelivery({
+      deliveryKey: dtKbKey,
+      requestId: randomUUID(),
+      operatorId: 'operator-feishu-a',
+      prompt: '/kb StationAlpha baseline',
+      sessionId: null,
+    })
+    const dtKbRes = await boot1.waitDone(dtKbKey)
+    expect(dtKbRes.state).toBe('completed')
+    if (dtKbRes.state === 'completed') {
+      expect(dtKbRes.resultText).toContain('StationAlpha baseline reading 42')
+    }
+
+    const dtAssetPushV2Key = encodeIngressDeliveryKey({
+      provider: 'dingtalk',
+      appId: DINGTALK_CLIENT_ID,
+      tenantId: DINGTALK_CORP_ID,
+      chatId: 'cid_dt_grp_alpha',
+      chatType: 'group',
+      senderFamily: 'open_id',
+      senderId: 'dt_alice_rep',
+      eventId: 'ev_dt_asset_push_v2',
+    })
+    await boot1.ipc.submitDelivery({
+      deliveryKey: dtAssetPushV2Key,
+      requestId: randomUUID(),
+      operatorId: 'operator-feishu-a',
+      prompt: '/asset push notes/shared-field-log.md | # Field Log v2\nStationBeta revised reading 99.',
+      sessionId: null,
+    })
+    const dtAssetPushV2Res = await boot1.waitDone(dtAssetPushV2Key)
+    expect(dtAssetPushV2Res.state).toBe('completed')
+    if (dtAssetPushV2Res.state === 'completed') {
+      expect(dtAssetPushV2Res.resultText).toContain('(v2')
+    }
+
+    const feishuKbV2Key = encodeIngressDeliveryKey({
+      provider: 'feishu',
+      appId: FEISHU_APP_ID,
+      tenantId: FEISHU_TENANT,
+      chatId: 'oc_grp_p2_alpha',
+      chatType: 'group',
+      senderFamily: 'open_id',
+      senderId: ALICE.value,
+      eventId: 'ev_feishu_kb_v2',
+    })
+    await boot1.ipc.submitDelivery({
+      deliveryKey: feishuKbV2Key,
+      requestId: randomUUID(),
+      operatorId: 'operator-feishu-a',
+      prompt: '/kb StationBeta revised',
+      sessionId: null,
+      groupAudience: feishuGroupAudience,
+    })
+    const feishuKbV2Res = await boot1.waitDone(feishuKbV2Key)
+    expect(feishuKbV2Res.state).toBe('completed')
+    if (feishuKbV2Res.state === 'completed') {
+      expect(feishuKbV2Res.resultText).toContain('StationBeta revised reading 99')
+    }
+
+    const desktopAssetsAfterIm = await boot1.adminClient.listProjectAssets(bob.deviceToken, { projectCode: 'proj-p2-alpha' })
+    const sharedFieldAsset = desktopAssetsAfterIm.find(a => a.relativePath === 'notes/shared-field-log.md')
+    expect(sharedFieldAsset?.versions).toHaveLength(2)
+
     // 7. Designated manager Alice creates & triggers a P2 project-owned schedule targeting Bob via Ed25519 actionProof!
     const createPayload = {
       projectCode: 'proj-p2-alpha',

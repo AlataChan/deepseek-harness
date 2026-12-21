@@ -3954,9 +3954,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       : undefined
     const ownerMember = person !== undefined
       ? (feishuParticipantMatch?.memberId
-        ?? this.cloudDeploymentStore.listActiveOrgMembers().find(
-          m => m.authorizedProjects.includes(pinnedSpec.projectCode)
-            && m.feishuPerson !== null
+        ?? this.cloudDeploymentStore.listAllOrgMembers().find(
+          m => m.feishuPerson !== null
             && m.feishuPerson !== undefined
             && personKey(m.feishuPerson) === actorId,
         )?.memberId
@@ -4015,6 +4014,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
 
+      if (
+        audience === 'group'
+        && parsedCoentryCmd.projectCode !== undefined
+        && parsedCoentryCmd.projectCode !== pinnedSpec.projectCode
+      ) {
+        throw new TaskAdmissionError(
+          'grant-mismatch',
+          `Bound group chat is bound exclusively to project '${pinnedSpec.projectCode}' and cannot target '${parsedCoentryCmd.projectCode}'`,
+        )
+      }
+
       const coentryMember = ownerMember !== null ? this.cloudDeploymentStore.getOrgMember(ownerMember) : undefined
       const coentryDevice: AuthenticatedOrgDevice = {
         tenantId: pinnedSpec.revision.tenantId,
@@ -4028,15 +4038,35 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         authorizedProjects: coentryMember?.authorizedProjects ?? [pinnedSpec.projectCode],
         feishuPerson: coentryMember?.feishuPerson ?? person ?? null,
       }
-      const seatPinnedDigests = Object.values(pinnedSpec.leadSeat.projectGrants?.pinnedAssetDigests ?? {})
-      const manifestFileDigests = pinnedSpec.manifest.files.map(f => f.sha256)
-      const pinnedAssetDigests = new Set<string>(
-        [...manifestFileDigests, ...seatPinnedDigests].map(d => d.toLowerCase()),
-      )
-      const imChannelParticipant = {
+      const liveGroupReadable = audience === 'private'
+        ? true
+        : identity.provider === 'dingtalk'
+          ? (() => {
+            const dtRoute = this.cloudDingTalkStore?.findActiveGroupRoute({
+              projectCode: pinnedSpec.projectCode,
+              clientId: identity.appId,
+              corpId: identity.tenantId,
+              conversationId: identity.chatId,
+            })
+            return dtRoute !== undefined && (dtRoute.recipientPolicy === 'dm_only' || dtRoute.groupReadable)
+          })()
+          : (() => {
+            const feishuRoute = this.cloudDeploymentStore.listBoundGroupRoutes().find(route => (
+              route.enabled
+              && route.disabledAt === null
+              && route.projectCode === pinnedSpec.projectCode
+              && route.appId === identity.appId
+              && route.chatId === identity.chatId
+            ))
+            return feishuRoute !== undefined && (feishuRoute.recipientPolicy === 'dm_only' || feishuRoute.groupReadable)
+          })()
+      const imCoentryCtx = {
         channel: identity.provider,
+        audience,
         personKey: actorId,
         linkedMemberId: ownerMember,
+        groupReadable: liveGroupReadable,
+        chatId: identity.chatId,
         verifyLive: () => {
           if (identity.provider === 'dingtalk' && this.cloudDingTalkStore !== undefined) {
             const verdict = this.cloudDingTalkStore.evaluateLiveAccess({
@@ -4086,14 +4116,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         deliveryKey: request.deliveryKey,
         channel: identity.provider,
         device: coentryDevice,
-        employeeCtx: {
-          revisionId: pinnedSpec.revisionId,
-          audience,
-          seatId: pinnedSpec.leadSeat.seatId,
-          pinnedAssetDigests,
-          sourceChannel: identity.provider,
-          imChannelParticipant,
-        },
+        imCoentryCtx,
         projectWorkspace: this.cloudProjectWorkspaceService,
       })
       const coentrySessionId = `im-coentry:${request.requestId}`

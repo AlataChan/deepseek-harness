@@ -1524,6 +1524,7 @@ export {
   type PlanMutationOp,
   type ProjectAgentExecutionContext,
   type VerifiedImChannelExecutionContext,
+  type ImHumanCoentryContext,
   type ProjectEmployeeExecutionContext,
   type CloudProjectWorkspaceServiceOptions,
 } from './cloud-project-workspace.ts'
