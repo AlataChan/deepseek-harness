@@ -23,7 +23,7 @@
  *   4. Real autonomous repeating timer firing WITHOUT manual trigger (`every_seconds: 60`,
  *      `:timer` occurrence key) across real `systemctl restart`, narrowed ACL tool intersection
  *      verified from LLM trace + persisted Session JSONL, isolated separate project delivery store
- *      (`u_im_ingress_project_scheduled_deliveries_deliveries` vs 0 legacy rows), and ZERO
+ *      (`u_im_ingress_project_scheduled_deliveries_attempts` vs 0 legacy rows), and ZERO
  *      duplicate fires/deliveries after a second real `systemctl restart`.
  *   5. Designated-manager Ed25519 `actionProof` edit/budget update, uncertain-send hold surviving
  *      real `systemctl restart` without auto-replay until explicit reconciliation, creator removal
@@ -898,7 +898,7 @@ const derived = await deriveCloudReleaseFromLocalAuthoring({
   desiredAudience: {
     dmMode: 'verified_grant_only',
     groupReadable: true,
-    groupDeliveryPolicy: 'group_reply',
+    groupDeliveryPolicy: 'approved_snapshot_to_group',
     readers: [ALICE, BOB],
     approvers: [ALICE],
   },
@@ -913,6 +913,7 @@ const sub = await client.submitPublicationRequest(alice.token, {
   manifest: derived.manifest,
   files: derived.files,
   audienceScope: 'project_members',
+  includeProjectDetails: true,
 });
 await client.decidePublicationRequest(adminSessionToken, {
   requestId: sub.request.requestId,
@@ -923,18 +924,28 @@ await client.decidePublicationRequest(adminSessionToken, {
   expectedAudienceScope: 'project_members',
   autoActivate: true,
   enableIngress: true,
+  includeProjectDetails: true,
 });
 
 // 3. Bind Feishu group + enforce DingTalk DM-before-group + bind DingTalk group
 const feishuGrpBegin = await client.beginGroupBinding(adminSessionToken, {
-  appId: FEISHU_APP, projectCode: PROJECT, recipientPolicy: 'group_reply', groupReadable: true,
+  appId: FEISHU_APP,
+  projectCode: PROJECT,
+  targetRevisionId: sub.request.candidateRevisionId,
+  authorizedSender: ALICE,
 });
 await injectEvent(makeFeishuMsg('oc_grp_inst_p2', 'group', ALICE.value, '@_user_1 ' + feishuGrpBegin.code));
 await waitFor(async () => {
   const st = await client.getGroupBindingStatus(adminSessionToken, feishuGrpBegin.challenge.challengeId);
   return st.status === 'captured' ? st : null;
 }, 'Feishu group challenge capture');
-await client.confirmGroupBinding(adminSessionToken, { challengeId: feishuGrpBegin.challenge.challengeId });
+await client.confirmGroupBinding(adminSessionToken, {
+  challengeId: feishuGrpBegin.challenge.challengeId,
+  botOpenId: 'ou_inst_bot_p2',
+  recipientPolicy: 'group_reply',
+  groupReadable: true,
+  approvers: [ALICE],
+});
 
 await client.configureDingTalkRoute(adminSessionToken, {
   clientId: DT_CLIENT, corpId: DT_CORP, enabled: true,
@@ -1285,8 +1296,8 @@ if (!narrowedAclToolIntersectionVerified) {
 
 // Verify separate project delivery ingress SQLite table (and 0 legacy rows)!
 const idb = new DatabaseSync('/var/lib/dsh-im/ingress/ingress.sqlite', { readOnly: true });
-const projDelivRows = idb.prepare('SELECT key, value FROM u_im_ingress_project_scheduled_deliveries_deliveries').all();
-const legacyDelivRows = idb.prepare('SELECT key, value FROM u_im_ingress_scheduled_deliveries_deliveries').all();
+const projDelivRows = idb.prepare('SELECT key, value FROM u_im_ingress_project_scheduled_deliveries_attempts').all();
+const legacyDelivRows = idb.prepare('SELECT key, value FROM u_im_ingress_scheduled_deliveries_attempts').all();
 idb.close();
 const parsedProjDeliv = projDelivRows.map(r => JSON.parse(r.value));
 const separateProjectDeliveryIngressVerified = parsedProjDeliv.some(
@@ -1377,6 +1388,7 @@ const selfDtPayload = {
     destinationChatId: 'cid_dm_p2_alice',
     destinationType: 'p2p',
   },
+  budget: { maxStepsPerRun: 4, maxRetriesPerOccurrence: 1, maxConsecutiveFailures: 2, maxTokensPerRun: 2000, maxTokensPerScheduleTotal: 10_000 },
 };
 const selfDtSched = await client.createProjectSchedule(undefined, {
   ...selfDtPayload,
@@ -1400,6 +1412,7 @@ const indepDtPayload = {
     destinationChatId: 'cid_dm_p2_bob',
     destinationType: 'p2p',
   },
+  budget: { maxStepsPerRun: 4, maxRetriesPerOccurrence: 1, maxConsecutiveFailures: 2, maxTokensPerRun: 2000, maxTokensPerScheduleTotal: 10_000 },
 };
 const indepDtSched = await client.createProjectSchedule(undefined, {
   ...indepDtPayload,
@@ -1527,7 +1540,7 @@ try {
   if (err && (err.statusCode === 401 || err.statusCode === 403)) aliceDeniedAfterRemoval = true;
 }
 const dtStatusAfterRemoval = await client.getOrgDingTalkStatus(st.bob.token);
-const aliceDtAfter = dtStatusAfterRemoval.participantGrants.find(g => g.grantId === st.aliceDtGrantId);
+const aliceDtAfter = dtStatusAfterRemoval.participants.find(g => g.grantId === st.aliceDtGrantId);
 
 const dtProactiveBeforeSelf = (await readJsonl(DT_LOG)).filter(e => e.kind === 'proactive').length;
 const selfTrigPayload = {
@@ -1608,7 +1621,8 @@ let cliMutExit3 = false;
 try {
   await runInstalledCli(['project-schedule-create', '--project', PROJECT]);
 } catch (err) {
-  if (err && err.code === 3 && String(err.stderr ?? '').includes('CLI_ROLE_RESTRICTED')) {
+  const combinedOut = String(err?.stdout ?? '') + '\\n' + String(err?.stderr ?? '');
+  if (err && err.code === 3 && combinedOut.includes('CLI_ROLE_RESTRICTED')) {
     cliMutExit3 = true;
   }
 }
@@ -1630,7 +1644,7 @@ await client.disableProjectIdentity(st.adminSessionToken, {
 await writeFile('/var/tmp/p2-stage3.json', JSON.stringify({
   ...st,
   autonomousTimerZeroDuplicatesAcrossRestart,
-  autonomousTimerDeliveriesAfterSecondRestart,
+  autonomousTimerDeliveriesAfterSecondRestart: autoTimerDeliveriesAfterSecondRestart,
   uncertainSendHeldAcrossRestartVerified,
   removedCreatorDingTalkNullMemberIdBlocked,
   creatorRemovalPreservedScheduleVerified,

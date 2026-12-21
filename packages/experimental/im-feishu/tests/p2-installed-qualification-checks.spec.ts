@@ -142,6 +142,6 @@ describe('P2 installed Linux systemd qualification checks', () => {
     expect(source).toContain('p2-force-uncertain.flag')
     expect(source).toContain('systemctl')
     expect(source).toContain('octopus-cloud-cli')
-    expect(source).toContain('u_im_ingress_project_scheduled_deliveries_deliveries')
+    expect(source).toContain('u_im_ingress_project_scheduled_deliveries_attempts')
   })
 })
