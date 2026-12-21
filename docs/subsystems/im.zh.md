@@ -846,6 +846,35 @@ getCloudConnectorService(): CloudConnectorService | undefined
 attachPhaseBServices(services: { readonly artifactStore?: CloudArtifactStore | undefined readonly projectPublication?: CloudProjectPublicationService | undefined readonly attachmentStaging?: TenantAttachmentStagingArea | undefined readonly attachmentLimits?: InboundAttachmentLimitsInput | undefined readonly isModelRouteImageQualified?: | ((route: { readonly provider: string; readonly model: string }) => Promise<boolean> | boolean) | undefined }): void
 
 /**
+ * Enforce per-run step and token ceilings BEFORE a scheduled AgentLoop step begins.
+ *
+ * @param sessionId - Current agent session ID.
+ * @param parentSessionId - Optional parent session ID for standing-team seat sessions.
+ * @returns Allow decision or ceiling-exceeded denial reason.
+ */
+checkScheduledRunPreStep( sessionId: string | undefined, parentSessionId?: string, ): { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+
+/**
+ * Enforce per-run step and token ceilings BEFORE any tool (including side-effecting project
+ * tools) executes inside a scheduled run.
+ *
+ * @param sessionId - Current agent session ID.
+ * @param parentSessionId - Optional parent session ID for standing-team seat sessions.
+ * @returns Allow decision or ceiling-exceeded denial reason.
+ */
+checkScheduledRunPreTool( sessionId: string | undefined, parentSessionId?: string, ): { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+
+/**
+ * Observe live assistant-stream usage frames for an active scheduled run and cancel in-flight
+ * immediately when `maxTokensPerRun` is exceeded.
+ *
+ * @param sessionId - Current agent session ID.
+ * @param parentSessionId - Optional parent session ID for standing-team seat sessions.
+ * @param frame - Assistant stream publication emitted by AgentLoop.
+ */
+recordScheduledRunStreamFrame( sessionId: string | undefined, parentSessionId: string | undefined, frame: AssistantStreamFrame, ): void
+
+/**
  * Read the attached Phase B artifact store when enabled on this runtime.
  *
  * @returns Active cloud artifact store, or undefined.
@@ -1322,7 +1351,7 @@ async handlePublicationAction(request: PublicationActionRequest): Promise<Public
 handleClientDisconnected(): Promise<void>
 ```
 
-Types: [Agent](core.zh.md) · [LiveCredentialTaskScope](credentials.zh.md)
+Types: [Agent](core.zh.md) · [AssistantStreamFrame](core.zh.md) · [LiveCredentialTaskScope](credentials.zh.md)
 
 Source: [`packages/experimental/im-feishu/src/runtime-service.ts`](../../packages/experimental/im-feishu/src/runtime-service.ts)
 <!-- END GENERATED cordis-surface -->
