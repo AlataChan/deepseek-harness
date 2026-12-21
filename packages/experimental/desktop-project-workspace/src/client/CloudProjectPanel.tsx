@@ -38,6 +38,10 @@ import {
   type ProjectWorkbenchOps,
 } from './rpc-client.ts'
 import {
+  CloudProjectSchedulesRail,
+  type ProjectScheduleNativeBroker,
+} from './CloudProjectSchedulesRail.tsx'
+import {
   VAULT_ASSET_FILE_ACCEPT,
   computeSha256Hex,
   encodeBytesBase64,
@@ -119,9 +123,12 @@ export interface CloudProjectPanelProps {
   readonly onPickDownloadDir?: (() => Promise<string | null>) | undefined
   readonly showOverlayToast?: ((text: string) => boolean) | undefined
   readonly activeAssignmentPollMs?: number | undefined
+  readonly projectSyncFreshnessMs?: number | undefined
+  readonly nativeScheduleBroker?: ProjectScheduleNativeBroker | undefined
 }
 
 const DEFAULT_ACTIVE_ASSIGNMENT_POLL_MS = 2500
+const DEFAULT_PROJECT_SYNC_FRESHNESS_MS = 5000
 
 function isActiveCloudAssignmentStatus(status: CloudProjectAssignmentView['status']): boolean {
   return status === 'pending_admission' || status === 'admitted' || status === 'running'
@@ -257,7 +264,22 @@ function cloudActivityKindLabel(
     case 'handoff_decided': return t('cloud.activityKind.handoff_decided')
     case 'handoff_cancelled': return t('cloud.activityKind.handoff_cancelled')
     case 'private_task_event': return t('cloud.activityKind.private_task_event')
+    case 'schedule_executed': return t('cloud.activityKind.schedule_executed')
+    case 'schedule_suppressed': return t('cloud.activityKind.schedule_suppressed')
+    case 'im_coentry_event': return t('cloud.activityKind.im_coentry_event')
     default: return t('cloud.activityKind.other')
+  }
+}
+
+function cloudSourceChannelLabel(
+  channel: 'desktop' | 'feishu' | 'dingtalk' | 'project_schedule',
+  t: TranslateNS<'desktop-project-workspace'>,
+): string {
+  switch (channel) {
+    case 'desktop': return t('cloud.channel.desktop')
+    case 'feishu': return t('cloud.channel.feishu')
+    case 'dingtalk': return t('cloud.channel.dingtalk')
+    case 'project_schedule': return t('cloud.channel.project_schedule')
   }
 }
 
@@ -578,6 +600,8 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     onPickDownloadDir,
     showOverlayToast,
     activeAssignmentPollMs = DEFAULT_ACTIVE_ASSIGNMENT_POLL_MS,
+    projectSyncFreshnessMs = DEFAULT_PROJECT_SYNC_FRESHNESS_MS,
+    nativeScheduleBroker,
   } = props
 
   const matchedSummary = useMemo(
@@ -648,6 +672,11 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
   const uncertainAssignmentsRef = useRef<readonly UncertainAssignmentSubmission[]>([])
   uncertainAssignmentsRef.current = uncertainAssignments
   const [planViewMode, setPlanViewMode] = useState<'table' | 'kanban'>('table')
+  const [railTab, setRailTab] = useState<'overview' | 'schedules'>('overview')
+  const [lastSyncedAtState, setLastSyncedAtState] = useState<ScopedValue<number> | null>(null)
+  const [pageVisible, setPageVisible] = useState<boolean>(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  )
 
   // Visit-scoped server read/preview states: never bleed across project switches or visits.
   const [kbResultState, setKbResultState] = useState<VisitScopedValue<CloudProjectKbRetrieveView> | null>(null)
@@ -948,6 +977,7 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
         return
       }
       setOverviewState({ scopeKey: originScopeKey, data: next })
+      setLastSyncedAtState({ scopeKey: originScopeKey, data: Date.now() })
       setSettledScopeKey(originScopeKey)
       if (quiet) {
         setErrorState(prev => (prev?.scopeKey === originScopeKey && prev.isQueryError ? null : prev))
@@ -1400,6 +1430,70 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
     hasActiveCloudAssignments,
     activeAssignmentPollMs,
     locked,
+    projectCode,
+    activeScopeKey,
+    activeTenantId,
+    loadOverview,
+  ])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const handleVisibility = (): void => {
+      const visible = document.visibilityState !== 'hidden'
+      setPageVisible(visible)
+      if (visible && mountedRef.current && activeScopeKeyRef.current === activeScopeKey && !locked) {
+        void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [activeScopeKey, activeTenantId, loadOverview, locked, projectCode])
+
+  const lastSyncedAt = lastSyncedAtState?.scopeKey === activeScopeKey ? lastSyncedAtState.data : null
+
+  // Bounded open-only freshness reconciliation (reconciles Plan, Assets, Activity, and Schedules
+  // within configured `projectSyncFreshnessMs` without clobbering user drafts; stops when hidden/unmounted/locked).
+  useEffect(() => {
+    const taskPollerCovers = activeView === 'tasks'
+      && hasActiveCloudAssignments
+      && activeAssignmentPollMs > 0
+      && activeAssignmentPollMs <= projectSyncFreshnessMs
+    if (
+      overview === null
+      || !pageVisible
+      || locked
+      || projectSyncFreshnessMs <= 0
+      || taskPollerCovers
+    ) {
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      if (
+        cancelled
+        || !mountedRef.current
+        || activeScopeKeyRef.current !== activeScopeKey
+        || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+      ) {
+        return
+      }
+      void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+    }, projectSyncFreshnessMs)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [
+    overview,
+    lastSyncedAt,
+    pageVisible,
+    locked,
+    projectSyncFreshnessMs,
+    activeView,
+    hasActiveCloudAssignments,
+    activeAssignmentPollMs,
     projectCode,
     activeScopeKey,
     activeTenantId,
@@ -3158,6 +3252,29 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
             </div>
           ) : overview !== null && (
             <>
+              <div className={css.sectionHeader} data-testid="cloud-project-sync-bar">
+                <span className={css.muted} data-testid="cloud-project-sync-status">
+                  {lastSyncedAt !== null
+                    ? t('cloud.sync.freshnessLabel', {
+                      seconds: Math.max(1, Math.round(projectSyncFreshnessMs / 1000)),
+                      time: new Date(lastSyncedAt).toLocaleTimeString(),
+                    })
+                    : t('cloud.sync.freshnessIdle', {
+                      seconds: Math.max(1, Math.round(projectSyncFreshnessMs / 1000)),
+                    })}
+                </span>
+                <button
+                  type="button"
+                  className={css.btn}
+                  data-testid="cloud-project-sync-refresh"
+                  disabled={locked}
+                  onClick={() => {
+                    void loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })
+                  }}
+                >
+                  {t('cloud.sync.refreshBtn')}
+                </button>
+              </div>
               {activeView === 'activity' && (
                 <section className={css.section} data-testid="cloud-view-activity">
                   <div className={css.sectionHeader}>
@@ -3171,12 +3288,27 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
                   ) : (
                     <div className={css.list}>
                       {visibleActivity.map(item => (
-                        <div key={item.eventId} className={css.listItem}>
+                        <div key={item.eventId} className={css.listItem} data-testid={`cloud-activity-item-${item.eventId}`}>
                           <div>
                             <div>{item.summary}</div>
-                            <div className={css.muted}>{item.actorMemberId} · {new Date(item.createdAt).toLocaleString()}</div>
+                            <div className={css.muted}>
+                              {item.actorMemberId}
+                              {item.executionIdentityId !== undefined && item.executionIdentityId !== null && (
+                                <> · {item.executionIdentityId.slice(0, 8)}</>
+                              )}
+                              {' · '}
+                              {new Date(item.createdAt).toLocaleString()}
+                            </div>
                           </div>
                           <div className={css.row}>
+                            {item.sourceChannel !== undefined && (
+                              <span
+                                className={css.badge}
+                                data-testid={`cloud-activity-channel-${item.eventId}`}
+                              >
+                                {cloudSourceChannelLabel(item.sourceChannel, t)}
+                              </span>
+                            )}
                             <span className={css.badge}>{cloudActivityKindLabel(item.kind, t)}</span>
                             {item.visibility === 'private' && (
                               <span className={clsx(css.badge, css.badgePrivate)}>{t('activity.privateBadge')}</span>
@@ -4483,48 +4615,84 @@ export function CloudProjectPanel(props: CloudProjectPanelProps) {
             <div className={css.railHeader}>
               <h3 className={css.railTitle}>{t('cloud.railHeading')}</h3>
             </div>
-            <div className={css.railBody}>
-              <div className={css.section}>
-                <div className={css.muted}>{t('cloud.railOrgLabel')}</div>
-                <div>{overview.summary.organizationName} / {overview.summary.projectCode}</div>
-                <div className={css.muted}>{t('cloud.railRoleLabel')}</div>
-                <div>
-                  <span className={css.badge}>
-                    {overview.summary.isDesignatedManager ? t('cloud.managerBadge') : t('cloud.memberBadge')}
-                  </span>
-                </div>
-                <div className={css.muted}>{t('cloud.railStandingTeamsLabel')}</div>
-                <div>
-                  {overview.summary.standingTeamsQualified
-                    ? t('cloud.railStandingTeamsReady', { teams: overview.summary.supportedStandingTeams.join(', ') })
-                    : t('cloud.railStandingTeamsNotReady')}
-                </div>
-                <div className={css.muted}>{t('cloud.railBoundFolderLabel')}</div>
-                <div>{boundLocalWorkspace !== null ? boundLocalWorkspace.title : t('cloud.railUnboundFolder')}</div>
-              </div>
-              <div className={css.section}>
-                <div className={css.muted}>{t('cloud.railMembersLabel')} ({authorizedMembers.length})</div>
-                <div className={css.list}>
-                  {authorizedMembers.map(m => (
-                    <div key={m.memberId} className={css.row}>
-                      <span>{m.displayName}</span>
-                      {m.isDesignatedManager && <span className={css.badge}>{t('cloud.managerBadge')}</span>}
-                    </div>
-                  ))}
-                </div>
-              </div>
-              <div className={css.section}>
-                <div className={css.muted}>{t('cloud.railTargetsLabel')} ({overview.summary.targets.length})</div>
-                <div className={css.list}>
-                  {overview.summary.targets.map(target => (
-                    <div key={`${target.sourceKind}:${target.publishedTargetId}`} className={css.row}>
-                      <span>{target.name}</span>
-                      <span className={css.badge}>{target.activeRevisionId}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+            <div className={css.railTabs} role="tablist" aria-label={t('cloud.railHeading')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={railTab === 'overview'}
+                className={clsx(css.railTab, railTab === 'overview' && css.railTabActive)}
+                data-testid="cloud-rail-tab-overview"
+                onClick={() => { setRailTab('overview') }}
+              >
+                {t('cloud.railTabOverview')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={railTab === 'schedules'}
+                className={clsx(css.railTab, railTab === 'schedules' && css.railTabActive)}
+                data-testid="cloud-rail-tab-schedules"
+                onClick={() => { setRailTab('schedules') }}
+              >
+                {t('cloud.railTabSchedules')}
+              </button>
             </div>
+            {railTab === 'schedules' ? (
+              <CloudProjectSchedulesRail
+                projectCode={projectCode}
+                isDesignatedManager={overview.summary.isDesignatedManager}
+                schedulesOverview={overview.schedules}
+                locked={locked}
+                cloudOps={cloudOps}
+                onRefresh={() => loadOverview(projectCode, activeScopeKey, activeTenantId, undefined, { quiet: true })}
+                onNotice={(text) => { showToastNotice(activeScopeKey, text) }}
+                nativeBroker={nativeScheduleBroker}
+                t={t}
+              />
+            ) : (
+              <div className={css.railBody}>
+                <div className={css.section}>
+                  <div className={css.muted}>{t('cloud.railOrgLabel')}</div>
+                  <div>{overview.summary.organizationName} / {overview.summary.projectCode}</div>
+                  <div className={css.muted}>{t('cloud.railRoleLabel')}</div>
+                  <div>
+                    <span className={css.badge}>
+                      {overview.summary.isDesignatedManager ? t('cloud.managerBadge') : t('cloud.memberBadge')}
+                    </span>
+                  </div>
+                  <div className={css.muted}>{t('cloud.railStandingTeamsLabel')}</div>
+                  <div>
+                    {overview.summary.standingTeamsQualified
+                      ? t('cloud.railStandingTeamsReady', { teams: overview.summary.supportedStandingTeams.join(', ') })
+                      : t('cloud.railStandingTeamsNotReady')}
+                  </div>
+                  <div className={css.muted}>{t('cloud.railBoundFolderLabel')}</div>
+                  <div>{boundLocalWorkspace !== null ? boundLocalWorkspace.title : t('cloud.railUnboundFolder')}</div>
+                </div>
+                <div className={css.section}>
+                  <div className={css.muted}>{t('cloud.railMembersLabel')} ({authorizedMembers.length})</div>
+                  <div className={css.list}>
+                    {authorizedMembers.map(m => (
+                      <div key={m.memberId} className={css.row}>
+                        <span>{m.displayName}</span>
+                        {m.isDesignatedManager && <span className={css.badge}>{t('cloud.managerBadge')}</span>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className={css.section}>
+                  <div className={css.muted}>{t('cloud.railTargetsLabel')} ({overview.summary.targets.length})</div>
+                  <div className={css.list}>
+                    {overview.summary.targets.map(target => (
+                      <div key={`${target.sourceKind}:${target.publishedTargetId}`} className={css.row}>
+                        <span>{target.name}</span>
+                        <span className={css.badge}>{target.activeRevisionId}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
           </aside>
         )}
       </div>

@@ -103,6 +103,14 @@ export interface AdminConfirmationSpecClient {
     | 'stop_cloud_schedule'
     | 'trigger_cloud_schedule'
     | 'reconcile_cloud_schedule'
+    | 'set_schedule_ceilings'
+    | 'provision_project_identity'
+    | 'rotate_project_identity'
+    | 'renew_project_identity'
+    | 'disable_project_identity'
+    | 'enable_project_identity'
+    | 'revoke_project_identity'
+    | 'emergency_disable_schedule'
     | 'configure_dingtalk_route'
     | 'grant_dingtalk_participant'
     | 'revoke_dingtalk_participant'
@@ -134,6 +142,21 @@ export interface ConnectorWriteConfirmationSpecClient {
   readonly proposedValueSha256: string
   readonly bindingDigest: string
   readonly audience: 'private' | 'group'
+  readonly audienceSummary: string
+}
+
+/** Exact confirmation binding for a P2 designated project manager mutating a project-owned schedule. */
+export interface ProjectScheduleConfirmationSpecClient {
+  readonly action:
+    | 'create_project_schedule'
+    | 'update_project_schedule'
+    | 'stop_project_schedule'
+    | 'trigger_project_schedule'
+    | 'reconcile_project_schedule'
+  readonly organizationName: string
+  readonly projectCode: string
+  readonly targetId: string
+  readonly bindingDigest: string
   readonly audienceSummary: string
 }
 
@@ -454,6 +477,25 @@ export interface NativeAdminBrokerClient {
     readonly body: Record<string, unknown>
     readonly confirmation: ConnectorWriteConfirmationSpecClient
   }): Promise<AdminBrokerApiResponseClient>
+  confirmProjectSchedule?(this: void, args: {
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly actionProof: {
+      readonly deviceId: string
+      readonly challengeId: string
+      readonly signatureBase64: string
+      readonly expiresAt: string
+    }
+    readonly path:
+      | '/v1/org/projects/schedules/create'
+      | '/v1/org/projects/schedules/update'
+      | '/v1/org/projects/schedules/stop'
+      | '/v1/org/projects/schedules/trigger'
+      | '/v1/org/projects/schedules/reconcile'
+    readonly body: Record<string, unknown>
+    readonly confirmation: ProjectScheduleConfirmationSpecClient
+  }): Promise<AdminBrokerApiResponseClient>
   sshInstall(this: void, args: {
     readonly host: string
     readonly port?: number | undefined
@@ -494,6 +536,7 @@ interface RawWindowAdminBroker {
   adminApiRequest(args: Record<string, unknown>): Promise<unknown>
   confirmProjectPublication(args: Record<string, unknown>): Promise<unknown>
   confirmConnectorWrite?(args: Record<string, unknown>): Promise<unknown>
+  confirmProjectSchedule?(args: Record<string, unknown>): Promise<unknown>
   sshInstall(args: Record<string, unknown>): Promise<unknown>
 }
 
@@ -656,6 +699,11 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw?.confirmConnectorWrite) throw unavailableError()
       return adminBrokerApiResponseSchema.parse(await raw.confirmConnectorWrite(args))
+    },
+    confirmProjectSchedule: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw?.confirmProjectSchedule) throw unavailableError()
+      return adminBrokerApiResponseSchema.parse(await raw.confirmProjectSchedule(args))
     },
     sshInstall: async (args) => {
       const raw = getRawWindowBroker()

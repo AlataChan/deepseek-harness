@@ -145,12 +145,202 @@ export interface CloudProjectActivityItemView {
     | 'handoff_decided'
     | 'handoff_cancelled'
     | 'private_task_event'
+    | 'schedule_executed'
+    | 'schedule_suppressed'
+    | 'im_coentry_event'
   readonly visibility: 'shared' | 'private'
   readonly ownerMemberId: string | null
   readonly actorMemberId: string
   readonly summary: string
   readonly targetRef: string | null
+  readonly sourceChannel?: 'desktop' | 'feishu' | 'dingtalk' | 'project_schedule' | undefined
+  readonly executionIdentityId?: string | null | undefined
   readonly createdAt: string
+}
+
+/** Visible least-privilege ACL of a dedicated project agent execution identity. */
+export interface CloudProjectAgentIdentityAclView {
+  readonly projectCode: string
+  readonly hostAdmin: false
+  readonly allowedTools: readonly string[]
+  readonly allowedChannels: readonly ('feishu' | 'dingtalk')[]
+  readonly allowedTargetIds: readonly string[] | null
+}
+
+/** Public lifecycle and ACL view of a dedicated project agent execution identity (never carries secrets). */
+export interface CloudProjectAgentIdentityView {
+  readonly identityId: string
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly displayName: string
+  readonly status: 'active' | 'disabled' | 'revoked'
+  readonly effectiveStatus: 'active' | 'renewal_required' | 'disabled' | 'revoked'
+  readonly rotationGeneration: number
+  readonly credentialFingerprint: string
+  readonly identityAuthSeq: number
+  readonly delegationExpiresAt: string
+  readonly acl: CloudProjectAgentIdentityAclView
+  readonly provisionedByMemberId: string
+  readonly provisionedAt: string
+  readonly lastRotatedAt: string | null
+  readonly lastRenewedAt: string | null
+  readonly disabledAt: string | null
+  readonly disabledReason: string | null
+  readonly revokedAt: string | null
+  readonly revokedReason: string | null
+  readonly updatedAt: string
+}
+
+/** Host-administrator-configured tenant-wide schedule ceilings and dispatcher toggle. */
+export interface CloudTenantScheduleCeilingsView {
+  readonly projectSchedulingEnabled: boolean
+  readonly maxActiveSchedulesPerProject: number
+  readonly maxActiveSchedulesPerTenant: number
+  readonly minIntervalSeconds: number
+  readonly maxStepsPerRun: number
+  readonly maxRetriesPerOccurrence: number
+  readonly maxConsecutiveFailures: number
+  readonly maxTokensPerRun: number
+  readonly maxTokensPerScheduleTotal: number
+  readonly maxTokensPerProjectDaily: number
+  readonly allowedChannels: readonly ('feishu' | 'dingtalk')[]
+  readonly updatedByMemberId: string
+  readonly updatedAt: string
+}
+
+/** Persisted per-schedule execution and token budget ceilings. */
+export interface CloudProjectScheduleBudgetView {
+  readonly maxStepsPerRun: number
+  readonly maxRetriesPerOccurrence: number
+  readonly maxConsecutiveFailures: number
+  readonly maxTokensPerRun: number
+  readonly maxTokensPerScheduleTotal: number
+}
+
+/** Schedule cadence expression projected for project schedules. */
+export type CloudProjectScheduleTimingView =
+  | { readonly kind: 'every'; readonly every_seconds: number }
+  | { readonly kind: 'daily'; readonly daily: { readonly time: string; readonly time_zone: string } }
+  | {
+    readonly kind: 'weekly'
+    readonly weekly: { readonly time: string; readonly time_zone: string; readonly weekdays: readonly number[] }
+  }
+  | { readonly kind: 'cron'; readonly cron: { readonly expression: string; readonly time_zone: string } }
+  | { readonly kind: 'after'; readonly after_seconds: number }
+  | {
+    readonly kind: 'at'
+    readonly at:
+      | string
+      | { readonly date: string; readonly time: string; readonly time_zone: string }
+      | { readonly date_time: string; readonly time_zone: string }
+  }
+
+/** Browser-safe view of a durable project-owned cloud schedule. */
+export interface CloudProjectScheduleView {
+  readonly scheduleRuleId: string
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly dispatchId: string | null
+  readonly targetId: string | null
+  readonly employeeId: string
+  readonly title: string
+  readonly prompt: string
+  readonly timing: CloudProjectScheduleTimingView
+  readonly clientTimeZone: string
+  readonly recipient: {
+    readonly channel: 'feishu' | 'dingtalk'
+    readonly appId: string
+    readonly enterpriseId: string
+    readonly personKey: string
+    readonly memberId: string | null
+    readonly destinationChatId: string
+    readonly destinationType: 'p2p' | 'group'
+  }
+  readonly stopCondition: {
+    readonly maxRuns: number | null
+    readonly endAt: string | null
+    readonly stopOnFailure: boolean
+  }
+  readonly budget?: CloudProjectScheduleBudgetView | undefined
+  readonly state: 'active' | 'paused' | 'suspended' | 'stopped' | 'completed'
+  readonly circuitBreakerState?: 'closed' | 'open_retry' | 'open_token' | undefined
+  readonly executionIdentityId?: string | null | undefined
+  readonly runCount: number
+  readonly consecutiveFailures: number
+  readonly totalTokensUsed?: number | undefined
+  readonly stopReason: string | null
+  readonly lastOccurrenceAt: string | null
+  readonly createdByMemberId: string
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Browser-safe view of one project schedule execution and delivery occurrence. */
+export interface CloudProjectScheduleOccurrenceView {
+  readonly occurrenceKey: string
+  readonly scheduleRuleId: string
+  readonly projectCode: string
+  readonly dispatchId?: string | null | undefined
+  readonly occurrenceAt: string
+  readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'skipped_stopped'
+  readonly deliveryStatus: 'pending' | 'sending' | 'sent' | 'platform_accepted' | 'uncertain' | 'suppressed' | 'failed'
+  readonly deliveryChannel: 'feishu' | 'dingtalk'
+  readonly deliveryReceiptKind: 'none' | 'platform_message_id' | 'platform_accepted' | 'recipient_confirmed'
+  readonly executionIdentityId?: string | null | undefined
+  readonly sentMessageId: string | null
+  readonly recipientConfirmedAt: string | null
+  readonly resultText: string | null
+  readonly reason: string | null
+  readonly attemptCount?: number | undefined
+  readonly retryCount?: number | undefined
+  readonly stepsUsed?: number | undefined
+  readonly tokensUsed?: number | undefined
+  readonly reconciliationAction: 'confirm_delivered' | 'mark_failed' | 'confirm_recipient_receipt' | 'reapprove_recipient_drift' | null
+  readonly reconciliationNote: string | null
+  readonly reconciledByMemberId: string | null
+  readonly reconciledAt: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Project-level schedule, execution history, dedicated identity, and ceiling overview. */
+export interface CloudProjectSchedulesOverview {
+  readonly schedules: readonly CloudProjectScheduleView[]
+  readonly occurrences: readonly CloudProjectScheduleOccurrenceView[]
+  readonly identity: CloudProjectAgentIdentityView | null
+  readonly ceilings: CloudTenantScheduleCeilingsView
+  readonly dispatcherEnabled: boolean
+}
+
+/** Allowed designated-manager project schedule mutation actions. */
+export type CloudProjectScheduleActionKind =
+  | 'create_project_schedule'
+  | 'update_project_schedule'
+  | 'stop_project_schedule'
+  | 'trigger_project_schedule'
+  | 'reconcile_project_schedule'
+
+/** Signed single-use action-proof context prepared by Desktop Host for native OS confirmation. */
+export interface CloudProjectScheduleBrokerPrepared {
+  readonly organizationName: string
+  readonly endpointUrl: string
+  readonly caCertPem: string
+  readonly serverCertSha256: string
+  readonly path:
+    | '/v1/org/projects/schedules/create'
+    | '/v1/org/projects/schedules/update'
+    | '/v1/org/projects/schedules/stop'
+    | '/v1/org/projects/schedules/trigger'
+    | '/v1/org/projects/schedules/reconcile'
+  readonly body: Readonly<Record<string, unknown>>
+  readonly bindingDigest: string
+  readonly targetId: string
+  readonly actionProof: {
+    readonly deviceId: string
+    readonly challengeId: string
+    readonly signatureBase64: string
+    readonly expiresAt: string
+  }
 }
 
 /** One immutable vault asset version record. */
@@ -333,6 +523,7 @@ export interface CloudProjectOverview {
   readonly assignments: readonly CloudProjectAssignmentView[]
   readonly handoffs: readonly CloudProjectHandoffPackageView[]
   readonly disclosureApprovals?: readonly CloudProjectDisclosureApprovalView[] | undefined
+  readonly schedules?: CloudProjectSchedulesOverview | undefined
 }
 
 /** One source project and audience scope restriction contributing to shared content. */
@@ -570,4 +761,14 @@ export interface CloudProjectHubBridge {
   requestDisclosureReview?(input: CloudProjectDisclosureReviewRequestInput): Promise<CloudProjectDisclosureReviewRequestResult>
   cancelDisclosureReview?(input: CloudProjectDisclosureCancelInput): Promise<CloudProjectDisclosureApprovalView>
   listDisclosureApprovals?(projectCode: string): Promise<readonly CloudProjectDisclosureApprovalView[]>
+  listProjectSchedules?(projectCode: string): Promise<CloudProjectSchedulesOverview>
+  listProjectScheduleOccurrences?(input: {
+    readonly projectCode: string
+    readonly scheduleRuleId?: string | undefined
+  }): Promise<readonly CloudProjectScheduleOccurrenceView[]>
+  prepareProjectScheduleBroker?(input: {
+    readonly projectCode: string
+    readonly action: CloudProjectScheduleActionKind
+    readonly payload: Readonly<Record<string, unknown>>
+  }): Promise<CloudProjectScheduleBrokerPrepared>
 }

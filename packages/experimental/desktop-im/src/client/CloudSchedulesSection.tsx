@@ -9,11 +9,15 @@
  */
 
 import { useCallback, useEffect, useState } from 'react'
-import type {
-  CloudOrgConnectionSummary,
-  CloudPhaseCReadinessClient,
-  CloudScheduleClient,
-  CloudScheduleOccurrenceClient,
+import {
+  cloudProjectAgentIdentityClientSchema,
+  cloudTenantScheduleCeilingsClientSchema,
+  type CloudOrgConnectionSummary,
+  type CloudPhaseCReadinessClient,
+  type CloudProjectAgentIdentityClient,
+  type CloudScheduleClient,
+  type CloudScheduleOccurrenceClient,
+  type CloudTenantScheduleCeilingsClient,
 } from '../cloud-publish-schema.ts'
 import type {
   AdminConfirmationSpecClient,
@@ -42,8 +46,18 @@ function scheduleStateKey(state: CloudScheduleClient['state']): ImLocaleKey {
   switch (state) {
     case 'active': return 'cloudSchedulesStateActive'
     case 'paused': return 'cloudSchedulesStatePaused'
+    case 'suspended': return 'cloudSchedulesStateSuspended'
     case 'stopped': return 'cloudSchedulesStateStopped'
     case 'completed': return 'cloudSchedulesStateCompleted'
+  }
+}
+
+function identityStatusKey(status: CloudProjectAgentIdentityClient['effectiveStatus']): ImLocaleKey {
+  switch (status) {
+    case 'active': return 'cloudSchedulesIdentityStatusActive'
+    case 'renewal_required': return 'cloudSchedulesIdentityStatusRenewal'
+    case 'disabled': return 'cloudSchedulesIdentityStatusDisabled'
+    case 'revoked': return 'cloudSchedulesIdentityStatusRevoked'
   }
 }
 
@@ -108,6 +122,26 @@ export function CloudSchedulesSection({
   const [maxRunsText, setMaxRunsText] = useState('')
   const [stopOnFailure, setStopOnFailure] = useState(false)
 
+  // P2 SSH-verified host-admin governance state (ceilings & dedicated project agent execution identities)
+  const [govLoaded, setGovLoaded] = useState(false)
+  const [ceilings, setCeilings] = useState<CloudTenantScheduleCeilingsClient | null>(null)
+  const [identities, setIdentities] = useState<readonly CloudProjectAgentIdentityClient[]>([])
+  const [ceilEnabled, setCeilEnabled] = useState(true)
+  const [ceilMaxProj, setCeilMaxProj] = useState('10')
+  const [ceilMaxTenant, setCeilMaxTenant] = useState('50')
+  const [ceilMinInterval, setCeilMinInterval] = useState('60')
+  const [ceilMaxSteps, setCeilMaxSteps] = useState('12')
+  const [ceilMaxRetries, setCeilMaxRetries] = useState('2')
+  const [ceilMaxConsecFail, setCeilMaxConsecFail] = useState('3')
+  const [ceilMaxTokensRun, setCeilMaxTokensRun] = useState('32000')
+  const [ceilMaxTokensSched, setCeilMaxTokensSched] = useState('500000')
+  const [ceilMaxTokensDaily, setCeilMaxTokensDaily] = useState('1000000')
+  const [idProjectCode, setIdProjectCode] = useState(orgStatus?.authorizedProjects[0] ?? 'proj-a')
+  const [idDisplayName, setIdDisplayName] = useState('')
+  const [idAllowedTools, setIdAllowedTools] = useState('project_plan_query,project_plan_mutate,project_kb_retrieve,project_kb_read')
+  const [idAllowedTargets, setIdAllowedTargets] = useState('')
+  const [idExpiryHours, setIdExpiryHours] = useState('720')
+
   const isAdmin = orgStatus?.role === 'admin' && orgStatus.nativeAdminDevice === true
   const schedulerQualified = phaseCReadiness?.scheduling.qualified ?? false
 
@@ -162,6 +196,187 @@ export function CloudSchedulesSection({
         ? res.body.message
         : t('cloudActionError')
       throw new Error(message)
+    }
+  }
+
+  const callAdminRead = async (path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if (!orgStatus?.tenantId || !orgStatus.endpointUrl) return {}
+    const session = await ensureAdminSession()
+    if (!session) throw new Error(t('cloudDingTalkVerifyAdmin'))
+    const res = await broker.adminApiRequest({
+      tenantId: orgStatus.tenantId,
+      endpointUrl: orgStatus.endpointUrl,
+      caCertPem: orgStatus.caCertPem ?? undefined,
+      serverCertSha256: orgStatus.serverCertSha256 ?? undefined,
+      path,
+      body,
+    })
+    if (res.statusCode !== 200) {
+      const message = typeof res.body === 'object' && res.body !== null && 'message' in res.body && typeof res.body.message === 'string'
+        ? res.body.message
+        : t('cloudActionError')
+      throw new Error(message)
+    }
+    return typeof res.body === 'object' && res.body !== null ? res.body as Record<string, unknown> : {}
+  }
+
+  const applyCeilingsForm = (next: CloudTenantScheduleCeilingsClient): void => {
+    setCeilings(next)
+    setCeilEnabled(next.projectSchedulingEnabled)
+    setCeilMaxProj(String(next.maxActiveSchedulesPerProject))
+    setCeilMaxTenant(String(next.maxActiveSchedulesPerTenant))
+    setCeilMinInterval(String(next.minIntervalSeconds))
+    setCeilMaxSteps(String(next.maxStepsPerRun))
+    setCeilMaxRetries(String(next.maxRetriesPerOccurrence))
+    setCeilMaxConsecFail(String(next.maxConsecutiveFailures))
+    setCeilMaxTokensRun(String(next.maxTokensPerRun))
+    setCeilMaxTokensSched(String(next.maxTokensPerScheduleTotal))
+    setCeilMaxTokensDaily(String(next.maxTokensPerProjectDaily))
+  }
+
+  const refreshAdminGovernance = async (): Promise<void> => {
+    setBusy(true)
+    setErrorMsg(null)
+    try {
+      const [ceilRes, idRes] = await Promise.all([
+        callAdminRead('/v1/admin/schedules/ceilings/get', {}),
+        callAdminRead('/v1/admin/schedules/identities/list', {}),
+      ])
+      if ('ceilings' in ceilRes) {
+        applyCeilingsForm(cloudTenantScheduleCeilingsClientSchema.parse(ceilRes.ceilings))
+      }
+      if ('identities' in idRes && Array.isArray(idRes.identities)) {
+        setIdentities(idRes.identities.map(item => cloudProjectAgentIdentityClientSchema.parse(item)))
+      }
+      setGovLoaded(true)
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSaveCeilings = async (): Promise<void> => {
+    setBusy(true)
+    setErrorMsg(null)
+    setNotice(null)
+    try {
+      const body: Record<string, unknown> = {
+        projectSchedulingEnabled: ceilEnabled,
+        maxActiveSchedulesPerProject: Number.parseInt(ceilMaxProj, 10),
+        maxActiveSchedulesPerTenant: Number.parseInt(ceilMaxTenant, 10),
+        minIntervalSeconds: Number.parseInt(ceilMinInterval, 10),
+        maxStepsPerRun: Number.parseInt(ceilMaxSteps, 10),
+        maxRetriesPerOccurrence: Number.parseInt(ceilMaxRetries, 10),
+        maxConsecutiveFailures: Number.parseInt(ceilMaxConsecFail, 10),
+        maxTokensPerRun: Number.parseInt(ceilMaxTokensRun, 10),
+        maxTokensPerScheduleTotal: Number.parseInt(ceilMaxTokensSched, 10),
+        maxTokensPerProjectDaily: Number.parseInt(ceilMaxTokensDaily, 10),
+        allowedChannels: ceilings?.allowedChannels ?? ['feishu', 'dingtalk'],
+      }
+      await callPrivileged(
+        '/v1/admin/schedules/ceilings/set',
+        body,
+        'set_schedule_ceilings',
+        orgStatus?.tenantId ?? 'tenant',
+        `enabled=${String(ceilEnabled)} · minInterval=${ceilMinInterval}s · maxTokensRun=${ceilMaxTokensRun}`,
+      )
+      setNotice(t('cloudSchedulesCeilingsSavedNotice'))
+      await refreshAdminGovernance()
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleProvisionIdentity = async (): Promise<void> => {
+    setBusy(true)
+    setErrorMsg(null)
+    setNotice(null)
+    try {
+      const tools = idAllowedTools.split(',').map(s => s.trim()).filter(Boolean)
+      const targets = idAllowedTargets.split(',').map(s => s.trim()).filter(Boolean)
+      const hours = Math.max(1, Number.parseInt(idExpiryHours, 10) || 720)
+      const delegationExpiresAt = new Date(Date.now() + hours * 3_600_000).toISOString()
+      await callPrivileged(
+        '/v1/admin/schedules/identities/provision',
+        {
+          projectCode: idProjectCode.trim(),
+          displayName: idDisplayName.trim(),
+          allowedTools: tools,
+          allowedChannels: ['feishu', 'dingtalk'],
+          allowedTargetIds: targets.length > 0 ? targets : null,
+          delegationExpiresAt,
+        },
+        'provision_project_identity',
+        idProjectCode.trim(),
+        `${idProjectCode.trim()} · ${idDisplayName.trim()}`,
+      )
+      setIdDisplayName('')
+      setNotice(t('cloudSchedulesIdentityProvisionedNotice'))
+      await refreshAdminGovernance()
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleIdentityLifecycle = async (
+    identity: CloudProjectAgentIdentityClient,
+    kind: 'rotate' | 'renew' | 'disable' | 'enable' | 'revoke',
+  ): Promise<void> => {
+    setBusy(true)
+    setErrorMsg(null)
+    setNotice(null)
+    try {
+      const actionMap: Record<typeof kind, AdminConfirmationSpecClient['action']> = {
+        rotate: 'rotate_project_identity',
+        renew: 'renew_project_identity',
+        disable: 'disable_project_identity',
+        enable: 'enable_project_identity',
+        revoke: 'revoke_project_identity',
+      }
+      const body: Record<string, unknown> = {
+        identityId: identity.identityId,
+        ...(kind === 'renew' ? { delegationExpiresAt: new Date(Date.now() + 30 * 24 * 3_600_000).toISOString() } : {}),
+        ...(kind === 'disable' || kind === 'revoke' ? { reason: `${kind} from Desktop host-admin settings` } : {}),
+      }
+      await callPrivileged(
+        `/v1/admin/schedules/identities/${kind}`,
+        body,
+        actionMap[kind],
+        identity.identityId,
+        `${identity.projectCode} · ${identity.displayName} (${kind})`,
+      )
+      setNotice(t('cloudSchedulesIdentityUpdatedNotice'))
+      await refreshAdminGovernance()
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleEmergencyDisable = async (rule: CloudScheduleClient): Promise<void> => {
+    setBusy(true)
+    setErrorMsg(null)
+    setNotice(null)
+    try {
+      await callPrivileged(
+        '/v1/admin/schedules/emergency-disable',
+        { scheduleRuleId: rule.scheduleRuleId, reason: 'Emergency disabled by host admin from Desktop' },
+        'emergency_disable_schedule',
+        rule.scheduleRuleId,
+        `${rule.projectCode} · ${rule.title}`,
+      )
+      setNotice(t('cloudSchedulesEmergencyDisabledNotice'))
+      await refresh()
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -426,6 +641,9 @@ export function CloudSchedulesSection({
                   <button type="button" className={css.button} disabled={busy} onClick={() => { void handleStop(rule) }} data-testid={`cloud-sched-stop-${rule.scheduleRuleId}`}>
                     {t('cloudSchedulesStopBtn')}
                   </button>
+                  <button type="button" className={css.button} disabled={busy} onClick={() => { void handleEmergencyDisable(rule) }} data-testid={`cloud-sched-emergency-${rule.scheduleRuleId}`}>
+                    {t('cloudSchedulesEmergencyDisableBtn')}
+                  </button>
                 </div>
               )}
             </div>
@@ -467,6 +685,166 @@ export function CloudSchedulesSection({
           ))
         )}
       </div>
+      {isAdmin && (
+        <div className={css.manualSection} data-testid="cloud-schedules-admin-governance">
+          <h5>{t('cloudSchedulesAdminGovHeading')}</h5>
+          <div className={css.actions}>
+            <button
+              type="button"
+              className={css.button}
+              disabled={busy}
+              onClick={() => { void refreshAdminGovernance() }}
+              data-testid="cloud-schedules-gov-load-btn"
+            >
+              {t('cloudSchedulesAdminGovLoadBtn')}
+            </button>
+          </div>
+          {govLoaded && (
+            <>
+              <div className={css.manualSection} data-testid="cloud-schedules-ceilings-panel">
+                <h5>{t('cloudSchedulesCeilingsHeading')}</h5>
+                <div className={css.fields}>
+                  <label className={css.checkboxRow}>
+                    <input
+                      type="checkbox"
+                      checked={ceilEnabled}
+                      onChange={(e) => { setCeilEnabled(e.target.checked) }}
+                      disabled={busy}
+                      data-testid="cloud-ceilings-enabled-checkbox"
+                    />
+                    <span>{t('cloudSchedulesCeilingsEnabledLabel')}</span>
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxProjLabel')}</span>
+                    <input value={ceilMaxProj} onChange={(e) => { setCeilMaxProj(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-proj" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxTenantLabel')}</span>
+                    <input value={ceilMaxTenant} onChange={(e) => { setCeilMaxTenant(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-tenant" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMinIntervalLabel')}</span>
+                    <input value={ceilMinInterval} onChange={(e) => { setCeilMinInterval(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-min-interval" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxStepsLabel')}</span>
+                    <input value={ceilMaxSteps} onChange={(e) => { setCeilMaxSteps(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-steps" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxRetriesLabel')}</span>
+                    <input value={ceilMaxRetries} onChange={(e) => { setCeilMaxRetries(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-retries" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxConsecFailLabel')}</span>
+                    <input value={ceilMaxConsecFail} onChange={(e) => { setCeilMaxConsecFail(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-consec-fail" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxTokensRunLabel')}</span>
+                    <input value={ceilMaxTokensRun} onChange={(e) => { setCeilMaxTokensRun(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-tokens-run" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxTokensSchedLabel')}</span>
+                    <input value={ceilMaxTokensSched} onChange={(e) => { setCeilMaxTokensSched(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-tokens-sched" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesCeilingsMaxTokensDailyLabel')}</span>
+                    <input value={ceilMaxTokensDaily} onChange={(e) => { setCeilMaxTokensDaily(e.target.value) }} disabled={busy} data-testid="cloud-ceilings-max-tokens-daily" />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className={css.button}
+                  disabled={busy}
+                  onClick={() => { void handleSaveCeilings() }}
+                  data-testid="cloud-ceilings-save-btn"
+                >
+                  {t('cloudSchedulesCeilingsSaveBtn')}
+                </button>
+              </div>
+
+              <div className={css.manualSection} data-testid="cloud-schedules-identities-panel">
+                <h5>{t('cloudSchedulesIdentitiesHeading')}</h5>
+                <div className={css.fields}>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesIdentityProjectLabel')}</span>
+                    <input value={idProjectCode} onChange={(e) => { setIdProjectCode(e.target.value) }} disabled={busy} data-testid="cloud-identity-project" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesIdentityNameLabel')}</span>
+                    <input value={idDisplayName} onChange={(e) => { setIdDisplayName(e.target.value) }} disabled={busy} data-testid="cloud-identity-name" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesIdentityToolsLabel')}</span>
+                    <input value={idAllowedTools} onChange={(e) => { setIdAllowedTools(e.target.value) }} disabled={busy} data-testid="cloud-identity-tools" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesIdentityTargetsLabel')}</span>
+                    <input value={idAllowedTargets} onChange={(e) => { setIdAllowedTargets(e.target.value) }} disabled={busy} data-testid="cloud-identity-targets" />
+                  </label>
+                  <label className={css.field}>
+                    <span>{t('cloudSchedulesIdentityExpiryHoursLabel')}</span>
+                    <input value={idExpiryHours} onChange={(e) => { setIdExpiryHours(e.target.value) }} disabled={busy} data-testid="cloud-identity-expiry-hours" />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className={css.button}
+                  disabled={busy || !idProjectCode.trim() || !idDisplayName.trim()}
+                  onClick={() => { void handleProvisionIdentity() }}
+                  data-testid="cloud-identity-provision-btn"
+                >
+                  {t('cloudSchedulesIdentityProvisionBtn')}
+                </button>
+
+                {identities.length === 0 ? (
+                  <p className={css.hint}>{t('cloudSchedulesIdentitiesEmpty')}</p>
+                ) : (
+                  identities.map(identity => (
+                    <div key={identity.identityId} className={css.fileRow} data-testid={`cloud-identity-row-${identity.identityId}`}>
+                      <div>
+                        <strong>{`${identity.projectCode} · ${identity.displayName}`}</strong>
+                        <div className={css.monoMeta}>
+                          {`${t(identityStatusKey(identity.effectiveStatus))} · ${t('cloudSchedulesIdentityHostAdminNo')} · ${t('cloudSchedulesIdentityGenLabel')} ${identity.rotationGeneration} · ${identity.delegationExpiresAt}`}
+                        </div>
+                        <div className={css.monoMeta}>
+                          {`${identity.acl.allowedTools.join(', ')} · ${identity.acl.allowedChannels.join('/')}`}
+                        </div>
+                      </div>
+                      <div className={css.actions}>
+                        {identity.status !== 'revoked' && (
+                          <>
+                            <button type="button" className={css.button} disabled={busy} onClick={() => { void handleIdentityLifecycle(identity, 'rotate') }} data-testid={`cloud-identity-rotate-${identity.identityId}`}>
+                              {t('cloudSchedulesIdentityRotateBtn')}
+                            </button>
+                            <button type="button" className={css.button} disabled={busy} onClick={() => { void handleIdentityLifecycle(identity, 'renew') }} data-testid={`cloud-identity-renew-${identity.identityId}`}>
+                              {t('cloudSchedulesIdentityRenewBtn')}
+                            </button>
+                          </>
+                        )}
+                        {identity.status === 'active' && (
+                          <button type="button" className={css.button} disabled={busy} onClick={() => { void handleIdentityLifecycle(identity, 'disable') }} data-testid={`cloud-identity-disable-${identity.identityId}`}>
+                            {t('cloudSchedulesIdentityDisableBtn')}
+                          </button>
+                        )}
+                        {identity.status === 'disabled' && (
+                          <button type="button" className={css.button} disabled={busy} onClick={() => { void handleIdentityLifecycle(identity, 'enable') }} data-testid={`cloud-identity-enable-${identity.identityId}`}>
+                            {t('cloudSchedulesIdentityEnableBtn')}
+                          </button>
+                        )}
+                        {identity.status !== 'revoked' && (
+                          <button type="button" className={css.button} disabled={busy} onClick={() => { void handleIdentityLifecycle(identity, 'revoke') }} data-testid={`cloud-identity-revoke-${identity.identityId}`}>
+                            {t('cloudSchedulesIdentityRevokeBtn')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
     </section>
   )
 }

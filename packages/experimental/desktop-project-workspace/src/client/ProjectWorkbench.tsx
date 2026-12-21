@@ -67,6 +67,7 @@ export interface ProjectWorkbenchInjected {
   readonly onSelectLocalWorkspace?: ((workspaceId: string) => void) | undefined
   readonly showOverlayToast?: ((text: string) => boolean) | undefined
   readonly activeAssignmentPollMs?: number | undefined
+  readonly projectSyncFreshnessMs?: number | undefined
 }
 
 const NOOP_SUBSCRIBE = (): (() => void) => () => {}
@@ -144,6 +145,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
     onSelectLocalWorkspace,
     showOverlayToast,
     activeAssignmentPollMs,
+    projectSyncFreshnessMs,
   } = props
   const locale = props.useActiveLocale(value => value)
   const workspaceSnapshot = props.useProjectWorkspaces(state => state)
@@ -962,6 +964,7 @@ export function ProjectWorkbench(props: ProjectWorkbenchProps) {
             onPickDownloadDir={onPickDownloadDir}
             showOverlayToast={showOverlayToast}
             activeAssignmentPollMs={activeAssignmentPollMs}
+            projectSyncFreshnessMs={projectSyncFreshnessMs}
           />
         </>
       ) : workspaces.length === 0 ? (

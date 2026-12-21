@@ -437,6 +437,11 @@ export function CloudDingTalkSettings({
   }
 
   const dtReadiness = phaseCReadiness?.channels.dingtalk
+  const hasActiveDmGrantForGroupProject = Boolean(
+    orgDtStatus?.participants.some(
+      grant => grant.status === 'active' && grant.projectCode === groupProject.trim(),
+    ),
+  )
   const statusKey = result?.listenerState === 'active' || orgDtStatus?.listenerState === 'active'
     ? 'cloudDingTalkReady'
     : (result?.configured === true || Boolean(orgDtStatus?.routeConfig)) ? 'cloudDingTalkStopped' : 'cloudDingTalkNotConfigured'
@@ -638,13 +643,18 @@ export function CloudDingTalkSettings({
               <button
                 type="button"
                 className={css.button}
-                disabled={disabled || !groupProject.trim()}
+                disabled={disabled || !groupProject.trim() || !hasActiveDmGrantForGroupProject}
                 onClick={() => void handleBeginGroupChallenge()}
                 data-testid="cloud-dingtalk-group-begin-btn"
               >
                 {t('cloudDingTalkGroupBeginBtn')}
               </button>
             </div>
+            {!hasActiveDmGrantForGroupProject && (
+              <p className={css.hint} data-testid="cloud-dingtalk-dm-prereq-notice">
+                {t('cloudDingTalkGroupDmPrereqNotice')}
+              </p>
+            )}
             {groupChallenge && (
               <div className={css.notice} data-testid="cloud-dingtalk-group-challenge-box">
                 <div className={css.monoMeta}>{groupChallenge.instruction}</div>

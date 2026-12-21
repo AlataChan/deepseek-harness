@@ -34,6 +34,10 @@ import type {
   CloudProjectOverview,
   CloudProjectPlanMutateInput,
   CloudProjectPlanMutateResult,
+  CloudProjectScheduleActionKind,
+  CloudProjectScheduleBrokerPrepared,
+  CloudProjectScheduleOccurrenceView,
+  CloudProjectSchedulesOverview,
   ProjectBundle,
   ProjectCredentialBinding,
   ProjectMentionKind,
@@ -88,6 +92,16 @@ export interface CloudProjectWorkbenchOps {
   requestDisclosureReview?(input: CloudProjectDisclosureReviewRequestInput): Promise<CloudProjectDisclosureReviewRequestResult>
   cancelDisclosureReview?(input: CloudProjectDisclosureCancelInput): Promise<CloudProjectDisclosureApprovalView>
   listDisclosureApprovals?(projectCode: string): Promise<readonly CloudProjectDisclosureApprovalView[]>
+  listProjectSchedules?(projectCode: string): Promise<CloudProjectSchedulesOverview>
+  listProjectScheduleOccurrences?(input: {
+    readonly projectCode: string
+    readonly scheduleRuleId?: string | undefined
+  }): Promise<readonly CloudProjectScheduleOccurrenceView[]>
+  prepareProjectScheduleBroker?(input: {
+    readonly projectCode: string
+    readonly action: CloudProjectScheduleActionKind
+    readonly payload: Readonly<Record<string, unknown>>
+  }): Promise<CloudProjectScheduleBrokerPrepared>
 }
 
 /** Browser operations consumed by the four-view Project Space workbench. */
@@ -263,6 +277,9 @@ export function createProjectWorkbenchOps(connection: ConnectionHandle): Project
       requestDisclosureReview: input => invoke<CloudProjectDisclosureReviewRequestResult>('requestCloudDisclosureReview', input),
       cancelDisclosureReview: input => invoke<CloudProjectDisclosureApprovalView>('cancelCloudDisclosureReview', input),
       listDisclosureApprovals: projectCode => invoke<readonly CloudProjectDisclosureApprovalView[]>('listCloudDisclosureApprovals', { projectCode }),
+      listProjectSchedules: projectCode => invoke<CloudProjectSchedulesOverview>('listCloudProjectSchedules', { projectCode }),
+      listProjectScheduleOccurrences: input => invoke<readonly CloudProjectScheduleOccurrenceView[]>('listCloudProjectScheduleOccurrences', input),
+      prepareProjectScheduleBroker: input => invoke<CloudProjectScheduleBrokerPrepared>('prepareCloudProjectScheduleBroker', input),
     },
   }
 }

@@ -38,12 +38,19 @@ import type {
   CloudProjectPlanBoardView,
   CloudProjectPlanMutateInput,
   CloudProjectPlanMutateResult,
+  CloudProjectScheduleActionKind,
+  CloudProjectScheduleBrokerPrepared,
+  CloudProjectScheduleOccurrenceView,
+  CloudProjectSchedulesOverview,
+  CloudProjectScheduleView,
 } from '@deepseek-ai/dsh-experimental-project-workspace'
 import {
   disclosureMetadataSchema,
   evaluateDisclosurePolicy,
   type CloudProjectAssetRecord,
   type CloudProjectRenewedApprovalRecord,
+  type CloudScheduleOccurrenceRecord,
+  type CloudScheduleRecord,
   type HandoffExportPackage,
   type PlanMutationOp,
   type RemoteResidentAdminClient,
@@ -55,6 +62,11 @@ export interface EnrolledProjectClientHandle {
   readonly deviceToken: string
   readonly memberId: string
   readonly organizationName: string
+  readonly prepareProjectScheduleBroker?: (input: {
+    readonly projectCode: string
+    readonly action: CloudProjectScheduleActionKind
+    readonly payload: Readonly<Record<string, unknown>>
+  }) => Promise<CloudProjectScheduleBrokerPrepared>
 }
 
 /** Provider callback returning the enrolled member's pinned HTTPS client or null when offline/un-enrolled. */
@@ -145,6 +157,64 @@ function mapDisclosureApproval(rec: CloudProjectRenewedApprovalRecord): CloudPro
   }
 }
 
+function mapScheduleRecord(rec: CloudScheduleRecord): CloudProjectScheduleView {
+  return {
+    scheduleRuleId: rec.scheduleRuleId,
+    tenantId: rec.tenantId,
+    projectCode: rec.projectCode,
+    dispatchId: rec.dispatchId ?? null,
+    targetId: rec.targetId ?? null,
+    employeeId: rec.employeeId,
+    title: rec.title,
+    prompt: rec.prompt,
+    timing: rec.timing,
+    clientTimeZone: rec.clientTimeZone,
+    recipient: rec.recipient,
+    stopCondition: rec.stopCondition,
+    ...(rec.budget !== undefined ? { budget: rec.budget } : {}),
+    state: rec.state,
+    ...(rec.circuitBreakerState !== undefined ? { circuitBreakerState: rec.circuitBreakerState } : {}),
+    ...(rec.executionIdentityId !== undefined ? { executionIdentityId: rec.executionIdentityId } : {}),
+    runCount: rec.runCount,
+    consecutiveFailures: rec.consecutiveFailures,
+    ...(rec.totalTokensUsed !== undefined ? { totalTokensUsed: rec.totalTokensUsed } : {}),
+    stopReason: rec.stopReason,
+    lastOccurrenceAt: rec.lastOccurrenceAt,
+    createdByMemberId: rec.createdByMemberId,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  }
+}
+
+function mapOccurrenceRecord(rec: CloudScheduleOccurrenceRecord): CloudProjectScheduleOccurrenceView {
+  return {
+    occurrenceKey: rec.occurrenceKey,
+    scheduleRuleId: rec.scheduleRuleId,
+    projectCode: rec.projectCode,
+    ...(rec.dispatchId !== undefined ? { dispatchId: rec.dispatchId } : {}),
+    occurrenceAt: rec.occurrenceAt,
+    executionStatus: rec.executionStatus,
+    deliveryStatus: rec.deliveryStatus,
+    deliveryChannel: rec.deliveryChannel,
+    deliveryReceiptKind: rec.deliveryReceiptKind,
+    ...(rec.executionIdentityId !== undefined ? { executionIdentityId: rec.executionIdentityId } : {}),
+    sentMessageId: rec.sentMessageId,
+    recipientConfirmedAt: rec.recipientConfirmedAt,
+    resultText: rec.resultText,
+    reason: rec.reason,
+    ...(rec.attemptCount !== undefined ? { attemptCount: rec.attemptCount } : {}),
+    ...(rec.retryCount !== undefined ? { retryCount: rec.retryCount } : {}),
+    ...(rec.stepsUsed !== undefined ? { stepsUsed: rec.stepsUsed } : {}),
+    ...(rec.tokensUsed !== undefined ? { tokensUsed: rec.tokensUsed } : {}),
+    reconciliationAction: rec.reconciliationAction,
+    reconciliationNote: rec.reconciliationNote,
+    reconciledByMemberId: rec.reconciledByMemberId,
+    reconciledAt: rec.reconciledAt,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  }
+}
+
 function mapPlanOps(ops: CloudProjectPlanMutateInput['operations']): PlanMutationOp[] {
   return ops.map((op): PlanMutationOp => {
     if (op.kind === 'remove_item') {
@@ -225,7 +295,7 @@ export function createCloudProjectHubBridge(
     async getProjectOverview(projectCode: string): Promise<CloudProjectOverview> {
       const { client, deviceToken } = await requireEnrolled()
       try {
-        const [projects, plan, activity, assets, assignments, handoffs, disclosureApprovals] = await Promise.all([
+        const [projects, plan, activity, assets, assignments, handoffs, disclosureApprovals, schedulesOverview] = await Promise.all([
           client.listJoinedCloudProjects(deviceToken),
           client.queryProjectPlan(deviceToken, { projectCode }),
           client.listProjectActivity(deviceToken, { projectCode, limit: 100 }),
@@ -233,6 +303,20 @@ export function createCloudProjectHubBridge(
           client.listProjectAssignments(deviceToken, projectCode),
           client.listProjectHandoffs(deviceToken, projectCode),
           client.listRenewedDisclosureApprovals(deviceToken, projectCode),
+          Promise.all([
+            client.listProjectSchedules(deviceToken, { projectCode }),
+            client.listProjectScheduleOccurrences(deviceToken, { projectCode }),
+          ]).then(([listed, occs]): CloudProjectSchedulesOverview => ({
+            schedules: listed.schedules.map(mapScheduleRecord),
+            occurrences: occs.occurrences.map(mapOccurrenceRecord),
+            identity: listed.identity,
+            ceilings: listed.ceilings,
+            dispatcherEnabled: listed.dispatcherEnabled,
+          })).catch((err: unknown) => {
+            // Pre-P2 servers without `/v1/org/projects/schedules/*` stay readable without failing P1 overview.
+            void err
+            return undefined
+          }),
         ])
         const summary = projects.find(p => p.projectCode === projectCode)
         if (!summary) {
@@ -249,6 +333,7 @@ export function createCloudProjectHubBridge(
           assignments,
           handoffs: handoffs.map(mapHandoffPackage),
           disclosureApprovals: disclosureApprovals.map(mapDisclosureApproval),
+          ...(schedulesOverview !== undefined ? { schedules: schedulesOverview } : {}),
         }
       } catch (error) {
         throw toBridgeError(error, `Failed to load cloud project '${projectCode}'`)
@@ -590,6 +675,57 @@ export function createCloudProjectHubBridge(
         return res.map(mapDisclosureApproval)
       } catch (error) {
         throw toBridgeError(error, 'Failed to list renewed disclosure approvals')
+      }
+    },
+
+    async listProjectSchedules(projectCode: string): Promise<CloudProjectSchedulesOverview> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const [listed, occs] = await Promise.all([
+          client.listProjectSchedules(deviceToken, { projectCode }),
+          client.listProjectScheduleOccurrences(deviceToken, { projectCode }),
+        ])
+        return {
+          schedules: listed.schedules.map(mapScheduleRecord),
+          occurrences: occs.occurrences.map(mapOccurrenceRecord),
+          identity: listed.identity,
+          ceilings: listed.ceilings,
+          dispatcherEnabled: listed.dispatcherEnabled,
+        }
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to list cloud project schedules')
+      }
+    },
+
+    async listProjectScheduleOccurrences(input: {
+      readonly projectCode: string
+      readonly scheduleRuleId?: string | undefined
+    }): Promise<readonly CloudProjectScheduleOccurrenceView[]> {
+      const { client, deviceToken } = await requireEnrolled()
+      try {
+        const res = await client.listProjectScheduleOccurrences(deviceToken, input)
+        return res.occurrences.map(mapOccurrenceRecord)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to list cloud project schedule occurrences')
+      }
+    },
+
+    async prepareProjectScheduleBroker(input: {
+      readonly projectCode: string
+      readonly action: CloudProjectScheduleActionKind
+      readonly payload: Readonly<Record<string, unknown>>
+    }): Promise<CloudProjectScheduleBrokerPrepared> {
+      const handle = await requireEnrolled()
+      if (handle.prepareProjectScheduleBroker === undefined) {
+        throw createCodedBridgeError(
+          'PROJECT_SCHEDULE_BROKER_UNAVAILABLE',
+          'Native project schedule confirmation preparation is unavailable on this connection',
+        )
+      }
+      try {
+        return await handle.prepareProjectScheduleBroker(input)
+      } catch (error) {
+        throw toBridgeError(error, 'Failed to prepare native confirmation proof for project schedule')
       }
     },
   }

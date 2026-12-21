@@ -111,6 +111,10 @@ import type {
   CloudProjectOverview,
   CloudProjectPlanMutateInput,
   CloudProjectPlanMutateResult,
+  CloudProjectScheduleActionKind,
+  CloudProjectScheduleBrokerPrepared,
+  CloudProjectScheduleOccurrenceView,
+  CloudProjectSchedulesOverview,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import { runProjectPlanExport } from './plan-export.ts'
 import type {
@@ -4911,6 +4915,70 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
       const bridge = this.requireCloudBridge()
       if (bridge.listDisclosureApprovals === undefined) return []
       return bridge.listDisclosureApprovals(input.projectCode)
+    })
+  }
+
+  /**
+   * List project-owned schedules, execution history, dedicated agent identity ACL/lifecycle,
+   * and host-configured tenant ceilings visible to an authorized member on a joined project.
+   * @param input - Target project code.
+   * @returns Project schedules overview.
+   */
+  @Remote
+  listCloudProjectSchedules(
+    input: { readonly projectCode: string },
+  ): Promise<CloudProjectSchedulesOverview> {
+    return this.run(async () => {
+      const bridge = this.requireCloudBridge()
+      if (bridge.listProjectSchedules === undefined) {
+        throw new RemoteError(
+          'desktopProjectWorkspace/failed',
+          'Project schedules are unavailable on the active cloud project bridge',
+          { code: 'CLOUD_PROJECT_SCHEDULES_UNAVAILABLE' },
+        )
+      }
+      return bridge.listProjectSchedules(input.projectCode)
+    })
+  }
+
+  /**
+   * List execution and delivery occurrence history for a project's schedules.
+   * @param input - Project code and optional schedule rule UUID filter.
+   * @returns Ordered project schedule occurrence history.
+   */
+  @Remote
+  listCloudProjectScheduleOccurrences(
+    input: { readonly projectCode: string; readonly scheduleRuleId?: string | undefined },
+  ): Promise<readonly CloudProjectScheduleOccurrenceView[]> {
+    return this.run(async () => {
+      const bridge = this.requireCloudBridge()
+      if (bridge.listProjectScheduleOccurrences === undefined) return []
+      return bridge.listProjectScheduleOccurrences(input)
+    })
+  }
+
+  /**
+   * Prepare pinned TLS metadata and a single-use Ed25519 `actionProof` for a designated
+   * project manager mutating a project schedule via OS-native confirmation.
+   * @param input - Project code, exact schedule action, and canonical payload.
+   * @returns Native confirmation broker context (never exposes raw device bearer tokens or private keys).
+   */
+  @Remote
+  prepareCloudProjectScheduleBroker(input: {
+    readonly projectCode: string
+    readonly action: CloudProjectScheduleActionKind
+    readonly payload: Readonly<Record<string, unknown>>
+  }): Promise<CloudProjectScheduleBrokerPrepared> {
+    return this.run(async () => {
+      const bridge = this.requireCloudBridge()
+      if (bridge.prepareProjectScheduleBroker === undefined) {
+        throw new RemoteError(
+          'desktopProjectWorkspace/failed',
+          'Native confirmation broker preparation for project schedules is unavailable',
+          { code: 'CLOUD_PROJECT_SCHEDULES_UNAVAILABLE' },
+        )
+      }
+      return bridge.prepareProjectScheduleBroker(input)
     })
   }
 }

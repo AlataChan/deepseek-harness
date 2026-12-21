@@ -1709,12 +1709,16 @@ export const cloudClarificationAnswerResultClientSchema = z.object({
 /** Result returned when answering a saved follow-up clarification. */
 export type CloudClarificationAnswerResultClient = z.infer<typeof cloudClarificationAnswerResultClientSchema>
 
-/** Browser-safe schema for a tenant-owned Phase C cloud schedule. */
+/** Browser-safe schema for a tenant-owned or project-owned cloud schedule. */
 export const cloudScheduleClientSchema = z.object({
   scheduleRuleId: z.uuid(),
   scheduleServiceId: z.string().min(1).nullable(),
   tenantId: z.string().min(1),
   projectCode: z.string().min(1),
+  ownershipKind: z.enum(['tenant', 'project']).optional(),
+  dispatchId: z.string().min(1).nullable().optional(),
+  targetId: z.string().min(1).nullable().optional(),
+  executionIdentityId: z.string().min(1).nullable().optional(),
   employeeId: z.string().min(1),
   title: z.string().min(1),
   prompt: z.string().min(1),
@@ -1755,14 +1759,24 @@ export const cloudScheduleClientSchema = z.object({
     destinationChatId: z.string().min(1),
     destinationType: z.enum(['p2p', 'group']),
   }).strict(),
+  recipientRevision: z.string().min(1).nullable().optional(),
   stopCondition: z.object({
     maxRuns: z.number().int().positive().nullable(),
     endAt: z.iso.datetime().nullable(),
     stopOnFailure: z.boolean(),
   }).strict(),
-  state: z.enum(['active', 'paused', 'stopped', 'completed']),
+  budget: z.object({
+    maxStepsPerRun: z.number().int().positive(),
+    maxRetriesPerOccurrence: z.number().int().nonnegative(),
+    maxConsecutiveFailures: z.number().int().positive(),
+    maxTokensPerRun: z.number().int().positive(),
+    maxTokensPerScheduleTotal: z.number().int().positive(),
+  }).strict().optional(),
+  state: z.enum(['active', 'paused', 'suspended', 'stopped', 'completed']),
+  circuitBreakerState: z.enum(['closed', 'open_retry', 'open_token']).optional(),
   runCount: z.number().int().nonnegative(),
   consecutiveFailures: z.number().int().nonnegative(),
+  totalTokensUsed: z.number().int().nonnegative().optional(),
   stopReason: z.string().nullable(),
   createdByMemberId: z.string().min(1),
   updatedByMemberId: z.string().min(1),
@@ -1783,6 +1797,8 @@ export const cloudScheduleOccurrenceClientSchema = z.object({
   scheduleServiceId: z.string().min(1).nullable(),
   tenantId: z.string().min(1),
   projectCode: z.string().min(1),
+  dispatchId: z.string().min(1).nullable().optional(),
+  executionIdentityId: z.string().min(1).nullable().optional(),
   employeeId: z.string().min(1),
   occurrenceAt: z.string().min(1),
   deliveryKey: z.string().min(1),
@@ -1794,12 +1810,17 @@ export const cloudScheduleOccurrenceClientSchema = z.object({
   deliveryStatus: z.enum(['pending', 'sending', 'sent', 'platform_accepted', 'uncertain', 'suppressed', 'failed']),
   deliveryChannel: z.enum(['feishu', 'dingtalk']),
   deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']),
+  ingressKind: z.enum(['tenant_schedule', 'project_schedule']).optional(),
   sentMessageId: z.string().min(1).nullable(),
   sendStartedAt: z.iso.datetime().nullable().default(null),
   recipientConfirmedAt: z.iso.datetime().nullable(),
   resultText: z.string().nullable(),
   reason: z.string().nullable(),
-  reconciliationAction: z.enum(['confirm_delivered', 'mark_failed', 'confirm_recipient_receipt']).nullable(),
+  attemptCount: z.number().int().nonnegative().optional(),
+  retryCount: z.number().int().nonnegative().optional(),
+  stepsUsed: z.number().int().nonnegative().optional(),
+  tokensUsed: z.number().int().nonnegative().optional(),
+  reconciliationAction: z.enum(['confirm_delivered', 'mark_failed', 'confirm_recipient_receipt', 'reapprove_recipient_drift']).nullable(),
   reconciliationNote: z.string().nullable(),
   reconciledByMemberId: z.string().min(1).nullable(),
   reconciledAt: z.iso.datetime().nullable(),
@@ -1809,6 +1830,59 @@ export const cloudScheduleOccurrenceClientSchema = z.object({
 
 /** Client-safe view of one scheduled occurrence. */
 export type CloudScheduleOccurrenceClient = z.infer<typeof cloudScheduleOccurrenceClientSchema>
+
+/** Browser-safe schema for a dedicated project agent execution identity (never carries secrets). */
+export const cloudProjectAgentIdentityClientSchema = z.object({
+  identityId: z.uuid(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  displayName: z.string().min(1),
+  status: z.enum(['active', 'disabled', 'revoked']),
+  effectiveStatus: z.enum(['active', 'renewal_required', 'disabled', 'revoked']),
+  rotationGeneration: z.number().int().positive(),
+  credentialFingerprint: z.string().min(1),
+  identityAuthSeq: z.number().int().nonnegative(),
+  delegationExpiresAt: z.iso.datetime(),
+  acl: z.object({
+    projectCode: z.string().min(1),
+    hostAdmin: z.literal(false),
+    allowedTools: z.array(z.string().min(1)),
+    allowedChannels: z.array(z.enum(['feishu', 'dingtalk'])),
+    allowedTargetIds: z.array(z.string().min(1)).nullable(),
+  }).strict(),
+  provisionedByMemberId: z.string().min(1),
+  provisionedAt: z.iso.datetime(),
+  lastRotatedAt: z.iso.datetime().nullable(),
+  lastRenewedAt: z.iso.datetime().nullable(),
+  disabledAt: z.iso.datetime().nullable(),
+  disabledReason: z.string().nullable(),
+  revokedAt: z.iso.datetime().nullable(),
+  revokedReason: z.string().nullable(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Client-safe view of a dedicated project agent execution identity. */
+export type CloudProjectAgentIdentityClient = z.infer<typeof cloudProjectAgentIdentityClientSchema>
+
+/** Browser-safe schema for host-admin tenant-wide schedule ceilings. */
+export const cloudTenantScheduleCeilingsClientSchema = z.object({
+  projectSchedulingEnabled: z.boolean(),
+  maxActiveSchedulesPerProject: z.number().int().positive(),
+  maxActiveSchedulesPerTenant: z.number().int().positive(),
+  minIntervalSeconds: z.number().int().min(60),
+  maxStepsPerRun: z.number().int().positive(),
+  maxRetriesPerOccurrence: z.number().int().nonnegative(),
+  maxConsecutiveFailures: z.number().int().positive(),
+  maxTokensPerRun: z.number().int().positive(),
+  maxTokensPerScheduleTotal: z.number().int().positive(),
+  maxTokensPerProjectDaily: z.number().int().positive(),
+  allowedChannels: z.array(z.enum(['feishu', 'dingtalk'])),
+  updatedByMemberId: z.string().min(1),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Client-safe view of tenant-wide schedule ceilings. */
+export type CloudTenantScheduleCeilingsClient = z.infer<typeof cloudTenantScheduleCeilingsClientSchema>
 
 /** Browser-safe schema for truthful Linux Phase C capability readiness. */
 export const cloudPhaseCReadinessClientSchema = z.object({

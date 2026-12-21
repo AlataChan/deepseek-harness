@@ -66,6 +66,11 @@ export {
 } from './PersistentComposer.tsx'
 export { RightConfigRail, type ConfigRailTab, type RightConfigRailProps } from './RightConfigRail.tsx'
 export {
+  CloudProjectSchedulesRail,
+  type CloudProjectSchedulesRailProps,
+  type ProjectScheduleNativeBroker,
+} from './CloudProjectSchedulesRail.tsx'
+export {
   buildCloudProjectScopeKey,
   CloudProjectPanel,
   createEmptyCloudProjectDraft,
@@ -111,12 +116,15 @@ export interface Config {
   readonly discoveryFocusCooldownMs?: number
   /** Polling interval in milliseconds for active cloud assignments while Tasks view is open. */
   readonly activeAssignmentPollMs?: number
+  /** Configured bounded freshness window in milliseconds for reconciling an open cloud project panel. */
+  readonly projectSyncFreshnessMs?: number
 }
 
 /** Validated client runtime configuration schema. */
 export const Config: z<Config> = z.object({
   discoveryFocusCooldownMs: z.natural().default(3000),
   activeAssignmentPollMs: z.natural().default(2500),
+  projectSyncFreshnessMs: z.natural().min(500).max(60000).default(5000),
 })
 
 /** Optional configuration and RPC overrides used when mounting the Project Space in isolated UI tests. */
@@ -148,9 +156,13 @@ export function apply(ctx: ClientContext, options?: MountProjectWorkspaceOptions
     ...(options?.activeAssignmentPollMs !== undefined
       ? { activeAssignmentPollMs: options.activeAssignmentPollMs }
       : {}),
+    ...(options?.projectSyncFreshnessMs !== undefined
+      ? { projectSyncFreshnessMs: options.projectSyncFreshnessMs }
+      : {}),
   })
   const discoveryFocusCooldownMs = resolvedConfig.discoveryFocusCooldownMs ?? 3000
   const activeAssignmentPollMs = resolvedConfig.activeAssignmentPollMs ?? 2500
+  const projectSyncFreshnessMs = resolvedConfig.projectSyncFreshnessMs ?? 5000
 
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'desktop-project-workspace: dictionaries')
   const t = ctx.locale.bind(NS)
@@ -211,6 +223,7 @@ export function apply(ctx: ClientContext, options?: MountProjectWorkspaceOptions
     },
     showOverlayToast: overlayToast.show,
     activeAssignmentPollMs,
+    projectSyncFreshnessMs,
   })
 
   let mainDeclared = false

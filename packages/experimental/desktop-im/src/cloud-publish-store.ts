@@ -47,8 +47,14 @@ import {
   type DisclosureMetadata,
   type DisclosureSourceOrigin,
   type LinuxCapabilityInventory,
+  type ProjectScheduleActionKind,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
-import type { CloudAudienceScope, LocalDisclosureEvidence } from '@deepseek-ai/dsh-experimental-project-workspace'
+import type {
+  CloudAudienceScope,
+  CloudProjectScheduleActionKind,
+  CloudProjectScheduleBrokerPrepared,
+  LocalDisclosureEvidence,
+} from '@deepseek-ai/dsh-experimental-project-workspace'
 import {
   cloudActivateInputSchema,
   cloudArtifactImportInputSchema,
@@ -3215,6 +3221,93 @@ export class CloudPublishStore {
   }
 
   /**
+   * Prepare pinned TLS metadata and a single-use, exact-action-bound Ed25519 proof for a
+   * designated project manager mutating a project-owned schedule via native OS confirmation
+   * (`admin_broker_confirm_project_schedule`). Keeps device tokens and private keys strictly inside
+   * Desktop Host credentials and never touches SSH host-admin sessions.
+   *
+   * @param input - Project code, exact schedule action kind, and canonical request payload.
+   * @returns Pinned TLS trust anchor, exact endpoint path/body, binding digest, and single-use `actionProof`.
+   */
+  async prepareProjectScheduleBroker(input: {
+    readonly projectCode: string
+    readonly action: CloudProjectScheduleActionKind
+    readonly payload: Readonly<Record<string, unknown>>
+  }): Promise<CloudProjectScheduleBrokerPrepared> {
+    const projectCode = input.projectCode.trim()
+    if (projectCode.length === 0) {
+      throw new RemoteError('desktopIm/cloud-invalid-input', 'projectCode is required', {})
+    }
+    const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
+    const endpointUrl = this.state.endpointUrl
+    const caCertPem = this.state.caCertPem
+    const serverCertSha256 = this.state.serverCertSha256
+    if (!endpointUrl || !caCertPem || !serverCertSha256) {
+      throw new RemoteError(
+        'desktopIm/cloud-not-configured',
+        'Pinned Linux TLS trust anchor is required for native confirmation',
+        {},
+      )
+    }
+    const devicePrivateKey = await this.owner.getOrgDevicePrivateKey?.()
+    if (!devicePrivateKey) {
+      throw new RemoteError(
+        'desktopIm/cloud-not-enrolled',
+        'Enrolled device signing key is unavailable in Desktop credentials; re-enroll this device before confirming project schedule changes',
+        {},
+      )
+    }
+    const pathMap: Record<CloudProjectScheduleActionKind, CloudProjectScheduleBrokerPrepared['path']> = {
+      create_project_schedule: '/v1/org/projects/schedules/create',
+      update_project_schedule: '/v1/org/projects/schedules/update',
+      stop_project_schedule: '/v1/org/projects/schedules/stop',
+      trigger_project_schedule: '/v1/org/projects/schedules/trigger',
+      reconcile_project_schedule: '/v1/org/projects/schedules/reconcile',
+    }
+    const serverAction: ProjectScheduleActionKind = input.action
+    const targetPath = pathMap[input.action]
+    const payloadWithoutProof: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(input.payload)) {
+      if (k !== 'actionProof') payloadWithoutProof[k] = v
+    }
+    const canonicalBody: Record<string, unknown> = { ...payloadWithoutProof, projectCode }
+    const targetId = input.action === 'create_project_schedule'
+      ? (typeof canonicalBody.dispatchId === 'string' && canonicalBody.dispatchId.trim().length > 0
+        ? canonicalBody.dispatchId.trim()
+        : projectCode)
+      : input.action === 'reconcile_project_schedule'
+        ? (typeof canonicalBody.occurrenceKey === 'string' && canonicalBody.occurrenceKey.trim().length > 0
+          ? canonicalBody.occurrenceKey.trim()
+          : projectCode)
+        : (typeof canonicalBody.scheduleRuleId === 'string' && canonicalBody.scheduleRuleId.trim().length > 0
+          ? canonicalBody.scheduleRuleId.trim()
+          : projectCode)
+
+    const challenge = await this.callAdmin(() => client.requestProjectScheduleActionChallenge(deviceToken, {
+      projectCode,
+      action: serverAction,
+      payload: canonicalBody,
+    }))
+    const signatureBase64 = signDeviceProof(devicePrivateKey, challenge.payloadToSign)
+    return {
+      organizationName: this.state.organizationName ?? this.state.tenantId ?? 'Organization',
+      endpointUrl,
+      caCertPem,
+      serverCertSha256,
+      path: targetPath,
+      body: canonicalBody,
+      bindingDigest: challenge.bindingDigest,
+      targetId,
+      actionProof: {
+        deviceId: member.deviceId,
+        challengeId: challenge.challengeId,
+        signatureBase64,
+        expiresAt: challenge.expiresAt,
+      },
+    }
+  }
+
+  /**
    * Return the enrolled member's pinned HTTPS client and device bearer credential for
    * Cloud Project Hub operations, or null when the desktop is offline or un-enrolled.
    * Never exposes SSH credentials or host administrator tokens.
@@ -3226,6 +3319,11 @@ export class CloudPublishStore {
     readonly deviceToken: string
     readonly memberId: string
     readonly organizationName: string
+    readonly prepareProjectScheduleBroker: (input: {
+      readonly projectCode: string
+      readonly action: CloudProjectScheduleActionKind
+      readonly payload: Readonly<Record<string, unknown>>
+    }) => Promise<CloudProjectScheduleBrokerPrepared>
   } | null> {
     if (!this.client) return null
     const member = this.state.orgMember
@@ -3236,6 +3334,7 @@ export class CloudPublishStore {
       deviceToken,
       memberId: member.memberId,
       organizationName: this.state.organizationName ?? 'Organization',
+      prepareProjectScheduleBroker: input => this.prepareProjectScheduleBroker(input),
     }
   }
 
