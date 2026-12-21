@@ -69,7 +69,7 @@ afterEach(async () => {
   }
 })
 
-/** Exact strict P1 (`28f5784500`) v2 ingress domain spec (lacks `feishuGroupRoutes`, rejects version > 2). */
+/** Exact strict P1 v2 ingress domain spec (lacks `feishuGroupRoutes`, rejects version > 2). */
 const p1StrictIngressV2DomainSpec = defineDomain({
   name: INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
   version: INGRESS_DEPLOYMENT_ROUTE_SCHEMA_V2,
@@ -80,7 +80,7 @@ const p1StrictIngressV2DomainSpec = defineDomain({
   },
 })
 
-/** Exact strict P1 (`28f5784500`) v1 schedule domain spec (rejects version > 1 and rejects any v2 keys). */
+/** Exact strict P1 v1 schedule domain spec (rejects version > 1 and rejects any v2 keys). */
 const p1StrictSchedulesV1DomainSpec = defineDomain({
   name: CLOUD_SCHEDULES_DOMAIN_NAME,
   version: CLOUD_SCHEDULES_SCHEMA_V1,

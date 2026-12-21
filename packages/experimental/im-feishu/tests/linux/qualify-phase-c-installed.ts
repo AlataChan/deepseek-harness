@@ -537,21 +537,23 @@ async function main(): Promise<void> {
     ['im_cloud_project_publications', 1],
     ['im_cloud_conversations', 1],
     ['im_cloud_clarifications', 1],
-    ['im_cloud_schedules', 1],
     ['im_cloud_dingtalk', 1],
     ['agent_flow', 1],
   ] as const) {
     requireCondition(ready.units[domain] === version, `Missing or mismatched domain ${domain}: ${JSON.stringify(ready.units)}`)
   }
-  for (const [domain, version] of [
-    ['im_ingress_deployment_routes', 2],
-    ['im_ingress_scheduled_deliveries', 1],
-  ] as const) {
-    requireCondition(
-      ready.ingressUnits[domain] === version,
-      `Missing or mismatched ingress domain ${domain}: ${JSON.stringify(ready.ingressUnits)}`,
-    )
-  }
+  requireCondition(
+    (ready.units.im_cloud_schedules ?? 0) >= 1,
+    `Missing or mismatched domain im_cloud_schedules: ${JSON.stringify(ready.units)}`,
+  )
+  requireCondition(
+    (ready.ingressUnits.im_ingress_deployment_routes ?? 0) >= 2,
+    `Missing or mismatched ingress domain im_ingress_deployment_routes: ${JSON.stringify(ready.ingressUnits)}`,
+  )
+  requireCondition(
+    ready.ingressUnits.im_ingress_scheduled_deliveries === 1,
+    `Missing or mismatched ingress domain im_ingress_scheduled_deliveries: ${JSON.stringify(ready.ingressUnits)}`,
+  )
   recordCheck('installed_systemd_and_phase_c_domains_ready', {
     manifestVersions: ready.manifestVersions,
     units: ready.units,

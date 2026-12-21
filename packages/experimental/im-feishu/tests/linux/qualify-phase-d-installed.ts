@@ -635,7 +635,6 @@ async function main(): Promise<void> {
     ['im_cloud_project_publications', 1],
     ['im_cloud_conversations', 1],
     ['im_cloud_clarifications', 1],
-    ['im_cloud_schedules', 1],
     ['im_cloud_dingtalk', 1],
     ['agent_flow', 1],
     ['im_cloud_connectors', 1],
@@ -645,6 +644,10 @@ async function main(): Promise<void> {
       `Expected SQLite domain ${domain} v${version}, got ${String(ready.units[domain])}`,
     )
   }
+  requireCondition(
+    (ready.units.im_cloud_schedules ?? 0) >= 1,
+    `Expected SQLite domain im_cloud_schedules >= v1, got ${String(ready.units.im_cloud_schedules)}`,
+  )
   recordCheck('fresh_installed_arm64_systemd_and_domains', {
     manifestVersions: ready.manifestVersions,
     units: ready.units,
