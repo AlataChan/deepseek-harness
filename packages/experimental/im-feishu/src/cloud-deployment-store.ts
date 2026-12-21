@@ -1187,7 +1187,7 @@ export interface ActivationTestHooks {
 /** Live revocation or withdrawal event emitted by {@link CloudDeploymentStore} for immediate in-flight cancellation. */
 export type CloudLiveRevocationEvent =
   | { readonly kind: 'target_withdrawn'; readonly projectCode: string; readonly targetId: string; readonly revisionId: string }
-  | { readonly kind: 'member_removed'; readonly memberId: string }
+  | { readonly kind: 'member_removed'; readonly memberId: string; readonly actorMemberId?: string | undefined; readonly reason?: string | undefined }
   | { readonly kind: 'device_revoked'; readonly memberId: string; readonly deviceId: string }
   | { readonly kind: 'revision_revoked'; readonly projectCode: string; readonly revisionId: string }
   | { readonly kind: 'capability_disabled'; readonly projectCode: string; readonly employeeId: string; readonly capability: string }
@@ -1325,7 +1325,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private getConnectorAuthSeqHook: (() => number) | undefined
   private onRevisionApproved: ((revisionId: string) => Promise<void> | void) | undefined
   private readonly now: () => number
-  private readonly revocationListeners = new Set<(event: CloudLiveRevocationEvent) => void>()
+  private readonly revocationListeners = new Set<(event: CloudLiveRevocationEvent) => Promise<void> | void>()
+  private readonly pendingRevocationEvents: CloudLiveRevocationEvent[] = []
+  private inMutation = false
 
   /**
    * Register a live revocation/withdrawal listener invoked immediately after a revocation
@@ -1334,7 +1336,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
    * @param listener - Callback notified on committed revocations or withdrawals.
    * @returns Disposer unregistering the listener.
    */
-  registerRevocationListener(listener: (event: CloudLiveRevocationEvent) => void): () => void {
+  registerRevocationListener(listener: (event: CloudLiveRevocationEvent) => Promise<void> | void): () => void {
     this.revocationListeners.add(listener)
     return () => {
       this.revocationListeners.delete(listener)
@@ -1342,11 +1344,21 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   private emitLiveRevocation(event: CloudLiveRevocationEvent): void {
-    for (const listener of [...this.revocationListeners]) {
-      try {
-        listener(event)
-      } catch {
-        // Contain listener failures so committed revocations never roll back or starve sibling listeners.
+    if (this.inMutation) {
+      this.pendingRevocationEvents.push(event)
+      return
+    }
+    void this.dispatchLiveRevocations([event])
+  }
+
+  private async dispatchLiveRevocations(events: readonly CloudLiveRevocationEvent[]): Promise<void> {
+    for (const event of events) {
+      for (const listener of [...this.revocationListeners]) {
+        try {
+          await listener(event)
+        } catch {
+          // Contain listener failures so committed revocations never roll back or starve sibling listeners.
+        }
       }
     }
   }
@@ -6357,7 +6369,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         outcome: 'ok',
         detail: `Removed member ${member.memberId} and invalidated ${revokedDeviceIds.length} device(s)`,
       })
-      this.emitLiveRevocation({ kind: 'member_removed', memberId: member.memberId })
+      this.emitLiveRevocation({
+        kind: 'member_removed',
+        memberId: member.memberId,
+        actorMemberId: entry.memberId,
+        reason,
+      })
       return { member: updated, revokedDeviceIds }
     })
   }
@@ -10928,10 +10945,33 @@ export class CloudDeploymentStore implements AdminControlHandler {
     return new Date(this.now()).toISOString()
   }
 
-  private mutate<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.chain.then(work, work)
+  private async mutate<T>(work: () => Promise<T>): Promise<T> {
+    let drained: CloudLiveRevocationEvent[] = []
+    const run = async (): Promise<T> => {
+      this.inMutation = true
+      try {
+        return await work()
+      } finally {
+        this.inMutation = false
+        if (this.pendingRevocationEvents.length > 0) {
+          drained = this.pendingRevocationEvents.splice(0, this.pendingRevocationEvents.length)
+        }
+      }
+    }
+    const next = this.chain.then(run, run)
     this.chain = next.then(() => undefined, () => undefined)
-    return next
+    try {
+      const result = await next
+      if (drained.length > 0) {
+        await this.dispatchLiveRevocations(drained)
+      }
+      return result
+    } catch (error) {
+      if (drained.length > 0) {
+        await this.dispatchLiveRevocations(drained)
+      }
+      throw error
+    }
   }
 }
 

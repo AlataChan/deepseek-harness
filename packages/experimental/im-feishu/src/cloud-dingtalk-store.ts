@@ -588,6 +588,38 @@ export class CloudDingTalkStore {
   }
 
   /**
+   * Revoke all active DingTalk participant grants linked to `memberId` durably across restarts
+   * (used when an organization member is removed so DingTalk DM and scheduled deliveries fail closed).
+   *
+   * @param memberId - Removed organization member identifier.
+   * @param actorMemberId - Authenticated administrator member identifier.
+   * @param reason - Optional revocation reason.
+   * @returns Revoked DingTalk participant grant records.
+   */
+  async revokeParticipantGrantsForMember(
+    memberId: string,
+    actorMemberId: string,
+    reason?: string,
+  ): Promise<readonly DingTalkParticipantGrantRecord[]> {
+    const nowIso = this.now().toISOString()
+    const resolvedReason = reason?.trim() || 'member_removed'
+    const revokedGrants: DingTalkParticipantGrantRecord[] = []
+    for (const [, grant] of this.participantGrants.entries()) {
+      if (grant.tenantId !== this.tenantId || grant.memberId !== memberId || grant.status !== 'active') continue
+      const revoked: DingTalkParticipantGrantRecord = {
+        ...grant,
+        status: 'revoked',
+        revokedAt: nowIso,
+        revokedByMemberId: actorMemberId,
+        revokedReason: resolvedReason.slice(0, 256),
+      }
+      await this.participantGrants.put(revoked.grantId, revoked)
+      revokedGrants.push(revoked)
+    }
+    return revokedGrants
+  }
+
+  /**
    * Begin a single-use, expiring DingTalk group binding challenge.
    * Enforces explicit opt-in for `group_reply` (never implicitly widening permissions).
    *

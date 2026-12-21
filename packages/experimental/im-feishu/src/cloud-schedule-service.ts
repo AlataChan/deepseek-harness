@@ -700,6 +700,7 @@ export interface CloudScheduleRuntimeHooks {
   readonly isProjectAuthorized: (projectCode: string) => boolean
   readonly activeEmployeeId: () => string | null
   readonly resolveProjectTargetId?: ((projectCode: string, preferredTargetId?: string | null) => string | null) | undefined
+  readonly resolveRecipientMemberId?: ((projectCode: string, recipient: CloudScheduleRecipient) => string | null) | undefined
   readonly getAuthorizationSeqs?: (() => { readonly authorizationSeq: number; readonly membershipAuthSeq: number }) | undefined
   readonly checkRecipientLiveAuthorization: (
     schedule: CloudScheduleRecord,
@@ -1963,14 +1964,51 @@ export class CloudScheduleService {
    */
   async handleLiveRevocation(event: CloudScheduleLiveRevocationEvent): Promise<void> {
     if (event.kind === 'member_removed') {
-      for (const [, occurrence] of this.occurrences.entries()) {
-        if (occurrence.pinnedRecipient?.memberId === event.memberId) {
-          this.activeAbortControllers.get(occurrence.occurrenceKey)?.abort()
+      for (const [occurrenceKey, controller] of [...this.activeAbortControllers.entries()]) {
+        const occurrence = this.occurrences.get(occurrenceKey)
+        if (!occurrence) continue
+        const recipient = occurrence.pinnedRecipient
+        if (!recipient) continue
+        const linkedMemberId = recipient.memberId
+          ?? this.hooks.resolveRecipientMemberId?.(occurrence.projectCode, recipient)
+          ?? null
+        if (linkedMemberId === event.memberId) {
+          controller.abort()
+          continue
+        }
+        const sched = this.schedules.get(occurrence.scheduleRuleId)
+        if (sched !== undefined) {
+          const liveCheck = this.hooks.checkRecipientLiveAuthorization(sched, {
+            recipientOverride: recipient,
+            phase: 'delivery',
+          })
+          if (!liveCheck.allowed) {
+            controller.abort()
+          }
         }
       }
       return
     }
     if (event.kind === 'device_revoked') {
+      for (const [occurrenceKey, controller] of [...this.activeAbortControllers.entries()]) {
+        const occurrence = this.occurrences.get(occurrenceKey)
+        if (!occurrence?.pinnedRecipient) continue
+        const recipient = occurrence.pinnedRecipient
+        const linkedMemberId = recipient.memberId
+          ?? this.hooks.resolveRecipientMemberId?.(occurrence.projectCode, recipient)
+          ?? null
+        if (linkedMemberId !== event.memberId) continue
+        const sched = this.schedules.get(occurrence.scheduleRuleId)
+        if (sched !== undefined) {
+          const liveCheck = this.hooks.checkRecipientLiveAuthorization(sched, {
+            recipientOverride: recipient,
+            phase: 'delivery',
+          })
+          if (!liveCheck.allowed) {
+            controller.abort()
+          }
+        }
+      }
       return
     }
     if (event.kind === 'capability_disabled') {

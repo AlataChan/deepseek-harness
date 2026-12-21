@@ -1884,12 +1884,25 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       projectWorkspace = projectWorkspaceService
       service.attachCloudProjectWorkspaceService(projectWorkspaceService)
       ctx.effect(
-        () => boundDeploymentStore.registerRevocationListener((event) => {
+        () => boundDeploymentStore.registerRevocationListener(async (event) => {
+          if (event.kind === 'member_removed' && liveDingTalkStore !== undefined) {
+            try {
+              await liveDingTalkStore.revokeParticipantGrantsForMember(
+                event.memberId,
+                event.actorMemberId ?? 'admin',
+                event.reason !== undefined ? `member_removed: ${event.reason}` : 'member_removed',
+              )
+            } catch (err: unknown) {
+              ctx.logger.warn('Failed to revoke DingTalk participant grants on member removal', err)
+            }
+          }
           projectWorkspaceService.abortActiveAssignmentsMatching(event)
           if (cloudScheduleService !== undefined) {
-            void cloudScheduleService.handleLiveRevocation(event).catch((err: unknown) => {
+            try {
+              await cloudScheduleService.handleLiveRevocation(event)
+            } catch (err: unknown) {
               ctx.logger.warn('Failed to propagate live revocation to cloud schedule service', err)
-            })
+            }
           }
         }),
         'IM project assignment and schedule live revocation abort',
@@ -2089,6 +2102,27 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             }
             return null
           },
+          resolveRecipientMemberId: (projectCode, recipient) => {
+            if (recipient.memberId !== null) return recipient.memberId
+            if (recipient.channel === 'dingtalk') {
+              const dtMatch = cloudDingTalkStore
+                .listParticipantGrants({ projectCode })
+                .find(grant => grant.personKey === recipient.personKey && grant.memberId !== null)
+              return dtMatch?.memberId ?? null
+            }
+            const feishuGrantMatch = boundDeploymentStore
+              .listFeishuParticipantGrants({ projectCode })
+              .find(grant => personKey(grant.person) === recipient.personKey && grant.memberId !== null)
+            if (feishuGrantMatch?.memberId !== undefined && feishuGrantMatch.memberId !== null) {
+              return feishuGrantMatch.memberId
+            }
+            const orgMatch = boundDeploymentStore.listAllOrgMembers().find(member => (
+              member.feishuPerson !== null
+              && member.feishuPerson !== undefined
+              && personKey(member.feishuPerson) === recipient.personKey
+            ))
+            return orgMatch?.memberId ?? null
+          },
           getAuthorizationSeqs: () => ({
             authorizationSeq: boundDeploymentStore.currentAuthorizationSeq(),
             membershipAuthSeq: boundDeploymentStore.currentMembershipAuthSeq(),
@@ -2130,22 +2164,23 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
                 }
               }
             }
-            if (effectiveRecipient.memberId !== null) {
+            const checkLinkedOrgMember = (memberId: string): string | null => {
               const activeMember = boundDeploymentStore.listActiveOrgMembers().find(
-                m => m.memberId === effectiveRecipient.memberId && m.authorizedProjects.includes(schedule.projectCode),
+                m => m.memberId === memberId && m.authorizedProjects.includes(schedule.projectCode),
               )
               if (!activeMember) {
-                return {
-                  allowed: false,
-                  reason: `Member '${effectiveRecipient.memberId}' is no longer authorized on project '${schedule.projectCode}'`,
-                }
+                return `Member '${memberId}' is no longer authorized on project '${schedule.projectCode}'`
               }
               const memberDevices = boundDeploymentStore.listOrgDevicesForMember(activeMember.memberId)
               if (memberDevices.length > 0 && memberDevices.every(d => d.status !== 'active')) {
-                return {
-                  allowed: false,
-                  reason: `All enrolled devices for recipient member '${activeMember.memberId}' have been revoked`,
-                }
+                return `All enrolled devices for recipient member '${activeMember.memberId}' have been revoked`
+              }
+              return null
+            }
+            if (effectiveRecipient.memberId !== null) {
+              const memberDenial = checkLinkedOrgMember(effectiveRecipient.memberId)
+              if (memberDenial !== null) {
+                return { allowed: false, reason: memberDenial }
               }
             }
             if (effectiveRecipient.channel === 'feishu') {
@@ -2172,6 +2207,19 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               ))
               if (personGrants.length > 0 && !activeGrant) {
                 return { allowed: false, reason: 'Feishu participant grant for this scheduled recipient has been revoked' }
+              }
+              const linkedFeishuMemberId = activeGrant?.memberId
+                ?? boundDeploymentStore.listAllOrgMembers().find(member => (
+                  member.feishuPerson !== null
+                  && member.feishuPerson !== undefined
+                  && personKey(member.feishuPerson) === effectiveRecipient.personKey
+                ))?.memberId
+                ?? null
+              if (linkedFeishuMemberId !== null) {
+                const memberDenial = checkLinkedOrgMember(linkedFeishuMemberId)
+                if (memberDenial !== null) {
+                  return { allowed: false, reason: memberDenial }
+                }
               }
               const activeMemberMatch = boundDeploymentStore.listActiveOrgMembers().some(member => (
                 member.authorizedProjects.includes(schedule.projectCode)
@@ -2214,6 +2262,12 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               || dtGrant.conversationId !== effectiveRecipient.destinationChatId
             ) {
               return { allowed: false, reason: 'DingTalk scheduled recipient grant is missing or revoked' }
+            }
+            if (dtGrant.memberId !== null) {
+              const dtMemberDenial = checkLinkedOrgMember(dtGrant.memberId)
+              if (dtMemberDenial !== null) {
+                return { allowed: false, reason: dtMemberDenial }
+              }
             }
             return { allowed: true, revisionId: resolvedRev.revisionId, generation: resolvedGen }
           },
