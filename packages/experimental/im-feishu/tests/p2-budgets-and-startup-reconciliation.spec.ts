@@ -304,8 +304,8 @@ describe('P2 Blocker 6: in-flight step/token ceilings, failure token accounting,
       defaultModelCredentialRef: 'deepseek-official:default',
       inventory,
       projectGrants: {
-        private: { planQuery: true, planMutate: true },
-        group: { planQuery: true, planMutate: true },
+        private: { planQuery: true, planMutate: true, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
+        group: { planQuery: true, planMutate: true, kbRetrieve: false, kbRead: false, assetPull: false, assetPush: false },
       },
     })
     const sub = await deployStore.submitPublicationRequest(aliceDev, {
@@ -349,7 +349,6 @@ describe('P2 Blocker 6: in-flight step/token ceilings, failure token accounting,
       },
       flushSessions: () => Promise.resolve(),
       flushSession: () => Promise.resolve(),
-      disposeAll: () => Promise.resolve(),
     }
     const runtime = new TenantRuntimeService(
       {
