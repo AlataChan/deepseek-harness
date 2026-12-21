@@ -4686,7 +4686,7 @@ export class CloudProjectWorkspaceService {
    * @param timeoutMs - Maximum milliseconds to wait for detached executions to settle.
    * @returns Resolves once in-flight executions settle or the bounded wait expires.
    */
-  async close(timeoutMs = 500): Promise<void> {
+  async close(timeoutMs: number = 500): Promise<void> {
     this.closing = true
     const reason = new CloudProjectWorkspaceError('SERVICE_CLOSING', 503, 'Project workspace service is shutting down')
     for (const [, entry] of [...this.runningAssignmentControllers.entries()]) {

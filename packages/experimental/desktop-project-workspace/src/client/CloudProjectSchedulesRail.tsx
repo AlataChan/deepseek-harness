@@ -17,6 +17,7 @@ import { useState } from 'react'
 import clsx from 'clsx'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 import type {
+  CloudJsonObject,
   CloudProjectAgentIdentityView,
   CloudProjectScheduleActionKind,
   CloudProjectScheduleBrokerPrepared,
@@ -162,7 +163,7 @@ export function CloudProjectSchedulesRail({
 
   const runConfirmedManagerAction = async (
     action: CloudProjectScheduleActionKind,
-    payload: Readonly<Record<string, unknown>>,
+    payload: CloudJsonObject,
     audienceSummary: string,
     successNotice: string,
   ): Promise<void> => {
@@ -221,7 +222,7 @@ export function CloudProjectSchedulesRail({
   const handleCreateSchedule = async (): Promise<void> => {
     const parsedInterval = Math.max(60, Number.parseInt(intervalSeconds.trim(), 10) || 300)
     const parsedMaxRuns = maxRunsText.trim().length > 0 ? Number.parseInt(maxRunsText.trim(), 10) : null
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
     await runConfirmedManagerAction(
       'create_project_schedule',
       {

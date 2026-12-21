@@ -51,6 +51,8 @@ import {
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import type {
   CloudAudienceScope,
+  CloudJsonObject,
+  CloudJsonValue,
   CloudProjectScheduleActionKind,
   CloudProjectScheduleBrokerPrepared,
   LocalDisclosureEvidence,
@@ -3232,7 +3234,7 @@ export class CloudPublishStore {
   async prepareProjectScheduleBroker(input: {
     readonly projectCode: string
     readonly action: CloudProjectScheduleActionKind
-    readonly payload: Readonly<Record<string, unknown>>
+    readonly payload: CloudJsonObject
   }): Promise<CloudProjectScheduleBrokerPrepared> {
     const projectCode = input.projectCode.trim()
     if (projectCode.length === 0) {
@@ -3266,11 +3268,11 @@ export class CloudPublishStore {
     }
     const serverAction: ProjectScheduleActionKind = input.action
     const targetPath = pathMap[input.action]
-    const payloadWithoutProof: Record<string, unknown> = {}
+    const payloadWithoutProof: Record<string, CloudJsonValue> = {}
     for (const [k, v] of Object.entries(input.payload)) {
       if (k !== 'actionProof') payloadWithoutProof[k] = v
     }
-    const canonicalBody: Record<string, unknown> = { ...payloadWithoutProof, projectCode }
+    const canonicalBody: CloudJsonObject = { ...payloadWithoutProof, projectCode }
     const targetId = input.action === 'create_project_schedule'
       ? (typeof canonicalBody.dispatchId === 'string' && canonicalBody.dispatchId.trim().length > 0
         ? canonicalBody.dispatchId.trim()
@@ -3322,7 +3324,7 @@ export class CloudPublishStore {
     readonly prepareProjectScheduleBroker: (input: {
       readonly projectCode: string
       readonly action: CloudProjectScheduleActionKind
-      readonly payload: Readonly<Record<string, unknown>>
+      readonly payload: CloudJsonObject
     }) => Promise<CloudProjectScheduleBrokerPrepared>
   } | null> {
     if (!this.client) return null

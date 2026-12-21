@@ -583,6 +583,8 @@ export type CloudScheduleErrorCode =
   | 'INVALID_RECONCILIATION_STATE'
   | 'RECIPIENT_NOT_AUTHORIZED'
   | 'PROJECT_NOT_AUTHORIZED'
+  | 'HOST_ADMIN_NOT_MANAGER'
+  | 'NOT_DESIGNATED_MANAGER'
   | 'INVALID_SCHEDULE_INPUT'
   | 'DISPATCH_ID_CONFLICT'
   | 'CEILING_EXCEEDED'
@@ -1394,8 +1396,9 @@ export class CloudScheduleService {
    */
   async enableProjectIdentity(
     rawInput: ProjectIdentityLifecycleMutationInput,
-    _actorMemberId: string,
+    actorMemberId: string,
   ): Promise<PublicProjectAgentIdentityView> {
+    void actorMemberId
     const parsed = projectIdentityLifecycleMutationSchema.safeParse(rawInput)
     if (!parsed.success) {
       throw new CloudScheduleError('INVALID_SCHEDULE_INPUT', 400, 'Valid identityId is required to enable identity')

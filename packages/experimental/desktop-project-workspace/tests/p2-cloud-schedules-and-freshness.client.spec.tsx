@@ -21,6 +21,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 import type {
+  CloudJsonObject,
   CloudProjectAgentIdentityView,
   CloudProjectOverview,
   CloudProjectScheduleBrokerPrepared,
@@ -30,7 +31,10 @@ import type {
   CloudProjectSummary,
 } from '@deepseek-ai/dsh-experimental-project-workspace/client'
 import { CloudProjectPanel } from '../src/client/CloudProjectPanel.tsx'
-import type { ProjectScheduleNativeBroker } from '../src/client/CloudProjectSchedulesRail.tsx'
+import {
+  CloudProjectSchedulesRail,
+  type ProjectScheduleNativeBroker,
+} from '../src/client/CloudProjectSchedulesRail.tsx'
 import { en, zh, type ProjectWorkspaceKey } from '../src/client/locales.ts'
 import type { CloudProjectWorkbenchOps, ProjectWorkbenchOps } from '../src/client/rpc-client.ts'
 
@@ -480,7 +484,7 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
     const prepareProjectScheduleBroker = vi.fn(async (input: {
       readonly projectCode: string
       readonly action: 'create_project_schedule' | 'update_project_schedule' | 'stop_project_schedule' | 'trigger_project_schedule' | 'reconcile_project_schedule'
-      readonly payload: Readonly<Record<string, unknown>>
+      readonly payload: CloudJsonObject
     }): Promise<CloudProjectScheduleBrokerPrepared> => {
       const pathMap = {
         create_project_schedule: '/v1/org/projects/schedules/create',
@@ -611,5 +615,203 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
     // Still ZERO host-admin controls inside Project Space!
     expect(screen.queryByTestId('cloud-schedules-ceilings-panel')).toBeNull()
     expect(screen.queryByTestId('cloud-schedules-identities-panel')).toBeNull()
+  })
+
+  it('covers all schedule/identity/occurrence statuses, empty states, form controls, and native broker error branches in CloudProjectSchedulesRail', async () => {
+    const baseOverview = makeSchedulesOverview(makeIdentity('disabled'))
+    const onRefresh = vi.fn(async () => {})
+    const onNotice = vi.fn()
+
+    // 1. schedulesOverview === undefined -> unavailable notice
+    const { rerender, unmount } = render(
+      <CloudProjectSchedulesRail
+        projectCode="proj-river"
+        isDesignatedManager
+        schedulesOverview={undefined}
+        locked={false}
+        cloudOps={makeStubCloudOps()}
+        onRefresh={onRefresh}
+        onNotice={onNotice}
+        t={tZh}
+      />,
+    )
+    expect(screen.getByTestId('cloud-project-schedules-unsupported')).toBeTruthy()
+
+    // 2. identity === null, dispatcherEnabled === false, empty schedules & occurrences
+    rerender(
+      <CloudProjectSchedulesRail
+        projectCode="proj-river"
+        isDesignatedManager
+        schedulesOverview={{
+          schedules: [],
+          occurrences: [],
+          identity: null,
+          ceilings: baseOverview.ceilings,
+          dispatcherEnabled: false,
+        }}
+        locked={false}
+        cloudOps={makeStubCloudOps()}
+        onRefresh={onRefresh}
+        onNotice={onNotice}
+        t={tZh}
+      />,
+    )
+    expect(screen.getByTestId('cloud-project-identity-card').textContent).toContain(zh['cloud.schedules.identityMissing'])
+    expect(screen.getByTestId('cloud-project-ceilings-summary').textContent).toContain(zh['cloud.schedules.dispatcherDisabled'])
+    expect(screen.getByTestId('cloud-project-schedules-list').textContent).toContain(zh['cloud.schedules.empty'])
+    expect(screen.getByTestId('cloud-project-occurrences-list').textContent).toContain(zh['cloud.schedules.occurrencesEmpty'])
+
+    // 3. Disabled identity + empty tools/channels + all schedule states & occurrence statuses + broker errors
+    const disabledId: CloudProjectAgentIdentityView = {
+      ...makeIdentity('disabled'),
+      acl: {
+        projectCode: 'proj-river',
+        hostAdmin: false,
+        allowedTools: [],
+        allowedChannels: [],
+        allowedTargetIds: null,
+      },
+    }
+    const baseRule = baseOverview.schedules[0]!
+    const allStateSchedules: CloudProjectScheduleView[] = [
+      { ...baseRule, scheduleRuleId: 's-paused', dispatchId: null, state: 'paused', circuitBreakerState: 'open_token', totalTokensUsed: undefined, stopReason: 'Paused for maintenance' },
+      { ...baseRule, scheduleRuleId: 's-suspended', state: 'suspended' },
+      { ...baseRule, scheduleRuleId: 's-stopped', state: 'stopped' },
+      { ...baseRule, scheduleRuleId: 's-completed', state: 'completed' },
+    ]
+    const baseOcc = baseOverview.occurrences[0]!
+    const allOccurrences: CloudProjectScheduleOccurrenceView[] = [
+      { ...baseOcc, occurrenceKey: 'o-unc', executionStatus: 'admitted', deliveryStatus: 'uncertain', deliveryReceiptKind: 'none', stepsUsed: undefined, tokensUsed: undefined, attemptCount: undefined },
+      { ...baseOcc, occurrenceKey: 'o-acc', executionStatus: 'completed', deliveryStatus: 'platform_accepted', deliveryReceiptKind: 'platform_accepted', stepsUsed: 1, tokensUsed: undefined, attemptCount: undefined, reason: null },
+      { ...baseOcc, occurrenceKey: 'o-pend', executionStatus: 'failed', deliveryStatus: 'pending', deliveryReceiptKind: 'platform_message_id', stepsUsed: undefined, tokensUsed: 10, attemptCount: 2, reason: null },
+      { ...baseOcc, occurrenceKey: 'o-send', executionStatus: 'skipped_stopped', deliveryStatus: 'sending', deliveryReceiptKind: 'recipient_confirmed', reason: null },
+      { ...baseOcc, occurrenceKey: 'o-sent', executionStatus: 'completed', deliveryStatus: 'sent', deliveryReceiptKind: 'platform_message_id', reason: null },
+      { ...baseOcc, occurrenceKey: 'o-fail', executionStatus: 'failed', deliveryStatus: 'failed', deliveryReceiptKind: 'none', reason: 'Channel failure' },
+      { ...baseOcc, occurrenceKey: 'o-sup-other', executionStatus: 'completed', deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', reason: null },
+    ]
+
+    // Error branch A: cloudOps.prepareProjectScheduleBroker missing
+    rerender(
+      <CloudProjectSchedulesRail
+        projectCode="proj-river"
+        isDesignatedManager
+        schedulesOverview={{
+          schedules: allStateSchedules,
+          occurrences: allOccurrences,
+          identity: disabledId,
+          ceilings: baseOverview.ceilings,
+          dispatcherEnabled: true,
+        }}
+        locked={false}
+        cloudOps={makeStubCloudOps()}
+        onRefresh={onRefresh}
+        onNotice={onNotice}
+        t={tZh}
+      />,
+    )
+    expect(screen.getByTestId('cloud-project-identity-status').textContent).toBe(zh['cloud.schedules.identityStatus.disabled'])
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-toggle-s-paused'))
+    expect(await screen.findByTestId('cloud-project-schedules-error')).toBeTruthy()
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain(zh['cloud.schedules.brokerUnavailable'])
+
+    // Error branch B: window.__DSH_ADMIN_BROKER__ absent (covers getWindowProjectScheduleBroker + nativeConfirmRequired)
+    const prepareMock = vi.fn(async (): Promise<CloudProjectScheduleBrokerPrepared> => ({
+      organizationName: 'Qinghe P2 NGO',
+      endpointUrl: 'https://127.0.0.1:8444',
+      caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+      serverCertSha256: 'c'.repeat(64),
+      path: '/v1/org/projects/schedules/reconcile',
+      body: { projectCode: 'proj-river', occurrenceKey: 'o-unc', action: 'mark_failed' },
+      bindingDigest: 'd'.repeat(64),
+      targetId: 'o-unc',
+      actionProof: {
+        deviceId: '33333333-3333-4333-8333-333333333333',
+        challengeId: '44444444-4444-4444-8444-444444444444',
+        signatureBase64: 'YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=',
+        expiresAt: '2027-01-01T00:00:00.000Z',
+      },
+    }))
+    rerender(
+      <CloudProjectSchedulesRail
+        projectCode="proj-river"
+        isDesignatedManager
+        schedulesOverview={{
+          schedules: allStateSchedules,
+          occurrences: allOccurrences,
+          identity: makeIdentity('revoked'),
+          ceilings: baseOverview.ceilings,
+          dispatcherEnabled: true,
+        }}
+        locked={false}
+        cloudOps={makeStubCloudOps({ prepareProjectScheduleBroker: prepareMock })}
+        onRefresh={onRefresh}
+        onNotice={onNotice}
+        t={tZh}
+      />,
+    )
+    expect(screen.getByTestId('cloud-project-identity-status').textContent).toBe(zh['cloud.schedules.identityStatus.revoked'])
+    fireEvent.click(screen.getByTestId('cloud-proj-occ-fail-o-unc'))
+    expect((await screen.findByTestId('cloud-project-schedules-error')).textContent).toContain(zh['cloud.schedules.nativeConfirmRequired'])
+
+    // Error branches C/D/E: non-200 with/without message, non-Error throw, reconcile buttons, and form selectors
+    const confirmMock = vi.fn<NonNullable<ProjectScheduleNativeBroker['confirmProjectSchedule']>>()
+      .mockResolvedValueOnce({ statusCode: 403, body: { message: 'Explicit server denial' } })
+      .mockResolvedValueOnce({ statusCode: 500, body: null })
+      .mockRejectedValueOnce('raw string rejection')
+      .mockResolvedValueOnce({ statusCode: 200, body: {} })
+
+    rerender(
+      <CloudProjectSchedulesRail
+        projectCode="proj-river"
+        isDesignatedManager
+        schedulesOverview={{
+          schedules: allStateSchedules,
+          occurrences: allOccurrences,
+          identity: makeIdentity('active'),
+          ceilings: baseOverview.ceilings,
+          dispatcherEnabled: true,
+        }}
+        locked={false}
+        cloudOps={makeStubCloudOps({ prepareProjectScheduleBroker: prepareMock })}
+        onRefresh={onRefresh}
+        onNotice={onNotice}
+        nativeBroker={{ confirmProjectSchedule: confirmMock }}
+        t={tZh}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('cloud-proj-occ-fail-o-unc'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain('Explicit server denial')
+    })
+
+    fireEvent.click(screen.getByTestId('cloud-proj-occ-receipt-o-acc'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain('500')
+    })
+
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-toggle-s-paused'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain('raw string rejection')
+    })
+
+    // Form selectors (interval invalid fallback, maxRuns positive, dingtalk + p2p, then feishu + group)
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dispatch-id'), { target: { value: 'dt-dm-sched' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-title'), { target: { value: 'DingTalk DM Sched' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-prompt'), { target: { value: 'Check status' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-interval'), { target: { value: 'not-a-number' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-max-runs'), { target: { value: '5' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-channel'), { target: { value: 'dingtalk' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dest-type'), { target: { value: 'p2p' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-channel'), { target: { value: 'feishu' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dest-type'), { target: { value: 'group' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-app-id'), { target: { value: 'cli_river' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-enterprise-id'), { target: { value: 'ent_river' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-person-key'), { target: { value: 'pk_carol' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dest-chat'), { target: { value: 'oc_grp' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    await waitFor(() => { expect(confirmMock).toHaveBeenCalledTimes(4) })
+
+    unmount()
   })
 })

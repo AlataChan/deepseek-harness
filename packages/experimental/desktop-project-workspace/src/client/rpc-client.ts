@@ -8,6 +8,7 @@ import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client
 import type {
   CloudDownloadedContinuationView,
   CloudJoinedProjectsResult,
+  CloudJsonObject,
   CloudProjectAssetDownloadInput,
   CloudProjectAssetDownloadResult,
   CloudProjectAssetItemView,
@@ -100,7 +101,7 @@ export interface CloudProjectWorkbenchOps {
   prepareProjectScheduleBroker?(input: {
     readonly projectCode: string
     readonly action: CloudProjectScheduleActionKind
-    readonly payload: Readonly<Record<string, unknown>>
+    readonly payload: CloudJsonObject
   }): Promise<CloudProjectScheduleBrokerPrepared>
 }
 

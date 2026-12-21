@@ -84,6 +84,7 @@ import type {
   CloudDisclosureSourceOrigin,
   CloudDownloadedContinuationView,
   CloudJoinedProjectsResult,
+  CloudJsonObject,
   CloudProjectAssetDownloadInput,
   CloudProjectAssetDownloadResult,
   CloudProjectAssetItemView,
@@ -4967,7 +4968,7 @@ export class DesktopProjectWorkspaceRemote extends TypertRemoteService {
   prepareCloudProjectScheduleBroker(input: {
     readonly projectCode: string
     readonly action: CloudProjectScheduleActionKind
-    readonly payload: Readonly<Record<string, unknown>>
+    readonly payload: CloudJsonObject
   }): Promise<CloudProjectScheduleBrokerPrepared> {
     return this.run(async () => {
       const bridge = this.requireCloudBridge()

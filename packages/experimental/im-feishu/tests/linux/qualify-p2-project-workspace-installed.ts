@@ -38,7 +38,7 @@ import {
   DEFAULT_NATIVE_CLEANUP_TIMEOUT_MS,
   cleanupQualificationContainer,
   formatQualificationStageError,
-  isEmulatedX64Tarball,
+  resolveAdminClientTimeoutMs,
   resolveBoundedTimeoutMs,
   resolveContainerCleanupTimeoutMs,
   sanitizeQualificationFailureDetail,
@@ -405,7 +405,8 @@ async function main(): Promise<void> {
   const tarballPath = resolve(
     process.argv[4] ?? `${repo}/dist/linux-release/octopus-linux-arm64-0.2.1-alpha.1.tar.gz`,
   )
-  containerCleanupTimeoutMs = resolveContainerCleanupTimeoutMs(isEmulatedX64Tarball(tarballPath))
+  const adminClientTimeoutMs = resolveAdminClientTimeoutMs(tarballPath, DOCKER_CMD_TIMEOUT_MS)
+  containerCleanupTimeoutMs = resolveContainerCleanupTimeoutMs(tarballPath, adminClientTimeoutMs)
 
   containerLaunchAttempted = true
   container = await docker([
@@ -613,7 +614,12 @@ async function main(): Promise<void> {
      console.log(JSON.stringify({ ok: true }));`,
   ])
   if (preRestart.code !== 0) {
-    throw new Error(formatQualificationStageError(SUITE_NAME, 'p2-pre-restart', preRestart.stderr || preRestart.stdout))
+    throw formatQualificationStageError({
+      suite: SUITE_NAME,
+      stage: 'p2-pre-restart',
+      elapsedMs: 0,
+      error: new Error(preRestart.stderr || preRestart.stdout || 'p2-pre-restart failed'),
+    })
   }
 
   // Real systemd restart for BOTH resident + ingress services with ALL Desktop clients closed.
@@ -676,7 +682,12 @@ async function main(): Promise<void> {
      }));`,
   ])
   if (postRestart.code !== 0) {
-    throw new Error(formatQualificationStageError(SUITE_NAME, 'p2-post-restart', postRestart.stderr || postRestart.stdout))
+    throw formatQualificationStageError({
+      suite: SUITE_NAME,
+      stage: 'p2-post-restart',
+      elapsedMs: 0,
+      error: new Error(postRestart.stderr || postRestart.stdout || 'p2-post-restart failed'),
+    })
   }
   const observed = JSON.parse(postRestart.stdout) as P2InstalledQualificationReport['observed']
 

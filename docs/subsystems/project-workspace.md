@@ -274,6 +274,29 @@ Thin Typert RPC gateway exposing local Project Workspace operations to the Deskt
  * @returns Visible renewed disclosure review records ordered newest-first.
  */
 @Remote listCloudDisclosureApprovals( input: { readonly projectCode: string }, ): Promise<readonly CloudProjectDisclosureApprovalView[]>
+
+/**
+ * List project-owned schedules, execution history, dedicated agent identity ACL/lifecycle,
+ * and host-configured tenant ceilings visible to an authorized member on a joined project.
+ * @param input - Target project code.
+ * @returns Project schedules overview.
+ */
+@Remote listCloudProjectSchedules( input: { readonly projectCode: string }, ): Promise<CloudProjectSchedulesOverview>
+
+/**
+ * List execution and delivery occurrence history for a project's schedules.
+ * @param input - Project code and optional schedule rule UUID filter.
+ * @returns Ordered project schedule occurrence history.
+ */
+@Remote listCloudProjectScheduleOccurrences( input: { readonly projectCode: string; readonly scheduleRuleId?: string | undefined }, ): Promise<readonly CloudProjectScheduleOccurrenceView[]>
+
+/**
+ * Prepare pinned TLS metadata and a single-use Ed25519 `actionProof` for a designated
+ * project manager mutating a project schedule via OS-native confirmation.
+ * @param input - Project code, exact schedule action, and canonical payload.
+ * @returns Native confirmation broker context (never exposes raw device bearer tokens or private keys).
+ */
+@Remote prepareCloudProjectScheduleBroker(input: { readonly projectCode: string readonly action: CloudProjectScheduleActionKind readonly payload: CloudJsonObject }): Promise<CloudProjectScheduleBrokerPrepared>
 ```
 
 Source: [`packages/experimental/desktop-project-workspace/src/index.ts`](../../packages/experimental/desktop-project-workspace/src/index.ts)

@@ -3346,6 +3346,24 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'input', description: 'Project code filter.' }],
         returns: 'Visible renewed disclosure review records ordered newest-first.',
       },
+      {
+        signature: '@Remote listCloudProjectSchedules( input: { readonly projectCode: string }, ): Promise<CloudProjectSchedulesOverview>',
+        description: 'List project-owned schedules, execution history, dedicated agent identity ACL/lifecycle, and host-configured tenant ceilings visible to an authorized member on a joined project.',
+        parameters: [{ name: 'input', description: 'Target project code.' }],
+        returns: 'Project schedules overview.',
+      },
+      {
+        signature: '@Remote listCloudProjectScheduleOccurrences( input: { readonly projectCode: string; readonly scheduleRuleId?: string | undefined }, ): Promise<readonly CloudProjectScheduleOccurrenceView[]>',
+        description: 'List execution and delivery occurrence history for a project\'s schedules.',
+        parameters: [{ name: 'input', description: 'Project code and optional schedule rule UUID filter.' }],
+        returns: 'Ordered project schedule occurrence history.',
+      },
+      {
+        signature: '@Remote prepareCloudProjectScheduleBroker(input: { readonly projectCode: string readonly action: CloudProjectScheduleActionKind readonly payload: CloudJsonObject }): Promise<CloudProjectScheduleBrokerPrepared>',
+        description: 'Prepare pinned TLS metadata and a single-use Ed25519 `actionProof` for a designated project manager mutating a project schedule via OS-native confirmation.',
+        parameters: [{ name: 'input', description: 'Project code, exact schedule action, and canonical payload.' }],
+        returns: 'Native confirmation broker context (never exposes raw device bearer tokens or private keys).',
+      },
     ],
   },
   {
@@ -3750,9 +3768,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'intake', description: 'Participant verification challenge consumer.' }],
       },
       {
-        signature: 'attachDeploymentRouteStore( store: IngressDeploymentRouteStore | undefined, defaultOperators?: Readonly<Record<string, string>>, scheduledDeliveryStore?: IngressScheduledDeliveryStore, ): void',
+        signature: 'attachDeploymentRouteStore( store: IngressDeploymentRouteStore | undefined, defaultOperators?: Readonly<Record<string, string>>, scheduledDeliveryStore?: IngressScheduledDeliveryStore, projectScheduledDeliveryStore?: IngressProjectScheduledDeliveryStore, ): void',
         description: 'Attach the ingress-owned deployment route generation store so admitted deliveries carry their pinned deployment generation, honor committed dynamic Feishu group routes, and retain previous mappings until settled.',
-        parameters: [{ name: 'store', description: 'Durable ingress deployment route store.' }, { name: 'defaultOperators', description: 'Optional map of DSH `targetTenantId` -> authorized fallback `operatorId` for bound group routes.' }, { name: 'scheduledDeliveryStore', description: 'Optional durable scheduled/clarification outbound store for verifying quoted bot replies.' }],
+        parameters: [{ name: 'store', description: 'Durable ingress deployment route store.' }, { name: 'defaultOperators', description: 'Optional map of DSH `targetTenantId` -> authorized fallback `operatorId` for bound group routes.' }, { name: 'scheduledDeliveryStore', description: 'Optional durable scheduled/clarification outbound store for verifying quoted bot replies.' }, { name: 'projectScheduledDeliveryStore', description: 'Optional separate P2 project scheduled outbound store.' }],
       },
       {
         signature: 'attachManagedDingTalkBinding(binding: OperatorBindingRecord): void',
@@ -3954,6 +3972,17 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Attached DingTalk store or `undefined`.',
       },
       {
+        signature: 'attachCloudProjectWorkspaceService(workspaceService: CloudProjectWorkspaceService | undefined): void',
+        description: 'Attach the sole Linux P1/P2 `CloudProjectWorkspaceService` so verified IM group co-entry commands and scheduled project runs update the same Plan board, Assets vault, and Activity feed.',
+        parameters: [{ name: 'workspaceService', description: 'Sole transactional Linux project workspace service.' }],
+      },
+      {
+        signature: 'getCloudProjectWorkspaceService(): CloudProjectWorkspaceService | undefined',
+        description: 'Read the attached `CloudProjectWorkspaceService` when configured.',
+        parameters: [],
+        returns: 'Attached project workspace service or `undefined`.',
+      },
+      {
         signature: 'async syncScheduledOccurrenceDeliveryToArtifact(occurrence: CloudScheduleOccurrenceRecord): Promise<void>',
         description: 'Synchronize a scheduled occurrence\'s durable delivery settlement onto its matching task record in `CloudArtifactStore` so Desktop and CLI display consistent execution vs delivery status.',
         parameters: [{ name: 'occurrence', description: 'Settled or reconciled scheduled occurrence record.' }],
@@ -3982,7 +4011,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'assignment', description: 'Assignment being cancelled, revoked, or withdrawn.' }],
       },
       {
-        signature: 'async executePublishedScheduledRun(input: { readonly schedule: CloudScheduleRecord readonly occurrenceKey: string readonly deliveryKey: string readonly occurrenceAt: string readonly revisionId: string readonly generation: number }): Promise<{ readonly taskId: string readonly sessionId: string readonly replyText: string }>',
+        signature: 'async executePublishedScheduledRun(input: { readonly schedule: CloudScheduleRecord readonly occurrenceKey: string readonly deliveryKey: string readonly occurrenceAt: string readonly revisionId: string readonly generation: number readonly executionIdentity?: ProjectAgentIdentityRecord | undefined readonly maxStepsPerRun?: number | undefined readonly maxTokensPerRun?: number | undefined readonly attemptNumber?: number | undefined readonly signal?: AbortSignal | undefined }): Promise<ExecutedScheduledRunResult>',
         description: 'Execute one scheduled occurrence against the currently authorized published revision (`agent`, `standing_team`, or versioned `flow`), pinning an isolated session and recording its task progress in `CloudArtifactStore` before outbound delivery runs.',
         parameters: [{ name: 'input', description: 'Schedule record, canonical occurrence/delivery keys, and verified revision/generation.' }],
         returns: 'Executed task ID, session ID, and rendered reply text for outbound delivery.',
@@ -8437,6 +8466,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ApprovalRequestEvent {\n    readonly agent: Agent;\n    readonly toolName: string;\n    readonly callId?: ToolCallId;\n    readonly reason?: string;\n    readonly displayReason?: {\n        readonly en: string;\n        readonly [locale: string]: string;\n    };\n    readonly signal?: AbortSignal;\n}',
   },
   {
+    name: 'ApprovedStandingTeamTemplate',
+    declaration: 'export type ApprovedStandingTeamTemplate = (typeof APPROVED_STANDING_TEAM_TEMPLATES)[number];',
+  },
+  {
     name: 'ArchiveSessionOptions',
     declaration: 'export interface ArchiveSessionOptions {\n    readonly stopActivity?: boolean;\n}',
   },
@@ -9065,6 +9098,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CloudJoinedProjectsResult {\n    readonly enrolled: boolean;\n    readonly organizationName: string | null;\n    readonly memberId: string | null;\n    readonly projects: readonly CloudProjectSummary[];\n}',
   },
   {
+    name: 'CloudJsonObject',
+    declaration: 'export type CloudJsonObject = {\n    readonly [key: string]: CloudJsonValue;\n};',
+  },
+  {
+    name: 'CloudJsonPrimitive',
+    declaration: 'export type CloudJsonPrimitive = string | number | boolean | null;',
+  },
+  {
+    name: 'CloudJsonValue',
+    declaration: 'export type CloudJsonValue = CloudJsonPrimitive | readonly CloudJsonValue[] | {\n    readonly [key: string]: CloudJsonValue;\n};',
+  },
+  {
     name: 'CloudLiveRevocationEvent',
     declaration: 'export type CloudLiveRevocationEvent = {\n    readonly kind: \'target_withdrawn\';\n    readonly projectCode: string;\n    readonly targetId: string;\n    readonly revisionId: string;\n} | {\n    readonly kind: \'member_removed\';\n    readonly memberId: string;\n} | {\n    readonly kind: \'device_revoked\';\n    readonly memberId: string;\n    readonly deviceId: string;\n} | {\n    readonly kind: \'revision_revoked\';\n    readonly projectCode: string;\n    readonly revisionId: string;\n} | {\n    readonly kind: \'capability_disabled\';\n    readonly projectCode: string;\n    readonly employeeId: string;\n    readonly capability: string;\n};',
   },
@@ -9098,7 +9143,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectActivityItemView',
-    declaration: 'export interface CloudProjectActivityItemView {\n    readonly seq: number;\n    readonly eventId: string;\n    readonly projectCode: string;\n    readonly kind: \'plan_updated\' | \'asset_committed\' | \'asset_published\' | \'asset_removed\' | \'handoff_submitted\' | \'handoff_approved\' | \'handoff_rejected\' | \'handoff_decided\' | \'handoff_cancelled\' | \'private_task_event\';\n    readonly visibility: \'shared\' | \'private\';\n    readonly ownerMemberId: string | null;\n    readonly actorMemberId: string;\n    readonly summary: string;\n    readonly targetRef: string | null;\n    readonly createdAt: string;\n}',
+    declaration: 'export interface CloudProjectActivityItemView {\n    readonly seq: number;\n    readonly eventId: string;\n    readonly projectCode: string;\n    readonly kind: \'plan_updated\' | \'asset_committed\' | \'asset_published\' | \'asset_removed\' | \'handoff_submitted\' | \'handoff_approved\' | \'handoff_rejected\' | \'handoff_decided\' | \'handoff_cancelled\' | \'private_task_event\' | \'schedule_executed\' | \'schedule_suppressed\' | \'im_coentry_event\';\n    readonly visibility: \'shared\' | \'private\';\n    readonly ownerMemberId: string | null;\n    readonly actorMemberId: string;\n    readonly summary: string;\n    readonly targetRef: string | null;\n    readonly sourceChannel?: \'desktop\' | \'feishu\' | \'dingtalk\' | \'project_schedule\' | undefined;\n    readonly executionIdentityId?: string | null | undefined;\n    readonly createdAt: string;\n}',
+  },
+  {
+    name: 'CloudProjectAgentIdentityAclView',
+    declaration: 'export interface CloudProjectAgentIdentityAclView {\n    readonly projectCode: string;\n    readonly hostAdmin: false;\n    readonly allowedTools: readonly string[];\n    readonly allowedChannels: readonly (\'feishu\' | \'dingtalk\')[];\n    readonly allowedTargetIds: readonly string[] | null;\n}',
+  },
+  {
+    name: 'CloudProjectAgentIdentityView',
+    declaration: 'export interface CloudProjectAgentIdentityView {\n    readonly identityId: string;\n    readonly tenantId: string;\n    readonly projectCode: string;\n    readonly displayName: string;\n    readonly status: \'active\' | \'disabled\' | \'revoked\';\n    readonly effectiveStatus: \'active\' | \'renewal_required\' | \'disabled\' | \'revoked\';\n    readonly rotationGeneration: number;\n    readonly credentialFingerprint: string;\n    readonly identityAuthSeq: number;\n    readonly delegationExpiresAt: string;\n    readonly acl: CloudProjectAgentIdentityAclView;\n    readonly provisionedByMemberId: string;\n    readonly provisionedAt: string;\n    readonly lastRotatedAt: string | null;\n    readonly lastRenewedAt: string | null;\n    readonly disabledAt: string | null;\n    readonly disabledReason: string | null;\n    readonly revokedAt: string | null;\n    readonly revokedReason: string | null;\n    readonly updatedAt: string;\n}',
   },
   {
     name: 'CloudProjectAssetDownloadInput',
@@ -9165,6 +9218,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CloudProjectDisclosureEvidence {\n    readonly origin?: \'project_vault\' | \'local_authored\' | \'continuation_artifact\' | \'personal_connector\' | \'published_employee_output\' | \'derived_mixed\' | undefined;\n    readonly containsPersonalConnectorOutput?: boolean | undefined;\n    readonly locallyModifiedContinuation?: boolean | undefined;\n    readonly sourceAudienceScope?: CloudAudienceScope | undefined;\n    readonly sourceOrigins?: readonly CloudDisclosureSourceOrigin[] | undefined;\n    readonly sourceDigests?: readonly string[] | undefined;\n    readonly renewedReviewApprovalId?: string | undefined;\n    readonly renewedReviewBoundDigest?: string | undefined;\n    readonly explicitReleaseApprovalId?: string | undefined;\n    readonly explicitReleaseApprovalIds?: readonly string[] | undefined;\n}',
   },
   {
+    name: 'CloudProjectDisclosureReviewInput',
+    declaration: 'export interface CloudProjectDisclosureReviewInput {\n    readonly approvalId: string;\n    readonly tenantId: string;\n    readonly projectCode: string;\n    readonly destinationProjectCode?: string | null | undefined;\n    readonly boundDigest: string;\n    readonly destinationAudienceScope: PublicationAudienceScope;\n    readonly sourcePath?: string | null | undefined;\n    readonly reason?: string | null | undefined;\n}',
+  },
+  {
     name: 'CloudProjectDisclosureReviewRequestInput',
     declaration: 'export interface CloudProjectDisclosureReviewRequestInput {\n    readonly projectCode: string;\n    readonly destinationProjectCode?: string | undefined;\n    readonly boundDigest: string;\n    readonly destinationAudienceScope: CloudAudienceScope;\n    readonly sourcePath?: string | undefined;\n    readonly reason?: string | undefined;\n}',
   },
@@ -9197,6 +9254,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CloudProjectHandoffPreviewView {\n    readonly handoffId: string;\n    readonly redactedSummary: string;\n    readonly redactionCount: number;\n    readonly handoffDigest: string;\n}',
   },
   {
+    name: 'CloudProjectHandoffReviewInbox',
+    declaration: 'export interface CloudProjectHandoffReviewInbox {\n    registerHandoffReview(device: AuthenticatedOrgDevice, handoff: HandoffExportPackage): Promise<string>;\n    registerDisclosureReview?(device: AuthenticatedOrgDevice, review: CloudProjectDisclosureReviewInput): Promise<string>;\n    syncHandoffReviewDecision(publicationId: string, input: {\n        readonly outcome: \'approved\' | \'rejected\' | \'cancelled\';\n        readonly actorMemberId: string;\n        readonly actorPersonKey: string;\n        readonly reason?: string | undefined;\n    }): Promise<void>;\n    syncDisclosureReviewDecision?(publicationId: string, input: {\n        readonly outcome: \'approved\' | \'rejected\' | \'cancelled\';\n        readonly actorMemberId: string;\n        readonly actorPersonKey: string;\n        readonly reason?: string | undefined;\n    }): Promise<void>;\n    attachProjectWorkspaceReviewDelegate?(delegate: CloudProjectWorkspaceReviewDelegate | undefined): void;\n    getArtifactStore?(): CloudArtifactStore;\n}',
+  },
+  {
     name: 'CloudProjectHandoffSubmitInput',
     declaration: 'export interface CloudProjectHandoffSubmitInput {\n    readonly handoffId: string;\n    readonly expectedHandoffDigest: string;\n    readonly expectedDestinationProjectCode: string;\n    readonly expectedDestinationAudienceScope: CloudAudienceScope;\n}',
   },
@@ -9226,7 +9287,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CloudProjectOverview',
-    declaration: 'export interface CloudProjectOverview {\n    readonly summary: CloudProjectSummary;\n    readonly plan: CloudProjectPlanBoardView;\n    readonly activity: readonly CloudProjectActivityItemView[];\n    readonly assets: readonly CloudProjectAssetItemView[];\n    readonly assignments: readonly CloudProjectAssignmentView[];\n    readonly handoffs: readonly CloudProjectHandoffPackageView[];\n    readonly disclosureApprovals?: readonly CloudProjectDisclosureApprovalView[] | undefined;\n}',
+    declaration: 'export interface CloudProjectOverview {\n    readonly summary: CloudProjectSummary;\n    readonly plan: CloudProjectPlanBoardView;\n    readonly activity: readonly CloudProjectActivityItemView[];\n    readonly assets: readonly CloudProjectAssetItemView[];\n    readonly assignments: readonly CloudProjectAssignmentView[];\n    readonly handoffs: readonly CloudProjectHandoffPackageView[];\n    readonly disclosureApprovals?: readonly CloudProjectDisclosureApprovalView[] | undefined;\n    readonly schedules?: CloudProjectSchedulesOverview | undefined;\n}',
   },
   {
     name: 'CloudProjectPlanBoardView',
@@ -9285,8 +9346,44 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CloudProjectPublishedTarget {\n    readonly tenantId: string;\n    readonly projectCode: string;\n    readonly publishedTargetId: string;\n    readonly name: string;\n    readonly sourceKind: \'employee\' | \'standing_team\' | \'workflow\';\n    readonly standingTeamTemplate: CloudStandingTeamTemplate | null;\n    readonly activeRevisionId: string;\n    readonly previousRevisionId: string | null;\n    readonly generation: number;\n    readonly status: \'active\' | \'withdrawn\';\n    readonly audienceScope: CloudAudienceScope;\n    readonly manifestVersion: number;\n    readonly approvedAtSeq: number | null;\n    readonly activatedAt: string;\n    readonly withdrawnAt: string | null;\n    readonly withdrawnReason: string | null;\n    readonly seats: readonly CloudPublishedSeatView[];\n    readonly pinnedAssetDigests: readonly string[];\n}',
   },
   {
+    name: 'CloudProjectScheduleActionKind',
+    declaration: 'export type CloudProjectScheduleActionKind = \'create_project_schedule\' | \'update_project_schedule\' | \'stop_project_schedule\' | \'trigger_project_schedule\' | \'reconcile_project_schedule\';',
+  },
+  {
+    name: 'CloudProjectScheduleBrokerPrepared',
+    declaration: 'export interface CloudProjectScheduleBrokerPrepared {\n    readonly organizationName: string;\n    readonly endpointUrl: string;\n    readonly caCertPem: string;\n    readonly serverCertSha256: string;\n    readonly path: \'/v1/org/projects/schedules/create\' | \'/v1/org/projects/schedules/update\' | \'/v1/org/projects/schedules/stop\' | \'/v1/org/projects/schedules/trigger\' | \'/v1/org/projects/schedules/reconcile\';\n    readonly body: CloudJsonObject;\n    readonly bindingDigest: string;\n    readonly targetId: string;\n    readonly actionProof: {\n        readonly deviceId: string;\n        readonly challengeId: string;\n        readonly signatureBase64: string;\n        readonly expiresAt: string;\n    };\n}',
+  },
+  {
+    name: 'CloudProjectScheduleBudgetView',
+    declaration: 'export interface CloudProjectScheduleBudgetView {\n    readonly maxStepsPerRun: number;\n    readonly maxRetriesPerOccurrence: number;\n    readonly maxConsecutiveFailures: number;\n    readonly maxTokensPerRun: number;\n    readonly maxTokensPerScheduleTotal: number;\n}',
+  },
+  {
+    name: 'CloudProjectScheduleOccurrenceView',
+    declaration: 'export interface CloudProjectScheduleOccurrenceView {\n    readonly occurrenceKey: string;\n    readonly scheduleRuleId: string;\n    readonly projectCode: string;\n    readonly dispatchId?: string | null | undefined;\n    readonly occurrenceAt: string;\n    readonly executionStatus: \'admitted\' | \'completed\' | \'failed\' | \'skipped_stopped\';\n    readonly deliveryStatus: \'pending\' | \'sending\' | \'sent\' | \'platform_accepted\' | \'uncertain\' | \'suppressed\' | \'failed\';\n    readonly deliveryChannel: \'feishu\' | \'dingtalk\';\n    readonly deliveryReceiptKind: \'none\' | \'platform_message_id\' | \'platform_accepted\' | \'recipient_confirmed\';\n    readonly executionIdentityId?: string | null | undefined;\n    readonly sentMessageId: string | null;\n    readonly recipientConfirmedAt: string | null;\n    readonly resultText: string | null;\n    readonly reason: string | null;\n    readonly attemptCount?: number | undefined;\n    readonly retryCount?: number | undefined;\n    readonly stepsUsed?: number | undefined;\n    readonly tokensUsed?: number | undefined;\n    readonly reconciliationAction: \'confirm_delivered\' | \'mark_failed\' | \'confirm_recipient_receipt\' | \'reapprove_recipient_drift\' | null;\n    readonly reconciliationNote: string | null;\n    readonly reconciledByMemberId: string | null;\n    readonly reconciledAt: string | null;\n    readonly createdAt: string;\n    readonly updatedAt: string;\n}',
+  },
+  {
+    name: 'CloudProjectSchedulesOverview',
+    declaration: 'export interface CloudProjectSchedulesOverview {\n    readonly schedules: readonly CloudProjectScheduleView[];\n    readonly occurrences: readonly CloudProjectScheduleOccurrenceView[];\n    readonly identity: CloudProjectAgentIdentityView | null;\n    readonly ceilings: CloudTenantScheduleCeilingsView;\n    readonly dispatcherEnabled: boolean;\n}',
+  },
+  {
+    name: 'CloudProjectScheduleTimingView',
+    declaration: 'export type CloudProjectScheduleTimingView = {\n    readonly kind: \'every\';\n    readonly every_seconds: number;\n} | {\n    readonly kind: \'daily\';\n    readonly daily: {\n        readonly time: string;\n        readonly time_zone: string;\n    };\n} | {\n    readonly kind: \'weekly\';\n    readonly weekly: {\n        readonly time: string;\n        readonly time_zone: string;\n        readonly weekdays: readonly number[];\n    };\n} | {\n    readonly kind: \'cron\';\n    readonly cron: {\n        readonly expression: string;\n        readonly time_zone: string;\n    };\n} | {\n    readonly kind: \'after\';\n    readonly after_seconds: number;\n} | {\n    readonly kind: \'at\';\n    readonly at: string | {\n        readonly date: string;\n        readonly time: string;\n        readonly time_zone: string;\n    } | {\n        readonly date_time: string;\n        readonly time_zone: string;\n    };\n};',
+  },
+  {
+    name: 'CloudProjectScheduleView',
+    declaration: 'export interface CloudProjectScheduleView {\n    readonly scheduleRuleId: string;\n    readonly tenantId: string;\n    readonly projectCode: string;\n    readonly dispatchId: string | null;\n    readonly targetId: string | null;\n    readonly employeeId: string;\n    readonly title: string;\n    readonly prompt: string;\n    readonly timing: CloudProjectScheduleTimingView;\n    readonly clientTimeZone: string;\n    readonly recipient: {\n        readonly channel: \'feishu\' | \'dingtalk\';\n        readonly appId: string;\n        readonly enterpriseId: string;\n        readonly personKey: string;\n        readonly memberId: string | null;\n        readonly destinationChatId: string;\n        readonly destinationType: \'p2p\' | \'group\';\n    };\n    readonly stopCondition: {\n        readonly maxRuns: number | null;\n        readonly endAt: string | null;\n        readonly stopOnFailure: boolean;\n    };\n    readonly budget?: CloudProjectScheduleBudgetView | undefined;\n    readonly state: \'active\' | \'paused\' | \'suspended\' | \'stopped\' | \'completed\';\n    readonly circuitBreakerState?: \'closed\' | \'open_retry\' | \'open_token\' | undefined;\n    readonly executionIdentityId?: string | null | undefined;\n    readonly runCount: number;\n    readonly consecutiveFailures: number;\n    readonly totalTokensUsed?: number | undefined;\n    readonly stopReason: string | null;\n    readonly lastOccurrenceAt: string | null;\n    readonly createdByMemberId: string;\n    readonly createdAt: string;\n    readonly updatedAt: string;\n}',
+  },
+  {
     name: 'CloudProjectSummary',
     declaration: 'export interface CloudProjectSummary {\n    readonly tenantId: string;\n    readonly organizationName: string;\n    readonly projectCode: string;\n    readonly isDesignatedManager: boolean;\n    readonly planRevision: number;\n    readonly planItemCount: number;\n    readonly assetCount: number;\n    readonly pendingHandoffCount: number;\n    readonly standingTeamsQualified: boolean;\n    readonly supportedStandingTeams: readonly CloudStandingTeamTemplate[];\n    readonly targets: readonly CloudProjectPublishedTarget[];\n    readonly authorizedMembers?: readonly CloudProjectAuthorizedMember[] | undefined;\n}',
+  },
+  {
+    name: 'CloudProjectWorkspaceLimits',
+    declaration: 'export type CloudProjectWorkspaceLimits = z.output<typeof cloudProjectWorkspaceLimitsSchema>;',
+  },
+  {
+    name: 'CloudProjectWorkspaceLimitsInput',
+    declaration: 'export type CloudProjectWorkspaceLimitsInput = z.input<typeof cloudProjectWorkspaceLimitsSchema>;',
   },
   {
     name: 'CloudProjectWorkspaceReadinessSnapshot',
@@ -9295,6 +9392,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CloudProjectWorkspaceReviewDelegate',
     declaration: 'export interface CloudProjectWorkspaceReviewDelegate {\n    verifyInboxReviewEligible(managerDevice: AuthenticatedOrgDevice, input: {\n        readonly record: CloudProjectPublicationRecord;\n        readonly action: \'approve\' | \'reject\';\n    }): Promise<void>;\n    commitInboxReviewDecision(managerDevice: AuthenticatedOrgDevice, input: {\n        readonly record: CloudProjectPublicationRecord;\n        readonly decision: \'approve\' | \'reject\';\n        readonly reason?: string | undefined;\n    }): Promise<{\n        readonly approvedAudienceMemberKeys: readonly string[];\n    }>;\n}',
+  },
+  {
+    name: 'CloudProjectWorkspaceService',
+    declaration: 'export class CloudProjectWorkspaceService {\n    readonly limits: CloudProjectWorkspaceLimits;\n    readonly kbWorker: ProjectKbWorker;\n    constructor(options: CloudProjectWorkspaceServiceOptions);\n    setArtifactStore(artifactStore: CloudArtifactStore | undefined): void;\n    setHandoffReviewInbox(inbox: CloudProjectHandoffReviewInbox | undefined): void;\n    resolveAuthoritativeSourceAudienceScope(projectCode: string, sourceDigests: readonly string[], sourcePaths: readonly string[], claimedScope?: PublicationAudienceScope): PublicationAudienceScope | undefined;\n    resolveAuthoritativeSourceOrigins(input: {\n        readonly destinationProjectCode: string;\n        readonly destinationAudienceScope: PublicationAudienceScope;\n        readonly contentDigest?: string | undefined;\n        readonly sourceDigests: readonly string[];\n        readonly sourcePaths: readonly string[];\n        readonly claimedScope?: PublicationAudienceScope | undefined;\n        readonly claimedSourceOrigins?: readonly DisclosureSourceOrigin[] | undefined;\n    }): {\n        readonly sourceOrigins: readonly DisclosureSourceOrigin[];\n        readonly narrowestScope: PublicationAudienceScope | undefined;\n    };\n    setAssignmentRunner(runner: ProjectAssignmentRunner | undefined): void;\n    setAssignmentRuntimeHooks(hooks: {\n        readonly reconciler?: ProjectAssignmentReconciler | undefined;\n        readonly canceller?: ProjectAssignmentCanceller | undefined;\n    }): void;\n    abortActiveAssignmentsMatching /* …truncated — full shape in source */',
+  },
+  {
+    name: 'CloudProjectWorkspaceServiceOptions',
+    declaration: 'export interface CloudProjectWorkspaceServiceOptions {\n    readonly domain: Domain<typeof cloudProjectWorkspaceDomainSpec>;\n    readonly deploymentStore: CloudDeploymentStore;\n    readonly projectsRoot: string;\n    readonly limits?: CloudProjectWorkspaceLimitsInput | undefined;\n    readonly kbWorker?: ProjectKbWorker | ProjectKbWorkerConfigInput | undefined;\n    readonly getStandingTeamReadiness?: (() => StandingTeamReadiness) | undefined;\n    readonly assignmentRunner?: ProjectAssignmentRunner | undefined;\n    readonly assignmentReconciler?: ProjectAssignmentReconciler | undefined;\n    readonly assignmentCanceller?: ProjectAssignmentCanceller | undefined;\n    readonly handoffReviewInbox?: CloudProjectHandoffReviewInbox | undefined;\n    readonly artifactStore?: CloudArtifactStore | undefined;\n    readonly allowAdmissionOnlyForTest?: boolean | undefined;\n    readonly now?: (() => Date) | undefined;\n}',
   },
   {
     name: 'CloudPublicationInboxResult',
@@ -9353,20 +9458,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CloudScheduleOutboundOutcome = {\n    readonly kind: \'sent\';\n    readonly messageId: string;\n} | {\n    readonly kind: \'platform_accepted\';\n    readonly processQueryKey: string | null;\n} | {\n    readonly kind: \'uncertain\';\n    readonly error: string;\n} | {\n    readonly kind: \'definite_failure\';\n    readonly error: string;\n};',
   },
   {
+    name: 'CloudScheduleRecipient',
+    declaration: 'export type CloudScheduleRecipient = z.infer<typeof cloudScheduleRecipientSchema>;',
+  },
+  {
     name: 'CloudScheduleRecord',
     declaration: 'export type CloudScheduleRecord = z.infer<typeof cloudScheduleRecordSchema>;',
   },
   {
     name: 'CloudScheduleRuntimeHooks',
-    declaration: 'export interface CloudScheduleRuntimeHooks {\n    readonly tenantId: string;\n    readonly isProjectAuthorized: (projectCode: string) => boolean;\n    readonly activeEmployeeId: () => string | null;\n    readonly checkRecipientLiveAuthorization: (schedule: CloudScheduleRecord) => {\n        readonly allowed: true;\n        readonly revisionId: string;\n        readonly generation: number;\n    } | {\n        readonly allowed: false;\n        readonly reason: string;\n    };\n    readonly executeScheduledRun: (input: {\n        readonly schedule: CloudScheduleRecord;\n        readonly occurrenceKey: string;\n        readonly deliveryKey: string;\n        readonly occurrenceAt: string;\n        readonly revisionId: string;\n        readonly generation: number;\n    }) => Promise<{\n        readonly taskId: string;\n        readonly sessionId: string;\n        readonly replyText: string;\n    }>;\n    readonly verifyScheduledDelivery?: ((input: {\n        readonly schedule: CloudScheduleRecord;\n        readonly occurrence: CloudScheduleOccurrenceRecord;\n    }) => Promise<{\n        readonly allowed: true;\n    } | {\n        readonly allowed: false;\n        readonly reason: string;\n    }>) | undefined;\n    readonly sendOutboundMessage: (input: {\n        readonly schedule: CloudScheduleRecord;\n        readonly occurrence: CloudScheduleOccurrenceRecord;\n        readonly text: string;\n    }) => Promise<CloudScheduleOutboundOutcome>;\n    readonly onOccurrenceUpdated?: ((occurrence: CloudScheduleOccurrenceRecor /* …truncated — full shape in source */',
+    declaration: 'export interface CloudScheduleRuntimeHooks {\n    readonly tenantId: string;\n    readonly isProjectAuthorized: (projectCode: string) => boolean;\n    readonly activeEmployeeId: () => string | null;\n    readonly resolveProjectTargetId?: ((projectCode: string, preferredTargetId?: string | null) => string | null) | undefined;\n    readonly getAuthorizationSeqs?: (() => {\n        readonly authorizationSeq: number;\n        readonly membershipAuthSeq: number;\n    }) | undefined;\n    readonly checkRecipientLiveAuthorization: (schedule: CloudScheduleRecord, options?: {\n        readonly recipientOverride?: CloudScheduleRecipient | undefined;\n        readonly executionIdentity?: ProjectAgentIdentityRecord | undefined;\n        readonly phase?: \'admission\' | \'execution\' | \'delivery\' | undefined;\n    }) => {\n        readonly allowed: true;\n        readonly revisionId: string;\n        readonly generation: number;\n    } | {\n        readonly allowed: false;\n        readonly reason: string;\n    };\n    readonly executeScheduledRun: (input: {\n        readonly schedule: CloudScheduleRecord;\n        readonly occurrenceKey: string;\n        readonly deliveryKey: string;\n        readonly occurrenceAt: string;\n        readonly revisionId: string;\n        readonly generation: number;\n        readonly executionIdentity?: ProjectAgentIdentityRecord | undefined;\n        readonly maxStepsPerRun?: number | undefined;\n        readonly maxTokensPerRun?: number | undefined;\n        readonly attemptNumber?: numbe /* …truncated — full shape in source */',
   },
   {
     name: 'CloudScheduleService',
-    declaration: 'export class CloudScheduleService {\n    constructor(domain: Domain<typeof cloudSchedulesDomainSpec>, private readonly scheduleService: ScheduleService | undefined, private readonly hooks: CloudScheduleRuntimeHooks, options: {\n        readonly now?: (() => Date) | undefined;\n    } = {});\n    isMounted(): boolean;\n    isQualified(): boolean;\n    async reconcileStartup(): Promise<void>;\n    async close(): Promise<void>;\n    async createSchedule(rawInput: CreateCloudScheduleInput, actorMemberId: string): Promise<CloudScheduleRecord>;\n    async updateSchedule(rawInput: UpdateCloudScheduleInput, actorMemberId: string): Promise<CloudScheduleRecord>;\n    async stopSchedule(scheduleRuleId: string, actorMemberId: string, reason?: string): Promise<CloudScheduleRecord>;\n    async triggerNow(scheduleRuleId: string, occurrenceAtOverride?: string): Promise<CloudScheduleOccurrenceRecord>;\n    async reconcileOccurrence(rawInput: ReconcileCloudScheduleOccurrenceInput, actorMemberId: string): Promise<{\n        readonly occurrence: CloudScheduleOccurrenceRecord;\n        readonly schedule: CloudScheduleRecord | null;\n    }>;\n    listSchedules(filter: {\n        readonly projectCode?: string | undefined;\n        readonly state?: CloudScheduleState | undefined;\n        readonly allowedProjects?: readonly string[] | undefined;\n    } = {}): readonly CloudScheduleRecord[];\n    getSchedule(scheduleRuleId: string): {\n        readonly schedule: CloudScheduleRecord;\n        readonly occurrences: readonly C /* …truncated — full shape in source */',
-  },
-  {
-    name: 'CloudScheduleState',
-    declaration: 'export type CloudScheduleState = z.infer<typeof cloudScheduleStateSchema>;',
+    declaration: 'export class CloudScheduleService {\n    constructor(domain: Domain<typeof cloudSchedulesDomainSpec>, private readonly scheduleService: ScheduleService | undefined, private readonly hooks: CloudScheduleRuntimeHooks, options: {\n        readonly now?: (() => Date) | undefined;\n        readonly sqlitePath?: string | undefined;\n        readonly projectDispatcherEnabled?: boolean | undefined;\n    } = {});\n    isMounted(): boolean;\n    isQualified(): boolean;\n    isProjectDispatcherEnabled(): boolean;\n    getTenantCeilings(): TenantScheduleCeilingsRecord;\n    async setTenantCeilings(rawInput: UpdateTenantScheduleCeilingsInput, actorMemberId: string): Promise<TenantScheduleCeilingsRecord>;\n    async provisionProjectIdentity(rawInput: ProvisionProjectIdentityInput, actorMemberId: string): Promise<PublicProjectAgentIdentityView>;\n    async rotateProjectIdentity(rawInput: RotateProjectIdentityInput, actorMemberId: string): Promise<PublicProjectAgentIdentityView>;\n    async renewProjectIdentity(rawInput: RenewProjectIdentityInput, actorMemberId: string): Promise<PublicProjectAgentIdentityView>;\n    async disableProjectIdentity(rawInput: ProjectIdentityLifecycleMutationInput, actorMemberId: string): Promise<PublicProjectAgentIdentityView>;\n    async enableProjectIdentity(rawInput: ProjectIdentityLifecycleMutationInput, actorMemberId: string): Promise<PublicProjectAgentIdentityView>;\n    async revokeProjectIdentity(rawInput: ProjectIdentityLifecycleMutationInput, actorMemberId: string): Pr /* …truncated — full shape in source */',
   },
   {
     name: 'CloudServerValidationResult',
@@ -9391,6 +9496,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CloudTaskProgressRecord',
     declaration: 'export type CloudTaskProgressRecord = z.infer<typeof cloudTaskProgressRecordSchema>;',
+  },
+  {
+    name: 'CloudTenantScheduleCeilingsView',
+    declaration: 'export interface CloudTenantScheduleCeilingsView {\n    readonly projectSchedulingEnabled: boolean;\n    readonly maxActiveSchedulesPerProject: number;\n    readonly maxActiveSchedulesPerTenant: number;\n    readonly minIntervalSeconds: number;\n    readonly maxStepsPerRun: number;\n    readonly maxRetriesPerOccurrence: number;\n    readonly maxConsecutiveFailures: number;\n    readonly maxTokensPerRun: number;\n    readonly maxTokensPerScheduleTotal: number;\n    readonly maxTokensPerProjectDaily: number;\n    readonly allowedChannels: readonly (\'feishu\' | \'dingtalk\')[];\n    readonly updatedByMemberId: string;\n    readonly updatedAt: string;\n}',
   },
   {
     name: 'CloudValidationReportClient',
@@ -9777,10 +9886,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CreateAssistantProfileOptions {\n    readonly id?: string | undefined;\n    readonly name: string;\n    readonly avatar?: string | undefined;\n    readonly responsibility: string;\n    readonly instructions?: string | undefined;\n    readonly capabilities?: CapabilityPolicy | undefined;\n    readonly defaultModel?: AssistantModelSelection | undefined;\n}',
   },
   {
-    name: 'CreateCloudScheduleInput',
-    declaration: 'export type CreateCloudScheduleInput = z.input<typeof createCloudScheduleInputSchema>;',
-  },
-  {
     name: 'CreatedWorktree',
     declaration: 'export interface CreatedWorktree {\n    path: string;\n    branch: string;\n    baseCommit: string;\n    repositoryRoot: string;\n}',
   },
@@ -10005,6 +10110,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DirectoryRegistrationHandle {\n    (): void;\n    replace(entries: readonly LlmConfigurableProvider[]): void;\n}',
   },
   {
+    name: 'DisclosureSourceOrigin',
+    declaration: 'export type DisclosureSourceOrigin = z.infer<typeof disclosureSourceOriginSchema>;',
+  },
+  {
     name: 'DispatchOwnershipManager',
     declaration: 'export class DispatchOwnershipManager {\n    constructor(private readonly ctx: Context);\n    acquireOwnership(params: AcquireOwnershipParams): ExecutionOwnershipToken;\n    releaseOwnership(tokenOrSessionId: string | ExecutionOwnershipToken | SessionId): boolean;\n    getOwnership(sessionId: SessionId): ExecutionOwnershipToken | undefined;\n    isOwned(sessionId: SessionId): boolean;\n    isOwnedByOther(sessionId: SessionId, roundId?: string, slotId?: string): boolean;\n    async waitForRelease(sessionId: SessionId, signal?: AbortSignal): Promise<void>;\n    recordConflict(conflict: ForeignOwnershipConflict): void;\n    getConflicts(sessionId: SessionId): readonly ForeignOwnershipConflict[];\n    hasConflict(sessionId: SessionId): boolean;\n    clearConflicts(sessionId: SessionId): void;\n    enqueueSlotInput<T>(params: EnqueueSlotInputParams<T>): QueuedSlotInput<T>;\n    startSlot(roundId: string, slotId: string, options?: {\n        ownerId?: string;\n        delegationChain?: readonly string[];\n    }): {\n        input: QueuedSlotInput;\n        token: ExecutionOwnershipToken;\n    };\n    cancelSlot(roundId: string, slotId: string, reason?: string): CancelSlotResult;\n    completeSlot(roundId: string, slotId: string, error?: string): void;\n    getSlot(roundId: string, slotId: string): QueuedSlotInput | undefined;\n    listQueue(roundId?: string): readonly QueuedSlotInput[];\n    validateSubmission(sessionId: SessionId, callerInfo?: {\n        token?: string | undefined;\n        callerId?: stri /* …truncated — full shape in source */',
   },
@@ -10155,6 +10264,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'EveryScheduleRecord',
     declaration: 'export interface EveryScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'every\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly everySeconds: number;\n    readonly scheduledAt: string;\n}',
+  },
+  {
+    name: 'ExecutedScheduledRunResult',
+    declaration: 'export interface ExecutedScheduledRunResult {\n    readonly taskId: string;\n    readonly sessionId: string;\n    readonly replyText: string;\n    readonly stepsUsed?: number | undefined;\n    readonly tokensUsed?: number | undefined;\n}',
   },
   {
     name: 'ExecuteProvisioningOptions',
@@ -10589,6 +10702,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface GroupTranscriptMessage {\n    readonly id: GroupMessageId;\n    readonly discussionId: GroupDiscussionId;\n    readonly roundId: GroupRoundId;\n    readonly slotId: RoundSlotId;\n    readonly authorSeatId: TeamSeatId;\n    readonly authorName: string;\n    readonly authorRole?: string | undefined;\n    readonly text: string;\n    readonly sourceSessionId: SessionId;\n    readonly sourceEventSeq: number;\n    readonly createdAt: number;\n    readonly executionUncertain?: boolean | undefined;\n}',
   },
   {
+    name: 'HandoffExportPackage',
+    declaration: 'export type HandoffExportPackage = z.infer<typeof handoffExportPackageSchema>;',
+  },
+  {
     name: 'HarnessError',
     declaration: 'export class HarnessError extends Error {\n    readonly code: string;\n    constructor(message: string, code: string, options?: ErrorOptions);\n}',
   },
@@ -10702,11 +10819,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'IngressDeploymentRouteStore',
-    declaration: 'export class IngressDeploymentRouteStore implements IngressRouteCoordinator {\n    constructor(domain: Domain<typeof ingressDeploymentRouteDomainSpec>, now: () => number = Date.now);\n    setFeishuListenerHooks(hooks: IngressFeishuListenerHooks | undefined): void;\n    setDingTalkListenerStatus(status: (tenantId: string) => IngressFeishuListenerStatus[\'dingTalk\']): void;\n    setNotificationDeliveryHooks(hooks: IngressNotificationDeliveryHooks | undefined): void;\n    setDmBindingHooks(hooks: IngressDmBindingHooks | undefined): void;\n    setProjectPublicationHooks(hooks: IngressProjectPublicationHooks | undefined): void;\n    setScheduledDeliveryHooks(hooks: IngressScheduledDeliveryHooks | undefined): void;\n    async dispatchScheduledDelivery(command: IngressScheduledDeliveryCommand): Promise<IngressScheduledDeliveryOutcome>;\n    syncDingTalkGroupRoute(command: {\n        readonly tenantId: string;\n        readonly action: \'activate\' | \'revoke\';\n        readonly routeId: string;\n        readonly clientId: string;\n        readonly corpId: string;\n        readonly conversationId: string;\n        readonly projectCode: string;\n        readonly recipientPolicy: \'dm_only\' | \'group_reply\';\n        readonly groupReadable: boolean;\n    }): Promise<{\n        readonly synced: true;\n    }>;\n    findActiveDingTalkGroupRoute(clientId: string, corpId: string, conversationId: string): IngressDingTalkGroupRoute | undefined;\n    hasBoundDingTalkGroupChat(clientId: string, conversationId: string): boo /* …truncated — full shape in source */',
-  },
-  {
-    name: 'IngressDingTalkGroupRoute',
-    declaration: 'export type IngressDingTalkGroupRoute = z.infer<typeof ingressDingTalkGroupRouteSchema>;',
+    declaration: 'export class IngressDeploymentRouteStore implements IngressRouteCoordinator {\n    constructor(domain: Domain<typeof ingressDeploymentRouteDomainSpec>, now: () => number = Date.now);\n    setFeishuListenerHooks(hooks: IngressFeishuListenerHooks | undefined): void;\n    setDingTalkListenerStatus(status: (tenantId: string) => IngressFeishuListenerStatus[\'dingTalk\']): void;\n    setNotificationDeliveryHooks(hooks: IngressNotificationDeliveryHooks | undefined): void;\n    setDmBindingHooks(hooks: IngressDmBindingHooks | undefined): void;\n    setProjectPublicationHooks(hooks: IngressProjectPublicationHooks | undefined): void;\n    setScheduledDeliveryHooks(hooks: IngressScheduledDeliveryHooks | undefined): void;\n    setProjectScheduledDeliveryHooks(hooks: IngressProjectScheduledDeliveryHooks | undefined): void;\n    async dispatchScheduledDelivery(command: IngressScheduledDeliveryCommand): Promise<IngressScheduledDeliveryOutcome>;\n    async dispatchProjectScheduledDelivery(command: IngressProjectScheduledDeliveryCommand): Promise<IngressScheduledDeliveryOutcome>;\n    syncFeishuGroupRoute(command: {\n        readonly tenantId: string;\n        readonly action: \'activate\' | \'revoke\';\n        readonly route: BoundFeishuGroupRoute;\n    }): Promise<{\n        readonly synced: true;\n    }>;\n    syncDingTalkGroupRoute(command: {\n        readonly tenantId: string;\n        readonly action: \'activate\' | \'revoke\';\n        readonly routeId: string;\n        readonly clientId: string;\n        readonly co /* …truncated — full shape in source */',
   },
   {
     name: 'IngressDmBindingHooks',
@@ -10743,6 +10856,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'IngressProjectPublicationHooks',
     declaration: 'export interface IngressProjectPublicationHooks {\n    readonly dispatchProjectPublication: (command: {\n        readonly tenantId: string;\n        readonly publicationId: string;\n        readonly idempotencyKey: string;\n        readonly appId: string;\n        readonly feishuTenantId: string;\n        readonly destinationChatId: string;\n        readonly text: string;\n    }) => Promise<TextPublicationSendOutcome>;\n    readonly fetchGroupAudience: (query: {\n        readonly tenantId: string;\n        readonly appId: string;\n        readonly feishuTenantId: string;\n        readonly chatId: string;\n    }) => Promise<GroupMembershipObservation>;\n    readonly sendProjectPublicationApprovalCard: (command: {\n        readonly tenantId: string;\n        readonly publicationId: string;\n        readonly idempotencyKey: string;\n        readonly appId: string;\n        readonly feishuTenantId: string;\n        readonly approver: VerifiedPerson;\n        readonly approverMemberId: string;\n        readonly card: Readonly<Record<string, unknown>>;\n    }) => Promise<{\n        readonly chatId: string;\n        readonly openMessageId: string;\n    } | null>;\n}',
+  },
+  {
+    name: 'IngressProjectScheduledDeliveryAttemptRecord',
+    declaration: 'export type IngressProjectScheduledDeliveryAttemptRecord = z.infer<typeof ingressProjectScheduledDeliveryAttemptSchema>;',
+  },
+  {
+    name: 'IngressProjectScheduledDeliveryCommand',
+    declaration: 'export interface IngressProjectScheduledDeliveryCommand extends IngressScheduledDeliveryCommand {\n    readonly projectCode: string;\n    readonly dispatchId: string;\n    readonly occurrenceKey: string;\n    readonly executionIdentityId: string;\n}',
+  },
+  {
+    name: 'IngressProjectScheduledDeliveryHooks',
+    declaration: 'export interface IngressProjectScheduledDeliveryHooks {\n    readonly dispatchProjectScheduledDelivery: (command: IngressProjectScheduledDeliveryCommand) => Promise<IngressScheduledDeliveryOutcome>;\n}',
+  },
+  {
+    name: 'IngressProjectScheduledDeliveryStore',
+    declaration: 'export class IngressProjectScheduledDeliveryStore {\n    constructor(domain: Domain<typeof ingressProjectScheduledDeliveryDomainSpec>, private readonly now: () => Date = () => new Date());\n    static encodeAttemptKey(tenantId: string, projectCode: string, dispatchId: string, occurrenceKey: string): string;\n    getAttempt(tenantId: string, projectCode: string, dispatchId: string, occurrenceKey: string): IngressProjectScheduledDeliveryAttemptRecord | undefined;\n    listAttempts(): readonly IngressProjectScheduledDeliveryAttemptRecord[];\n    hasSentMessageToChat(tenantId: string, channel: \'feishu\' | \'dingtalk\', destinationChatId: string, messageId: string): boolean;\n    async runGuardedSend(input: {\n        readonly tenantId: string;\n        readonly projectCode: string;\n        readonly dispatchId: string;\n        readonly occurrenceKey: string;\n        readonly executionIdentityId: string;\n        readonly channel: \'feishu\' | \'dingtalk\';\n        readonly idempotencyKey: string;\n        readonly destinationChatId: string;\n        readonly destinationType: \'p2p\' | \'group\';\n    }, performSend: () => Promise<IngressScheduledDeliveryOutcome>): Promise<IngressScheduledDeliveryOutcome>;\n}',
   },
   {
     name: 'IngressRouteCommitCommand',
@@ -11813,8 +11942,32 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ProjectActivityEntry {\n    readonly activityId: ProjectActivityId;\n    readonly workspaceId: WorkspaceId;\n    readonly kind: \'bundle_updated\' | \'plan_card_created\' | \'plan_card_updated\' | \'plan_card_moved\' | \'plan_card_deleted\' | \'plan_exported\' | \'plan_reconciled\' | \'session_created\' | \'knowledge_updated\' | \'credential_confirmed\';\n    readonly summary: string;\n    readonly actor: string;\n    readonly entityId?: string;\n    readonly isPrivate: boolean;\n    readonly createdAt: number;\n}',
   },
   {
+    name: 'ProjectAgentIdentityRecord',
+    declaration: 'export type ProjectAgentIdentityRecord = z.infer<typeof projectAgentIdentityRecordSchema>;',
+  },
+  {
     name: 'ProjectAssetFileItem',
     declaration: 'export interface ProjectAssetFileItem {\n    readonly relativePath: string;\n    readonly name: string;\n    readonly kind: \'file\' | \'directory\';\n}',
+  },
+  {
+    name: 'ProjectAssignmentCanceller',
+    declaration: 'export type ProjectAssignmentCanceller = (assignment: CloudProjectAssignmentRecord) => void;',
+  },
+  {
+    name: 'ProjectAssignmentExecutionContext',
+    declaration: 'export interface ProjectAssignmentExecutionContext {\n    readonly device: AuthenticatedOrgDevice;\n    readonly projectDraftsDir: string;\n}',
+  },
+  {
+    name: 'ProjectAssignmentExecutionResult',
+    declaration: 'export interface ProjectAssignmentExecutionResult {\n    readonly resultSummary: string;\n    readonly sessionId?: string | undefined;\n    readonly executedTools?: readonly string[] | undefined;\n}',
+  },
+  {
+    name: 'ProjectAssignmentReconciler',
+    declaration: 'export type ProjectAssignmentReconciler = (assignment: CloudProjectAssignmentRecord) => Promise<{\n    readonly kind: \'not_started\';\n} | {\n    readonly kind: \'completed\';\n    readonly resultSummary: string;\n    readonly sessionId?: string | undefined;\n    readonly executedTools?: readonly string[] | undefined;\n} | {\n    readonly kind: \'failed\';\n    readonly error: string;\n    readonly sessionId?: string | undefined;\n} | {\n    readonly kind: \'interrupted\';\n    readonly sessionId?: string | undefined;\n}>;',
+  },
+  {
+    name: 'ProjectAssignmentRunner',
+    declaration: 'export type ProjectAssignmentRunner = (assignment: CloudProjectAssignmentRecord, signal: AbortSignal, context: ProjectAssignmentExecutionContext) => Promise<ProjectAssignmentExecutionResult>;',
   },
   {
     name: 'ProjectBundle',
@@ -11823,6 +11976,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ProjectCredentialBinding',
     declaration: 'export interface ProjectCredentialBinding {\n    readonly kind: \'ref\' | \'key\';\n    readonly identifier: string;\n    readonly label?: string;\n    readonly confirmedAt: number;\n}',
+  },
+  {
+    name: 'ProjectIdentityLifecycleMutationInput',
+    declaration: 'export type ProjectIdentityLifecycleMutationInput = z.infer<typeof projectIdentityLifecycleMutationSchema>;',
   },
   {
     name: 'ProjectInstitutionSquadContext',
@@ -11859,6 +12016,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ProjectionSnapshot',
     declaration: 'export interface ProjectionSnapshot {\n    asOfSeq: SessionSeqCursor;\n    values: Partial<SessionProjectionMap>;\n}',
+  },
+  {
+    name: 'ProjectKbDeleteSourceResult',
+    declaration: 'export interface ProjectKbDeleteSourceResult {\n    readonly deleted: boolean;\n    readonly rawRelPath: string;\n    readonly impactedWikiPages: readonly string[];\n    readonly impactedNeighbors: readonly string[];\n}',
+  },
+  {
+    name: 'ProjectKbReadinessReport',
+    declaration: 'export interface ProjectKbReadinessReport {\n    readonly ready: boolean;\n    readonly mode: ResolvedProjectKbWorkerSpec[\'mode\'];\n    readonly supportedConverters: readonly string[];\n    readonly fts5: boolean;\n    readonly trigram: boolean;\n    readonly pypdf: boolean;\n    readonly xlsx: boolean;\n    readonly landlockEnforced: boolean;\n    readonly memoryLimitEnforced: boolean;\n    readonly reason: string | null;\n}',
+  },
+  {
+    name: 'ProjectKbWorker',
+    declaration: 'export class ProjectKbWorker {\n    readonly spec: ResolvedProjectKbWorkerSpec;\n    constructor(config: ProjectKbWorkerConfigInput = {});\n    async inspectReadiness(probeDir: string): Promise<ProjectKbReadinessReport>;\n    async ingestAndIndexFile(input: {\n        readonly projectRoot: string;\n        readonly projectKbRoot: string;\n        readonly projectTmpDir: string;\n        readonly sourceFilePath: string;\n        readonly originalRelativePath: string;\n        readonly libraryId?: string | undefined;\n        readonly documentId?: string | undefined;\n    }): Promise<{\n        readonly rawRelPath: string;\n        readonly sourceDigest: string;\n        readonly documentId: string;\n    }>;\n    async reindexVault(projectKbRoot: string, projectTmpDir: string): Promise<void>;\n    async deleteSource(input: {\n        readonly projectKbRoot: string;\n        readonly projectTmpDir: string;\n        readonly rawRelPath: string;\n        readonly libraryId?: string | undefined;\n        readonly documentId?: string | undefined;\n        readonly preserveRawRelPaths?: ReadonlySet<string> | undefined;\n    }): Promise<ProjectKbDeleteSourceResult>;\n    async retrieve(input: {\n        readonly projectKbRoot: string;\n        readonly projectTmpDir: string;\n        readonly query: string;\n        readonly layer: \'raw\' | \'all\';\n        readonly limit?: number | undefined;\n        readonly activeSourceDigestsByRawPath: ReadonlyMap<string, string>;\n        readonly expectedKbRawDigestsByRawPath?:  /* …truncated — full shape in source */',
+  },
+  {
+    name: 'ProjectKbWorkerConfigInput',
+    declaration: 'export type ProjectKbWorkerConfigInput = z.input<typeof projectKbWorkerConfigSchema>;',
   },
   {
     name: 'ProjectKnowledgeLibraryRef',
@@ -12021,6 +12194,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ProvisioningStatus = \'pending\' | \'checkpointed\' | \'completed\' | \'failed\' | \'ambiguous\';',
   },
   {
+    name: 'ProvisionProjectIdentityInput',
+    declaration: 'export type ProvisionProjectIdentityInput = z.input<typeof provisionProjectIdentityInputSchema>;',
+  },
+  {
     name: 'PrunedEntry',
     declaration: 'export interface PrunedEntry {\n    readonly originalSeq: SessionSeq;\n    readonly replacementSeq: SessionSeq;\n    readonly callId: ToolCallId;\n    readonly charsBefore: number;\n    readonly charsAfter: number;\n}',
   },
@@ -12089,6 +12266,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type PublicationAudienceScope = z.infer<typeof publicationAudienceScopeSchema>;',
   },
   {
+    name: 'PublicProjectAgentIdentityView',
+    declaration: 'export type PublicProjectAgentIdentityView = z.infer<typeof publicProjectAgentIdentityViewSchema>;',
+  },
+  {
     name: 'PublishCandidate',
     declaration: 'export type PublishCandidate = z.infer<typeof publishCandidateSchema>;',
   },
@@ -12149,10 +12330,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ReasoningEffortId = Branded<\'ReasoningEffortId\'>;',
   },
   {
-    name: 'ReconcileCloudScheduleOccurrenceInput',
-    declaration: 'export type ReconcileCloudScheduleOccurrenceInput = z.infer<typeof reconcileCloudScheduleOccurrenceInputSchema>;',
-  },
-  {
     name: 'RecordMutationOutcome',
     declaration: 'export type RecordMutationOutcome = {\n    readonly ok: true;\n    readonly record: DecisionView;\n} | {\n    readonly ok: false;\n    readonly reason: DecisionErrorCode;\n    readonly message: string;\n};',
   },
@@ -12211,6 +12388,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'RenderedDocumentBytes',
     declaration: 'export interface RenderedDocumentBytes extends WorkspaceFileBytes {\n    readonly missingFonts: string[];\n    readonly generation: OfficeToPdfGeneration;\n}',
+  },
+  {
+    name: 'RenewProjectIdentityInput',
+    declaration: 'export type RenewProjectIdentityInput = z.infer<typeof renewProjectIdentityInputSchema>;',
   },
   {
     name: 'RepairInstitutionAdoptionOptions',
@@ -12277,6 +12458,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ResolvedNormalRetryPolicy extends ResolvedRetryBackoff {\n    readonly mode: \'normal\';\n    readonly maxRetries: number;\n    readonly retryableCodes: readonly string[];\n}',
   },
   {
+    name: 'ResolvedProjectKbWorkerSpec',
+    declaration: 'export interface ResolvedProjectKbWorkerSpec {\n    readonly mode: \'packaged\' | \'explicit\' | \'unconfigured\';\n    readonly pythonBin: string | null;\n    readonly sidecarPath: string | null;\n    readonly kbResourceRoot: string | null;\n    readonly sitePackagesPath: string | null;\n    readonly ldLibraryPath: string | null;\n    readonly landlockRunPath: string | null;\n    readonly workerTimeoutMs: number;\n    readonly maxOutputBytes: number;\n    readonly memoryLimitMb: number;\n    readonly cpuLimitSec: number;\n    readonly maxFileSizeMb: number;\n    readonly maxOpenFiles: number;\n    readonly requireConfinement: boolean;\n}',
+  },
+  {
     name: 'ResolvedProjectMention',
     declaration: 'export interface ResolvedProjectMention {\n    readonly kind: ProjectMentionKind;\n    readonly canonicalToken: string;\n    readonly inputToken: string;\n    readonly targetId: string;\n    readonly label: string;\n    readonly resolvedContent: string;\n    readonly isPrivate?: boolean;\n}',
   },
@@ -12339,6 +12524,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ReviewTurnResult',
     declaration: 'export interface ReviewTurnResult {\n    readonly candidateMemories: readonly string[];\n    readonly addedMemories: readonly MemoryEntry[];\n    readonly rejectedReasons: readonly {\n        readonly text: string;\n        readonly reason: \'duplicate\' | \'secret\' | \'instruction\' | \'empty\';\n    }[];\n    readonly usage?: AuxiliaryUsageRecord | undefined;\n}',
+  },
+  {
+    name: 'RotateProjectIdentityInput',
+    declaration: 'export type RotateProjectIdentityInput = z.infer<typeof rotateProjectIdentityInputSchema>;',
   },
   {
     name: 'RoundBoundsConfig',
@@ -13801,6 +13990,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type StagedAttachmentRef = z.infer<typeof stagedAttachmentRefSchema>;',
   },
   {
+    name: 'StandingTeamReadiness',
+    declaration: 'export interface StandingTeamReadiness {\n    readonly qualified: boolean;\n    readonly supportedTemplates: readonly ApprovedStandingTeamTemplate[];\n}',
+  },
+  {
     name: 'StartInstitutionTaskRequest',
     declaration: 'export interface StartInstitutionTaskRequest {\n    readonly squadId: InstitutionSquadId;\n    readonly workspaceId?: string;\n    readonly sourceSessionId?: SessionId;\n}',
   },
@@ -14203,6 +14396,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TenantReceiptStorage',
     declaration: 'export class TenantReceiptStorage {\n    constructor(private readonly domain: Domain<typeof tenantReceiptDomainSpec>);\n    getReceipt(deliveryKey: string): TenantReceiptRecord | undefined;\n    listReceipts(): readonly TenantReceiptRecord[];\n    async recordAdmitting(params: {\n        readonly deliveryKey: string;\n        readonly sessionId: string;\n        readonly requestId: string;\n        readonly operatorId: string;\n        readonly executionMode?: \'agent\' | \'checklist_flow\' | undefined;\n    }): Promise<TenantReceiptRecord>;\n    async markAdmitted(deliveryKey: string): Promise<TenantReceiptRecord>;\n    async markCompleted(deliveryKey: string, resultText?: string): Promise<TenantReceiptRecord>;\n    async markFailed(deliveryKey: string, error: string): Promise<TenantReceiptRecord>;\n    async markCancelled(deliveryKey: string): Promise<TenantReceiptRecord>;\n    async reAdmitIncomplete(params: {\n        readonly deliveryKey: string;\n        readonly sessionId: string;\n        readonly requestId: string;\n        readonly operatorId: string;\n        readonly executionMode?: \'agent\' | \'checklist_flow\' | undefined;\n    }): Promise<{\n        readonly receipt: TenantReceiptRecord;\n        readonly alreadyCompleted: boolean;\n    }>;\n    async close(): Promise<void>;\n}',
+  },
+  {
+    name: 'TenantScheduleCeilingsRecord',
+    declaration: 'export type TenantScheduleCeilingsRecord = z.infer<typeof tenantScheduleCeilingsSchema>;',
   },
   {
     name: 'TerminalAttachmentId',
@@ -14705,10 +14902,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface UpdateBundleOptions {\n    readonly registry?: Registry;\n    readonly requestId?: PluginInstallRequestId;\n}',
   },
   {
-    name: 'UpdateCloudScheduleInput',
-    declaration: 'export type UpdateCloudScheduleInput = z.input<typeof updateCloudScheduleInputSchema>;',
-  },
-  {
     name: 'UpdateInstitutionSeatRequest',
     declaration: 'export interface UpdateInstitutionSeatRequest {\n    readonly squadId: InstitutionSquadId;\n    readonly name: string;\n    readonly mode?: InstitutionSeatRouteMode;\n    readonly provider?: string;\n    readonly model?: string;\n    readonly reasoningEffort?: string;\n    readonly workspaceId?: string;\n}',
   },
@@ -14731,6 +14924,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'UpdateTeamTaskRequest',
     declaration: 'export interface UpdateTeamTaskRequest {\n    readonly taskId: TeamTaskId;\n    readonly expectedRevision: number;\n    readonly action: TeamTaskAction;\n    readonly subject?: string;\n    readonly description?: string;\n    readonly blockedBy?: readonly TeamTaskId[];\n    readonly writeScopes?: readonly string[];\n    readonly owner?: string;\n}',
+  },
+  {
+    name: 'UpdateTenantScheduleCeilingsInput',
+    declaration: 'export type UpdateTenantScheduleCeilingsInput = z.infer<typeof updateTenantScheduleCeilingsInputSchema>;',
   },
   {
     name: 'UsageAggregator',

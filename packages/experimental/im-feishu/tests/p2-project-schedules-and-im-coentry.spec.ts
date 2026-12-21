@@ -75,7 +75,6 @@ import {
   personKey,
   recoverScheduleStoreForBinaryRollback,
   signDeviceProof,
-  type CloudScheduleRecord,
   type ProjectScheduleActionKind,
   type ProjectScheduleActionProof,
   type VerifiedPerson,
@@ -225,6 +224,7 @@ describe('P2 Octopus Project Workspace schedules, identities, separate delivery 
 
     const store = await CloudDeploymentStore.open({
       domain: deployDomain,
+      stateDirectory: root,
       publishRoot,
       adminRegisterPath: registerPath,
       getInventory: () => inventory,
@@ -256,7 +256,7 @@ describe('P2 Octopus Project Workspace schedules, identities, separate delivery 
     })
     const adminSessionToken = adminDone.adminSession.sessionToken
     const adminDeviceToken = adminDone.deviceToken
-    const adminActor = await store.authenticateAdminSessionToken(adminSessionToken)
+    const adminActor = store.authenticateAdminSessionToken(adminSessionToken)
 
     async function enrollMember(
       memberId: string,
@@ -1303,7 +1303,7 @@ describe('P2 Octopus Project Workspace schedules, identities, separate delivery 
     const seed = await createSqliteStorage(dbPath, 'v1seed')
     const v1Domain = await seed.domains.open(v1Spec)
     const v1RuleId = randomUUID()
-    await v1Domain.table<string, CloudScheduleRecord>('schedules').put(v1RuleId, {
+    await v1Domain.table('schedules').put(v1RuleId, {
       scheduleRuleId: v1RuleId,
       scheduleServiceId: 'sched-v1-legacy',
       tenantId: 'tenant-mig',
@@ -1430,7 +1430,7 @@ describe('P2 Octopus Project Workspace schedules, identities, separate delivery 
     // Now v1 reader opens recoveredPath cleanly AND preserves the v1 schedule!
     const v1After = await createSqliteStorage(recoveredPath, 'v1ok')
     const reopenedV1 = await v1After.domains.open(v1Spec)
-    const v1RowAfter = reopenedV1.table<string, CloudScheduleRecord>('schedules').get(v1RuleId)
+    const v1RowAfter = reopenedV1.table('schedules').get(v1RuleId)
     expect(v1RowAfter?.title).toBe('Legacy v1 Schedule')
   })
 
@@ -1622,7 +1622,7 @@ describe('P2 Octopus Project Workspace schedules, identities, separate delivery 
       challengeId: initAdm.challengeId,
       signatureBase64: signDeviceProof(admKeys.privateKeyPem, initAdm.proofChallenge),
     })
-    const admActor = await coentryDeployStore.authenticateAdminSessionToken(admDone.adminSession.sessionToken)
+    const admActor = coentryDeployStore.authenticateAdminSessionToken(admDone.adminSession.sessionToken)
     const aliceKeys = generateDeviceKeyPair()
     const aliceInv = await coentryDeployStore.createInvitation(admActor, {
       intendedMemberId: 'mgr-alice',
@@ -1782,7 +1782,7 @@ else:
         revisionId: publishedRevId,
         audience: 'group',
         seatId: 'lead',
-        pinnedAssetDigests: [],
+        pinnedAssetDigests: new Set<string>(),
         sourceChannel: 'feishu',
         imChannelParticipant: {
           channel: 'feishu',
@@ -1807,7 +1807,7 @@ else:
         revisionId: publishedRevId,
         audience: 'group',
         seatId: 'lead',
-        pinnedAssetDigests: [],
+        pinnedAssetDigests: new Set<string>(),
         sourceChannel: 'feishu',
         imChannelParticipant: {
           channel: 'feishu',
@@ -1837,7 +1837,7 @@ else:
         revisionId: publishedRevId,
         audience: 'group',
         seatId: 'lead',
-        pinnedAssetDigests: [],
+        pinnedAssetDigests: new Set<string>(),
         sourceChannel: 'dingtalk',
         imChannelParticipant: {
           channel: 'dingtalk',
@@ -1879,5 +1879,207 @@ else:
         `CLI verb '${verb}' should fail with exitCode 3`,
       ).rejects.toMatchObject({ exitCode: 3, code: 'CLI_ROLE_RESTRICTED' })
     }
+  })
+
+  it('exercises all IM co-entry command parser forms and executor branches across empty, populated, KB, asset media types, and activity views', async () => {
+    // Parser variants
+    expect(parseImProjectCoentryCommand('   ')).toBeNull()
+    expect(parseImProjectCoentryCommand('just normal conversation')).toBeNull()
+    expect(parseImProjectCoentryCommand('[项目:proj-alpha] /plan')).toEqual({ kind: 'plan_query', projectCode: 'proj-alpha' })
+    expect(parseImProjectCoentryCommand('[project:proj-alpha] /assets')).toEqual({ kind: 'assets_list', projectCode: 'proj-alpha' })
+    expect(parseImProjectCoentryCommand('project:proj-alpha /activity')).toEqual({ kind: 'activity_list', projectCode: 'proj-alpha' })
+    expect(parseImProjectCoentryCommand('project:-bad /plan')).toBeNull()
+    expect(parseImProjectCoentryCommand('/project proj-beta')).toEqual({ kind: 'select_project', projectCode: 'proj-beta' })
+    expect(parseImProjectCoentryCommand('切换项目：proj-beta')).toEqual({ kind: 'select_project', projectCode: 'proj-beta' })
+    expect(parseImProjectCoentryCommand('/plan')).toEqual({ kind: 'plan_query' })
+    expect(parseImProjectCoentryCommand('/plan add | |')).toBeNull()
+    expect(parseImProjectCoentryCommand('[project:p1] /plan add Alpha | status:review | desc:Detailed note | extra')).toEqual({
+      kind: 'plan_add',
+      projectCode: 'p1',
+      title: 'Alpha',
+      status: 'review',
+      description: 'Detailed note',
+    })
+    expect(parseImProjectCoentryCommand('[project:p1] /plan done card-1')).toEqual({
+      kind: 'plan_update',
+      projectCode: 'p1',
+      itemId: 'card-1',
+      status: 'done',
+    })
+    expect(parseImProjectCoentryCommand('/plan update card-1 nonsense')).toBeNull()
+    expect(parseImProjectCoentryCommand('[project:p1] /plan update card-1 status:blocked | title:Renamed Card')).toEqual({
+      kind: 'plan_update',
+      projectCode: 'p1',
+      itemId: 'card-1',
+      status: 'blocked',
+      title: 'Renamed Card',
+    })
+    expect(parseImProjectCoentryCommand('/plan update card-1 title:Only Title')).toEqual({
+      kind: 'plan_update',
+      itemId: 'card-1',
+      title: 'Only Title',
+    })
+    expect(parseImProjectCoentryCommand('/assets')).toEqual({ kind: 'assets_list' })
+    expect(parseImProjectCoentryCommand('[project:p1] /asset push a/b.json | {"k":1}')).toEqual({
+      kind: 'asset_push',
+      projectCode: 'p1',
+      relativePath: 'a/b.json',
+      content: '{"k":1}',
+    })
+    expect(parseImProjectCoentryCommand('/asset push   | body')).toBeNull()
+    expect(parseImProjectCoentryCommand('[project:p1] /kb wetland threshold')).toEqual({
+      kind: 'kb_search',
+      projectCode: 'p1',
+      query: 'wetland threshold',
+    })
+    expect(parseImProjectCoentryCommand('/plan add Simple Title')).toEqual({
+      kind: 'plan_add',
+      title: 'Simple Title',
+    })
+    expect(parseImProjectCoentryCommand('/plan update card-1 status:done')).toEqual({
+      kind: 'plan_update',
+      itemId: 'card-1',
+      status: 'done',
+    })
+    expect(parseImProjectCoentryCommand('/kb simple query')).toEqual({
+      kind: 'kb_search',
+      query: 'simple query',
+    })
+    expect(parseImProjectCoentryCommand('/kb   ')).toBeNull()
+    expect(parseImProjectCoentryCommand('/activity')).toEqual({ kind: 'activity_list' })
+
+    // Executor branches using a minimal deterministic CloudProjectWorkspaceService stub
+    let planItems: Array<{
+      itemId: string
+      title: string
+      description: string
+      status: 'todo' | 'in_progress' | 'blocked' | 'review' | 'done'
+      assigneeLabel: string | null
+    }> = []
+    let planRev = 0
+    const assetsMap = new Map<string, { relativePath: string; currentDigest: string; versions: { versionNumber: number }[] }>()
+    const activityRows: Array<{ seq: number; sourceChannel?: 'desktop' | 'feishu' | 'dingtalk' | 'project_schedule'; summary: string; actorMemberId: string }> = []
+    let kbHits: Array<{ path: string; sourceDigest: string; text: string }> = []
+    let returnEmptyItemsOnAdd = false
+    let returnMissingCardOnUpdate = false
+
+    const stubWs = {
+      queryPlan: () => ({ projectCode: 'proj-z', revision: planRev, items: planItems }),
+      mutatePlan: async (_dev: unknown, req: { operations: Array<{ kind: string; title?: string; itemId?: string; status?: 'todo' | 'in_progress' | 'blocked' | 'review' | 'done'; description?: string }> }) => {
+        planRev += 1
+        const op = req.operations[0]!
+        if (op.kind === 'add_item') {
+          if (returnEmptyItemsOnAdd) return { projectCode: 'proj-z', revision: planRev, items: [] }
+          const next = {
+            itemId: `card-${planRev}`,
+            title: op.title ?? 'Untitled',
+            description: op.description ?? '',
+            status: op.status ?? 'todo',
+            assigneeLabel: planRev === 1 ? 'Alice' : null,
+          }
+          planItems = [...planItems, next]
+        } else if (op.kind === 'update_item') {
+          if (returnMissingCardOnUpdate) return { projectCode: 'proj-z', revision: planRev, items: [] }
+          planItems = planItems.map(it => (it.itemId === op.itemId
+            ? { ...it, ...(op.status ? { status: op.status } : {}), ...(op.title ? { title: op.title } : {}) }
+            : it))
+        }
+        return { projectCode: 'proj-z', revision: planRev, items: planItems }
+      },
+      recordImCoentryActivity: async (entry: { channel: 'feishu' | 'dingtalk'; actorMemberId: string; summary: string }) => {
+        activityRows.push({
+          seq: activityRows.length + 1,
+          sourceChannel: entry.channel,
+          summary: entry.summary,
+          actorMemberId: entry.actorMemberId,
+        })
+      },
+      listAssets: () => [...assetsMap.values()],
+      beginAssetUpload: async (_dev: unknown, req: { relativePath: string; expectedSha256: string }) => ({
+        uploadId: `${req.relativePath}::${req.expectedSha256}`,
+      }),
+      uploadAssetChunk: async () => ({}),
+      commitAssetUpload: async (_dev: unknown, req: { uploadId: string }) => {
+        const [relPath, sha] = req.uploadId.split('::')
+        const prev = assetsMap.get(relPath!)
+        const versions = [...(prev?.versions ?? []), { versionNumber: (prev?.versions.length ?? 0) + 1 }]
+        const rec = { relativePath: relPath!, currentDigest: sha!, versions }
+        assetsMap.set(relPath!, rec)
+        return { asset: rec }
+      },
+      retrieveKb: async () => ({ hits: kbHits }),
+      listActivity: () => activityRows,
+    }
+
+    const fakeDevice = {
+      tenantId: 't-stub',
+      organizationName: 'Stub NGO',
+      memberId: 'mgr-alice',
+      displayName: 'Alice Manager',
+      deviceId: randomUUID(),
+      deviceLabel: 'Alice Device',
+      publicKeyFingerprint: 'f'.repeat(64),
+      role: 'member' as const,
+      authorizedProjects: ['proj-z'],
+      isDesignatedManagerForProjects: ['proj-z'],
+      membershipAuthSeq: 1,
+      feishuPerson: null,
+    }
+    const fakeEmpCtx = {
+      revisionId: 'rev-1',
+      audience: 'group' as const,
+      seatId: 'lead',
+      pinnedAssetDigests: new Set<string>(),
+      sourceChannel: 'feishu' as const,
+    }
+    const runExec = (
+      command: Exclude<NonNullable<ReturnType<typeof parseImProjectCoentryCommand>>, { readonly kind: 'select_project' }>,
+      channel: 'feishu' | 'dingtalk' = 'feishu',
+    ) => executeImProjectCoentryCommand({
+      command,
+      projectCode: 'proj-z',
+      deliveryKey: `dk:${channel}:${command.kind}:${Math.random()}`,
+      channel,
+      device: fakeDevice,
+      employeeCtx: fakeEmpCtx,
+      projectWorkspace: stubWs as never,
+    })
+
+    // Empty Plan / Assets / Activity / KB
+    expect(await runExec({ kind: 'plan_query' })).toContain('当前暂无计划卡片')
+    expect(await runExec({ kind: 'assets_list' })).toContain('暂无可见资产')
+    expect(await runExec({ kind: 'activity_list' })).toContain('暂无共享项目动态')
+    expect(await runExec({ kind: 'kb_search', query: 'none' })).toContain('未命中')
+
+    // Populate Plan (with description/status, without description/status, and fallback empty added)
+    expect(await runExec({ kind: 'plan_add', title: 'Task One', description: 'Desc', status: 'in_progress' })).toContain('Task One')
+    expect(await runExec({ kind: 'plan_add', title: 'Task Two' }, 'dingtalk')).toContain('Task Two')
+    returnEmptyItemsOnAdd = true
+    expect(await runExec({ kind: 'plan_add', title: 'Ghost Add' })).toContain('Ghost Add')
+    returnEmptyItemsOnAdd = false
+    expect(await runExec({ kind: 'plan_query' })).toContain('Alice')
+
+    // Plan update with status, title-only, and missing card fallback
+    expect(await runExec({ kind: 'plan_update', itemId: 'card-1', status: 'done', title: 'Task One Done' })).toContain('Task One Done')
+    expect(await runExec({ kind: 'plan_update', itemId: 'card-2', title: 'Task Two Renamed' })).toContain('Task Two Renamed')
+    returnMissingCardOnUpdate = true
+    expect(await runExec({ kind: 'plan_update', itemId: 'missing-card' })).toContain('[updated]')
+    returnMissingCardOnUpdate = false
+
+    // Assets push across .json, .csv, .txt, .md + update existing + listAssets non-empty
+    expect(await runExec({ kind: 'asset_push', relativePath: 'a.json', content: '{}' })).toContain('a.json')
+    expect(await runExec({ kind: 'asset_push', relativePath: 'b.csv', content: 'a,b' })).toContain('b.csv')
+    expect(await runExec({ kind: 'asset_push', relativePath: 'c.txt', content: 'hi' })).toContain('c.txt')
+    expect(await runExec({ kind: 'asset_push', relativePath: 'd.md', content: '# v1' })).toContain('(v1')
+    expect(await runExec({ kind: 'asset_push', relativePath: 'd.md', content: '# v2' })).toContain('(v2')
+    expect(await runExec({ kind: 'assets_list' })).toContain('d.md')
+
+    // KB search hit + Activity with explicit & omitted sourceChannel
+    kbHits = [{ path: 'd.md', sourceDigest: 'a'.repeat(64), text: 'Wetland\nline2' }]
+    expect(await runExec({ kind: 'kb_search', query: 'wetland' })).toContain('Wetland line2')
+    activityRows.push({ seq: 99, summary: 'Desktop edit', actorMemberId: 'bob' })
+    const actReply = await runExec({ kind: 'activity_list', limit: 10 })
+    expect(actReply).toContain('[desktop]')
+    expect(actReply).toContain('[feishu]')
   })
 })

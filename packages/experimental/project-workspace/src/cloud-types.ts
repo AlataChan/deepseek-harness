@@ -320,6 +320,18 @@ export type CloudProjectScheduleActionKind =
   | 'trigger_project_schedule'
   | 'reconcile_project_schedule'
 
+/** JSON-safe primitive value allowed across Typert `@Remote` boundaries. */
+export type CloudJsonPrimitive = string | number | boolean | null
+
+/** Recursive JSON-safe value allowed across Typert `@Remote` boundaries. */
+export type CloudJsonValue =
+  | CloudJsonPrimitive
+  | readonly CloudJsonValue[]
+  | { readonly [key: string]: CloudJsonValue }
+
+/** JSON-safe object map allowed across Typert `@Remote` boundaries. */
+export type CloudJsonObject = { readonly [key: string]: CloudJsonValue }
+
 /** Signed single-use action-proof context prepared by Desktop Host for native OS confirmation. */
 export interface CloudProjectScheduleBrokerPrepared {
   readonly organizationName: string
@@ -332,7 +344,7 @@ export interface CloudProjectScheduleBrokerPrepared {
     | '/v1/org/projects/schedules/stop'
     | '/v1/org/projects/schedules/trigger'
     | '/v1/org/projects/schedules/reconcile'
-  readonly body: Readonly<Record<string, unknown>>
+  readonly body: CloudJsonObject
   readonly bindingDigest: string
   readonly targetId: string
   readonly actionProof: {
@@ -769,6 +781,6 @@ export interface CloudProjectHubBridge {
   prepareProjectScheduleBroker?(input: {
     readonly projectCode: string
     readonly action: CloudProjectScheduleActionKind
-    readonly payload: Readonly<Record<string, unknown>>
+    readonly payload: CloudJsonObject
   }): Promise<CloudProjectScheduleBrokerPrepared>
 }

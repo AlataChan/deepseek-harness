@@ -544,7 +544,7 @@ export function apply(ctx, config) {
       child.stdout.on('data', (c: Buffer) => { stdout += c.toString() })
       child.stderr.on('data', (c: Buffer) => { stderr += c.toString() })
       const code = await new Promise<number>((resolveExit) => {
-        child.once('exit', c => resolveExit(c ?? 1))
+        child.once('exit', (c) => { resolveExit(c ?? 1) })
       })
       return { code, stdout, stderr }
     }
@@ -680,7 +680,9 @@ export function apply(ctx, config) {
       includeProjectDetails: true,
       autoActivate: true,
     })
-    expect(decided.revision.status).toBe('active')
+    const approvedRevision = decided.revision
+    if (!approvedRevision) throw new Error('Expected approved revision from publication decision')
+    expect(approvedRevision.status).toBe('active')
 
     // 3. Host admin configures tenant ceilings & provisions a dedicated project agent identity with NARROWED ACL
     //    (ONLY `project_plan_query` allowed — `project_asset_push` & `project_plan_mutate` MUST NOT leak into model tools!).
@@ -738,7 +740,7 @@ export function apply(ctx, config) {
     const grpBegun = await boot1.adminClient.beginGroupBinding(adminSession, {
       appId: FEISHU_APP_ID,
       projectCode: 'proj-p2-alpha',
-      targetRevisionId: decided.revision.revisionId,
+      targetRevisionId: approvedRevision.revisionId,
       authorizedSender: ALICE,
     })
     const grpCap = await boot1.ipc.consumeGroupBindingChallenge({
@@ -846,7 +848,9 @@ export function apply(ctx, config) {
     })
     const feishuAddDone = await boot1.waitDone(feishuAddKey)
     expect(feishuAddDone.state).toBe('completed')
-    expect(feishuAddDone.resultText).toContain('流域水质季度核查')
+    if (feishuAddDone.state === 'completed') {
+      expect(feishuAddDone.resultText).toContain('流域水质季度核查')
+    }
 
     // Cross-project selector in bound Feishu group MUST FAIL CLOSED!
     const crossProjKey = encodeIngressDeliveryKey({
@@ -892,7 +896,9 @@ export function apply(ctx, config) {
     })
     const dtDoneRes = await boot1.waitDone(dtDoneKey)
     expect(dtDoneRes.state).toBe('completed')
-    expect(dtDoneRes.resultText).toContain('done')
+    if (dtDoneRes.state === 'completed') {
+      expect(dtDoneRes.resultText).toContain('done')
+    }
 
     const planAfterDt = await boot1.adminClient.queryProjectPlan(bob.deviceToken, { projectCode: 'proj-p2-alpha' })
     expect(planAfterDt.items[0]?.status).toBe('done')
@@ -1054,15 +1060,18 @@ export function apply(ctx, config) {
 
     const cliList = await runCli(cliStateDir, ['project-schedule-list', '--project', 'proj-p2-alpha'])
     expect(cliList.code, cliList.stderr).toBe(0)
-    expect(JSON.parse(cliList.stdout).schedules).toHaveLength(1)
+    const cliListParsed = JSON.parse(cliList.stdout) as { readonly schedules: readonly unknown[] }
+    expect(cliListParsed.schedules).toHaveLength(1)
 
     const cliId = await runCli(cliStateDir, ['project-schedule-identity', '--project', 'proj-p2-alpha'])
     expect(cliId.code, cliId.stderr).toBe(0)
-    expect(JSON.parse(cliId.stdout).identity.identityId).toBe(provId.identity.identityId)
+    const cliIdParsed = JSON.parse(cliId.stdout) as { readonly identity: { readonly identityId: string } }
+    expect(cliIdParsed.identity.identityId).toBe(provId.identity.identityId)
 
     const cliOccs = await runCli(cliStateDir, ['project-schedule-occurrences', '--project', 'proj-p2-alpha'])
     expect(cliOccs.code, cliOccs.stderr).toBe(0)
-    expect(JSON.parse(cliOccs.stdout).occurrences.length).toBeGreaterThanOrEqual(2)
+    const cliOccsParsed = JSON.parse(cliOccs.stdout) as { readonly occurrences: readonly unknown[] }
+    expect(cliOccsParsed.occurrences.length).toBeGreaterThanOrEqual(2)
 
     const cliBlocked = await runCli(cliStateDir, ['project-schedule-create'])
     expect(cliBlocked.code).toBe(3)

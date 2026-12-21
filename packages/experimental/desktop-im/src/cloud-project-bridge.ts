@@ -10,6 +10,7 @@ import { mkdir, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import type {
   CloudJoinedProjectsResult,
+  CloudJsonObject,
   CloudProjectAssetDownloadInput,
   CloudProjectAssetDownloadResult,
   CloudProjectAssetItemView,
@@ -65,7 +66,7 @@ export interface EnrolledProjectClientHandle {
   readonly prepareProjectScheduleBroker?: (input: {
     readonly projectCode: string
     readonly action: CloudProjectScheduleActionKind
-    readonly payload: Readonly<Record<string, unknown>>
+    readonly payload: CloudJsonObject
   }) => Promise<CloudProjectScheduleBrokerPrepared>
 }
 
@@ -713,7 +714,7 @@ export function createCloudProjectHubBridge(
     async prepareProjectScheduleBroker(input: {
       readonly projectCode: string
       readonly action: CloudProjectScheduleActionKind
-      readonly payload: Readonly<Record<string, unknown>>
+      readonly payload: CloudJsonObject
     }): Promise<CloudProjectScheduleBrokerPrepared> {
       const handle = await requireEnrolled()
       if (handle.prepareProjectScheduleBroker === undefined) {

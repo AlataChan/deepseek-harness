@@ -66,8 +66,7 @@ const STATUS_ALIASES: Readonly<Record<string, CloudProjectPlanItem['status']>> =
 
 function normalizeStatusToken(raw: string | undefined): CloudProjectPlanItem['status'] | undefined {
   if (raw === undefined) return undefined
-  const key = raw.trim().toLowerCase()
-  return STATUS_ALIASES[key] ?? STATUS_ALIASES[raw.trim()]
+  return STATUS_ALIASES[raw.trim().toLowerCase()]
 }
 
 function extractInlineProjectPrefix(raw: string): {
@@ -77,9 +76,9 @@ function extractInlineProjectPrefix(raw: string): {
   const trimmed = raw.trim()
   const bracket = /^(?:\[项目[:：]([a-z0-9._-]+)\]|\[project:([a-z0-9._-]+)\]|project:([a-z0-9._-]+))\s+(.+)$/iu.exec(trimmed)
   if (bracket) {
-    const code = (bracket[1] ?? bracket[2] ?? bracket[3] ?? '').trim()
-    const rest = (bracket[4] ?? '').trim()
-    if (PROJECT_CODE_TOKEN_RE.test(code) && rest.length > 0) {
+    const code = String(bracket[1] ?? bracket[2] ?? bracket[3]).trim()
+    const rest = String(bracket[4]).trim()
+    if (PROJECT_CODE_TOKEN_RE.test(code)) {
       return { projectCode: code, rest }
     }
   }
@@ -200,9 +199,7 @@ export function parseImProjectCoentryCommand(text: string): ImProjectCoentryComm
   const kbMatch = /^(?:\/kb\s+|检索资料[:：]\s*)(.+)$/iu.exec(rest)
   if (kbMatch?.[1]) {
     const query = kbMatch[1].trim()
-    if (query.length > 0) {
-      return { kind: 'kb_search', ...(projectCode !== undefined ? { projectCode } : {}), query }
-    }
+    return { kind: 'kb_search', ...(projectCode !== undefined ? { projectCode } : {}), query }
   }
 
   // Activity list
@@ -259,14 +256,15 @@ export async function executeImProjectCoentryCommand(input: {
       employeeCtx,
     })
     const added = updated.items[updated.items.length - 1]
+    const addedId = added?.itemId
     await projectWorkspace.recordImCoentryActivity({
       projectCode,
       channel,
       actorMemberId: device.memberId,
       summary: `${channelLabel}协作新增计划卡片：${command.title}`,
-      targetRef: added ? `plan:item:${added.itemId}` : `plan:rev:${updated.revision}`,
+      targetRef: addedId !== undefined ? `plan:item:${addedId}` : `plan:rev:${updated.revision}`,
     })
-    return `[项目计划已更新 · ${projectCode}]（版本 v${updated.revision}）\n已新增卡片：${added?.title ?? command.title}${added ? ` (${added.itemId})` : ''}`
+    return `[项目计划已更新 · ${projectCode}]（版本 v${updated.revision}）\n已新增卡片：${added?.title ?? command.title}${addedId !== undefined ? ` (${addedId})` : ''}`
   }
 
   if (command.kind === 'plan_update') {
@@ -292,7 +290,8 @@ export async function executeImProjectCoentryCommand(input: {
       summary: `${channelLabel}协作更新计划卡片 ${command.itemId}${command.status ? ` -> ${command.status}` : ''}`,
       targetRef: `plan:item:${command.itemId}`,
     })
-    return `[项目计划已更新 · ${projectCode}]（版本 v${updated.revision}）\n已更新卡片：${card?.title ?? command.itemId} [${card?.status ?? command.status ?? 'updated'}]`
+    const renderedStatus = card?.status ?? command.status ?? 'updated'
+    return `[项目计划已更新 · ${projectCode}]（版本 v${updated.revision}）\n已更新卡片：${card?.title ?? command.itemId} [${renderedStatus}]`
   }
 
   if (command.kind === 'assets_list') {

@@ -29,7 +29,7 @@ Project instructions and resolved skill bodies are frozen into `project/session-
 
 ## Known Limitations and Deferred Work
 
-- **Local and cloud schedule scope** — cloud project schedules remain disabled in this stage; local session reminders stay in the sidebar Schedules panel, and offline local workspaces continue operating without any cloud enrollment.
+- **Local and cloud schedule scope** — cloud project schedules, execution history, tenant ceilings, and visible least-privilege project agent execution identity status appear in the cloud project right rail (`Schedules` tab), where designated project managers create, pause/resume, trigger, stop, and reconcile schedules through single-use Ed25519 `actionProof` and OS-native confirmation without host-admin SSH access while ordinary members see strictly read-only views; local session reminders remain in the sidebar Schedules panel, open cloud project panels reconcile Plan, Assets, Activity, and Schedules within configured `projectSyncFreshnessMs` (default `5000`) plus explicit Sync Now controls without clobbering drafts, and offline local workspaces continue operating without cloud enrollment. Live external recipient receipt for scheduled deliveries remains an unrun platform gate.
 - **No automatic external write** — `PROJECT_PLAN.md` export is opt-in, rejects symlinks or path escapes, and halts for explicit reconcile or overwrite when external edits are detected.
 
 ### Dev Note

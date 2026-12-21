@@ -1630,6 +1630,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
    *
    * @param deliveryKey - Canonical ingress delivery key.
    * @param requestedGeneration - Optional deployment generation carried by ingress.
+   * @param options - Optional pin preview overrides such as a bound project code override.
    * @returns Existing durable pin or read-only candidate pin for authorization and busy pre-checks.
    */
   previewDeliveryPin(

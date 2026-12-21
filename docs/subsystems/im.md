@@ -655,8 +655,9 @@ attachParticipantVerificationChallengeIntake(intake: ParticipantVerificationChal
  * @param store - Durable ingress deployment route store.
  * @param defaultOperators - Optional map of DSH `targetTenantId` -> authorized fallback `operatorId` for bound group routes.
  * @param scheduledDeliveryStore - Optional durable scheduled/clarification outbound store for verifying quoted bot replies.
+ * @param projectScheduledDeliveryStore - Optional separate P2 project scheduled outbound store.
  */
-attachDeploymentRouteStore( store: IngressDeploymentRouteStore | undefined, defaultOperators?: Readonly<Record<string, string>>, scheduledDeliveryStore?: IngressScheduledDeliveryStore, ): void
+attachDeploymentRouteStore( store: IngressDeploymentRouteStore | undefined, defaultOperators?: Readonly<Record<string, string>>, scheduledDeliveryStore?: IngressScheduledDeliveryStore, projectScheduledDeliveryStore?: IngressProjectScheduledDeliveryStore, ): void
 
 /**
  * Select the exact authenticated private operator binding for a desktop-managed DingTalk stream.
@@ -924,6 +925,21 @@ attachCloudDingTalkStore(dingTalkStore: CloudDingTalkStore | undefined): void
 getCloudDingTalkStore(): CloudDingTalkStore | undefined
 
 /**
+ * Attach the sole Linux P1/P2 `CloudProjectWorkspaceService` so verified IM group co-entry
+ * commands and scheduled project runs update the same Plan board, Assets vault, and Activity feed.
+ *
+ * @param workspaceService - Sole transactional Linux project workspace service.
+ */
+attachCloudProjectWorkspaceService(workspaceService: CloudProjectWorkspaceService | undefined): void
+
+/**
+ * Read the attached `CloudProjectWorkspaceService` when configured.
+ *
+ * @returns Attached project workspace service or `undefined`.
+ */
+getCloudProjectWorkspaceService(): CloudProjectWorkspaceService | undefined
+
+/**
  * Synchronize a scheduled occurrence's durable delivery settlement onto its matching task record
  * in `CloudArtifactStore` so Desktop and CLI display consistent execution vs delivery status.
  *
@@ -979,7 +995,7 @@ cancelProjectAssignmentExecution(assignment: Pick<CloudProjectAssignmentRecord, 
  * @param input - Schedule record, canonical occurrence/delivery keys, and verified revision/generation.
  * @returns Executed task ID, session ID, and rendered reply text for outbound delivery.
  */
-async executePublishedScheduledRun(input: { readonly schedule: CloudScheduleRecord readonly occurrenceKey: string readonly deliveryKey: string readonly occurrenceAt: string readonly revisionId: string readonly generation: number }): Promise<{ readonly taskId: string readonly sessionId: string readonly replyText: string }>
+async executePublishedScheduledRun(input: { readonly schedule: CloudScheduleRecord readonly occurrenceKey: string readonly deliveryKey: string readonly occurrenceAt: string readonly revisionId: string readonly generation: number readonly executionIdentity?: ProjectAgentIdentityRecord | undefined readonly maxStepsPerRun?: number | undefined readonly maxTokensPerRun?: number | undefined readonly attemptNumber?: number | undefined readonly signal?: AbortSignal | undefined }): Promise<ExecutedScheduledRunResult>
 
 /**
  * Re-verify live connector record readability for EVERY recipient of a scheduled run right
