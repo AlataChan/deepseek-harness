@@ -4,7 +4,7 @@ use crate::{
     forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, AdminBrokerApiResponse,
     AdminIsolationStatus, CacheBundleArgs, CacheBundleResult, DesktopShell, DownlinkEvent,
     ExchangeAdminSessionArgs, ExchangeAdminSessionResult, ConnectorWriteBrokerArgs,
-    ProjectPublicationBrokerArgs, RedactedAdminSessionInfo, RuntimeConfig, SshHostKeyProbeResult, SshInstallArgs,
+    ProjectPublicationBrokerArgs, ProjectScheduleBrokerArgs, RedactedAdminSessionInfo, RuntimeConfig, SshHostKeyProbeResult, SshInstallArgs,
     SshInstallResult, SshVerifyChallengeArgs, SshVerifyChallengeResult, TrustSshHostKeyArgs,
 };
 use std::fs::OpenOptions;
@@ -164,6 +164,16 @@ fn admin_broker_confirm_connector_write(
     broker: State<'_, AdminBrokerState>,
 ) -> Result<AdminBrokerApiResponse, String> {
     broker.0.confirm_connector_write(&args)
+}
+
+/// Execute a confirmed P2 designated project manager schedule mutation
+/// using a single-use action-bound Ed25519 proof (never touches SSH host admin sessions).
+#[tauri::command]
+fn admin_broker_confirm_project_schedule(
+    args: ProjectScheduleBrokerArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<AdminBrokerApiResponse, String> {
+    broker.0.confirm_project_schedule(&args)
 }
 
 /// Display the system file chooser without exposing a key path to JavaScript.
@@ -1253,6 +1263,7 @@ pub fn run() {
             admin_broker_admin_api,
             admin_broker_confirm_project_publication,
             admin_broker_confirm_connector_write,
+            admin_broker_confirm_project_schedule,
             admin_broker_pick_bootstrap_identity,
             admin_broker_discover_linux,
             admin_broker_cloud_model,

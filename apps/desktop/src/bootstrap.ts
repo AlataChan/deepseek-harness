@@ -120,6 +120,8 @@ export interface DesktopAdminBrokerBridge {
   confirmProjectPublication(args: Record<string, unknown>): Promise<unknown>
   /** Execute a confirmed Phase D connector write decision or uncertain reconciliation. */
   confirmConnectorWrite(args: Record<string, unknown>): Promise<unknown>
+  /** Execute a confirmed P2 designated project manager schedule mutation. */
+  confirmProjectSchedule(args: Record<string, unknown>): Promise<unknown>
   /** Choose a local bootstrap login key in a native panel. */
   pickBootstrapIdentity(): Promise<unknown>
   /** Inspect a pinned Linux host and verify its organization service. */
@@ -550,6 +552,7 @@ async function finishDesktopClient(
     adminApiRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_admin_api', { args }),
     confirmProjectPublication: (args: Record<string, unknown>) => options.port.invoke('admin_broker_confirm_project_publication', { args }),
     confirmConnectorWrite: (args: Record<string, unknown>) => options.port.invoke('admin_broker_confirm_connector_write', { args }),
+    confirmProjectSchedule: (args: Record<string, unknown>) => options.port.invoke('admin_broker_confirm_project_schedule', { args }),
     pickBootstrapIdentity: () => options.port.invoke('admin_broker_pick_bootstrap_identity'),
     discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
     cloudModel: args => options.port.invoke('admin_broker_cloud_model', { args }),

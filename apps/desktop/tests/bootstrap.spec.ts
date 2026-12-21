@@ -689,4 +689,42 @@ describe('bootDesktopClient', () => {
     const invoked = commands.find(c => c.cmd === 'admin_broker_confirm_connector_write')
     expect(invoked?.args).toEqual({ args: req })
   })
+
+  it('installs confirmProjectSchedule on __DSH_ADMIN_BROKER__ delegating to admin_broker_confirm_project_schedule', async () => {
+    const { port, commands } = createMockPort({})
+    const root = document.createElement('div')
+    await bootDesktopClient({
+      port,
+      root,
+      extensionVersion: 'test',
+      loadBundle: async () => {},
+      createAppEntry: () => ({ run: async () => {} }),
+    })
+    const broker = (globalThis as Record<string, unknown>).__DSH_ADMIN_BROKER__ as DesktopAdminBrokerBridge
+    expect(typeof broker.confirmProjectSchedule).toBe('function')
+    const req = {
+      endpointUrl: 'https://127.0.0.1:8444',
+      caCertPem: '-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----',
+      serverCertSha256: 'a'.repeat(64),
+      actionProof: {
+        deviceId: 'dev_mgr_p2',
+        challengeId: '55555555-5555-4555-8555-555555555555',
+        signatureBase64: 'c2lnbmF0dXJlLWJhc2U2NC12YWxpZA==',
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+      path: '/v1/org/projects/schedules/create',
+      body: { projectCode: 'proj-p2', dispatchId: 'p2-daily' },
+      confirmation: {
+        action: 'create_project_schedule',
+        organizationName: 'Octopus NGO',
+        projectCode: 'proj-p2',
+        targetId: 'p2-daily',
+        bindingDigest: 'b'.repeat(64),
+        audienceSummary: 'Daily digest for proj-p2',
+      },
+    }
+    await broker.confirmProjectSchedule(req)
+    const invoked = commands.find(c => c.cmd === 'admin_broker_confirm_project_schedule')
+    expect(invoked?.args).toEqual({ args: req })
+  })
 })

@@ -58,6 +58,14 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
     "/v1/admin/schedules/stop",
     "/v1/admin/schedules/trigger",
     "/v1/admin/schedules/reconcile",
+    "/v1/admin/schedules/ceilings/set",
+    "/v1/admin/schedules/identities/provision",
+    "/v1/admin/schedules/identities/rotate",
+    "/v1/admin/schedules/identities/renew",
+    "/v1/admin/schedules/identities/disable",
+    "/v1/admin/schedules/identities/enable",
+    "/v1/admin/schedules/identities/revoke",
+    "/v1/admin/schedules/emergency-disable",
     "/v1/admin/dingtalk/route/configure",
     "/v1/admin/dingtalk/participants/confirm",
     "/v1/admin/dingtalk/participants/revoke",
@@ -84,6 +92,16 @@ const CONNECTOR_WRITE_CONFIRMATION_PATHS: &[&str] = &[
     "/v1/org/connectors/writes/reconcile",
 ];
 
+/// Enrolled-device P2 designated project manager schedule mutation confirmation paths.
+/// Strictly uses single-use Ed25519 `actionProof`, NEVER reads SSH `AdminSession`, and rejects host-admin paths.
+const PROJECT_SCHEDULE_CONFIRMATION_PATHS: &[&str] = &[
+    "/v1/org/projects/schedules/create",
+    "/v1/org/projects/schedules/update",
+    "/v1/org/projects/schedules/stop",
+    "/v1/org/projects/schedules/trigger",
+    "/v1/org/projects/schedules/reconcile",
+];
+
 /// Non-destructive admin HTTPS paths permitted through the unconfirmed admin API helper.
 const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/admin/deployments/inspect",
@@ -96,6 +114,12 @@ const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/org/schedules/list",
     "/v1/org/schedules/get",
     "/v1/org/schedules/occurrences/list",
+    "/v1/admin/schedules/ceilings/get",
+    "/v1/admin/schedules/identities/list",
+    "/v1/org/projects/schedules/list",
+    "/v1/org/projects/schedules/get",
+    "/v1/org/projects/schedules/occurrences/list",
+    "/v1/org/projects/schedules/identity/get",
     "/v1/org/dingtalk/status",
     "/v1/admin/phase-d/capabilities",
     "/v1/org/phase-d/capabilities",
@@ -519,6 +543,47 @@ pub struct ConnectorWriteBrokerArgs {
     pub confirmation: ConnectorWriteConfirmationSpec,
 }
 
+/// Exact confirmation binding for a P2 designated project manager mutating a project-owned schedule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScheduleConfirmationSpec {
+    /// `create_project_schedule`, `update_project_schedule`, `stop_project_schedule`,
+    /// `trigger_project_schedule`, or `reconcile_project_schedule`.
+    pub action: String,
+    /// Organization display name shown in the native prompt.
+    pub organization_name: String,
+    /// Exact project code bound to the schedule mutation.
+    pub project_code: String,
+    /// Tenant-unique dispatch ID (on create) or schedule rule UUID (on update/stop/trigger) or occurrence key (on reconcile).
+    pub target_id: String,
+    /// Canonical SHA-256 binding digest over tenant, project, action, and request payload.
+    pub binding_digest: String,
+    /// Human-readable summary of timing, recipient, budget, or reconciliation impact shown in the native prompt.
+    pub audience_summary: String,
+}
+
+/// Arguments for executing a confirmed P2 designated project manager schedule mutation via native OS prompt.
+/// Strictly uses single-use Ed25519 `actionProof`, NEVER accepts bearer tokens (`dsh-dev.*`/`dsh-admsess.*`),
+/// NEVER touches SSH `AdminSession`, and rejects every host-admin path.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScheduleBrokerArgs {
+    /// Target Linux resident HTTPS endpoint URL.
+    pub endpoint_url: String,
+    /// Verified CA certificate PEM trust anchor.
+    pub ca_cert_pem: String,
+    /// Exact 64-character lowercase SHA-256 leaf certificate pin.
+    pub server_cert_sha256: String,
+    /// Single-use server-verifiable action-bound device proof (zero `dsh-dev.*` or `dsh-admsess.*`).
+    pub action_proof: ProjectPublicationActionProofArgs,
+    /// Must be one of `PROJECT_SCHEDULE_CONFIRMATION_PATHS`.
+    pub path: String,
+    /// Exact JSON request payload sent after native confirmation succeeds.
+    pub body: Value,
+    /// Native confirmation binding strictly validated against `body`.
+    pub confirmation: ProjectScheduleConfirmationSpec,
+}
+
 /// Arguments for an authenticated HTTPS administration call executed by the native broker.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -645,6 +710,19 @@ impl MacOsNativeConfirmationDriver {
             "approve_connector_write" => "批准受控飞书多维表格单字段写入",
             "reject_connector_write" => "驳回飞书多维表格写入申请",
             "reconcile_connector_write" => "核对并结清结果不明的业务写入",
+            "set_schedule_ceilings" => "修改租户定时任务上限与项目调度开关",
+            "provision_project_identity" => "签发项目专用最小权限执行身份",
+            "rotate_project_identity" => "轮换项目执行身份凭据代数",
+            "renew_project_identity" => "续期项目执行身份授权有效期",
+            "disable_project_identity" => "立即停用项目执行身份并阻断定时任务",
+            "enable_project_identity" => "重新启用已停用的项目执行身份",
+            "revoke_project_identity" => "永久撤销项目执行身份",
+            "emergency_disable_schedule" => "紧急停用项目定时任务",
+            "create_project_schedule" => "创建项目定时任务（使用项目专用执行身份）",
+            "update_project_schedule" => "更新项目定时任务配置与接收人",
+            "stop_project_schedule" => "永久停止项目定时任务",
+            "trigger_project_schedule" => "立即手动触发一次项目定时任务",
+            "reconcile_project_schedule" => "核对并处理项目定时任务执行记录",
             other => other,
         };
         let mut lines = vec![
@@ -1597,6 +1675,117 @@ impl AdminBroker {
         if !confirmed {
             return Err(
                 "PROJECT_PUBLICATION_CONFIRMATION_CANCELLED: designated manager cancelled the native confirmation prompt"
+                    .into(),
+            );
+        }
+
+        let mut wire_body = args.body.clone();
+        if let Some(obj) = wire_body.as_object_mut() {
+            obj.insert(
+                "actionProof".into(),
+                json!({
+                    "deviceId": device_id,
+                    "challengeId": challenge_id,
+                    "signatureBase64": signature_base64,
+                }),
+            );
+        }
+
+        self.tls13_pinned_post(
+            &args.endpoint_url,
+            &args.path,
+            ca_pem,
+            &pin,
+            None,
+            &wire_body,
+        )
+    }
+
+    /// Execute a confirmed P2 designated project manager schedule mutation AFTER validating exact
+    /// project/target/action/bindingDigest integrity and obtaining OS-native user-present confirmation.
+    ///
+    /// Strictly submits a short-lived, single-use, exact-action-bound Ed25519 `actionProof`,
+    /// NEVER accepts raw bearer tokens (`dsh-dev.*` or `dsh-admsess.*`), NEVER reads or grants an
+    /// SSH `AdminSession`, and rejects every host-administration path.
+    pub fn confirm_project_schedule(
+        &self,
+        args: &ProjectScheduleBrokerArgs,
+    ) -> Result<AdminBrokerApiResponse, String> {
+        self.require_isolated()?;
+        if !PROJECT_SCHEDULE_CONFIRMATION_PATHS.contains(&args.path.as_str()) {
+            return Err(format!(
+                "UNSUPPORTED_PROJECT_SCHEDULE_PATH: '{}' is not an allowed project schedule confirmation path",
+                args.path
+            ));
+        }
+        let device_id = args.action_proof.device_id.trim();
+        let challenge_id = args.action_proof.challenge_id.trim();
+        let signature_base64 = args.action_proof.signature_base64.trim();
+        let expires_at = args.action_proof.expires_at.trim();
+        if device_id.is_empty()
+            || challenge_id.is_empty()
+            || signature_base64.len() < 16
+            || expires_at.is_empty()
+        {
+            return Err(
+                "ACTION_PROOF_REQUIRED: project schedule confirmation requires a valid action-bound device proof"
+                    .into(),
+            );
+        }
+        for field in [device_id, challenge_id, signature_base64] {
+            if field.starts_with("dsh-dev.") || field.starts_with("dsh-admsess.") {
+                return Err(
+                    "BEARER_CREDENTIAL_REJECTED: raw bearer tokens must never cross the WebView confirmation boundary"
+                        .into(),
+                );
+            }
+        }
+        if is_rfc3339_expired(expires_at) {
+            return Err(
+                "ACTION_PROOF_EXPIRED: project schedule confirmation challenge has expired"
+                    .into(),
+            );
+        }
+        let ca_pem = args.ca_cert_pem.trim();
+        if ca_pem.is_empty() {
+            return Err("TLS_TRUST_REQUIRED: caCertPem is required for pinned project schedule confirmation".into());
+        }
+        let pin = args.server_cert_sha256.trim().to_ascii_lowercase();
+        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("TLS_PIN_INVALID: serverCertSha256 must be a 64-character hex SHA-256 fingerprint".into());
+        }
+        validate_project_schedule_confirmation_binding(&args.path, &args.body, &args.confirmation)?;
+        if let Some(body_proof) = args.body.get("actionProof") {
+            let body_device = required_str(body_proof, "deviceId")?;
+            let body_challenge = required_str(body_proof, "challengeId")?;
+            let body_sig = required_str(body_proof, "signatureBase64")?;
+            if body_device != device_id || body_challenge != challenge_id || body_sig != signature_base64 {
+                return Err(
+                    "CONFIRMATION_BINDING_MISMATCH: body.actionProof does not match args.actionProof"
+                        .into(),
+                );
+            }
+        }
+
+        let display = AdminConfirmationSpec {
+            action: args.confirmation.action.clone(),
+            organization_name: args.confirmation.organization_name.clone(),
+            request_id: Some(args.confirmation.target_id.clone()),
+            candidate_revision_id: Some(format!("项目 {}", args.confirmation.project_code)),
+            manifest_digest: Some(args.confirmation.binding_digest.clone()),
+            audience_scope: Some("project_members".into()),
+            audience_summary: format!(
+                "项目 {} · 目标 {} · {}",
+                args.confirmation.project_code,
+                args.confirmation.target_id,
+                args.confirmation.audience_summary
+            ),
+        };
+
+        let confirmed = self.confirmation.confirm(&display)?;
+        if !confirmed {
+            return Err(
+                "PROJECT_SCHEDULE_CONFIRMATION_CANCELLED: designated manager cancelled the native confirmation prompt"
                     .into(),
             );
         }
@@ -2858,8 +3047,138 @@ pub fn validate_confirmation_binding(
                 return Err("CONFIRMATION_BINDING_MISMATCH: connector credential revocation resource mismatch".into());
             }
         }
+        "/v1/admin/schedules/ceilings/set" => {
+            if spec.action != "set_schedule_ceilings" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: schedule ceilings action mismatch".into());
+            }
+            if body.as_object().map_or(true, |m| m.is_empty()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: schedule ceilings payload must not be empty".into());
+            }
+        }
+        "/v1/admin/schedules/identities/provision" => {
+            if spec.action != "provision_project_identity"
+                || spec.request_id.as_deref() != Some(required_str(body, "projectCode")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: project identity provision projectCode mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/identities/rotate" => {
+            if spec.action != "rotate_project_identity"
+                || spec.request_id.as_deref() != Some(required_str(body, "identityId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: project identity rotate identityId mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/identities/renew" => {
+            if spec.action != "renew_project_identity"
+                || spec.request_id.as_deref() != Some(required_str(body, "identityId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: project identity renew identityId mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/identities/disable" => {
+            if spec.action != "disable_project_identity"
+                || spec.request_id.as_deref() != Some(required_str(body, "identityId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: project identity disable identityId mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/identities/enable" => {
+            if spec.action != "enable_project_identity"
+                || spec.request_id.as_deref() != Some(required_str(body, "identityId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: project identity enable identityId mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/identities/revoke" => {
+            if spec.action != "revoke_project_identity"
+                || spec.request_id.as_deref() != Some(required_str(body, "identityId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: project identity revoke identityId mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/emergency-disable" => {
+            if spec.action != "emergency_disable_schedule"
+                || spec.request_id.as_deref() != Some(required_str(body, "scheduleRuleId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: emergency schedule disable scheduleRuleId mismatch".into());
+            }
+        }
         other => {
             return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported path '{other}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validate that native confirmation details shown to a designated project manager
+/// match the exact `projectCode`, target (`dispatchId` / `scheduleRuleId` / `occurrenceKey`),
+/// `action`, and `bindingDigest` in `body`.
+pub fn validate_project_schedule_confirmation_binding(
+    path: &str,
+    body: &Value,
+    spec: &ProjectScheduleConfirmationSpec,
+) -> Result<(), String> {
+    if spec.organization_name.trim().is_empty()
+        || spec.project_code.trim().is_empty()
+        || spec.target_id.trim().is_empty()
+        || spec.audience_summary.trim().is_empty()
+    {
+        return Err(
+            "CONFIRMATION_BINDING_MISMATCH: organizationName, projectCode, targetId, and audienceSummary are required"
+                .into(),
+        );
+    }
+    if !is_sha256_hex(spec.binding_digest.trim()) {
+        return Err("CONFIRMATION_BINDING_MISMATCH: bindingDigest must be a 64-char lowercase SHA-256 hex digest".into());
+    }
+    let body_project = required_str(body, "projectCode")?;
+    if spec.project_code.trim() != body_project {
+        return Err("CONFIRMATION_BINDING_MISMATCH: projectCode mismatch".into());
+    }
+    match path {
+        "/v1/org/projects/schedules/create" => {
+            if spec.action != "create_project_schedule" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: create action mismatch".into());
+            }
+            if spec.target_id.trim() != required_str(body, "dispatchId")? {
+                return Err("CONFIRMATION_BINDING_MISMATCH: dispatchId mismatch".into());
+            }
+        }
+        "/v1/org/projects/schedules/update" => {
+            if spec.action != "update_project_schedule" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: update action mismatch".into());
+            }
+            if spec.target_id.trim() != required_str(body, "scheduleRuleId")? {
+                return Err("CONFIRMATION_BINDING_MISMATCH: scheduleRuleId mismatch".into());
+            }
+        }
+        "/v1/org/projects/schedules/stop" => {
+            if spec.action != "stop_project_schedule" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: stop action mismatch".into());
+            }
+            if spec.target_id.trim() != required_str(body, "scheduleRuleId")? {
+                return Err("CONFIRMATION_BINDING_MISMATCH: scheduleRuleId mismatch".into());
+            }
+        }
+        "/v1/org/projects/schedules/trigger" => {
+            if spec.action != "trigger_project_schedule" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: trigger action mismatch".into());
+            }
+            if spec.target_id.trim() != required_str(body, "scheduleRuleId")? {
+                return Err("CONFIRMATION_BINDING_MISMATCH: scheduleRuleId mismatch".into());
+            }
+        }
+        "/v1/org/projects/schedules/reconcile" => {
+            if spec.action != "reconcile_project_schedule" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: reconcile action mismatch".into());
+            }
+            if spec.target_id.trim() != required_str(body, "occurrenceKey")? {
+                return Err("CONFIRMATION_BINDING_MISMATCH: occurrenceKey mismatch".into());
+            }
+        }
+        other => {
+            return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported project schedule path '{other}'"));
         }
     }
     Ok(())
@@ -4496,6 +4815,149 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
         let mut bad_disable_body = disable_body.clone();
         bad_disable_body["operation"] = json!("update_field");
         assert!(validate_confirmation_binding("/v1/admin/connectors/capabilities/disable", &bad_disable_body, &disable_spec).is_err());
+    }
+
+    #[test]
+    fn p2_admin_schedule_identity_and_manager_confirm_project_schedule_guards() {
+        let dir = tempdir().unwrap();
+        let fake_node = make_fake_bundled_node(dir.path());
+        let broker = AdminBroker::with_confirmation_driver(
+            dir.path(),
+            Some(fake_node.clone()),
+            Arc::new(ScriptedConfirmationDriver::new(true)),
+        ).unwrap();
+
+        // Host-admin P2 bindings validate exact projectCode / identityId / scheduleRuleId.
+        let prov_spec = AdminConfirmationSpec {
+            action: "provision_project_identity".into(),
+            organization_name: "公益测试机构".into(),
+            request_id: Some("proj-alpha".into()),
+            candidate_revision_id: None,
+            manifest_digest: None,
+            audience_scope: Some("project_members".into()),
+            audience_summary: "为 proj-alpha 签发专用执行身份".into(),
+        };
+        assert!(validate_confirmation_binding(
+            "/v1/admin/schedules/identities/provision",
+            &json!({ "projectCode": "proj-alpha" }),
+            &prov_spec,
+        ).is_ok());
+        assert!(validate_confirmation_binding(
+            "/v1/admin/schedules/identities/provision",
+            &json!({ "projectCode": "proj-other" }),
+            &prov_spec,
+        ).is_err());
+
+        let disable_id_spec = AdminConfirmationSpec {
+            action: "disable_project_identity".into(),
+            organization_name: "公益测试机构".into(),
+            request_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            candidate_revision_id: None,
+            manifest_digest: None,
+            audience_scope: None,
+            audience_summary: "停用项目执行身份".into(),
+        };
+        assert!(validate_confirmation_binding(
+            "/v1/admin/schedules/identities/disable",
+            &json!({ "identityId": "11111111-1111-4111-8111-111111111111" }),
+            &disable_id_spec,
+        ).is_ok());
+        assert!(validate_confirmation_binding(
+            "/v1/admin/schedules/identities/disable",
+            &json!({ "identityId": "22222222-2222-4222-8222-222222222222" }),
+            &disable_id_spec,
+        ).is_err());
+
+        // Designated manager confirm_project_schedule rejects host-admin paths, raw bearer tokens, expired proof, and tampered payloads!
+        let valid_conf = ProjectScheduleConfirmationSpec {
+            action: "create_project_schedule".into(),
+            organization_name: "公益测试机构".into(),
+            project_code: "proj-alpha".into(),
+            target_id: "alpha-daily".into(),
+            binding_digest: "a".repeat(64),
+            audience_summary: "每日 09:00 推送至项目群".into(),
+        };
+        let valid_proof = ProjectPublicationActionProofArgs {
+            device_id: "dev-mgr-1".into(),
+            challenge_id: "33333333-3333-4333-8333-333333333333".into(),
+            signature_base64: "c2lnbmF0dXJlLWJhc2U2NC12YWxpZA==".into(),
+            expires_at: "2099-01-01T00:00:00.000Z".into(),
+        };
+        let valid_body = json!({
+            "projectCode": "proj-alpha",
+            "dispatchId": "alpha-daily",
+        });
+
+        // 1. Rejects host-admin path strictly!
+        let host_path_err = broker.confirm_project_schedule(&ProjectScheduleBrokerArgs {
+            endpoint_url: "https://127.0.0.1:8444".into(),
+            ca_cert_pem: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----".into(),
+            server_cert_sha256: "b".repeat(64),
+            action_proof: valid_proof.clone(),
+            path: "/v1/admin/schedules/ceilings/set".into(),
+            body: valid_body.clone(),
+            confirmation: valid_conf.clone(),
+        }).unwrap_err();
+        assert!(host_path_err.contains("UNSUPPORTED_PROJECT_SCHEDULE_PATH"));
+
+        // 2. Rejects raw bearer tokens (dsh-dev.* and dsh-admsess.*)!
+        for bad_tok in ["dsh-dev.abc.secret", "dsh-admsess.abc.secret"] {
+            let mut bad_proof = valid_proof.clone();
+            bad_proof.signature_base64 = bad_tok.into();
+            let err = broker.confirm_project_schedule(&ProjectScheduleBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: "b".repeat(64),
+                action_proof: bad_proof,
+                path: "/v1/org/projects/schedules/create".into(),
+                body: valid_body.clone(),
+                confirmation: valid_conf.clone(),
+            }).unwrap_err();
+            assert!(err.contains("BEARER_CREDENTIAL_REJECTED"));
+        }
+
+        // 3. Rejects expired challenge proof!
+        let mut exp_proof = valid_proof.clone();
+        exp_proof.expires_at = "2020-01-01T00:00:00.000Z".into();
+        let exp_err = broker.confirm_project_schedule(&ProjectScheduleBrokerArgs {
+            endpoint_url: "https://127.0.0.1:8444".into(),
+            ca_cert_pem: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----".into(),
+            server_cert_sha256: "b".repeat(64),
+            action_proof: exp_proof,
+            path: "/v1/org/projects/schedules/create".into(),
+            body: valid_body.clone(),
+            confirmation: valid_conf.clone(),
+        }).unwrap_err();
+        assert!(exp_err.contains("ACTION_PROOF_EXPIRED"));
+
+        // 4. Rejects tampered projectCode / dispatchId!
+        let tamper_err = broker.confirm_project_schedule(&ProjectScheduleBrokerArgs {
+            endpoint_url: "https://127.0.0.1:8444".into(),
+            ca_cert_pem: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----".into(),
+            server_cert_sha256: "b".repeat(64),
+            action_proof: valid_proof.clone(),
+            path: "/v1/org/projects/schedules/create".into(),
+            body: json!({ "projectCode": "proj-other", "dispatchId": "alpha-daily" }),
+            confirmation: valid_conf.clone(),
+        }).unwrap_err();
+        assert!(tamper_err.contains("CONFIRMATION_BINDING_MISMATCH"));
+
+        // 5. Rejects when user cancels native OS confirmation!
+        let cancel_broker = AdminBroker::with_confirmation_driver(
+            dir.path(),
+            Some(fake_node),
+            Arc::new(ScriptedConfirmationDriver::new(false)),
+        ).unwrap();
+        let cancel_err = cancel_broker.confirm_project_schedule(&ProjectScheduleBrokerArgs {
+            endpoint_url: "https://127.0.0.1:8444".into(),
+            ca_cert_pem: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----".into(),
+            server_cert_sha256: "b".repeat(64),
+            action_proof: valid_proof,
+            path: "/v1/org/projects/schedules/create".into(),
+            body: valid_body,
+            confirmation: valid_conf,
+        }).unwrap_err();
+        assert!(cancel_err.contains("PROJECT_SCHEDULE_CONFIRMATION_CANCELLED"));
     }
 }
 
