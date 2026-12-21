@@ -2122,6 +2122,16 @@ else:
       title: 'Only Title',
     })
     expect(parseImProjectCoentryCommand('/assets')).toEqual({ kind: 'assets_list' })
+    expect(parseImProjectCoentryCommand('/asset read notes/summary.md')).toEqual({
+      kind: 'asset_read',
+      relativePath: 'notes/summary.md',
+    })
+    expect(parseImProjectCoentryCommand('[project:p1] 读取资产：notes/summary.md')).toEqual({
+      kind: 'asset_read',
+      projectCode: 'p1',
+      relativePath: 'notes/summary.md',
+    })
+    expect(parseImProjectCoentryCommand('/asset read   ')).toBeNull()
     expect(parseImProjectCoentryCommand('[project:p1] /asset push a/b.json | {"k":1}')).toEqual({
       kind: 'asset_push',
       projectCode: 'p1',
@@ -2197,6 +2207,12 @@ else:
         })
       },
       listAssets: () => [...assetsMap.values()],
+      downloadAssetChunk: async (_dev: unknown, req: { relativePath: string }) => ({
+        relativePath: req.relativePath,
+        sha256: 'b'.repeat(64),
+        dataBase64: Buffer.from(req.relativePath === 'large.txt' ? 'truncated-prefix' : 'complete-body', 'utf8').toString('base64'),
+        eof: req.relativePath !== 'large.txt',
+      }),
       beginAssetUpload: async (_dev: unknown, req: { relativePath: string; expectedSha256: string }) => ({
         uploadId: `${req.relativePath}::${req.expectedSha256}`,
       }),
@@ -2276,6 +2292,12 @@ else:
     expect(await runExec({ kind: 'asset_push', relativePath: 'd.md', content: '# v1' })).toContain('(v1')
     expect(await runExec({ kind: 'asset_push', relativePath: 'd.md', content: '# v2' })).toContain('(v2')
     expect(await runExec({ kind: 'assets_list' })).toContain('d.md')
+    const fullReadReply = await runExec({ kind: 'asset_read', relativePath: 'd.md' })
+    expect(fullReadReply).toContain('complete-body')
+    expect(fullReadReply).not.toContain('内容已截断')
+    const truncatedReadReply = await runExec({ kind: 'asset_read', relativePath: 'large.txt' })
+    expect(truncatedReadReply).toContain('truncated-prefix')
+    expect(truncatedReadReply).toContain('内容已截断')
 
     // KB search hit + Activity with explicit & omitted sourceChannel
     kbHits = [{ path: 'd.md', sourceDigest: 'a'.repeat(64), text: 'Wetland\nline2' }]

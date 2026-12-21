@@ -1130,4 +1130,302 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
 
     unmount()
   })
+
+  it('exercises all reachable CloudProjectSchedulesRail timing modes, validation errors, target filters, and inline edit/cancel/error-recovery paths', async () => {
+    const baseOverview = makeSchedulesOverview(makeIdentity('active'))
+    const baseRule = baseOverview.schedules[0]!
+    const activeTarget = {
+      tenantId: 'tenant-p2',
+      projectCode: 'proj-river',
+      publishedTargetId: 'emp-river',
+      name: 'River Analyst',
+      sourceKind: 'employee' as const,
+      standingTeamTemplate: null,
+      activeRevisionId: 'rev-river-1',
+      previousRevisionId: null,
+      generation: 1,
+      status: 'active' as const,
+      audienceScope: 'project_members' as const,
+      manifestVersion: 6,
+      approvedAtSeq: 1,
+      activatedAt: '2026-12-18T00:00:00.000Z',
+      withdrawnAt: null,
+      withdrawnReason: null,
+      seats: [],
+      pinnedAssetDigests: [],
+    }
+    const withdrawnTarget = {
+      ...activeTarget,
+      publishedTargetId: 'emp-withdrawn',
+      name: 'Withdrawn Analyst',
+      status: 'withdrawn' as const,
+      withdrawnAt: '2026-12-19T00:00:00.000Z',
+      withdrawnReason: 'Retired',
+    }
+    const identityOpenTargets: CloudProjectAgentIdentityView = {
+      ...makeIdentity('active'),
+      acl: {
+        projectCode: 'proj-river',
+        hostAdmin: false,
+        allowedTools: ['project_plan_query'],
+        allowedChannels: ['feishu', 'dingtalk'],
+        allowedTargetIds: null,
+      },
+    }
+    const rules: CloudProjectScheduleView[] = [
+      {
+        ...baseRule,
+        scheduleRuleId: 'rule-paused-cron',
+        targetId: null,
+        employeeId: 'emp-retired-target',
+        timing: { kind: 'cron', cron: { expression: '0 8 * * 1-5', time_zone: 'Asia/Shanghai' } },
+        recipient: { ...baseRule.recipient, memberId: null },
+        stopCondition: { maxRuns: null, endAt: null, stopOnFailure: false },
+        budget: undefined,
+        state: 'paused',
+      },
+      {
+        ...baseRule,
+        scheduleRuleId: 'rule-at-string',
+        timing: { kind: 'at', at: '2027-02-01T09:00:00Z' },
+      },
+      {
+        ...baseRule,
+        scheduleRuleId: 'rule-at-datetime',
+        timing: { kind: 'at', at: { date_time: '2027-02-02T10:30:00', time_zone: 'Asia/Shanghai' } },
+      },
+      {
+        ...baseRule,
+        scheduleRuleId: 'rule-at-date',
+        timing: { kind: 'at', at: { date: '2027-02-03', time: '14:00:00', time_zone: 'Asia/Shanghai' } },
+      },
+      {
+        ...baseRule,
+        scheduleRuleId: 'rule-daily',
+        timing: { kind: 'daily', daily: { time: '09:00', time_zone: 'Asia/Shanghai' } },
+      },
+    ]
+
+    const preparedCalls: Array<{ readonly action: string; readonly payload: CloudJsonObject }> = []
+    const prepareProjectScheduleBroker = vi.fn(async (input: {
+      readonly projectCode: string
+      readonly action: 'create_project_schedule' | 'update_project_schedule' | 'stop_project_schedule' | 'trigger_project_schedule' | 'reconcile_project_schedule'
+      readonly payload: CloudJsonObject
+    }): Promise<CloudProjectScheduleBrokerPrepared> => {
+      preparedCalls.push({ action: input.action, payload: input.payload })
+      return {
+        organizationName: 'Qinghe P2 NGO',
+        endpointUrl: 'https://127.0.0.1:8444',
+        caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+        serverCertSha256: 'c'.repeat(64),
+        path: input.action === 'create_project_schedule'
+          ? '/v1/org/projects/schedules/create'
+          : '/v1/org/projects/schedules/update',
+        body: { ...input.payload, projectCode: input.projectCode },
+        bindingDigest: 'f'.repeat(64),
+        targetId: input.projectCode,
+        actionProof: {
+          deviceId: '33333333-3333-4333-8333-333333333333',
+          challengeId: '44444444-4444-4444-8444-444444444444',
+          signatureBase64: 'YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=',
+          expiresAt: '2027-01-01T00:00:00.000Z',
+        },
+      }
+    })
+    const confirmProjectSchedule = vi.fn<NonNullable<ProjectScheduleNativeBroker['confirmProjectSchedule']>>()
+      .mockResolvedValueOnce({ statusCode: 500, body: { message: 'Create failed upstream' } })
+      .mockResolvedValueOnce({ statusCode: 409, body: { message: 'Edit revision conflict' } })
+      .mockResolvedValueOnce({ statusCode: 200, body: {} })
+    const onRefresh = vi.fn(async () => {})
+    const onNotice = vi.fn()
+
+    const { rerender, unmount } = render(
+      <CloudProjectSchedulesRail
+        projectCode="proj-river"
+        isDesignatedManager
+        schedulesOverview={{
+          ...baseOverview,
+          schedules: rules,
+          identity: identityOpenTargets,
+          ceilings: { ...baseOverview.ceilings, allowedChannels: ['feishu'] },
+        }}
+        targets={[activeTarget, withdrawnTarget]}
+        authorizedMembers={[
+          { memberId: 'carol-mgr', displayName: 'Carol Manager', isDesignatedManager: true },
+        ]}
+        locked={false}
+        cloudOps={makeStubCloudOps({ prepareProjectScheduleBroker })}
+        onRefresh={onRefresh}
+        onNotice={onNotice}
+        nativeBroker={{ confirmProjectSchedule }}
+        t={tEn}
+      />,
+    )
+
+    // Withdrawn target is excluded while active target is available under allowedTargetIds: null
+    const targetOptions = Array.from(
+      screen.getByTestId<HTMLSelectElement>('cloud-proj-sched-target').options,
+    ).map(opt => opt.value)
+    expect(targetOptions).toContain('emp-river')
+    expect(targetOptions).not.toContain('emp-withdrawn')
+
+    // Populate required create form inputs
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dispatch-id'), { target: { value: 'at-and-validation-sched' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-title'), { target: { value: 'Validation Coverage Rule' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-prompt'), { target: { value: 'Check hydrology metrics' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-app-id'), { target: { value: 'cli_river' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-enterprise-id'), { target: { value: 'ent_river' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-person-key'), { target: { value: 'feishu:cli_river:ent_river:open_id:ou_carol' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-dest-chat'), { target: { value: 'oc_group_river' } })
+
+    // 1. Interval below tenant ceiling minIntervalSeconds (60)
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-interval'), { target: { value: '10' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect((await screen.findByTestId('cloud-project-schedules-error')).textContent).toContain('60')
+
+    // 2. Empty interval falls back to default >= minInterval, then disallowed channel trips validation
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-interval'), { target: { value: '' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-channel'), { target: { value: 'dingtalk' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain('dingtalk')
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-channel'), { target: { value: 'feishu' } })
+
+    // 3. Cron timing with blank expression
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-timing-kind'), { target: { value: 'cron' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-cron'), { target: { value: '   ' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toBe(en['cloud.schedules.validationCronRequired'])
+
+    // 4. At timing: empty timestamp, invalid timestamp, then valid timestamp
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-timing-kind'), { target: { value: 'at' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toBe(en['cloud.schedules.validationAtRequired'])
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-at'), { target: { value: 'not-a-date' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toBe(en['cloud.schedules.validationAtRequired'])
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-at'), { target: { value: '2027-03-01T09:00:00Z' } })
+
+    // 5. Budget validations: retries (unsafe integer overflow), failures, tokensRun, tokensTotal
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-steps'), { target: { value: '4' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-retries'), { target: { value: '99999999999999999999' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain(en['cloud.schedules.budgetFieldRetries'])
+
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-retries'), { target: { value: '1' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-failures'), { target: { value: '0' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain(en['cloud.schedules.budgetFieldFailures'])
+
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-failures'), { target: { value: '2' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-tokens-run'), { target: { value: '50' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain(en['cloud.schedules.budgetFieldTokensRun'])
+
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-tokens-run'), { target: { value: '4000' } })
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-tokens-total'), { target: { value: '500' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain(en['cloud.schedules.budgetFieldTokensTotal'])
+    expect(confirmProjectSchedule).toHaveBeenCalledTimes(0)
+
+    // 6. Valid 'at' submission encountering broker failure leaves create form inputs intact
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-budget-tokens-total'), { target: { value: '20000' } })
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-create-btn'))
+    await waitFor(() => { expect(confirmProjectSchedule).toHaveBeenCalledTimes(1) })
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain('Create failed upstream')
+    expect(screen.getByTestId<HTMLInputElement>('cloud-proj-sched-title').value).toBe('Validation Coverage Rule')
+
+    // Switch create timing kind back to 'every'
+    fireEvent.change(screen.getByTestId('cloud-proj-sched-timing-kind'), { target: { value: 'every' } })
+    expect(screen.getByTestId('cloud-proj-sched-interval')).toBeTruthy()
+
+    // 7. Open edit form across every timing variant (at string, at date_time, at date+time, daily fallback)
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-edit-rule-at-string'))
+    expect(screen.getByTestId<HTMLInputElement>('cloud-proj-sched-edit-at-rule-at-string').value).toBe('2027-02-01T09:00:00Z')
+    // Clicking the same edit button toggles the edit form closed
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-edit-rule-at-string'))
+    expect(screen.queryByTestId('cloud-proj-sched-edit-form-rule-at-string')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-edit-rule-at-datetime'))
+    expect(screen.getByTestId<HTMLInputElement>('cloud-proj-sched-edit-at-rule-at-datetime').value).toBe('2027-02-02T10:30:00')
+
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-edit-rule-at-date'))
+    expect(screen.getByTestId<HTMLInputElement>('cloud-proj-sched-edit-at-rule-at-date').value).toBe('2027-02-03T14:00:00')
+
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-edit-rule-daily'))
+    expect(screen.getByTestId<HTMLInputElement>('cloud-proj-sched-edit-interval-rule-daily').value).toBe('300')
+    // Cancel button closes edit form
+    fireEvent.click(screen.getByTestId('cloud-proj-sched-edit-cancel-rule-daily'))
+    expect(screen.queryByTestId('cloud-proj-sched-edit-form-rule-daily')).toBeNull()
+
+    // 8. Edit paused cron rule with targetId=null (retired employeeId), maxRuns=null, memberId=null, budget=undefined
+    rerender(
+      <CloudProjectSchedulesRail
+        projectCode="proj-river"
+        isDesignatedManager
+        schedulesOverview={{
+          ...baseOverview,
+          schedules: rules,
+          identity: identityOpenTargets,
+        }}
+        targets={[activeTarget, withdrawnTarget]}
+        authorizedMembers={[
+          { memberId: 'carol-mgr', displayName: 'Carol Manager', isDesignatedManager: true },
+        ]}
+        locked={false}
+        cloudOps={makeStubCloudOps({ prepareProjectScheduleBroker })}
+        onRefresh={onRefresh}
+        onNotice={onNotice}
+        nativeBroker={{ confirmProjectSchedule }}
+        t={tEn}
+      />,
+    )
+    const ruleId = 'rule-paused-cron'
+    fireEvent.click(screen.getByTestId(`cloud-proj-sched-edit-${ruleId}`))
+    expect(screen.getByTestId<HTMLSelectElement>(`cloud-proj-sched-edit-target-${ruleId}`).value).toBe('emp-retired-target')
+
+    // Exercise remaining edit controls: title, prompt, timingKind, channel, destType, and budgets
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-title-${ruleId}`), { target: { value: 'Updated Paused Rule' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-prompt-${ruleId}`), { target: { value: 'Updated prompt body' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-timing-kind-${ruleId}`), { target: { value: 'every' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-interval-${ruleId}`), { target: { value: '120' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-timing-kind-${ruleId}`), { target: { value: 'at' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-at-${ruleId}`), { target: { value: '2027-04-01T08:00:00Z' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-timing-kind-${ruleId}`), { target: { value: 'cron' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-cron-${ruleId}`), { target: { value: '30 8 * * 1-5' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-channel-${ruleId}`), { target: { value: 'dingtalk' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-channel-${ruleId}`), { target: { value: 'feishu' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-dest-type-${ruleId}`), { target: { value: 'p2p' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-dest-type-${ruleId}`), { target: { value: 'group' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-budget-retries-${ruleId}`), { target: { value: '1' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-budget-failures-${ruleId}`), { target: { value: '2' } })
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-budget-tokens-total-${ruleId}`), { target: { value: '60000' } })
+
+    // Trigger client-side validation failure inside edit save
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-budget-steps-${ruleId}`), { target: { value: '99' } })
+    fireEvent.click(screen.getByTestId(`cloud-proj-sched-edit-save-${ruleId}`))
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain('10')
+
+    // Fix steps; first save fails (409) keeping edit form open, second save succeeds and closes edit form
+    fireEvent.change(screen.getByTestId(`cloud-proj-sched-edit-budget-steps-${ruleId}`), { target: { value: '5' } })
+    fireEvent.click(screen.getByTestId(`cloud-proj-sched-edit-save-${ruleId}`))
+    await waitFor(() => { expect(confirmProjectSchedule).toHaveBeenCalledTimes(2) })
+    expect(screen.getByTestId('cloud-project-schedules-error').textContent).toContain('Edit revision conflict')
+    expect(screen.getByTestId(`cloud-proj-sched-edit-form-${ruleId}`)).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId(`cloud-proj-sched-edit-save-${ruleId}`))
+    await waitFor(() => { expect(confirmProjectSchedule).toHaveBeenCalledTimes(3) })
+    await waitFor(() => { expect(screen.queryByTestId(`cloud-proj-sched-edit-form-${ruleId}`)).toBeNull() })
+    expect(preparedCalls[2]).toMatchObject({
+      action: 'update_project_schedule',
+      payload: {
+        scheduleRuleId: ruleId,
+        title: 'Updated Paused Rule',
+        state: 'paused',
+        recipient: { memberId: null, channel: 'feishu', destinationType: 'group' },
+        stopCondition: { maxRuns: null },
+      },
+    })
+
+    unmount()
+  }, 20_000)
 })
