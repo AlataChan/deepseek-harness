@@ -100,6 +100,7 @@ function extractInlineProjectPrefix(raw: string): {
  * - `/plan add <title> [| status:<status>] [| desc:<text>]` | `新增计划：<title>` | `添加计划：<title>`
  * - `/plan update <itemId> status:<status>` | `更新计划：<itemId> 状态：<status>` | `完成计划：<itemId>`
  * - `/assets` | `查看资产` | `项目资产`
+ * - `/asset read <relativePath>` | `读取资产：<relativePath>`
  * - `/asset push <relativePath> | <content>` | `上传资产：<relativePath> | <content>`
  * - `/kb <query>` | `检索资料：<query>`
  * - `/activity` | `查看动态` | `项目动态`
@@ -189,9 +190,7 @@ export function parseImProjectCoentryCommand(text: string): ImProjectCoentryComm
   const assetReadMatch = /^(?:\/asset\s+read\s+|读取资产[:：]\s*)([^\n]+)$/iu.exec(rest)
   if (assetReadMatch?.[1]) {
     const relativePath = assetReadMatch[1].trim()
-    if (relativePath.length > 0) {
-      return { kind: 'asset_read', ...(projectCode !== undefined ? { projectCode } : {}), relativePath }
-    }
+    return { kind: 'asset_read', ...(projectCode !== undefined ? { projectCode } : {}), relativePath }
   }
 
   // Asset push

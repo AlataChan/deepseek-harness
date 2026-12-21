@@ -563,6 +563,7 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
         bindingDigest: 'd'.repeat(64),
       },
     })
+    expect(createCall?.body).not.toHaveProperty('targetId')
     // Assert zero raw bearer tokens crossed the WebView confirmation boundary!
     expect(JSON.stringify(createCall)).not.toContain('dsh-dev.')
     expect(JSON.stringify(createCall)).not.toContain('dsh-admsess.')
@@ -1419,6 +1420,7 @@ describe('P2 Desktop Project Space schedules, identity ACL, channel badges, and 
       action: 'update_project_schedule',
       payload: {
         scheduleRuleId: ruleId,
+        targetId: 'emp-retired-target',
         title: 'Updated Paused Rule',
         state: 'paused',
         recipient: { memberId: null, channel: 'feishu', destinationType: 'group' },

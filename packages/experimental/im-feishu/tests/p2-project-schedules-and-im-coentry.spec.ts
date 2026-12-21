@@ -2126,12 +2126,22 @@ else:
       kind: 'asset_read',
       relativePath: 'notes/summary.md',
     })
+    expect(parseImProjectCoentryCommand('  /asset read   notes/summary.md   ')).toEqual({
+      kind: 'asset_read',
+      relativePath: 'notes/summary.md',
+    })
     expect(parseImProjectCoentryCommand('[project:p1] 读取资产：notes/summary.md')).toEqual({
       kind: 'asset_read',
       projectCode: 'p1',
       relativePath: 'notes/summary.md',
     })
+    expect(parseImProjectCoentryCommand('[project:p1]  读取资产：  notes/summary.md  ')).toEqual({
+      kind: 'asset_read',
+      projectCode: 'p1',
+      relativePath: 'notes/summary.md',
+    })
     expect(parseImProjectCoentryCommand('/asset read   ')).toBeNull()
+    expect(parseImProjectCoentryCommand('读取资产：   ')).toBeNull()
     expect(parseImProjectCoentryCommand('[project:p1] /asset push a/b.json | {"k":1}')).toEqual({
       kind: 'asset_push',
       projectCode: 'p1',

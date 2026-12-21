@@ -193,7 +193,7 @@ function extractTimingFields(timing: CloudProjectScheduleTimingView): {
 
 function makeEditDraftFromRule(
   rule: CloudProjectScheduleView,
-  ceilings: CloudTenantScheduleCeilingsView | undefined,
+  ceilings: CloudTenantScheduleCeilingsView,
 ): ScheduleFormDraft {
   const timingFields = extractTimingFields(rule.timing)
   return {
@@ -209,15 +209,20 @@ function makeEditDraftFromRule(
     enterpriseId: rule.recipient.enterpriseId,
     personKey: rule.recipient.personKey,
     destinationChatId: rule.recipient.destinationChatId,
-    maxStepsPerRun: String(rule.budget?.maxStepsPerRun ?? Math.min(8, ceilings?.maxStepsPerRun ?? 8)),
-    maxRetriesPerOccurrence: String(rule.budget?.maxRetriesPerOccurrence ?? Math.min(2, ceilings?.maxRetriesPerOccurrence ?? 2)),
-    maxConsecutiveFailures: String(rule.budget?.maxConsecutiveFailures ?? Math.min(3, ceilings?.maxConsecutiveFailures ?? 3)),
-    maxTokensPerRun: String(rule.budget?.maxTokensPerRun ?? Math.min(12000, ceilings?.maxTokensPerRun ?? 12000)),
+    maxStepsPerRun: String(rule.budget?.maxStepsPerRun ?? Math.min(8, ceilings.maxStepsPerRun)),
+    maxRetriesPerOccurrence: String(rule.budget?.maxRetriesPerOccurrence ?? Math.min(2, ceilings.maxRetriesPerOccurrence)),
+    maxConsecutiveFailures: String(rule.budget?.maxConsecutiveFailures ?? Math.min(3, ceilings.maxConsecutiveFailures)),
+    maxTokensPerRun: String(rule.budget?.maxTokensPerRun ?? Math.min(12000, ceilings.maxTokensPerRun)),
     maxTokensPerScheduleTotal: String(
-      rule.budget?.maxTokensPerScheduleTotal ?? Math.min(100000, ceilings?.maxTokensPerScheduleTotal ?? 100000),
+      rule.budget?.maxTokensPerScheduleTotal ?? Math.min(100000, ceilings.maxTokensPerScheduleTotal),
     ),
     state: rule.state === 'paused' ? 'paused' : 'active',
   }
+}
+
+function optionalTrimmedTargetField(targetId: string): CloudJsonObject {
+  const trimmed = targetId.trim()
+  return trimmed.length > 0 ? { targetId: trimmed } : {}
 }
 
 function parseStrictInt(raw: string): number | null {
@@ -241,7 +246,7 @@ function buildValidatedTimingAndBudget(
     readonly maxTokensPerScheduleTotal: string
   },
   tz: string,
-  ceilings: CloudTenantScheduleCeilingsView | undefined,
+  ceilings: CloudTenantScheduleCeilingsView,
   t: TranslateNS<'desktop-project-workspace'>,
 ):
   | {
@@ -250,7 +255,7 @@ function buildValidatedTimingAndBudget(
     readonly budget: CloudJsonObject
   }
   | { readonly ok: false; readonly error: string } {
-  const minInterval = ceilings?.minIntervalSeconds ?? 60
+  const minInterval = ceilings.minIntervalSeconds
   let timing: CloudJsonObject
   if (draft.timingKind === 'every') {
     const parsedInterval = draft.intervalSeconds.trim().length > 0
@@ -274,15 +279,15 @@ function buildValidatedTimingAndBudget(
     timing = { kind: 'at', at: atVal }
   }
 
-  if (ceilings !== undefined && !ceilings.allowedChannels.includes(draft.channel)) {
+  if (!ceilings.allowedChannels.includes(draft.channel)) {
     return { ok: false, error: t('cloud.schedules.validationChannelDisallowed', { channel: draft.channel }) }
   }
 
-  const maxStepsCeil = ceilings?.maxStepsPerRun ?? 20
-  const maxRetriesCeil = ceilings?.maxRetriesPerOccurrence ?? 5
-  const maxFailuresCeil = ceilings?.maxConsecutiveFailures ?? 10
-  const maxTokRunCeil = ceilings?.maxTokensPerRun ?? 64000
-  const maxTokTotalCeil = ceilings?.maxTokensPerScheduleTotal ?? 500000
+  const maxStepsCeil = ceilings.maxStepsPerRun
+  const maxRetriesCeil = ceilings.maxRetriesPerOccurrence
+  const maxFailuresCeil = ceilings.maxConsecutiveFailures
+  const maxTokRunCeil = ceilings.maxTokensPerRun
+  const maxTokTotalCeil = ceilings.maxTokensPerScheduleTotal
 
   const steps = draft.maxStepsPerRun.trim().length > 0
     ? parseStrictInt(draft.maxStepsPerRun)
@@ -386,7 +391,6 @@ export function CloudProjectSchedulesRail({
   nativeBroker,
   t,
 }: CloudProjectSchedulesRailProps) {
-  const ceilings = schedulesOverview?.ceilings
   const identity = schedulesOverview?.identity ?? null
   const activeTargets = targets.filter((target) => {
     if (target.status !== 'active') return false
@@ -482,7 +486,9 @@ export function CloudProjectSchedulesRail({
     }
   }
 
-  const handleCreateSchedule = async (): Promise<void> => {
+  const handleCreateSchedule = async (
+    ceilings: CloudTenantScheduleCeilingsView,
+  ): Promise<void> => {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
     const validated = buildValidatedTimingAndBudget(
       {
@@ -506,13 +512,12 @@ export function CloudProjectSchedulesRail({
       return
     }
     const parsedMaxRuns = maxRunsText.trim().length > 0 ? parseStrictInt(maxRunsText) : null
-    const trimmedTargetId = targetId.trim()
     const trimmedMemberId = memberId.trim()
     const succeeded = await runConfirmedManagerAction(
       'create_project_schedule',
       {
         dispatchId: dispatchId.trim(),
-        ...(trimmedTargetId.length > 0 ? { targetId: trimmedTargetId } : {}),
+        ...optionalTrimmedTargetField(targetId),
         title: title.trim(),
         prompt: prompt.trim(),
         timing: validated.timing,
@@ -543,34 +548,36 @@ export function CloudProjectSchedulesRail({
     }
   }
 
-  const handleSaveEditSchedule = async (rule: CloudProjectScheduleView): Promise<void> => {
-    if (editDraft === null) return
+  const handleSaveEditSchedule = async (
+    rule: CloudProjectScheduleView,
+    draft: ScheduleFormDraft,
+    ceilings: CloudTenantScheduleCeilingsView,
+  ): Promise<void> => {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
-    const validated = buildValidatedTimingAndBudget(editDraft, tz, ceilings, t)
+    const validated = buildValidatedTimingAndBudget(draft, tz, ceilings, t)
     if (!validated.ok) {
       setActionError(validated.error)
       return
     }
-    const parsedMaxRuns = editDraft.maxRunsText.trim().length > 0 ? parseStrictInt(editDraft.maxRunsText) : null
-    const trimmedTargetId = editDraft.targetId.trim()
-    const trimmedMemberId = editDraft.memberId.trim()
+    const parsedMaxRuns = draft.maxRunsText.trim().length > 0 ? parseStrictInt(draft.maxRunsText) : null
+    const trimmedMemberId = draft.memberId.trim()
     const succeeded = await runConfirmedManagerAction(
       'update_project_schedule',
       {
         scheduleRuleId: rule.scheduleRuleId,
-        ...(trimmedTargetId.length > 0 ? { targetId: trimmedTargetId } : {}),
-        title: editDraft.title.trim(),
-        prompt: editDraft.prompt.trim(),
+        ...optionalTrimmedTargetField(draft.targetId),
+        title: draft.title.trim(),
+        prompt: draft.prompt.trim(),
         timing: validated.timing,
         clientTimeZone: tz,
         recipient: {
-          channel: editDraft.channel,
-          appId: editDraft.appId.trim(),
-          enterpriseId: editDraft.enterpriseId.trim(),
-          personKey: editDraft.personKey.trim(),
+          channel: draft.channel,
+          appId: draft.appId.trim(),
+          enterpriseId: draft.enterpriseId.trim(),
+          personKey: draft.personKey.trim(),
           memberId: trimmedMemberId.length > 0 ? trimmedMemberId : null,
-          destinationChatId: editDraft.destinationChatId.trim(),
-          destinationType: editDraft.destinationType,
+          destinationChatId: draft.destinationChatId.trim(),
+          destinationType: draft.destinationType,
         },
         stopCondition: {
           maxRuns: parsedMaxRuns !== null && parsedMaxRuns > 0 ? parsedMaxRuns : null,
@@ -578,9 +585,9 @@ export function CloudProjectSchedulesRail({
           stopOnFailure: rule.stopCondition.stopOnFailure,
         },
         budget: validated.budget,
-        state: editDraft.state,
+        state: draft.state,
       },
-      `${editDraft.title.trim()} · ${editDraft.channel}/${editDraft.destinationType} -> ${editDraft.state}`,
+      `${draft.title.trim()} · ${draft.channel}/${draft.destinationType} -> ${draft.state}`,
       t('cloud.schedules.updatedNotice'),
     )
     if (succeeded) {
@@ -644,26 +651,24 @@ export function CloudProjectSchedulesRail({
           </div>
 
           {/* Host-Configured Tenant Ceilings (Read-only in Project Space) */}
-          {ceilings !== undefined && (
-            <div className={css.section} data-testid="cloud-project-ceilings-summary">
-              <div className={css.sectionHeader}>
-                <span className={css.sectionTitle}>{t('cloud.schedules.ceilingsHeading')}</span>
-                <span className={css.badge}>
-                  {schedulesOverview.dispatcherEnabled && ceilings.projectSchedulingEnabled
-                    ? t('cloud.schedules.dispatcherEnabled')
-                    : t('cloud.schedules.dispatcherDisabled')}
-                </span>
-              </div>
-              <div className={css.muted}>
-                {t('cloud.schedules.ceilingsSummary', {
-                  maxProj: ceilings.maxActiveSchedulesPerProject,
-                  minInterval: ceilings.minIntervalSeconds,
-                  maxSteps: ceilings.maxStepsPerRun,
-                  maxTokensRun: ceilings.maxTokensPerRun,
-                })}
-              </div>
+          <div className={css.section} data-testid="cloud-project-ceilings-summary">
+            <div className={css.sectionHeader}>
+              <span className={css.sectionTitle}>{t('cloud.schedules.ceilingsHeading')}</span>
+              <span className={css.badge}>
+                {schedulesOverview.dispatcherEnabled && schedulesOverview.ceilings.projectSchedulingEnabled
+                  ? t('cloud.schedules.dispatcherEnabled')
+                  : t('cloud.schedules.dispatcherDisabled')}
+              </span>
             </div>
-          )}
+            <div className={css.muted}>
+              {t('cloud.schedules.ceilingsSummary', {
+                maxProj: schedulesOverview.ceilings.maxActiveSchedulesPerProject,
+                minInterval: schedulesOverview.ceilings.minIntervalSeconds,
+                maxSteps: schedulesOverview.ceilings.maxStepsPerRun,
+                maxTokensRun: schedulesOverview.ceilings.maxTokensPerRun,
+              })}
+            </div>
+          </div>
 
           {/* Read-only notice for ordinary members */}
           {!isDesignatedManager && (
@@ -842,7 +847,7 @@ export function CloudProjectSchedulesRail({
               <div className={css.row}>
                 <input
                   className={css.input}
-                  placeholder={t('cloud.schedules.budgetStepsPlaceholder', { max: ceilings?.maxStepsPerRun ?? 20 })}
+                  placeholder={t('cloud.schedules.budgetStepsPlaceholder', { max: schedulesOverview.ceilings.maxStepsPerRun })}
                   value={budgetSteps}
                   disabled={disabled}
                   onChange={(e) => { setBudgetSteps(e.target.value) }}
@@ -850,7 +855,7 @@ export function CloudProjectSchedulesRail({
                 />
                 <input
                   className={css.input}
-                  placeholder={t('cloud.schedules.budgetRetriesPlaceholder', { max: ceilings?.maxRetriesPerOccurrence ?? 5 })}
+                  placeholder={t('cloud.schedules.budgetRetriesPlaceholder', { max: schedulesOverview.ceilings.maxRetriesPerOccurrence })}
                   value={budgetRetries}
                   disabled={disabled}
                   onChange={(e) => { setBudgetRetries(e.target.value) }}
@@ -860,7 +865,7 @@ export function CloudProjectSchedulesRail({
               <div className={css.row}>
                 <input
                   className={css.input}
-                  placeholder={t('cloud.schedules.budgetFailuresPlaceholder', { max: ceilings?.maxConsecutiveFailures ?? 10 })}
+                  placeholder={t('cloud.schedules.budgetFailuresPlaceholder', { max: schedulesOverview.ceilings.maxConsecutiveFailures })}
                   value={budgetFailures}
                   disabled={disabled}
                   onChange={(e) => { setBudgetFailures(e.target.value) }}
@@ -868,7 +873,7 @@ export function CloudProjectSchedulesRail({
                 />
                 <input
                   className={css.input}
-                  placeholder={t('cloud.schedules.budgetTokensRunPlaceholder', { max: ceilings?.maxTokensPerRun ?? 64000 })}
+                  placeholder={t('cloud.schedules.budgetTokensRunPlaceholder', { max: schedulesOverview.ceilings.maxTokensPerRun })}
                   value={budgetTokensRun}
                   disabled={disabled}
                   onChange={(e) => { setBudgetTokensRun(e.target.value) }}
@@ -877,7 +882,7 @@ export function CloudProjectSchedulesRail({
               </div>
               <input
                 className={css.input}
-                placeholder={t('cloud.schedules.budgetTokensTotalPlaceholder', { max: ceilings?.maxTokensPerScheduleTotal ?? 500000 })}
+                placeholder={t('cloud.schedules.budgetTokensTotalPlaceholder', { max: schedulesOverview.ceilings.maxTokensPerScheduleTotal })}
                 value={budgetTokensTotal}
                 disabled={disabled}
                 onChange={(e) => { setBudgetTokensTotal(e.target.value) }}
@@ -896,7 +901,7 @@ export function CloudProjectSchedulesRail({
                   || !personKey.trim()
                   || !destinationChatId.trim()
                 }
-                onClick={() => { void handleCreateSchedule() }}
+                onClick={() => { void handleCreateSchedule(schedulesOverview.ceilings) }}
                 data-testid="cloud-proj-sched-create-btn"
               >
                 {t('cloud.schedules.createBtn')}
@@ -977,7 +982,7 @@ export function CloudProjectSchedulesRail({
                                 } else {
                                   setActionError(null)
                                   setEditingRuleId(rule.scheduleRuleId)
-                                  setEditDraft(makeEditDraftFromRule(rule, ceilings))
+                                  setEditDraft(makeEditDraftFromRule(rule, schedulesOverview.ceilings))
                                 }
                               }}
                             >
@@ -1211,7 +1216,7 @@ export function CloudProjectSchedulesRail({
                           <div className={css.row}>
                             <input
                               className={css.input}
-                              placeholder={t('cloud.schedules.budgetStepsPlaceholder', { max: ceilings?.maxStepsPerRun ?? 20 })}
+                              placeholder={t('cloud.schedules.budgetStepsPlaceholder', { max: schedulesOverview.ceilings.maxStepsPerRun })}
                               value={editDraft.maxStepsPerRun}
                               disabled={disabled}
                               onChange={(e) => { setEditDraft({ ...editDraft, maxStepsPerRun: e.target.value }) }}
@@ -1219,7 +1224,7 @@ export function CloudProjectSchedulesRail({
                             />
                             <input
                               className={css.input}
-                              placeholder={t('cloud.schedules.budgetRetriesPlaceholder', { max: ceilings?.maxRetriesPerOccurrence ?? 5 })}
+                              placeholder={t('cloud.schedules.budgetRetriesPlaceholder', { max: schedulesOverview.ceilings.maxRetriesPerOccurrence })}
                               value={editDraft.maxRetriesPerOccurrence}
                               disabled={disabled}
                               onChange={(e) => { setEditDraft({ ...editDraft, maxRetriesPerOccurrence: e.target.value }) }}
@@ -1229,7 +1234,7 @@ export function CloudProjectSchedulesRail({
                           <div className={css.row}>
                             <input
                               className={css.input}
-                              placeholder={t('cloud.schedules.budgetFailuresPlaceholder', { max: ceilings?.maxConsecutiveFailures ?? 10 })}
+                              placeholder={t('cloud.schedules.budgetFailuresPlaceholder', { max: schedulesOverview.ceilings.maxConsecutiveFailures })}
                               value={editDraft.maxConsecutiveFailures}
                               disabled={disabled}
                               onChange={(e) => { setEditDraft({ ...editDraft, maxConsecutiveFailures: e.target.value }) }}
@@ -1237,7 +1242,7 @@ export function CloudProjectSchedulesRail({
                             />
                             <input
                               className={css.input}
-                              placeholder={t('cloud.schedules.budgetTokensRunPlaceholder', { max: ceilings?.maxTokensPerRun ?? 64000 })}
+                              placeholder={t('cloud.schedules.budgetTokensRunPlaceholder', { max: schedulesOverview.ceilings.maxTokensPerRun })}
                               value={editDraft.maxTokensPerRun}
                               disabled={disabled}
                               onChange={(e) => { setEditDraft({ ...editDraft, maxTokensPerRun: e.target.value }) }}
@@ -1246,7 +1251,7 @@ export function CloudProjectSchedulesRail({
                           </div>
                           <input
                             className={css.input}
-                            placeholder={t('cloud.schedules.budgetTokensTotalPlaceholder', { max: ceilings?.maxTokensPerScheduleTotal ?? 500000 })}
+                            placeholder={t('cloud.schedules.budgetTokensTotalPlaceholder', { max: schedulesOverview.ceilings.maxTokensPerScheduleTotal })}
                             value={editDraft.maxTokensPerScheduleTotal}
                             disabled={disabled}
                             onChange={(e) => { setEditDraft({ ...editDraft, maxTokensPerScheduleTotal: e.target.value }) }}
@@ -1266,7 +1271,7 @@ export function CloudProjectSchedulesRail({
                                 || !editDraft.destinationChatId.trim()
                               }
                               data-testid={`cloud-proj-sched-edit-save-${rule.scheduleRuleId}`}
-                              onClick={() => { void handleSaveEditSchedule(rule) }}
+                              onClick={() => { void handleSaveEditSchedule(rule, editDraft, schedulesOverview.ceilings) }}
                             >
                               {t('cloud.schedules.saveEditBtn')}
                             </button>
