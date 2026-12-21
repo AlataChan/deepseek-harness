@@ -7780,9 +7780,10 @@ export async function recoverScheduleStoreForBinaryRollback(
     if (curUnit !== undefined && typeof curUnit.version === 'number' && curUnit.version > CLOUD_SCHEDULES_SCHEMA_V2) {
       throw new Error(`Unsupported schedule store version v${curUnit.version} (max v${CLOUD_SCHEDULES_SCHEMA_V2})`)
     }
-    const idRows = curDb.prepare(
-      'SELECT value FROM kv WHERE unit = ? AND tbl = ?',
-    ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'identities')
+    const idTable = `u_${CLOUD_SCHEDULES_DOMAIN_NAME}_identities`
+    const idRows = tableExists(curDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'identities')
+      ? curDb.prepare(`SELECT value FROM "${idTable}"`).all()
+      : []
     for (const row of idRows) {
       if (typeof row.value !== 'string') continue
       const parsed = projectAgentIdentityRecordSchema.safeParse(JSON.parse(row.value))
@@ -7791,9 +7792,10 @@ export async function recoverScheduleStoreForBinaryRollback(
       if (parsed.data.status === 'disabled') disabledIdentityIds.push(parsed.data.identityId)
       if (parsed.data.status === 'revoked') revokedIdentityIds.push(parsed.data.identityId)
     }
-    const schedRows = curDb.prepare(
-      'SELECT value FROM kv WHERE unit = ? AND tbl = ?',
-    ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
+    const schedTable = `u_${CLOUD_SCHEDULES_DOMAIN_NAME}_schedules`
+    const schedRows = tableExists(curDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
+      ? curDb.prepare(`SELECT value FROM "${schedTable}"`).all()
+      : []
     for (const row of schedRows) {
       if (typeof row.value !== 'string') continue
       const parsed = cloudScheduleRecordSchema.safeParse(JSON.parse(row.value))
@@ -7806,9 +7808,10 @@ export async function recoverScheduleStoreForBinaryRollback(
         newerProjectScheduleIds.push(parsed.data.scheduleRuleId)
       }
     }
-    const occRows = curDb.prepare(
-      'SELECT value FROM kv WHERE unit = ? AND tbl = ?',
-    ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences')
+    const occTable = `u_${CLOUD_SCHEDULES_DOMAIN_NAME}_occurrences`
+    const occRows = tableExists(curDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences')
+      ? curDb.prepare(`SELECT value FROM "${occTable}"`).all()
+      : []
     for (const row of occRows) {
       if (typeof row.value !== 'string') continue
       const parsed = cloudScheduleOccurrenceRecordSchema.safeParse(JSON.parse(row.value))
@@ -7832,10 +7835,12 @@ export async function recoverScheduleStoreForBinaryRollback(
     }
     outDb.exec('BEGIN IMMEDIATE')
     try {
+      const outSchedTable = `u_${CLOUD_SCHEDULES_DOMAIN_NAME}_schedules`
+      const outOccTable = `u_${CLOUD_SCHEDULES_DOMAIN_NAME}_occurrences`
       // Carry forward acknowledged stops/suspensions onto any overlapping v1 schedules so rollback never revives stopped schedules.
-      const backupSchedRows = outDb.prepare(
-        'SELECT key, value FROM kv WHERE unit = ? AND tbl = ?',
-      ).all(CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
+      const backupSchedRows = tableExists(outDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'schedules')
+        ? outDb.prepare(`SELECT key, value FROM "${outSchedTable}"`).all()
+        : []
       for (const row of backupSchedRows) {
         if (typeof row.key !== 'string' || typeof row.value !== 'string') continue
         const current = currentSchedulesById.get(row.key)
@@ -7846,36 +7851,34 @@ export async function recoverScheduleStoreForBinaryRollback(
           parsedBackup.stopReason = current.stopReason ?? 'Stopped or suspended before binary rollback'
           parsedBackup.stoppedAt = current.stoppedAt ?? new Date().toISOString()
           parsedBackup.updatedAt = new Date().toISOString()
-          outDb.prepare('UPDATE kv SET value = ? WHERE unit = ? AND tbl = ? AND key = ?').run(
+          outDb.prepare(`UPDATE "${outSchedTable}" SET value = ? WHERE key = ?`).run(
             JSON.stringify(parsedBackup),
-            CLOUD_SCHEDULES_DOMAIN_NAME,
-            'schedules',
             row.key,
           )
         }
       }
       // Preserve uncertain occurrence holds onto overlapping v1 occurrence keys so rollback never auto-replays uncertain sends.
-      for (const [occKey, occ] of currentUncertainOccurrences.entries()) {
-        const existingBackupOcc = outDb.prepare(
-          'SELECT value FROM kv WHERE unit = ? AND tbl = ? AND key = ?',
-        ).get(CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences', occKey)
-        if (!existingBackupOcc || typeof existingBackupOcc.value !== 'string') continue
-        const parsedBackupOcc = z.record(z.string(), z.unknown()).parse(JSON.parse(existingBackupOcc.value))
-        parsedBackupOcc.deliveryStatus = 'uncertain'
-        parsedBackupOcc.reason = occ.reason ?? 'Held uncertain before binary rollback'
-        parsedBackupOcc.updatedAt = new Date().toISOString()
-        outDb.prepare('UPDATE kv SET value = ? WHERE unit = ? AND tbl = ? AND key = ?').run(
-          JSON.stringify(parsedBackupOcc),
-          CLOUD_SCHEDULES_DOMAIN_NAME,
-          'occurrences',
-          occKey,
-        )
+      if (tableExists(outDb, CLOUD_SCHEDULES_DOMAIN_NAME, 'occurrences')) {
+        for (const [occKey, occ] of currentUncertainOccurrences.entries()) {
+          const existingBackupOcc = outDb.prepare(
+            `SELECT value FROM "${outOccTable}" WHERE key = ?`,
+          ).get(occKey)
+          if (!existingBackupOcc || typeof existingBackupOcc.value !== 'string') continue
+          const parsedBackupOcc = z.record(z.string(), z.unknown()).parse(JSON.parse(existingBackupOcc.value))
+          parsedBackupOcc.deliveryStatus = 'uncertain'
+          parsedBackupOcc.reason = occ.reason ?? 'Held uncertain before binary rollback'
+          parsedBackupOcc.updatedAt = new Date().toISOString()
+          outDb.prepare(`UPDATE "${outOccTable}" SET value = ? WHERE key = ?`).run(
+            JSON.stringify(parsedBackupOcc),
+            occKey,
+          )
+        }
       }
       outDb.exec('COMMIT')
     } catch (error) {
       try {
         outDb.exec('ROLLBACK')
-      } catch {
+      } catch (_rollbackErr) {
         // Already rolled back.
       }
       throw error

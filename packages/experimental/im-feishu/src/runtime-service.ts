@@ -1583,6 +1583,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     let stepsUsed = 1
     let tokensUsed = 0
     try {
+      await this.agentProvider.flushSessions()
       const logSnap = await this.agentProvider.readSessionLog(agent.session.id)
       if (logSnap) {
         const observedSteps = logSnap.events.filter(ev => ev.type === 'step/start').length
@@ -6621,6 +6622,19 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: { state: 'not_found' } }
     }
     if (request.sessionId !== undefined && request.sessionId !== receipt.sessionId) throw new Error('Session does not match receipt')
+    if (receipt.sessionId.startsWith('im-coentry:') && receipt.status === 'completed') {
+      return {
+        id: request.id,
+        type: 'get_delivery_ack',
+        deliveryKey: request.deliveryKey,
+        reconciliation: {
+          state: 'completed',
+          requestId: receipt.requestId,
+          sessionId: receipt.sessionId,
+          resultText: receipt.resultText ?? '',
+        },
+      }
+    }
     const groupNoticeDispatch = this.groupDm?.getDispatch(request.deliveryKey)
     if (groupNoticeDispatch?.mode === 'group_notice_only') {
       return {
