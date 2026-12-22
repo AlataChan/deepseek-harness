@@ -27,8 +27,10 @@ import {
 } from '@deepseek-ai/dsh-llm-deepseek'
 import type {
   AssistAttachmentPort,
+  AuthorizedMaskedImageRecord,
   HelperMaskedViewCandidate,
   HelperObserveImageLimits,
+  PendingMaskedViewPublication,
 } from './assist-service.ts'
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -336,6 +338,91 @@ export function createScopedAssistAttachmentStore(
     store,
     async dispose() {
       await scopedCtx.fiber.dispose()
+    },
+  }
+}
+
+/** Narrow runtime hooks used by {@link createAssistSessionImageCoordinator}. */
+export interface AssistImageCoordinatorRuntime {
+  /** Look up an already-authorized session-logged image reference. */
+  getAuthorizedImage(ref: ImageAttachmentRef): AuthorizedMaskedImageRecord | undefined
+  /** Confirm a pending masked view after durable session-log flush. */
+  confirmLoggedMaskedView(pending: PendingMaskedViewPublication): boolean
+  /** Record an unlogged committed attachment ID as an orphan without deleting shared objects. */
+  recordOrphanMaskedView(attachmentId: string): void
+}
+
+/** Per-session masked-view staging and scoped attachment resolver for the sealed worker. */
+export interface AssistSessionImageCoordinator {
+  /** Scoped read-only store passed to `DeepSeekAdapter.resolveAttachments`. */
+  readonly store: AttachmentStore
+  /** Stage a committed masked-view publication awaiting session-event logging and flush. */
+  stagePending(pending: PendingMaskedViewPublication): void
+  /** Mark an attachment ID as appended to a session `user/message` or `tool/result` event. */
+  markLoggedAttachment(attachmentId: string): void
+  /** Record all unconfirmed pending attachments as orphans and clear staged state. */
+  recordRemainingOrphans(): void
+  /** Dispose the private scoped Cordis fiber. */
+  dispose(): Promise<void>
+}
+
+/**
+ * Create the per-session masked-view coordinator binding committed masked crops to
+ * `session/event` logging, durable session flush, and runtime authorization before
+ * `DeepSeekAdapter` serializes any inline image bytes.
+ * @param innerStore - mounted {@link LocalAttachmentStore} for this worker home.
+ * @param runtime - active desktop-assist runtime authorization hooks.
+ * @param flushBeforeDispatch - durable session-log flush barrier executed before confirming pending views.
+ * @returns session-scoped masked-view coordinator.
+ */
+export function createAssistSessionImageCoordinator(
+  innerStore: LocalAttachmentStore,
+  runtime: AssistImageCoordinatorRuntime,
+  flushBeforeDispatch: () => Promise<void>,
+): AssistSessionImageCoordinator {
+  const pendingMaskedViews = new Map<string, PendingMaskedViewPublication>()
+  const loggedSessionEventAttachmentIds = new Set<string>()
+  const scoped = createScopedAssistAttachmentStore(innerStore, async (ref, signal) => {
+    const existing = runtime.getAuthorizedImage(ref)
+    if (existing !== undefined) {
+      return { ref: existing.ref, base64: existing.base64 }
+    }
+    const id = String(ref.attachmentId)
+    const pending = pendingMaskedViews.get(id)
+    if (
+      pending === undefined
+      || !loggedSessionEventAttachmentIds.has(id)
+      || pending.ref.mediaType !== ref.mediaType
+      || pending.ref.width !== ref.width
+      || pending.ref.height !== ref.height
+      || pending.ref.bytes !== ref.bytes
+    ) {
+      return undefined
+    }
+    await flushBeforeDispatch()
+    signal?.throwIfAborted()
+    pendingMaskedViews.delete(id)
+    if (!runtime.confirmLoggedMaskedView(pending)) {
+      return undefined
+    }
+    return { ref: pending.ref, base64: pending.normalizedBase64 }
+  })
+  return {
+    store: scoped.store,
+    stagePending(pending) {
+      pendingMaskedViews.set(String(pending.ref.attachmentId), pending)
+    },
+    markLoggedAttachment(attachmentId) {
+      loggedSessionEventAttachmentIds.add(attachmentId)
+    },
+    recordRemainingOrphans() {
+      for (const id of pendingMaskedViews.keys()) {
+        runtime.recordOrphanMaskedView(id)
+      }
+      pendingMaskedViews.clear()
+    },
+    dispose() {
+      return scoped.dispose()
     },
   }
 }

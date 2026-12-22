@@ -49,10 +49,11 @@ import {
 import { AssistActionsWriter } from './assist-actions-store.ts'
 export { AssistActionsWriter } from './assist-actions-store.ts'
 import {
+  createAssistSessionImageCoordinator,
   createLocalAssistAttachmentPort,
-  createScopedAssistAttachmentStore,
   parseHelperMaskedView,
   sanitizeObserveImageLimits,
+  type AssistSessionImageCoordinator,
 } from './assist-masked-attachments.ts'
 import {
   ASSIST_FRAME_HEADER_SIZE,
@@ -75,7 +76,6 @@ import {
   type AssistLaunchTicket,
   type HelperEditExecutionResult,
   type HelperWindowRecord,
-  type PendingMaskedViewPublication,
 } from './assist-service.ts'
 
 function readExactFd(fd: number, byteLength: number): Buffer {
@@ -369,8 +369,8 @@ export function createAsyncSocketHelperBridge(
         if (obj.type === 'control_event' && (obj.action === 'next' || obj.action === 'resume' || obj.action === 'takeover')) {
           const paused = typeof obj.paused === 'boolean' ? obj.paused : undefined
           if (typeof obj.revocationSeq !== 'number' || !Number.isFinite(obj.revocationSeq) || obj.revocationSeq < 0) {
-            /* Reject advancing control events that lack a valid numeric revocationSeq! */
-            if (obj.action === 'takeover') {
+            /* Reject advancing control events that lack a valid numeric revocationSeq; fail closed when paused! */
+            if (obj.action === 'takeover' || paused === true) {
               options?.onControlEvent?.('takeover', undefined, paused)
             }
             continue
@@ -756,7 +756,7 @@ export async function runSealedAssistWorkerSession(options: {
   const writer = await AssistActionsWriter.open(dbPath, options.policy.actionBusyTimeoutMs)
   const ctx = new Context()
   let runtime: DesktopAssistRuntime | undefined
-  let scopedAttachments: ReturnType<typeof createScopedAssistAttachmentStore> | undefined
+  let imageCoordinator: AssistSessionImageCoordinator | undefined
   let verifiedEdits = 0
   let turns = 0
 
@@ -769,11 +769,7 @@ export async function runSealedAssistWorkerSession(options: {
       maxTokens: 4096,
     }
     const allowMaskedImages = options.ticket.imagePolicy === 'masked' && options.policy.imageAssistEnabled
-    await ctx.plugin(LocalAttachmentStore, { dshHome: options.dshHome })
-    if (!(ctx.attachments instanceof LocalAttachmentStore)) {
-      throw new Error('desktop-assist-worker: LocalAttachmentStore failed to initialize')
-    }
-    const localAttachmentStore = ctx.attachments
+    const localAttachmentStore = new LocalAttachmentStore(ctx, { dshHome: options.dshHome })
     const attachmentPort = createLocalAssistAttachmentPort(localAttachmentStore, approvedModel, {
       maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
       maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
@@ -956,29 +952,15 @@ export async function runSealedAssistWorkerSession(options: {
     const endpoint = options.ticket.route.canonicalEndpointUrl
     const baseURL = endpoint.endsWith('/v1/messages') ? endpoint.slice(0, -'/v1/messages'.length) : endpoint
     const systemPrompt = 'Sealed Octopus Desktop Assistance worker. Use only admitted desktop-assist tools.'
-    const guardRef: {
-      current?: (request: Parameters<ReturnType<DesktopAssistRuntime['createPreDispatchGuard']>>[0]) => void
-    } = {}
-    const flushSessionRef: { current?: () => Promise<void> } = {}
-    const pendingMaskedViews = new Map<string, PendingMaskedViewPublication>()
-    const pendingToolRenderRefs = new Map<string, ImageAttachmentRef>()
-    const loggedSessionEventAttachmentIds = new Set<string>()
-    const extractFirstObservationId = (value: unknown): string | undefined => {
-      if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-      const rec = value as Record<string, unknown>
-      if (!Array.isArray(rec.windows) || rec.windows.length === 0) return undefined
-      const first: unknown = rec.windows[0]
-      if (typeof first !== 'object' || first === null || Array.isArray(first)) return undefined
-      const obsId = (first as Record<string, unknown>).observationId
-      return typeof obsId === 'string' && obsId.length > 0 ? obsId : undefined
-    }
+    const sessionFolder = join(options.dshHome, 'sessions', '_no-cwd', encodeURIComponent(options.sessionId))
+    let pendingToolRenderRef: ImageAttachmentRef | undefined
+    const errorDetail = (err: unknown): string => (err instanceof Error ? err.message : String(err))
     const flushDurableSessionLog = async (stage: 'dispatch' | 'observe_app' | 'edit'): Promise<void> => {
-      if (flushSessionRef.current === undefined) return
       try {
-        await flushSessionRef.current()
+        await flushSession()
       } catch (flushErr: unknown) {
         activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-        const detail = flushErr instanceof Error ? flushErr.message : String(flushErr)
+        const detail = errorDetail(flushErr)
         if (stage === 'dispatch') {
           throw new LlmError(`desktop-assist: durable session persistence flush failed before dispatch: ${detail}`, 'ABORTED')
         }
@@ -987,62 +969,13 @@ export async function runSealedAssistWorkerSession(options: {
     }
 
     if (allowMaskedImages) {
-      scopedAttachments = createScopedAssistAttachmentStore(
+      imageCoordinator = createAssistSessionImageCoordinator(
         localAttachmentStore,
-        async (ref, signal) => {
-          const existing = activeRuntime.getAuthorizedImage(ref)
-          if (existing !== undefined) {
-            return { ref: existing.ref, base64: existing.base64 }
-          }
-          const id = String(ref.attachmentId)
-          const pending = pendingMaskedViews.get(id)
-          if (
-            pending === undefined
-            || !loggedSessionEventAttachmentIds.has(id)
-            || pending.ref.mediaType !== ref.mediaType
-            || pending.ref.width !== ref.width
-            || pending.ref.height !== ref.height
-            || pending.ref.bytes !== ref.bytes
-          ) {
-            return undefined
-          }
-          await flushDurableSessionLog('dispatch')
-          signal?.throwIfAborted()
-          pendingMaskedViews.delete(id)
-          if (!activeRuntime.confirmLoggedMaskedView(pending)) {
-            return undefined
-          }
-          return { ref: pending.ref, base64: pending.normalizedBase64 }
-        },
+        activeRuntime,
+        () => flushDurableSessionLog('dispatch'),
       )
     }
-
-    const activeScopedAttachments = scopedAttachments
-    const llm = new DeepSeekAdapter({
-      options: () => resolveAdapterOptions({
-        baseURL,
-        models: [approvedModel],
-      }),
-      resolveAuth: () => Promise.resolve({ headers: { 'x-api-key': cred.apiKey } }),
-      resolveUserId: () => anonId,
-      prepareExtensions: () => Promise.resolve({ fields: {}, accept: () => Promise.resolve() }),
-      ...(activeScopedAttachments === undefined ? {} : { resolveAttachments: () => activeScopedAttachments.store }),
-      inlineImagesOnly: true,
-      beforeDispatch: async (req) => {
-        /* Durable flush checkpoint BEFORE every model HTTP attempt (blocks second edit when history cannot persist!). */
-        await flushDurableSessionLog('dispatch')
-        if (guardRef.current === undefined) {
-          throw new LlmError('desktop-assist: dispatch attempted before Agent setup committed grant', 'ABORTED')
-        }
-        guardRef.current(req)
-      },
-      assertDispatchSync: () => {
-        if (activeRuntime.getRevocationSignal().aborted) {
-          throw new LlmError('desktop-assist: revoked synchronously before dispatch', 'ABORTED')
-        }
-      },
-    })
-    ctx.llm.registerAdapter([ASSIST_APPROVED_PROVIDER_ID], llm)
+    const activeImageCoordinator = imageCoordinator
 
     const sessionId = SessionId(options.sessionId)
     const owningAgentId = String(sessionId)
@@ -1071,10 +1004,9 @@ export async function runSealedAssistWorkerSession(options: {
             schema: { type: 'json' },
             render: (_args, value) => {
               const textBlock: ContentBlock = { type: 'text', text: JSON.stringify(value) }
-              const obsId = extractFirstObservationId(value)
-              const imgRef = obsId === undefined ? undefined : pendingToolRenderRefs.get(obsId)
-              if (obsId !== undefined && imgRef !== undefined) {
-                pendingToolRenderRefs.delete(obsId)
+              const imgRef = pendingToolRenderRef
+              pendingToolRenderRef = undefined
+              if (imgRef !== undefined) {
                 return [textBlock, { type: 'image', attachment: imgRef }]
               }
               return [textBlock]
@@ -1083,19 +1015,14 @@ export async function runSealedAssistWorkerSession(options: {
           async execute(_args, exec): Promise<JsonValue> {
             /* Flush durable session log BEFORE allowing another observation (blocks post-failure reads!). */
             await flushDurableSessionLog('observe_app')
-            const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
-            const res = await activeRuntime.executeObserveApp(callerId)
-            if (res.pendingMaskedView !== undefined) {
-              pendingMaskedViews.set(String(res.pendingMaskedView.ref.attachmentId), res.pendingMaskedView)
-              const firstObsId = res.windows?.[0]?.observationId
-              if (firstObsId !== undefined) {
-                pendingToolRenderRefs.set(firstObsId, res.pendingMaskedView.ref)
-              }
+            const res = await activeRuntime.executeObserveApp(exec.agent?.id)
+            if (res.status === 'observed' && res.pendingMaskedView !== undefined) {
+              activeImageCoordinator?.stagePending(res.pendingMaskedView)
+              pendingToolRenderRef = res.pendingMaskedView.ref
             }
-            const sanitizedResult = {
-              status: res.status,
-              ...(res.windows === undefined ? {} : { windows: res.windows }),
-            }
+            const sanitizedResult = res.status === 'observed'
+              ? { status: res.status, windows: res.windows }
+              : { status: res.status }
             return JSON.parse(JSON.stringify(sanitizedResult)) as JsonValue
           },
         }))
@@ -1112,8 +1039,7 @@ export async function runSealedAssistWorkerSession(options: {
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
           },
           async execute(args, exec): Promise<JsonValue> {
-            const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
-            const res = await activeRuntime.executePointToControl(callerId, {
+            const res = await activeRuntime.executePointToControl(exec.agent?.id, {
               controlRef: args.controlRef,
               instruction: args.instruction,
             })
@@ -1132,18 +1058,13 @@ export async function runSealedAssistWorkerSession(options: {
             output: {
               schema: { type: 'json' },
               render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
-              presentationMeta: (_args, value) => {
-                if (typeof value === 'object' && value !== null && !Array.isArray(value) && 'presentationMeta' in value) {
-                  return value.presentationMeta ?? {}
-                }
-                return {}
-              },
+              presentationMeta: (_args, value) =>
+                (value as { readonly presentationMeta: Record<string, JsonValue> }).presentationMeta,
             },
             async execute(args, exec): Promise<JsonValue> {
               /* Flush prior finalized events BEFORE authorizing another edit (covers multi-call turns!). */
               await flushDurableSessionLog('edit')
-              const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
-              const editRes = await activeRuntime.executeProposeEdit(callerId, {
+              const editRes = await activeRuntime.executeProposeEdit(exec.agent?.id, {
                 toolCallId: String(exec.callId),
                 controlRef: args.controlRef,
                 requestedValue: args.requestedValue,
@@ -1161,14 +1082,41 @@ export async function runSealedAssistWorkerSession(options: {
       },
     })
 
-    guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
+    let currentPreDispatchGuard = activeRuntime.createPreDispatchGuard(anonId, {
       expectedApiKey: cred.apiKey,
       expectedSystemPrompt: systemPrompt,
       expectedTaskText: options.ticket.taskText,
     })
 
-    const sessionFolder = join(options.dshHome, 'sessions', '_no-cwd', encodeURIComponent(options.sessionId))
-    flushSessionRef.current = async () => {
+    const emptyExtensions = Object.freeze({
+      fields: Object.freeze({}) as Readonly<Record<string, never>>,
+      accept: Promise.resolve.bind(Promise, undefined) as () => Promise<void>,
+    })
+    const noExtensions = Promise.resolve.bind(Promise, emptyExtensions) as () => Promise<typeof emptyExtensions>
+    const llm = new DeepSeekAdapter({
+      options: () => resolveAdapterOptions({
+        baseURL,
+        models: [approvedModel],
+      }),
+      resolveAuth: () => Promise.resolve({ headers: { 'x-api-key': cred.apiKey } }),
+      resolveUserId: () => anonId,
+      prepareExtensions: noExtensions,
+      ...(activeImageCoordinator === undefined ? {} : { resolveAttachments: () => activeImageCoordinator.store }),
+      inlineImagesOnly: true,
+      beforeDispatch: async (req) => {
+        /* Durable flush checkpoint BEFORE every model HTTP attempt (blocks second edit when history cannot persist!). */
+        await flushDurableSessionLog('dispatch')
+        currentPreDispatchGuard(req)
+      },
+      assertDispatchSync: () => {
+        if (activeRuntime.getRevocationSignal().aborted) {
+          throw new LlmError('desktop-assist: revoked synchronously before dispatch', 'ABORTED')
+        }
+      },
+    })
+    ctx.llm.registerAdapter([ASSIST_APPROVED_PROVIDER_ID], llm)
+
+    async function flushSession(): Promise<void> {
       await ctx.sessions.flush(handle.agent.session)
       const entries = await readdir(sessionFolder)
       const logFile = entries.find(e => e.endsWith('.jsonl') || e.endsWith('.jsonl.zstd'))
@@ -1204,16 +1152,15 @@ export async function runSealedAssistWorkerSession(options: {
     let turnEndError: string | undefined
     let lastTurnEndKind: 'completed' | 'aborted' | 'error' | undefined
     let lastTurnEndError: string | undefined
-    const disposeEventObserver = ctx.on('session/event', (subject, ev) => {
-      if (subject.id !== handle.agent.session.id) return
+    const disposeEventObserver = ctx.on('session/event', (_subject, ev) => {
       if (ev.type === 'user/message') {
         for (const blk of ev.data.content) {
-          if (blk.type === 'image') loggedSessionEventAttachmentIds.add(String(blk.attachment.attachmentId))
+          if (blk.type === 'image') activeImageCoordinator?.markLoggedAttachment(String(blk.attachment.attachmentId))
         }
       }
       if (ev.type === 'tool/result') {
         for (const blk of ev.data.message.content) {
-          if (blk.type === 'image') loggedSessionEventAttachmentIds.add(String(blk.attachment.attachmentId))
+          if (blk.type === 'image') activeImageCoordinator?.markLoggedAttachment(String(blk.attachment.attachmentId))
         }
       }
       if (ev.type === 'step/start') turns += 1
@@ -1234,9 +1181,7 @@ export async function runSealedAssistWorkerSession(options: {
           lastTurnEndError = undefined
         } else {
           lastTurnEndKind = 'error'
-          lastTurnEndError = 'error' in reason && typeof reason.error === 'string'
-            ? reason.error
-            : JSON.stringify(reason)
+          lastTurnEndError = JSON.stringify(reason)
         }
       }
     }, { global: true })
@@ -1261,13 +1206,12 @@ export async function runSealedAssistWorkerSession(options: {
         syncAbortSignal()
         const obs = await activeRuntime.executeObserveApp(owningAgentId)
         if (obs.status === 'observed') {
-          const initialWindows = obs.windows ?? []
-          observedWindows = initialWindows.length
-          const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(initialWindows)}`
+          observedWindows = obs.windows.length
+          const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows)}`
           authorizedUserTexts.add(initialUserMessageText)
           nextUserMessageText = initialUserMessageText
           if (obs.pendingMaskedView !== undefined) {
-            pendingMaskedViews.set(String(obs.pendingMaskedView.ref.attachmentId), obs.pendingMaskedView)
+            activeImageCoordinator?.stagePending(obs.pendingMaskedView)
             nextUserMessageImageRef = obs.pendingMaskedView.ref
           }
         }
@@ -1280,7 +1224,7 @@ export async function runSealedAssistWorkerSession(options: {
       while (true) {
         if (nextUserMessageText !== undefined) {
           lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
-          guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
+          currentPreDispatchGuard = activeRuntime.createPreDispatchGuard(anonId, {
             expectedApiKey: cred.apiKey,
             expectedSystemPrompt: systemPrompt,
             expectedTaskText: options.ticket.taskText,
@@ -1312,13 +1256,12 @@ export async function runSealedAssistWorkerSession(options: {
           lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
           const resumedObs = await activeRuntime.executeObserveApp(owningAgentId)
           if (resumedObs.status === 'observed') {
-            const resumedWindows = resumedObs.windows ?? []
-            observedWindows = resumedWindows.length
-            const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedWindows)}`
+            observedWindows = resumedObs.windows.length
+            const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedObs.windows)}`
             authorizedUserTexts.add(resumedText)
             nextUserMessageText = resumedText
             if (resumedObs.pendingMaskedView !== undefined) {
-              pendingMaskedViews.set(String(resumedObs.pendingMaskedView.ref.attachmentId), resumedObs.pendingMaskedView)
+              activeImageCoordinator?.stagePending(resumedObs.pendingMaskedView)
               nextUserMessageImageRef = resumedObs.pendingMaskedView.ref
             }
             continue
@@ -1336,7 +1279,7 @@ export async function runSealedAssistWorkerSession(options: {
         await ctx.sessions.flush(handle.agent.session)
       } catch (flushErr: unknown) {
         turnEndKind = 'error'
-        turnEndError = `durable session flush failed: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`
+        turnEndError = `durable session flush failed: ${errorDetail(flushErr)}`
       }
 
       if (turnEndKind === undefined && lastTurnEndKind !== undefined) {
@@ -1344,29 +1287,24 @@ export async function runSealedAssistWorkerSession(options: {
         turnEndError = lastTurnEndError
       }
     } finally {
-      for (const id of pendingMaskedViews.keys()) {
-        activeRuntime.recordOrphanMaskedView(id)
-      }
-      pendingMaskedViews.clear()
-      pendingToolRenderRefs.clear()
+      activeImageCoordinator?.recordRemainingOrphans()
+      pendingToolRenderRef = undefined
       clearPauseLease()
       stateListeners.clear()
       disposeEventObserver()
       boundAbortSignal.removeEventListener('abort', onRevoke)
       try { await handle.dispose() } catch { /* ignore persistence errors on teardown */ }
-      try { await scopedAttachments?.dispose() } catch { /* ignore secondary disposal error */ }
+      try { await activeImageCoordinator?.dispose() } catch { /* ignore secondary disposal error */ }
       try { await ctx.fiber.dispose() } catch { /* ignore persistence errors on teardown */ }
     }
 
     const runtimeState = activeRuntime.getState()
-    const alreadyRevokedBeforeFinish = runtimeState === 'terminated' || runtimeState === 'stopping'
+    const alreadyRevokedBeforeFinish = runtimeState === 'terminated'
     let outcome: 'completed' | 'aborted' | 'error' | 'paused' | 'unresolved' = runtimeState === 'unresolved'
       ? 'unresolved'
-      : runtimeState === 'paused'
-        ? 'paused'
-        : alreadyRevokedBeforeFinish
-          ? (turnEndKind === 'error' ? 'error' : 'aborted')
-          : turnEndKind ?? 'error'
+      : alreadyRevokedBeforeFinish
+        ? (turnEndKind === 'error' ? 'error' : 'aborted')
+        : turnEndKind ?? 'error'
     let resultError = turnEndError
 
     /* Revoke live task grant BEFORE delivering terminal result & requesting Stop ACK.
@@ -1743,16 +1681,20 @@ export async function executeAssistWorkerCli(
           }
           try {
             const minSeq = liveRuntime.getLastObservedRevocationSeq()
+            const state = liveRuntime.getState()
             if (action === 'takeover') {
               if (revSeq !== undefined && revSeq < minSeq) return
-              if (paused === false && liveRuntime.getState() === 'active' && revSeq !== undefined && revSeq <= minSeq) {
+              if (paused === false && state === 'active' && revSeq !== undefined && revSeq <= minSeq) {
                 return
               }
               invokeRuntimeRevokeAndPause(liveRuntime, revSeq, paused)
               return
             }
             if (paused === true) {
-              if (liveRuntime.getState() === 'active' && (revSeq === undefined || revSeq >= minSeq)) {
+              if (
+                (state === 'active' && (revSeq === undefined || revSeq >= minSeq))
+                || (state === 'paused' && revSeq !== undefined && revSeq > minSeq)
+              ) {
                 invokeRuntimeRevokeAndPause(liveRuntime, revSeq, true)
               }
               return
@@ -1889,9 +1831,24 @@ export async function executeAssistWorkerCli(
   }
 }
 
-if (invokedAsAssistWorker(process.argv)) {
+/**
+ * Execute the private worker CLI entrypoint when invoked directly as `assist-worker.js` or
+ * `assist-worker.ts`, setting a fail-closed exit code before async execution begins.
+ * @param argv - process argument vector.
+ * @param runCli - CLI execution entrypoint returning the terminal exit code.
+ * @param onExit - process termination callback receiving the resolved exit code.
+ * @returns settled completion promise when invoked directly, or `undefined` when imported as a module.
+ */
+export function runAssistWorkerMainIfInvoked(
+  argv: readonly string[],
+  runCli: () => Promise<number>,
+  onExit: (code: number) => void,
+): Promise<void> | undefined {
+  if (!invokedAsAssistWorker(argv)) return undefined
   process.exitCode = 1
-  void executeAssistWorkerCli().then((code) => {
-    process.exit(code)
+  return runCli().then((code) => {
+    onExit(code)
   })
 }
+
+void runAssistWorkerMainIfInvoked(process.argv, executeAssistWorkerCli, process.exit.bind(process))

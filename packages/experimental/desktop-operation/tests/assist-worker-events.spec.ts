@@ -147,7 +147,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   }
 })
 
-import { executeAssistWorkerCli } from '../src/assist-worker.ts'
+import { executeAssistWorkerCli, runAssistWorkerMainIfInvoked } from '../src/assist-worker.ts'
 
 const VALID_ANON_ID = '12345678-1234-4123-8123-123456789abc'
 const cleanups: Array<() => Promise<unknown>> = []
@@ -2524,4 +2524,373 @@ describe('guarded real owned-child CLI correlation, serialized drain, and paused
     expect(obs2).toBe(3)
     expect(server2.getCallCount()).toBe(1)
   }, 15_000)
+
+  it('advances known pause evidence on paused Resume/Next across guide and edit modes without refreshing pause deadline or accepting stale Resume (Audit49 P1)', async () => {
+    const home = await makeTempHome()
+
+    for (const mode of ['guide', 'edit'] as const) {
+      for (const phase of ['early', 'ready', 'active'] as const) {
+        for (const variant of ['stale-resume', 'stale-next', 'lower-and-equal'] as const) {
+          for (const end of ['stop', 'expiry', 'resume'] as const) {
+            const timers: ReturnType<typeof setTimeout>[] = []
+            let observations = 0
+            let early = 0
+            let earlyHttp = 0
+            let resumed = false
+            let activated = false
+            let pausedAtMs = 0
+
+            const sendSequence = (peer: ReturnType<typeof attachHelperPeer>): void => {
+              activated = true
+              pausedAtMs = performance.now()
+              peer.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2, paused: true })
+              if (variant === 'stale-resume') {
+                peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 4, paused: true })
+              } else if (variant === 'stale-next') {
+                peer.sendJson({ type: 'control_event', action: 'next', revocationSeq: 4, paused: true })
+              } else {
+                /* Lower/equal paused frames must not regress seq 4, refresh timeout, or revive authority. */
+                peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 4, paused: true })
+                peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 1, paused: true })
+                peer.sendJson({ type: 'control_event', action: 'next', revocationSeq: 2, paused: true })
+                peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 4, paused: true })
+                peer.sendJson({ type: 'control_event', action: 'next', revocationSeq: 4, paused: true })
+                peer.sendJson({ type: 'control_event', action: 'next', revocationSeq: 3, paused: false })
+              }
+              timers.push(setTimeout(() => {
+                peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 3, paused: false })
+              }, 12))
+              if (end === 'resume') {
+                timers.push(setTimeout(() => {
+                  resumed = true
+                  peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 5, paused: false })
+                }, 45))
+              } else if (end === 'stop') {
+                timers.push(setTimeout(() => {
+                  peer.sendShutdown()
+                }, 45))
+              } else {
+                /* Send a later paused Resume(6,true) well before expiry to prove the original 140ms lease is NOT refreshed! */
+                timers.push(setTimeout(() => {
+                  peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 6, paused: true })
+                }, 70))
+              }
+            }
+
+            const server = await startMockDeepSeekServer((_body, callIndex) => {
+              if (phase === 'active' && callIndex === 1) {
+                sendSequence(peer)
+                return { delayMs: 80, events: textEvents('initial') }
+              }
+              if (!resumed) earlyHttp += 1
+              return { events: textEvents('completed') }
+            })
+            const peer = attachHelperPeer((msg, p) => {
+              if (msg.op === 'worker_ready') {
+                if (phase === 'ready') sendSequence(p)
+                p.sendJson({ ok: true })
+              } else if (msg.op === 'observe_app') {
+                observations += 1
+                if (activated && !resumed) {
+                  early += 1
+                  p.sendJson({ ok: false, error: 'revoked_or_paused', revocationSeq: 4, secureReadsAttempted: 0, windows: [] })
+                } else {
+                  p.sendJson({ ok: true, revocationSeq: activated ? 5 : 1, secureReadsAttempted: 0, windows: [] })
+                }
+              } else if (msg.op === 'worker_result') {
+                p.sendJson({ ok: true })
+              } else if (msg.op === 'stop') {
+                p.sendJson({ ok: true, revocationSeq: 7 })
+              }
+            })
+            if (phase === 'early') sendSequence(peer)
+
+            const sealedPol = resolveAssistPolicyConfig({
+              guideEnabled: true,
+              editEnabled: mode === 'edit',
+              ...(mode === 'edit' ? {
+                editAllowlist: [{
+                  bundleId: 'dev.octopus.fixture',
+                  signingTeam: 'TEAM123',
+                  minVersion: '1.0',
+                  maxVersion: '2.0',
+                  controlRole: 'AXTextField',
+                  controlIdentifier: 'field-a49',
+                }],
+              } : {}),
+              pausedLeaseTimeoutMs: 140,
+              helperHeartbeatMs: 600,
+              helperHeartbeatMissLimit: 3,
+              approvedRoutes: [{
+                providerId: ASSIST_APPROVED_PROVIDER_ID,
+                modelId: ASSIST_APPROVED_MODEL_ID,
+                endpointUrl: server.endpointUrl,
+                adapterId: ASSIST_APPROVED_ADAPTER_ID,
+                credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+                allowLoopbackHttp: true,
+              }],
+            })
+            const code = await executeAssistWorkerCli({
+              env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+              execPath: `${home}/Fixture.app/Contents/Resources/resources/node`,
+              writeStdout: () => {},
+              writeStderr: () => {},
+              performHandshake: () => ({
+                sequencer: peer.workerSeq,
+                ticketPayload: buildValidTicketPayload(server.endpointUrl, {
+                  ticketId: `a49-${mode}-${phase}-${variant}-${end}`,
+                  mode,
+                }),
+              }),
+              loadSealedPolicy: () => sealedPol,
+            })
+            const elapsedSincePause = performance.now() - pausedAtMs
+            for (const t of timers) clearTimeout(t)
+            const label = `${mode}-${phase}-${variant}-${end}`
+            expect(early, label).toBe(0)
+            expect(earlyHttp, label).toBe(0)
+            const expectedCount = (phase === 'active' ? 1 : 0) + (end === 'resume' ? 1 : 0)
+            expect(observations, label).toBe(expectedCount)
+            expect(server.getCallCount(), label).toBe(expectedCount)
+            expect(code, label).toBe(end === 'resume' ? 0 : 1)
+            if (end === 'expiry') {
+              /* Must expire on the original 140ms lease, NOT refreshed at +70ms to 210ms+. */
+              expect(elapsedSincePause, label).toBeLessThan(205)
+            }
+          }
+        }
+      }
+    }
+  }, 30_000)
+
+  it('replays guarded owned-child CLI stale Resume/Next wire flows cleanly and covers runAssistWorkerMainIfInvoked + invalid-seq paused control fail-closed', async () => {
+    const home = await makeTempHome()
+
+    /* 1. Owned real-child CLI regression matching Audit49 wire.log for stale Resume and stale Next in guide & edit modes. */
+    for (const tc of [
+      { id: 'stale-guide', mode: 'guide' as const, action: 'resume' as const },
+      { id: 'stale-next-guide', mode: 'guide' as const, action: 'next' as const },
+      { id: 'stale-next-edit', mode: 'edit' as const, action: 'next' as const },
+    ]) {
+      let observations = 0
+      let early = 0
+      let earlyHttp = 0
+      let resumed = false
+      const pendingTimers: ReturnType<typeof setTimeout>[] = []
+      const pipeState: {
+        sockPipe?: NodeJS.WritableStream & { readonly destroyed: boolean }
+        helperSeq?: MonotonicChannelSequencer
+      } = {}
+
+      const server = await startMockDeepSeekServer((body, idx) => {
+        if (idx === 1) {
+          if (tc.mode === 'guide') {
+            if (pipeState.sockPipe !== undefined && !pipeState.sockPipe.destroyed && pipeState.helperSeq !== undefined) {
+              pipeState.sockPipe.write(pipeState.helperSeq.encodeNext(
+                ASSIST_FRAME_TYPE_JSON,
+                Buffer.from(JSON.stringify({
+                  type: 'control_event',
+                  action: 'next',
+                  revocationSeq: 1,
+                  paused: false,
+                }), 'utf8'),
+              ))
+            }
+            return { events: toolUseEvents('observe_app', {}, `toolu_a49_${tc.id}`) }
+          }
+          const ref = /\bctrl_[0-9a-f]{12}\b/.exec(body)?.[0] ?? 'ctrl_missing'
+          return {
+            events: toolUseEvents('propose_edit', { controlRef: ref, requestedValue: 'Edit1' }, `toolu_a49_edit_${tc.id}`),
+          }
+        }
+        if (tc.mode === 'edit' && idx === 2) {
+          return { events: toolUseEvents('observe_app', {}, `toolu_a49_obs_${tc.id}`) }
+        }
+        if (!resumed) earlyHttp += 1
+        return { events: textEvents(`Audit49 CLI ${tc.id} completed.`) }
+      })
+
+      const secret = randomBytes(32)
+      const ticketPayload = buildValidTicketPayload(server.endpointUrl, {
+        ticketId: `child-a49-${tc.id}`,
+        mode: tc.mode,
+        ...(tc.mode === 'edit' ? {
+          editAllowlist: [{
+            bundleId: 'dev.octopus.fixture',
+            signingTeam: 'TEAM123',
+            minVersion: '1.0',
+            maxVersion: '2.0',
+            controlRole: 'AXTextField',
+            controlIdentifier: 'field-a49',
+          }],
+        } : {}),
+        channelAuthDigest: computeChannelAuthDigest(secret),
+      })
+
+      const child = spawn(process.execPath, ['--import', tsxEsmHook, workerSourcePath], {
+        env: {
+          PATH: process.env.PATH,
+          DSH_HOME: home,
+          OCTOPUS_ASSIST_SOCKET_FD: '3',
+          OCTOPUS_ASSIST_SECRET_FD: '4',
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+      })
+
+      let stdout = ''
+      let stderr = ''
+      child.stdout?.on('data', (c: Buffer) => { stdout += c.toString('utf8') })
+      child.stderr?.on('data', (c: Buffer) => { stderr += c.toString('utf8') })
+
+      const sockPipe = child.stdio[3]
+      const secretPipe = child.stdio[4]
+      if (
+        sockPipe === null || sockPipe === undefined
+        || secretPipe === null || secretPipe === undefined
+        || !('write' in sockPipe) || !('on' in sockPipe) || !('end' in secretPipe) || !('destroy' in sockPipe)
+      ) {
+        throw new Error('missing inherited child pipes')
+      }
+      sockPipe.on('error', () => { /* ignore EPIPE after child exit */ })
+
+      const helperSeq = new MonotonicChannelSequencer(1n, 2n)
+      pipeState.sockPipe = sockPipe
+      pipeState.helperSeq = helperSeq
+      const encodeJson = (obj: Record<string, unknown>): Buffer =>
+        helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(obj), 'utf8'))
+      const queueFrame = (delayMs: number, frames: readonly Record<string, unknown>[], onBeforeSend?: () => void): void => {
+        const timer = setTimeout(() => {
+          if (sockPipe.destroyed) return
+          onBeforeSend?.()
+          for (const frame of frames) sockPipe.write(encodeJson(frame))
+        }, delayMs)
+        timer.unref()
+        pendingTimers.push(timer)
+      }
+      const safetyTimer = setTimeout(() => {
+        sockPipe.destroy()
+        secretPipe.destroy()
+      }, 8_000)
+      safetyTimer.unref()
+
+      let buf: Buffer = Buffer.alloc(0)
+      let gotReady = false
+      sockPipe.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        if (!gotReady) {
+          if (buf.length < ASSIST_READY_FRAME_SIZE) return
+          decodeReadyFrame(buf.subarray(0, ASSIST_READY_FRAME_SIZE))
+          buf = buf.subarray(ASSIST_READY_FRAME_SIZE)
+          gotReady = true
+          secretPipe.end(secret)
+          sockPipe.write(encodeJson(ticketPayload))
+        }
+        while (buf.length >= ASSIST_FRAME_HEADER_SIZE) {
+          const payloadLen = buf.readUInt32BE(14)
+          if (buf.length < ASSIST_FRAME_HEADER_SIZE + payloadLen) return
+          const meta = helperSeq.acceptHeader(buf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+          const payload = buf.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          buf = buf.subarray(ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
+            sockPipe.write(helperSeq.encodeNext(
+              ASSIST_FRAME_TYPE_HEARTBEAT,
+              Buffer.from(JSON.stringify({ stopFlag: false, tapHealthy: true }), 'utf8'),
+            ))
+            continue
+          }
+          if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) continue
+          const msg = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+          if (msg.op === 'worker_ready') {
+            sockPipe.write(encodeJson({ ok: true, sessionId: msg.sessionId, op: 'worker_ready' }))
+          } else if (msg.op === 'propose_edit') {
+            sockPipe.write(encodeJson({ ok: true, outcome: 5, detail: 'verified' }))
+          } else if (msg.op === 'observe_app') {
+            observations += 1
+            if (observations === 2) {
+              sockPipe.write(encodeJson({
+                ok: false,
+                error: 'revoked_during_observation',
+                revocationSeq: 2,
+                secureReadsAttempted: 0,
+                windows: [],
+              }))
+              queueFrame(35, [
+                { type: 'control_event', action: 'takeover', revocationSeq: 2, paused: true },
+                { type: 'control_event', action: tc.action, revocationSeq: 4, paused: true },
+                /* Also verify non-numeric revSeq with paused=true fails closed without advancing or breaking pause. */
+                { type: 'control_event', action: 'resume', revocationSeq: 'invalid', paused: true },
+              ])
+              queueFrame(65, [{ type: 'control_event', action: 'resume', revocationSeq: 3, paused: false }])
+              queueFrame(175, [{ type: 'control_event', action: 'resume', revocationSeq: 5, paused: false }], () => {
+                resumed = true
+              })
+            } else if (observations > 2 && !resumed) {
+              early += 1
+              sockPipe.write(encodeJson({ ok: false, error: 'revoked_or_paused', revocationSeq: 4, windows: [] }))
+            } else {
+              sockPipe.write(encodeJson({
+                ok: true,
+                revocationSeq: resumed ? 5 : 1,
+                secureReadsAttempted: 0,
+                windows: tc.mode === 'edit' && !resumed ? [{
+                  windowIndex: 0,
+                  title: 'Form',
+                  document: 'file:///tmp/a49.txt',
+                  controls: [{
+                    windowIndex: 0,
+                    role: 'AXTextField',
+                    identifier: 'field-a49',
+                    staticLabel: 'Dept',
+                    enabled: true,
+                    focused: false,
+                    editable: true,
+                    isEmpty: true,
+                    localValueSha256: createHash('sha256').update('', 'utf8').digest('hex'),
+                  }],
+                }] : [],
+              }))
+            }
+          } else if (msg.op === 'worker_result') {
+            sockPipe.write(encodeJson({ ok: true }))
+          } else if (msg.op === 'stop') {
+            sockPipe.write(encodeJson({ ok: true, revocationSeq: 6 }))
+          }
+        }
+      })
+
+      const [exitCode, signal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null]
+      clearTimeout(safetyTimer)
+      for (const t of pendingTimers) clearTimeout(t)
+
+      expect(signal, `${tc.id} stderr=${stderr}`).toBeNull()
+      expect(exitCode, `${tc.id} stdout=${stdout} stderr=${stderr}`).toBe(0)
+      expect(early, tc.id).toBe(0)
+      expect(earlyHttp, tc.id).toBe(0)
+      expect(observations, tc.id).toBe(3)
+      expect(server.getCallCount(), tc.id).toBe(tc.mode === 'edit' ? 3 : 2)
+    }
+
+    /* 2. Direct invocation entrypoint helper: ignores missing/foreign argv[1] and sets fail-closed exitCode=1 on direct launch. */
+    expect(runAssistWorkerMainIfInvoked(['node'], () => Promise.resolve(0), () => {})).toBeUndefined()
+    expect(runAssistWorkerMainIfInvoked(['node', '/tmp/other.js'], () => Promise.resolve(0), () => {})).toBeUndefined()
+    const prevExitCode = process.exitCode
+    try {
+      let exitCodeWhileRunning: number | string | undefined
+      let resolvedExitCode: number | undefined
+      await runAssistWorkerMainIfInvoked(
+        ['node', '/tmp/assist-worker.js'],
+        async () => {
+          exitCodeWhileRunning = process.exitCode
+          return 0
+        },
+        (code) => {
+          resolvedExitCode = code
+        },
+      )
+      expect(exitCodeWhileRunning).toBe(1)
+      expect(resolvedExitCode).toBe(0)
+    } finally {
+      process.exitCode = prevExitCode
+    }
+  }, 20_000)
 })

@@ -792,11 +792,14 @@ export class DesktopAssistRuntime {
    * @param callerAgentId - owning Agent ID authorized to invoke the tool.
    * @returns observation status and sanitized window summaries when observed.
    */
-  async executeObserveApp(callerAgentId: string | undefined): Promise<{
-    readonly status: 'observed' | 'waiting'
-    readonly windows?: readonly SanitizedWindowObservation[]
-    readonly pendingMaskedView?: PendingMaskedViewPublication
-  }> {
+  async executeObserveApp(callerAgentId: string | undefined): Promise<
+    | {
+      readonly status: 'observed'
+      readonly windows: readonly SanitizedWindowObservation[]
+      readonly pendingMaskedView?: PendingMaskedViewPublication
+    }
+    | { readonly status: 'waiting' }
+  > {
     const { ticket, generation } = this.assertToolCaller(callerAgentId)
     if (this.observationPermitUsed || this.observationPermitGeneration !== generation) {
       return { status: 'waiting' }

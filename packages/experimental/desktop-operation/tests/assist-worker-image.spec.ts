@@ -41,6 +41,7 @@ import {
 } from '../src/assist-config.ts'
 import { AssistActionsWriter, readAssistActionsSnapshotSync } from '../src/assist-actions-store.ts'
 import {
+  createAssistSessionImageCoordinator,
   createLocalAssistAttachmentPort,
   createScopedAssistAttachmentStore,
   parseHelperMaskedView,
@@ -1219,6 +1220,53 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
           ...committed.ref,
           width: committed.ref.width + 1,
         })).toBeUndefined()
+        /* Direct coordinator refusal paths: unlogged ref, metadata mismatch, post-flush revocation, and orphan recording. */
+        let allowConfirm = false
+        const recordedOrphans: string[] = []
+        const coord = createAssistSessionImageCoordinator(
+          store,
+          {
+            getAuthorizedImage: () => undefined,
+            confirmLoggedMaskedView: () => allowConfirm,
+            recordOrphanMaskedView: (id) => { recordedOrphans.push(id) },
+          },
+          async () => {},
+        )
+        try {
+          /* Unstaged ref rejected. */
+          await expect(coord.store.readImage(committed.ref)).rejects.toThrow(/unauthorized or unlogged/i)
+          coord.stagePending({
+            ref: committed.ref,
+            normalizedBase64: committed.normalizedBase64,
+            windowRef: 'win_0_r1',
+            targetRevision: 1,
+            revocationSeq: 1,
+            generation: 1,
+          })
+          /* Staged but NOT marked logged via session/event -> rejected. */
+          await expect(coord.store.readImage(committed.ref)).rejects.toThrow(/unauthorized or unlogged/i)
+          coord.markLoggedAttachment(String(committed.ref.attachmentId))
+          /* Mismatched metadata -> rejected. */
+          await expect(coord.store.readImage({ ...committed.ref, height: committed.ref.height + 1 }))
+            .rejects.toThrow(/unauthorized or unlogged/i)
+          /* Logged & flushed, but runtime confirmLoggedMaskedView returns false (revoked during flush) -> rejected. */
+          await expect(coord.store.readImage(committed.ref)).rejects.toThrow(/unauthorized or unlogged/i)
+          /* Remaining staged pending views are recorded as orphans on teardown. */
+          allowConfirm = true
+          coord.stagePending({
+            ref: committed.ref,
+            normalizedBase64: committed.normalizedBase64,
+            windowRef: 'win_0_r1',
+            targetRevision: 1,
+            revocationSeq: 1,
+            generation: 1,
+          })
+          coord.recordRemainingOrphans()
+          expect(recordedOrphans).toEqual([String(committed.ref.attachmentId)])
+        } finally {
+          await coord.dispose()
+        }
+
         /* attachMaskedView rejection, mid-publish revocation, and revoked confirmLoggedMaskedView paths. */
         const badAttach = await rt.attachMaskedView({
           observationId: 'obs_bad',
@@ -1451,6 +1499,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
       }),
       resolveAuth: async () => ({ headers: { 'x-api-key': API_KEY } }),
       resolveUserId: () => ANON_UUID as AnonymousUserId,
+      prepareExtensions: () => Promise.resolve({ fields: {}, accept: () => Promise.resolve() }),
       inlineImagesOnly: true,
       beforeDispatch: () => {},
     })
@@ -1474,5 +1523,81 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
         })],
       })) { /* consume */ }
     }).rejects.toThrow(/attachment service/)
+
+    /* 3. Take over -> Resume produces a fresh masked-view crop on the resumed turn (resumedObs.pendingMaskedView)! */
+    let rtResumeImg: DesktopAssistRuntime | undefined
+    let resumeObsCalls = 0
+    const resumeServer = await startMockServer((_body, idx) => {
+      if (idx === 1) {
+        rtResumeImg?.revokeAndPause(2, true)
+        setTimeout(() => { rtResumeImg?.resumeFromNative(3) }, 25)
+        return new Promise((resolveTurn) => {
+          setTimeout(() => { resolveTurn(textEvents('Aborted before resume')) }, 80)
+        })
+      }
+      return textEvents('Resumed turn verified masked crop 2.')
+    })
+    const resumePolicy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      imageAssistEnabled: true,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: resumeServer.endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const resResumeImg = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-img-resume-crop',
+      policy: resumePolicy,
+      ticket: {
+        ticketId: 't-img-resume-crop',
+        issuedAtMs: Date.now(),
+        taskText,
+        taskTextDigest: createHash('sha256').update(taskText, 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.fixture',
+        targetSigningTeam: 'TEAM123',
+        targetVersion: '1.0',
+        appDisplayName: 'Fixture',
+        mode: 'guide',
+        imagePolicy: 'masked',
+        route: deriveVerifiedRoute(resumePolicy, {}).route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper: {
+        async observeApp() {
+          resumeObsCalls += 1
+          const isFirst = resumeObsCalls === 1
+          return {
+            ok: true,
+            revocationSeq: isFirst ? 1 : 3,
+            secureReadsAttempted: 0,
+            windows: [{ windowIndex: 0, title: 'W', document: 'file:///tmp/a.txt', controls: [] }],
+            maskedView: {
+              windowIndex: 0,
+              revocationSeq: isFirst ? 1 : 3,
+              width: isFirst ? 1 : 2,
+              height: isFirst ? 1 : 2,
+              pngBase64: isFirst ? SYNTHETIC_PNG_1X1_B64 : SYNTHETIC_PNG_2X2_B64,
+            },
+          }
+        },
+        async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rtResumeImg = r },
+    })
+    expect(resResumeImg.ok).toBe(true)
+    expect(resResumeImg.outcome).toBe('completed')
+    expect(resumeObsCalls).toBe(2)
+    expect(resumeServer.capturedBodies).toHaveLength(2)
+    expect(extractInlineImages(resumeServer.capturedBodies[1] ?? '')).toHaveLength(2)
+    expect(rtResumeImg?.getOrphanAttachmentIds()).toEqual([])
   })
 })

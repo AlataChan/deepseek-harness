@@ -1810,5 +1810,103 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
       expect(rfRes.ok, tc.id).toBe(false)
       expect(rfRes.outcome, tc.id).toBe('aborted')
     }
+
+    /* Unresolved edit outcome propagates cleanly as outcome='unresolved', ok=false in runSealedAssistWorkerSession. */
+    const unresolvedServer = await startMockServer((body, idx) => {
+      if (idx === 1) {
+        const ref = /\bctrl_[0-9a-f]{12}\b/.exec(body)?.[0] ?? 'ctrl_missing'
+        return [
+          { type: 'message_start', message: { id: 'msg_unres_1', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_unres_1', name: 'propose_edit', input: {} } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: ref, requestedValue: 'Updated' }) } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+          { type: 'message_stop' },
+        ]
+      }
+      return textEvents('Reported unresolved edit outcome.')
+    })
+    const unresolvedPolicy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      editEnabled: true,
+      editAllowlist: [{
+        bundleId: 'dev.octopus.fixture',
+        signingTeam: 'TEAM123',
+        minVersion: '1.0',
+        maxVersion: '2.0',
+        controlRole: 'AXTextField',
+        controlIdentifier: 'field-unres',
+      }],
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: unresolvedServer.endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const unresolvedRes = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-unresolved-outcome',
+      policy: unresolvedPolicy,
+      ticket: {
+        ...makeTicket(unresolvedPolicy, 't-unresolved-outcome'),
+        mode: 'edit',
+        route: deriveVerifiedRoute(unresolvedPolicy, {}).route,
+      },
+      helper: {
+        async observeApp() {
+          return {
+            ok: true,
+            revocationSeq: 1,
+            secureReadsAttempted: 0,
+            windows: [{
+              windowIndex: 0,
+              title: 'Form',
+              document: 'file:///tmp/form.txt',
+              controls: [{
+                windowIndex: 0,
+                role: 'AXTextField',
+                identifier: 'field-unres',
+                staticLabel: 'Department',
+                enabled: true,
+                focused: false,
+                editable: true,
+                isEmpty: true,
+              }],
+            }],
+          }
+        },
+        async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+        async proposeEdit() {
+          return { outcome: 'possibly-submitted', detail: 'helper lost target after AX write' }
+        },
+      },
+    })
+    expect(unresolvedRes.ok).toBe(false)
+    expect(unresolvedRes.outcome).toBe('unresolved')
+
+    /* Fail-closed outcome='error' when active session exits the loop without any completed turn. */
+    let rtNoTurn: DesktopAssistRuntime | undefined
+    const noTurnRes = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-no-turn-fail-closed',
+      policy: polReplyFirst,
+      ticket: makeTicket(polReplyFirst, 't-no-turn-fail-closed'),
+      helper: {
+        async observeApp() {
+          return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] }
+        },
+        async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+        async proposeEdit() { return { outcome: 'refused-revoked', detail: '' } },
+      },
+      onRuntimeReady: (r) => { rtNoTurn = r },
+      onWorkerInitialized: async (sid) => {
+        await rtNoTurn?.executeObserveApp(sid)
+      },
+    })
+    expect(noTurnRes.ok).toBe(false)
+    expect(noTurnRes.outcome).toBe('error')
   }, 10_000)
 })
