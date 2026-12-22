@@ -1264,6 +1264,11 @@ elif [[ "$TARGET_BUNDLE_ARCH" == "arm64" ]]; then
     else
       bad "Bundled Node failed to import assist-supervisor.js or assist-worker.js from harness closure"
     fi
+    if "$RES/node" "$REPO_ROOT/scripts/verify-assist-installed-resolution.mjs" --app "$APP" --repo-root "$REPO_ROOT"; then
+      ok "Sealed private assist ESM resolution verified (sealed paths, peers, IM-excluded fresh collect, negative storage-sqlite control + restore)"
+    else
+      bad "Sealed private assist ESM resolution gate failed"
+    fi
   fi
   if [[ -x "$ASSIST_HELPER" && -f "$ASSIST_RES/manifest.json" ]]; then
     VERIFY_ASSIST_ARGS=(--verify-assist "$APP" "$VERIFY_MODE")
