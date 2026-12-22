@@ -1247,15 +1247,35 @@ describe('executeAssistWorkerCli real in-process event dispatch, control events,
         resume(peer, 3)
       }
 
+      const useShortCorrelationBudget = scenario === 'revoked-during-observe-uncorrelated'
       const code = await executeAssistWorkerCli({
         env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
-        execPath: '/usr/local/bin/node',
+        execPath: useShortCorrelationBudget
+          ? `${home}/Fixture.app/Contents/Resources/resources/node`
+          : '/usr/local/bin/node',
         writeStdout: (s) => { stdout += s },
         writeStderr: (s) => { stderr += s },
         performHandshake: () => ({
           sequencer: peer.workerSeq,
           ticketPayload: buildValidTicketPayload(server.endpointUrl, { ticketId: `sc-${scenario}` }),
         }),
+        ...(useShortCorrelationBudget
+          ? {
+            loadSealedPolicy: () => resolveAssistPolicyConfig({
+              guideEnabled: true,
+              helperHeartbeatMs: 50,
+              helperHeartbeatMissLimit: 2,
+              approvedRoutes: [{
+                providerId: ASSIST_APPROVED_PROVIDER_ID,
+                modelId: ASSIST_APPROVED_MODEL_ID,
+                adapterId: ASSIST_APPROVED_ADAPTER_ID,
+                credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+                endpointUrl: server.endpointUrl,
+                allowLoopbackHttp: true,
+              }],
+            }),
+          }
+          : {}),
       })
 
       if (
@@ -1455,6 +1475,486 @@ describe('guarded real owned-child CLI operator control and receipt scenarios', 
         expect(JSON.parse(stdout.trim())).toMatchObject({ ok: true, outcome: 'completed' })
         expect(seenOps.at(-2)).toBe('worker_result')
         expect(seenOps.at(-1)).toBe('stop')
+      }
+    }, 12_000)
+  }
+})
+
+describe('monotonic pause lease across startup, pre-commit takeover, and worker_ready ACK', () => {
+  const ackLeaseModes = [
+    'early-resume',
+    'past-lease',
+    'no-resume',
+    'ready-first',
+    'shutdown',
+    'past-lease-before-ack',
+  ] as const
+
+  for (const mode of ackLeaseModes) {
+    it(`enforces monotonic pause lease during worker_ready ACK (${mode})`, async () => {
+      const home = await makeTempHome()
+      const server = await startMockDeepSeekServer(() => ({ events: textEvents(`Ack lease ${mode}.`) }))
+      const ticket = buildValidTicketPayload(server.endpointUrl, { ticketId: `ack-lease-${mode}` })
+      let stdout = ''
+      let stderr = ''
+      const peer = attachHelperPeer((msg, p) => {
+        if (msg.op === 'worker_ready') {
+          p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 })
+          const sendResume = (): void => {
+            p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 3 })
+          }
+          if (mode === 'ready-first') {
+            p.sendJson({ ok: true })
+            setTimeout(sendResume, 15)
+          } else if (mode === 'shutdown') {
+            p.sendShutdown()
+          } else {
+            setTimeout(() => {
+              if (mode === 'past-lease-before-ack') sendResume()
+              p.sendJson({ ok: true })
+              if (mode === 'early-resume' || mode === 'past-lease') sendResume()
+            }, mode === 'early-resume' ? 15 : 155)
+          }
+        } else if (msg.op === 'observe_app') {
+          p.sendJson({ ok: true, revocationSeq: 3, secureReadsAttempted: 0, windows: [] })
+        } else if (msg.op === 'worker_result') {
+          p.sendJson({ ok: true })
+        } else if (msg.op === 'stop') {
+          p.sendJson({ ok: true, revocationSeq: 4 })
+        }
+      })
+
+      const code = await executeAssistWorkerCli({
+        env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+        execPath: `${home}/Fixture.app/Contents/Resources/resources/node`,
+        writeStdout: (s) => { stdout += s },
+        writeStderr: (s) => { stderr += s },
+        performHandshake: () => ({ sequencer: peer.workerSeq, ticketPayload: ticket }),
+        loadSealedPolicy: () => resolveAssistPolicyConfig({
+          guideEnabled: true,
+          pausedLeaseTimeoutMs: 60,
+          approvedRoutes: [{
+            providerId: ASSIST_APPROVED_PROVIDER_ID,
+            modelId: ASSIST_APPROVED_MODEL_ID,
+            adapterId: ASSIST_APPROVED_ADAPTER_ID,
+            credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+            endpointUrl: server.endpointUrl,
+            allowLoopbackHttp: true,
+          }],
+        }),
+      })
+
+      const ops = peer.seenOps.map(m => m.op)
+      const expectSuccess = mode === 'early-resume' || mode === 'ready-first'
+      expect(ops.includes('observe_app'), `${mode}: ${stderr}`).toBe(expectSuccess)
+      expect(server.getCallCount(), mode).toBe(expectSuccess ? 1 : 0)
+      expect(code, `${mode}: ${stderr}`).toBe(expectSuccess ? 0 : 1)
+      if (!expectSuccess) {
+        expect(stdout, mode).not.toContain('completed')
+      }
+    }, 5_000)
+  }
+
+  it('expires pre-commit takeover before initialization without accepting late pre-commit Resume or restarting the clock on commit', async () => {
+    const home = await makeTempHome()
+    const server = await startMockDeepSeekServer(() => ({ events: textEvents('Must not complete after expired pre-commit lease.') }))
+    const ticket = buildValidTicketPayload(server.endpointUrl, { ticketId: 'pre-commit-lease-1' })
+
+    /* 1. Pre-commit takeover expires BEFORE onRuntimeReady -> late pre-commit Resume is rejected and runtime terminates on ready. */
+    const peer1 = attachHelperPeer((msg, p) => {
+      if (msg.op === 'worker_ready') p.sendJson({ ok: true })
+    })
+    peer1.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 })
+    let rt1State = ''
+    const code1 = await executeAssistWorkerCli({
+      env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer1.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+      execPath: `${home}/Fixture.app/Contents/Resources/resources/node`,
+      writeStdout: () => {},
+      writeStderr: () => {},
+      performHandshake: () => ({ sequencer: peer1.workerSeq, ticketPayload: ticket }),
+      loadSealedPolicy: () => resolveAssistPolicyConfig({
+        guideEnabled: true,
+        pausedLeaseTimeoutMs: 40,
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          endpointUrl: server.endpointUrl,
+          allowLoopbackHttp: true,
+        }],
+      }),
+      runSession: async (opts) => {
+        /* Delay beyond 40ms lease so pre-commit timer expires before runtime creation; send late pre-commit Resume too. */
+        await new Promise<void>((r) => { setTimeout(r, 70) })
+        peer1.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 3 })
+        await new Promise<void>((r) => { setTimeout(r, 15) })
+        const writer = await AssistActionsWriter.open(join(home, 'pre-commit-1.sqlite'), 100)
+        try {
+          const rt = new DesktopAssistRuntime(opts.policy, opts.helper, writer)
+          opts.onRuntimeReady?.(rt)
+          rt1State = rt.getState()
+          await opts.onWorkerInitialized?.(opts.sessionId)
+        } finally {
+          writer.close()
+        }
+        return { ok: false, outcome: 'aborted', text: '', observedWindows: 0, verifiedEdits: 0, turns: 0 }
+      },
+    })
+    expect(code1).toBe(1)
+    expect(rt1State).toBe('terminated')
+    expect(server.getCallCount()).toBe(0)
+
+    /* 2. Pre-commit takeover hands off remaining deadline across commit (does NOT restart the 60ms clock at onWorkerInitialized). */
+    const peer2 = attachHelperPeer((msg, p) => {
+      if (msg.op === 'worker_ready') p.sendJson({ ok: true })
+      else if (msg.op === 'stop') p.sendJson({ ok: true, revocationSeq: 4 })
+    })
+    peer2.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 })
+    let rt2StateAfterLateResume = ''
+    const code2 = await executeAssistWorkerCli({
+      env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer2.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+      execPath: `${home}/Fixture.app/Contents/Resources/resources/node`,
+      writeStdout: () => {},
+      writeStderr: () => {},
+      performHandshake: () => ({ sequencer: peer2.workerSeq, ticketPayload: ticket }),
+      loadSealedPolicy: () => resolveAssistPolicyConfig({
+        guideEnabled: true,
+        pausedLeaseTimeoutMs: 70,
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          endpointUrl: server.endpointUrl,
+          allowLoopbackHttp: true,
+        }],
+      }),
+      runSession: async (opts) => {
+        const writer = await AssistActionsWriter.open(join(home, 'pre-commit-2.sqlite'), 100)
+        try {
+          const rt = new DesktopAssistRuntime(opts.policy, opts.helper, writer)
+          opts.onRuntimeReady?.(rt)
+          /* Commit at ~35ms (still within 70ms), then wait until ~95ms total (past 70ms from first takeover, < 70ms from commit). */
+          await new Promise<void>((r) => { setTimeout(r, 35) })
+          await opts.onWorkerInitialized?.(opts.sessionId)
+          await new Promise<void>((r) => { setTimeout(r, 60) })
+          peer2.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 3 })
+          await new Promise<void>((r) => { setTimeout(r, 15) })
+          rt2StateAfterLateResume = rt.getState()
+        } finally {
+          writer.close()
+        }
+        return { ok: false, outcome: 'aborted', text: '', observedWindows: 0, verifiedEdits: 0, turns: 0 }
+      },
+    })
+    expect(code2).toBe(1)
+    expect(rt2StateAfterLateResume).toBe('terminated')
+    expect(server.getCallCount()).toBe(0)
+  }, 5_000)
+})
+
+describe('guarded real owned-child CLI correlation, serialized drain, and paused-shutdown scenarios', () => {
+  async function runGuardedChildScenario(
+    ticketId: string,
+    onFrame: (ctx: {
+      readonly msg: Record<string, unknown>
+      readonly sockPipe: NodeJS.WritableStream & { readonly destroyed: boolean }
+      readonly helperSeq: MonotonicChannelSequencer
+      readonly encodeJson: (obj: Record<string, unknown>) => Buffer
+      readonly encodePause: () => Buffer
+      readonly sendResume: () => void
+      readonly after: (ms: number, fn: () => void) => void
+      readonly incrementObservations: () => number
+      readonly getObservations: () => number
+      readonly isResumed: () => boolean
+      readonly markEarly: () => void
+    }) => void,
+    options?: { readonly onHeartbeat?: () => void },
+  ): Promise<{
+    readonly exitCode: number | null
+    readonly exitSignal: NodeJS.Signals | null
+    readonly stdout: string
+    readonly stderr: string
+    readonly seenOps: readonly string[]
+    readonly calls: number
+    readonly observations: number
+    readonly early: number
+    readonly resumed: boolean
+  }> {
+    const home = await makeTempHome()
+    const server = await startMockDeepSeekServer(() => ({ events: textEvents('Supervised child completed.') }))
+    const secret = randomBytes(32)
+    const ticketPayload = buildValidTicketPayload(server.endpointUrl, {
+      ticketId,
+      channelAuthDigest: computeChannelAuthDigest(secret),
+    })
+
+    const child = spawn(process.execPath, ['--import', tsxEsmHook, workerSourcePath], {
+      env: {
+        PATH: process.env.PATH,
+        DSH_HOME: home,
+        OCTOPUS_ASSIST_SOCKET_FD: '3',
+        OCTOPUS_ASSIST_SECRET_FD: '4',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', (c: Buffer) => { stdout += c.toString('utf8') })
+    child.stderr?.on('data', (c: Buffer) => { stderr += c.toString('utf8') })
+
+    const sockPipe = child.stdio[3]
+    const secretPipe = child.stdio[4]
+    if (
+      sockPipe === null || sockPipe === undefined
+      || secretPipe === null || secretPipe === undefined
+      || !('write' in sockPipe) || !('on' in sockPipe) || !('end' in secretPipe) || !('destroy' in sockPipe)
+    ) {
+      throw new Error('missing inherited child pipes')
+    }
+    sockPipe.on('error', () => { /* ignore EPIPE after child exit */ })
+
+    const helperSeq = new MonotonicChannelSequencer(1n, 2n)
+    const encodeJson = (obj: Record<string, unknown>): Buffer =>
+      helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(obj), 'utf8'))
+    const encodePause = (): Buffer => encodeJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 })
+    let resumed = false
+    let observations = 0
+    let early = 0
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = []
+    const after = (ms: number, fn: () => void): void => {
+      const t = setTimeout(() => {
+        if (!sockPipe.destroyed) fn()
+      }, ms)
+      t.unref()
+      pendingTimers.push(t)
+    }
+    const sendResume = (revocationSeq: number = 3): void => {
+      if (sockPipe.destroyed) return
+      resumed = true
+      sockPipe.write(encodeJson({ type: 'control_event', action: 'resume', revocationSeq }))
+    }
+    const safetyTimer = setTimeout(() => {
+      sockPipe.destroy()
+      secretPipe.destroy()
+    }, 8_000)
+    safetyTimer.unref()
+
+    let buf: Buffer = Buffer.alloc(0)
+    let gotReady = false
+    const seenOps: string[] = []
+    sockPipe.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk])
+      if (!gotReady) {
+        if (buf.length < ASSIST_READY_FRAME_SIZE) return
+        decodeReadyFrame(buf.subarray(0, ASSIST_READY_FRAME_SIZE))
+        buf = buf.subarray(ASSIST_READY_FRAME_SIZE)
+        gotReady = true
+        secretPipe.end(secret)
+        sockPipe.write(encodeJson(ticketPayload))
+      }
+      while (buf.length >= ASSIST_FRAME_HEADER_SIZE) {
+        const payloadLen = buf.readUInt32BE(14)
+        if (buf.length < ASSIST_FRAME_HEADER_SIZE + payloadLen) return
+        const meta = helperSeq.acceptHeader(buf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+        const payload = buf.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + payloadLen)
+        buf = buf.subarray(ASSIST_FRAME_HEADER_SIZE + payloadLen)
+        if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
+          options?.onHeartbeat?.()
+          sockPipe.write(helperSeq.encodeNext(
+            ASSIST_FRAME_TYPE_HEARTBEAT,
+            Buffer.from(JSON.stringify({ stopFlag: false, tapHealthy: true }), 'utf8'),
+          ))
+          continue
+        }
+        if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) continue
+        const msg = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+        if (typeof msg.op === 'string') seenOps.push(msg.op)
+        onFrame({
+          msg,
+          sockPipe,
+          helperSeq,
+          encodeJson,
+          encodePause,
+          sendResume,
+          after,
+          incrementObservations: () => {
+            observations += 1
+            return observations
+          },
+          getObservations: () => observations,
+          isResumed: () => resumed,
+          markEarly: () => { early += 1 },
+        })
+      }
+    })
+
+    const [exitCode, exitSignal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null]
+    clearTimeout(safetyTimer)
+    for (const t of pendingTimers) clearTimeout(t)
+    sockPipe.destroy()
+    secretPipe.destroy()
+
+    return {
+      exitCode,
+      exitSignal,
+      stdout,
+      stderr,
+      seenOps,
+      calls: server.getCallCount(),
+      observations,
+      early,
+      resumed,
+    }
+  }
+
+  const timingScenarios = [
+    'heartbeat-hold',
+    'mismatch-op',
+    'mismatch-session',
+    'missing-ready-ok',
+    'fresh-resume',
+    'late-negative-15',
+    'late-negative-115',
+    'pending-then-resume',
+    'pending-then-stop',
+    'stale-resume',
+    'negative-stop',
+    'stale-stop',
+  ] as const
+
+  for (const sc of timingScenarios) {
+    it(`handles owned child timing & control scenario: ${sc}`, async () => {
+      let beats = 0
+      const res = await runGuardedChildScenario(
+        `child-more-${sc}`,
+        ({ msg, sockPipe, helperSeq, encodeJson, encodePause, sendResume, after, incrementObservations, isResumed, markEarly }) => {
+          if (msg.op === 'worker_ready') {
+            if (sc === 'heartbeat-hold') after(550, () => { sockPipe.write(encodeJson({ ok: true })) })
+            else if (sc === 'mismatch-op') sockPipe.write(encodeJson({ ok: true, op: 'worker_result' }))
+            else if (sc === 'mismatch-session') sockPipe.write(encodeJson({ ok: true, sessionId: 'sess_unrelated' }))
+            else if (sc === 'missing-ready-ok') sockPipe.write(encodeJson({ sessionId: msg.sessionId }))
+            else if (sc === 'stale-resume') {
+              sockPipe.write(Buffer.concat([
+                encodePause(),
+                encodeJson({ type: 'control_event', action: 'resume', revocationSeq: 1 }),
+                encodeJson({ ok: true }),
+              ]))
+              after(120, sendResume)
+            } else {
+              sockPipe.write(encodeJson({ ok: true, sessionId: msg.sessionId, op: 'worker_ready' }))
+            }
+          } else if (msg.op === 'worker_result') {
+            sockPipe.write(encodeJson({ ok: true }))
+          } else if (msg.op === 'observe_app') {
+            const count = incrementObservations()
+            if (!isResumed() && sc === 'stale-resume') markEarly()
+            if (count === 1 && sc.startsWith('late-negative-')) {
+              sockPipe.write(encodeJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] }))
+              after(sc.endsWith('-15') ? 15 : 115, () => { sockPipe.write(encodePause()) })
+              after(170, sendResume)
+            } else if (count === 1 && sc.startsWith('pending-')) {
+              sockPipe.write(encodePause())
+              if (sc === 'pending-then-resume') {
+                after(25, sendResume)
+              } else {
+                after(25, () => { sockPipe.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0))) })
+              }
+              after(140, () => {
+                sockPipe.write(encodeJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] }))
+              })
+            } else if (count === 1 && sc === 'fresh-resume') {
+              sockPipe.write(encodePause())
+              after(20, () => { sockPipe.write(encodeJson({ ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] })) })
+              after(95, sendResume)
+            } else {
+              sockPipe.write(encodeJson({
+                ok: true,
+                revocationSeq: isResumed() ? 3 : 1,
+                secureReadsAttempted: 0,
+                windows: [],
+              }))
+            }
+          } else if (msg.op === 'stop') {
+            sockPipe.write(encodeJson({ ok: sc !== 'negative-stop', revocationSeq: sc === 'stale-stop' ? 1 : 4 }))
+          }
+        },
+        { onHeartbeat: () => { beats += 1 } },
+      )
+
+      expect(res.exitSignal, sc).toBeNull()
+      if (sc === 'heartbeat-hold') expect(beats).toBeGreaterThan(0)
+      expect(res.early, sc).toBe(0)
+      const noStart = sc === 'mismatch-op' || sc === 'mismatch-session' || sc === 'missing-ready-ok' || sc === 'pending-then-stop'
+      const noEnd = sc === 'negative-stop' || sc === 'stale-stop'
+      if (noStart || noEnd) {
+        expect(res.calls, sc).toBe(noStart ? 0 : 1)
+        expect(res.exitCode, `${sc}: ${res.stderr}`).toBe(1)
+        expect(res.stdout, sc).not.toContain('completed')
+      } else {
+        expect(res.calls, sc).toBe(1)
+        expect(res.exitCode, `${sc}: ${res.stderr}`).toBe(0)
+        expect(res.stdout, sc).toContain('completed')
+      }
+    }, 12_000)
+  }
+
+  const pausedStopScenarios = [
+    'stop-no-pause',
+    'paused-then-stop',
+    'paused-then-eof',
+    'paused-before-ready-stop',
+    'paused-reply-then-stop',
+    'paused-then-stop-long',
+    'paused-then-resume',
+  ] as const
+
+  for (const sc of pausedStopScenarios) {
+    it(`never exits silently with 0 on paused shutdown/EOF (${sc})`, async () => {
+      const res = await runGuardedChildScenario(
+        `child-stop-${sc}`,
+        ({ msg, sockPipe, helperSeq, encodeJson, encodePause, sendResume, after, incrementObservations }) => {
+          if (msg.op === 'worker_ready') {
+            if (sc === 'paused-before-ready-stop') {
+              sockPipe.write(Buffer.concat([encodePause(), encodeJson({ ok: true })]))
+              after(65, () => { sockPipe.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0))) })
+            } else {
+              sockPipe.write(encodeJson({ ok: true }))
+            }
+          } else if (msg.op === 'worker_result') {
+            sockPipe.write(encodeJson({ ok: true }))
+          } else if (msg.op === 'observe_app') {
+            const count = incrementObservations()
+            if (count > 1) {
+              sockPipe.write(encodeJson({ ok: true, revocationSeq: 3, windows: [] }))
+              return
+            }
+            if (sc !== 'stop-no-pause') sockPipe.write(encodePause())
+            if (sc === 'paused-reply-then-stop' || sc === 'paused-then-resume') {
+              sockPipe.write(encodeJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] }))
+            }
+            after(sc === 'paused-then-stop-long' ? 225 : 65, () => {
+              if (sc === 'paused-then-resume') {
+                sendResume()
+              } else if (sc === 'paused-then-eof') {
+                sockPipe.end()
+              } else {
+                sockPipe.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0)))
+              }
+            })
+          } else if (msg.op === 'stop') {
+            sockPipe.write(encodeJson({ ok: true, revocationSeq: 4 }))
+          }
+        },
+      )
+
+      expect(res.exitSignal, sc).toBeNull()
+      expect(res.calls, sc).toBe(sc === 'paused-then-resume' ? 1 : 0)
+      expect(res.exitCode, `${sc}: ${res.stderr}`).toBe(sc === 'paused-then-resume' ? 0 : 1)
+      if (sc !== 'paused-then-resume') {
+        expect(res.stdout, sc).not.toContain('completed')
       }
     }, 12_000)
   }

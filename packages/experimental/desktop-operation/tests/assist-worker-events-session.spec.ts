@@ -1263,4 +1263,382 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
     expect(resNonV1.ok).toBe(false)
     expect(server.getCalls()).toBe(callsBeforeNonV1)
   })
+
+  it('enforces one monotonic pause lease across initialization, duplicate takeovers, and late native Resume', async () => {
+    const home = await makeTempHome()
+    const server = await startMockServer(async () => textEvents('Lease test completed.'))
+    const policy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      pausedLeaseTimeoutMs: 60,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: server.endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const { route } = deriveVerifiedRoute(policy, {})
+    const makeTicket = (id: string): AssistLaunchTicket => ({
+      ticketId: id,
+      issuedAtMs: Date.now(),
+      taskText: 'Verify monotonic pause lease',
+      taskTextDigest: createHash('sha256').update('Verify monotonic pause lease', 'utf8').digest('hex'),
+      targetPid: 4242,
+      targetStartTimeMs: 1000,
+      targetBundleId: 'dev.octopus.fixture',
+      targetSigningTeam: 'TEAM123',
+      targetVersion: '1.0',
+      appDisplayName: 'Fixture',
+      mode: 'guide',
+      imagePolicy: 'text-only',
+      route,
+      observerHealthy: true,
+      channelAuthDigest: 'digest',
+    })
+
+    for (const mode of ['on-time', 'late-resume', 'no-resume', 'late-stop', 'duplicate-takeover-no-extend'] as const) {
+      let rt!: DesktopAssistRuntime
+      let observations = 0
+      let prior = ''
+      let resumeThrew = false
+      const callsBefore = server.getCalls()
+      const result = await runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `lease-${mode}`,
+        policy,
+        ticket: makeTicket(`t-lease-${mode}`),
+        helper: {
+          async observeApp() {
+            observations += 1
+            return { ok: true, revocationSeq: 3, secureReadsAttempted: 0, windows: [] }
+          },
+          async pointToControl() { throw new Error('unexpected point') },
+          async proposeEdit() { throw new Error('unexpected edit') },
+        },
+        onRuntimeReady: (r) => { rt = r },
+        onWorkerInitialized: async () => {
+          rt.revokeAndPause(2)
+          if (mode === 'duplicate-takeover-no-extend') {
+            await new Promise<void>((r) => { setTimeout(r, 35) })
+            rt.revokeAndPause(3)
+            await new Promise<void>((r) => { setTimeout(r, 40) })
+          } else {
+            await new Promise<void>((r) => { setTimeout(r, mode === 'on-time' ? 10 : 155) })
+          }
+          prior = rt.getState()
+          if (mode === 'late-stop') {
+            rt.revokeAndTerminate({ markTeardownConfirmed: false })
+            /* Late duplicate takeover after termination must remain a no-op (state stays terminated). */
+            rt.revokeAndPause(9)
+          } else if (mode === 'on-time') {
+            rt.resumeFromNative(3)
+          } else if (mode === 'late-resume' || mode === 'duplicate-takeover-no-extend') {
+            try {
+              rt.resumeFromNative(4)
+            } catch {
+              resumeThrew = true
+            }
+          }
+        },
+      })
+      const expectOk = mode === 'on-time'
+      expect(observations, mode).toBe(expectOk ? 1 : 0)
+      expect(server.getCalls() - callsBefore, mode).toBe(expectOk ? 1 : 0)
+      expect(result.ok, mode).toBe(expectOk)
+      expect(result.outcome, mode).toBe(expectOk ? 'completed' : 'aborted')
+      if (!expectOk) {
+        expect(prior, mode).toBe('terminated')
+      }
+      if (mode === 'late-resume' || mode === 'duplicate-takeover-no-extend') {
+        expect(resumeThrew, mode).toBe(true)
+      }
+    }
+
+    /* Synchronous deadline check inside resumeFromNative even if event-loop timer callback has not run yet. */
+    let syncRt!: DesktopAssistRuntime
+    let syncResumeErr = ''
+    const syncRes = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'lease-sync-expired-resume',
+      policy: resolveAssistPolicyConfig({ ...policy, pausedLeaseTimeoutMs: 15 }),
+      ticket: makeTicket('t-lease-sync-expired'),
+      helper: {
+        async observeApp() { return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] } },
+        async pointToControl() { throw new Error('unexpected point') },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { syncRt = r },
+      onWorkerInitialized: async () => {
+        syncRt.revokeAndPause(2)
+        const end = performance.now() + 25
+        while (performance.now() < end) {
+          /* Hold the single JS turn past the 15ms deadline before pauseLeaseTimer callback can fire. */
+        }
+        try {
+          syncRt.resumeFromNative(3)
+        } catch (err: unknown) {
+          syncResumeErr = err instanceof Error ? err.message : String(err)
+        }
+      },
+    })
+    expect(syncResumeErr).toMatch(/paused lease expired before native Resume/)
+    expect(syncRes.ok).toBe(false)
+    expect(syncRes.outcome).toBe('aborted')
+  }, 5_000)
+
+  it('drains serialized pending observations before resuming, anchors correlated revocations to configured budgets, and fails closed on stale sequence or drain timeout', async () => {
+    const home = await makeTempHome()
+    let lastRequestBody = ''
+    const server = await startMockServer(async (body) => {
+      lastRequestBody = body
+      return textEvents('Drained and completed.')
+    })
+    const makePolicy = (overrides?: {
+      readonly pausedLeaseTimeoutMs?: number
+      readonly axMessagingTimeoutMs?: number
+      readonly helperHeartbeatMs?: number
+      readonly helperHeartbeatMissLimit?: number
+    }) => resolveAssistPolicyConfig({
+      guideEnabled: true,
+      ...overrides,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: server.endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const makeTicket = (pol: ReturnType<typeof makePolicy>, id: string): AssistLaunchTicket => ({
+      ticketId: id,
+      issuedAtMs: Date.now(),
+      taskText: 'Check fresh window state',
+      taskTextDigest: createHash('sha256').update('Check fresh window state', 'utf8').digest('hex'),
+      targetPid: 4242,
+      targetStartTimeMs: 1000,
+      targetBundleId: 'dev.octopus.fixture',
+      targetSigningTeam: 'TEAM123',
+      targetVersion: '1.0',
+      appDisplayName: 'Fixture',
+      mode: 'guide',
+      imagePolicy: 'text-only',
+      route: deriveVerifiedRoute(pol, {}).route,
+      observerHealthy: true,
+      channelAuthDigest: 'digest',
+    })
+
+    /* 1. Serialized pending observation drains before resumed observation starts, and stale reply is discarded. */
+    const pol1 = makePolicy({ pausedLeaseTimeoutMs: 500, axMessagingTimeoutMs: 400, helperHeartbeatMs: 200, helperHeartbeatMissLimit: 2 })
+    let rt1!: DesktopAssistRuntime
+    let obsCount1 = 0
+    let activeObs1 = 0
+    let maxConcurrent1 = 0
+    const firstGate = Promise.withResolvers<undefined>()
+    const res1 = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'drain-stale-reply',
+      policy: pol1,
+      ticket: makeTicket(pol1, 't-drain-stale'),
+      helper: {
+        async observeApp() {
+          obsCount1 += 1
+          activeObs1 += 1
+          maxConcurrent1 = Math.max(maxConcurrent1, activeObs1)
+          try {
+            if (obsCount1 === 1) {
+              rt1.revokeAndPause(2)
+              setTimeout(() => { rt1.resumeFromNative(3) }, 20)
+              setTimeout(() => { firstGate.resolve(undefined) }, 80)
+              await firstGate.promise
+              return {
+                ok: true,
+                revocationSeq: 1,
+                secureReadsAttempted: 0,
+                windows: [{
+                  windowIndex: 0,
+                  title: 'Draft',
+                  document: 'file:///tmp/draft.txt',
+                  controls: [{
+                    windowIndex: 0,
+                    role: 'AXTextField',
+                    identifier: 'stale-field',
+                    staticLabel: 'STALE_BEFORE_RESUME',
+                    enabled: true,
+                    focused: false,
+                    editable: true,
+                    isEmpty: true,
+                  }],
+                }],
+              }
+            }
+            return {
+              ok: true,
+              revocationSeq: 3,
+              secureReadsAttempted: 0,
+              windows: [{
+                windowIndex: 0,
+                title: 'Draft',
+                document: 'file:///tmp/draft.txt',
+                controls: [{
+                  windowIndex: 0,
+                  role: 'AXTextField',
+                  identifier: 'fresh-field',
+                  staticLabel: 'FRESH_AFTER_RESUME',
+                  enabled: true,
+                  focused: false,
+                  editable: true,
+                  isEmpty: true,
+                }],
+              }],
+            }
+          } finally {
+            activeObs1 -= 1
+          }
+        },
+        async pointToControl() { throw new Error('unexpected point') },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rt1 = r },
+    })
+    expect(res1.ok).toBe(true)
+    expect(obsCount1).toBe(2)
+    expect(maxConcurrent1).toBe(1)
+    expect(lastRequestBody).toContain('FRESH_AFTER_RESUME')
+    expect(lastRequestBody).not.toContain('STALE_BEFORE_RESUME')
+
+    /* 2. Shutdown arriving while draining previous pending observation aborts immediately without starting a second call. */
+    let rt2!: DesktopAssistRuntime
+    let obsCount2 = 0
+    const gate2 = Promise.withResolvers<undefined>()
+    const res2 = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'drain-aborted-by-stop',
+      policy: pol1,
+      ticket: makeTicket(pol1, 't-drain-abort'),
+      helper: {
+        async observeApp() {
+          obsCount2 += 1
+          rt2.revokeAndPause(2)
+          setTimeout(() => { rt2.resumeFromNative(3) }, 15)
+          setTimeout(() => { rt2.revokeAndTerminate({ markTeardownConfirmed: false }) }, 35)
+          await gate2.promise
+          return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] }
+        },
+        async pointToControl() { throw new Error('unexpected point') },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rt2 = r },
+    })
+    gate2.resolve(undefined)
+    expect(res2.ok).toBe(false)
+    expect(res2.outcome).toBe('aborted')
+    expect(obsCount2).toBe(1)
+
+    /* 3. Drain budget timeout fails closed when previous pending observation never settles before resume. */
+    const polTimeout = makePolicy({
+      pausedLeaseTimeoutMs: 300,
+      axMessagingTimeoutMs: 60,
+      helperHeartbeatMs: 30,
+      helperHeartbeatMissLimit: 2,
+    })
+    let rt3!: DesktopAssistRuntime
+    let obsCount3 = 0
+    const gate3 = Promise.withResolvers<undefined>()
+    await expect(runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'drain-budget-timeout',
+      policy: polTimeout,
+      ticket: makeTicket(polTimeout, 't-drain-timeout'),
+      helper: {
+        async observeApp() {
+          obsCount3 += 1
+          rt3.revokeAndPause(2)
+          setTimeout(() => { rt3.resumeFromNative(3) }, 15)
+          await gate3.promise
+          return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] }
+        },
+        async pointToControl() { throw new Error('unexpected point') },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rt3 = r },
+    })).rejects.toThrow(/previous helper observation did not settle within 60 ms before resume/)
+    gate3.resolve(undefined)
+    expect(obsCount3).toBe(1)
+
+    /* 4. Correlated revoked_during_observation > 50ms uses configured budget, handles delayed shutdown, AND anchors pause deadline. */
+    const polCorr = makePolicy({ pausedLeaseTimeoutMs: 180, helperHeartbeatMs: 120, helperHeartbeatMissLimit: 2 })
+    for (const corrMode of ['resume-on-time', 'resume-past-anchored-lease', 'delayed-shutdown'] as const) {
+      let rt4!: DesktopAssistRuntime
+      let obsCount4 = 0
+      const callsBefore4 = server.getCalls()
+      const res4 = await runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `corr-anchor-${corrMode}`,
+        policy: polCorr,
+        ticket: makeTicket(polCorr, `t-corr-anchor-${corrMode}`),
+        helper: {
+          async observeApp() {
+            obsCount4 += 1
+            if (obsCount4 === 1) {
+              if (corrMode === 'delayed-shutdown') {
+                setTimeout(() => { rt4.revokeAndTerminate({ markTeardownConfirmed: false }) }, 25)
+              } else {
+                setTimeout(() => { rt4.revokeAndPause(2) }, 115)
+                setTimeout(() => {
+                  /* Duplicate takeover while waitWhilePaused is actively waiting must keep paused state without waking early. */
+                  if (rt4.getState() === 'paused') rt4.revokeAndPause(2)
+                }, 130)
+                setTimeout(() => {
+                  if (rt4.getState() === 'paused') {
+                    try { rt4.resumeFromNative(3) } catch { /* expected when anchored deadline expired */ }
+                  }
+                }, corrMode === 'resume-past-anchored-lease' ? 210 : 145)
+              }
+              return { ok: false, error: 'revoked_during_observation', revocationSeq: 2, secureReadsAttempted: 0, windows: [] }
+            }
+            return { ok: true, revocationSeq: 3, secureReadsAttempted: 0, windows: [] }
+          },
+          async pointToControl() { throw new Error('unexpected point') },
+          async proposeEdit() { throw new Error('unexpected edit') },
+        },
+        onRuntimeReady: (r) => { rt4 = r },
+      })
+      const expectCompleted = corrMode === 'resume-on-time'
+      expect(res4.ok, corrMode).toBe(expectCompleted)
+      expect(res4.outcome, corrMode).toBe(expectCompleted ? 'completed' : 'aborted')
+      expect(server.getCalls() - callsBefore4, corrMode).toBe(expectCompleted ? 1 : 0)
+    }
+
+    /* 5. Stale/non-advancing revocationSeq OR secureReadsAttempted > 0 fails closed immediately without waiting correlation budget. */
+    const polLongBudget = makePolicy({ pausedLeaseTimeoutMs: 5_000, helperHeartbeatMs: 1_000, helperHeartbeatMissLimit: 3 })
+    for (const tc of [
+      { id: 'stale-seq', revocationSeq: 0, secureReadsAttempted: 0 },
+      { id: 'secure-reads', revocationSeq: 2, secureReadsAttempted: 1 },
+    ]) {
+      const t0 = performance.now()
+      await expect(runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `immediate-fail-${tc.id}`,
+        policy: polLongBudget,
+        ticket: makeTicket(polLongBudget, `t-immediate-fail-${tc.id}`),
+        helper: {
+          async observeApp() {
+            return {
+              ok: false,
+              error: 'revoked_during_observation',
+              revocationSeq: tc.revocationSeq,
+              secureReadsAttempted: tc.secureReadsAttempted,
+              windows: [],
+            }
+          },
+          async pointToControl() { throw new Error('unexpected point') },
+          async proposeEdit() { throw new Error('unexpected edit') },
+        },
+      })).rejects.toThrow(/helper observation failed: revoked_during_observation|secure/)
+      expect(performance.now() - t0, tc.id).toBeLessThan(1_000)
+    }
+  }, 10_000)
 })

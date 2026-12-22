@@ -727,61 +727,181 @@ export async function runSealedAssistWorkerSession(options: {
     const anonId = readAssistAnonymousUserId(options.dshHome)
     const isCorrelatedObservationRevocation = (errorText: string | undefined): boolean =>
       errorText === 'revoked_during_observation' || errorText === 'revoked_or_paused'
+    type RawObserveResult = Awaited<ReturnType<AssistHelperBridge['observeApp']>>
+    let inFlightRawObserve: Promise<void> | undefined
+    let pausedDeadlineMs: number | undefined
+    let pauseLeaseTimer: ReturnType<typeof setTimeout> | undefined
+    const stateListeners = new Set<() => void>()
+    const notifyRuntimeStateChanged = (): void => {
+      for (const listener of [...stateListeners]) {
+        listener()
+      }
+    }
+    const clearPauseLease = (): void => {
+      if (pauseLeaseTimer !== undefined) {
+        clearTimeout(pauseLeaseTimer)
+        pauseLeaseTimer = undefined
+      }
+      pausedDeadlineMs = undefined
+    }
+    const drainInFlightObservation = (pendingObs: Promise<void>, sig: AbortSignal): Promise<'drained' | 'aborted'> => {
+      const drainBudgetMs = Math.max(
+        options.policy.axMessagingTimeoutMs,
+        options.policy.helperHeartbeatMs * options.policy.helperHeartbeatMissLimit,
+      )
+      return new Promise<'drained' | 'aborted'>((resolveDrain, rejectDrain) => {
+        let done = false
+        const cleanup = (): void => {
+          clearTimeout(drainTimer)
+          sig.removeEventListener('abort', onAbort)
+        }
+        const onAbort = (): void => {
+          done = true
+          cleanup()
+          resolveDrain('aborted')
+        }
+        const drainTimer = setTimeout(() => {
+          done = true
+          cleanup()
+          rejectDrain(new Error(
+            `desktop-assist-worker: previous helper observation did not settle within ${String(drainBudgetMs)} ms before resume`,
+          ))
+        }, drainBudgetMs)
+        sig.addEventListener('abort', onAbort, { once: true })
+        void pendingObs.then(() => {
+          if (done) return
+          done = true
+          cleanup()
+          resolveDrain('drained')
+        })
+      })
+    }
     const activeRuntime: DesktopAssistRuntime = new DesktopAssistRuntime(options.policy, {
       observeApp(targetPid) {
         const sig = activeRuntime.getRevocationSignal()
-        const rawPromise = options.helper.observeApp(targetPid)
-        return new Promise((resolveObs, rejectObs) => {
-          let settled = false
-          let correlationTimer: ReturnType<typeof setTimeout> | undefined
-          const resolveRevoked = (): void => {
-            settled = true
-            if (correlationTimer !== undefined) {
-              clearTimeout(correlationTimer)
-              correlationTimer = undefined
-            }
-            resolveObs({
-              ok: true,
-              revocationSeq: activeRuntime.getLastObservedRevocationSeq(),
-              secureReadsAttempted: 0,
-              windows: [],
-            })
-          }
-          if (sig.aborted) {
-            rawPromise.catch(() => { /* discard late rejection after revocation */ })
-            resolveRevoked()
-            return
-          }
-          sig.addEventListener('abort', resolveRevoked, { once: true })
-          rawPromise.then(
-            (raw) => {
-              if (settled) return
-              if (!raw.ok && isCorrelatedObservationRevocation(raw.error)) {
-                correlationTimer = setTimeout(() => {
-                  correlationTimer = undefined
-                  sig.removeEventListener('abort', resolveRevoked)
-                  settled = true
-                  resolveObs(raw)
-                }, 50)
-                correlationTimer.unref()
-                return
-              }
-              sig.removeEventListener('abort', resolveRevoked)
-              settled = true
-              resolveObs(raw)
-            },
-            (err: unknown) => {
-              sig.removeEventListener('abort', resolveRevoked)
-              if (settled) return
-              settled = true
-              rejectObs(err instanceof Error ? err : new Error(String(err)))
-            },
-          )
+        const isRevoked = (): boolean => sig.aborted
+        const revokedResult = (): RawObserveResult => ({
+          ok: true,
+          revocationSeq: activeRuntime.getLastObservedRevocationSeq(),
+          secureReadsAttempted: 0,
+          windows: [],
         })
+        const runObserved = (): Promise<RawObserveResult> => {
+          const rawPromise = options.helper.observeApp(targetPid)
+          const tracked: Promise<void> = rawPromise.then(
+            () => { inFlightRawObserve = undefined },
+            () => { inFlightRawObserve = undefined },
+          )
+          inFlightRawObserve = tracked
+          if (isRevoked()) {
+            return Promise.resolve(revokedResult())
+          }
+          return new Promise<RawObserveResult>((resolveObs, rejectObs) => {
+            let settled = false
+            let correlationTimer: ReturnType<typeof setTimeout> | undefined
+            const resolveRevoked = (): void => {
+              settled = true
+              if (correlationTimer !== undefined) {
+                clearTimeout(correlationTimer)
+                correlationTimer = undefined
+              }
+              resolveObs(revokedResult())
+            }
+            sig.addEventListener('abort', resolveRevoked, { once: true })
+            rawPromise.then(
+              (raw) => {
+                if (settled) return
+                if (
+                  !raw.ok
+                  && raw.secureReadsAttempted === 0
+                  && isCorrelatedObservationRevocation(raw.error)
+                  && Number.isInteger(raw.revocationSeq)
+                  && raw.revocationSeq > activeRuntime.getLastObservedRevocationSeq()
+                ) {
+                  const correlationStartedAtMs = performance.now()
+                  const correlationBudgetMs = Math.min(
+                    options.policy.pausedLeaseTimeoutMs,
+                    options.policy.helperHeartbeatMs * options.policy.helperHeartbeatMissLimit,
+                  )
+                  const onCorrelatedAbort = (): void => {
+                    if (activeRuntime.getState() === 'paused') {
+                      armPauseLease(correlationStartedAtMs)
+                    }
+                    resolveRevoked()
+                  }
+                  sig.removeEventListener('abort', resolveRevoked)
+                  sig.addEventListener('abort', onCorrelatedAbort, { once: true })
+                  correlationTimer = setTimeout(() => {
+                    correlationTimer = undefined
+                    sig.removeEventListener('abort', onCorrelatedAbort)
+                    settled = true
+                    resolveObs(raw)
+                  }, correlationBudgetMs)
+                  return
+                }
+                sig.removeEventListener('abort', resolveRevoked)
+                settled = true
+                resolveObs(raw)
+              },
+              (err: unknown) => {
+                sig.removeEventListener('abort', resolveRevoked)
+                if (settled) return
+                settled = true
+                rejectObs(err instanceof Error ? err : new Error(String(err)))
+              },
+            )
+          })
+        }
+        if (inFlightRawObserve !== undefined) {
+          return drainInFlightObservation(inFlightRawObserve, sig).then(drained => (
+            drained === 'aborted' ? revokedResult() : runObserved()
+          ))
+        }
+        return runObserved()
       },
       pointToControl: input => options.helper.pointToControl(input),
       proposeEdit: input => options.helper.proposeEdit(input),
     }, writer)
+    const origRevokeAndPause = activeRuntime.revokeAndPause.bind(activeRuntime)
+    const origResumeFromNative = activeRuntime.resumeFromNative.bind(activeRuntime)
+    const origRevokeAndTerminate = activeRuntime.revokeAndTerminate.bind(activeRuntime)
+    const armPauseLease = (anchorNowMs: number = performance.now()): void => {
+      if (activeRuntime.getState() !== 'paused') return
+      const candidateDeadline = anchorNowMs + options.policy.pausedLeaseTimeoutMs
+      const prevDeadline = pausedDeadlineMs
+      const deadline = prevDeadline === undefined || candidateDeadline < prevDeadline
+        ? candidateDeadline
+        : prevDeadline
+      const tightened = deadline !== prevDeadline
+      pausedDeadlineMs = deadline
+      if (tightened || pauseLeaseTimer === undefined) {
+        if (pauseLeaseTimer !== undefined) clearTimeout(pauseLeaseTimer)
+        const remainingMs = Math.max(0, deadline - performance.now())
+        pauseLeaseTimer = setTimeout(() => {
+          pauseLeaseTimer = undefined
+          activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+        }, remainingMs)
+      }
+    }
+    activeRuntime.revokeAndPause = (revocationSeq?: number): void => {
+      origRevokeAndPause(revocationSeq)
+      armPauseLease()
+      notifyRuntimeStateChanged()
+    }
+    activeRuntime.resumeFromNative = (revocationSeq?: number): void => {
+      if (pausedDeadlineMs !== undefined && performance.now() >= pausedDeadlineMs) {
+        activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+        throw new Error('desktop-assist: paused lease expired before native Resume')
+      }
+      origResumeFromNative(revocationSeq)
+      clearPauseLease()
+      notifyRuntimeStateChanged()
+    }
+    activeRuntime.revokeAndTerminate = (termOptions?: { readonly markTeardownConfirmed?: boolean }): void => {
+      clearPauseLease()
+      origRevokeAndTerminate(termOptions)
+      notifyRuntimeStateChanged()
+    }
     runtime = activeRuntime
     options.onRuntimeReady?.(activeRuntime)
 
@@ -958,14 +1078,7 @@ export async function runSealedAssistWorkerSession(options: {
       }
     }
 
-    let pausedSinceMs: number | undefined
-    const recordPauseStartIfNeeded = (): void => {
-      if (activeRuntime.getState() === 'paused' && pausedSinceMs === undefined) {
-        pausedSinceMs = Date.now()
-      }
-    }
     const onRevoke = (): void => {
-      recordPauseStartIfNeeded()
       handle.agent.cancel({ kind: 'user' })
     }
     let boundAbortSignal: AbortSignal = activeRuntime.getRevocationSignal()
@@ -1014,37 +1127,16 @@ export async function runSealedAssistWorkerSession(options: {
         }
       }
     }, { global: true })
-    const waitWhilePaused = (): Promise<'resumed' | 'terminated'> => {
-      recordPauseStartIfNeeded()
-      const elapsedMs = pausedSinceMs === undefined ? 0 : Math.max(0, Date.now() - pausedSinceMs)
-      const remainingMs = Math.max(0, options.policy.pausedLeaseTimeoutMs - elapsedMs)
-      if (remainingMs === 0) {
-        activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-        return Promise.resolve('terminated')
-      }
-      return new Promise<'resumed' | 'terminated'>((resolveWait) => {
-        const deadline = setTimeout(() => {
-          clearInterval(poll)
-          activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-          resolveWait('terminated')
-        }, remainingMs)
-        deadline.unref()
-        const poll = setInterval(() => {
+    const waitWhilePaused = (): Promise<'resumed' | 'terminated'> =>
+      new Promise<'resumed' | 'terminated'>((resolveWait) => {
+        const onStateChange = (): void => {
           const st = activeRuntime.getState()
-          if (st === 'active') {
-            clearInterval(poll)
-            clearTimeout(deadline)
-            pausedSinceMs = undefined
-            resolveWait('resumed')
-          } else if (st !== 'paused') {
-            clearInterval(poll)
-            clearTimeout(deadline)
-            resolveWait('terminated')
-          }
-        }, 15)
-        poll.unref()
+          if (st === 'paused') return
+          stateListeners.delete(onStateChange)
+          resolveWait(st === 'active' ? 'resumed' : 'terminated')
+        }
+        stateListeners.add(onStateChange)
       })
-    }
 
     try {
       const authorizedUserTexts = new Set<string>()
@@ -1069,7 +1161,6 @@ export async function runSealedAssistWorkerSession(options: {
          takeover), observe fresh state, and continue with exact authorized logged observations. */
       while (true) {
         if (nextUserMessageText !== undefined) {
-          pausedSinceMs = undefined
           lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
           guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
             expectedApiKey: cred.apiKey,
@@ -1094,7 +1185,6 @@ export async function runSealedAssistWorkerSession(options: {
         /* Handle BOTH delayed Resume (after waiting in 'paused') AND immediate Resume that
            already advanced grantGeneration back to 'active' before idlePromise settled! */
         if (activeRuntime.getState() === 'active' && activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration) {
-          pausedSinceMs = undefined
           syncAbortSignal()
           lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
           const resumedObs = await activeRuntime.executeObserveApp(owningAgentId)
@@ -1127,6 +1217,8 @@ export async function runSealedAssistWorkerSession(options: {
         turnEndError = lastTurnEndError
       }
     } finally {
+      clearPauseLease()
+      stateListeners.clear()
       disposeEventObserver()
       boundAbortSignal.removeEventListener('abort', onRevoke)
       try { await handle.dispose() } catch { /* ignore persistence errors on teardown */ }
@@ -1436,10 +1528,34 @@ export async function executeAssistWorkerCli(
     let runtimeCommitted = false
     let pendingPaused = false
     let pendingRevocationSeq: number | undefined
+    let preCommitPausedDeadlineMs: number | undefined
+    let preCommitLeaseExpired = false
+    let cliPauseLeaseTimer: ReturnType<typeof setTimeout> | undefined
+    const clearCliPauseLease = (): void => {
+      if (cliPauseLeaseTimer !== undefined) {
+        clearTimeout(cliPauseLeaseTimer)
+        cliPauseLeaseTimer = undefined
+      }
+      preCommitPausedDeadlineMs = undefined
+    }
+    const hasPreCommitLeaseExpired = (): boolean => (
+      preCommitLeaseExpired
+      || (preCommitPausedDeadlineMs !== undefined && performance.now() >= preCommitPausedDeadlineMs)
+    )
+    const armPreCommitPauseLease = (): void => {
+      if (preCommitLeaseExpired || preCommitPausedDeadlineMs !== undefined) return
+      preCommitPausedDeadlineMs = performance.now() + policy.pausedLeaseTimeoutMs
+      cliPauseLeaseTimer = setTimeout(() => {
+        cliPauseLeaseTimer = undefined
+        preCommitLeaseExpired = true
+        liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
+      }, policy.pausedLeaseTimeoutMs)
+    }
     const bridge = ops.createBridge(
       socketFd,
       sequencer,
       () => {
+        clearCliPauseLease()
         liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
       },
       {
@@ -1447,11 +1563,18 @@ export async function executeAssistWorkerCli(
         heartbeatIntervalMs: Math.max(20, Math.floor(policy.helperHeartbeatMs / 2)),
         onControlEvent: (action, revSeq) => {
           if (!runtimeCommitted || liveRuntime === undefined) {
+            if (hasPreCommitLeaseExpired()) {
+              preCommitLeaseExpired = true
+              clearCliPauseLease()
+              liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
+              return
+            }
             if (action === 'takeover') {
               pendingPaused = true
               if (revSeq !== undefined && (pendingRevocationSeq === undefined || revSeq > pendingRevocationSeq)) {
                 pendingRevocationSeq = revSeq
               }
+              armPreCommitPauseLease()
               return
             }
             if (
@@ -1462,6 +1585,7 @@ export async function executeAssistWorkerCli(
             ) {
               pendingPaused = false
               pendingRevocationSeq = revSeq
+              clearCliPauseLease()
             }
             return
           }
@@ -1470,12 +1594,19 @@ export async function executeAssistWorkerCli(
               liveRuntime.revokeAndPause(revSeq)
               return
             }
+            if (action === 'resume' && hasPreCommitLeaseExpired()) {
+              preCommitLeaseExpired = true
+              clearCliPauseLease()
+              liveRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+              return
+            }
             const minSeq = liveRuntime.getLastObservedRevocationSeq()
             if (revSeq === undefined || revSeq < minSeq) return
             if (action === 'next') {
               liveRuntime.grantNativeNext()
             } else {
               liveRuntime.resumeFromNative(revSeq)
+              clearCliPauseLease()
             }
           } catch {
             /* Ignore out-of-state control event if runtime already transitioned to stopping/terminated. */
@@ -1536,18 +1667,23 @@ export async function executeAssistWorkerCli(
         helper: bridge,
         onRuntimeReady: (rt) => {
           liveRuntime = rt
-          if (bridge.isClosed()) {
+          if (bridge.isClosed() || hasPreCommitLeaseExpired()) {
+            if (hasPreCommitLeaseExpired()) preCommitLeaseExpired = true
+            clearCliPauseLease()
             rt.revokeAndTerminate({ markTeardownConfirmed: false })
           }
         },
         onWorkerInitialized: async (sid) => {
           runtimeCommitted = true
           if (liveRuntime !== undefined) {
-            if (bridge.isClosed()) {
+            if (bridge.isClosed() || hasPreCommitLeaseExpired()) {
+              if (hasPreCommitLeaseExpired()) preCommitLeaseExpired = true
+              clearCliPauseLease()
               liveRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
             } else if (pendingPaused) {
               liveRuntime.revokeAndPause(pendingRevocationSeq)
             } else if (pendingRevocationSeq !== undefined) {
+              clearCliPauseLease()
               liveRuntime.revokeAndPause(pendingRevocationSeq)
               liveRuntime.resumeFromNative(pendingRevocationSeq)
             }
@@ -1582,6 +1718,7 @@ export async function executeAssistWorkerCli(
       }
       throw sessionErr
     } finally {
+      clearCliPauseLease()
       bridge.close()
     }
   } catch (error: unknown) {
@@ -1591,6 +1728,7 @@ export async function executeAssistWorkerCli(
 }
 
 if (invokedAsAssistWorker(process.argv)) {
+  process.exitCode = 1
   void executeAssistWorkerCli().then((code) => {
     process.exit(code)
   })
