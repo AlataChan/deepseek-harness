@@ -211,7 +211,10 @@ func auditDecodedPNG(_ pngData: Data) -> DecodedAudit {
   )
 }
 
-/* 1. Wire JSON request validation & Finding #4 overflow/precision numeric safety (no traps). */
+/* 1. Wire JSON request validation, Audit50 #6 launch_ticket cap narrowing, & Finding #4 overflow/precision numeric safety (no traps). */
+var acceptedFractionInputs = 0
+var rejectedInvalidNumericCount = 0
+var launchTicketCapCasesPassed = 0
 do {
   let dNarrow = CaptureMask.validateObserveAppRequest(
     reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
@@ -245,8 +248,59 @@ do {
   )
   assertTrue(dWidenPixels == .textOnly, "widening maxCropPixels must fall back to text-only")
 
-  /* Overflowing & imprecise JSON numeric limits MUST fail closed to .textOnly with ZERO traps! */
+  /* Exact finite positive JSON integer checks (mask2 item #3 / pure.log 22 inputs + overflow & float CFNumber).
+     MUST reject all preserved decimal fractions in NSDecimalNumber and Foundation-rounded floats without trapping! */
+  let dMin = CaptureMask.validateObserveAppRequest(
+    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":1,"maxCropPixels":1}}"#),
+    launchMaxCropBytes: 4194304,
+    launchMaxCropPixels: 4194304,
+    effectiveImagePolicy: "masked"
+  )
+  assertTrue(dMin == .captureAllowed(limits: .init(maxCropBytes: 1, maxCropPixels: 1)), "min integer 1 must succeed")
+
+  let dMax = CaptureMask.validateObserveAppRequest(
+    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":4194304,"maxCropPixels":4194304}}"#),
+    launchMaxCropBytes: 4194304,
+    launchMaxCropPixels: 4194304,
+    effectiveImagePolicy: "masked"
+  )
+  assertTrue(dMax == .captureAllowed(limits: .init(maxCropBytes: 4194304, maxCropPixels: 4194304)), "hard max 4194304 must succeed")
+
+  let fractionJsonLiterals = [
+    /* 5 preserved NSDecimalNumber fractional inputs from mask2/pure.log */
+    "1.00000000000000001",
+    "65536.0000000000001",
+    "524288.000000000001",
+    "1048576.00000000001",
+    "4194304.00000000001",
+    /* 4 Foundation-rounded float inputs + 2 near-integer floats from mask2/pure.log */
+    "524288.00000000001",
+    "65536.000000000001",
+    "1048576.0000000001",
+    "4194304.0000000001",
+    "65536.0000000000000001",
+    "65535.9999999999999999",
+    "1.25",
+    "65536.5",
+  ]
+  for lit in fractionJsonLiterals {
+    let rawJson = "{\"op\":\"observe_app\",\"imageLimits\":{\"maxCropBytes\":\(lit),\"maxCropPixels\":65536}}"
+    let dec = CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(rawJson),
+      launchMaxCropBytes: 4194304,
+      launchMaxCropPixels: 4194304,
+      effectiveImagePolicy: "masked"
+    )
+    if dec != .textOnly { acceptedFractionInputs += 1 }
+    assertTrue(dec == .textOnly, "fractional JSON limit MUST be rejected to .textOnly: \(lit)")
+    rejectedInvalidNumericCount += 1
+  }
+  assertTrue(acceptedFractionInputs == 0, "acceptedFractionInputs must be 0")
+
   let overflowCases = [
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":4194305,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":0,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":-1,"maxCropPixels":65536}}"#,
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":9223372036854775807,"maxCropPixels":65536}}"#,
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":9223372036854775808,"maxCropPixels":65536}}"#,
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":18446744073709551615,"maxCropPixels":65536}}"#,
@@ -255,22 +309,136 @@ do {
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":-9223372036854775808,"maxCropPixels":65536}}"#,
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":9223372036854775807}}"#,
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":true,"maxCropPixels":65536}}"#,
-    #"{"op":"observe_app","imageLimits":{"maxCropBytes":65536.5,"maxCropPixels":65536}}"#,
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":"65536","maxCropPixels":65536}}"#,
-    #"{"op":"observe_app","imageLimits":{"maxCropBytes":0,"maxCropPixels":65536}}"#,
     #"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536,"fullWindow":true}}"#,
   ]
   for rawJson in overflowCases {
     let dec = CaptureMask.validateObserveAppRequest(
       reqObj: parseJsonObj(rawJson),
-      launchMaxCropBytes: 524288,
-      launchMaxCropPixels: 1048576,
+      launchMaxCropBytes: 4194304,
+      launchMaxCropPixels: 4194304,
       effectiveImagePolicy: "masked"
     )
     assertTrue(dec == .textOnly, "malformed/overflowing limit must stay text-only without trapping: \(rawJson)")
+    rejectedInvalidNumericCount += 1
   }
   assertTrue(CaptureMask.parseStrictPositiveInt(NSNumber(value: Int64.max), upperBound: Int.max) == nil, "Int64.max must be rejected cleanly")
   assertTrue(CaptureMask.parseStrictPositiveInt(NSNumber(value: Int64(9007199254740993)), upperBound: Int.max) == nil, "2^53+1 imprecise Double must be rejected cleanly")
+  assertTrue(CaptureMask.parseStrictPositiveInt(NSNumber(value: Double(65536.0)), upperBound: 4194304) == nil, "float CFNumber 65536.0 must be rejected cleanly")
+  assertTrue(CaptureMask.parseStrictPositiveInt(NSDecimalNumber(string: "65536.0000000000001"), upperBound: 4194304) == nil, "NSDecimalNumber fraction must be rejected cleanly")
+  assertTrue(CaptureMask.parseStrictPositiveInt(NSNumber(value: 65536), upperBound: 4194304) == 65536, "normal integer NSNumber must pass")
+
+  /* Validate canonical positive UInt64 layout revision syntax ("<windowIncarnation>:<monotonicLayoutSeq>"). */
+  for goodRev in ["1:1", "42:999", "18446744073709551615:18446744073709551615"] {
+    assertTrue(CaptureMask.isValidLayoutRevision(goodRev), "expected valid layoutRevision: \(goodRev)")
+  }
+  for badRev in ["", "1", "1:2:3", "0:1", "1:0", "01:1", "1:01", "-1:1", "1:+2", " 1:1", "1:1 ", "1:18446744073709551616", "1:abc"] {
+    assertTrue(!CaptureMask.isValidLayoutRevision(badRev), "expected invalid layoutRevision: \(badRev)")
+  }
+
+  /* Audit50 Item #6: effective launch_ticket image cap forwarding & sealed ceiling intersection (positive + negative cases). */
+  let sealedEnabledManifest = Data(#"{"schemaVersion":1,"files":{},"sealedPolicy":{"guideEnabled":true,"imageAssistEnabled":true,"maxCropBytes":600,"maxCropPixels":65536}}"#.utf8)
+  let sealedDefaultCapsManifest = Data(#"{"schemaVersion":1,"files":{},"sealedPolicy":{"guideEnabled":true,"imageAssistEnabled":true}}"#.utf8)
+  let sealedDisabledManifest = Data(#"{"schemaVersion":1,"files":{},"sealedPolicy":{"guideEnabled":true,"imageAssistEnabled":false,"maxCropBytes":600,"maxCropPixels":65536}}"#.utf8)
+  let sealedGuideOffManifest = Data(#"{"schemaVersion":1,"files":{},"sealedPolicy":{"guideEnabled":false,"imageAssistEnabled":true,"maxCropBytes":600,"maxCropPixels":65536}}"#.utf8)
+  let sealedNoPolicyManifest = Data(#"{"schemaVersion":1,"files":{}}"#.utf8)
+  let sealedFractionalCapManifest = Data(#"{"schemaVersion":1,"files":{},"sealedPolicy":{"guideEnabled":true,"imageAssistEnabled":true,"maxCropBytes":600.0000000000001,"maxCropPixels":65536}}"#.utf8)
+  let sealedZeroCapManifest = Data(#"{"schemaVersion":1,"files":{},"sealedPolicy":{"guideEnabled":true,"imageAssistEnabled":true,"maxCropBytes":0,"maxCropPixels":65536}}"#.utf8)
+  let sealedMalformedManifest = Data("not-json".utf8)
+
+  /* Positive 1: Host narrows below sealed ceiling (Audit50 cli.log narrow-native: 500 under 600 ceiling) -> forwards 500 & 32768! */
+  let pNarrow = CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(
+    requestedImagePolicy: "masked",
+    launchMaxCropBytes: 500,
+    launchMaxCropPixels: 32768,
+    manifestData: sealedEnabledManifest,
+    inSealedAppBundle: true
+  )
+  assertTrue(pNarrow == .init(imagePolicy: "masked", limits: .init(maxCropBytes: 500, maxCropPixels: 32768)), "narrowed Host caps must be preserved")
+  var ticketNarrow: [String: Any] = ["type": "launch_ticket", "imagePolicy": "masked"]
+  CaptureMask.applyLaunchImagePolicyToTicket(&ticketNarrow, resolved: pNarrow)
+  assertTrue((ticketNarrow["imagePolicy"] as? String) == "masked" && (ticketNarrow["maxCropBytes"] as? Int) == 500 && (ticketNarrow["maxCropPixels"] as? Int) == 32768, "launch_ticket must forward exact Worker field names maxCropBytes/maxCropPixels")
+  /* And observe_app accepts Worker requesting the forwarded narrowed caps! */
+  assertTrue(
+    CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":500,"maxCropPixels":32768}}"#),
+      launchMaxCropBytes: pNarrow.limits?.maxCropBytes,
+      launchMaxCropPixels: pNarrow.limits?.maxCropPixels,
+      effectiveImagePolicy: pNarrow.imagePolicy
+    ) == .captureAllowed(limits: .init(maxCropBytes: 500, maxCropPixels: 32768)),
+    "observe_app must accept forwarded narrowed caps"
+  )
+  launchTicketCapCasesPassed += 1
+
+  /* Positive 2: Host matches sealed ceiling exactly (600, 65536). */
+  let pExact = CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(
+    requestedImagePolicy: "masked",
+    launchMaxCropBytes: 600,
+    launchMaxCropPixels: 65536,
+    manifestData: sealedEnabledManifest,
+    inSealedAppBundle: true
+  )
+  assertTrue(pExact == .init(imagePolicy: "masked", limits: .init(maxCropBytes: 600, maxCropPixels: 65536)), "matching ceiling caps must succeed")
+  launchTicketCapCasesPassed += 1
+
+  /* Positive/Narrowing 3: Host attempts to widen above sealed ceiling (900 > 600, 200000 > 65536) -> clamped down to sealed ceiling (600, 65536)! */
+  let pClamp = CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(
+    requestedImagePolicy: "masked",
+    launchMaxCropBytes: 900,
+    launchMaxCropPixels: 200000,
+    manifestData: sealedEnabledManifest,
+    inSealedAppBundle: true
+  )
+  assertTrue(pClamp == .init(imagePolicy: "masked", limits: .init(maxCropBytes: 600, maxCropPixels: 65536)), "widening Host caps must be clamped to sealed ceiling")
+  var ticketClamp: [String: Any] = ["type": "launch_ticket"]
+  CaptureMask.applyLaunchImagePolicyToTicket(&ticketClamp, resolved: pClamp)
+  assertTrue((ticketClamp["maxCropBytes"] as? Int) == 600 && (ticketClamp["maxCropPixels"] as? Int) == 65536, "clamped caps must be forwarded to launch_ticket")
+  launchTicketCapCasesPassed += 1
+
+  /* Positive 4: Sealed policy omits explicit crop caps -> defaults to sealed default ceiling (524288, 1048576) and clamps Host. */
+  let pDefSeal = CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(
+    requestedImagePolicy: "masked",
+    launchMaxCropBytes: 1000000,
+    launchMaxCropPixels: 500000,
+    manifestData: sealedDefaultCapsManifest,
+    inSealedAppBundle: true
+  )
+  assertTrue(pDefSeal == .init(imagePolicy: "masked", limits: .init(maxCropBytes: 524288, maxCropPixels: 500000)), "omitted sealed caps must default to 524288/1048576 ceiling")
+  launchTicketCapCasesPassed += 1
+
+  /* Positive 5: Standalone non-bundle harness without sealedPolicy narrows against hard helper caps. */
+  let pHarness = CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(
+    requestedImagePolicy: "masked",
+    launchMaxCropBytes: 500,
+    launchMaxCropPixels: 65536,
+    manifestData: sealedNoPolicyManifest,
+    inSealedAppBundle: false
+  )
+  assertTrue(pHarness == .init(imagePolicy: "masked", limits: .init(maxCropBytes: 500, maxCropPixels: 65536)), "standalone harness without sealedPolicy must forward valid narrowed caps")
+  launchTicketCapCasesPassed += 1
+
+  /* Negative 1-9: Disabled sealed policy, guide off, missing sealedPolicy in bundle, nil manifest in bundle,
+     malformed/fractional/zero sealed caps, missing/zero/over-hard-max Host caps, or text-only requested -> ALL fail closed to text-only with NO caps in launch_ticket! */
+  let negativeLaunchCases: [(String, CaptureMask.EffectiveLaunchImagePolicy)] = [
+    ("sealedImageDisabled", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: sealedDisabledManifest, inSealedAppBundle: true)),
+    ("sealedGuideOff", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: sealedGuideOffManifest, inSealedAppBundle: true)),
+    ("bundleMissingSealedPolicy", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: sealedNoPolicyManifest, inSealedAppBundle: true)),
+    ("bundleNilManifest", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: nil, inSealedAppBundle: true)),
+    ("sealedFractionalCap", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: sealedFractionalCapManifest, inSealedAppBundle: true)),
+    ("sealedZeroCap", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: sealedZeroCapManifest, inSealedAppBundle: true)),
+    ("sealedMalformedJson", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: sealedMalformedManifest, inSealedAppBundle: true)),
+    ("missingHostBytes", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: nil, launchMaxCropPixels: 65536, manifestData: sealedEnabledManifest, inSealedAppBundle: true)),
+    ("zeroHostPixels", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: 500, launchMaxCropPixels: 0, manifestData: sealedEnabledManifest, inSealedAppBundle: true)),
+    ("overHardMaxHostBytes", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "masked", launchMaxCropBytes: CaptureMask.hardMaxCropBytes + 1, launchMaxCropPixels: 65536, manifestData: sealedEnabledManifest, inSealedAppBundle: true)),
+    ("requestedTextOnly", CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(requestedImagePolicy: "text-only", launchMaxCropBytes: 500, launchMaxCropPixels: 65536, manifestData: sealedEnabledManifest, inSealedAppBundle: true)),
+  ]
+  for (name, res) in negativeLaunchCases {
+    assertTrue(res == .init(imagePolicy: "text-only", limits: nil), "negative sealed ceiling case '\(name)' must fail closed to text-only with nil limits")
+    var t: [String: Any] = ["type": "launch_ticket", "maxCropBytes": 999, "maxCropPixels": 999]
+    CaptureMask.applyLaunchImagePolicyToTicket(&t, resolved: res)
+    assertTrue((t["imagePolicy"] as? String) == "text-only" && t["maxCropBytes"] == nil && t["maxCropPixels"] == nil, "negative case '\(name)' must strip caps and set text-only on launch_ticket")
+    launchTicketCapCasesPassed += 1
+  }
 
   assertTrue(
     CaptureMask.validateObserveAppRequest(
@@ -331,6 +499,7 @@ do {
       "missingMaskGeometry": false,
       "hasSheetsOrOverlays": false,
       "layoutDigest": "abc123layout",
+      "layoutRevision": "1:1",
       "visualCues": [[
         "identifier": "fixture-static-visual-cue",
         "role": "AXImage",
@@ -344,10 +513,10 @@ do {
   assertTrue(sanitized.count == 1, "expected 1 sanitized window")
   assertTrue(sanitized[0]["_visualAudit"] == nil, "_visualAudit must be stripped")
   assertTrue(sanitized[0]["maskRects"] == nil, "maskRects must be stripped")
-  assertTrue(cands.count == 1 && cands[0].cgWindowId == 42 && cands[0].layoutDigest == "abc123layout", "visual candidate + layoutDigest parsed")
+  assertTrue(cands.count == 1 && cands[0].cgWindowId == 42 && cands[0].layoutDigest == "abc123layout" && cands[0].layoutRevision == "1:1", "visual candidate + layoutDigest + layoutRevision parsed")
 }
 
-/* 3. Eligibility & Finding #2 second-incomplete-window completeness checks. */
+/* 3. Eligibility, layoutRevision requirement, and multi-window scopeComplete checks. */
 func makeCandidate(
   winIdx: Int = 0,
   cgWinId: UInt32 = 101,
@@ -357,6 +526,7 @@ func makeCandidate(
   missingMask: Bool = false,
   sheets: Bool = false,
   layoutDigest: String = "digest_v1",
+  layoutRevision: String = "1:1",
   cues: [CaptureMask.VisualCueCandidate] = [
     .init(identifier: "fixture-static-visual-cue", role: "AXImage", subrole: "", bounds: .init(x: 260, y: 160, width: 120, height: 60))
   ],
@@ -375,6 +545,7 @@ func makeCandidate(
     missingMaskGeometry: missingMask,
     hasSheetsOrOverlays: sheets,
     layoutDigest: layoutDigest,
+    layoutRevision: layoutRevision,
     visualCues: cues,
     maskRects: masks
   )
@@ -382,6 +553,9 @@ func makeCandidate(
 
 do {
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate()]) != nil, "valid single cue must select")
+  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate()], scopeComplete: false) == nil, "scopeComplete=false must reject capture")
+  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(layoutRevision: "")]) == nil, "missing layoutRevision must return nil")
+  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(layoutRevision: "01:1")]) == nil, "malformed layoutRevision must return nil")
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(cues: [])]) == nil, "0 cues (text sufficient) must return nil")
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(enumComplete: false)]) == nil, "incomplete enumeration must return nil")
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(unknownChild: true)]) == nil, "unknown child must return nil")
@@ -412,17 +586,21 @@ do {
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(masks: staleMask)]) == nil, "out-of-window stale mask rect must be rejected")
 }
 
-/* 4. Finding #1 counterexamples at 1x, 2x, 3x: exact positive vs +1pt X/Y, +/-0.25pt subpixel, +/-1px dimension, changedChild, scale change! */
+/* 4. Finding #1 & #4 counterexamples at 1x, 2x, 3x: exact positive vs +1pt X/Y, +/-0.25pt subpixel,
+      +/-1px dimension, changedChild, scaleDrift, beyond2pt, AND transientMoveRestored (field shifts 6pt
+      into cue during capture and returns to exact original geometry before post-capture sample; monotonic
+      AXOctopusLayoutRevision advances 1:1 -> 1:3 -> MUST discard with 0 exposed red pixels!). */
 var driftCounterexamplesPassed = 0
 for scale in [1.0, 2.0, 3.0] {
-  for kind in ["exact", "shiftX1", "shiftY1", "subpixelPlus", "subpixelMinus", "dimPlus1", "dimMinus1", "changedChild", "scaleDrift", "beyond2pt"] {
+  for kind in ["exact", "shiftX1", "shiftY1", "subpixelPlus", "subpixelMinus", "dimPlus1", "dimMinus1", "changedChild", "scaleDrift", "beyond2pt", "transientMoveRestored", "preLayoutRevDrift"] {
     let dx: Double = (kind == "shiftX1") ? 1.0 : (kind == "subpixelPlus" ? 0.25 : (kind == "subpixelMinus" ? -0.25 : (kind == "beyond2pt" ? 2.0 : 0.0)))
     let dy: Double = (kind == "shiftY1") ? 1.0 : (kind == "subpixelPlus" ? 0.25 : 0.0)
     let extraW: Int = (kind == "dimPlus1") ? 1 : (kind == "dimMinus1" ? -1 : 0)
     let movedWin = CGRect(x: 100.0 + dx, y: 100.0 + dy, width: 420.0, height: 240.0)
     let movedCue = CGRect(x: 260.0 + dx, y: 160.0 + dy, width: 120.0, height: 60.0)
     let origRed = CaptureMask.MaskRect(x: 240.0, y: 160.0, width: 20.0, height: 60.0, reason: "secure_field")
-    let liveRed = CaptureMask.MaskRect(x: 240.0 + dx + (kind == "changedChild" ? 6.0 : 0.0), y: 160.0 + dy, width: 20.0, height: 60.0, reason: "secure_field")
+    let shiftChildInCapture: Double = (kind == "changedChild" || kind == "transientMoveRestored") ? 6.0 : 0.0
+    let liveRed = CaptureMask.MaskRect(x: 240.0 + dx + shiftChildInCapture, y: 160.0 + dy, width: 20.0, height: 60.0, reason: "secure_field")
 
     let image = makeSyntheticWindowImage(
       winX: Double(movedWin.minX),
@@ -437,20 +615,25 @@ for scale in [1.0, 2.0, 3.0] {
       extraPixelW: extraW
     )
 
+    var capCalled = 0
     let deps = CaptureMask.CapturePipelineDependencies(
       isOsSupported: { true },
       checkPermissions: { (true, true) },
       isActiveAndUnrevoked: { $0 == 7 },
       verifyTargetFixtureIdentity: { .init(ok: true, cdHash: "deadbeef01") },
-      validateWindowForCapture: { plan, disp, _ in
+      validateWindowForCapture: { plan, disp, _, _ in
         if disp == 0 {
-          return .init(ok: true, displayId: 77, pointPixelScale: scale, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
+          let preRev = (kind == "preLayoutRevDrift") ? "1:2" : plan.layoutRevision
+          return .init(ok: true, displayId: 77, pointPixelScale: scale, layoutDigest: plan.layoutDigest, layoutRevision: preRev, windowBounds: plan.windowBounds)
         }
+        /* For transientMoveRestored: windowBounds and layoutDigest match restored geometry, ONLY layoutRevision bumped 1:1 -> 1:3! */
         let postDigest = (kind == "changedChild") ? "digest_child_moved_6pt" : plan.layoutDigest
+        let postRev = (kind == "transientMoveRestored") ? "1:3" : plan.layoutRevision
         let postScale = (kind == "scaleDrift") ? (scale == 1.0 ? 2.0 : 1.0) : scale
-        return .init(ok: true, displayId: 77, pointPixelScale: postScale, layoutDigest: postDigest, windowBounds: movedWin)
+        return .init(ok: true, displayId: 77, pointPixelScale: postScale, layoutDigest: postDigest, layoutRevision: postRev, windowBounds: movedWin)
       },
       captureRawWindow: { _, _, _, stillActive in
+        capCalled += 1
         assertTrue(stillActive(), "stillActive must be true")
         return CaptureMask.CapturedWindowFrame(
           image: image,
@@ -476,6 +659,9 @@ for scale in [1.0, 2.0, 3.0] {
       assertTrue(audit.blueTopPixels > 0 && audit.greenBottomPixels > 0, "exact PNG must preserve cue pixels at scale=\(scale)")
     } else {
       assertTrue(out == nil, "counterexample '\(kind)' at scale=\(scale) MUST be discarded (returned non-nil)")
+      if kind == "preLayoutRevDrift" {
+        assertTrue(capCalled == 0, "preLayoutRevDrift must abort before captureRawWindow")
+      }
     }
     driftCounterexamplesPassed += 1
   }
@@ -528,9 +714,9 @@ for scale in scales {
       checkPermissions: { (true, true) },
       isActiveAndUnrevoked: { $0 == 7 },
       verifyTargetFixtureIdentity: { .init(ok: true, cdHash: "deadbeef01") },
-      validateWindowForCapture: { plan, expectedDisp, _ in
+      validateWindowForCapture: { plan, expectedDisp, _, _ in
         let d: UInt32 = expectedDisp == 0 ? 77 : expectedDisp
-        return .init(ok: true, displayId: d, pointPixelScale: scale, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
+        return .init(ok: true, displayId: d, pointPixelScale: scale, layoutDigest: plan.layoutDigest, layoutRevision: plan.layoutRevision, windowBounds: plan.windowBounds)
       },
       captureRawWindow: { plan, _, _, stillActive in
         assertTrue(stillActive(), "stillActive must be true")
@@ -564,59 +750,131 @@ for scale in scales {
   }
 }
 
-/* 6. Finding #3 final pre-dispatch handoff revalidation (Pause/Stop/seq/deadline/permission-loss after serialization). */
+/* 6. Mask2 Item #1: real closure-order final handoff revalidation (all 13 handoff.inc cases + during-send-revoke).
+      Proves 0 stale masked submissions even when Pause/Stop/ownership-loss/seq-advance/deadline occur INSIDE checkPermissions()! */
+var handoffCasesPassed = 0
+var staleMaskedPublished = 0
 do {
-  let textBytes = Data(#"{"ok":true,"revocationSeq":5,"windows":[]}"#.utf8)
-  let maskedBytes = Data(#"{"ok":true,"revocationSeq":5,"windows":[],"maskedView":{"pngBase64":"SECRET"}}"#.utf8)
+  let textBytes = Data(#"{"ok":true,"revocationSeq":7,"windows":[]}"#.utf8)
+  let maskedBytes = Data(#"{"ok":true,"revocationSeq":7,"windows":[],"maskedView":{"pngBase64":"SECRET"}}"#.utf8)
   let buildRev: (UInt64) -> Data = { seq in Data("{\"ok\":false,\"error\":\"revoked_during_observation\",\"revocationSeq\":\(seq),\"windows\":[]}".utf8) }
 
-  /* Case A: Active + permissions -> delivers masked bytes. */
-  var sentA: [Data] = []
-  let resA = CaptureMask.dispatchObserveAppReply(
-    textOnlyData: textBytes,
-    maskedData: maskedBytes,
-    expectedRevocationSeq: 5,
-    checkFinalAuthority: { .init(grantActive: true, hardStopped: false, permissionsOk: true, currentRevocationSeq: 5) },
-    buildRevokedData: buildRev,
-    sendData: { sentA.append($0); return true }
-  )
-  assertTrue(resA == .sentMasked && sentA == [maskedBytes], "active handoff must send masked bytes")
+  let handoffScenarios = [
+    "ok",
+    "screen",
+    "accessibility",
+    "before-pause",
+    "before-stop",
+    "before-lost",
+    "before-advance",
+    "before-timeout",
+    "during-perm-pause",
+    "during-perm-stop",
+    "during-perm-lost",
+    "during-perm-advance",
+    "during-perm-timeout",
+    "during-send-revoke",
+  ]
 
-  /* Case B: Pause during serialization -> NEVER sends masked bytes; sends revoked error reply. */
-  var sentB: [Data] = []
-  let resB = CaptureMask.dispatchObserveAppReply(
-    textOnlyData: textBytes,
-    maskedData: maskedBytes,
-    expectedRevocationSeq: 5,
-    checkFinalAuthority: { .init(grantActive: false, hardStopped: false, permissionsOk: true, currentRevocationSeq: 6) },
-    buildRevokedData: buildRev,
-    sendData: { sentB.append($0); return true }
-  )
-  assertTrue(resB == .sentRevoked && sentB.count == 1 && !String(data: sentB[0], encoding: .utf8)!.contains("pngBase64"), "pause during serialization must not send masked bytes")
+  for scenario in handoffScenarios {
+    var running = true
+    var paused = false
+    var stopped = false
+    var lost = false
+    var seq: UInt64 = 7
+    var nowNs: UInt64 = 100
+    let deadlineNs: UInt64 = 500
+    var axOk = true
+    var srOk = true
 
-  /* Case C: Stop / deadline during serialization -> drops immediately, sends ZERO bytes. */
-  var sentC: [Data] = []
-  let resC = CaptureMask.dispatchObserveAppReply(
-    textOnlyData: textBytes,
-    maskedData: maskedBytes,
-    expectedRevocationSeq: 5,
-    checkFinalAuthority: { .init(grantActive: false, hardStopped: true, permissionsOk: true, currentRevocationSeq: 6) },
-    buildRevokedData: buildRev,
-    sendData: { sentC.append($0); return true }
-  )
-  assertTrue(resC == .droppedStopped && sentC.isEmpty, "stop during serialization must send zero bytes")
+    switch scenario {
+    case "screen": srOk = false
+    case "accessibility": axOk = false
+    case "before-pause": paused = true
+    case "before-stop": stopped = true; running = false
+    case "before-lost": lost = true
+    case "before-advance": seq = 9
+    case "before-timeout": nowNs = 600
+    default: break
+    }
 
-  /* Case D: Screen Recording lost between serialization and dispatch (grant active) -> preserves text-only fallback! */
-  var sentD: [Data] = []
-  let resD = CaptureMask.dispatchObserveAppReply(
-    textOnlyData: textBytes,
-    maskedData: maskedBytes,
-    expectedRevocationSeq: 5,
-    checkFinalAuthority: { .init(grantActive: true, hardStopped: false, permissionsOk: false, currentRevocationSeq: 5) },
-    buildRevokedData: buildRev,
-    sendData: { sentD.append($0); return true }
-  )
-  assertTrue(resD == .sentTextFallback && sentD == [textBytes], "permission loss at handoff must fall back to text-only reply")
+    var snapCalls = 0
+    var permCalls = 0
+    var sentFrames: [Data] = []
+
+    let snapshotAuthority: () -> CaptureMask.FinalAuthoritySnapshot = {
+      snapCalls += 1
+      let timedOut = nowNs >= deadlineNs
+      let hardStopped = stopped || !running || timedOut
+      let grantActive = !hardStopped && !paused && !lost
+      return CaptureMask.FinalAuthoritySnapshot(
+        grantActive: grantActive,
+        hardStopped: hardStopped,
+        currentRevocationSeq: seq
+      )
+    }
+
+    let checkPermissions: () -> Bool = {
+      permCalls += 1
+      switch scenario {
+      case "during-perm-pause": paused = true
+      case "during-perm-stop": stopped = true; running = false
+      case "during-perm-lost": lost = true
+      case "during-perm-advance": seq = 9
+      case "during-perm-timeout": nowNs = 600
+      default: break
+      }
+      return axOk && srOk
+    }
+
+    let res = CaptureMask.dispatchObserveAppReply(
+      textOnlyData: textBytes,
+      maskedData: maskedBytes,
+      expectedRevocationSeq: 7,
+      snapshotAuthority: snapshotAuthority,
+      checkPermissions: checkPermissions,
+      buildRevokedData: buildRev,
+      sendData: { payload in
+        if scenario == "during-send-revoke" {
+          stopped = true
+          running = false
+          /* Mirrors main.swift final check directly before assist_send_frame! */
+          let finalCheck = snapshotAuthority()
+          if finalCheck.hardStopped || !finalCheck.grantActive || finalCheck.currentRevocationSeq != 7 {
+            return false
+          }
+        }
+        sentFrames.append(payload)
+        return true
+      }
+    )
+
+    let sentMasked = sentFrames.contains(where: { String(data: $0, encoding: .utf8)?.contains("pngBase64") == true })
+    if scenario != "ok" && sentMasked {
+      staleMaskedPublished += 1
+    }
+
+    switch scenario {
+    case "ok":
+      assertTrue(res == .sentMasked && sentFrames == [maskedBytes] && snapCalls == 2 && permCalls == 1, "handoff ok failed")
+    case "screen", "accessibility":
+      assertTrue(res == .sentTextFallback && sentFrames == [textBytes] && permCalls == 1 && snapCalls == 2, "handoff perm fallback failed: \(scenario)")
+    case "before-pause", "before-lost", "before-advance":
+      assertTrue(res == .sentRevoked && sentFrames.count == 1 && !sentMasked && permCalls == 0, "handoff before-revoke failed: \(scenario)")
+    case "before-stop", "before-timeout":
+      assertTrue(res == .droppedStopped && sentFrames.isEmpty && permCalls == 0, "handoff before-hardstop failed: \(scenario)")
+    case "during-perm-pause", "during-perm-lost", "during-perm-advance":
+      assertTrue(res == .sentRevoked && sentFrames.count == 1 && !sentMasked && permCalls == 1 && snapCalls >= 2, "handoff during-perm-revoke MUST send revoked, never masked: \(scenario)")
+    case "during-perm-stop", "during-perm-timeout":
+      assertTrue(res == .droppedStopped && sentFrames.isEmpty && permCalls == 1 && snapCalls == 2, "handoff during-perm-hardstop MUST drop, never send masked: \(scenario)")
+    case "during-send-revoke":
+      assertTrue(res == .sendFailed && sentFrames.isEmpty && !sentMasked, "handoff during-send-revoke must not emit frame")
+    default:
+      fail("unexpected scenario: \(scenario)")
+    }
+    handoffCasesPassed += 1
+  }
+  assertTrue(staleMaskedPublished == 0, "staleMaskedPublished must be 0")
 
   /* Case E: Mid-raster cancellation aborts applyMasksToImage / processCapturedFrame cleanly. */
   let cueRect = CGRect(x: 260, y: 160, width: 120, height: 60)
@@ -681,12 +939,12 @@ do {
         return true
       },
       verifyTargetFixtureIdentity: { idCalls += 1; return idCalls == 1 ? preId : postId },
-      validateWindowForCapture: { plan, _, _ in
+      validateWindowForCapture: { plan, _, _, _ in
         valCalls += 1
         if valCalls == 1 {
-          return .init(ok: preWinOk, displayId: preDisp, pointPixelScale: 2.0, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
+          return .init(ok: preWinOk, displayId: preDisp, pointPixelScale: 2.0, layoutDigest: plan.layoutDigest, layoutRevision: plan.layoutRevision, windowBounds: plan.windowBounds)
         }
-        return .init(ok: postWinOk, displayId: postDisp, pointPixelScale: 2.0, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
+        return .init(ok: postWinOk, displayId: postDisp, pointPixelScale: 2.0, layoutDigest: plan.layoutDigest, layoutRevision: plan.layoutRevision, windowBounds: plan.windowBounds)
       },
       captureRawWindow: { plan, _, _, stillActive in
         capCalls += 1
@@ -701,6 +959,7 @@ do {
     )
     let res = CaptureMask.captureEligibleMaskedView(
       candidates: [overrideCand ?? cand],
+      scopeComplete: true,
       limits: limits,
       expectedRevocationSeq: 3,
       captureDeadlineNs: assist_monotonic_ns() + 5_000_000_000,
@@ -710,6 +969,22 @@ do {
   }
 
   assertTrue(runCase().out != nil, "baseline must succeed")
+  let incompleteScope = CaptureMask.captureEligibleMaskedView(
+    candidates: [cand],
+    scopeComplete: false,
+    limits: .init(maxCropBytes: 524288, maxCropPixels: 1048576),
+    expectedRevocationSeq: 3,
+    captureDeadlineNs: assist_monotonic_ns() + 5_000_000_000,
+    deps: CaptureMask.CapturePipelineDependencies(
+      isOsSupported: { true },
+      checkPermissions: { (true, true) },
+      isActiveAndUnrevoked: { _ in true },
+      verifyTargetFixtureIdentity: { .init(ok: true, cdHash: "aa11") },
+      validateWindowForCapture: { plan, _, _, _ in .init(ok: true, displayId: 10, pointPixelScale: 2.0, layoutDigest: plan.layoutDigest, layoutRevision: plan.layoutRevision, windowBounds: plan.windowBounds) },
+      captureRawWindow: { _, _, _, _ in fail("scopeComplete=false must never call captureRawWindow") }
+    )
+  )
+  assertTrue(incompleteScope == nil, "scopeComplete=false must discard before capture")
   let mac13 = runCase(osSupported: false)
   assertTrue(mac13.out == nil && mac13.captureCalls == 0, "macOS 13 must not capture")
   assertTrue(runCase(prePerms: (true, false)).captureCalls == 0, "denied SR must not capture")
@@ -774,7 +1049,7 @@ do {
   assertTrue(stoppedBeforeSck == nil, "captureSingleWindowBoundedSCK must exit immediately when inactive")
 }
 
-print("{\"ok\":true,\"matrixVerified\":\(matrixVerified),\"driftCounterexamplesPassed\":\(driftCounterexamplesPassed)}")
+print("{\"ok\":true,\"matrixVerified\":\(matrixVerified),\"driftCounterexamplesPassed\":\(driftCounterexamplesPassed),\"handoffCasesPassed\":\(handoffCasesPassed),\"staleMaskedPublished\":\(staleMaskedPublished),\"acceptedFractionInputs\":\(acceptedFractionInputs),\"rejectedInvalidNumericCount\":\(rejectedInvalidNumericCount),\"launchTicketCapCasesPassed\":\(launchTicketCapCasesPassed)}")
 `)
 
     const compile = spawnSync(
@@ -804,10 +1079,24 @@ print("{\"ok\":true,\"matrixVerified\":\(matrixVerified),\"driftCounterexamplesP
 
     const run = spawnSync(runnerBin, [], { encoding: 'utf8', timeout: 30_000 })
     expect(run.status, run.stderr || run.stdout).toBe(0)
-    const result = JSON.parse(run.stdout.trim()) as { ok: boolean; matrixVerified: number; driftCounterexamplesPassed: number }
+    const result = JSON.parse(run.stdout.trim()) as {
+      ok: boolean
+      matrixVerified: number
+      driftCounterexamplesPassed: number
+      handoffCasesPassed: number
+      staleMaskedPublished: number
+      acceptedFractionInputs: number
+      rejectedInvalidNumericCount: number
+      launchTicketCapCasesPassed: number
+    }
     expect(result.ok).toBe(true)
     expect(result.matrixVerified).toBe(9)
-    expect(result.driftCounterexamplesPassed).toBe(30)
+    expect(result.driftCounterexamplesPassed).toBe(36)
+    expect(result.handoffCasesPassed).toBe(14)
+    expect(result.staleMaskedPublished).toBe(0)
+    expect(result.acceptedFractionInputs).toBe(0)
+    expect(result.rejectedInvalidNumericCount).toBe(26)
+    expect(result.launchTicketCapCasesPassed).toBe(16)
   }, 120_000)
 
   it('compiles LaunchConfig from main.swift and verifies optional maxCropBytes/maxCropPixels decoding and fail-closed defaults', async () => {
@@ -893,15 +1182,15 @@ print("{\\"ok\\":true}")
     expect(JSON.parse(run.stdout.trim())).toEqual({ ok: true })
   }, 60_000)
 
-  it('compiles real assist_ax.m collector & layout re-audit against isolated AX dictionaries and proves zero value requests on secure/uncertain/AXImage/text-only paths', async () => {
+  it('compiles real assist_ax.m multi-window collector, layout re-audit, and deadline checks against isolated AX dictionaries', async () => {
     const axSrc = await readFile(join(NATIVE_ASSIST_DIR, 'core/assist_ax.m'), 'utf8')
 
     const strStart = axSrc.indexOf('static NSString *ax_copy_string_strict(')
     const strEnd = axSrc.indexOf('static bool ax_copy_frame_strict(')
     const predStart = axSrc.indexOf('static bool is_secure_control(')
-    const predEnd = axSrc.indexOf('static bool ax_window_has_sheets(')
-    const ruleStart = axSrc.indexOf('static bool control_matches_allowlist_rules(')
-    const ruleEnd = axSrc.indexOf('char *assist_collect_app_controls_scoped_visual_json(')
+    const predEnd = axSrc.indexOf('static uint32_t ax_window_cg_id(')
+    const pathStart = axSrc.indexOf('static bool path_has_dot_segments(')
+    const collectorEnd = axSrc.indexOf('char *assist_collect_app_controls_scoped_json(')
     const auditStart = axSrc.indexOf('static void audit_window_visual_layout_only(')
     const auditEnd = axSrc.indexOf('bool assist_validate_window_for_capture(')
 
@@ -909,20 +1198,26 @@ print("{\\"ok\\":true}")
     expect(strEnd).toBeGreaterThan(strStart)
     expect(predStart).toBeGreaterThan(-1)
     expect(predEnd).toBeGreaterThan(predStart)
-    expect(ruleStart).toBeGreaterThan(-1)
-    expect(ruleEnd).toBeGreaterThan(ruleStart)
+    expect(pathStart).toBeGreaterThan(-1)
+    expect(collectorEnd).toBeGreaterThan(pathStart)
     expect(auditStart).toBeGreaterThan(-1)
     expect(auditEnd).toBeGreaterThan(auditStart)
 
     const slice = [
       axSrc.slice(strStart, strEnd),
       axSrc.slice(predStart, predEnd),
-      axSrc.slice(ruleStart, ruleEnd),
+      axSrc.slice(pathStart, collectorEnd),
       axSrc.slice(auditStart, auditEnd),
-    ].join('\n').replaceAll('AXUIElementCopyAttributeValue', 'fakeAxCopy')
+    ]
+      .join('\n')
+      .replaceAll('AXUIElementCopyAttributeValue', 'fakeAxCopy')
+      .replaceAll('AXUIElementCreateApplication', 'fakeAxCreateApp')
+      .replaceAll('AXUIElementSetMessagingTimeout', 'fakeAxSetTimeout')
+      .replaceAll('AXIsProcessTrusted', 'fakeAxTrusted')
+      .replaceAll('assist_get_process_info', 'fakeGetProcInfo')
 
     /* External guard: prove the inert probe has zero live AX, CGWindow, or process/signal APIs. */
-    expect(slice).not.toMatch(/AXUIElementCopy|AXIsProcess|CGWindow|kill\(|signal\(/)
+    expect(slice).not.toMatch(/AXUIElementCopy|AXUIElementCreate|AXIsProcess|CGWindow|kill\(|signal\(/)
 
     const probeM = join(workDir, 'inert_ax_dict_probe.m')
     const probeBin = join(workDir, 'inert_ax_dict_probe')
@@ -930,9 +1225,13 @@ print("{\\"ok\\":true}")
       probeM,
       `#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef CFTypeRef AXUIElementRef;
@@ -948,22 +1247,103 @@ enum { kAXErrorSuccess = 0, kAXErrorAttributeUnsupported = 1, kAXErrorNoValue = 
 #define kAXTitleUIElementAttribute CFSTR("label")
 #define kAXEnabledAttribute CFSTR("enabled")
 #define kAXFocusedAttribute CFSTR("focused")
+#define kAXWindowsAttribute CFSTR("windows")
+#define kAXMinimizedAttribute CFSTR("minimized")
+#define kAXDocumentAttribute CFSTR("doc")
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
+
+typedef struct {
+  uint64_t start_sec;
+  uint64_t start_usec;
+  char path[1024];
+} AssistProcessInfo;
 
 static _Atomic bool g_stop_flag = false;
 static _Atomic bool g_paused_flag = false;
 static _Atomic bool g_ownership_lost_flag = false;
-static int g_value_requests = 0;
+static pthread_mutex_t g_obs_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_obs_generation = 0;
 
-static uint64_t assist_monotonic_ns(void) { return 1000ULL; }
-static bool capture_deadline_or_revoked(uint64_t seq, uint64_t dl) { (void)seq; (void)dl; return false; }
+static int g_value_requests = 0;
+static int g_layout_rev_requests = 0;
+static int g_total_ax_calls = 0;
+static uint64_t g_fake_now_ns = 1000ULL;
+static uint64_t g_clock_bump_after_role = 0ULL;
+static int g_calls_after_deadline = 0;
+static uint64_t g_active_probe_deadline = 0ULL;
+static NSDictionary *g_fake_app = nil;
+
+static uint64_t assist_monotonic_ns(void) { return g_fake_now_ns; }
+
+static bool capture_deadline_or_revoked(uint64_t seq, uint64_t dl) {
+  (void)seq;
+  return atomic_load(&g_stop_flag) || atomic_load(&g_paused_flag) || atomic_load(&g_ownership_lost_flag)
+    || (dl > 0 && assist_monotonic_ns() >= dl);
+}
+
+static bool fakeAxTrusted(void) { return true; }
+static bool fakeGetProcInfo(int32_t pid, AssistProcessInfo *out) {
+  (void)pid;
+  out->start_sec = 100;
+  out->start_usec = 200;
+  strlcpy(out->path, "/private/tmp/inert", sizeof(out->path));
+  return true;
+}
+static AXUIElementRef fakeAxCreateApp(int32_t pid) {
+  (void)pid;
+  return (AXUIElementRef)CFRetain((__bridge CFTypeRef)g_fake_app);
+}
+static void fakeAxSetTimeout(AXUIElementRef el, float sec) { (void)el; (void)sec; }
+static void clear_observed_controls_locked(void) {}
+static bool register_observed_window(
+  int32_t pid, uint64_t start_sec, uint64_t start_usec, int32_t window_index,
+  uint32_t cg_window_id, AXUIElementRef window_ref, NSString *window_title,
+  NSString *document, const char *layout_digest, const char *layout_revision, CGRect bounds
+) {
+  (void)pid; (void)start_sec; (void)start_usec; (void)window_index; (void)cg_window_id;
+  (void)window_ref; (void)window_title; (void)document; (void)layout_digest; (void)layout_revision; (void)bounds;
+  return true;
+}
+
+static char *json_object_to_cstr(id obj) {
+  NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingSortedKeys error:nil];
+  if (data == nil) return strdup("{\\"ok\\":false}");
+  char *buf = (char *)malloc(data.length + 1);
+  memcpy(buf, data.bytes, data.length);
+  buf[data.length] = '\\0';
+  return buf;
+}
+
+static uint32_t ax_window_cg_id(AXUIElementRef win) {
+  NSDictionary *obj = (__bridge NSDictionary *)win;
+  NSNumber *n = obj[@"cgId"];
+  return n != nil ? n.unsignedIntValue : 101;
+}
 
 static AXError fakeAxCopy(CFTypeRef e, CFStringRef a, CFTypeRef *res) {
   NSDictionary *obj = (__bridge NSDictionary *)e;
   NSString *key = (__bridge NSString *)a;
+  if (g_active_probe_deadline > 0 && g_fake_now_ns >= g_active_probe_deadline) {
+    g_calls_after_deadline++;
+  }
+  g_total_ax_calls++;
   if ([key isEqualToString:@"value"]) g_value_requests++;
+  if ([key isEqualToString:@"AXOctopusLayoutRevision"]) g_layout_rev_requests++;
   if ([obj[@"fail"] isEqual:key]) return kAXErrorCannotComplete;
   id value = obj[key];
+  if ([key isEqualToString:@"AXOctopusLayoutRevision"] && [value isKindOfClass:[NSMutableArray class]]) {
+    NSMutableArray *seqArr = (NSMutableArray *)value;
+    if (seqArr.count > 0) {
+      id first = seqArr[0];
+      if (seqArr.count > 1) [seqArr removeObjectAtIndex:0];
+      value = first;
+    } else {
+      value = nil;
+    }
+  }
+  if ([key isEqualToString:@"role"] && g_clock_bump_after_role > 0) {
+    g_fake_now_ns += g_clock_bump_after_role;
+  }
   if (value == nil) return kAXErrorAttributeUnsupported;
   *res = CFRetain((__bridge CFTypeRef)value);
   return kAXErrorSuccess;
@@ -971,6 +1351,7 @@ static AXError fakeAxCopy(CFTypeRef e, CFStringRef a, CFTypeRef *res) {
 
 static bool ax_copy_frame_strict(CFTypeRef e, CGRect *r) {
   NSDictionary *obj = (__bridge NSDictionary *)e;
+  if ([obj[@"fail"] isEqual:@"frame"]) return false;
   NSDictionary *fr = obj[@"frame"];
   if (fr != nil) {
     *r = CGRectMake([fr[@"x"] doubleValue], [fr[@"y"] doubleValue], [fr[@"w"] doubleValue], [fr[@"h"] doubleValue]);
@@ -992,6 +1373,10 @@ ${slice}
 
 static NSDictionary *runTrial(NSDictionary *el, bool collectVisual) {
   g_value_requests = 0;
+  g_clock_bump_after_role = 0;
+  g_active_probe_deadline = 0;
+  g_calls_after_deadline = 0;
+  g_fake_now_ns = 1000ULL;
   AssistWindowVisualAudit au;
   memset(&au, 0, sizeof(au));
   au.enumeration_complete = true;
@@ -1013,6 +1398,54 @@ static NSDictionary *runTrial(NSDictionary *el, bool collectVisual) {
     @"reported": @(secReads),
     @"controls": @(controls.count),
     @"cues": @(cues.count),
+  };
+}
+
+static NSDictionary *runMultiWindowCollect(NSArray *windows, bool collectVisual) {
+  g_value_requests = 0;
+  g_layout_rev_requests = 0;
+  g_clock_bump_after_role = 0;
+  g_active_probe_deadline = 0;
+  g_calls_after_deadline = 0;
+  g_fake_now_ns = 1000ULL;
+  g_fake_app = @{@"windows": windows};
+  const char *allowedDocs[] = { "file:///private/tmp/octopus-fixture/form.draft", "file:///private/tmp/octopus-fixture/notes.draft" };
+  const char *roles[] = { "AXTextField" };
+  const char *ids[] = { "fixture-field" };
+  uint64_t secReads = 0;
+  char *raw = assist_collect_app_controls_scoped_visual_json(
+    1234, 1000, 400, true, collectVisual, 0,
+    allowedDocs, 2, roles, ids, 1, &secReads
+  );
+  NSData *d = [NSData dataWithBytes:raw length:strlen(raw)];
+  free(raw);
+  NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  NSArray *outWins = parsed[@"windows"] ?: @[];
+  int totalCues = 0;
+  int totalControls = 0;
+  bool win0Complete = false;
+  NSString *win0Rev = @"";
+  for (NSUInteger i = 0; i < outWins.count; i++) {
+    NSDictionary *w = outWins[i];
+    totalControls += (int)[(NSArray *)w[@"controls"] count];
+    NSDictionary *va = w[@"_visualAudit"];
+    if (va != nil) {
+      totalCues += (int)[(NSArray *)va[@"visualCues"] count];
+      if (i == 0) {
+        win0Complete = [va[@"enumerationComplete"] boolValue];
+        win0Rev = va[@"layoutRevision"] ?: @"";
+      }
+    }
+  }
+  return @{
+    @"ok": parsed[@"ok"] ?: @NO,
+    @"scopeComplete": parsed[@"_visualScopeComplete"] ?: @NO,
+    @"windowCount": @(outWins.count),
+    @"totalControls": @(totalControls),
+    @"totalCues": @(totalCues),
+    @"win0Complete": @(win0Complete),
+    @"win0Rev": win0Rev,
+    @"layoutRevRequests": @(g_layout_rev_requests),
   };
 }
 
@@ -1048,13 +1481,126 @@ int main(void) {
     NSMutableArray *cuesA = [NSMutableArray array], *masksA = [NSMutableArray array];
     audit_window_visual_layout_only((__bridge CFTypeRef)winA, 0, 400, 1, 0, cuesA, masksA, &auA);
     char digA[65] = {0};
-    compute_window_layout_digest(101, @"Form", @"file:///tmp/form.draft", CGRectMake(100,100,420,240), &auA, cuesA, masksA, digA, sizeof(digA));
+    compute_window_layout_digest(101, @"Form", @"file:///tmp/form.draft", @"1:1", CGRectMake(100,100,420,240), &auA, cuesA, masksA, digA, sizeof(digA));
 
     AssistWindowVisualAudit auB = {.enumeration_complete = true};
     NSMutableArray *cuesB = [NSMutableArray array], *masksB = [NSMutableArray array];
     audit_window_visual_layout_only((__bridge CFTypeRef)winB, 0, 400, 1, 0, cuesB, masksB, &auB);
+    int reauditValueRequests = g_value_requests;
     char digB[65] = {0};
-    compute_window_layout_digest(101, @"Form", @"file:///tmp/form.draft", CGRectMake(100,100,420,240), &auB, cuesB, masksB, digB, sizeof(digB));
+    compute_window_layout_digest(101, @"Form", @"file:///tmp/form.draft", @"1:1", CGRectMake(100,100,420,240), &auB, cuesB, masksB, digB, sizeof(digB));
+
+    /* Prove layoutDigest binds layoutRevision even when child geometry is identical! */
+    char digRevB[65] = {0};
+    compute_window_layout_digest(101, @"Form", @"file:///tmp/form.draft", @"1:2", CGRectMake(100,100,420,240), &auA, cuesA, masksA, digRevB, sizeof(digRevB));
+
+    /* Mask2 Item #3 deadline probe (extra.log-style): clock crosses deadline on first role read -> 0 later AX calls! */
+    g_fake_now_ns = 1ULL;
+    g_active_probe_deadline = 2ULL;
+    g_clock_bump_after_role = 5ULL;
+    g_calls_after_deadline = 0;
+    AssistWindowVisualAudit auDl = {.enumeration_complete = true};
+    NSMutableArray *cuesDl = [NSMutableArray array], *masksDl = [NSMutableArray array];
+    audit_window_visual_layout_only(
+      (__bridge CFTypeRef)@{@"role": @"AXImage", @"id": @"fixture-static-visual-cue", @"sub": @""},
+      0, 400, 1, 2ULL, cuesDl, masksDl, &auDl
+    );
+    int auditCallsAfterDeadline = g_calls_after_deadline;
+    bool auditDeadlineComplete = auDl.enumeration_complete;
+
+    g_fake_now_ns = 1ULL;
+    g_active_probe_deadline = 2ULL;
+    g_clock_bump_after_role = 5ULL;
+    g_calls_after_deadline = 0;
+    AssistWindowVisualAudit colDl = {.enumeration_complete = true};
+    uint64_t secDl = 0;
+    NSMutableArray *cDl = [NSMutableArray array], *mDl = [NSMutableArray array], *vcDl = [NSMutableArray array], *vmDl = [NSMutableArray array];
+    collect_controls_recursive(
+      (__bridge CFTypeRef)@{@"role": @"AXTextField", @"id": @"fixture-field", @"value": @"abc", @"cas": @YES},
+      NULL, 0, 0, 0, 0, @"", @"", 0, 400, true, true, 2ULL, NULL, NULL, 0,
+      cDl, mDl, vcDl, vmDl, &colDl, &secDl
+    );
+    int collectCallsAfterDeadline = g_calls_after_deadline;
+    bool collectDeadlineComplete = colDl.enumeration_complete;
+
+    /* Mask2 Item #2 & #4: REAL assist_collect_app_controls_scoped_visual_json multi-window scenarios! */
+    NSDictionary *goodWin0 = @{
+      @"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @NO,
+      @"doc": @"file:///private/tmp/octopus-fixture/form.draft", @"title": @"Form", @"cgId": @101,
+      @"AXOctopusLayoutRevision": @"1:1",
+      @"frame": @{@"x": @100, @"y": @100, @"w": @420, @"h": @240},
+      @"kids": @[
+        @{@"role": @"AXTextField", @"id": @"fixture-field", @"value": @"ok", @"cas": @YES, @"frame": @{@"x": @120, @"y": @140, @"w": @100, @"h": @24}},
+        @{@"role": @"AXImage", @"id": @"fixture-static-visual-cue", @"frame": @{@"x": @260, @"y": @160, @"w": @120, @"h": @60}},
+      ],
+    };
+    NSDictionary *goodWin1 = @{
+      @"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @NO,
+      @"doc": @"file:///private/tmp/octopus-fixture/notes.draft", @"title": @"Notes", @"cgId": @102,
+      @"AXOctopusLayoutRevision": @"2:1",
+      @"frame": @{@"x": @560, @"y": @100, @"w": @420, @"h": @240},
+      @"kids": @[
+        @{@"role": @"AXTextField", @"id": @"fixture-field", @"value": @"note", @"cas": @YES, @"frame": @{@"x": @580, @"y": @140, @"w": @100, @"h": @24}},
+      ],
+    };
+    NSDictionary *dupWin1 = @{
+      @"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @NO,
+      @"doc": @"file:///private/tmp/octopus-fixture/notes.draft", @"title": @"Notes", @"cgId": @102,
+      @"AXOctopusLayoutRevision": @"2:1",
+      @"frame": @{@"x": @560, @"y": @100, @"w": @420, @"h": @240},
+      @"kids": @[
+        @{@"role": @"AXImage", @"id": @"fixture-static-visual-cue", @"frame": @{@"x": @700, @"y": @160, @"w": @120, @"h": @60}},
+      ],
+    };
+    NSDictionary *failedChildWin1 = @{
+      @"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @NO,
+      @"doc": @"file:///private/tmp/octopus-fixture/notes.draft", @"title": @"Notes", @"cgId": @102,
+      @"AXOctopusLayoutRevision": @"2:1",
+      @"frame": @{@"x": @560, @"y": @100, @"w": @420, @"h": @240},
+      @"kids": @[
+        @{@"role": @"AXTextField", @"id": @"fixture-field", @"fail": @"sub"},
+      ],
+    };
+    NSDictionary *failedFrameWin1 = @{
+      @"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @NO,
+      @"doc": @"file:///private/tmp/octopus-fixture/notes.draft", @"title": @"Notes", @"cgId": @102,
+      @"AXOctopusLayoutRevision": @"2:1", @"fail": @"frame",
+    };
+    NSDictionary *failedDocWin1 = @{
+      @"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @NO,
+      @"fail": @"doc", @"title": @"Unknown", @"cgId": @102,
+    };
+    NSDictionary *failedSubWin1 = @{
+      @"role": @"AXWindow", @"fail": @"sub", @"minimized": @NO,
+      @"doc": @"file:///private/tmp/octopus-fixture/notes.draft", @"title": @"Unknown", @"cgId": @102,
+    };
+    NSDictionary *failedMinWin1 = @{
+      @"role": @"AXWindow", @"sub": @"AXStandardWindow", @"fail": @"minimized",
+      @"doc": @"file:///private/tmp/octopus-fixture/notes.draft", @"title": @"Unknown", @"cgId": @102,
+    };
+    NSDictionary *excludedDialog = @{@"role": @"AXWindow", @"sub": @"AXDialog", @"doc": @"file:///private/tmp/octopus-fixture/notes.draft"};
+    NSDictionary *excludedMin = @{@"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @YES, @"doc": @"file:///private/tmp/octopus-fixture/notes.draft"};
+    NSDictionary *excludedOutOfScope = @{@"role": @"AXWindow", @"sub": @"AXStandardWindow", @"minimized": @NO, @"doc": @"file:///private/tmp/other/secret.txt"};
+
+    NSMutableDictionary *missingRevWin0 = [goodWin0 mutableCopy];
+    [missingRevWin0 removeObjectForKey:@"AXOctopusLayoutRevision"];
+    NSMutableDictionary *malformedRevWin0 = [goodWin0 mutableCopy];
+    malformedRevWin0[@"AXOctopusLayoutRevision"] = @"01:1";
+    NSMutableDictionary *mutatedRevWin0 = [goodWin0 mutableCopy];
+    mutatedRevWin0[@"AXOctopusLayoutRevision"] = [NSMutableArray arrayWithObjects:@"1:1", @"1:2", nil];
+
+    NSDictionary *mwPlain = runMultiWindowCollect(@[goodWin0, goodWin1], true);
+    NSDictionary *mwDuplicate = runMultiWindowCollect(@[goodWin0, dupWin1], true);
+    NSDictionary *mwFailedChild = runMultiWindowCollect(@[goodWin0, failedChildWin1], true);
+    NSDictionary *mwFailedFrame = runMultiWindowCollect(@[goodWin0, failedFrameWin1], true);
+    NSDictionary *mwFailedDoc = runMultiWindowCollect(@[goodWin0, failedDocWin1], true);
+    NSDictionary *mwFailedSub = runMultiWindowCollect(@[goodWin0, failedSubWin1], true);
+    NSDictionary *mwFailedMin = runMultiWindowCollect(@[goodWin0, failedMinWin1], true);
+    NSDictionary *mwConfirmedExcl = runMultiWindowCollect(@[goodWin0, excludedDialog, excludedMin, excludedOutOfScope], true);
+    NSDictionary *mwMissingRev = runMultiWindowCollect(@[missingRevWin0], true);
+    NSDictionary *mwMalformedRev = runMultiWindowCollect(@[malformedRevWin0], true);
+    NSDictionary *mwMutatedRev = runMultiWindowCollect(@[mutatedRevWin0], true);
+    NSDictionary *mwTextOnlyNoRev = runMultiWindowCollect(@[missingRevWin0], false);
 
     NSDictionary *out = @{
       @"secure": tSecure,
@@ -1065,8 +1611,25 @@ int main(void) {
       @"cueTextOnly": tCueTextOnly,
       @"cueSubFailed": tCueSubFailed,
       @"otherImg": tOtherImg,
-      @"reauditValueRequests": @(g_value_requests),
+      @"reauditValueRequests": @(reauditValueRequests),
       @"layoutDigestChanged": @((bool)(strcmp(digA, digB) != 0 && digA[0] != '\\0' && digB[0] != '\\0')),
+      @"layoutDigestBindsRevision": @((bool)(strcmp(digA, digRevB) != 0 && digRevB[0] != '\\0')),
+      @"auditCallsAfterDeadline": @(auditCallsAfterDeadline),
+      @"auditDeadlineComplete": @(auditDeadlineComplete),
+      @"collectCallsAfterDeadline": @(collectCallsAfterDeadline),
+      @"collectDeadlineComplete": @(collectDeadlineComplete),
+      @"mwPlain": mwPlain,
+      @"mwDuplicate": mwDuplicate,
+      @"mwFailedChild": mwFailedChild,
+      @"mwFailedFrame": mwFailedFrame,
+      @"mwFailedDoc": mwFailedDoc,
+      @"mwFailedSub": mwFailedSub,
+      @"mwFailedMin": mwFailedMin,
+      @"mwConfirmedExcl": mwConfirmedExcl,
+      @"mwMissingRev": mwMissingRev,
+      @"mwMalformedRev": mwMalformedRev,
+      @"mwMutatedRev": mwMutatedRev,
+      @"mwTextOnlyNoRev": mwTextOnlyNoRev,
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:nil];
     fwrite(json.bytes, 1, json.length, stdout);
@@ -1094,6 +1657,23 @@ int main(void) {
       otherImg: { complete: false, valueRequests: 0, reported: 0, controls: 0, cues: 0 },
       reauditValueRequests: 0,
       layoutDigestChanged: true,
+      layoutDigestBindsRevision: true,
+      auditCallsAfterDeadline: 0,
+      auditDeadlineComplete: false,
+      collectCallsAfterDeadline: 0,
+      collectDeadlineComplete: false,
+      mwPlain: { ok: true, scopeComplete: true, windowCount: 2, totalControls: 2, totalCues: 1, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 4 },
+      mwDuplicate: { ok: true, scopeComplete: true, windowCount: 2, totalControls: 1, totalCues: 2, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 4 },
+      mwFailedChild: { ok: true, scopeComplete: false, windowCount: 2, totalControls: 1, totalCues: 1, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 4 },
+      mwFailedFrame: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 2 },
+      mwFailedDoc: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 2 },
+      mwFailedSub: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 2 },
+      mwFailedMin: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 2 },
+      mwConfirmedExcl: { ok: true, scopeComplete: true, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: true, win0Rev: '1:1', layoutRevRequests: 2 },
+      mwMissingRev: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: false, win0Rev: '', layoutRevRequests: 2 },
+      mwMalformedRev: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: false, win0Rev: '', layoutRevRequests: 2 },
+      mwMutatedRev: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 1, win0Complete: false, win0Rev: '', layoutRevRequests: 2 },
+      mwTextOnlyNoRev: { ok: true, scopeComplete: false, windowCount: 1, totalControls: 1, totalCues: 0, win0Complete: false, win0Rev: '', layoutRevRequests: 0 },
     })
   }, 60_000)
 })
