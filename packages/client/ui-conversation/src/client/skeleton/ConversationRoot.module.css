@@ -568,3 +568,70 @@ button.crumb:hover {
 .pinToggle { flex: none; padding: 4px 8px; border: none; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; }
 
 .pinToggle[aria-pressed="true"] { color: var(--dsw-alias-label-primary); }
+
+.readOnlyComposer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0 24px 20px;
+  min-height: 54px;
+  padding: 10px 16px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.readOnlyComposer strong {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+.readOnlyStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.recoveryCard {
+  margin: 0 24px;
+  padding: 10px 16px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.recoveryList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.recoveryRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.recoverySummary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.recoveryField {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+.recoveryOutcome,
+.recoveryCheckResult {
+  color: var(--dsw-alias-label-tertiary);
+}

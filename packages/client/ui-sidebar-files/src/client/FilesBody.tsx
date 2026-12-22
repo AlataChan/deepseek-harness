@@ -144,6 +144,7 @@ export function FilesBody({
   const { tab } = useTabInfo()
   useEffect(() => tab.actions.bindCommands({ refresh: () => { refresh(tab.id) } }), [tab.actions, tab.id, refresh])
   const { signal, actions: tabActions } = tab
+  const readOnly = useSessions(sessions => sessions.byId[sessionId]?.readOnly === true)
   const cwd = useSessions(sessions => sessions.byId[sessionId]?.cwd)
   const state = useStore(store => store.byTab[tab.id])
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -168,11 +169,11 @@ export function FilesBody({
   useEffect(() => {
     // A bucket gone because the record aborted must not be re-seeded by a
     // component that has not unmounted yet.
-    if (state !== undefined || cwd === undefined || signal.aborted) return
+    if (readOnly || state !== undefined || cwd === undefined || signal.aborted) return
     start(tab.id, cwd, signal)
-  }, [state, cwd, tab.id, signal, start])
+  }, [readOnly, state, cwd, tab.id, signal, start])
 
-  if (cwd === undefined) {
+  if (readOnly || cwd === undefined) {
     return (
       <div className={css.status} data-files-state="no-workspace">
         <p className={css.statusLine}>{t('noWorkspace')}</p>

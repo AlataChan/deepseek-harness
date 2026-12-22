@@ -144,6 +144,9 @@ export function apply(ctx: Context): void {
   ctx.remote.$on('api-session/error', (sessionId, message) => {
     sessions.handleSessionError(sessionId, message)
   })
+  ctx.remote.$on('api-session/history-invalidated', () => {
+    sessions.handleHistoryInvalidated()
+  })
 
   const control = createSessionControlStream(remotes, {
     accept: (frame) => { sessions.handleControlFrame(frame) },

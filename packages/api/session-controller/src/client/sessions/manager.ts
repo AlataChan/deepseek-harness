@@ -8,8 +8,13 @@ import type {
   SessionControlBaseline,
   SessionControlFrame,
   SessionProjectionHints,
+  SessionReadRecoveryActionsRequest,
+  SessionReadRecoveryActionsValue,
   SessionRenameValue,
+  SessionRunRecoveryCheckRequest,
+  SessionRunRecoveryCheckValue,
   SessionSummary,
+  SessionWireHeader,
 } from '../../types.ts'
 import { mergeOrderedBaseline } from '../ordered-baseline.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
@@ -55,7 +60,8 @@ export interface SessionListSnapshot {
   phase: SessionListPhase
   error: RemoteFailure | null
   projectionsBySession: Readonly<Record<SessionId, SessionProjectionSnapshot>>
-
+  /** Monotonic invalidation revision incremented on reconnect and committed history invalidations. */
+  historyRevision: number
 }
 
 /** Shared projection values and the lifecycle of their explicit baseline read. */
@@ -105,9 +111,14 @@ export class SessionManager {
   private listPhase: SessionListPhase = 'pending'
   private listError: RemoteFailure | null = null
   private listInflight: Promise<void> | null = null
+  /** Trailing refresh requested while a list pull is already in flight (coalesced without dropping the last invalidation). */
+  private listRefreshQueued = false
+  /** Monotonic invalidation counter bumped on reconnect and committed history invalidations. */
+  private historyRevisionValue = 0
   /** Active list request's mutation log; its identity also fences completion after reconnect. */
   private listMutations: SessionListMutation[] | null = null
   private readonly addresses = new Map<SessionId, SubagentAddress>()
+  private readonly wireReadOnly = new Map<SessionId, { readonly readOnly: true; readonly displayTitle?: string }>()
   private readonly projectionLoads = new Map<SessionId, ProjectionLoad>()
   private readonly projectionInflight = new Map<SessionId, ProjectionInflight>()
 
@@ -206,6 +217,7 @@ export class SessionManager {
     const sessions = [...this.sessions.values()]
     this.sessions.clear()
     this.addresses.clear()
+    this.wireReadOnly.clear()
     for (const session of sessions) void this.startSessionDisposal(session)
     await this.drainSessionDisposals()
   }
@@ -241,6 +253,10 @@ export class SessionManager {
       // Sync the running and blank bits from the list snapshot into the new
       // instance (consistency when the list precedes open).
       const summary = this.summaries.find(s => s.sessionId === sessionId)
+      const wire = this.wireReadOnly.get(sessionId)
+      if (summary?.readOnly === true || wire !== undefined) {
+        session.handleReadOnly(true, summary?.displayTitle ?? wire?.displayTitle)
+      }
       if (summary !== undefined) {
         session.handleBlank(this.effectiveBlank(summary))
         session.handleRunning(summary.running)
@@ -282,6 +298,17 @@ export class SessionManager {
           this.recordMutation({ kind: 'engaged', sessionId: engaged.sessionId })
         }
         this.sessions.get(engaged.sessionId)?.handleBlank(false)
+      },
+      onWireHeader: (loaded: Session, header: SessionWireHeader) => {
+        if (this.disposed || header.readOnly !== true) return
+        const prev = this.wireReadOnly.get(loaded.sessionId)
+        const displayTitle = header.displayTitle ?? prev?.displayTitle
+        if (prev !== undefined && prev.displayTitle === displayTitle) return
+        this.wireReadOnly.set(loaded.sessionId, {
+          readOnly: true,
+          ...(displayTitle === undefined ? {} : { displayTitle }),
+        })
+        this.notifier.markDirty()
       },
       projections: this.projectionStore(sessionId),
     })
@@ -426,6 +453,7 @@ export class SessionManager {
           for (const s of this.summaries) {
             const session = this.sessions.get(s.sessionId)
             if (session === undefined) continue
+            if (s.readOnly === true) session.handleReadOnly(true, s.displayTitle)
             session.handleBlank(this.effectiveBlank(s))
             session.handleRunning(s.running)
           }
@@ -450,6 +478,10 @@ export class SessionManager {
           this.listMutations = null
           this.listInflight = null
           this.notifier.markDirty()
+          if (this.listRefreshQueued && !this.disposed) {
+            this.listRefreshQueued = false
+            void this.refreshList()
+          }
         }
       }
     })()
@@ -476,6 +508,50 @@ export class SessionManager {
         hasMore: result.value.hasMore,
       },
     }
+  }
+
+  /**
+   * Read reconciled local assistance recovery actions without activating a Session or Agent.
+   * @param request - session-scoped or standalone orphaned query.
+   * @param signal - optional caller cancellation.
+   * @returns sanitized recovery rows or unavailable status.
+   */
+  readRecoveryActions(
+    request: SessionReadRecoveryActionsRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionReadRecoveryActionsValue>> {
+    const sessionRemote = this.remote.session as {
+      readRecoveryActions?: (
+        req: SessionReadRecoveryActionsRequest,
+        sig?: AbortSignal,
+      ) => Promise<RemoteResult<SessionReadRecoveryActionsValue>>
+    }
+    if (typeof sessionRemote.readRecoveryActions !== 'function') {
+      return Promise.resolve({ ok: true, value: { status: 'unavailable' } })
+    }
+    return sessionRemote.readRecoveryActions(request, signal)
+  }
+
+  /**
+   * Invoke one native post-termination Recovery check without activating a Session or Agent.
+   * @param request - session and unresolved action identity.
+   * @param signal - optional caller cancellation.
+   * @returns terminal local check outcome.
+   */
+  runRecoveryCheck(
+    request: SessionRunRecoveryCheckRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionRunRecoveryCheckValue>> {
+    const sessionRemote = this.remote.session as {
+      runRecoveryCheck?: (
+        req: SessionRunRecoveryCheckRequest,
+        sig?: AbortSignal,
+      ) => Promise<RemoteResult<SessionRunRecoveryCheckValue>>
+    }
+    if (typeof sessionRemote.runRecoveryCheck !== 'function') {
+      return Promise.resolve({ ok: true, value: { status: 'unavailable' } })
+    }
+    return sessionRemote.runRecoveryCheck(request, signal)
   }
 
   /**
@@ -642,7 +718,9 @@ export class SessionManager {
   handleSessionAdded(summary: SessionSummary): void {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
-    this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
+    const session = this.sessions.get(summary.sessionId)
+    if (summary.readOnly === true) session?.handleReadOnly(true, summary.displayTitle)
+    session?.handleBlank(this.effectiveBlank(summary))
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
   }
 
@@ -683,6 +761,9 @@ export class SessionManager {
     if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
     else this.sessions.get(sessionId)?.handleRemoved()
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
+    if (!durableSubagent) {
+      this.wireReadOnly.delete(sessionId)
+    }
     if (!durableSubagent && (catalog === undefined || catalog.length === 0)) {
       this.projectionStores.delete(sessionId)
     }
@@ -728,6 +809,22 @@ export class SessionManager {
   }
 
   /**
+   * Handle a payload-free committed history invalidation by bumping the revision
+   * (invalidating Recovery reads even on same-count refreshes) and refreshing the
+   * list through normal policy, coalescing overlapping refreshes without losing the last one.
+   */
+  handleHistoryInvalidated(): void {
+    if (this.disposed) return
+    this.historyRevisionValue += 1
+    this.notifier.markDirty()
+    if (this.listInflight !== null) {
+      this.listRefreshQueued = true
+      return
+    }
+    void this.refreshList()
+  }
+
+  /**
    * Repair one re-established Host-event generation with queryable baselines.
    * Discard old projection cuts before new queries, including cold Sessions
    * absent from the process-local control baseline.
@@ -735,8 +832,11 @@ export class SessionManager {
    */
   handleConnected(): void {
     for (const store of this.projectionStores.values()) store.clear()
+    this.historyRevisionValue += 1
+    this.listRefreshQueued = false
     this.listMutations = null
     this.listInflight = null
+    this.notifier.markDirty()
     void this.refreshList()
     const parents = new Set(this.projectionLoads.keys())
     for (const id of this.sessions.keys()) {
@@ -757,11 +857,16 @@ export class SessionManager {
       const title = projectionStore?.get('title')
       const projectionValues = projectionStore?.values()
       const metadata = projectionValues?.sessionListMetadata
+      const wire = this.wireReadOnly.get(summary.sessionId)
+      const readOnly = summary.readOnly === true || wire !== undefined
+      const displayTitle = summary.displayTitle ?? wire?.displayTitle
       return {
         ...summary,
         // Cached list hints can precede a history opening or control update.
-        blank: this.effectiveBlank(summary) && metadata?.blank !== false,
+        blank: !readOnly && this.effectiveBlank(summary) && metadata?.blank !== false,
         updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0),
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(displayTitle === undefined ? {} : { displayTitle }),
         ...(typeof title === 'string' && title !== '' ? { title } : {}),
         ...(projectionValues === undefined ? {} : { projectionValues }),
       }
@@ -791,6 +896,7 @@ export class SessionManager {
       state: this.listState,
       phase: this.listPhase,
       error: this.listError,
+      historyRevision: this.historyRevisionValue,
       projectionsBySession: Object.fromEntries([...this.projectionStores].map(([sessionId, store]) => [
         sessionId,
         { values: store.values(), state: 'idle', error: null, ...this.projectionLoads.get(sessionId) },
@@ -822,9 +928,15 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
           ? { origin: mutation.summary.origin } : {}),
         ...(existing.hidden === undefined && mutation.summary.hidden !== undefined
           ? { hidden: mutation.summary.hidden } : {}),
+        ...(existing.readOnly === true || mutation.summary.readOnly === true
+          ? { readOnly: true } : {}),
+        ...(mutation.summary.displayTitle !== undefined
+          ? { displayTitle: mutation.summary.displayTitle }
+          : existing.displayTitle !== undefined ? { displayTitle: existing.displayTitle } : {}),
       }
       if (filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
         && filled.origin === existing.origin && filled.hidden === existing.hidden && filled.blank === existing.blank
+        && filled.readOnly === existing.readOnly && filled.displayTitle === existing.displayTitle
         && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
       ) return [...summaries]
       return summaries.map(summary => summary.sessionId === mutation.summary.sessionId ? filled : summary)

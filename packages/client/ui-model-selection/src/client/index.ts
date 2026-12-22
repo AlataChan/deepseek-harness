@@ -121,17 +121,23 @@ export function apply(ctx: ClientContext): void {
 
   ctx.plugin(ModelDirectoryResolver)
 
+  const isReadOnly = (sessions: ClientContext['sessions'], sessionId: Parameters<ClientContext['sessions']['binding']>[0]): boolean =>
+    sessions.list.getSnapshot().byId[sessionId]?.readOnly === true
+    || sessions.binding(sessionId)?.session.getSnapshot().readOnly === true
+
   // Entry 1: the /model popupSelect over the shared directory.
   ctx.inject(['commandUi', 'modelDirectories'], (scope: ClientContext) => {
     const command = scope.get('commandUi') as CommandUiContract
     const models = scope.modelDirectories
     const sessions = scope.sessions
+    const modelAvailableFor = (sessionId: Parameters<ClientContext['sessions']['binding']>[0]): boolean =>
+      sessions.subagentAddress(sessionId) === undefined && !isReadOnly(sessions, sessionId)
     scope.effect(() => command.register({
       name: 'model',
       label: () => t('command.label'),
       description: () => t('command.description'),
       icon: IconDataOutlineRegular,
-      available: session => sessions.subagentAddress(session.sessionId) === undefined,
+      available: session => modelAvailableFor(session.sessionId),
       ui: {
         kind: 'popupSelect',
         searchMode: 'fuzzy-label',
@@ -144,11 +150,17 @@ export function apply(ctx: ClientContext): void {
           if (sessions.subagentAddress(session.sessionId) !== undefined) {
             throw new Error('model selection is unavailable for addressed subagent sessions')
           }
+          if (isReadOnly(sessions, session.sessionId)) {
+            throw new Error('model selection is unavailable for read-only history sessions')
+          }
           return optionsOf(await models.directoryFor(session.sessionId).load(), t)
         },
         onSelect: async (option, session) => {
           if (sessions.subagentAddress(session.sessionId) !== undefined) {
             throw new Error('model selection is unavailable for addressed subagent sessions')
+          }
+          if (isReadOnly(sessions, session.sessionId)) {
+            throw new Error('model selection is unavailable for read-only history sessions')
           }
           const directory = models.directoryFor(session.sessionId)
           const selection = selectionOf(directory.store.getSnapshot(), option.id)
@@ -177,7 +189,7 @@ export function apply(ctx: ClientContext): void {
       },
       inject: (sessionId): ModelSelectInjected => {
         const directory = models.directoryFor(sessionId)
-        const available = sessions.subagentAddress(sessionId) === undefined
+        const available = sessions.subagentAddress(sessionId) === undefined && !isReadOnly(sessions, sessionId)
         return {
           available,
           directory: directory.store,

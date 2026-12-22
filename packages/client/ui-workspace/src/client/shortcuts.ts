@@ -72,6 +72,8 @@ export function installWorkspaceShortcuts(
   const t = ctx.locale.bind('workspace')
   const current = () => Object.values(ctx.sessions.list.getSnapshot().byId)
     .find(row => (row.retainedBy.mainView ?? 0) > 0)
+  const isReadOnly = (sessionId: SessionId, summaryReadOnly: boolean | undefined): boolean =>
+    summaryReadOnly === true || ctx.sessions.binding(sessionId)?.session.getSnapshot().readOnly === true
   const addReason = () => ctx.slots.entries('sidebar.workspaces.directoryFlow').length === 0
     ? t('shortcut.noPicker')
     : controls.state.getSnapshot().directoryBusy ? t('shortcut.directoryBusy') : null
@@ -96,13 +98,18 @@ export function installWorkspaceShortcuts(
     })
   register('session.rename', () => t('rename.session.title'), ['rename session'], 'KeyG', ['primary', 'alt'], ['primary', 'alt'], (context) => {
     const target = current()
-    return target === undefined || target.blank || context.modal !== null || ctx.layout.panelInfo.getSnapshot().activePanelId !== null
-      ? { status: 'blocked', reason: t('shortcut.noSession') }
-      : { status: 'handled', run: () => { controls.rename(target.id, target.title?.trim() ?? '') } }
+    if (target === undefined || target.blank || context.modal !== null || ctx.layout.panelInfo.getSnapshot().activePanelId !== null) {
+      return { status: 'blocked', reason: t('shortcut.noSession') }
+    }
+    if (isReadOnly(target.id, target.readOnly)) {
+      return { status: 'blocked', reason: t('shortcut.readOnly') }
+    }
+    return { status: 'handled', run: () => { controls.rename(target.id, target.title?.trim() ?? '') } }
   })
   register('session.fork', () => t('menu.fork'), ['fork session'], 'KeyF', ['primary', 'alt'], ['primary', 'shift'], () => {
     const target = current()
     if (target === undefined) return { status: 'blocked', reason: t('shortcut.noSession') }
+    if (isReadOnly(target.id, target.readOnly)) return { status: 'blocked', reason: t('shortcut.readOnly') }
     if (target.blank) return { status: 'blocked', reason: t('shortcut.noCompletedTurn') }
     return { status: 'handled', run: () => {
       void navigation.forkSession(target.id).catch((error: unknown) => {

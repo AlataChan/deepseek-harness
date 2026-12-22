@@ -74,7 +74,9 @@ export class ModelDirectoryResolver extends Service {
     const directory = new ModelDirectory(
       this.ctx.remote.session,
       sessionId,
-      () => sessions.subagentAddress(sessionId) === undefined,
+      () => sessions.subagentAddress(sessionId) === undefined
+        && sessions.list.getSnapshot().byId[sessionId]?.readOnly !== true
+        && binding.session.getSnapshot().readOnly !== true,
       this.catalog,
       binding.session.projections.faceOf('modelSelection'),
     )

@@ -81,6 +81,7 @@ export class InputHub implements SessionInputResolver {
     if (this.sessions().binding(binding.sessionId) !== binding) {
       throw new Error('conversation.input.requestDraftInitialization requires a retained Session binding')
     }
+    if (this.isReadOnly(binding.session)) return 'blocked'
     return this.shellFor(binding).requestDraftInitialization(options)
   }
 
@@ -228,6 +229,11 @@ export class InputHub implements SessionInputResolver {
    * exactly one path; a failed first prompt is an ordinary prompt failure
    * (banner via promptError; the frozen draft remains intact).
    */
+  private isReadOnly(session: SessionFace): boolean {
+    return session.getSnapshot().readOnly === true
+      || this.sessions().list.getSnapshot().byId[session.sessionId]?.readOnly === true
+  }
+
   private sink(
     session: SessionFace,
     text: string,
@@ -235,6 +241,7 @@ export class InputHub implements SessionInputResolver {
     mode: InputSubmitMode,
     signal: AbortSignal,
   ): Promise<SubmitOutcome> {
+    if (this.isReadOnly(session)) return Promise.resolve({ kind: 'error', text: this.t('readOnly.title') })
     if (text === '' && attachmentIds.length === 0) return Promise.resolve({ kind: 'success' })
     return this.conversation().sendSession(session, text, attachmentIds, mode, signal)
   }
@@ -252,6 +259,7 @@ export class InputHub implements SessionInputResolver {
    * @param shell - the resident shell (notice outlet).
    */
   private async steerQueue(session: SessionFace, shell: SessionInputShell): Promise<void> {
+    if (this.isReadOnly(session)) return
     const inbox = session.projections.faceOf('inbox').getSnapshot() as InboxState | undefined
     const queued = inbox?.['next-turn'] ?? []
     if (queued.length === 0) return

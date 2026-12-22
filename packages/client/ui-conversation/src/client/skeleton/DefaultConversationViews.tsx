@@ -11,7 +11,7 @@ import css from './ConversationRoot.module.css'
  * @returns the active view area, or null while the Session remains blank.
  */
 export function DefaultConversationViews({
-  view, useSession, useConversation, useConversationViews, inputActions, useStore, actions,
+  sessionId, view, useSession, useSessions, useConversation, useConversationViews, inputActions, useStore, actions,
   renderSlot, bindDraftPersistence, openView, useInspectCall,
 }: ConversationSessionSlotProps) {
   const tabs = useConversationViews(value => value)
@@ -19,17 +19,20 @@ export function DefaultConversationViews({
   const selectedId = useStore(s => s.view)
   const active = resolveActiveView(tabs, selectedId)
   const session = useSession(s => s)
+  const summaryReadOnly = useSessions(s => s.byId[sessionId]?.readOnly === true)
+  const readOnly = session.readOnly === true || summaryReadOnly
   const conversation = useConversation(s => s)
   const viewRequest = useStore(s => s.viewRequest ?? null)
 
   useEffect(() => {
+    if (readOnly) return
     const unbindDraftPersistence = bindDraftPersistence(actions.setDraft)
     inputActions.persistDraft()
     return () => { unbindDraftPersistence() }
     // The Session input owns content before this persistence writer is attached.
-  }, [inputActions])
+  }, [inputActions, readOnly])
 
-  if (session.blank && conversationPhase(session, conversation) === 'blank') return null
+  if (!readOnly && session.blank && conversationPhase(session, conversation) === 'blank') return null
   const viewId = view ?? active?.id
   return (
     <div className={css.viewArea}>

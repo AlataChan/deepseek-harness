@@ -4,6 +4,7 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type { ConversationContentProps, ConversationViewsProps, InputZone } from '../contract/slots.ts'
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
+import { ReadOnlyRecoveryCard } from './ReadOnlyRecoveryCard.tsx'
 import css from './ConversationRoot.module.css'
 
 function ConversationSessionView({ renderSlot }: ConversationViewsProps) {
@@ -23,7 +24,8 @@ export function ConversationContent(props: ConversationContentProps) {
   const {
     sessionId, phase, hero, useSession, useSessions, useSessionStatus,
     useWorkspaces, useInput, useComposerBlock, renderSlot, renderSlotChain,
-    selectWorkspace, useAskDataGateOccupied, useCommerceGateOccupied, t, useFactorySlot,
+    selectWorkspace, readRecoveryActions, runRecoveryCheck,
+    useAskDataGateOccupied, useCommerceGateOccupied, t, useFactorySlot,
   } = props
   const session = useSession(snapshot => snapshot)
   const Views = useFactorySlot('views', ConversationSessionView)
@@ -33,6 +35,9 @@ export function ConversationContent(props: ConversationContentProps) {
     sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
   const inputState = useInput(s => s)
   const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
+  const summaryReadOnly = useSessions(s => sessionId === undefined ? false : s.byId[sessionId]?.readOnly === true)
+  const historyRevision = useSessions(s => s.historyRevision ?? 0)
+  const readOnly = session?.readOnly === true || summaryReadOnly
   const workspaces = useWorkspaces(s => s)
   // A plugin this package cannot import (ui-model-selection) says this session cannot
   // send; its reason is already localized by whoever raised it.
@@ -109,103 +114,123 @@ export function ConversationContent(props: ConversationContentProps) {
     ? undefined
     : workspaceDisplayTitle(storedChipTitle, t('workspace.defaultName'))
 
-  const heroWorkspaceRow = (
-    <div className={css.heroWorkspaceRow}>
-      <WorkspaceChip
-        buttonRef={pickerAnchor}
-        label={chipTitle}
-        menuOpen={pickerOpen}
-        onClick={() => { setPickerOpen(open => !open) }}
-        t={t}
-      />
-      {renderSlot('conversation.hero.workspace', {
-        open: pickerOpen,
-        anchorRef: pickerAnchor,
-        selectedId: pendingWorkspaceId ?? sessionWorkspace?.workspaceId,
-        onPick: (workspaceId) => {
-          setPickerOpen(false)
-          setPendingWorkspaceId(workspaceId)
-          void selectWorkspace(workspaceId).catch(() => {
-            setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
-          })
-        },
-        onClose: () => { setPickerOpen(false) },
-      })}
-      {renderSlot('conversation.hero.agentPreset', {})}
-      {renderSlot('conversation.hero.askKnowledge', {})}
-    </div>
-  )
-  const squadWorkspaceId = pendingWorkspaceId ?? sessionWorkspace?.workspaceId
+  const composer = readOnly
+    ? (
+      <div className={css.readOnlyStack}>
+        {sessionId !== undefined && readRecoveryActions !== undefined && (
+          <ReadOnlyRecoveryCard
+            sessionId={sessionId}
+            refreshKey={String(historyRevision)}
+            readRecoveryActions={readRecoveryActions}
+            runRecoveryCheck={runRecoveryCheck}
+            t={t}
+          />
+        )}
+        <div className={css.readOnlyComposer} role="status" data-readonly-composer="">
+          <strong>{t('readOnly.title')}</strong>
+          <span>{t('readOnly.body')}</span>
+        </div>
+      </div>
+    )
+    : (() => {
+      const heroWorkspaceRow = (
+        <div className={css.heroWorkspaceRow}>
+          <WorkspaceChip
+            buttonRef={pickerAnchor}
+            label={chipTitle}
+            menuOpen={pickerOpen}
+            onClick={() => { setPickerOpen(open => !open) }}
+            t={t}
+          />
+          {renderSlot('conversation.hero.workspace', {
+            open: pickerOpen,
+            anchorRef: pickerAnchor,
+            selectedId: pendingWorkspaceId ?? sessionWorkspace?.workspaceId,
+            onPick: (workspaceId) => {
+              setPickerOpen(false)
+              setPendingWorkspaceId(workspaceId)
+              void selectWorkspace(workspaceId).catch(() => {
+                setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
+              })
+            },
+            onClose: () => { setPickerOpen(false) },
+          })}
+          {renderSlot('conversation.hero.agentPreset', {})}
+          {renderSlot('conversation.hero.askKnowledge', {})}
+        </div>
+      )
+      const squadWorkspaceId = pendingWorkspaceId ?? sessionWorkspace?.workspaceId
 
-  // The placeholder chip ("Choose workspace") and the Workspace-trigger input travel
-  // together: no workspace picked yet (cold start, no session at all), or a
-  // blank session whose workspace vanished (deleted from the sidebar). The
-  // bar is ONE session-maybe slot rendered unconditionally — inert is a prop,
-  // not a different tree, so the textarea DOM survives the transition.
-  const inert = sessionId === undefined || (hero && chipTitle === undefined)
-  // A raised block is the same inert posture with the blocker's own reason:
-  // one disabled textarea, never a second tree. The no-workspace state wins
-  // when both hold — picking a workspace is the earlier prerequisite.
-  const blocked = !inert && composerBlock !== undefined
-  const openWorkspacePicker = (): void => { setPickerOpen(true) }
-  const gateActive = askDataGateOccupied || commerceGateOccupied
-  // Keeps the historical `conversation.hero.belowComposer` registration key
-  // while placing the capability strip above the entire Hero composer (dock
-  // mode pills + input card) so the composer sits near the vertical center.
-  const heroCapabilities = hero && !gateActive
-    ? renderSlot('conversation.hero.belowComposer', {
-      inert,
-      onRequestWorkspace: openWorkspacePicker,
-    })
-    : null
-  const inputBar = renderSlot('conversation.composer.bar', {
-    variant: hero ? 'hero' : 'composer',
-    ...(inert
-      ? {
-        disabled: true,
-        placeholder: t('placeholder.workspace'),
-        workspacePickerOpen: pickerOpen,
-        onRequestWorkspace: openWorkspacePicker,
-      }
-      : blocked
-        // `blocked`, not `disabled`: the bar refuses input either way, but a
-        // block keeps the model seat live because choosing a model is how the
-        // user clears it.
-        ? { blocked: composerBlock, placeholder: composerBlock.reason }
-        : hero ? { placeholder: t('placeholder.hero') } : {}),
-  })
-  const heroSquadRow = hero && !gateActive
-    ? renderSlot('conversation.hero.agentTeam', {
-      ...squadWorkspaceId === undefined ? {} : { workspaceId: squadWorkspaceId },
-      ...sessionId === undefined ? {} : { sessionId },
-    })
-    : null
+      // The placeholder chip ("Choose workspace") and the Workspace-trigger input travel
+      // together: no workspace picked yet (cold start, no session at all), or a
+      // blank session whose workspace vanished (deleted from the sidebar). The
+      // bar is ONE session-maybe slot rendered unconditionally — inert is a prop,
+      // not a different tree, so the textarea DOM survives the transition.
+      const inert = sessionId === undefined || (hero && chipTitle === undefined)
+      // A raised block is the same inert posture with the blocker's own reason:
+      // one disabled textarea, never a second tree. The no-workspace state wins
+      // when both hold — picking a workspace is the earlier prerequisite.
+      const blocked = !inert && composerBlock !== undefined
+      const openWorkspacePicker = (): void => { setPickerOpen(true) }
+      const gateActive = askDataGateOccupied || commerceGateOccupied
+      // Keeps the historical `conversation.hero.belowComposer` registration key
+      // while placing the capability strip above the entire Hero composer (dock
+      // mode pills + input card) so the composer sits near the vertical center.
+      const heroCapabilities = hero && !gateActive
+        ? renderSlot('conversation.hero.belowComposer', {
+          inert,
+          onRequestWorkspace: openWorkspacePicker,
+        })
+        : null
+      const inputBar = renderSlot('conversation.composer.bar', {
+        variant: hero ? 'hero' : 'composer',
+        ...(inert
+          ? {
+            disabled: true,
+            placeholder: t('placeholder.workspace'),
+            workspacePickerOpen: pickerOpen,
+            onRequestWorkspace: openWorkspacePicker,
+          }
+          : blocked
+            // `blocked`, not `disabled`: the bar refuses input either way, but a
+            // block keeps the model seat live because choosing a model is how the
+            // user clears it.
+            ? { blocked: composerBlock, placeholder: composerBlock.reason }
+            : hero ? { placeholder: t('placeholder.hero') } : {}),
+      })
+      const heroSquadRow = hero && !gateActive
+        ? renderSlot('conversation.hero.agentTeam', {
+          ...squadWorkspaceId === undefined ? {} : { workspaceId: squadWorkspaceId },
+          ...sessionId === undefined ? {} : { sessionId },
+        })
+        : null
 
-  const composerBar = (
-    <div className={clsx(css.composerStack, hero && css.composerHero)}>
-      {hero && <HeroShell t={t} renderSlot={renderSlot} workspaceBound={!inert} />}
-      {hero && heroWorkspaceRow}
-      {heroCapabilities}
-      {renderSlot('conversation.askKnowledge.picker', {})}
-      {askDataGateOccupied
-        ? renderSlot('conversation.askData.gate', {})
-        : commerceGateOccupied
-          ? renderSlot('conversation.commerce.gate', {})
-          : (
-            <>
-              {zone !== undefined && renderSlot('conversation.input.dock', zone)}
-              {inputBar}
-            </>
-          )}
-      {heroSquadRow}
-    </div>
-  )
+      const composerBar = (
+        <div className={clsx(css.composerStack, hero && css.composerHero)}>
+          {hero && <HeroShell t={t} renderSlot={renderSlot} workspaceBound={!inert} />}
+          {hero && heroWorkspaceRow}
+          {heroCapabilities}
+          {renderSlot('conversation.askKnowledge.picker', {})}
+          {askDataGateOccupied
+            ? renderSlot('conversation.askData.gate', {})
+            : commerceGateOccupied
+              ? renderSlot('conversation.commerce.gate', {})
+              : (
+                <>
+                  {zone !== undefined && renderSlot('conversation.input.dock', zone)}
+                  {inputBar}
+                </>
+              )}
+          {heroSquadRow}
+        </div>
+      )
 
-  const composer = renderSlotChain(
-    'conversation.composer',
-    { sessionId, session, pendingInteraction },
-    { fallback: composerBar, fallbackOnly: sessionId === undefined, overlay: true },
-  )
+      return renderSlotChain(
+        'conversation.composer',
+        { sessionId, session, pendingInteraction },
+        { fallback: composerBar, fallbackOnly: sessionId === undefined, overlay: true },
+      )
+    })()
 
   // Sticky wraps the whole chain output (fallback + elected overlay), not
   // only `.composerStack`: overlay:true renders those as siblings, and sticky

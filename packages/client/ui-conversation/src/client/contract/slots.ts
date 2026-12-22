@@ -2,6 +2,13 @@
 import type { ReactNode, RefObject } from 'react'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  SessionReadRecoveryActionsRequest,
+  SessionReadRecoveryActionsValue,
+  SessionRunRecoveryCheckRequest,
+  SessionRunRecoveryCheckValue,
+} from '@deepseek-ai/dsh-api-session-controller/types'
+import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload/client'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type {
@@ -454,6 +461,16 @@ export type ConvViewProps = PropsRuntime<'conversation.view'>
 export interface ConversationInjected {
   /** Connect and open a blank Session in the selected Workspace. */
   selectWorkspace: (workspaceId: WorkspaceId) => Promise<void>
+  /** Read reconciled local assistance recovery rows for a read-only Session without activating it. */
+  readRecoveryActions?: (
+    request: SessionReadRecoveryActionsRequest,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<SessionReadRecoveryActionsValue>>
+  /** Run one native post-termination Recovery check after fresh native confirmation. */
+  runRecoveryCheck?: (
+    request: SessionRunRecoveryCheckRequest,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<SessionRunRecoveryCheckValue>>
   /** Session-addressed composer block source, or the stable absent source. */
   hooks: {
     composerBlock: ObservableSnapshot<ComposerBlock | undefined>

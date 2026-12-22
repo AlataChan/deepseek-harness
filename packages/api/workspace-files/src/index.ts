@@ -212,6 +212,14 @@ export class WorkspaceFiles extends TypertRemoteService {
             : undefined
           const header = live ?? stored?.header
           if (header === undefined) return undefined
+          const preset = header.agentPreset
+          if (preset === 'desktop-assist') return undefined
+          const presets = scope.get('agentPresets') as {
+            readonly readOnlyHistoryPolicyFor?: (presetId: string | undefined) => unknown
+          } | undefined
+          if (preset !== undefined && presets?.readOnlyHistoryPolicyFor?.(preset) !== undefined) {
+            return undefined
+          }
           return {
             sessionId,
             workspaceRoot: header.cwd ?? scope.sandboxPolicy.workspaceRoot,

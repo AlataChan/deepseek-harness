@@ -19,6 +19,7 @@ import type {
   SessionPage,
   SessionPageRequest,
   SessionProjectionBaseline,
+  SessionWireHeader,
 } from '../types.ts'
 import {
   historyEntries,
@@ -42,6 +43,7 @@ export type SessionRemote = ClientRemote['session']
 
 /** Opening metadata carried only by a follow snapshot, never by loadOlder pages. */
 interface SessionJournalPage extends SessionPage {
+  readonly header?: SessionWireHeader
   readonly projections?: SessionProjectionBaseline
   readonly assistantStream?: SessionAssistantStreamBaseline
 }
@@ -176,6 +178,7 @@ export class SessionEventStream extends RemoteJournalStream<
     SessionHistoryRecord, number, SessionJournalPage, SessionAssistantStreamFrame
   >> {
     let assistantRevision: number | undefined
+    let readOnly = false
     for await (const frame of this.remote.session.follow({
       address: this.address,
       assistantStream: true,
@@ -190,6 +193,7 @@ export class SessionEventStream extends RemoteJournalStream<
             {},
           )
         }
+        readOnly = frame.header.readOnly === true
         assistantRevision = frame.assistantStream.revision
         yield {
           type: 'opened',
@@ -197,6 +201,7 @@ export class SessionEventStream extends RemoteJournalStream<
           page: {
             records: frame.records,
             hasMore: frame.hasMore,
+            header: frame.header,
             projections: frame.projections,
             assistantStream: frame.assistantStream,
           },
@@ -216,6 +221,14 @@ export class SessionEventStream extends RemoteJournalStream<
       }
       assertSessionWireEvent(frame.event)
       yield { type: 'entry', entry: frame }
+    }
+    // Cold read-only history closes right after yielding its frozen snapshot.
+    // Park until disposal or explicit generation restart so RemoteStream does
+    // not classify clean snapshot completion as carrier loss and loop follow().
+    if (readOnly && !signal.aborted) {
+      await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
     }
   }
 

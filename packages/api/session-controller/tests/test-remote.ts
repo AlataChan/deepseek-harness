@@ -63,6 +63,10 @@ import type {
   SessionSelectModelRequest,
   SessionSelectModelValue,
   SessionProjectionsRequest,
+  SessionReadRecoveryActionsRequest,
+  SessionReadRecoveryActionsValue,
+  SessionRunRecoveryCheckRequest,
+  SessionRunRecoveryCheckValue,
   SessionUpdateQueueRequest,
   SessionUpdateQueueValue,
   SessionAskDataBinding,
@@ -258,6 +262,14 @@ export interface TestSessionRemote {
     request: SessionSaveMediaWorkAsRequest,
     signal?: AbortSignal,
   ): Promise<RemoteResult<{ path: string }>>
+  readRecoveryActions(
+    request: SessionReadRecoveryActionsRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionReadRecoveryActionsValue>>
+  runRecoveryCheck(
+    request: SessionRunRecoveryCheckRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionRunRecoveryCheckValue>>
   videoProject(
     request: SessionVideoProjectRequest,
     signal?: AbortSignal,
@@ -686,6 +698,14 @@ export function createSessionTestRemote(
     ),
     saveMediaWorkAs: (request, signal = new AbortController().signal) => remoteResult(
       () => direct.saveMediaWorkAs(request, signal),
+      signal,
+    ),
+    readRecoveryActions: (request, signal = new AbortController().signal) => remoteResult(
+      () => direct.readRecoveryActions(request, signal),
+      signal,
+    ),
+    runRecoveryCheck: (request, signal = new AbortController().signal) => remoteResult(
+      () => direct.runRecoveryCheck(request, signal),
       signal,
     ),
     videoProject: (request, signal = new AbortController().signal) => remoteResult(

@@ -64,13 +64,14 @@ function equalBreadcrumbs(left: readonly Breadcrumb[], right: readonly Breadcrum
  * @returns Session navigation controls, with title and tabs after conversation starts.
  */
 export function ConversationSessionHeader({
-  sessionId, hideChrome, useSessions, useConversationViews, useStore,
+  sessionId, hideChrome, useSession, useSessions, useConversationViews, useStore,
   renderSlot, open, selectView, setPinned, useEntryPins, t,
 }: ConversationSessionHeaderProps) {
   const tabs = useConversationViews(value => value)
   const selectedId = useStore(s => s.view)
   const active = resolveActiveView(tabs, selectedId)
   const ancestry = useSessions(s => deriveAncestry(s, sessionId), equalBreadcrumbs)
+  const sessionDisplayTitle = useSession(s => s.displayTitle)
   const showTabs = !hideChrome && tabs.length > 1
   const unpinned = useEntryPins(ids => ids)
   const rowRef = useRef<HTMLDivElement>(null)
@@ -153,7 +154,7 @@ export function ConversationSessionHeader({
                     </span>
                   )
                 })}
-                {ancestry.length === 0 && <span className={css.crumbCurrent}>{sessionId}</span>}
+                {ancestry.length === 0 && <span className={css.crumbCurrent}>{sessionDisplayTitle ?? sessionId}</span>}
               </nav>
               <div className={css.headerActions}>
                 {renderSlot('conversation.session.header.actions', {})}

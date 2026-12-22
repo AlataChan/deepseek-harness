@@ -6,6 +6,7 @@ import { SessionQueryError } from '@deepseek-ai/dsh-session-query'
 import { isUserInvocable } from '@deepseek-ai/dsh-skill'
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { readOnlyHistoryPolicyFor } from './agent.ts'
 import type { SkillListRequest, SkillListValue } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -44,6 +45,10 @@ export class SessionSkillCatalog extends TypertRemoteService {
       }
       cwd = observation.header.cwd
       agentPreset = observation.projections.values.agentPreset ?? undefined
+      if (observation.header.agentPreset === 'desktop-assist'
+        || readOnlyHistoryPolicyFor(this.ctx, observation.header.agentPreset) !== undefined) {
+        cwd = undefined
+      }
     } catch (error: unknown) {
       if (error instanceof SessionQueryError
         && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {

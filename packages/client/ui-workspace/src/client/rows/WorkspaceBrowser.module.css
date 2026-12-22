@@ -601,6 +601,59 @@
   overflow-wrap: anywhere;
 }
 
+.orphanedRecovery {
+  margin: 12px 4px 4px;
+  padding: 10px 10px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.orphanedRecoveryTitle {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.orphanedRecoveryHint {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.orphanedRecoveryList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.orphanedRecoveryRow {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--dsw-alias-border-l3);
+}
+
+.orphanedRecoveryField {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.orphanedRecoveryOutcome,
+.orphanedRecoveryResult {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wide {
     animation: none;

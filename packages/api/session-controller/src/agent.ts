@@ -6,7 +6,7 @@ import type {
   Agent, AgentHandle, AgentOptions, AgentSetup, ModelSelection as AgentModelSelection,
 } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
-import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type { ReadOnlyHistoryPolicy } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionInspection } from '@deepseek-ai/dsh-session-persistence'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
@@ -110,6 +110,34 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
 }
 
 /**
+ * Resolve an optional read-only history policy from the preset registry when mounted.
+ * @param ctx - Host context carrying optional `agentPresets`.
+ * @param preset - Session preset identifier.
+ * @returns matching read-only history policy, or undefined.
+ */
+export function readOnlyHistoryPolicyFor(
+  ctx: Context,
+  preset: string | undefined,
+): ReadOnlyHistoryPolicy | undefined {
+  const presets = ctx.get('agentPresets')
+  // oxlint-disable-next-line typescript/no-unnecessary-condition -- Partial test mocks may omit readOnlyHistoryPolicyFor.
+  return presets?.readOnlyHistoryPolicyFor?.(preset)
+}
+
+/**
+ * Determine whether a Session preset is reserved as read-only history.
+ * @param ctx - Host context carrying optional `agentPresets`.
+ * @param preset - Session preset identifier.
+ * @returns true when the preset is `desktop-assist` or has a registered read-only history policy.
+ */
+export function isReservedReadOnlyPreset(
+  ctx: Context,
+  preset: string | undefined,
+): boolean {
+  return preset === 'desktop-assist' || readOnlyHistoryPolicyFor(ctx, preset) !== undefined
+}
+
+/**
  * Inspect one cold Session without repairing, resuming, or publishing it.
  * @param ctx - Host context carrying Session persistence.
  * @param sessionId - durable Session identity.
@@ -126,7 +154,15 @@ export async function inspectApiSession(
       ...(signal === undefined ? {} : { signal }),
       projectionMode: 'none',
     })
-    if (observation.header.cwd === undefined) {
+    const policy = readOnlyHistoryPolicyFor(ctx, observation.header.agentPreset)
+    if (policy !== undefined) {
+      const evaluator = policy.prepareOperation !== undefined
+        ? await policy.prepareOperation(signal)
+        : policy
+      if (!evaluator.evaluateHeader(observation.header).visible) {
+        throw new ApiSessionNotFound(`session "${sessionId}" not found`)
+      }
+    } else if (observation.header.agentPreset === 'desktop-assist' || observation.header.cwd === undefined) {
       throw new ApiSessionNotFound(`session "${sessionId}" not found`)
     }
     return {
@@ -258,6 +294,7 @@ export class ApiSessionAgentController {
     if (creation === undefined) {
       creation = this.createOrAdopt(sessionId, cwd, checkPersistedIdentity, presetId)
         .catch((error: unknown) => {
+          if (error instanceof ApiSessionReadOnly) throw error
           const live = this.ctx.agents.get(sessionId)
           if (live !== undefined) {
             if (hasApiSessionSubagentOwner(this.ctx, live.session, live)) {
@@ -423,8 +460,7 @@ export class ApiSessionAgentController {
   }
 
   private isReservedReadOnlyPreset(preset: string | undefined): boolean {
-    return preset === 'desktop-assist'
-      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(preset) !== undefined
+    return isReservedReadOnlyPreset(this.ctx, preset)
   }
 
   private liveAgent(sessionId: SessionId): ApiSessionAgentResult | undefined {
@@ -551,11 +587,19 @@ export class ApiSessionAgentController {
     if (attached !== undefined && hasApiSessionSubagentOwner(this.ctx, attached, live)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    if (live !== undefined) return live
+    if (live !== undefined) {
+      if (this.isReservedReadOnlyPreset(live.session.header.agentPreset)) {
+        throw new ApiSessionReadOnly(sessionId)
+      }
+      return live
+    }
 
     if (checkPersistedIdentity) {
       try {
         using observation = await this.ctx.sessionQuery.observeSession(sessionId)
+        if (this.isReservedReadOnlyPreset(observation.header.agentPreset)) {
+          throw new ApiSessionReadOnly(sessionId)
+        }
         if (hasApiSessionSubagentOwner(this.ctx, { header: observation.header }, undefined)) {
           throw new ApiSessionSubagentOwnership(sessionId)
         }
@@ -569,6 +613,10 @@ export class ApiSessionAgentController {
         if (!(error instanceof SessionQueryError)
           || error.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
       }
+    }
+
+    if (this.isReservedReadOnlyPreset(presetId)) {
+      throw new ApiSessionReadOnly(sessionId)
     }
 
     try {

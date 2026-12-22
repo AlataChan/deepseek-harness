@@ -141,12 +141,15 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
     sessionId: SessionId
     session: {
       sessionId: SessionId
+      getSnapshot: () => { readonly readOnly?: boolean }
       projections: { faceOf: () => SnapshotStore<ModelSelectionProjection | undefined> }
     }
     ctx: Context
   }>()
   const addressed = new Set<SessionId>()
+  const list = createSnapshotStore({ ids: [], byId: {}, phase: 'ready', projectionsBySession: {} })
   ctx.provide('sessions', {
+    list,
     scope: (id: SessionId) => scopes.get(id),
     binding: (id: SessionId) => bindings.get(id),
     subagentAddress: (id: SessionId) => addressed.has(id)
@@ -167,7 +170,7 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
     projections.set(id, projection)
     const binding = {
       sessionId: id,
-      session: { sessionId: id, projections: { faceOf: () => projection } },
+      session: { sessionId: id, getSnapshot: () => ({}), projections: { faceOf: () => projection } },
       ctx: handle.ctx,
     }
     bindings.set(id, binding)

@@ -197,6 +197,9 @@ export function apply(ctx: Context): void {
         const binding = ctx.sessions.binding(sessionId)
         if (binding === undefined) throw new Error(`ui-chat: unknown session "${sessionId}"`)
         const session = binding.session
+        const isReadOnly = (): boolean =>
+          session.getSnapshot().readOnly === true
+          || ctx.sessions.list.getSnapshot().byId[sessionId]?.readOnly === true
         const chat = chatSource(binding)
         const conversation = ctx.uiConversation.binding(binding)
         return {
@@ -220,6 +223,7 @@ export function apply(ctx: Context): void {
           // its top or at line 400, so the same tab is revealed and told where
           // to land.
           openFile: async (path, options) => {
+            if (isReadOnly()) return
             const cwd = ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd
             const url = fileAddressFor(sessionId, cwd, path)
             if (options?.line === undefined) ctx.sidebarRight.openResource(url)
@@ -227,6 +231,7 @@ export function apply(ctx: Context): void {
             await Promise.resolve()
           },
           openSkill: (name) => {
+            if (isReadOnly()) return
             const scope = ctx.sessions.scope(sessionId)
             if (scope === undefined) return
             ctx.get('inputTriggers')?.sessionOf(scope).openReference('skill', { ref: `/${name}` })
@@ -252,6 +257,7 @@ export function apply(ctx: Context): void {
             read: () => chatScrollPositions.get(sessionId) ?? null,
           },
           forkAt: (seq) => {
+            if (isReadOnly()) return
             ctx.sessions.fork({ sessionId, atSeq: seq, increaseTitle: true })
               .then((childId) => { ctx.uiWorkspace.openSession(childId) })
               .catch(() => {

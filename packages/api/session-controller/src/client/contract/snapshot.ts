@@ -82,6 +82,10 @@ export interface SessionSnapshot {
   readonly loadingOlder: boolean
   readonly promptError: PromptError | null
   readonly blank: boolean
+  /** True when explicitly marked read-only by Host listing or cold wire header. */
+  readonly readOnly?: boolean
+  /** Optional policy-derived display title carried by read-only listing or cold wire header. */
+  readonly displayTitle?: string
   readonly lastAgentError: string | null
   /** A prompt call has begun on this Client Session object. */
   readonly promptAttempted: boolean

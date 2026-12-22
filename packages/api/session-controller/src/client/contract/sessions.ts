@@ -9,6 +9,12 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import type {
+  SessionReadRecoveryActionsRequest,
+  SessionReadRecoveryActionsValue,
+  SessionRunRecoveryCheckRequest,
+  SessionRunRecoveryCheckValue,
+} from '../../types.ts'
 import type { AgentContext } from '../scope.ts'
 import type { SessionSearchResultItem } from '../sessions/manager.ts'
 import type { SessionBinding, SessionListState } from '../sessions/service.ts'
@@ -160,4 +166,24 @@ export interface ISessions {
    * @returns the live binding, or undefined without a retained generation.
    */
   binding(id: SessionId): SessionBinding | undefined
+  /**
+   * Read reconciled local desktop assistance recovery actions without activating a Session or Agent.
+   * @param request - session-scoped or standalone orphaned query.
+   * @param signal - optional caller cancellation.
+   * @returns sanitized recovery rows or unavailable status.
+   */
+  readonly readRecoveryActions?: (
+    request: SessionReadRecoveryActionsRequest,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<SessionReadRecoveryActionsValue>>
+  /**
+   * Invoke one native post-termination Recovery check without activating a Session or Agent.
+   * @param request - session and unresolved action identity.
+   * @param signal - optional caller cancellation.
+   * @returns terminal local check outcome.
+   */
+  readonly runRecoveryCheck?: (
+    request: SessionRunRecoveryCheckRequest,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<SessionRunRecoveryCheckValue>>
 }

@@ -47,9 +47,13 @@ describe('Session Controller Client apply', () => {
   it('routes Remote events from the $events stream into the object layer and runs handleConnected once per generation', async ({ mock, start }) => {
     const connected = vi.spyOn(ClientSessions.prototype, 'handleConnected')
     const error = vi.spyOn(ClientSessions.prototype, 'handleSessionError')
+    const invalidated = vi.spyOn(ClientSessions.prototype, 'handleHistoryInvalidated')
     const { client, sessions } = await bench(start)
     // The first generation's `connection/reset` already ran it; apply itself saw no Host yet.
     await vi.waitFor(() => { expect(connected).toHaveBeenCalledOnce() })
+
+    await emit(mock, 'api-session/history-invalidated')
+    await vi.waitFor(() => { expect(invalidated).toHaveBeenCalledOnce() })
 
     await emit(mock, 'api-session/added', { agentAvailable: true, sessionId: sid('session-1'), updatedAt: 1, running: false, blank: true })
     await vi.waitFor(() => {

@@ -37,6 +37,7 @@ import {
   pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+import { OrphanedRecoverySection } from './OrphanedRecoverySection.tsx'
 import { AnimatedRows } from './AnimatedRows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
@@ -853,6 +854,8 @@ export function WorkspaceBrowser({
   createWorkspace,
   searchSessions,
   searchResultLimit,
+  readRecoveryActions,
+  runRecoveryCheck,
   useDirectoryFlow,
   useHostInfo,
   useShortcuts,
@@ -1417,6 +1420,14 @@ export function WorkspaceBrowser({
                 }}
               />
             ))}
+        {wide && normalizedQuery === '' && readRecoveryActions !== undefined && (
+          <OrphanedRecoverySection
+            refreshKey={String(list.historyRevision ?? 0)}
+            readRecoveryActions={readRecoveryActions}
+            runRecoveryCheck={runRecoveryCheck}
+            t={t}
+          />
+        )}
       </div>
 
       <Modal

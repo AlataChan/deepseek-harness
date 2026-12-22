@@ -19,6 +19,7 @@ import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-ses
 import type {} from '@deepseek-ai/dsh-subagent'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { readOnlyHistoryPolicyFor } from './agent.ts'
 import type {
   SessionAddress,
   SessionAssistantStreamFrame,
@@ -177,7 +178,7 @@ export class SessionHistoryController {
     const onAbort = (): void => { notify() }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      const { observation: source, isReadOnly } = await this.sourceFor(address, signal, true)
+      const { observation: source, isReadOnly, displayTitle } = await this.sourceFor(address, signal, true)
       using _ownedSource = source
       const events = source.events
       signal.throwIfAborted()
@@ -194,7 +195,7 @@ export class SessionHistoryController {
       const assistantStreamOrdinalCut = assistantStreamOrdinal
       yield {
         type: 'snapshot',
-        header: wireHeader(source.header, isReadOnly),
+        header: wireHeader(source.header, isReadOnly, displayTitle),
         cursor,
         records: pageRecords(page.events),
         hasMore: page.hasMore,
@@ -250,7 +251,7 @@ export class SessionHistoryController {
     address: SessionAddress,
     signal: AbortSignal,
     withProjections: boolean,
-  ): Promise<{ readonly observation: SessionObservation; readonly isReadOnly: boolean }> {
+  ): Promise<{ readonly observation: SessionObservation; readonly isReadOnly: boolean; readonly displayTitle?: string }> {
     const sessionId = addressId(address)
     try {
       const observation = await this.ctx.sessionQuery.observeSession(sessionId, {
@@ -258,8 +259,9 @@ export class SessionHistoryController {
         projectionMode: withProjections || address.kind === 'subagent' ? 'all' : 'none',
       })
       try {
-        const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(observation.header.agentPreset)
+        const policy = readOnlyHistoryPolicyFor(this.ctx, observation.header.agentPreset)
         let isReadOnly = false
+        let displayTitle: string | undefined
         if (policy !== undefined) {
           const evaluator = policy.prepareOperation !== undefined
             ? await policy.prepareOperation(signal)
@@ -269,6 +271,7 @@ export class SessionHistoryController {
             rejectNotFound(address)
           }
           isReadOnly = true
+          displayTitle = decision.displayTitle
         } else if (observation.header.agentPreset === 'desktop-assist' || observation.header.cwd === undefined) {
           rejectNotFound(address)
         }
@@ -278,7 +281,11 @@ export class SessionHistoryController {
           observation.inheritedEventCount,
           observation.projections,
         )
-        return { observation, isReadOnly }
+        return {
+          observation,
+          isReadOnly,
+          ...(displayTitle === undefined ? {} : { displayTitle }),
+        }
       } catch (error: unknown) {
         observation[Symbol.dispose]()
         throw error
@@ -443,8 +450,16 @@ function paginate(
 }
 
 /** Translate current logical Session metadata to the browser wire. */
-function wireHeader(header: SessionHeader, readOnly: boolean = false): SessionWireHeader {
-  return { ...header, ...(readOnly ? { readOnly: true } : {}) }
+function wireHeader(
+  header: SessionHeader,
+  readOnly: boolean = false,
+  displayTitle?: string,
+): SessionWireHeader {
+  return {
+    ...header,
+    ...(readOnly ? { readOnly: true } : {}),
+    ...(displayTitle === undefined ? {} : { displayTitle }),
+  }
 }
 
 function entryFor(event: SessionEvent): SessionEventEntry {

@@ -46,6 +46,8 @@ export function installStopShortcut(
     const currentTurn = (): number | undefined => {
       const session = binding.session.getSnapshot()
       if (!session.running || session.removed
+        || session.readOnly === true
+        || sessions.list.getSnapshot().byId[sessionId]?.readOnly === true
         || (session.subagent !== null && session.subagent.address.mode !== 'continuable')
         || uiSession.sessionStatus.getSnapshot().get(sessionId)?.pendingInteraction !== undefined) return undefined
       return turnSource.getSnapshot()

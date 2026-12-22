@@ -57,6 +57,10 @@ export function FileTree({
     const row = Object.values(s.byId).find(summary => (summary.retainedBy.mainView ?? 0) > 0)
     return row === undefined ? undefined : row.id
   })
+  const readOnly = useSessions((s) => {
+    const row = Object.values(s.byId).find(summary => (summary.retainedBy.mainView ?? 0) > 0)
+    return row?.readOnly === true
+  })
   const cwd = useSessions((s) => {
     const id = Object.values(s.byId).find(summary => (summary.retainedBy.mainView ?? 0) > 0)?.id
     return id === undefined ? undefined : s.byId[id]?.cwd
@@ -102,13 +106,13 @@ export function FileTree({
     inflight.current = undefined
     setExpanded(new Set())
     setLevels({})
-    if (!wide || current === undefined || cwd === undefined || cwd === '') return
+    if (!wide || current === undefined || readOnly || cwd === undefined || cwd === '') return
     load(current, undefined, cwd)
     return () => {
       inflight.current?.abort()
       inflight.current = undefined
     }
-  }, [current, cwd, listEntries, wide])
+  }, [current, cwd, listEntries, readOnly, wide])
 
   if (!wide) {
     return (
@@ -126,7 +130,7 @@ export function FileTree({
     )
   }
 
-  if (current === undefined || cwd === undefined || cwd === '') {
+  if (current === undefined || readOnly || cwd === undefined || cwd === '') {
     return <div className={css.empty}>{t('empty.session')}</div>
   }
 

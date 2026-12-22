@@ -29,24 +29,68 @@ describe('Workspace Files Session scope lookup', () => {
     const coldId = SessionId('cold-subagent')
     const fallbackId = SessionId('cold-without-cwd')
     const missingId = SessionId('missing')
+    const roColdId = SessionId('assist-ro-cold')
+    const roMalformedId = SessionId('assist-ro-malformed')
+    const roLiveId = SessionId('assist-ro-live')
+    const customRoId = SessionId('custom-ro-cold')
     const liveRoot = resolve('live-workspace')
     const coldRoot = resolve('cold-workspace')
     const fallbackRoot = resolve('fallback-workspace')
     const stat = vi.fn(async (id: SessionId) => {
       if (id === coldId) return { header: header(coldId, coldRoot) }
       if (id === fallbackId) return { header: header(fallbackId) }
+      if (id === roColdId) {
+        return {
+          header: {
+            version: SESSION_FORMAT_VERSION,
+            id,
+            createdAt: 1,
+            isSeeded: false,
+            agentPreset: 'desktop-assist',
+          },
+        }
+      }
+      if (id === roMalformedId) {
+        return {
+          header: {
+            version: SESSION_FORMAT_VERSION,
+            id,
+            createdAt: 1,
+            isSeeded: false,
+            agentPreset: 'desktop-assist',
+            cwd: coldRoot,
+          },
+        }
+      }
+      if (id === customRoId) {
+        return {
+          header: {
+            version: SESSION_FORMAT_VERSION,
+            id,
+            createdAt: 1,
+            isSeeded: false,
+            agentPreset: 'custom-ro-preset',
+            cwd: coldRoot,
+          },
+        }
+      }
       return undefined
     })
     const ctx = new Context()
     ctx.provide('fs', {} as never)
     ctx.provide('sandboxPolicy', { workspaceRoot: fallbackRoot } as never)
     ctx.provide('sessionPersistence', { stat } as never)
+    ctx.provide('agentPresets', {
+      readOnlyHistoryPolicyFor: (preset: string | undefined) =>
+        preset === 'custom-ro-preset' ? { evaluateHeader: () => ({ visible: true, readOnly: true as const }) } : undefined,
+    } as never)
     const sessions = await ctx.plugin(SessionStore)
     const typert = await ctx.plugin(TypertRegistry)
     const workspaceFiles = await ctx.plugin(WorkspaceFiles, CAPS)
 
     try {
       ctx.sessions.create(liveId, { meta: { cwd: liveRoot, origin: 'subagent' } })
+      ctx.sessions.create(roLiveId, { meta: { agentPreset: 'desktop-assist', cwd: liveRoot } })
       expect(ctx.get('agents')).toBeUndefined()
       const lookup = ctx.typert.lookups.get('workspaceFileScope')
       expect(lookup).toMatchObject({
@@ -62,7 +106,14 @@ describe('Workspace Files Session scope lookup', () => {
       await expect(lookup.resolve(coldId)).resolves.toEqual({ sessionId: coldId, workspaceRoot: coldRoot })
       await expect(lookup.resolve(fallbackId)).resolves.toEqual({ sessionId: fallbackId, workspaceRoot: fallbackRoot })
       await expect(lookup.resolve(missingId)).resolves.toBeUndefined()
-      expect(stat.mock.calls.map(([id]) => id)).toEqual([coldId, fallbackId, missingId])
+      // Reserved read-only history headers never receive a workspace root or sandbox fallback.
+      await expect(lookup.resolve(roColdId)).resolves.toBeUndefined()
+      await expect(lookup.resolve(roMalformedId)).resolves.toBeUndefined()
+      await expect(lookup.resolve(roLiveId)).resolves.toBeUndefined()
+      await expect(lookup.resolve(customRoId)).resolves.toBeUndefined()
+      expect(stat.mock.calls.map(([id]) => id)).toEqual([
+        coldId, fallbackId, missingId, roColdId, roMalformedId, customRoId,
+      ])
 
       await workspaceFiles.dispose()
       expect(ctx.typert.lookups.get('workspaceFileScope')).toBeUndefined()

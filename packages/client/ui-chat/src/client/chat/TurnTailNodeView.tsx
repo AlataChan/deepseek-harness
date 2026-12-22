@@ -26,8 +26,11 @@ function lastContent(snapshot: ChatSnapshot, turn: number, skipWarning: boolean)
 
 /** Turn-local actions and feature tail over the Location index, independent of Assistant placement. */
 export const TurnTailNodeView = memo(function TurnTailNodeView({
-  node, openFile, forkAt, renderSlot, t, useChat, usePerformanceUsage,
+  sessionId, node, openFile, forkAt, renderSlot, t, useSession, useSessions, useChat, usePerformanceUsage,
 }: TurnTailNodeViewProps) {
+  const sessionReadOnly = useSession(s => s.readOnly === true)
+  const summaryReadOnly = useSessions(s => s.byId[sessionId]?.readOnly === true)
+  const readOnly = sessionReadOnly || summaryReadOnly
   const detailed = usePerformanceUsage(mode => mode) === 'detailed'
   const data = node.data
   const hasLaterChatNode = useChat(snapshot =>
@@ -66,7 +69,7 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
         clock="end"
         // The branch action owns boundary resolution: it sends the real
         // turn/end seq it already has, and the Host cuts exactly there.
-        onBranch={() => { forkAt(data.seq) }}
+        onBranch={readOnly ? undefined : () => { forkAt(data.seq) }}
         branchUnavailable={data.branchUnavailable || hasLaterChatNode}
         className={css.actions}
         extraActions={assistantActions}

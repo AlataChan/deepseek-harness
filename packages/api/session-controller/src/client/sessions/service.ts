@@ -4,7 +4,13 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import { SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
+import {
+  SESSION_SEARCH_RESULT_LIMIT,
+  type SessionReadRecoveryActionsRequest,
+  type SessionReadRecoveryActionsValue,
+  type SessionRunRecoveryCheckRequest,
+  type SessionRunRecoveryCheckValue,
+} from '../../types.ts'
 import type { SessionProjectionMap } from '@deepseek-ai/dsh-session-projection/types'
 import {
   createSnapshotStore, notifySubscribers, type ObservableSnapshot, type SnapshotStore,
@@ -64,6 +70,8 @@ export interface SessionListState {
   phase: SessionListPhase
   /** Shared projection values and explicit-read state, including unopened Sessions. */
   projectionsBySession: Readonly<Record<SessionId, SessionProjectionSnapshot>>
+  /** Monotonic invalidation revision incremented on reconnect and committed history invalidations. */
+  historyRevision?: number
 }
 
 /** Structured session-create failure. */
@@ -373,6 +381,30 @@ export class ClientSessions implements ISessions {
   }
 
   /**
+   * Read reconciled local desktop assistance recovery actions without activating a Session or Agent.
+   * @param request - session-scoped or standalone orphaned query.
+   * @param signal - optional caller cancellation.
+   * @returns sanitized local recovery rows or unavailable status.
+   */
+  readonly readRecoveryActions = (
+    request: SessionReadRecoveryActionsRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionReadRecoveryActionsValue>> =>
+    this.manager.readRecoveryActions(request, signal)
+
+  /**
+   * Invoke one native post-termination Recovery check without activating a Session or Agent.
+   * @param request - session and unresolved action identity.
+   * @param signal - optional caller cancellation.
+   * @returns terminal local check outcome.
+   */
+  readonly runRecoveryCheck = (
+    request: SessionRunRecoveryCheckRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionRunRecoveryCheckValue>> =>
+    this.manager.runRecoveryCheck(request, signal)
+
+  /**
    * Apply one Session Controller live-control frame.
    * @param frame - baseline or live control replacement.
    */
@@ -418,6 +450,13 @@ export class ClientSessions implements ISessions {
    */
   handleSessionError(...args: Parameters<SessionManager['handleSessionError']>): void {
     this.manager.handleSessionError(...args)
+  }
+
+  /**
+   * Apply one remotely forwarded payload-free history invalidation.
+   */
+  handleHistoryInvalidated(): void {
+    this.manager.handleHistoryInvalidated()
   }
 
   /** Rebuild the Session baseline and every opened window after connection. */
@@ -613,7 +652,7 @@ export class ClientSessions implements ISessions {
   private projectList(): void {
     const previousById = this.list.getSnapshot().byId
     const {
-      items, phase, projectionsBySession,
+      items, phase, projectionsBySession, historyRevision,
     } = this.manager.getListSnapshot()
     const ids: SessionId[] = []
     const byId: Record<SessionId, SessionSummary> = {}
@@ -665,9 +704,20 @@ export class ClientSessions implements ISessions {
     for (const [id, record] of this.scopes) {
       if (byId[id] !== undefined) continue
       const address = this.manager.subagentAddress(id)
-      if (address === undefined) continue
       const previous = previousById[id]
       const snapshot = record.session.getSnapshot()
+      if (address === undefined) {
+        if (snapshot.readOnly !== true) continue
+        byId[id] = {
+          ...(previous ?? { id, displayTitle: id, updatedAt: 0 }),
+          displayTitle: snapshot.displayTitle ?? previous?.displayTitle ?? id,
+          running: false,
+          retainedBy: record.retention.retainedBy,
+          blank: false,
+          readOnly: true,
+        }
+        continue
+      }
       const projectionValues = this.manager.projectionValues(id)
       const projectedTitle = projectionValues?.title
       const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : previous?.title
@@ -682,7 +732,13 @@ export class ClientSessions implements ISessions {
         ...(title === undefined ? {} : { title, displayTitle: title }),
       }
     }
-    this.list.set({ ids, byId, phase, projectionsBySession })
+    this.list.set({
+      ids,
+      byId,
+      phase,
+      projectionsBySession,
+      ...(historyRevision > 0 ? { historyRevision } : {}),
+    })
   }
 
   private startScopeDrop(

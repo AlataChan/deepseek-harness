@@ -31,6 +31,8 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import {
   ApiSessionAgentController,
   inspectApiSession,
+  isReservedReadOnlyPreset,
+  readOnlyHistoryPolicyFor,
   type ApiSessionAgentResult,
 } from './agent.ts'
 import { SessionCommandController } from './commands.ts'
@@ -76,6 +78,10 @@ import type {
   SessionProjectionsRequest,
   SessionProjectionsValue,
   SessionProjectionValues,
+  SessionReadRecoveryActionsRequest,
+  SessionReadRecoveryActionsValue,
+  SessionRunRecoveryCheckRequest,
+  SessionRunRecoveryCheckValue,
   SessionUpdateQueueRequest,
   SessionUpdateQueueValue,
   SessionAskDataBinding,
@@ -131,6 +137,7 @@ import { SessionAskDataController } from './ask-data.ts'
 import { SessionCommerceController } from './commerce.ts'
 import { SessionAskKnowledgeController } from './ask-knowledge.ts'
 import { SessionMediaController } from './session-media.ts'
+import { SessionRecoveryController } from './session-recovery.ts'
 import { mapSeamFailure } from './seam-error.ts'
 import { TRANSCRIPT_AUDIO_MAX_DECODED_BYTES } from './types.ts'
 import { decodeBase64Payload } from './wire-bytes.ts'
@@ -254,6 +261,7 @@ export class SessionController extends TypertRemoteService {
   private readonly askKnowledge: SessionAskKnowledgeController
   private readonly commerce: SessionCommerceController
   private readonly media: SessionMediaController
+  private readonly recovery: SessionRecoveryController
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
@@ -274,6 +282,7 @@ export class SessionController extends TypertRemoteService {
     )
     this.commerce = new SessionCommerceController(ctx, this.agents, this.askData.gate, process.cwd())
     this.media = new SessionMediaController(ctx)
+    this.recovery = new SessionRecoveryController(ctx)
     this.commands = new SessionCommandController(ctx, this.agents, process.cwd())
     const presets = ctx.get('agentPresets')
     if (presets !== undefined && 'admitSelect' in presets) {
@@ -310,6 +319,7 @@ export class SessionController extends TypertRemoteService {
     ctx.plugin(ArchivedSessionGate)
 
     ctx.on('session/created', (session) => {
+      if (isReservedReadOnlyPreset(ctx, session.header.agentPreset)) return
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
@@ -317,6 +327,7 @@ export class SessionController extends TypertRemoteService {
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
       if (ctx.sessions.get(agent.id) === agent.session) {
+        if (isReservedReadOnlyPreset(ctx, agent.session.header.agentPreset)) return
         ctx.emit('api-session/added', this.listState.summaryFor(agent.session))
       }
     }
@@ -339,7 +350,18 @@ export class SessionController extends TypertRemoteService {
         )
       }
       if (event.type !== 'user/message' || event.data.source.kind !== 'user') return
+      if (isReservedReadOnlyPreset(ctx, session.header.agentPreset)) return
       ctx.emit('api-session/activity', session.id, event.time)
+    })
+    ctx.inject(['desktopAssist'], (scope) => {
+      const assist = scope.get('desktopAssist') as {
+        readonly onHistoryChanged?: (listener: () => void) => () => void
+      } | undefined
+      const subscribe = assist?.onHistoryChanged
+      if (typeof subscribe !== 'function') return
+      scope.effect(() => subscribe.call(assist, () => {
+        ctx.emit('api-session/history-invalidated')
+      }), 'session-controller.desktop-assist-history')
     })
   }
 
@@ -1269,6 +1291,34 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Read reconciled local desktop assistance recovery actions without activating a Session or Agent.
+   * @param request - session-scoped or standalone orphaned query.
+   * @param signal - caller cancellation.
+   * @returns sanitized local recovery rows, or unavailable when the local assistance service is absent.
+   */
+  @Remote('readRecoveryActions')
+  readRecoveryActions(
+    request: SessionReadRecoveryActionsRequest,
+    signal: AbortSignal,
+  ): Promise<SessionReadRecoveryActionsValue> {
+    return this.recovery.readRecoveryActions(request, signal)
+  }
+
+  /**
+   * Request one native post-termination Recovery check after fresh native confirmation without activating a Session or Agent.
+   * @param request - session and unresolved action identity.
+   * @param signal - caller cancellation.
+   * @returns terminal local check outcome without field values or authorship claims.
+   */
+  @Remote('runRecoveryCheck')
+  runRecoveryCheck(
+    request: SessionRunRecoveryCheckRequest,
+    signal: AbortSignal,
+  ): Promise<SessionRunRecoveryCheckValue> {
+    return this.recovery.runRecoveryCheck(request, signal)
+  }
+
+  /**
    * Read one cold-safe, message-aligned Session history page.
    * @param request - durable address, backward cursor, and page budget.
    * @param signal - cancellation for persistence reads.
@@ -1305,6 +1355,15 @@ export class SessionController extends TypertRemoteService {
     }
     try {
       using observation = await this.ctx.sessionQuery.observeSession(sessionId, { signal })
+      const policy = readOnlyHistoryPolicyFor(this.ctx, observation.header.agentPreset)
+      if (policy !== undefined) {
+        const evaluator = policy.prepareOperation !== undefined
+          ? await policy.prepareOperation(signal)
+          : policy
+        if (!evaluator.evaluateHeader(observation.header).visible) return null
+      } else if (observation.header.agentPreset === 'desktop-assist') {
+        return null
+      }
       const projections = observation.projections
       if (projections === undefined) {
         throw new RemoteError('session/projections-unavailable', 'Session projections are unavailable', {})
@@ -1339,9 +1398,12 @@ export class SessionController extends TypertRemoteService {
    * @param signal - cancellation for persistence reads.
    */
   private async sessionEntriesRoot(sessionId: SessionId, signal: AbortSignal): Promise<string> {
+    const isReadOnlyPreset = (preset: string | undefined): boolean =>
+      preset === 'desktop-assist' || readOnlyHistoryPolicyFor(this.ctx, preset) !== undefined
     const attached = this.ctx.sessions.get(sessionId)
     if (attached !== undefined) {
-      if (attached.header.cwd === undefined || attached.header.cwd === '') {
+      if (isReadOnlyPreset(attached.header.agentPreset)
+        || attached.header.cwd === undefined || attached.header.cwd === '') {
         throw new RemoteError(
           'session/entries-unreadable',
           `session "${sessionId}" has no project directory`,
@@ -1355,7 +1417,8 @@ export class SessionController extends TypertRemoteService {
     if (stored === undefined) {
       throw new RemoteError('session/not-found', `session "${sessionId}" not found`, { sessionId })
     }
-    if (stored.header.cwd === undefined || stored.header.cwd === '') {
+    if (isReadOnlyPreset(stored.header.agentPreset)
+      || stored.header.cwd === undefined || stored.header.cwd === '') {
       throw new RemoteError(
         'session/entries-unreadable',
         `session "${sessionId}" has no project directory`,

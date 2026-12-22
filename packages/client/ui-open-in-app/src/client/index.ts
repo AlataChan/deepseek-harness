@@ -57,8 +57,9 @@ export function apply(ctx: ClientContext): void {
     if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) return undefined
     const session = Object.values(ctx.sessions.list.getSnapshot().byId)
       .find(row => (row.retainedBy.mainView ?? 0) > 0)
+    if (session === undefined || session.readOnly === true) return undefined
     const appId = controller.currentApp()
-    return session?.cwd && appId !== undefined ? { appId, path: session.cwd } : undefined
+    return session.cwd && appId !== undefined ? { appId, path: session.cwd } : undefined
   }
   ctx.effect(() => ctx.shortcuts.register({
     id: 'workspace.openLocal' as ShortcutCommandId, label: () => t('open.tooltip'), aliases: ['open workspace locally', 'open in app'],
@@ -96,8 +97,9 @@ export function apply(ctx: ClientContext): void {
     props: PropsRuntime<'conversation.session.header.utilities'> & Omit<OpenInAppActionProps, 'absolutePath'>,
   ) {
     const { sessionId, useSessions } = props
+    const readOnly = useSessions(state => state.byId[sessionId]?.readOnly === true)
     const cwd = useSessions(state => state.byId[sessionId]?.cwd)
-    return cwd ? createElement(OpenInAppAction, { ...props, absolutePath: cwd }) : null
+    return !readOnly && cwd ? createElement(OpenInAppAction, { ...props, absolutePath: cwd }) : null
   }
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',

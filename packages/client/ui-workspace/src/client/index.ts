@@ -151,7 +151,10 @@ export function apply(ctx: Context): void {
   // its bound hook.
   const renameRequest = derive(shortcutControls.state, state => state.renameTarget)
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null)
-  const requestSessionRename = shortcutControls.rename
+  const requestSessionRename = (sessionId: SessionId, currentTitle: string): void => {
+    if (sessions.list.getSnapshot().byId[sessionId]?.readOnly === true) return
+    shortcutControls.rename(sessionId, currentTitle)
+  }
   const unarchiveSession = (sessionId: SessionId): void => {
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
       console.warn('session unarchive rejected:', reason)
@@ -225,29 +228,39 @@ export function apply(ctx: Context): void {
     undoArchive: unarchiveSession,
     showArchived: () => { viewInstance.actions.setArchivedFilter('show') },
   })
-  const browserInjected = (): WorkspaceBrowserInjected => ({
-    // Explicit group actions keep their target; unscoped New Session inherits
-    // the current Session Workspace before the recent-Workspace fallback.
-    startSession: (workspaceId) => { uiWorkspace.startSession(workspaceId) },
-    open: openSession,
-    searchSessions,
-    searchResultLimit: sessions.searchResultLimit,
-    requestSessionRename,
-    notifyArchivedNotOpenable: () => { notify({ kind: 'archivedNotOpenable' }) },
-    renameWorkspace: async (workspaceId, title) => { await workspaces.rename(workspaceId, title) },
-    deleteWorkspace: async (workspaceId) => { await workspaces.delete(workspaceId) },
-    insertWorkspaceBefore: async (workspaceId, beforeWorkspaceId) => {
-      await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
-    },
-    unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
-    createWorkspace: input => workspaces.create(input),
-    requestSearch: shortcutControls.search,
-    requestAddWorkspace: shortcutControls.add,
-    closeAddWorkspace: shortcutControls.closeAdd,
-    setDirectoryBusy: shortcutControls.directoryBusy,
-    dismissForkError: shortcutControls.dismissForkError,
-    hooks: { directoryFlow: browserFlowSource, hostInfo, workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog },
-  })
+  const browserInjected = (): WorkspaceBrowserInjected => {
+    const readRecoveryActions = sessions.readRecoveryActions
+    const runRecoveryCheck = sessions.runRecoveryCheck
+    return {
+      // Explicit group actions keep their target; unscoped New Session inherits
+      // the current Session Workspace before the recent-Workspace fallback.
+      startSession: (workspaceId) => { uiWorkspace.startSession(workspaceId) },
+      open: openSession,
+      searchSessions,
+      searchResultLimit: sessions.searchResultLimit,
+      requestSessionRename,
+      notifyArchivedNotOpenable: () => { notify({ kind: 'archivedNotOpenable' }) },
+      ...(readRecoveryActions === undefined
+        ? {}
+        : { readRecoveryActions: (request, signal) => readRecoveryActions.call(sessions, request, signal) }),
+      ...(runRecoveryCheck === undefined
+        ? {}
+        : { runRecoveryCheck: (request, signal) => runRecoveryCheck.call(sessions, request, signal) }),
+      renameWorkspace: async (workspaceId, title) => { await workspaces.rename(workspaceId, title) },
+      deleteWorkspace: async (workspaceId) => { await workspaces.delete(workspaceId) },
+      insertWorkspaceBefore: async (workspaceId, beforeWorkspaceId) => {
+        await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
+      },
+      unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
+      createWorkspace: input => workspaces.create(input),
+      requestSearch: shortcutControls.search,
+      requestAddWorkspace: shortcutControls.add,
+      closeAddWorkspace: shortcutControls.closeAdd,
+      setDirectoryBusy: shortcutControls.directoryBusy,
+      dismissForkError: shortcutControls.dismissForkError,
+      hooks: { directoryFlow: browserFlowSource, hostInfo, workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog },
+    }
+  }
   const pickerInjected = (): WorkspacePickerInjected => ({
     createWorkspace: input => workspaces.create(input),
     hooks: { directoryFlow: pickerFlowSource },

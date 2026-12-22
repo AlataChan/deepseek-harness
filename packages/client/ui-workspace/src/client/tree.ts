@@ -47,6 +47,8 @@ export interface SessionNode {
   title: string
   /** The provisional blank session (renderer shows the localized New Session title). */
   blank: boolean
+  /** Explicit read-only history record (rename and fork are suppressed). */
+  readOnly?: boolean
   /** A Session-scoped UI consumer is awaiting this user. */
   pendingInteraction?: SessionPendingInteractionStatus
   running: boolean
@@ -293,7 +295,13 @@ function sectionMembers(
  * empty title for localization and does not match a directory-name title search.
  */
 function sessionTitle(session: SessionSummary): string {
-  return session.blank ? '' : (session.title?.trim() ?? '')
+  if (session.blank) return ''
+  if (session.readOnly === true && session.displayTitle !== '' && session.displayTitle !== session.id) {
+    return session.displayTitle
+  }
+  const title = session.title?.trim() ?? ''
+  if (title !== '') return title
+  return ''
 }
 
 /** Build one group without projecting session lineage into presentation. */
@@ -407,6 +415,7 @@ function sessionNode(
     id: s.id,
     title: sessionTitle(s),
     blank: s.blank,
+    ...(s.readOnly === true ? { readOnly: true } : {}),
     running: status?.running ?? s.running,
     runningSubagentCount: runningChildCount(list, s.id, statuses),
     completed: status?.completionUnread === true,

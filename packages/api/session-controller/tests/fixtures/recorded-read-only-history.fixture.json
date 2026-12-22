@@ -1,0 +1,184 @@
+{
+  "ordinaryHeader": {
+    "version": 4,
+    "id": "ordinary-recorded",
+    "createdAt": 1700000000000,
+    "isSeeded": false,
+    "cwd": "/tmp/ordinary-workspace"
+  },
+  "zeroEditHeader": {
+    "version": 4,
+    "id": "assist-recorded-zero-edit",
+    "createdAt": 1700000010000,
+    "isSeeded": false,
+    "agentPreset": "desktop-assist"
+  },
+  "recoveryHeader": {
+    "version": 4,
+    "id": "assist-recorded-recovery",
+    "createdAt": 1700000020000,
+    "isSeeded": false,
+    "agentPreset": "desktop-assist"
+  },
+  "displayTitles": {
+    "assist-recorded-zero-edit": "备忘录",
+    "assist-recorded-recovery": "记事本"
+  },
+  "prompts": {
+    "ordinary-recorded": "Ordinary task",
+    "assist-recorded-zero-edit": "Guide me through Notes",
+    "assist-recorded-recovery": "Draft title in Notes"
+  },
+  "wire": {
+    "initialList": [
+      {
+        "sessionId": "assist-recorded-recovery",
+        "updatedAt": 1700000020000,
+        "agentAvailable": false,
+        "running": false,
+        "blank": false,
+        "readOnly": true,
+        "displayTitle": "记事本"
+      },
+      {
+        "sessionId": "ordinary-recorded",
+        "updatedAt": 1700000000000,
+        "agentAvailable": false,
+        "running": false,
+        "blank": false,
+        "cwd": "/tmp/ordinary-workspace"
+      }
+    ],
+    "afterZeroEditList": [
+      {
+        "sessionId": "assist-recorded-recovery",
+        "updatedAt": 1700000020000,
+        "agentAvailable": false,
+        "running": false,
+        "blank": false,
+        "readOnly": true,
+        "displayTitle": "记事本"
+      },
+      {
+        "sessionId": "assist-recorded-zero-edit",
+        "updatedAt": 1700000010000,
+        "agentAvailable": false,
+        "running": false,
+        "blank": false,
+        "readOnly": true,
+        "displayTitle": "备忘录"
+      },
+      {
+        "sessionId": "ordinary-recorded",
+        "updatedAt": 1700000000000,
+        "agentAvailable": false,
+        "running": false,
+        "blank": false,
+        "cwd": "/tmp/ordinary-workspace"
+      }
+    ],
+    "recoveryFollowSnapshot": {
+      "type": "snapshot",
+      "header": {
+        "version": 4,
+        "id": "assist-recorded-recovery",
+        "createdAt": 1700000020000,
+        "isSeeded": false,
+        "agentPreset": "desktop-assist",
+        "readOnly": true,
+        "displayTitle": "记事本"
+      },
+      "cursor": 2,
+      "hasMore": false,
+      "projections": {
+        "asOfSeq": 2,
+        "values": {
+          "imageLimits": {
+            "maxImageBytes": 5242880,
+            "maxImageDimension": 2000,
+            "maxImagePixels": 40000000,
+            "maxImagesPerMessage": 20,
+            "maxMessageImageBytes": 104857600,
+            "mediaTypes": [
+              "image/png"
+            ]
+          },
+          "modelSelection": {
+            "lastUsed": null,
+            "next": null
+          },
+          "sessionListMetadata": {
+            "blank": false,
+            "lastPromptAt": 1700000001000
+          }
+        }
+      },
+      "assistantStream": {
+        "revision": 0
+      },
+      "records": [
+        {
+          "type": "event",
+          "event": {
+            "type": "turn/start",
+            "seq": 0,
+            "time": 1700000000000,
+            "data": {
+              "turn": 1
+            }
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "user/message",
+            "seq": 1,
+            "time": 1700000001000,
+            "surfaceOp": "append",
+            "data": {
+              "role": "user",
+              "id": "227ad0bc-36b9-4f7c-9088-c654f06a700f",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Draft title in Notes"
+                }
+              ],
+              "source": {
+                "kind": "user"
+              }
+            }
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "turn/end",
+            "seq": 2,
+            "time": 1700000002000,
+            "data": {
+              "turn": 1,
+              "reason": {
+                "kind": "complete"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "recoveryAction": {
+      "sessionId": "assist-recorded-recovery",
+      "actionId": "rec-act-1",
+      "fieldLabel": "Title",
+      "outcome": "unresolved",
+      "recoveryEligible": true
+    },
+    "recoveryCheckConfirmed": {
+      "status": "checked",
+      "empty": false
+    },
+    "recoveryCheckCancelled": {
+      "status": "cancelled"
+    }
+  }
+}

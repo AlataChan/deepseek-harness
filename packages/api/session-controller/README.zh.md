@@ -37,6 +37,8 @@ Client adapter 提供 `SessionEventStream`，即绑定到一个普通 Session �
 
 媒体 Remote 对 `ctx.desktopMedia` 做鸭子类型调用，因此本官方包不导入实验 overlay：`listMediaWorks`、`listMediaVoices`、`mediaRuntimeStatus`、`openMediaWork`、`revealMediaWork`、`copyMediaWorkPath`、`importMediaBytes` 和 `saveMediaWorkAs` 都不会激活 Agent。没有 overlay 的 Host 返回 `session/media-unavailable`。
 
+只读历史策略控制保留 preset（如 `desktop-assist`）的冷列表、follow、分页、projection 与附件可见性，绝不激活 Agent；已挂载的保留记录同样经由同一策略过滤，而不发布普通 added/activity 摘要。冷 `follow` header 携带 `readOnly` 与可选 `displayTitle`，在 snapshot 后正常结束，使 Client 流平稳驻留而非循环重连，直接变更命令会在创建 Agent 或产生副作用之前被拒绝。Recovery Remote（`readRecoveryActions` 与 `runRecoveryCheck`）对可选的 `ctx.desktopAssist` 做鸭子类型调用，不导入实验包也不启动 Agent，校验并裁剪返回 DTO 字段，在能力缺失时返回 `{ status: 'unavailable' }`。当 `ctx.desktopAssist` 提供 `onHistoryChanged` 时，controller 通过 `ctx.inject`/`ctx.effect` 订阅并仅转发无载荷的 `api-session/history-invalidated` 事件，使已连接 Client 经由正常策略刷新列表、合并重叠刷新且不丢弃最后一次，并在数量不变时也能使 Recovery 读取失效重拉。
+
 Session 对象通过 `session.beginSubmission` 私下预留本地提交标识。Host 接纳后，`SessionSnapshot.pendingSubmissions` 最多公开一个匹配的回显；并发接纳回执不会重复回显。回显按顺序存放图片预览与持久文件引用。Session 根据当前运行状态与请求的投递模式推导其 `transcript`、`queued` 或 `steering` 位置，并在序列化期间保留该位置。prompt 的 `requestId` 是关联标识：Host 把它回显为 durable user source 的 `rpcId`，queue occurrence 也把它投影为 `SessionQueuedItem.rpcId`。回显在观察到其 durable event 或 queue occurrence 后延迟一个动画帧退休，带标识的 prompt 失败或被放弃时立即退休，销毁时按 failed 退休。每次退休恰好触发一次 `onRetire`；observed 退休还会携带有序的持久附件引用，让 composer 释放成功卡片并保留失败草稿。回显只存在于 Client 内存；刷新与重连只从 durable event 重建会话。
 
 

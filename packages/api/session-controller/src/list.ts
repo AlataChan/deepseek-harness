@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import { SessionQueryError, type SessionSearchCursor } from '@deepseek-ai/dsh-session-query'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
+import { isReservedReadOnlyPreset, readOnlyHistoryPolicyFor } from './agent.ts'
 import {
   SESSION_SEARCH_RESULT_LIMIT,
   SESSION_SEARCH_SNIPPET_MAX_CODE_POINTS,
@@ -186,7 +187,14 @@ export class ApiSessionList {
       signal?.throwIfAborted()
       const live = this.ctx.sessions.get(record.header.id)
       if (live !== undefined) {
-        items.push(this.summaryFor(live))
+        if (!isReservedReadOnlyPreset(this.ctx, live.header.agentPreset)) {
+          items.push(this.summaryFor(live))
+        } else {
+          const readOnlyEval = await this.evaluateReadOnlyHistoryPrepared(live.header, preparedPolicies, signal)
+          if (readOnlyEval?.visible === true) {
+            cold.push({ header: live.header, readOnlyEval })
+          }
+        }
       } else {
         const readOnlyEval = await this.evaluateReadOnlyHistoryPrepared(record.header, preparedPolicies, signal)
         if (readOnlyEval !== undefined) {
@@ -226,7 +234,7 @@ export class ApiSessionList {
     if (preset === undefined) return undefined
     let evaluator = cache.get(preset)
     if (evaluator === undefined) {
-      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(preset)
+      const policy = readOnlyHistoryPolicyFor(this.ctx, preset)
       if (policy === undefined) {
         cache.set(preset, null)
         return undefined

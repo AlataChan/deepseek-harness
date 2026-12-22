@@ -17,6 +17,7 @@ import type {
   SessionAssistantStreamBaseline,
   SessionProjectionBaseline,
   SessionRequestId,
+  SessionWireHeader,
 } from '../../types.ts'
 import type {
   BeginSubmissionInput, PendingSubmissionRetirement, SessionFace, SubmissionHandle,
@@ -80,6 +81,11 @@ export interface SessionOptions {
    */
   onEngaged?(session: Session): void
   /**
+   * Notify the Manager when a follow snapshot delivers a wire header carrying
+   * explicit read-only metadata so list rows and direct cold links stay aligned.
+   */
+  onWireHeader?(session: Session, header: SessionWireHeader): void
+  /**
    * Manager-owned projection value store to adopt (frames route through the
    * manager and values outlive instantiation); omitted, the Session owns a
    * private store (bare object-layer construction).
@@ -124,6 +130,8 @@ export class Session implements SessionFace {
   private firstPromptPendingTurn = false
   /** New Session display state; unknown bare sessions begin conservatively blank. */
   private blankBit = true
+  private readOnly = false
+  private wireDisplayTitle: string | undefined
   private removed = false
   private promptError: PromptError | null = null
   private lastAgentError: string | null = null
@@ -569,10 +577,28 @@ export class Session implements SessionFace {
    * @param blank - New Session display state after Manager reconciliation.
    */
   handleBlank(blank: boolean): void {
-    blank = blank && this.projections.values().sessionListMetadata?.blank !== false
+    blank = blank && !this.readOnly && this.projections.values().sessionListMetadata?.blank !== false
     if (blank === this.blankBit) return
     if (blank && (this.promptAttempted || this.running)) return
     this.blankBit = blank
+    this.notifier.markDirty()
+  }
+
+  /**
+   * Apply explicit read-only metadata from a Host summary or cold wire header.
+   * Never inferred from omitted or empty cwd; once set, read-only history never
+   * presents as a blank workspace-requesting session.
+   * @param readOnly - whether the Host explicitly marked the session read-only.
+   * @param displayTitle - optional policy-derived display title.
+   */
+  handleReadOnly(readOnly: boolean, displayTitle?: string): void {
+    const nextReadOnly = this.readOnly || readOnly
+    const nextTitle = displayTitle ?? this.wireDisplayTitle
+    const nextBlank = nextReadOnly ? false : this.blankBit
+    if (nextReadOnly === this.readOnly && nextTitle === this.wireDisplayTitle && nextBlank === this.blankBit) return
+    this.readOnly = nextReadOnly
+    this.wireDisplayTitle = nextTitle
+    this.blankBit = nextBlank
     this.notifier.markDirty()
   }
 
@@ -645,6 +671,12 @@ export class Session implements SessionFace {
   private acceptEventChange(change: SessionJournalChange): void {
     switch (change.type) {
       case 'replace':
+        if (change.page.header !== undefined) {
+          if (change.page.header.readOnly === true) {
+            this.handleReadOnly(true, change.page.header.displayTitle)
+          }
+          this.options.onWireHeader?.(this, change.page.header)
+        }
         this.installWindow(
           change.entries,
           change.hasMore,
@@ -908,6 +940,8 @@ export class Session implements SessionFace {
       loadingOlder: this.loadingOlder,
       promptError: this.promptError,
       blank: this.blankBit,
+      ...(this.readOnly ? { readOnly: true } : {}),
+      ...(this.wireDisplayTitle === undefined ? {} : { displayTitle: this.wireDisplayTitle }),
       lastAgentError: this.lastAgentError,
       promptAttempted: this.promptAttempted,
       awaitingFirstTurn: this.firstPromptPendingTurn,

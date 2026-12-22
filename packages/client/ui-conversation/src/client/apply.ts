@@ -318,40 +318,50 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       views: { scope: 'session' },
       widthControls: { scope: 'root' },
     },
-    inject: (sessionId: SessionId | undefined): ConversationInjected => ({
-      hooks: {
-        composerBlock: sessionId === undefined ? ABSENT_BLOCK : composerBlocks.storeFor(sessionId),
-        askDataGateOccupied: {
-          getSnapshot: () => slots.entries('conversation.askData.gate').length > 0,
-          subscribe: listener => slots.subscribe('conversation.askData.gate', listener),
+    inject: (sessionId: SessionId | undefined): ConversationInjected => {
+      const readRecoveryActions = sessions.readRecoveryActions
+      const runRecoveryCheck = sessions.runRecoveryCheck
+      return {
+        hooks: {
+          composerBlock: sessionId === undefined ? ABSENT_BLOCK : composerBlocks.storeFor(sessionId),
+          askDataGateOccupied: {
+            getSnapshot: () => slots.entries('conversation.askData.gate').length > 0,
+            subscribe: listener => slots.subscribe('conversation.askData.gate', listener),
+          },
+          commerceGateOccupied: {
+            getSnapshot: () => slots.entries('conversation.commerce.gate').length > 0,
+            subscribe: listener => slots.subscribe('conversation.commerce.gate', listener),
+          },
         },
-        commerceGateOccupied: {
-          getSnapshot: () => slots.entries('conversation.commerce.gate').length > 0,
-          subscribe: listener => slots.subscribe('conversation.commerce.gate', listener),
-        },
-      },
-      selectWorkspace: workspaceId => workspaceNavigation.openWorkspace(workspaceId, (nextId) => {
-        if (sessionId !== undefined && nextId !== sessionId) {
-          const from = inputHub.shell(sessionId)
-          const draft = from.draftSnapshot
-          const attachmentIds = from.snapshot.attachmentIds
-          const next = inputHub.shell(nextId)
-          if (attachmentIds.length === 0 || next.addAttachments(attachmentIds)) {
-            if (sessions.binding(nextId) === undefined) {
-              throw new Error(`ui-conversation: session "${nextId}" resolved no binding`)
-            }
-            concreteConversation(ctx).rebindDraftFiles(nextId, attachmentIds)
-            if (draft.text !== '') {
-              next.setDraft(draft)
-              from.setDraft('')
-            }
-            if (attachmentIds.length > 0) {
-              for (const id of attachmentIds) from.removeAttachment(id)
+        ...(readRecoveryActions === undefined
+          ? {}
+          : { readRecoveryActions: (request, signal) => readRecoveryActions.call(sessions, request, signal) }),
+        ...(runRecoveryCheck === undefined
+          ? {}
+          : { runRecoveryCheck: (request, signal) => runRecoveryCheck.call(sessions, request, signal) }),
+        selectWorkspace: workspaceId => workspaceNavigation.openWorkspace(workspaceId, (nextId) => {
+          if (sessionId !== undefined && nextId !== sessionId) {
+            const from = inputHub.shell(sessionId)
+            const draft = from.draftSnapshot
+            const attachmentIds = from.snapshot.attachmentIds
+            const next = inputHub.shell(nextId)
+            if (attachmentIds.length === 0 || next.addAttachments(attachmentIds)) {
+              if (sessions.binding(nextId) === undefined) {
+                throw new Error(`ui-conversation: session "${nextId}" resolved no binding`)
+              }
+              concreteConversation(ctx).rebindDraftFiles(nextId, attachmentIds)
+              if (draft.text !== '') {
+                next.setDraft(draft)
+                from.setDraft('')
+              }
+              if (attachmentIds.length > 0) {
+                for (const id of attachmentIds) from.removeAttachment(id)
+              }
             }
           }
-        }
-      }),
-    }),
+        }),
+      }
+    },
   }, ConversationContent)
 
   const registerConversationSession = () => slots.register({

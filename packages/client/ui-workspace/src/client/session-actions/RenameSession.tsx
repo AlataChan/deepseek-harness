@@ -17,10 +17,12 @@ import css from '../rows/WorkspaceBrowser.module.css'
  * @returns the row.
  */
 export function RenameSessionMenuItem({
-  sessionId, displayTitle, useMenuOpenState, useShortcuts, requestSessionRename, t,
+  sessionId, displayTitle, useSessions, useMenuOpenState, useShortcuts, requestSessionRename, t,
 }: SessionMenuItemProps<RenameSessionInjected>) {
+  const readOnly = useSessions(s => s.byId[sessionId]?.readOnly === true)
   const [, setMenuOpen] = useMenuOpenState()
   const shortcut = useShortcuts(rows => rows.find(row => row.id === 'session.rename'))
+  if (readOnly) return null
   return (
     <MenuItemButton
       shortcut={shortcut}

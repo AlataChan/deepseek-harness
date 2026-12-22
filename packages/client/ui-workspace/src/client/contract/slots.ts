@@ -47,6 +47,13 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionSearchResultItem } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  SessionReadRecoveryActionsRequest,
+  SessionReadRecoveryActionsValue,
+  SessionRunRecoveryCheckRequest,
+  SessionRunRecoveryCheckValue,
+} from '@deepseek-ai/dsh-api-session-controller/types'
+import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionActivity, WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -258,6 +265,16 @@ export type WorkspaceBrowserInjected = {
   requestSessionRename: (sessionId: SessionId, currentTitle: string) => void
   /** Tell the user an archived row cannot be opened (a click on it). */
   notifyArchivedNotOpenable: () => void
+  /** Read standalone orphaned unresolved local assistance recovery actions without fabricating a transcript. */
+  readRecoveryActions?: (
+    request: SessionReadRecoveryActionsRequest,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<SessionReadRecoveryActionsValue>>
+  /** Run one native post-termination Recovery check for an unresolved local action. */
+  runRecoveryCheck?: (
+    request: SessionRunRecoveryCheckRequest,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<SessionRunRecoveryCheckValue>>
   /** Rename a Host Workspace (rejects on name conflict; resolves on durability). */
   renameWorkspace: (workspaceId: WorkspaceId, title: string) => Promise<void>
   /** Delete only a Host Workspace registration; directory and Session logs remain. */

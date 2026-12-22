@@ -29,10 +29,13 @@ import {
   ApiSessionCwdConflict,
   ApiSessionNotFound,
   ApiSessionPresetConflict,
+  ApiSessionReadOnly,
   ApiSessionSubagentOwnership,
   apiSessionSubagentOwnershipError,
   hasApiSessionSubagentOwner,
   inspectApiSession,
+  isReservedReadOnlyPreset,
+  readOnlyHistoryPolicyFor,
 } from './agent.ts'
 import type {
   SessionAttachmentRequest,
@@ -245,7 +248,7 @@ export class SessionCommandController {
     }
     using source = observed
     if (source.header.agentPreset === 'desktop-assist'
-      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(source.header.agentPreset) !== undefined) {
+      || readOnlyHistoryPolicyFor(this.ctx, source.header.agentPreset) !== undefined) {
       throw new RemoteError('session/fork-unavailable', `session "${request.sessionId}" is read-only and cannot be forked`, {
         sessionId: request.sessionId,
       })
@@ -483,6 +486,12 @@ export class SessionCommandController {
       }
       agent = found.agent
     }
+    if (agent.session.header.agentPreset === 'desktop-assist'
+      || readOnlyHistoryPolicyFor(this.ctx, agent.session.header.agentPreset) !== undefined) {
+      throw new RemoteError('session/agent-busy', `session "${request.sessionId}" is read-only desktop assistance history`, {
+        reason: 'read-only desktop assistance history',
+      })
+    }
     if (hasApiSessionSubagentOwner(this.ctx, agent.session, agent)) {
       const identity = this.ctx.sessionProjections
         .snapshot(agent.session, ['subagent'])
@@ -545,7 +554,7 @@ export class SessionCommandController {
       )
     }
     if (agent.session.header.agentPreset === 'desktop-assist'
-      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(agent.session.header.agentPreset) !== undefined) {
+      || readOnlyHistoryPolicyFor(this.ctx, agent.session.header.agentPreset) !== undefined) {
       throw new RemoteError('session/agent-busy', `session "${request.sessionId}" is read-only desktop assistance history`, {
         reason: 'read-only desktop assistance history',
       })
@@ -565,6 +574,11 @@ export class SessionCommandController {
 
   private rejectCreation(sessionId: SessionId, error: unknown): never {
     if (remoteErrorOf(error) !== undefined) throw error
+    if (error instanceof ApiSessionReadOnly) {
+      throw new RemoteError('session/agent-busy', error.message, {
+        reason: 'read-only desktop assistance history',
+      })
+    }
     if (error instanceof Error && error.name === 'SessionAlreadyOwnedError') {
       throw new RemoteError('session/writer-held', error.message, { sessionId })
     }
@@ -591,6 +605,18 @@ export class SessionCommandController {
   private async readSessionState(sessionId: SessionId): Promise<SessionReadState> {
     const attached = this.ctx.sessions.get(sessionId)
     if (attached !== undefined) {
+      if (isReservedReadOnlyPreset(this.ctx, attached.header.agentPreset)) {
+        const policy = readOnlyHistoryPolicyFor(this.ctx, attached.header.agentPreset)
+        if (policy === undefined) {
+          throw new ApiSessionNotFound(`session "${sessionId}" not found`)
+        }
+        const evaluator = policy.prepareOperation !== undefined
+          ? await policy.prepareOperation()
+          : policy
+        if (!evaluator.evaluateHeader(attached.header).visible) {
+          throw new ApiSessionNotFound(`session "${sessionId}" not found`)
+        }
+      }
       // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       return { id: attached.id, header: attached.header, events: attached.snapshotEvents() }
     }

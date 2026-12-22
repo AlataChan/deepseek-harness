@@ -9,11 +9,13 @@ import css from './ConversationRoot.module.css'
  * @param props - Optional Session sources and authorized header slots.
  * @returns The persistent header with any selected Session's title and views.
  */
-export function ConversationHeader({ sessionId, useSession, useConversation, renderSlot }: ConversationHeaderProps) {
+export function ConversationHeader({ sessionId, useSession, useSessions, useConversation, renderSlot }: ConversationHeaderProps) {
   const session = useSession(s => s)
   const conversation = useConversation(s => s)
-  const blank = session === undefined || conversation === undefined
-    || (session.blank && conversationPhase(session, conversation) === 'blank')
+  const summaryReadOnly = useSessions(s => sessionId === undefined ? false : s.byId[sessionId]?.readOnly === true)
+  const readOnly = session?.readOnly === true || summaryReadOnly
+  const blank = !readOnly && (session === undefined || conversation === undefined
+    || (session.blank && conversationPhase(session, conversation) === 'blank'))
   return (
     <header className={clsx(css.header, blank && css.headerBlank, sessionId === undefined && css.headerSessionless)} data-window-drag>
       <div className={css.headerLeading} data-conversation-header-leading="">

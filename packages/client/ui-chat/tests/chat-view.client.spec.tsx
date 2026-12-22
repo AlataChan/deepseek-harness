@@ -4191,4 +4191,19 @@ describe('ChatView', () => {
     act(() => { h.setSession({ running: false }) })
     expect(column.querySelector('[data-chat-running]')).toBeNull()
   })
+
+  it('keeps React hook order in ChatView when a delayed cold wire header flips loading to readOnly', () => {
+    const h = makeHarness({}, { openState: 'loading', blank: true })
+    render(<h.ChatView {...h.props} />)
+    act(() => {
+      h.setSession({ openState: 'open', blank: false, readOnly: true, displayTitle: 'Notes' })
+    })
+    cleanup()
+
+    const ordinary = makeHarness({}, { openState: 'loading', blank: true })
+    render(<ordinary.ChatView {...ordinary.props} />)
+    act(() => {
+      ordinary.setSession({ openState: 'open', blank: false })
+    })
+  })
 })

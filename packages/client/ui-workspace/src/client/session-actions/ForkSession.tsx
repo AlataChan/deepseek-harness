@@ -9,10 +9,12 @@ import type { ForkSessionInjected, SessionMenuItemProps } from '../contract/slot
  * @returns the row.
  */
 export function ForkSessionMenuItem({
-  sessionId, useMenuOpenState, useShortcuts, forkSession, t,
+  sessionId, useSessions, useMenuOpenState, useShortcuts, forkSession, t,
 }: SessionMenuItemProps<ForkSessionInjected>) {
+  const readOnly = useSessions(s => s.byId[sessionId]?.readOnly === true)
   const [, setMenuOpen] = useMenuOpenState()
   const shortcut = useShortcuts(rows => rows.find(row => row.id === 'session.fork'))
+  if (readOnly) return null
   return (
     <MenuItemButton
       shortcut={shortcut}

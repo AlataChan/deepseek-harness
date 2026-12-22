@@ -143,6 +143,9 @@ export function ChatView({
     },
   }), [cwd, t])
   const running = useSession(s => s.running)
+  const sessionReadOnly = useSession(s => s.readOnly === true)
+  const summaryReadOnly = useSessions(s => s.byId[sessionId]?.readOnly === true)
+  const readOnly = sessionReadOnly || summaryReadOnly
   const openState = useSession(s => s.openState)
   const openError = useSession(s => s.openError)
   const hasMore = useSession(s => s.hasMore)
@@ -154,6 +157,7 @@ export function ChatView({
   const fileOpenRequest = useRef(0)
 
   const requestOpenFile = useCallback((path: string, options?: OpenFileOptions) => {
+    if (readOnly) return
     const id = ++fileOpenRequest.current
     setFileOpenBusy(true)
     void (options === undefined ? openFile(path) : openFile(path, options)).then(
@@ -174,7 +178,7 @@ export function ChatView({
         setFileOpenBusy(false)
       },
     )
-  }, [openFile, t])
+  }, [openFile, readOnly, t])
 
   const closeFileOpenError = useCallback(() => {
     fileOpenRequest.current += 1
@@ -317,7 +321,7 @@ export function ChatView({
           </div>
         </div>
       </div>
-      {quote.selection !== null && createPortal(<div data-quote-action="" style={{
+      {!readOnly && quote.selection !== null && createPortal(<div data-quote-action="" style={{
         position: 'fixed', left: quote.selection.left, top: quote.selection.top, zIndex: 1000,
       }}>{renderSlot('conversation.chat.text-interaction', {
           dismiss: quote.dismiss, readText: quote.readText, clearSelection: quote.clearSelection,

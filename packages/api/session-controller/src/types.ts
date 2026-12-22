@@ -1240,7 +1240,48 @@ export interface SessionWireHeader {
   readonly agentPreset?: string
   /** True when the Session is strictly read-only and refuses live promotion or mutation. */
   readonly readOnly?: boolean
+  /** Optional policy-derived display title carried on cold read-only snapshots. */
+  readonly displayTitle?: string
 }
+
+/** Reconciled durable action outcome surfaced for local read-only assistance history. */
+export type SessionRecoveryActionOutcome =
+  | 'verified'
+  | 'verified-cancelled'
+  | 'verified-unavailable'
+  | 'not-submitted'
+  | 'rejected'
+  | 'unresolved'
+
+/** One sanitized local assistance recovery row with no field values, paths, hashes, or target identities. */
+export interface SessionRecoveryActionItem {
+  readonly sessionId: SessionId
+  readonly actionId: string
+  readonly fieldLabel: string
+  readonly outcome: SessionRecoveryActionOutcome
+  readonly recoveryEligible: boolean
+}
+
+/** Request to read reconciled local assistance recovery actions for a Session or orphaned records. */
+export type SessionReadRecoveryActionsRequest =
+  | { readonly kind: 'session'; readonly sessionId: SessionId }
+  | { readonly kind: 'orphaned' }
+
+/** Non-activating read of reconciled local assistance recovery state. */
+export type SessionReadRecoveryActionsValue =
+  | { readonly status: 'unavailable' }
+  | { readonly status: 'ok'; readonly actions: readonly SessionRecoveryActionItem[] }
+
+/** Request to trigger one native post-termination Recovery check for an unresolved local action. */
+export interface SessionRunRecoveryCheckRequest {
+  readonly sessionId: SessionId
+  readonly actionId: string
+}
+
+/** Terminal outcome of one native post-termination Recovery check; never implies authorship or edit success. */
+export type SessionRunRecoveryCheckValue =
+  | { readonly status: 'checked'; readonly empty: boolean }
+  | { readonly status: 'cancelled' | 'manual-inspection' | 'unavailable' }
 
 /** Browser wire surface operation; replacement endpoints are earlier event seqs in surface order. */
 export type SessionWireSurfaceOp =
@@ -1416,6 +1457,12 @@ declare module '@deepseek-ai/cordis' {
      * @param message - user-safe failure chain.
      */
     'api-session/error'(sessionId: SessionId, message: string): void
+    /**
+     * Committed read-only history or local Recovery state changed and clients should refresh through normal policy.
+     * Payload-free invalidation carrying no session summaries, authority, or file data.
+     * @mode emit
+     */
+    'api-session/history-invalidated'(): void
   }
 }
 
