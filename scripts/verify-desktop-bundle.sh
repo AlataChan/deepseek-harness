@@ -5,7 +5,7 @@
 # check fails loud. `build-dmg.sh` runs this before creating the DMG, so a
 # broken bundle can never reach a user.
 #
-# Usage: bash scripts/verify-desktop-bundle.sh [--phase prepare|mounted] [--mode internal|public] [--team-id TEAM] [--cua-mode bundled|download-prep|excluded-baseline] [path-to-.app]
+# Usage: bash scripts/verify-desktop-bundle.sh [--phase prepare|mounted] [--mode internal|public] [--team-id TEAM] [--cua-mode bundled|download-prep|excluded-baseline] [--assist-operator-readiness] [path-to-.app]
 
 set -uo pipefail
 
@@ -14,6 +14,7 @@ VERIFY_PHASE_ARG=""
 VERIFY_MODE_ARG=""
 VERIFY_TEAM_ID_ARG=""
 CUA_MODE_ARG=""
+OPERATOR_READINESS_ARG=0
 APP=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,6 +22,7 @@ while [[ $# -gt 0 ]]; do
     --mode) VERIFY_MODE_ARG="${2:?Missing --mode value}"; shift 2 ;;
     --team-id) VERIFY_TEAM_ID_ARG="${2:?Missing --team-id value}"; shift 2 ;;
     --cua-mode) CUA_MODE_ARG="${2:?Missing --cua-mode value}"; shift 2 ;;
+    --assist-operator-readiness) OPERATOR_READINESS_ARG=1; shift ;;
     --*) printf 'Unknown verify-desktop-bundle.sh option: %s\n' "$1" >&2; exit 1 ;;
     *)
       if [[ -n "$APP" ]]; then
@@ -41,6 +43,7 @@ if [[ -n "$VERIFY_PHASE_ARG" ]]; then RESOLVE_ARGS+=(--phase "$VERIFY_PHASE_ARG"
 if [[ -n "$VERIFY_MODE_ARG" ]]; then RESOLVE_ARGS+=(--mode "$VERIFY_MODE_ARG"); fi
 if [[ -n "$VERIFY_TEAM_ID_ARG" ]]; then RESOLVE_ARGS+=(--team-id "$VERIFY_TEAM_ID_ARG"); fi
 if [[ -n "$CUA_MODE_ARG" ]]; then RESOLVE_ARGS+=(--cua-mode "$CUA_MODE_ARG"); fi
+if [[ "$OPERATOR_READINESS_ARG" == 1 ]]; then RESOLVE_ARGS+=(--assist-operator-readiness); fi
 VERIFY_CTX_JSON="$(node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" "${RESOLVE_ARGS[@]}")" || {
   printf 'Failed to resolve macOS desktop bundle verification context\n' >&2
   exit 1
@@ -50,6 +53,7 @@ VERIFY_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).mode)' 
 VERIFY_TEAM_ID="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).teamId ?? "")' "$VERIFY_CTX_JSON")"
 CUA_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).cuaMode)' "$VERIFY_CTX_JSON")"
 ASSIST_SIGNING_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).assistSigningMode)' "$VERIFY_CTX_JSON")"
+OPERATOR_READINESS="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).operatorReadiness === true ? "true" : "false")' "$VERIFY_CTX_JSON")"
 
 PASS=0
 FAIL=0
@@ -1294,6 +1298,22 @@ elif [[ "$TARGET_BUNDLE_ARCH" == "arm64" ]]; then
     else
       bad "octopus-assist-diagnostic-fixture default suite failed or reported zero executed cases"
     fi
+  fi
+fi
+
+if [[ "${OPERATOR_READINESS:-false}" == "true" ]]; then
+  head_ "Checking sealed internal operator-readiness policy and disposable fixture (arm64 internal prepare-only)"
+  if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-operator-readiness-bundle "$APP" --arch "$TARGET_BUNDLE_ARCH" --cua-mode "$CUA_MODE" >/dev/null; then
+    ok "Operator-readiness sealed diagnostic policy, manifest hashes, and ad-hoc OctopusTwoWindowFixture.app verified"
+  else
+    bad "Operator-readiness sealed policy or disposable fixture verification failed"
+  fi
+else
+  head_ "Checking ordinary/public bundle carries zero operator-readiness diagnostic residue"
+  if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-no-operator-readiness-residue "$APP" >/dev/null; then
+    ok "Zero operator-readiness diagnostic policy, fixture, or receipt residue in ordinary/public bundle"
+  else
+    bad "Operator-readiness diagnostic policy, fixture, or receipt residue detected in ordinary/public bundle"
   fi
 fi
 

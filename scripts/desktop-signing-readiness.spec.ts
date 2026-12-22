@@ -99,3 +99,117 @@ it.skipIf(process.platform === 'win32')('refuses the unphased public build befor
   expect(result.status).not.toBe(0)
   expect(result.stderr).toContain('Public builds require --prepare-only')
 })
+
+it.skipIf(process.platform === 'win32')('restricts --assist-operator-readiness strictly to local internal arm64 --prepare-only with assistance payload', () => {
+  const disallowedCases: ReadonlyArray<{ readonly args: readonly string[]; readonly env?: Record<string, string> }> = [
+    { args: ['--arch', 'arm64', '--assist-operator-readiness'] },
+    { args: ['--arch', 'arm64', '--sign-prepared', '--assist-operator-readiness'] },
+    { args: ['--arch', 'arm64', '--prepare-only', '--assist-operator-readiness'], env: { DSH_DESKTOP_BUILD_MODE: 'public' } },
+    { args: ['--arch', 'x64', '--prepare-only', '--assist-operator-readiness'] },
+    { args: ['--arch', 'arm64', '--prepare-only', '--cua-mode', 'excluded-baseline', '--assist-operator-readiness'] },
+  ]
+  for (const testCase of disallowedCases) {
+    const result = spawnSync('bash', ['scripts/build-dmg.sh', ...testCase.args], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: { PATH: process.env.PATH, ...(testCase.env ?? {}) },
+    })
+    expect(result.status, `expected refusal for ${testCase.args.join(' ')}`).not.toBe(0)
+    expect(result.stderr).toContain('--assist-operator-readiness is permitted only for local internal arm64 --prepare-only')
+  }
+})
+
+it.skipIf(process.platform === 'win32')('records non-promotable operator-readiness receipt without .prepared.json and blocks --sign-prepared on residue', () => {
+  const root = mkdtempSync(join(tmpdir(), 'desktop-op-readiness-phase-'))
+  try {
+    const branch = script.slice(start, end).replaceAll('/usr/bin/codesign', 'codesign_probe')
+
+    /* 1. Operator readiness prepare branch passes --assist-operator-readiness, writes receipt (no .prepared.json), and exits before DMG. */
+    const opTrace = join(root, 'op.trace')
+    const preparedSeal = `${root}/App.prepared.json`
+    writeFileSync(opTrace, '')
+    writeFileSync(preparedSeal, 'stale seal')
+    const opRes = spawnSync('bash', ['-c', `
+set -euo pipefail
+info() { :; }
+ok() { :; }
+fail() { printf 'FAIL:%s\\n' "$1" >&2; exit 1; }
+codesign_probe() { printf 'codesign\\n' >> "$TRACE"; }
+node() { printf 'node:%s\\n' "$*" >> "$TRACE"; }
+bash() { printf 'verify-bundle:%s\\n' "$*" >> "$TRACE"; }
+${branch}
+printf 'REACHED_DMG\\n' >> "$TRACE"
+`], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        REPO_ROOT: root,
+        APP_BUNDLE: join(root, 'App'),
+        RESOURCES: root,
+        ARCH: 'arm64',
+        BUILD_MODE: 'internal',
+        CUA_MODE: 'bundled',
+        PHASE: 'prepare',
+        ASSIST_OPERATOR_READINESS: '1',
+        TRACE: opTrace,
+      },
+    })
+    expect(opRes.status, opRes.stderr).toBe(0)
+    expect(existsSync(preparedSeal)).toBe(false)
+    const opCalls = readFileSync(opTrace, 'utf8')
+    expect(opCalls).toContain('verify-bundle:')
+    expect(opCalls).toContain('--assist-operator-readiness')
+    expect(opCalls).toContain('record-operator-readiness')
+    expect(opCalls).not.toContain('desktop-macos-preparation.ts record')
+    expect(opCalls).not.toContain('REACHED_DMG')
+
+    /* 2. Re-running --sign-prepared WITHOUT --assist-operator-readiness MUST run
+       verify-no-operator-readiness-residue and refuse promotion. */
+    const signTrace = join(root, 'sign.trace')
+    writeFileSync(signTrace, '')
+    const signRes = spawnSync('bash', ['-c', `
+set -euo pipefail
+info() { :; }
+ok() { :; }
+fail() { printf 'FAIL:%s\\n' "$1" >&2; exit 1; }
+codesign_probe() { :; }
+node() {
+  printf 'node:%s\\n' "$*" >> "$TRACE"
+  if [[ "$*" == *'verify-no-operator-readiness-residue'* ]]; then return 1; fi
+}
+${branch}
+`], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        REPO_ROOT: root,
+        APP_BUNDLE: join(root, 'App'),
+        RESOURCES: root,
+        ARCH: 'arm64',
+        BUILD_MODE: 'public',
+        PHASE: 'sign',
+        ASSIST_OPERATOR_READINESS: '0',
+        TRACE: signTrace,
+      },
+    })
+    expect(signRes.status).not.toBe(0)
+    expect(signRes.stderr).toContain('Refusing to sign or promote an operator-readiness bundle')
+    const signCalls = readFileSync(signTrace, 'utf8')
+    expect(signCalls).toContain('verify-no-operator-readiness-residue')
+    expect(signCalls).not.toContain('desktop-macos-preparation.ts verify')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+it.skipIf(process.platform === 'win32')('passes --readiness-diagnostic-sealed-policy only when --assist-operator-readiness is enabled and never --allow-test-harness', () => {
+  const helperStart = script.indexOf('if [[ "$ARCH" == arm64 && "$CUA_MODE" != excluded-baseline ]]; then')
+  const helperEnd = script.indexOf('if [[ "$ARCH" == arm64 ]]; then', helperStart)
+  expect(helperStart).toBeGreaterThan(0)
+  expect(helperEnd).toBeGreaterThan(helperStart)
+  const helperBranch = script.slice(helperStart, helperEnd)
+  expect(helperBranch).toContain('--readiness-diagnostic-sealed-policy --fixture-signing-team adhoc')
+  expect(helperBranch).not.toContain('--allow-test-harness')
+})

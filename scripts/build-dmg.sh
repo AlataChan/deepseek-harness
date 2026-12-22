@@ -16,7 +16,7 @@
 #
 # Prerequisites: built Tauri app, pnpm, node, create-dmg (brew install create-dmg)
 # Public mode requires preparation/readiness before credential import; signing never runs bundled code.
-# Usage: bash scripts/build-dmg.sh [--arch arm64|x64] [--prepare-only|--sign-prepared]
+# Usage: bash scripts/build-dmg.sh [--arch arm64|x64] [--cua-mode bundled|download-prep|excluded-baseline] [--prepare-only|--sign-prepared] [--assist-operator-readiness]
 
 set -euo pipefail
 
@@ -24,12 +24,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH=arm64
 PHASE=complete
 CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
+ASSIST_OPERATOR_READINESS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="${2:?Missing architecture}"; shift 2 ;;
     --cua-mode) CUA_MODE="${2:?Missing --cua-mode value}"; shift 2 ;;
     --prepare-only) PHASE=prepare; shift ;;
     --sign-prepared) PHASE=sign; shift ;;
+    --assist-operator-readiness) ASSIST_OPERATOR_READINESS=1; shift ;;
     arm64|x64) ARCH="$1"; shift ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 1 ;;
   esac
@@ -47,6 +49,13 @@ BUILD_MODE="${DSH_DESKTOP_BUILD_MODE:-internal}"
 if [[ "$BUILD_MODE" == public && "$PHASE" == complete ]]; then
   printf 'Public builds require --prepare-only before importing credentials, then --sign-prepared.\n' >&2
   exit 1
+fi
+if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
+  if [[ "$BUILD_MODE" != internal || "$ARCH" != arm64 || "$PHASE" != prepare || "$CUA_MODE" == excluded-baseline ]]; then
+    printf -- '--assist-operator-readiness is permitted only for local internal arm64 --prepare-only builds with an assistance-bearing payload (bundled or download-prep); got mode=%s arch=%s phase=%s cua_mode=%s.\n' \
+      "$BUILD_MODE" "$ARCH" "$PHASE" "$CUA_MODE" >&2
+    exit 1
+  fi
 fi
 ARTIFACT_DIR="${DSH_DESKTOP_ARTIFACT_DIR:-$REPO_ROOT/dist}"
 RELEASE_VERSION="$(node -p "require('$REPO_ROOT/apps/cli/package.json').version")"
@@ -73,6 +82,7 @@ RESOURCES="$APP_BUNDLE/Contents/Resources/resources"
 if [[ "$PHASE" != sign ]]; then
 # Failed preparation must not leave an earlier successful seal reusable.
 rm -f "${APP_BUNDLE}.prepared.json"
+rm -f "${APP_BUNDLE}.operator-readiness.json"
 # Tauri can leave a Contents tree that has Resources and Info.plist but no
 # MacOS executable. Embedding then spends minutes only to fail the readiness
 # gate. Restore from the cargo release binary when that skeleton is hollow.
@@ -269,22 +279,34 @@ if [[ "$ARCH" == arm64 && "$CUA_MODE" != excluded-baseline ]]; then
     || fail "Missing built assist-supervisor.js or assist-worker.js in $DESKTOP_OPERATION_PLUGIN/lib"
   cp "$ASSIST_SUP_JS" "$HARNESS_ASSIST_LIB/assist-supervisor.js"
   cp "$ASSIST_WRK_JS" "$HARNESS_ASSIST_LIB/assist-worker.js"
+  ASSIST_HELPER_EXTRA_ARGS=()
+  if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
+    ASSIST_HELPER_EXTRA_ARGS=(--readiness-diagnostic-sealed-policy --fixture-signing-team adhoc)
+  fi
   node "$REPO_ROOT/scripts/build-assist-helper.mjs" \
     --out "$ASSIST_HELPERS_DIR" \
     --resources-out "$ASSIST_RES_DIR" \
     --include-js "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js:$HARNESS_ASSIST_LIB/assist-supervisor.js" \
     --include-js "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js:$HARNESS_ASSIST_LIB/assist-worker.js" \
+    ${ASSIST_HELPER_EXTRA_ARGS[@]+"${ASSIST_HELPER_EXTRA_ARGS[@]}"} \
     || fail "Failed to build and seal Octopus native assistance helper"
-  ok "Octopus native assistance helper and sealed harness-lib manifest staged"
-elif [[ "$CUA_MODE" == excluded-baseline ]]; then
-  info "Removing generated Octopus assistance payloads for excluded-baseline mode..."
+  if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
+    ok "Octopus native assistance helper, operator-readiness sealed policy, and fixture staged (internal-only)"
+  else
+    ok "Octopus native assistance helper and sealed harness-lib manifest staged"
+  fi
+elif [[ "$CUA_MODE" == excluded-baseline || "$ARCH" == x64 ]]; then
+  info "Removing generated Octopus assistance payloads for $CUA_MODE ($ARCH)..."
   rm -rf \
     "$APP_BUNDLE/Contents/Helpers/octopus-assist-helper" \
     "$APP_BUNDLE/Contents/Helpers/octopus-assist-diagnostic-fixture" \
-    "$RESOURCES/assist" \
-    "$DESKTOP_OPERATION_PLUGIN/native/cua-driver" \
-    "$DESKTOP_OPERATION_PLUGIN/native/cua-driver.exe"
-  ok "Removed generated Octopus assistance and cua-driver payloads for excluded-baseline"
+    "$RESOURCES/assist"
+  if [[ "$CUA_MODE" == excluded-baseline ]]; then
+    rm -rf \
+      "$DESKTOP_OPERATION_PLUGIN/native/cua-driver" \
+      "$DESKTOP_OPERATION_PLUGIN/native/cua-driver.exe"
+  fi
+  ok "Removed generated Octopus assistance payloads ($CUA_MODE/$ARCH)"
 fi
 
 if [[ "$ARCH" == arm64 ]]; then
@@ -347,6 +369,8 @@ info "Validating the $BUILD_MODE application before signing..."
 node "$REPO_ROOT/scripts/desktop-microphone.mjs" --apply "$APP_BUNDLE"
 node --import tsx/esm "$REPO_ROOT/scripts/desktop-release-cli.ts" identity "$RESOURCES/build-info.json" "$BUILD_MODE"
 if [[ "$PHASE" == sign ]]; then
+  node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-no-operator-readiness-residue "$APP_BUNDLE" \
+    || fail "Refusing to sign or promote an operator-readiness bundle or bundle with diagnostic residue"
   node --import tsx/esm "$REPO_ROOT/scripts/desktop-macos-preparation.ts" verify "$APP_BUNDLE" "$ARCH" "$BUILD_MODE"
 else
   # The readiness check executes bundled code before a Developer ID key is imported.
@@ -360,13 +384,24 @@ else
       || fail "Post-seal assist helper identity check failed (internal)"
   fi
   info "Running readiness checklist before sealing prepared bytes..."
+  VERIFY_BUNDLE_EXTRA_ARGS=()
+  if [[ "${ASSIST_OPERATOR_READINESS:-0}" == 1 ]]; then
+    VERIFY_BUNDLE_EXTRA_ARGS=(--assist-operator-readiness)
+  fi
   if ! DSH_DESKTOP_CUA_MODE="${CUA_MODE:-bundled}" \
     DSH_DESKTOP_VERIFY_PHASE=prepare \
     DSH_DESKTOP_VERIFY_MODE=internal \
-    bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" --phase prepare --mode internal --cua-mode "${CUA_MODE:-bundled}" "$APP_BUNDLE"; then
+    bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" --phase prepare --mode internal --cua-mode "${CUA_MODE:-bundled}" ${VERIFY_BUNDLE_EXTRA_ARGS[@]+"${VERIFY_BUNDLE_EXTRA_ARGS[@]}"} "$APP_BUNDLE"; then
     fail "Readiness checklist failed — no prepared application or DMG produced"
   fi
   if [[ "$PHASE" == prepare ]]; then
+    if [[ "${ASSIST_OPERATOR_READINESS:-0}" == 1 ]]; then
+      rm -f "${APP_BUNDLE}.prepared.json"
+      node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" record-operator-readiness "$APP_BUNDLE" --arch "$ARCH" --cua-mode "${CUA_MODE:-bundled}" \
+        || fail "Failed to record private operator-readiness receipt"
+      ok "Operator-readiness application prepared (private, non-distributable, no DMG); receipt at ${APP_BUNDLE}.operator-readiness.json"
+      exit 0
+    fi
     node --import tsx/esm "$REPO_ROOT/scripts/desktop-macos-preparation.ts" record "$APP_BUNDLE" "$ARCH" "$BUILD_MODE"
     ok "Readiness-verified application prepared; import signing credentials before --sign-prepared"
     exit 0
