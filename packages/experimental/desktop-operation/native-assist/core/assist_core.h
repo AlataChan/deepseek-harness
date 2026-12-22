@@ -291,6 +291,21 @@ char *assist_collect_app_controls_scoped_json(
   uint64_t *out_secure_reads_attempted
 );
 
+char *assist_collect_app_controls_scoped_visual_json(
+  int32_t target_pid,
+  int32_t ax_timeout_ms,
+  int32_t max_nodes,
+  bool allow_edit_value_reads,
+  bool collect_visual_audit,
+  uint64_t deadline_ns,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  const char * const *allowed_roles,
+  const char * const *allowed_identifiers,
+  size_t allowed_rules_count,
+  uint64_t *out_secure_reads_attempted
+);
+
 AssistEditOutcome assist_execute_background_edit(
   int32_t target_pid,
   const char *control_identifier,
@@ -352,6 +367,7 @@ typedef struct {
   bool ok;
   uint32_t cg_window_id;
   uint32_t display_id;
+  double point_pixel_scale;
   double window_x;
   double window_y;
   double window_width;
@@ -360,6 +376,7 @@ typedef struct {
   bool ax_identity_valid;
   bool screen_recording_granted;
   bool accessibility_granted;
+  char layout_digest[65];
   char detail[256];
 } AssistCaptureWindowValidation;
 
@@ -369,6 +386,7 @@ bool assist_validate_window_for_capture(
   uint32_t expected_cg_window_id,
   const char *expected_window_title,
   const char *expected_document,
+  const char *expected_layout_digest,
   const char * const *allowed_documents,
   size_t allowed_documents_count,
   double crop_x,
@@ -380,6 +398,9 @@ bool assist_validate_window_for_capture(
   double expected_window_width,
   double expected_window_height,
   uint32_t expected_display_id,
+  int32_t max_nodes,
+  uint64_t expected_revocation_seq,
+  uint64_t deadline_ns,
   int32_t ax_timeout_ms,
   AssistCaptureWindowValidation *out_validation
 );
