@@ -595,14 +595,22 @@ export class DesktopAssistRuntime {
 
   /**
    * Pause and revoke current grant immediately on Take over or conflicting target input.
-   * Sequenced callbacks with a regressive or already-applied `revocationSeq` coalesce cleanly
-   * so delayed duplicates cannot disturb a newer resumed generation.
+   * Sequenced callbacks with a stale lower `revocationSeq` are ignored. Duplicates at an
+   * already-applied `revocationSeq` coalesce while paused or without positive
+   * `observedPaused === true` evidence (preserving delayed-callback protection for existing
+   * single-argument callers). When an intervening valid Resume left the runtime active at the
+   * same `revocationSeq`, a genuine Take over carrying `observedPaused === true` is honored
+   * immediately without granting authority or allowing premature reads.
    * @param revocationSeq - optional helper revocation sequence number.
+   * @param observedPaused - optional native observer `paused` snapshot accompanying the control frame.
    */
-  revokeAndPause(revocationSeq?: number): void {
+  revokeAndPause(revocationSeq?: number, observedPaused?: boolean): void {
     if (this.state === 'terminated' || this.state === 'stopping' || this.state === 'unresolved') return
     if (typeof revocationSeq === 'number' && Number.isFinite(revocationSeq)) {
-      if (revocationSeq < this.helperRevocationSeq || revocationSeq <= this.lastPausedRevocationSeq) {
+      if (revocationSeq < this.helperRevocationSeq) {
+        return
+      }
+      if (revocationSeq <= this.lastPausedRevocationSeq && (this.state === 'paused' || observedPaused !== true)) {
         return
       }
       this.helperRevocationSeq = revocationSeq
@@ -748,7 +756,7 @@ export class DesktopAssistRuntime {
               `desktop-assist: rejected stale observation with regressive revocationSeq (${String(raw.revocationSeq)} < ${String(this.helperRevocationSeq)})`,
             )
           }
-          this.revokeAndPause(raw.revocationSeq > this.lastPausedRevocationSeq ? raw.revocationSeq : undefined)
+          this.revokeAndPause(raw.revocationSeq, true)
           return { status: 'waiting' }
         }
         throw new Error(`desktop-assist: helper observation failed: ${raw.error ?? 'unknown'}`)

@@ -715,6 +715,161 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
       expect(rt.getLastObservedRevocationSeq()).toBe(7)
     }
   })
+
+  it('honors a genuine same-sequence takeover with observedPaused=true after Resume while coalescing paused duplicates and ignoring lower or non-paused delayed callbacks', async () => {
+    const dir = await makeTempDir()
+    const writer = await AssistActionsWriter.open(join(dir, 'same-seq-pause.sqlite'))
+    cleanups.push(async () => { writer.close() })
+    const policy = makePolicy()
+
+    let helperSeq = 1
+    let observeCalls = 0
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        observeCalls += 1
+        return {
+          ok: true,
+          revocationSeq: helperSeq,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 1,
+            title: 'Fixture',
+            document: 'file:///tmp/same-seq-fixture.txt',
+            controls: [{
+              windowIndex: 1,
+              role: 'AXTextField',
+              identifier: 'dept-field',
+              staticLabel: 'Department',
+              enabled: true,
+              focused: false,
+              editable: true,
+              isEmpty: true,
+              elementToken: 'elem-ss',
+              editRevision: 'rev-1',
+            }],
+          }],
+        }
+      },
+      async pointToControl() { return { ok: true, fallbackToText: false, detail: 'ok' } },
+      async proposeEdit() { return { outcome: 'verified', detail: 'ok' } },
+    }
+
+    const sid = 'sess-same-seq-1'
+    const rt = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
+    rt.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: 't-same-seq-1' }), sid, sid).commit()
+
+    /* Initial observation at seq=1 succeeds and establishes baseline. */
+    const obs1 = await rt.executeObserveApp(sid)
+    expect(obs1.status).toBe('observed')
+    expect(observeCalls).toBe(1)
+    const userText = `Fill department field\n\nObservation:\n${JSON.stringify(obs1.windows)}`
+    const makeReq = () => ({
+      provider: ASSIST_APPROVED_PROVIDER_ID,
+      model: ASSIST_APPROVED_MODEL_ID,
+      url: ENDPOINT_URL,
+      method: 'POST' as const,
+      attempt: 1,
+      sessionId: sid,
+      headers: makeValidHeaders(sid),
+      payload: JSON.stringify({
+        model: ASSIST_APPROVED_MODEL_ID,
+        system: 'fixture',
+        tools: makeEditTools(),
+        messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+      }),
+    })
+    const makeGuard = () => rt.createPreDispatchGuard(VALID_ANON_ID, {
+      expectedApiKey: 'managed-key',
+      expectedSystemPrompt: 'fixture',
+      expectedTaskText: 'Fill department field',
+      authorizedUserTexts: new Set([userText]),
+    })
+    const initialGuard = makeGuard()
+    expect(() => { initialGuard(makeReq()) }).not.toThrow()
+
+    /* 1. Shared-snapshot queued Take over (seq=4, paused=true) pauses cleanly. */
+    const sigGen1 = rt.getRevocationSignal()
+    rt.revokeAndPause(4, true)
+    expect(rt.getState()).toBe('paused')
+    expect(sigGen1.aborted).toBe(true)
+    expect(rt.getLastObservedRevocationSeq()).toBe(4)
+    expect(() => { initialGuard(makeReq()) }).toThrow(/blocked dispatch/)
+
+    /* 2. Duplicate still-paused snapshot at same seq=4 while ALREADY paused coalesces (no generation or transition bump). */
+    const genWhilePaused = rt.getGrantGeneration()
+    const seqWhilePaused = rt.getTransitionSeq()
+    rt.revokeAndPause(4, true)
+    rt.revokeAndPause(4, false)
+    rt.revokeAndPause(4)
+    expect(rt.getGrantGeneration()).toBe(genWhilePaused)
+    expect(rt.getTransitionSeq()).toBe(seqWhilePaused)
+    expect(rt.getState()).toBe('paused')
+
+    /* 3. Intervening Resume at seq=4 activates a new generation; delayed equal-seq callbacks WITHOUT observedPaused=true are ignored. */
+    rt.resumeFromNative(4)
+    const sigResumed1 = rt.getRevocationSignal()
+    const genResumed1 = rt.getGrantGeneration()
+    const guardResumed1 = makeGuard()
+    expect(() => { guardResumed1(makeReq()) }).not.toThrow()
+
+    /* Delayed duplicate with observedPaused=false or omitted (legacy 1-arg caller) MUST NOT pause active resumed generation. */
+    rt.revokeAndPause(4, false)
+    rt.revokeAndPause(4)
+    expect(rt.getState()).toBe('active')
+    expect(sigResumed1.aborted).toBe(false)
+    expect(rt.getGrantGeneration()).toBe(genResumed1)
+    expect(() => { guardResumed1(makeReq()) }).not.toThrow()
+
+    /* Stale lower-seq callbacks (seq=3 < 4) are ignored EVEN when observedPaused=true. */
+    rt.revokeAndPause(3, true)
+    rt.revokeAndPause(3, false)
+    rt.revokeAndPause(3)
+    expect(rt.getState()).toBe('active')
+    expect(sigResumed1.aborted).toBe(false)
+    expect(rt.getGrantGeneration()).toBe(genResumed1)
+    expect(() => { guardResumed1(makeReq()) }).not.toThrow()
+
+    /* 4. Genuine same-seq Take over (seq=4, observedPaused=true) after intervening Resume MUST pause immediately! */
+    rt.revokeAndPause(4, true)
+    expect(rt.getState()).toBe('paused')
+    expect(sigResumed1.aborted).toBe(true)
+    expect(rt.getGrantGeneration()).toBe(genResumed1 + 1)
+    expect(() => { guardResumed1(makeReq()) }).toThrow(/blocked dispatch/)
+    /* Zero premature reads or stale control reuse permitted while paused. */
+    await expect(rt.executeObserveApp(sid)).rejects.toThrow(/no active task grant \(state=paused\)/)
+    await expect(rt.executeProposeEdit(sid, {
+      toolCallId: 'tc-blocked-paused',
+      controlRef: obs1.windows![0]!.controls[0]!.controlRef,
+      requestedValue: 'Blocked',
+    })).rejects.toThrow(/no active task grant \(state=paused\)/)
+    expect(observeCalls).toBe(1)
+
+    /* Duplicate same-seq Take over again while paused coalesces without bumping generation/transition. */
+    const genSecondPause = rt.getGrantGeneration()
+    const trSecondPause = rt.getTransitionSeq()
+    rt.revokeAndPause(4, true)
+    expect(rt.getGrantGeneration()).toBe(genSecondPause)
+    expect(rt.getTransitionSeq()).toBe(trSecondPause)
+
+    /* 5. Final valid user Resume at seq=5 restores active state, allows one fresh observation,
+       and rejects stale seq=4 even with observedPaused=true. */
+    rt.resumeFromNative(5)
+    const sigFinal = rt.getRevocationSignal()
+    const genFinal = rt.getGrantGeneration()
+    rt.revokeAndPause(4, true)
+    expect(rt.getState()).toBe('active')
+    expect(sigFinal.aborted).toBe(false)
+    expect(rt.getGrantGeneration()).toBe(genFinal)
+
+    helperSeq = 5
+    const obsFinal = await rt.executeObserveApp(sid)
+    expect(obsFinal.status).toBe('observed')
+    expect(observeCalls).toBe(2)
+    expect(rt.getLastObservedRevocationSeq()).toBe(5)
+    /* Single-use permit consumed: repeated observation without Resume/verified edit returns waiting. */
+    expect(await rt.executeObserveApp(sid)).toEqual({ status: 'waiting' })
+    expect(observeCalls).toBe(2)
+  })
 })
 
 describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments, and pre-dispatch gate', () => {
