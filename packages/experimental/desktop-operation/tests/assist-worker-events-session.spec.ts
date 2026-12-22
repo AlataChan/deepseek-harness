@@ -742,7 +742,12 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
           rt1?.revokeAndPause(6)
           rt1?.resumeFromNative(7)
         }
-        return { ok: true, revocationSeq: obsCalls, secureReadsAttempted: 0, windows: [] }
+        return {
+          ok: true,
+          revocationSeq: Math.max(obsCalls, rt1?.getLastObservedRevocationSeq() ?? 1),
+          secureReadsAttempted: 0,
+          windows: [],
+        }
       },
       async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
       async proposeEdit() { return { outcome: 'refused-revoked', detail: '' } },
@@ -860,9 +865,12 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
         onRuntimeReady: (rt) => { rtStall = rt },
       }).finally(() => { settled = true })
       await received.promise
-      await new Promise<void>((r) => { setTimeout(r, 185) })
+      const raceOutcome = await Promise.race([
+        task.then(() => 'settled'),
+        new Promise<string>((r) => { setTimeout(() => { r('timed-out') }, 500) }),
+      ])
       const stateBeforeRelease = rtStall?.getState()
-      const alreadySettled = settled
+      const alreadySettled = settled && raceOutcome === 'settled'
       gate.resolve(undefined)
       await new Promise<void>((r) => { setTimeout(r, 15) })
       const result = await task
@@ -1637,8 +1645,83 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
           async pointToControl() { throw new Error('unexpected point') },
           async proposeEdit() { throw new Error('unexpected edit') },
         },
-      })).rejects.toThrow(/helper observation failed: revoked_during_observation|secure/)
+      })).rejects.toThrow(
+        /helper observation failed: revoked_during_observation|rejected stale observation with regressive revocationSeq|secure/,
+      )
       expect(performance.now() - t0, tc.id).toBeLessThan(1_000)
     }
+
+    /* 6. Repeated synchronous Resume+takeover bursts re-check paused after every wake before resuming cleanly. */
+    const polBurst = makePolicy({ pausedLeaseTimeoutMs: 300, helperHeartbeatMs: 150, helperHeartbeatMissLimit: 2 })
+    let rtBurst!: DesktopAssistRuntime
+    let obsBurst = 0
+    let burstCallsBefore = server.getCalls()
+    const resBurst = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'repeated-resume-takeover-bursts',
+      policy: polBurst,
+      ticket: makeTicket(polBurst, 't-burst'),
+      helper: {
+        async observeApp() {
+          obsBurst += 1
+          if (obsBurst === 1) {
+            rtBurst.revokeAndPause(2)
+            /* Burst 1: Resume(3) followed synchronously by Takeover(4) in the same turn. */
+            setTimeout(() => {
+              rtBurst.resumeFromNative(3)
+              rtBurst.revokeAndPause(4)
+            }, 25)
+            /* Burst 2: Shared-snapshot Resume(5) followed synchronously by Takeover(5) in the same turn. */
+            setTimeout(() => {
+              rtBurst.resumeFromNative(5)
+              rtBurst.revokeAndPause(5)
+            }, 55)
+            /* Final Resume(6) leaves runtime active -> triggers fresh observeApp #2 and completes. */
+            setTimeout(() => {
+              rtBurst.resumeFromNative(6)
+            }, 90)
+            return { ok: false, error: 'revoked_during_observation', revocationSeq: 2, secureReadsAttempted: 0, windows: [] }
+          }
+          return { ok: true, revocationSeq: 6, secureReadsAttempted: 0, windows: [] }
+        },
+        async pointToControl() { throw new Error('unexpected point') },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rtBurst = r },
+    })
+    expect(resBurst.ok).toBe(true)
+    expect(resBurst.outcome).toBe('completed')
+    expect(obsBurst).toBe(2)
+    expect(server.getCalls() - burstCallsBefore).toBe(1)
+
+    /* 7. Synchronous Resume+takeover burst followed by no further Resume expires strictly on the renewed lease (outcome='aborted'). */
+    const polBurstExp = makePolicy({ pausedLeaseTimeoutMs: 60, helperHeartbeatMs: 100, helperHeartbeatMissLimit: 2 })
+    let rtBurstExp!: DesktopAssistRuntime
+    let obsBurstExp = 0
+    burstCallsBefore = server.getCalls()
+    const resBurstExp = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'burst-then-expiry',
+      policy: polBurstExp,
+      ticket: makeTicket(polBurstExp, 't-burst-exp'),
+      helper: {
+        async observeApp() {
+          obsBurstExp += 1
+          rtBurstExp.revokeAndPause(2)
+          setTimeout(() => {
+            rtBurstExp.resumeFromNative(3)
+            rtBurstExp.revokeAndPause(4)
+          }, 20)
+          return { ok: false, error: 'revoked_during_observation', revocationSeq: 2, secureReadsAttempted: 0, windows: [] }
+        },
+        async pointToControl() { throw new Error('unexpected point') },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rtBurstExp = r },
+    })
+    expect(resBurstExp.ok).toBe(false)
+    expect(resBurstExp.outcome).toBe('aborted')
+    expect(obsBurstExp).toBe(1)
+    expect(server.getCalls() - burstCallsBefore).toBe(0)
   }, 10_000)
 })

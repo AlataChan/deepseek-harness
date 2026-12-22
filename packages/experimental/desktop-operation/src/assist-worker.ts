@@ -725,7 +725,9 @@ export async function runSealedAssistWorkerSession(options: {
   try {
     const cred = await loadAssistManagedCredential(options.dshHome, options.ticket.route.credentialRef)
     const anonId = readAssistAnonymousUserId(options.dshHome)
-    const isCorrelatedObservationRevocation = (errorText: string | undefined): boolean =>
+    const isCorrelatedObservationRevocation = (
+      errorText: string | undefined,
+    ): errorText is 'revoked_during_observation' | 'revoked_or_paused' =>
       errorText === 'revoked_during_observation' || errorText === 'revoked_or_paused'
     type RawObserveResult = Awaited<ReturnType<AssistHelperBridge['observeApp']>>
     let inFlightRawObserve: Promise<void> | undefined
@@ -835,7 +837,8 @@ export async function runSealedAssistWorkerSession(options: {
                     correlationTimer = undefined
                     sig.removeEventListener('abort', onCorrelatedAbort)
                     settled = true
-                    resolveObs(raw)
+                    const revError = raw.error
+                    rejectObs(new Error(`desktop-assist: helper observation failed: ${revError}`))
                   }, correlationBudgetMs)
                   return
                 }
@@ -875,7 +878,7 @@ export async function runSealedAssistWorkerSession(options: {
       const tightened = deadline !== prevDeadline
       pausedDeadlineMs = deadline
       if (tightened || pauseLeaseTimer === undefined) {
-        if (pauseLeaseTimer !== undefined) clearTimeout(pauseLeaseTimer)
+        clearTimeout(pauseLeaseTimer)
         const remainingMs = Math.max(0, deadline - performance.now())
         pauseLeaseTimer = setTimeout(() => {
           pauseLeaseTimer = undefined
@@ -1178,7 +1181,7 @@ export async function runSealedAssistWorkerSession(options: {
           await idlePromise
         }
 
-        if (activeRuntime.getState() === 'paused') {
+        while (activeRuntime.getState() === 'paused') {
           await waitWhilePaused()
         }
 

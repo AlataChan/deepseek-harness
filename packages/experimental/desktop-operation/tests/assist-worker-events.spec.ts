@@ -1958,4 +1958,218 @@ describe('guarded real owned-child CLI correlation, serialized drain, and paused
       }
     }, 12_000)
   }
+
+  const batchedResumeTakeoverScenarios = [
+    'single',
+    'batch-distinct-seq',
+    'batch-shared-snapshot',
+    'batch-pending-late-reply',
+    'batch-then-stop',
+    'separated',
+  ] as const
+
+  for (const sc of batchedResumeTakeoverScenarios) {
+    it(`preserves resumable paused state across adjacent Resume+takeover frames (${sc})`, async () => {
+      let finalResumed = false
+      const res = await runGuardedChildScenario(
+        `child-batch-${sc}`,
+        ({ msg, sockPipe, helperSeq, encodeJson, encodePause, after, incrementObservations, markEarly }) => {
+          const sendFrame = (obj: Record<string, unknown>): Buffer => encodeJson(obj)
+          if (msg.op === 'worker_ready') {
+            sockPipe.write(sendFrame({ ok: true, sessionId: msg.sessionId, op: 'worker_ready' }))
+          } else if (msg.op === 'worker_result') {
+            if (!finalResumed && sc !== 'batch-then-stop') markEarly()
+            sockPipe.write(sendFrame({ ok: true }))
+          } else if (msg.op === 'observe_app') {
+            const count = incrementObservations()
+            if (count === 1) {
+              if (sc === 'batch-pending-late-reply') {
+                sockPipe.write(encodePause())
+                after(60, () => {
+                  sockPipe.write(Buffer.concat([
+                    sendFrame({ type: 'control_event', action: 'resume', revocationSeq: 3 }),
+                    sendFrame({ type: 'control_event', action: 'takeover', revocationSeq: 4 }),
+                  ]))
+                })
+                after(130, () => {
+                  sockPipe.write(sendFrame({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] }))
+                })
+                after(210, () => {
+                  finalResumed = true
+                  sockPipe.write(sendFrame({ type: 'control_event', action: 'resume', revocationSeq: 5 }))
+                })
+              } else {
+                sockPipe.write(sendFrame({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] }))
+                after(20, () => { sockPipe.write(encodePause()) })
+                if (sc === 'single') {
+                  after(100, () => {
+                    finalResumed = true
+                    sockPipe.write(sendFrame({ type: 'control_event', action: 'resume', revocationSeq: 3 }))
+                  })
+                } else if (sc === 'separated') {
+                  after(90, () => {
+                    sockPipe.write(sendFrame({ type: 'control_event', action: 'resume', revocationSeq: 3 }))
+                  })
+                } else {
+                  const resumeSeq = sc === 'batch-shared-snapshot' ? 4 : 3
+                  after(100, () => {
+                    sockPipe.write(Buffer.concat([
+                      sendFrame({ type: 'control_event', action: 'resume', revocationSeq: resumeSeq }),
+                      sendFrame({ type: 'control_event', action: 'takeover', revocationSeq: 4 }),
+                    ]))
+                  })
+                  if (sc === 'batch-then-stop') {
+                    after(200, () => {
+                      sockPipe.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0)))
+                    })
+                  } else {
+                    after(260, () => {
+                      finalResumed = true
+                      sockPipe.write(sendFrame({ type: 'control_event', action: 'resume', revocationSeq: 5 }))
+                    })
+                  }
+                }
+              }
+            } else if (count === 2 && sc === 'separated') {
+              sockPipe.write(Buffer.concat([
+                sendFrame({ type: 'control_event', action: 'takeover', revocationSeq: 4 }),
+                sendFrame({ ok: false, error: 'revoked_during_observation', revocationSeq: 4, windows: [] }),
+              ]))
+              after(120, () => {
+                finalResumed = true
+                sockPipe.write(sendFrame({ type: 'control_event', action: 'resume', revocationSeq: 5 }))
+              })
+            } else {
+              if (!finalResumed) markEarly()
+              sockPipe.write(sendFrame({ ok: true, revocationSeq: sc === 'single' ? 3 : 5, secureReadsAttempted: 0, windows: [] }))
+            }
+          } else if (msg.op === 'stop') {
+            sockPipe.write(sendFrame({ ok: true, revocationSeq: 6 }))
+          }
+        },
+      )
+
+      expect(res.exitSignal, sc).toBeNull()
+      expect(res.early, sc).toBe(0)
+      if (sc === 'batch-then-stop') {
+        expect(res.calls, sc).toBe(0)
+        expect(res.exitCode, `${sc}: ${res.stderr}`).toBe(1)
+        expect(res.observations, sc).toBe(1)
+        expect(res.seenOps, sc).not.toContain('worker_result')
+        expect(res.stdout, sc).not.toContain('completed')
+      } else {
+        expect(res.calls, sc).toBe(1)
+        expect(res.exitCode, `${sc}: ${res.stderr}`).toBe(0)
+        expect(res.observations, sc).toBe(sc === 'separated' ? 3 : 2)
+        expect(res.stdout, sc).toContain('completed')
+        expect(res.seenOps.at(-2), sc).toBe('worker_result')
+        expect(res.seenOps.at(-1), sc).toBe('stop')
+      }
+    }, 12_000)
+  }
+
+  it('enforces expiry after batched Resume+takeover and bounds interrupted readiness/drain joins', async () => {
+    const home = await makeTempHome()
+    const server = await startMockDeepSeekServer(() => ({ events: textEvents('Should not dispatch.') }))
+
+    /* 1. Batched Resume+takeover stays paused (no premature outcome='paused' result) and expires strictly on the renewed lease. */
+    let batchResultSentAtMs: number | undefined
+    let batchSentAtMs = 0
+    let batchStdout = ''
+    const batchPeer = attachHelperPeer((msg, p) => {
+      if (msg.op === 'worker_ready') {
+        p.sendJson({ ok: true })
+      } else if (msg.op === 'observe_app') {
+        p.sendJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] })
+        setTimeout(() => { p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 }) }, 10)
+        setTimeout(() => {
+          batchSentAtMs = performance.now()
+          p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 3 })
+          p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 4 })
+        }, 30)
+      } else if (msg.op === 'worker_result') {
+        batchResultSentAtMs = performance.now()
+        p.sendJson({ ok: true })
+      } else if (msg.op === 'stop') {
+        p.sendJson({ ok: true, revocationSeq: 5 })
+      }
+    })
+    const batchCode = await executeAssistWorkerCli({
+      env: { OCTOPUS_ASSIST_SOCKET_FD: String(batchPeer.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+      execPath: `${home}/Fixture.app/Contents/Resources/resources/node`,
+      writeStdout: (s) => { batchStdout += s },
+      writeStderr: () => {},
+      performHandshake: () => ({
+        sequencer: batchPeer.workerSeq,
+        ticketPayload: buildValidTicketPayload(server.endpointUrl, { ticketId: 'batch-expiry-1' }),
+      }),
+      loadSealedPolicy: () => resolveAssistPolicyConfig({
+        guideEnabled: true,
+        pausedLeaseTimeoutMs: 80,
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          endpointUrl: server.endpointUrl,
+          allowLoopbackHttp: true,
+        }],
+      }),
+    })
+    expect(batchCode).toBe(1)
+    expect(batchResultSentAtMs).toBeUndefined()
+    expect(performance.now() - batchSentAtMs).toBeGreaterThanOrEqual(70)
+    expect(server.getCallCount()).toBe(0)
+    expect(JSON.parse(batchStdout.trim())).toMatchObject({ ok: false, outcome: 'aborted' })
+
+    /* 2. Interrupted readiness ACK and resumed-drain Stop join controls fail closed with zero model requests. */
+    for (const joinMode of ['missing-ready', 'shutdown-ready', 'early-resume-lost-ready', 'resume-pending-stop'] as const) {
+      let joinStdout = ''
+      let joinStderr = ''
+      const peer = attachHelperPeer((msg, p) => {
+        if (msg.op === 'worker_ready') {
+          if (joinMode === 'shutdown-ready') {
+            p.sendShutdown()
+          } else if (joinMode === 'early-resume-lost-ready') {
+            p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 })
+            setTimeout(() => { p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 3 }) }, 15)
+          } else if (joinMode === 'resume-pending-stop') {
+            p.sendJson({ ok: true })
+          }
+        } else if (msg.op === 'observe_app' && joinMode === 'resume-pending-stop') {
+          p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 })
+          setTimeout(() => { p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 3 }) }, 20)
+          setTimeout(() => { p.sendShutdown() }, 50)
+        }
+      })
+      const code = await executeAssistWorkerCli({
+        env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+        execPath: `${home}/Fixture.app/Contents/Resources/resources/node`,
+        writeStdout: (s) => { joinStdout += s },
+        writeStderr: (s) => { joinStderr += s },
+        performHandshake: () => ({
+          sequencer: peer.workerSeq,
+          ticketPayload: buildValidTicketPayload(server.endpointUrl, { ticketId: `join-${joinMode}` }),
+        }),
+        loadSealedPolicy: () => resolveAssistPolicyConfig({
+          guideEnabled: true,
+          helperHandshakeTimeoutMs: 100,
+          approvedRoutes: [{
+            providerId: ASSIST_APPROVED_PROVIDER_ID,
+            modelId: ASSIST_APPROVED_MODEL_ID,
+            adapterId: ASSIST_APPROVED_ADAPTER_ID,
+            credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+            endpointUrl: server.endpointUrl,
+            allowLoopbackHttp: true,
+          }],
+        }),
+      })
+      expect(code, `${joinMode}: ${joinStderr}`).toBe(1)
+      expect(server.getCallCount(), joinMode).toBe(0)
+      expect(joinStdout, joinMode).not.toContain('completed')
+      if (joinMode === 'missing-ready' || joinMode === 'early-resume-lost-ready') {
+        expect(joinStderr, joinMode).toMatch(/timed out/)
+      }
+    }
+  }, 10_000)
 })
