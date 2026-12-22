@@ -12,6 +12,7 @@
     "src/assist-host.ts",
     "src/assist-masked-attachments.ts",
     "src/assist-protocol.ts",
+    "src/assist-qualification.ts",
     "src/assist-service.ts",
     "src/assist-supervisor.ts",
     "src/assist-teardown.ts",

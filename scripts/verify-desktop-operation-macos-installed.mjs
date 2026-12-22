@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { evaluateInteractiveAssistScenarios, parseAssistVerifyCliArgs } from './assist-p0-qualification-runner.mjs'
 import { InstalledCompanionRunner, validateInstalledTarget } from './verify-dsh-context-installed-flows.mjs'
 import {
   PREPARED_OFFLINE_POLICY,
@@ -660,7 +661,9 @@ export async function verifyInstalledMacosDesktopAssist(appTarget, options = {})
   const teamArgs = teamId === undefined ? [] : ['--team-id', teamId]
   const expectedIds = smokeOnly
     ? NONINTERACTIVE_ASSIST_CASE_IDS
-    : [...NONINTERACTIVE_ASSIST_CASE_IDS, ...INTERACTIVE_ASSIST_CASE_IDS]
+    : options.operatorQualification === true && options.scenarioId !== undefined
+      ? [...NONINTERACTIVE_ASSIST_CASE_IDS, options.scenarioId]
+      : [...NONINTERACTIVE_ASSIST_CASE_IDS, ...INTERACTIVE_ASSIST_CASE_IDS]
 
   const app = existsSync(appTarget) ? realpathSync(appTarget) : resolve(appTarget)
   const helperBin = join(app, 'Contents/Helpers/octopus-assist-helper')
@@ -1676,84 +1679,27 @@ process.stdout.write(JSON.stringify({
     rmSync(scratchRoot, { recursive: true, force: true })
   }
 
-  /* 11. In full `--assist-only` mode, evaluate the 6 line-266 interactive/hardware cases fail-closed.
-         In `--assist-smoke` mode (`smokeOnly === true`), stop after the exact 14 noninteractive checks.
-         NEVER sends raw PID signals, NEVER accepts a synthetic PASS flag, and NEVER credits unattributed
-         external fixture output or a liveness ping alone as termination or interactive qualification evidence. */
+  /* 11. In full `--assist-only` or `--assist-qualify` mode, evaluate the 6 line-266 interactive/hardware cases
+         fail-closed via `assist-p0-qualification-runner.mjs`. In `--assist-smoke` mode (`smokeOnly === true`),
+         stop after the exact 14 noninteractive checks. NEVER sends raw PID signals, NEVER accepts a synthetic
+         PASS flag or static event file, and NEVER credits unattributed fixture output or a liveness ping alone. */
   if (!smokeOnly) {
-    const hasAx = probe.permissions?.accessibility === true
-    const hasIm = probe.permissions?.inputMonitoring === true
-    const hasSr = probe.permissions?.screenRecording === true
-
-    const probeDisplayCount = () => {
-      const res = spawnSync('/usr/sbin/system_profiler', ['SPDisplaysDataType', '-json'], {
-        encoding: 'utf8',
-        timeout: 5_000,
-      })
-      if (res.status !== 0) return 1
-      try {
-        const parsed = JSON.parse(res.stdout)
-        const gpus = Array.isArray(parsed?.SPDisplaysDataType) ? parsed.SPDisplaysDataType : []
-        let count = 0
-        for (const gpu of gpus) {
-          if (Array.isArray(gpu?.spdisplays_ndrvs)) count += gpu.spdisplays_ndrvs.length
-        }
-        return count > 0 ? count : 1
-      } catch {
-        return 1
-      }
+    const interactiveResults = await evaluateInteractiveAssistScenarios({
+      app,
+      helperBin,
+      manifestPath,
+      harnessNm,
+      signingMode,
+      ...(teamId === undefined ? {} : { teamId }),
+      probe,
+      operatorQualification: options.operatorQualification === true,
+      ...(options.scenarioId === undefined ? {} : { scenarioId: options.scenarioId }),
+      ...(options.fixtureSigningTeam === undefined ? {} : { fixtureSigningTeam: options.fixtureSigningTeam }),
+      ...(options.interactiveRunnerOptions ?? {}),
+    })
+    for (const row of interactiveResults) {
+      recordCase(row.id, row.required, row.status, row.detail)
     }
-
-    const detectedDisplays = probeDisplayCount()
-    const tauriBin = join(app, 'Contents/MacOS/dsh-desktop')
-
-    /* 11a. Genuine human-origin native Start + two-window edit on a signed disposable fixture. */
-    recordCase(
-      'line266-human-origin-native-start-and-two-window-edit',
-      true,
-      'skipped',
-      `requires interactive operator session launching seeded Host + native Start confirmation + signed disposable two-window fixture with run-correlated conditional_write evidence (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`,
-    )
-
-    /* 11b. Human-origin Guide Next + Take over + Resume on floating NativeControlBarView. */
-    recordCase(
-      'line266-human-origin-guide-next-and-takeover-resume',
-      true,
-      'skipped',
-      `requires interactive operator session verifying live human-origin Next / Take over / Resume clicks on floating NativeControlBarView correlated to active run events (ax=${String(hasAx)}, im=${String(hasIm)})`,
-    )
-
-    /* 11c. TCC permission permutations & mid-task revocation (never mutates developer host TCC). */
-    recordCase(
-      'line266-tcc-permission-permutations-and-revocation',
-      true,
-      'skipped',
-      `requires isolated macOS VM/harness testing TCC permission permutations and mid-task revocation without mutating host TCC (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`,
-    )
-
-    /* 11d. Dual-display & two-session isolation check. */
-    recordCase(
-      'line266-dual-display-and-two-session-isolation',
-      true,
-      'skipped',
-      `requires >= 2 physical displays + isolated dual-session verification host (detectedDisplays=${String(detectedDisplays)}, ax=${String(hasAx)}, im=${String(hasIm)})`,
-    )
-
-    /* 11e. Live Tauri shell hang & replacement Companion recovery. */
-    recordCase(
-      'line266-tauri-shell-hang-and-crash-recovery',
-      true,
-      'skipped',
-      `requires isolated live Tauri desktop shell process hang + verified watchdog teardown & replacement Companion SQLite recovery (ax=${String(hasAx)}, tauriPresent=${String(existsSync(tauriBin))})`,
-    )
-
-    /* 11f. 100-trial live delayed-setter & user-interference matrix on signed disposable fixture. */
-    recordCase(
-      'line266-delayed-setter-and-user-interference',
-      true,
-      'skipped',
-      `requires interactive 100-trial live delayed-setter & user-interference run against signed disposable fixture with run-correlated conditional_refused/manual-overwrite assertions (ax=${String(hasAx)}, im=${String(hasIm)})`,
-    )
   }
 
   const seenIds = new Set()
@@ -1806,34 +1752,32 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     })
     process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`)
   } else {
-    const assistOnly = args.includes('--assist-only')
-    const assistSmoke = args.includes('--assist-smoke')
-    const allowedFlags = new Set(['--assist-only', '--assist-smoke'])
-    for (const a of args) {
-      if (a.startsWith('--') && !allowedFlags.has(a)) {
-        console.error(`Unknown or unsupported option: ${a}`)
-        process.exit(1)
-      }
-    }
-    if (assistOnly && assistSmoke) {
-      console.error('Incompatible flags: --assist-smoke and --assist-only cannot be combined')
+    let cli
+    try {
+      cli = parseAssistVerifyCliArgs(args)
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err))
       process.exit(1)
     }
-    const appTarget = args.find(a => !a.startsWith('--'))
-    assert(
-      appTarget,
-      'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-smoke|--assist-only] <path/to/octopus_DSH.app>',
-    )
-    if (assistSmoke) {
-      const smokeSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: true })
+    if (cli.mode === 'assist-smoke') {
+      const smokeSummary = await verifyInstalledMacosDesktopAssist(cli.appTarget, { smokeOnly: true })
       process.stdout.write(`macos-installed-assist-smoke: ${JSON.stringify(smokeSummary)}\n`)
       if (!smokeSummary.ok) process.exit(1)
-    } else if (assistOnly) {
-      const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: false })
+    } else if (cli.mode === 'assist-only') {
+      const assistSummary = await verifyInstalledMacosDesktopAssist(cli.appTarget, { smokeOnly: false })
       process.stdout.write(`macos-installed-assist: ${JSON.stringify(assistSummary)}\n`)
       if (!assistSummary.ok) process.exit(1)
+    } else if (cli.mode === 'assist-qualify') {
+      const qualifySummary = await verifyInstalledMacosDesktopAssist(cli.appTarget, {
+        smokeOnly: false,
+        operatorQualification: true,
+        ...(cli.scenarioId === undefined ? {} : { scenarioId: cli.scenarioId }),
+        fixtureSigningTeam: cli.fixtureSigningTeam,
+      })
+      process.stdout.write(`macos-installed-assist-qualify: ${JSON.stringify(qualifySummary)}\n`)
+      if (!qualifySummary.ok) process.exit(1)
     } else {
-      const summary = await verifyInstalledMacosDesktopOperation(appTarget)
+      const summary = await verifyInstalledMacosDesktopOperation(cli.appTarget)
       process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`)
     }
   }

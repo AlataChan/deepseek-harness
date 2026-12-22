@@ -447,6 +447,38 @@ export function deriveVerifiedRoute(
   })
 }
 
+/** Sealed manifest marker admitted solely for internal-readiness disposable-fixture diagnostics. */
+export const ASSIST_READINESS_DIAGNOSTIC_PROFILE = 'p0-two-window-fixture-v1' as const
+
+/**
+ * Load the read-only sealed diagnostic profile marker from `<App>.app/Contents/Resources/resources/assist/manifest.json`.
+ * Returns `undefined` for ordinary production builds, missing manifests, or any unrecognized value.
+ * Never reads writable user profile files, `cordis.patch.yml`, or ambient environment variables.
+ * @param manifestPath - optional absolute path to sealed `manifest.json`.
+ * @returns sealed diagnostic profile identifier, or `undefined`.
+ */
+export function loadSealedDiagnosticProfile(
+  manifestPath?: string,
+): typeof ASSIST_READINESS_DIAGNOSTIC_PROFILE | undefined {
+  if (manifestPath === undefined || manifestPath.trim() === '') {
+    return undefined
+  }
+  try {
+    const raw = readFileSync(manifestPath, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return undefined
+    }
+    const obj = parsed as Record<string, unknown>
+    return obj.sealedDiagnosticProfile === ASSIST_READINESS_DIAGNOSTIC_PROFILE
+      ? ASSIST_READINESS_DIAGNOSTIC_PROFILE
+      : undefined
+  } catch (_readErr: unknown) {
+    /* Absent or malformed manifest fails closed with no diagnostic profile enabled. */
+    return undefined
+  }
+}
+
 /**
  * Load the read-only sealed policy ceiling from `<App>.app/Contents/Resources/resources/assist/manifest.json`
  * (or return strict default-off {@link DEFAULT_ASSIST_POLICY_CONFIG} when absent or unsealed).

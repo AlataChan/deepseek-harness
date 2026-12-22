@@ -2,6 +2,15 @@ import type { EventEmitter } from 'node:events'
 import type { PassThrough } from 'node:stream'
 import type { PreparedCodesignSpawnLike } from './verify-desktop-operation-prepared-cua.mjs'
 
+export const NONINTERACTIVE_ASSIST_CASE_IDS: readonly string[]
+export const INTERACTIVE_ASSIST_CASE_IDS: readonly string[]
+
+export function resolveAssistVerificationSigningConfig(env?: NodeJS.ProcessEnv): {
+  readonly buildMode: 'internal' | 'public'
+  readonly signingMode: 'internal-adhoc' | 'public-developer-id'
+  readonly teamId: string | undefined
+}
+
 export interface InstalledDesktopOperationTestHooks {
   readonly platform?: string
   readonly arch?: string
@@ -80,6 +89,10 @@ export function verifyInstalledMacosDesktopOperation(
 export function verifyInstalledMacosDesktopAssist(
   appTarget: string,
   options?: {
+    readonly smokeOnly?: boolean
+    readonly operatorQualification?: boolean
+    readonly scenarioId?: string
+    readonly fixtureSigningTeam?: string
     readonly interactiveFixture?: boolean
     readonly fixtureApp?: string
   },

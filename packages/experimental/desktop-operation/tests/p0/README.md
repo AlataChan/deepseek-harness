@@ -1,0 +1,53 @@
+# Octopus Desktop Assistance P0 Qualification Fixture and Operator Guide
+
+English | [中文](README.zh.md)
+
+## Scope
+
+This directory holds the isolated, disposable two-window macOS test fixture (`two-window-fixture.swift`) used for operator-supervised Octopus Desktop Assistance P0 qualification. Qualification runs exclusively against this signed disposable application (`dev.octopus.assist.two-window-fixture`, version `1.0`) and its fixed canonical draft documents (`/tmp/octopus-fixture/form.draft`, `/tmp/octopus-fixture/contact.draft`, and `/tmp/octopus-fixture/notes.draft`). Ordinary production builds keep Guide me, Do it for me, and image assistance disabled by default.
+
+## Prerequisites
+
+Operators must satisfy and manage every prerequisite manually before attempting live qualification; automation never mutates macOS TCC permissions, signs with production credentials, or simulates human input:
+
+1. Apple Silicon macOS host running an internal-readiness `.app` bundle whose `Contents/Resources/resources/assist/manifest.json` was generated with `node scripts/build-assist-helper.mjs --readiness-diagnostic-sealed-policy` (without `--allow-test-harness`) and outer-signed cleanly so `octopus-assist-helper --verify-seal` reports `ok: true`, `manifestOk: true`, and `allowTestHarness: false`.
+2. Managed `DEEPSEEK_API_KEY` stored in `$DSH_HOME/.credentials.yaml` (`source: 'file'`) and an existing valid UUID in `$DSH_HOME/.anonymous-user-id`.
+3. Manual macOS System Settings grants for the signed `.app` according to the scenario under test: Accessibility for observation and edits, Input Monitoring for Do it for me and observer takeover detection, and Screen Recording only when verifying non-suppressed window titles or crop checks.
+4. For `line266-dual-display-and-two-session-isolation`, at least two connected physical displays reported by `system_profiler SPDisplaysDataType -json`.
+5. For `line266-tcc-permission-permutations-and-revocation`, an isolated macOS test VM or dedicated test machine where the operator can toggle and revoke TCC permissions manually across all four required permutations without altering a developer workstation.
+6. For `line266-tauri-shell-hang-and-crash-recovery`, an isolated launch of the signed Tauri application (`Contents/MacOS/dsh-desktop`) so genuine carrier ancestry and AX liveness can be stalled and reconciled cleanly.
+
+## Commands
+
+Run unattended noninteractive smoke checks (exact 14 IDs, side-effect-free):
+
+```sh
+node scripts/verify-desktop-operation-macos-installed.mjs --assist-smoke /path/to/octopus_DSH.app
+```
+
+Run full installed verification unattended (exact 20 IDs; exits nonzero while the 6 interactive line-266 cases skip):
+
+```sh
+node scripts/verify-desktop-operation-macos-installed.mjs --assist-only /path/to/octopus_DSH.app
+```
+
+Run explicit operator qualification preflight and runner entry (requires interactive TTY and sealed readiness manifest; standalone terminals without signed Tauri parent ancestry report `CARRIER_ANCESTRY_UNVERIFIED` rather than bypassing ancestry):
+
+```sh
+node scripts/verify-desktop-operation-macos-installed.mjs --assist-qualify /path/to/octopus_DSH.app
+```
+
+Inside a running Tauri-parented internal-readiness `.app` build (where sealed `manifest.json` carries `sealedDiagnosticProfile: "p0-two-window-fixture-v1"`), run the readiness-only host command `/assist-p0-qualify status` or `/assist-p0-qualify <scenario-id>` to invoke `DesktopAssistService.launchTask` through the normal seeded Host, signed supervisor, signed helper, real native SwiftUI Start dialog, floating `NativeControlBarView`, and sealed worker.
+
+## Proof expectations by scenario
+
+Every scenario binds its verdict to exact installed `appVersion`, `signingMode`, helper `CDHash`, `allowTestHarness: false`, `runId`, `sessionId`, verified disposable fixture identity, monotonic nanosecond bounds, confirmed Host teardown, and cold read-only SQLite history (`teardownConfirmed: true`). Missing preconditions produce `skipped`; tampered, uncorrelated, leaked, or out-of-bounds evidence fails closed as `failed`.
+
+| Scenario ID | Required operator action and fixture proof |
+| --- | --- |
+| `line266-human-origin-native-start-and-two-window-edit` | Click native Start with physical input while another app remains focused. Fixture JSONL records in-window conditional `field_write` events (`ax-cas-set` or `ax-delayed-cas-set`) for `department` (`Community Services`) and `contact` (`Lin`), `overwroteManualEdit: false`, zero `secure_field_read_violation`, zero focus steal, and `verifiedEdits >= 2`. |
+| `line266-human-origin-guide-next-and-takeover-resume` | Click native Start in Guide me, then exercise physical Next, Take over, and Resume on `NativeControlBarView`. Emit at least one `step_guidance` event, monotonic `revocationSeq` bar transitions, worker JSONL showing `point_to_control` plus an aborted turn followed by a resumed turn, and zero automated `field_write` events. |
+| `line266-tcc-permission-permutations-and-revocation` | Manually test all four permutations (`ax-denied`, `sr-denied-suppressed-titles`, `im-denied-guide-allowed-edit-blocked`, and `im-revoked-mid-task`) against the same signed build `CDHash` with zero automated TCC changes. Incomplete permutation sets remain `skipped`; contradictory behavior fails closed. |
+| `line266-dual-display-and-two-session-isolation` | Place the two fixture windows across at least two probed physical displays, confirm active session 1 reaches `handshakeReady`, and verify a concurrent second launch fails closed (`TASK_ALREADY_ACTIVE` or `LAUNCH_FAILED`) with zero second helper spawned. |
+| `line266-tauri-shell-hang-and-crash-recovery` | Stall the live signed Tauri shell over an open pipe during an active run and record monotonic timestamps proving revocation within 3000 ms, forced termination within 4500 ms, zero surviving helper/worker/token holders, free `flock`, and confirmed replacement SQLite reconciliation. A foreground liveness ping alone fails closed. |
+| `line266-delayed-setter-and-user-interference` | Launch the fixture with bounded `--delayed-ax-ms` (150 ms) and execute at least 100 trials interleaved with real manual typing. Fixture JSONL must contain in-window `manual_user_edit` events, `conditional_refused` or pre-submission refusals, zero `overwroteManualEdit: true`, zero `secure_field_read_violation`, and preserved manual final values. |

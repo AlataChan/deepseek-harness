@@ -24,6 +24,7 @@ import {
   DesktopAssistService,
   verifyDarwinCarrierAncestry,
 } from './assist-host.ts'
+import { mountReadinessQualificationHook } from './assist-qualification.ts'
 import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
 import { assertNeverBackend, type DesktopOperationBackend } from './platform.ts'
 import {
@@ -186,9 +187,59 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   )
   ctx.provide('desktopAssist', assistService)
   assistService.mountOnContext(ctx)
+  /* Complete no-op on ordinary production builds; registers /assist-p0-qualify ONLY when sealed .app
+     manifest.json carries sealedDiagnosticProfile='p0-two-window-fixture-v1' and bounded readiness policy. */
+  mountReadinessQualificationHook(ctx, assistService, { execPath: process.execPath })
 }
 
 export { DesktopAssistService } from './assist-host.ts'
+export {
+  createReadinessDiagnosticSealedPolicy,
+  DesktopAssistQualificationController,
+  evaluateQualificationEvidence,
+  isSealedReadinessDiagnosticPolicy,
+  MAX_QUALIFICATION_DELAYED_AX_MS,
+  MIN_DELAYED_SETTER_TRIALS,
+  mountReadinessQualificationHook,
+  parseFixtureEventLog,
+  parseQualificationScenarioId,
+  parseWorkerSessionJsonl,
+  QUALIFICATION_FIXTURE_APP_NAME,
+  QUALIFICATION_FIXTURE_BUNDLE_ID,
+  QUALIFICATION_FIXTURE_CONTROLS,
+  QUALIFICATION_FIXTURE_DOCUMENTS,
+  QUALIFICATION_FIXTURE_VERSION,
+  QUALIFICATION_SCENARIO_IDS,
+  QUALIFICATION_SCENARIO_SPECS,
+  REQUIRED_TCC_PERMUTATIONS,
+  verifyDisposableFixtureProcess,
+} from './assist-qualification.ts'
+export type {
+  DelayedSetterMatrixObservation,
+  DisposableFixtureProcessProbe,
+  DualDisplayIsolationObservation,
+  FixtureEventRecord,
+  NativeBarTransitionObservation,
+  OwnedDisposableFixtureHandle,
+  ParsedFixtureEventLog,
+  ParsedWorkerSessionLog,
+  QualificationBuildIdentity,
+  QualificationCommandRegistry,
+  QualificationControllerOptions,
+  QualificationDisplayInfo,
+  QualificationEvidenceBundle,
+  QualificationHostService,
+  QualificationPermissionProbe,
+  QualificationRuntimeOps,
+  QualificationRunObservation,
+  QualificationScenarioId,
+  QualificationScenarioResult,
+  QualificationScenarioSpec,
+  ReadinessHookContext,
+  TauriShellStallObservation,
+  TccPermutationId,
+  TccPermutationObservation,
+} from './assist-qualification.ts'
 export type {
   AssistLaunchRefusalCode,
   CarrierShellLivenessChannel,

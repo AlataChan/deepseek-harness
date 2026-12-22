@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/desktop-operation/tests/p0/README.md
+/octopus-desktop-assistance-p0-qualification-fixture-and-operator-guide:
+  en: 67998e86cb5036a8
+  zh: f48ef0536bdf3fd0
+/octopus-desktop-assistance-p0-qualification-fixture-and-operator-guide/scope:
+  en: 935878d5b3be900c
+  zh: c14c57fcc83d36fd
+/octopus-desktop-assistance-p0-qualification-fixture-and-operator-guide/prerequisites:
+  en: 77a12633bb5315d6
+  zh: 54d25dd354bca28f
+/octopus-desktop-assistance-p0-qualification-fixture-and-operator-guide/commands:
+  en: d5cf6b2eb36bf350
+  zh: 33c4b18f74796767
+/octopus-desktop-assistance-p0-qualification-fixture-and-operator-guide/proof-expectations-by-scenario:
+  en: c2dfb120c34db921
+  zh: cdc3d2cc1fec5aa0
