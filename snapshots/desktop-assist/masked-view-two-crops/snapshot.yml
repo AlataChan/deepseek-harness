@@ -1,0 +1,7 @@
+version: 1
+scenario: masked-view-two-crops
+profile: headless
+composition: desktop-assist-guide
+recording: authored
+header:
+  class: desktop-assist-guide

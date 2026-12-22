@@ -1,15 +1,22 @@
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
+import { AttachmentId } from '@deepseek-ai/dsh-attachment'
+import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
+import {
+  DEFAULT_MAX_IMAGES_PER_REQUEST,
+  DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
+  DeepSeekAdapter,
+  resolveAdapterOptions,
+} from '@deepseek-ai/dsh-llm-deepseek'
 import { SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import {
   DISALLOWED_IM_AGENT_PRESETS,
@@ -25,6 +32,7 @@ import {
   resolveAssistPolicyConfig,
 } from '../src/assist-config.ts'
 import { AssistActionsWriter, readAssistActionsSnapshot } from '../src/assist-actions-store.ts'
+import { createLocalAssistAttachmentPort } from '../src/assist-masked-attachments.ts'
 import {
   ASSIST_FRAME_HEADER_SIZE,
   ASSIST_FRAME_TYPE_HEARTBEAT,
@@ -251,17 +259,21 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       },
     }
 
-    const storedAttachments = new Map<string, Buffer>()
-    const attachments: AssistAttachmentPort = {
-      async saveMaskedPng(bytes) {
-        const id = `att_${String(storedAttachments.size + 1)}`
-        storedAttachments.set(id, bytes)
-        return id
-      },
-      async deleteAttachment(id) {
-        storedAttachments.delete(id)
-      },
+    const attachCtx = new Context()
+    await attachCtx.plugin(LocalAttachmentStore, { dshHome: dir })
+    cleanups.push(() => attachCtx.fiber.dispose())
+    if (!(attachCtx.attachments instanceof LocalAttachmentStore)) {
+      throw new Error('expected LocalAttachmentStore')
     }
+    const localAttachmentsStore = attachCtx.attachments
+    const attachments: AssistAttachmentPort = createLocalAssistAttachmentPort(
+      localAttachmentsStore,
+      { id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'], maxTokens: 4096 },
+      {
+        maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
+        maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
+      },
+    )
 
     const policy = resolveAssistPolicyConfig({
       guideEnabled: true,
@@ -358,30 +370,48 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       { windowIndex: 1, controlIdentifier: 'fixture-contact-field', newValue: 'Lin' },
     ])
 
-    /* 4. Masked image attachment: stores on active grant, cleans orphan on failed reference log! */
+    /* 4. Masked image attachment: stores normalized content-addressed object on active grant,
+       and records orphan without deleting shared object on failed reference log! */
+    const syntheticPng1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    )
     const attachOk = await runtime.attachMaskedView({
       observationId: obs2.windows![0]!.observationId,
-      pngBytes: Buffer.from([137, 80, 78, 71]),
-      width: 100,
-      height: 100,
+      pngBytes: syntheticPng1x1,
+      width: 1,
+      height: 1,
       maskedVerified: true,
       expectedGeneration: runtime.getGrantGeneration(),
       logReference: async () => {},
     })
     expect(attachOk.stored).toBe(true)
-    expect(storedAttachments.size).toBe(1)
+    expect(attachOk.attachmentId).toMatch(/^sha256:[0-9a-f]{64}$/)
+    expect(runtime.getOrphanAttachmentIds()).toEqual([])
+    if (attachOk.attachmentId !== undefined) {
+      const sha = attachOk.attachmentId.slice('sha256:'.length)
+      const onDisk = await readFile(join(dir, 'attachments', 'v1', 'objects', sha.slice(0, 2), sha))
+      const readBack = await localAttachmentsStore.readImage({
+        attachmentId: AttachmentId(attachOk.attachmentId),
+        mediaType: 'image/webp',
+        width: 1,
+        height: 1,
+        bytes: onDisk.length,
+      })
+      expect(Buffer.from(readBack.data).equals(onDisk)).toBe(true)
+    }
 
     const attachOrphan = await runtime.attachMaskedView({
       observationId: obs2.windows![0]!.observationId,
-      pngBytes: Buffer.from([137, 80, 78, 71]),
-      width: 100,
-      height: 100,
+      pngBytes: syntheticPng1x1,
+      width: 1,
+      height: 1,
       maskedVerified: true,
       expectedGeneration: runtime.getGrantGeneration(),
       logReference: async () => { throw new Error('session log write failed') },
     })
     expect(attachOrphan.stored).toBe(false)
-    expect(storedAttachments.size).toBe(1)
+    expect(runtime.getOrphanAttachmentIds()).toEqual([attachOk.attachmentId])
 
     /* 5. Real DeepSeekAdapter HTTP dispatch with pre-dispatch authorization guard! */
     const llm = new DeepSeekAdapter({

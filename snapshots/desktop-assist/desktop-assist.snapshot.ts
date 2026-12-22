@@ -11,8 +11,14 @@ import { createHash } from 'node:crypto'
 import { readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { inflateRawSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { prepareSessionSnapshotFixtureForComparison } from '@deepseek-ai/dsh-llm-replay'
+import { Context } from '@deepseek-ai/cordis'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
+import { parseSessionLog, prepareSessionSnapshotFixtureForComparison } from '@deepseek-ai/dsh-llm-replay'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { streamSessionLogZip } from '@deepseek-ai/dsh-session-log-export'
 import {
   fixtureContext,
   formatSystemPromptSnapshot,
@@ -58,6 +64,59 @@ if (!['replay', 'refresh', 'record'].includes(mode)) {
 
 const RAW_SECRET_DEPT = 'SECRET-RAW-DEPT-VALUE-DO-NOT-LEAK'
 const RAW_SECRET_CONTACT = 'SECRET-RAW-CONTACT-VALUE-DO-NOT-LEAK'
+const REPLAY_PNG_1X1_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const REPLAY_PNG_2X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAH3RFWHRDb21tZW50AEhFTFBFUi1NRVRBLVNUUklQLUNIRUNLraTTnAAAABFJREFUeJxjUOqO+w/CDDAGAESmCCkgNaG9AAAAAElFTkSuQmCC'
+
+function extractInlineRequestImages(requestBody: string): Array<{ readonly media_type: string; readonly data: string }> {
+  const out: Array<{ readonly media_type: string; readonly data: string }> = []
+  JSON.parse(requestBody, (_k, val: unknown) => {
+    if (typeof val === 'object' && val !== null && !Array.isArray(val)) {
+      const rec = val as Record<string, unknown>
+      if (rec.type === 'image' && typeof rec.source === 'object' && rec.source !== null) {
+        const src = rec.source as Record<string, unknown>
+        if (src.type === 'base64' && typeof src.media_type === 'string' && typeof src.data === 'string') {
+          out.push({ media_type: src.media_type, data: src.data })
+        }
+      }
+    }
+    return val
+  })
+  return out
+}
+
+function extractZipMediaEntries(zipBytes: Uint8Array): Map<string, Buffer> {
+  const buf = Buffer.from(zipBytes)
+  const entries = new Map<string, Buffer>()
+  let eocdOffset = -1
+  for (let i = buf.length - 22; i >= 0; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i
+      break
+    }
+  }
+  if (eocdOffset < 0) throw new Error('desktop-assist replay: invalid ZIP (missing EOCD)')
+  const cdSize = buf.readUInt32LE(eocdOffset + 12)
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16)
+  let pos = cdOffset
+  while (pos < cdOffset + cdSize) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) throw new Error('desktop-assist replay: invalid ZIP central directory')
+    const compression = buf.readUInt16LE(pos + 10)
+    const compressedSize = buf.readUInt32LE(pos + 20)
+    const nameLen = buf.readUInt16LE(pos + 28)
+    const extraLen = buf.readUInt16LE(pos + 30)
+    const commentLen = buf.readUInt16LE(pos + 32)
+    const localHeaderOffset = buf.readUInt32LE(pos + 42)
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+    pos += 46 + nameLen + extraLen + commentLen
+    if (!name.startsWith('media/')) continue
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26)
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28)
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
+    const rawSlice = buf.subarray(dataStart, dataStart + compressedSize)
+    entries.set(name, compression === 0 ? Buffer.from(rawSlice) : inflateRawSync(rawSlice))
+  }
+  return entries
+}
 
 function sseMessage(
   turnId: number,
@@ -815,6 +874,195 @@ describe.skipIf(mode === 'record')('desktop-assist keyless recorded-session repl
     assertStrictWireInvariants(run, 'sess-replay-context-limit-end', true)
     expect(run.reopenAfterConfirm.header.cwd).toBeUndefined()
     expect(run.reopenAfterConfirm.policyResult.visible).toBe(false)
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'guide-me', run })
+  })
+
+  it('replays single-Start masked-view two-crop guide flow with inline HTTP, LocalAttachmentStore, ZIP export, and read-only reopen byte equality', async () => {
+    const scenarioName = 'masked-view-two-crops'
+    let runtime: DesktopAssistRuntime | undefined
+    let observeCount = 0
+    const seenLimits: Array<{ readonly maxCropBytes: number; readonly maxCropPixels: number } | undefined> = []
+    let storeImageBuffers: Buffer[] = []
+    let storeImageMediaTypes: string[] = []
+    let zipMediaBuffers: Buffer[] = []
+    let requestImagesCacheFiles: string[] = []
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Check both masked views of the form and confirm which control is ready.',
+      (turnIndex, body) => {
+        const refs = extractLiveControlRefs(body)
+        if (turnIndex === 0) {
+          return sseMessage(1, [{
+            type: 'tool_use',
+            name: 'point_to_control',
+            input: { controlRef: refs[0] ?? 'ctrl_missing', instruction: 'Review step 1 cue' },
+          }])
+        }
+        if (turnIndex === 1) {
+          return sseMessage(2, [{
+            type: 'tool_use',
+            name: 'observe_app',
+            input: {},
+          }])
+        }
+        return sseMessage(3, [{
+          type: 'text',
+          text: 'Both masked views were verified under the single Start grant.',
+        }])
+      },
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp(_targetPid, observeOpts) {
+        observeCount += 1
+        seenLimits.push(observeOpts?.imageLimits)
+        const isFirst = observeCount === 1
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: '报名表草稿',
+            document: 'masked-form.draft',
+            controls: [{
+              windowIndex: 0,
+              role: 'AXButton',
+              identifier: isFirst ? 'fixture-cue-1' : 'fixture-cue-2',
+              staticLabel: isFirst ? '第一步提示' : '第二步提示',
+              enabled: true,
+              focused: false,
+              editable: false,
+              isEmpty: false,
+            }],
+          }],
+          maskedView: {
+            windowIndex: 0,
+            revocationSeq: 1,
+            width: isFirst ? 1 : 2,
+            height: isFirst ? 1 : 2,
+            pngBase64: isFirst ? REPLAY_PNG_1X1_B64 : REPLAY_PNG_2X2_B64,
+          },
+        }
+      },
+      async pointToControl() {
+        runtime?.grantNativeNext()
+        return { ok: true, fallbackToText: false, detail: 'highlighted cue 1' }
+      },
+      async proposeEdit() {
+        throw new Error('proposeEdit must never be invoked in Guide me masked-view mode')
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-masked-two-crops',
+      taskText,
+      appDisplayName: 'Training Fixture',
+      mode: 'guide',
+      imagePolicy: 'masked',
+      policyOverrides: {
+        imageAssistEnabled: true,
+        maxCropBytes: 65_536,
+        maxCropPixels: 16_384,
+      },
+      helper,
+      turnProvider,
+      onRuntimeReady: (rt) => { runtime = rt },
+      onBeforeCleanup: async (dshHome, rawSessionLog) => {
+        const homeFiles = await readdir(dshHome, { recursive: true })
+        requestImagesCacheFiles = homeFiles.filter(f => f.includes('request-images'))
+        const loggedRefs: ImageAttachmentRef[] = []
+        for (const ev of parseSessionLog(rawSessionLog)) {
+          if (ev.type === 'user/message') {
+            for (const block of ev.data.content) {
+              if (block.type === 'image') loggedRefs.push(block.attachment)
+            }
+          } else if (ev.type === 'tool/result') {
+            for (const block of ev.data.message.content) {
+              if (block.type === 'image') loggedRefs.push(block.attachment)
+            }
+          }
+        }
+        const exportCtx = new Context()
+        await exportCtx.plugin(LocalAttachmentStore, { dshHome })
+        try {
+          storeImageBuffers = []
+          storeImageMediaTypes = []
+          for (const ref of loggedRefs) {
+            const img = await exportCtx.attachments.readImage(ref)
+            storeImageBuffers.push(Buffer.from(img.data))
+            storeImageMediaTypes.push(ref.mediaType)
+          }
+          const zipStream = streamSessionLogZip(
+            {
+              sessionQuery: { traceSession: async () => { throw new Error('no descendants') } } as never,
+              sessionPersistence: { open: async () => { throw new Error('no descendants') } } as never,
+              attachments: exportCtx.attachments,
+              sessions: undefined,
+            },
+            rawSessionLog,
+            SessionId('sess-replay-masked-two-crops'),
+            false,
+            6,
+            new AbortController().signal,
+          )
+          const zipBytes = new Uint8Array(await new Response(zipStream).arrayBuffer())
+          zipMediaBuffers = [...extractZipMediaEntries(zipBytes).values()]
+        } finally {
+          await exportCtx.fiber.dispose()
+        }
+      },
+    })
+
+    expect(run.result.ok).toBe(true)
+    expect(run.result.outcome).toBe('completed')
+    expect(observeCount).toBe(2)
+    expect(seenLimits).toEqual([
+      { maxCropBytes: 65_536, maxCropPixels: 16_384 },
+      { maxCropBytes: 65_536, maxCropPixels: 16_384 },
+    ])
+    expect(requestImagesCacheFiles).toEqual([])
+    assertStrictWireInvariants(run, 'sess-replay-masked-two-crops', false)
+
+    for (const req of run.capturedRequests) {
+      expect(req.body).not.toContain(REPLAY_PNG_1X1_B64)
+      expect(req.body).not.toContain(REPLAY_PNG_2X2_B64)
+      expect(req.body).not.toContain('sha256:')
+    }
+    const req1Images = extractInlineRequestImages(run.capturedRequests[0]?.body ?? '')
+    const req3Images = extractInlineRequestImages(run.capturedRequests[2]?.body ?? '')
+    expect(req1Images).toHaveLength(1)
+    expect(req3Images).toHaveLength(2)
+    expect(req1Images[0]?.media_type).toMatch(/^image\/(webp|png)$/)
+    expect(req3Images[0]?.data).toBe(req1Images[0]?.data)
+    expect(req3Images[1]?.media_type).toMatch(/^image\/(webp|png)$/)
+    expect(req3Images[1]?.data).not.toBe(req3Images[0]?.data)
+
+    /* Verify exact byte equality across LocalAttachmentStore, ZIP export, and loopback HTTP wire payloads. */
+    expect(storeImageBuffers).toHaveLength(2)
+    expect(zipMediaBuffers).toHaveLength(2)
+    for (let i = 0; i < 2; i += 1) {
+      const httpImg = req3Images[i]
+      const storedBuf = storeImageBuffers[i]
+      expect(httpImg).toBeDefined()
+      expect(storedBuf).toBeDefined()
+      if (httpImg === undefined || storedBuf === undefined) throw new Error('missing image comparison buffer')
+      expect(httpImg.media_type).toBe(storeImageMediaTypes[i])
+      const httpBuf = Buffer.from(httpImg.data, 'base64')
+      expect(storedBuf.equals(httpBuf)).toBe(true)
+      expect(storedBuf.toString('latin1')).not.toContain('HELPER-META-STRIP-CHECK')
+      expect(zipMediaBuffers.some(buf => buf.equals(httpBuf))).toBe(true)
+    }
+
+    expect(run.reopenAfterConfirm.header.cwd).toBeUndefined()
+    expect(run.reopenAfterConfirm.header.agentPreset).toBe(DESKTOP_ASSIST_PRESET_ID)
+    expect(run.reopenAfterConfirm.policyResult).toEqual({
+      visible: true,
+      readOnly: true,
+      displayTitle: 'Training Fixture',
+    })
 
     await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'guide-me', run })
   })

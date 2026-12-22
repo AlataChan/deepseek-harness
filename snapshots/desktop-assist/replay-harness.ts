@@ -380,6 +380,7 @@ export async function runDesktopAssistReplayScenario(options: {
   readonly turnProvider: (turnIndex: number, liveRequestBody: string) => RecordedModelTurn
   readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
   readonly onBeforeConfirmTeardown?: (dshHome: string, sessionId: string) => Promise<void> | void
+  readonly onBeforeCleanup?: (dshHome: string, rawSessionLog: string) => Promise<void> | void
   readonly checkReadOnlyBeforeConfirm?: boolean
 }): Promise<DesktopAssistReplayRun> {
   const home = await mkdtemp(join(tmpdir(), 'dsh-assist-snapshot-'))
@@ -504,6 +505,7 @@ export async function runDesktopAssistReplayScenario(options: {
     const rawSessionLog = await readDecompressedSessionLog(join(sessionFolder, logFile))
     const stabilizedSessionLog = stabilizeDesktopAssistLog(rawSessionLog)
     const reopenAfterConfirm = await verifyReadOnlyReopen(home, options.sessionId)
+    await options.onBeforeCleanup?.(home, rawSessionLog)
 
     return {
       result,
