@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { constants, zstdCompressSync } from 'node:zlib'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import CommandRuntime, { CommandId } from '@deepseek-ai/dsh-commands'
@@ -1283,6 +1284,103 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     const liveMono = defaultEdge.nowMonotonicNs()
     expect(typeof liveMono).toBe('bigint')
     expect(liveMono > 0n).toBe(true)
+
+    /* Audit47 Finding 1 & 2: default multi-frame v4 zstd readback, corrupt zstd rejection, non-canonical filename rejection,
+       and killError (error event without exit) returning reaped=false while retaining scratch directory! */
+    const zstdSessDir = join(dshHome, 'sessions', '_no-cwd', encodeURIComponent('sess_zstd_multi'))
+    mkdirSync(zstdSessDir, { recursive: true })
+    const zstdOpts = { params: { [constants.ZSTD_c_checksumFlag]: 1 } }
+    const frame1 = zstdCompressSync(
+      Buffer.from(`${JSON.stringify({ version: 4, id: 'sess_zstd_multi', agentPreset: 'desktop-assist' })}\n`),
+      zstdOpts,
+    )
+    const frame2 = zstdCompressSync(
+      Buffer.from(`${JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } })}\n`),
+      zstdOpts,
+    )
+    const frameLarge = zstdCompressSync(Buffer.from(`{"type":"meta","pad":"${'x'.repeat(300)}"}\n`))
+    const frameTwoBlocks = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x02, 0x08, 0x00, 0x00, 0x41, 0x09, 0x00, 0x00, 0x42])
+    const frameNoChecksum = zstdCompressSync(Buffer.from('{"type":"step/start","data":{}}\n'))
+    writeFileSync(join(zstdSessDir, 'session.v4.jsonl.zstd'), Buffer.concat([frame1, frameNoChecksum, frameLarge, frame2]))
+    const zstdOps = createDarwinQualificationRuntimeOps(sealed, { dshHome: () => dshHome })
+    const decodedMulti = await zstdOps.readSessionJsonl('sess_zstd_multi')
+    expect(decodedMulti).toContain('"id":"sess_zstd_multi"')
+    expect(decodedMulti).toContain('"step/start"')
+    expect(decodedMulti).toContain('"completed"')
+
+    const twoBlkDir = join(dshHome, 'sessions', '_no-cwd', encodeURIComponent('sess_two_blk'))
+    mkdirSync(twoBlkDir, { recursive: true })
+    writeFileSync(join(twoBlkDir, 'session.v4.jsonl.zstd'), frameTwoBlocks)
+    expect(await zstdOps.readSessionJsonl('sess_two_blk')).toBe('AB')
+
+    /* Empty zstd file, arbitrary non-canonical .jsonl filename, and corrupt zstd frames fail closed. */
+    const emptyZstdDir = join(dshHome, 'sessions', '_no-cwd', encodeURIComponent('sess_empty_zstd'))
+    mkdirSync(emptyZstdDir, { recursive: true })
+    writeFileSync(join(emptyZstdDir, 'session.v4.jsonl.zstd'), Buffer.alloc(0))
+    expect(await zstdOps.readSessionJsonl('sess_empty_zstd')).toBe('')
+
+    const nonCanonDir = join(dshHome, 'sessions', '_no-cwd', encodeURIComponent('sess_noncanon'))
+    mkdirSync(nonCanonDir, { recursive: true })
+    writeFileSync(join(nonCanonDir, 'arbitrary.jsonl'), '{"id":"sess_noncanon"}\n')
+    expect(await zstdOps.readSessionJsonl('sess_noncanon')).toBeUndefined()
+
+    const badCsum = Buffer.from(frame1)
+    badCsum[badCsum.length - 1] = (badCsum[badCsum.length - 1] ?? 0) ^ 0xff
+    const corruptCases: Buffer[] = [
+      Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x18]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x07, 0x00, 0x00]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x81, 0x00, 0x00]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x00, 0x01, 0x00, 0x00]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x01, 0x0b, 0x00, 0x00, 0x41, 0x00, 0x00]),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x03, 0x00, 0x00, 0x00]),
+      badCsum,
+    ]
+    for (const [idx, buf] of corruptCases.entries()) {
+      const cDir = join(dshHome, 'sessions', '_no-cwd', encodeURIComponent(`sess_bad_z_${String(idx)}`))
+      mkdirSync(cDir, { recursive: true })
+      writeFileSync(join(cDir, 'session.v4.jsonl.zstd'), buf)
+      expect(await zstdOps.readSessionJsonl(`sess_bad_z_${String(idx)}`)).toBeUndefined()
+    }
+
+    /* Audit47 Finding 2: error event without exit is NOT reaped and retains scratch! */
+    const killErrOps = createDarwinQualificationRuntimeOps(sealed, {
+      dshHome: () => dshHome,
+      osEdge: makeFakeEdge({
+        reapTimeoutMs: 90,
+        spawn: () => {
+          const ee = new EventEmitter()
+          const stdout = new EventEmitter()
+          const child: QualificationOwnedChildProcess = {
+            pid: 5199,
+            stdout,
+            stderr: new EventEmitter(),
+            exitCode: null,
+            signalCode: null,
+            once: (ev, fn) => ee.once(ev, fn),
+            kill: (sig) => {
+              if (sig === 'SIGTERM') {
+                queueMicrotask(() => { ee.emit('error', new Error('synthetic termination denial')) })
+                throw new Error('EPERM')
+              }
+              return false
+            },
+          }
+          queueMicrotask(() => { stdout.emit('data', Buffer.from('READY 5199\n')) })
+          return child
+        },
+      }),
+    })
+    const killErrHandle = await killErrOps.spawnDisposableFixture({ delayedAxMs: 0 })
+    writeFileSync(killErrHandle.eventLogPath, 'retained\n')
+    const killErrReap = await killErrHandle.terminateAndJoin(10)
+    expect(killErrReap?.reaped).toBe(false)
+    expect(killErrReap?.reason).toContain('synthetic termination denial')
+    expect(killErrReap?.reason).toContain('kill signal failed')
+    expect(existsSync(killErrHandle.eventLogPath)).toBe(true)
+    rmSync(join(killErrHandle.eventLogPath, '..'), { recursive: true, force: true })
 
     /* Targeted checkProcessAliveCount uses `/bin/ps -o pid= -p <pid>` only on owned valid PIDs. */
     const psAliveCalls: string[][] = []

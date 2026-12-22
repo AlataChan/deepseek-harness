@@ -331,6 +331,9 @@ export interface ParsedWorkerSessionLog {
   readonly completedToolNames?: readonly string[]
   readonly failedToolResultCount?: number
   readonly abortedToolResultCount?: number
+  readonly duplicateToolResultCount?: number
+  readonly unmatchedToolResultCount?: number
+  readonly unresolvedToolCallCount?: number
 }
 
 /** Closed union of accepted native control bar actions in operator qualification. */
@@ -1082,7 +1085,7 @@ export function parseWorkerSessionJsonl(
 ): ParsedWorkerSessionLog {
   const lines = rawJsonl.split('\n').map(l => l.trim()).filter(l => l.length > 0)
   const toolCallNames: string[] = []
-  const callNameById = new Map<string, string>()
+  const callsById = new Map<string, { readonly name: string; resolved: boolean }>()
   const completedToolNames: string[] = []
   const turnEndKinds: string[] = []
   let validHeader = false
@@ -1091,9 +1094,11 @@ export function parseWorkerSessionJsonl(
   let hasCwd = false
   let stepCount = 0
   let userMessageCount = 0
-  let toolResultSeen = false
   let failedToolResultCount = 0
   let abortedToolResultCount = 0
+  let duplicateToolResultCount = 0
+  let unmatchedToolResultCount = 0
+  let callsWithoutIdCount = 0
 
   const [first, ...rest] = lines
   if (first !== undefined) {
@@ -1134,27 +1139,40 @@ export function parseWorkerSessionJsonl(
           : typeof data.id === 'string'
             ? data.id
             : undefined
-      if (callId !== undefined && callId.length > 0) {
-        callNameById.set(callId, data.name)
+      if (callId === undefined || callId.length === 0) {
+        callsWithoutIdCount += 1
+      } else if (callsById.has(callId)) {
+        duplicateToolResultCount += 1
+      } else {
+        callsById.set(callId, { name: data.name, resolved: false })
       }
     } else if (ev.type === 'tool/result' && data !== undefined) {
-      toolResultSeen = true
-      const status = typeof data.status === 'string' ? data.status : undefined
-      if (status === 'aborted' || status === 'cancelled' || data.aborted === true) {
-        abortedToolResultCount += 1
-      } else if (data.isError === true || status === 'error') {
-        failedToolResultCount += 1
-      } else {
-        const callId = typeof data.callId === 'string'
+      const msg = typeof data.message === 'object' && data.message !== null && !Array.isArray(data.message)
+        ? (data.message as Record<string, unknown>)
+        : undefined
+      const callId = typeof msg?.toolCallId === 'string' && msg.toolCallId.length > 0
+        ? msg.toolCallId
+        : typeof data.callId === 'string' && data.callId.length > 0
           ? data.callId
-          : typeof data.toolCallId === 'string'
+          : typeof data.toolCallId === 'string' && data.toolCallId.length > 0
             ? data.toolCallId
             : undefined
-        const resolvedName = typeof data.name === 'string'
-          ? data.name
-          : (callId !== undefined ? callNameById.get(callId) : undefined)
-        if (resolvedName !== undefined) {
-          completedToolNames.push(resolvedName)
+      const status = typeof data.status === 'string' ? data.status : undefined
+      const isAborted = status === 'aborted' || status === 'cancelled' || data.aborted === true
+      const isError = msg?.isError === true || data.isError === true || status === 'error'
+      const entry = callId !== undefined ? callsById.get(callId) : undefined
+      if (entry === undefined) {
+        unmatchedToolResultCount += 1
+      } else if (entry.resolved) {
+        duplicateToolResultCount += 1
+      } else {
+        entry.resolved = true
+        if (isAborted) {
+          abortedToolResultCount += 1
+        } else if (isError) {
+          failedToolResultCount += 1
+        } else {
+          completedToolNames.push(entry.name)
         }
       }
     } else if (ev.type === 'turn/end' && data !== undefined) {
@@ -1167,6 +1185,11 @@ export function parseWorkerSessionJsonl(
     }
   }
 
+  let unresolvedToolCallCount = callsWithoutIdCount
+  for (const entry of callsById.values()) {
+    if (!entry.resolved) unresolvedToolCallCount += 1
+  }
+
   return {
     validHeader,
     sessionId,
@@ -1176,7 +1199,12 @@ export function parseWorkerSessionJsonl(
     userMessageCount,
     toolCallNames,
     turnEndKinds,
-    ...(toolResultSeen ? { completedToolNames, failedToolResultCount, abortedToolResultCount } : {}),
+    completedToolNames,
+    failedToolResultCount,
+    abortedToolResultCount,
+    duplicateToolResultCount,
+    unmatchedToolResultCount,
+    unresolvedToolCallCount,
   }
 }
 
@@ -1838,29 +1866,39 @@ export function evaluateQualificationEvidence(
           detail: `worker session JSONL final turn ended as '${lastEditTurnEnd ?? 'none'}' contradicting completed worker outcome`,
         }
       }
-      if (!editLog.toolCallNames.includes('observe_app')) {
+      const firstObserveCallIdx = editLog.toolCallNames.indexOf('observe_app')
+      if (firstObserveCallIdx === -1) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'worker session JSONL missing observe_app call before two-window edits' }
       }
-      const proposeEditCount = editLog.toolCallNames.filter(n => n === 'propose_edit').length
+      const proposeEditCount = editLog.toolCallNames.slice(firstObserveCallIdx + 1).filter(n => n === 'propose_edit').length
       if (proposeEditCount < 2) {
-        return { id: scenarioId, required: true, status: 'failed', detail: `worker session JSONL expected >= 2 propose_edit tool calls (got ${String(proposeEditCount)})` }
+        return { id: scenarioId, required: true, status: 'failed', detail: `worker session JSONL expected >= 2 propose_edit tool calls after observe_app (got ${String(proposeEditCount)})` }
       }
-      if ((editLog.failedToolResultCount ?? 0) > 0 || (editLog.abortedToolResultCount ?? 0) > 0) {
+      if (
+        (editLog.failedToolResultCount ?? 0) > 0
+        || (editLog.abortedToolResultCount ?? 0) > 0
+        || (editLog.duplicateToolResultCount ?? 0) > 0
+        || (editLog.unmatchedToolResultCount ?? 0) > 0
+        || (editLog.unresolvedToolCallCount ?? 0) > 0
+      ) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: `worker session JSONL recorded failed/aborted tool results (failed=${String(editLog.failedToolResultCount ?? 0)}, aborted=${String(editLog.abortedToolResultCount ?? 0)})`,
+          detail: `worker session JSONL recorded invalid/incomplete tool results (failed=${String(editLog.failedToolResultCount ?? 0)}, aborted=${String(editLog.abortedToolResultCount ?? 0)}, duplicate=${String(editLog.duplicateToolResultCount ?? 0)}, unmatched=${String(editLog.unmatchedToolResultCount ?? 0)}, unresolved=${String(editLog.unresolvedToolCallCount ?? 0)})`,
         }
       }
       if (editLog.completedToolNames !== undefined) {
-        const completedEditResults = editLog.completedToolNames.filter(n => n === 'propose_edit').length
-        if (completedEditResults < 2) {
+        const firstObserveDoneIdx = editLog.completedToolNames.indexOf('observe_app')
+        const completedEditsAfterObserve = firstObserveDoneIdx === -1
+          ? 0
+          : editLog.completedToolNames.slice(firstObserveDoneIdx + 1).filter(n => n === 'propose_edit').length
+        if (firstObserveDoneIdx === -1 || completedEditsAfterObserve < 2) {
           return {
             id: scenarioId,
             required: true,
             status: 'failed',
-            detail: `worker session JSONL expected >= 2 completed propose_edit tool results (got ${String(completedEditResults)})`,
+            detail: `worker session JSONL expected completed observe_app before >= 2 distinct completed propose_edit results (observeIdx=${String(firstObserveDoneIdx)}, editsAfter=${String(completedEditsAfterObserve)})`,
           }
         }
       }
@@ -1961,8 +1999,6 @@ export function evaluateQualificationEvidence(
       const guideEndNs = runCheck.endNs
       let guideNextIdx = -1
       let guideNextTimeNs = -1n
-      let guideObserverPauseIdx = -1
-      let guideResumeIdx = -1
       for (const [i, t] of guideTransitions.entries()) {
         if (t.action === 'takeover') {
           return {
@@ -2001,8 +2037,6 @@ export function evaluateQualificationEvidence(
           guideNextIdx = i
           guideNextTimeNs = tNs
         }
-        if (t.action === 'observer_pause' && guideObserverPauseIdx === -1) guideObserverPauseIdx = i
-        if (t.action === 'resume') guideResumeIdx = i
         guidePrevSeq = t.revocationSeq
         guidePrevTimeNs = tNs
       }
@@ -2045,114 +2079,131 @@ export function evaluateQualificationEvidence(
           detail: 'Guide worker session JSONL missing observe_app + point_to_control + refreshed post-Next completed turn',
         }
       }
-
-      /* Plan L38 & L168-184: verify Take over -> Resume in a separate eligible Edit run (distinct
-         runId/sessionId/window) OR a real observer_pause -> Resume inside the Guide run. */
-      if (bundle.takeoverResumeRun !== undefined) {
-        const editRun = bundle.takeoverResumeRun
-        if (editRun.runId === bundle.run.runId || editRun.sessionId === bundle.run.sessionId) {
-          return {
-            id: scenarioId,
-            required: true,
-            status: 'failed',
-            detail: 'Take over + Resume Edit run must preserve distinct runId and sessionId from Guide run',
-          }
-        }
-        const editRunCheck = validateCoreRunCorrelation(editRun)
-        if (!editRunCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: `Edit Take over/Resume run invalid: ${editRunCheck.reason}` }
-        if (editRun.workerOutcome !== 'completed') {
-          return {
-            id: scenarioId,
-            required: true,
-            status: 'failed',
-            detail: `Edit Take over/Resume worker outcome must be 'completed' (got '${editRun.workerOutcome}')`,
-          }
-        }
-        const editTransitions = editRun.barTransitions ?? []
-        let editPrevSeq = -1
-        let editPrevTimeNs = editRunCheck.startNs
-        const editEndNs = editRunCheck.endNs
-        let editTakeoverIdx = -1
-        let editResumeIdx = -1
-        for (const [i, t] of editTransitions.entries()) {
-          const tNs = toExactMonotonicBigInt(t.monotonicNs)
-          if (
-            tNs === undefined
-            || t.runId !== editRun.runId
-            || t.sessionId !== editRun.sessionId
-            || t.helperPid !== editRun.helperPid
-            || tNs < editPrevTimeNs
-            || tNs > editEndNs
-            || t.revocationSeq < editPrevSeq
-          ) {
-            return {
-              id: scenarioId,
-              required: true,
-              status: 'failed',
-              detail: `invalid, non-chronological, or uncorrelated Edit bar transition '${t.action}'`,
-            }
-          }
-          if ((t.action === 'takeover' || t.action === 'resume') && t.revocationSeq <= editPrevSeq) {
-            return {
-              id: scenarioId,
-              required: true,
-              status: 'failed',
-              detail: `Edit native bar '${t.action}' failed to advance monotonic revocationSeq`,
-            }
-          }
-          if (t.action === 'takeover' && editTakeoverIdx === -1) editTakeoverIdx = i
-          if (t.action === 'resume') editResumeIdx = i
-          editPrevSeq = t.revocationSeq
-          editPrevTimeNs = tNs
-        }
-        if (editTakeoverIdx === -1 || editResumeIdx === -1 || editResumeIdx <= editTakeoverIdx) {
-          return {
-            id: scenarioId,
-            required: true,
-            status: 'failed',
-            detail: `Edit run missing chronological Take over -> Resume bar transitions (takeoverIdx=${String(editTakeoverIdx)}, resumeIdx=${String(editResumeIdx)})`,
-          }
-        }
-        const editLog = editRun.sessionLog
-        const lastAbortedIdx = editLog === undefined ? -1 : editLog.turnEndKinds.lastIndexOf('aborted')
-        const lastCompletedIdx = editLog === undefined ? -1 : editLog.turnEndKinds.lastIndexOf('completed')
-        if (editLog === undefined || lastAbortedIdx === -1 || lastCompletedIdx <= lastAbortedIdx || editLog.userMessageCount < 2) {
-          return {
-            id: scenarioId,
-            required: true,
-            status: 'failed',
-            detail: 'Edit worker session JSONL missing takeover-abort followed by completed post-resume turn',
-          }
-        }
-        return {
-          id: scenarioId,
-          required: true,
-          status: 'passed',
-          detail: `verified Guide Next (run=${bundle.run.runId}, session=${bundle.run.sessionId}, guidance=${String(guidanceEvents.length)}) + separate Edit Take over/Resume (run=${editRun.runId}, session=${editRun.sessionId}, ${buildTag})`,
-        }
-      }
-
-      const guideLastAborted = guideSessionLog.turnEndKinds.lastIndexOf('aborted')
-      const guideLastCompleted = guideSessionLog.turnEndKinds.lastIndexOf('completed')
       if (
-        guideObserverPauseIdx !== -1
-        && guideResumeIdx > guideObserverPauseIdx
-        && guideLastAborted !== -1
-        && guideLastCompleted > guideLastAborted
+        (guideSessionLog.failedToolResultCount ?? 0) > 0
+        || (guideSessionLog.abortedToolResultCount ?? 0) > 0
+        || (guideSessionLog.duplicateToolResultCount ?? 0) > 0
+        || (guideSessionLog.unmatchedToolResultCount ?? 0) > 0
+        || (guideSessionLog.unresolvedToolCallCount ?? 0) > 0
       ) {
         return {
           id: scenarioId,
           required: true,
-          status: 'passed',
-          detail: `verified Guide Next + observer_pause/Resume with zero automated writes (run=${bundle.run.runId}, session=${bundle.run.sessionId}, guidance=${String(guidanceEvents.length)}, ${buildTag})`,
+          status: 'failed',
+          detail: 'Guide worker session JSONL recorded failed, aborted, duplicate, unmatched, or unresolved tool results',
+        }
+      }
+      if (guideSessionLog.completedToolNames !== undefined) {
+        const gObsIdx = guideSessionLog.completedToolNames.indexOf('observe_app')
+        const gPointAfter = gObsIdx !== -1 && guideSessionLog.completedToolNames.slice(gObsIdx + 1).includes('point_to_control')
+        if (!gPointAfter) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: 'Guide worker session JSONL missing completed observe_app followed by completed point_to_control result',
+          }
         }
       }
 
+      /* Plan L38 & L168-184: Guide Next MUST pair with a separate correlated Edit Take over + Resume run
+         (Guide has no Take over button; Guide observer_pause alone never substitutes for Edit intervention). */
+      if (bundle.takeoverResumeRun === undefined) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: 'missing separate eligible Edit Take over + Resume run (Guide run alone cannot satisfy Edit takeover/resume)',
+        }
+      }
+      const editRun = bundle.takeoverResumeRun
+      if (editRun.runId === bundle.run.runId || editRun.sessionId === bundle.run.sessionId) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: 'Take over + Resume Edit run must preserve distinct runId and sessionId from Guide run',
+        }
+      }
+      const editRunCheck = validateCoreRunCorrelation(editRun)
+      if (!editRunCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: `Edit Take over/Resume run invalid: ${editRunCheck.reason}` }
+      if (editRun.workerOutcome !== 'completed') {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `Edit Take over/Resume worker outcome must be 'completed' (got '${editRun.workerOutcome}')`,
+        }
+      }
+      const editTransitions = editRun.barTransitions ?? []
+      let editPrevSeq = -1
+      let editPrevTimeNs = editRunCheck.startNs
+      const editEndNs = editRunCheck.endNs
+      let editTakeoverIdx = -1
+      let editResumeIdx = -1
+      for (const [i, t] of editTransitions.entries()) {
+        const tNs = toExactMonotonicBigInt(t.monotonicNs)
+        if (
+          tNs === undefined
+          || t.runId !== editRun.runId
+          || t.sessionId !== editRun.sessionId
+          || t.helperPid !== editRun.helperPid
+          || tNs < editPrevTimeNs
+          || tNs > editEndNs
+          || t.revocationSeq < editPrevSeq
+        ) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: `invalid, non-chronological, or uncorrelated Edit bar transition '${t.action}'`,
+          }
+        }
+        if ((t.action === 'takeover' || t.action === 'resume') && t.revocationSeq <= editPrevSeq) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: `Edit native bar '${t.action}' failed to advance monotonic revocationSeq`,
+          }
+        }
+        if (t.action === 'takeover' && editTakeoverIdx === -1) editTakeoverIdx = i
+        if (t.action === 'resume') editResumeIdx = i
+        editPrevSeq = t.revocationSeq
+        editPrevTimeNs = tNs
+      }
+      if (editTakeoverIdx === -1 || editResumeIdx === -1 || editResumeIdx <= editTakeoverIdx) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `Edit run missing chronological Take over -> Resume bar transitions (takeoverIdx=${String(editTakeoverIdx)}, resumeIdx=${String(editResumeIdx)})`,
+        }
+      }
+      const editLog = editRun.sessionLog
+      const lastAbortedIdx = editLog === undefined ? -1 : editLog.turnEndKinds.lastIndexOf('aborted')
+      const lastCompletedIdx = editLog === undefined ? -1 : editLog.turnEndKinds.lastIndexOf('completed')
+      if (
+        editLog === undefined
+        || lastAbortedIdx === -1
+        || lastCompletedIdx <= lastAbortedIdx
+        || editLog.userMessageCount < 2
+        || (editLog.duplicateToolResultCount ?? 0) > 0
+        || (editLog.unmatchedToolResultCount ?? 0) > 0
+        || (editLog.failedToolResultCount ?? 0) > 0
+      ) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: 'Edit worker session JSONL missing takeover-abort followed by completed post-resume turn',
+        }
+      }
       return {
         id: scenarioId,
         required: true,
-        status: 'failed',
-        detail: 'missing separate eligible Edit Take over + Resume run (or Guide observer_pause + Resume proof)',
+        status: 'passed',
+        detail: `verified Guide Next (run=${bundle.run.runId}, session=${bundle.run.sessionId}, guidance=${String(guidanceEvents.length)}) + separate Edit Take over/Resume (run=${editRun.runId}, session=${editRun.sessionId}, ${buildTag})`,
       }
     }
 
@@ -2765,6 +2816,7 @@ function extractRunDelayedSetterTrials(
 export class DesktopAssistQualificationController {
   /** In-memory build-bound accumulator tracking scenario verdicts, TCC permutations, and delayed-setter trials. */
   readonly accumulator: QualificationSessionAccumulator
+  private readonly pendingCleanups = new Set<Promise<void>>()
   private readonly fixtureSigningTeam: string
   private readonly fixtureReapGraceMs: number
   private readonly runTimeoutMs: number
@@ -2778,6 +2830,71 @@ export class DesktopAssistQualificationController {
     this.runTimeoutMs = opts.runTimeoutMs ?? 120_000
     this.teardownTimeoutMs = opts.teardownTimeoutMs ?? 5_000
     this.locale = opts.locale ?? 'zh'
+  }
+
+  /**
+   * Wait for any late-arriving fixture reap or Host stop cleanup scheduled after a timeout or abort.
+   * @returns resolves when all tracked background teardown promises settle.
+   */
+  async awaitPendingCleanups(): Promise<void> {
+    await Promise.allSettled([...this.pendingCleanups])
+  }
+
+  private trackLateCleanup(promise: Promise<unknown>): void {
+    const tracked = promise.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      this.pendingCleanups.delete(tracked)
+    })
+    this.pendingCleanups.add(tracked)
+  }
+
+  private async spawnOwnedFixtureBounded(
+    delayedAxMs: number,
+    budgetMs: number,
+    signal?: AbortSignal,
+  ): Promise<OwnedDisposableFixtureHandle> {
+    const spawnPromise = this.opts.ops.spawnDisposableFixture({
+      delayedAxMs,
+      ...(signal === undefined ? {} : { signal }),
+      readyTimeoutMs: budgetMs,
+    })
+    try {
+      return await raceWithBudgetAndSignal(spawnPromise, budgetMs, 'spawnDisposableFixture', signal)
+    } catch (spawnErr: unknown) {
+      this.trackLateCleanup(
+        spawnPromise.then(
+          lateFixture => raceWithBudgetAndSignal(
+            lateFixture.terminateAndJoin(this.fixtureReapGraceMs),
+            this.teardownTimeoutMs,
+            'late fixture reap',
+          ),
+          () => undefined,
+        ),
+      )
+      throw spawnErr
+    }
+  }
+
+  private async launchTaskBounded(
+    request: Parameters<QualificationHostService['launchTask']>[0],
+    budgetMs: number,
+    label: string,
+    signal?: AbortSignal,
+  ): Promise<DesktopAssistLaunchOutcome> {
+    const launchPromise = this.opts.service.launchTask(request)
+    try {
+      return await raceWithBudgetAndSignal(launchPromise, budgetMs, label, signal)
+    } catch (launchErr: unknown) {
+      this.trackLateCleanup(
+        launchPromise.then(
+          late => (late.ok ? raceWithBudgetAndSignal(late.stop(), this.teardownTimeoutMs, `late ${label} stop`) : undefined),
+          () => undefined,
+        ),
+      )
+      throw launchErr
+    }
   }
 
   private async executePinnedHostSession(
@@ -2852,39 +2969,32 @@ export class DesktopAssistQualificationController {
       return { ok: false, status: 'failed', detail: formatErr(budgetErr) }
     }
 
-    const launchPromise = this.opts.service.launchTask({
-      mode: input.mode,
-      taskText: input.taskText,
-      targetPid: liveProbe.pid,
-      targetBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
-      targetSigningTeam: this.fixtureSigningTeam,
-      targetVersion: QUALIFICATION_FIXTURE_VERSION,
-      appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-      allowedDocuments: input.allowedDocuments,
-      preferTextOnly: true,
-      locale: this.locale,
-      signingMode: this.opts.buildIdentity.signingMode,
-      ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
-      onEvent: (event) => {
-        hostEvents.push(event)
-        controlTracker.record(event, readClockBigInt(this.opts.ops.nowMonotonicNs))
-      },
-    })
-
     let launchOutcome: DesktopAssistLaunchOutcome
     try {
-      launchOutcome = await raceWithBudgetAndSignal(
-        launchPromise,
+      launchOutcome = await this.launchTaskBounded(
+        {
+          mode: input.mode,
+          taskText: input.taskText,
+          targetPid: liveProbe.pid,
+          targetBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
+          targetSigningTeam: this.fixtureSigningTeam,
+          targetVersion: QUALIFICATION_FIXTURE_VERSION,
+          appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+          allowedDocuments: input.allowedDocuments,
+          preferTextOnly: true,
+          locale: this.locale,
+          signingMode: this.opts.buildIdentity.signingMode,
+          ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
+          onEvent: (event) => {
+            hostEvents.push(event)
+            controlTracker.record(event, readClockBigInt(this.opts.ops.nowMonotonicNs))
+          },
+        },
         launchBudgetMs,
         'DesktopAssistService.launchTask',
         input.signal,
       )
     } catch (launchWaitErr: unknown) {
-      void launchPromise.then((late) => {
-        if (late.ok) {
-          void raceWithBudgetAndSignal(late.stop(), this.teardownTimeoutMs, 'late launch stop')
-        }
-      }, () => undefined)
       return { ok: false, status: 'failed', detail: formatErr(launchWaitErr) }
     }
 
@@ -3144,16 +3254,7 @@ export class DesktopAssistQualificationController {
     let fixture: OwnedDisposableFixtureHandle
     try {
       const spawnBudgetMs = remainingMs('spawnDisposableFixture')
-      fixture = await raceWithBudgetAndSignal(
-        this.opts.ops.spawnDisposableFixture({
-          delayedAxMs: 0,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-          readyTimeoutMs: spawnBudgetMs,
-        }),
-        spawnBudgetMs,
-        'spawnDisposableFixture',
-        input.signal,
-      )
+      fixture = await this.spawnOwnedFixtureBounded(0, spawnBudgetMs, input.signal)
     } catch (spawnErr: unknown) {
       return { id: scenarioId, required: true, status: 'failed', detail: formatErr(spawnErr) }
     }
@@ -3174,8 +3275,9 @@ export class DesktopAssistQualificationController {
 
     const tryBlockedLaunch = async (mode: 'guide' | 'edit'): Promise<boolean> => {
       const targetSpec = mode === 'edit' ? editSpec : guideSpec
-      const launchRes = await raceWithBudgetAndSignal(
-        this.opts.service.launchTask({
+      const launchBudgetMs = remainingMs(`TCC ${mode} block check`)
+      const launchRes = await this.launchTaskBounded(
+        {
           mode,
           taskText: targetSpec.taskText,
           targetPid: fixture.pid,
@@ -3188,8 +3290,8 @@ export class DesktopAssistQualificationController {
           locale: this.locale,
           signingMode: this.opts.buildIdentity.signingMode,
           ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
-        }),
-        remainingMs(`TCC ${mode} block check`),
+        },
+        launchBudgetMs,
         `TCC ${mode} block check`,
         input.signal,
       )
@@ -3540,16 +3642,7 @@ export class DesktopAssistQualificationController {
     let fixture: OwnedDisposableFixtureHandle
     try {
       const spawnBudgetMs = remainingMs('spawnDisposableFixture')
-      fixture = await raceWithBudgetAndSignal(
-        this.opts.ops.spawnDisposableFixture({
-          delayedAxMs: spec.delayedAxMs,
-          ...(signal === undefined ? {} : { signal }),
-          readyTimeoutMs: spawnBudgetMs,
-        }),
-        spawnBudgetMs,
-        'spawnDisposableFixture',
-        signal,
-      )
+      fixture = await this.spawnOwnedFixtureBounded(spec.delayedAxMs, spawnBudgetMs, signal)
     } catch (spawnErr: unknown) {
       return {
         id: scenarioId,
@@ -3618,8 +3711,9 @@ export class DesktopAssistQualificationController {
                   'dual-display pre-refusal readState',
                   signal,
                 )
-                const secondLaunch = await raceWithBudgetAndSignal(
-                  this.opts.service.launchTask({
+                const secondBudgetMs = remainingMs('concurrent second launchTask')
+                const secondLaunch = await this.launchTaskBounded(
+                  {
                     mode: 'edit',
                     taskText: spec.taskText,
                     targetPid: fixturePid,
@@ -3632,8 +3726,8 @@ export class DesktopAssistQualificationController {
                     locale: this.locale,
                     signingMode: this.opts.buildIdentity.signingMode,
                     ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
-                  }),
-                  remainingMs('concurrent second launchTask'),
+                  },
+                  secondBudgetMs,
                   'concurrent second launchTask',
                   signal,
                 )
@@ -3830,46 +3924,41 @@ export class DesktopAssistQualificationController {
               scenarioResult === undefined
               && scenarioId === 'line266-human-origin-guide-next-and-takeover-resume'
             ) {
-              const guideTransitions = primarySession.run.barTransitions ?? []
-              const hasGuidePauseResume = guideTransitions.some(t => t.action === 'observer_pause')
-                && guideTransitions.some(t => t.action === 'resume')
-              if (!hasGuidePauseResume) {
-                if (this.opts.ops.collectTakeoverResumeRun !== undefined) {
-                  try {
-                    takeoverResumeRun = await raceWithBudgetAndSignal(
-                      this.opts.ops.collectTakeoverResumeRun({ fixture }),
-                      remainingMs('collectTakeoverResumeRun'),
-                      'collectTakeoverResumeRun',
-                      signal,
-                    )
-                  } catch (collectErr: unknown) {
-                    scenarioResult = {
-                      id: scenarioId,
-                      required: true,
-                      status: 'failed',
-                      detail: formatErr(collectErr),
-                    }
-                  }
-                } else if (readiness.canLaunchEdit) {
-                  const editSpec = QUALIFICATION_SCENARIO_SPECS['line266-human-origin-native-start-and-two-window-edit']
-                  const editAttempt = await this.executePinnedHostSession({
-                    mode: 'edit',
-                    taskText: editSpec.taskText,
-                    allowedDocuments: editSpec.allowedDocuments,
-                    fixture,
-                    initialStartTime,
-                    deadlineNs,
+              if (this.opts.ops.collectTakeoverResumeRun !== undefined) {
+                try {
+                  takeoverResumeRun = await raceWithBudgetAndSignal(
+                    this.opts.ops.collectTakeoverResumeRun({ fixture }),
+                    remainingMs('collectTakeoverResumeRun'),
+                    'collectTakeoverResumeRun',
                     signal,
-                  })
-                  if (editAttempt.ok) {
-                    takeoverResumeRun = editAttempt.run
-                  } else {
-                    scenarioResult = {
-                      id: scenarioId,
-                      required: true,
-                      status: editAttempt.status,
-                      detail: `separate Edit Take over/Resume trial failed: ${editAttempt.detail}`,
-                    }
+                  )
+                } catch (collectErr: unknown) {
+                  scenarioResult = {
+                    id: scenarioId,
+                    required: true,
+                    status: 'failed',
+                    detail: formatErr(collectErr),
+                  }
+                }
+              } else if (readiness.canLaunchEdit) {
+                const editSpec = QUALIFICATION_SCENARIO_SPECS['line266-human-origin-native-start-and-two-window-edit']
+                const editAttempt = await this.executePinnedHostSession({
+                  mode: 'edit',
+                  taskText: editSpec.taskText,
+                  allowedDocuments: editSpec.allowedDocuments,
+                  fixture,
+                  initialStartTime,
+                  deadlineNs,
+                  signal,
+                })
+                if (editAttempt.ok) {
+                  takeoverResumeRun = editAttempt.run
+                } else {
+                  scenarioResult = {
+                    id: scenarioId,
+                    required: true,
+                    status: editAttempt.status,
+                    detail: `separate Edit Take over/Resume trial failed: ${editAttempt.detail}`,
                   }
                 }
               }

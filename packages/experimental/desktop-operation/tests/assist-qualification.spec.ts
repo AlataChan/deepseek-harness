@@ -606,12 +606,15 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       JSON.stringify({ type: 'tool/call', data: { toolCallId: 'c2', name: 'observe_app' } }),
       JSON.stringify({ type: 'tool/call', data: { id: 'c3', name: 'propose_edit' } }),
       JSON.stringify({ type: 'tool/call', data: { toolCallId: 'c4', name: 'observe_app' } }),
-      JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'ok' } }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c4', name: 'observe_app' } }),
+      JSON.stringify({ type: 'tool/call', data: { name: 'no_id_tool' } }),
+      JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'c1', content: [], isError: false } } }),
+      JSON.stringify({ type: 'tool/result', data: { toolCallId: 'c4', status: 'ok' } }),
       JSON.stringify({ type: 'tool/result', data: { toolCallId: 'c4', status: 'ok' } }),
       JSON.stringify({ type: 'tool/result', data: { toolCallId: 'c2', status: 'aborted' } }),
-      JSON.stringify({ type: 'tool/result', data: { callId: 'c3', isError: true } }),
+      JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'c3', content: [], isError: true } } }),
       JSON.stringify({ type: 'tool/result', data: { name: 'propose_edit', status: 'ok' } }),
-      JSON.stringify({ type: 'tool/result', data: { status: 'ok' } }),
+      JSON.stringify({ type: 'tool/result', data: { callId: 'missing_call', status: 'ok' } }),
       JSON.stringify({ type: 'tool/call', data: 'non-object' }),
       JSON.stringify({ type: 'other/event', data: {} }),
       JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'aborted' } } }),
@@ -624,11 +627,52 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(parsed.validHeader).toBe(true)
     expect(parsed.stepCount).toBe(1)
     expect(parsed.userMessageCount).toBe(2)
-    expect(parsed.toolCallNames).toEqual(['point_to_control', 'observe_app', 'propose_edit', 'observe_app'])
-    expect(parsed.completedToolNames).toEqual(['point_to_control', 'observe_app', 'propose_edit'])
+    expect(parsed.toolCallNames).toEqual([
+      'point_to_control', 'observe_app', 'propose_edit', 'observe_app', 'observe_app', 'no_id_tool',
+    ])
+    expect(parsed.completedToolNames).toEqual(['point_to_control', 'observe_app'])
     expect(parsed.abortedToolResultCount).toBe(1)
     expect(parsed.failedToolResultCount).toBe(1)
+    expect(parsed.duplicateToolResultCount).toBe(2)
+    expect(parsed.unmatchedToolResultCount).toBe(2)
+    expect(parsed.unresolvedToolCallCount).toBe(1)
     expect(parsed.turnEndKinds).toEqual(['aborted', 'completed'])
+
+    /* Audit47 Finding 1: no-results & duplicate-results fail closed on Group 1! */
+    const noResultsLog = parseWorkerSessionJsonl([
+      JSON.stringify({ id: 'sess_qual_1', agentPreset: 'desktop-assist' }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c0', name: 'observe_app' } }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'propose_edit' } }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c2', name: 'propose_edit' } }),
+      JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
+    ].join('\n'), 'sess_qual_1')
+    expect(noResultsLog.completedToolNames).toEqual([])
+    expect(noResultsLog.unresolvedToolCallCount).toBe(3)
+    expect(evaluateQualificationEvidence('line266-human-origin-native-start-and-two-window-edit', makeBundle({
+      run: makeRun({ sessionLog: noResultsLog }),
+    })).status).toBe('failed')
+    const dupResultsLog = parseWorkerSessionJsonl([
+      JSON.stringify({ id: 'sess_qual_1', agentPreset: 'desktop-assist' }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c0', name: 'observe_app' } }),
+      JSON.stringify({ type: 'tool/result', data: { callId: 'c0', status: 'ok' } }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'propose_edit' } }),
+      JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'ok' } }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c2', name: 'propose_edit' } }),
+      JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'ok' } }),
+      JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
+    ].join('\n'), 'sess_qual_1')
+    expect(evaluateQualificationEvidence('line266-human-origin-native-start-and-two-window-edit', makeBundle({
+      run: makeRun({ sessionLog: dupResultsLog }),
+    })).status).toBe('failed')
+    /* Edit before observe_app in completedToolNames fails closed! */
+    expect(evaluateQualificationEvidence('line266-human-origin-native-start-and-two-window-edit', makeBundle({
+      run: makeRun({
+        sessionLog: {
+          ...makeRun().sessionLog!,
+          completedToolNames: ['propose_edit', 'observe_app', 'propose_edit'],
+        },
+      }),
+    })).status).toBe('failed')
 
     expect(parseWorkerSessionJsonl('', 'sess_1').validHeader).toBe(false)
     expect(parseWorkerSessionJsonl('{bad', 'sess_1').validHeader).toBe(false)
@@ -963,11 +1007,27 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       run: guideNextRun,
       takeoverResumeRun: separateEditTakeoverRun,
     })).status).toBe('passed')
-    /* Path B: Guide Next + real observer_pause -> Resume passes. */
+    /* Audit47 Finding 8: Guide observer_pause/Resume alone (guide-only) & failed Guide tools fail closed! */
     expect(evaluateQualificationEvidence(id, makeBundle({
       fixtureEvents: cleanGuideEvents,
       run: guideObserverPauseRun,
-    })).status).toBe('passed')
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      fixtureEvents: cleanGuideEvents,
+      run: {
+        ...guideNextRun,
+        sessionLog: { ...guideNextRun.sessionLog!, completedToolNames: [], failedToolResultCount: 2 },
+      },
+      takeoverResumeRun: separateEditTakeoverRun,
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      fixtureEvents: cleanGuideEvents,
+      run: {
+        ...guideNextRun,
+        sessionLog: { ...guideNextRun.sessionLog!, completedToolNames: ['point_to_control', 'observe_app'] },
+      },
+      takeoverResumeRun: separateEditTakeoverRun,
+    })).status).toBe('failed')
 
     expect(evaluateQualificationEvidence(id, makeBundle({ operatorInteractive: false })).status).toBe('skipped')
     expect(evaluateQualificationEvidence(id, omitKey(makeBundle(), 'run')).status).toBe('skipped')
@@ -1615,7 +1675,9 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         JSON.stringify({ type: 'user/message', data: {} }),
         JSON.stringify({ type: 'step/start', data: {} }),
         JSON.stringify({ type: 'tool/call', data: { callId: 'g0', name: 'observe_app' } }),
+        JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'g0', content: [], isError: false } } }),
         JSON.stringify({ type: 'tool/call', data: { callId: 'g1', name: 'point_to_control' } }),
+        JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'g1', content: [], isError: false } } }),
         JSON.stringify({ type: 'user/message', data: {} }),
         JSON.stringify({ type: 'step/start', data: {} }),
         JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
@@ -1746,8 +1808,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
           JSON.stringify({ type: 'user/message', data: {} }),
           JSON.stringify({ type: 'step/start', data: {} }),
-          JSON.stringify({ type: 'tool/call', data: { name: 'observe_app' } }),
-          JSON.stringify({ type: 'tool/call', data: { name: 'point_to_control' } }),
+          JSON.stringify({ type: 'tool/call', data: { callId: 'g0', name: 'observe_app' } }),
+          JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'g0', content: [], isError: false } } }),
+          JSON.stringify({ type: 'tool/call', data: { callId: 'g1', name: 'point_to_control' } }),
+          JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'g1', content: [], isError: false } } }),
           JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'aborted' } } }),
           JSON.stringify({ type: 'user/message', data: {} }),
           JSON.stringify({ type: 'step/start', data: {} }),
@@ -1757,7 +1821,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       operatorInteractive: true,
     })
     const guidePauseRes = await guidePauseCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')
-    expect(guidePauseRes.status, guidePauseRes.detail).toBe('passed')
+    expect(guidePauseRes.status).toBe('failed')
 
     /* Group 2 Path A end-to-end natively wired (no collectTakeoverResumeRun: controller launches distinct Edit trial!). */
     let g2LaunchIdx = 0
@@ -1854,8 +1918,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
           JSON.stringify({ type: 'user/message', data: {} }),
           JSON.stringify({ type: 'step/start', data: {} }),
-          JSON.stringify({ type: 'tool/call', data: { name: 'observe_app' } }),
-          JSON.stringify({ type: 'tool/call', data: { name: 'point_to_control' } }),
+          JSON.stringify({ type: 'tool/call', data: { callId: 'g0', name: 'observe_app' } }),
+          JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'g0', content: [], isError: false } } }),
+          JSON.stringify({ type: 'tool/call', data: { callId: 'g1', name: 'point_to_control' } }),
+          JSON.stringify({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'g1', content: [], isError: false } } }),
           JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'aborted' } } }),
           JSON.stringify({ type: 'user/message', data: {} }),
           JSON.stringify({ type: 'step/start', data: {} }),
@@ -4129,5 +4195,102 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       },
     })
     expect((await g2NoTransNoStateCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')).status).toBe('failed')
+
+    /* Audit47 Finding 1: missing observe_app in completedToolNames fails closed. */
+    const noObsDone = evaluateQualificationEvidence('line266-human-origin-native-start-and-two-window-edit', makeBundle({
+      run: makeRun({
+        sessionLog: {
+          sessionId: 'sess_qual_1',
+          validHeader: true,
+          toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+          completedToolNames: ['propose_edit', 'propose_edit'],
+          turnEndKinds: ['completed'],
+          failedToolResultCount: 0,
+          abortedToolResultCount: 0,
+        },
+      }),
+    }))
+    expect(noObsDone.status).toBe('failed')
+    expect(noObsDone.detail).toContain('completed observe_app')
+
+    /* Audit47 Finding 2: lateSpawn, lateTcc, and lateSecondLaunch always own and reap/stop late handles! */
+    const delayMs = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+    let lateSpawnReaps = 0
+    const lateSpawnCtrl = new DesktopAssistQualificationController({
+      service: tccService,
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => BigInt(Math.floor(performance.now() * 1_000_000)),
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => {
+          await delayMs(40)
+          return {
+            ...makeOwnedFixture(''),
+            terminateAndJoin: async () => {
+              lateSpawnReaps += 1
+              throw new Error('synthetic late reap error')
+            },
+          }
+        },
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await lateSpawnCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit', { runTimeoutMs: 12 })).status).toBe('failed')
+    await lateSpawnCtrl.awaitPendingCleanups()
+    expect(lateSpawnReaps).toBe(1)
+
+    let lateTccStops = 0
+    let lateTccReaps = 0
+    const lateTccCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        launchTask: async () => {
+          await delayMs(40)
+          return {
+            ok: true, runId: 'late_tcc', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'late_tcc_s' }),
+            result: Promise.resolve(undefined),
+            stop: async () => { lateTccStops += 1; return { confirmed: true, summary: 'stopped' } },
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => BigInt(Math.floor(performance.now() * 1_000_000)),
+        probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(''),
+          terminateAndJoin: async () => { lateTccReaps += 1; return { reaped: true } },
+        }),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await lateTccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation', { runTimeoutMs: 12 })).status).toBe('failed')
+    await lateTccCtrl.awaitPendingCleanups()
+    expect(lateTccStops).toBe(1)
+    expect(lateTccReaps).toBe(1)
+
+    /* Late spawn rejection in trackLateCleanup settles cleanly without unhandled rejection. */
+    const lateRejectCtrl = new DesktopAssistQualificationController({
+      service: tccService,
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => BigInt(Math.floor(performance.now() * 1_000_000)),
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => {
+          await delayMs(40)
+          throw new Error('late spawn rejected')
+        },
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await lateRejectCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit', { runTimeoutMs: 12 })).status).toBe('failed')
+    await lateRejectCtrl.awaitPendingCleanups()
   })
 })

@@ -17,9 +17,11 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { ASSIST_READINESS_DIAGNOSTIC_PROFILE, loadSealedDiagnosticProfile } from './assist-config.ts'
 import { deriveSealedAppBundlePaths, type SealedAssistBundlePaths } from './assist-host.ts'
 import {
@@ -466,6 +468,62 @@ export function verifySealedFixtureApp(
   }
 }
 
+const ZSTD_FRAME_MAGIC = 0xFD2FB528
+
+function decompressConcatenatedZstdFrames(input: Buffer): string | undefined {
+  if (input.length === 0) return ''
+  const parts: Buffer[] = []
+  let offset = 0
+  while (offset < input.length) {
+    const start = offset
+    if (input.length - offset < 5 || input.readUInt32LE(offset) !== ZSTD_FRAME_MAGIC) return undefined
+    offset += 4
+    const descriptor = input.readUInt8(offset)
+    offset += 1
+    if ((descriptor & 0x18) !== 0) return undefined
+    const contentSizeFlag = descriptor >>> 6
+    const singleSegment = (descriptor & 0x20) !== 0
+    const checksum = (descriptor & 0x04) !== 0
+    const dictFlag = descriptor & 0x03
+    const dictBytes = dictFlag === 3 ? 4 : dictFlag
+    const fcsBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : 1 << contentSizeFlag
+    const headerTail = (singleSegment ? 0 : 1) + dictBytes + fcsBytes
+    if (input.length - offset < headerTail) return undefined
+    offset += headerTail
+    for (;;) {
+      if (input.length - offset < 3) return undefined
+      const blockHeader = input.readUIntLE(offset, 3)
+      offset += 3
+      const lastBlock = (blockHeader & 1) !== 0
+      const blockType = (blockHeader >>> 1) & 0x03
+      const blockSize = blockHeader >>> 3
+      if (blockType === 0x03) return undefined
+      const payloadBytes = blockType === 0x01 ? 1 : blockSize
+      if (input.length - offset < payloadBytes) return undefined
+      offset += payloadBytes
+      if (lastBlock) break
+    }
+    if (checksum) {
+      if (input.length - offset < 4) return undefined
+      offset += 4
+    }
+    try {
+      parts.push(zstdDecompressSync(input.subarray(start, offset)))
+    } catch (_zstdErr: unknown) {
+      return undefined
+    }
+  }
+  return Buffer.concat(parts).toString('utf8')
+}
+
+function trySendChildSignal(child: QualificationOwnedChildProcess, sig: NodeJS.Signals): boolean {
+  try {
+    return child.kill(sig)
+  } catch (_killErr: unknown) {
+    return false
+  }
+}
+
 /**
  * Build concrete Darwin {@link QualificationRuntimeOps} backed by the sealed `.app` helper,
  * sealed signed disposable fixture bundle, complete-line READY verification matching `child.pid`,
@@ -576,9 +634,17 @@ export function createDarwinQualificationRuntimeOps(
         ]
 
         const spawnedChild = os.spawn(artifact.exePath, fixedArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
+        let childExitedConfirmed = false
+        let lastChildError: string | undefined
         const childExited = new Promise<void>((resolveExit) => {
-          spawnedChild.once('error', () => { resolveExit() })
-          spawnedChild.once('exit', () => { resolveExit() })
+          spawnedChild.once('exit', () => {
+            childExitedConfirmed = true
+            resolveExit()
+          })
+        })
+        /* Capture error events without ever treating an error as confirmed process exit. */
+        spawnedChild.once('error', (err) => {
+          lastChildError = err.message
         })
         spawned = { child: spawnedChild, exited: childExited }
 
@@ -709,13 +775,14 @@ export function createDarwinQualificationRuntimeOps(
             return Promise.resolve(readLiveState())
           },
           async terminateAndJoin(graceMs: number): Promise<OwnedDisposableFixtureReapResult> {
-            let reaped = true
+            let reaped = childExitedConfirmed || spawnedChild.exitCode !== null || spawnedChild.signalCode !== null
             let reason: string | undefined
             try {
-              if (spawnedChild.exitCode === null && spawnedChild.signalCode === null) {
-                spawnedChild.kill('SIGTERM')
+              if (!reaped) {
+                const termSent = trySendChildSignal(spawnedChild, 'SIGTERM')
+                let killSent = termSent
                 const killTimer = setTimeout(() => {
-                  spawnedChild.kill('SIGKILL')
+                  killSent = trySendChildSignal(spawnedChild, 'SIGKILL') || killSent
                 }, Math.max(50, graceMs))
                 killTimer.unref()
                 const hardBoundMs = os.reapTimeoutMs ?? (Math.max(50, graceMs) + 1_500)
@@ -725,33 +792,43 @@ export function createDarwinQualificationRuntimeOps(
                   clearTimeout(killTimer)
                 }
                 if (!reaped) {
-                  reason = `owned disposable fixture pid ${String(ownedPid)} did not exit within ${String(hardBoundMs)} ms teardown bound`
+                  const errSuffix = lastChildError === undefined ? '' : ` (child error: ${lastChildError})`
+                  const signalSuffix = killSent ? '' : ' (kill signal failed)'
+                  reason = `owned disposable fixture pid ${String(ownedPid)} did not confirm exit within ${String(hardBoundMs)} ms teardown bound${signalSuffix}${errSuffix}`
                 }
               }
             } finally {
+              /* Retain scratch and evidence intact whenever teardown exit was not confirmed. */
               if (reaped) cleanupScratch()
             }
             return reason === undefined ? { reaped } : { reaped, reason }
           },
         }
       } catch (err: unknown) {
+        let canCleanScratch = true
         if (spawned !== undefined && spawned.child.exitCode === null && spawned.child.signalCode === null) {
-          spawned.child.kill('SIGKILL')
-          await waitExitBounded(spawned.exited, os.reapTimeoutMs ?? 1_500)
+          trySendChildSignal(spawned.child, 'SIGKILL')
+          canCleanScratch = await waitExitBounded(spawned.exited, os.reapTimeoutMs ?? 1_500)
         }
-        cleanupScratch()
+        if (canCleanScratch) cleanupScratch()
         throw err
       }
     },
 
     readSessionJsonl(sessionId: string): Promise<string | undefined> {
       const sessionDir = join(options.dshHome(), 'sessions', '_no-cwd', encodeURIComponent(sessionId))
-      if (!os.existsSync(sessionDir)) return Promise.resolve(undefined)
+      const baseName = `session.v${String(SESSION_FORMAT_VERSION)}.jsonl`
+      const zstdPath = join(sessionDir, `${baseName}.zstd`)
+      const plainPath = join(sessionDir, baseName)
       try {
-        const files = os.readdirSync(sessionDir)
-        const jsonlFile = files.find(f => f.endsWith('.jsonl'))
-        if (jsonlFile === undefined) return Promise.resolve(undefined)
-        return Promise.resolve(os.readFileUtf8(join(sessionDir, jsonlFile)))
+        if (os.existsSync(zstdPath)) {
+          const rawBytes = os.readFileBytes(zstdPath)
+          return Promise.resolve(decompressConcatenatedZstdFrames(Buffer.from(rawBytes)))
+        }
+        if (os.existsSync(plainPath)) {
+          return Promise.resolve(os.readFileUtf8(plainPath))
+        }
+        return Promise.resolve(undefined)
       } catch (_readErr: unknown) {
         return Promise.resolve(undefined)
       }
@@ -962,7 +1039,13 @@ export function mountReadinessQualificationHook(
           }
         }
         const controller = buildControllerForSealed(sealed, readinessService, { ...options, accumulator })
-        const runPromise = controller.runScenario(scenarioId, { signal: combinedSignal })
+        const runPromise = (async () => {
+          try {
+            return await controller.runScenario(scenarioId, { signal: combinedSignal })
+          } finally {
+            await controller.awaitPendingCleanups()
+          }
+        })()
         activeRuns.add(runPromise)
         try {
           const verdict = await runPromise
