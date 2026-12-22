@@ -219,7 +219,7 @@ export function createAsyncSocketHelperBridge(
   onShutdown?: () => void,
   options?: {
     readonly mode?: 'guide' | 'edit'
-    readonly onControlEvent?: (action: 'next' | 'resume' | 'takeover', revocationSeq?: number) => void
+    readonly onControlEvent?: (action: 'next' | 'resume' | 'takeover', revocationSeq?: number, paused?: boolean) => void
     readonly heartbeatIntervalMs?: number
   },
 ): AssistHelperBridge & {
@@ -329,7 +329,7 @@ export function createAsyncSocketHelperBridge(
             }
             if (ack.pausedFlag === true) {
               const revSeq = typeof ack.revocationSeq === 'number' ? ack.revocationSeq : undefined
-              options?.onControlEvent?.('takeover', revSeq)
+              options?.onControlEvent?.('takeover', revSeq, true)
             }
           }
         } catch {
@@ -352,14 +352,15 @@ export function createAsyncSocketHelperBridge(
         }
         const obj = parsed as Record<string, unknown>
         if (obj.type === 'control_event' && (obj.action === 'next' || obj.action === 'resume' || obj.action === 'takeover')) {
+          const paused = typeof obj.paused === 'boolean' ? obj.paused : undefined
           if (typeof obj.revocationSeq !== 'number' || !Number.isFinite(obj.revocationSeq) || obj.revocationSeq < 0) {
             /* Reject advancing control events that lack a valid numeric revocationSeq! */
             if (obj.action === 'takeover') {
-              options?.onControlEvent?.('takeover')
+              options?.onControlEvent?.('takeover', undefined, paused)
             }
             continue
           }
-          options?.onControlEvent?.(obj.action, obj.revocationSeq)
+          options?.onControlEvent?.(obj.action, obj.revocationSeq, paused)
           continue
         }
         const cur = pending
@@ -674,6 +675,15 @@ function waitForAgentIdle(ctx: Context, agent: Agent): Promise<void> {
   })
 }
 
+function invokeRuntimeRevokeAndPause(
+  runtime: DesktopAssistRuntime,
+  revocationSeq?: number,
+  observedPaused?: boolean,
+): void {
+  const pause: (seq?: number, paused?: boolean) => void = runtime.revokeAndPause.bind(runtime)
+  pause(revocationSeq, observedPaused)
+}
+
 /**
  * Execute one sealed assistance worker session wired end-to-end through a real closed
  * Cordis composition (`LlmRuntime`, `SessionStore`, `SessionProjectionRegistry`,
@@ -800,49 +810,27 @@ export async function runSealedAssistWorkerSession(options: {
           }
           return new Promise<RawObserveResult>((resolveObs, rejectObs) => {
             let settled = false
-            let correlationTimer: ReturnType<typeof setTimeout> | undefined
             const resolveRevoked = (): void => {
               settled = true
-              if (correlationTimer !== undefined) {
-                clearTimeout(correlationTimer)
-                correlationTimer = undefined
-              }
               resolveObs(revokedResult())
             }
             sig.addEventListener('abort', resolveRevoked, { once: true })
             rawPromise.then(
               (raw) => {
                 if (settled) return
+                sig.removeEventListener('abort', resolveRevoked)
                 if (
                   !raw.ok
                   && raw.secureReadsAttempted === 0
                   && isCorrelatedObservationRevocation(raw.error)
                   && Number.isInteger(raw.revocationSeq)
-                  && raw.revocationSeq > activeRuntime.getLastObservedRevocationSeq()
+                  && raw.revocationSeq >= activeRuntime.getLastObservedRevocationSeq()
                 ) {
-                  const correlationStartedAtMs = performance.now()
-                  const correlationBudgetMs = Math.min(
-                    options.policy.pausedLeaseTimeoutMs,
-                    options.policy.helperHeartbeatMs * options.policy.helperHeartbeatMissLimit,
-                  )
-                  const onCorrelatedAbort = (): void => {
-                    if (activeRuntime.getState() === 'paused') {
-                      armPauseLease(correlationStartedAtMs)
-                    }
-                    resolveRevoked()
-                  }
-                  sig.removeEventListener('abort', resolveRevoked)
-                  sig.addEventListener('abort', onCorrelatedAbort, { once: true })
-                  correlationTimer = setTimeout(() => {
-                    correlationTimer = undefined
-                    sig.removeEventListener('abort', onCorrelatedAbort)
-                    settled = true
-                    const revError = raw.error
-                    rejectObs(new Error(`desktop-assist: helper observation failed: ${revError}`))
-                  }, correlationBudgetMs)
+                  invokeRuntimeRevokeAndPause(activeRuntime, raw.revocationSeq, true)
+                  settled = true
+                  resolveObs(revokedResult())
                   return
                 }
-                sig.removeEventListener('abort', resolveRevoked)
                 settled = true
                 resolveObs(raw)
               },
@@ -868,26 +856,17 @@ export async function runSealedAssistWorkerSession(options: {
     const origRevokeAndPause = activeRuntime.revokeAndPause.bind(activeRuntime)
     const origResumeFromNative = activeRuntime.resumeFromNative.bind(activeRuntime)
     const origRevokeAndTerminate = activeRuntime.revokeAndTerminate.bind(activeRuntime)
-    const armPauseLease = (anchorNowMs: number = performance.now()): void => {
+    const armPauseLease = (): void => {
       if (activeRuntime.getState() !== 'paused') return
-      const candidateDeadline = anchorNowMs + options.policy.pausedLeaseTimeoutMs
-      const prevDeadline = pausedDeadlineMs
-      const deadline = prevDeadline === undefined || candidateDeadline < prevDeadline
-        ? candidateDeadline
-        : prevDeadline
-      const tightened = deadline !== prevDeadline
-      pausedDeadlineMs = deadline
-      if (tightened || pauseLeaseTimer === undefined) {
-        clearTimeout(pauseLeaseTimer)
-        const remainingMs = Math.max(0, deadline - performance.now())
-        pauseLeaseTimer = setTimeout(() => {
-          pauseLeaseTimer = undefined
-          activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-        }, remainingMs)
-      }
+      if (pausedDeadlineMs !== undefined) return
+      pausedDeadlineMs = performance.now() + options.policy.pausedLeaseTimeoutMs
+      pauseLeaseTimer = setTimeout(() => {
+        pauseLeaseTimer = undefined
+        activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+      }, options.policy.pausedLeaseTimeoutMs)
     }
-    activeRuntime.revokeAndPause = (revocationSeq?: number): void => {
-      origRevokeAndPause(revocationSeq)
+    activeRuntime.revokeAndPause = (...args: Parameters<DesktopAssistRuntime['revokeAndPause']>): void => {
+      Reflect.apply(origRevokeAndPause, activeRuntime, args)
       armPauseLease()
       notifyRuntimeStateChanged()
     }
@@ -1564,7 +1543,7 @@ export async function executeAssistWorkerCli(
       {
         mode,
         heartbeatIntervalMs: Math.max(20, Math.floor(policy.helperHeartbeatMs / 2)),
-        onControlEvent: (action, revSeq) => {
+        onControlEvent: (action, revSeq, paused) => {
           if (!runtimeCommitted || liveRuntime === undefined) {
             if (hasPreCommitLeaseExpired()) {
               preCommitLeaseExpired = true
@@ -1572,7 +1551,7 @@ export async function executeAssistWorkerCli(
               liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
               return
             }
-            if (action === 'takeover') {
+            if (action === 'takeover' || paused === true) {
               pendingPaused = true
               if (revSeq !== undefined && (pendingRevocationSeq === undefined || revSeq > pendingRevocationSeq)) {
                 pendingRevocationSeq = revSeq
@@ -1593,8 +1572,19 @@ export async function executeAssistWorkerCli(
             return
           }
           try {
+            const minSeq = liveRuntime.getLastObservedRevocationSeq()
             if (action === 'takeover') {
-              liveRuntime.revokeAndPause(revSeq)
+              if (revSeq !== undefined && revSeq < minSeq) return
+              if (paused === false && liveRuntime.getState() === 'active' && revSeq !== undefined && revSeq <= minSeq) {
+                return
+              }
+              invokeRuntimeRevokeAndPause(liveRuntime, revSeq, paused)
+              return
+            }
+            if (paused === true) {
+              if (liveRuntime.getState() === 'active' && (revSeq === undefined || revSeq >= minSeq)) {
+                invokeRuntimeRevokeAndPause(liveRuntime, revSeq, true)
+              }
               return
             }
             if (action === 'resume' && hasPreCommitLeaseExpired()) {
@@ -1603,7 +1593,6 @@ export async function executeAssistWorkerCli(
               liveRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
               return
             }
-            const minSeq = liveRuntime.getLastObservedRevocationSeq()
             if (revSeq === undefined || revSeq < minSeq) return
             if (action === 'next') {
               liveRuntime.grantNativeNext()
@@ -1684,7 +1673,7 @@ export async function executeAssistWorkerCli(
               clearCliPauseLease()
               liveRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
             } else if (pendingPaused) {
-              liveRuntime.revokeAndPause(pendingRevocationSeq)
+              invokeRuntimeRevokeAndPause(liveRuntime, pendingRevocationSeq, true)
             } else if (pendingRevocationSeq !== undefined) {
               clearCliPauseLease()
               liveRuntime.revokeAndPause(pendingRevocationSeq)

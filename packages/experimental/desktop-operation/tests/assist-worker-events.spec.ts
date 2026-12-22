@@ -1263,6 +1263,7 @@ describe('executeAssistWorkerCli real in-process event dispatch, control events,
           ? {
             loadSealedPolicy: () => resolveAssistPolicyConfig({
               guideEnabled: true,
+              pausedLeaseTimeoutMs: 60,
               helperHeartbeatMs: 50,
               helperHeartbeatMissLimit: 2,
               approvedRoutes: [{
@@ -1294,12 +1295,12 @@ describe('executeAssistWorkerCli real in-process event dispatch, control events,
         expect(server.getCallCount(), scenario).toBe(1)
         expect(stdout, scenario).toBe('')
         expect(stderr, scenario).toMatch(/helper channel closed before Stop ACK confirmation/)
-      } else if (scenario === 'revoked-during-observe-uncorrelated' || scenario === 'unrelated-observe-failure') {
+      } else if (scenario === 'unrelated-observe-failure') {
         expect(code, scenario).toBe(1)
         expect(server.getCallCount(), scenario).toBe(0)
         expect(stdout, scenario).toBe('')
         expect(stderr, scenario).toMatch(/helper observation failed/)
-      } else if (scenario === 'shutdown-during-observe') {
+      } else if (scenario === 'revoked-during-observe-uncorrelated' || scenario === 'shutdown-during-observe') {
         expect(code, scenario).toBe(1)
         expect(server.getCallCount(), scenario).toBe(0)
         expect(JSON.parse(stdout.trim()), scenario).toMatchObject({ ok: false, outcome: 'aborted' })
@@ -2172,4 +2173,355 @@ describe('guarded real owned-child CLI correlation, serialized drain, and paused
       }
     }
   }, 10_000)
+
+  const secondToolRevocationScenarios = [
+    'normal-resume',
+    'late-callback',
+    'missing',
+    'missing-alt',
+  ] as const
+
+  for (const sc of secondToolRevocationScenarios) {
+    it(`immediately revokes on second-turn observe_app tool revocation reply (${sc}) without extra HTTP before Resume`, async () => {
+      const home = await makeTempHome()
+      let resumed = false
+      let earlyHttp = 0
+      let observations = 0
+      const pendingTimers: Array<ReturnType<typeof setTimeout>> = []
+      const pipeState: {
+        sockPipe?: NodeJS.WritableStream & { readonly destroyed: boolean }
+        helperSeq?: MonotonicChannelSequencer
+      } = {}
+
+      const server = await startMockDeepSeekServer((_body, callIndex) => {
+        if (callIndex === 1) {
+          if (pipeState.sockPipe !== undefined && !pipeState.sockPipe.destroyed && pipeState.helperSeq !== undefined) {
+            pipeState.sockPipe.write(pipeState.helperSeq.encodeNext(
+              ASSIST_FRAME_TYPE_JSON,
+              Buffer.from(JSON.stringify({
+                type: 'control_event',
+                action: 'next',
+                revocationSeq: 1,
+                paused: false,
+              }), 'utf8'),
+            ))
+          }
+          return { events: toolUseEvents('observe_app', {}, 'toolu_obs_second') }
+        }
+        if (!resumed) earlyHttp += 1
+        return { events: textEvents(`Second-turn ${sc} completed.`) }
+      })
+
+      const secret = randomBytes(32)
+      const ticketPayload = buildValidTicketPayload(server.endpointUrl, {
+        ticketId: `child-tool-revoke-${sc}`,
+        channelAuthDigest: computeChannelAuthDigest(secret),
+      })
+
+      const child = spawn(process.execPath, ['--import', tsxEsmHook, workerSourcePath], {
+        env: {
+          PATH: process.env.PATH,
+          DSH_HOME: home,
+          OCTOPUS_ASSIST_SOCKET_FD: '3',
+          OCTOPUS_ASSIST_SECRET_FD: '4',
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+      })
+
+      let stdout = ''
+      let stderr = ''
+      child.stdout?.on('data', (c: Buffer) => { stdout += c.toString('utf8') })
+      child.stderr?.on('data', (c: Buffer) => { stderr += c.toString('utf8') })
+
+      const sockPipe = child.stdio[3]
+      const secretPipe = child.stdio[4]
+      if (
+        sockPipe === null || sockPipe === undefined
+        || secretPipe === null || secretPipe === undefined
+        || !('write' in sockPipe) || !('on' in sockPipe) || !('end' in secretPipe) || !('destroy' in sockPipe)
+      ) {
+        throw new Error('missing inherited child pipes')
+      }
+      sockPipe.on('error', () => { /* ignore EPIPE after child exit */ })
+
+      const helperSeq = new MonotonicChannelSequencer(1n, 2n)
+      pipeState.sockPipe = sockPipe
+      pipeState.helperSeq = helperSeq
+      const encodeJson = (obj: Record<string, unknown>): Buffer =>
+        helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(obj), 'utf8'))
+      const schedule = (ms: number, fn: () => void): void => {
+        const timer = setTimeout(() => {
+          if (sockPipe.destroyed) return
+          fn()
+        }, ms)
+        timer.unref()
+        pendingTimers.push(timer)
+      }
+      const safetyTimer = setTimeout(() => {
+        sockPipe.destroy()
+        secretPipe.destroy()
+      }, 8_000)
+      safetyTimer.unref()
+
+      let buf: Buffer = Buffer.alloc(0)
+      let gotReady = false
+      sockPipe.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        if (!gotReady) {
+          if (buf.length < ASSIST_READY_FRAME_SIZE) return
+          decodeReadyFrame(buf.subarray(0, ASSIST_READY_FRAME_SIZE))
+          buf = buf.subarray(ASSIST_READY_FRAME_SIZE)
+          gotReady = true
+          secretPipe.end(secret)
+          sockPipe.write(encodeJson(ticketPayload))
+        }
+        while (buf.length >= ASSIST_FRAME_HEADER_SIZE) {
+          const payloadLen = buf.readUInt32BE(14)
+          if (buf.length < ASSIST_FRAME_HEADER_SIZE + payloadLen) return
+          const meta = helperSeq.acceptHeader(buf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+          const payload = buf.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          buf = buf.subarray(ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
+            sockPipe.write(helperSeq.encodeNext(
+              ASSIST_FRAME_TYPE_HEARTBEAT,
+              Buffer.from(JSON.stringify({ stopFlag: false, tapHealthy: true }), 'utf8'),
+            ))
+            continue
+          }
+          if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) continue
+          const msg = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+          if (msg.op === 'worker_ready') {
+            sockPipe.write(encodeJson({ ok: true, sessionId: msg.sessionId, op: 'worker_ready' }))
+          } else if (msg.op === 'observe_app') {
+            observations += 1
+            if (observations === 2) {
+              sockPipe.write(encodeJson({
+                ok: false,
+                error: sc === 'missing-alt' ? 'revoked_or_paused' : 'revoked_during_observation',
+                revocationSeq: 2,
+                secureReadsAttempted: 0,
+                windows: [],
+              }))
+              if (sc === 'normal-resume' || sc === 'late-callback') {
+                schedule(sc === 'normal-resume' ? 115 : 2_500, () => {
+                  sockPipe.write(encodeJson({ type: 'control_event', action: 'takeover', revocationSeq: 2, paused: true }))
+                })
+                schedule(sc === 'normal-resume' ? 200 : 2_650, () => {
+                  resumed = true
+                  sockPipe.write(encodeJson({ type: 'control_event', action: 'resume', revocationSeq: 3, paused: false }))
+                })
+              } else {
+                /* Wait well past the old 2250ms heartbeat correlation window to prove zero early HTTP, then Stop. */
+                schedule(2_500, () => {
+                  sockPipe.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0)))
+                })
+              }
+            } else {
+              sockPipe.write(encodeJson({
+                ok: true,
+                revocationSeq: resumed ? 3 : 1,
+                secureReadsAttempted: 0,
+                windows: [],
+              }))
+            }
+          } else if (msg.op === 'worker_result') {
+            sockPipe.write(encodeJson({ ok: true }))
+          } else if (msg.op === 'stop') {
+            sockPipe.write(encodeJson({ ok: true, revocationSeq: 4 }))
+          }
+        }
+      })
+
+      const [exitCode, exitSignal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null]
+      clearTimeout(safetyTimer)
+      for (const t of pendingTimers) clearTimeout(t)
+      sockPipe.destroy()
+      secretPipe.destroy()
+
+      expect(exitSignal, sc).toBeNull()
+      expect(earlyHttp, sc).toBe(0)
+      if (sc.startsWith('missing')) {
+        expect(server.getCallCount(), sc).toBe(1)
+        expect(observations, sc).toBe(2)
+        expect(exitCode, `${sc}: ${stderr}`).toBe(1)
+        expect(stdout, sc).not.toContain('completed')
+      } else {
+        expect(server.getCallCount(), sc).toBe(2)
+        expect(observations, sc).toBe(3)
+        expect(exitCode, `${sc}: ${stderr}`).toBe(0)
+        expect(stdout, sc).toContain('completed')
+      }
+    }, 12_000)
+  }
+
+  it('threads native paused boolean snapshot across bridge to deny still-paused Resume/Next and honor genuine same-sequence takeover', async () => {
+    const home = await makeTempHome()
+
+    /* 1. Queued edit-mode frames before ready ACK and after pending observation: [takeover(4,true), resume(4,true), takeover(4,true)]. */
+    for (const phase of ['ready', 'wakes'] as const) {
+      for (const variant of ['distinct', 'shared', 'queued'] as const) {
+        if (phase === 'ready' && variant === 'shared') continue
+        for (const end of ['stop', 'expiry', 'resume'] as const) {
+          const server = await startMockDeepSeekServer(() => ({ events: textEvents('Snapshot control completed.') }))
+          let observations = 0
+          let early = 0
+          let resumed = false
+          const timers: Array<ReturnType<typeof setTimeout>> = []
+          const after = (ms: number, fn: () => void): void => {
+            timers.push(setTimeout(fn, ms))
+          }
+          const peer = attachHelperPeer((msg, p) => {
+            const sendCtrl = (action: 'next' | 'resume' | 'takeover', revocationSeq: number, paused: boolean): void => {
+              p.sendJson({ type: 'control_event', action, revocationSeq, paused })
+            }
+            if (msg.op === 'worker_ready') {
+              if (phase === 'ready') {
+                sendCtrl('takeover', variant === 'queued' ? 4 : 2, true)
+                sendCtrl('resume', variant === 'queued' ? 4 : 3, variant === 'queued')
+                sendCtrl('takeover', 4, true)
+                p.sendJson({ ok: true })
+                if (end === 'stop') after(55, () => { p.sendShutdown() })
+                if (end === 'resume') after(55, () => { resumed = true; sendCtrl('resume', 5, false) })
+              } else {
+                p.sendJson({ ok: true })
+              }
+            } else if (msg.op === 'observe_app') {
+              observations += 1
+              if (phase === 'wakes' && observations === 1) {
+                if (variant !== 'queued') sendCtrl('takeover', 2, true)
+                p.sendJson({
+                  ok: false,
+                  error: 'revoked_during_observation',
+                  revocationSeq: 2,
+                  secureReadsAttempted: 0,
+                  windows: [],
+                })
+                after(20, () => {
+                  if (variant === 'queued') sendCtrl('takeover', 4, true)
+                  sendCtrl('resume', variant === 'distinct' ? 3 : 4, variant !== 'distinct')
+                  sendCtrl('takeover', 4, true)
+                })
+                if (end === 'stop') after(55, () => { p.sendShutdown() })
+                if (end === 'resume') after(55, () => { resumed = true; sendCtrl('resume', 5, false) })
+              } else if (!resumed) {
+                early += 1
+                p.sendJson({ ok: false, error: 'revoked_or_paused', revocationSeq: 4, secureReadsAttempted: 0, windows: [] })
+              } else {
+                p.sendJson({ ok: true, revocationSeq: 5, secureReadsAttempted: 0, windows: [] })
+              }
+            } else if (msg.op === 'worker_result') {
+              p.sendJson({ ok: true })
+            } else if (msg.op === 'stop') {
+              p.sendJson({ ok: true, revocationSeq: 6 })
+            }
+          })
+
+          const code = await executeAssistWorkerCli({
+            env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+            execPath: `${home}/Fixture.app/Contents/Resources/resources/node`,
+            writeStdout: () => {},
+            writeStderr: () => {},
+            performHandshake: () => ({
+              sequencer: peer.workerSeq,
+              ticketPayload: buildValidTicketPayload(server.endpointUrl, {
+                ticketId: `snap-${phase}-${variant}-${end}`,
+                mode: phase === 'ready' ? 'edit' : 'guide',
+              }),
+            }),
+            loadSealedPolicy: () => resolveAssistPolicyConfig({
+              guideEnabled: true,
+              editEnabled: phase === 'ready',
+              ...(phase === 'ready'
+                ? {
+                  editAllowlist: [{
+                    bundleId: 'dev.octopus.fixture',
+                    signingTeam: 'TEAM123',
+                    minVersion: '1.0',
+                    maxVersion: '2.0',
+                    controlRole: 'AXTextField',
+                  }],
+                }
+                : {}),
+              pausedLeaseTimeoutMs: 120,
+              approvedRoutes: [{
+                providerId: ASSIST_APPROVED_PROVIDER_ID,
+                modelId: ASSIST_APPROVED_MODEL_ID,
+                adapterId: ASSIST_APPROVED_ADAPTER_ID,
+                credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+                endpointUrl: server.endpointUrl,
+                allowLoopbackHttp: true,
+              }],
+            }),
+          })
+          for (const t of timers) clearTimeout(t)
+          const label = `${phase}-${variant}-${end}`
+          expect(early, label).toBe(0)
+          expect(observations, label).toBe(phase === 'ready' ? (end === 'resume' ? 1 : 0) : (end === 'resume' ? 2 : 1))
+          expect(server.getCallCount(), label).toBe(end === 'resume' ? 1 : 0)
+          expect(code, label).toBe(end === 'resume' ? 0 : 1)
+        }
+      }
+    }
+
+    /* 2. Pre-commit still-paused Resume is denied; post-commit stale takeover(seq < minSeq) and paused=false same-seq takeover
+       are ignored; genuine paused=true same-seq takeover and paused=true Next pause cleanly without granting. */
+    const server2 = await startMockDeepSeekServer(() => ({ events: textEvents('Genuine takeover recovered.') }))
+    let obs2 = 0
+    let finalResumed2 = false
+    const peer2 = attachHelperPeer((msg, p) => {
+      if (msg.op === 'worker_ready') {
+        p.sendJson({ ok: true })
+        /* Resume with seq=4, paused=false clears pre-commit pause; then send stale takeover(2,false), same-seq takeover(4,false),
+           and then a genuine same-seq takeover(4,true) + next(4,true) before final resume(5,false)! */
+        setTimeout(() => {
+          p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 4, paused: false })
+        }, 15)
+      } else if (msg.op === 'observe_app') {
+        obs2 += 1
+        if (obs2 === 1) {
+          /* Stale takeover(2) and same-seq paused=false takeover(4) must be ignored; genuine paused=true takeover(4) must pause! */
+          p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 2, paused: false })
+          p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 4, paused: false })
+          p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 4, paused: true })
+          p.sendJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 4, secureReadsAttempted: 0, windows: [] })
+          setTimeout(() => {
+            /* Next with paused=true must NOT grant! */
+            p.sendJson({ type: 'control_event', action: 'next', revocationSeq: 4, paused: true })
+            finalResumed2 = true
+            p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 5, paused: false })
+          }, 25)
+        } else if (obs2 === 2) {
+          /* Active-state Next with paused=true must pause cleanly instead of granting Next! */
+          p.sendJson({ type: 'control_event', action: 'next', revocationSeq: 5, paused: true })
+          p.sendJson({ ok: false, error: 'revoked_or_paused', revocationSeq: 5, secureReadsAttempted: 0, windows: [] })
+          setTimeout(() => {
+            p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 6, paused: false })
+          }, 25)
+        } else {
+          p.sendJson({ ok: true, revocationSeq: 6, secureReadsAttempted: 0, windows: [] })
+        }
+      } else if (msg.op === 'worker_result') {
+        p.sendJson({ ok: true })
+      } else if (msg.op === 'stop') {
+        p.sendJson({ ok: true, revocationSeq: 7 })
+      }
+    })
+    /* Pre-commit [takeover(4,true), resume(4,true)] must stay paused until post-ready resume(4,false)! */
+    peer2.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: 4, paused: true })
+    peer2.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 4, paused: true })
+    const code2 = await executeAssistWorkerCli({
+      env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer2.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+      execPath: '/usr/local/bin/node',
+      writeStdout: () => {},
+      writeStderr: () => {},
+      performHandshake: () => ({
+        sequencer: peer2.workerSeq,
+        ticketPayload: buildValidTicketPayload(server2.endpointUrl, { ticketId: 'snap-edge-2' }),
+      }),
+    })
+    expect(code2).toBe(0)
+    expect(finalResumed2).toBe(true)
+    expect(obs2).toBe(3)
+    expect(server2.getCallCount()).toBe(1)
+  }, 15_000)
 })

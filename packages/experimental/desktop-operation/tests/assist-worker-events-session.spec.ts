@@ -1723,5 +1723,92 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
     expect(resBurstExp.outcome).toBe('aborted')
     expect(obsBurstExp).toBe(1)
     expect(server.getCalls() - burstCallsBefore).toBe(0)
+
+    /* 8. Reply-first revocation (both revoked_during_observation & revoked_or_paused, advancing & equal seq)
+       immediately invalidates the old pre-dispatch guard before any callback arrives and never emits a 2nd HTTP call! */
+    const polReplyFirst = makePolicy({ pausedLeaseTimeoutMs: 80, helperHeartbeatMs: 100, helperHeartbeatMissLimit: 2 })
+    for (const tc of [
+      { id: 'advancing-during-obs', error: 'revoked_during_observation', revSeq: 2 },
+      { id: 'equal-or-paused', error: 'revoked_or_paused', revSeq: 1 },
+    ] as const) {
+      let rtRf!: DesktopAssistRuntime
+      let capturedGuard: ReturnType<DesktopAssistRuntime['createPreDispatchGuard']> | undefined
+      let capturedFirstReq: Parameters<ReturnType<DesktopAssistRuntime['createPreDispatchGuard']>>[0] | undefined
+      let guardRejectedImmediately = false
+      let stateImmediatelyPaused = false
+      let signalImmediatelyAborted = false
+      let obsRf = 0
+      const rfServer = await startMockServer(async (_body, callIdx) => {
+        if (callIdx === 1) {
+          rtRf.grantNativeNext()
+          return toolUseEvents('observe_app', {}, `toolu_rf_${tc.id}`)
+        }
+        return textEvents('Must never reach second HTTP call.')
+      })
+      const rfPolicy = resolveAssistPolicyConfig({
+        guideEnabled: true,
+        pausedLeaseTimeoutMs: 80,
+        helperHeartbeatMs: 100,
+        helperHeartbeatMissLimit: 2,
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          endpointUrl: rfServer.endpointUrl,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          allowLoopbackHttp: true,
+        }],
+      })
+      const rfRes = await runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `reply-first-guard-${tc.id}`,
+        policy: rfPolicy,
+        ticket: {
+          ...makeTicket(polReplyFirst, `t-rf-${tc.id}`),
+          route: deriveVerifiedRoute(rfPolicy, {}).route,
+        },
+        helper: {
+          async observeApp() {
+            obsRf += 1
+            if (obsRf === 1) {
+              return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] }
+            }
+            /* Schedule an immediate microtask check right after the reply returns (before any callback/expiry). */
+            setTimeout(() => {
+              stateImmediatelyPaused = rtRf.getState() === 'paused'
+              signalImmediatelyAborted = rtRf.getRevocationSignal().aborted
+              if (capturedGuard !== undefined && capturedFirstReq !== undefined) {
+                try {
+                  capturedGuard(capturedFirstReq)
+                } catch {
+                  guardRejectedImmediately = true
+                }
+              }
+            }, 5)
+            return { ok: false, error: tc.error, revocationSeq: tc.revSeq, secureReadsAttempted: 0, windows: [] }
+          },
+          async pointToControl() { throw new Error('unexpected point') },
+          async proposeEdit() { throw new Error('unexpected edit') },
+        },
+        onRuntimeReady: (r) => {
+          rtRf = r
+          const origCreate = r.createPreDispatchGuard.bind(r)
+          r.createPreDispatchGuard = (...args) => {
+            const inner = origCreate(...args)
+            capturedGuard = inner
+            return (req) => {
+              capturedFirstReq = req
+              inner(req)
+            }
+          }
+        },
+      })
+      expect(stateImmediatelyPaused, tc.id).toBe(true)
+      expect(signalImmediatelyAborted, tc.id).toBe(true)
+      expect(guardRejectedImmediately, tc.id).toBe(true)
+      expect(rfServer.getCalls(), tc.id).toBe(1)
+      expect(rfRes.ok, tc.id).toBe(false)
+      expect(rfRes.outcome, tc.id).toBe('aborted')
+    }
   }, 10_000)
 })
