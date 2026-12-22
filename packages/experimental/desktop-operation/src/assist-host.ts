@@ -370,18 +370,25 @@ function queryHostPgid(): number {
   }
 }
 
+const MIN_BOUNDED_SUBPROCESS_BUDGET_MS = 50
+const DEFAULT_SUBPROCESS_TIMEOUT_MS = 1_000
+
+function computeBoundedTimeoutMs(
+  deadlineMs: number | undefined,
+  fallbackMs: number,
+): number | undefined {
+  const capMs = Math.max(MIN_BOUNDED_SUBPROCESS_BUDGET_MS, fallbackMs)
+  if (deadlineMs === undefined) return capMs
+  const remaining = Math.trunc(deadlineMs - performance.now())
+  if (remaining < MIN_BOUNDED_SUBPROCESS_BUDGET_MS) return undefined
+  return Math.min(capMs, remaining)
+}
+
 function normalizeLsofDevice(raw: string): string | undefined {
   const trimmed = raw.trim()
   if (trimmed.length === 0) return undefined
-  try {
-    if (/^0x[0-9a-f]+$/i.test(trimmed)) {
-      return BigInt(trimmed).toString(10)
-    }
-    if (/^\d+$/.test(trimmed)) {
-      return BigInt(trimmed).toString(10)
-    }
-  } catch {
-    return undefined
+  if (/^0x[0-9a-f]+$/i.test(trimmed) || /^\d+$/.test(trimmed)) {
+    return BigInt(trimmed).toString(10)
   }
   return undefined
 }
@@ -393,24 +400,37 @@ function inspectProcessDarwin(
     readonly tokenDev?: string
     readonly tokenInode?: string
     readonly lsofTimeoutMs?: number
+    readonly deadlineMs?: number
   },
 ): ProcessIdentityProbe | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined
+  const fallbackMs = options?.lsofTimeoutMs ?? DEFAULT_SUBPROCESS_TIMEOUT_MS
+  const psTimeout = computeBoundedTimeoutMs(options?.deadlineMs, fallbackMs)
+  if (psTimeout === undefined) return undefined
   const ps = spawnSync('/bin/ps', ['-o', 'pid=,pgid=,lstart=,comm=', '-p', String(pid)], {
     encoding: 'utf8',
-    timeout: Math.max(50, options?.lsofTimeoutMs ?? 1_000),
+    timeout: psTimeout,
   })
-  if (ps.error !== undefined || ps.status !== 0 || ps.stdout.trim().length === 0) return undefined
+  if (options?.deadlineMs !== undefined && performance.now() > options.deadlineMs) return undefined
+  if (ps.error !== undefined || ps.status !== 0 || typeof ps.stdout !== 'string') return undefined
   const line = ps.stdout.trim()
+  if (line.length === 0) return undefined
   const match = /^(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line)
   if (match === null) return undefined
+  const reportedPid = Number(match[1])
   const pgid = Number(match[2])
-  const startTime = match[3] ?? ''
-  const executablePath = (match[4] ?? '').trim()
+  const startTime = match[3]
+  const executablePath = match[4]?.trim()
+  if (reportedPid !== pid || !Number.isInteger(pgid) || pgid <= 0 || startTime === undefined || executablePath === undefined) {
+    return undefined
+  }
+  const csTimeout = computeBoundedTimeoutMs(options?.deadlineMs, fallbackMs)
+  if (csTimeout === undefined) return undefined
   const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', executablePath], {
     encoding: 'utf8',
-    timeout: Math.max(50, options?.lsofTimeoutMs ?? 1_000),
+    timeout: csTimeout,
   })
+  if (options?.deadlineMs !== undefined && performance.now() > options.deadlineMs) return undefined
   let holdsLeaseFd: boolean | undefined
   let holdsTokenFd: boolean | undefined
   if (options?.canonicalLockPath !== undefined || options?.tokenInode !== undefined) {
@@ -430,7 +450,7 @@ function inspectProcessDarwin(
     pgid,
     startTime,
     executablePath,
-    codeSignValid: cs.status === 0,
+    codeSignValid: cs.error === undefined && cs.status === 0,
     ...(holdsLeaseFd === undefined ? {} : { holdsLeaseFd }),
     ...(holdsTokenFd === undefined ? {} : { holdsTokenFd }),
   }
@@ -909,6 +929,21 @@ export function createDarwinTeardownPlatformOps(options?: {
   }
 }
 
+function hasVerifiedPublicDeveloperIdDisplay(detail: string, teamId: string): boolean {
+  const lines = detail.split(/\r?\n/).map(line => line.trim())
+  const hasExactTeam = lines.includes(`TeamIdentifier=${teamId}`)
+  const hasDeveloperIdAuthority = lines.some(line =>
+    line.startsWith('Authority=Developer ID Application: ') && line.endsWith(`(${teamId})`),
+  )
+  const hasHardenedRuntime = lines.some(line =>
+    line.startsWith('CodeDirectory ') && /\bflags=0x[0-9a-f]+\([^)]*\bruntime\b[^)]*\)/i.test(line),
+  )
+  const hasSecureTimestamp = lines.some(line =>
+    /^Timestamp=\S/.test(line) && !/^Timestamp=none$/i.test(line),
+  )
+  return hasExactTeam && hasDeveloperIdAuthority && hasHardenedRuntime && hasSecureTimestamp
+}
+
 /**
  * Locate and verify the exact signed `<App>.app/Contents/MacOS/dsh-desktop` ancestor process.
  * @param paths - sealed bundle paths derived from `process.execPath`.
@@ -921,23 +956,44 @@ export function findVerifiedDarwinTauriAncestor(
   signingMode: AssistSigningVerificationMode,
   expectedTeamId?: string,
 ): ProcessIdentityProbe | undefined {
+  const deadlineMs = performance.now() + 2_000
   let pid = process.ppid
   for (let depth = 0; depth < 8 && pid > 1; depth += 1) {
-    const info = inspectProcessDarwin(pid)
-    if (info === undefined) break
+    const info = inspectProcessDarwin(pid, { deadlineMs })
+    if (info === undefined) return undefined
     if (resolve(info.executablePath) === resolve(paths.tauriExecutablePath)) {
       if (!info.codeSignValid) return undefined
-      if (signingMode === 'public-developer-id' && expectedTeamId) {
-        const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', info.executablePath], { encoding: 'utf8' })
-        if (disp.status !== 0 || !disp.stderr.split('\n').includes(`TeamIdentifier=${expectedTeamId}`)) {
+      if (signingMode === 'public-developer-id') {
+        const teamId = expectedTeamId?.trim() ?? ''
+        if (teamId.length === 0) return undefined
+        const dispTimeout = computeBoundedTimeoutMs(deadlineMs, DEFAULT_SUBPROCESS_TIMEOUT_MS)
+        if (dispTimeout === undefined) return undefined
+        const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', info.executablePath], {
+          encoding: 'utf8',
+          timeout: dispTimeout,
+        })
+        if (disp.error !== undefined || disp.status !== 0 || typeof disp.stderr !== 'string' || performance.now() > deadlineMs) {
+          return undefined
+        }
+        if (!hasVerifiedPublicDeveloperIdDisplay(disp.stderr, teamId)) {
           return undefined
         }
       }
       return info
     }
-    const ppidOut = spawnSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' })
-    const nextPid = Number(ppidOut.stdout.trim())
-    if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break
+    const ppidTimeout = computeBoundedTimeoutMs(deadlineMs, DEFAULT_SUBPROCESS_TIMEOUT_MS)
+    if (ppidTimeout === undefined) return undefined
+    const ppidOut = spawnSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: ppidTimeout,
+    })
+    if (ppidOut.error !== undefined || ppidOut.status !== 0 || typeof ppidOut.stdout !== 'string' || performance.now() > deadlineMs) {
+      return undefined
+    }
+    const trimmedPpid = ppidOut.stdout.trim()
+    if (trimmedPpid.length === 0) return undefined
+    const nextPid = Number(trimmedPpid)
+    if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) return undefined
     pid = nextPid
   }
   return undefined
