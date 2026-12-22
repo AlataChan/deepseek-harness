@@ -423,11 +423,25 @@ export class AssistActionsWriter {
     if (!isValidAssistTaskRecord(full.sessionId, full)) {
       throw new Error('desktop-assist: invalid AssistTaskRecord payload')
     }
+    const serialized = JSON.stringify(full)
     this.runBounded(() => {
       this.inImmediateTx(() => {
-        this.db.prepare(
+        const res = this.db.prepare(
           `INSERT INTO "${tasksTableName()}" (key, value) VALUES (?, ?)`,
-        ).run(full.sessionId, JSON.stringify(full))
+        ).run(full.sessionId, serialized)
+        if (res.changes !== 1) {
+          throw new Error(
+            `desktop-assist: task start insert did not persist for session '${full.sessionId}'`,
+          )
+        }
+        const verifiedRow = this.db.prepare(
+          `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
+        ).get(full.sessionId) as { value: string } | undefined
+        if (verifiedRow?.value !== serialized) {
+          throw new Error(
+            `desktop-assist: task start row readback mismatch for session '${full.sessionId}'`,
+          )
+        }
       })
     }, deadlineMs)
     return full
@@ -464,9 +478,10 @@ export class AssistActionsWriter {
         const existing = JSON.parse(row.value) as AssistTaskRecord
         if (existing.teardownConfirmed) return
         const updated: AssistTaskRecord = { ...existing, teardownConfirmed: true }
+        const serialized = JSON.stringify(updated)
         const res = this.db.prepare(
           `UPDATE "${tasksTableName()}" SET value = ? WHERE key = ? AND value = ?`,
-        ).run(JSON.stringify(updated), sessionId, row.value)
+        ).run(serialized, sessionId, row.value)
         if (res.changes !== 1) {
           throw new Error(
             `desktop-assist: concurrent modification prevented teardown confirmation of task '${sessionId}'`,
@@ -475,8 +490,7 @@ export class AssistActionsWriter {
         const verifiedRow = this.db.prepare(
           `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
         ).get(sessionId) as { value: string } | undefined
-        const verifiedParsed = verifiedRow === undefined ? undefined : JSON.parse(verifiedRow.value) as Partial<AssistTaskRecord>
-        if (verifiedParsed?.teardownConfirmed !== true) {
+        if (verifiedRow?.value !== serialized) {
           throw new Error(
             `desktop-assist: teardown confirmation update did not persist for task '${sessionId}'`,
           )
@@ -530,9 +544,23 @@ export class AssistActionsWriter {
           }
         }
 
-        this.db.prepare(
+        const serialized = JSON.stringify(full)
+        const res = this.db.prepare(
           `INSERT INTO "${actionsTableName()}" (key, value) VALUES (?, ?)`,
-        ).run(full.actionId, JSON.stringify(full))
+        ).run(full.actionId, serialized)
+        if (res.changes !== 1) {
+          throw new Error(
+            `desktop-assist: prepared action insert did not persist for action '${full.actionId}'`,
+          )
+        }
+        const verifiedRow = this.db.prepare(
+          `SELECT value FROM "${actionsTableName()}" WHERE key = ?`,
+        ).get(full.actionId) as { value: string } | undefined
+        if (verifiedRow?.value !== serialized) {
+          throw new Error(
+            `desktop-assist: prepared action readback mismatch for action '${full.actionId}'`,
+          )
+        }
       })
     }, deadlineMs)
     return full
@@ -595,11 +623,18 @@ export class AssistActionsWriter {
           sanitizedEvidence,
           updatedAtMs,
         }
+        const serialized = JSON.stringify(next)
         const res = this.db.prepare(
           `UPDATE "${actionsTableName()}" SET value = ? WHERE key = ? AND value = ?`,
-        ).run(JSON.stringify(next), actionId, row.value)
+        ).run(serialized, actionId, row.value)
         if (res.changes !== 1) {
           throw new Error(`desktop-assist: concurrent modification prevented finalization of action '${actionId}'`)
+        }
+        const verifiedRow = this.db.prepare(
+          `SELECT value FROM "${actionsTableName()}" WHERE key = ?`,
+        ).get(actionId) as { value: string } | undefined
+        if (verifiedRow?.value !== serialized) {
+          throw new Error(`desktop-assist: finalization readback mismatch for action '${actionId}'`)
         }
         return next
       })

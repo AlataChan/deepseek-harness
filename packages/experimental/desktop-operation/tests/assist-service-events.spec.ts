@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
@@ -16,6 +17,7 @@ import {
 } from '../src/assist-config.ts'
 import {
   AssistActionsWriter,
+  DESKTOP_ASSIST_ACTIONS_DOMAIN,
   readAssistActionsSnapshotSync,
   reconcileAssistActionOutcome,
   type AssistTaskRecord,
@@ -1300,5 +1302,137 @@ describe('DesktopAssistRuntime edit outcomes, recovery eligibility, attachments,
         }),
       })
     }).toThrow(/altered observation\/task payload in user message/)
+  })
+
+  it('prevents helper submission on ignored/mutated prepared inserts and blocks continuation on reverted verification triggers', async () => {
+    const actionsTable = `u_${DESKTOP_ASSIST_ACTIONS_DOMAIN}_actions`
+    const policy = makePolicy()
+    const modes = ['ignored-insert', 'wrong-payload-insert', 'busy', 'closed', 'reverted-final', 'failed-final', 'verified'] as const
+
+    for (const mode of modes) {
+      const dir = await makeTempDir()
+      const dbPath = join(dir, `fault-${mode}.sqlite`)
+      const writer = await AssistActionsWriter.open(dbPath, 15)
+      cleanups.push(async () => { writer.close() })
+      const conn = new DatabaseSync(dbPath)
+      cleanups.push(async () => { conn.close() })
+
+      let submissions = 0
+      const helper: AssistHelperBridge = {
+        async observeApp() {
+          return {
+            ok: true,
+            revocationSeq: 3,
+            secureReadsAttempted: 0,
+            windows: [{
+              windowIndex: 1,
+              title: 'Fixture',
+              document: 'file:///tmp/storage-fault-fixture.txt',
+              controls: [{
+                windowIndex: 1,
+                role: 'AXTextField',
+                identifier: 'dept-field',
+                staticLabel: 'Department',
+                enabled: true,
+                focused: false,
+                editable: true,
+                isEmpty: true,
+                elementToken: 'elem-sf',
+                editRevision: 'rev-1',
+              }],
+            }],
+          }
+        },
+        async pointToControl() { return { ok: true, fallbackToText: false, detail: 'ok' } },
+        async proposeEdit() {
+          submissions += 1
+          return { outcome: 'verified', detail: 'ok' }
+        },
+      }
+
+      const sid = `sess-sf-${mode}`
+      const rt = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
+      rt.consumeTicketForAgentSetup(makeTicket(policy, { ticketId: `t-sf-${mode}` }), sid, sid).commit()
+      const obs = await rt.executeObserveApp(sid)
+      expect(obs.status).toBe('observed')
+
+      if (mode === 'busy') conn.exec('BEGIN IMMEDIATE')
+      if (mode === 'closed') writer.close()
+      if (mode === 'ignored-insert') {
+        conn.exec(`CREATE TRIGGER skip_ins BEFORE INSERT ON "${actionsTable}" BEGIN SELECT RAISE(IGNORE); END`)
+      }
+      if (mode === 'wrong-payload-insert') {
+        conn.exec(
+          `CREATE TRIGGER mut_ins AFTER INSERT ON "${actionsTable}"
+           BEGIN UPDATE "${actionsTable}" SET value = replace(NEW.value, '"prepared"', '"verified"') WHERE key = NEW.key; END`,
+        )
+      }
+      if (mode === 'reverted-final') {
+        conn.exec(
+          `CREATE TRIGGER rev_fin AFTER UPDATE ON "${actionsTable}"
+           BEGIN UPDATE "${actionsTable}" SET value = OLD.value WHERE key = OLD.key; END`,
+        )
+      }
+      if (mode === 'failed-final') {
+        conn.exec(`CREATE TRIGGER skip_fin BEFORE UPDATE ON "${actionsTable}" BEGIN SELECT RAISE(IGNORE); END`)
+      }
+
+      const res = await rt.executeProposeEdit(sid, {
+        toolCallId: 'tc-sf-1',
+        controlRef: obs.windows![0]!.controls[0]!.controlRef,
+        requestedValue: 'Fixture',
+      })
+      if (mode === 'busy') conn.exec('ROLLBACK')
+
+      const row = conn.prepare(`SELECT value FROM "${actionsTable}" WHERE key = ?`).get(res.actionId) as
+        | { value: string }
+        | undefined
+      const storedPhase = row === undefined ? 'absent' : (JSON.parse(row.value) as { phase: string }).phase
+      expect(res.presentationMeta.recoveryEligible).toBe(false)
+
+      if (mode === 'ignored-insert' || mode === 'wrong-payload-insert' || mode === 'busy') {
+        expect(submissions).toBe(0)
+        expect(res.status).toBe('not-submitted')
+        expect(storedPhase).toBe('absent')
+      } else if (mode === 'closed') {
+        expect(submissions).toBe(0)
+        expect(res.status).toBe('unknown')
+        expect(rt.getState()).toBe('unresolved')
+        expect(storedPhase).toBe('absent')
+      } else if (mode === 'reverted-final' || mode === 'failed-final') {
+        expect(submissions).toBe(1)
+        expect(res.status).toBe('unknown')
+        expect(res.render).toBe('Result unknown. Check the field')
+        expect(rt.getState()).toBe('unresolved')
+        expect(storedPhase).toBe('prepared')
+        /* Reverted/failed verification MUST NOT issue a new permit or allow another edit. */
+        await expect(rt.executeObserveApp(sid)).rejects.toThrow(/no active task grant \(state=unresolved\)/)
+        await expect(rt.executeProposeEdit(sid, {
+          toolCallId: 'tc-sf-2',
+          controlRef: obs.windows![0]!.controls[0]!.controlRef,
+          requestedValue: 'Second',
+        })).rejects.toThrow(/no active task grant \(state=unresolved\)/)
+        /* Durable recovery eligibility becomes true ONLY after confirmTeardown(). */
+        const beforeSnap = readAssistActionsSnapshotSync(dbPath, { hasAssistSessionTraces: true })
+        expect(beforeSnap.status).toBe('ok')
+        if (beforeSnap.status === 'ok') {
+          expect(reconcileAssistActionOutcome(beforeSnap.actions[0]!, 'aborted', false, true).recoveryEligible).toBe(false)
+        }
+        rt.confirmTeardown()
+        const afterSnap = readAssistActionsSnapshotSync(dbPath, { hasAssistSessionTraces: true })
+        expect(afterSnap.status).toBe('ok')
+        if (afterSnap.status === 'ok') {
+          expect(afterSnap.tasks[0]?.teardownConfirmed).toBe(true)
+          expect(reconcileAssistActionOutcome(afterSnap.actions[0]!, 'aborted', true, true).recoveryEligible).toBe(true)
+        }
+      } else {
+        /* Positive control: verified edit commits durably, stays active, and grants a fresh observation permit. */
+        expect(submissions).toBe(1)
+        expect(res.status).toBe('verified')
+        expect(storedPhase).toBe('verified')
+        expect(rt.getState()).toBe('active')
+        expect((await rt.executeObserveApp(sid)).status).toBe('observed')
+      }
+    }
   })
 })
