@@ -125,6 +125,7 @@ export interface WatchdogTerminationReport {
 export class ChainLivenessWatchdog {
   private lastShellVerifiedMs: number
   private lastDownstreamVerifiedMs: number
+  private awaitingConsent = false
   private revoked = false
   private terminated = false
   private forceKillIssued = false
@@ -199,6 +200,17 @@ export class ChainLivenessWatchdog {
     this.timer.unref?.()
   }
 
+  /**
+   * Pause downstream worker heartbeat expiry during native Start consent (while STILL
+   * enforcing upstream shell responsiveness within `revocationBudgetMs`!).
+   */
+  setAwaitingConsent(active: boolean): void {
+    this.awaitingConsent = active
+    if (!active && !this.revoked) {
+      this.lastDownstreamVerifiedMs = this.ops.nowMs()
+    }
+  }
+
   /** Evaluate deadlines immediately with scheduling jitter reserve; invokes revocation and schedules cancelable forced kill on overrun. */
   evaluate(): void {
     const jitterMarginMs = 20
@@ -216,7 +228,7 @@ export class ChainLivenessWatchdog {
     const now = this.ops.nowMs()
     const cutoffMs = Math.max(1, this.revocationBudgetMs - jitterMarginMs)
     const shellExpired = now - this.lastShellVerifiedMs >= cutoffMs
-    const downstreamExpired = now - this.lastDownstreamVerifiedMs >= cutoffMs
+    const downstreamExpired = !this.awaitingConsent && (now - this.lastDownstreamVerifiedMs >= cutoffMs)
     if (shellExpired && downstreamExpired) {
       const oldest = Math.min(this.lastShellVerifiedMs, this.lastDownstreamVerifiedMs)
       this.triggerLoss(this.lastShellVerifiedMs <= this.lastDownstreamVerifiedMs ? 'shell-hang' : 'downstream-heartbeat-miss', oldest)
@@ -343,9 +355,13 @@ export interface SupervisedAssistLaunchOptions {
 
 function queryOwnPgid(): number {
   if (process.platform === 'win32') return process.pid
-  const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
-  const parsed = Number(out.stdout.trim())
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
+  try {
+    const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
+    const parsed = Number((out.stdout ?? '').trim())
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
+  } catch {
+    return process.pid
+  }
 }
 
 /**
@@ -736,11 +752,19 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
         closeInheritedTransientFds()
 
         const currentLaunch = launched
+        /* Keep upstream shell_pong watchdog active during human Start consent while pausing
+           worker downstream heartbeat checks until handshake_ready! */
+        currentLaunch.watchdog.setAwaitingConsent(true)
         let helperPublished = false
+        let handshakeCompleted = false
+        let consentTimer: ReturnType<typeof setTimeout> | undefined
         handshakeTimer = setTimeout(() => {
           if (!helperPublished) {
             emitStatus({ type: 'error', reason: 'helper failed to report helper_started within helperHandshakeTimeoutMs' })
-            void currentLaunch.stop().then(() => rl.close())
+            void currentLaunch.stop().then(() => {
+              rl.close()
+              stream.destroy()
+            })
           }
         }, policy.helperHandshakeTimeoutMs)
         handshakeTimer.unref?.()
@@ -765,6 +789,16 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
                   clearTimeout(handshakeTimer)
                   handshakeTimer = undefined
                 }
+                consentTimer = setTimeout(() => {
+                  if (!handshakeCompleted) {
+                    emitStatus({ type: 'error', reason: 'native Start confirmation timed out within confirmationTimeoutMs' })
+                    void currentLaunch.stop().then(() => {
+                      rl.close()
+                      stream.destroy()
+                    })
+                  }
+                }, policy.confirmationTimeoutMs + policy.helperHandshakeTimeoutMs)
+                consentTimer.unref?.()
                 emitStatus({
                   type: 'helper_published',
                   helperPid: currentLaunch.helperPid,
@@ -775,14 +809,32 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
                 })
               } else {
                 emitStatus({ type: 'error', reason: `helper reported invalid subordinate PGID (${String(pgid)})` })
-                void currentLaunch.stop().then(() => rl.close())
+                void currentLaunch.stop().then(() => {
+                  rl.close()
+                  stream.destroy()
+                })
               }
             } else if (ev.event === 'handshake_ready') {
+              handshakeCompleted = true
+              if (consentTimer !== undefined) {
+                clearTimeout(consentTimer)
+                consentTimer = undefined
+              }
+              currentLaunch.watchdog.setAwaitingConsent(false)
               emitStatus({
                 type: 'handshake_ready',
                 workerPid: ev.workerPid,
                 ticketId: ev.ticketId,
                 sessionId: ev.sessionId,
+              })
+            } else if (ev.event === 'worker_init_failed') {
+              if (consentTimer !== undefined) {
+                clearTimeout(consentTimer)
+                consentTimer = undefined
+              }
+              emitStatus({
+                type: 'error',
+                reason: typeof ev.error === 'string' ? ev.error : 'worker initialization failed',
               })
             } else if (ev.event === 'heartbeat') {
               currentLaunch.watchdog.recordDownstreamHeartbeat()
@@ -796,7 +848,13 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
             clearTimeout(handshakeTimer)
             handshakeTimer = undefined
           }
+          if (consentTimer !== undefined) {
+            clearTimeout(consentTimer)
+            consentTimer = undefined
+          }
+          /* Destroy blocking control stream immediately so readline never holds supervisor past 4.5 s budget! */
           rl.close()
+          stream.destroy()
         })
       } else if (msg.type === 'shell_pong' && launched !== undefined) {
         if (launched.watchdog.recordShellPong()) {

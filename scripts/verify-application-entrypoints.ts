@@ -114,15 +114,18 @@ const PRIVATE_SUPERVISED_ENTRIES = [
 
 function privateSupervisedEntryViolations(root: string): string[] {
   const failures: string[] = []
-  for (const rel of PRIVATE_SUPERVISED_ENTRIES) {
-    const abs = resolve(root, rel)
-    if (!existsSync(abs)) {
-      failures.push(`${rel}: declared private supervised entry is missing`)
-      continue
-    }
-    const text = readFileSync(abs, 'utf8')
-    if (!text.includes('private supervised child')) {
-      failures.push(`${rel}: private supervised entry must enforce direct-invocation refusal`)
+  const hasDesktopOpPackage = existsSync(resolve(root, 'packages/experimental/desktop-operation/package.json'))
+  if (hasDesktopOpPackage) {
+    for (const rel of PRIVATE_SUPERVISED_ENTRIES) {
+      const abs = resolve(root, rel)
+      if (!existsSync(abs)) {
+        failures.push(`${rel}: declared private supervised entry is missing`)
+        continue
+      }
+      const text = readFileSync(abs, 'utf8')
+      if (!text.includes('private supervised child')) {
+        failures.push(`${rel}: private supervised entry must enforce direct-invocation refusal`)
+      }
     }
   }
   const sdkFiles = globSync(['packages/sdk/*/src/**/*.ts'], { cwd: root }).sort()

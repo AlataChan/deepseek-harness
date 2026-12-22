@@ -812,6 +812,41 @@ describe('degenerate composition (no persistence, no factory)', () => {
     expect(stat).toHaveBeenCalledOnce()
     expect(inspect).not.toHaveBeenCalled()
   })
+
+  it('disposes the observation when readOnlyHistoryPolicy.prepareOperation rejects', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const disposeSpy = vi.fn()
+    ctx.provide('sessionQuery', {
+      observeSession: vi.fn(async () => ({
+        header: {
+          version: SESSION_FORMAT_VERSION,
+          id: sid('desktop-assist-cancelled'),
+          createdAt: 1000,
+          isSeeded: false,
+          agentPreset: 'desktop-assist',
+        },
+        events: [],
+        inheritedEventCount: SessionLogOffset(0),
+        projections: {},
+        [Symbol.dispose]: disposeSpy,
+      })),
+    } as never)
+    ctx.provide('agentPresets', {
+      readOnlyHistoryPolicyFor: () => ({
+        evaluateHeader: () => ({ visible: true, readOnly: true }),
+        prepareOperation: async () => { throw new Error('aborted during prepareOperation') },
+      }),
+    } as never)
+
+    const controller = new SessionHistoryController(ctx, () => {})
+    await expect(controller.page(
+      { address: { kind: 'session', sessionId: sid('desktop-assist-cancelled') }, throughSeq: -1 },
+      new AbortController().signal,
+    )).rejects.toThrow('aborted during prepareOperation')
+    expect(disposeSpy).toHaveBeenCalledOnce()
+    await ctx.fiber.dispose()
+  })
 })
 
 describe('sessions.prompt synchronous rejection', () => {

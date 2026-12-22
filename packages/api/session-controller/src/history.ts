@@ -257,34 +257,32 @@ export class SessionHistoryController {
         signal,
         projectionMode: withProjections || address.kind === 'subagent' ? 'all' : 'none',
       })
-      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(observation.header.agentPreset)
-      let isReadOnly = false
-      if (policy !== undefined) {
-        const evaluator = policy.prepareOperation !== undefined
-          ? await policy.prepareOperation(signal)
-          : policy
-        const decision = evaluator.evaluateHeader(observation.header)
-        if (!decision.visible) {
-          observation[Symbol.dispose]()
+      try {
+        const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(observation.header.agentPreset)
+        let isReadOnly = false
+        if (policy !== undefined) {
+          const evaluator = policy.prepareOperation !== undefined
+            ? await policy.prepareOperation(signal)
+            : policy
+          const decision = evaluator.evaluateHeader(observation.header)
+          if (!decision.visible) {
+            rejectNotFound(address)
+          }
+          isReadOnly = true
+        } else if (observation.header.agentPreset === 'desktop-assist' || observation.header.cwd === undefined) {
           rejectNotFound(address)
         }
-        isReadOnly = true
-      } else if (observation.header.agentPreset === 'desktop-assist' || observation.header.cwd === undefined) {
-        observation[Symbol.dispose]()
-        rejectNotFound(address)
-      }
-      try {
         validateAddress(
           address,
           observation.header,
           observation.inheritedEventCount,
           observation.projections,
         )
+        return { observation, isReadOnly }
       } catch (error: unknown) {
         observation[Symbol.dispose]()
         throw error
       }
-      return { observation, isReadOnly }
     } catch (error: unknown) {
       if (error instanceof SessionQueryError
         && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') rejectNotFound(address)

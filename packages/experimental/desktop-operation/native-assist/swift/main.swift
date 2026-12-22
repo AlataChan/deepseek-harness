@@ -1063,6 +1063,41 @@ func runServe(configPath: String) {
   let verifiedTauriStartUsec = (seal["tauriStartUsec"] as? UInt64) ?? 0
   let verifiedTauriPath = (seal["tauriPath"] as? String) ?? ""
 
+  /* Start Tauri AX liveness probe EARLY (before Start modal!) so human consent can take >2.25s
+     while genuine Tauri shell hang/exit is still detected continuously during consent! */
+  if verifiedTauriPid > 1 && !verifiedTauriPath.isEmpty {
+    controlState.setLivenessMonitorActive(true)
+    let earlyHeartbeatMs = cfg.heartbeatMs
+    let earlyHeartbeatBudgetNs = heartbeatBudgetNs
+    DispatchQueue.global(qos: .utility).async {
+      let intervalUs = UInt32(max(50, earlyHeartbeatMs / 2) * 1000)
+      while controlState.isLivenessMonitorActive && controlState.isRunning {
+        let probeStart = assist_monotonic_ns()
+        if probeStart >= controlState.readUpstreamDeadlineNs() {
+          controlState.requestStop(clean: false)
+          break
+        }
+        let alive = assist_probe_ancestor_ax_liveness(
+          verifiedTauriPid,
+          verifiedTauriStartSec,
+          verifiedTauriStartUsec,
+          verifiedTauriPath,
+          earlyHeartbeatMs
+        )
+        if alive {
+          if !controlState.refreshUpstreamDeadlineNs(assist_monotonic_ns() + earlyHeartbeatBudgetNs) {
+            controlState.requestStop(clean: false)
+            break
+          }
+        } else if assist_monotonic_ns() >= controlState.readUpstreamDeadlineNs() {
+          controlState.requestStop(clean: false)
+          break
+        }
+        usleep(intervalUs)
+      }
+    }
+  }
+
   /* Start supervisor -> helper stdin control reader EARLY (before Start modal & worker spawn)
      so an already-queued Stop or pipe closure cancels BEFORE creating any worker or task! */
   if configPath == "-" && cfg.supervisorControlPipe == true {
@@ -1414,12 +1449,13 @@ func runServe(configPath: String) {
     }
   }
 
-  emitJSON([
-    "event": "handshake_ready",
-    "workerPid": workerPid,
-    "ticketId": ticketId,
-    "sessionId": "sess_\(ticketId)",
-  ])
+  /* Defer `handshake_ready` emission until the worker completes credential/identity/Cordis init
+     and sends `{"op":"worker_ready"}`! */
+  let helperSockVal = helperSock
+  let initialTxSeq = txSeq
+  let initialRxSeq = rxSeq
+  let ticketIdVal = ticketId
+  let workerPidVal = workerPid
 
   /* 9. Helper-owned state machine: mode, one-use observation permits, pause/stop latches, independent upstream & worker deadlines! */
   let heartbeatMsVal = cfg.heartbeatMs
@@ -1430,46 +1466,15 @@ func runServe(configPath: String) {
   let cfgMaxObsNodes = cfg.maxObservationNodes
   let cfgInputQuietMs = cfg.inputQuietMs
   let cfgReadbackTimeoutMs = cfg.readbackTimeoutMs
-  let helperSockVal = helperSock
-  let initialTxSeq = txSeq
-  let initialRxSeq = rxSeq
-
-  if verifiedTauriPid > 1 && !verifiedTauriPath.isEmpty {
-    controlState.setLivenessMonitorActive(true)
-    DispatchQueue.global(qos: .utility).async {
-      let intervalUs = UInt32(max(50, heartbeatMsVal / 2) * 1000)
-      while controlState.isLivenessMonitorActive && controlState.isRunning {
-        let probeStart = assist_monotonic_ns()
-        if probeStart >= controlState.readUpstreamDeadlineNs() {
-          controlState.requestStop(clean: false)
-          break
-        }
-        let alive = assist_probe_ancestor_ax_liveness(
-          verifiedTauriPid,
-          verifiedTauriStartSec,
-          verifiedTauriStartUsec,
-          verifiedTauriPath,
-          heartbeatMsVal
-        )
-        if alive {
-          if !controlState.refreshUpstreamDeadlineNs(assist_monotonic_ns() + heartbeatBudgetNs) {
-            controlState.requestStop(clean: false)
-            break
-          }
-        } else if assist_monotonic_ns() >= controlState.readUpstreamDeadlineNs() {
-          controlState.requestStop(clean: false)
-          break
-        }
-        usleep(intervalUs)
-      }
-    }
-  }
 
   let makeIpcLoop: (@escaping @Sendable (Bool) -> Void) -> @Sendable () -> Void = { onObserverPaused in
     return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
-    var workerDeadlineNs = controlState.readUpstreamDeadlineNs()
+    var workerDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+    var workerReadyEmitted = false
+    var readState = AssistFrameReadState()
+    defer { assist_frame_read_state_reset(&readState) }
 
     func flushPendingControlEvents() -> Bool {
       var obsSnap = AssistObserverSnapshot()
@@ -1532,10 +1537,11 @@ func runServe(configPath: String) {
       var payloadPtr: UnsafeMutablePointer<UInt8>? = nil
       var payloadLen: UInt32 = 0
       var wokenDuringRead = false
-      let got = assist_recv_frame_wakeable(
+      let got = assist_recv_frame_wakeable_buffered(
         helperSockVal,
         controlState.wakeReadFd,
         localRxSeq,
+        &readState,
         &frameType,
         &payloadPtr,
         &payloadLen,
@@ -1547,6 +1553,9 @@ func runServe(configPath: String) {
         continue
       }
       if !got {
+        if !workerReadyEmitted {
+          emitJSON(["event": "worker_init_failed", "workerPid": workerPidVal, "error": "worker exited before completing initialization"])
+        }
         controlState.requestStop(clean: false)
         break
       }
@@ -1608,6 +1617,17 @@ func runServe(configPath: String) {
       var respObj: [String: Any] = ["ok": false, "error": "unknown_op"]
 
       switch op {
+      case "worker_ready":
+        workerReadyEmitted = true
+        workerDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+        let sid = (reqObj["sessionId"] as? String) ?? "sess_\(ticketIdVal)"
+        emitJSON([
+          "event": "handshake_ready",
+          "workerPid": workerPidVal,
+          "ticketId": ticketIdVal,
+          "sessionId": sid,
+        ])
+        respObj = ["ok": true]
       case "observe_app":
         if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
           respObj = ["ok": false, "error": "revoked_or_paused", "revocationSeq": snap.revocation_seq, "windows": []]
@@ -1687,8 +1707,9 @@ func runServe(configPath: String) {
             if editRes == ASSIST_EDIT_VERIFIED {
               controlState.grantSingleObservationPermit()
             } else if editRes == ASSIST_EDIT_REFUSED_FOCUSED || editRes == ASSIST_EDIT_REFUSED_REVOKED {
+              /* Trigger observer takeover without suppressing syncObserverPausedIfNeeded so BOTH barModel and worker receive the transition! */
               assist_observer_trigger_takeover()
-              controlState.markPausedFromWorkerOrObserver()
+              _ = flushPendingControlEvents()
             }
             respObj = [
               "ok": editRes == ASSIST_EDIT_VERIFIED,

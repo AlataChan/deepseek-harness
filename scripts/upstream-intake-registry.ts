@@ -295,6 +295,7 @@ export const NEVER_MERGE: readonly NeverMergeEntry[] = [
 
 /** Upstream files the fork edits. Phase 3 works the `B` rows down to zero. */
 export const PATCHES: readonly PatchEntry[] = [
+  { path: 'scripts/verify-application-entrypoints.ts', klass: 'A', reason: 'Enforces private supervised child classification for desktop-operation assist-supervisor and assist-worker entries off npm bins and public SDK exports.' },
   { path: 'packages/client/ui-workspace/src/client/contract/slots.ts', klass: 'A', reason: 'IM settings share the typed directory interaction used by the installed workspace picker.' },
   { path: 'packages/client/ui-directory-picker-browse/src/client/index.ts', klass: 'A', reason: 'The browse profile opens its in-app directory chooser for IM settings and cloud attachments.' },
   { path: 'packages/client/ui-directory-picker-native/src/client/index.ts', klass: 'A', reason: 'The native profile opens its OS directory chooser for IM settings and cloud attachments.' },

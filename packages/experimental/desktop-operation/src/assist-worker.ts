@@ -209,6 +209,7 @@ export function createAsyncSocketHelperBridge(
     readonly heartbeatIntervalMs?: number
   },
 ): AssistHelperBridge & {
+  notifyWorkerReady(sessionId: string): Promise<void>
   sendStopAndAwaitAck(timeoutMs?: number, minRevocationSeq?: number): Promise<Record<string, unknown>>
   close(): void
 } {
@@ -422,6 +423,9 @@ export function createAsyncSocketHelperBridge(
         detail: typeof resp.detail === 'string' ? resp.detail : '',
       }
     },
+    async notifyWorkerReady(sessionId: string) {
+      await requestJson({ op: 'worker_ready', sessionId })
+    },
     async sendStopAndAwaitAck(timeoutMs: number = 1500, minRevocationSeq: number = 0) {
       const ackPromise = requestJson({ op: 'stop' })
       const bounded = new Promise<Record<string, unknown>>((resolveAck, rejectAck) => {
@@ -590,6 +594,7 @@ export async function runSealedAssistWorkerSession(options: {
   readonly ticket: AssistLaunchTicket
   readonly helper: AssistHelperBridge
   readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
+  readonly onWorkerInitialized?: (sessionId: string) => Promise<void> | void
   readonly onBeforeConfirmTeardown?: () => Promise<void> | void
 }): Promise<{
   readonly ok: boolean
@@ -805,7 +810,11 @@ export async function runSealedAssistWorkerSession(options: {
     const onRevoke = (): void => {
       handle.agent.cancel({ kind: 'user' })
     }
-    activeRuntime.getRevocationSignal().addEventListener('abort', onRevoke, { once: true })
+    let boundAbortSignal: AbortSignal = activeRuntime.getRevocationSignal()
+    boundAbortSignal.addEventListener('abort', onRevoke, { once: true })
+
+    /* Signal helper ONLY AFTER credentials, anonymous ID, and closed Cordis runtime initialized cleanly! */
+    await options.onWorkerInitialized?.(options.sessionId)
 
     let finalText = ''
     let observedWindows = 0
@@ -814,18 +823,25 @@ export async function runSealedAssistWorkerSession(options: {
     try {
       const obs = await activeRuntime.executeObserveApp(owningAgentId)
       observedWindows = obs.windows?.length ?? 0
-      const initialUserText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}`
-      guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
-        expectedApiKey: cred.apiKey,
-        expectedSystemPrompt: systemPrompt,
-        expectedTaskText: options.ticket.taskText,
-        expectedInitialUserText: initialUserText,
-      })
+      const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}`
+      let nextUserMessageText: string | undefined = initialUserMessageText
 
       /* Run active turns; if native Take over pauses the task, keep the session alive without
-         disposing and resume seamlessly on verified native Resume (or terminate on Stop/timeout). */
-      let nextUserMessageText: string | undefined = initialUserText
+         disposing and resume seamlessly with fresh guard + abort signal on verified native Resume! */
       while (nextUserMessageText !== undefined) {
+        guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
+          expectedApiKey: cred.apiKey,
+          expectedSystemPrompt: systemPrompt,
+          expectedTaskText: options.ticket.taskText,
+          expectedInitialUserText: initialUserMessageText,
+        })
+        const currentSignal = activeRuntime.getRevocationSignal()
+        if (currentSignal !== boundAbortSignal) {
+          boundAbortSignal.removeEventListener('abort', onRevoke)
+          boundAbortSignal = currentSignal
+          boundAbortSignal.addEventListener('abort', onRevoke, { once: true })
+        }
+
         const idlePromise = waitForAgentIdle(ctx, handle.agent)
         handle.agent.followup(createUserMessage({
           source: { kind: 'user' },
@@ -873,6 +889,8 @@ export async function runSealedAssistWorkerSession(options: {
       }
 
       const events = handle.agent.session.snapshotEvents()
+      let lastTurnEndKind: 'completed' | 'aborted' | 'error' | undefined
+      let lastTurnEndError: string | undefined
       for (const ev of events) {
         if (ev.type === 'step/start') turns += 1
         if (ev.type === 'assistant/message') {
@@ -882,22 +900,28 @@ export async function runSealedAssistWorkerSession(options: {
           }
           if (textParts.length > 0) finalText = textParts.join('')
         }
-        if (ev.type === 'turn/end' && turnEndKind === undefined) {
+        if (ev.type === 'turn/end') {
           const reason = ev.data.reason
           if (reason.kind === 'completed') {
-            turnEndKind = 'completed'
+            lastTurnEndKind = 'completed'
+            lastTurnEndError = undefined
           } else if (reason.kind === 'aborted' || reason.kind === 'interrupted') {
-            turnEndKind = 'aborted'
+            lastTurnEndKind = 'aborted'
+            lastTurnEndError = undefined
           } else {
-            turnEndKind = 'error'
-            turnEndError = 'error' in reason && typeof reason.error === 'string'
+            lastTurnEndKind = 'error'
+            lastTurnEndError = 'error' in reason && typeof reason.error === 'string'
               ? reason.error
               : JSON.stringify(reason)
           }
         }
       }
+      if (turnEndKind === undefined && lastTurnEndKind !== undefined) {
+        turnEndKind = lastTurnEndKind
+        turnEndError = lastTurnEndError
+      }
     } finally {
-      activeRuntime.getRevocationSignal().removeEventListener('abort', onRevoke)
+      boundAbortSignal.removeEventListener('abort', onRevoke)
       try { await handle.dispose() } catch { /* ignore persistence errors on teardown */ }
       try { await ctx.fiber.dispose() } catch { /* ignore persistence errors on teardown */ }
     }
@@ -1044,15 +1068,40 @@ if (invokedAsAssistWorker(process.argv)) {
           allowLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
         }],
       }
-      /* When executing inside a sealed `.app`, independently intersect against sealed manifest ceiling! */
+      /* When executing inside a sealed `.app`, independently intersect against sealed manifest ceiling
+         while matching verified target against actual inclusive version ranges and roles (e.g. 1.0–2.0)! */
+      const compareDotted = (a: string, b: string): number => {
+        const pa = a.split('.').map(n => Number.parseInt(n, 10) || 0)
+        const pb = b.split('.').map(n => Number.parseInt(n, 10) || 0)
+        const len = Math.max(pa.length, pb.length)
+        for (let i = 0; i < len; i += 1) {
+          const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+          if (d !== 0) return d
+        }
+        return 0
+      }
       const execNorm = process.execPath
       const sealedSuffix = '/Contents/Resources/resources/node'
-      const policy = execNorm.endsWith(sealedSuffix)
-        ? intersectAssistPolicyWithSealedCeiling(
-          loadSealedAssistPolicy(join(execNorm.slice(0, -sealedSuffix.length), 'Contents/Resources/resources/assist/manifest.json')),
-          requestedPolicy,
+      let policy: DesktopAssistPolicyConfig
+      if (execNorm.endsWith(sealedSuffix)) {
+        const sealedCeiling = loadSealedAssistPolicy(
+          join(execNorm.slice(0, -sealedSuffix.length), 'Contents/Resources/resources/assist/manifest.json'),
         )
-        : resolveAssistPolicyConfig(requestedPolicy)
+        const matchedAllowlist = mode === 'edit'
+          ? sealedCeiling.editAllowlist.filter(entry =>
+            entry.bundleId === targetBundleId
+            && entry.signingTeam === targetSigningTeam
+            && compareDotted(targetVersion, entry.minVersion) >= 0
+            && compareDotted(targetVersion, entry.maxVersion) <= 0,
+          )
+          : []
+        policy = intersectAssistPolicyWithSealedCeiling(sealedCeiling, {
+          ...requestedPolicy,
+          ...(mode === 'edit' ? { editAllowlist: matchedAllowlist } : {}),
+        })
+      } else {
+        policy = resolveAssistPolicyConfig(requestedPolicy)
+      }
 
       let liveRuntime: DesktopAssistRuntime | undefined
       const bridge = createAsyncSocketHelperBridge(
@@ -1068,7 +1117,7 @@ if (invokedAsAssistWorker(process.argv)) {
             if (liveRuntime === undefined) return
             try {
               if (action === 'takeover') {
-                liveRuntime.revokeAndPause()
+                liveRuntime.revokeAndPause(revSeq)
                 return
               }
               const minSeq = liveRuntime.getLastObservedRevocationSeq()
@@ -1076,7 +1125,7 @@ if (invokedAsAssistWorker(process.argv)) {
               if (action === 'next') {
                 liveRuntime.grantNativeNext()
               } else if (action === 'resume') {
-                liveRuntime.resumeFromNative()
+                liveRuntime.resumeFromNative(revSeq)
               }
             } catch {
               /* Ignore out-of-state control event if runtime already transitioned to stopping/terminated. */
@@ -1119,6 +1168,9 @@ if (invokedAsAssistWorker(process.argv)) {
           helper: bridge,
           onRuntimeReady: (rt) => {
             liveRuntime = rt
+          },
+          onWorkerInitialized: async (sid) => {
+            await bridge.notifyWorkerReady(sid)
           },
           onBeforeConfirmTeardown: async () => {
             const minSeq = liveRuntime?.getLastObservedRevocationSeq() ?? 0

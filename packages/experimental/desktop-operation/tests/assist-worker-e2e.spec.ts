@@ -879,4 +879,227 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     /* Must NOT issue a second observe_app after ENOTDIR even inside the same multi-call response! */
     expect(observeCalls).toBe(1)
   })
+
+  it('enforces exact canonical tool schema equality in pre-dispatch guard and completes Pause + stale-seq-rejected + valid-seq Resume continuation', async () => {
+    const home = await makeTempDir()
+    await writeFile(
+      join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-resume-key\n`,
+    )
+    await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
+
+    let httpTurn = 0
+    const httpServer = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c as Buffer))
+      req.on('end', () => {
+        const bodyStr = Buffer.concat(chunks).toString('utf8')
+        const refMatch = /controlRef\\*":\\*"(ctrl_[0-9a-f]+)/.exec(bodyStr)
+        const targetRef = refMatch?.[1] ?? 'ctrl_missing'
+        httpTurn += 1
+        res.setHeader('content-type', 'text/event-stream')
+        const sendEvents = (events: Array<Record<string, unknown>>) => {
+          res.end(events.map(e => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
+        }
+        if (httpTurn === 1) {
+          /* First turn invokes point_to_control during which native Take over pauses the run. */
+          sendEvents([
+            { type: 'message_start', message: { id: 'msg_pr_1', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 5 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_pr_1', name: 'point_to_control', input: {} } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: targetRef, instruction: 'Look at this field' }) } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+            { type: 'message_stop' },
+          ])
+          return
+        }
+        /* Resumed turn finishes cleanly with assistant guidance text! */
+        sendEvents([
+          { type: 'message_start', message: { id: 'msg_pr_2', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 15, output_tokens: 6 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Resumed and completed guidance.' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 6 } },
+          { type: 'message_stop' },
+        ])
+      })
+    })
+    await new Promise<void>(r => httpServer.listen(0, '127.0.0.1', () => r()))
+    cleanups.push(() => new Promise<void>(r => httpServer.close(() => r())))
+    const port = (httpServer.address() as { port: number }).port
+    const endpointUrl = `http://127.0.0.1:${String(port)}/anthropic/v1/messages`
+
+    const policy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      editEnabled: false,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const { route } = deriveVerifiedRoute(policy, {})
+
+    /* 1. Exact canonical tool schema equality check in pre-dispatch guard (0 POSTs on mutated description/additionalProperties/enum). */
+    const writer = await AssistActionsWriter.open(join(home, 'schema-guard.sqlite'), 100)
+    cleanups.push(async () => { writer.close() })
+    const dummyHelper: AssistHelperBridge = {
+      async observeApp() { return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] } },
+      async pointToControl() { return { ok: true, fallbackToText: true, detail: 'ok' } },
+      async proposeEdit() { return { outcome: 'refused-revoked', detail: 'guide' } },
+    }
+    const rt = new DesktopAssistRuntime(policy, dummyHelper, writer)
+    rt.consumeTicketForAgentSetup({
+      ticketId: 't-schema',
+      issuedAtMs: Date.now(),
+      taskText: 'Check schema',
+      taskTextDigest: createHash('sha256').update('Check schema', 'utf8').digest('hex'),
+      targetPid: 4242,
+      targetStartTimeMs: 1000,
+      targetBundleId: 'dev.octopus.two-window',
+      targetSigningTeam: 'adhoc',
+      targetVersion: '1.0',
+      appDisplayName: 'Fixture',
+      mode: 'guide',
+      imagePolicy: 'text-only',
+      route,
+      observerHealthy: true,
+      channelAuthDigest: 'digest',
+    }, 'agent-schema', 'sess-schema').commit()
+    const guard = rt.createPreDispatchGuard('12345678-1234-4123-8123-123456789abc', {
+      expectedApiKey: 'managed-resume-key',
+    })
+    const validHeaders = {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      'x-api-key': 'managed-resume-key',
+      'anthropic-version': '2023-06-01',
+      'x-deepseek-harness-user-id': '12345678-1234-4123-8123-123456789abc',
+      'x-deepseek-harness-session-id': 'sess-schema',
+      'user-agent': 'octopus-assist-test/1.0',
+    }
+    const mutatedToolsBodies = [
+      /* Altered description */
+      JSON.stringify({
+        model: ASSIST_APPROVED_MODEL_ID,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check schema' }] }],
+        tools: [
+          { name: 'observe_app', description: 'MUTATED DESCRIPTION', input_schema: { type: 'object', properties: {}, additionalProperties: false } },
+          { name: 'point_to_control', description: 'Point to a control by opaque controlRef to guide the user.', input_schema: { type: 'object', properties: { controlRef: { type: 'string' }, instruction: { type: 'string' } }, required: ['controlRef', 'instruction'], additionalProperties: false } },
+        ],
+      }),
+      /* additionalProperties: true */
+      JSON.stringify({
+        model: ASSIST_APPROVED_MODEL_ID,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check schema' }] }],
+        tools: [
+          { name: 'observe_app', description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.', input_schema: { type: 'object', properties: {}, additionalProperties: true } },
+          { name: 'point_to_control', description: 'Point to a control by opaque controlRef to guide the user.', input_schema: { type: 'object', properties: { controlRef: { type: 'string' }, instruction: { type: 'string' } }, required: ['controlRef', 'instruction'], additionalProperties: false } },
+        ],
+      }),
+      /* Extra JSON-schema keyword (`enum`) */
+      JSON.stringify({
+        model: ASSIST_APPROVED_MODEL_ID,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check schema' }] }],
+        tools: [
+          { name: 'observe_app', description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.', input_schema: { type: 'object', properties: {}, additionalProperties: false, enum: [{}] } },
+          { name: 'point_to_control', description: 'Point to a control by opaque controlRef to guide the user.', input_schema: { type: 'object', properties: { controlRef: { type: 'string' }, instruction: { type: 'string' } }, required: ['controlRef', 'instruction'], additionalProperties: false } },
+        ],
+      }),
+    ]
+    for (const payload of mutatedToolsBodies) {
+      expect(() => guard({
+        provider: ASSIST_APPROVED_PROVIDER_ID,
+        model: ASSIST_APPROVED_MODEL_ID,
+        url: endpointUrl,
+        method: 'POST',
+        attempt: 1,
+        sessionId: 'sess-schema',
+        headers: validHeaders,
+        payload,
+      })).toThrow(/blocked altered tool (description|input_schema)/)
+    }
+
+    /* 2. Pause -> stale Resume seq rejected -> valid Resume seq completes turn! */
+    let capturedRuntime: DesktopAssistRuntime | undefined
+    let staleResumeRejected = false
+    let currentRevSeq = 1
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: currentRevSeq,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: 'Fixture Window',
+            document: 'doc-a',
+            isMain: true,
+            controls: [{
+              windowIndex: 0,
+              role: 'AXTextField',
+              identifier: 'fixture-dept-field',
+              staticLabel: 'Department',
+              enabled: true,
+              focused: false,
+              editable: true,
+              isEmpty: true,
+              localValueSha256: createHash('sha256').update('', 'utf8').digest('hex'),
+            }],
+          }],
+        }
+      },
+      async pointToControl() {
+        if (capturedRuntime !== undefined && currentRevSeq === 1) {
+          /* Native Take over pauses mid-tool at revSeq=2, stale revSeq=1 is rejected, then valid revSeq=2 resumes! */
+          currentRevSeq = 2
+          capturedRuntime.revokeAndPause(2)
+          try {
+            capturedRuntime.resumeFromNative(1)
+          } catch {
+            staleResumeRejected = true
+          }
+          setTimeout(() => {
+            capturedRuntime?.resumeFromNative(2)
+          }, 30)
+        }
+        return { ok: true, fallbackToText: true, detail: 'ok' }
+      },
+      async proposeEdit() { return { outcome: 'refused-revoked', detail: 'guide' } },
+    }
+
+    const res = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-pause-resume',
+      policy,
+      ticket: {
+        ticketId: 'ticket-pr-1',
+        issuedAtMs: Date.now(),
+        taskText: 'Guide me through the fixture',
+        taskTextDigest: createHash('sha256').update('Guide me through the fixture', 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.two-window',
+        targetSigningTeam: 'adhoc',
+        targetVersion: '1.0',
+        appDisplayName: 'Two Window Fixture',
+        mode: 'guide',
+        imagePolicy: 'text-only',
+        route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper,
+      onRuntimeReady: (activeRt) => { capturedRuntime = activeRt },
+    })
+
+    expect(staleResumeRejected).toBe(true)
+    expect(res.ok).toBe(true)
+    expect(res.outcome).toBe('completed')
+    expect(res.text).toBe('Resumed and completed guidance.')
+    expect(httpTurn).toBe(2)
+  })
 })

@@ -177,6 +177,29 @@ bool assist_recv_frame(
   int32_t timeout_ms
 );
 
+typedef struct {
+  uint8_t hdr[18];
+  size_t hdr_read;
+  uint16_t frame_type;
+  uint32_t payload_len;
+  uint8_t *payload;
+  size_t payload_read;
+} AssistFrameReadState;
+
+void assist_frame_read_state_reset(AssistFrameReadState *state);
+
+bool assist_recv_frame_wakeable_buffered(
+  int sock_fd,
+  int wake_fd,
+  uint64_t expected_seq,
+  AssistFrameReadState *state,
+  uint16_t *out_frame_type,
+  uint8_t **out_payload,
+  uint32_t *out_payload_len,
+  int32_t timeout_ms,
+  bool *out_woken
+);
+
 bool assist_recv_frame_wakeable(
   int sock_fd,
   int wake_fd,

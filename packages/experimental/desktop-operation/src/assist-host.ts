@@ -218,9 +218,13 @@ export interface DesktopAssistHostOps {
 
 function queryHostPgid(): number {
   if (process.platform === 'win32') return process.pid
-  const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
-  const parsed = Number(out.stdout.trim())
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
+  try {
+    const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
+    const parsed = Number((out.stdout ?? '').trim())
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
+  } catch {
+    return process.pid
+  }
 }
 
 function inspectProcessDarwin(
@@ -338,13 +342,18 @@ export function createDarwinTeardownPlatformOps(options?: {
   readonly canonicalLockPath?: string
   readonly sealedAppRoot?: string
 }): TeardownPlatformOps {
-  const hostPgid = queryHostPgid()
+  let cachedHostPgid: number | undefined
+  const getHostPgid = (): number => {
+    if (cachedHostPgid === undefined) cachedHostPgid = queryHostPgid()
+    return cachedHostPgid
+  }
   const canonicalLockPath = options?.canonicalLockPath
   const sealedAppRoot = options?.sealedAppRoot
 
   return {
     ...posixFsTeardownOps,
     probeProcessGroupAlive(pgid: number): boolean {
+      const hostPgid = getHostPgid()
       if (!Number.isInteger(pgid) || pgid <= 1 || pgid === hostPgid) return false
       try {
         process.kill(-pgid, 0)
@@ -359,14 +368,15 @@ export function createDarwinTeardownPlatformOps(options?: {
     waitpidNoHang(pid: number): 'running' | 'stopped' | 'exited' | 'echild' {
       if (!Number.isInteger(pid) || pid <= 0) return 'echild'
       const ps = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' })
-      if (ps.status !== 0) return 'echild'
-      const state = ps.stdout.trim()
+      if (ps.error !== undefined || ps.status !== 0) return 'echild'
+      const state = (ps.stdout ?? '').trim()
       if (state.length === 0) return 'echild'
       if (state.startsWith('Z')) return 'exited'
       if (state.startsWith('T')) return 'stopped'
       return 'running'
     },
     signalProcess(pidOrNegPgid: number, signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL'): 'ok' | 'esrch' {
+      const hostPgid = getHostPgid()
       /* HARD SAFETY GUARD: NEVER signal the calling Host process or its own process group! */
       if (pidOrNegPgid === process.pid || pidOrNegPgid === -hostPgid || (pidOrNegPgid < 0 && -pidOrNegPgid === hostPgid)) {
         return 'esrch'
@@ -989,6 +999,7 @@ export class DesktopAssistService {
 
     let leaseSet: DesktopLeaseSet | undefined
     let tokenHandle: Awaited<ReturnType<typeof createRunTokenFile>> | undefined
+    let createdTokenPath: string | undefined
     let sentinel: SentinelSocketPair | undefined
     let recordPublished = false
     let recordPath = activeTeardownPath(canonicalAppDataDir)
@@ -997,8 +1008,13 @@ export class DesktopAssistService {
     let disposePong: (() => void) | undefined
     let disposeClosed: (() => void) | undefined
     let runTeardownOps: TeardownPlatformOps | undefined
+    let hostWatchdogTimer: ReturnType<typeof setInterval> | undefined
 
     const cleanupPartial = async (): Promise<void> => {
+      if (hostWatchdogTimer !== undefined) {
+        clearInterval(hostWatchdogTimer)
+        hostWatchdogTimer = undefined
+      }
       disposePong?.()
       disposeClosed?.()
       if (ownShellChannel) shellChannel.dispose?.()
@@ -1030,6 +1046,9 @@ export class DesktopAssistService {
         } catch {
           // Best-effort cleanup on launch failure/cancellation.
         }
+      } else if (createdTokenPath !== undefined) {
+        /* Unlink unpublished token file so setup exceptions leave zero stray tokens on disk! */
+        try { await unlink(createdTokenPath) } catch { /* absent */ }
       }
       sentinel?.closeRead()
       if (leaseSet !== undefined) {
@@ -1060,7 +1079,8 @@ export class DesktopAssistService {
       const runId = `assist_${randomUUID()}`
       recordPath = activeTeardownPath(canonicalAppDataDir)
       const tokenPath = launchTokenPath(canonicalAppDataDir, runId)
-      const sentinelSockPath = join(canonicalAppDataDir, 'assist-runs', `${runId}.sentinel.sock`)
+      /* Keep Unix socket path short (< 32 bytes) in /tmp independent of HOME / Application Support length (macOS SUN_LEN=104). */
+      const sentinelSockPath = `/tmp/octs-${randomUUID().replaceAll('-', '').slice(0, 14)}.s`
       const canonicalLockPath = lockFilePath(canonicalAppDataDir)
 
       /* 2. Host acquires canonical + legacy override locks BEFORE publishing pending-spawn! */
@@ -1079,9 +1099,19 @@ export class DesktopAssistService {
         return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed after acquiring lease' }
       }
 
-      /* 3. Create exclusive token file and real Unix socketpair sentinel! */
-      tokenHandle = await createRunTokenFile(tokenPath)
-      sentinel = await createSentinelSocketPair(sentinelSockPath)
+      /* 3. Create exclusive token file and real Unix socketpair sentinel (catching ALL exceptions to unwind lock/token)! */
+      try {
+        tokenHandle = await createRunTokenFile(tokenPath)
+        createdTokenPath = tokenPath
+        sentinel = await createSentinelSocketPair(sentinelSockPath)
+      } catch (error: unknown) {
+        await cleanupPartial()
+        return {
+          ok: false,
+          code: 'LAUNCH_FAILED',
+          reason: `Failed to prepare run token or sentinel socket: ${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
       if (isAborted()) {
         await cleanupPartial()
         return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed before publishing pending-spawn' }
@@ -1167,6 +1197,10 @@ export class DesktopAssistService {
         detached: false,
         env: childEnv,
       })
+      let spawnError: Error | undefined
+      child.on('error', (err: Error) => {
+        spawnError = err
+      })
 
       /* Immediately close Host's own copies of tokenFd and sentinelWriteFd right after spawn! */
       const thAfterSpawn = tokenHandle
@@ -1176,10 +1210,12 @@ export class DesktopAssistService {
 
       const supervisorPid = child.pid ?? 0
       const hostPgid = queryHostPgid()
-      let supProbe = runTeardownOps.inspectProcess(supervisorPid)
+      let supProbe = supervisorPid > 0 ? runTeardownOps.inspectProcess(supervisorPid) : undefined
       const waitPgidDeadline = Date.now() + 200
       while (
-        (supProbe === undefined || supProbe.pgid === hostPgid || supProbe.pgid !== supervisorPid)
+        spawnError === undefined
+        && supervisorPid > 0
+        && (supProbe === undefined || supProbe.pgid === hostPgid || supProbe.pgid !== supervisorPid)
         && Date.now() < waitPgidDeadline
         && child.exitCode === null
       ) {
@@ -1187,12 +1223,20 @@ export class DesktopAssistService {
         supProbe = runTeardownOps.inspectProcess(supervisorPid)
       }
 
-      if (supProbe === undefined || supProbe.pgid === hostPgid || supProbe.pgid !== supervisorPid) {
+      if (
+        spawnError !== undefined
+        || supervisorPid <= 0
+        || supProbe === undefined
+        || supProbe.pgid === hostPgid
+        || supProbe.pgid !== supervisorPid
+      ) {
         await cleanupPartial()
         return {
           ok: false,
           code: 'LAUNCH_FAILED',
-          reason: `Supervisor failed to establish isolated subordinate PGID (pid=${String(supervisorPid)}, pgid=${String(supProbe?.pgid ?? -1)}, hostPgid=${String(hostPgid)})`,
+          reason: spawnError !== undefined
+            ? `Failed to spawn supervised helper: ${spawnError.message}`
+            : `Supervisor failed to establish isolated subordinate PGID (pid=${String(supervisorPid)}, pgid=${String(supProbe?.pgid ?? -1)}, hostPgid=${String(hostPgid)})`,
         }
       }
 
@@ -1214,9 +1258,16 @@ export class DesktopAssistService {
 
       const controlStream = child.stdio[3]
       const statusStream = child.stdio[4]
+      if (controlStream && 'on' in controlStream) {
+        controlStream.on('error', () => { /* ignore async EPIPE if supervisor exits before write completes */ })
+      }
       const sendControl = (payload: Record<string, unknown>): void => {
         if (controlStream && 'write' in controlStream && !controlStream.destroyed) {
-          controlStream.write(`${JSON.stringify(payload)}\n`)
+          try {
+            controlStream.write(`${JSON.stringify(payload)}\n`)
+          } catch {
+            /* ignore synchronous write error on closing pipe */
+          }
         }
       }
 
@@ -1298,14 +1349,39 @@ export class DesktopAssistService {
         })
       })
 
-      /* Forward ONLY authentic upstream shell pongs from the verified carrier channel! */
+      /* Forward ONLY authentic upstream shell pongs from the verified carrier channel & enforce Host-side monotonic deadline! */
+      const activeHostOps = runTeardownOps
+      let lastVerifiedShellPongMs = activeHostOps.nowMs()
+      const upstreamBudgetMs = this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit
+      const hostStopRef: { current?: () => void } = {}
+
       disposePong = shellChannel.onVerifiedShellPong(() => {
+        const now = activeHostOps.nowMs()
+        if (now - lastVerifiedShellPongMs >= upstreamBudgetMs) {
+          hostStopRef.current?.()
+          return
+        }
+        lastVerifiedShellPongMs = now
         sendControl({ type: 'shell_pong' })
       })
       disposeClosed = shellChannel.onShellClosed(() => {
         sendControl({ type: 'stop' })
         if (controlStream && 'end' in controlStream) controlStream.end()
+        hostStopRef.current?.()
       })
+      hostWatchdogTimer = setInterval(() => {
+        const now = activeHostOps.nowMs()
+        if (now - lastVerifiedShellPongMs >= Math.max(1, upstreamBudgetMs - 20)) {
+          if (hostWatchdogTimer !== undefined) {
+            clearInterval(hostWatchdogTimer)
+            hostWatchdogTimer = undefined
+          }
+          sendControl({ type: 'stop' })
+          if (controlStream && 'end' in controlStream) controlStream.end()
+          hostStopRef.current?.()
+        }
+      }, 25)
+      hostWatchdogTimer.unref?.()
 
       const helperConfig = {
         signingMode,
@@ -1397,6 +1473,8 @@ export class DesktopAssistService {
       const activeTeardownOps = runTeardownOps
       const activeDisposePong = disposePong
       const activeDisposeClosed = disposeClosed
+      const activeWatchdogTimer = hostWatchdogTimer
+      hostWatchdogTimer = undefined
       disposePong = undefined
       disposeClosed = undefined
 
@@ -1404,6 +1482,7 @@ export class DesktopAssistService {
       const stop = async (): Promise<TeardownResult> => {
         if (teardownPromise !== undefined) return teardownPromise
         teardownPromise = (async () => {
+          if (activeWatchdogTimer !== undefined) clearInterval(activeWatchdogTimer)
           activeDisposePong?.()
           activeDisposeClosed?.()
           if (ownShellChannel) shellChannel.dispose?.()
@@ -1432,6 +1511,7 @@ export class DesktopAssistService {
         return teardownPromise
       }
 
+      hostStopRef.current = () => { void stop() }
       this.activeRun = { runId, stop }
       void exited.then(() => {
         void stop()
@@ -1447,6 +1527,13 @@ export class DesktopAssistService {
         handshakeReady,
         stop,
         exited,
+      }
+    } catch (error: unknown) {
+      await cleanupPartial()
+      return {
+        ok: false,
+        code: 'LAUNCH_FAILED',
+        reason: `Unexpected assistance launch error: ${error instanceof Error ? error.message : String(error)}`,
       }
     } finally {
       if (this.inFlightLaunch === inFlight) {

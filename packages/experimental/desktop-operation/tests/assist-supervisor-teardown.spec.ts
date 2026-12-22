@@ -533,6 +533,40 @@ describe('ChainLivenessWatchdog, real subordinate PGID shell-hang enforcement, a
     watchdog.dispose()
   })
 
+  it('defers downstream heartbeat timeout while awaiting human consent, while still revoking on upstream shell-hang', () => {
+    let now = 20_000
+    let revokedReason = ''
+    let childExited = false
+
+    const watchdog = new ChainLivenessWatchdog(
+      { helperHeartbeatMs: 100, helperHeartbeatMissLimit: 3, helperShutdownGraceMs: 100 },
+      {
+        nowMs: () => now,
+        onRevoke: (reason) => { revokedReason = reason },
+        onForceKill: () => {},
+        isChildExited: () => childExited,
+      },
+    )
+
+    /* During human Start consent (>2.5 s), continuous upstream shell pongs keep the helper alive! */
+    watchdog.setAwaitingConsent(true)
+    for (let step = 1; step <= 30; step += 1) {
+      now += 100
+      expect(watchdog.recordShellPong()).toBe(true)
+      watchdog.evaluate()
+      expect(revokedReason).toBe('')
+    }
+
+    /* Even while awaiting consent, stopping upstream shell pongs MUST still revoke as shell-hang! */
+    now += 350
+    watchdog.evaluate()
+    expect(revokedReason).toBe('shell-hang')
+    childExited = true
+    watchdog.evaluate()
+    expect(watchdog.isTerminated()).toBe(true)
+    watchdog.dispose()
+  })
+
   it('refuses default-off launch and unverified signature, and terminates a real hung-shell child in its own subordinate PGID within budget', async () => {
     /* Default-off policy (guideEnabled: false) MUST refuse to launch. */
     expect(() => launchSupervisedAssistHelper({

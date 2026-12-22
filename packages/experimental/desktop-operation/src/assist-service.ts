@@ -501,8 +501,11 @@ export class DesktopAssistRuntime {
   }
 
   /** Pause and revoke current grant immediately on Take over or conflicting target input. */
-  revokeAndPause(): void {
+  revokeAndPause(revocationSeq?: number): void {
     if (this.state === 'terminated' || this.state === 'stopping' || this.state === 'unresolved') return
+    if (typeof revocationSeq === 'number' && Number.isFinite(revocationSeq) && revocationSeq > this.helperRevocationSeq) {
+      this.helperRevocationSeq = revocationSeq
+    }
     this.grantGeneration += 1
     this.observationPermitUsed = true
     this.controlBindings.clear()
@@ -512,10 +515,18 @@ export class DesktopAssistRuntime {
     }
   }
 
-  /** Resume a paused task ONLY via verified native Resume; unresolved submissions require termination. */
-  resumeFromNative(): void {
+  /** Resume a paused task ONLY via verified native Resume with monotonic revocationSeq; unresolved submissions require termination. */
+  resumeFromNative(revocationSeq?: number): void {
     if (this.state !== 'paused') {
       throw new Error(`desktop-assist: cannot resume from state '${this.state}'`)
+    }
+    if (typeof revocationSeq === 'number' && Number.isFinite(revocationSeq)) {
+      if (revocationSeq < this.helperRevocationSeq) {
+        throw new Error(
+          `desktop-assist: rejected stale native Resume (seq=${String(revocationSeq)} < ${String(this.helperRevocationSeq)})`,
+        )
+      }
+      this.helperRevocationSeq = revocationSeq
     }
     this.grantGeneration += 1
     this.revocationController = new AbortController()
@@ -1137,13 +1148,45 @@ export class DesktopAssistRuntime {
         throw new LlmError('desktop-assist: blocked dispatch with unauthorized system prompt', 'INVALID_REQUEST')
       }
       const allowedTools = new Set(this.admittedToolNames())
-      const expectedSchemas: Readonly<Record<string, {
-        readonly required: readonly string[]
-        readonly props: Readonly<Record<string, string>>
+      const canonicalizeJson = (val: unknown): string => {
+        if (val === null || typeof val !== 'object') return JSON.stringify(val)
+        if (Array.isArray(val)) return `[${val.map(canonicalizeJson).join(',')}]`
+        const rec = val as Record<string, unknown>
+        const keys = Object.keys(rec).sort()
+        return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalizeJson(rec[k])}`).join(',')}}`
+      }
+      const expectedToolSpecs: Readonly<Record<string, {
+        readonly description: string
+        readonly input_schema: Record<string, unknown>
       }>> = {
-        observe_app: { required: [], props: {} },
-        point_to_control: { required: ['controlRef', 'instruction'], props: { controlRef: 'string', instruction: 'string' } },
-        propose_edit: { required: ['controlRef', 'requestedValue'], props: { controlRef: 'string', requestedValue: 'string' } },
+        observe_app: {
+          description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.',
+          input_schema: { type: 'object', properties: {}, additionalProperties: false },
+        },
+        point_to_control: {
+          description: 'Point to a control by opaque controlRef to guide the user.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              controlRef: { type: 'string' },
+              instruction: { type: 'string' },
+            },
+            required: ['controlRef', 'instruction'],
+            additionalProperties: false,
+          },
+        },
+        propose_edit: {
+          description: 'Submit one serialized background edit to an allowlisted non-focused text field by opaque controlRef.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              controlRef: { type: 'string' },
+              requestedValue: { type: 'string' },
+            },
+            required: ['controlRef', 'requestedValue'],
+            additionalProperties: false,
+          },
+        },
       }
       if (Array.isArray(body.tools)) {
         for (const t of body.tools) {
@@ -1152,37 +1195,28 @@ export class DesktopAssistRuntime {
           if (!allowedTools.has(name)) {
             throw new LlmError(`desktop-assist: blocked unapproved tool '${name}' in serialized request`, 'INVALID_REQUEST')
           }
+          const expected = expectedToolSpecs[name]
           const schema = obj !== undefined && typeof obj.input_schema === 'object' && obj.input_schema !== null
             ? obj.input_schema as Record<string, unknown>
             : undefined
-          const spec = expectedSchemas[name]
-          if (schema === undefined || spec === undefined || schema.type !== 'object') {
+          if (obj === undefined || expected === undefined || schema === undefined) {
             throw new LlmError(`desktop-assist: blocked invalid tool input_schema for '${name}'`, 'INVALID_REQUEST')
           }
-          const rawProps = typeof schema.properties === 'object' && schema.properties !== null && !Array.isArray(schema.properties)
-            ? schema.properties as Record<string, unknown>
-            : undefined
-          const expectedKeys = Object.keys(spec.props).sort()
-          const actualKeys = rawProps === undefined ? [] : Object.keys(rawProps).sort()
-          if (actualKeys.length !== expectedKeys.length || actualKeys.some((k, i) => k !== expectedKeys[i])) {
-            throw new LlmError(`desktop-assist: blocked altered tool parameter schema for '${name}'`, 'INVALID_REQUEST')
+          if (obj.description !== expected.description) {
+            throw new LlmError(`desktop-assist: blocked altered tool description for '${name}'`, 'INVALID_REQUEST')
           }
-          for (const key of expectedKeys) {
-            const propDef = rawProps?.[key]
-            const propType = typeof propDef === 'object' && propDef !== null ? (propDef as Record<string, unknown>).type : undefined
-            if (propType !== spec.props[key]) {
-              throw new LlmError(`desktop-assist: blocked altered tool parameter type for '${name}.${key}'`, 'INVALID_REQUEST')
-            }
+          /* Normalize absent additionalProperties from defineTool while rejecting explicit additionalProperties=true or extra keywords! */
+          const normalizedExpected = { ...expected.input_schema }
+          const normalizedActual = { ...schema }
+          if (normalizedActual.additionalProperties === undefined) {
+            delete normalizedExpected.additionalProperties
           }
-          const rawReq = Array.isArray(schema.required) ? schema.required : []
-          const sortedReq = rawReq.filter((r): r is string => typeof r === 'string').sort()
-          const expectedReq = [...spec.required].sort()
-          if (rawReq.length !== expectedReq.length || sortedReq.some((r, i) => r !== expectedReq[i])) {
-            throw new LlmError(`desktop-assist: blocked altered required parameters for '${name}'`, 'INVALID_REQUEST')
+          if (canonicalizeJson(normalizedActual) !== canonicalizeJson(normalizedExpected)) {
+            throw new LlmError(`desktop-assist: blocked altered tool input_schema for '${name}'`, 'INVALID_REQUEST')
           }
-          for (const schemaKey of Object.keys(schema)) {
-            if (schemaKey !== 'type' && schemaKey !== 'properties' && schemaKey !== 'required' && schemaKey !== 'additionalProperties') {
-              throw new LlmError(`desktop-assist: blocked extra tool schema field '${schemaKey}' on '${name}'`, 'INVALID_REQUEST')
+          for (const toolKey of Object.keys(obj)) {
+            if (toolKey !== 'name' && toolKey !== 'description' && toolKey !== 'input_schema') {
+              throw new LlmError(`desktop-assist: blocked extra tool field '${toolKey}' on '${name}'`, 'INVALID_REQUEST')
             }
           }
         }

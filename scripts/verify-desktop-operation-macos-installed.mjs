@@ -1184,7 +1184,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const interactiveFixture = args.includes('--interactive-fixture')
   const fixtureIdx = args.indexOf('--fixture-app')
   const fixtureApp = fixtureIdx !== -1 ? args[fixtureIdx + 1] : undefined
-  const appTarget = args.find((a, idx) => !a.startsWith('--') && idx !== fixtureIdx + 1)
+  const appTarget = args.find((a, idx) => !a.startsWith('--') && (fixtureIdx === -1 || idx !== fixtureIdx + 1))
   assert(appTarget, 'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-only] [--interactive-fixture --fixture-app <path>] <path/to/octopus_DSH.app>')
   if (assistOnly) {
     const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget, {

@@ -614,4 +614,98 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     holderProc.kill('SIGKILL')
     await new Promise<void>(r => holderProc.once('exit', () => r()))
   })
+
+  it('uses a short sentinel socket path for 140+ byte macOS appData paths and unwinds lease + unpublished token on spawn failure', async () => {
+    if (process.platform !== 'darwin') return
+    const base = await makeTempDir()
+    const longAppData = join(
+      base,
+      'Library',
+      'Application Support',
+      'studio.octopus.dsh.very-long-profile-segment-to-exceed-macos-104-byte-sun-path-limit',
+      'nested-state',
+    )
+    const home = join(base, 'home')
+    await mkdir(longAppData, { recursive: true })
+    await mkdir(home, { recursive: true })
+
+    /* Bundle structure with required files (non-executable node triggers real spawn EACCES AFTER short sentinel bind!). */
+    const fakeApp = join(base, 'octopus_DSH.app')
+    const fakeNode = join(fakeApp, 'Contents/Resources/resources/node')
+    const fakeHelper = join(fakeApp, 'Contents/Helpers/octopus-assist-helper')
+    const fakeSup = join(
+      fakeApp,
+      'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js',
+    )
+    const fakeWrk = join(
+      fakeApp,
+      'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js',
+    )
+    await mkdir(join(fakeApp, 'Contents/Helpers'), { recursive: true })
+    await mkdir(join(fakeApp, 'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib'), { recursive: true })
+    await writeFile(fakeNode, 'not-executable')
+    await writeFile(fakeHelper, 'not-executable')
+    await writeFile(fakeSup, 'export {}\n')
+    await writeFile(fakeWrk, 'export {}\n')
+
+    const sealedPolicy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: 'http://127.0.0.1:43210/anthropic/v1/messages',
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const service = new DesktopAssistService({}, [], {
+      execPath: () => fakeNode,
+      env: () => ({ OCTOPUS_APP_DATA: longAppData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      verifyCarrierAncestry: () => true,
+      shellLivenessChannel: {
+        carrierKind: 'tauri-shell-ipc',
+        onVerifiedShellPong: () => () => {},
+        onShellClosed: () => () => {},
+      },
+      sealedPolicy,
+      teardownOps: makeFakeTeardownOps(),
+    })
+
+    /* First attempt must NOT fail with EINVAL on sentinel bind; it reaches real spawn (EACCES) and unwinds lease + token! */
+    const first = await service.launchTask({
+      mode: 'guide',
+      taskText: 'Test long appData sentinel path',
+      targetPid: 4242,
+      targetBundleId: 'dev.octopus.two-window',
+      targetSigningTeam: 'adhoc',
+      targetVersion: '1.0',
+      appDisplayName: 'Two Window Fixture',
+    })
+    expect(first.ok).toBe(false)
+    if (!first.ok) {
+      expect(first.code).toBe('LAUNCH_FAILED')
+      expect(first.reason).not.toContain('EINVAL')
+    }
+
+    /* Second attempt in the same process must NOT be blocked by a leaked lease lock! */
+    const second = await service.launchTask({
+      mode: 'guide',
+      taskText: 'Retry after unwound spawn failure',
+      targetPid: 4242,
+      targetBundleId: 'dev.octopus.two-window',
+      targetSigningTeam: 'adhoc',
+      targetVersion: '1.0',
+      appDisplayName: 'Two Window Fixture',
+    })
+    expect(second.ok).toBe(false)
+    if (!second.ok) {
+      expect(second.code).toBe('LAUNCH_FAILED')
+      expect(second.reason).not.toContain('already in progress')
+      expect(second.reason).not.toContain('EINVAL')
+    }
+  })
 })
