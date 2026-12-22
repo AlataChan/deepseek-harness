@@ -80,7 +80,7 @@ describe('DeepSeekAdapter strict inline-only and pre-dispatch gate (desktop-assi
 
     const inspected: DeepSeekPreDispatchRequest[] = []
     const resolveImageAccess = vi.fn(() => ({ readonlyPath: '/Users/secret/private/crop.png' }))
-    const prepareExtensionsSpy = vi.fn(async () => ({ fields: { injected_ext: true }, accept: async () => {} }))
+    const prepareExtensionsSpy = vi.fn(async () => ({ fields: {}, accept: async () => {} }))
 
     const imgRef = makeImageRef('att-masked-1')
     const toolCallId = ToolCallId('call-obs-1')

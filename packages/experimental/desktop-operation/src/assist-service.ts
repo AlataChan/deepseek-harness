@@ -348,6 +348,8 @@ export class DesktopAssistRuntime {
   private helperRevocationSeq = 1
   private observationPermitGeneration: number | undefined
   private observationPermitUsed = true
+  private preDispatchGuardBound = false
+  private awaitingModelDeliveryAfterEdit = false
   private verifiedEditCount = 0
   private inFlightToolCall = false
   private pendingTeardownConfirmation = false
@@ -371,6 +373,12 @@ export class DesktopAssistRuntime {
 
   /** Current shared lifecycle state. */
   getState(): DesktopAssistState { return this.state }
+
+  /** Last revocation sequence number observed from the helper. */
+  getLastObservedRevocationSeq(): number { return this.helperRevocationSeq }
+
+  /** Mark that the latest logged observation has been delivered to a model request step. */
+  markModelStepDispatched(): void { this.awaitingModelDeliveryAfterEdit = false }
 
   /** Current grant generation (increments on start, takeover, pause, stop, ownership loss, resume). */
   getGrantGeneration(): number { return this.grantGeneration }
@@ -632,7 +640,8 @@ export class DesktopAssistRuntime {
         for (let idx = 0; idx < win.controls.length && controls.length < this.policy.maxObservationNodes; idx += 1) {
           const ctrl = win.controls[idx]
           if (ctrl === undefined) continue
-          const controlRef = `ctrl_${String(win.windowIndex)}_${String(idx)}_r${String(nextRev)}`
+          /* Unpredictable opaque controlRef per observation prevents prespecifying future refs in multi-call turns. */
+          const controlRef = `ctrl_${randomUUID().replaceAll('-', '').slice(0, 12)}`
           this.controlBindings.set(controlRef, {
             controlRef,
             windowRef,
@@ -738,10 +747,17 @@ export class DesktopAssistRuntime {
     if (ticket.mode !== 'edit') {
       throw new Error('desktop-assist: propose_edit is not registered or permitted in Guide me mode')
     }
+    if (this.preDispatchGuardBound && this.awaitingModelDeliveryAfterEdit) {
+      return this.formatEditResult('none', 'rejected', 'Edit declined', 'unknown', 'unknown', false)
+    }
     const binding = this.controlBindings.get(input.controlRef)
     if (binding === undefined || !binding.editable) {
       return this.formatEditResult('none', 'rejected', 'Edit declined', 'unknown', 'unknown', false)
     }
+    /* Invalidate bindings & require a new model dispatch before another edit so a same-response
+       multi-call cannot execute a second edit before the fresh observation is logged and delivered. */
+    this.controlBindings.clear()
+    this.awaitingModelDeliveryAfterEdit = true
 
     const allowlisted = this.policy.editAllowlist.some(entry =>
       entry.bundleId === ticket.targetBundleId
@@ -1040,9 +1056,11 @@ export class DesktopAssistRuntime {
       readonly expectedApiKey?: string
       readonly expectedSystemPrompt?: string
       readonly expectedTaskText?: string
+      readonly expectedInitialUserText?: string
       readonly allowedImageBase64s?: ReadonlySet<string>
     },
   ): (request: DeepSeekPreDispatchRequest) => void {
+    this.preDispatchGuardBound = true
     const expectedGeneration = this.grantGeneration
     return (request: DeepSeekPreDispatchRequest) => {
       if (this.revocationController.signal.aborted
@@ -1119,10 +1137,13 @@ export class DesktopAssistRuntime {
         throw new LlmError('desktop-assist: blocked dispatch with unauthorized system prompt', 'INVALID_REQUEST')
       }
       const allowedTools = new Set(this.admittedToolNames())
-      const expectedToolParamKeys: Readonly<Record<string, readonly string[]>> = {
-        observe_app: [],
-        point_to_control: ['controlRef', 'instruction'],
-        propose_edit: ['controlRef', 'requestedValue'],
+      const expectedSchemas: Readonly<Record<string, {
+        readonly required: readonly string[]
+        readonly props: Readonly<Record<string, string>>
+      }>> = {
+        observe_app: { required: [], props: {} },
+        point_to_control: { required: ['controlRef', 'instruction'], props: { controlRef: 'string', instruction: 'string' } },
+        propose_edit: { required: ['controlRef', 'requestedValue'], props: { controlRef: 'string', requestedValue: 'string' } },
       }
       if (Array.isArray(body.tools)) {
         for (const t of body.tools) {
@@ -1134,12 +1155,35 @@ export class DesktopAssistRuntime {
           const schema = obj !== undefined && typeof obj.input_schema === 'object' && obj.input_schema !== null
             ? obj.input_schema as Record<string, unknown>
             : undefined
-          const props = schema !== undefined && typeof schema.properties === 'object' && schema.properties !== null
-            ? Object.keys(schema.properties as Record<string, unknown>).sort()
-            : []
-          const expectedKeys = [...(expectedToolParamKeys[name] ?? [])].sort()
-          if (props.length !== expectedKeys.length || props.some((k, i) => k !== expectedKeys[i])) {
+          const spec = expectedSchemas[name]
+          if (schema === undefined || spec === undefined || schema.type !== 'object') {
+            throw new LlmError(`desktop-assist: blocked invalid tool input_schema for '${name}'`, 'INVALID_REQUEST')
+          }
+          const rawProps = typeof schema.properties === 'object' && schema.properties !== null && !Array.isArray(schema.properties)
+            ? schema.properties as Record<string, unknown>
+            : undefined
+          const expectedKeys = Object.keys(spec.props).sort()
+          const actualKeys = rawProps === undefined ? [] : Object.keys(rawProps).sort()
+          if (actualKeys.length !== expectedKeys.length || actualKeys.some((k, i) => k !== expectedKeys[i])) {
             throw new LlmError(`desktop-assist: blocked altered tool parameter schema for '${name}'`, 'INVALID_REQUEST')
+          }
+          for (const key of expectedKeys) {
+            const propDef = rawProps?.[key]
+            const propType = typeof propDef === 'object' && propDef !== null ? (propDef as Record<string, unknown>).type : undefined
+            if (propType !== spec.props[key]) {
+              throw new LlmError(`desktop-assist: blocked altered tool parameter type for '${name}.${key}'`, 'INVALID_REQUEST')
+            }
+          }
+          const rawReq = Array.isArray(schema.required) ? schema.required : []
+          const sortedReq = rawReq.filter((r): r is string => typeof r === 'string').sort()
+          const expectedReq = [...spec.required].sort()
+          if (rawReq.length !== expectedReq.length || sortedReq.some((r, i) => r !== expectedReq[i])) {
+            throw new LlmError(`desktop-assist: blocked altered required parameters for '${name}'`, 'INVALID_REQUEST')
+          }
+          for (const schemaKey of Object.keys(schema)) {
+            if (schemaKey !== 'type' && schemaKey !== 'properties' && schemaKey !== 'required' && schemaKey !== 'additionalProperties') {
+              throw new LlmError(`desktop-assist: blocked extra tool schema field '${schemaKey}' on '${name}'`, 'INVALID_REQUEST')
+            }
           }
         }
       }
@@ -1151,14 +1195,29 @@ export class DesktopAssistRuntime {
       const allowImages = this.activeTicket.imagePolicy === 'masked' && this.policy.imageAssistEnabled
       const effectiveAllowedImages = authorized?.allowedImageBase64s ?? this.loggedImageBase64s
       const expectedTask = authorized?.expectedTaskText ?? this.activeTicket.taskText
+      const expectedInitial = authorized?.expectedInitialUserText
       const messages = Array.isArray(body.messages) ? body.messages : []
       let sawExpectedTask = expectedTask.length === 0
-      const inspectContentBlock = (blk: unknown): void => {
+      const inspectContentBlock = (blk: unknown, isFirstUserMsg: boolean): void => {
         if (typeof blk !== 'object' || blk === null) return
         const b = blk as Record<string, unknown>
         if (b.type === 'text' && typeof b.text === 'string' && expectedTask.length > 0) {
-          if (b.text === expectedTask || b.text.startsWith(`${expectedTask}\n\nObservation:\n`)) {
+          if (expectedInitial !== undefined && isFirstUserMsg) {
+            if (b.text !== expectedInitial) {
+              throw new LlmError('desktop-assist: blocked altered initial observation/task payload', 'INVALID_REQUEST')
+            }
             sawExpectedTask = true
+          } else if (b.text === expectedTask) {
+            sawExpectedTask = true
+          } else if (expectedInitial === undefined && b.text.startsWith(`${expectedTask}\n\nObservation:\n`)) {
+            const obsSlice = b.text.slice(`${expectedTask}\n\nObservation:\n`.length)
+            try {
+              const parsedObs: unknown = JSON.parse(obsSlice)
+              if (!Array.isArray(parsedObs)) throw new Error('non-array')
+              sawExpectedTask = true
+            } catch {
+              throw new LlmError('desktop-assist: blocked altered or trailing text after observation payload', 'INVALID_REQUEST')
+            }
           }
         }
         if (b.type === 'image') {
@@ -1174,19 +1233,24 @@ export class DesktopAssistRuntime {
           }
         }
         if (b.type === 'tool_result' && Array.isArray(b.content)) {
-          for (const nested of b.content) inspectContentBlock(nested)
+          for (const nested of b.content) inspectContentBlock(nested, false)
         }
       }
+      let seenFirstUser = false
       for (const msg of messages) {
         if (typeof msg !== 'object' || msg === null) continue
-        const content = (msg as Record<string, unknown>).content
+        const msgRec = msg as Record<string, unknown>
+        const isFirstUser = !seenFirstUser && msgRec.role === 'user'
+        if (isFirstUser) seenFirstUser = true
+        const content = msgRec.content
         if (Array.isArray(content)) {
-          for (const blk of content) inspectContentBlock(blk)
+          for (const blk of content) inspectContentBlock(blk, isFirstUser)
         }
       }
       if (!sawExpectedTask) {
         throw new LlmError('desktop-assist: blocked dispatch missing authorized task text', 'INVALID_REQUEST')
       }
+      this.awaitingModelDeliveryAfterEdit = false
     }
   }
 

@@ -724,6 +724,97 @@ bool assist_recv_frame(
   return true;
 }
 
+static bool read_exact_deadline_wakeable(
+  int fd,
+  int wake_fd,
+  uint8_t *buf,
+  size_t len,
+  uint64_t deadline_ns,
+  bool *out_woken
+) {
+  if (out_woken) *out_woken = false;
+  size_t off = 0;
+  while (off < len) {
+    uint64_t now = assist_monotonic_ns();
+    if (now >= deadline_ns) return false;
+    int timeout_ms = (int)((deadline_ns - now) / 1000000ULL);
+    if (timeout_ms <= 0) timeout_ms = 1;
+
+    struct pollfd pfds[2];
+    nfds_t count = 1;
+    pfds[0].fd = fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    if (wake_fd >= 0) {
+      pfds[1].fd = wake_fd;
+      pfds[1].events = POLLIN;
+      pfds[1].revents = 0;
+      count = 2;
+    }
+    int rc = poll(pfds, count, timeout_ms);
+    if (rc <= 0) {
+      if (rc < 0 && errno == EINTR) continue;
+      return false;
+    }
+    if (count == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+      uint8_t drain[64];
+      while (read(wake_fd, drain, sizeof(drain)) > 0) {}
+      if (out_woken) *out_woken = true;
+      return false;
+    }
+    if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+      if (!(pfds[0].revents & POLLIN)) return false;
+    }
+    ssize_t n = read(fd, buf + off, len - off);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return false;
+    }
+    off += (size_t)n;
+  }
+  return true;
+}
+
+bool assist_recv_frame_wakeable(
+  int sock_fd,
+  int wake_fd,
+  uint64_t expected_seq,
+  uint16_t *out_frame_type,
+  uint8_t **out_payload,
+  uint32_t *out_payload_len,
+  int32_t timeout_ms,
+  bool *out_woken
+) {
+  if (out_woken) *out_woken = false;
+  if (sock_fd < 0 || timeout_ms <= 0 || out_frame_type == NULL || out_payload == NULL || out_payload_len == NULL) {
+    return false;
+  }
+  uint64_t deadline_ns = assist_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
+  uint8_t hdr[18];
+  if (!read_exact_deadline_wakeable(sock_fd, wake_fd, hdr, sizeof(hdr), deadline_ns, out_woken)) return false;
+  if (memcmp(hdr, FRAME_MAGIC, 4) != 0) return false;
+  uint64_t seq = read_u64_be(hdr + 4);
+  if (expected_seq > 0 && seq != expected_seq) return false;
+  uint16_t frame_type = (uint16_t)(((uint16_t)hdr[12] << 8) | (uint16_t)hdr[13]);
+  if (!is_valid_frame_type(frame_type)) return false;
+  uint32_t payload_len = read_u32_be(hdr + 14);
+  if (payload_len > 16 * 1024 * 1024) return false;
+
+  uint8_t *buf = (uint8_t *)malloc(payload_len + 1);
+  if (buf == NULL) return false;
+  if (payload_len > 0) {
+    if (!read_exact_deadline_wakeable(sock_fd, wake_fd, buf, payload_len, deadline_ns, out_woken)) {
+      free(buf);
+      return false;
+    }
+  }
+  buf[payload_len] = '\0';
+  *out_frame_type = frame_type;
+  *out_payload = buf;
+  *out_payload_len = payload_len;
+  return true;
+}
+
 int assist_poll_socket_or_wake(int sock_fd, int wake_fd, int32_t timeout_ms) {
   if (sock_fd < 0 || timeout_ms < 0) return -1;
   struct pollfd pfds[2];

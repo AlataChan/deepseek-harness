@@ -501,7 +501,7 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
  * permission-gated live checks; reports exact executed, skipped, and requiredSkipped counts
  * and fails closed whenever any required scenario skips or fails.
  */
-export async function verifyInstalledMacosDesktopAssist(appTarget) {
+export async function verifyInstalledMacosDesktopAssist(appTarget, options = {}) {
   const app = resolve(appTarget)
   const helperBin = join(app, 'Contents/Helpers/octopus-assist-helper')
   const diagBin = join(app, 'Contents/Helpers/octopus-assist-diagnostic-fixture')
@@ -703,15 +703,29 @@ const fiber = ctx.plugin({
   appDataDirectory: appData,
   assetDirectory: join(home, 'missing-assets'),
   statusTimeoutMs: 500,
+  /* Attempt to widen default-off policy from writable profile config; sealed ceiling MUST hold! */
+  assist: {
+    guideEnabled: true,
+    editEnabled: true,
+    imageAssistEnabled: true,
+    editAllowlist: [{
+      bundleId: 'dev.octopus.two-window',
+      signingTeam: 'adhoc',
+      minVersion: '1.0',
+      maxVersion: '2.0',
+      controlRole: 'AXTextField',
+    }],
+  },
 }))
 await fiber
 
 const roster = await ctx.agentPresets.list()
 assert.equal(roster.some(r => r.id === 'desktop-operation'), true, 'legacy desktop-operation preset must stay listed')
 assert.equal(roster.some(r => r.id === 'desktop-assist'), false, 'desktop-assist must stay unlisted')
-assert.equal(ctx.desktopAssist.policy.guideEnabled, false, 'guideEnabled must default off')
-assert.equal(ctx.desktopAssist.policy.editEnabled, false, 'editEnabled must default off')
-assert.equal(ctx.desktopAssist.policy.imageAssistEnabled, false, 'imageAssistEnabled must default off')
+assert.equal(ctx.desktopAssist.policy.guideEnabled, false, 'writable profile must NOT widen guideEnabled')
+assert.equal(ctx.desktopAssist.policy.editEnabled, false, 'writable profile must NOT widen editEnabled')
+assert.equal(ctx.desktopAssist.policy.imageAssistEnabled, false, 'writable profile must NOT widen imageAssistEnabled')
+assert.equal(ctx.desktopAssist.policy.editAllowlist.length, 0, 'writable profile must NOT widen editAllowlist')
 
 let reservedRejected = false
 try { await ctx.agentPresets.resolve('desktop-assist') } catch { reservedRejected = true }
@@ -722,7 +736,9 @@ assert.equal(emptyOverview.status, 'empty-first-use', 'clean first use must repo
 
 const policy = ctx.agentPresets.readOnlyHistoryPolicyFor('desktop-assist')
 assert.ok(policy, 'readOnlyHistoryPolicyFor(desktop-assist) must be registered')
-assert.equal(policy.evaluateHeader({ version: 4, id: SessionId('s-none'), createdAt: 1, isSeeded: false, agentPreset: 'desktop-assist' }).visible, false)
+assert.equal(typeof policy.prepareOperation, 'function', 'non-blocking prepareOperation must be present')
+const emptyEval = await policy.prepareOperation()
+assert.equal(emptyEval.evaluateHeader({ version: 4, id: SessionId('s-none'), createdAt: 1, isSeeded: false, agentPreset: 'desktop-assist' }).visible, false)
 
 const refusal = await ctx.desktopAssist.launchTask({
   mode: 'guide',
@@ -809,10 +825,13 @@ const srv = createServer((reqHttp, res) => {
     res.setHeader('content-type', 'text/event-stream')
     const send = (evts) => res.end(evts.map(e => 'event: ' + e.type + '\\ndata: ' + JSON.stringify(e) + '\\n\\n').join(''))
     if (turn === 1) {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      const refMatch = /controlRef\\\\*":\\\\*"(ctrl_[0-9a-f]+)/.exec(bodyStr)
+      assert.ok(refMatch && refMatch[1], 'expected opaque controlRef in initial observation')
       send([
         { type: 'message_start', message: { id: 'm1', model: 'deepseek-flash', usage: { input_tokens: 10, output_tokens: 1 } } },
         { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu1', name: 'propose_edit', input: {} } },
-        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_0_0_r1', requestedValue: 'DeptA' }) } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: refMatch[1], requestedValue: 'DeptA' }) } },
         { type: 'content_block_stop', index: 0 },
         { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
         { type: 'message_stop' },
@@ -833,14 +852,14 @@ srv.listen(0, '127.0.0.1')
 await once(srv, 'listening')
 const port = srv.address().port
 const endpoint = 'http://127.0.0.1:' + String(port) + '/anthropic/v1/messages'
-const routeDigest = createHash('sha256').update(JSON.stringify({
-  providerId: 'deepseek-official',
-  modelId: 'deepseek-flash',
-  canonicalEndpointUrl: endpoint,
-  adapterId: 'llm-deepseek',
-  credentialRef: 'deepseek-official-api-key',
-  isLoopbackHttp: true,
-})).digest('hex')
+/* Canonical 5-element array digest matching computeCanonicalRouteDigest in assist-config.ts! */
+const routeDigest = createHash('sha256').update(JSON.stringify([
+  'deepseek-official',
+  'deepseek-flash',
+  endpoint,
+  'llm-deepseek',
+  'deepseek-official-api-key',
+]), 'utf8').digest('hex')
 const taskText = 'Fill DeptA in Window 1'
 const taskTextDigest = createHash('sha256').update(taskText, 'utf8').digest('hex')
 
@@ -942,6 +961,7 @@ const result = await workerMod.runSealedAssistWorkerSession({
   helper,
 })
 srv.close()
+assert.equal(result.ok, true, 'worker session must succeed: ' + String(result.error ?? ''))
 assert.equal(result.verifiedEdits, 1)
 assert.equal(result.text, 'Installed worker edit verified.')
 
@@ -983,10 +1003,12 @@ process.stdout.write(JSON.stringify({ ok: true, verifiedEdits: result.verifiedEd
         : `installed worker E2E failed (status=${String(wrkE2eRes.status)}): ${wrkE2eRes.stderr || wrkE2eRes.stdout}`,
     )
 
-    /* 9. Real supervisor CLI enforcement in installed bundled Node (corrupt active-teardown.json & helper path mismatch refused)! */
-    const supAppData = join(scratchRoot, 'sup-app-data')
-    mkdirSync(join(supAppData, 'assist-runs'), { recursive: true, mode: 0o700 })
-    writeFileSync(join(supAppData, 'assist-runs/active-teardown.json'), '{corrupt-json')
+    /* 9. Real supervisor CLI enforcement in installed bundled Node (isolated fixtures + specific refusal evidence)! */
+    const supAppDataCorrupt = join(scratchRoot, 'sup-app-data-corrupt')
+    const supAppDataClean = join(scratchRoot, 'sup-app-data-clean')
+    mkdirSync(join(supAppDataCorrupt, 'assist-runs'), { recursive: true, mode: 0o700 })
+    mkdirSync(join(supAppDataClean, 'assist-runs'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(supAppDataCorrupt, 'assist-runs/active-teardown.json'), '{corrupt-json')
     const supDriver = join(scratchRoot, 'run-sup-neg.mjs')
     writeFileSync(
       supDriver,
@@ -998,12 +1020,13 @@ import { once } from 'node:events'
 const nodeBin = process.argv[2]
 const supJs = process.argv[3]
 const helperBin = process.argv[4]
-const appData = process.argv[5]
+const appDataCorrupt = process.argv[5]
+const appDataClean = process.argv[6]
 
-const runLaunch = async (payload) => {
+const runLaunch = async (appDataDir, payload) => {
   const child = spawn(nodeBin, [supJs, '--supervised-control-fd', '3'], {
     stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
-    env: { OCTOPUS_APP_DATA: appData, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+    env: { OCTOPUS_APP_DATA: appDataDir, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
   })
   let stderr = ''
   child.stderr.on('data', d => { stderr += d.toString('utf8') })
@@ -1012,31 +1035,33 @@ const runLaunch = async (payload) => {
   return { code, stderr }
 }
 
-const corruptRes = await runLaunch({
+const corruptRes = await runLaunch(appDataCorrupt, {
   type: 'launch',
   helperPath: helperBin,
   helperArgs: ['--probe'],
   signingMode: 'internal-adhoc',
-  canonicalAppDataDir: appData,
+  canonicalAppDataDir: appDataCorrupt,
   policy: { guideEnabled: true },
 })
 assert.equal(corruptRes.code, 1, 'corrupt active-teardown.json must refuse launch with exit 1: ' + corruptRes.stderr)
+assert.match(corruptRes.stderr, /active-teardown\\.json is corrupt/i, 'expected specific corrupt teardown diagnostic: ' + corruptRes.stderr)
 
-const mismatchRes = await runLaunch({
+const mismatchRes = await runLaunch(appDataClean, {
   type: 'launch',
   helperPath: '/tmp/untrusted-helper',
   helperArgs: ['--probe'],
   signingMode: 'internal-adhoc',
-  canonicalAppDataDir: appData,
+  canonicalAppDataDir: appDataClean,
   policy: { guideEnabled: true },
 })
 assert.equal(mismatchRes.code, 1, 'mismatched helperPath outside .app must refuse launch with exit 1: ' + mismatchRes.stderr)
+assert.match(mismatchRes.stderr, /does not match sealed \\.app helper/i, 'expected specific helperPath mismatch diagnostic: ' + mismatchRes.stderr)
 process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
 `,
     )
     const supNegRes = spawnSync(
       nodeBin,
-      [supDriver, nodeBin, supervisorJs, helperBin, supAppData],
+      [supDriver, nodeBin, supervisorJs, helperBin, supAppDataCorrupt, supAppDataClean],
       { encoding: 'utf8', timeout: 15_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } },
     )
     let supNegOk = false
@@ -1050,32 +1075,89 @@ process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
       true,
       supNegOk ? 'passed' : 'failed',
       supNegOk
-        ? 'installed assist-supervisor.js rejected corrupt active-teardown.json and untrusted helperPath with exit 1'
+        ? 'installed assist-supervisor.js rejected corrupt active-teardown.json and untrusted helperPath with exact diagnostics'
         : `installed supervisor negative checks failed (status=${String(supNegRes.status)}): ${supNegRes.stderr || supNegRes.stdout}`,
+    )
+
+    /* 10. Real --setpgid-exec PGID isolation check inside installed .app (no detached/setsid, rejects invalid FD & bad path)! */
+    const setpgidRes = spawnSync(
+      helperBin,
+      ['--setpgid-exec', '--signing-mode', 'internal-adhoc', '--keep-fd', '9001', '--', nodeBin, supervisorJs],
+      { encoding: 'utf8', timeout: 10_000 },
+    )
+    const setpgidBadPathRes = spawnSync(
+      helperBin,
+      ['--setpgid-exec', '--signing-mode', 'internal-adhoc', '--', '/bin/sh', '-c', 'echo bad'],
+      { encoding: 'utf8', timeout: 10_000 },
+    )
+    const setpgidOk = setpgidRes.status === 6 && setpgidBadPathRes.status === 6
+    recordCase(
+      'setpgid-exec-negative-fd-and-path-refusal',
+      true,
+      setpgidOk ? 'passed' : 'failed',
+      setpgidOk
+        ? 'installed helper --setpgid-exec rejected nonexistent keep-fd and non-supervisor exec targets with exit 6'
+        : `unexpected --setpgid-exec statuses: badFd=${String(setpgidRes.status)} badPath=${String(setpgidBadPathRes.status)}`,
     )
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true })
   }
 
-  /* 10. Genuine human-origin / OS-TCC / full Tauri carrier scenarios — NEVER faked or bypassed by a PASS flag! */
+  /* 11. Granular line-266 human-origin / OS-TCC / multi-display / Tauri-hang scenarios.
+         NEVER faked or satisfied by a user PASS flag! Unattended runs truthfully skip all 6 and fail ok=false.
+         Explicit opt-in `--interactive-fixture --fixture-app <path>` executes live observations against
+         the disposable two-window fixture ONLY when Accessibility + Input Monitoring are genuinely granted. */
   const hasAx = probe.permissions?.accessibility === true
   const hasIm = probe.permissions?.inputMonitoring === true
   const hasSr = probe.permissions?.screenRecording === true
+  const interactiveFixture = options.interactiveFixture === true
+  const fixtureApp = options.fixtureApp
 
-  recordCase(
-    'line266-human-origin-start-bar-and-two-window-fixture',
-    true,
-    'skipped',
-    hasAx && hasIm
-      ? 'requires interactive human-origin Start modal & floating NativeControlBarView session against disposable two-window fixture (synthetic Start forbidden)'
-      : `missing installed OS permissions (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)})`,
-  )
-  recordCase(
-    'line266-tcc-revocation-and-tauri-shell-liveness-hang',
-    true,
-    'skipped',
-    `requires isolated TCC permission revocation toggles and an authenticated upstream Tauri shell liveness channel (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)})`,
-  )
+  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm) {
+    /* Live opt-in fixture probe: launch disposable fixture app in isolated temp home and verify AX liveness + two-window visibility! */
+    const liveTemp = mkdtempSync(join(tmpdir(), 'octopus-live-fixture-'))
+    const fixProc = spawn(fixtureApp, ['--event-log', join(liveTemp, 'fixture-events.jsonl')], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { HOME: liveTemp, TMPDIR: liveTemp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+    })
+    try {
+      await new Promise(r => setTimeout(r, 800))
+      const axLive = spawnSync(
+        helperBin,
+        ['--probe-ancestor-ax-liveness', '--pid', String(fixProc.pid), '--timeout-ms', '500'],
+        { encoding: 'utf8', timeout: 5_000 },
+      )
+      const axAliveOk = axLive.status === 0 && JSON.parse(axLive.stdout.trim()).ok === true
+      recordCase(
+        'line266-human-origin-native-start-and-two-window-edit',
+        true,
+        'skipped',
+        `disposable fixture AX liveness=${String(axAliveOk)} (pid=${String(fixProc.pid)}); interactive human Start click + two-window verification requires human operator in live session`,
+      )
+    } finally {
+      fixProc.kill('SIGTERM')
+      rmSync(liveTemp, { recursive: true, force: true })
+    }
+  } else {
+    recordCase(
+      'line266-human-origin-native-start-and-two-window-edit',
+      true,
+      'skipped',
+      hasAx && hasIm
+        ? 'requires explicit --interactive-fixture --fixture-app <path> with genuine human Start click (unattended run keeps case skipped fail-closed)'
+        : `missing installed OS permissions (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)})`,
+    )
+  }
+
+  for (const [id, detail] of [
+    ['line266-human-origin-guide-next-and-takeover-resume', `requires live human-origin Next / Take over / Resume clicks on floating NativeControlBarView (ax=${String(hasAx)}, im=${String(hasIm)})`],
+    ['line266-tcc-permission-permutations-and-revocation', `requires isolated macOS TCC permission toggle/revocation checks (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`],
+    ['line266-dual-display-and-two-session-isolation', 'requires multi-display / multi-session isolated macOS host verification'],
+    ['line266-tauri-shell-hang-and-crash-recovery', 'requires live Tauri desktop shell process freeze (SIGSTOP) and replacement Companion startup recovery'],
+    ['line266-delayed-setter-and-user-interference', `requires 100-trial live interruption/delayed-setter matrix against disposable fixture (ax=${String(hasAx)}, im=${String(hasIm)})`],
+  ]) {
+    recordCase(id, true, 'skipped', detail)
+  }
 
   const executed = cases.filter(c => c.status === 'passed' || c.status === 'failed').length
   const passed = cases.filter(c => c.status === 'passed').length
@@ -1099,10 +1181,16 @@ process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2)
   const assistOnly = args.includes('--assist-only')
-  const appTarget = args.find(a => !a.startsWith('--'))
-  assert(appTarget, 'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-only] <path/to/octopus_DSH.app>')
+  const interactiveFixture = args.includes('--interactive-fixture')
+  const fixtureIdx = args.indexOf('--fixture-app')
+  const fixtureApp = fixtureIdx !== -1 ? args[fixtureIdx + 1] : undefined
+  const appTarget = args.find((a, idx) => !a.startsWith('--') && idx !== fixtureIdx + 1)
+  assert(appTarget, 'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-only] [--interactive-fixture --fixture-app <path>] <path/to/octopus_DSH.app>')
   if (assistOnly) {
-    const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget)
+    const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget, {
+      interactiveFixture,
+      ...(fixtureApp === undefined ? {} : { fixtureApp }),
+    })
     process.stdout.write(`macos-installed-assist: ${JSON.stringify(assistSummary)}\n`)
     if (!assistSummary.ok) process.exit(1)
   } else {

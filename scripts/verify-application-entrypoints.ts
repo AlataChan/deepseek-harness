@@ -106,6 +106,36 @@ function normalizedBin(value: unknown): string | undefined {
   return JSON.stringify(Object.fromEntries(entries.sort(([left], [right]) => left.localeCompare(right))))
 }
 
+/** Private supervised child entries that must stay off npm bins and public SDK exports. */
+const PRIVATE_SUPERVISED_ENTRIES = [
+  'packages/experimental/desktop-operation/src/assist-supervisor.ts',
+  'packages/experimental/desktop-operation/src/assist-worker.ts',
+] as const
+
+function privateSupervisedEntryViolations(root: string): string[] {
+  const failures: string[] = []
+  for (const rel of PRIVATE_SUPERVISED_ENTRIES) {
+    const abs = resolve(root, rel)
+    if (!existsSync(abs)) {
+      failures.push(`${rel}: declared private supervised entry is missing`)
+      continue
+    }
+    const text = readFileSync(abs, 'utf8')
+    if (!text.includes('private supervised child')) {
+      failures.push(`${rel}: private supervised entry must enforce direct-invocation refusal`)
+    }
+  }
+  const sdkFiles = globSync(['packages/sdk/*/src/**/*.ts'], { cwd: root }).sort()
+  for (const rawPath of sdkFiles) {
+    const path = repositoryPath(rawPath)
+    const text = readFileSync(resolve(root, path), 'utf8')
+    if (text.includes('assist-supervisor') || text.includes('assist-worker')) {
+      failures.push(`${path}: public SDK must not reference private desktop-assist child entrypoints`)
+    }
+  }
+  return failures
+}
+
 function manifestBinViolations(root: string): string[] {
   const failures: string[] = []
   const manifests = globSync(['apps/*/package.json', 'packages/*/*/package.json'], { cwd: root }).sort()
@@ -192,6 +222,7 @@ export function applicationEntrypointViolations(root: string): string[] {
     ...manifestBinViolations(root),
     ...executableSourceViolations(root),
     ...rootLauncherViolations(root),
+    ...privateSupervisedEntryViolations(root),
   ]
 }
 

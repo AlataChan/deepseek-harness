@@ -440,12 +440,18 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
           res.end(events.map(e => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
         }
 
+        const extractAllRefs = (): string[] => {
+          const raw = JSON.stringify(parsed.messages ?? [])
+          return [...raw.matchAll(/controlRef\\*":\\*"(ctrl_[0-9a-f]+)/g)].map(m => m[1]!)
+        }
+
         if (turnNum === 1) {
-          /* Turn 1: emit propose_edit for Window 0 (ctrl_0_0_r1). */
+          /* Turn 1: emit propose_edit for Window 0 using the actual opaque controlRef delivered in the initial observation! */
+          const ref0 = extractAllRefs()[0] ?? ''
           sendEvents([
             { type: 'message_start', message: { id: 'msg_t1', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
             { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'propose_edit', input: {} } },
-            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_0_0_r1', requestedValue: 'Community Services' }) } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: ref0, requestedValue: 'Community Services' }) } },
             { type: 'content_block_stop', index: 0 },
             { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
             { type: 'message_stop' },
@@ -461,11 +467,13 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
             { type: 'message_stop' },
           ])
         } else if (turnNum === 3) {
-          /* Turn 3: emit propose_edit for Window 1 (ctrl_1_0_r2). */
+          /* Turn 3: emit propose_edit for Window 1 using the fresh opaque controlRef from Turn 2's observe_app tool_result! */
+          const allRefs = extractAllRefs()
+          const ref1 = allRefs.at(-1) ?? ''
           sendEvents([
             { type: 'message_start', message: { id: 'msg_t3', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
             { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_3', name: 'propose_edit', input: {} } },
-            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_1_0_r2', requestedValue: 'Lin' }) } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: ref1, requestedValue: 'Lin' }) } },
             { type: 'content_block_stop', index: 0 },
             { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
             { type: 'message_stop' },
@@ -750,18 +758,26 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
 
     let httpCalls = 0
     const httpServer = createServer((req, res) => {
-      req.resume()
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c as Buffer))
       req.on('end', () => {
+        const bodyStr = Buffer.concat(chunks).toString('utf8')
+        const refMatch = /controlRef\\*":\\*"(ctrl_[0-9a-f]+)/.exec(bodyStr)
+        const targetRef = refMatch?.[1] ?? 'ctrl_missing'
         httpCalls += 1
         res.setHeader('content-type', 'text/event-stream')
         const sendEvents = (events: Array<Record<string, unknown>>) => {
           res.end(events.map(e => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
         }
+        /* Emit BOTH propose_edit AND observe_app in the same response to verify multi-loss blocks post-failure reads too! */
         sendEvents([
           { type: 'message_start', message: { id: `msg_ll_${String(httpCalls)}`, model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
           { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `toolu_ll_${String(httpCalls)}`, name: 'propose_edit', input: {} } },
-          { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_0_0_r1', requestedValue: `Val-${String(httpCalls)}` }) } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: targetRef, requestedValue: `Val-${String(httpCalls)}` }) } },
           { type: 'content_block_stop', index: 0 },
+          { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: `toolu_obs_${String(httpCalls)}`, name: 'observe_app', input: {} } },
+          { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } },
+          { type: 'content_block_stop', index: 1 },
           { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
           { type: 'message_stop' },
         ])
@@ -794,8 +810,10 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     const { route } = deriveVerifiedRoute(policy, {})
 
     let editCalls = 0
+    let observeCalls = 0
     const helper: AssistHelperBridge = {
       async observeApp() {
+        observeCalls += 1
         return {
           ok: true,
           revocationSeq: 1,
@@ -806,13 +824,15 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
             document: 'doc-a',
             isMain: true,
             controls: [{
+              windowIndex: 0,
               role: 'AXTextField',
               identifier: 'departmentField',
-              title: 'Department',
+              staticLabel: 'Department',
+              enabled: true,
               focused: false,
               editable: true,
-              valueSha256: createHash('sha256').update('', 'utf8').digest('hex'),
-              valueLength: 0,
+              isEmpty: true,
+              localValueSha256: createHash('sha256').update('', 'utf8').digest('hex'),
             }],
           }],
         }
@@ -856,5 +876,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     expect(res.ok).toBe(false)
     expect(httpCalls).toBe(1)
     expect(editCalls).toBe(1)
+    /* Must NOT issue a second observe_app after ENOTDIR even inside the same multi-call response! */
+    expect(observeCalls).toBe(1)
   })
 })

@@ -181,16 +181,29 @@ final class AssistControlState: @unchecked Sendable {
   }
 
   /// Handle native bar primary button click:
+  /// - Rejects any click after Stop (`!_running || cur.stop_flag`).
   /// - Guide mode (not paused): `Next` grants one fresh observation permit WITHOUT pausing!
   /// - Edit mode (not paused): `Take over` pauses and revokes permits until explicit `Resume`.
-  /// - Either mode (paused): `Resume` clears pause and grants one fresh observation permit.
+  /// - Either mode (paused): requires `visiblePaused == true` so a stale `Next`/`Take over` label
+  ///   can NEVER accidentally grant `Resume` before the UI reflects the paused state.
   /// Returns `(pausedAfter: Bool, action: String)`.
-  func handlePrimaryBarClick(mode: String) -> (pausedAfter: Bool, action: String) {
+  func handlePrimaryBarClick(mode: String, visiblePaused: Bool) -> (pausedAfter: Bool, action: String) {
     var cur = AssistObserverSnapshot()
     assist_observer_snapshot(&cur)
     lock.lock()
+    if !_running || cur.stop_flag || cur.ownership_lost_flag {
+      let outPaused = _paused
+      lock.unlock()
+      return (outPaused, "rejected_stopped")
+    }
     let currentlyPaused = _paused || cur.paused_flag
     if currentlyPaused {
+      if !visiblePaused {
+        _paused = true
+        _observationPermitAvailable = false
+        lock.unlock()
+        return (true, "stale_label_rejected")
+      }
       lock.unlock()
       let resumed = assist_observer_resume()
       lock.lock()
@@ -220,6 +233,21 @@ final class AssistControlState: @unchecked Sendable {
     lock.unlock()
     signalWake()
     return (true, "takeover")
+  }
+
+  /// Record an observer-driven pause (e.g. CGEventTap user input) once, notifying worker if newly paused.
+  func syncObserverPausedIfNeeded(_ observerPaused: Bool) -> Bool {
+    guard observerPaused else { return false }
+    lock.lock()
+    let newlyPaused = !_paused
+    if newlyPaused {
+      _paused = true
+      _observationPermitAvailable = false
+      _pendingEvents.append("takeover")
+    }
+    lock.unlock()
+    if newlyPaused { signalWake() }
+    return newlyPaused
   }
 
   func markPausedFromWorkerOrObserver() {
@@ -715,6 +743,27 @@ func readLineFromFd(_ fd: Int32, maxBytes: Int = 1024 * 1024) -> Data? {
   return buf
 }
 
+/// Verify hardware/user input attribution for advancing native bar actions (`Next`, `Resume`).
+/// Fail-safe revocations (`Stop`, `Take over`) are always honored even without a hardware CGEvent.
+@MainActor
+func verifyNativeControlAttribution(_ controlKind: AssistControlKind) -> Bool {
+  if controlKind == ASSIST_CONTROL_STOP || controlKind == ASSIST_CONTROL_TAKEOVER {
+    return true
+  }
+  guard let ev = NSApp.currentEvent?.cgEvent else {
+    /* Reject AX-without-CGEvent activation of advancing controls (Next / Resume)! */
+    return false
+  }
+  let f41 = ev.getIntegerValueField(.eventSourceUnixProcessID)
+  let f87 = ev.getIntegerValueField(CGEventField(rawValue: 87)!)
+  let f42 = ev.getIntegerValueField(.eventSourceUserData)
+  let f45 = ev.getIntegerValueField(.eventTargetUnixProcessID)
+  let dec = assist_classify_input_event(
+    Int64(ev.type.rawValue), f41, f87, f42, f45, false, nil, controlKind, 0, -1, -1
+  )
+  return dec == ASSIST_INPUT_GRANT_ACCEPTED
+}
+
 /// Sealed process-group trampoline (`--setpgid-exec [--keep-fd <n> ...] -- <nodePath> <supervisorEntry> [args...]`).
 /// Establishes a fresh subordinate process group (`setpgid(0, 0)`, NO `setsid()`) preserving parent chain and
 /// Apple responsible-code attribution, strictly restricted to executing same-bundle `node` on `assist-supervisor.js`.
@@ -725,41 +774,59 @@ func runSetpgidExec(args: [String]) -> Never {
   var sepIdx: Int? = nil
   var i = 0
   while i < args.count {
-    if args[i] == "--" {
+    let tok = args[i]
+    if tok == "--" {
       sepIdx = i
       break
     }
-    if args[i] == "--keep-fd", i + 1 < args.count, let fd = Int32(args[i + 1]), fd >= 3 {
+    if tok == "--setpgid-exec" {
+      i += 1
+      continue
+    }
+    if tok == "--keep-fd" {
+      guard i + 1 < args.count, let fd = Int32(args[i + 1]), fd >= 3 else {
+        emitJSON(["ok": false, "phase": "setpgid-exec", "error": "invalid --keep-fd argument"])
+        exit(6)
+      }
       keepFds.append(fd)
       i += 2
       continue
     }
-    if args[i] == "--signing-mode", i + 1 < args.count, let parsed = parseSigningModeStrict(args[i + 1]) {
+    if tok == "--signing-mode" {
+      guard i + 1 < args.count, let parsed = parseSigningModeStrict(args[i + 1]) else {
+        emitJSON(["ok": false, "phase": "setpgid-exec", "error": "invalid --signing-mode argument"])
+        exit(6)
+      }
       signingMode = parsed
       i += 2
       continue
     }
-    if args[i] == "--team-id", i + 1 < args.count {
+    if tok == "--team-id" {
+      guard i + 1 < args.count, !args[i + 1].isEmpty else {
+        emitJSON(["ok": false, "phase": "setpgid-exec", "error": "invalid --team-id argument"])
+        exit(6)
+      }
       expectedTeamId = args[i + 1]
       i += 2
       continue
     }
-    i += 1
+    emitJSON(["ok": false, "phase": "setpgid-exec", "error": "unrecognized flag before --: \(tok)"])
+    exit(6)
   }
   guard let sep = sepIdx, sep + 2 < args.count else {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "missing target node and assist-supervisor entrypoint"])
     exit(6)
   }
   let targetArgv = Array(args[(sep + 1)...])
-  let targetNode = URL(fileURLWithPath: targetArgv[0]).standardizedFileURL.path
-  let targetEntry = URL(fileURLWithPath: targetArgv[1]).standardizedFileURL.path
+  let targetNode = URL(fileURLWithPath: targetArgv[0]).resolvingSymlinksInPath().standardizedFileURL.path
+  let targetEntry = URL(fileURLWithPath: targetArgv[1]).resolvingSymlinksInPath().standardizedFileURL.path
 
   var myInfo = AssistProcessInfo()
   guard assist_get_process_info(getpid(), &myInfo) else {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "failed to inspect helper path"])
     exit(6)
   }
-  let myPath = cStringFromTuple(myInfo.path)
+  let myPath = URL(fileURLWithPath: cStringFromTuple(myInfo.path)).resolvingSymlinksInPath().standardizedFileURL.path
   var selfCs = AssistCodeSignInfo()
   guard assist_verify_codesign_pid(getpid(), signingMode, expectedTeamId, &selfCs) else {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "helper self signature verification failed"])
@@ -769,8 +836,8 @@ func runSetpgidExec(args: [String]) -> Never {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "setpgid-exec is permitted only inside a sealed .app bundle"])
     exit(6)
   }
-  let expectedNode = "\(bundleRoot)/Contents/Resources/resources/node"
-  let expectedEntry = "\(bundleRoot)/Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js"
+  let expectedNode = URL(fileURLWithPath: "\(bundleRoot)/Contents/Resources/resources/node").resolvingSymlinksInPath().standardizedFileURL.path
+  let expectedEntry = URL(fileURLWithPath: "\(bundleRoot)/Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js").resolvingSymlinksInPath().standardizedFileURL.path
   guard targetNode == expectedNode && targetEntry == expectedEntry else {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "refusing arbitrary exec outside sealed assist-supervisor closure"])
     exit(6)
@@ -784,6 +851,14 @@ func runSetpgidExec(args: [String]) -> Never {
     exit(6)
   }
 
+  /* Verify every requested --keep-fd exists and clear FD_CLOEXEC BEFORE execv! */
+  for fd in keepFds {
+    guard assist_clear_cloexec(fd) else {
+      emitJSON(["ok": false, "phase": "setpgid-exec", "error": "failed to prepare requested --keep-fd \(fd)"])
+      exit(6)
+    }
+  }
+
   /* Establish fresh subordinate PGID (`pgid == pid`) WITHOUT `setsid()`! */
   if setpgid(0, 0) != 0 && errno != EPERM {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "setpgid(0, 0) failed with errno \(errno)"])
@@ -792,9 +867,6 @@ func runSetpgidExec(args: [String]) -> Never {
   guard getpgrp() == getpid() else {
     emitJSON(["ok": false, "phase": "setpgid-exec", "error": "failed to establish dedicated subordinate PGID"])
     exit(6)
-  }
-  for fd in keepFds {
-    _ = assist_clear_cloexec(fd)
   }
   let cArgv = makeCStringArray(targetArgv)
   execv(expectedNode, cArgv)
@@ -809,11 +881,21 @@ func terminateWorkerChecked(
   expectedStartUsec: UInt64,
   expectedPath: String,
   graceMs: Int32
-) -> Bool {
+) -> (confirmed: Bool, exitCode: Int32) {
+  func decodeWaitStatus(_ st: Int32) -> Int32 {
+    if (st & 0x7f) == 0 {
+      return (st >> 8) & 0xff
+    }
+    return 128 + (st & 0x7f)
+  }
+
   var status: Int32 = 0
   let preWait = waitpid(workerPid, &status, WNOHANG)
-  if preWait == workerPid || (preWait == -1 && errno == ECHILD) {
-    return true
+  if preWait == workerPid {
+    return (true, decodeWaitStatus(status))
+  }
+  if preWait == -1 && errno == ECHILD {
+    return (true, 1)
   }
 
   var info = AssistProcessInfo()
@@ -822,15 +904,18 @@ func terminateWorkerChecked(
         info.start_usec == expectedStartUsec,
         cStringFromTuple(info.path) == expectedPath
   else {
-    return false
+    return (false, 14)
   }
   kill(workerPid, SIGTERM)
 
   let deadline = assist_monotonic_ns() + UInt64(max(100, graceMs)) * 1_000_000
   while assist_monotonic_ns() < deadline {
     let w = waitpid(workerPid, &status, WNOHANG)
-    if w == workerPid || (w == -1 && errno == ECHILD) {
-      return true
+    if w == workerPid {
+      return (true, decodeWaitStatus(status))
+    }
+    if w == -1 && errno == ECHILD {
+      return (true, 1)
     }
     usleep(10_000)
   }
@@ -845,13 +930,16 @@ func terminateWorkerChecked(
     let killDeadline = assist_monotonic_ns() + 1_000_000_000
     while assist_monotonic_ns() < killDeadline {
       let w = waitpid(workerPid, &status, WNOHANG)
-      if w == workerPid || (w == -1 && errno == ECHILD) {
-        return true
+      if w == workerPid {
+        return (true, decodeWaitStatus(status))
+      }
+      if w == -1 && errno == ECHILD {
+        return (true, 1)
       }
       usleep(10_000)
     }
   }
-  return false
+  return (false, 14)
 }
 
 func runServe(configPath: String) {
@@ -968,6 +1056,47 @@ func runServe(configPath: String) {
   }
 
   /* Publish verified helper identity & subordinate PGID to supervisor BEFORE blocking on Start modal! */
+  let heartbeatBudgetNs = UInt64(max(100, cfg.heartbeatMs * cfg.heartbeatMissLimit)) * 1_000_000
+  let controlState = AssistControlState(initialUpstreamDeadlineNs: assist_monotonic_ns() + heartbeatBudgetNs)
+  let verifiedTauriPid = (seal["tauriPid"] as? Int32) ?? -1
+  let verifiedTauriStartSec = (seal["tauriStartSec"] as? UInt64) ?? 0
+  let verifiedTauriStartUsec = (seal["tauriStartUsec"] as? UInt64) ?? 0
+  let verifiedTauriPath = (seal["tauriPath"] as? String) ?? ""
+
+  /* Start supervisor -> helper stdin control reader EARLY (before Start modal & worker spawn)
+     so an already-queued Stop or pipe closure cancels BEFORE creating any worker or task! */
+  if configPath == "-" && cfg.supervisorControlPipe == true {
+    let earlyHeartbeatBudgetNs = heartbeatBudgetNs
+    let earlyTauriPid = verifiedTauriPid
+    DispatchQueue.global(qos: .utility).async {
+      while controlState.isRunning {
+        guard let lineData = readLineFromFd(STDIN_FILENO) else {
+          controlState.requestStop(clean: false)
+          break
+        }
+        guard !lineData.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              let msgType = obj["type"] as? String
+        else {
+          continue
+        }
+        if msgType == "shell_pong" {
+          if earlyTauriPid <= 1 {
+            if !controlState.refreshUpstreamDeadlineNs(assist_monotonic_ns() + earlyHeartbeatBudgetNs) {
+              controlState.requestStop(clean: false)
+              break
+            }
+          }
+        } else if msgType == "stop" {
+          controlState.requestStop(clean: true)
+          break
+        }
+      }
+    }
+    /* Yield briefly so an already-buffered Stop line on stdin is observed before Start/spawn! */
+    usleep(5_000)
+  }
+
   var helperSelfInfo = AssistProcessInfo()
   _ = assist_get_process_info(getpid(), &helperSelfInfo)
   emitJSON([
@@ -978,6 +1107,11 @@ func runServe(configPath: String) {
     "startUsec": helperSelfInfo.start_usec,
     "path": cStringFromTuple(helperSelfInfo.path),
   ])
+
+  if !controlState.isRunning {
+    emitJSON(["ok": false, "phase": "cancelled-before-start", "error": "stopped by supervisor before Start"])
+    exit(6)
+  }
 
   /* 4. Mandatory native Start confirmation gate (NEVER skipped!). */
   var effectiveImagePolicy = cfg.imagePolicy
@@ -1048,6 +1182,12 @@ func runServe(configPath: String) {
     effectiveImagePolicy = "text-only"
   }
   #endif
+
+  /* Reject spawn if supervisor already cancelled during Start confirmation! */
+  if !controlState.isRunning {
+    emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped by supervisor before worker spawn"])
+    exit(6)
+  }
 
   /* Start input observer BEFORE spawning worker; edit mode REQUIRES healthy observer! */
   let tapStarted = assist_observer_start(cfg.targetPid, true)
@@ -1245,6 +1385,9 @@ func runServe(configPath: String) {
     "adapterId": cfg.adapterId,
     "credentialRef": cfg.credentialRef,
     "routeDigest": cfg.routeDigest,
+    "heartbeatMs": cfg.heartbeatMs,
+    "heartbeatMissLimit": cfg.heartbeatMissLimit,
+    "shutdownGraceMs": cfg.shutdownGraceMs,
     "observerHealthy": tapStarted,
     "confirmTitle": i18n.text("confirm.title"),
   ]
@@ -1279,14 +1422,6 @@ func runServe(configPath: String) {
   ])
 
   /* 9. Helper-owned state machine: mode, one-use observation permits, pause/stop latches, independent upstream & worker deadlines! */
-  let heartbeatBudgetNs = UInt64(max(100, cfg.heartbeatMs * cfg.heartbeatMissLimit)) * 1_000_000
-  let controlState = AssistControlState(initialUpstreamDeadlineNs: assist_monotonic_ns() + heartbeatBudgetNs)
-
-  /* Direct non-content-bearing bounded AX liveness probe to exact signed Tauri ancestor on a separate queue. */
-  let verifiedTauriPid = (seal["tauriPid"] as? Int32) ?? -1
-  let verifiedTauriStartSec = (seal["tauriStartSec"] as? UInt64) ?? 0
-  let verifiedTauriStartUsec = (seal["tauriStartUsec"] as? UInt64) ?? 0
-  let verifiedTauriPath = (seal["tauriPath"] as? String) ?? ""
   let heartbeatMsVal = cfg.heartbeatMs
   let heartbeatMissLimitVal = cfg.heartbeatMissLimit
   let cfgMode = cfg.mode
@@ -1330,44 +1465,18 @@ func runServe(configPath: String) {
     }
   }
 
-  /* Supervisor -> Helper control pipe monitor (`shell_pong` / `stop` / EOF on stdin when supervisorControlPipe == true). */
-  if configPath == "-" && cfg.supervisorControlPipe == true {
-    DispatchQueue.global(qos: .utility).async {
-      while controlState.isRunning {
-        guard let lineData = readLineFromFd(STDIN_FILENO) else {
-          /* Supervisor closed control pipe (EOF): trigger immediate ownership loss! */
-          controlState.requestStop(clean: false)
-          break
-        }
-        guard !lineData.isEmpty,
-              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-              let msgType = obj["type"] as? String
-        else {
-          continue
-        }
-        if msgType == "shell_pong" {
-          /* In real `.app` runs (`verifiedTauriPid > 1`), direct AX liveness owns upstreamDeadlineNs;
-             in verified non-Tauri carrier test runs (`verifiedTauriPid <= 1`), authentic supervisor shell_pong extends it. */
-          if verifiedTauriPid <= 1 {
-            if !controlState.refreshUpstreamDeadlineNs(assist_monotonic_ns() + heartbeatBudgetNs) {
-              controlState.requestStop(clean: false)
-              break
-            }
-          }
-        } else if msgType == "stop" {
-          controlState.requestStop(clean: true)
-          break
-        }
-      }
-    }
-  }
-
-  let runIpcLoop: @Sendable () -> Void = {
+  let makeIpcLoop: (@escaping @Sendable (Bool) -> Void) -> @Sendable () -> Void = { onObserverPaused in
+    return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
     var workerDeadlineNs = controlState.readUpstreamDeadlineNs()
 
     func flushPendingControlEvents() -> Bool {
+      var obsSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&obsSnap)
+      if controlState.syncObserverPausedIfNeeded(obsSnap.paused_flag) {
+        onObserverPaused(true)
+      }
       let events = controlState.drainControlEvents()
       for ev in events {
         if ev == "stop" || !controlState.isRunning {
@@ -1422,7 +1531,21 @@ func runServe(configPath: String) {
       var frameType: UInt16 = 0
       var payloadPtr: UnsafeMutablePointer<UInt8>? = nil
       var payloadLen: UInt32 = 0
-      let got = assist_recv_frame(helperSockVal, localRxSeq, &frameType, &payloadPtr, &payloadLen, min(remainingMs, heartbeatMsVal))
+      var wokenDuringRead = false
+      let got = assist_recv_frame_wakeable(
+        helperSockVal,
+        controlState.wakeReadFd,
+        localRxSeq,
+        &frameType,
+        &payloadPtr,
+        &payloadLen,
+        min(remainingMs, heartbeatMsVal),
+        &wokenDuringRead
+      )
+      if wokenDuringRead {
+        if !flushPendingControlEvents() { break }
+        continue
+      }
       if !got {
         controlState.requestStop(clean: false)
         break
@@ -1620,6 +1743,7 @@ func runServe(configPath: String) {
         if !sent { break }
       }
     }
+    }
   }
 
   /* Production interactive runs bind the floating non-activating NativeControlBarView panel on the main thread
@@ -1638,7 +1762,14 @@ func runServe(configPath: String) {
       let barPanel = makeNativeControlBarPanel(
         model: barModel,
         onPrimaryAction: {
-          let outcome = controlState.handlePrimaryBarClick(mode: cfgMode)
+          let visiblePaused = barModel.isPaused
+          let controlKind: AssistControlKind = visiblePaused
+            ? ASSIST_CONTROL_RESUME
+            : (cfgMode == "edit" ? ASSIST_CONTROL_TAKEOVER : ASSIST_CONTROL_NEXT)
+          guard verifyNativeControlAttribution(controlKind) else {
+            return
+          }
+          let outcome = controlState.handlePrimaryBarClick(mode: cfgMode, visiblePaused: visiblePaused)
           barModel.applyPausedState(outcome.pausedAfter)
         },
         onStopAction: {
@@ -1646,6 +1777,13 @@ func runServe(configPath: String) {
         }
       )
       barPanel.orderFront(nil)
+      let runIpcLoop = makeIpcLoop { paused in
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            barModel.applyPausedState(paused)
+          }
+        }
+      }
       DispatchQueue.global(qos: .userInitiated).async {
         runIpcLoop()
         DispatchQueue.main.async {
@@ -1670,35 +1808,46 @@ func runServe(configPath: String) {
       app.run()
     }
   } else {
+    let runIpcLoop = makeIpcLoop { _ in }
     runIpcLoop()
   }
 
   controlState.setLivenessMonitorActive(false)
   assist_observer_stop()
+  var capturedWorkerExit: Int32? = nil
   if controlState.isCleanStopRequested {
     /* Allow worker to consume Stop ACK, confirm teardown, and exit cleanly within a brief grace window. */
     let exitWaitDeadline = assist_monotonic_ns() + UInt64(min(Int64(cfg.shutdownGraceMs), 250)) * 1_000_000
     var st: Int32 = 0
     while assist_monotonic_ns() < exitWaitDeadline {
       let w = waitpid(workerPid, &st, WNOHANG)
-      if w == workerPid || (w == -1 && errno == ECHILD) { break }
+      if w == workerPid {
+        capturedWorkerExit = (st & 0x7f) == 0 ? ((st >> 8) & 0xff) : (128 + (st & 0x7f))
+        break
+      }
+      if w == -1 && errno == ECHILD { break }
       usleep(5_000)
     }
   }
   close(helperSock)
-  let workerConfirmedDead = terminateWorkerChecked(
-    workerPid: workerPid,
-    expectedStartSec: workerInfo.start_sec,
-    expectedStartUsec: workerInfo.start_usec,
-    expectedPath: resolvedNodePath,
-    graceMs: cfg.shutdownGraceMs
-  )
+  let termRes: (confirmed: Bool, exitCode: Int32) = capturedWorkerExit != nil
+    ? (true, capturedWorkerExit!)
+    : terminateWorkerChecked(
+      workerPid: workerPid,
+      expectedStartSec: workerInfo.start_sec,
+      expectedStartUsec: workerInfo.start_usec,
+      expectedPath: resolvedNodePath,
+      graceMs: cfg.shutdownGraceMs
+    )
+  let overallOk = termRes.confirmed && termRes.exitCode == 0
   emitJSON([
-    "ok": workerConfirmedDead,
-    "phase": workerConfirmedDead ? "terminated" : "termination-unconfirmed",
+    "ok": overallOk,
+    "workerTerminated": termRes.confirmed,
+    "workerExitCode": termRes.exitCode,
+    "phase": termRes.confirmed ? (termRes.exitCode == 0 ? "terminated" : "worker-failed") : "termination-unconfirmed",
     "workerPid": workerPid,
   ])
-  exit(workerConfirmedDead ? 0 : 14)
+  exit(overallOk ? 0 : (termRes.confirmed && termRes.exitCode != 0 ? termRes.exitCode : 14))
 }
 
 /* Entry point */

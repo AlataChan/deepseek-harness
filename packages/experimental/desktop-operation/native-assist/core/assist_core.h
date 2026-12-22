@@ -177,6 +177,17 @@ bool assist_recv_frame(
   int32_t timeout_ms
 );
 
+bool assist_recv_frame_wakeable(
+  int sock_fd,
+  int wake_fd,
+  uint64_t expected_seq,
+  uint16_t *out_frame_type,
+  uint8_t **out_payload,
+  uint32_t *out_payload_len,
+  int32_t timeout_ms,
+  bool *out_woken
+);
+
 /* Wait for either sock_fd readability (1), wake_fd readability after draining (2), timeout (0), or error/HUP (-1). */
 int assist_poll_socket_or_wake(int sock_fd, int wake_fd, int32_t timeout_ms);
 /* Clear FD_CLOEXEC on an inherited descriptor before execv in --setpgid-exec. */

@@ -204,11 +204,12 @@ export function createAsyncSocketHelperBridge(
   sequencer: MonotonicChannelSequencer,
   onShutdown?: () => void,
   options?: {
+    readonly mode?: 'guide' | 'edit'
     readonly onControlEvent?: (action: 'next' | 'resume' | 'takeover', revocationSeq?: number) => void
     readonly heartbeatIntervalMs?: number
   },
 ): AssistHelperBridge & {
-  sendStopAndAwaitAck(): Promise<Record<string, unknown>>
+  sendStopAndAwaitAck(timeoutMs?: number, minRevocationSeq?: number): Promise<Record<string, unknown>>
   close(): void
 } {
   const sock = new Socket({ fd: socketFd, readable: true, writable: true })
@@ -284,7 +285,7 @@ export function createAsyncSocketHelperBridge(
         return
       }
       if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
-        /* Consume helper heartbeat_ack without disturbing any in-flight JSON RPC! */
+        /* Consume helper heartbeat_ack without disturbing any in-flight JSON RPC, failing closed on stop/unhealthy/paused! */
         try {
           if (payload.length > 0) {
             const ack = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
@@ -293,9 +294,17 @@ export function createAsyncSocketHelperBridge(
               sock.destroy()
               return
             }
+            if (options?.mode === 'edit' && ack.tapHealthy === false) {
+              handleClose('desktop-assist-worker: helper heartbeat_ack signaled unhealthy input observer in edit mode')
+              sock.destroy()
+              return
+            }
+            if (ack.pausedFlag === true) {
+              const revSeq = typeof ack.revocationSeq === 'number' ? ack.revocationSeq : undefined
+              options?.onControlEvent?.('takeover', revSeq)
+            }
           }
         } catch {
-          // Malformed heartbeat_ack payload closes fail-closed.
           handleClose('desktop-assist-worker: malformed helper heartbeat_ack payload')
           sock.destroy()
           return
@@ -315,8 +324,14 @@ export function createAsyncSocketHelperBridge(
         }
         const obj = parsed as Record<string, unknown>
         if (obj.type === 'control_event' && (obj.action === 'next' || obj.action === 'resume' || obj.action === 'takeover')) {
-          const revSeq = typeof obj.revocationSeq === 'number' ? obj.revocationSeq : undefined
-          options?.onControlEvent?.(obj.action, revSeq)
+          if (typeof obj.revocationSeq !== 'number' || !Number.isFinite(obj.revocationSeq) || obj.revocationSeq < 0) {
+            /* Reject advancing control events that lack a valid numeric revocationSeq! */
+            if (obj.action === 'takeover') {
+              options?.onControlEvent?.('takeover')
+            }
+            continue
+          }
+          options?.onControlEvent?.(obj.action, obj.revocationSeq)
           continue
         }
         const cur = pending
@@ -407,8 +422,31 @@ export function createAsyncSocketHelperBridge(
         detail: typeof resp.detail === 'string' ? resp.detail : '',
       }
     },
-    async sendStopAndAwaitAck() {
-      return requestJson({ op: 'stop' })
+    async sendStopAndAwaitAck(timeoutMs: number = 1500, minRevocationSeq: number = 0) {
+      const ackPromise = requestJson({ op: 'stop' })
+      const bounded = new Promise<Record<string, unknown>>((resolveAck, rejectAck) => {
+        const timer = setTimeout(() => {
+          rejectAck(new Error(`desktop-assist-worker: helper Stop ACK timed out after ${String(timeoutMs)} ms`))
+        }, Math.max(50, timeoutMs))
+        timer.unref?.()
+        void ackPromise.then(
+          (ack) => {
+            clearTimeout(timer)
+            if (ack.ok !== true || typeof ack.revocationSeq !== 'number' || ack.revocationSeq <= minRevocationSeq) {
+              rejectAck(new Error(
+                `desktop-assist-worker: stale or invalid Stop ACK (revocationSeq=${String(ack.revocationSeq)}, expected > ${String(minRevocationSeq)})`,
+              ))
+              return
+            }
+            resolveAck(ack)
+          },
+          (err: unknown) => {
+            clearTimeout(timer)
+            rejectAck(err instanceof Error ? err : new Error(String(err)))
+          },
+        )
+      })
+      return bounded
     },
     close() {
       closed = true
@@ -657,6 +695,17 @@ export async function runSealedAssistWorkerSession(options: {
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
           },
           async execute(_args, exec): Promise<JsonValue> {
+            /* Flush durable session log BEFORE allowing another observation (blocks post-failure reads!). */
+            if (flushSessionRef.current !== undefined) {
+              try {
+                await flushSessionRef.current()
+              } catch (flushErr: unknown) {
+                activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+                throw new Error(
+                  `desktop-assist: durable session persistence flush failed before observe_app: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`,
+                )
+              }
+            }
             const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
             const res = await activeRuntime.executeObserveApp(callerId)
             return JSON.parse(JSON.stringify(res)) as JsonValue
@@ -765,13 +814,57 @@ export async function runSealedAssistWorkerSession(options: {
     try {
       const obs = await activeRuntime.executeObserveApp(owningAgentId)
       observedWindows = obs.windows?.length ?? 0
+      const initialUserText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}`
+      guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
+        expectedApiKey: cred.apiKey,
+        expectedSystemPrompt: systemPrompt,
+        expectedTaskText: options.ticket.taskText,
+        expectedInitialUserText: initialUserText,
+      })
 
-      const idlePromise = waitForAgentIdle(ctx, handle.agent)
-      handle.agent.followup(createUserMessage({
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}` }],
-      }))
-      await idlePromise
+      /* Run active turns; if native Take over pauses the task, keep the session alive without
+         disposing and resume seamlessly on verified native Resume (or terminate on Stop/timeout). */
+      let nextUserMessageText: string | undefined = initialUserText
+      while (nextUserMessageText !== undefined) {
+        const idlePromise = waitForAgentIdle(ctx, handle.agent)
+        handle.agent.followup(createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: nextUserMessageText }],
+        }))
+        nextUserMessageText = undefined
+        await idlePromise
+
+        if (activeRuntime.getState() === 'paused') {
+          /* Wait up to pausedLeaseTimeoutMs for native Resume or termination (never auto-resume!). */
+          const waitOutcome = await new Promise<'resumed' | 'terminated'>((resolveWait) => {
+            const deadline = setTimeout(() => {
+              activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+              resolveWait('terminated')
+            }, options.policy.pausedLeaseTimeoutMs)
+            deadline.unref?.()
+            const poll = setInterval(() => {
+              const st = activeRuntime.getState()
+              if (st === 'active') {
+                clearInterval(poll)
+                clearTimeout(deadline)
+                resolveWait('resumed')
+              } else if (st !== 'paused') {
+                clearInterval(poll)
+                clearTimeout(deadline)
+                resolveWait('terminated')
+              }
+            }, 15)
+            poll.unref?.()
+          })
+          if (waitOutcome === 'resumed' && activeRuntime.getState() === 'active') {
+            const resumedObs = await activeRuntime.executeObserveApp(owningAgentId)
+            observedWindows = resumedObs.windows?.length ?? observedWindows
+            nextUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedObs.windows ?? [])}`
+            continue
+          }
+        }
+        break
+      }
       try {
         await ctx.sessions.flush(handle.agent.session)
       } catch (flushErr: unknown) {
@@ -916,10 +1009,23 @@ if (invokedAsAssistWorker(process.argv)) {
         throw new Error('desktop-assist-worker: edit launch ticket missing verified targetBundleId/targetSigningTeam/targetVersion/targetStartTimeMs')
       }
 
+      const ticketHeartbeatMs = typeof ticketPayload.heartbeatMs === 'number' && Number.isInteger(ticketPayload.heartbeatMs) && ticketPayload.heartbeatMs > 0
+        ? ticketPayload.heartbeatMs
+        : undefined
+      const ticketHeartbeatMissLimit = typeof ticketPayload.heartbeatMissLimit === 'number' && Number.isInteger(ticketPayload.heartbeatMissLimit) && ticketPayload.heartbeatMissLimit > 0
+        ? ticketPayload.heartbeatMissLimit
+        : undefined
+      const ticketShutdownGraceMs = typeof ticketPayload.shutdownGraceMs === 'number' && Number.isInteger(ticketPayload.shutdownGraceMs) && ticketPayload.shutdownGraceMs > 0
+        ? ticketPayload.shutdownGraceMs
+        : undefined
+
       const requestedPolicy: Partial<DesktopAssistPolicyConfig> = {
         guideEnabled: true,
         editEnabled: mode === 'edit',
         imageAssistEnabled: imagePolicy === 'masked',
+        ...(ticketHeartbeatMs === undefined ? {} : { helperHeartbeatMs: ticketHeartbeatMs }),
+        ...(ticketHeartbeatMissLimit === undefined ? {} : { helperHeartbeatMissLimit: ticketHeartbeatMissLimit }),
+        ...(ticketShutdownGraceMs === undefined ? {} : { helperShutdownGraceMs: ticketShutdownGraceMs }),
         ...(mode === 'edit' ? {
           editAllowlist: [{
             bundleId: targetBundleId,
@@ -956,16 +1062,21 @@ if (invokedAsAssistWorker(process.argv)) {
           liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
         },
         {
-          heartbeatIntervalMs: Math.max(100, Math.floor(policy.helperHeartbeatMs / 2)),
-          onControlEvent: (action) => {
+          mode,
+          heartbeatIntervalMs: Math.max(20, Math.floor(policy.helperHeartbeatMs / 2)),
+          onControlEvent: (action, revSeq) => {
             if (liveRuntime === undefined) return
             try {
+              if (action === 'takeover') {
+                liveRuntime.revokeAndPause()
+                return
+              }
+              const minSeq = liveRuntime.getLastObservedRevocationSeq()
+              if (revSeq === undefined || revSeq < minSeq) return
               if (action === 'next') {
                 liveRuntime.grantNativeNext()
               } else if (action === 'resume') {
                 liveRuntime.resumeFromNative()
-              } else if (action === 'takeover') {
-                liveRuntime.revokeAndPause()
               }
             } catch {
               /* Ignore out-of-state control event if runtime already transitioned to stopping/terminated. */
@@ -1010,10 +1121,8 @@ if (invokedAsAssistWorker(process.argv)) {
             liveRuntime = rt
           },
           onBeforeConfirmTeardown: async () => {
-            const ack = await bridge.sendStopAndAwaitAck()
-            if (ack.ok !== true || typeof ack.revocationSeq !== 'number') {
-              throw new Error(`desktop-assist-worker: helper Stop ACK rejected or malformed: ${JSON.stringify(ack)}`)
-            }
+            const minSeq = liveRuntime?.getLastObservedRevocationSeq() ?? 0
+            await bridge.sendStopAndAwaitAck(policy.helperShutdownGraceMs, minSeq)
           },
         })
         process.stdout.write(`${JSON.stringify({ sessionId, ...result })}\n`)
