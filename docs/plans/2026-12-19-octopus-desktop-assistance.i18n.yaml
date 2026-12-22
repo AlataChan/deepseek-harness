@@ -6,29 +6,50 @@
   en: 73232896673e7e16
   zh: 20bfe69e24a31b8c
 /octopus-desktop-assistance-design-plan/summary:
-  en: d3a69126341e364b
-  zh: 1f54945133c8db75
+  en: 4cb3dfbf0fdb6a7e
+  zh: daaf9cff9214fa23
 /octopus-desktop-assistance-design-plan/one-task-in-two-modes:
-  en: c1c80ce77c794a79
-  zh: 4b7ac37b44dabf96
+  en: 83031bea7ccb02e7
+  zh: 1b4c674ba75eb977
 /octopus-desktop-assistance-design-plan/entry-and-controls:
-  en: 450e2b47480ad4ee
-  zh: 2e5ce2953a7d61c5
+  en: 90baea36cfe6dbe7
+  zh: c89d2e73e8076fa5
 /octopus-desktop-assistance-design-plan/how-octopus-enforces-each-choice:
-  en: 7220c384d9f7fdc2
-  zh: 387788f01a5e262c
+  en: d8f73f97c55295e8
+  zh: d8f6bd025109b6b0
+/octopus-desktop-assistance-design-plan/how-octopus-enforces-each-choice/authenticated-channel:
+  en: aa6bf0676bf4b6f3
+  zh: 0c685b04a9e6b678
+/octopus-desktop-assistance-design-plan/how-octopus-enforces-each-choice/process-lifecycle-and-containment:
+  en: dc892372e3065fe7
+  zh: a4ededeff078bdbc
+/octopus-desktop-assistance-design-plan/how-octopus-enforces-each-choice/launch-and-ownership:
+  en: bc8947ab0441e243
+  zh: c8268c8c71b49758
+/octopus-desktop-assistance-design-plan/how-octopus-enforces-each-choice/closed-tool-and-request-surface:
+  en: 39f6e55e8ad20a96
+  zh: 54bd00bbe028e1f0
 /octopus-desktop-assistance-design-plan/how-octopus-enforces-each-choice/when-an-edit-may-proceed:
-  en: b663740ee7c0e2e8
-  zh: b93bec1558f690e8
+  en: e03b3f1c84244364
+  zh: e9f2153b80a6be09
+/octopus-desktop-assistance-design-plan/how-octopus-enforces-each-choice/assistance-states:
+  en: a5359322dd2ae60a
+  zh: 6d3f1bf06f917b3d
 /octopus-desktop-assistance-design-plan/takeover-stopping-and-recovery:
-  en: 80cfc49fa921feb0
-  zh: 2b4702a7b7ae0b75
+  en: 348d5b9f4d4d2d93
+  zh: c10ce92b28ceaae7
 /octopus-desktop-assistance-design-plan/what-the-model-can-see:
-  en: d3a1ba64d04a8f7f
-  zh: c6433478b4c6adfb
+  en: 0ff7ff966361f5b4
+  zh: 476624a722e40aa2
+/octopus-desktop-assistance-design-plan/configuration:
+  en: 0146db783d367720
+  zh: e13ba9ed08afbf4a
 /octopus-desktop-assistance-design-plan/delivery-and-acceptance:
-  en: bcb464a043d20589
-  zh: 2a508a88e0cd901d
+  en: b4f2ae2619cd8d79
+  zh: 22c6beee16511fbc
 /octopus-desktop-assistance-design-plan/delivery-and-acceptance/release-tests-and-rollback:
-  en: 1fbf1f41576c0563
-  zh: d778718c5c573c3c
+  en: c824b7ca6c5f173c
+  zh: b655c5cb1c6c6d17
+/octopus-desktop-assistance-design-plan/delivery-and-acceptance/implementation-obligations:
+  en: 13ccc7454eabda1e
+  zh: 974d20454e9f20c4
