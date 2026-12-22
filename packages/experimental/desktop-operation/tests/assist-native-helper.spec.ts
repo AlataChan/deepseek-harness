@@ -723,6 +723,15 @@ int main(void) {
         })
         expect(staleInstRes.code).toBe(0)
         expect(JSON.parse(staleInstRes.stdout.trim())).toMatchObject({ status: 'manual-inspection' })
+
+        /* 3. Production helper --probe-permissions MUST return ONLY permissions + macosCompat with ZERO window enumeration! */
+        const permProbe = spawnSync(prodHelperBin, ['--probe-permissions'], { encoding: 'utf8', timeout: 5_000 })
+        expect(permProbe.status).toBe(0)
+        const permJson = JSON.parse(permProbe.stdout.trim()) as Record<string, unknown>
+        expect(permJson.ok).toBe(true)
+        expect(typeof permJson.permissions).toBe('object')
+        expect(typeof permJson.macosCompat).toBe('object')
+        expect('windows' in permJson).toBe(false)
       } finally {
         await lease.release()
       }

@@ -676,8 +676,8 @@ export async function verifyInstalledMacosDesktopAssist(appTarget, options = {})
   }
   recordCase('diagnostic-attribution-suite', true, diagOk ? 'passed' : 'failed', diagDetail)
 
-  /* 5. Non-prompting OS permission probe — MUST verify probe.ok === true! */
-  const probeRes = spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8', env: {} })
+  /* 5. Non-prompting OS permission-only preflight (zero window enumeration / GUI data) — MUST verify probe.ok === true! */
+  const probeRes = spawnSync(helperBin, ['--probe-permissions'], { encoding: 'utf8', env: {} })
   let probe = { ok: false, permissions: {} }
   let probeOk = false
   if (probeRes.status === 0) {

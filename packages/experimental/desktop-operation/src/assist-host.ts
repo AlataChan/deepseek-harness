@@ -20,12 +20,12 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, unlink } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, unlink } from 'node:fs/promises'
 import { connect, createServer, type Socket } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Context } from '@deepseek-ai/cordis'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { acquireDesktopLeaseSet, type DesktopLeaseSet } from './lease.ts'
 import {
   deriveVerifiedRoute,
@@ -1123,6 +1123,8 @@ export class DesktopAssistService {
     readonly settled: Promise<void>
   } | undefined
   private startupReconcile: Promise<void> | undefined
+  private pendingRetryTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly historyChangeListeners = new Set<() => void>()
   private disposed = false
 
   constructor(
@@ -1170,8 +1172,6 @@ export class DesktopAssistService {
     const historyPolicy = {
       evaluateHeader: (header: Parameters<typeof syncEvaluator.evaluateHeader>[0]) => syncEvaluator.evaluateHeader(header),
       prepareOperation: async (signal?: AbortSignal) => {
-        /* Opportunistically flush any durable owner-confirmed SQLite teardown proofs after contention clears. */
-        await this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2))
         const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
           busyTimeoutMs: this.policy.actionBusyTimeoutMs,
           hasAssistSessionTraces: true,
@@ -1194,11 +1194,20 @@ export class DesktopAssistService {
     /* Bounded asynchronous startup reconciliation when surviving active-teardown.json or pending DB confirmations exist. */
     const canonicalAtMount = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (canonicalAtMount !== undefined) {
-      this.startupReconcile = this.reconcilePendingRun().then(() => undefined, () => undefined)
+      this.startupReconcile = this.reconcilePendingRun().then((res) => {
+        if (!res.confirmed && !this.disposed) {
+          this.schedulePendingConfirmationRetry()
+        }
+      }, () => undefined)
     }
 
     ctx.effect(() => async () => {
       this.disposed = true
+      if (this.pendingRetryTimer !== undefined) {
+        clearTimeout(this.pendingRetryTimer)
+        this.pendingRetryTimer = undefined
+      }
+      this.historyChangeListeners.clear()
       disposeGuard()
       disposeHistory()
       if (this.inFlightLaunch !== undefined) {
@@ -1218,7 +1227,60 @@ export class DesktopAssistService {
   }
 
   /**
-   * Read fresh read-only SQLite overview (tasks, actions, standalone recovery candidates) without DDL.
+   * Subscribe to payload-free notifications emitted when durable desktop assistance history
+   * visibility updates after lifecycle teardown confirmation commits to SQLite (including
+   * zero-edit runs). Subscribers never receive raw session content, field values, or paths.
+   * @param listener - callback invoked after durable history visibility changes.
+   * @returns disposer that unsubscribes `listener`.
+   */
+  onHistoryChanged(listener: () => void): () => void {
+    this.historyChangeListeners.add(listener)
+    return () => {
+      this.historyChangeListeners.delete(listener)
+    }
+  }
+
+  private emitHistoryChanged(): void {
+    for (const listener of [...this.historyChangeListeners]) {
+      try {
+        listener()
+      } catch {
+        /* Isolate subscriber errors from lifecycle teardown confirmation. */
+      }
+    }
+  }
+
+  private schedulePendingConfirmationRetry(): void {
+    if (this.disposed || this.pendingRetryTimer !== undefined) return
+    const delayMs = Math.max(150, Math.min(2_000, this.policy.actionBusyTimeoutMs * 4))
+    this.pendingRetryTimer = setTimeout(() => {
+      this.pendingRetryTimer = undefined
+      if (this.disposed) return
+      void this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2)).then((res) => {
+        if (!res.allCommitted && res.pendingCount > 0 && !this.disposed) {
+          this.schedulePendingConfirmationRetry()
+        }
+      }, () => undefined)
+    }, delayMs)
+    this.pendingRetryTimer.unref()
+  }
+
+  private isLocalRecoveryCapabilityAvailable(): boolean {
+    if (this.ops.platform() !== 'darwin' || this.ops.arch() !== 'arm64') {
+      return false
+    }
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    if (sealed === undefined) {
+      return false
+    }
+    if (resolveCanonicalAssistAppDataDirectory(this.ops.env()) === undefined) {
+      return false
+    }
+    return this.ops.verifyCarrierAncestry(sealed, 'internal-adhoc', undefined)
+  }
+
+  /**
+   * Read fresh read-only SQLite overview (tasks, actions, standalone recovery candidates) without DDL or writes.
    * @param options - optional session trace flags and existing session log ID set.
    * @returns read-only {@link CompanionAssistSnapshot}.
    */
@@ -1226,7 +1288,6 @@ export class DesktopAssistService {
     readonly hasAssistSessionTraces?: boolean
     readonly existingSessionLogIds?: ReadonlySet<string>
   }): Promise<CompanionAssistSnapshot> {
-    await this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2))
     const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
     return readAssistActionsSnapshot(dbPath, {
       busyTimeoutMs: this.policy.actionBusyTimeoutMs,
@@ -1237,9 +1298,10 @@ export class DesktopAssistService {
 
   /**
    * Drain durable owner-side `pending-confirmations/*.json` proofs into SQLite with bounded
-   * non-blocking retries. Retains every proof on disk whenever the database is missing, the task
-   * row is absent, SQLite is busy, or an update does not durably commit so history is never
-   * permanently hidden and never prematurely marked confirmed.
+   * non-blocking retries. Invoked ONLY by lifecycle owner paths (startup reconciliation,
+   * `reconcilePendingRun`, `stop`, and bounded owner retry) — never by read operations.
+   * Retains every proof on disk whenever the database is missing, the task row is absent,
+   * SQLite is busy, or an update does not durably commit.
    */
   private async flushPendingDbConfirmations(
     maxWaitMs: number,
@@ -1247,19 +1309,21 @@ export class DesktopAssistService {
   ): Promise<{
     readonly allCommitted: boolean
     readonly pendingCount: number
+    readonly committedCount: number
     readonly lastError?: string
   }> {
     const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (canonicalAppData === undefined) {
-      return { allCommitted: true, pendingCount: 0 }
+      return { allCommitted: true, pendingCount: 0, committedCount: 0 }
     }
     const pending = await listPendingTeardownConfirmations(canonicalAppData)
     if (pending.length === 0) {
-      return { allCommitted: true, pendingCount: 0 }
+      return { allCommitted: true, pendingCount: 0, committedCount: 0 }
     }
     const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
     const deadlineMs = Date.now() + Math.max(0, maxWaitMs)
     let remaining = [...pending]
+    let committedCount = 0
     let lastError: string | undefined
 
     while (remaining.length > 0) {
@@ -1280,6 +1344,7 @@ export class DesktopAssistService {
             ownerWriter.close()
           }
           await removePendingTeardownConfirmation(item.path)
+          committedCount += 1
         } catch (error: unknown) {
           lastError = error instanceof Error ? error.message : String(error)
           nextRemaining.push(item)
@@ -1290,16 +1355,23 @@ export class DesktopAssistService {
       await new Promise(r => setTimeout(r, 25))
     }
 
+    if (committedCount > 0) {
+      this.emitHistoryChanged()
+    }
+
     return {
       allCommitted: remaining.length === 0,
       pendingCount: remaining.length,
+      committedCount,
       ...(lastError === undefined ? {} : { lastError }),
     }
   }
 
   /**
    * Read reconciled desktop assistance actions for one session or all orphaned unresolved rows
-   * without activating any Session, Agent, or controller (plan lines 205-216 and 228).
+   * without activating any Session, Agent, or controller and without mutating SQLite or pending
+   * proofs (plan lines 205-216 and 228). Enforces `createAssistReadOnlyHistoryPolicy` against any
+   * present session header and computes `recoveryEligible` using non-activating capability readiness.
    * Returns only client-localizable outcome codes and sanitized static labels; never returns raw
    * field values, hashes, filesystem paths, target process identity, or credentials.
    * @param request - session-scoped or orphaned recovery query.
@@ -1311,8 +1383,6 @@ export class DesktopAssistService {
     signal?: AbortSignal,
   ): Promise<DesktopAssistRecoveryActionsResult> {
     if (signal?.aborted) return { status: 'unavailable' }
-    await this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2), signal)
-    if (signal?.aborted) return { status: 'unavailable' }
 
     const dshHome = this.ops.dshHome()
     const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
@@ -1320,21 +1390,25 @@ export class DesktopAssistService {
     const sessionScan = await scanExistingSessionLogsReadOnly(sessionsDir)
     if (signal?.aborted) return { status: 'unavailable' }
 
-    if (request.kind === 'orphaned' && !sessionScan.ok) {
+    if (!sessionScan.ok) {
+      return { status: 'unavailable' }
+    }
+    if (request.kind === 'orphaned' && sessionScan.hasUnreadableLogs) {
+      return { status: 'unavailable' }
+    }
+    if (request.kind === 'session' && sessionScan.conflictingOrUnreadableIds.has(request.sessionId)) {
       return { status: 'unavailable' }
     }
 
-    const hasTraces = sessionScan.ok
-      ? (request.kind === 'session'
-        ? sessionScan.ids.has(request.sessionId) || sessionScan.hasAssistLogs
-        : sessionScan.hasAssistLogs)
-      : true
+    const hasTraces = request.kind === 'session'
+      ? sessionScan.allPresentIds.has(request.sessionId) || sessionScan.hasAssistLogs
+      : sessionScan.hasAssistLogs
 
     const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
       busyTimeoutMs: this.policy.actionBusyTimeoutMs,
       hasAssistSessionTraces: hasTraces,
       ...(signal === undefined ? {} : { signal }),
-      ...(sessionScan.ok ? { existingSessionLogIds: sessionScan.ids } : {}),
+      existingSessionLogIds: sessionScan.allPresentIds,
     })
     if (snap.status === 'unavailable') {
       return { status: 'unavailable' }
@@ -1344,31 +1418,47 @@ export class DesktopAssistService {
     }
 
     const recoveryBlocked = await this.isRecoveryCurrentlyBlocked()
+    const localCapabilityAvailable = this.isLocalRecoveryCapabilityAvailable()
     const taskBySession = new Map<string, AssistTaskRecord>()
     for (const task of snap.tasks) {
       taskBySession.set(task.sessionId, task)
     }
 
     if (request.kind === 'orphaned') {
-      const orphaned: DesktopAssistRecoveryActionSummary[] = snap.standaloneRecoveryActions.map(action => ({
-        sessionId: SessionId(action.sessionId),
-        actionId: action.actionId,
-        fieldLabel: sanitizeRecoveryFieldLabel(action.fieldLabel),
-        outcome: 'unresolved',
-        recoveryEligible: !recoveryBlocked
-          && action.documentId !== undefined
-          && canonicalizeDocumentScopeIdentity(action.documentId) !== undefined
-          && action.controlIdentifier !== undefined
-          && action.controlIdentifier.trim().length > 0,
-      }))
+      const orphaned: DesktopAssistRecoveryActionSummary[] = snap.standaloneRecoveryActions
+        .filter(action => !sessionScan.allPresentIds.has(action.sessionId))
+        .map(action => ({
+          sessionId: SessionId(action.sessionId),
+          actionId: action.actionId,
+          fieldLabel: sanitizeRecoveryFieldLabel(action.fieldLabel),
+          outcome: 'unresolved',
+          recoveryEligible: localCapabilityAvailable
+            && !recoveryBlocked
+            && action.documentId !== undefined
+            && canonicalizeDocumentScopeIdentity(action.documentId) !== undefined
+            && action.controlIdentifier !== undefined
+            && action.controlIdentifier.trim().length > 0,
+        }))
       return { status: 'ok', actions: orphaned }
     }
 
     const task = taskBySession.get(request.sessionId)
-    if (task === undefined) {
+    if (task === undefined || !task.teardownConfirmed) {
       return { status: 'unavailable' }
     }
-    const sessionFile = sessionScan.ok ? sessionScan.filesById.get(request.sessionId) : undefined
+
+    const presentHeader = sessionScan.headersById.get(request.sessionId)
+    if (presentHeader !== undefined) {
+      const policy = createAssistReadOnlyHistoryPolicy(sid => taskBySession.get(sid))
+      const decision = policy.evaluateHeader(presentHeader)
+      if (!decision.visible) {
+        return { status: 'unavailable' }
+      }
+    } else if (sessionScan.hasUnreadableLogs) {
+      return { status: 'unavailable' }
+    }
+
+    const sessionFile = sessionScan.filesById.get(request.sessionId)
     const evidenceByToolCall = sessionFile === undefined
       ? new Map<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>()
       : await readSessionToolEvidenceReadOnly(sessionFile)
@@ -1386,7 +1476,7 @@ export class DesktopAssistService {
         actionId: action.actionId,
         fieldLabel: sanitizeRecoveryFieldLabel(action.fieldLabel),
         outcome,
-        recoveryEligible: presented.recoveryEligible && !recoveryBlocked && validCanonDoc,
+        recoveryEligible: localCapabilityAvailable && presented.recoveryEligible && !recoveryBlocked && validCanonDoc,
       }
     })
     return { status: 'ok', actions: summaries }
@@ -1449,6 +1539,27 @@ export class DesktopAssistService {
       || action.phase === 'possibly-submitted'
       || action.phase === 'unknown'
     if (!isUnresolved) {
+      return { status: 'unavailable' }
+    }
+
+    /* Enforce createAssistReadOnlyHistoryPolicy against any present session header so a conflicting
+       ordinary, seeded, parented, subagent, cwd-bearing, duplicate, or unreadable log can NEVER
+       admit local recovery execution. */
+    const sessionsDir = join(this.ops.dshHome(), 'sessions')
+    const sessionScan = await scanExistingSessionLogsReadOnly(sessionsDir)
+    if (signal?.aborted) return { status: 'cancelled' }
+    if (!sessionScan.ok || sessionScan.conflictingOrUnreadableIds.has(request.sessionId)) {
+      return { status: 'unavailable' }
+    }
+    const presentHeader = sessionScan.headersById.get(request.sessionId)
+    if (presentHeader !== undefined) {
+      const decision = createAssistReadOnlyHistoryPolicy(
+        sid => (sid === task.sessionId ? task : undefined),
+      ).evaluateHeader(presentHeader)
+      if (!decision.visible) {
+        return { status: 'unavailable' }
+      }
+    } else if (sessionScan.hasUnreadableLogs) {
       return { status: 'unavailable' }
     }
 
@@ -1648,6 +1759,7 @@ export class DesktopAssistService {
     }
     const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
     if (!dbFlush.allCommitted) {
+      this.schedulePendingConfirmationRetry()
       return {
         ...physResult,
         confirmed: false,
@@ -2500,6 +2612,7 @@ export class DesktopAssistService {
             if ((recordForTeardown.sessionId ?? activeSessionId) !== undefined) {
               const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
               if (!dbFlush.allCommitted) {
+                this.schedulePendingConfirmationRetry()
                 finalResult = {
                   ...result,
                   confirmed: false,
@@ -2614,15 +2727,82 @@ function mapPresentationLabelToOutcome(
   }
 }
 
+const MAX_SESSION_HEADER_SCAN_BYTES = 8_192
+
+async function readFirstLineBounded(
+  filePath: string,
+  maxBytes: number = MAX_SESSION_HEADER_SCAN_BYTES,
+): Promise<{ readonly ok: true; readonly line: string } | { readonly ok: false }> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined
+  try {
+    handle = await open(filePath, 'r')
+    const buf = Buffer.allocUnsafe(maxBytes)
+    const { bytesRead } = await handle.read(buf, 0, maxBytes, 0)
+    if (bytesRead <= 0) return { ok: false }
+    const slice = buf.subarray(0, bytesRead)
+    const nlIndex = slice.indexOf(0x0a)
+    if (nlIndex === -1 && bytesRead === maxBytes) {
+      /* Header line exceeded bounded prefix size; refuse without scanning the transcript body. */
+      return { ok: false }
+    }
+    const lineBuf = nlIndex === -1 ? slice : slice.subarray(0, nlIndex)
+    const line = lineBuf.toString('utf8').trim()
+    return line.length > 0 ? { ok: true, line } : { ok: false }
+  } catch {
+    return { ok: false }
+  } finally {
+    if (handle !== undefined) {
+      try { await handle.close() } catch { /* ignore */ }
+    }
+  }
+}
+
+function parseSessionHeaderForPolicy(raw: Record<string, unknown>): SessionHeader | undefined {
+  if (raw.version !== SESSION_FORMAT_VERSION) return undefined
+  if (typeof raw.id !== 'string' || raw.id.trim().length === 0) return undefined
+  if (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt)) return undefined
+  const isSeeded = typeof raw.isSeeded === 'boolean' ? raw.isSeeded : true
+  return {
+    version: SESSION_FORMAT_VERSION,
+    id: SessionId(raw.id),
+    createdAt: raw.createdAt,
+    isSeeded,
+    ...(raw.cwd === undefined ? {} : { cwd: typeof raw.cwd === 'string' ? raw.cwd : '<non-string-cwd>' }),
+    ...(raw.parentSession === undefined
+      ? {}
+      : { parentSession: SessionId(typeof raw.parentSession === 'string' ? raw.parentSession : '<non-string-parent>') }),
+    ...(raw.origin === undefined ? {} : { origin: 'subagent' as const }),
+    ...(typeof raw.delegationDepth === 'number' ? { delegationDepth: raw.delegationDepth } : {}),
+    ...(typeof raw.agentPreset === 'string' ? { agentPreset: raw.agentPreset } : {}),
+  }
+}
+
 async function scanExistingSessionLogsReadOnly(sessionsDir: string): Promise<{
   readonly ok: boolean
   readonly ids: ReadonlySet<string>
+  readonly allPresentIds: ReadonlySet<string>
   readonly filesById: ReadonlyMap<string, string>
+  readonly headersById: ReadonlyMap<string, SessionHeader>
+  readonly conflictingOrUnreadableIds: ReadonlySet<string>
   readonly hasAssistLogs: boolean
+  readonly hasUnreadableLogs: boolean
 }> {
   const ids = new Set<string>()
+  const allPresentIds = new Set<string>()
   const filesById = new Map<string, string>()
+  const headersById = new Map<string, SessionHeader>()
+  const conflictingOrUnreadableIds = new Set<string>()
   let hasAssistLogs = false
+  let hasUnreadableLogs = false
+
+  const markUnreadableFile = (fullPath: string): void => {
+    hasUnreadableLogs = true
+    const stem = basename(fullPath, '.jsonl').trim()
+    if (stem.length > 0) {
+      conflictingOrUnreadableIds.add(stem)
+      allPresentIds.add(stem)
+    }
+  }
 
   const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > 3) return
@@ -2632,36 +2812,89 @@ async function scanExistingSessionLogsReadOnly(sessionsDir: string): Promise<{
       if (entry.isDirectory()) {
         await walk(fullPath, depth + 1)
       } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-        const raw = await readFile(fullPath, 'utf8')
-        const firstNl = raw.indexOf('\n')
-        const firstLine = (firstNl === -1 ? raw : raw.slice(0, firstNl)).trim()
-        if (firstLine.length === 0) continue
-        try {
-          const parsed = JSON.parse(firstLine) as Record<string, unknown>
-          const id = typeof parsed.id === 'string' && parsed.id.trim().length > 0 ? parsed.id : undefined
-          if (id !== undefined) {
-            ids.add(id)
-            filesById.set(id, fullPath)
-            if (parsed.agentPreset === DESKTOP_ASSIST_PRESET_ID) {
-              hasAssistLogs = true
-            }
-          }
-        } catch {
-          /* Ignore unreadable header lines when scanning unrelated session files. */
+        const first = await readFirstLineBounded(fullPath, MAX_SESSION_HEADER_SCAN_BYTES)
+        if (!first.ok) {
+          markUnreadableFile(fullPath)
+          continue
         }
+        let rawObj: unknown
+        try {
+          rawObj = JSON.parse(first.line)
+        } catch {
+          markUnreadableFile(fullPath)
+          continue
+        }
+        if (typeof rawObj !== 'object' || rawObj === null || Array.isArray(rawObj)) {
+          markUnreadableFile(fullPath)
+          continue
+        }
+        const parsed = rawObj as Record<string, unknown>
+        const id = typeof parsed.id === 'string' && parsed.id.trim().length > 0 ? parsed.id : undefined
+        if (id === undefined) {
+          markUnreadableFile(fullPath)
+          continue
+        }
+        ids.add(id)
+        allPresentIds.add(id)
+        if (parsed.agentPreset === DESKTOP_ASSIST_PRESET_ID) {
+          hasAssistLogs = true
+        }
+        const header = parseSessionHeaderForPolicy(parsed)
+        if (header === undefined) {
+          conflictingOrUnreadableIds.add(id)
+          filesById.delete(id)
+          headersById.delete(id)
+          continue
+        }
+        if (headersById.has(id) || conflictingOrUnreadableIds.has(id)) {
+          /* Duplicate session log files claiming the same ID fail closed as a conflict! */
+          conflictingOrUnreadableIds.add(id)
+          filesById.delete(id)
+          headersById.delete(id)
+          continue
+        }
+        filesById.set(id, fullPath)
+        headersById.set(id, header)
       }
     }
   }
 
   try {
     await walk(sessionsDir, 0)
-    return { ok: true, ids, filesById, hasAssistLogs }
+    return {
+      ok: true,
+      ids,
+      allPresentIds,
+      filesById,
+      headersById,
+      conflictingOrUnreadableIds,
+      hasAssistLogs,
+      hasUnreadableLogs,
+    }
   } catch (error: unknown) {
     const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : undefined
     if (code === 'ENOENT') {
-      return { ok: true, ids, filesById, hasAssistLogs: false }
+      return {
+        ok: true,
+        ids,
+        allPresentIds,
+        filesById,
+        headersById,
+        conflictingOrUnreadableIds,
+        hasAssistLogs: false,
+        hasUnreadableLogs: false,
+      }
     }
-    return { ok: false, ids, filesById, hasAssistLogs: false }
+    return {
+      ok: false,
+      ids,
+      allPresentIds,
+      filesById,
+      headersById,
+      conflictingOrUnreadableIds,
+      hasAssistLogs: false,
+      hasUnreadableLogs: true,
+    }
   }
 }
 

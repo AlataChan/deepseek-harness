@@ -568,6 +568,28 @@ func emitJSON(_ obj: Any) {
   }
 }
 
+func runProbePermissions() {
+  MacOSCompat.logStartupSummary()
+  var perms = AssistPermissions()
+  assist_check_permissions(&perms)
+  let strat = MacOSCompat.currentStrategy()
+  emitJSON([
+    "ok": true,
+    "permissions": [
+      "accessibility": perms.accessibility,
+      "screenRecording": perms.screen_recording,
+      "inputMonitoring": perms.input_monitoring,
+    ],
+    "macosCompat": [
+      "osMajor": strat.osMajor,
+      "osMinor": strat.osMinor,
+      "arch": strat.arch,
+      "captureStrategy": strat.captureStrategy,
+      "imageAssistSupportedByOS": strat.imageAssistSupportedByOS,
+    ],
+  ])
+}
+
 func runProbe(filterPid: Int32) {
   MacOSCompat.logStartupSummary()
   var perms = AssistPermissions()
@@ -2389,6 +2411,11 @@ if argv.contains("--probe-ancestor-ax-liveness") {
   exit(alive ? 0 : 1)
 }
 
+if argv.contains("--probe-permissions") {
+  runProbePermissions()
+  exit(0)
+}
+
 if argv.contains("--probe") {
   var filterPid: Int32 = 0
   if let idx = argv.firstIndex(of: "--pid"), idx + 1 < argv.count {
@@ -2449,5 +2476,5 @@ if let idx = argv.firstIndex(of: "--serve"), idx + 1 < argv.count {
   exit(0)
 }
 
-emitJSON(["ok": false, "error": "usage: octopus-assist-helper [--probe|--verify-seal|--self-test-capture-mask|--recovery-check|--serve <config|->]"])
+emitJSON(["ok": false, "error": "usage: octopus-assist-helper [--probe-permissions|--probe|--verify-seal|--self-test-capture-mask|--recovery-check|--serve <config|->]"])
 exit(1)

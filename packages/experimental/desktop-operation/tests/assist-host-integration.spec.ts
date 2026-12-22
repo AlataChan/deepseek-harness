@@ -1779,4 +1779,211 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       expect(snap.tasks.find(t => t.sessionId === otherSession)?.teardownConfirmed).toBe(false)
     }
   })
+
+  it('enforces cold history policy on conflicting headers, keeps reads strictly write-free and bounded, emits onHistoryChanged on commits, and gates recoveryEligible on local capability', async () => {
+    const home = await makeTempDir()
+    const appData = join(home, 'app-data')
+    const sessionsDir = join(home, 'sessions', '_no-cwd')
+    const dupDir = join(home, 'sessions', 'dup-dir')
+    await mkdir(appData, { recursive: true })
+    await mkdir(sessionsDir, { recursive: true })
+    await mkdir(dupDir, { recursive: true })
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+
+    const validSid = SessionId('sess-policy-valid-1')
+    const ordinarySid = SessionId('sess-policy-ordinary-1')
+    const cwdSid = SessionId('sess-policy-cwd-1')
+    const seededSid = SessionId('sess-policy-seeded-1')
+    const parentedSid = SessionId('sess-policy-parented-1')
+    const subagentSid = SessionId('sess-policy-subagent-1')
+    const dupSid = SessionId('sess-policy-dup-1')
+    const orphanSid = SessionId('sess-policy-orphan-1')
+    const zeroEditGuideSid = SessionId('sess-policy-guide-zero-edit-1')
+
+    await writeFile(
+      join(sessionsDir, `${validSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: validSid, createdAt: 1000, isSeeded: false, agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    await writeFile(
+      join(sessionsDir, `${ordinarySid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: ordinarySid, createdAt: 1000, isSeeded: false, agentPreset: 'standard' })}\n`,
+    )
+    await writeFile(
+      join(sessionsDir, `${cwdSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: cwdSid, createdAt: 1000, isSeeded: false, cwd: '/tmp', agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    await writeFile(
+      join(sessionsDir, `${seededSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: seededSid, createdAt: 1000, isSeeded: true, agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    await writeFile(
+      join(sessionsDir, `${parentedSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: parentedSid, createdAt: 1000, isSeeded: false, parentSession: 'p-1', agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    await writeFile(
+      join(sessionsDir, `${subagentSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: subagentSid, createdAt: 1000, isSeeded: false, origin: 'subagent', agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    await writeFile(
+      join(sessionsDir, `${dupSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: dupSid, createdAt: 1000, isSeeded: false, agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    await writeFile(
+      join(dupDir, `${dupSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: dupSid, createdAt: 1000, isSeeded: false, agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    /* Unrelated 128 KB ordinary transcript body to verify bounded first-line-only scan never calls full readFile on it. */
+    const bigUnrelatedPath = join(sessionsDir, 'sess-big-ordinary.jsonl')
+    await writeFile(
+      bigUnrelatedPath,
+      `${JSON.stringify({ version: 4, id: 'sess-big-ordinary', createdAt: 900, isSeeded: false, agentPreset: 'standard' })}\n`
+      + `${'x'.repeat(131_072)}\n`,
+    )
+
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    const allConfirmedSids = [validSid, ordinarySid, cwdSid, seededSid, parentedSid, subagentSid, dupSid, orphanSid]
+    for (const sid of allConfirmedSids) {
+      writer.recordTaskStart({
+        sessionId: sid,
+        createdAtMs: 1000,
+        appDisplayName: `Task ${sid}`,
+        mode: 'edit',
+        teardownConfirmed: false,
+        targetAppInstance: { pid: 4444, startTimeMs: 123456, bundleId: 'dev.octopus.two-window' },
+      })
+      writer.persistPrepared({
+        actionId: `act-${sid}`,
+        sessionId: sid,
+        toolCallId: `tc-${sid}`,
+        fieldLabel: 'Field',
+        windowRef: 'win_0_r1',
+        controlRef: 'ctrl_1',
+        documentId: 'file:///tmp/fixtureA',
+        controlIdentifier: 'field-id',
+        sanitizedEvidence: 'prep',
+        createdAtMs: 1001,
+        updatedAtMs: 1001,
+      })
+      writer.markTaskTeardownConfirmed(sid)
+    }
+    /* Zero-edit Guide task awaiting owner confirmation proof (to test read-only no-write + onHistoryChanged). */
+    writer.recordTaskStart({
+      sessionId: zeroEditGuideSid,
+      createdAtMs: 2000,
+      appDisplayName: 'Zero-Edit Guide Task',
+      mode: 'guide',
+      teardownConfirmed: false,
+    })
+    writer.close()
+
+    await publishPendingTeardownConfirmation(appData, {
+      schemaVersion: 1,
+      runId: 'run-zero-edit-1',
+      sessionId: zeroEditGuideSid,
+      physicalTeardownConfirmedAtMs: Date.now(),
+    })
+
+    let helperInvokedCount = 0
+    const makeSvc = (carrierVerified: boolean, execPath = '/Applications/octopus_DSH.app/Contents/Resources/resources/node') => (
+      new DesktopAssistService({}, [], {
+        execPath: () => execPath,
+        env: () => ({ OCTOPUS_APP_DATA: appData }),
+        dshHome: () => home,
+        platform: () => 'darwin',
+        arch: () => 'arm64',
+        teardownOps: makeFakeTeardownOps(),
+        verifyCarrierAncestry: () => carrierVerified,
+        runRecoveryHelper: async () => {
+          helperInvokedCount += 1
+          return { exitCode: 0, stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: true })}\n`, exited: true }
+        },
+      })
+    )
+
+    const verifiedSvc = makeSvc(true)
+    const unverifiedSvc = makeSvc(false)
+    const unsealedSvc = makeSvc(true, '/usr/local/bin/node')
+
+    /* Item 4: All read paths perform zero SQLite writes and preserve pending confirmation proofs on disk. */
+    let changeEvents = 0
+    const unsubscribe = verifiedSvc.onHistoryChanged(() => { changeEvents += 1 })
+    const overviewBefore = await verifiedSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(overviewBefore.status).toBe('ok')
+    if (overviewBefore.status === 'ok') {
+      expect(overviewBefore.tasks.find(t => t.sessionId === zeroEditGuideSid)?.teardownConfirmed).toBe(false)
+    }
+
+    /* Item 3: Conflicting ordinary/cwd/seeded/parented/subagent/duplicate headers return unavailable on readRecoveryActions. */
+    for (const badSid of [ordinarySid, cwdSid, seededSid, parentedSid, subagentSid, dupSid]) {
+      expect(await verifiedSvc.readRecoveryActions({ kind: 'session', sessionId: badSid })).toEqual({ status: 'unavailable' })
+    }
+
+    /* Item 3 + Item 8: Orphaned query returns only absent-log orphanSid and gates recoveryEligible on capability. */
+    const orphanVerified = await verifiedSvc.readRecoveryActions({ kind: 'orphaned' })
+    expect(orphanVerified).toEqual({
+      status: 'ok',
+      actions: [{
+        sessionId: orphanSid,
+        actionId: `act-${orphanSid}`,
+        fieldLabel: 'Field',
+        outcome: 'unresolved',
+        recoveryEligible: true,
+      }],
+    })
+    const orphanUnverified = await unverifiedSvc.readRecoveryActions({ kind: 'orphaned' })
+    expect(orphanUnverified.status).toBe('ok')
+    if (orphanUnverified.status === 'ok') {
+      expect(orphanUnverified.actions[0]?.recoveryEligible).toBe(false)
+    }
+    const validUnsealed = await unsealedSvc.readRecoveryActions({ kind: 'session', sessionId: validSid })
+    expect(validUnsealed.status).toBe('ok')
+    if (validUnsealed.status === 'ok') {
+      expect(validUnsealed.actions[0]?.recoveryEligible).toBe(false)
+    }
+    await verifiedSvc.readRecoveryActions({ kind: 'session', sessionId: validSid })
+
+    /* Still zero writes to SQLite, pending confirmation untouched, and zero onHistoryChanged notifications! */
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(1)
+    expect(changeEvents).toBe(0)
+    const overviewStillUnconfirmed = await verifiedSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(overviewStillUnconfirmed.status).toBe('ok')
+    if (overviewStillUnconfirmed.status === 'ok') {
+      expect(overviewStillUnconfirmed.tasks.find(t => t.sessionId === zeroEditGuideSid)?.teardownConfirmed).toBe(false)
+    }
+
+    /* Item 7: onHistoryChanged fires once when lifecycle reconcilePendingRun commits zero-edit Guide confirmation, and unsubscribes. */
+    const recConfirm = await verifiedSvc.reconcilePendingRun()
+    expect(recConfirm.confirmed).toBe(true)
+    expect(changeEvents).toBe(1)
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(0)
+
+    const overviewAfter = await verifiedSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(overviewAfter.status).toBe('ok')
+    if (overviewAfter.status === 'ok') {
+      expect(overviewAfter.tasks.find(t => t.sessionId === zeroEditGuideSid)?.teardownConfirmed).toBe(true)
+    }
+
+    unsubscribe()
+    await publishPendingTeardownConfirmation(appData, {
+      schemaVersion: 1,
+      runId: 'run-zero-edit-2',
+      sessionId: zeroEditGuideSid,
+      physicalTeardownConfirmedAtMs: Date.now(),
+    })
+    await verifiedSvc.reconcilePendingRun()
+    expect(changeEvents).toBe(1)
+
+    /* Item 3: Conflicting headers also return unavailable on runRecoveryCheck without ever launching the helper. */
+    for (const badSid of [ordinarySid, cwdSid, seededSid, parentedSid, subagentSid, dupSid]) {
+      expect(await verifiedSvc.runRecoveryCheck({ sessionId: badSid, actionId: `act-${badSid}` })).toEqual({ status: 'unavailable' })
+    }
+    expect(helperInvokedCount).toBe(0)
+
+    /* Item 3 & 4: Corrupt/unreadable .jsonl file MUST NOT be silently ignored — orphaned and absent-log recovery fail closed! */
+    await writeFile(join(sessionsDir, 'corrupt-session.jsonl'), '{not-valid-json\n')
+    expect(await verifiedSvc.readRecoveryActions({ kind: 'orphaned' })).toEqual({ status: 'unavailable' })
+    expect(await verifiedSvc.runRecoveryCheck({ sessionId: orphanSid, actionId: `act-${orphanSid}` })).toEqual({ status: 'unavailable' })
+    /* Valid present assist session still passes when unrelated file is corrupt, while corrupt stem itself fails closed. */
+    expect((await verifiedSvc.readRecoveryActions({ kind: 'session', sessionId: validSid })).status).toBe('ok')
+  })
 })
