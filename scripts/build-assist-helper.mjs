@@ -1,0 +1,240 @@
+#!/usr/bin/env node
+/**
+ * Build and validate the Octopus macOS native assistance helper (`octopus-assist-helper`)
+ * and diagnostic test fixture (`octopus-assist-diagnostic-fixture`), check sealed i18n
+ * dictionaries (`en`/`zh` parity and zero hardcoded SwiftUI user-visible literals), and
+ * emit the pre-signing SHA-256 `manifest.json` for the sealed assistance closure.
+ *
+ * Usage:
+ *   node scripts/build-assist-helper.mjs --out <dir> [--include-js <relPath:absPath> ...]
+ */
+
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const NATIVE_ASSIST_DIR = join(REPO_ROOT, 'packages/experimental/desktop-operation/native-assist')
+
+/**
+ * Validate `locales/en.json` and `locales/zh.json` key parity, non-empty values,
+ * and verify `AssistUI.swift` contains no hardcoded user-visible SwiftUI string literals.
+ * @param {string} nativeAssistDir
+ */
+export function validateSealedI18n(nativeAssistDir = NATIVE_ASSIST_DIR) {
+  const enPath = join(nativeAssistDir, 'locales/en.json')
+  const zhPath = join(nativeAssistDir, 'locales/zh.json')
+  const en = JSON.parse(readFileSync(enPath, 'utf8'))
+  const zh = JSON.parse(readFileSync(zhPath, 'utf8'))
+
+  const enKeys = Object.keys(en).sort()
+  const zhKeys = Object.keys(zh).sort()
+  const missingInZh = enKeys.filter(k => !Object.hasOwn(zh, k))
+  const missingInEn = zhKeys.filter(k => !Object.hasOwn(en, k))
+  if (missingInZh.length > 0 || missingInEn.length > 0) {
+    throw new Error(
+      `Sealed i18n parity failure: missingInZh=[${missingInZh.join(',')}], missingInEn=[${missingInEn.join(',')}]`,
+    )
+  }
+  for (const key of enKeys) {
+    if (typeof en[key] !== 'string' || en[key].trim() === '') {
+      throw new Error(`Sealed i18n en.json has empty value for key: ${key}`)
+    }
+    if (typeof zh[key] !== 'string' || zh[key].trim() === '') {
+      throw new Error(`Sealed i18n zh.json has empty value for key: ${key}`)
+    }
+  }
+
+  /* Reject hardcoded user-visible Text("..."), Button("..."), Toggle("..."), DisclosureGroup("...") literals in AssistUI.swift. */
+  const uiSwift = readFileSync(join(nativeAssistDir, 'swift/AssistUI.swift'), 'utf8')
+  const hardcodedLiteral = /\b(?:Text|Button|Toggle|DisclosureGroup)\(\s*"[^"]+"\s*[,)]/g
+  const matches = [...uiSwift.matchAll(hardcodedLiteral)].map(m => m[0])
+  if (matches.length > 0) {
+    throw new Error(`Hardcoded user-visible native SwiftUI literal(s) found in AssistUI.swift: ${matches.join('; ')}`)
+  }
+
+  /* Verify every i18n.text("...") key referenced in Swift exists in both dictionaries. */
+  const keyRefRe = /i18n\.text\(\s*"([^"]+)"\s*\)/g
+  const unknownKeys = []
+  for (const match of uiSwift.matchAll(keyRefRe)) {
+    const key = match[1]
+    if (!Object.hasOwn(en, key) || !Object.hasOwn(zh, key)) {
+      unknownKeys.push(key)
+    }
+  }
+  if (unknownKeys.length > 0) {
+    throw new Error(`AssistUI.swift references missing sealed i18n key(s): ${unknownKeys.join(', ')}`)
+  }
+
+  return { keyCount: enKeys.length }
+}
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
+
+function runTool(cmd, args, label) {
+  const res = spawnSync(cmd, args, { encoding: 'utf8' })
+  if (res.status !== 0) {
+    throw new Error(`${label} failed (exit ${res.status}):\n${res.stderr || res.stdout}`)
+  }
+}
+
+/**
+ * Compile `octopus-assist-helper` and `octopus-assist-diagnostic-fixture` into `outDir`,
+ * stage sealed `locales/{en,zh}.json`, and write `manifest.json`.
+ * @param {string} outDir
+ * @param {Array<{ relPath: string; absPath: string }>} [extraManifestFiles]
+ */
+export function buildAssistHelper(outDir, extraManifestFiles = []) {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+    throw new Error(`Octopus desktop assistance native helper targets darwin-arm64 (got ${process.platform}-${process.arch})`)
+  }
+
+  const i18nCheck = validateSealedI18n(NATIVE_ASSIST_DIR)
+  mkdirSync(outDir, { recursive: true })
+  const objDir = mkdtempSync(join(tmpdir(), 'octopus-assist-build-'))
+
+  try {
+    const coreDir = join(NATIVE_ASSIST_DIR, 'core')
+    const swiftDir = join(NATIVE_ASSIST_DIR, 'swift')
+    const diagDir = join(NATIVE_ASSIST_DIR, 'diagnostic')
+    const ipcObj = join(objDir, 'assist_ipc.o')
+    const axObj = join(objDir, 'assist_ax.o')
+
+    /* Compile -O3 C and Objective-C core. */
+    runTool(
+      'clang',
+      ['-O3', '-Wall', '-Wextra', '-arch', 'arm64', '-c', join(coreDir, 'assist_ipc.c'), '-o', ipcObj],
+      'clang assist_ipc.c',
+    )
+    runTool(
+      'clang',
+      ['-O3', '-Wall', '-Wextra', '-fobjc-arc', '-arch', 'arm64', '-c', join(coreDir, 'assist_ax.m'), '-o', axObj],
+      'clang assist_ax.m',
+    )
+
+    const helperOut = join(outDir, 'octopus-assist-helper')
+    runTool(
+      'swiftc',
+      [
+        '-O',
+        '-target', 'arm64-apple-macosx13.0',
+        '-import-objc-header', join(coreDir, 'assist_core.h'),
+        join(swiftDir, 'MacOSCompat.swift'),
+        join(swiftDir, 'SealedI18n.swift'),
+        join(swiftDir, 'DrawGeometry.swift'),
+        join(swiftDir, 'CaptureMask.swift'),
+        join(swiftDir, 'AssistUI.swift'),
+        join(swiftDir, 'main.swift'),
+        ipcObj,
+        axObj,
+        '-framework', 'AppKit',
+        '-framework', 'SwiftUI',
+        '-framework', 'ApplicationServices',
+        '-framework', 'Security',
+        '-framework', 'CoreGraphics',
+        '-framework', 'ImageIO',
+        '-framework', 'UniformTypeIdentifiers',
+        '-Xlinker', '-weak_framework',
+        '-Xlinker', 'ScreenCaptureKit',
+        '-Xlinker', '-sectcreate',
+        '-Xlinker', '__TEXT',
+        '-Xlinker', '__info_plist',
+        '-Xlinker', join(NATIVE_ASSIST_DIR, 'Info.plist'),
+        '-o', helperOut,
+      ],
+      'swiftc octopus-assist-helper',
+    )
+
+    const diagOut = join(outDir, 'octopus-assist-diagnostic-fixture')
+    runTool(
+      'swiftc',
+      [
+        '-O',
+        '-target', 'arm64-apple-macosx13.0',
+        '-import-objc-header', join(coreDir, 'assist_core.h'),
+        join(diagDir, 'main.swift'),
+        ipcObj,
+        axObj,
+        '-framework', 'AppKit',
+        '-framework', 'ApplicationServices',
+        '-framework', 'Security',
+        '-framework', 'CoreGraphics',
+        '-Xlinker', '-sectcreate',
+        '-Xlinker', '__TEXT',
+        '-Xlinker', '__info_plist',
+        '-Xlinker', join(NATIVE_ASSIST_DIR, 'DiagnosticInfo.plist'),
+        '-o', diagOut,
+      ],
+      'swiftc octopus-assist-diagnostic-fixture',
+    )
+
+    /* Copy sealed i18n dictionaries. */
+    const localesOut = join(outDir, 'locales')
+    mkdirSync(localesOut, { recursive: true })
+    cpSync(join(NATIVE_ASSIST_DIR, 'locales/en.json'), join(localesOut, 'en.json'))
+    cpSync(join(NATIVE_ASSIST_DIR, 'locales/zh.json'), join(localesOut, 'zh.json'))
+
+    /* Generate pre-signing SHA-256 manifest (covers non-Mach-O sealed assets + extra JS closure entries). */
+    const manifestFiles = {
+      'locales/en.json': sha256File(join(localesOut, 'en.json')),
+      'locales/zh.json': sha256File(join(localesOut, 'zh.json')),
+    }
+    for (const extra of extraManifestFiles) {
+      if (!existsSync(extra.absPath)) {
+        throw new Error(`Missing manifest input file: ${extra.absPath}`)
+      }
+      manifestFiles[extra.relPath] = sha256File(extra.absPath)
+    }
+
+    const manifestPath = join(outDir, 'manifest.json')
+    writeFileSync(
+      manifestPath,
+      `${JSON.stringify({ schemaVersion: 1, files: manifestFiles }, null, 2)}\n`,
+    )
+
+    return {
+      helperPath: helperOut,
+      diagnosticPath: diagOut,
+      manifestPath,
+      localesDir: localesOut,
+      i18nKeyCount: i18nCheck.keyCount,
+      unsignedHelperSha256: sha256File(helperOut),
+      unsignedDiagnosticSha256: sha256File(diagOut),
+    }
+  } finally {
+    rmSync(objDir, { recursive: true, force: true })
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const argv = process.argv.slice(2)
+  let outDir = ''
+  const extra = []
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--out') {
+      outDir = resolve(argv[++i] ?? '')
+    } else if (argv[i] === '--include-js') {
+      const spec = argv[++i] ?? ''
+      const sep = spec.indexOf(':')
+      if (sep <= 0) throw new Error(`Invalid --include-js spec: ${spec}`)
+      extra.push({ relPath: spec.slice(0, sep), absPath: resolve(spec.slice(sep + 1)) })
+    } else if (argv[i] === '--validate-i18n-only') {
+      const check = validateSealedI18n(NATIVE_ASSIST_DIR)
+      process.stdout.write(`assist-i18n OK: ${check.keyCount} keys verified\n`)
+      process.exit(0)
+    } else {
+      throw new Error(`Unknown argument: ${argv[i]}`)
+    }
+  }
+  if (!outDir) {
+    process.stderr.write('Usage: node scripts/build-assist-helper.mjs --out <dir> [--include-js rel:abs]\n')
+    process.exit(1)
+  }
+  const summary = buildAssistHelper(outDir, extra)
+  process.stdout.write(`build-assist-helper OK: ${JSON.stringify(summary)}\n`)
+}
