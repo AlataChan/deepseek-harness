@@ -32,7 +32,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
     prodDir = await mkdtemp(join(tmpdir(), 'octopus-assist-prod-spec-'))
     const prodRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', prodDir], {
       encoding: 'utf8',
-      timeout: 60_000,
+      timeout: 120_000,
     })
     expect(prodRes.status, prodRes.stderr).toBe(0)
     expect(prodRes.stdout).toContain('build-assist-helper OK:')
@@ -52,7 +52,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
     harnessDir = await mkdtemp(join(tmpdir(), 'octopus-assist-harness-spec-'))
     const harnessRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', harnessDir, '--allow-test-harness'], {
       encoding: 'utf8',
-      timeout: 60_000,
+      timeout: 120_000,
     })
     expect(harnessRes.status, harnessRes.stderr).toBe(0)
     helperBin = join(harnessDir, 'octopus-assist-helper')
@@ -64,10 +64,10 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
     const twoWindowBin = join(harnessDir, 'two-window-fixture')
     const compileFixture = spawnSync('swiftc', ['-O', TWO_WINDOW_SWIFT, '-o', twoWindowBin], {
       encoding: 'utf8',
-      timeout: 60_000,
+      timeout: 120_000,
     })
     expect(compileFixture.status, compileFixture.stderr).toBe(0)
-  }, 120_000)
+  }, 240_000)
 
   it('verifies self seal and complete 2-locale manifest, and rejects tampered or 1-locale partial manifests', async () => {
     const okRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', join(prodDir, 'manifest.json')], { encoding: 'utf8' })

@@ -1563,7 +1563,7 @@ func runServe(configPath: String) {
     assist_observer_snapshot(&startSnap)
     emitJSON([
       "event": "native_start_confirmed",
-      "monotonicNs": assist_monotonic_ns(),
+      "monotonicNs": String(assist_monotonic_ns()),
       "revocationSeq": startSnap.revocation_seq,
     ])
   }
@@ -1586,7 +1586,7 @@ func runServe(configPath: String) {
   assist_observer_snapshot(&startSnap)
   emitJSON([
     "event": "native_start_confirmed",
-    "monotonicNs": assist_monotonic_ns(),
+    "monotonicNs": String(assist_monotonic_ns()),
     "revocationSeq": startSnap.revocation_seq,
   ])
   #endif
@@ -1883,7 +1883,7 @@ func runServe(configPath: String) {
         emitJSON([
           "event": "control_event",
           "action": "observer_pause",
-          "monotonicNs": assist_monotonic_ns(),
+          "monotonicNs": String(assist_monotonic_ns()),
           "revocationSeq": obsSnap.revocation_seq,
         ])
         onObserverPaused(true)
@@ -2362,7 +2362,7 @@ func runServe(configPath: String) {
             emitJSON([
               "event": "control_event",
               "action": outcome.action,
-              "monotonicNs": assist_monotonic_ns(),
+              "monotonicNs": String(assist_monotonic_ns()),
               "revocationSeq": barSnap.revocation_seq,
             ])
           }
@@ -2375,7 +2375,7 @@ func runServe(configPath: String) {
             emitJSON([
               "event": "control_event",
               "action": "stop",
-              "monotonicNs": assist_monotonic_ns(),
+              "monotonicNs": String(assist_monotonic_ns()),
               "revocationSeq": stopSnap.revocation_seq,
             ])
           }

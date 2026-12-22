@@ -1146,24 +1146,30 @@ export async function executeAssistSupervisorCli(
         handshakeTimer.unref()
 
         if (currentLaunch.child.stdout !== null) {
+          const CANONICAL_UINT64_DECIMAL_RE = /^(0|[1-9][0-9]{0,19})$/
+          const MAX_UINT64 = 18_446_744_073_709_551_615n
           let startConfirmedEmitted = false
           let nativeStopEmitted = false
-          let lastNativeMonotonicNs = -1
+          let lastNativeMonotonicNs = -1n
           let lastNativeRevocationSeq = -1
           const isValidNativeEventCoords = (
             rawMonotonic: unknown,
             rawRevocation: unknown,
-          ): { readonly monotonicNs: number; readonly revocationSeq: number } | undefined => {
-            if (typeof rawMonotonic !== 'number' || !Number.isSafeInteger(rawMonotonic) || rawMonotonic < 0) {
+          ): { readonly monotonicNs: string; readonly monotonicBig: bigint; readonly revocationSeq: number } | undefined => {
+            if (typeof rawMonotonic !== 'string' || !CANONICAL_UINT64_DECIMAL_RE.test(rawMonotonic)) {
+              return undefined
+            }
+            const monotonicBig = BigInt(rawMonotonic)
+            if (monotonicBig > MAX_UINT64) {
               return undefined
             }
             if (typeof rawRevocation !== 'number' || !Number.isSafeInteger(rawRevocation) || rawRevocation < 0) {
               return undefined
             }
-            if (rawMonotonic < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
+            if (monotonicBig < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
               return undefined
             }
-            return { monotonicNs: rawMonotonic, revocationSeq: rawRevocation }
+            return { monotonicNs: rawMonotonic, monotonicBig, revocationSeq: rawRevocation }
           }
           const isAllowedControlAction = (
             value: unknown,
@@ -1235,7 +1241,7 @@ export async function executeAssistSupervisorCli(
                 return
               }
               startConfirmedEmitted = true
-              lastNativeMonotonicNs = coords.monotonicNs
+              lastNativeMonotonicNs = coords.monotonicBig
               lastNativeRevocationSeq = coords.revocationSeq
               emitStatus({
                 type: 'native_start_confirmed',
@@ -1278,7 +1284,7 @@ export async function executeAssistSupervisorCli(
               if (action === 'stop') {
                 nativeStopEmitted = true
               }
-              lastNativeMonotonicNs = coords.monotonicNs
+              lastNativeMonotonicNs = coords.monotonicBig
               lastNativeRevocationSeq = coords.revocationSeq
               emitStatus({
                 type: 'control_event',

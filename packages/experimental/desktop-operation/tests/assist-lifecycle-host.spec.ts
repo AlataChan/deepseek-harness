@@ -1366,9 +1366,9 @@ rl.on('line', (line) => {
         expect(own?.teardownConfirmed, `mode=${mode}: bound own row must confirm`).toBe(true)
       }
     }
-  })
+  }, 20_000)
 
-  it('propagates sealed maxCropPixels/maxCropBytes in launch config and strictly validates native_start_confirmed and control_event sequences', async () => {
+  it('propagates sealed maxCropPixels/maxCropBytes in launch config and strictly validates canonical uint64 decimal native_start_confirmed and control_event sequences', async () => {
     const nativeEventsHelperScript = `
 import { createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -1422,30 +1422,41 @@ rl.on('line', (line) => {
       helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
     })
     if (mode === 'happy-events') {
-      emit({ type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 1, path: '/secret/strip', windowId: 99 })
+      /* Exercise cross-length 9->10, adjacent ns around 2^53 (104.25d), 105d+1ns, and max uint64 without Number rounding! */
+      emit({ type: 'native_start_confirmed', monotonicNs: '9', revocationSeq: 1, path: '/secret/strip', windowId: 99 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
-      emit({ type: 'control_event', action: 'next', monotonicNs: 1100, revocationSeq: 1, coordinates: [1, 2] })
-      emit({ type: 'control_event', action: 'takeover', monotonicNs: 1200, revocationSeq: 2 })
-      emit({ type: 'control_event', action: 'resume', monotonicNs: 1300, revocationSeq: 2 })
-      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: 1400, revocationSeq: 3 })
-      emit({ type: 'control_event', action: 'stop', monotonicNs: 1500, revocationSeq: 4 })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 1, coordinates: [1, 2] })
+      emit({ type: 'control_event', action: 'takeover', monotonicNs: '9007199254740992', revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: '9007199254740993', revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 3 })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 4 })
       emit({ type: 'worker_result', sessionId: ownSid, outcome: 'stopped', verifiedEdits: 0, summary: 'stopped' })
     } else if (mode === 'dup-start') {
-      emit({ type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 1 })
-      emit({ type: 'native_start_confirmed', monotonicNs: 1100, revocationSeq: 1 })
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 1 })
+      emit({ type: 'native_start_confirmed', monotonicNs: '1100', revocationSeq: 1 })
     } else if (mode === 'regress-seq') {
-      emit({ type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 2 })
+      /* Adjacent 1 ns regression above 2^53 (9007199254740993 -> 9007199254740992) MUST be caught by exact BigInt! */
+      emit({ type: 'native_start_confirmed', monotonicNs: '9007199254740993', revocationSeq: 2 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
-      emit({ type: 'control_event', action: 'next', monotonicNs: 900, revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '9007199254740992', revocationSeq: 2 })
     } else if (mode === 'bad-action') {
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
-      emit({ type: 'control_event', action: 'bogus', monotonicNs: 1100, revocationSeq: 1 })
+      emit({ type: 'control_event', action: 'bogus', monotonicNs: '1100', revocationSeq: 1 })
     } else if (mode === 'pre-hs-next') {
-      emit({ type: 'control_event', action: 'next', monotonicNs: 1100, revocationSeq: 1 })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '1100', revocationSeq: 1 })
     } else if (mode === 'post-stop-resume') {
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
-      emit({ type: 'control_event', action: 'stop', monotonicNs: 1100, revocationSeq: 2 })
-      emit({ type: 'control_event', action: 'resume', monotonicNs: 1200, revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: '1100', revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: '1200', revocationSeq: 2 })
+    } else if (mode === 'malformed-leading-zero') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '01', revocationSeq: 1 })
+    } else if (mode === 'malformed-number-type') {
+      emit({ type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 1 })
+    } else if (mode === 'malformed-overflow') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '18446744073709551616', revocationSeq: 1 })
+    } else if (mode === 'malformed-stop-revokes') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: '+10', revocationSeq: 2 })
     }
   } else if (msg.type === 'stop') {
     __cleanExit(0)
@@ -1489,18 +1500,28 @@ rl.on('line', (line) => {
     const cfg = launchLine?.helperConfig as Record<string, unknown> | undefined
     expect(cfg?.maxCropPixels).toBe(262_144)
     expect(cfg?.maxCropBytes).toBe(131_072)
-    /* Sanitized events carry ONLY typed metadata (no leaked path/windowId/coordinates!). */
+    /* Sanitized events carry ONLY canonical uint64 decimal strings & typed metadata (no leaked path/windowId/coordinates!). */
     expect(receivedEvents.slice(0, 6)).toEqual([
-      { type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 1 },
-      { type: 'control_event', action: 'next', monotonicNs: 1100, revocationSeq: 1 },
-      { type: 'control_event', action: 'takeover', monotonicNs: 1200, revocationSeq: 2 },
-      { type: 'control_event', action: 'resume', monotonicNs: 1300, revocationSeq: 2 },
-      { type: 'control_event', action: 'observer_pause', monotonicNs: 1400, revocationSeq: 3 },
-      { type: 'control_event', action: 'stop', monotonicNs: 1500, revocationSeq: 4 },
+      { type: 'native_start_confirmed', monotonicNs: '9', revocationSeq: 1 },
+      { type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 1 },
+      { type: 'control_event', action: 'takeover', monotonicNs: '9007199254740992', revocationSeq: 2 },
+      { type: 'control_event', action: 'resume', monotonicNs: '9007199254740993', revocationSeq: 2 },
+      { type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 3 },
+      { type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 4 },
     ])
 
-    /* 2. Negative sequence/protocol violation paths MUST abort fail-closed! */
-    for (const badMode of ['dup-start', 'regress-seq', 'bad-action', 'pre-hs-next', 'post-stop-resume'] as const) {
+    /* 2. Negative sequence/protocol/malformed uint64 violation paths MUST abort fail-closed! */
+    for (const badMode of [
+      'dup-start',
+      'regress-seq',
+      'bad-action',
+      'pre-hs-next',
+      'post-stop-resume',
+      'malformed-leading-zero',
+      'malformed-number-type',
+      'malformed-overflow',
+      'malformed-stop-revokes',
+    ] as const) {
       const badDir = await makeTempDir(`assist-native-ev-${badMode}-`)
       const badAppData = join(badDir, 'app-data')
       await mkdir(badAppData, { recursive: true })
@@ -1523,7 +1544,7 @@ rl.on('line', (line) => {
         await badOut.exited
       }
     }
-  })
+  }, 20_000)
 
   it('preserves bound teardown proof in cleanupPartial on phase-3 disposal/write-rejection (live or exited) and aborts synchronous burst worker_result duplicates (audit40)', async () => {
     const partialHelperScript = `

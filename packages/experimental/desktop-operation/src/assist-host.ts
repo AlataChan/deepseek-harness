@@ -154,11 +154,11 @@ export type DesktopAssistControlAction = 'next' | 'takeover' | 'resume' | 'stop'
 
 /** Typed progress, native control, refusal, or terminal event relayed from the sealed helper and worker. */
 export type DesktopAssistHostEvent =
-  | { readonly type: 'native_start_confirmed'; readonly monotonicNs: number; readonly revocationSeq: number }
+  | { readonly type: 'native_start_confirmed'; readonly monotonicNs: string; readonly revocationSeq: number }
   | {
     readonly type: 'control_event'
     readonly action: DesktopAssistControlAction
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly revocationSeq: number
   }
   | { readonly type: 'step_guidance'; readonly label: string; readonly instruction: string }
@@ -2589,8 +2589,10 @@ export class DesktopAssistService {
         resolveHandshakeReady(v)
       }
 
+      const CANONICAL_UINT64_DECIMAL_RE = /^(0|[1-9][0-9]{0,19})$/
+      const MAX_UINT64 = 18_446_744_073_709_551_615n
       let nativeStopSeen = false
-      let lastNativeMonotonicNs = -1
+      let lastNativeMonotonicNs = -1n
       let lastNativeRevocationSeq = -1
       let lastNativeEventKey: string | undefined
       let handshakeSeen = false
@@ -2636,21 +2638,25 @@ export class DesktopAssistService {
         rawMonotonic: unknown,
         rawRevocation: unknown,
         dedupKey: string,
-      ): { readonly monotonicNs: number; readonly revocationSeq: number } | undefined => {
-        if (typeof rawMonotonic !== 'number' || !Number.isSafeInteger(rawMonotonic) || rawMonotonic < 0) {
+      ): { readonly monotonicNs: string; readonly revocationSeq: number } | undefined => {
+        if (typeof rawMonotonic !== 'string' || !CANONICAL_UINT64_DECIMAL_RE.test(rawMonotonic)) {
+          return undefined
+        }
+        const monotonicBig = BigInt(rawMonotonic)
+        if (monotonicBig > MAX_UINT64) {
           return undefined
         }
         if (typeof rawRevocation !== 'number' || !Number.isSafeInteger(rawRevocation) || rawRevocation < 0) {
           return undefined
         }
-        if (rawMonotonic < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
+        if (monotonicBig < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
           return undefined
         }
-        const compositeKey = `${dedupKey}:${String(rawMonotonic)}:${String(rawRevocation)}`
+        const compositeKey = `${dedupKey}:${rawMonotonic}:${String(rawRevocation)}`
         if (compositeKey === lastNativeEventKey) {
           return undefined
         }
-        lastNativeMonotonicNs = rawMonotonic
+        lastNativeMonotonicNs = monotonicBig
         lastNativeRevocationSeq = rawRevocation
         lastNativeEventKey = compositeKey
         return { monotonicNs: rawMonotonic, revocationSeq: rawRevocation }
