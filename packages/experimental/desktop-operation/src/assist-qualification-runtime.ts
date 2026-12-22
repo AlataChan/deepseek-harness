@@ -158,11 +158,16 @@ export function parseQualificationDisplayTopologyJson(rawJson: string): readonly
         if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
         const d = entry as Record<string, unknown>
         idx += 1
-        const rawDisplayId = typeof d._spdisplays_displayID === 'string' && d._spdisplays_displayID.trim().length > 0
+        const rawIdText = typeof d._spdisplays_displayID === 'string' && d._spdisplays_displayID.trim().length > 0
           ? d._spdisplays_displayID.trim()
           : typeof d._name === 'string' && d._name.trim().length > 0
             ? `${d._name.trim()}#${String(idx)}`
             : `display-${String(idx)}`
+        const hexDigits = /^0x([0-9a-f]+)$/iu.exec(rawIdText)?.[1]
+        const hexVal = hexDigits === undefined ? Number.NaN : Number.parseInt(hexDigits, 16)
+        const rawDisplayId = Number.isSafeInteger(hexVal) && hexVal >= 0 && hexVal <= 0xffff_ffff
+          ? String(hexVal)
+          : rawIdText
         const resStr = typeof d._spdisplays_pixels === 'string'
           ? d._spdisplays_pixels
           : typeof d._spdisplays_resolution === 'string'
@@ -1002,6 +1007,32 @@ export function mountReadinessQualificationHook(
             text: JSON.stringify({ status: 'failed', detail: 'desktop-assist-qualification: command cancelled before execution' }),
           }
         }
+        const liveProfile = loadSealedDiagnosticProfile(sealed.manifestPath)
+        const liveBuildIdentity = inspectSealedBuildIdentity(
+          sealed,
+          signingMode,
+          options.expectedTeamId,
+          options.osEdge,
+        )
+        const buildDrifted = liveProfile !== ASSIST_READINESS_DIAGNOSTIC_PROFILE
+          || liveBuildIdentity.appVersion !== sessionBuildIdentity.appVersion
+          || liveBuildIdentity.signingMode !== sessionBuildIdentity.signingMode
+          || liveBuildIdentity.helperCdHash !== sessionBuildIdentity.helperCdHash
+          || liveBuildIdentity.teamId !== sessionBuildIdentity.teamId
+          || liveBuildIdentity.manifestVerified !== sessionBuildIdentity.manifestVerified
+          || liveBuildIdentity.allowTestHarness !== sessionBuildIdentity.allowTestHarness
+        if (buildDrifted) {
+          accumulator.clear()
+          return {
+            kind: 'error',
+            text: JSON.stringify({
+              status: 'failed',
+              detail: 'desktop-assist-qualification: mounted readiness build identity drifted since Host startup; session accumulator cleared — restart Host from the exact signed build before qualifying',
+              expectedBuild: sessionBuildIdentity,
+              observedBuild: liveBuildIdentity,
+            }),
+          }
+        }
         const token = invocation.rawInput.trim()
         if (token === 'summary') {
           return {
@@ -1011,12 +1042,6 @@ export function mountReadinessQualificationHook(
         }
         if (token === '' || token === 'status') {
           const readiness = readinessService.inspectCarrierReadiness(signingMode, options.expectedTeamId)
-          const buildIdentity = inspectSealedBuildIdentity(
-            sealed,
-            signingMode,
-            options.expectedTeamId,
-            options.osEdge,
-          )
           const diag = readinessService.runInstalledDiagnostic(signingMode)
           return {
             kind: 'success',
@@ -1024,7 +1049,7 @@ export function mountReadinessQualificationHook(
               profile: ASSIST_READINESS_DIAGNOSTIC_PROFILE,
               pinnedFixture: QUALIFICATION_FIXTURE_BUNDLE_ID,
               scenarios: QUALIFICATION_SCENARIO_IDS,
-              buildIdentity,
+              buildIdentity: liveBuildIdentity,
               readiness,
               diagnostic: diag,
               summary: accumulator.getSummary(),

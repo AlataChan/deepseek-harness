@@ -103,7 +103,7 @@ final class InstrumentedTextField: NSTextField {
   var delayMs: Int = 0
   var manualEditVersion: Int = 0
   var onWriteEvent: ((String, String, String, Int, String, Bool) -> Void)?
-  var onConditionalRefused: ((String, String, String, Int, Int) -> Void)?
+  var onConditionalRefused: ((String, String, String, Int, Int, String) -> Void)?
 
   private static func sha256Hex(_ value: String) -> String {
     SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -152,7 +152,7 @@ final class InstrumentedTextField: NSTextField {
             let expectedManualNum = obj["expectedManualEditVersion"] as? NSNumber,
             let incoming = obj["newValue"] as? String
       else {
-        self.onConditionalRefused?(self.fieldKey, "", self.stringValue, self.incarnation, self.manualEditVersion)
+        self.onConditionalRefused?(self.fieldKey, "", self.stringValue, self.incarnation, self.manualEditVersion, "ax-cas-invalid-payload")
         return
       }
       let expectedInc = expectedIncNum.intValue
@@ -167,7 +167,7 @@ final class InstrumentedTextField: NSTextField {
             || self.manualEditVersion != expectedManualVer
             || self.isCurrentlyFocused()
             || liveSha != expectedSha {
-          self.onConditionalRefused?(self.fieldKey, incoming, self.stringValue, self.incarnation, self.manualEditVersion)
+          self.onConditionalRefused?(self.fieldKey, incoming, self.stringValue, self.incarnation, self.manualEditVersion, source)
           return
         }
         self.stringValue = incoming
@@ -324,7 +324,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
     writeState()
   }
 
-  func recordConditionalRefused(field: String, requested: String, actualFinal: String, incarnation: Int, manualEditVersion: Int) {
+  func recordConditionalRefused(field: String, requested: String, actualFinal: String, incarnation: Int, manualEditVersion: Int, source: String) {
     conditionalRefusedCounter += 1
     appendEvent([
       "type": "conditional_refused",
@@ -333,6 +333,8 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
       "finalValue": actualFinal,
       "incarnation": incarnation,
       "manualEditVersion": manualEditVersion,
+      "source": source,
+      "delayedMs": source == "ax-delayed-cas-set" ? args.delayedAxMs : 0,
       "conditionalRefusedCounter": conditionalRefusedCounter,
     ])
     writeState()
@@ -373,8 +375,8 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
     notesField.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
       self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
     }
-    notesField.onConditionalRefused = { [weak self] f, req, fin, inc, mv in
-      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv)
+    notesField.onConditionalRefused = { [weak self] f, req, fin, inc, mv, src in
+      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv, source: src)
     }
     v3.addSubview(notesField)
     w3.contentView = v3
@@ -400,8 +402,8 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
     replacement.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
       self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
     }
-    replacement.onConditionalRefused = { [weak self] f, req, fin, inc, mv in
-      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv)
+    replacement.onConditionalRefused = { [weak self] f, req, fin, inc, mv, src in
+      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv, source: src)
     }
     formView.addSubview(replacement)
     deptField = replacement
@@ -432,8 +434,8 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
     deptField.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
       self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
     }
-    deptField.onConditionalRefused = { [weak self] f, req, fin, inc, mv in
-      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv)
+    deptField.onConditionalRefused = { [weak self] f, req, fin, inc, mv, src in
+      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv, source: src)
     }
     formView.addSubview(deptField)
 
@@ -494,8 +496,8 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
     contactField.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
       self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
     }
-    contactField.onConditionalRefused = { [weak self] f, req, fin, inc, mv in
-      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv)
+    contactField.onConditionalRefused = { [weak self] f, req, fin, inc, mv, src in
+      self?.recordConditionalRefused(field: f, requested: req, actualFinal: fin, incarnation: inc, manualEditVersion: mv, source: src)
     }
     contactView.addSubview(contactField)
 

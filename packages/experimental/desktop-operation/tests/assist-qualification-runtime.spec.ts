@@ -1382,6 +1382,77 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     expect(existsSync(killErrHandle.eventLogPath)).toBe(true)
     rmSync(join(killErrHandle.eventLogPath, '..'), { recursive: true, force: true })
 
+    /* Audit47 Finding 6: hex _spdisplays_displayID normalizes to decimal NSScreenNumber string. */
+    const hexDisplays = parseQualificationDisplayTopologyJson(JSON.stringify({
+      SPDisplaysDataType: [{
+        spdisplays_ndrvs: [
+          { _spdisplays_displayID: '0x1b567890', _spdisplays_pixels: '2560 x 1440' },
+          { _spdisplays_displayID: '0x00000001', _spdisplays_pixels: '1920 x 1080' },
+          { _spdisplays_displayID: '0x1ffffffff', _spdisplays_pixels: '1280 x 720' },
+        ],
+      }],
+    }))
+    expect(hexDisplays.map(d => d.displayId)).toEqual(['458651792', '1', '0x1ffffffff'])
+
+    /* Audit47 Finding 4: mounted build drift clears accumulator and refuses status/summary/scenario! */
+    let liveCdHash = VALID_CDHASH
+    const driftReadiness = {
+      platformSupported: true,
+      policy: createReadinessDiagnosticSealedPolicy('adhoc'),
+      sealedBundleDetected: true,
+      canonicalAppDataDir: '/tmp/app-data',
+      carrierAncestryVerified: true,
+      shellLivenessChannelAttached: true,
+      canLaunchGuide: true,
+      canLaunchEdit: true,
+      blockers: [],
+    }
+    const driftSvc: QualificationHostService = {
+      policy: createReadinessDiagnosticSealedPolicy('adhoc'),
+      inspectCarrierReadiness: () => driftReadiness,
+      runInstalledDiagnostic: () => ({
+        ok: true,
+        readiness: driftReadiness,
+        diagnostic: { executed: 15, passed: 15, failed: 0 },
+      }),
+      launchTask: async () => ({ ok: false, code: 'POLICY_DISABLED', reason: 'unused in drift test' }),
+      readColdHistoryOverview: async () => ({ status: 'ok', unitVersion: 3, tasks: [], actions: [], standaloneRecoveryActions: [] }),
+    }
+    const driftCtx = new Context()
+    const driftMounted = mountReadinessQualificationHook(driftCtx, driftSvc, {
+      execPath: sealed.nodePath,
+      dshHome: () => dshHome,
+      osEdge: makeFakeEdge({
+        spawnSync: (cmd, args) => {
+          if (cmd === '/usr/bin/codesign' && args.includes('--display')) {
+            return { status: 0, stdout: '', stderr: `CDHash=${liveCdHash}\n` }
+          }
+          if (cmd === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' }
+          return { status: 0, stdout: 'arm64\n', stderr: '' }
+        },
+      }),
+    })
+    expect(driftMounted).toBe(true)
+    await driftCtx.plugin(CommandRuntime)
+    const driftAgent = { id: 'agent_drift_test' } as Agent
+    const driftCmd = driftCtx.commands.find(driftAgent, 'assist-p0-qualify')
+    expect(driftCmd).toBeDefined()
+    const invokeDrift = (rawInput: string) => driftCmd!.handler({
+      agent: driftAgent,
+      rawInput,
+      signal: new AbortController().signal,
+    })
+    const driftBefore = await invokeDrift('summary')
+    expect(driftBefore.kind).toBe('success')
+    liveCdHash = 'b'.repeat(40)
+    const driftAfterSummary = await invokeDrift('summary')
+    expect(driftAfterSummary.kind).toBe('error')
+    expect(driftAfterSummary.text).toContain('drifted')
+    const driftAfterStatus = await invokeDrift('status')
+    expect(driftAfterStatus.kind).toBe('error')
+    expect(driftAfterStatus.text).toContain('drifted')
+    await driftCtx.fiber.dispose()
+
     /* Targeted checkProcessAliveCount uses `/bin/ps -o pid= -p <pid>` only on owned valid PIDs. */
     const psAliveCalls: string[][] = []
     const aliveOps = createDarwinQualificationRuntimeOps(sealed, {

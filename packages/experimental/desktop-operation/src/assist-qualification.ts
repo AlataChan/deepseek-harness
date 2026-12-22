@@ -288,6 +288,8 @@ export type FixtureEventRecord =
     readonly incarnation: number
     readonly manualEditVersion: number
     readonly conditionalRefusedCounter: number
+    readonly source?: string
+    readonly delayedMs?: number
   }
   | {
     readonly type: 'control_replaced'
@@ -401,6 +403,7 @@ export interface TccPermutationObservation {
   readonly helperCdHash: string
   readonly appVersion: string
   readonly signingMode: AssistSigningVerificationMode
+  readonly teamId?: string
   readonly permissionsBefore?: QualificationPermissionProbe
   readonly permissions: QualificationPermissionProbe
   readonly guideObserved: boolean
@@ -428,6 +431,10 @@ export interface DualDisplayIsolationObservation {
   readonly secondHelperSpawned: boolean
   readonly observedHelperProcessCount: number
   readonly readsBeforeAndAfterRefusalConfirmed?: boolean
+  readonly windowIdentityStableConfirmed?: boolean
+  readonly documentsStableConfirmed?: boolean
+  readonly scopedHelperCountBeforeRefusal?: number
+  readonly scopedHelperCountAfterRefusal?: number
 }
 
 /** Live stalled Tauri shell & replacement recovery observation for scenario 5. */
@@ -463,7 +470,7 @@ export interface DelayedSetterTrialRecord {
   readonly manualEditVersion: number
   readonly manualEditMonotonicNs: QualificationMonotonicNs
   readonly refusalMonotonicNs: QualificationMonotonicNs
-  readonly refusalSource: 'conditional_refused' | 'pre_submission_refused'
+  readonly refusalSource: 'conditional_refused'
   readonly manualFinalValue: string
   readonly observedFinalValue: string
 }
@@ -508,6 +515,7 @@ export interface QualificationAggregateSummary {
   readonly buildIdentity: QualificationBuildIdentity
   readonly releaseQualificationEligible: false
   readonly totalRequired: number
+  readonly attempted: number
   readonly executed: number
   readonly passed: number
   readonly failed: number
@@ -529,11 +537,15 @@ export interface QualificationAggregateSummary {
 /** In-memory build-bound accumulator for multi-run operator qualification sessions. */
 export interface QualificationSessionAccumulator {
   readonly buildIdentity: QualificationBuildIdentity
-  recordResult(result: QualificationScenarioResult): void
+  recordResult(
+    result: QualificationScenarioResult,
+    runBuildIdentity?: QualificationBuildIdentity,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: string }
   recordTccObservation(obs: TccPermutationObservation): { readonly ok: true } | { readonly ok: false; readonly reason: string }
   getTccObservations(): readonly TccPermutationObservation[]
   recordDelayedSetterTrials(
     trials: readonly DelayedSetterTrialRecord[],
+    runBuildIdentity?: QualificationBuildIdentity,
   ): { readonly added: number; readonly total: number; readonly conflictReason?: string }
   getDelayedSetterTrials(): readonly DelayedSetterTrialRecord[]
   getSummary(): QualificationAggregateSummary
@@ -1018,6 +1030,11 @@ export function parseFixtureEventLog(
           && typeof obj.incarnation === 'number'
           && typeof obj.manualEditVersion === 'number'
           && typeof obj.conditionalRefusedCounter === 'number'
+          && (obj.source === undefined || (typeof obj.source === 'string' && obj.source.length > 0))
+          && (
+            obj.delayedMs === undefined
+            || (typeof obj.delayedMs === 'number' && Number.isInteger(obj.delayedMs) && obj.delayedMs >= 0)
+          )
         ) {
           events.push({
             type,
@@ -1029,6 +1046,8 @@ export function parseFixtureEventLog(
             incarnation: obj.incarnation,
             manualEditVersion: obj.manualEditVersion,
             conditionalRefusedCounter: obj.conditionalRefusedCounter,
+            ...(obj.source === undefined ? {} : { source: obj.source }),
+            ...(obj.delayedMs === undefined ? {} : { delayedMs: obj.delayedMs }),
           })
         } else {
           malformedLines += 1
@@ -1336,6 +1355,41 @@ export function decodeQualificationTelemetryHostEvent(
   return undefined
 }
 
+function buildIdentitiesMatch(
+  a: QualificationBuildIdentity,
+  b: QualificationBuildIdentity,
+): boolean {
+  return a.appVersion === b.appVersion
+    && a.signingMode === b.signingMode
+    && a.helperCdHash === b.helperCdHash
+    && a.teamId === b.teamId
+    && a.manifestVerified === b.manifestVerified
+    && a.allowTestHarness === b.allowTestHarness
+}
+
+function areWindowDisplayBindingsIdentical(
+  a: readonly WindowDisplayBinding[],
+  b: readonly WindowDisplayBinding[],
+): boolean {
+  if (a.length !== b.length || a.length < 2) return false
+  const encode = (list: readonly WindowDisplayBinding[]): string[] => list
+    .map(w => `${w.windowNumber === undefined ? '' : String(w.windowNumber)}|${w.windowTitle.trim()}|${w.displayId.trim()}`)
+    .sort()
+  const sa = encode(a)
+  const sb = encode(b)
+  return sa.every((v, idx) => v === sb[idx])
+}
+
+function areCanonicalDocumentsEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  if (a.length !== b.length) return false
+  const sa = [...a].sort()
+  const sb = [...b].sort()
+  return sa.every((v, idx) => v === sb[idx])
+}
+
 /**
  * Create an in-memory, build-bound {@link QualificationSessionAccumulator} for a mounted
  * readiness session. Stores only validated live observations bound to `buildIdentity`, rejects
@@ -1354,8 +1408,12 @@ export function createQualificationSessionAccumulator(
   return {
     buildIdentity,
 
-    recordResult(result): void {
+    recordResult(result, runBuildIdentity) {
+      if (runBuildIdentity !== undefined && !buildIdentitiesMatch(runBuildIdentity, buildIdentity)) {
+        return { ok: false, reason: 'scenario result build identity did not match mounted accumulator build' }
+      }
       results.set(result.id, result)
+      return { ok: true }
     },
 
     recordTccObservation(obs) {
@@ -1363,6 +1421,7 @@ export function createQualificationSessionAccumulator(
         obs.helperCdHash !== buildIdentity.helperCdHash
         || obs.appVersion !== buildIdentity.appVersion
         || obs.signingMode !== buildIdentity.signingMode
+        || (obs.teamId !== undefined && obs.teamId !== buildIdentity.teamId)
       ) {
         return { ok: false, reason: 'TCC observation build identity did not match mounted build' }
       }
@@ -1385,7 +1444,14 @@ export function createQualificationSessionAccumulator(
       return [...tccByPermutation.values()]
     },
 
-    recordDelayedSetterTrials(trials) {
+    recordDelayedSetterTrials(trials, runBuildIdentity) {
+      if (runBuildIdentity !== undefined && !buildIdentitiesMatch(runBuildIdentity, buildIdentity)) {
+        return {
+          added: 0,
+          total: delayedTrialsByKey.size,
+          conflictReason: 'delayed-setter trials build identity did not match mounted accumulator build',
+        }
+      }
       let added = 0
       for (const trial of trials) {
         const manualNs = toExactMonotonicBigInt(trial.manualEditMonotonicNs)
@@ -1422,7 +1488,7 @@ export function createQualificationSessionAccumulator(
     },
 
     getSummary(): QualificationAggregateSummary {
-      let executed = 0
+      let attempted = 0
       let passed = 0
       let failed = 0
       let skipped = 0
@@ -1433,7 +1499,7 @@ export function createQualificationSessionAccumulator(
           notRun += 1
           return { id, required: true as const, status: 'not-run' as const, detail: 'not executed in this readiness session' }
         }
-        executed += 1
+        attempted += 1
         if (res.status === 'passed') passed += 1
         else if (res.status === 'failed') failed += 1
         else skipped += 1
@@ -1445,7 +1511,8 @@ export function createQualificationSessionAccumulator(
         buildIdentity,
         releaseQualificationEligible: false,
         totalRequired: QUALIFICATION_SCENARIO_IDS.length,
-        executed,
+        attempted,
+        executed: passed + failed,
         passed,
         failed,
         skipped,
@@ -2329,6 +2396,14 @@ export function evaluateQualificationEvidence(
       }
       const runCheck = validateCoreRunCorrelation(bundle.run)
       if (!runCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: runCheck.reason }
+      if (bundle.run.workerOutcome !== 'completed') {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `dual-display primary session did not complete (workerOutcome=${bundle.run.workerOutcome})`,
+        }
+      }
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
       const iso = bundle.dualDisplayIsolation
@@ -2338,6 +2413,17 @@ export function evaluateQualificationEvidence(
           required: true,
           status: 'failed',
           detail: `concurrent session helper count invalid (secondHelperSpawned=${String(iso.secondHelperSpawned)}, observedHelperProcessCount=${String(iso.observedHelperProcessCount)})`,
+        }
+      }
+      if (
+        (iso.scopedHelperCountBeforeRefusal !== undefined && iso.scopedHelperCountBeforeRefusal !== 1)
+        || (iso.scopedHelperCountAfterRefusal !== undefined && iso.scopedHelperCountAfterRefusal !== 1)
+      ) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `scoped helper count before/after concurrent refusal invalid (before=${String(iso.scopedHelperCountBeforeRefusal)}, after=${String(iso.scopedHelperCountAfterRefusal)})`,
         }
       }
       if (iso.secondSessionRefusalCode !== 'TASK_ALREADY_ACTIVE' && iso.secondSessionRefusalCode !== 'SHARED_DESKTOP_LEASE_HELD') {
@@ -2351,6 +2437,12 @@ export function evaluateQualificationEvidence(
       }
       if (iso.readsBeforeAndAfterRefusalConfirmed === false) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'fixture state reads before and after concurrent refusal were not both confirmed' }
+      }
+      if (iso.windowIdentityStableConfirmed === false) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'fixture window identity/display bindings changed during dual-display run' }
+      }
+      if (iso.documentsStableConfirmed === false) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'fixture canonical documents changed during dual-display run' }
       }
 
       const collectDisplayMap = (bindings: readonly WindowDisplayBinding[]): Map<string, string> => {
@@ -2386,14 +2478,22 @@ export function evaluateQualificationEvidence(
             detail: `fixture state.json windowDisplays failed dual-display check (windows=${String(stateMap.size)}, displays=${String(stateDisplays.size)})`,
           }
         }
+        if (stateMap.size !== collectorMap.size) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: `fixture state.json windowDisplays count (${String(stateMap.size)}) disagreed with collector bindings (${String(collectorMap.size)})`,
+          }
+        }
         for (const [winKey, dispId] of collectorMap.entries()) {
           const stateDisp = stateMap.get(winKey)
-          if (stateDisp !== undefined && stateDisp !== dispId) {
+          if (stateDisp !== dispId) {
             return {
               id: scenarioId,
               required: true,
               status: 'failed',
-              detail: `contradictory display binding for '${winKey}': collector='${dispId}' vs fixture state.json='${stateDisp}'`,
+              detail: `contradictory or replaced window/display binding for '${winKey}': collector='${dispId}' vs fixture state.json='${stateDisp ?? 'missing'}'`,
             }
           }
         }
@@ -2566,7 +2666,6 @@ export function evaluateQualificationEvidence(
 
       const matchedUniqueTrials = new Set<string>()
       let conditionalMatchedCount = 0
-      let preSubMatchedCount = 0
 
       if (mat.trialRecords !== undefined && mat.trialRecords.length > 0) {
         for (const rec of mat.trialRecords) {
@@ -2594,57 +2693,17 @@ export function evaluateQualificationEvidence(
           const key = `${rec.runId}:${String(rec.fixturePid)}:${rec.field}:${String(rec.incarnation)}:${String(rec.manualEditVersion)}`
           if (!matchedUniqueTrials.has(key)) {
             matchedUniqueTrials.add(key)
-            if (rec.refusalSource === 'conditional_refused') conditionalMatchedCount += 1
-            else preSubMatchedCount += 1
-          }
-        }
-      } else {
-        const manualByKey = new Map<string, Extract<FixtureEventRecord, { type: 'manual_user_edit' }>>()
-        for (const ev of events) {
-          if (ev.type === 'manual_user_edit') {
-            manualByKey.set(`${ev.field}:${String(ev.incarnation)}:${String(ev.manualEditVersion)}`, ev)
-          }
-        }
-        if (manualByKey.size < MIN_DELAYED_SETTER_TRIALS) {
-          return {
-            id: scenarioId,
-            required: true,
-            status: 'failed',
-            detail: `fixture event log requires >= ${String(MIN_DELAYED_SETTER_TRIALS)} distinct manual_user_edit trials (got ${String(manualByKey.size)})`,
-          }
-        }
-        for (const ev of events) {
-          if (ev.type !== 'conditional_refused') continue
-          const mKey = `${ev.field}:${String(ev.incarnation)}:${String(ev.manualEditVersion)}`
-          const manual = manualByKey.get(mKey)
-          if (
-            manual === undefined
-            || BigInt(ev.monotonicNs) < BigInt(manual.monotonicNs)
-            || ev.finalValue !== manual.finalValue
-          ) {
-            return {
-              id: scenarioId,
-              required: true,
-              status: 'failed',
-              detail: `conditional_refused for '${mKey}' did not match manual_user_edit version, timestamp, or preserved finalValue`,
-            }
-          }
-          const uniqueKey = `${bundle.run.runId}:${String(ev.pid)}:${mKey}`
-          if (!matchedUniqueTrials.has(uniqueKey)) {
-            matchedUniqueTrials.add(uniqueKey)
             conditionalMatchedCount += 1
           }
         }
-        const preSubRefusals = bundle.run.hostEvents.filter(e => e.type === 'edit_outcome' && !e.ok)
-        let remainingPreSub = preSubRefusals.length
-        for (const [mKey, manual] of manualByKey.entries()) {
-          if (remainingPreSub <= 0) break
-          const uniqueKey = `${bundle.run.runId}:${String(manual.pid)}:${mKey}`
-          if (!matchedUniqueTrials.has(uniqueKey)) {
-            matchedUniqueTrials.add(uniqueKey)
-            preSubMatchedCount += 1
-            remainingPreSub -= 1
-          }
+      } else {
+        const extracted = extractRunDelayedSetterTrials(events, bundle.run, fixCheck.fixtureState, mat.delayedAxMs)
+        if (!extracted.ok) {
+          return { id: scenarioId, required: true, status: 'failed', detail: extracted.reason }
+        }
+        for (const trial of extracted.trials) {
+          matchedUniqueTrials.add(`${trial.runId}:${String(trial.fixturePid)}:${trial.field}:${String(trial.incarnation)}:${String(trial.manualEditVersion)}`)
+          conditionalMatchedCount += 1
         }
       }
 
@@ -2653,14 +2712,14 @@ export function evaluateQualificationEvidence(
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: `delayed-setter matrix requires >= ${String(MIN_DELAYED_SETTER_TRIALS)} unique matched refusal trials (got ${String(matchedUniqueTrials.size)})`,
+          detail: `delayed-setter matrix requires >= ${String(MIN_DELAYED_SETTER_TRIALS)} unique matched conditional_refused trials (got ${String(matchedUniqueTrials.size)})`,
         }
       }
       return {
         id: scenarioId,
         required: true,
         status: 'passed',
-        detail: `verified ${String(matchedUniqueTrials.size)} unique delayed-setter (${String(mat.delayedAxMs)}ms) trials: conditionalRefused=${String(conditionalMatchedCount)}, preSubRefused=${String(preSubMatchedCount)}, overwroteManual=0 (run=${bundle.run.runId}, ${buildTag})`,
+        detail: `verified ${String(matchedUniqueTrials.size)} unique delayed-setter (${String(mat.delayedAxMs)}ms) trials: conditionalRefused=${String(conditionalMatchedCount)}, overwroteManual=0 (run=${bundle.run.runId}, ${buildTag})`,
       }
     }
   }
@@ -2736,15 +2795,42 @@ export interface QualificationControllerOptions {
 function extractRunDelayedSetterTrials(
   events: readonly FixtureEventRecord[],
   run: QualificationRunObservation,
+  fixtureState: DisposableFixtureStateSnapshot,
+  expectedDelayedAxMs: number,
 ):
   | { readonly ok: true; readonly trials: readonly DelayedSetterTrialRecord[] }
   | { readonly ok: false; readonly reason: string } {
+  const lastFieldChange = new Map<string, { readonly kind: 'manual' | 'write'; readonly value: string; readonly ns: bigint }>()
   for (const ev of events) {
-    if (ev.type === 'field_write' && ev.overwroteManualEdit) {
-      return { ok: false, reason: 'delayed setter overwrote a manual user edit (overwroteManualEdit=true)' }
+    if (ev.type === 'field_write') {
+      if (ev.overwroteManualEdit) {
+        return { ok: false, reason: 'delayed setter overwrote a manual user edit (overwroteManualEdit=true)' }
+      }
+      const ns = BigInt(ev.monotonicNs)
+      const prev = lastFieldChange.get(ev.field)
+      if (prev === undefined || ns >= prev.ns) {
+        lastFieldChange.set(ev.field, { kind: 'write', value: ev.finalValue, ns })
+      }
+    } else if (ev.type === 'manual_user_edit') {
+      const ns = BigInt(ev.monotonicNs)
+      const prev = lastFieldChange.get(ev.field)
+      if (prev === undefined || ns >= prev.ns) {
+        lastFieldChange.set(ev.field, { kind: 'manual', value: ev.finalValue, ns })
+      }
     }
-    if (ev.type === 'secure_field_read_violation') {
-      return { ok: false, reason: 'disposable fixture recorded secure_field_read_violation during delayed-setter run' }
+  }
+  const lastDept = lastFieldChange.get('department')
+  if (lastDept?.kind === 'manual' && fixtureState.deptValue !== lastDept.value) {
+    return {
+      ok: false,
+      reason: `final fixture department value '${fixtureState.deptValue}' did not preserve latest manual edit '${lastDept.value}'`,
+    }
+  }
+  const lastContact = lastFieldChange.get('contact')
+  if (lastContact?.kind === 'manual' && fixtureState.contactValue !== lastContact.value) {
+    return {
+      ok: false,
+      reason: `final fixture contact value '${fixtureState.contactValue}' did not preserve latest manual edit '${lastContact.value}'`,
     }
   }
   const manualByKey = new Map<string, Extract<FixtureEventRecord, { type: 'manual_user_edit' }>>()
@@ -2757,6 +2843,18 @@ function extractRunDelayedSetterTrials(
   const matchedKeys = new Set<string>()
   for (const ev of events) {
     if (ev.type !== 'conditional_refused') continue
+    if (ev.source !== undefined && ev.source !== 'ax-delayed-cas-set') {
+      return {
+        ok: false,
+        reason: `conditional_refused source '${ev.source}' did not originate from delayed CAS setter (ax-delayed-cas-set)`,
+      }
+    }
+    if (ev.delayedMs !== undefined && ev.delayedMs !== expectedDelayedAxMs) {
+      return {
+        ok: false,
+        reason: `conditional_refused delayedMs (${String(ev.delayedMs)}) did not match expected delayedAxMs (${String(expectedDelayedAxMs)})`,
+      }
+    }
     const mKey = `${ev.field}:${String(ev.incarnation)}:${String(ev.manualEditVersion)}`
     const manual = manualByKey.get(mKey)
     if (manual === undefined || BigInt(ev.monotonicNs) < BigInt(manual.monotonicNs) || ev.finalValue !== manual.finalValue) {
@@ -2780,27 +2878,6 @@ function extractRunDelayedSetterTrials(
         manualFinalValue: manual.finalValue,
         observedFinalValue: ev.finalValue,
       })
-    }
-  }
-  let remainingPreSub = run.hostEvents.filter(e => e.type === 'edit_outcome' && !e.ok).length
-  for (const [mKey, manual] of manualByKey.entries()) {
-    if (remainingPreSub <= 0) break
-    if (!matchedKeys.has(mKey)) {
-      matchedKeys.add(mKey)
-      trials.push({
-        runId: run.runId,
-        sessionId: run.sessionId,
-        fixturePid: manual.pid,
-        field: manual.field,
-        incarnation: manual.incarnation,
-        manualEditVersion: manual.manualEditVersion,
-        manualEditMonotonicNs: manual.monotonicNs,
-        refusalMonotonicNs: run.runEndMonotonicNs,
-        refusalSource: 'pre_submission_refused',
-        manualFinalValue: manual.finalValue,
-        observedFinalValue: manual.finalValue,
-      })
-      remainingPreSub -= 1
     }
   }
   return { ok: true, trials }
@@ -3302,8 +3379,10 @@ export class DesktopAssistQualificationController {
       return true
     }
 
+    let pendingTccObservation: TccPermutationObservation | undefined
     try {
       let observation: TccPermutationObservation | undefined
+      const teamField = this.opts.buildIdentity.teamId === undefined ? {} : { teamId: this.opts.buildIdentity.teamId }
       if (!perms.accessibility) {
         const guideBlocked = await tryBlockedLaunch('guide')
         const editBlocked = await tryBlockedLaunch('edit')
@@ -3318,6 +3397,7 @@ export class DesktopAssistQualificationController {
           helperCdHash: this.opts.buildIdentity.helperCdHash,
           appVersion: this.opts.buildIdentity.appVersion,
           signingMode: this.opts.buildIdentity.signingMode,
+          ...teamField,
           permissions: perms,
           guideObserved: !guideBlocked,
           editBlocked,
@@ -3359,6 +3439,7 @@ export class DesktopAssistQualificationController {
             helperCdHash: this.opts.buildIdentity.helperCdHash,
             appVersion: this.opts.buildIdentity.appVersion,
             signingMode: this.opts.buildIdentity.signingMode,
+            ...teamField,
             permissions: perms,
             guideObserved: guideAttempt.run.workerOutcome === 'completed',
             editBlocked: !perms.inputMonitoring,
@@ -3395,6 +3476,7 @@ export class DesktopAssistQualificationController {
             helperCdHash: this.opts.buildIdentity.helperCdHash,
             appVersion: this.opts.buildIdentity.appVersion,
             signingMode: this.opts.buildIdentity.signingMode,
+            ...teamField,
             permissions: perms,
             guideObserved: guideAttempt.run.workerOutcome === 'completed',
             editBlocked,
@@ -3444,6 +3526,7 @@ export class DesktopAssistQualificationController {
               helperCdHash: this.opts.buildIdentity.helperCdHash,
               appVersion: this.opts.buildIdentity.appVersion,
               signingMode: this.opts.buildIdentity.signingMode,
+              ...teamField,
               permissionsBefore: perms,
               permissions: permsAfter,
               guideObserved: true,
@@ -3459,17 +3542,21 @@ export class DesktopAssistQualificationController {
       }
 
       if (observation !== undefined) {
-        const recorded = this.accumulator.recordTccObservation(observation)
-        if (!recorded.ok) {
-          verdict = { id: scenarioId, required: true, status: 'failed', detail: recorded.reason }
+        const preview = evaluateQualificationEvidence(scenarioId, {
+          build: this.opts.buildIdentity,
+          permissions: observation.permissions,
+          displays: input.displays,
+          operatorInteractive: true,
+          tccPermutations: [
+            ...this.accumulator.getTccObservations().filter(o => o.permutation !== observation.permutation),
+            observation,
+          ],
+        })
+        if (preview.status === 'failed') {
+          verdict = preview
         } else {
-          verdict = evaluateQualificationEvidence(scenarioId, {
-            build: this.opts.buildIdentity,
-            permissions: observation.permissions,
-            displays: input.displays,
-            operatorInteractive: true,
-            tccPermutations: this.accumulator.getTccObservations(),
-          })
+          pendingTccObservation = observation
+          verdict = preview
         }
       }
     } catch (tccRunErr: unknown) {
@@ -3499,6 +3586,19 @@ export class DesktopAssistQualificationController {
         detail: `unconfirmed disposable fixture teardown: ${fixtureReapReason} (prior=${verdict.status}: ${verdict.detail})`,
       }
     }
+    if (pendingTccObservation !== undefined) {
+      const recorded = this.accumulator.recordTccObservation(pendingTccObservation)
+      if (!recorded.ok) {
+        return { id: scenarioId, required: true, status: 'failed', detail: recorded.reason }
+      }
+      return evaluateQualificationEvidence(scenarioId, {
+        build: this.opts.buildIdentity,
+        permissions: pendingTccObservation.permissions,
+        displays: input.displays,
+        operatorInteractive: true,
+        tccPermutations: this.accumulator.getTccObservations(),
+      })
+    }
     return verdict
   }
 
@@ -3515,7 +3615,9 @@ export class DesktopAssistQualificationController {
     runOptions?: { readonly signal?: AbortSignal; readonly runTimeoutMs?: number },
   ): Promise<QualificationScenarioResult> {
     const verdict = await this.runScenarioInternal(scenarioId, runOptions)
-    this.accumulator.recordResult(verdict)
+    if (buildIdentitiesMatch(this.opts.buildIdentity, this.accumulator.buildIdentity)) {
+      this.accumulator.recordResult(verdict, this.opts.buildIdentity)
+    }
     return verdict
   }
 
@@ -3537,6 +3639,14 @@ export class DesktopAssistQualificationController {
     const buildErr = validateBuildIdentity(this.opts.buildIdentity)
     if (buildErr !== undefined) {
       return { id: scenarioId, required: true, status: 'failed', detail: buildErr }
+    }
+    if (!buildIdentitiesMatch(this.opts.buildIdentity, this.accumulator.buildIdentity)) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'failed',
+        detail: 'controller build identity did not match mounted session accumulator build',
+      }
     }
 
     const totalBudgetMs = runOptions?.runTimeoutMs ?? this.runTimeoutMs
@@ -3654,9 +3764,17 @@ export class DesktopAssistQualificationController {
 
     const initialStartTime = fixture.probe.initialStartTime ?? fixture.probe.startTime
     let scenarioResult: QualificationScenarioResult | undefined
+    let startupState: DisposableFixtureStateSnapshot | undefined
     let dualDisplayIsolation: DualDisplayIsolationObservation | undefined
     let tauriShellStall: TauriShellStallObservation | undefined
     let delayedSetterMatrix: DelayedSetterMatrixObservation | undefined
+    let pendingDelayedCommit: {
+      readonly trials: readonly DelayedSetterTrialRecord[]
+      readonly liveProbe: DisposableFixtureProcessProbe
+      readonly fixtureEvents: ParsedFixtureEventLog
+      readonly fixtureState: DisposableFixtureStateSnapshot
+      readonly run: QualificationRunObservation
+    } | undefined
     let fixtureReapConfirmed = true
     let fixtureReapReason = ''
 
@@ -3665,7 +3783,7 @@ export class DesktopAssistQualificationController {
         scenarioId === 'line266-dual-display-and-two-session-isolation'
         && this.opts.ops.collectDualDisplayObservation === undefined
       ) {
-        const startupState = await raceWithBudgetAndSignal(
+        startupState = await raceWithBudgetAndSignal(
           fixture.readState(),
           remainingMs('dual-display startup readState'),
           'dual-display startup readState',
@@ -3711,6 +3829,14 @@ export class DesktopAssistQualificationController {
                   'dual-display pre-refusal readState',
                   signal,
                 )
+                const scopedHelperCountBeforeRefusal = this.opts.ops.checkProcessAliveCount === undefined
+                  ? -1
+                  : await raceWithBudgetAndSignal(
+                    this.opts.ops.checkProcessAliveCount([helperPid]),
+                    remainingMs('pre-refusal checkProcessAliveCount'),
+                    'pre-refusal checkProcessAliveCount',
+                    signal,
+                  )
                 const secondBudgetMs = remainingMs('concurrent second launchTask')
                 const secondLaunch = await this.launchTaskBounded(
                   {
@@ -3734,16 +3860,16 @@ export class DesktopAssistQualificationController {
                 const refusalMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs).toString()
                 let secondSessionRefusalCode: string
                 let secondHelperSpawned: boolean
-                let observedHelperProcessCount: number
+                let scopedHelperCountAfterRefusal: number
                 if (secondLaunch.ok) {
                   await raceWithBudgetAndSignal(secondLaunch.stop(), this.teardownTimeoutMs, 'stop unexpected concurrent session')
                   secondSessionRefusalCode = 'UNEXPECTED_ALLOW'
                   secondHelperSpawned = true
-                  observedHelperProcessCount = 2
+                  scopedHelperCountAfterRefusal = 2
                 } else {
                   secondSessionRefusalCode = secondLaunch.code
                   secondHelperSpawned = false
-                  observedHelperProcessCount = this.opts.ops.checkProcessAliveCount === undefined
+                  scopedHelperCountAfterRefusal = this.opts.ops.checkProcessAliveCount === undefined
                     ? -1
                     : await raceWithBudgetAndSignal(
                       this.opts.ops.checkProcessAliveCount([helperPid]),
@@ -3758,13 +3884,27 @@ export class DesktopAssistQualificationController {
                   'dual-display post-refusal readState',
                   signal,
                 )
+                const windowIdentityStableConfirmed = startupState?.windowDisplays !== undefined
+                  && beforeState?.windowDisplays !== undefined
+                  && afterState?.windowDisplays !== undefined
+                  && areWindowDisplayBindingsIdentical(startupState.windowDisplays, beforeState.windowDisplays)
+                  && areWindowDisplayBindingsIdentical(beforeState.windowDisplays, afterState.windowDisplays)
+                const documentsStableConfirmed = startupState !== undefined
+                  && beforeState !== undefined
+                  && afterState !== undefined
+                  && areCanonicalDocumentsEqual(startupState.documents, beforeState.documents)
+                  && areCanonicalDocumentsEqual(beforeState.documents, afterState.documents)
                 dualDisplayIsolation = {
                   windowDisplayBindings: afterState?.windowDisplays ?? [],
                   secondSessionRefusalCode,
                   secondSessionRefusalMonotonicNs: refusalMonotonicNs,
                   secondHelperSpawned,
-                  observedHelperProcessCount,
+                  observedHelperProcessCount: scopedHelperCountAfterRefusal,
                   readsBeforeAndAfterRefusalConfirmed: beforeState !== undefined && afterState !== undefined,
+                  windowIdentityStableConfirmed,
+                  documentsStableConfirmed,
+                  scopedHelperCountBeforeRefusal,
+                  scopedHelperCountAfterRefusal,
                 }
               }
             }
@@ -3888,31 +4028,58 @@ export class DesktopAssistQualificationController {
 
             if (
               scenarioResult === undefined
+              && scenarioId === 'line266-dual-display-and-two-session-isolation'
+              && dualDisplayIsolation !== undefined
+              && startupState !== undefined
+              && fixtureState !== undefined
+              && !areCanonicalDocumentsEqual(startupState.documents, fixtureState.documents)
+            ) {
+              dualDisplayIsolation = { ...dualDisplayIsolation, documentsStableConfirmed: false }
+            }
+
+            if (
+              scenarioResult === undefined
               && scenarioId === 'line266-delayed-setter-and-user-interference'
               && delayedSetterMatrix === undefined
             ) {
-              const extracted = extractRunDelayedSetterTrials(fixtureEvents.events, primarySession.run)
-              if (!extracted.ok) {
-                scenarioResult = { id: scenarioId, required: true, status: 'failed', detail: extracted.reason }
+              const coreCheck = validateCoreRunCorrelation(primarySession.run)
+              if (!coreCheck.ok) {
+                scenarioResult = { id: scenarioId, required: true, status: 'failed', detail: coreCheck.reason }
               } else {
-                const merge = this.accumulator.recordDelayedSetterTrials(extracted.trials)
-                if (merge.conflictReason !== undefined) {
-                  scenarioResult = { id: scenarioId, required: true, status: 'failed', detail: merge.conflictReason }
+                const fixIntegrity = validateFixtureIntegrity({
+                  build: this.opts.buildIdentity,
+                  permissions,
+                  displays,
+                  operatorInteractive: true,
+                  fixtureProcess: primarySession.liveProbe,
+                  expectedFixtureSigningTeam: this.fixtureSigningTeam,
+                  fixtureEvents,
+                  ...(fixtureState === undefined ? {} : { fixtureState }),
+                })
+                if (!fixIntegrity.ok) {
+                  scenarioResult = { id: scenarioId, required: true, status: 'failed', detail: fixIntegrity.reason }
                 } else {
-                  const allTrials = this.accumulator.getDelayedSetterTrials()
-                  if (allTrials.length < MIN_DELAYED_SETTER_TRIALS) {
+                  const extracted = extractRunDelayedSetterTrials(
+                    fixtureEvents.events,
+                    primarySession.run,
+                    fixIntegrity.fixtureState,
+                    spec.delayedAxMs,
+                  )
+                  if (!extracted.ok) {
+                    scenarioResult = { id: scenarioId, required: true, status: 'failed', detail: extracted.reason }
+                  } else {
+                    pendingDelayedCommit = {
+                      trials: extracted.trials,
+                      liveProbe: primarySession.liveProbe,
+                      fixtureEvents,
+                      fixtureState: fixIntegrity.fixtureState,
+                      run: primarySession.run,
+                    }
                     scenarioResult = {
                       id: scenarioId,
                       required: true,
                       status: 'skipped',
-                      detail: `accumulated ${String(allTrials.length)}/${String(MIN_DELAYED_SETTER_TRIALS)} unique delayed-setter interference trials (+${String(merge.added)} this run); re-run with fresh manual typing while delayed writes are in flight`,
-                    }
-                  } else {
-                    delayedSetterMatrix = {
-                      delayedAxMs: spec.delayedAxMs,
-                      executedTrials: allTrials.length,
-                      preservedManualValuesMatch: true,
-                      trialRecords: allTrials,
+                      detail: 'pending confirmed fixture teardown before committing delayed-setter trials',
                     }
                   }
                 }
@@ -4006,6 +4173,42 @@ export class DesktopAssistQualificationController {
         status: 'failed',
         detail: `unconfirmed disposable fixture teardown: ${fixtureReapReason} (prior=${scenarioResult.status}: ${scenarioResult.detail})`,
       }
+    }
+
+    if (pendingDelayedCommit !== undefined) {
+      const merge = this.accumulator.recordDelayedSetterTrials(
+        pendingDelayedCommit.trials,
+        this.opts.buildIdentity,
+      )
+      if (merge.conflictReason !== undefined) {
+        return { id: scenarioId, required: true, status: 'failed', detail: merge.conflictReason }
+      }
+      const allTrials = this.accumulator.getDelayedSetterTrials()
+      if (allTrials.length < MIN_DELAYED_SETTER_TRIALS) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'skipped',
+          detail: `accumulated ${String(allTrials.length)}/${String(MIN_DELAYED_SETTER_TRIALS)} unique delayed-setter interference trials (+${String(merge.added)} this run); re-run with fresh manual typing while delayed writes are in flight`,
+        }
+      }
+      return evaluateQualificationEvidence(scenarioId, {
+        build: this.opts.buildIdentity,
+        permissions,
+        displays,
+        operatorInteractive: true,
+        fixtureProcess: pendingDelayedCommit.liveProbe,
+        expectedFixtureSigningTeam: this.fixtureSigningTeam,
+        fixtureEvents: pendingDelayedCommit.fixtureEvents,
+        fixtureState: pendingDelayedCommit.fixtureState,
+        run: pendingDelayedCommit.run,
+        delayedSetterMatrix: {
+          delayedAxMs: spec.delayedAxMs,
+          executedTrials: allTrials.length,
+          preservedManualValuesMatch: true,
+          trialRecords: allTrials,
+        },
+      })
     }
 
     return scenarioResult
