@@ -72,7 +72,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
   it('verifies self seal and complete 2-locale manifest, and rejects tampered or 1-locale partial manifests', async () => {
     const okRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', join(prodDir, 'manifest.json')], { encoding: 'utf8' })
     expect(okRes.status, okRes.stdout).toBe(0)
-    const parsedOk = JSON.parse(okRes.stdout)
+    const parsedOk = JSON.parse(okRes.stdout) as { ok: boolean; selfIdentifier: string; manifestOk: boolean }
     expect(parsedOk.ok).toBe(true)
     expect(parsedOk.selfIdentifier).toBe('com.octopus.dsh.assist-helper')
     expect(parsedOk.manifestOk).toBe(true)
@@ -85,7 +85,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
       await writeFile(join(tamperLocales, 'en.json'), '{"confirm.title":"TAMPERED"}\n')
       const badRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', join(tamperDir, 'manifest.json')], { encoding: 'utf8' })
       expect(badRes.status).toBe(1)
-      expect(JSON.parse(badRes.stdout).manifestOk).toBe(false)
+      expect((JSON.parse(badRes.stdout) as { manifestOk: boolean }).manifestOk).toBe(false)
 
       /* Partial 1-locale manifest MUST FAIL closed (missing zh.json)! */
       const partialManifest = join(tamperDir, 'partial-manifest.json')
@@ -93,7 +93,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
       await writeFile(partialManifest, JSON.stringify({ schemaVersion: 1, files: { 'locales/en.json': enSha } }))
       const partialRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', partialManifest], { encoding: 'utf8' })
       expect(partialRes.status).toBe(1)
-      expect(JSON.parse(partialRes.stdout).manifestOk).toBe(false)
+      expect((JSON.parse(partialRes.stdout) as { manifestOk: boolean }).manifestOk).toBe(false)
     } finally {
       await rm(tamperDir, { recursive: true, force: true })
     }
@@ -102,13 +102,17 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
   it('runs probe, mask-alignment self-test (including unmappable rejection), and diagnostic suite (rejecting empty/malformed cases)', async () => {
     const probeRes = spawnSync(prodHelperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8' })
     expect(probeRes.status, probeRes.stderr).toBe(0)
-    const probe = JSON.parse(probeRes.stdout)
+    const probe = JSON.parse(probeRes.stdout) as { ok: boolean; macosCompat: { arch: string } }
     expect(probe.ok).toBe(true)
     expect(probe.macosCompat.arch).toBe('arm64')
 
     const maskRes = spawnSync(prodHelperBin, ['--self-test-capture-mask'], { encoding: 'utf8' })
     expect(maskRes.status, maskRes.stderr).toBe(0)
-    const mask = JSON.parse(maskRes.stdout)
+    const mask = JSON.parse(maskRes.stdout) as {
+      ok: boolean
+      maskAlignment: { exposedPatternPixels: number; unmappableRejected: boolean }
+      geometry: { normalFits: boolean; tightFallback: boolean }
+    }
     expect(mask.ok).toBe(true)
     expect(mask.maskAlignment.exposedPatternPixels).toBe(0)
     expect(mask.maskAlignment.unmappableRejected).toBe(true)
@@ -117,7 +121,7 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
 
     const diagRes = spawnSync(diagBin, [], { encoding: 'utf8' })
     expect(diagRes.status, diagRes.stderr).toBe(0)
-    const diag = JSON.parse(diagRes.stdout)
+    const diag = JSON.parse(diagRes.stdout) as { ok: boolean; failed: number; executed: number }
     expect(diag.ok).toBe(true)
     expect(diag.failed).toBe(0)
     expect(diag.executed).toBeGreaterThanOrEqual(15)
@@ -261,9 +265,9 @@ process.exit(0)
           })
           let stdout = ''
           let stderr = ''
-          child.stdout?.on('data', (d) => { stdout += d.toString('utf8') })
-          child.stderr?.on('data', (d) => { stderr += d.toString('utf8') })
-          child.once('exit', code => res({ code: code ?? -1, stdout, stderr }))
+          child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })
+          child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8') })
+          child.once('exit', (code) => { res({ code: code ?? -1, stdout, stderr }) })
         })
       }
 
@@ -273,7 +277,7 @@ process.exit(0)
         testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
       })
       expect(prodReject.code).toBe(6)
-      expect(JSON.parse(prodReject.stdout).phase).toBe('policy')
+      expect((JSON.parse(prodReject.stdout) as { phase: string }).phase).toBe('policy')
 
       /* 2. Negative lock Case A: DIFFERENT open file description to the SAME locked file MUST BE REJECTED (exit 2)! */
       const otherFdHandle = await open(lockPath, 'r')
@@ -283,7 +287,7 @@ process.exit(0)
           testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
         }, otherFdHandle.fd)
         expect(wrongFdRes.code).toBe(2)
-        expect(JSON.parse(wrongFdRes.stdout).phase).toBe('lock')
+        expect((JSON.parse(wrongFdRes.stdout) as { phase: string }).phase).toBe('lock')
       } finally {
         await otherFdHandle.close()
       }
@@ -320,7 +324,7 @@ process.exit(0)
           testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
         })
         expect(okServe.code, okServe.stdout + okServe.stderr).toBe(0)
-        expect(JSON.parse(okServe.stdout).phase).toBe('terminated')
+        expect((JSON.parse(okServe.stdout) as { phase: string }).phase).toBe('terminated')
 
         const { readFile } = await import('node:fs/promises')
         const checks = JSON.parse(await readFile(outFile, 'utf8')) as {

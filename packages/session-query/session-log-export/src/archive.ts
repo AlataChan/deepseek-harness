@@ -354,12 +354,28 @@ function parseStoredLogHeader(content: string): { readonly id: unknown; readonly
   try {
     const parsed: unknown = JSON.parse(firstLine)
     if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) return undefined
-    return parsed as { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string }
+    const rec = parsed as Record<string, unknown>
+    return {
+      id: rec.id,
+      ...(typeof rec.agentPreset === 'string' ? { agentPreset: rec.agentPreset } : {}),
+      ...(typeof rec.cwd === 'string' ? { cwd: rec.cwd } : {}),
+    }
   } catch {
     return undefined
   }
 }
 
+/**
+ * Produce the complete ordered ZIP entries for a session log and its optional
+ * admitted descendants plus referenced image/file attachments.
+ * @param deps - mounted export services.
+ * @param rootContent - serialized root JSONL content.
+ * @param sessionId - root session id.
+ * @param includeDescendants - whether to traverse subagent descendants.
+ * @param signal - optional abort signal.
+ * @param admitHeader - optional descendant header admission predicate.
+ * @returns async generator yielding ZIP entries in archive order.
+ */
 export async function* sessionLogZipEntries(
   deps: SessionLogExportReady,
   rootContent: string,
@@ -566,6 +582,7 @@ async function pushArtifactChunks(
  * @param includeDescendants - whether to include every subagent descendant.
  * @param compressionLevel - validated fflate DEFLATE level for every ZIP entry.
  * @param signal - request cancellation combined with response-consumer cancellation.
+ * @param admitHeader - optional descendant header admission predicate.
  * @returns the zip byte stream.
  */
 export function streamSessionLogZip(

@@ -258,7 +258,7 @@ export class SessionHistoryController {
         projectionMode: withProjections || address.kind === 'subagent' ? 'all' : 'none',
       })
       try {
-        const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(observation.header.agentPreset)
+        const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(observation.header.agentPreset)
         let isReadOnly = false
         if (policy !== undefined) {
           const evaluator = policy.prepareOperation !== undefined

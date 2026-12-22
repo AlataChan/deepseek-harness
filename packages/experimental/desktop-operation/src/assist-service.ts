@@ -377,25 +377,43 @@ export class DesktopAssistRuntime {
     this.nowMs = nowMs
   }
 
-  /** Current shared lifecycle state. */
+  /**
+   * Current shared lifecycle state.
+   * @returns current {@link DesktopAssistState}.
+   */
   getState(): DesktopAssistState { return this.state }
 
-  /** Last revocation sequence number observed from the helper. */
+  /**
+   * Last revocation sequence number observed from the helper.
+   * @returns monotonic revocation sequence counter.
+   */
   getLastObservedRevocationSeq(): number { return this.helperRevocationSeq }
 
   /** Mark that the latest logged observation has been delivered to a model request step. */
   markModelStepDispatched(): void { this.awaitingModelDeliveryAfterEdit = false }
 
-  /** Current grant generation (increments on start, takeover, pause, stop, ownership loss, resume). */
+  /**
+   * Current grant generation (increments on start, takeover, pause, stop, ownership loss, resume).
+   * @returns monotonic grant generation number.
+   */
   getGrantGeneration(): number { return this.grantGeneration }
 
-  /** Current transition sequence counter. */
+  /**
+   * Current transition sequence counter.
+   * @returns monotonic state transition counter.
+   */
   getTransitionSeq(): number { return this.transitionSeq }
 
-  /** AbortSignal aborted synchronously on every pause, takeover, ownership loss, or termination. */
+  /**
+   * AbortSignal aborted synchronously on every pause, takeover, ownership loss, or termination.
+   * @returns active revocation {@link AbortSignal}.
+   */
   getRevocationSignal(): AbortSignal { return this.revocationController.signal }
 
-  /** Fixed tool names admitted for the currently bound mode. */
+  /**
+   * Fixed tool names admitted for the currently bound mode.
+   * @returns readonly list of admitted tool names.
+   */
   admittedToolNames(): readonly string[] {
     if (this.activeTicket === undefined) return []
     return this.activeTicket.mode === 'edit'
@@ -443,13 +461,21 @@ export class DesktopAssistRuntime {
       preferTextOnly: ticket.imagePolicy === 'text-only',
     })
     const expected = derived.route
+    const ticketRoute: {
+      readonly providerId: string
+      readonly modelId: string
+      readonly canonicalEndpointUrl: string
+      readonly adapterId: string
+      readonly credentialRef: string
+      readonly routeDigest: string
+    } = ticket.route
     if (
-      ticket.route.providerId !== expected.providerId
-      || ticket.route.modelId !== expected.modelId
-      || ticket.route.canonicalEndpointUrl !== expected.canonicalEndpointUrl
-      || ticket.route.adapterId !== expected.adapterId
-      || ticket.route.credentialRef !== expected.credentialRef
-      || ticket.route.routeDigest !== expected.routeDigest
+      ticketRoute.providerId !== expected.providerId
+      || ticketRoute.modelId !== expected.modelId
+      || ticketRoute.canonicalEndpointUrl !== expected.canonicalEndpointUrl
+      || ticketRoute.adapterId !== expected.adapterId
+      || ticketRoute.credentialRef !== expected.credentialRef
+      || ticketRoute.routeDigest !== expected.routeDigest
     ) {
       throw new Error('desktop-assist: launch ticket route does not match worker-verified canonical route and digest')
     }
@@ -506,7 +532,10 @@ export class DesktopAssistRuntime {
     this.issueObservationPermit()
   }
 
-  /** Pause and revoke current grant immediately on Take over or conflicting target input. */
+  /**
+   * Pause and revoke current grant immediately on Take over or conflicting target input.
+   * @param revocationSeq - optional helper revocation sequence number.
+   */
   revokeAndPause(revocationSeq?: number): void {
     if (this.state === 'terminated' || this.state === 'stopping' || this.state === 'unresolved') return
     if (typeof revocationSeq === 'number' && Number.isFinite(revocationSeq) && revocationSeq > this.helperRevocationSeq) {
@@ -521,7 +550,10 @@ export class DesktopAssistRuntime {
     }
   }
 
-  /** Resume a paused task ONLY via verified native Resume with monotonic revocationSeq; unresolved submissions require termination. */
+  /**
+   * Resume a paused task ONLY via verified native Resume with monotonic revocationSeq; unresolved submissions require termination.
+   * @param revocationSeq - optional helper revocation sequence number that must not lag behind prior revocations.
+   */
   resumeFromNative(revocationSeq?: number): void {
     if (this.state !== 'paused') {
       throw new Error(`desktop-assist: cannot resume from state '${this.state}'`)
@@ -544,6 +576,7 @@ export class DesktopAssistRuntime {
    * Terminate the task immediately on Stop, bar closure, emergency shortcut, or ownership loss.
    * When `markTeardownConfirmed` is `false`, teardown confirmation is deferred until {@link confirmTeardown}
    * is called AFTER the helper Stop ACK and child shutdown complete.
+   * @param options - optional teardown confirmation override.
    */
   revokeAndTerminate(options?: { readonly markTeardownConfirmed?: boolean }): void {
     const shouldMark = options?.markTeardownConfirmed ?? true
@@ -618,6 +651,8 @@ export class DesktopAssistRuntime {
   /**
    * Execute `observe_app` under one consumed observation permit, sanitizing all field values
    * and raw coordinates out of the model-visible summary and verifying zero secure field reads.
+   * @param callerAgentId - owning Agent ID authorized to invoke the tool.
+   * @returns observation status and sanitized window summaries when observed.
    */
   async executeObserveApp(callerAgentId: string | undefined): Promise<{
     readonly status: 'observed' | 'waiting'
@@ -710,7 +745,12 @@ export class DesktopAssistRuntime {
     }
   }
 
-  /** Execute `point_to_control` in Guide me or Do it for me mode using opaque control references only. */
+  /**
+   * Execute `point_to_control` in Guide me or Do it for me mode using opaque control references only.
+   * @param callerAgentId - owning Agent ID authorized to invoke the tool.
+   * @param input - target opaque `controlRef` and user-facing guidance instruction.
+   * @returns helper callout outcome and text-fallback indicator.
+   */
   async executePointToControl(
     callerAgentId: string | undefined,
     input: { readonly controlRef: string; readonly instruction: string },
@@ -753,6 +793,9 @@ export class DesktopAssistRuntime {
    *   if cancellation arrives after durable verification!).
    * - On durable `verified`, automatically grants a fresh observation permit so sequential edits
    *   continue without per-edit confirmation clicks.
+   * @param callerAgentId - owning Agent ID authorized to invoke the tool.
+   * @param input - tool call ID, opaque `controlRef`, requested text value, and optional abort signal.
+   * @returns schema-valid {@link ProposeEditToolResult}.
    */
   async executeProposeEdit(
     callerAgentId: string | undefined,
@@ -1016,6 +1059,8 @@ export class DesktopAssistRuntime {
    * Automatically save a masked PNG view as a session attachment when qualified and permitted,
    * rechecking policy, grant generation, pixel/byte caps, and cleaning up orphaned objects on
    * failure before session reference logging.
+   * @param input - masked PNG bytes, dimensions, verification flag, grant generation, and log callback.
+   * @returns storage outcome with persisted attachment ID or refusal reason.
    */
   async attachMaskedView(input: {
     readonly observationId: string
@@ -1050,7 +1095,7 @@ export class DesktopAssistRuntime {
       observationId: input.observationId,
     })
 
-    if (this.state !== 'active' || this.grantGeneration !== input.expectedGeneration) {
+    if (this.getState() !== 'active' || this.grantGeneration !== input.expectedGeneration) {
       await this.attachments.deleteAttachment(attachmentId)
       return { stored: false, reason: 'revoked before session reference logging (orphan cleaned)' }
     }
@@ -1071,6 +1116,9 @@ export class DesktopAssistRuntime {
    * Revalidates active grant, generation, owning session ID, verified route/URL/model,
    * exact allowed headers, absence of `anthropic-beta` / compaction headers, fixed tool schemas,
    * and absence of unauthorized fields on EVERY HTTP attempt including internal retries.
+   * @param expectedAnonymousUserId - existing anonymous user UUID expected on outbound headers.
+   * @param authorized - optional exact API key, system prompt, task text, user payloads, and logged images.
+   * @returns synchronous pre-dispatch request validator callback.
    */
   createPreDispatchGuard(
     expectedAnonymousUserId: string,

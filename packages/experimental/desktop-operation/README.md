@@ -44,9 +44,14 @@ Pinned `agent-desktop` (`PIN.json`) and standalone `cua-driver` (`CUA_PIN.json`)
     appDataDirectory: ''
     assetDirectory: ''
     statusTimeoutMs: 5000
+    assist:
+      guideEnabled: false
+      editEnabled: false
+      imageAssistEnabled: false
+      editAllowlist: []
 ```
 
-`backend` selects `'agent-desktop'` (default, macOS Apple Silicon) or `'cua-driver'` (macOS Apple Silicon and Windows `x64`). `appDataDirectory` is the absolute parent of the backend state directory and the shared lock file; empty uses absolute `OCTOPUS_APP_DATA`. A missing or relative value still registers the preset on a supported host, and an Agent that selects it fails during creation before spawn instead of failing application boot. `assetDirectory` overrides the installed `native/` directory; empty resolves `../native` beside the plugin.
+`backend` selects `'agent-desktop'` (default, macOS Apple Silicon) or `'cua-driver'` (macOS Apple Silicon and Windows `x64`). `appDataDirectory` is the absolute parent of the backend state directory and the shared lock file; empty uses absolute `OCTOPUS_APP_DATA`. A missing or relative value still registers the preset on a supported host, and an Agent that selects it fails during creation before spawn instead of failing application boot. `assetDirectory` overrides the installed `native/` directory; empty resolves `../native` beside the plugin. `assist` carries optional policy overrides that can only narrow the sealed desktop assistance ceiling; `guideEnabled`, `editEnabled`, and `imageAssistEnabled` default to `false` and `editAllowlist` defaults to empty.
 
 ## Model Experience
 
@@ -55,6 +60,8 @@ Pinned `agent-desktop` (`PIN.json`) and standalone `cua-driver` (`CUA_PIN.json`)
 #### What the model sees
 
 An Agent that selects `desktop-operation` receives the active backend's MCP catalog — 67 tools from `desktop_snapshot` through `desktop_trace_export` with `agent-desktop`, or 56 tools on macOS and 57 tools (including `debug_window_info`) on Windows (`check_permissions`, `list_windows`, `get_window_state`, `find_elements`, sequential `click` / `set_value` / `type_text`, `verify_state`, `screenshot`, and raw coordinate fallbacks) with `cua-driver` — plus the matching packaged skill. Another live Agent does not receive those tools. Tool results are the server's own envelopes. Permission denials, Windows elevation (`UIPI`) blocks, and stale tokens (`STALE_REF` or invalid `element_token`) are classified by this package and are not retried automatically. This package does not add a session event or a core-loop listener.
+
+Separately, the sealed default-off desktop-assist worker reserves preset `desktop-assist` (unlisted and blocked from generic activation) and exposes only `observe_app` and `point_to_control` in `guide` mode, adding `propose_edit` in `edit` mode; Companion reads completed tasks strictly through the read-only cold history policy without activating an Agent.
 
 #### Token effect
 

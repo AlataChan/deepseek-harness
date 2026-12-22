@@ -1423,7 +1423,7 @@ export interface ImportLimits {
 ## `@deepseek-ai/dsh-experimental-desktop-operation`
 
 - `inject`: `agentPresets`
-- `source`: [`packages/experimental/desktop-operation/src/index.ts:49`](../packages/experimental/desktop-operation/src/index.ts)
+- `source`: [`packages/experimental/desktop-operation/src/index.ts:56`](../packages/experimental/desktop-operation/src/index.ts)
 
 ```ts config-catalog
 /** Validated plugin configuration. */
@@ -1436,10 +1436,90 @@ export interface Config {
   assetDirectory: string
   /** How long to wait for the startup permission probe before publishing the unavailable sentence. */
   statusTimeoutMs: number
+  /** Optional Octopus Desktop Assistance P0 policy (both modes remain default-off unless explicitly configured). */
+  assist?: Partial<DesktopAssistPolicyConfig>
 }
 
 /** Supervised out-of-process MCP backend identity. */
 export type DesktopOperationBackend = 'agent-desktop' | 'cua-driver'
+
+/** Validated sealed policy configuration for desktop assistance. */
+export interface DesktopAssistPolicyConfig {
+  /** Enables Guide me on qualified Macs (pilot default `false`). */
+  readonly guideEnabled: boolean
+  /** Enables background Do it for me sequences for allowlisted controls (pilot default `false`). */
+  readonly editEnabled: boolean
+  /** Enables automatic masked image attachments when qualified (pilot default `false`). */
+  readonly imageAssistEnabled: boolean
+  /** Allowlist of controls eligible for reversible background edits. */
+  readonly editAllowlist: readonly EditAllowlistEntry[]
+  /** Timeout for native Start and post-termination Recovery checks. */
+  readonly confirmationTimeoutMs: number
+  /** One-use launch ticket lifetime. */
+  readonly launchTicketTtlMs: number
+  /** Maximum duration a paused task holds the desktop lease. */
+  readonly pausedLeaseTimeoutMs: number
+  /** Quiet period for target-app input before each background edit. */
+  readonly inputQuietMs: number
+  /** Bound on each accessibility call. */
+  readonly axMessagingTimeoutMs: number
+  /** Readback wait after a submitted mutation. */
+  readonly readbackTimeoutMs: number
+  /** SQLite busy timeout per action connection. */
+  readonly actionBusyTimeoutMs: number
+  /** Handshake setup timeout from worker spawn. */
+  readonly helperHandshakeTimeoutMs: number
+  /** Heartbeat interval between supervisor/helper/worker. */
+  readonly helperHeartbeatMs: number
+  /** Missed heartbeat count that constitutes ownership loss. */
+  readonly helperHeartbeatMissLimit: number
+  /** Maximum shutdown grace for a signalled target inside the shared deadline. */
+  readonly helperShutdownGraceMs: number
+  /** Bounded duration per replacement reconciliation attempt. */
+  readonly replacementReconcileAttemptMs: number
+  /** Maximum control nodes in one sanitized observation summary. */
+  readonly maxObservationNodes: number
+  /** Maximum byte size of one sanitized observation summary. */
+  readonly maxObservationBytes: number
+  /** Maximum total pixel count of one masked crop. */
+  readonly maxCropPixels: number
+  /** Maximum encoded byte size of one masked crop. */
+  readonly maxCropBytes: number
+  /** Sealed approved model route catalog. */
+  readonly approvedRoutes: readonly ApprovedCatalogRoute[]
+}
+
+/** One allowlisted plain-text control eligible for background edits in Do it for me mode. */
+export interface EditAllowlistEntry {
+  /** Exact application bundle identifier. */
+  readonly bundleId: string
+  /** Expected signing team identifier (or `'adhoc'` for internal readiness test fixtures only). */
+  readonly signingTeam: string
+  /** Inclusive minimum application version string. */
+  readonly minVersion: string
+  /** Inclusive maximum application version string. */
+  readonly maxVersion: string
+  /** Allowed accessibility control role (e.g. `'AXTextField'`). */
+  readonly controlRole: 'AXTextField' | 'AXTextArea'
+  /** Optional exact accessibility identifier narrowing the control. */
+  readonly controlIdentifier?: string
+}
+
+/** Approved provider catalog entry sealed inside `.app` or read-only admin policy. */
+export interface ApprovedCatalogRoute {
+  /** Provider identifier (must be `'deepseek-official'`). */
+  readonly providerId: string
+  /** Model identifier (must be `'deepseek-flash'`). */
+  readonly modelId: string
+  /** Effective canonical endpoint URL (`https://` remote or explicitly approved loopback `http://`). */
+  readonly endpointUrl: string
+  /** Adapter identifier (must be `'llm-deepseek'`). */
+  readonly adapterId: string
+  /** Approved non-secret credential reference identifier. */
+  readonly credentialRef: string
+  /** Explicit sealed admin opt-in required to allow plaintext `http://` on loopback only. */
+  readonly allowLoopbackHttp?: boolean
+}
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-operation -->
 
@@ -3644,7 +3724,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-storage-sqlite`
 
 - `inject`: `storage`
-- `source`: [`packages/storage/storage-sqlite/src/index.ts:24`](../packages/storage/storage-sqlite/src/index.ts)
+- `source`: [`packages/storage/storage-sqlite/src/index.ts:31`](../packages/storage/storage-sqlite/src/index.ts)
 
 ```ts config-catalog
 /** Plugin configuration. */

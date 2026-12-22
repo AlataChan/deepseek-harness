@@ -486,7 +486,7 @@ function querySqliteUnitSnapshotSync(
     }
 
     let globalValue: unknown
-    if (descriptor.hasGlobal === true) {
+    if (descriptor.hasGlobal) {
       const globalsTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'unit_globals'").get() as
         | { name: string }
         | undefined
@@ -545,10 +545,8 @@ function classifySqliteError(error: unknown): SqliteSnapshotUnavailableReason {
 }
 
 function errorCode(error: unknown): string | undefined {
-  if (typeof error === 'object' || error === null) {
-    if (typeof error === 'object' && error !== null && 'code' in error) {
-      return typeof error.code === 'string' ? error.code : undefined
-    }
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    return typeof error.code === 'string' ? error.code : undefined
   }
   return undefined
 }

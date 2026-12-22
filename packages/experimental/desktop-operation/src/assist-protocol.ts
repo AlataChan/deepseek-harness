@@ -18,9 +18,13 @@ export const ASSIST_PROTOCOL_VERSION = 1
 /** Maximum payload size accepted on the helper-worker socketpair (16 MiB). */
 export const ASSIST_MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024
 
-/** Wire frame types matching `native-assist/swift/main.swift`. */
+/** JSON request/reply wire frame type matching `native-assist/swift/main.swift`. */
 export const ASSIST_FRAME_TYPE_JSON = 1
+
+/** Heartbeat wire frame type matching `native-assist/swift/main.swift`. */
 export const ASSIST_FRAME_TYPE_HEARTBEAT = 2
+
+/** Shutdown wire frame type matching `native-assist/swift/main.swift`. */
 export const ASSIST_FRAME_TYPE_SHUTDOWN = 3
 
 const VALID_ASSIST_FRAME_TYPES = new Set<number>([
@@ -169,14 +173,23 @@ export class MonotonicChannelSequencer {
     this.nextRxSeq = initialRxSeq
   }
 
-  /** Allocate the next outbound sequence number and encode a frame. */
+  /**
+   * Allocate the next outbound sequence number and encode a wire frame.
+   * @param frameType - wire frame type identifier (`JSON`, `HEARTBEAT`, or `SHUTDOWN`).
+   * @param payload - raw frame payload bytes.
+   * @returns encoded binary wire frame buffer.
+   */
   encodeNext(frameType: number, payload: Buffer): Buffer {
     const seq = this.nextTxSeq
     this.nextTxSeq += 1n
     return encodeMessageFrame(seq, frameType, payload)
   }
 
-  /** Validate an inbound header against the exact expected sequence and advance on match. */
+  /**
+   * Validate an inbound header against the exact expected sequence and advance on match.
+   * @param header - fixed-size inbound frame header bytes.
+   * @returns decoded sequence number, frame type, and payload byte length.
+   */
   acceptHeader(header: Buffer): { readonly seq: bigint; readonly frameType: number; readonly payloadLength: number } {
     const decoded = decodeMessageHeader(header, this.nextRxSeq)
     this.nextRxSeq += 1n

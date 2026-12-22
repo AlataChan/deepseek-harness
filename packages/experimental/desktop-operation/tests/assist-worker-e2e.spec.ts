@@ -168,7 +168,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     })
     httpServer.listen(0, '127.0.0.1')
     await once(httpServer, 'listening')
-    cleanups.push(() => new Promise<void>((resolve) => { httpServer.close(() => resolve()) }))
+    cleanups.push(() => new Promise<void>((resolve) => { httpServer.close(() => { resolve() }) }))
     const addr = httpServer.address()
     if (addr === null || typeof addr === 'string') throw new Error('missing port')
     const baseURL = `http://127.0.0.1:${String(addr.port)}/anthropic`
@@ -494,7 +494,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     })
     httpServer.listen(0, '127.0.0.1')
     await once(httpServer, 'listening')
-    cleanups.push(() => new Promise<void>((resolve) => { httpServer.close(() => resolve()) }))
+    cleanups.push(() => new Promise<void>((resolve) => { httpServer.close(() => { resolve() }) }))
     const addr = httpServer.address()
     if (addr === null || typeof addr === 'string') throw new Error('missing port')
     const canonicalEndpointUrl = `http://127.0.0.1:${String(addr.port)}/anthropic/v1/messages`
@@ -679,7 +679,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     })
     truncServer.listen(0, '127.0.0.1')
     await once(truncServer, 'listening')
-    cleanups.push(() => new Promise<void>((resolve) => { truncServer.close(() => resolve()) }))
+    cleanups.push(() => new Promise<void>((resolve) => { truncServer.close(() => { resolve() }) }))
     const truncAddr = truncServer.address()
     if (truncAddr === null || typeof truncAddr === 'string') throw new Error('missing port')
     const truncEndpoint = `http://127.0.0.1:${String(truncAddr.port)}/anthropic/v1/messages`
@@ -784,8 +784,8 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
         ])
       })
     })
-    await new Promise<void>(r => httpServer.listen(0, '127.0.0.1', () => r()))
-    cleanups.push(() => new Promise<void>(r => httpServer.close(() => r())))
+    await new Promise<void>(r => httpServer.listen(0, '127.0.0.1', () => { r() }))
+    cleanups.push(() => new Promise<void>(r => httpServer.close(() => { r() })))
     const port = (httpServer.address() as { port: number }).port
     const endpointUrl = `http://127.0.0.1:${String(port)}/anthropic/v1/messages`
 
@@ -925,8 +925,8 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
         ])
       })
     })
-    await new Promise<void>(r => httpServer.listen(0, '127.0.0.1', () => r()))
-    cleanups.push(() => new Promise<void>(r => httpServer.close(() => r())))
+    await new Promise<void>(r => httpServer.listen(0, '127.0.0.1', () => { r() }))
+    cleanups.push(() => new Promise<void>(r => httpServer.close(() => { r() })))
     const port = (httpServer.address() as { port: number }).port
     const endpointUrl = `http://127.0.0.1:${String(port)}/anthropic/v1/messages`
 
@@ -1012,16 +1012,18 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       }),
     ]
     for (const payload of mutatedToolsBodies) {
-      expect(() => guard({
-        provider: ASSIST_APPROVED_PROVIDER_ID,
-        model: ASSIST_APPROVED_MODEL_ID,
-        url: endpointUrl,
-        method: 'POST',
-        attempt: 1,
-        sessionId: 'sess-schema',
-        headers: validHeaders,
-        payload,
-      })).toThrow(/blocked altered tool (description|input_schema)/)
+      expect(() => {
+        guard({
+          provider: ASSIST_APPROVED_PROVIDER_ID,
+          model: ASSIST_APPROVED_MODEL_ID,
+          url: endpointUrl,
+          method: 'POST',
+          attempt: 1,
+          sessionId: 'sess-schema',
+          headers: validHeaders,
+          payload,
+        })
+      }).toThrow(/blocked altered tool (description|input_schema)/)
     }
     /* Reject missing tools, incomplete inventory (only observe_app), and duplicate tool names! */
     const inventoryMutations = [
@@ -1046,16 +1048,18 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       }),
     ]
     for (const payload of inventoryMutations) {
-      expect(() => guard({
-        provider: ASSIST_APPROVED_PROVIDER_ID,
-        model: ASSIST_APPROVED_MODEL_ID,
-        url: endpointUrl,
-        method: 'POST',
-        attempt: 1,
-        sessionId: 'sess-schema',
-        headers: validHeaders,
-        payload,
-      })).toThrow(/missing required mode-specific tool inventory|incomplete tool inventory|duplicate tool/)
+      expect(() => {
+        guard({
+          provider: ASSIST_APPROVED_PROVIDER_ID,
+          model: ASSIST_APPROVED_MODEL_ID,
+          url: endpointUrl,
+          method: 'POST',
+          attempt: 1,
+          sessionId: 'sess-schema',
+          headers: validHeaders,
+          payload,
+        })
+      }).toThrow(/missing required mode-specific tool inventory|incomplete tool inventory|duplicate tool/)
     }
 
     /* 2. Pause -> stale Resume seq rejected -> valid Resume seq completes turn! */

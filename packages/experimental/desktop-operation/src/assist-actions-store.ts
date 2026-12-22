@@ -132,6 +132,7 @@ function actionsTableName(): string {
  * @param action - durable action record from `desktop_assist_actions`.
  * @param sessionEvidence - independent session tool-result classification.
  * @param taskTerminated - whether original task teardown is confirmed.
+ * @param hasValidatedTargetIdentity - whether target process, document, and control identity were validated.
  * @returns required user-facing presentation and Recovery check eligibility.
  */
 export function reconcileAssistActionOutcome(
@@ -412,6 +413,9 @@ export class AssistActionsWriter {
   /**
    * Persist the initial task row at Start (including guidance-only and zero-edit tasks).
    * Rejects duplicate `sessionId` so a later Start can never overwrite or reopen a prior task.
+   * @param task - initial task metadata without `schemaRevision`.
+   * @param deadlineMs - optional bounded transaction retry deadline in ms.
+   * @returns persisted {@link AssistTaskRecord}.
    */
   recordTaskStart(task: Omit<AssistTaskRecord, 'schemaRevision'>, deadlineMs?: number): AssistTaskRecord {
     this.assertOpen()
@@ -429,7 +433,11 @@ export class AssistActionsWriter {
     return full
   }
 
-  /** Mark a task row's teardown confirmed once termination completes. */
+  /**
+   * Mark a task row's teardown confirmed once termination completes.
+   * @param sessionId - reserved desktop-assist session ID.
+   * @param deadlineMs - optional bounded transaction retry deadline in ms.
+   */
   markTaskTeardownConfirmed(sessionId: string, deadlineMs?: number): void {
     this.assertOpen()
     this.runBounded(() => {
@@ -452,6 +460,9 @@ export class AssistActionsWriter {
    * Durably persist `prepared` inside `propose_edit.execute()` BEFORE authorizing the helper.
    * Enforces active `edit` task ownership (rejecting orphan, `guide`, or terminated tasks),
    * unique `actionId`, and unique `(sessionId, toolCallId)` within one atomic transaction.
+   * @param record - proposed action metadata prior to submission.
+   * @param deadlineMs - optional bounded transaction retry deadline in ms.
+   * @returns persisted `prepared` {@link AssistActionRecord}.
    */
   persistPrepared(record: Omit<AssistActionRecord, 'phase'>, deadlineMs?: number): AssistActionRecord {
     this.assertOpen()
@@ -503,6 +514,12 @@ export class AssistActionsWriter {
    * `not-submitted`, `possibly-submitted`, `verified`, or `unknown`).
    * Once finalized out of `prepared`, terminal phases are strictly immutable so late or
    * conflicting callbacks, cancellations, or replays can never alter a committed outcome.
+   * @param actionId - identifier of the `prepared` action to finalize.
+   * @param phase - terminal action phase.
+   * @param sanitizedEvidence - sanitized outcome explanation.
+   * @param updatedAtMs - finalization timestamp in epoch ms.
+   * @param deadlineMs - optional bounded transaction retry deadline in ms.
+   * @returns finalized {@link AssistActionRecord}.
    */
   persistFinalPhase(
     actionId: string,
@@ -560,7 +577,11 @@ export class AssistActionsWriter {
     }, deadlineMs)
   }
 
-  /** Read one action row directly from the writer connection. */
+  /**
+   * Read one action row directly from the writer connection.
+   * @param actionId - action identifier to look up.
+   * @returns stored {@link AssistActionRecord} or `undefined`.
+   */
   getAction(actionId: string): AssistActionRecord | undefined {
     this.assertOpen()
     const row = this.db.prepare(

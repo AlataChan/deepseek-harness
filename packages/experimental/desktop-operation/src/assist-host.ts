@@ -252,7 +252,8 @@ function queryHostPgid(): number {
   if (process.platform === 'win32') return process.pid
   try {
     const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
-    const parsed = Number((out.stdout ?? '').trim())
+    if (out.error !== undefined || typeof out.stdout !== 'string') return process.pid
+    const parsed = Number(out.stdout.trim())
     return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
   } catch {
     return process.pid
@@ -368,6 +369,8 @@ function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: st
  * - Matches `tokenDev`/`tokenInode` (including unlinked `ENOENT` fallback via same-UID `lsof`),
  *   verifies genuine `holdsLeaseFd` against `canonicalLockPath`, and verifies `verifiedAssistBinary`
  *   strictly against sealed `.app` assist executables.
+ * @param options - optional sentinel probe, canonical lock path, and sealed `.app` root.
+ * @returns Darwin {@link TeardownPlatformOps} implementation.
  */
 export function createDarwinTeardownPlatformOps(options?: {
   readonly sentinelProbe?: () => Promise<boolean>
@@ -400,8 +403,8 @@ export function createDarwinTeardownPlatformOps(options?: {
     waitpidNoHang(pid: number): 'running' | 'stopped' | 'exited' | 'echild' {
       if (!Number.isInteger(pid) || pid <= 0) return 'echild'
       const ps = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' })
-      if (ps.error !== undefined || ps.status !== 0) return 'echild'
-      const state = (ps.stdout ?? '').trim()
+      if (ps.error !== undefined || ps.status !== 0 || typeof ps.stdout !== 'string') return 'echild'
+      const state = ps.stdout.trim()
       if (state.length === 0) return 'echild'
       if (state.startsWith('Z')) return 'exited'
       if (state.startsWith('T')) return 'stopped'
@@ -510,7 +513,13 @@ export function createDarwinTeardownPlatformOps(options?: {
   }
 }
 
-/** Locate and verify the exact signed `<App>.app/Contents/MacOS/dsh-desktop` ancestor process. */
+/**
+ * Locate and verify the exact signed `<App>.app/Contents/MacOS/dsh-desktop` ancestor process.
+ * @param paths - sealed bundle paths derived from `process.execPath`.
+ * @param signingMode - signature verification policy (`internal-adhoc` or `public-developer-id`).
+ * @param expectedTeamId - expected Apple Team ID when verifying `public-developer-id`.
+ * @returns verified ancestor {@link ProcessIdentityProbe} or `undefined`.
+ */
 export function findVerifiedDarwinTauriAncestor(
   paths: SealedAssistBundlePaths,
   signingMode: AssistSigningVerificationMode,
@@ -538,7 +547,13 @@ export function findVerifiedDarwinTauriAncestor(
   return undefined
 }
 
-/** Verify that the running process descends from `<App>.app/Contents/MacOS/dsh-desktop` with valid codesign. */
+/**
+ * Verify that the running process descends from `<App>.app/Contents/MacOS/dsh-desktop` with valid codesign.
+ * @param paths - sealed bundle paths derived from `process.execPath`.
+ * @param signingMode - signature verification policy.
+ * @param expectedTeamId - expected Apple Team ID for public builds.
+ * @returns `true` if a verified signed Tauri ancestor was found.
+ */
 export function verifyDarwinCarrierAncestry(
   paths: SealedAssistBundlePaths,
   signingMode: AssistSigningVerificationMode,
@@ -552,6 +567,11 @@ export function verifyDarwinCarrierAncestry(
  * bounded AXUIElement probe (`--probe-ancestor-ax-liveness`) against the exact signed Tauri ancestor.
  * Fails closed (`undefined`) when ancestry is unverified, Accessibility permission is absent, or
  * the ancestor does not respond within `heartbeatMs`. Never forges `shell_pong`.
+ * @param paths - sealed bundle paths derived from `process.execPath`.
+ * @param signingMode - signature verification policy.
+ * @param expectedTeamId - expected Apple Team ID for public builds.
+ * @param heartbeatMs - liveness round-trip budget in milliseconds.
+ * @returns authenticated {@link CarrierShellLivenessChannel} or `undefined`.
  */
 export function createDarwinAxCarrierLivenessChannel(
   paths: SealedAssistBundlePaths,
@@ -597,7 +617,7 @@ export function createDarwinAxCarrierLivenessChannel(
       { stdio: ['ignore', 'pipe', 'ignore'] },
     )
     let out = ''
-    proc.stdout?.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
+    proc.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
     proc.once('exit', (code) => {
       probing = false
       if (disposed) return
@@ -622,7 +642,7 @@ export function createDarwinAxCarrierLivenessChannel(
   }
 
   const timer = setInterval(runProbe, Math.max(100, Math.floor(heartbeatMs / 2)))
-  timer.unref?.()
+  timer.unref()
   const onStdinClosed = (): void => { emitClose() }
   process.stdin.once('end', onStdinClosed)
   process.stdin.once('close', onStdinClosed)
@@ -717,6 +737,7 @@ async function createSentinelSocketPair(sockPath: string): Promise<SentinelSocke
  * verification, and fail-closed supervised launches with joined disposal.
  */
 export class DesktopAssistService {
+  /** Effective desktop-assist policy already intersected with the immutable sealed ceiling. */
   readonly policy: DesktopAssistPolicyConfig
   private activeRun: {
     readonly runId: string
@@ -745,6 +766,7 @@ export class DesktopAssistService {
    * `ctx.agentPresets`, and automatic bounded startup reconciliation with deterministic `ctx.effect()` teardown.
    * Runs even while `guideEnabled: false` and `editEnabled: false` so cold read-only history
    * remains inspectable and `desktop-assist` can never be activated through generic preset routes.
+   * @param ctx - Cordis plugin context hosting `agentPresets`.
    */
   mountOnContext(ctx: Context): void {
     const dshHome = this.ops.dshHome()
@@ -818,7 +840,11 @@ export class DesktopAssistService {
     }, 'desktop-operation.assist-host')
   }
 
-  /** Read fresh read-only SQLite overview (tasks, actions, standalone recovery candidates) without DDL. */
+  /**
+   * Read fresh read-only SQLite overview (tasks, actions, standalone recovery candidates) without DDL.
+   * @param options - optional session trace flags and existing session log ID set.
+   * @returns read-only {@link CompanionAssistSnapshot}.
+   */
   async readColdHistoryOverview(options?: {
     readonly hasAssistSessionTraces?: boolean
     readonly existingSessionLogIds?: ReadonlySet<string>
@@ -831,7 +857,14 @@ export class DesktopAssistService {
     })
   }
 
-  /** Reconcile one stored action record against durable session log status and teardown confirmation. */
+  /**
+   * Reconcile one stored action record against durable session log status and teardown confirmation.
+   * @param action - durable action record from SQLite.
+   * @param sessionLogResult - session log tool-result classification.
+   * @param taskTerminated - whether task teardown is confirmed.
+   * @param hasValidatedTargetIdentity - whether target identity was verified.
+   * @returns reconciled {@link ReconciledActionPresentation}.
+   */
   reconcileActionOutcome(
     action: AssistActionRecord,
     sessionLogResult: 'succeeded' | 'aborted' | 'missing-or-unknown',
@@ -841,7 +874,10 @@ export class DesktopAssistService {
     return reconcileAssistActionOutcome(action, sessionLogResult, taskTerminated, hasValidatedTargetIdentity)
   }
 
-  /** Reconcile any surviving `active-teardown.json` before permitting a new assistance launch. */
+  /**
+   * Reconcile any surviving `active-teardown.json` before permitting a new assistance launch.
+   * @returns {@link TeardownResult} from bounded replacement reconciliation.
+   */
   async reconcilePendingRun(): Promise<TeardownResult> {
     const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (canonicalAppData === undefined) {
@@ -868,7 +904,12 @@ export class DesktopAssistService {
     )
   }
 
-  /** Non-prompting inspection of platform, sealed bundle, carrier ancestry, shell liveness, and policy. */
+  /**
+   * Non-prompting inspection of platform, sealed bundle, carrier ancestry, shell liveness, and policy.
+   * @param signingMode - signature verification policy.
+   * @param expectedTeamId - expected Apple Team ID for public builds.
+   * @returns structured {@link DesktopAssistCarrierReadiness}.
+   */
   inspectCarrierReadiness(
     signingMode: AssistSigningVerificationMode = 'internal-adhoc',
     expectedTeamId?: string,
@@ -933,6 +974,8 @@ export class DesktopAssistService {
    * `helper_published` handshake BEFORE returning `{ ok: true }`.
    * Reserves an in-flight cancellation slot before the first `await` so plugin disposal at any point
    * aborts launch cleanly, releases partial resources, and joins teardown before returning.
+   * @param request - supervised assistance launch request.
+   * @returns refusal code or live supervised run handle ({@link DesktopAssistLaunchOutcome}).
    */
   async launchTask(request: DesktopAssistLaunchRequest): Promise<DesktopAssistLaunchOutcome> {
     if (this.disposed) {
@@ -1152,13 +1195,13 @@ export class DesktopAssistService {
       const boundSentinel = sentinel
       runTeardownOps = this.ops.teardownOps === DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER
         ? createDarwinTeardownPlatformOps({
-          sentinelProbe: async () => boundSentinel.isEof(),
+          sentinelProbe: () => Promise.resolve(boundSentinel.isEof()),
           canonicalLockPath,
           sealedAppRoot: sealed.appRoot,
         })
         : {
           ...this.ops.teardownOps,
-          probeSentinelEof: async () => boundSentinel.isEof(),
+          probeSentinelEof: () => Promise.resolve(boundSentinel.isEof()),
         }
 
       const pendingRecord: ActiveTeardownRecord = {
@@ -1306,8 +1349,8 @@ export class DesktopAssistService {
       const spawnedChild = child
       const verifiedSupPgid = supProbe.pgid
       const exited = new Promise<number>((resolveExit) => {
-        spawnedChild.once('error', () => resolveExit(1))
-        spawnedChild.once('exit', code => resolveExit(code ?? 1))
+        spawnedChild.once('error', () => { resolveExit(1) })
+        spawnedChild.once('exit', (code) => { resolveExit(code ?? 1) })
       })
 
       let resolveHandshakeReady!: (v: DesktopAssistHandshakeResult) => void
@@ -1348,7 +1391,7 @@ export class DesktopAssistService {
         const pubTimer = setTimeout(() => {
           finishPub({ ok: false, reason: `Supervisor did not publish verified helper within ${String(this.policy.helperHandshakeTimeoutMs)} ms` })
         }, this.policy.helperHandshakeTimeoutMs)
-        pubTimer.unref?.()
+        pubTimer.unref()
 
         if (statusStream && 'on' in statusStream) {
           const statusRl = createInterface({ input: statusStream as NodeJS.ReadableStream, crlfDelay: Infinity })
@@ -1458,7 +1501,7 @@ export class DesktopAssistService {
           hostStopRef.current?.()
         }
       }, 25)
-      hostWatchdogTimer.unref?.()
+      hostWatchdogTimer.unref()
 
       const helperConfig = {
         signingMode,
@@ -1563,9 +1606,9 @@ export class DesktopAssistService {
       const stop = async (): Promise<TeardownResult> => {
         if (teardownPromise !== undefined) return teardownPromise
         teardownPromise = (async () => {
-          if (activeWatchdogTimer !== undefined) clearInterval(activeWatchdogTimer)
-          activeDisposePong?.()
-          activeDisposeClosed?.()
+          clearInterval(activeWatchdogTimer)
+          activeDisposePong()
+          activeDisposeClosed()
           if (ownShellChannel) shellChannel.dispose?.()
           sendControl({ type: 'stop' })
           if (controlStream && 'end' in controlStream) controlStream.end()
@@ -1580,7 +1623,7 @@ export class DesktopAssistService {
             },
             activeTeardownOps,
           )
-          activeSentinel?.closeRead()
+          activeSentinel.closeRead()
           if (result.confirmed) {
             /* True Host owner records teardownConfirmed=true ONLY AFTER physical teardown confirms! */
             if (activeSessionId !== undefined) {
@@ -1596,9 +1639,7 @@ export class DesktopAssistService {
                 }
               } catch { /* best-effort owner confirmation when DB absent or busy */ }
             }
-            if (activeLeaseSet !== undefined) {
-              await activeLeaseSet.release()
-            }
+            await activeLeaseSet.release()
           }
           if (this.activeRun?.runId === runId) {
             this.activeRun = undefined

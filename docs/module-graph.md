@@ -253,11 +253,14 @@ flowchart TD
     pkg_office_to_pdf["office-to-pdf"]
   end
   subgraph group_experimental["packages/experimental"]
+    pkg_experimental_agent_flow["experimental-agent-flow"]
+    pkg_experimental_agent_reach["experimental-agent-reach"]
     pkg_experimental_agent_team["experimental-agent-team"]
     pkg_experimental_agent_team_profile["experimental-agent-team-profile"]
     pkg_experimental_api_speech_to_text["experimental-api-speech-to-text"]
     pkg_experimental_assistant_registry["experimental-assistant-registry"]
     pkg_experimental_auto_review["experimental-auto-review"]
+    pkg_experimental_browser_operation["experimental-browser-operation"]
     pkg_experimental_browser_use_chrome_devtools_mcp["experimental-browser-use-chrome-devtools-mcp"]
     pkg_experimental_browser_use_playwright_mcp["experimental-browser-use-playwright-mcp"]
     pkg_experimental_browser_use_runtime["experimental-browser-use-runtime"]
@@ -273,18 +276,22 @@ flowchart TD
     pkg_experimental_computer_use_cua_driver_native["experimental-computer-use-cua-driver-native"]
     pkg_experimental_desktop_ask_data["experimental-desktop-ask-data"]
     pkg_experimental_desktop_ask_knowledge["experimental-desktop-ask-knowledge"]
+    pkg_experimental_desktop_browser["experimental-desktop-browser"]
     pkg_experimental_desktop_files["experimental-desktop-files"]
     pkg_experimental_desktop_hero_atmosphere["experimental-desktop-hero-atmosphere"]
     pkg_experimental_desktop_im["experimental-desktop-im"]
     pkg_experimental_desktop_media["experimental-desktop-media"]
     pkg_experimental_desktop_ngo["experimental-desktop-ngo"]
     pkg_experimental_desktop_operation["experimental-desktop-operation"]
+    pkg_experimental_desktop_product_library["experimental-desktop-product-library"]
+    pkg_experimental_desktop_project_workspace["experimental-desktop-project-workspace"]
     pkg_experimental_desktop_speech_transcribe["experimental-desktop-speech-transcribe"]
     pkg_experimental_im_dingtalk["experimental-im-dingtalk"]
     pkg_experimental_im_feishu["experimental-im-feishu"]
     pkg_experimental_im_service_bundle["experimental-im-service-bundle"]
     pkg_experimental_inspector["experimental-inspector"]
     pkg_experimental_inspector_profile["experimental-inspector-profile"]
+    pkg_experimental_project_workspace["experimental-project-workspace"]
     pkg_experimental_ptc_runtime_python["experimental-ptc-runtime-python"]
     pkg_experimental_session_decisions["experimental-session-decisions"]
     pkg_experimental_session_inspector["experimental-session-inspector"]
@@ -529,6 +536,9 @@ flowchart TD
   pkg_app_boot --> pkg_system_prompt
   pkg_desktop_app --> pkg_system_prompt
   pkg_experimental_computer_use_cua_driver_mcp --> pkg_computer_use
+  pkg_experimental_desktop_product_library --> pkg_client_connection
+  pkg_experimental_desktop_product_library --> pkg_timeout
+  pkg_experimental_desktop_product_library --> pkg_typert_protocol
   pkg_experimental_inspector --> pkg_client_connection
   pkg_experimental_inspector --> pkg_client_modules
   pkg_experimental_inspector --> pkg_host_webserver
@@ -633,6 +643,9 @@ flowchart TD
   pkg_config_editor --> pkg_hmr
   pkg_experimental_api_speech_to_text --> pkg_experimental_speech_to_text
   pkg_experimental_api_speech_to_text --> pkg_typert_protocol
+  pkg_experimental_project_workspace --> pkg_session
+  pkg_experimental_project_workspace --> pkg_session_projection
+  pkg_experimental_project_workspace --> pkg_workspace
   pkg_experimental_ptc_runtime_python --> pkg_ptc_runtime
   pkg_experimental_ptc_runtime_python --> pkg_timeout
   pkg_experimental_ptc_runtime_python --> pkg_util_values
@@ -690,23 +703,6 @@ flowchart TD
   pkg_deepseek_account --> pkg_agent
   pkg_deepseek_account --> pkg_brand
   pkg_deepseek_account --> pkg_llm
-  pkg_experimental_desktop_im --> pkg_agent
-  pkg_experimental_desktop_im --> pkg_atomic_write
-  pkg_experimental_desktop_im --> pkg_client_connection
-  pkg_experimental_desktop_im --> pkg_client_locale
-  pkg_experimental_desktop_im --> pkg_client_ui_layout
-  pkg_experimental_desktop_im --> pkg_client_ui_primitives
-  pkg_experimental_desktop_im --> pkg_client_ui_renderer
-  pkg_experimental_desktop_im --> pkg_client_ui_settings
-  pkg_experimental_desktop_im --> pkg_client_ui_slots
-  pkg_experimental_desktop_im --> pkg_client_ui_workspace
-  pkg_experimental_desktop_im --> pkg_credentials
-  pkg_experimental_desktop_im --> pkg_home_paths
-  pkg_experimental_desktop_im --> pkg_llm
-  pkg_experimental_desktop_im --> pkg_session
-  pkg_experimental_desktop_im --> pkg_session_persistence
-  pkg_experimental_desktop_im --> pkg_storage
-  pkg_experimental_desktop_im --> pkg_typert_protocol
   pkg_experimental_im_dingtalk --> pkg_agent
   pkg_experimental_im_dingtalk --> pkg_session
   pkg_host_commerce --> pkg_agent
@@ -741,6 +737,7 @@ flowchart TD
   pkg_sandbox_policy --> pkg_session
   pkg_sandbox_policy --> pkg_session_projection
   pkg_sandbox_policy --> pkg_system_prompt
+  pkg_sandbox_policy --> pkg_workspace
   pkg_session_telemetry --> pkg_agent
   pkg_session_telemetry --> pkg_session
   pkg_session_title --> pkg_agent
@@ -817,13 +814,17 @@ flowchart TD
   pkg_command_feedback --> pkg_session
   pkg_command_feedback --> pkg_typert_protocol
   pkg_permission_presets --> pkg_commands
+  pkg_permission_presets --> pkg_fs
   pkg_permission_presets --> pkg_sandbox
   pkg_permission_presets --> pkg_sandbox_policy
   pkg_permission_presets --> pkg_session
+  pkg_permission_presets --> pkg_session_persistence
   pkg_permission_presets --> pkg_session_projection
   pkg_permission_presets --> pkg_shell
+  pkg_permission_presets --> pkg_storage_domain
   pkg_permission_presets --> pkg_typert_protocol
   pkg_permission_presets --> pkg_user_approval
+  pkg_permission_presets --> pkg_workspace
   pkg_jobs_local --> pkg_agent
   pkg_jobs_local --> pkg_jobs
   pkg_jobs_local --> pkg_scope
@@ -962,6 +963,29 @@ flowchart TD
   pkg_workspace_changes --> pkg_session
   pkg_workspace_changes --> pkg_subprocess
   pkg_workspace_changes --> pkg_tools
+  pkg_experimental_agent_flow --> pkg_agent
+  pkg_experimental_agent_flow --> pkg_llm
+  pkg_experimental_agent_flow --> pkg_session
+  pkg_experimental_agent_flow --> pkg_tools
+  pkg_experimental_agent_flow --> pkg_working_directory
+  pkg_experimental_agent_reach --> pkg_agent
+  pkg_experimental_agent_reach --> pkg_client_locale
+  pkg_experimental_agent_reach --> pkg_client_ui_primitives
+  pkg_experimental_agent_reach --> pkg_client_ui_renderer
+  pkg_experimental_agent_reach --> pkg_client_ui_slots
+  pkg_experimental_agent_reach --> pkg_client_ui_tool
+  pkg_experimental_agent_reach --> pkg_llm
+  pkg_experimental_agent_reach --> pkg_subprocess
+  pkg_experimental_agent_reach --> pkg_system_prompt
+  pkg_experimental_agent_reach --> pkg_tools
+  pkg_experimental_agent_reach --> pkg_user_approval
+  pkg_experimental_agent_reach --> pkg_util_values
+  pkg_experimental_browser_operation --> pkg_agent
+  pkg_experimental_browser_operation --> pkg_attachment
+  pkg_experimental_browser_operation --> pkg_browser_use
+  pkg_experimental_browser_operation --> pkg_llm
+  pkg_experimental_browser_operation --> pkg_system_prompt
+  pkg_experimental_browser_operation --> pkg_tools
   pkg_experimental_browser_use_chrome_devtools_mcp --> pkg_agent
   pkg_experimental_browser_use_chrome_devtools_mcp --> pkg_browser_use
   pkg_experimental_browser_use_chrome_devtools_mcp --> pkg_system_prompt
@@ -1122,9 +1146,12 @@ flowchart TD
   pkg_experimental_auto_review --> pkg_permission_presets
   pkg_experimental_auto_review --> pkg_session
   pkg_experimental_auto_review --> pkg_tools
+  pkg_experimental_desktop_browser --> pkg_agent
+  pkg_experimental_desktop_browser --> pkg_agent_preset_registry
+  pkg_experimental_desktop_browser --> pkg_browser_use
+  pkg_experimental_desktop_browser --> pkg_typert_protocol
   pkg_experimental_desktop_ngo --> pkg_agent_preset_registry
   pkg_experimental_desktop_ngo --> pkg_home_paths
-  pkg_experimental_desktop_operation --> pkg_agent
   pkg_experimental_desktop_operation --> pkg_agent_preset_registry
   pkg_experimental_desktop_operation --> pkg_home_paths
   pkg_tool_cordis --> pkg_agent
@@ -1564,12 +1591,14 @@ flowchart TD
   pkg_experimental_desktop_media --> pkg_client_ui_slots
   pkg_experimental_desktop_media --> pkg_client_ui_tool
   pkg_experimental_desktop_media --> pkg_jobs
+  pkg_experimental_desktop_media --> pkg_llm
   pkg_experimental_desktop_media --> pkg_session
   pkg_experimental_desktop_media --> pkg_session_projection
   pkg_experimental_desktop_media --> pkg_system_prompt
   pkg_experimental_desktop_media --> pkg_tools
   pkg_experimental_desktop_media --> pkg_typert_protocol
   pkg_experimental_desktop_media --> pkg_user_questions
+  pkg_experimental_desktop_media --> pkg_workspace
   pkg_experimental_desktop_speech_transcribe --> pkg_api_remotes
   pkg_experimental_desktop_speech_transcribe --> pkg_api_session_controller
   pkg_experimental_desktop_speech_transcribe --> pkg_client_locale
@@ -1696,10 +1725,56 @@ flowchart TD
   pkg_experimental_commerce_mode --> pkg_tools
   pkg_experimental_commerce_mode --> pkg_user_approval
   pkg_experimental_commerce_mode --> pkg_util_values
+  pkg_experimental_desktop_project_workspace --> pkg_agent
+  pkg_experimental_desktop_project_workspace --> pkg_agent_default_model
+  pkg_experimental_desktop_project_workspace --> pkg_agent_preset_registry
+  pkg_experimental_desktop_project_workspace --> pkg_api_session_controller
+  pkg_experimental_desktop_project_workspace --> pkg_api_workspace_controller
+  pkg_experimental_desktop_project_workspace --> pkg_client_connection
+  pkg_experimental_desktop_project_workspace --> pkg_client_locale
+  pkg_experimental_desktop_project_workspace --> pkg_client_ui_layout
+  pkg_experimental_desktop_project_workspace --> pkg_client_ui_primitives
+  pkg_experimental_desktop_project_workspace --> pkg_client_ui_renderer
+  pkg_experimental_desktop_project_workspace --> pkg_client_ui_session
+  pkg_experimental_desktop_project_workspace --> pkg_client_ui_sidebar
+  pkg_experimental_desktop_project_workspace --> pkg_client_ui_slots
+  pkg_experimental_desktop_project_workspace --> pkg_client_ui_workspace
+  pkg_experimental_desktop_project_workspace --> pkg_credentials
+  pkg_experimental_desktop_project_workspace --> pkg_experimental_assistant_registry
+  pkg_experimental_desktop_project_workspace --> pkg_host_ask_knowledge
+  pkg_experimental_desktop_project_workspace --> pkg_llm
+  pkg_experimental_desktop_project_workspace --> pkg_permission_presets
+  pkg_experimental_desktop_project_workspace --> pkg_sandbox_policy
+  pkg_experimental_desktop_project_workspace --> pkg_session
+  pkg_experimental_desktop_project_workspace --> pkg_session_projection
+  pkg_experimental_desktop_project_workspace --> pkg_skill
+  pkg_experimental_desktop_project_workspace --> pkg_storage_domain
+  pkg_experimental_desktop_project_workspace --> pkg_system_prompt
+  pkg_experimental_desktop_project_workspace --> pkg_tools
+  pkg_experimental_desktop_project_workspace --> pkg_workspace
   pkg_tool_schedule --> pkg_llm
   pkg_tool_schedule --> pkg_schedule
   pkg_tool_schedule --> pkg_subagent
   pkg_tool_schedule --> pkg_tools
+  pkg_experimental_desktop_im --> pkg_agent
+  pkg_experimental_desktop_im --> pkg_atomic_write
+  pkg_experimental_desktop_im --> pkg_client_connection
+  pkg_experimental_desktop_im --> pkg_client_locale
+  pkg_experimental_desktop_im --> pkg_client_ui_layout
+  pkg_experimental_desktop_im --> pkg_client_ui_primitives
+  pkg_experimental_desktop_im --> pkg_client_ui_renderer
+  pkg_experimental_desktop_im --> pkg_client_ui_settings
+  pkg_experimental_desktop_im --> pkg_client_ui_slots
+  pkg_experimental_desktop_im --> pkg_client_ui_workspace
+  pkg_experimental_desktop_im --> pkg_credentials
+  pkg_experimental_desktop_im --> pkg_experimental_client_ui_assistants
+  pkg_experimental_desktop_im --> pkg_experimental_project_workspace
+  pkg_experimental_desktop_im --> pkg_home_paths
+  pkg_experimental_desktop_im --> pkg_llm
+  pkg_experimental_desktop_im --> pkg_session
+  pkg_experimental_desktop_im --> pkg_session_persistence
+  pkg_experimental_desktop_im --> pkg_storage
+  pkg_experimental_desktop_im --> pkg_typert_protocol
 ```
 
 <!-- BEGIN GENERATED module-graph:packages -->
@@ -1860,6 +1935,7 @@ flowchart TD
 | [`app-boot`](../packages/boot/app-boot) | `boot` | [`home-paths`](../packages/util/home-paths), [`launch-environment`](../packages/util/launch-environment), [`system-prompt`](../packages/core/system-prompt) |
 | [`desktop-app`](../packages/bundle/desktop-app) | `bundle` | [`system-prompt`](../packages/core/system-prompt) |
 | [`experimental-computer-use-cua-driver-mcp`](../packages/experimental/computer-use-cua-driver-mcp) | `experimental` | [`computer-use`](../packages/computer-use/computer-use) |
+| [`experimental-desktop-product-library`](../packages/experimental/desktop-product-library) | `experimental` | [`client-connection`](../packages/client/connection), [`timeout`](../packages/util/timeout), [`typert-protocol`](../packages/typert/protocol) |
 | [`experimental-inspector`](../packages/experimental/inspector) | `experimental` | [`client-connection`](../packages/client/connection), [`client-modules`](../packages/client/modules), [`host-webserver`](../packages/host/webserver) |
 | [`experimental-webworker-runtime`](../packages/experimental/webworker-runtime) | `experimental` | [`client-connection`](../packages/client/connection), [`client-modules`](../packages/client/modules), [`host-webserver`](../packages/host/webserver) |
 | [`host-frontend-static`](../packages/host/frontend-static) | `host` | [`client-connection`](../packages/client/connection), [`host-webserver`](../packages/host/webserver) |
@@ -1899,6 +1975,7 @@ flowchart TD
 | [`api-workspace-controller`](../packages/api/workspace-controller) | `api` | [`api-gateway`](../packages/api/gateway), [`client-connection`](../packages/client/connection), [`host-directory-picker`](../packages/host/directory-picker), [`session`](../packages/core/session), [`storage-domain`](../packages/storage/storage-domain), [`typert-protocol`](../packages/typert/protocol), [`workspace`](../packages/workspace/workspace) |
 | [`config-editor`](../packages/boot/config-editor) | `boot` | [`app-boot`](../packages/boot/app-boot), [`hmr`](../packages/boot/hmr) |
 | [`experimental-api-speech-to-text`](../packages/experimental/api-speech-to-text) | `experimental` | [`experimental-speech-to-text`](../packages/experimental/speech-to-text), [`typert-protocol`](../packages/typert/protocol) |
+| [`experimental-project-workspace`](../packages/experimental/project-workspace) | `experimental` | [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`workspace`](../packages/workspace/workspace) |
 | [`experimental-ptc-runtime-python`](../packages/experimental/ptc-runtime-python) | `experimental` | [`ptc-runtime`](../packages/ptc-runtime/ptc-runtime), [`timeout`](../packages/util/timeout), [`util-values`](../packages/util/values) |
 | [`experimental-speech-to-text-sensevoice`](../packages/experimental/speech-to-text-sensevoice) | `experimental` | [`experimental-speech-to-text`](../packages/experimental/speech-to-text), [`subprocess`](../packages/subprocess/subprocess) |
 | [`host-ask-knowledge`](../packages/host/ask-knowledge) | `host` | [`brand`](../packages/util/brand), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`workspace`](../packages/workspace/workspace) |
@@ -1914,14 +1991,13 @@ flowchart TD
 | [`time-context`](../packages/context/time-context) | `context` | [`agent`](../packages/core/agent), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection) |
 | [`tmux-context`](../packages/context/tmux-context) | `context` | [`agent`](../packages/core/agent), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`shell`](../packages/shell/shell) |
 | [`deepseek-account`](../packages/credentials/deepseek-account) | `credentials` | [`agent`](../packages/core/agent), [`brand`](../packages/util/brand), [`llm`](../packages/llm/llm) |
-| [`experimental-desktop-im`](../packages/experimental/desktop-im) | `experimental` | [`agent`](../packages/core/agent), [`atomic-write`](../packages/util/atomic-write), [`client-connection`](../packages/client/connection), [`client-locale`](../packages/client/locale), [`client-ui-layout`](../packages/client/ui-layout), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-settings`](../packages/client/ui-settings), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-workspace`](../packages/client/ui-workspace), [`credentials`](../packages/credentials/credentials), [`home-paths`](../packages/util/home-paths), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-persistence`](../packages/session/session-persistence), [`storage`](../packages/storage/storage), [`typert-protocol`](../packages/typert/protocol) |
 | [`experimental-im-dingtalk`](../packages/experimental/im-dingtalk) | `experimental` | [`agent`](../packages/core/agent), [`session`](../packages/core/session) |
 | [`host-commerce`](../packages/host/commerce) | `host` | [`agent`](../packages/core/agent), [`brand`](../packages/util/brand), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection) |
 | [`commands`](../packages/interaction/commands) | `interaction` | [`agent`](../packages/core/agent), [`attachment`](../packages/attachment/attachment), [`brand`](../packages/util/brand), [`llm`](../packages/llm/llm), [`scope`](../packages/core/scope), [`session`](../packages/core/session), [`typert-protocol`](../packages/typert/protocol) |
 | [`user-approval`](../packages/interaction/user-approval) | `interaction` | [`agent`](../packages/core/agent), [`brand`](../packages/util/brand), [`llm`](../packages/llm/llm), [`scope`](../packages/core/scope), [`session`](../packages/core/session), [`system-prompt`](../packages/core/system-prompt) |
 | [`user-questions`](../packages/interaction/user-questions) | `interaction` | [`agent`](../packages/core/agent), [`llm`](../packages/llm/llm), [`scope`](../packages/core/scope), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`typert-protocol`](../packages/typert/protocol) |
 | [`jobs`](../packages/jobs/jobs) | `jobs` | [`agent`](../packages/core/agent), [`brand`](../packages/util/brand), [`session`](../packages/core/session), [`workspace`](../packages/workspace/workspace) |
-| [`sandbox-policy`](../packages/sandbox/sandbox-policy) | `sandbox` | [`agent`](../packages/core/agent), [`sandbox`](../packages/sandbox/sandbox), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`system-prompt`](../packages/core/system-prompt) |
+| [`sandbox-policy`](../packages/sandbox/sandbox-policy) | `sandbox` | [`agent`](../packages/core/agent), [`sandbox`](../packages/sandbox/sandbox), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`system-prompt`](../packages/core/system-prompt), [`workspace`](../packages/workspace/workspace) |
 | [`session-telemetry`](../packages/session/session-telemetry) | `session` | [`agent`](../packages/core/agent), [`session`](../packages/core/session) |
 | [`session-title`](../packages/session/session-title) | `session` | [`agent`](../packages/core/agent), [`brand`](../packages/util/brand), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection) |
 | [`working-directory`](../packages/session/working-directory) | `session` | [`agent`](../packages/core/agent), [`fs`](../packages/fs/fs), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`system-prompt`](../packages/core/system-prompt) |
@@ -1939,7 +2015,7 @@ flowchart TD
 | [`deepseek-account-platform`](../packages/credentials/deepseek-account-platform) | `credentials` | [`authorization`](../packages/credentials/authorization), [`credentials`](../packages/credentials/credentials), [`deepseek-account`](../packages/credentials/deepseek-account), [`host-webserver`](../packages/host/webserver) |
 | [`experimental-worktree`](../packages/experimental/worktree) | `experimental` | [`agent`](../packages/core/agent), [`fs`](../packages/fs/fs), [`sandbox`](../packages/sandbox/sandbox), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`subprocess`](../packages/subprocess/subprocess), [`working-directory`](../packages/session/working-directory) |
 | [`command-feedback`](../packages/feedback/command-feedback) | `feedback` | [`anonymous-user-id`](../packages/identity/anonymous-user-id), [`commands`](../packages/interaction/commands), [`session`](../packages/core/session), [`typert-protocol`](../packages/typert/protocol) |
-| [`permission-presets`](../packages/interaction/permission-presets) | `interaction` | [`commands`](../packages/interaction/commands), [`sandbox`](../packages/sandbox/sandbox), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`shell`](../packages/shell/shell), [`typert-protocol`](../packages/typert/protocol), [`user-approval`](../packages/interaction/user-approval) |
+| [`permission-presets`](../packages/interaction/permission-presets) | `interaction` | [`commands`](../packages/interaction/commands), [`fs`](../packages/fs/fs), [`sandbox`](../packages/sandbox/sandbox), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`session`](../packages/core/session), [`session-persistence`](../packages/session/session-persistence), [`session-projection`](../packages/session/session-projection), [`shell`](../packages/shell/shell), [`storage-domain`](../packages/storage/storage-domain), [`typert-protocol`](../packages/typert/protocol), [`user-approval`](../packages/interaction/user-approval), [`workspace`](../packages/workspace/workspace) |
 | [`jobs-local`](../packages/jobs/jobs-local) | `jobs` | [`agent`](../packages/core/agent), [`jobs`](../packages/jobs/jobs), [`scope`](../packages/core/scope), [`timeout`](../packages/util/timeout) |
 | [`ptc-runtime-node`](../packages/ptc-runtime/ptc-runtime-node) | `ptc-runtime` | [`fs`](../packages/fs/fs), [`ptc-runtime`](../packages/ptc-runtime/ptc-runtime), [`sandbox`](../packages/sandbox/sandbox), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`session`](../packages/core/session), [`subprocess`](../packages/subprocess/subprocess), [`timeout`](../packages/util/timeout) |
 | [`session-title-llm`](../packages/session/session-title-llm) | `session` | [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-title`](../packages/session/session-title), [`timeout`](../packages/util/timeout) |
@@ -1965,6 +2041,9 @@ flowchart TD
 | [`file-reference-local`](../packages/context/file-reference-local) | `context` | [`agent`](../packages/core/agent), [`file-reference`](../packages/context/file-reference), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools), [`working-directory`](../packages/session/working-directory) |
 | [`tool-present`](../packages/deliverables/tool-present) | `deliverables` | [`agent`](../packages/core/agent), [`fs`](../packages/fs/fs), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`tools`](../packages/core/tools), [`working-directory`](../packages/session/working-directory) |
 | [`workspace-changes`](../packages/deliverables/workspace-changes) | `deliverables` | [`agent`](../packages/core/agent), [`session`](../packages/core/session), [`subprocess`](../packages/subprocess/subprocess), [`tools`](../packages/core/tools) |
+| [`experimental-agent-flow`](../packages/experimental/agent-flow) | `experimental` | [`agent`](../packages/core/agent), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`tools`](../packages/core/tools), [`working-directory`](../packages/session/working-directory) |
+| [`experimental-agent-reach`](../packages/experimental/agent-reach) | `experimental` | [`agent`](../packages/core/agent), [`client-locale`](../packages/client/locale), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-tool`](../packages/client/ui-tool), [`llm`](../packages/llm/llm), [`subprocess`](../packages/subprocess/subprocess), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools), [`user-approval`](../packages/interaction/user-approval), [`util-values`](../packages/util/values) |
+| [`experimental-browser-operation`](../packages/experimental/browser-operation) | `experimental` | [`agent`](../packages/core/agent), [`attachment`](../packages/attachment/attachment), [`browser-use`](../packages/browser-use/browser-use), [`llm`](../packages/llm/llm), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools) |
 | [`experimental-browser-use-chrome-devtools-mcp`](../packages/experimental/browser-use-chrome-devtools-mcp) | `experimental` | [`agent`](../packages/core/agent), [`browser-use`](../packages/browser-use/browser-use), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools) |
 | [`experimental-browser-use-playwright-mcp`](../packages/experimental/browser-use-playwright-mcp) | `experimental` | [`agent`](../packages/core/agent), [`browser-use`](../packages/browser-use/browser-use), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools) |
 | [`experimental-browser-use-stagehand-native`](../packages/experimental/browser-use-stagehand-native) | `experimental` | [`agent`](../packages/core/agent), [`browser-use`](../packages/browser-use/browser-use), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools) |
@@ -1998,8 +2077,9 @@ flowchart TD
 | [`api-settings-controller`](../packages/api/settings-controller) | `api` | [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`credentials`](../packages/credentials/credentials), [`native-command`](../packages/util/native-command), [`session`](../packages/core/session), [`settings`](../packages/settings/settings), [`typert-protocol`](../packages/typert/protocol) |
 | [`web-app`](../packages/bundle/web-app) | `bundle` | [`shell-env`](../packages/shell/shell-env), [`system-prompt`](../packages/core/system-prompt) |
 | [`experimental-auto-review`](../packages/experimental/auto-review) | `experimental` | [`agent`](../packages/core/agent), [`agent-instructions`](../packages/context/agent-instructions), [`llm`](../packages/llm/llm), [`permission-presets`](../packages/interaction/permission-presets), [`session`](../packages/core/session), [`tools`](../packages/core/tools) |
+| [`experimental-desktop-browser`](../packages/experimental/desktop-browser) | `experimental` | [`agent`](../packages/core/agent), [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`browser-use`](../packages/browser-use/browser-use), [`typert-protocol`](../packages/typert/protocol) |
 | [`experimental-desktop-ngo`](../packages/experimental/desktop-ngo) | `experimental` | [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`home-paths`](../packages/util/home-paths) |
-| [`experimental-desktop-operation`](../packages/experimental/desktop-operation) | `experimental` | [`agent`](../packages/core/agent), [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`home-paths`](../packages/util/home-paths) |
+| [`experimental-desktop-operation`](../packages/experimental/desktop-operation) | `experimental` | [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`home-paths`](../packages/util/home-paths) |
 | [`tool-cordis`](../packages/extensions/tool-cordis) | `extensions` | [`agent`](../packages/core/agent), [`app-boot`](../packages/boot/app-boot), [`cordis-host-runner`](../packages/extensions/cordis-host-runner), [`tools`](../packages/core/tools) |
 | [`host-plugin-inventory`](../packages/host/plugin-inventory) | `host` | [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`brand`](../packages/util/brand), [`typert-protocol`](../packages/typert/protocol) |
 | [`mcp-client`](../packages/mcp/mcp-client) | `mcp` | [`attachment`](../packages/attachment/attachment), [`llm`](../packages/llm/llm), [`mcp-resources`](../packages/mcp/mcp-resources), [`scope`](../packages/core/scope), [`subprocess`](../packages/subprocess/subprocess), [`system-prompt`](../packages/core/system-prompt), [`timeout`](../packages/util/timeout), [`tools`](../packages/core/tools) |
@@ -2049,7 +2129,7 @@ flowchart TD
 | [`experimental-desktop-ask-data`](../packages/experimental/desktop-ask-data) | `experimental` | [`agent`](../packages/core/agent), [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`brand`](../packages/util/brand), [`client-locale`](../packages/client/locale), [`client-store`](../packages/client/store), [`client-ui-agent-preset`](../packages/client/ui-agent-preset), [`client-ui-conversation`](../packages/client/ui-conversation), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-settings`](../packages/client/ui-settings), [`client-ui-sidebar`](../packages/client/ui-sidebar), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-workspace`](../packages/client/ui-workspace), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`settings`](../packages/settings/settings), [`system-prompt`](../packages/core/system-prompt), [`typert-protocol`](../packages/typert/protocol) |
 | [`experimental-desktop-ask-knowledge`](../packages/experimental/desktop-ask-knowledge) | `experimental` | [`agent`](../packages/core/agent), [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`brand`](../packages/util/brand), [`client-locale`](../packages/client/locale), [`client-ui-conversation`](../packages/client/ui-conversation), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-settings`](../packages/client/ui-settings), [`client-ui-sidebar`](../packages/client/ui-sidebar), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-workspace`](../packages/client/ui-workspace), [`credentials`](../packages/credentials/credentials), [`native-command`](../packages/util/native-command), [`session`](../packages/core/session), [`session-persistence`](../packages/session/session-persistence), [`session-projection`](../packages/session/session-projection), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools), [`workspace`](../packages/workspace/workspace) |
 | [`experimental-desktop-files`](../packages/experimental/desktop-files) | `experimental` | [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`client-locale`](../packages/client/locale), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-sidebar`](../packages/client/ui-sidebar), [`client-ui-slots`](../packages/client/ui-slots), [`session`](../packages/core/session), [`typert-protocol`](../packages/typert/protocol) |
-| [`experimental-desktop-media`](../packages/experimental/desktop-media) | `experimental` | [`agent`](../packages/core/agent), [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`client-locale`](../packages/client/locale), [`client-ui-conversation`](../packages/client/ui-conversation), [`client-ui-layout`](../packages/client/ui-layout), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-settings-models`](../packages/client/ui-settings-models), [`client-ui-sidebar`](../packages/client/ui-sidebar), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-tool`](../packages/client/ui-tool), [`jobs`](../packages/jobs/jobs), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools), [`typert-protocol`](../packages/typert/protocol), [`user-questions`](../packages/interaction/user-questions) |
+| [`experimental-desktop-media`](../packages/experimental/desktop-media) | `experimental` | [`agent`](../packages/core/agent), [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`client-locale`](../packages/client/locale), [`client-ui-conversation`](../packages/client/ui-conversation), [`client-ui-layout`](../packages/client/ui-layout), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-settings-models`](../packages/client/ui-settings-models), [`client-ui-sidebar`](../packages/client/ui-sidebar), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-tool`](../packages/client/ui-tool), [`jobs`](../packages/jobs/jobs), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools), [`typert-protocol`](../packages/typert/protocol), [`user-questions`](../packages/interaction/user-questions), [`workspace`](../packages/workspace/workspace) |
 | [`experimental-desktop-speech-transcribe`](../packages/experimental/desktop-speech-transcribe) | `experimental` | [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`client-locale`](../packages/client/locale), [`client-ui-conversation`](../packages/client/ui-conversation), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-session`](../packages/client/ui-session), [`client-ui-slots`](../packages/client/ui-slots), [`experimental-speech-to-text`](../packages/experimental/speech-to-text), [`subprocess`](../packages/subprocess/subprocess), [`tools`](../packages/core/tools) |
 | [`experimental-session-decisions`](../packages/experimental/session-decisions) | `experimental` | [`agent`](../packages/core/agent), [`api-session-controller`](../packages/api/session-controller), [`brand`](../packages/util/brand), [`experimental-agent-team`](../packages/experimental/agent-team), [`goal`](../packages/goal/goal), [`jobs`](../packages/jobs/jobs), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`session-query`](../packages/session-query/session-query), [`storage`](../packages/storage/storage), [`storage-domain`](../packages/storage/storage-domain), [`subagent`](../packages/subagent/subagent), [`tools`](../packages/core/tools), [`typert-protocol`](../packages/typert/protocol) |
 | [`experimental-tool-agent-team`](../packages/experimental/tool-agent-team) | `experimental` | [`agent`](../packages/core/agent), [`experimental-agent-team`](../packages/experimental/agent-team), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`system-prompt`](../packages/core/system-prompt), [`tool-subagent`](../packages/subagent/tool-subagent), [`tools`](../packages/core/tools), [`user-questions`](../packages/interaction/user-questions) |
@@ -2060,5 +2140,7 @@ flowchart TD
 | [`subagent-dsh-sdk`](../packages/subagent/subagent-dsh-sdk) | `subagent` | [`agent`](../packages/core/agent), [`llm`](../packages/llm/llm), [`sdk-client`](../packages/sdk/client), [`session`](../packages/core/session), [`subagent`](../packages/subagent/subagent), [`subprocess`](../packages/subprocess/subprocess) |
 | [`experimental-client-ui-assistants`](../packages/experimental/client-ui-assistants) | `experimental` | [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`api-workspace-controller`](../packages/api/workspace-controller), [`client-locale`](../packages/client/locale), [`client-store`](../packages/client/store), [`client-ui-conversation`](../packages/client/ui-conversation), [`client-ui-layout`](../packages/client/ui-layout), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-settings`](../packages/client/ui-settings), [`client-ui-sidebar`](../packages/client/ui-sidebar), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-workspace`](../packages/client/ui-workspace), [`experimental-assistant-registry`](../packages/experimental/assistant-registry), [`experimental-client-ui-agent-team`](../packages/experimental/client-ui-agent-team), [`session`](../packages/core/session), [`typert-protocol`](../packages/typert/protocol) |
 | [`experimental-commerce-mode`](../packages/experimental/commerce-mode) | `experimental` | [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`api-remotes`](../packages/api/remotes), [`api-session-controller`](../packages/api/session-controller), [`brand`](../packages/util/brand), [`client-locale`](../packages/client/locale), [`client-ui-conversation`](../packages/client/ui-conversation), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-tool`](../packages/client/ui-tool), [`client-ui-workspace`](../packages/client/ui-workspace), [`experimental-desktop-ask-data`](../packages/experimental/desktop-ask-data), [`fence-policy`](../packages/guard/fence-policy), [`fs`](../packages/fs/fs), [`home-paths`](../packages/util/home-paths), [`host-commerce`](../packages/host/commerce), [`sandbox`](../packages/sandbox/sandbox), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`scope`](../packages/core/scope), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`subprocess`](../packages/subprocess/subprocess), [`tools`](../packages/core/tools), [`user-approval`](../packages/interaction/user-approval), [`util-values`](../packages/util/values) |
+| [`experimental-desktop-project-workspace`](../packages/experimental/desktop-project-workspace) | `experimental` | [`agent`](../packages/core/agent), [`agent-default-model`](../packages/core/agent-default-model), [`agent-preset-registry`](../packages/preset/agent-preset-registry), [`api-session-controller`](../packages/api/session-controller), [`api-workspace-controller`](../packages/api/workspace-controller), [`client-connection`](../packages/client/connection), [`client-locale`](../packages/client/locale), [`client-ui-layout`](../packages/client/ui-layout), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-session`](../packages/client/ui-session), [`client-ui-sidebar`](../packages/client/ui-sidebar), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-workspace`](../packages/client/ui-workspace), [`credentials`](../packages/credentials/credentials), [`experimental-assistant-registry`](../packages/experimental/assistant-registry), [`host-ask-knowledge`](../packages/host/ask-knowledge), [`llm`](../packages/llm/llm), [`permission-presets`](../packages/interaction/permission-presets), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`session`](../packages/core/session), [`session-projection`](../packages/session/session-projection), [`skill`](../packages/skill/skill), [`storage-domain`](../packages/storage/storage-domain), [`system-prompt`](../packages/core/system-prompt), [`tools`](../packages/core/tools), [`workspace`](../packages/workspace/workspace) |
 | [`tool-schedule`](../packages/schedule/tool-schedule) | `schedule` | [`llm`](../packages/llm/llm), [`schedule`](../packages/schedule/schedule), [`subagent`](../packages/subagent/subagent), [`tools`](../packages/core/tools) |
+| [`experimental-desktop-im`](../packages/experimental/desktop-im) | `experimental` | [`agent`](../packages/core/agent), [`atomic-write`](../packages/util/atomic-write), [`client-connection`](../packages/client/connection), [`client-locale`](../packages/client/locale), [`client-ui-layout`](../packages/client/ui-layout), [`client-ui-primitives`](../packages/client/ui-primitives), [`client-ui-renderer`](../packages/client/ui-renderer), [`client-ui-settings`](../packages/client/ui-settings), [`client-ui-slots`](../packages/client/ui-slots), [`client-ui-workspace`](../packages/client/ui-workspace), [`credentials`](../packages/credentials/credentials), [`experimental-client-ui-assistants`](../packages/experimental/client-ui-assistants), [`experimental-project-workspace`](../packages/experimental/project-workspace), [`home-paths`](../packages/util/home-paths), [`llm`](../packages/llm/llm), [`session`](../packages/core/session), [`session-persistence`](../packages/session/session-persistence), [`storage`](../packages/storage/storage), [`typert-protocol`](../packages/typert/protocol) |
 <!-- END GENERATED module-graph:packages -->

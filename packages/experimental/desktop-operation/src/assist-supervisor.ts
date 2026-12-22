@@ -160,6 +160,7 @@ export class ChainLivenessWatchdog {
   /**
    * Record a verified Tauri shell end-to-end liveness pong (updates upstream deadline).
    * Rejects late pongs once the monotonic deadline has already expired.
+   * @returns `true` if the pong arrived within budget; `false` if already expired or revoked.
    */
   recordShellPong(): boolean {
     if (this.revoked) return false
@@ -175,6 +176,7 @@ export class ChainLivenessWatchdog {
   /**
    * Record a verified downstream helper/worker heartbeat (NEVER extends upstream shell deadline).
    * Rejects late heartbeats once either upstream or downstream deadline has expired.
+   * @returns `true` if both upstream and downstream deadlines remain within budget.
    */
   recordDownstreamHeartbeat(): boolean {
     if (this.revoked) return false
@@ -191,18 +193,22 @@ export class ChainLivenessWatchdog {
     return true
   }
 
-  /** Start periodic deadline evaluation at `tickMs`. */
+  /**
+   * Start periodic deadline evaluation.
+   * @param tickMs - polling interval in milliseconds.
+   */
   start(tickMs: number = 10): void {
     if (this.timer !== undefined) return
     this.timer = setInterval(() => {
       this.evaluate()
     }, tickMs)
-    this.timer.unref?.()
+    this.timer.unref()
   }
 
   /**
    * Pause downstream worker heartbeat expiry during native Start consent (while STILL
    * enforcing upstream shell responsiveness within `revocationBudgetMs`!).
+   * @param active - whether the helper is currently awaiting human Start confirmation.
    */
   setAwaitingConsent(active: boolean): void {
     this.awaitingConsent = active
@@ -243,7 +249,10 @@ export class ChainLivenessWatchdog {
     }
   }
 
-  /** Immediately revoke on known pipe loss or explicit Stop while preserving the oldest verified baseline. */
+  /**
+   * Immediately revoke on known pipe loss or explicit Stop while preserving the oldest verified baseline.
+   * @param reason - immediate revocation trigger (`shell-pipe-closed` or `explicit-stop`).
+   */
   triggerImmediate(reason: 'shell-pipe-closed' | 'explicit-stop'): void {
     if (this.revoked) return
     const oldest = Math.min(this.lastShellVerifiedMs, this.lastDownstreamVerifiedMs)
@@ -274,12 +283,18 @@ export class ChainLivenessWatchdog {
     }
   }
 
-  /** Whether child and process-group termination has been positively confirmed. */
+  /**
+   * Check whether child and process-group termination has been positively confirmed.
+   * @returns `true` once termination is confirmed.
+   */
   isTerminated(): boolean {
     return this.terminated
   }
 
-  /** Read the current termination report, if revocation was triggered. */
+  /**
+   * Read the current termination report, if revocation was triggered.
+   * @returns {@link WatchdogTerminationReport} or `undefined`.
+   */
   getReport(): WatchdogTerminationReport | undefined {
     return this.report
   }
@@ -337,7 +352,7 @@ export class ChainLivenessWatchdog {
       this.graceTimer = undefined
       this.issueForceKill()
     }, remainingGrace)
-    this.graceTimer.unref?.()
+    this.graceTimer.unref()
   }
 }
 
@@ -357,7 +372,8 @@ function queryOwnPgid(): number {
   if (process.platform === 'win32') return process.pid
   try {
     const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
-    const parsed = Number((out.stdout ?? '').trim())
+    if (out.error !== undefined || typeof out.stdout !== 'string') return process.pid
+    const parsed = Number(out.stdout.trim())
     return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
   } catch {
     return process.pid
@@ -460,7 +476,7 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   }
 
   const watchdog = new ChainLivenessWatchdog(policy, {
-    nowMs: ops.nowMs,
+    nowMs: () => ops.nowMs(),
     onRevoke: () => {
       if (child.stdin !== null && !child.stdin.destroyed) {
         try { child.stdin.write('{"type":"stop"}\n') } catch { /* ignore */ }
@@ -508,7 +524,7 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
           signalHelperOrGroup('SIGKILL')
           resolveWait()
         }, policy.helperShutdownGraceMs + 150)
-        timer.unref?.()
+        timer.unref()
         void exited.then(() => {
           clearTimeout(timer)
           resolveWait()
@@ -564,7 +580,7 @@ function parseSupervisedControlLaunchMessage(msg: Record<string, unknown>): Supe
   return {
     type: 'launch',
     helperPath: msg.helperPath,
-    helperArgs: msg.helperArgs as readonly string[],
+    helperArgs: msg.helperArgs,
     ...(helperConfig === undefined ? {} : { helperConfig }),
     signingMode: msg.signingMode,
     ...(typeof msg.expectedTeamId === 'string' ? { expectedTeamId: msg.expectedTeamId } : {}),
@@ -671,7 +687,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
       return 1
     }
     const sealedAppRoot = deriveSealedAppRootFromExec(process.execPath)
-    let childExitedEarly = false
+    const childState = { exitedEarly: false }
     for await (const line of rl) {
       if (line.trim() === '') continue
       const msg = JSON.parse(line) as Record<string, unknown>
@@ -769,7 +785,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
             })
           }
         }, policy.helperHandshakeTimeoutMs)
-        handshakeTimer.unref?.()
+        handshakeTimer.unref()
 
         if (currentLaunch.child.stdout !== null) {
           const helperRl = createInterface({ input: currentLaunch.child.stdout, crlfDelay: Infinity })
@@ -800,7 +816,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
                     })
                   }
                 }, policy.confirmationTimeoutMs + policy.helperHandshakeTimeoutMs)
-                consentTimer.unref?.()
+                consentTimer.unref()
                 emitStatus({
                   type: 'helper_published',
                   helperPid: currentLaunch.helperPid,
@@ -869,7 +885,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
         }
 
         void currentLaunch.exited.then(() => {
-          childExitedEarly = true
+          childState.exitedEarly = true
           if (handshakeTimer !== undefined) {
             clearTimeout(handshakeTimer)
             handshakeTimer = undefined
@@ -894,7 +910,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
     }
 
     if (launched !== undefined) {
-      if (!childExitedEarly) {
+      if (!childState.exitedEarly) {
         launched.watchdog.triggerImmediate('shell-pipe-closed')
       }
       const code = await launched.exited

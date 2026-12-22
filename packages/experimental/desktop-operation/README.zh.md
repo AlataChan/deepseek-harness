@@ -44,9 +44,14 @@ kind: "package-bundle"
     appDataDirectory: ''
     assetDirectory: ''
     statusTimeoutMs: 5000
+    assist:
+      guideEnabled: false
+      editEnabled: false
+      imageAssistEnabled: false
+      editAllowlist: []
 ```
 
-`backend` 选择 `'agent-desktop'`（默认值，Apple 芯片 macOS）或 `'cua-driver'`（Apple 芯片 macOS 与 Windows `x64`）。`appDataDirectory` 是后端状态目录与共享锁文件的绝对父目录；留空时使用绝对路径 `OCTOPUS_APP_DATA`。在受支持的系统上，缺失或相对路径仍会登记预设，选中它的 Agent 会在拉起子进程前创建失败，而不会拖垮整个应用启动。`assetDirectory` 覆盖已安装的 `native/` 目录；留空时解析插件旁边的 `../native`。
+`backend` 选择 `'agent-desktop'`（默认值，Apple 芯片 macOS）或 `'cua-driver'`（Apple 芯片 macOS 与 Windows `x64`）。`appDataDirectory` 是后端状态目录与共享锁文件的绝对父目录；留空时使用绝对路径 `OCTOPUS_APP_DATA`。在受支持的系统上，缺失或相对路径仍会登记预设，选中它的 Agent 会在拉起子进程前创建失败，而不会拖垮整个应用启动。`assetDirectory` 覆盖已安装的 `native/` 目录；留空时解析插件旁边的 `../native`。`assist` 携带可选策略覆盖，仅能相对封装策略上限进一步收窄；`guideEnabled`、`editEnabled` 与 `imageAssistEnabled` 默认为 `false`，`editAllowlist` 默认为空。
 
 <a id="model-experience"></a>
 ## 模型体验
@@ -56,6 +61,8 @@ kind: "package-bundle"
 #### 模型看到什么
 
 选中 `desktop-operation` 的 Agent 会得到当前后端的 MCP 目录——`agent-desktop` 下为从 `desktop_snapshot` 到 `desktop_trace_export` 的 67 个工具，`cua-driver` 下在 macOS 上为 56 个工具、在 Windows 上为 57 个工具（额外包含 `debug_window_info`，共有 `check_permissions`、`list_windows`、`get_window_state`、`find_elements`、顺序执行的 `click` / `set_value` / `type_text`、`verify_state`、`screenshot` 及坐标兜底工具）——以及配套技能。另一个仍在运行的 Agent 拿不到这些工具。工具结果是服务器自己的信封。权限拒绝、Windows 提权窗口（`UIPI`）拦截以及失效句柄（`STALE_REF` 或失效 `element_token`）由本包分类，不自动重试。本包不新增会话事件，也不在核心循环上挂监听。
+
+独立于上述目录，默认关闭的封装桌面协助工作进程保留预设 `desktop-assist`（不列入名册且禁止经通用入口激活），在 `guide` 模式下仅暴露 `observe_app` 与 `point_to_control`，在 `edit` 模式下额外暴露 `propose_edit`；Companion 仅通过只读冷历史策略查阅已完成任务，不激活 Agent。
 
 #### Token 影响
 

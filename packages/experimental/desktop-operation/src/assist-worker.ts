@@ -173,7 +173,11 @@ export function callHelperJson(
   return parsed as Record<string, unknown>
 }
 
-/** Send graceful shutdown frame to the native helper. */
+/**
+ * Send graceful shutdown frame to the native helper.
+ * @param socketFd - inherited Unix socketpair file descriptor.
+ * @param sequencer - outbound/inbound monotonic frame sequencer.
+ */
 export function sendHelperShutdown(socketFd: number, sequencer: MonotonicChannelSequencer): void {
   const frame = sequencer.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0))
   writeAllFd(socketFd, frame)
@@ -198,6 +202,11 @@ function mapNativeEditOutcome(code: number): HelperEditExecutionResult['outcome'
  * Asynchronous helper bridge over the authenticated Unix socketpair (`net.Socket`) that
  * consumes helper-initiated `SHUTDOWN` frames independently of active HTTP requests or
  * tool waits, immediately revoking the active runtime with zero subsequent requests or edits.
+ * @param socketFd - inherited authenticated Unix socketpair FD.
+ * @param sequencer - monotonic wire frame sequencer.
+ * @param onShutdown - optional callback fired immediately on helper shutdown/EOF.
+ * @param options - mode, control-event callback, and heartbeat interval.
+ * @returns asynchronous {@link AssistHelperBridge} with worker lifecycle and Stop ACK controls.
  */
 export function createAsyncSocketHelperBridge(
   socketFd: number,
@@ -260,7 +269,7 @@ export function createAsyncSocketHelperBridge(
         // Ignore transient write errors; socket error/close handlers revoke cleanly.
       }
     }, Math.max(50, Math.floor(options.heartbeatIntervalMs)))
-    heartbeatTimer.unref?.()
+    heartbeatTimer.unref()
   }
 
   sock.on('data', (chunk: Buffer) => {
@@ -351,9 +360,9 @@ export function createAsyncSocketHelperBridge(
     }
   })
 
-  sock.on('end', () => handleClose('desktop-assist-worker: helper socket closed (EOF)'))
-  sock.on('close', () => handleClose('desktop-assist-worker: helper socket closed'))
-  sock.on('error', err => handleClose(`desktop-assist-worker: helper socket error: ${err.message}`))
+  sock.on('end', () => { handleClose('desktop-assist-worker: helper socket closed (EOF)') })
+  sock.on('close', () => { handleClose('desktop-assist-worker: helper socket closed') })
+  sock.on('error', (err) => { handleClose(`desktop-assist-worker: helper socket error: ${err.message}`) })
 
   const requestJson = (req: Record<string, unknown>): Promise<Record<string, unknown>> => {
     if (closed) {
@@ -455,7 +464,7 @@ export function createAsyncSocketHelperBridge(
         const timer = setTimeout(() => {
           rejectAck(new Error(`desktop-assist-worker: helper Stop ACK timed out after ${String(timeoutMs)} ms`))
         }, Math.max(50, timeoutMs))
-        timer.unref?.()
+        timer.unref()
         void ackPromise.then(
           (ack) => {
             clearTimeout(timer)
@@ -485,6 +494,10 @@ export function createAsyncSocketHelperBridge(
 
 /**
  * Create a live {@link AssistHelperBridge} backed by the authenticated helper socketpair.
+ * @param socketFd - inherited authenticated Unix socketpair FD.
+ * @param sequencer - monotonic wire frame sequencer.
+ * @param onShutdown - optional callback fired when a shutdown frame arrives.
+ * @returns synchronous-socket {@link AssistHelperBridge}.
  */
 export function createSocketHelperBridge(
   socketFd: number,
@@ -492,17 +505,17 @@ export function createSocketHelperBridge(
   onShutdown?: () => void,
 ): AssistHelperBridge {
   return {
-    async observeApp() {
+    observeApp() {
       const resp = callHelperJson(socketFd, sequencer, { op: 'observe_app' }, onShutdown)
-      return {
+      return Promise.resolve({
         ok: resp.ok === true,
         revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
         secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
         windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
         ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
-      }
+      })
     },
-    async pointToControl(input) {
+    pointToControl(input) {
       const resp = callHelperJson(socketFd, sequencer, {
         op: 'point_to_control',
         windowIndex: input.windowIndex,
@@ -510,13 +523,13 @@ export function createSocketHelperBridge(
         controlTitle: input.controlTitle,
         label: input.label,
       }, onShutdown)
-      return {
+      return Promise.resolve({
         ok: resp.ok === true,
         fallbackToText: resp.fallbackToText !== false,
         detail: typeof resp.detail === 'string' ? resp.detail : 'text fallback',
-      }
+      })
     },
-    async proposeEdit(input) {
+    proposeEdit(input) {
       const resp = callHelperJson(socketFd, sequencer, {
         op: 'propose_edit',
         controlIdentifier: input.controlIdentifier,
@@ -535,22 +548,26 @@ export function createSocketHelperBridge(
         && rawOutcome <= 9
       const contradictoryVerified = rawOutcome === 5 && resp.ok !== true
       if (!validOutcome || contradictoryVerified) {
-        return {
+        return Promise.resolve({
           outcome: 'ax-error',
           detail: typeof resp.detail === 'string' && resp.detail.length > 0
             ? resp.detail
             : 'malformed or contradictory helper edit reply',
-        }
+        })
       }
-      return {
+      return Promise.resolve({
         outcome: mapNativeEditOutcome(rawOutcome),
         detail: typeof resp.detail === 'string' ? resp.detail : '',
-      }
+      })
     },
   }
 }
 
-/** Build the closed mode-scoped tool schemas for desktop assistance. */
+/**
+ * Build the closed mode-scoped tool schemas for desktop assistance.
+ * @param mode - assistance mode (`guide` or `edit`).
+ * @returns fixed array of admitted {@link ToolSchema} definitions.
+ */
 export function buildAssistToolSchemas(mode: 'guide' | 'edit'): ToolSchema[] {
   const base: ToolSchema[] = [
     {
@@ -608,6 +625,8 @@ function waitForAgentIdle(ctx: Context, agent: Agent): Promise<void> {
  * plus {@link AssistActionsWriter}, {@link loadAssistManagedCredential},
  * {@link readAssistAnonymousUserId}, {@link DesktopAssistRuntime}, and strict
  * {@link DeepSeekAdapter}.
+ * @param options - worker home, session/agent IDs, narrowed policy, authenticated launch ticket, helper bridge, and lifecycle callbacks.
+ * @returns terminal task outcome, assistant text, observed window count, verified edit count, and model turn count.
  */
 export async function runSealedAssistWorkerSession(options: {
   readonly dshHome: string
@@ -667,9 +686,9 @@ export async function runSealedAssistWorkerSession(options: {
         baseURL,
         models: [{ id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'], maxTokens: 4096 }],
       }),
-      resolveAuth: async () => ({ headers: { 'x-api-key': cred.apiKey } }),
+      resolveAuth: () => Promise.resolve({ headers: { 'x-api-key': cred.apiKey } }),
       resolveUserId: () => anonId,
-      prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
+      prepareExtensions: () => Promise.resolve({ fields: {}, accept: () => Promise.resolve() }),
       inlineImagesOnly: true,
       beforeDispatch: async (req) => {
         /* Durable flush checkpoint BEFORE every model HTTP attempt (blocks second edit when history cannot persist!). */
@@ -1215,7 +1234,7 @@ if (invokedAsAssistWorker(process.argv)) {
               if (revSeq === undefined || revSeq < minSeq) return
               if (action === 'next') {
                 liveRuntime.grantNativeNext()
-              } else if (action === 'resume') {
+              } else {
                 liveRuntime.resumeFromNative(revSeq)
               }
             } catch {
@@ -1234,7 +1253,7 @@ if (invokedAsAssistWorker(process.argv)) {
         if (msg.includes('version')) return 'version-excluded'
         return 'worker-init-failed'
       }
-      let workerInitialized = false
+      const initState = { ready: false }
       try {
         const result = await runSealedAssistWorkerSession({
           dshHome,
@@ -1272,7 +1291,7 @@ if (invokedAsAssistWorker(process.argv)) {
             liveRuntime = rt
           },
           onWorkerInitialized: async (sid) => {
-            workerInitialized = true
+            initState.ready = true
             await bridge.notifyWorkerReady(sid)
           },
           onBeforeConfirmTeardown: async () => {
@@ -1292,7 +1311,7 @@ if (invokedAsAssistWorker(process.argv)) {
         bridge.close()
         process.exit(result.ok ? 0 : 1)
       } catch (sessionErr: unknown) {
-        if (!workerInitialized) {
+        if (!initState.ready) {
           const detail = sessionErr instanceof Error ? sessionErr.message : String(sessionErr)
           try {
             await bridge.notifyWorkerSetupError(classifySetupError(sessionErr), detail)

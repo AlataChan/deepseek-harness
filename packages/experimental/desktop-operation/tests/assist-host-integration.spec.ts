@@ -475,7 +475,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     service.mountOnContext(ctx)
 
     const policy = ctx.agentPresets.readOnlyHistoryPolicyFor(DESKTOP_ASSIST_PRESET_ID)!
-    expect(policy.prepareOperation).toBeTypeOf('function')
+    expect(typeof policy.prepareOperation).toBe('function')
 
     /* Measure 5 ms timer jitter across 200 header checks using prepareOperation()! */
     let maxLagMs = 0
@@ -593,7 +593,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     }
     expect(observedState).toBe('stopped')
     sleeper.kill('SIGKILL')
-    await new Promise<void>(r => sleeper.once('exit', () => r()))
+    await new Promise<void>(r => sleeper.once('exit', () => { r() }))
     expect(ops.waitpidNoHang(sleeper.pid!)).toBe('echild')
 
     /* 4. Unrelated process holding token file is classified with verifiedAssistBinary=false and holdsLeaseFd=false! */
@@ -612,7 +612,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(found!.verifiedAssistBinary).toBe(false)
     expect(found!.holdsLeaseFd).toBe(false)
     holderProc.kill('SIGKILL')
-    await new Promise<void>(r => holderProc.once('exit', () => r()))
+    await new Promise<void>(r => holderProc.once('exit', () => { r() }))
   })
 
   it('uses a short sentinel socket path for 140+ byte macOS appData paths and unwinds lease + unpublished token on spawn failure', async () => {

@@ -63,8 +63,8 @@ describe.runIf(isMacArm64)('live macOS two-window disposable fixture with real n
 
     const fixturePid = await new Promise<number>((res, rej) => {
       let buf = ''
-      const timer = setTimeout(() => rej(new Error('two-window fixture READY timeout')), 10_000)
-      fixtureProc.stdout?.on('data', (chunk) => {
+      const timer = setTimeout(() => { rej(new Error('two-window fixture READY timeout')) }, 10_000)
+      fixtureProc.stdout?.on('data', (chunk: Buffer) => {
         buf += chunk.toString('utf8')
         const m = /READY (\d+)/.exec(buf)
         if (m) {
@@ -218,9 +218,9 @@ process.exit(0)
         })
         let stdout = ''
         let stderr = ''
-        child.stdout?.on('data', (d) => { stdout += d.toString('utf8') })
-        child.stderr?.on('data', (d) => { stderr += d.toString('utf8') })
-        child.once('exit', code => res({ code: code ?? -1, stdout, stderr }))
+        child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })
+        child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8') })
+        child.once('exit', (code) => { res({ code: code ?? -1, stdout, stderr }) })
       })
       expect(helperOut.code, helperOut.stdout + helperOut.stderr).toBe(0)
 
@@ -290,8 +290,8 @@ process.exit(0)
           '--confirmed-terminated',
         ], { stdio: ['ignore', 'pipe', 'pipe', lease.fd] })
         let stdout = ''
-        child.stdout?.on('data', (d) => { stdout += d.toString('utf8') })
-        child.once('exit', code => res({ code: code ?? -1, stdout }))
+        child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })
+        child.once('exit', (code) => { res({ code: code ?? -1, stdout }) })
       })
       expect(recCheck.code, recCheck.stdout).toBe(0)
       const recParsed = JSON.parse(recCheck.stdout) as { ok: boolean; isEmpty: boolean; valueSha256: string }

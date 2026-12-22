@@ -54,7 +54,7 @@ Two fields: the database path and the journal mode. `:memory:` opens an in-proce
 
 ### Observable behavior
 
-Missing directories and database files are created owner-only (`0o700`/`0o600`); an existing database keeps its modes. A unit stamp other than the descriptor version or a listed `compatibleVersions` entry rejects `version-mismatch`. A listed older stamp opens and stays: later writes do not rewrite `units.version` or existing rows. A database whose `PRAGMA user_version` is not the current physical layout rejects outright — no migration. Failures carry stable `StorageError` codes, and writes are durable once resolved.
+Missing directories and database files are created owner-only (`0o700`/`0o600`); an existing database keeps its modes. A unit stamp other than the descriptor version or a listed `compatibleVersions` entry rejects `version-mismatch`. A listed older stamp opens and stays: later writes do not rewrite `units.version` or existing rows. A database whose `PRAGMA user_version` is not the current physical layout rejects outright — no migration. Failures carry stable `StorageError` codes, and writes are durable once resolved. Read-only snapshot readers (`readSqliteUnitSnapshot` and `readSqliteUnitSnapshotNonBlocking`) open existing databases with `readOnly: true` and issue zero DDL or WAL side effects, distinguishing missing files from busy, corrupt, or version-mismatched databases.
 
 -----
 
@@ -84,6 +84,7 @@ Opening the database creates the parent as `0o700`, exclusively creates a missin
 | [`src/index.ts`](src/index.ts) | Plugin entry: backend registration, `path`/`journalMode` config, unit table |
 | [`src/schema.ts`](src/schema.ts) | Open sequence, physical layout version, metadata tables, record table naming |
 | [`src/unit.ts`](src/unit.ts) | One opened unit: prepared statements, JSON value parse, close |
+| [`src/snapshot.ts`](src/snapshot.ts) | Zero-DDL read-only unit snapshots (synchronous and non-blocking bounded retry) |
 
 </details>
 

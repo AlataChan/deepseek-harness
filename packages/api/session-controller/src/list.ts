@@ -226,7 +226,7 @@ export class ApiSessionList {
     if (preset === undefined) return undefined
     let evaluator = cache.get(preset)
     if (evaluator === undefined) {
-      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(preset)
+      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(preset)
       if (policy === undefined) {
         cache.set(preset, null)
         return undefined

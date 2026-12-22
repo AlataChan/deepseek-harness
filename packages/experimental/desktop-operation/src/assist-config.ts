@@ -468,7 +468,7 @@ export function loadSealedAssistPolicy(manifestPath?: string): DesktopAssistPoli
     if (typeof obj.sealedPolicy !== 'object' || obj.sealedPolicy === null || Array.isArray(obj.sealedPolicy)) {
       return DEFAULT_ASSIST_POLICY_CONFIG
     }
-    return resolveAssistPolicyConfig(obj.sealedPolicy as Partial<DesktopAssistPolicyConfig>)
+    return resolveAssistPolicyConfig(obj.sealedPolicy)
   } catch {
     return DEFAULT_ASSIST_POLICY_CONFIG
   }

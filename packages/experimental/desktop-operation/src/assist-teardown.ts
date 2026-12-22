@@ -94,12 +94,21 @@ export type ActiveTeardownReadResult =
   | { readonly status: 'ok'; readonly record: ActiveTeardownRecord }
   | { readonly status: 'invalid'; readonly detail: string }
 
-/** Compute the canonical `<appData>/assist-runs/active-teardown.json` path. */
+/**
+ * Compute the canonical `<appData>/assist-runs/active-teardown.json` path.
+ * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
+ * @returns absolute `active-teardown.json` file path.
+ */
 export function activeTeardownPath(canonicalAppDataDir: string): string {
   return join(canonicalAppDataDir, 'assist-runs', 'active-teardown.json')
 }
 
-/** Compute the canonical `<appData>/assist-runs/<launchId>.token` path. */
+/**
+ * Compute the canonical `<appData>/assist-runs/<launchId>.token` path.
+ * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
+ * @param launchId - unique run identifier.
+ * @returns absolute exclusive token file path.
+ */
 export function launchTokenPath(canonicalAppDataDir: string, launchId: string): string {
   return join(canonicalAppDataDir, 'assist-runs', `${launchId}.token`)
 }
@@ -163,6 +172,12 @@ export const posixFsTeardownOps: Pick<
   sleep: (ms: number) => new Promise((resolve) => { setTimeout(resolve, ms) }),
 }
 
+const PHASE_ORDER: Readonly<Record<ActiveTeardownPhase, number>> = {
+  'pending-spawn': 0,
+  'supervisor-spawned': 1,
+  'helper-published': 2,
+}
+
 /**
  * Execute one shared 3-phase durable publication on `active-teardown.json`:
  * `write temp` -> `fsync temp` -> atomic `rename` -> `fsync` parent dir.
@@ -173,12 +188,6 @@ export const posixFsTeardownOps: Pick<
  * @param record - complete teardown record to publish.
  * @param ops - injectable filesystem ops.
  */
-const PHASE_ORDER: Readonly<Record<ActiveTeardownPhase, number>> = {
-  'pending-spawn': 0,
-  'supervisor-spawned': 1,
-  'helper-published': 2,
-}
-
 export async function publishActiveTeardownRecord(
   targetPath: string,
   record: ActiveTeardownRecord,
@@ -296,6 +305,9 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
 /**
  * Read and classify `active-teardown.json`, distinguishing genuine file absence (`absent`)
  * from malformed, truncated, phase-incomplete, or unreadable files (`invalid`).
+ * @param recordPath - absolute `active-teardown.json` path.
+ * @param ops - filesystem reader seam.
+ * @returns classified teardown record read result.
  */
 export async function readActiveTeardownRecord(
   recordPath: string,
@@ -423,7 +435,7 @@ export async function teardownLiveAssistRun(
       signalsSent.push({ target: signalTarget, signal })
       return true
     }
-    if (rc === 'esrch' && expectedPgid !== undefined && signalTarget === -expectedPgid) {
+    if (expectedPgid !== undefined && signalTarget === -expectedPgid) {
       retiredPgids.add(expectedPgid)
     }
     return false
@@ -665,7 +677,7 @@ export async function reconcileReplacementTeardown(
       if (matchesExpectedIdentity(probe, holder.pgid, holder.startTime, holder.executablePath, true)) {
         const rc = ops.signalProcess(-holder.pgid, 'SIGKILL')
         if (rc === 'ok') signalsSent.push({ target: -holder.pgid, signal: 'SIGKILL' })
-        else if (rc === 'esrch') retiredPgids.add(holder.pgid)
+        else retiredPgids.add(holder.pgid)
       }
     }
 
@@ -681,7 +693,7 @@ export async function reconcileReplacementTeardown(
         if (matchesExpectedIdentity(probe, pgid, startTime, exePath, true)) {
           const rc = ops.signalProcess(-pgid, 'SIGKILL')
           if (rc === 'ok') signalsSent.push({ target: -pgid, signal: 'SIGKILL' })
-          else if (rc === 'esrch') retiredPgids.add(pgid)
+          else retiredPgids.add(pgid)
         }
       }
       return isPgidAliveAndActive(pgid, retiredPgids, ops)
@@ -719,7 +731,7 @@ export async function reconcileReplacementTeardown(
       ? !helperAlive
       : !supAlive && !helperAlive
 
-    if (scan.complete && scan.holders.length === 0 && pgidsClear && locksClean) {
+    if (scan.holders.length === 0 && pgidsClear && locksClean) {
       const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
       if (ops.nowMs() > deadlineMs) {
         break
