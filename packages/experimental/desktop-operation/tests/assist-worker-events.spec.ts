@@ -11,13 +11,16 @@
  *   final `worker_result` delivery, Stop ACK ordering, and cleanup
  * - Guarded against unintended `process.exit`, `process.kill`, and `child_process` calls
  */
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
+import { realpathSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { Duplex } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import {
   ASSIST_APPROVED_ADAPTER_ID,
@@ -28,16 +31,25 @@ import {
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
 } from '../src/assist-config.ts'
-import { readAssistActionsSnapshot } from '../src/assist-actions-store.ts'
+import { AssistActionsWriter, readAssistActionsSnapshot } from '../src/assist-actions-store.ts'
 import {
   ASSIST_FRAME_HEADER_SIZE,
   ASSIST_FRAME_TYPE_HEARTBEAT,
   ASSIST_FRAME_TYPE_JSON,
   ASSIST_FRAME_TYPE_SHUTDOWN,
+  ASSIST_READY_FRAME_SIZE,
   computeChannelAuthDigest,
+  decodeReadyFrame,
   MonotonicChannelSequencer,
 } from '../src/assist-protocol.ts'
-import type { DesktopAssistRuntime } from '../src/assist-service.ts'
+import { DesktopAssistRuntime } from '../src/assist-service.ts'
+
+const childGuard = vi.hoisted(() => ({
+  tempRoots: [] as string[],
+  spawnedChildren: [] as ChildProcess[],
+}))
+const workerSourcePath = fileURLToPath(new URL('../src/assist-worker.ts', import.meta.url))
+const tsxEsmHook = import.meta.resolve('tsx/esm')
 
 const virtualSocketRegistry = new Map<number, Duplex>()
 let nextVirtualFd = 91_000
@@ -95,12 +107,45 @@ vi.mock('node:net', async (importOriginal) => {
   }
 })
 
-vi.mock('node:child_process', () => ({
-  spawn: () => { throw new Error('assist-worker-events safety guard: child_process.spawn is forbidden') },
-  spawnSync: () => { throw new Error('assist-worker-events safety guard: child_process.spawnSync is forbidden') },
-  execFile: () => { throw new Error('assist-worker-events safety guard: child_process.execFile is forbidden') },
-  execFileSync: () => { throw new Error('assist-worker-events safety guard: child_process.execFileSync is forbidden') },
-}))
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawn: ((command: string, args?: readonly string[], options?: Parameters<typeof actual.spawn>[2]) => {
+      const argList = args ?? []
+      const envObj = (options !== undefined && typeof options === 'object' && 'env' in options && options.env !== undefined)
+        ? options.env
+        : {}
+      const dshHome = typeof envObj.DSH_HOME === 'string' ? envObj.DSH_HOME : ''
+      const realHome = dshHome.length > 0 ? realpathSync(resolve(dshHome)) : ''
+      const inApprovedTemp = childGuard.tempRoots.some(root => realHome === root || realHome.startsWith(root + sep))
+      const allowedEnvKeys = new Set(['PATH', 'DSH_HOME', 'OCTOPUS_ASSIST_SOCKET_FD', 'OCTOPUS_ASSIST_SECRET_FD'])
+      const hasOnlyAllowedEnv = Object.keys(envObj).every(k => allowedEnvKeys.has(k))
+      const detached = options !== undefined && typeof options === 'object' && 'detached' in options && options.detached === true
+      if (
+        command !== process.execPath
+        || detached
+        || argList.length !== 3
+        || argList[0] !== '--import'
+        || argList[1] !== tsxEsmHook
+        || argList[2] !== workerSourcePath
+        || !inApprovedTemp
+        || !hasOnlyAllowedEnv
+      ) {
+        throw new Error(`assist-worker-events safety guard: disallowed child_process.spawn(${command} ${argList.join(' ')})`)
+      }
+      const child = actual.spawn(command, argList, options ?? {})
+      childGuard.spawnedChildren.push(child)
+      return child
+    }) as typeof actual.spawn,
+    spawnSync: () => { throw new Error('assist-worker-events safety guard: child_process.spawnSync is forbidden') },
+    exec: () => { throw new Error('assist-worker-events safety guard: child_process.exec is forbidden') },
+    execSync: () => { throw new Error('assist-worker-events safety guard: child_process.execSync is forbidden') },
+    execFile: () => { throw new Error('assist-worker-events safety guard: child_process.execFile is forbidden') },
+    execFileSync: () => { throw new Error('assist-worker-events safety guard: child_process.execFileSync is forbidden') },
+    fork: () => { throw new Error('assist-worker-events safety guard: child_process.fork is forbidden') },
+  }
+})
 
 import { executeAssistWorkerCli } from '../src/assist-worker.ts'
 
@@ -110,6 +155,8 @@ let processKillSpy: MockInstance | undefined
 let processExitSpy: MockInstance | undefined
 
 beforeEach(() => {
+  childGuard.tempRoots.length = 0
+  childGuard.spawnedChildren.length = 0
   processKillSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
     throw new Error('assist-worker-events safety guard: real process.kill is forbidden')
   })
@@ -124,6 +171,9 @@ afterEach(async () => {
   try {
     while (cleanups.length > 0) {
       await cleanups.pop()!()
+    }
+    for (const child of childGuard.spawnedChildren) {
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
     }
     expect(processKillSpy).not.toHaveBeenCalled()
     expect(processExitSpy).not.toHaveBeenCalled()
@@ -141,6 +191,7 @@ async function makeTempHome(options?: {
 }): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-assist-worker-events-'))
   await chmod(dir, 0o700)
+  childGuard.tempRoots.push(realpathSync(resolve(dir)))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   if (options?.withCredentials !== false) {
     const credPath = join(dir, '.credentials.yaml')
@@ -603,7 +654,7 @@ describe('executeAssistWorkerCli sealed .app manifest ceiling, editAllowlist nar
         capturedTicketAllowedDocs = opts.ticket.allowedDocuments
         await opts.onWorkerInitialized?.(opts.sessionId)
         await opts.onBeforeStop?.({ sessionId: opts.sessionId, outcome: 'completed', verifiedEdits: 0, summary: 'ok' })
-        await opts.onBeforeConfirmTeardown?.()
+        await opts.onBeforeConfirmTeardown?.({ ok: true, outcome: 'completed' })
         return { ok: true, outcome: 'completed', text: 'ok', observedWindows: 1, verifiedEdits: 0, turns: 1 }
       },
     })
@@ -1040,7 +1091,8 @@ describe('executeAssistWorkerCli real in-process event dispatch, control events,
     expect(out2).toBe('')
     expect(err2).toMatch(/stale or invalid Stop ACK/)
 
-    /* 3. Closed bridge inside onBeforeStop / onBeforeConfirmTeardown returns immediately without throwing. */
+    /* 3. Closed bridge inside onBeforeStop / onBeforeConfirmTeardown: non-completed outcomes return cleanly,
+       while completed outcome MUST throw because Stop ACK was never confirmed! */
     const peer3 = attachHelperPeer(() => {})
     let capturedRuntime: DesktopAssistRuntime | undefined
     const code3 = await executeAssistWorkerCli({
@@ -1052,15 +1104,358 @@ describe('executeAssistWorkerCli real in-process event dispatch, control events,
         ticketPayload: buildValidTicketPayload(okServer.endpointUrl, { ticketId: 'closed-hooks' }),
       }),
       runSession: async (opts) => {
-        /* Invoke onBeforeStop and onBeforeConfirmTeardown AFTER socket has closed (and with undefined runtime). */
-        peer3.sendShutdown()
-        await new Promise<void>((r) => { setTimeout(r, 15) })
-        await opts.onBeforeStop?.({ sessionId: opts.sessionId, outcome: 'completed', verifiedEdits: 0, summary: '' })
-        await opts.onBeforeConfirmTeardown?.()
+        /* Verify onWorkerInitialized revokes liveRuntime if socket closes between onRuntimeReady and ready send. */
+        const writer3 = await AssistActionsWriter.open(join(home, 'closed-hooks.sqlite'), 100)
+        try {
+          const rt3 = new DesktopAssistRuntime(opts.policy, opts.helper, writer3)
+          opts.onRuntimeReady?.(rt3)
+          peer3.sendShutdown()
+          await new Promise<void>((r) => { setTimeout(r, 15) })
+          await expect(opts.onWorkerInitialized?.(opts.sessionId)).rejects.toThrow(/helper channel is closed/)
+          expect(rt3.getState()).toBe('terminated')
+        } finally {
+          writer3.close()
+        }
+        await opts.onBeforeStop?.({ sessionId: opts.sessionId, outcome: 'aborted', verifiedEdits: 0, summary: '' })
+        await opts.onBeforeConfirmTeardown?.({ ok: false, outcome: 'aborted' })
+        await expect(opts.onBeforeConfirmTeardown?.({ ok: true, outcome: 'completed' }))
+          .rejects.toThrow(/helper channel closed before Stop ACK confirmation/)
         expect(capturedRuntime).toBeUndefined()
-        return { ok: true, outcome: 'completed', text: 'closed', observedWindows: 0, verifiedEdits: 0, turns: 0 }
+        return { ok: false, outcome: 'aborted', text: 'closed', observedWindows: 0, verifiedEdits: 0, turns: 0 }
       },
     })
-    expect(code3).toBe(0)
+    expect(code3).toBe(1)
   })
+
+  it('latches early/ready takeovers without premature reads, validates positive matching worker_ready ACKs, reconciles revoked_during_observation in both event orders, and refuses unconfirmed shutdown after worker_result', async () => {
+    type Scenario =
+      | 'early-takeover'
+      | 'early-takeover-and-resume'
+      | 'ready-takeover'
+      | 'ready-rejected'
+      | 'ready-rejected-no-error'
+      | 'ready-session-mismatch'
+      | 'ready-op-mismatch'
+      | 'revoked-during-observe-control-first'
+      | 'revoked-during-observe-reply-first-same-chunk'
+      | 'revoked-during-observe-reply-first-delayed'
+      | 'revoked-during-observe-uncorrelated'
+      | 'unrelated-observe-failure'
+      | 'shutdown-during-observe'
+      | 'shutdown-after-result'
+      | 'paused-observe-positive'
+
+    const scenarios: readonly Scenario[] = [
+      'early-takeover',
+      'early-takeover-and-resume',
+      'ready-takeover',
+      'ready-rejected',
+      'ready-rejected-no-error',
+      'ready-session-mismatch',
+      'ready-op-mismatch',
+      'revoked-during-observe-control-first',
+      'revoked-during-observe-reply-first-same-chunk',
+      'revoked-during-observe-reply-first-delayed',
+      'revoked-during-observe-uncorrelated',
+      'unrelated-observe-failure',
+      'shutdown-during-observe',
+      'shutdown-after-result',
+      'paused-observe-positive',
+    ]
+
+    for (const scenario of scenarios) {
+      const home = await makeTempHome()
+      const server = await startMockDeepSeekServer(() => ({ events: textEvents(`Done ${scenario}.`) }))
+      let observes = 0
+      let premature = 0
+      let resumed = false
+      let stdout = ''
+      let stderr = ''
+      const pause = (p: HelperPeerHandle, seq = 2): void => {
+        p.sendJson({ type: 'control_event', action: 'takeover', revocationSeq: seq })
+      }
+      const resume = (p: HelperPeerHandle, seq = 3): void => {
+        resumed = true
+        p.sendJson({ type: 'control_event', action: 'resume', revocationSeq: seq })
+      }
+
+      const peer = attachHelperPeer((msg, p) => {
+        if (msg.op === 'worker_ready') {
+          if (scenario === 'ready-takeover') pause(p)
+          if (scenario === 'ready-rejected') {
+            p.sendJson({ ok: false, error: 'denied-by-helper' })
+          } else if (scenario === 'ready-rejected-no-error') {
+            p.sendJson({ ok: false })
+          } else if (scenario === 'ready-session-mismatch') {
+            p.sendJson({ ok: true, sessionId: 'sess_wrong' })
+          } else if (scenario === 'ready-op-mismatch') {
+            p.sendJson({ ok: true, op: 'other_op' })
+          } else {
+            p.sendJson({ ok: true, sessionId: msg.sessionId, op: 'worker_ready' })
+          }
+          if (scenario === 'early-takeover' || scenario === 'ready-takeover') {
+            setTimeout(() => { resume(p) }, 25)
+          }
+        } else if (msg.op === 'observe_app') {
+          observes += 1
+          if ((scenario === 'early-takeover' || scenario === 'ready-takeover') && !resumed) {
+            premature += 1
+            p.sendJson({ ok: false, error: 'revoked_or_paused', revocationSeq: 2, windows: [] })
+          } else if (observes === 1 && scenario === 'revoked-during-observe-control-first') {
+            pause(p)
+            p.sendJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] })
+            setTimeout(() => { resume(p) }, 25)
+          } else if (observes === 1 && scenario === 'revoked-during-observe-reply-first-same-chunk') {
+            p.sendJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] })
+            pause(p)
+            setTimeout(() => { resume(p) }, 25)
+          } else if (observes === 1 && scenario === 'revoked-during-observe-reply-first-delayed') {
+            p.sendJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] })
+            setTimeout(() => { pause(p) }, 10)
+            setTimeout(() => { resume(p) }, 35)
+          } else if (observes === 1 && scenario === 'revoked-during-observe-uncorrelated') {
+            p.sendJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] })
+          } else if (observes === 1 && scenario === 'unrelated-observe-failure') {
+            p.sendJson({ ok: false, error: 'ax_permission_denied', revocationSeq: 1, windows: [] })
+          } else if (observes === 1 && scenario === 'shutdown-during-observe') {
+            p.sendJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] })
+            p.sendShutdown()
+          } else if (observes === 1 && scenario === 'paused-observe-positive') {
+            pause(p)
+            p.sendJson({ ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] })
+            setTimeout(() => { resume(p) }, 25)
+          } else {
+            p.sendJson({ ok: true, revocationSeq: resumed ? 3 : 1, secureReadsAttempted: 0, windows: [] })
+          }
+        } else if (msg.op === 'worker_result') {
+          p.sendJson({ ok: true })
+          if (scenario === 'shutdown-after-result') p.sendShutdown()
+        } else if (msg.op === 'stop') {
+          p.sendJson({ ok: true, revocationSeq: 5 })
+        }
+      })
+
+      if (scenario === 'early-takeover') {
+        /* Multiple pre-commit takeovers (higher then lower seq) latch the monotonic maximum. */
+        pause(peer, 1)
+        pause(peer, 2)
+        pause(peer, 1)
+      } else if (scenario === 'early-takeover-and-resume') {
+        pause(peer, 2)
+        /* Stale early resume (seq=1 < 2) MUST be ignored, then valid early resume (seq=3) clears latched pause. */
+        peer.sendJson({ type: 'control_event', action: 'resume', revocationSeq: 1 })
+        resume(peer, 3)
+      }
+
+      const code = await executeAssistWorkerCli({
+        env: { OCTOPUS_ASSIST_SOCKET_FD: String(peer.fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home },
+        execPath: '/usr/local/bin/node',
+        writeStdout: (s) => { stdout += s },
+        writeStderr: (s) => { stderr += s },
+        performHandshake: () => ({
+          sequencer: peer.workerSeq,
+          ticketPayload: buildValidTicketPayload(server.endpointUrl, { ticketId: `sc-${scenario}` }),
+        }),
+      })
+
+      if (
+        scenario === 'ready-rejected'
+        || scenario === 'ready-rejected-no-error'
+        || scenario === 'ready-session-mismatch'
+        || scenario === 'ready-op-mismatch'
+      ) {
+        expect(code, scenario).toBe(1)
+        expect(observes, scenario).toBe(0)
+        expect(server.getCallCount(), scenario).toBe(0)
+        expect(stdout, scenario).toBe('')
+        expect(stderr, scenario).toMatch(/helper rejected worker_ready/)
+      } else if (scenario === 'shutdown-after-result') {
+        expect(code, scenario).toBe(1)
+        expect(server.getCallCount(), scenario).toBe(1)
+        expect(stdout, scenario).toBe('')
+        expect(stderr, scenario).toMatch(/helper channel closed before Stop ACK confirmation/)
+      } else if (scenario === 'revoked-during-observe-uncorrelated' || scenario === 'unrelated-observe-failure') {
+        expect(code, scenario).toBe(1)
+        expect(server.getCallCount(), scenario).toBe(0)
+        expect(stdout, scenario).toBe('')
+        expect(stderr, scenario).toMatch(/helper observation failed/)
+      } else if (scenario === 'shutdown-during-observe') {
+        expect(code, scenario).toBe(1)
+        expect(server.getCallCount(), scenario).toBe(0)
+        expect(JSON.parse(stdout.trim()), scenario).toMatchObject({ ok: false, outcome: 'aborted' })
+      } else {
+        expect(code, `${scenario}: ${stderr}`).toBe(0)
+        expect(premature, scenario).toBe(0)
+        expect(server.getCallCount(), scenario).toBe(1)
+        expect(JSON.parse(stdout.trim()), scenario).toMatchObject({ ok: true, outcome: 'completed' })
+      }
+    }
+  })
+})
+
+describe('guarded real owned-child CLI operator control and receipt scenarios', () => {
+  const childScenarios = [
+    'negative-ready',
+    'shutdown-after-result',
+    'pause-before-init',
+    'ready-takeover',
+    'revoked-during-observation',
+    'observation-before-control',
+  ] as const
+
+  for (const sc of childScenarios) {
+    it(`verifies owned child process behavior for ${sc}`, async () => {
+      const home = await makeTempHome()
+      const server = await startMockDeepSeekServer(() => ({ events: textEvents(`Child ${sc} completed.`) }))
+      const secret = randomBytes(32)
+      const ticketPayload = buildValidTicketPayload(server.endpointUrl, {
+        ticketId: `child-${sc}`,
+        channelAuthDigest: computeChannelAuthDigest(secret),
+      })
+
+      const child = spawn(process.execPath, ['--import', tsxEsmHook, workerSourcePath], {
+        env: {
+          PATH: process.env.PATH,
+          DSH_HOME: home,
+          OCTOPUS_ASSIST_SOCKET_FD: '3',
+          OCTOPUS_ASSIST_SECRET_FD: '4',
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+      })
+
+      let stdout = ''
+      let stderr = ''
+      child.stdout?.on('data', (c: Buffer) => { stdout += c.toString('utf8') })
+      child.stderr?.on('data', (c: Buffer) => { stderr += c.toString('utf8') })
+
+      const sockPipe = child.stdio[3]
+      const secretPipe = child.stdio[4]
+      if (
+        sockPipe === null || sockPipe === undefined
+        || secretPipe === null || secretPipe === undefined
+        || !('write' in sockPipe) || !('on' in sockPipe) || !('end' in secretPipe) || !('destroy' in sockPipe)
+      ) {
+        throw new Error('missing inherited child pipes')
+      }
+      sockPipe.on('error', () => { /* ignore EPIPE after child exit */ })
+
+      const helperSeq = new MonotonicChannelSequencer(1n, 2n)
+      const encodeJson = (obj: Record<string, unknown>): Buffer =>
+        helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(obj), 'utf8'))
+      const encodePause = (): Buffer => encodeJson({ type: 'control_event', action: 'takeover', revocationSeq: 2 })
+      let resumed = false
+      let observations = 0
+      let early = 0
+      const sendResume = (): void => {
+        if (!sockPipe.destroyed) {
+          resumed = true
+          sockPipe.write(encodeJson({ type: 'control_event', action: 'resume', revocationSeq: 3 }))
+        }
+      }
+      const safetyTimer = setTimeout(() => {
+        sockPipe.destroy()
+        secretPipe.destroy()
+      }, 8_000)
+      safetyTimer.unref()
+
+      let buf: Buffer = Buffer.alloc(0)
+      let gotReady = false
+      const seenOps: string[] = []
+      sockPipe.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        if (!gotReady) {
+          if (buf.length < ASSIST_READY_FRAME_SIZE) return
+          decodeReadyFrame(buf.subarray(0, ASSIST_READY_FRAME_SIZE))
+          buf = buf.subarray(ASSIST_READY_FRAME_SIZE)
+          gotReady = true
+          secretPipe.end(secret)
+          const ticketFrame = encodeJson(ticketPayload)
+          sockPipe.write(sc === 'pause-before-init' ? Buffer.concat([ticketFrame, encodePause()]) : ticketFrame)
+        }
+        while (buf.length >= ASSIST_FRAME_HEADER_SIZE) {
+          const payloadLen = buf.readUInt32BE(14)
+          if (buf.length < ASSIST_FRAME_HEADER_SIZE + payloadLen) return
+          const meta = helperSeq.acceptHeader(buf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+          const payload = buf.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          buf = buf.subarray(ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
+            sockPipe.write(helperSeq.encodeNext(
+              ASSIST_FRAME_TYPE_HEARTBEAT,
+              Buffer.from(JSON.stringify({ stopFlag: false, tapHealthy: true }), 'utf8'),
+            ))
+            continue
+          }
+          if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) continue
+          const msg = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+          if (typeof msg.op === 'string') seenOps.push(msg.op)
+          if (msg.op === 'worker_ready') {
+            const ack = (): Buffer => encodeJson({ ok: sc !== 'negative-ready' })
+            sockPipe.write(sc === 'ready-takeover' ? Buffer.concat([encodePause(), ack()]) : ack())
+            if (sc === 'pause-before-init' || sc === 'ready-takeover') {
+              setTimeout(sendResume, 60)
+            }
+          } else if (msg.op === 'observe_app') {
+            observations += 1
+            if (!resumed && (sc === 'pause-before-init' || sc === 'ready-takeover')) {
+              early += 1
+              sockPipe.write(encodeJson({ ok: false, error: 'revoked_or_paused', revocationSeq: 2, windows: [] }))
+            } else if (sc === 'revoked-during-observation' && observations === 1) {
+              sockPipe.write(Buffer.concat([
+                encodePause(),
+                encodeJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] }),
+              ]))
+              setTimeout(sendResume, 60)
+            } else if (sc === 'observation-before-control' && observations === 1) {
+              sockPipe.write(Buffer.concat([
+                encodeJson({ ok: false, error: 'revoked_during_observation', revocationSeq: 2, windows: [] }),
+                encodePause(),
+              ]))
+              setTimeout(sendResume, 60)
+            } else {
+              sockPipe.write(encodeJson({
+                ok: true,
+                revocationSeq: resumed ? 3 : 1,
+                secureReadsAttempted: 0,
+                windows: [],
+              }))
+            }
+          } else if (msg.op === 'worker_result') {
+            const ack = encodeJson({ ok: true })
+            sockPipe.write(
+              sc === 'shutdown-after-result'
+                ? Buffer.concat([ack, helperSeq.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0))])
+                : ack,
+            )
+          } else if (msg.op === 'stop') {
+            sockPipe.write(encodeJson({ ok: true, revocationSeq: 4 }))
+          }
+        }
+      })
+
+      const [exitCode] = await once(child, 'exit') as [number | null]
+      clearTimeout(safetyTimer)
+      sockPipe.destroy()
+      secretPipe.destroy()
+
+      if (sc === 'negative-ready') {
+        expect(exitCode, stderr).toBe(1)
+        expect(server.getCallCount()).toBe(0)
+        expect(observations).toBe(0)
+        expect(stdout).toBe('')
+        expect(seenOps).toEqual(['worker_ready'])
+      } else if (sc === 'shutdown-after-result') {
+        expect(exitCode, stderr).toBe(1)
+        expect(stdout).toBe('')
+        expect(stderr).toMatch(/helper channel closed before Stop ACK confirmation/)
+        expect(seenOps).toEqual(['worker_ready', 'observe_app', 'worker_result'])
+      } else {
+        expect(exitCode, stderr).toBe(0)
+        expect(early).toBe(0)
+        expect(server.getCallCount()).toBe(1)
+        expect(JSON.parse(stdout.trim())).toMatchObject({ ok: true, outcome: 'completed' })
+        expect(seenOps.at(-2)).toBe('worker_result')
+        expect(seenOps.at(-1)).toBe('stop')
+      }
+    }, 12_000)
+  }
 })

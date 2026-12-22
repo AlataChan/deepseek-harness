@@ -674,6 +674,18 @@ describe('assist-worker synchronous and asynchronous bridge edge cases', () => {
     expect(bridgeHbWriteErr.isClosed()).toBe(false)
     bridgeHbWriteErr.close()
     pairHbWriteErr.helperEnd.destroy()
+
+    /* 7. Local bridge.close() immediately settles an outstanding observeApp() request as rejected (never hangs). */
+    const pairLocalClose = createVirtualSocketPair()
+    const bridgeLocalClose = createAsyncSocketHelperBridge(pairLocalClose.fd, new MonotonicChannelSequencer(2n, 1n))
+    const pendingObs = bridgeLocalClose.observeApp(1).then(() => 'resolved', () => 'rejected')
+    bridgeLocalClose.close()
+    const closeStatus = await Promise.race([
+      pendingObs,
+      new Promise<string>((r) => { setTimeout(() => { r('pending') }, 80) }),
+    ])
+    pairLocalClose.helperEnd.destroy()
+    expect(closeStatus).toBe('rejected')
   })
 })
 
@@ -800,6 +812,102 @@ describe('runSealedAssistWorkerSession pause/resume observation races, flush che
     expect(res3.ok).toBe(false)
     expect(res3.outcome).toBe('aborted')
     expect(obs3).toBe(2)
+
+    /* 4. Stalled observeApp callback (both synchronous-on-entry and async-in-flight revocation):
+       pause lease starts at takeover (60ms) and settles before 185ms; explicit termination settles
+       immediately; late resolution AND late rejection are fenced cleanly. */
+    const shortPausePolicy = resolveAssistPolicyConfig({
+      ...policy,
+      pausedLeaseTimeoutMs: 60,
+    })
+    for (const tc of [
+      { termination: false, asyncRevoke: false },
+      { termination: false, asyncRevoke: true },
+      { termination: true, asyncRevoke: false },
+      { termination: true, asyncRevoke: true },
+    ]) {
+      let rtStall: DesktopAssistRuntime | undefined
+      const gate = Promise.withResolvers<undefined>()
+      const received = Promise.withResolvers<undefined>()
+      const stalledHelper: AssistHelperBridge = {
+        async observeApp() {
+          const trigger = (): void => {
+            if (tc.termination) rtStall?.revokeAndTerminate({ markTeardownConfirmed: false })
+            else rtStall?.revokeAndPause(2)
+            received.resolve(undefined)
+          }
+          if (tc.asyncRevoke) {
+            setTimeout(trigger, 5)
+          } else {
+            trigger()
+          }
+          await gate.promise
+          if (tc.termination) throw new Error('late-stalled-rejection')
+          return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] }
+        },
+        async pointToControl() { throw new Error('unexpected point') },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      }
+      let settled = false
+      const callsBefore = server.getCalls()
+      const idSuffix = `${String(tc.termination)}-${String(tc.asyncRevoke)}`
+      const task = runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `sess-stalled-obs-${idSuffix}`,
+        policy: shortPausePolicy,
+        ticket: makeTicket(`t-stalled-obs-${idSuffix}`),
+        helper: stalledHelper,
+        onRuntimeReady: (rt) => { rtStall = rt },
+      }).finally(() => { settled = true })
+      await received.promise
+      await new Promise<void>((r) => { setTimeout(r, 185) })
+      const stateBeforeRelease = rtStall?.getState()
+      const alreadySettled = settled
+      gate.resolve(undefined)
+      await new Promise<void>((r) => { setTimeout(r, 15) })
+      const result = await task
+      expect(alreadySettled, idSuffix).toBe(true)
+      expect(result.ok, idSuffix).toBe(false)
+      expect(result.outcome, idSuffix).toBe('aborted')
+      expect(server.getCalls(), idSuffix).toBe(callsBefore)
+      expect(stateBeforeRelease, idSuffix).toBe('terminated')
+    }
+
+    /* 5. Already-elapsed pausedLeaseTimeoutMs before waitWhilePaused starts terminates immediately (remainingMs === 0). */
+    let rtElapsed: DesktopAssistRuntime | undefined
+    const resElapsed = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-elapsed-pause-lease',
+      policy: resolveAssistPolicyConfig({ ...policy, pausedLeaseTimeoutMs: 25 }),
+      ticket: makeTicket('t-elapsed-pause-lease'),
+      helper: {
+        async observeApp() { return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] } },
+        async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+        async proposeEdit() { return { outcome: 'refused-revoked', detail: '' } },
+      },
+      onRuntimeReady: (rt) => { rtElapsed = rt },
+      onWorkerInitialized: async () => {
+        rtElapsed?.revokeAndPause(2)
+        await new Promise<void>((r) => { setTimeout(r, 40) })
+      },
+    })
+    expect(resElapsed.ok).toBe(false)
+    expect(resElapsed.outcome).toBe('aborted')
+
+    /* 6. Non-revoked observeApp helper rejections (Error and non-Error) propagate fail-closed. */
+    for (const thrown of [new Error('helper-transport-failed'), 'raw-helper-failure']) {
+      await expect(runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `sess-obs-throw-${typeof thrown}`,
+        policy,
+        ticket: makeTicket(`t-obs-throw-${typeof thrown}`),
+        helper: {
+          async observeApp() { throw thrown },
+          async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+          async proposeEdit() { return { outcome: 'refused-revoked', detail: '' } },
+        },
+      })).rejects.toThrow(typeof thrown === 'string' ? thrown : thrown.message)
+    }
   })
 
   it('enforces durable flush checkpoint before dispatch (missing JSONL) and synchronous assertDispatchSync revocation race', async () => {
