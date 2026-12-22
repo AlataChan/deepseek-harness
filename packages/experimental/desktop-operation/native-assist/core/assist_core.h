@@ -14,6 +14,10 @@ extern "C" {
 #define ASSIST_PROTOCOL_VERSION 1
 #define ASSIST_PATH_MAX 4096
 
+#define ASSIST_FRAME_TYPE_JSON 1
+#define ASSIST_FRAME_TYPE_HEARTBEAT 2
+#define ASSIST_FRAME_TYPE_SHUTDOWN 3
+
 typedef enum {
   ASSIST_SIGNING_INTERNAL_ADHOC = 1,
   ASSIST_SIGNING_PUBLIC_DEVELOPER_ID = 2,
@@ -88,6 +92,7 @@ typedef enum {
 typedef struct {
   uint64_t revocation_seq;
   bool stop_flag;
+  bool paused_flag;
   bool ownership_lost_flag;
   bool tap_healthy;
   uint64_t last_target_input_ns;
@@ -196,6 +201,7 @@ bool assist_observer_start(int32_t target_app_pid, bool enable_emergency_shortcu
 void assist_observer_stop(void);
 void assist_observer_trigger_stop(void);
 void assist_observer_trigger_takeover(void);
+bool assist_observer_resume(void);
 void assist_observer_trigger_ownership_loss(void);
 void assist_observer_snapshot(AssistObserverSnapshot *out_snapshot);
 
@@ -211,9 +217,12 @@ AssistEditOutcome assist_execute_background_edit(
   const char *control_identifier,
   const char *control_title,
   int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
   const char *expected_prev_sha256,
   const char *new_value,
   uint64_t expected_revocation_seq,
+  bool require_observer_healthy,
   int32_t input_quiet_ms,
   int32_t ax_timeout_ms,
   int32_t readback_timeout_ms,
@@ -226,6 +235,8 @@ bool assist_recovery_read_field(
   const char *control_identifier,
   const char *control_title,
   int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
   int32_t ax_timeout_ms,
   bool *out_is_empty,
   char *out_value_sha256,

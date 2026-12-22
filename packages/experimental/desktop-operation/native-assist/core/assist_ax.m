@@ -13,6 +13,7 @@
 
 static _Atomic uint64_t g_revocation_seq = 1;
 static _Atomic bool g_stop_flag = false;
+static _Atomic bool g_paused_flag = false;
 static _Atomic bool g_ownership_lost_flag = false;
 static _Atomic bool g_tap_healthy = false;
 static _Atomic uint64_t g_last_target_input_ns = 0;
@@ -243,6 +244,7 @@ static CGEventRef event_tap_callback(
   if (decision == ASSIST_INPUT_TARGET_INTERFERENCE) {
     uint64_t now = assist_monotonic_ns();
     atomic_store(&g_last_target_input_ns, now);
+    atomic_store(&g_paused_flag, true);
     atomic_fetch_add(&g_revocation_seq, 1);
     atomic_store(&g_last_revocation_latency_ns, now - event_start_ns);
   }
@@ -309,6 +311,7 @@ bool assist_observer_start(int32_t target_app_pid, bool enable_emergency_shortcu
   atomic_store(&g_target_pid, target_app_pid);
   atomic_store(&g_emergency_shortcut_enabled, enable_emergency_shortcut);
   atomic_store(&g_stop_flag, false);
+  atomic_store(&g_paused_flag, false);
   atomic_store(&g_ownership_lost_flag, false);
   if (g_observer_running) {
     pthread_mutex_unlock(&g_observer_lock);
@@ -354,8 +357,19 @@ void assist_observer_trigger_stop(void) {
 
 void assist_observer_trigger_takeover(void) {
   uint64_t t0 = assist_monotonic_ns();
+  atomic_store(&g_paused_flag, true);
   atomic_fetch_add(&g_revocation_seq, 1);
   atomic_store(&g_last_revocation_latency_ns, assist_monotonic_ns() - t0);
+}
+
+bool assist_observer_resume(void) {
+  /* Termination permanently overrides pause: cannot resume after Stop or ownership loss. */
+  if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag)) {
+    return false;
+  }
+  atomic_store(&g_paused_flag, false);
+  atomic_fetch_add(&g_revocation_seq, 1);
+  return true;
 }
 
 void assist_observer_trigger_ownership_loss(void) {
@@ -370,6 +384,7 @@ void assist_observer_snapshot(AssistObserverSnapshot *out_snapshot) {
   if (out_snapshot == NULL) return;
   out_snapshot->revocation_seq = atomic_load(&g_revocation_seq);
   out_snapshot->stop_flag = atomic_load(&g_stop_flag);
+  out_snapshot->paused_flag = atomic_load(&g_paused_flag);
   out_snapshot->ownership_lost_flag = atomic_load(&g_ownership_lost_flag);
   out_snapshot->tap_healthy = atomic_load(&g_tap_healthy);
   out_snapshot->last_target_input_ns = atomic_load(&g_last_target_input_ns);
@@ -436,30 +451,45 @@ char *assist_list_windows_json(int32_t filter_pid) {
   }
 }
 
-static NSString *ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+static NSString *ax_copy_string_strict(AXUIElementRef el, CFStringRef attr, AXError *out_err) {
   CFTypeRef val = NULL;
-  if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || val == NULL) return nil;
+  AXError err = AXUIElementCopyAttributeValue(el, attr, &val);
+  if (out_err != NULL) *out_err = err;
+  if (err != kAXErrorSuccess || val == NULL) return nil;
   NSString *out = nil;
   if (CFGetTypeID(val) == CFStringGetTypeID()) {
     out = [(__bridge NSString *)val copy];
+  } else if (out_err != NULL) {
+    *out_err = kAXErrorIllegalArgument;
   }
   CFRelease(val);
   return out;
 }
 
-static bool ax_copy_bool(AXUIElementRef el, CFStringRef attr, bool fallback) {
+static NSString *ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+  return ax_copy_string_strict(el, attr, NULL);
+}
+
+static bool ax_copy_bool_strict(AXUIElementRef el, CFStringRef attr, bool *out_val) {
   CFTypeRef val = NULL;
-  if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || val == NULL) return fallback;
-  bool out = fallback;
+  if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || val == NULL) return false;
+  bool ok = false;
   if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
-    out = CFBooleanGetValue((CFBooleanRef)val) ? true : false;
+    if (out_val != NULL) *out_val = CFBooleanGetValue((CFBooleanRef)val) ? true : false;
+    ok = true;
   } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
     int n = 0;
     CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &n);
-    out = (n != 0);
+    if (out_val != NULL) *out_val = (n != 0);
+    ok = true;
   }
   CFRelease(val);
-  return out;
+  return ok;
+}
+
+static bool ax_copy_bool(AXUIElementRef el, CFStringRef attr, bool fallback) {
+  bool val = fallback;
+  return ax_copy_bool_strict(el, attr, &val) ? val : fallback;
 }
 
 static CGRect ax_copy_frame(AXUIElementRef el) {
@@ -593,19 +623,28 @@ static void collect_controls_recursive(
     if (static_label == nil || static_label.length == 0) {
       static_label = ax_copy_string(element, kAXTitleAttribute);
     }
-    if (static_label == nil || static_label.length == 0) {
-      static_label = ax_copy_string(element, kAXDescriptionAttribute);
-    }
+    /* Never fall back to untrusted kAXDescriptionAttribute (may carry dynamic/historical user data). */
 
     bool editable = is_supported_editable_role(role);
     bool is_empty = true;
     char value_sha[65] = {0};
 
     if (editable) {
-      /* Read value ONLY locally to compute isEmpty + local SHA-256 for CAS check; NEVER include raw value in summary! */
-      NSString *val = ax_copy_string(element, kAXValueAttribute) ?: @"";
-      is_empty = (val.length == 0);
-      sha256_hex_nsstring(val, value_sha, sizeof(value_sha));
+      /* Read value ONLY locally on non-secure editable controls; verify role is still non-secure. */
+      if (is_secure_control(role, subrole, identifier)) {
+        if (out_secure_reads_attempted != NULL) (*out_secure_reads_attempted)++;
+        return;
+      }
+      AXError val_err = kAXErrorSuccess;
+      NSString *val = ax_copy_string_strict(element, kAXValueAttribute, &val_err);
+      if (val_err == kAXErrorSuccess && val != nil) {
+        is_empty = (val.length == 0);
+        sha256_hex_nsstring(val, value_sha, sizeof(value_sha));
+      } else {
+        /* Fail closed on unreadable value: mark non-empty with empty digest so CAS refuses blind edits. */
+        is_empty = false;
+        value_sha[0] = '\0';
+      }
       if (frame.size.width > 0 && frame.size.height > 0) {
         [mask_rects addObject:@{
           @"reason": @"editable_field",
@@ -681,13 +720,21 @@ char *assist_collect_app_controls_json(
       CFIndex win_count = CFArrayGetCount(win_arr);
       for (CFIndex w = 0; w < win_count; w++) {
         AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, w);
+        /* Classification-first window filter: exclude non-standard, minimized, or hidden windows BEFORE traversing children. */
         NSString *win_subrole = ax_copy_string(win, kAXSubroleAttribute) ?: @"";
         if (win_subrole.length > 0 && ![win_subrole isEqualToString:@"AXStandardWindow"]) {
+          continue;
+        }
+        bool minimized = false;
+        if (ax_copy_bool_strict(win, kAXMinimizedAttribute, &minimized) && minimized) {
           continue;
         }
         NSString *title = ax_copy_string(win, kAXTitleAttribute) ?: @"";
         NSString *doc = ax_copy_string(win, kAXDocumentAttribute) ?: @"";
         CGRect frame = ax_copy_frame(win);
+        if (frame.size.width <= 0 || frame.size.height <= 0) {
+          continue;
+        }
         NSMutableArray *controls = [NSMutableArray array];
         NSMutableArray *mask_rects = [NSMutableArray array];
         collect_controls_recursive(win, (int)w, 0, max_nodes, controls, mask_rects, out_secure_reads_attempted);
@@ -709,55 +756,91 @@ char *assist_collect_app_controls_json(
     }
 
     CFRelease(app);
+    uint64_t measured_secure_reads = out_secure_reads_attempted != NULL ? *out_secure_reads_attempted : 0;
     return json_object_to_cstr(@{
       @"ok": (err == kAXErrorSuccess) ? @YES : @NO,
       @"pid": @(target_pid),
-      @"secureReadsAttempted": @0,
+      @"secureReadsAttempted": @(measured_secure_reads),
       @"windows": windows_out,
     });
   }
 }
 
-static AXUIElementRef find_matching_editable_control(
+static void find_unique_matching_editable_control(
   AXUIElementRef element,
   int depth,
   NSString *target_id,
-  NSString *target_title
+  NSString *target_title,
+  int *match_count,
+  AXUIElementRef *out_match
 ) {
-  if (element == NULL || depth > 16) return NULL;
+  if (element == NULL || depth > 16) return;
   NSString *role = ax_copy_string(element, kAXRoleAttribute) ?: @"";
   NSString *subrole = ax_copy_string(element, kAXSubroleAttribute) ?: @"";
   NSString *identifier = ax_copy_string(element, kAXIdentifierAttribute) ?: @"";
-  if (is_secure_control(role, subrole, identifier)) return NULL;
+  if (is_secure_control(role, subrole, identifier)) return;
 
   if (is_supported_editable_role(role)) {
     bool id_match = (target_id.length > 0 && [identifier isEqualToString:target_id]);
-    NSString *title = ax_copy_string(element, kAXTitleAttribute) ?: (ax_copy_string(element, kAXDescriptionAttribute) ?: @"");
+    NSString *title = ax_copy_string(element, kAXTitleAttribute) ?: @"";
     bool title_match = (target_id.length == 0 && target_title.length > 0 && [title isEqualToString:target_title]);
     if (id_match || title_match) {
-      CFRetain(element);
-      return element;
+      (*match_count)++;
+      if (*match_count == 1 && out_match != NULL) {
+        CFRetain(element);
+        *out_match = element;
+      }
     }
   }
 
   CFTypeRef children_ref = NULL;
-  AXUIElementRef found = NULL;
   if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_ref) == kAXErrorSuccess && children_ref != NULL) {
     if (CFGetTypeID(children_ref) == CFArrayGetTypeID()) {
       CFArrayRef arr = (CFArrayRef)children_ref;
       CFIndex cnt = CFArrayGetCount(arr);
-      for (CFIndex i = 0; i < cnt && found == NULL; i++) {
+      for (CFIndex i = 0; i < cnt; i++) {
         AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
-        found = find_matching_editable_control(child, depth + 1, target_id, target_title);
+        find_unique_matching_editable_control(child, depth + 1, target_id, target_title, match_count, out_match);
       }
     }
     CFRelease(children_ref);
   }
-  return found;
+}
+
+static AXUIElementRef resolve_exact_window(
+  CFArrayRef win_arr,
+  int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
+  char *out_err,
+  size_t out_err_len
+) {
+  CFIndex count = CFArrayGetCount(win_arr);
+  if (window_index < 0 || window_index >= (int32_t)count) {
+    snprintf(out_err, out_err_len, "target window index out of range");
+    return NULL;
+  }
+  AXUIElementRef candidate = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, window_index);
+  NSString *exp_title = expected_window_title ? [NSString stringWithUTF8String:expected_window_title] : @"";
+  NSString *exp_doc = expected_document ? [NSString stringWithUTF8String:expected_document] : @"";
+
+  if (exp_title.length > 0 || exp_doc.length > 0) {
+    NSString *actual_title = ax_copy_string(candidate, kAXTitleAttribute) ?: @"";
+    NSString *actual_doc = ax_copy_string(candidate, kAXDocumentAttribute) ?: @"";
+    if ((exp_title.length > 0 && ![actual_title isEqualToString:exp_title])
+        || (exp_doc.length > 0 && ![actual_doc isEqualToString:exp_doc])) {
+      snprintf(out_err, out_err_len, "window identity/order changed (title or document mismatch)");
+      return NULL;
+    }
+  }
+  CFRetain(candidate);
+  return candidate;
 }
 
 static bool is_revoked(uint64_t expected_revocation_seq) {
-  return atomic_load(&g_stop_flag)
+  return expected_revocation_seq == 0
+    || atomic_load(&g_stop_flag)
+    || atomic_load(&g_paused_flag)
     || atomic_load(&g_ownership_lost_flag)
     || atomic_load(&g_revocation_seq) != expected_revocation_seq;
 }
@@ -767,9 +850,12 @@ AssistEditOutcome assist_execute_background_edit(
   const char *control_identifier,
   const char *control_title,
   int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
   const char *expected_prev_sha256,
   const char *new_value,
   uint64_t expected_revocation_seq,
+  bool require_observer_healthy,
   int32_t input_quiet_ms,
   int32_t ax_timeout_ms,
   int32_t readback_timeout_ms,
@@ -785,8 +871,20 @@ AssistEditOutcome assist_execute_background_edit(
   AssistEditOutcome outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
   @autoreleasepool {
     if (is_revoked(expected_revocation_seq)) {
-      snprintf(out_detail, out_detail_len, "revoked before submission");
+      snprintf(out_detail, out_detail_len, "revoked or paused before submission");
       outcome = ASSIST_EDIT_REFUSED_REVOKED;
+      goto cleanup;
+    }
+
+    if (require_observer_healthy && !atomic_load(&g_tap_healthy)) {
+      snprintf(out_detail, out_detail_len, "input observer unhealthy; refusing background edit");
+      outcome = ASSIST_EDIT_REFUSED_REVOKED;
+      goto cleanup;
+    }
+
+    if (expected_prev_sha256 == NULL || expected_prev_sha256[0] == '\0') {
+      snprintf(out_detail, out_detail_len, "missing expected_prev_sha256 digest");
+      outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
       goto cleanup;
     }
 
@@ -820,30 +918,33 @@ AssistEditOutcome assist_execute_background_edit(
     }
 
     CFArrayRef win_arr = (CFArrayRef)windows_ref;
-    if (window_index < 0 || window_index >= (int32_t)CFArrayGetCount(win_arr)) {
-      CFRelease(windows_ref);
+    AXUIElementRef win = resolve_exact_window(win_arr, window_index, expected_window_title, expected_document, out_detail, out_detail_len);
+    CFRelease(windows_ref);
+    if (win == NULL) {
       CFRelease(app);
-      snprintf(out_detail, out_detail_len, "target window index out of range");
       outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
       goto cleanup;
     }
 
-    AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, window_index);
     NSString *cid = control_identifier ? [NSString stringWithUTF8String:control_identifier] : @"";
     NSString *ctitle = control_title ? [NSString stringWithUTF8String:control_title] : @"";
-    AXUIElementRef control = find_matching_editable_control(win, 0, cid, ctitle);
-    CFRelease(windows_ref);
-    if (control == NULL) {
+    int match_count = 0;
+    AXUIElementRef control = NULL;
+    find_unique_matching_editable_control(win, 0, cid, ctitle, &match_count, &control);
+    CFRelease(win);
+    if (match_count != 1 || control == NULL) {
+      if (control != NULL) CFRelease(control);
       CFRelease(app);
-      snprintf(out_detail, out_detail_len, "target control not found or excluded");
+      snprintf(out_detail, out_detail_len, match_count > 1 ? "ambiguous duplicate control identifier" : "target control not found or excluded");
       outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
       goto cleanup;
     }
 
     AXUIElementSetMessagingTimeout(control, (float)ax_timeout_ms / 1000.0f);
 
-    /* Field MUST be unfocused before submission. */
-    if (ax_copy_bool(control, kAXFocusedAttribute, false)) {
+    /* Fail closed on kAXFocusedAttribute read error: unknown focus is treated as focused/unsafe! */
+    bool is_focused = true;
+    if (!ax_copy_bool_strict(control, kAXFocusedAttribute, &is_focused) || is_focused) {
       CFRelease(control);
       CFRelease(app);
       snprintf(out_detail, out_detail_len, "Finish editing this field, then select Resume");
@@ -851,12 +952,20 @@ AssistEditOutcome assist_execute_background_edit(
       goto cleanup;
     }
 
-    /* Recheck current value digest before submission. */
-    NSString *current_val = ax_copy_string(control, kAXValueAttribute) ?: @"";
+    /* Fail closed on kAXValueAttribute read error: NEVER treat AX error as empty string! */
+    AXError pre_val_err = kAXErrorSuccess;
+    NSString *current_val = ax_copy_string_strict(control, kAXValueAttribute, &pre_val_err);
+    if (pre_val_err != kAXErrorSuccess || current_val == nil) {
+      CFRelease(control);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "failed to read current field value before submission (AXError %d)", (int)pre_val_err);
+      outcome = ASSIST_EDIT_AX_ERROR;
+      goto cleanup;
+    }
+
     char current_sha[65] = {0};
     sha256_hex_nsstring(current_val, current_sha, sizeof(current_sha));
-    if (expected_prev_sha256 != NULL && expected_prev_sha256[0] != '\0'
-        && strcmp(current_sha, expected_prev_sha256) != 0) {
+    if (strcmp(current_sha, expected_prev_sha256) != 0) {
       CFRelease(control);
       CFRelease(app);
       snprintf(out_detail, out_detail_len, "field value changed before submission");
@@ -864,14 +973,16 @@ AssistEditOutcome assist_execute_background_edit(
       goto cleanup;
     }
 
-    /* Final atomic revocation check immediately before submission point. */
-    if (is_revoked(expected_revocation_seq)) {
+    if (is_revoked(expected_revocation_seq) || (require_observer_healthy && !atomic_load(&g_tap_healthy))) {
       CFRelease(control);
       CFRelease(app);
       snprintf(out_detail, out_detail_len, "revoked at atomic submission point");
       outcome = ASSIST_EDIT_REFUSED_REVOKED;
       goto cleanup;
     }
+
+    /* Absolute monotonic deadline covering submission + readback! */
+    uint64_t deadline_ns = assist_monotonic_ns() + (uint64_t)(readback_timeout_ms > 0 ? readback_timeout_ms : 2000) * 1000000ULL;
 
     /* Atomic submission point: single non-activating AXUIElementSetAttributeValue call. */
     NSString *requested = [NSString stringWithUTF8String:new_value];
@@ -883,17 +994,29 @@ AssistEditOutcome assist_execute_background_edit(
       outcome = ASSIST_EDIT_AX_ERROR;
       goto cleanup;
     }
+    if (assist_monotonic_ns() > deadline_ns) {
+      CFRelease(control);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "submission exceeded readback deadline");
+      outcome = ASSIST_EDIT_READBACK_TIMEOUT;
+      goto cleanup;
+    }
 
-    /* Verify readback within readbackTimeoutMs; abort immediately on post-submission revocation. */
-    uint64_t deadline_ns = assist_monotonic_ns() + (uint64_t)(readback_timeout_ms > 0 ? readback_timeout_ms : 2000) * 1000000ULL;
+    /* Verify readback strictly within absolute deadline_ns; abort immediately on post-submission revocation. */
     while (true) {
       if (is_revoked(expected_revocation_seq)) {
         snprintf(out_detail, out_detail_len, "revoked after submission during readback");
         outcome = ASSIST_EDIT_REVOKED_AFTER_SUBMISSION;
         break;
       }
-      NSString *readback = ax_copy_string(control, kAXValueAttribute);
-      if (readback != nil && [readback isEqualToString:requested]) {
+      AXError rb_err = kAXErrorSuccess;
+      NSString *readback = ax_copy_string_strict(control, kAXValueAttribute, &rb_err);
+      if (assist_monotonic_ns() > deadline_ns) {
+        snprintf(out_detail, out_detail_len, "readback exceeded absolute deadline");
+        outcome = ASSIST_EDIT_READBACK_TIMEOUT;
+        break;
+      }
+      if (rb_err == kAXErrorSuccess && readback != nil && [readback isEqualToString:requested]) {
         if (is_revoked(expected_revocation_seq)) {
           snprintf(out_detail, out_detail_len, "revoked concurrently with readback");
           outcome = ASSIST_EDIT_REVOKED_AFTER_SUBMISSION;
@@ -903,7 +1026,7 @@ AssistEditOutcome assist_execute_background_edit(
         }
         break;
       }
-      if (readback != nil && ![readback isEqualToString:current_val]) {
+      if (rb_err == kAXErrorSuccess && readback != nil && ![readback isEqualToString:current_val]) {
         snprintf(out_detail, out_detail_len, "readback saw unexpected intervening value");
         outcome = ASSIST_EDIT_READBACK_MISMATCH;
         break;
@@ -930,6 +1053,8 @@ bool assist_recovery_read_field(
   const char *control_identifier,
   const char *control_title,
   int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
   int32_t ax_timeout_ms,
   bool *out_is_empty,
   char *out_value_sha256,
@@ -953,23 +1078,33 @@ bool assist_recovery_read_field(
       return false;
     }
     CFArrayRef win_arr = (CFArrayRef)windows_ref;
-    if (window_index < 0 || window_index >= (int32_t)CFArrayGetCount(win_arr)) {
-      CFRelease(windows_ref);
+    AXUIElementRef win = resolve_exact_window(win_arr, window_index, expected_window_title, expected_document, out_detail, out_detail_len);
+    CFRelease(windows_ref);
+    if (win == NULL) {
       CFRelease(app);
-      snprintf(out_detail, out_detail_len, "target window not found");
       return false;
     }
-    AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, window_index);
     NSString *cid = control_identifier ? [NSString stringWithUTF8String:control_identifier] : @"";
     NSString *ctitle = control_title ? [NSString stringWithUTF8String:control_title] : @"";
-    AXUIElementRef control = find_matching_editable_control(win, 0, cid, ctitle);
-    CFRelease(windows_ref);
-    if (control == NULL) {
+    int match_count = 0;
+    AXUIElementRef control = NULL;
+    find_unique_matching_editable_control(win, 0, cid, ctitle, &match_count, &control);
+    CFRelease(win);
+    if (match_count != 1 || control == NULL) {
+      if (control != NULL) CFRelease(control);
       CFRelease(app);
-      snprintf(out_detail, out_detail_len, "exact target field could not be re-identified");
+      snprintf(out_detail, out_detail_len, match_count > 1 ? "ambiguous duplicate target field" : "exact target field could not be re-identified");
       return false;
     }
-    NSString *val = ax_copy_string(control, kAXValueAttribute) ?: @"";
+    /* Fail closed on AX value read error: NEVER report isEmpty=true on AX failure! */
+    AXError val_err = kAXErrorSuccess;
+    NSString *val = ax_copy_string_strict(control, kAXValueAttribute, &val_err);
+    if (val_err != kAXErrorSuccess || val == nil) {
+      snprintf(out_detail, out_detail_len, "AX value read failed during recovery check (%d)", (int)val_err);
+      CFRelease(control);
+      CFRelease(app);
+      return false;
+    }
     if (out_is_empty != NULL) *out_is_empty = (val.length == 0);
     sha256_hex_nsstring(val, out_value_sha256, out_sha_len);
     snprintf(out_detail, out_detail_len, "local recovery read completed");

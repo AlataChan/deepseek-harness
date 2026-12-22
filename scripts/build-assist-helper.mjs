@@ -5,8 +5,12 @@
  * dictionaries (`en`/`zh` parity and zero hardcoded SwiftUI user-visible literals), and
  * emit the pre-signing SHA-256 `manifest.json` for the sealed assistance closure.
  *
+ * Production builds omit `-DOCTOPUS_ALLOW_TEST_HARNESS` so test confirmation/ancestry overrides
+ * are compiled out. Only explicit `--allow-test-harness` builds (for automated fixture suites)
+ * include controlled test-harness hooks.
+ *
  * Usage:
- *   node scripts/build-assist-helper.mjs --out <dir> [--include-js <relPath:absPath> ...]
+ *   node scripts/build-assist-helper.mjs --out <binDir> [--resources-out <resDir>] [--include-js <rel:abs> ...] [--allow-test-harness]
  */
 
 import { spawnSync } from 'node:child_process'
@@ -48,7 +52,6 @@ export function validateSealedI18n(nativeAssistDir = NATIVE_ASSIST_DIR) {
     }
   }
 
-  /* Reject hardcoded user-visible Text("..."), Button("..."), Toggle("..."), DisclosureGroup("...") literals in AssistUI.swift. */
   const uiSwift = readFileSync(join(nativeAssistDir, 'swift/AssistUI.swift'), 'utf8')
   const hardcodedLiteral = /\b(?:Text|Button|Toggle|DisclosureGroup)\(\s*"[^"]+"\s*[,)]/g
   const matches = [...uiSwift.matchAll(hardcodedLiteral)].map(m => m[0])
@@ -56,7 +59,6 @@ export function validateSealedI18n(nativeAssistDir = NATIVE_ASSIST_DIR) {
     throw new Error(`Hardcoded user-visible native SwiftUI literal(s) found in AssistUI.swift: ${matches.join('; ')}`)
   }
 
-  /* Verify every i18n.text("...") key referenced in Swift exists in both dictionaries. */
   const keyRefRe = /i18n\.text\(\s*"([^"]+)"\s*\)/g
   const unknownKeys = []
   for (const match of uiSwift.matchAll(keyRefRe)) {
@@ -85,17 +87,22 @@ function runTool(cmd, args, label) {
 
 /**
  * Compile `octopus-assist-helper` and `octopus-assist-diagnostic-fixture` into `outDir`,
- * stage sealed `locales/{en,zh}.json`, and write `manifest.json`.
+ * stage sealed `locales/{en,zh}.json` and `manifest.json` into `resourcesOutDir` (defaults to `outDir`).
+ * Separating Mach-O binaries (`Contents/Helpers/`) from non-code JSON (`Contents/Resources/resources/assist/`)
+ * is required by Apple TN2206 so outer bundle sealing passes `codesign --verify --deep --strict`.
  * @param {string} outDir
  * @param {Array<{ relPath: string; absPath: string }>} [extraManifestFiles]
+ * @param {string} [resourcesOutDir]
+ * @param {{ allowTestHarness?: boolean }} [options]
  */
-export function buildAssistHelper(outDir, extraManifestFiles = []) {
+export function buildAssistHelper(outDir, extraManifestFiles = [], resourcesOutDir = outDir, options = {}) {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
     throw new Error(`Octopus desktop assistance native helper targets darwin-arm64 (got ${process.platform}-${process.arch})`)
   }
 
   const i18nCheck = validateSealedI18n(NATIVE_ASSIST_DIR)
   mkdirSync(outDir, { recursive: true })
+  mkdirSync(resourcesOutDir, { recursive: true })
   const objDir = mkdtempSync(join(tmpdir(), 'octopus-assist-build-'))
 
   try {
@@ -105,7 +112,6 @@ export function buildAssistHelper(outDir, extraManifestFiles = []) {
     const ipcObj = join(objDir, 'assist_ipc.o')
     const axObj = join(objDir, 'assist_ax.o')
 
-    /* Compile -O3 C and Objective-C core. */
     runTool(
       'clang',
       ['-O3', '-Wall', '-Wextra', '-arch', 'arm64', '-c', join(coreDir, 'assist_ipc.c'), '-o', ipcObj],
@@ -118,37 +124,35 @@ export function buildAssistHelper(outDir, extraManifestFiles = []) {
     )
 
     const helperOut = join(outDir, 'octopus-assist-helper')
-    runTool(
-      'swiftc',
-      [
-        '-O',
-        '-target', 'arm64-apple-macosx13.0',
-        '-import-objc-header', join(coreDir, 'assist_core.h'),
-        join(swiftDir, 'MacOSCompat.swift'),
-        join(swiftDir, 'SealedI18n.swift'),
-        join(swiftDir, 'DrawGeometry.swift'),
-        join(swiftDir, 'CaptureMask.swift'),
-        join(swiftDir, 'AssistUI.swift'),
-        join(swiftDir, 'main.swift'),
-        ipcObj,
-        axObj,
-        '-framework', 'AppKit',
-        '-framework', 'SwiftUI',
-        '-framework', 'ApplicationServices',
-        '-framework', 'Security',
-        '-framework', 'CoreGraphics',
-        '-framework', 'ImageIO',
-        '-framework', 'UniformTypeIdentifiers',
-        '-Xlinker', '-weak_framework',
-        '-Xlinker', 'ScreenCaptureKit',
-        '-Xlinker', '-sectcreate',
-        '-Xlinker', '__TEXT',
-        '-Xlinker', '__info_plist',
-        '-Xlinker', join(NATIVE_ASSIST_DIR, 'Info.plist'),
-        '-o', helperOut,
-      ],
-      'swiftc octopus-assist-helper',
-    )
+    const swiftFlags = [
+      '-O',
+      '-target', 'arm64-apple-macosx13.0',
+      ...(options.allowTestHarness === true ? ['-D', 'OCTOPUS_ALLOW_TEST_HARNESS'] : []),
+      '-import-objc-header', join(coreDir, 'assist_core.h'),
+      join(swiftDir, 'MacOSCompat.swift'),
+      join(swiftDir, 'SealedI18n.swift'),
+      join(swiftDir, 'DrawGeometry.swift'),
+      join(swiftDir, 'CaptureMask.swift'),
+      join(swiftDir, 'AssistUI.swift'),
+      join(swiftDir, 'main.swift'),
+      ipcObj,
+      axObj,
+      '-framework', 'AppKit',
+      '-framework', 'SwiftUI',
+      '-framework', 'ApplicationServices',
+      '-framework', 'Security',
+      '-framework', 'CoreGraphics',
+      '-framework', 'ImageIO',
+      '-framework', 'UniformTypeIdentifiers',
+      '-Xlinker', '-weak_framework',
+      '-Xlinker', 'ScreenCaptureKit',
+      '-Xlinker', '-sectcreate',
+      '-Xlinker', '__TEXT',
+      '-Xlinker', '__info_plist',
+      '-Xlinker', join(NATIVE_ASSIST_DIR, 'Info.plist'),
+      '-o', helperOut,
+    ]
+    runTool('swiftc', swiftFlags, 'swiftc octopus-assist-helper')
 
     const diagOut = join(outDir, 'octopus-assist-diagnostic-fixture')
     runTool(
@@ -173,13 +177,11 @@ export function buildAssistHelper(outDir, extraManifestFiles = []) {
       'swiftc octopus-assist-diagnostic-fixture',
     )
 
-    /* Copy sealed i18n dictionaries. */
-    const localesOut = join(outDir, 'locales')
+    const localesOut = join(resourcesOutDir, 'locales')
     mkdirSync(localesOut, { recursive: true })
     cpSync(join(NATIVE_ASSIST_DIR, 'locales/en.json'), join(localesOut, 'en.json'))
     cpSync(join(NATIVE_ASSIST_DIR, 'locales/zh.json'), join(localesOut, 'zh.json'))
 
-    /* Generate pre-signing SHA-256 manifest (covers non-Mach-O sealed assets + extra JS closure entries). */
     const manifestFiles = {
       'locales/en.json': sha256File(join(localesOut, 'en.json')),
       'locales/zh.json': sha256File(join(localesOut, 'zh.json')),
@@ -191,7 +193,7 @@ export function buildAssistHelper(outDir, extraManifestFiles = []) {
       manifestFiles[extra.relPath] = sha256File(extra.absPath)
     }
 
-    const manifestPath = join(outDir, 'manifest.json')
+    const manifestPath = join(resourcesOutDir, 'manifest.json')
     writeFileSync(
       manifestPath,
       `${JSON.stringify({ schemaVersion: 1, files: manifestFiles }, null, 2)}\n`,
@@ -203,6 +205,7 @@ export function buildAssistHelper(outDir, extraManifestFiles = []) {
       manifestPath,
       localesDir: localesOut,
       i18nKeyCount: i18nCheck.keyCount,
+      allowTestHarness: options.allowTestHarness === true,
       unsignedHelperSha256: sha256File(helperOut),
       unsignedDiagnosticSha256: sha256File(diagOut),
     }
@@ -214,10 +217,16 @@ export function buildAssistHelper(outDir, extraManifestFiles = []) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2)
   let outDir = ''
+  let resourcesOutDir = ''
+  let allowTestHarness = false
   const extra = []
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--out') {
       outDir = resolve(argv[++i] ?? '')
+    } else if (argv[i] === '--resources-out') {
+      resourcesOutDir = resolve(argv[++i] ?? '')
+    } else if (argv[i] === '--allow-test-harness') {
+      allowTestHarness = true
     } else if (argv[i] === '--include-js') {
       const spec = argv[++i] ?? ''
       const sep = spec.indexOf(':')
@@ -232,9 +241,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
   }
   if (!outDir) {
-    process.stderr.write('Usage: node scripts/build-assist-helper.mjs --out <dir> [--include-js rel:abs]\n')
+    process.stderr.write('Usage: node scripts/build-assist-helper.mjs --out <binDir> [--resources-out <resDir>] [--include-js rel:abs] [--allow-test-harness]\n')
     process.exit(1)
   }
-  const summary = buildAssistHelper(outDir, extra)
+  const summary = buildAssistHelper(outDir, extra, resourcesOutDir || outDir, { allowTestHarness })
   process.stdout.write(`build-assist-helper OK: ${JSON.stringify(summary)}\n`)
 }

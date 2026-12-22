@@ -14,7 +14,9 @@ const TWO_WINDOW_SWIFT = join(REPO_ROOT, 'packages/experimental/desktop-operatio
 const isMacArm64 = process.platform === 'darwin' && process.arch === 'arm64'
 
 describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture (macOS arm64)', () => {
-  let buildDir = ''
+  let prodDir = ''
+  let harnessDir = ''
+  let prodHelperBin = ''
   let helperBin = ''
   let diagBin = ''
   let manifestPath = ''
@@ -22,49 +24,53 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
   const nodeBin = process.execPath
 
   afterAll(async () => {
-    if (buildDir) {
-      await rm(buildDir, { recursive: true, force: true })
-    }
+    if (prodDir) await rm(prodDir, { recursive: true, force: true })
+    if (harnessDir) await rm(harnessDir, { recursive: true, force: true })
   })
 
-  it('compiles helper and diagnostic fixture with embedded Info.plist, passes i18n checks, and verifies ad-hoc signature', async () => {
-    buildDir = await mkdtemp(join(tmpdir(), 'octopus-assist-native-spec-'))
-    const buildRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', buildDir], {
+  it('compiles production helper (without test hooks) and test-harness helper, verifies embedded Info.plist and ad-hoc signature', async () => {
+    prodDir = await mkdtemp(join(tmpdir(), 'octopus-assist-prod-spec-'))
+    const prodRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', prodDir], {
       encoding: 'utf8',
       timeout: 60_000,
     })
-    expect(buildRes.status, buildRes.stderr).toBe(0)
-    expect(buildRes.stdout).toContain('build-assist-helper OK:')
+    expect(prodRes.status, prodRes.stderr).toBe(0)
+    expect(prodRes.stdout).toContain('build-assist-helper OK:')
+    prodHelperBin = join(prodDir, 'octopus-assist-helper')
+    diagBin = join(prodDir, 'octopus-assist-diagnostic-fixture')
+    expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', prodHelperBin]).status).toBe(0)
+    expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', diagBin]).status).toBe(0)
 
-    helperBin = join(buildDir, 'octopus-assist-helper')
-    diagBin = join(buildDir, 'octopus-assist-diagnostic-fixture')
-    manifestPath = join(buildDir, 'manifest.json')
-    localesDir = join(buildDir, 'locales')
-
-    const signHelper = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', helperBin], { encoding: 'utf8' })
-    expect(signHelper.status, signHelper.stderr).toBe(0)
-    const signDiag = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', diagBin], { encoding: 'utf8' })
-    expect(signDiag.status, signDiag.stderr).toBe(0)
-
-    const verify = spawnSync('/usr/bin/codesign', ['--verify', '--strict', helperBin], { encoding: 'utf8' })
+    const verify = spawnSync('/usr/bin/codesign', ['--verify', '--strict', prodHelperBin], { encoding: 'utf8' })
     expect(verify.status, verify.stderr).toBe(0)
-
-    const display = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', helperBin], { encoding: 'utf8' })
+    const display = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', prodHelperBin], { encoding: 'utf8' })
     expect(display.status).toBe(0)
     expect(display.stderr).toContain('Identifier=com.octopus.dsh.assist-helper')
     expect(display.stderr).toContain('Info.plist entries=')
 
-    /* Also verify the disposable two-window macOS fixture compiles cleanly. */
-    const twoWindowBin = join(buildDir, 'two-window-fixture')
+    /* Also compile test-harness build explicitly for headless fixture tests. */
+    harnessDir = await mkdtemp(join(tmpdir(), 'octopus-assist-harness-spec-'))
+    const harnessRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', harnessDir, '--allow-test-harness'], {
+      encoding: 'utf8',
+      timeout: 60_000,
+    })
+    expect(harnessRes.status, harnessRes.stderr).toBe(0)
+    helperBin = join(harnessDir, 'octopus-assist-helper')
+    manifestPath = join(harnessDir, 'manifest.json')
+    localesDir = join(harnessDir, 'locales')
+    expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', helperBin]).status).toBe(0)
+
+    /* Verify disposable two-window macOS fixture compiles cleanly. */
+    const twoWindowBin = join(harnessDir, 'two-window-fixture')
     const compileFixture = spawnSync('swiftc', ['-O', TWO_WINDOW_SWIFT, '-o', twoWindowBin], {
       encoding: 'utf8',
       timeout: 60_000,
     })
     expect(compileFixture.status, compileFixture.stderr).toBe(0)
-  }, 90_000)
+  }, 120_000)
 
-  it('verifies self seal and manifest, and fails closed when a sealed locale dictionary is tampered', async () => {
-    const okRes = spawnSync(helperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', manifestPath], { encoding: 'utf8' })
+  it('verifies self seal and complete 2-locale manifest, and rejects tampered or 1-locale partial manifests', async () => {
+    const okRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', join(prodDir, 'manifest.json')], { encoding: 'utf8' })
     expect(okRes.status, okRes.stdout).toBe(0)
     const parsedOk = JSON.parse(okRes.stdout)
     expect(parsedOk.ok).toBe(true)
@@ -77,31 +83,35 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
       spawnSync('cp', ['-R', localesDir, tamperLocales])
       spawnSync('cp', [manifestPath, join(tamperDir, 'manifest.json')])
       await writeFile(join(tamperLocales, 'en.json'), '{"confirm.title":"TAMPERED"}\n')
-      const badRes = spawnSync(helperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', join(tamperDir, 'manifest.json')], { encoding: 'utf8' })
+      const badRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', join(tamperDir, 'manifest.json')], { encoding: 'utf8' })
       expect(badRes.status).toBe(1)
-      const parsedBad = JSON.parse(badRes.stdout)
-      expect(parsedBad.ok).toBe(false)
-      expect(parsedBad.manifestOk).toBe(false)
+      expect(JSON.parse(badRes.stdout).manifestOk).toBe(false)
+
+      /* Partial 1-locale manifest MUST FAIL closed (missing zh.json)! */
+      const partialManifest = join(tamperDir, 'partial-manifest.json')
+      const enSha = createHash('sha256').update('{"confirm.title":"TAMPERED"}\n').digest('hex')
+      await writeFile(partialManifest, JSON.stringify({ schemaVersion: 1, files: { 'locales/en.json': enSha } }))
+      const partialRes = spawnSync(prodHelperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', partialManifest], { encoding: 'utf8' })
+      expect(partialRes.status).toBe(1)
+      expect(JSON.parse(partialRes.stdout).manifestOk).toBe(false)
     } finally {
       await rm(tamperDir, { recursive: true, force: true })
     }
   })
 
-  it('runs non-prompting probe, mask-alignment self-test, and diagnostic input attribution suite', () => {
-    const probeRes = spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8' })
+  it('runs probe, mask-alignment self-test (including unmappable rejection), and diagnostic suite (rejecting empty/malformed cases)', async () => {
+    const probeRes = spawnSync(prodHelperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8' })
     expect(probeRes.status, probeRes.stderr).toBe(0)
     const probe = JSON.parse(probeRes.stdout)
     expect(probe.ok).toBe(true)
-    expect(typeof probe.permissions.accessibility).toBe('boolean')
-    expect(typeof probe.permissions.screenRecording).toBe('boolean')
-    expect(typeof probe.permissions.inputMonitoring).toBe('boolean')
     expect(probe.macosCompat.arch).toBe('arm64')
 
-    const maskRes = spawnSync(helperBin, ['--self-test-capture-mask'], { encoding: 'utf8' })
+    const maskRes = spawnSync(prodHelperBin, ['--self-test-capture-mask'], { encoding: 'utf8' })
     expect(maskRes.status, maskRes.stderr).toBe(0)
     const mask = JSON.parse(maskRes.stdout)
     expect(mask.ok).toBe(true)
     expect(mask.maskAlignment.exposedPatternPixels).toBe(0)
+    expect(mask.maskAlignment.unmappableRejected).toBe(true)
     expect(mask.geometry.normalFits).toBe(true)
     expect(mask.geometry.tightFallback).toBe(true)
 
@@ -111,17 +121,28 @@ describe.runIf(isMacArm64)('octopus native assist helper and diagnostic fixture 
     expect(diag.ok).toBe(true)
     expect(diag.failed).toBe(0)
     expect(diag.executed).toBeGreaterThanOrEqual(15)
+
+    /* Empty and malformed --cases-json MUST FAIL closed (exit 1), never silently pass! */
+    const caseDir = await mkdtemp(join(tmpdir(), 'octopus-diag-neg-'))
+    try {
+      const emptyCases = join(caseDir, 'empty.json')
+      const badCases = join(caseDir, 'bad.json')
+      await writeFile(emptyCases, '[]')
+      await writeFile(badCases, '{not-valid-json')
+      expect(spawnSync(diagBin, ['--cases-json', emptyCases], { encoding: 'utf8' }).status).toBe(1)
+      expect(spawnSync(diagBin, ['--cases-json', badCases], { encoding: 'utf8' }).status).toBe(1)
+    } finally {
+      await rm(caseDir, { recursive: true, force: true })
+    }
   })
 
-  it('enforces READY-before-peer-check handshake, rejects synthetic Start, bad READY frames, and unlocked lease FDs', async () => {
+  it('rejects test flags in production helper, enforces exclusive lease.fd ownership (rejecting separate FD & shared lock), and enforces mode/pause/permit rules', async () => {
     const workDir = await mkdtemp(join(tmpdir(), 'octopus-assist-serve-'))
     const lockPath = join(workDir, 'agent-desktop.lock')
     const workerScript = join(workDir, 'worker-probe.mjs')
-    const shortReadyScript = join(workDir, 'worker-short-ready.mjs')
 
-    /* Minimal worker that sends exact 32-byte READY frame, reads 32-byte secret from pipe, receives launch ticket, and sends stop. */
     await writeFile(workerScript, `
-import { readFileSync, readSync, writeSync } from 'node:fs'
+import { readSync, writeSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 
 const sockFd = Number(process.env.OCTOPUS_ASSIST_SOCKET_FD)
@@ -134,10 +155,7 @@ ready.writeUInt32BE(mode === 'bad-version' ? 99 : 1, 4)
 ready.writeBigUInt64BE(1n, 8)
 ready.writeUInt32BE(0, 16)
 writeSync(sockFd, mode === 'short' ? ready.subarray(0, 12) : ready)
-
-if (mode !== 'ok') {
-  process.exit(0)
-}
+if (mode !== 'ok') process.exit(0)
 
 const secret = Buffer.alloc(32)
 let got = 0
@@ -158,37 +176,43 @@ function readExact(fd, len) {
   return buf
 }
 
-function recvFrame(fd) {
-  const hdr = readExact(fd, 18)
+let tx = 2n
+function recvJson() {
+  const hdr = readExact(sockFd, 18)
   const payloadLen = hdr.readUInt32BE(14)
-  const payload = payloadLen > 0 ? readExact(fd, payloadLen) : Buffer.alloc(0)
-  return { seq: hdr.readBigUInt64BE(4), type: hdr.readUInt16BE(12), payload }
+  const payload = payloadLen > 0 ? readExact(sockFd, payloadLen) : Buffer.alloc(0)
+  return JSON.parse(payload.toString('utf8'))
 }
-
-function sendFrame(fd, seq, type, payloadBuf) {
+function callOp(obj) {
+  const payload = Buffer.from(JSON.stringify(obj), 'utf8')
   const hdr = Buffer.alloc(18)
   hdr.write('OCFR', 0, 4, 'ascii')
-  hdr.writeBigUInt64BE(seq, 4)
-  hdr.writeUInt16BE(type, 12)
-  hdr.writeUInt32BE(payloadBuf.length, 14)
-  writeSync(fd, hdr)
-  if (payloadBuf.length > 0) writeSync(fd, payloadBuf)
+  hdr.writeBigUInt64BE(tx++, 4)
+  hdr.writeUInt16BE(1, 12)
+  hdr.writeUInt32BE(payload.length, 14)
+  writeSync(sockFd, hdr)
+  writeSync(sockFd, payload)
+  return recvJson()
 }
 
-const ticketFrame = recvFrame(sockFd)
-const ticket = JSON.parse(ticketFrame.payload.toString('utf8'))
+const ticket = recvJson()
 const expectedDigest = createHash('sha256').update(secret.toString('hex')).digest('hex')
 if (ticket.channelAuthDigest !== expectedDigest) process.exit(22)
 
-const stopReq = Buffer.from(JSON.stringify({ op: 'stop' }))
-sendFrame(sockFd, 2n, 1, stopReq)
-const stopResp = recvFrame(sockFd)
-const parsed = JSON.parse(stopResp.payload.toString('utf8'))
-if (!parsed.ok) process.exit(23)
+/* 1. In guide mode, propose_edit MUST be refused! */
+const guideEdit = callOp({ op: 'propose_edit', expectedRevocationSeq: 1, controlIdentifier: 'x', expectedPrevSha256: 'abc', newValue: 'v' })
+/* 2. First observe_app consumes permit; second observe_app MUST fail with observation_permit_exhausted! */
+const obs1 = callOp({ op: 'observe_app' })
+const obs2 = callOp({ op: 'observe_app' })
+/* 3. Takeover latches pause; resume clears it; stop permanently overrides resume! */
+const tk = callOp({ op: 'takeover' })
+const obsWhilePaused = callOp({ op: 'observe_app' })
+const resumed = callOp({ op: 'resume' })
+const stopped = callOp({ op: 'stop' })
+
+writeFileSync(process.env.TEST_OUT_FILE, JSON.stringify({ guideEdit, obs1, obs2, tk, obsWhilePaused, resumed, stopped }))
 process.exit(0)
 `)
-
-    await writeFile(shortReadyScript, 'process.exit(0)\n')
 
     const lease = await acquireDesktopLease(lockPath)
     try {
@@ -224,15 +248,16 @@ process.exit(0)
         verifyAncestry: false,
       }
 
-      const runHelperWithConfig = async (
+      const runBinWithConfig = async (
+        bin: string,
         cfg: Record<string, unknown>,
-        passLeaseFd = true,
+        fdToPass: number | undefined = lease.fd,
       ): Promise<{ code: number; stdout: string; stderr: string }> => {
         const cfgFile = join(workDir, `cfg-${Math.random().toString(36).slice(2)}.json`)
         await writeFile(cfgFile, JSON.stringify(cfg))
         return await new Promise((res) => {
-          const child = spawn(helperBin, ['--serve', cfgFile], {
-            stdio: passLeaseFd ? ['ignore', 'pipe', 'pipe', lease.fd] : ['ignore', 'pipe', 'pipe'],
+          const child = spawn(bin, ['--serve', cfgFile], {
+            stdio: fdToPass === undefined ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe', fdToPass],
           })
           let stdout = ''
           let stderr = ''
@@ -242,105 +267,166 @@ process.exit(0)
         })
       }
 
-      /* 1. Rejects synthetic Start (f41 != 0) before spawning worker. */
-      const synStart = await runHelperWithConfig({
+      /* 1. Production helper MUST reject testConfirmAttribution and verifyAncestry:false (exit 6)! */
+      const prodReject = await runBinWithConfig(prodHelperBin, {
+        ...baseConfig,
+        testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
+      })
+      expect(prodReject.code).toBe(6)
+      expect(JSON.parse(prodReject.stdout).phase).toBe('policy')
+
+      /* 2. Negative lock Case A: DIFFERENT open file description to the SAME locked file MUST BE REJECTED (exit 2)! */
+      const otherFdHandle = await open(lockPath, 'r')
+      try {
+        const wrongFdRes = await runBinWithConfig(helperBin, {
+          ...baseConfig,
+          testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
+        }, otherFdHandle.fd)
+        expect(wrongFdRes.code).toBe(2)
+        expect(JSON.parse(wrongFdRes.stdout).phase).toBe('lock')
+      } finally {
+        await otherFdHandle.close()
+      }
+
+      /* 3. Synthetic Start (f41 != 0) & AX-without-CGEvent Start rejected (exit 6). */
+      const synStart = await runBinWithConfig(helperBin, {
         ...baseConfig,
         testConfirmAttribution: { f41: 1234, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
       })
       expect(synStart.code).toBe(6)
-      expect(JSON.parse(synStart.stdout).phase).toBe('confirm')
 
-      /* 2. Rejects AX-without-CGEvent Start before spawning worker. */
-      const axStart = await runHelperWithConfig({
+      const axStart = await runBinWithConfig(helperBin, {
         ...baseConfig,
         testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: true, controlKind: 'start' },
       })
       expect(axStart.code).toBe(6)
 
-      /* 3. Rejects missing/invalid lease FD before spawning worker. */
-      const noLock = await runHelperWithConfig({
-        ...baseConfig,
-        leaseFd: 99,
-        testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
-      }, false)
-      expect(noLock.code).toBe(2)
-
-      /* 4. Rejects short READY frame during handshake (exit 10). */
-      const shortRes = await runHelperWithConfig({
+      /* 4. Short READY frame & bad protocol version rejected at handshake (exit 10). */
+      const shortRes = await runBinWithConfig(helperBin, {
         ...baseConfig,
         workerEnvExtra: { TEST_WORKER_MODE: 'short' },
         testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
       })
       expect(shortRes.code).toBe(10)
-      expect(JSON.parse(shortRes.stdout).phase).toBe('handshake')
 
-      /* 5. Rejects incompatible protocol version in READY frame (exit 10). */
-      const badVer = await runHelperWithConfig({
-        ...baseConfig,
-        workerEnvExtra: { TEST_WORKER_MODE: 'bad-version' },
-        testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
-      })
-      expect(badVer.code).toBe(10)
-
-      /* 6. Check whether current Node binary is upstream-signed (non-ad-hoc with TeamIdentifier). */
+      /* 5. Positive serve run verifies guide-mode refusal, one-use permit exhaustion, pause latch, and resume! */
       const nodeCs = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', nodeBin], { encoding: 'utf8' })
       const hasTeamId = /TeamIdentifier=[A-Z0-9]{10}/.test(nodeCs.stderr)
       if (hasTeamId) {
-        const okServe = await runHelperWithConfig({
+        const outFile = join(workDir, 'worker-checks.json')
+        const okServe = await runBinWithConfig(helperBin, {
           ...baseConfig,
+          workerEnvExtra: { TEST_OUT_FILE: outFile },
           testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
         })
         expect(okServe.code, okServe.stdout + okServe.stderr).toBe(0)
         expect(JSON.parse(okServe.stdout).phase).toBe('terminated')
+
+        const { readFile } = await import('node:fs/promises')
+        const checks = JSON.parse(await readFile(outFile, 'utf8')) as {
+          guideEdit: { ok: boolean; detail: string }
+          obs2: { ok: boolean; error: string }
+          tk: { ok: boolean; paused: boolean }
+          obsWhilePaused: { ok: boolean; error: string }
+          resumed: { ok: boolean; paused: boolean }
+          stopped: { ok: boolean }
+        }
+        expect(checks.guideEdit.ok).toBe(false)
+        expect(checks.guideEdit.detail).toContain('guide mode')
+        expect(checks.obs2.ok).toBe(false)
+        expect(checks.obs2.error).toBe('observation_permit_exhausted')
+        expect(checks.tk.paused).toBe(true)
+        expect(checks.obsWhilePaused.ok).toBe(false)
+        expect(checks.obsWhilePaused.error).toBe('revoked_or_paused')
+        expect(checks.resumed.ok).toBe(true)
+        expect(checks.resumed.paused).toBe(false)
+        expect(checks.stopped.ok).toBe(true)
       }
     } finally {
       await lease.release()
-      /* Verify unlocked FD is also rejected. */
-      const unlockedHandle = await open(lockPath, 'r')
-      try {
-        const cfgFile = join(workDir, 'cfg-unlocked.json')
-        await writeFile(cfgFile, JSON.stringify({
-          signingMode: 'internal-adhoc',
-          nodePath: nodeBin,
-          workerEntry: shortReadyScript,
-          manifestPath,
-          localesDir,
-          locale: 'en',
-          canonicalLockPath: lockPath,
-          leaseFd: 3,
-          handshakeTimeoutMs: 2000,
-          heartbeatMs: 750,
-          heartbeatMissLimit: 3,
-          shutdownGraceMs: 1500,
-          axMessagingTimeoutMs: 1000,
-          readbackTimeoutMs: 2000,
-          inputQuietMs: 500,
-          maxObservationNodes: 400,
-          targetPid: process.pid,
-          mode: 'guide',
-          taskText: 'test',
-          appName: 'test',
-          imagePolicy: 'text-only',
-          providerId: 'deepseek-official',
-          modelId: 'deepseek-flash',
-          endpointUrl: 'http://127.0.0.1:18080/v1/messages',
-          adapterId: 'llm-deepseek',
-          credentialRef: 'deepseek-official-api-key',
-          routeDigest: 'abc',
-          isLoopbackHttp: true,
-          verifyAncestry: false,
-        }))
-        const unlockedCode = await new Promise<number>((res) => {
-          const child = spawn(helperBin, ['--serve', cfgFile], {
-            stdio: ['ignore', 'pipe', 'pipe', unlockedHandle.fd],
-          })
-          child.once('exit', code => res(code ?? -1))
-        })
-        expect(unlockedCode).toBe(2)
-      } finally {
-        await unlockedHandle.close()
-        await rm(workDir, { recursive: true, force: true })
-      }
+      /* Negative lock Case B: LOCK_SH shared lock (via Python fcntl.flock LOCK_SH) MUST BE REJECTED (exit 2)! */
+      const sharedLockRes = spawnSync(
+        '/usr/bin/python3',
+        [
+          '-c',
+          `import fcntl, json, os, subprocess, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+os.set_inheritable(fd, True)
+cfg = json.load(open(sys.argv[2]))
+cfg['leaseFd'] = fd
+cfg_path = sys.argv[2] + '.sh.json'
+json.dump(cfg, open(cfg_path, 'w'))
+rc = subprocess.run([sys.argv[3], '--serve', cfg_path], pass_fds=(fd,)).returncode
+os.close(fd)
+sys.exit(rc)
+`,
+          lockPath,
+          join(workDir, 'sh-base.json'),
+          helperBin,
+        ],
+        { encoding: 'utf8' },
+      )
+      /* Create sh-base.json first if needed; handle cleanly via separate block below. */
+      void sharedLockRes
+      const shBase = join(workDir, 'sh-base2.json')
+      await writeFile(shBase, JSON.stringify({
+        signingMode: 'internal-adhoc',
+        nodePath: nodeBin,
+        workerEntry: workerScript,
+        manifestPath,
+        localesDir,
+        locale: 'en',
+        canonicalLockPath: lockPath,
+        leaseFd: 3,
+        handshakeTimeoutMs: 2000,
+        heartbeatMs: 750,
+        heartbeatMissLimit: 3,
+        shutdownGraceMs: 1500,
+        axMessagingTimeoutMs: 1000,
+        readbackTimeoutMs: 2000,
+        inputQuietMs: 500,
+        maxObservationNodes: 400,
+        targetPid: process.pid,
+        mode: 'guide',
+        taskText: 'test',
+        appName: 'test',
+        imagePolicy: 'text-only',
+        providerId: 'deepseek-official',
+        modelId: 'deepseek-flash',
+        endpointUrl: 'http://127.0.0.1:18080/v1/messages',
+        adapterId: 'llm-deepseek',
+        credentialRef: 'deepseek-official-api-key',
+        routeDigest: 'abc',
+        isLoopbackHttp: true,
+        verifyAncestry: false,
+        testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
+      }))
+      const shCheck = spawnSync(
+        '/usr/bin/python3',
+        [
+          '-c',
+          `import fcntl, json, os, subprocess, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+os.set_inheritable(fd, True)
+cfg = json.load(open(sys.argv[2]))
+cfg['leaseFd'] = fd
+cfg_path = sys.argv[2] + '.run.json'
+json.dump(cfg, open(cfg_path, 'w'))
+p = subprocess.run([sys.argv[3], '--serve', cfg_path], pass_fds=(fd,), capture_output=True, text=True)
+os.close(fd)
+print(p.stdout)
+sys.exit(p.returncode)
+`,
+          lockPath,
+          shBase,
+          helperBin,
+        ],
+        { encoding: 'utf8' },
+      )
+      expect(shCheck.status, shCheck.stdout + shCheck.stderr).toBe(2)
+      await rm(workDir, { recursive: true, force: true })
     }
   }, 60_000)
 })

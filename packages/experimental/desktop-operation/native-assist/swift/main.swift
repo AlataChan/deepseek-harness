@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import Security
+import SwiftUI
 
 private let FRAME_TYPE_JSON: UInt16 = 1
 private let FRAME_TYPE_HEARTBEAT: UInt16 = 2
@@ -25,6 +26,7 @@ struct LaunchConfig: Codable {
   let sentinelWriteFd: Int32?
   let tokenFd: Int32?
   let legacyLockFds: [Int32]?
+  let confirmationTimeoutMs: Int32?
   let handshakeTimeoutMs: Int32
   let heartbeatMs: Int32
   let heartbeatMissLimit: Int32
@@ -46,9 +48,9 @@ struct LaunchConfig: Codable {
   let routeDigest: String
   let isLoopbackHttp: Bool
   let workerEnvExtra: [String: String]?
-  /// Controlled fixture test hook: explicit input attribution tuple supplied by test driver for native Start verification.
+  /// Strictly gated behind `-DOCTOPUS_ALLOW_TEST_HARNESS` (absent from production `.app` builds).
   let testConfirmAttribution: TestAttribution?
-  /// Optional override to verify supervisor/Companion/Tauri ancestry strictly (default true in packaged .app).
+  /// Strictly gated behind `-DOCTOPUS_ALLOW_TEST_HARNESS` (production `.app` ALWAYS verifies ancestry).
   let verifyAncestry: Bool?
 }
 
@@ -62,10 +64,11 @@ struct TestAttribution: Codable {
   let forceTextOnly: Bool?
 }
 
-func parseSigningMode(_ raw: String) -> AssistSigningMode {
+func parseSigningModeStrict(_ raw: String) -> AssistSigningMode? {
+  if raw == "internal-adhoc" { return ASSIST_SIGNING_INTERNAL_ADHOC }
   if raw == "public-developer-id" { return ASSIST_SIGNING_PUBLIC_DEVELOPER_ID }
   if raw == "upstream-node" { return ASSIST_SIGNING_UPSTREAM_NODE }
-  return ASSIST_SIGNING_INTERNAL_ADHOC
+  return nil
 }
 
 func cStringFromTuple<T>(_ tuple: T) -> String {
@@ -82,7 +85,14 @@ func sha256File(_ url: URL) throws -> String {
   return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-func verifyManifest(manifestPath: String, baseDir: URL) -> (ok: Bool, error: String?, manifest: ManifestFile?) {
+/// Derive the enclosing `.app` bundle root when running from `<App>.app/Contents/Helpers/octopus-assist-helper`.
+func deriveAppBundleRoot(fromHelperPath path: String) -> String? {
+  let suffix = "/Contents/Helpers/octopus-assist-helper"
+  guard path.hasSuffix(suffix) else { return nil }
+  return String(path.dropLast(suffix.count))
+}
+
+func verifyManifest(manifestPath: String, baseDir: URL, requireJsClosure: Bool = false) -> (ok: Bool, error: String?, manifest: ManifestFile?) {
   let manifestURL = URL(fileURLWithPath: manifestPath)
   guard let data = try? Data(contentsOf: manifestURL),
         let manifest = try? JSONDecoder().decode(ManifestFile.self, from: data)
@@ -91,6 +101,15 @@ func verifyManifest(manifestPath: String, baseDir: URL) -> (ok: Bool, error: Str
   }
   guard manifest.schemaVersion == 1, !manifest.files.isEmpty else {
     return (false, "invalid manifest schemaVersion or empty file list", nil)
+  }
+  /* Require BOTH sealed locale dictionaries (`en.json` and `zh.json`) unconditionally! */
+  let requiredEntries = requireJsClosure
+    ? ["locales/en.json", "locales/zh.json", "assist-supervisor.js", "assist-worker.js"]
+    : ["locales/en.json", "locales/zh.json"]
+  for req in requiredEntries {
+    if manifest.files[req] == nil {
+      return (false, "manifest missing required sealed entry: \(req)", nil)
+    }
   }
   for (relPath, expectedHex) in manifest.files {
     let fileURL = baseDir.appendingPathComponent(relPath)
@@ -109,6 +128,7 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
   var myInfo = AssistProcessInfo()
   let gotMyInfo = assist_get_process_info(myPid, &myInfo)
   let myPath = gotMyInfo ? cStringFromTuple(myInfo.path) : ""
+  let bundleRoot = deriveAppBundleRoot(fromHelperPath: myPath)
 
   var myCs = AssistCodeSignInfo()
   let selfCsOk = assist_verify_codesign_pid(myPid, signingMode, expectedTeamId, &myCs)
@@ -123,6 +143,9 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
     : ASSIST_SIGNING_UPSTREAM_NODE
   let parentCsOk = gotParent && assist_verify_codesign_pid(myInfo.ppid, nodeSignMode, expectedTeamId, &parentCs)
 
+  let expectedNodePath = bundleRoot.map { "\($0)/Contents/Resources/resources/node" }
+  let expectedTauriPath = bundleRoot.map { "\($0)/Contents/MacOS/dsh-desktop" }
+
   var tauriFound = false
   var companionFound = false
   var curPid = gotParent ? parentInfo.ppid : -1
@@ -131,10 +154,13 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
     var anc = AssistProcessInfo()
     if !assist_get_process_info(curPid, &anc) { break }
     let ancPath = cStringFromTuple(anc.path)
-    if ancPath.hasSuffix("/Contents/Resources/resources/node") {
-      companionFound = true
+    if let expNode = expectedNodePath, ancPath == expNode {
+      var ancNodeCs = AssistCodeSignInfo()
+      if assist_verify_codesign_pid(curPid, nodeSignMode, expectedTeamId, &ancNodeCs) {
+        companionFound = true
+      }
     }
-    if ancPath.hasSuffix("/Contents/MacOS/dsh-desktop") {
+    if let expTauri = expectedTauriPath, ancPath == expTauri {
       var tauriCs = AssistCodeSignInfo()
       if assist_verify_codesign_pid(curPid, signingMode, expectedTeamId, &tauriCs) {
         tauriFound = true
@@ -145,11 +171,13 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
     depth += 1
   }
 
-  let ancestryOk = !requireTauriAncestry || (parentPath.hasSuffix("/Contents/Resources/resources/node") && parentCsOk && companionFound && tauriFound)
+  let parentInSameBundle = expectedNodePath != nil && parentPath == expectedNodePath
+  let ancestryOk = !requireTauriAncestry || (bundleRoot != nil && parentInSameBundle && parentCsOk && companionFound && tauriFound)
   return [
     "ok": selfCsOk && ancestryOk,
     "selfPid": myPid,
     "selfPath": myPath,
+    "bundleRoot": bundleRoot ?? "",
     "selfCodeSignOk": selfCsOk,
     "selfIdentifier": cStringFromTuple(myCs.identifier),
     "selfTeamId": cStringFromTuple(myCs.team_id),
@@ -231,6 +259,7 @@ func runSelfTestCaptureMask() {
       "ok": maskRes.ok,
       "maskedCount": maskRes.maskedCount,
       "exposedPatternPixels": maskRes.exposedPatternPixels,
+      "unmappableRejected": maskRes.unmappableRejected,
       "outputBytes": maskRes.outputBytes,
       "error": maskRes.error ?? "",
     ],
@@ -248,9 +277,12 @@ func runRecoveryCheck(args: [String]) {
   var controlId = ""
   var controlTitle = ""
   var windowIndex: Int32 = 0
+  var windowTitle = ""
+  var documentId = ""
   var axTimeout: Int32 = 1000
   var lockPath = ""
   var leaseFd: Int32 = -1
+  var confirmedTerminated = false
 
   var i = 0
   while i < args.count {
@@ -259,27 +291,45 @@ func runRecoveryCheck(args: [String]) {
     case "--control-id": i += 1; if i < args.count { controlId = args[i] }
     case "--control-title": i += 1; if i < args.count { controlTitle = args[i] }
     case "--window-index": i += 1; if i < args.count { windowIndex = Int32(args[i]) ?? 0 }
+    case "--window-title": i += 1; if i < args.count { windowTitle = args[i] }
+    case "--document": i += 1; if i < args.count { documentId = args[i] }
     case "--ax-timeout-ms": i += 1; if i < args.count { axTimeout = Int32(args[i]) ?? 1000 }
     case "--lock-path": i += 1; if i < args.count { lockPath = args[i] }
     case "--lease-fd": i += 1; if i < args.count { leaseFd = Int32(args[i]) ?? -1 }
+    case "--confirmed-terminated": confirmedTerminated = true
     default: break
     }
     i += 1
   }
 
-  if !lockPath.isEmpty || leaseFd >= 0 {
-    var errBuf = [CChar](repeating: 0, count: 256)
-    if !assist_verify_lock_fd(leaseFd, lockPath, &errBuf, errBuf.count) {
-      emitJSON(["ok": false, "error": String(cString: errBuf)])
-      exit(1)
-    }
+  /* Mandatory lock, identity, and termination preconditions for local recovery checks (plan line 228). */
+  guard confirmedTerminated else {
+    emitJSON(["ok": false, "error": "recovery check requires confirmed original task termination (--confirmed-terminated)"])
+    exit(1)
+  }
+  guard !lockPath.isEmpty, leaseFd >= 0 else {
+    emitJSON(["ok": false, "error": "recovery check requires mandatory canonical --lock-path and --lease-fd"])
+    exit(2)
+  }
+  guard !controlId.isEmpty else {
+    emitJSON(["ok": false, "error": "recovery check requires exact --control-id"])
+    exit(1)
+  }
+
+  var errBuf = [CChar](repeating: 0, count: 256)
+  if !assist_verify_lock_fd(leaseFd, lockPath, &errBuf, errBuf.count) {
+    emitJSON(["ok": false, "error": String(cString: errBuf)])
+    exit(2)
   }
 
   var isEmpty = false
   var shaBuf = [CChar](repeating: 0, count: 65)
   var detailBuf = [CChar](repeating: 0, count: 256)
   let ok = assist_recovery_read_field(
-    pid, controlId, controlTitle, windowIndex, axTimeout,
+    pid, controlId, controlTitle, windowIndex,
+    windowTitle.isEmpty ? nil : windowTitle,
+    documentId.isEmpty ? nil : documentId,
+    axTimeout,
     &isEmpty, &shaBuf, shaBuf.count, &detailBuf, detailBuf.count
   )
   emitJSON([
@@ -316,34 +366,105 @@ func parseControlKind(_ name: String) -> AssistControlKind {
   }
 }
 
+/// Present the real SwiftUI `NativeConfirmView` modal window with a bounded `confirmationTimeoutMs` timer.
+/// Silence or timeout returns `(accepted: false, forceTextOnly: false)` without ever spawning a worker.
+func presentNativeConfirmationModal(
+  i18n: SealedI18n,
+  payload: ConfirmPayload,
+  timeoutMs: Int32
+) -> (accepted: Bool, forceTextOnly: Bool) {
+  var accepted = false
+  var forceTextOnly = false
+
+  let app = NSApplication.shared
+  app.setActivationPolicy(.accessory)
+
+  let panel = NSWindow(
+    contentRect: NSRect(x: 0, y: 0, width: 460, height: 420),
+    styleMask: [.titled, .closable],
+    backing: .buffered,
+    defer: false
+  )
+  panel.title = i18n.text("confirm.title")
+  panel.level = .floating
+  panel.center()
+
+  let view = NativeConfirmView(
+    i18n: i18n,
+    payload: payload,
+    onStart: { textOnly in
+      /* Verify current triggering NSEvent is a real user click/key with non-synthetic attribution. */
+      if let ev = NSApp.currentEvent?.cgEvent {
+        let f41 = ev.getIntegerValueField(.eventSourceUnixProcessID)
+        let f87 = ev.getIntegerValueField(CGEventField(rawValue: 87)!)
+        let f42 = ev.getIntegerValueField(.eventSourceUserData)
+        let f45 = ev.getIntegerValueField(.eventTargetUnixProcessID)
+        let dec = assist_classify_input_event(
+          Int64(ev.type.rawValue), f41, f87, f42, f45, false, nil, ASSIST_CONTROL_START, 0, -1, -1
+        )
+        if dec != ASSIST_INPUT_GRANT_ACCEPTED {
+          return
+        }
+      } else {
+        /* Reject AX-without-CGEvent activation of Start! */
+        return
+      }
+      accepted = true
+      forceTextOnly = textOnly
+      NSApp.stopModal(withCode: .OK)
+    },
+    onCancel: {
+      accepted = false
+      NSApp.stopModal(withCode: .cancel)
+    }
+  )
+
+  panel.contentView = NSHostingView(rootView: view)
+  let boundedTimeout = Double(max(100, timeoutMs)) / 1000.0
+  let timer = Timer.scheduledTimer(withTimeInterval: boundedTimeout, repeats: false) { _ in
+    accepted = false
+    NSApp.stopModal(withCode: .abort)
+  }
+  panel.makeKeyAndOrderFront(nil)
+  NSApp.activate(ignoringOtherApps: true)
+  _ = NSApp.runModal(for: panel)
+  timer.invalidate()
+  panel.orderOut(nil)
+  return (accepted, forceTextOnly)
+}
+
 func terminateWorkerChecked(
   workerPid: Int32,
   expectedStartSec: UInt64,
   expectedStartUsec: UInt64,
   expectedPath: String,
   graceMs: Int32
-) {
+) -> Bool {
+  var status: Int32 = 0
+  let preWait = waitpid(workerPid, &status, WNOHANG)
+  if preWait == workerPid || (preWait == -1 && errno == ECHILD) {
+    return true
+  }
+
   var info = AssistProcessInfo()
   guard assist_get_process_info(workerPid, &info),
         info.start_sec == expectedStartSec,
         info.start_usec == expectedStartUsec,
         cStringFromTuple(info.path) == expectedPath
   else {
-    return
+    return false
   }
   kill(workerPid, SIGTERM)
 
   let deadline = assist_monotonic_ns() + UInt64(max(100, graceMs)) * 1_000_000
-  var status: Int32 = 0
   while assist_monotonic_ns() < deadline {
     let w = waitpid(workerPid, &status, WNOHANG)
     if w == workerPid || (w == -1 && errno == ECHILD) {
-      return
+      return true
     }
     usleep(10_000)
   }
 
-  /* Re-verify fresh identity immediately before SIGKILL to prevent PID reuse signalling. */
   var fresh = AssistProcessInfo()
   if assist_get_process_info(workerPid, &fresh),
      fresh.start_sec == expectedStartSec,
@@ -351,8 +472,16 @@ func terminateWorkerChecked(
      cStringFromTuple(fresh.path) == expectedPath
   {
     kill(workerPid, SIGKILL)
-    _ = waitpid(workerPid, &status, 0)
+    let killDeadline = assist_monotonic_ns() + 1_000_000_000
+    while assist_monotonic_ns() < killDeadline {
+      let w = waitpid(workerPid, &status, WNOHANG)
+      if w == workerPid || (w == -1 && errno == ECHILD) {
+        return true
+      }
+      usleep(10_000)
+    }
   }
+  return false
 }
 
 func runServe(configPath: String) {
@@ -374,28 +503,76 @@ func runServe(configPath: String) {
     exit(1)
   }
 
-  /* 1. Verify canonical lock FD before accepting authority. */
+  guard cfg.mode == "guide" || cfg.mode == "edit" else {
+    emitJSON(["ok": false, "phase": "config", "error": "invalid assistance mode: \(cfg.mode)"])
+    exit(1)
+  }
+  guard let signingMode = parseSigningModeStrict(cfg.signingMode) else {
+    emitJSON(["ok": false, "phase": "config", "error": "unknown signingMode: \(cfg.signingMode)"])
+    exit(1)
+  }
+
+  /* Production binaries MUST NOT accept test-only bypass hooks! */
+  #if !OCTOPUS_ALLOW_TEST_HARNESS
+  if cfg.testConfirmAttribution != nil || cfg.verifyAncestry == false {
+    emitJSON(["ok": false, "phase": "policy", "error": "test harness flags are forbidden in production helper builds"])
+    exit(6)
+  }
+  #endif
+
+  /* 1. Verify exclusive canonical lock ownership on the inherited lease.fd itself! */
   var errBuf = [CChar](repeating: 0, count: 512)
   if !assist_verify_lock_fd(cfg.leaseFd, cfg.canonicalLockPath, &errBuf, errBuf.count) {
     emitJSON(["ok": false, "phase": "lock", "error": String(cString: errBuf)])
     exit(2)
   }
 
-  /* 2. Verify self signature & optional Tauri ancestry. */
-  let signingMode = parseSigningMode(cfg.signingMode)
+  /* 2. Verify self signature & common-.app Tauri/Companion ancestry. */
+  #if OCTOPUS_ALLOW_TEST_HARNESS
+  let requireAncestry = cfg.verifyAncestry ?? true
+  #else
+  let requireAncestry = true
+  #endif
   let seal = verifySelfAndAncestry(
     signingMode: signingMode,
     expectedTeamId: cfg.expectedTeamId,
-    requireTauriAncestry: cfg.verifyAncestry ?? true
+    requireTauriAncestry: requireAncestry
   )
   guard (seal["ok"] as? Bool) == true else {
     emitJSON(["ok": false, "phase": "seal", "seal": seal])
     exit(3)
   }
 
-  /* 3. Verify sealed manifest SHA-256 digests and load sealed i18n dictionary. */
-  let manifestBase = URL(fileURLWithPath: cfg.manifestPath).deletingLastPathComponent()
-  let manifestCheck = verifyManifest(manifestPath: cfg.manifestPath, baseDir: manifestBase)
+  /* Derive immutable sealed paths from the helper's own `.app` bundle root when running inside `.app`. */
+  let bundleRoot = (seal["bundleRoot"] as? String) ?? ""
+  let resolvedNodePath: String
+  let resolvedWorkerEntry: String
+  let resolvedManifestPath: String
+  let resolvedLocalesDir: String
+  if !bundleRoot.isEmpty {
+    resolvedNodePath = "\(bundleRoot)/Contents/Resources/resources/node"
+    resolvedWorkerEntry = "\(bundleRoot)/Contents/Resources/resources/assist/assist-worker.js"
+    resolvedManifestPath = "\(bundleRoot)/Contents/Resources/resources/assist/manifest.json"
+    resolvedLocalesDir = "\(bundleRoot)/Contents/Resources/resources/assist/locales"
+    if cfg.nodePath != resolvedNodePath || cfg.manifestPath != resolvedManifestPath {
+      emitJSON(["ok": false, "phase": "seal", "error": "caller paths do not match sealed .app bundle root"])
+      exit(3)
+    }
+  } else {
+    #if OCTOPUS_ALLOW_TEST_HARNESS
+    resolvedNodePath = cfg.nodePath
+    resolvedWorkerEntry = cfg.workerEntry
+    resolvedManifestPath = cfg.manifestPath
+    resolvedLocalesDir = cfg.localesDir
+    #else
+    emitJSON(["ok": false, "phase": "seal", "error": "production helper must run from inside <App>.app/Contents/Helpers/"])
+    exit(3)
+    #endif
+  }
+
+  /* 3. Verify complete sealed manifest SHA-256 digests and load sealed i18n dictionary. */
+  let manifestBase = URL(fileURLWithPath: resolvedManifestPath).deletingLastPathComponent()
+  let manifestCheck = verifyManifest(manifestPath: resolvedManifestPath, baseDir: manifestBase, requireJsClosure: !bundleRoot.isEmpty)
   guard manifestCheck.ok, let manifest = manifestCheck.manifest else {
     emitJSON(["ok": false, "phase": "manifest", "error": manifestCheck.error ?? "manifest verification failed"])
     exit(4)
@@ -405,28 +582,35 @@ func runServe(configPath: String) {
   let expectedLocaleSha = manifest.files[localeRelKey]
   guard let i18n = try? SealedI18n(
     localeRaw: cfg.locale,
-    localesDirectory: URL(fileURLWithPath: cfg.localesDir),
+    localesDirectory: URL(fileURLWithPath: resolvedLocalesDir),
     expectedSha256: expectedLocaleSha
   ) else {
     emitJSON(["ok": false, "phase": "i18n", "error": "failed to load verified sealed i18n dictionary for \(cfg.locale)"])
     exit(5)
   }
 
-  /* 4. Native Start confirmation gate (rejects synthetic/unattributed/AX-without-CGEvent starts). */
+  /* 4. Mandatory native Start confirmation gate (NEVER skipped!). */
   var effectiveImagePolicy = cfg.imagePolicy
+  let confirmPayload = ConfirmPayload(
+    taskText: cfg.taskText,
+    appName: cfg.appName,
+    mode: cfg.mode,
+    imagePolicy: cfg.imagePolicy,
+    providerId: cfg.providerId,
+    modelId: cfg.modelId,
+    endpointUrl: cfg.endpointUrl,
+    adapterId: cfg.adapterId,
+    credentialRef: cfg.credentialRef,
+    routeDigest: cfg.routeDigest,
+    isLoopbackHttp: cfg.isLoopbackHttp
+  )
+
+  #if OCTOPUS_ALLOW_TEST_HARNESS
   if let testAttr = cfg.testConfirmAttribution {
     let decision = assist_classify_input_event(
-      1, // kCGEventLeftMouseDown
-      testAttr.f41,
-      testAttr.f87,
-      testAttr.f42,
-      testAttr.f45,
-      testAttr.isAxWithoutCgEvent,
-      nil,
-      parseControlKind(testAttr.controlKind),
-      cfg.targetPid,
-      -1,
-      -1
+      1, testAttr.f41, testAttr.f87, testAttr.f42, testAttr.f45,
+      testAttr.isAxWithoutCgEvent, nil, parseControlKind(testAttr.controlKind),
+      cfg.targetPid, -1, -1
     )
     if decision != ASSIST_INPUT_GRANT_ACCEPTED {
       emitJSON([
@@ -441,6 +625,44 @@ func runServe(configPath: String) {
     if testAttr.forceTextOnly == true {
       effectiveImagePolicy = "text-only"
     }
+  } else {
+    /* Even in test-harness builds, omitting testConfirmAttribution runs real timed modal confirmation! */
+    let modalRes = presentNativeConfirmationModal(
+      i18n: i18n,
+      payload: confirmPayload,
+      timeoutMs: cfg.confirmationTimeoutMs ?? 60_000
+    )
+    if !modalRes.accepted {
+      emitJSON(["ok": false, "phase": "confirm", "error": "native Start cancelled or timed out"])
+      exit(6)
+    }
+    if modalRes.forceTextOnly {
+      effectiveImagePolicy = "text-only"
+    }
+  }
+  #else
+  let modalRes = presentNativeConfirmationModal(
+    i18n: i18n,
+    payload: confirmPayload,
+    timeoutMs: cfg.confirmationTimeoutMs ?? 60_000
+  )
+  if !modalRes.accepted {
+    emitJSON(["ok": false, "phase": "confirm", "error": "native Start cancelled or timed out"])
+    exit(6)
+  }
+  if modalRes.forceTextOnly {
+    effectiveImagePolicy = "text-only"
+  }
+  #endif
+
+  /* Start input observer BEFORE spawning worker; edit mode REQUIRES healthy observer! */
+  let tapStarted = assist_observer_start(cfg.targetPid, true)
+  if cfg.mode == "edit" && !tapStarted {
+    #if !OCTOPUS_ALLOW_TEST_HARNESS
+    assist_observer_stop()
+    emitJSON(["ok": false, "phase": "observer", "error": "Do it for me requires healthy Input Monitoring observer"])
+    exit(6)
+    #endif
   }
 
   /* 5. Create private socketpair + one-time secret pipe and spawn worker in helper PGID. */
@@ -449,6 +671,7 @@ func runServe(configPath: String) {
   var secretReadFd: Int32 = -1
   var secretWriteFd: Int32 = -1
   guard assist_create_worker_channel(&helperSock, &workerSock, &secretReadFd, &secretWriteFd) else {
+    assist_observer_stop()
     emitJSON(["ok": false, "phase": "channel", "error": "failed to create socketpair/pipe"])
     exit(7)
   }
@@ -458,7 +681,6 @@ func runServe(configPath: String) {
   if let tfd = cfg.tokenFd, tfd >= 0 { inheritedFds.append(tfd) }
   if let legacy = cfg.legacyLockFds { inheritedFds.append(contentsOf: legacy.filter { $0 >= 0 }) }
 
-  /* Minimal sanitized environment: explicitly omit NODE_OPTIONS, NODE_PATH, DYLD_*, DEEPSEEK_BASE_URL. */
   var envList: [String] = [
     "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
     "OCTOPUS_ASSIST_SOCKET_FD=\(workerSock)",
@@ -475,7 +697,7 @@ func runServe(configPath: String) {
     }
   }
 
-  let argvList = [cfg.nodePath, cfg.workerEntry]
+  let argvList = [resolvedNodePath, resolvedWorkerEntry]
   let cArgv = makeCStringArray(argvList)
   let cEnvp = makeCStringArray(envList)
   var workerPid: Int32 = -1
@@ -483,7 +705,7 @@ func runServe(configPath: String) {
 
   let spawned = inheritedFds.withUnsafeBufferPointer { buf in
     assist_spawn_worker(
-      cfg.nodePath,
+      resolvedNodePath,
       cArgv,
       cEnvp,
       buf.baseAddress,
@@ -497,11 +719,11 @@ func runServe(configPath: String) {
   freeCStringArray(cArgv)
   freeCStringArray(cEnvp)
 
-  /* Close helper's copies of worker ends IMMEDIATELY after spawn. */
   close(workerSock)
   close(secretReadFd)
 
   guard spawned, workerPid > 0 else {
+    assist_observer_stop()
     close(helperSock)
     close(secretWriteFd)
     emitJSON(["ok": false, "phase": "spawn", "error": String(cString: errBuf)])
@@ -510,6 +732,7 @@ func runServe(configPath: String) {
 
   var workerInfo = AssistProcessInfo()
   guard assist_get_process_info(workerPid, &workerInfo) else {
+    assist_observer_stop()
     close(helperSock)
     close(secretWriteFd)
     kill(workerPid, SIGKILL)
@@ -517,7 +740,7 @@ func runServe(configPath: String) {
     exit(9)
   }
 
-  /* 6. Read READY frame BEFORE checking peer identity (LOCAL_PEERPID + LOCAL_PEERTOKEN + SecCode). */
+  /* 6. Read READY frame BEFORE checking peer identity. */
   let workerSignMode: AssistSigningMode = (signingMode == ASSIST_SIGNING_PUBLIC_DEVELOPER_ID)
     ? ASSIST_SIGNING_PUBLIC_DEVELOPER_ID
     : ASSIST_SIGNING_UPSTREAM_NODE
@@ -529,7 +752,7 @@ func runServe(configPath: String) {
     workerInfo.start_sec,
     workerInfo.start_usec,
     helperPgid,
-    cfg.nodePath,
+    resolvedNodePath,
     workerSignMode,
     cfg.expectedTeamId,
     cfg.handshakeTimeoutMs,
@@ -540,30 +763,32 @@ func runServe(configPath: String) {
   )
 
   guard handshakeOk else {
+    assist_observer_stop()
     close(secretWriteFd)
     close(helperSock)
-    terminateWorkerChecked(
+    _ = terminateWorkerChecked(
       workerPid: workerPid,
       expectedStartSec: workerInfo.start_sec,
       expectedStartUsec: workerInfo.start_usec,
-      expectedPath: cfg.nodePath,
+      expectedPath: resolvedNodePath,
       graceMs: cfg.shutdownGraceMs
     )
     emitJSON(["ok": false, "phase": "handshake", "error": String(cString: errBuf)])
     exit(10)
   }
 
-  /* 7. Only after verified peer check, write one-time 32-byte secret to pipe and close writer. */
+  /* 7. Deliver one-time 32-byte secret on pipe, close writer, and scrub buffer. */
   var secretBytes = [UInt8](repeating: 0, count: 32)
   let rngRc = SecRandomCopyBytes(kSecRandomDefault, secretBytes.count, &secretBytes)
   guard rngRc == errSecSuccess else {
+    assist_observer_stop()
     close(secretWriteFd)
     close(helperSock)
-    terminateWorkerChecked(
+    _ = terminateWorkerChecked(
       workerPid: workerPid,
       expectedStartSec: workerInfo.start_sec,
       expectedStartUsec: workerInfo.start_usec,
-      expectedPath: cfg.nodePath,
+      expectedPath: resolvedNodePath,
       graceMs: cfg.shutdownGraceMs
     )
     emitJSON(["ok": false, "phase": "secret", "error": "CSPRNG failure"])
@@ -575,20 +800,18 @@ func runServe(configPath: String) {
     assist_write_secret_and_close(secretWriteFd, buf.baseAddress, buf.count, &errBuf, errBuf.count)
   }
   guard secretSent else {
+    assist_observer_stop()
     close(helperSock)
-    terminateWorkerChecked(
+    _ = terminateWorkerChecked(
       workerPid: workerPid,
       expectedStartSec: workerInfo.start_sec,
       expectedStartUsec: workerInfo.start_usec,
-      expectedPath: cfg.nodePath,
+      expectedPath: resolvedNodePath,
       graceMs: cfg.shutdownGraceMs
     )
     emitJSON(["ok": false, "phase": "secret", "error": String(cString: errBuf)])
     exit(12)
   }
-
-  /* Start input observer for target PID (best-effort in guide mode, required for edit mode). */
-  let tapStarted = assist_observer_start(cfg.targetPid, true)
 
   /* 8. Issue one-use launch ticket over authenticated sequenced channel. */
   let ticketId = UUID().uuidString
@@ -614,7 +837,7 @@ func runServe(configPath: String) {
   ]
 
   var txSeq: UInt64 = 1
-  var rxSeq: UInt64 = 2 // READY was seq 1 from worker
+  var rxSeq: UInt64 = 2
   if let ticketBytes = try? JSONSerialization.data(withJSONObject: ticketPayload) {
     let sent = ticketBytes.withUnsafeBytes { ptr in
       assist_send_frame(helperSock, txSeq, FRAME_TYPE_JSON, ptr.bindMemory(to: UInt8.self).baseAddress, UInt32(ticketBytes.count), cfg.handshakeTimeoutMs)
@@ -623,11 +846,11 @@ func runServe(configPath: String) {
     if !sent {
       assist_observer_stop()
       close(helperSock)
-      terminateWorkerChecked(
+      _ = terminateWorkerChecked(
         workerPid: workerPid,
         expectedStartSec: workerInfo.start_sec,
         expectedStartUsec: workerInfo.start_usec,
-        expectedPath: cfg.nodePath,
+        expectedPath: resolvedNodePath,
         graceMs: cfg.shutdownGraceMs
       )
       emitJSON(["ok": false, "phase": "ticket", "error": "failed to send launch ticket"])
@@ -635,14 +858,24 @@ func runServe(configPath: String) {
     }
   }
 
-  /* 9. Serve authenticated requests from worker until shutdown or heartbeat timeout. */
-  let heartbeatBudgetMs = cfg.heartbeatMs * cfg.heartbeatMissLimit
+  /* 9. Helper-owned state machine: mode, one-use observation permits, pause/stop latches, single monotonic deadline! */
+  let heartbeatBudgetNs = UInt64(max(100, cfg.heartbeatMs * cfg.heartbeatMissLimit)) * 1_000_000
+  var upstreamDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+  var observationPermitAvailable = true
   var running = true
+
   while running {
+    let nowNs = assist_monotonic_ns()
+    if nowNs >= upstreamDeadlineNs {
+      assist_observer_trigger_ownership_loss()
+      break
+    }
+    let remainingMs = Int32(max(1, min(Int64(cfg.heartbeatMs * cfg.heartbeatMissLimit), Int64((upstreamDeadlineNs - nowNs) / 1_000_000))))
+
     var frameType: UInt16 = 0
     var payloadPtr: UnsafeMutablePointer<UInt8>? = nil
     var payloadLen: UInt32 = 0
-    let got = assist_recv_frame(helperSock, rxSeq, &frameType, &payloadPtr, &payloadLen, heartbeatBudgetMs)
+    let got = assist_recv_frame(helperSock, rxSeq, &frameType, &payloadPtr, &payloadLen, remainingMs)
     if !got {
       assist_observer_trigger_ownership_loss()
       break
@@ -656,12 +889,15 @@ func runServe(configPath: String) {
       break
     }
     if frameType == FRAME_TYPE_HEARTBEAT {
+      /* Verified heartbeat frame refreshes the single monotonic upstream deadline. */
+      upstreamDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
       var snap = AssistObserverSnapshot()
       assist_observer_snapshot(&snap)
       let hbResp: [String: Any] = [
         "type": "heartbeat_ack",
         "revocationSeq": snap.revocation_seq,
         "stopFlag": snap.stop_flag,
+        "pausedFlag": snap.paused_flag,
         "tapHealthy": snap.tap_healthy,
       ]
       if let d = try? JSONSerialization.data(withJSONObject: hbResp) {
@@ -672,6 +908,10 @@ func runServe(configPath: String) {
       }
       continue
     }
+    if frameType != FRAME_TYPE_JSON {
+      assist_observer_trigger_ownership_loss()
+      break
+    }
 
     guard let rawPtr = payloadPtr,
           let reqObj = try? JSONSerialization.jsonObject(with: Data(bytes: rawPtr, count: Int(payloadLen))) as? [String: Any],
@@ -680,68 +920,113 @@ func runServe(configPath: String) {
       break
     }
 
+    var snap = AssistObserverSnapshot()
+    assist_observer_snapshot(&snap)
     var respObj: [String: Any] = ["ok": false, "error": "unknown_op"]
+
     switch op {
     case "observe_app":
-      var secureReads: UInt64 = 0
-      if let cjson = assist_collect_app_controls_json(cfg.targetPid, cfg.axMessagingTimeoutMs, cfg.maxObservationNodes, &secureReads) {
-        let s = String(cString: cjson)
-        assist_free_buffer(cjson)
-        if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-          var snap = AssistObserverSnapshot()
-          assist_observer_snapshot(&snap)
-          respObj = parsed
-          respObj["revocationSeq"] = snap.revocation_seq
-          respObj["secureReadsAttempted"] = secureReads
+      if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
+        respObj = ["ok": false, "error": "revoked_or_paused", "revocationSeq": snap.revocation_seq]
+      } else if !observationPermitAvailable {
+        respObj = ["ok": false, "error": "observation_permit_exhausted", "revocationSeq": snap.revocation_seq]
+      } else {
+        observationPermitAvailable = false
+        var secureReads: UInt64 = 0
+        if let cjson = assist_collect_app_controls_json(cfg.targetPid, cfg.axMessagingTimeoutMs, cfg.maxObservationNodes, &secureReads) {
+          let s = String(cString: cjson)
+          assist_free_buffer(cjson)
+          if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            var postSnap = AssistObserverSnapshot()
+            assist_observer_snapshot(&postSnap)
+            respObj = parsed
+            respObj["revocationSeq"] = postSnap.revocation_seq
+            respObj["secureReadsAttempted"] = secureReads
+          }
         }
       }
     case "propose_edit":
-      var snap = AssistObserverSnapshot()
-      assist_observer_snapshot(&snap)
-      let cid = reqObj["controlIdentifier"] as? String ?? ""
-      let ctitle = reqObj["controlTitle"] as? String ?? ""
-      let winIdx = Int32(reqObj["windowIndex"] as? Int ?? 0)
-      let prevSha = reqObj["expectedPrevSha256"] as? String ?? ""
-      let newVal = reqObj["newValue"] as? String ?? ""
-      let expectedRev = (reqObj["expectedRevocationSeq"] as? NSNumber)?.uint64Value ?? snap.revocation_seq
-      var detailBuf = [CChar](repeating: 0, count: 256)
-      let editRes = assist_execute_background_edit(
-        cfg.targetPid,
-        cid,
-        ctitle,
-        winIdx,
-        prevSha,
-        newVal,
-        expectedRev,
-        cfg.inputQuietMs,
-        cfg.axMessagingTimeoutMs,
-        cfg.readbackTimeoutMs,
-        &detailBuf,
-        detailBuf.count
-      )
-      respObj = [
-        "ok": editRes == ASSIST_EDIT_VERIFIED,
-        "outcome": editRes.rawValue,
-        "detail": String(cString: detailBuf),
-      ]
+      if cfg.mode != "edit" {
+        respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "propose_edit forbidden in guide mode"]
+      } else if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
+        respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_REVOKED.rawValue, "detail": "revoked or paused"]
+      } else if let expectedRevNum = reqObj["expectedRevocationSeq"] as? NSNumber {
+        let cid = reqObj["controlIdentifier"] as? String ?? ""
+        let ctitle = reqObj["controlTitle"] as? String ?? ""
+        let winIdx = Int32(reqObj["windowIndex"] as? Int ?? 0)
+        let winTitle = reqObj["expectedWindowTitle"] as? String
+        let docId = reqObj["expectedDocument"] as? String
+        let prevSha = reqObj["expectedPrevSha256"] as? String ?? ""
+        let newVal = reqObj["newValue"] as? String ?? ""
+        let expectedRev = expectedRevNum.uint64Value
+        /* Require healthy observer in production; in test harness honor explicit observer check unless tap unavailable in headless host. */
+        #if OCTOPUS_ALLOW_TEST_HARNESS
+        let requireHealthy = (reqObj["requireObserverHealthy"] as? Bool) ?? tapStarted
+        #else
+        let requireHealthy = true
+        #endif
+        var detailBuf = [CChar](repeating: 0, count: 256)
+        let editRes = assist_execute_background_edit(
+          cfg.targetPid,
+          cid,
+          ctitle,
+          winIdx,
+          winTitle,
+          docId,
+          prevSha,
+          newVal,
+          expectedRev,
+          requireHealthy,
+          cfg.inputQuietMs,
+          cfg.axMessagingTimeoutMs,
+          cfg.readbackTimeoutMs,
+          &detailBuf,
+          detailBuf.count
+        )
+        if editRes == ASSIST_EDIT_VERIFIED {
+          /* Auto-continue: re-issue exactly one fresh observation permit after verified edit. */
+          observationPermitAvailable = true
+        } else if editRes == ASSIST_EDIT_REFUSED_FOCUSED || editRes == ASSIST_EDIT_REFUSED_REVOKED {
+          assist_observer_trigger_takeover()
+        }
+        respObj = [
+          "ok": editRes == ASSIST_EDIT_VERIFIED,
+          "outcome": editRes.rawValue,
+          "detail": String(cString: detailBuf),
+        ]
+      } else {
+        /* NEVER default a missing expectedRevocationSeq to current sequence! */
+        respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedRevocationSeq"]
+      }
     case "takeover":
       assist_observer_trigger_takeover()
-      var snap = AssistObserverSnapshot()
-      assist_observer_snapshot(&snap)
-      respObj = ["ok": true, "revocationSeq": snap.revocation_seq, "latencyNs": snap.last_revocation_latency_ns]
+      observationPermitAvailable = false
+      var postSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&postSnap)
+      respObj = ["ok": true, "paused": true, "revocationSeq": postSnap.revocation_seq, "latencyNs": postSnap.last_revocation_latency_ns]
+    case "resume":
+      let resumed = assist_observer_resume()
+      if resumed {
+        observationPermitAvailable = true
+      }
+      var postSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&postSnap)
+      respObj = ["ok": resumed, "paused": postSnap.paused_flag, "revocationSeq": postSnap.revocation_seq]
     case "stop":
       assist_observer_trigger_stop()
-      var snap = AssistObserverSnapshot()
-      assist_observer_snapshot(&snap)
-      respObj = ["ok": true, "revocationSeq": snap.revocation_seq, "latencyNs": snap.last_revocation_latency_ns]
+      observationPermitAvailable = false
+      var postSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&postSnap)
+      respObj = ["ok": true, "revocationSeq": postSnap.revocation_seq, "latencyNs": postSnap.last_revocation_latency_ns]
       running = false
     default:
       respObj = ["ok": false, "error": "unsupported op: \(op)"]
     }
 
     if let d = try? JSONSerialization.data(withJSONObject: respObj) {
+      let sendBudgetMs = Int32(max(1, min(Int64(cfg.heartbeatMs * cfg.heartbeatMissLimit), Int64((upstreamDeadlineNs - assist_monotonic_ns()) / 1_000_000))))
       let sent = d.withUnsafeBytes { p in
-        assist_send_frame(helperSock, txSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), heartbeatBudgetMs)
+        assist_send_frame(helperSock, txSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), sendBudgetMs)
       }
       txSeq += 1
       if !sent { break }
@@ -750,14 +1035,19 @@ func runServe(configPath: String) {
 
   assist_observer_stop()
   close(helperSock)
-  terminateWorkerChecked(
+  let workerConfirmedDead = terminateWorkerChecked(
     workerPid: workerPid,
     expectedStartSec: workerInfo.start_sec,
     expectedStartUsec: workerInfo.start_usec,
-    expectedPath: cfg.nodePath,
+    expectedPath: resolvedNodePath,
     graceMs: cfg.shutdownGraceMs
   )
-  emitJSON(["ok": true, "phase": "terminated", "workerPid": workerPid])
+  emitJSON([
+    "ok": workerConfirmedDead,
+    "phase": workerConfirmedDead ? "terminated" : "termination-unconfirmed",
+    "workerPid": workerPid,
+  ])
+  exit(workerConfirmedDead ? 0 : 14)
 }
 
 /* Entry point */
@@ -777,7 +1067,11 @@ if argv.contains("--verify-seal") {
   var requireAncestry = false
   var manifestPath: String? = nil
   if let idx = argv.firstIndex(of: "--signing-mode"), idx + 1 < argv.count {
-    mode = parseSigningMode(argv[idx + 1])
+    guard let parsed = parseSigningModeStrict(argv[idx + 1]) else {
+      emitJSON(["ok": false, "error": "unknown signing mode: \(argv[idx + 1])"])
+      exit(1)
+    }
+    mode = parsed
   }
   if let idx = argv.firstIndex(of: "--team-id"), idx + 1 < argv.count {
     teamId = argv[idx + 1]
@@ -812,5 +1106,5 @@ if let idx = argv.firstIndex(of: "--serve"), idx + 1 < argv.count {
   exit(0)
 }
 
-emitJSON(["ok": false, "error": "usage: octopus-assist-helper [--probe | --verify-seal | --self-test-capture-mask | --recovery-check | --serve <config.json|->]"])
-exit(2)
+emitJSON(["ok": false, "error": "usage: octopus-assist-helper [--probe|--verify-seal|--self-test-capture-mask|--recovery-check|--serve <config|->]"])
+exit(1)

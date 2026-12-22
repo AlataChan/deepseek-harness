@@ -325,25 +325,45 @@ bool assist_verify_lock_fd(int fd, const char *expected_path, char *err_buf, siz
     write_err(err_buf, err_len, "lease.fd device/inode does not match canonical agent-desktop.lock");
     return false;
   }
+
+  /* Step 1: A fresh open file description attempting LOCK_SH|LOCK_NB succeeds if the file is
+     unlocked OR only LOCK_SH is held. It fails with EWOULDBLOCK only when SOME description
+     holds LOCK_EX. */
   int probe_fd = open(expected_path, O_RDONLY | O_CLOEXEC);
   if (probe_fd < 0) {
     write_err(err_buf, err_len, "failed to open canonical lock path for exclusive lock verification");
     return false;
   }
-  int rc = flock(probe_fd, LOCK_EX | LOCK_NB);
-  int saved_errno = errno;
-  if (rc == 0) {
+  int sh_rc = flock(probe_fd, LOCK_SH | LOCK_NB);
+  int sh_errno = errno;
+  if (sh_rc == 0) {
     flock(probe_fd, LOCK_UN);
     close(probe_fd);
-    write_err(err_buf, err_len, "canonical agent-desktop.lock is not exclusively locked");
+    write_err(err_buf, err_len, "canonical agent-desktop.lock is not exclusively locked (unlocked or shared lock)");
     return false;
   }
   close(probe_fd);
-  if (saved_errno != EWOULDBLOCK && saved_errno != EAGAIN) {
+  if (sh_errno != EWOULDBLOCK && sh_errno != EAGAIN) {
     write_err(err_buf, err_len, "unexpected error probing exclusive lock state");
     return false;
   }
+
+  /* Step 2: Re-asserting LOCK_EX|LOCK_NB directly on the inherited fd succeeds (0) ONLY when
+     THIS open file description itself owns the LOCK_EX; any distinct open file description
+     pointing to the same inode fails with EWOULDBLOCK. */
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    write_err(err_buf, err_len, "inherited lease.fd does not itself hold the exclusive canonical lock");
+    return false;
+  }
   return true;
+}
+
+static bool set_nonblock(int fd, bool enabled) {
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0) return false;
+  if (enabled) flags |= O_NONBLOCK;
+  else flags &= ~O_NONBLOCK;
+  return fcntl(fd, F_SETFL, flags) == 0;
 }
 
 static bool set_cloexec(int fd, bool enabled) {
@@ -369,7 +389,8 @@ bool assist_create_worker_channel(
     return false;
   }
   if (!set_cloexec(sv[0], true) || !set_cloexec(sv[1], false)
-      || !set_cloexec(pipefd[0], false) || !set_cloexec(pipefd[1], true)) {
+      || !set_cloexec(pipefd[0], false) || !set_cloexec(pipefd[1], true)
+      || !set_nonblock(sv[0], true) || !set_nonblock(pipefd[1], true)) {
     close(sv[0]);
     close(sv[1]);
     close(pipefd[0]);
@@ -457,33 +478,43 @@ static bool poll_fd_until(int fd, short events, uint64_t deadline_ns) {
 }
 
 static bool read_exact_deadline(int fd, uint8_t *buf, size_t len, uint64_t deadline_ns) {
+  (void)set_nonblock(fd, true);
   size_t got = 0;
   while (got < len) {
+    if (assist_monotonic_ns() >= deadline_ns) return false;
     if (!poll_fd_until(fd, POLLIN, deadline_ns)) return false;
     ssize_t n = read(fd, buf + got, len - got);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       return false;
     }
     if (n == 0) return false;
     got += (size_t)n;
   }
-  return true;
+  return assist_monotonic_ns() <= deadline_ns;
 }
 
 static bool write_exact_deadline(int fd, const uint8_t *buf, size_t len, uint64_t deadline_ns) {
+  (void)set_nonblock(fd, true);
   size_t sent = 0;
   while (sent < len) {
+    if (assist_monotonic_ns() >= deadline_ns) return false;
     if (!poll_fd_until(fd, POLLOUT, deadline_ns)) return false;
     ssize_t n = write(fd, buf + sent, len - sent);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       return false;
     }
     if (n == 0) return false;
     sent += (size_t)n;
   }
-  return true;
+  return assist_monotonic_ns() <= deadline_ns;
+}
+
+static bool is_valid_frame_type(uint16_t frame_type) {
+  return frame_type == ASSIST_FRAME_TYPE_JSON
+    || frame_type == ASSIST_FRAME_TYPE_HEARTBEAT
+    || frame_type == ASSIST_FRAME_TYPE_SHUTDOWN;
 }
 
 static uint32_t read_u32_be(const uint8_t *p) {
@@ -639,7 +670,7 @@ bool assist_send_frame(
   uint32_t payload_len,
   int32_t timeout_ms
 ) {
-  if (sock_fd < 0 || timeout_ms <= 0) return false;
+  if (sock_fd < 0 || timeout_ms <= 0 || !is_valid_frame_type(frame_type)) return false;
   if (payload_len > 16 * 1024 * 1024) return false;
   uint8_t hdr[18];
   memcpy(hdr, FRAME_MAGIC, 4);
@@ -674,6 +705,7 @@ bool assist_recv_frame(
   uint64_t seq = read_u64_be(hdr + 4);
   if (expected_seq > 0 && seq != expected_seq) return false;
   uint16_t frame_type = (uint16_t)(((uint16_t)hdr[12] << 8) | (uint16_t)hdr[13]);
+  if (!is_valid_frame_type(frame_type)) return false;
   uint32_t payload_len = read_u32_be(hdr + 14);
   if (payload_len > 16 * 1024 * 1024) return false;
 

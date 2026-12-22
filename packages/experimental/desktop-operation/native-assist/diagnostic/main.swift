@@ -3,6 +3,7 @@ import Foundation
 /// Bundled lifecycle-bound diagnostic test fixture staged in `Contents/Helpers/`.
 /// Classifies `f41` (source PID), `f87` (raw field 87), `f42` (source user data),
 /// `f45` (target PID), and AX-without-CGEvent actions against Octopus's input attribution rules.
+/// Fails closed (exit 1) when `--cases-json` is empty, missing, unreadable, or malformed.
 struct DiagnosticCase: Codable {
   let name: String
   let cgEventType: Int64
@@ -47,6 +48,16 @@ func decisionName(_ d: AssistInputDecision) -> String {
   }
 }
 
+func emitAndExit(_ obj: [String: Any], code: Int32) -> Never {
+  if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+     let json = String(data: data, encoding: .utf8)
+  {
+    print(json)
+    fflush(stdout)
+  }
+  exit(code)
+}
+
 let defaultCases: [DiagnosticCase] = [
   DiagnosticCase(name: "physical_start_accepted", cgEventType: 1, f41: 0, f87: 42, f42: 0, f45: 0, isAxWithoutCgEvent: false, sourcePath: nil, controlKind: "start", targetAppPid: 500, frontmostPid: 500, hitWindowPid: 500, expectedDecision: "grant_accepted"),
   DiagnosticCase(name: "synthetic_start_f41_nonzero_rejected", cgEventType: 1, f41: 999, f87: 42, f42: 7, f45: 0, isAxWithoutCgEvent: false, sourcePath: nil, controlKind: "start", targetAppPid: 500, frontmostPid: 500, hitWindowPid: 500, expectedDecision: "grant_rejected"),
@@ -67,10 +78,20 @@ let defaultCases: [DiagnosticCase] = [
 
 let argv = Array(CommandLine.arguments.dropFirst())
 var cases = defaultCases
-if let idx = argv.firstIndex(of: "--cases-json"), idx + 1 < argv.count,
-   let data = try? Data(contentsOf: URL(fileURLWithPath: argv[idx + 1])),
-   let decoded = try? JSONDecoder().decode([DiagnosticCase].self, from: data)
-{
+if let idx = argv.firstIndex(of: "--cases-json") {
+  guard idx + 1 < argv.count else {
+    emitAndExit(["ok": false, "executed": 0, "passed": 0, "failed": 1, "error": "--cases-json requires a file path"], code: 1)
+  }
+  let filePath = argv[idx + 1]
+  guard let data = try? Data(contentsOf: URL(fileURLWithPath: filePath)) else {
+    emitAndExit(["ok": false, "executed": 0, "passed": 0, "failed": 1, "error": "unable to read cases file at \(filePath)"], code: 1)
+  }
+  guard let decoded = try? JSONDecoder().decode([DiagnosticCase].self, from: data) else {
+    emitAndExit(["ok": false, "executed": 0, "passed": 0, "failed": 1, "error": "malformed cases JSON at \(filePath)"], code: 1)
+  }
+  guard !decoded.isEmpty else {
+    emitAndExit(["ok": false, "executed": 0, "passed": 0, "failed": 1, "error": "cases JSON must not be empty"], code: 1)
+  }
   cases = decoded
 }
 
@@ -108,17 +129,10 @@ for c in cases {
   ])
 }
 
-let output: [String: Any] = [
-  "ok": failed == 0,
+emitAndExit([
+  "ok": failed == 0 && !cases.isEmpty,
   "executed": cases.count,
   "passed": passed,
   "failed": failed,
   "results": results,
-]
-if let data = try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys]),
-   let json = String(data: data, encoding: .utf8)
-{
-  print(json)
-  fflush(stdout)
-}
-exit(failed == 0 ? 0 : 1)
+], code: (failed == 0 && !cases.isEmpty) ? 0 : 1)

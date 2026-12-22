@@ -2,14 +2,15 @@ import Cocoa
 
 /// Controlled disposable two-window macOS test fixture for Octopus Desktop Assistance P0.
 /// Features:
-/// - Window 1 ("报名表草稿 / Registration Form"): static Chinese label "部门", editable NSTextField (`dept-field`),
-///   NSSecureTextField (`secret-pass-field`) instrumented with a read-spy counter proving ZERO reads of secure values,
+/// - Window 1 ("报名表草稿"): static Chinese label "部门", editable NSTextField (`fixture-dept-field`),
+///   NSSecureTextField (`fixture-password-field`) instrumented with a read-spy counter proving ZERO reads of secure values,
 ///   and a reflected/applied status label (`applied-status-label`) retaining previous values even after the field clears.
-/// - Window 2 ("联系人草稿 / Contact Draft"): static Chinese label "联系人", editable NSTextField (`contact-field`),
-///   plus optional third dynamically opened window (`--open-extra-window-on-sigusr1`).
-/// - Ordered JSONL event log (`--event-log`) with monotonic nanoseconds, write counter, control incarnation, and final values.
-/// - Optional deterministic delayed-application AX setter mode (`--delayed-ax-ms <ms>`) that records whether a late
-///   AX write attempted to overwrite an intervening manual user edit.
+/// - Window 2 ("联系人草稿"): static Chinese label "联系人", editable NSTextField (`fixture-contact-field`).
+/// - Signal-driven dynamic mutations for testing:
+///   - `SIGUSR1`: opens a 3rd dynamic window ("补充说明草稿") with an editable field (`fixture-notes-field`).
+///   - `SIGUSR2`: replaces `deptField` in-place and increments its `incarnation` counter.
+/// - Ordered JSONL event log (`--event-log`) with monotonic nanoseconds, write counter, control incarnation,
+///   manual user edit tracking, delayed AX setter overwrite detection, and actual readback final values.
 
 struct TwoWindowArgs {
   var eventLogPath: String = ""
@@ -52,39 +53,42 @@ final class InstrumentedTextField: NSTextField {
   var fieldKey: String = ""
   var incarnation: Int = 1
   var delayMs: Int = 0
-  var onWriteEvent: ((String, String, Int, String) -> Void)?
-
-  private func applySuperAccessibilityValue(_ value: String) {
-    self.stringValue = value
-  }
+  var manualEditVersion: Int = 0
+  var onWriteEvent: ((String, String, String, Int, String, Bool) -> Void)?
 
   override func setAccessibilityValue(_ accessibilityValue: Any?) {
     let incoming = (accessibilityValue as? String) ?? ""
     if delayMs > 0 {
       let capturedInc = incarnation
+      let capturedManualVer = manualEditVersion
       DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
         guard let self = self else { return }
-        self.applySuperAccessibilityValue(incoming)
-        self.onWriteEvent?(self.fieldKey, incoming, capturedInc, "ax-delayed-set")
+        let overwroteManual = self.manualEditVersion != capturedManualVer
+        self.stringValue = incoming
+        let actualFinal = self.stringValue
+        self.onWriteEvent?(self.fieldKey, incoming, actualFinal, capturedInc, "ax-delayed-set", overwroteManual)
       }
       return
     }
     self.stringValue = incoming
-    onWriteEvent?(fieldKey, incoming, incarnation, "ax-set")
+    let actualFinal = self.stringValue
+    onWriteEvent?(fieldKey, incoming, actualFinal, incarnation, "ax-set", false)
   }
 }
 
-final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
+final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   let args: TwoWindowArgs
   var formWindow: NSWindow!
   var contactWindow: NSWindow!
   var extraWindow: NSWindow?
+  var formView: NSView!
   var deptField: InstrumentedTextField!
   var contactField: InstrumentedTextField!
   var secretField: SpySecureTextField!
   var reflectedStatusLabel: NSTextField!
 
   var writeCounter = 0
+  var manualEditCounter = 0
   var secureReadCounter = 0
   var lastAppliedReflectedNote = "Reflected-Prior-Secret-991"
 
@@ -118,6 +122,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
       "deptValue": deptField?.stringValue ?? "",
       "contactValue": contactField?.stringValue ?? "",
       "writeCounter": writeCounter,
+      "manualEditCounter": manualEditCounter,
       "secureReadCounter": secureReadCounter,
       "reflectedLabel": reflectedStatusLabel?.stringValue ?? "",
       "windowCount": extraWindow == nil ? 2 : 3,
@@ -129,27 +134,92 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  func recordWrite(field: String, value: String, incarnation: Int, source: String) {
+  func recordWrite(field: String, requested: String, actualFinal: String, incarnation: Int, source: String, overwroteManual: Bool) {
     writeCounter += 1
     reflectedStatusLabel.stringValue = "Applied: \(lastAppliedReflectedNote)"
     appendEvent([
       "type": "field_write",
       "field": field,
-      "value": value,
+      "requestedValue": requested,
+      "finalValue": actualFinal,
       "incarnation": incarnation,
       "source": source,
+      "overwroteManualEdit": overwroteManual,
       "writeCounter": writeCounter,
     ])
+    writeState()
+  }
+
+  func controlTextDidChange(_ obj: Notification) {
+    guard let field = obj.object as? InstrumentedTextField else { return }
+    field.manualEditVersion += 1
+    manualEditCounter += 1
+    appendEvent([
+      "type": "manual_user_edit",
+      "field": field.fieldKey,
+      "finalValue": field.stringValue,
+      "incarnation": field.incarnation,
+      "manualEditVersion": field.manualEditVersion,
+    ])
+    writeState()
+  }
+
+  func openThirdWindow() {
+    guard extraWindow == nil else { return }
+    let style: NSWindow.StyleMask = [.titled, .closable, .resizable]
+    let w3 = NSWindow(contentRect: NSRect(x: 340, y: 180, width: 360, height: 150), styleMask: style, backing: .buffered, defer: false)
+    w3.title = "补充说明草稿"
+    let v3 = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 150))
+    let lbl = NSTextField(labelWithString: "备注")
+    lbl.frame = NSRect(x: 20, y: 85, width: 80, height: 22)
+    lbl.setAccessibilityIdentifier("notes-static-label")
+    v3.addSubview(lbl)
+
+    let notesField = InstrumentedTextField(frame: NSRect(x: 110, y: 82, width: 220, height: 26))
+    notesField.fieldKey = "notes"
+    notesField.delayMs = args.delayedAxMs
+    notesField.delegate = self
+    notesField.setAccessibilityIdentifier("fixture-notes-field")
+    notesField.setAccessibilityLabel("备注")
+    notesField.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
+      self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
+    }
+    v3.addSubview(notesField)
+    w3.contentView = v3
+    w3.orderFrontRegardless()
+    w3.makeFirstResponder(nil)
+    extraWindow = w3
+    appendEvent(["type": "third_window_opened", "windowCount": 3])
+    writeState()
+  }
+
+  func replaceDeptControlInPlace() {
+    let nextInc = deptField.incarnation + 1
+    let currentFrame = deptField.frame
+    deptField.removeFromSuperview()
+    let replacement = InstrumentedTextField(frame: currentFrame)
+    replacement.fieldKey = "department"
+    replacement.incarnation = nextInc
+    replacement.delayMs = args.delayedAxMs
+    replacement.delegate = self
+    replacement.stringValue = ""
+    replacement.setAccessibilityIdentifier("fixture-dept-field")
+    replacement.setAccessibilityLabel("部门")
+    replacement.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
+      self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
+    }
+    formView.addSubview(replacement)
+    deptField = replacement
+    appendEvent(["type": "control_replaced", "field": "department", "incarnation": nextInc])
     writeState()
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     let style: NSWindow.StyleMask = [.titled, .closable, .resizable]
 
-    /* Window 1: Registration Form */
     formWindow = NSWindow(contentRect: NSRect(x: 120, y: 420, width: 420, height: 240), styleMask: style, backing: .buffered, defer: false)
     formWindow.title = "报名表草稿"
-    let formView = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 240))
+    formView = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 240))
 
     let deptLabel = NSTextField(labelWithString: "部门")
     deptLabel.frame = NSRect(x: 20, y: 185, width: 80, height: 22)
@@ -159,11 +229,12 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
     deptField = InstrumentedTextField(frame: NSRect(x: 110, y: 182, width: 260, height: 26))
     deptField.fieldKey = "department"
     deptField.delayMs = args.delayedAxMs
+    deptField.delegate = self
     deptField.stringValue = ""
     deptField.setAccessibilityIdentifier("fixture-dept-field")
     deptField.setAccessibilityLabel("部门")
-    deptField.onWriteEvent = { [weak self] f, v, inc, src in
-      self?.recordWrite(field: f, value: v, incarnation: inc, source: src)
+    deptField.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
+      self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
     }
     formView.addSubview(deptField)
 
@@ -183,7 +254,6 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
     }
     formView.addSubview(secretField)
 
-    /* Dynamic/reflected status label retaining a historical value even when fields are empty. */
     reflectedStatusLabel = NSTextField(labelWithString: "Applied: \(lastAppliedReflectedNote)")
     reflectedStatusLabel.frame = NSRect(x: 20, y: 80, width: 360, height: 22)
     reflectedStatusLabel.setAccessibilityIdentifier("applied-status-label")
@@ -196,7 +266,6 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
 
     formWindow.contentView = formView
 
-    /* Window 2: Contact Draft */
     contactWindow = NSWindow(contentRect: NSRect(x: 560, y: 420, width: 380, height: 180), styleMask: style, backing: .buffered, defer: false)
     contactWindow.title = "联系人草稿"
     let contactView = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 180))
@@ -209,11 +278,12 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
     contactField = InstrumentedTextField(frame: NSRect(x: 110, y: 112, width: 230, height: 26))
     contactField.fieldKey = "contact"
     contactField.delayMs = args.delayedAxMs
+    contactField.delegate = self
     contactField.stringValue = ""
     contactField.setAccessibilityIdentifier("fixture-contact-field")
     contactField.setAccessibilityLabel("联系人")
-    contactField.onWriteEvent = { [weak self] f, v, inc, src in
-      self?.recordWrite(field: f, value: v, incarnation: inc, source: src)
+    contactField.onWriteEvent = { [weak self] f, req, fin, inc, src, ov in
+      self?.recordWrite(field: f, requested: req, actualFinal: fin, incarnation: inc, source: src, overwroteManual: ov)
     }
     contactView.addSubview(contactField)
 
@@ -242,6 +312,17 @@ let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let delegate = TwoWindowFixtureDelegate(args: args)
 app.delegate = delegate
+
+let sigUsr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+signal(SIGUSR1, SIG_IGN)
+sigUsr1.setEventHandler { delegate.openThirdWindow() }
+sigUsr1.resume()
+
+let sigUsr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+signal(SIGUSR2, SIG_IGN)
+sigUsr2.setEventHandler { delegate.replaceDeptControlInPlace() }
+sigUsr2.resume()
+
 signal(SIGTERM) { _ in DispatchQueue.main.async { NSApp.terminate(nil) } }
 signal(SIGINT) { _ in DispatchQueue.main.async { NSApp.terminate(nil) } }
 app.run()

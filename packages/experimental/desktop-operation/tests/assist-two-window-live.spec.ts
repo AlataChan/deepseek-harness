@@ -27,7 +27,7 @@ describe.runIf(isMacArm64)('live macOS two-window disposable fixture with real n
 
   it('observes both windows with zero secure-field reads, excludes reflected labels, writes both fields non-activatingly, and runs local recovery check', async () => {
     workDir = await mkdtemp(join(tmpdir(), 'octopus-two-window-live-'))
-    const buildRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', workDir], {
+    const buildRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', workDir, '--allow-test-harness'], {
       encoding: 'utf8',
       timeout: 60_000,
     })
@@ -150,6 +150,7 @@ const edit1 = deptCtrl ? callOp({
   controlIdentifier: 'fixture-dept-field',
   controlTitle: deptCtrl.staticLabel || '部门',
   windowIndex: deptCtrl.windowIndex,
+  expectedWindowTitle: '报名表草稿',
   expectedPrevSha256: deptCtrl.localValueSha256 || '',
   newValue: 'Community Services',
   expectedRevocationSeq: obs.revocationSeq,
@@ -164,6 +165,7 @@ const edit2 = contactCtrl2 ? callOp({
   controlIdentifier: 'fixture-contact-field',
   controlTitle: contactCtrl2.staticLabel || '联系人',
   windowIndex: contactCtrl2.windowIndex,
+  expectedWindowTitle: '联系人草稿',
   expectedPrevSha256: contactCtrl2.localValueSha256 || '',
   newValue: 'Lin',
   expectedRevocationSeq: obs2.revocationSeq,
@@ -266,15 +268,26 @@ process.exit(0)
         .flatMap(w => w.controls)
         .find(c => c.identifier === 'fixture-dept-field')?.windowIndex ?? 0
 
-      /* Run post-termination local --recovery-check under lease.fd (zero model calls!). */
+      /* Missing --confirmed-terminated or --lock-path MUST fail closed! */
+      const badRec = spawnSync(helperBin, [
+        '--recovery-check',
+        '--pid', String(fixturePid),
+        '--control-id', 'fixture-dept-field',
+        '--window-index', String(deptWinIdx),
+      ], { encoding: 'utf8' })
+      expect(badRec.status).not.toBe(0)
+
+      /* Run post-termination local --recovery-check under lease.fd with exact window title (zero model calls!). */
       const recCheck = await new Promise<{ code: number; stdout: string }>((res) => {
         const child = spawn(helperBin, [
           '--recovery-check',
           '--pid', String(fixturePid),
           '--control-id', 'fixture-dept-field',
           '--window-index', String(deptWinIdx),
+          '--window-title', '报名表草稿',
           '--lock-path', lockPath,
           '--lease-fd', '3',
+          '--confirmed-terminated',
         ], { stdio: ['ignore', 'pipe', 'pipe', lease.fd] })
         let stdout = ''
         child.stdout?.on('data', (d) => { stdout += d.toString('utf8') })
