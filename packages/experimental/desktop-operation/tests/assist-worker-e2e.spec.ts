@@ -650,7 +650,9 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
         const { events } = await handle.read()
         expect(events.some(e => e.type === 'turn/start')).toBe(true)
         expect(events.some(e => e.type === 'tool/call')).toBe(true)
-        expect(events.some(e => e.type === 'tool/result')).toBe(true)
+        const toolResults = events.filter(e => e.type === 'tool/result')
+        expect(toolResults.length).toBeGreaterThanOrEqual(2)
+        expect(toolResults.some(e => e.type === 'tool/result' && e.data.meta !== undefined)).toBe(true)
         expect(events.some(e => e.type === 'assistant/message')).toBe(true)
         expect(events.some(e => e.type === 'turn/end')).toBe(true)
       } finally {
@@ -659,6 +661,57 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     } finally {
       await readerCtx.fiber.dispose()
     }
+
+    /* Regression: truncated SSE stream MUST report ok: false (outcome: 'error'), NEVER ok: true! */
+    const truncServer = createServer((_req, res) => {
+      res.setHeader('content-type', 'text/event-stream')
+      res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"m_t","model":"deepseek-flash","usage":{"input_tokens":1,"output_tokens":1}}}\n\n')
+      res.end()
+    })
+    truncServer.listen(0, '127.0.0.1')
+    await once(truncServer, 'listening')
+    cleanups.push(() => new Promise<void>((resolve) => { truncServer.close(() => resolve()) }))
+    const truncAddr = truncServer.address()
+    if (truncAddr === null || typeof truncAddr === 'string') throw new Error('missing port')
+    const truncEndpoint = `http://127.0.0.1:${String(truncAddr.port)}/anthropic/v1/messages`
+    const truncPolicy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      editEnabled: false,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: truncEndpoint,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const { route: truncRoute } = deriveVerifiedRoute(truncPolicy, {})
+    const truncRes = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-trunc-1',
+      policy: truncPolicy,
+      ticket: {
+        ticketId: 'ticket-trunc-1',
+        issuedAtMs: Date.now(),
+        taskText: 'Check truncated stream',
+        taskTextDigest: createHash('sha256').update('Check truncated stream', 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.two-window',
+        targetSigningTeam: 'adhoc',
+        targetVersion: '1.0',
+        appDisplayName: 'Two Window Fixture',
+        mode: 'guide',
+        imagePolicy: 'text-only',
+        route: truncRoute,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper,
+    })
+    expect(truncRes.ok).toBe(false)
+    expect(truncRes.outcome).toBe('error')
 
     /* Verify callHelperJson refuses heartbeat and shutdown frames cleanly without parsing them as JSON replies. */
     const { open } = await import('node:fs/promises')

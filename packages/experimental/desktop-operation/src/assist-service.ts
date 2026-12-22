@@ -610,7 +610,7 @@ export class DesktopAssistRuntime {
         throw new Error(`desktop-assist: helper observation failed: ${raw.error ?? 'unknown'}`)
       }
       if (raw.secureReadsAttempted > 0) {
-        this.revokeAndTerminate()
+        this.revokeAndTerminate({ markTeardownConfirmed: false })
         throw new Error('desktop-assist: security invariant violation — secure field read attempted')
       }
       if (this.grantGeneration !== generation || this.state !== 'active') {
@@ -1119,11 +1119,27 @@ export class DesktopAssistRuntime {
         throw new LlmError('desktop-assist: blocked dispatch with unauthorized system prompt', 'INVALID_REQUEST')
       }
       const allowedTools = new Set(this.admittedToolNames())
+      const expectedToolParamKeys: Readonly<Record<string, readonly string[]>> = {
+        observe_app: [],
+        point_to_control: ['controlRef', 'instruction'],
+        propose_edit: ['controlRef', 'requestedValue'],
+      }
       if (Array.isArray(body.tools)) {
         for (const t of body.tools) {
-          const name = typeof t === 'object' && t !== null && 'name' in t ? String(t.name) : ''
+          const obj = typeof t === 'object' && t !== null ? t as Record<string, unknown> : undefined
+          const name = obj !== undefined && typeof obj.name === 'string' ? obj.name : ''
           if (!allowedTools.has(name)) {
             throw new LlmError(`desktop-assist: blocked unapproved tool '${name}' in serialized request`, 'INVALID_REQUEST')
+          }
+          const schema = obj !== undefined && typeof obj.input_schema === 'object' && obj.input_schema !== null
+            ? obj.input_schema as Record<string, unknown>
+            : undefined
+          const props = schema !== undefined && typeof schema.properties === 'object' && schema.properties !== null
+            ? Object.keys(schema.properties as Record<string, unknown>).sort()
+            : []
+          const expectedKeys = [...(expectedToolParamKeys[name] ?? [])].sort()
+          if (props.length !== expectedKeys.length || props.some((k, i) => k !== expectedKeys[i])) {
+            throw new LlmError(`desktop-assist: blocked altered tool parameter schema for '${name}'`, 'INVALID_REQUEST')
           }
         }
       }
@@ -1141,7 +1157,9 @@ export class DesktopAssistRuntime {
         if (typeof blk !== 'object' || blk === null) return
         const b = blk as Record<string, unknown>
         if (b.type === 'text' && typeof b.text === 'string' && expectedTask.length > 0) {
-          if (b.text.includes(expectedTask)) sawExpectedTask = true
+          if (b.text === expectedTask || b.text.startsWith(`${expectedTask}\n\nObservation:\n`)) {
+            sawExpectedTask = true
+          }
         }
         if (b.type === 'image') {
           if (!allowImages) {

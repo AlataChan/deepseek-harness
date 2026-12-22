@@ -14,6 +14,7 @@
  */
 
 import { closeSync, readSync, writeSync } from 'node:fs'
+import { Socket } from 'node:net'
 import { basename, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
@@ -40,6 +41,7 @@ import {
   ASSIST_FRAME_TYPE_HEARTBEAT,
   ASSIST_FRAME_TYPE_JSON,
   ASSIST_FRAME_TYPE_SHUTDOWN,
+  ASSIST_MAX_FRAME_PAYLOAD_BYTES,
   computeChannelAuthDigest,
   encodeReadyFrame,
   MonotonicChannelSequencer,
@@ -190,6 +192,182 @@ function mapNativeEditOutcome(code: number): HelperEditExecutionResult['outcome'
 }
 
 /**
+ * Asynchronous helper bridge over the authenticated Unix socketpair (`net.Socket`) that
+ * consumes helper-initiated `SHUTDOWN` frames independently of active HTTP requests or
+ * tool waits, immediately revoking the active runtime with zero subsequent requests or edits.
+ */
+export function createAsyncSocketHelperBridge(
+  socketFd: number,
+  sequencer: MonotonicChannelSequencer,
+  onShutdown?: () => void,
+): AssistHelperBridge & {
+  sendStopAndAwaitAck(): Promise<Record<string, unknown>>
+  close(): void
+} {
+  const sock = new Socket({ fd: socketFd, readable: true, writable: true })
+  let rxBuf: Buffer = Buffer.alloc(0)
+  let closed = false
+  let pending: {
+    resolve: (obj: Record<string, unknown>) => void
+    reject: (err: Error) => void
+  } | undefined
+
+  const failPending = (err: Error): void => {
+    const cur = pending
+    pending = undefined
+    cur?.reject(err)
+  }
+
+  const handleClose = (reason: string): void => {
+    if (closed) return
+    closed = true
+    onShutdown?.()
+    failPending(new Error(reason))
+  }
+
+  sock.on('data', (chunk: Buffer) => {
+    rxBuf = rxBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk])
+    while (rxBuf.length >= ASSIST_FRAME_HEADER_SIZE) {
+      const peekPayloadLen = rxBuf.readUInt32BE(14)
+      if (peekPayloadLen > ASSIST_MAX_FRAME_PAYLOAD_BYTES) {
+        handleClose(`desktop-assist-worker: frame payload exceeds limit (${String(peekPayloadLen)} bytes)`)
+        sock.destroy()
+        return
+      }
+      const totalLen = ASSIST_FRAME_HEADER_SIZE + peekPayloadLen
+      if (rxBuf.length < totalLen) {
+        return
+      }
+      let meta
+      try {
+        meta = sequencer.acceptHeader(rxBuf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+      } catch (err: unknown) {
+        handleClose(err instanceof Error ? err.message : String(err))
+        sock.destroy()
+        return
+      }
+      const payload = rxBuf.subarray(ASSIST_FRAME_HEADER_SIZE, totalLen)
+      rxBuf = rxBuf.subarray(totalLen)
+
+      if (meta.frameType === ASSIST_FRAME_TYPE_SHUTDOWN) {
+        handleClose('desktop-assist-worker: received asynchronous shutdown frame from helper')
+        sock.destroy()
+        return
+      }
+      if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
+        failPending(new Error('desktop-assist-worker: unexpected heartbeat frame while awaiting JSON reply'))
+        continue
+      }
+      if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) {
+        handleClose(`desktop-assist-worker: unexpected helper frame type ${String(meta.frameType)}`)
+        sock.destroy()
+        return
+      }
+      try {
+        const parsed: unknown = JSON.parse(payload.toString('utf8'))
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          failPending(new Error('desktop-assist-worker: helper reply payload must be a JSON object'))
+          continue
+        }
+        const cur = pending
+        pending = undefined
+        cur?.resolve(parsed as Record<string, unknown>)
+      } catch (err: unknown) {
+        failPending(err instanceof Error ? err : new Error(String(err)))
+      }
+    }
+  })
+
+  sock.on('end', () => handleClose('desktop-assist-worker: helper socket closed (EOF)'))
+  sock.on('close', () => handleClose('desktop-assist-worker: helper socket closed'))
+  sock.on('error', err => handleClose(`desktop-assist-worker: helper socket error: ${err.message}`))
+
+  const requestJson = (req: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if (closed) {
+      return Promise.reject(new Error('desktop-assist-worker: helper channel is closed'))
+    }
+    if (pending !== undefined) {
+      return Promise.reject(new Error('desktop-assist-worker: concurrent helper JSON requests are forbidden'))
+    }
+    return new Promise((resolveReq, rejectReq) => {
+      pending = { resolve: resolveReq, reject: rejectReq }
+      try {
+        const frame = sequencer.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(req), 'utf8'))
+        sock.write(frame)
+      } catch (err: unknown) {
+        pending = undefined
+        rejectReq(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
+  }
+
+  return {
+    async observeApp() {
+      const resp = await requestJson({ op: 'observe_app' })
+      return {
+        ok: resp.ok === true,
+        revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
+        secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
+        windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
+        ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
+      }
+    },
+    async pointToControl(input) {
+      const resp = await requestJson({
+        op: 'point_to_control',
+        windowIndex: input.windowIndex,
+        controlIdentifier: input.controlIdentifier,
+        controlTitle: input.controlTitle,
+        label: input.label,
+      })
+      return {
+        ok: resp.ok === true,
+        fallbackToText: resp.fallbackToText !== false,
+        detail: typeof resp.detail === 'string' ? resp.detail : 'text fallback',
+      }
+    },
+    async proposeEdit(input) {
+      const resp = await requestJson({
+        op: 'propose_edit',
+        controlIdentifier: input.controlIdentifier,
+        controlTitle: input.controlTitle,
+        windowIndex: input.windowIndex,
+        expectedWindowTitle: input.expectedWindowTitle,
+        expectedDocument: input.expectedDocument,
+        expectedPrevSha256: input.expectedPrevSha256,
+        newValue: input.newValue,
+        expectedRevocationSeq: input.expectedRevocationSeq,
+      })
+      const rawOutcome = resp.outcome
+      const validOutcome = typeof rawOutcome === 'number'
+        && Number.isInteger(rawOutcome)
+        && rawOutcome >= 0
+        && rawOutcome <= 9
+      const contradictoryVerified = rawOutcome === 5 && resp.ok !== true
+      if (!validOutcome || contradictoryVerified) {
+        return {
+          outcome: 'ax-error',
+          detail: typeof resp.detail === 'string' && resp.detail.length > 0
+            ? resp.detail
+            : 'malformed or contradictory helper edit reply',
+        }
+      }
+      return {
+        outcome: mapNativeEditOutcome(rawOutcome),
+        detail: typeof resp.detail === 'string' ? resp.detail : '',
+      }
+    },
+    async sendStopAndAwaitAck() {
+      return requestJson({ op: 'stop' })
+    },
+    close() {
+      closed = true
+      sock.destroy()
+    },
+  }
+}
+
+/**
  * Create a live {@link AssistHelperBridge} backed by the authenticated helper socketpair.
  */
 export function createSocketHelperBridge(
@@ -325,6 +503,9 @@ export async function runSealedAssistWorkerSession(options: {
   readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
   readonly onBeforeConfirmTeardown?: () => Promise<void> | void
 }): Promise<{
+  readonly ok: boolean
+  readonly outcome: 'completed' | 'aborted' | 'error' | 'paused' | 'unresolved'
+  readonly error?: string
   readonly text: string
   readonly observedWindows: number
   readonly verifiedEdits: number
@@ -360,6 +541,7 @@ export async function runSealedAssistWorkerSession(options: {
     const guardRef: {
       current?: (request: Parameters<ReturnType<DesktopAssistRuntime['createPreDispatchGuard']>>[0]) => void
     } = {}
+    const flushSessionRef: { current?: () => Promise<void> } = {}
 
     const llm = new DeepSeekAdapter({
       options: () => resolveAdapterOptions({
@@ -370,7 +552,18 @@ export async function runSealedAssistWorkerSession(options: {
       resolveUserId: () => anonId,
       prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
       inlineImagesOnly: true,
-      beforeDispatch: (req) => {
+      beforeDispatch: async (req) => {
+        /* Durable flush checkpoint BEFORE every model HTTP attempt (blocks second edit when history cannot persist!). */
+        if (flushSessionRef.current !== undefined) {
+          try {
+            await flushSessionRef.current()
+          } catch (flushErr: unknown) {
+            activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+            throw new Error(
+              `desktop-assist: durable session persistence flush failed before dispatch: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`,
+            )
+          }
+        }
         if (guardRef.current === undefined) {
           throw new Error('desktop-assist: dispatch attempted before Agent setup committed grant')
         }
@@ -450,8 +643,25 @@ export async function runSealedAssistWorkerSession(options: {
             output: {
               schema: { type: 'json' },
               render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+              presentationMeta: (_args, value) => {
+                if (typeof value === 'object' && value !== null && !Array.isArray(value) && 'presentationMeta' in value) {
+                  return value.presentationMeta ?? {}
+                }
+                return {}
+              },
             },
             async execute(args, exec): Promise<JsonValue> {
+              /* Flush prior finalized events BEFORE authorizing another edit (covers multi-call turns!). */
+              if (flushSessionRef.current !== undefined) {
+                try {
+                  await flushSessionRef.current()
+                } catch (flushErr: unknown) {
+                  activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+                  throw new Error(
+                    `desktop-assist: durable session persistence flush failed before edit: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`,
+                  )
+                }
+              }
               const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
               const editRes = await activeRuntime.executeProposeEdit(callerId, {
                 toolCallId: String(exec.callId),
@@ -477,6 +687,10 @@ export async function runSealedAssistWorkerSession(options: {
       expectedTaskText: options.ticket.taskText,
     })
 
+    flushSessionRef.current = async () => {
+      await ctx.sessions.flush(handle.agent.session)
+    }
+
     const onRevoke = (): void => {
       handle.agent.cancel({ kind: 'user' })
     }
@@ -484,6 +698,8 @@ export async function runSealedAssistWorkerSession(options: {
 
     let finalText = ''
     let observedWindows = 0
+    let turnEndKind: 'completed' | 'aborted' | 'error' | undefined
+    let turnEndError: string | undefined
     try {
       const obs = await activeRuntime.executeObserveApp(owningAgentId)
       observedWindows = obs.windows?.length ?? 0
@@ -494,6 +710,7 @@ export async function runSealedAssistWorkerSession(options: {
         content: [{ type: 'text', text: `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}` }],
       }))
       await idlePromise
+      await ctx.sessions.flush(handle.agent.session)
 
       const events = handle.agent.session.snapshotEvents()
       for (const ev of events) {
@@ -505,6 +722,19 @@ export async function runSealedAssistWorkerSession(options: {
           }
           if (textParts.length > 0) finalText = textParts.join('')
         }
+        if (ev.type === 'turn/end') {
+          const reason = ev.data.reason
+          if (reason.kind === 'completed') {
+            turnEndKind = 'completed'
+          } else if (reason.kind === 'aborted' || reason.kind === 'interrupted') {
+            turnEndKind = 'aborted'
+          } else {
+            turnEndKind = 'error'
+            turnEndError = 'error' in reason && typeof reason.error === 'string'
+              ? reason.error
+              : JSON.stringify(reason)
+          }
+        }
       }
     } finally {
       activeRuntime.getRevocationSignal().removeEventListener('abort', onRevoke)
@@ -512,11 +742,29 @@ export async function runSealedAssistWorkerSession(options: {
       await ctx.fiber.dispose()
     }
 
+    const runtimeState = activeRuntime.getState()
+    const outcome: 'completed' | 'aborted' | 'error' | 'paused' | 'unresolved' = runtimeState === 'unresolved'
+      ? 'unresolved'
+      : runtimeState === 'paused'
+        ? 'paused'
+        : turnEndKind ?? 'error'
+    const ok = outcome === 'completed'
+
     /* Revoke grant BEFORE requesting Stop ACK, but defer teardownConfirmed until AFTER Stop ACK! */
     activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
     await options.onBeforeConfirmTeardown?.()
-    activeRuntime.confirmTeardown()
-    return { text: finalText, observedWindows, verifiedEdits, turns }
+    if (ok) {
+      activeRuntime.confirmTeardown()
+    }
+    return {
+      ok,
+      outcome,
+      ...(turnEndError === undefined ? {} : { error: turnEndError }),
+      text: finalText,
+      observedWindows,
+      verifiedEdits,
+      turns,
+    }
   } catch (error: unknown) {
     try { await ctx.fiber.dispose() } catch { /* ignore secondary disposal error */ }
     runtime?.revokeAndTerminate({ markTeardownConfirmed: false })
@@ -625,53 +873,58 @@ if (invokedAsAssistWorker(process.argv)) {
       })
 
       let liveRuntime: DesktopAssistRuntime | undefined
-      const bridge = createSocketHelperBridge(socketFd, sequencer, () => {
+      const bridge = createAsyncSocketHelperBridge(socketFd, sequencer, () => {
         liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
       })
       const sessionId = `sess_${ticketId}`
-      const result = await runSealedAssistWorkerSession({
-        dshHome,
-        sessionId,
-        agentId: `agent_${ticketId}`,
-        policy,
-        ticket: {
-          ticketId,
-          issuedAtMs,
-          taskText,
-          taskTextDigest,
-          targetPid: Number(ticketPayload.targetPid ?? 0),
-          ...(targetStartTimeMs !== undefined ? { targetStartTimeMs } : {}),
-          targetBundleId,
-          targetSigningTeam,
-          targetVersion,
-          appDisplayName: String(ticketPayload.appName ?? ''),
-          mode,
-          imagePolicy,
-          route: {
-            providerId,
-            modelId,
-            canonicalEndpointUrl: endpointUrl,
-            adapterId,
-            credentialRef,
-            isLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
-            routeDigest,
+      try {
+        const result = await runSealedAssistWorkerSession({
+          dshHome,
+          sessionId,
+          agentId: `agent_${ticketId}`,
+          policy,
+          ticket: {
+            ticketId,
+            issuedAtMs,
+            taskText,
+            taskTextDigest,
+            targetPid: Number(ticketPayload.targetPid ?? 0),
+            ...(targetStartTimeMs !== undefined ? { targetStartTimeMs } : {}),
+            targetBundleId,
+            targetSigningTeam,
+            targetVersion,
+            appDisplayName: String(ticketPayload.appName ?? ''),
+            mode,
+            imagePolicy,
+            route: {
+              providerId,
+              modelId,
+              canonicalEndpointUrl: endpointUrl,
+              adapterId,
+              credentialRef,
+              isLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
+              routeDigest,
+            },
+            observerHealthy: ticketPayload.observerHealthy === true,
+            channelAuthDigest,
           },
-          observerHealthy: ticketPayload.observerHealthy === true,
-          channelAuthDigest,
-        },
-        helper: bridge,
-        onRuntimeReady: (rt) => {
-          liveRuntime = rt
-        },
-        onBeforeConfirmTeardown: () => {
-          const ack = callHelperJson(socketFd, sequencer, { op: 'stop' })
-          if (ack.ok !== true || typeof ack.revocationSeq !== 'number') {
-            throw new Error(`desktop-assist-worker: helper Stop ACK rejected or malformed: ${JSON.stringify(ack)}`)
-          }
-        },
-      })
-      process.stdout.write(`${JSON.stringify({ ok: true, sessionId, ...result })}\n`)
-      process.exit(0)
+          helper: bridge,
+          onRuntimeReady: (rt) => {
+            liveRuntime = rt
+          },
+          onBeforeConfirmTeardown: async () => {
+            const ack = await bridge.sendStopAndAwaitAck()
+            if (ack.ok !== true || typeof ack.revocationSeq !== 'number') {
+              throw new Error(`desktop-assist-worker: helper Stop ACK rejected or malformed: ${JSON.stringify(ack)}`)
+            }
+          },
+        })
+        process.stdout.write(`${JSON.stringify({ sessionId, ...result })}\n`)
+        bridge.close()
+        process.exit(result.ok ? 0 : 1)
+      } finally {
+        bridge.close()
+      }
     } catch (error: unknown) {
       process.stderr.write(`desktop-assist-worker: ${error instanceof Error ? error.message : String(error)}\n`)
       process.exit(1)

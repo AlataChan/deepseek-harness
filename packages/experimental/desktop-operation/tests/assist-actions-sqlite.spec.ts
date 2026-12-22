@@ -478,14 +478,20 @@ describe('desktop_assist_actions SQLite first-use classification, corruption rej
       label: 'Edit verified, original session result unavailable',
       recoveryEligible: false,
     })
-    expect(reconcileAssistActionOutcome({ ...base, phase: 'prepared' }, 'succeeded', true)).toMatchObject({
+    expect(reconcileAssistActionOutcome({ ...base, phase: 'prepared' }, 'succeeded', true, true)).toMatchObject({
       effectivePhase: 'possibly-submitted',
       label: 'Result unknown. Check the field',
       recoveryEligible: true,
     })
-    /* Missing validated identity MUST keep recoveryEligible false while still warning user to check the field. */
+    /* Omitting affirmative targetAppInstance identity MUST keep recoveryEligible false! */
+    expect(reconcileAssistActionOutcome({ ...base, phase: 'prepared' }, 'succeeded', true)).toMatchObject({
+      effectivePhase: 'possibly-submitted',
+      label: 'Result unknown. Check the field',
+      recoveryEligible: false,
+    })
+    /* Missing validated document identity MUST keep recoveryEligible false even when targetAppInstance is true. */
     const { documentId: _omitDoc, ...baseWithoutDoc } = base
-    expect(reconcileAssistActionOutcome({ ...baseWithoutDoc, phase: 'prepared' }, 'succeeded', true)).toMatchObject({
+    expect(reconcileAssistActionOutcome({ ...baseWithoutDoc, phase: 'prepared' }, 'succeeded', true, true)).toMatchObject({
       effectivePhase: 'possibly-submitted',
       label: 'Result unknown. Check the field',
       recoveryEligible: false,

@@ -193,11 +193,11 @@ export function reconcileAssistActionOutcome(
   }
 
   /* `prepared`, `possibly-submitted`, or `unknown` -> unresolved; Recovery check eligible ONLY once terminated
-     AND validated original app instance, document, and control identity exist (plan line 228). */
+     AND affirmative validated original app instance, document, and control identity exist (plan line 228). */
   const actionHasIdentity = isNonEmptyString(action.documentId)
     && !action.documentId.startsWith('win:')
     && isNonEmptyString(action.controlIdentifier)
-  const identityOk = (hasValidatedTargetIdentity ?? true) && actionHasIdentity
+  const identityOk = hasValidatedTargetIdentity === true && actionHasIdentity
   return {
     actionId: action.actionId,
     durablePhase: action.phase,

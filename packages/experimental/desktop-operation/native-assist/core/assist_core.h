@@ -183,6 +183,14 @@ void assist_free_buffer(void *ptr);
 void assist_check_permissions(AssistPermissions *out_perms);
 char *assist_list_windows_json(int32_t filter_pid);
 
+bool assist_probe_ancestor_ax_liveness(
+  int32_t target_pid,
+  uint64_t expected_start_sec,
+  uint64_t expected_start_usec,
+  const char *expected_path,
+  int32_t timeout_ms
+);
+
 AssistInputDecision assist_classify_input_event(
   int64_t cg_event_type,
   int64_t f41_source_pid,

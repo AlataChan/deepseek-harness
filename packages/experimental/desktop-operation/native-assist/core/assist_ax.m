@@ -402,6 +402,46 @@ static char *json_object_to_cstr(id obj) {
   return out;
 }
 
+bool assist_probe_ancestor_ax_liveness(
+  int32_t target_pid,
+  uint64_t expected_start_sec,
+  uint64_t expected_start_usec,
+  const char *expected_path,
+  int32_t timeout_ms
+) {
+  if (target_pid <= 1 || timeout_ms <= 0 || !AXIsProcessTrusted()) {
+    return false;
+  }
+  AssistProcessInfo info;
+  if (!assist_get_process_info(target_pid, &info)) {
+    return false;
+  }
+  if (expected_start_sec > 0 && (info.start_sec != expected_start_sec || info.start_usec != expected_start_usec)) {
+    return false;
+  }
+  if (expected_path != NULL && expected_path[0] != '\0' && strcmp(info.path, expected_path) != 0) {
+    return false;
+  }
+  @autoreleasepool {
+    /* Fresh non-cached AXUIElement application handle; non-content-bearing kAXRoleAttribute round-trip only. */
+    AXUIElementRef app = AXUIElementCreateApplication(target_pid);
+    if (app == NULL) return false;
+    AXUIElementSetMessagingTimeout(app, (float)timeout_ms / 1000.0f);
+    CFTypeRef role_ref = NULL;
+    AXError err = AXUIElementCopyAttributeValue(app, kAXRoleAttribute, &role_ref);
+    bool alive = false;
+    if (err == kAXErrorSuccess && role_ref != NULL) {
+      if (CFGetTypeID(role_ref) == CFStringGetTypeID()) {
+        NSString *role = (__bridge NSString *)role_ref;
+        alive = [role isEqualToString:@"AXApplication"];
+      }
+      CFRelease(role_ref);
+    }
+    CFRelease(app);
+    return alive;
+  }
+}
+
 char *assist_list_windows_json(int32_t filter_pid) {
   @autoreleasepool {
     CFArrayRef list = CGWindowListCopyWindowInfo(

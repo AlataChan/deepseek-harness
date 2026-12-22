@@ -165,6 +165,10 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
   let expectedTauriPath = bundleRoot.map { "\($0)/Contents/MacOS/dsh-desktop" }
 
   var tauriFound = false
+  var tauriPid: Int32 = -1
+  var tauriStartSec: UInt64 = 0
+  var tauriStartUsec: UInt64 = 0
+  var tauriPath = ""
   var companionFound = false
   var curPid = gotParent ? parentInfo.ppid : -1
   var depth = 0
@@ -182,6 +186,10 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
       var tauriCs = AssistCodeSignInfo()
       if assist_verify_codesign_pid(curPid, signingMode, expectedTeamId, &tauriCs) {
         tauriFound = true
+        tauriPid = anc.pid
+        tauriStartSec = anc.start_sec
+        tauriStartUsec = anc.start_usec
+        tauriPath = ancPath
       }
       break
     }
@@ -209,6 +217,10 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
     "parentCodeSignOk": parentCsOk,
     "companionFound": companionFound,
     "tauriFound": tauriFound,
+    "tauriPid": tauriPid,
+    "tauriStartSec": tauriStartSec,
+    "tauriStartUsec": tauriStartUsec,
+    "tauriPath": tauriPath,
     "ancestryOk": ancestryOk,
   ]
 }
@@ -537,6 +549,7 @@ func terminateWorkerChecked(
 
 func runServe(configPath: String) {
   MacOSCompat.logStartupSummary()
+  var livenessMonitorActive = false
 
   let configData: Data
   if configPath == "-" {
@@ -710,7 +723,8 @@ func runServe(configPath: String) {
   let tapStarted = assist_observer_start(cfg.targetPid, true)
   if cfg.mode == "edit" && !tapStarted {
     #if !OCTOPUS_ALLOW_TEST_HARNESS
-    assist_observer_stop()
+    livenessMonitorActive = false
+  assist_observer_stop()
     emitJSON(["ok": false, "phase": "observer", "error": "Do it for me requires healthy Input Monitoring observer"])
     exit(6)
     #endif
@@ -722,7 +736,8 @@ func runServe(configPath: String) {
   var secretReadFd: Int32 = -1
   var secretWriteFd: Int32 = -1
   guard assist_create_worker_channel(&helperSock, &workerSock, &secretReadFd, &secretWriteFd) else {
-    assist_observer_stop()
+    livenessMonitorActive = false
+  assist_observer_stop()
     emitJSON(["ok": false, "phase": "channel", "error": "failed to create socketpair/pipe"])
     exit(7)
   }
@@ -774,7 +789,8 @@ func runServe(configPath: String) {
   close(secretReadFd)
 
   guard spawned, workerPid > 0 else {
-    assist_observer_stop()
+    livenessMonitorActive = false
+  assist_observer_stop()
     close(helperSock)
     close(secretWriteFd)
     emitJSON(["ok": false, "phase": "spawn", "error": String(cString: errBuf)])
@@ -783,7 +799,8 @@ func runServe(configPath: String) {
 
   var workerInfo = AssistProcessInfo()
   guard assist_get_process_info(workerPid, &workerInfo) else {
-    assist_observer_stop()
+    livenessMonitorActive = false
+  assist_observer_stop()
     close(helperSock)
     close(secretWriteFd)
     kill(workerPid, SIGKILL)
@@ -814,7 +831,8 @@ func runServe(configPath: String) {
   )
 
   guard handshakeOk else {
-    assist_observer_stop()
+    livenessMonitorActive = false
+  assist_observer_stop()
     close(secretWriteFd)
     close(helperSock)
     _ = terminateWorkerChecked(
@@ -832,7 +850,8 @@ func runServe(configPath: String) {
   var secretBytes = [UInt8](repeating: 0, count: 32)
   let rngRc = SecRandomCopyBytes(kSecRandomDefault, secretBytes.count, &secretBytes)
   guard rngRc == errSecSuccess else {
-    assist_observer_stop()
+    livenessMonitorActive = false
+  assist_observer_stop()
     close(secretWriteFd)
     close(helperSock)
     _ = terminateWorkerChecked(
@@ -851,7 +870,8 @@ func runServe(configPath: String) {
     assist_write_secret_and_close(secretWriteFd, buf.baseAddress, buf.count, &errBuf, errBuf.count)
   }
   guard secretSent else {
-    assist_observer_stop()
+    livenessMonitorActive = false
+  assist_observer_stop()
     close(helperSock)
     _ = terminateWorkerChecked(
       workerPid: workerPid,
@@ -907,7 +927,8 @@ func runServe(configPath: String) {
     }
     txSeq += 1
     if !sent {
-      assist_observer_stop()
+      livenessMonitorActive = false
+  assist_observer_stop()
       close(helperSock)
       _ = terminateWorkerChecked(
         workerPid: workerPid,
@@ -923,17 +944,62 @@ func runServe(configPath: String) {
 
   /* 9. Helper-owned state machine: mode, one-use observation permits, pause/stop latches, independent upstream & worker deadlines! */
   let heartbeatBudgetNs = UInt64(max(100, cfg.heartbeatMs * cfg.heartbeatMissLimit)) * 1_000_000
-  let upstreamDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
-  var workerDeadlineNs = upstreamDeadlineNs
+  let deadlineLock = NSLock()
+  var upstreamDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+  let readUpstreamDeadlineNs: () -> UInt64 = {
+    deadlineLock.lock()
+    defer { deadlineLock.unlock() }
+    return upstreamDeadlineNs
+  }
+  let refreshUpstreamDeadlineNs: (UInt64) -> Void = { nextNs in
+    deadlineLock.lock()
+    upstreamDeadlineNs = nextNs
+    deadlineLock.unlock()
+  }
+  var workerDeadlineNs = readUpstreamDeadlineNs()
   var observationPermitAvailable = true
   var hasObservedAtLeastOnce = false
   var running = true
   var cleanStopRequested = false
 
+  /* Direct non-content-bearing bounded AX liveness probe to exact signed Tauri ancestor on a separate queue. */
+  let verifiedTauriPid = (seal["tauriPid"] as? Int32) ?? -1
+  let verifiedTauriStartSec = (seal["tauriStartSec"] as? UInt64) ?? 0
+  let verifiedTauriStartUsec = (seal["tauriStartUsec"] as? UInt64) ?? 0
+  let verifiedTauriPath = (seal["tauriPath"] as? String) ?? ""
+  if verifiedTauriPid > 1 && !verifiedTauriPath.isEmpty {
+    livenessMonitorActive = true
+    DispatchQueue.global(qos: .utility).async {
+      let intervalUs = UInt32(max(50, cfg.heartbeatMs / 2) * 1000)
+      while livenessMonitorActive {
+        let probeStart = assist_monotonic_ns()
+        if probeStart >= readUpstreamDeadlineNs() {
+          assist_observer_trigger_ownership_loss()
+          break
+        }
+        let alive = assist_probe_ancestor_ax_liveness(
+          verifiedTauriPid,
+          verifiedTauriStartSec,
+          verifiedTauriStartUsec,
+          verifiedTauriPath,
+          cfg.heartbeatMs
+        )
+        if alive && assist_monotonic_ns() < readUpstreamDeadlineNs() {
+          refreshUpstreamDeadlineNs(assist_monotonic_ns() + heartbeatBudgetNs)
+        } else if assist_monotonic_ns() >= readUpstreamDeadlineNs() {
+          assist_observer_trigger_ownership_loss()
+          break
+        }
+        usleep(intervalUs)
+      }
+    }
+  }
+
   let runIpcLoop = {
     while running {
       let nowNs = assist_monotonic_ns()
-      let effectiveDeadlineNs = min(upstreamDeadlineNs, workerDeadlineNs)
+      let curUpstreamNs = readUpstreamDeadlineNs()
+      let effectiveDeadlineNs = min(curUpstreamNs, workerDeadlineNs)
       if nowNs >= effectiveDeadlineNs {
         assist_observer_trigger_ownership_loss()
         break
@@ -960,7 +1026,8 @@ func runServe(configPath: String) {
       if frameType == FRAME_TYPE_HEARTBEAT {
         /* Worker-only heartbeat refreshes worker liveness, NEVER the upstream ownership deadline! */
         let hbNow = assist_monotonic_ns()
-        if hbNow >= upstreamDeadlineNs {
+        let hbUpstreamNs = readUpstreamDeadlineNs()
+        if hbNow >= hbUpstreamNs {
           assist_observer_trigger_ownership_loss()
           break
         }
@@ -976,11 +1043,12 @@ func runServe(configPath: String) {
         ]
         if let d = try? JSONSerialization.data(withJSONObject: hbResp) {
           let hbSendNow = assist_monotonic_ns()
-          if hbSendNow >= upstreamDeadlineNs {
+          let hbSendUp = readUpstreamDeadlineNs()
+          if hbSendNow >= hbSendUp {
             assist_observer_trigger_ownership_loss()
             break
           }
-          let hbSendMs = Int32(max(1, min(Int64(cfg.heartbeatMs), Int64((upstreamDeadlineNs - hbSendNow) / 1_000_000))))
+          let hbSendMs = Int32(max(1, min(Int64(cfg.heartbeatMs), Int64((hbSendUp - hbSendNow) / 1_000_000))))
           _ = d.withUnsafeBytes { p in
             assist_send_frame(helperSock, txSeq, FRAME_TYPE_HEARTBEAT, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), hbSendMs)
           }
@@ -1065,7 +1133,7 @@ func runServe(configPath: String) {
             let requireHealthy = true
             #endif
             var detailBuf = [CChar](repeating: 0, count: 256)
-            let editOwnershipDeadlineNs = min(upstreamDeadlineNs, workerDeadlineNs)
+            let editOwnershipDeadlineNs = min(readUpstreamDeadlineNs(), workerDeadlineNs)
             let editRes = assist_execute_background_edit(
               cfg.targetPid,
               cid,
@@ -1135,7 +1203,7 @@ func runServe(configPath: String) {
 
       if let d = try? JSONSerialization.data(withJSONObject: respObj) {
         let sendNowNs = assist_monotonic_ns()
-        let sendDeadlineNs = min(upstreamDeadlineNs, workerDeadlineNs)
+        let sendDeadlineNs = min(readUpstreamDeadlineNs(), workerDeadlineNs)
         if sendNowNs >= sendDeadlineNs {
           assist_observer_trigger_ownership_loss()
           break
@@ -1205,6 +1273,7 @@ func runServe(configPath: String) {
     runIpcLoop()
   }
 
+  livenessMonitorActive = false
   assist_observer_stop()
   if cleanStopRequested {
     /* Allow worker to consume Stop ACK, confirm teardown, and exit cleanly within a brief grace window. */
@@ -1234,6 +1303,24 @@ func runServe(configPath: String) {
 
 /* Entry point */
 let argv = Array(CommandLine.arguments.dropFirst())
+if argv.contains("--probe-ancestor-ax-liveness") {
+  var pid: Int32 = -1
+  var timeoutMs: Int32 = 500
+  if let idx = argv.firstIndex(of: "--pid"), idx + 1 < argv.count {
+    pid = Int32(argv[idx + 1]) ?? -1
+  }
+  if let idx = argv.firstIndex(of: "--timeout-ms"), idx + 1 < argv.count {
+    timeoutMs = Int32(argv[idx + 1]) ?? 500
+  }
+  var info = AssistProcessInfo()
+  let gotInfo = pid > 1 && assist_get_process_info(pid, &info)
+  let t0 = assist_monotonic_ns()
+  let alive = gotInfo && assist_probe_ancestor_ax_liveness(pid, info.start_sec, info.start_usec, cStringFromTuple(info.path), timeoutMs)
+  let elapsedMs = (assist_monotonic_ns() - t0) / 1_000_000
+  emitJSON(["ok": alive, "pid": pid, "elapsedMs": elapsedMs])
+  exit(alive ? 0 : 1)
+}
+
 if argv.contains("--probe") {
   var filterPid: Int32 = 0
   if let idx = argv.firstIndex(of: "--pid"), idx + 1 < argv.count {
