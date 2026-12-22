@@ -97,6 +97,67 @@ export function signDesktopMachO(app: string, identity: string, team: string, en
     }
   }
 }
+/**
+ * Verify static signatures across the outer `.app` bundle, every Mach-O binary,
+ * and every nested code bundle without executing any bundled code.
+ * Does not rely on `codesign --deep` alone.
+ * @param app - assembled or mounted `.app` bundle path.
+ * @param mode - `'internal'` (ad-hoc + verified upstream Node) or `'public'` (Developer ID).
+ * @param team - expected Developer ID TeamIdentifier when `mode === 'public'`.
+ */
+export function verifyDesktopBundleSignatures(
+  app: string,
+  mode: 'internal' | 'public',
+  team?: string,
+): void {
+  const expectedTeam = team?.trim()
+  if (mode === 'public' && !expectedTeam) {
+    throw new Error('Public bundle signature verification requires an explicit Developer ID TeamIdentifier')
+  }
+  const outerDeep = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', app], { encoding: 'utf8' })
+  if (outerDeep.status !== 0) {
+    throw new Error(`Outer bundle codesign --verify --deep --strict failed for ${app}: ${outerDeep.stderr}`)
+  }
+  const verifyTarget = (targetPath: string, label: string): void => {
+    const strict = spawnSync('/usr/bin/codesign', ['--verify', '--strict', targetPath], { encoding: 'utf8' })
+    if (strict.status !== 0) {
+      throw new Error(`Static codesign --verify --strict failed for ${label} (${targetPath}): ${strict.stderr}`)
+    }
+    const detail = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', targetPath], { encoding: 'utf8' })
+    if (detail.status !== 0) {
+      throw new Error(`Static codesign --display failed for ${label} (${targetPath}): ${detail.stderr}`)
+    }
+    if (mode === 'public') {
+      const out = detail.stderr
+      if (/^Signature=adhoc$/m.test(out) || /flags=[^\n]*adhoc/.test(out)) {
+        throw new Error(`Public ${label} must not be ad-hoc signed (${targetPath}):\n${out}`)
+      }
+      if (!out.split('\n').includes(`TeamIdentifier=${expectedTeam}`)
+        || !/flags=.*runtime/.test(out)
+        || !/^Timestamp=/m.test(out)) {
+        throw new Error(`Public ${label} lacks required TeamIdentifier=${expectedTeam}, hardened runtime, or timestamp (${targetPath}):\n${out}`)
+      }
+    }
+  }
+
+  verifyTarget(app, 'outer application')
+  if (mode === 'public') {
+    const req = spawnSync(
+      '/usr/bin/codesign',
+      ['--verify', '-R', `anchor apple generic and certificate leaf[subject.OU] = "${expectedTeam}"`, app],
+      { encoding: 'utf8' },
+    )
+    if (req.status !== 0) {
+      throw new Error(`Public outer application failed Developer ID anchor/OU requirement (${app}): ${req.stderr}`)
+    }
+  }
+
+  const contents = join(app, 'Contents')
+  for (const path of [...machOFiles(contents), ...nestedCodeBundles(contents)]) {
+    verifyTarget(path, 'embedded native binary/bundle')
+  }
+}
+
 /** Post-seal verification result for the bundled Octopus desktop assistance helper. */
 export interface AssistSealVerification {
   readonly helperPath: string
@@ -122,6 +183,10 @@ export function verifyAssistHelperAfterSeal(
   team?: string,
   options?: { readonly allowBundledExecution?: boolean },
 ): AssistSealVerification {
+  const expectedTeam = team?.trim()
+  if (mode === 'public' && !expectedTeam) {
+    throw new Error('Public assist verification requires an explicit Developer ID TeamIdentifier')
+  }
   const allowExecution = options?.allowBundledExecution ?? (mode === 'internal')
   const helpersDir = join(app, 'Contents/Helpers')
   const helperEntries = readdirSync(helpersDir).sort()
@@ -183,7 +248,10 @@ export function verifyAssistHelperAfterSeal(
       throw new Error(`${binPath} missing designated requirement after outer seal: ${req.stderr}`)
     }
     if (mode === 'public') {
-      if (!team || !detail.split('\n').includes(`TeamIdentifier=${team}`)
+      if (/^Signature=adhoc$/m.test(detail) || /flags=[^\n]*adhoc/.test(detail)) {
+        throw new Error(`${binPath} must not be ad-hoc signed in public mode:\n${detail}`)
+      }
+      if (!expectedTeam || !detail.split('\n').includes(`TeamIdentifier=${expectedTeam}`)
         || !/flags=.*runtime/.test(detail) || !/^Timestamp=/m.test(detail)) {
         throw new Error(`${binPath} lacks Developer ID TeamIdentifier, hardened runtime, or timestamp after outer seal:\n${detail}`)
       }
@@ -203,7 +271,10 @@ export function verifyAssistHelperAfterSeal(
     throw new Error(`Bundled node at ${nodePath} was replaced with an assist helper/diagnostic binary`)
   }
   if (mode === 'public') {
-    if (!team || !nodeDisplay.stderr.split('\n').includes(`TeamIdentifier=${team}`)
+    if (/^Signature=adhoc$/m.test(nodeDisplay.stderr) || /flags=[^\n]*adhoc/.test(nodeDisplay.stderr)) {
+      throw new Error(`Bundled node at ${nodePath} must not be ad-hoc signed in public mode:\n${nodeDisplay.stderr}`)
+    }
+    if (!expectedTeam || !nodeDisplay.stderr.split('\n').includes(`TeamIdentifier=${expectedTeam}`)
       || !/flags=.*runtime/.test(nodeDisplay.stderr) || !/^Timestamp=/m.test(nodeDisplay.stderr)) {
       throw new Error(`Bundled node at ${nodePath} lacks Developer ID TeamIdentifier, hardened runtime, or timestamp:\n${nodeDisplay.stderr}`)
     }
@@ -249,7 +320,7 @@ export function verifyAssistHelperAfterSeal(
       '--signing-mode', mode === 'public' ? 'public-developer-id' : 'internal-adhoc',
       '--require-js-closure',
       '--manifest', manifestPath,
-      ...(mode === 'public' && team ? ['--team-id', team] : []),
+      ...(mode === 'public' && expectedTeam ? ['--team-id', expectedTeam] : []),
     ]
     const sealRes = spawnSync(helperPath, sealArgs, { encoding: 'utf8', env: {} })
     if (sealRes.status !== 0) {
@@ -273,7 +344,10 @@ export function verifyAssistHelperAfterSeal(
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [app, identity, team, entitlements] = process.argv.slice(2)
   if (app === '--prepare' && identity) prepareDesktopMachO(identity)
-  else if (app === '--verify-assist-static' && identity && (team === 'internal' || team === 'public')) {
+  else if (app === '--verify-bundle' && identity && (team === 'internal' || team === 'public')) {
+    verifyDesktopBundleSignatures(identity, team, entitlements)
+    process.stdout.write(`verify-desktop-bundle-signatures OK: ${JSON.stringify({ app: identity, mode: team })}\n`)
+  } else if (app === '--verify-assist-static' && identity && (team === 'internal' || team === 'public')) {
     const res = verifyAssistHelperAfterSeal(identity, team, entitlements, { allowBundledExecution: false })
     process.stdout.write(`verify-assist-seal-static OK: ${JSON.stringify(res)}\n`)
   } else if (app === '--verify-assist' && identity && (team === 'internal' || team === 'public')) {

@@ -250,7 +250,10 @@ if [[ "$CUA_MODE" == bundled ]]; then
     || fail "Unsigned cua-driver digest check failed"
   ok "Pinned standalone cua-driver staged and verified unsigned"
 else
-  info "Skipping bundled cua-driver staging (--cua-mode $CUA_MODE)"
+  info "Skipping bundled cua-driver staging (--cua-mode $CUA_MODE); removing any stale bundled cua-driver"
+  rm -rf \
+    "$DESKTOP_OPERATION_PLUGIN/native/cua-driver" \
+    "$DESKTOP_OPERATION_PLUGIN/native/cua-driver.exe"
 fi
 
 if [[ "$ARCH" == arm64 && "$CUA_MODE" != excluded-baseline ]]; then
@@ -273,13 +276,15 @@ if [[ "$ARCH" == arm64 && "$CUA_MODE" != excluded-baseline ]]; then
     --include-js "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js:$HARNESS_ASSIST_LIB/assist-worker.js" \
     || fail "Failed to build and seal Octopus native assistance helper"
   ok "Octopus native assistance helper and sealed harness-lib manifest staged"
-elif [[ "$ARCH" == arm64 && "$CUA_MODE" == excluded-baseline ]]; then
+elif [[ "$CUA_MODE" == excluded-baseline ]]; then
   info "Removing generated Octopus assistance payloads for excluded-baseline mode..."
   rm -rf \
     "$APP_BUNDLE/Contents/Helpers/octopus-assist-helper" \
     "$APP_BUNDLE/Contents/Helpers/octopus-assist-diagnostic-fixture" \
-    "$RESOURCES/assist"
-  ok "Removed generated Octopus assistance payloads for excluded-baseline"
+    "$RESOURCES/assist" \
+    "$DESKTOP_OPERATION_PLUGIN/native/cua-driver" \
+    "$DESKTOP_OPERATION_PLUGIN/native/cua-driver.exe"
+  ok "Removed generated Octopus assistance and cua-driver payloads for excluded-baseline"
 fi
 
 if [[ "$ARCH" == arm64 ]]; then
@@ -355,7 +360,10 @@ else
       || fail "Post-seal assist helper identity check failed (internal)"
   fi
   info "Running readiness checklist before sealing prepared bytes..."
-  if ! DSH_DESKTOP_CUA_MODE="${CUA_MODE:-bundled}" bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" "$APP_BUNDLE"; then
+  if ! DSH_DESKTOP_CUA_MODE="${CUA_MODE:-bundled}" \
+    DSH_DESKTOP_VERIFY_PHASE=prepare \
+    DSH_DESKTOP_VERIFY_MODE=internal \
+    bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" --phase prepare --mode internal --cua-mode "${CUA_MODE:-bundled}" "$APP_BUNDLE"; then
     fail "Readiness checklist failed — no prepared application or DMG produced"
   fi
   if [[ "$PHASE" == prepare ]]; then
@@ -368,11 +376,18 @@ if [[ "$BUILD_MODE" == public ]]; then
   node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" "$APP_BUNDLE" \
     "$DSH_MAC_SIGNING_IDENTITY" "$DSH_MAC_TEAM_ID" "$REPO_ROOT/scripts/desktop-node-entitlements.plist"
   /usr/bin/codesign --force --entitlements "$REPO_ROOT/scripts/desktop-app-entitlements.plist" "${SIGN_ARGS[@]}" "$APP_BUNDLE"
+  # Static codesign + Team ID + hardened runtime + timestamp across outer app and every Mach-O/nested bundle
+  # ONLY while signing keychain is live; runtime execution checks run after keychain removal.
+  node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-bundle "$APP_BUNDLE" public "$DSH_MAC_TEAM_ID" \
+    || fail "Post-seal static bundle signature check failed (public)"
   if [[ "$ARCH" == arm64 && "${CUA_MODE:-bundled}" != excluded-baseline ]]; then
     # Static codesign + Team ID + manifest digest checks ONLY while signing keychain is live;
     # runtime execution checks run after keychain removal in verify-desktop-bundle.sh.
     node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-assist-static "$APP_BUNDLE" public "$DSH_MAC_TEAM_ID" \
       || fail "Post-seal static assist helper identity check failed (public)"
+  elif [[ "${CUA_MODE:-bundled}" == excluded-baseline ]]; then
+    node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-payload-absence "$APP_BUNDLE" --cua-mode excluded-baseline --arch "$ARCH" \
+      || fail "Post-seal excluded-baseline payload absence check failed (public)"
   fi
 fi
 if ! /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"; then

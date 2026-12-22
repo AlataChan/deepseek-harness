@@ -5,14 +5,51 @@
 # check fails loud. `build-dmg.sh` runs this before creating the DMG, so a
 # broken bundle can never reach a user.
 #
-# Usage: bash scripts/verify-desktop-bundle.sh [path-to-.app]
+# Usage: bash scripts/verify-desktop-bundle.sh [--phase prepare|mounted] [--mode internal|public] [--team-id TEAM] [--cua-mode bundled|download-prep|excluded-baseline] [path-to-.app]
 
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="${1:-$REPO_ROOT/apps/desktop/src-tauri/target/release/bundle/macos/octopus_DSH.app}"
+VERIFY_PHASE_ARG=""
+VERIFY_MODE_ARG=""
+VERIFY_TEAM_ID_ARG=""
+CUA_MODE_ARG=""
+APP=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --phase) VERIFY_PHASE_ARG="${2:?Missing --phase value}"; shift 2 ;;
+    --mode) VERIFY_MODE_ARG="${2:?Missing --mode value}"; shift 2 ;;
+    --team-id) VERIFY_TEAM_ID_ARG="${2:?Missing --team-id value}"; shift 2 ;;
+    --cua-mode) CUA_MODE_ARG="${2:?Missing --cua-mode value}"; shift 2 ;;
+    --*) printf 'Unknown verify-desktop-bundle.sh option: %s\n' "$1" >&2; exit 1 ;;
+    *)
+      if [[ -n "$APP" ]]; then
+        printf 'Unexpected extra positional argument: %s\n' "$1" >&2
+        exit 1
+      fi
+      APP="$1"
+      shift
+      ;;
+  esac
+done
+APP="${APP:-$REPO_ROOT/apps/desktop/src-tauri/target/release/bundle/macos/octopus_DSH.app}"
 APP="$(cd "$(dirname -- "$APP")" && pwd)/$(basename -- "$APP")"
 RES="$APP/Contents/Resources/resources"
+
+RESOLVE_ARGS=(resolve-context)
+if [[ -n "$VERIFY_PHASE_ARG" ]]; then RESOLVE_ARGS+=(--phase "$VERIFY_PHASE_ARG"); fi
+if [[ -n "$VERIFY_MODE_ARG" ]]; then RESOLVE_ARGS+=(--mode "$VERIFY_MODE_ARG"); fi
+if [[ -n "$VERIFY_TEAM_ID_ARG" ]]; then RESOLVE_ARGS+=(--team-id "$VERIFY_TEAM_ID_ARG"); fi
+if [[ -n "$CUA_MODE_ARG" ]]; then RESOLVE_ARGS+=(--cua-mode "$CUA_MODE_ARG"); fi
+VERIFY_CTX_JSON="$(node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" "${RESOLVE_ARGS[@]}")" || {
+  printf 'Failed to resolve macOS desktop bundle verification context\n' >&2
+  exit 1
+}
+VERIFY_PHASE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).phase)' "$VERIFY_CTX_JSON")"
+VERIFY_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).mode)' "$VERIFY_CTX_JSON")"
+VERIFY_TEAM_ID="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).teamId ?? "")' "$VERIFY_CTX_JSON")"
+CUA_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).cuaMode)' "$VERIFY_CTX_JSON")"
+ASSIST_SIGNING_MODE="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).assistSigningMode)' "$VERIFY_CTX_JSON")"
 
 PASS=0
 FAIL=0
@@ -734,11 +771,17 @@ else
   bad "desktop-operation is missing the flock addon copied by stage-agent-desktop-assets"
 fi
 
-CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
 if "$RES/node" "$REPO_ROOT/scripts/verify-desktop-cua-hygiene.mjs" --resources "$RES" --require-cua --cua-mode "$CUA_MODE" --platform darwin >/dev/null 2>&1; then
   ok "desktop-operation Cua hygiene passed (--cua-mode $CUA_MODE)"
 else
   bad "desktop-operation Cua asset or license hygiene check failed (--cua-mode $CUA_MODE)"
+fi
+if [[ "$CUA_MODE" == "excluded-baseline" || "$CUA_MODE" == "download-prep" ]]; then
+  if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-payload-absence "$APP" --cua-mode "$CUA_MODE" --arch "$BUNDLE_NODE_ARCH" >/dev/null; then
+    ok "desktop-operation payload absence verified (--cua-mode $CUA_MODE)"
+  else
+    bad "desktop-operation stale payload detected (--cua-mode $CUA_MODE)"
+  fi
 fi
 
 # desktop-browser carries the dual-face browser-operation UI + platform-gated
@@ -1119,16 +1162,19 @@ fi
 # as “已损坏”. Developer ID + notarization is the real Gatekeeper pass;
 # this check only refuses a broken signature.
 
-head_ "Checking code signature"
-if codesign --verify --deep "$APP" 2>/dev/null; then
-  SIGN_INFO="$(codesign -dv "$APP" 2>&1 || true)"
-  if grep -q "Signature=adhoc\|flags=.*adhoc" <<<"$SIGN_INFO"; then
-    ok "Signature is intact (adhoc). Downloaded copies still need xattr -cr or the DMG installer"
+head_ "Checking code signature (phase=$VERIFY_PHASE, mode=$VERIFY_MODE)"
+VERIFY_BUNDLE_ARGS=(--verify-bundle "$APP" "$VERIFY_MODE")
+if [[ -n "$VERIFY_TEAM_ID" ]]; then
+  VERIFY_BUNDLE_ARGS+=("$VERIFY_TEAM_ID")
+fi
+if node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" "${VERIFY_BUNDLE_ARGS[@]}" >/dev/null; then
+  if [[ "$VERIFY_MODE" == "public" ]]; then
+    ok "Public Developer ID signature, TeamIdentifier=$VERIFY_TEAM_ID, hardened runtime, and timestamp verified across outer app and all native binaries"
   else
-    ok "Signature is intact"
+    ok "Strict signatures verified across outer app and all embedded native binaries (mode=internal, phase=$VERIFY_PHASE)"
   fi
 else
-  bad "Code signature missing or stale — Gatekeeper will say the app is damaged after a WeChat/browser download"
+  bad "Code signature verification failed (phase=$VERIFY_PHASE, mode=$VERIFY_MODE)"
 fi
 
 # Public operations must pass against installed code before packaging.
@@ -1172,10 +1218,16 @@ else
 fi
 
 # Octopus Desktop Assistance P0 native helper, sealed manifest, and harness-lib closure checks (target arm64).
-CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
 TARGET_BUNDLE_ARCH="$("$RES/node" -p process.arch 2>/dev/null || uname -m)"
-if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]]; then
-  head_ "Checking Octopus Desktop Assistance P0 helper, sealed closure, and diagnostic fixture"
+if [[ "$CUA_MODE" == "excluded-baseline" ]]; then
+  head_ "Checking excluded-baseline removes stale Octopus Desktop Assistance and Cua payloads"
+  if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-payload-absence "$APP" --cua-mode excluded-baseline --arch "$TARGET_BUNDLE_ARCH" >/dev/null; then
+    ok "Zero stale cua-driver, octopus-assist-helper, diagnostic fixture, or resources/assist payloads in excluded-baseline bundle"
+  else
+    bad "Stale Octopus assistance payload detected in excluded-baseline bundle"
+  fi
+elif [[ "$TARGET_BUNDLE_ARCH" == "arm64" ]]; then
+  head_ "Checking Octopus Desktop Assistance P0 helper, sealed closure, and diagnostic fixture (phase=$VERIFY_PHASE, mode=$VERIFY_MODE)"
   ASSIST_HELPERS_DIR="$APP/Contents/Helpers"
   ASSIST_HELPER="$ASSIST_HELPERS_DIR/octopus-assist-helper"
   ASSIST_DIAG="$ASSIST_HELPERS_DIR/octopus-assist-diagnostic-fixture"
@@ -1214,46 +1266,29 @@ if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]];
     fi
   fi
   if [[ -x "$ASSIST_HELPER" && -f "$ASSIST_RES/manifest.json" ]]; then
-    BUNDLE_BUILD_MODE="$("$RES/node" -e 'try { const b = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(b.buildMode === "public" ? "public" : "internal"); } catch { process.stdout.write("internal"); }' "$RES/build-info.json" 2>/dev/null || echo internal)"
-    if [[ "$BUNDLE_BUILD_MODE" == "public" ]]; then
-      SEAL_TEAM_ARGS=()
-      if [[ -n "${DSH_MAC_TEAM_ID:-}" ]]; then
-        SEAL_TEAM_ARGS=(--team-id "$DSH_MAC_TEAM_ID")
-      fi
-      SEAL_JSON="$("$ASSIST_HELPER" --verify-seal --signing-mode public-developer-id --require-js-closure --manifest "$ASSIST_RES/manifest.json" "${SEAL_TEAM_ARGS[@]}" 2>/dev/null || true)"
-    else
-      SEAL_JSON="$("$ASSIST_HELPER" --verify-seal --signing-mode internal-adhoc --require-js-closure --manifest "$ASSIST_RES/manifest.json" 2>/dev/null || true)"
+    VERIFY_ASSIST_ARGS=(--verify-assist "$APP" "$VERIFY_MODE")
+    if [[ -n "$VERIFY_TEAM_ID" ]]; then
+      VERIFY_ASSIST_ARGS+=("$VERIFY_TEAM_ID")
     fi
-    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.manifestOk === true && d.allowTestHarness === false ? 0 : 1)' "$SEAL_JSON" 2>/dev/null; then
-      ok "octopus-assist-helper --verify-seal --require-js-closure passed (production build verified, mode=$BUNDLE_BUILD_MODE)"
+    if node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" "${VERIFY_ASSIST_ARGS[@]}" >/dev/null; then
+      ok "octopus-assist-helper static identity, TeamIdentifier, bundled Node, and --verify-seal passed (mode=$VERIFY_MODE, signing=$ASSIST_SIGNING_MODE)"
     else
-      bad "octopus-assist-helper --verify-seal --require-js-closure failed or test-harness helper detected (mode=$BUNDLE_BUILD_MODE)"
+      bad "octopus-assist-helper post-seal verification failed (mode=$VERIFY_MODE, signing=$ASSIST_SIGNING_MODE)"
     fi
-    if "$ASSIST_HELPER" --self-test-capture-mask >/dev/null 2>&1; then
+    if MASK_JSON="$("$ASSIST_HELPER" --self-test-capture-mask 2>/dev/null)" \
+      && "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true ? 0 : 1)' "$MASK_JSON" 2>/dev/null; then
       ok "octopus-assist-helper --self-test-capture-mask passed"
     else
       bad "octopus-assist-helper --self-test-capture-mask failed"
     fi
   fi
   if [[ -x "$ASSIST_DIAG" ]]; then
-    DIAG_JSON="$("$ASSIST_DIAG" 2>/dev/null || true)"
-    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.executed > 0 && d.passed === d.executed && d.failed === 0 ? 0 : 1)' "$DIAG_JSON" 2>/dev/null; then
+    if DIAG_JSON="$("$ASSIST_DIAG" 2>/dev/null)" \
+      && "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.executed > 0 && d.passed === d.executed && d.failed === 0 ? 0 : 1)' "$DIAG_JSON" 2>/dev/null; then
       ok "octopus-assist-diagnostic-fixture default suite passed with executed > 0, passed === executed, and failed === 0"
     else
       bad "octopus-assist-diagnostic-fixture default suite failed or reported zero executed cases"
     fi
-  fi
-elif [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" == "excluded-baseline" ]]; then
-  head_ "Checking excluded-baseline removes stale Octopus Desktop Assistance payloads"
-  STALE_ASSIST_FOUND=0
-  if [[ -e "$APP/Contents/Helpers/octopus-assist-helper" || -e "$APP/Contents/Helpers/octopus-assist-diagnostic-fixture" || -e "$RES/assist" ]]; then
-    STALE_ASSIST_FOUND=1
-  fi
-  STALE_APP_WIDE="$(find "$APP" \( -name 'octopus-assist-helper' -o -name 'octopus-assist-diagnostic-fixture' \) | wc -l | tr -d ' ')"
-  if [[ "$STALE_ASSIST_FOUND" -eq 0 && "$STALE_APP_WIDE" == "0" ]]; then
-    ok "Zero stale octopus-assist-helper, diagnostic fixture, or resources/assist payloads in excluded-baseline bundle"
-  else
-    bad "Stale Octopus assistance payload detected in excluded-baseline bundle"
   fi
 fi
 

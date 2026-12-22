@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
 import { refreshPreparedMacOSApplication } from './desktop-macos-preparation.ts'
-import { prepareDesktopMachO, verifyAssistHelperAfterSeal } from './sign-desktop-macos.ts'
+import { prepareDesktopMachO, verifyAssistHelperAfterSeal, verifyDesktopBundleSignatures } from './sign-desktop-macos.ts'
 import {
   MAX_CUA_INSTALLER_DELTA_BYTES,
   scanDesktopCuaHygiene,
@@ -99,6 +99,9 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
 
     const outerVerify = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', app], { encoding: 'utf8' })
     expect(outerVerify.status, outerVerify.stderr).toBe(0)
+    expect(() => { verifyDesktopBundleSignatures(app, 'internal') }).not.toThrow()
+    expect(() => { verifyDesktopBundleSignatures(app, 'public', 'SYNTH12345') })
+      .toThrow(/must not be ad-hoc signed|Developer ID|lacks required TeamIdentifier/)
 
     const assistCheck = verifyAssistHelperAfterSeal(app, 'internal')
     expect(assistCheck.helperIdentifier).toBe('com.octopus.dsh.assist-helper')

@@ -19,6 +19,10 @@ on:
         type: choice
         options: [bundled, download-prep, excluded-baseline]
         default: bundled
+      assist_qualification:
+        description: Require full P0 desktop-assist qualification (--assist-only) instead of noninteractive smoke
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -35,6 +39,7 @@ jobs:
       DSH_TELEMETRY_DISABLED: '1'
       DSH_DESKTOP_BUILD_MODE: ${{ inputs.build_mode || 'internal' }}
       DSH_DESKTOP_CUA_MODE: ${{ inputs.cua_mode || 'bundled' }}
+      DSH_DESKTOP_ASSIST_QUALIFICATION: ${{ inputs.assist_qualification || false }}
       DSH_BUILD_ARTIFACT_NAME: octopus_DSH_DMG-${{ inputs.architecture || 'arm64' }}-${{ github.run_id }}-${{ github.run_attempt }}
       DSH_BUILD_WORKFLOW: .github/workflows/desktop-macos.yml
       DSH_MAC_SIGNING_IDENTITY: ${{ vars.DSH_MAC_SIGNING_IDENTITY }}
@@ -72,7 +77,7 @@ jobs:
       - name: Verify desktop release decisions and native unsigned refusal
         shell: pwsh
         run: |
-          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts --maxWorkers=2
+          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts scripts/sign-desktop-macos.spec.ts scripts/verify-desktop-macos-gates.spec.ts --maxWorkers=2
           if ($LASTEXITCODE -ne 0) { throw "Desktop release controls failed" }
       - name: Build workspace libraries and clients
         run: pnpm run build
@@ -138,29 +143,55 @@ jobs:
         run: |
           set -euo pipefail
           images=(dist/*.dmg)
-          [[ ${#images[@]} == 1 ]] || exit 1
+          manifests=(dist/*.dmg.release.json)
+          [[ ${#images[@]} == 1 ]] || { printf 'Expected exactly 1 DMG in dist/, found %s\n' "${#images[@]}" >&2; exit 1; }
+          [[ ${#manifests[@]} == 1 ]] || { printf 'Expected exactly 1 release manifest in dist/, found %s\n' "${#manifests[@]}" >&2; exit 1; }
           mountpoint="$(mktemp -d)"
           installed="$RUNNER_TEMP/installed-cua-check"
-          trap 'hdiutil detach "$mountpoint" || true; rm -rf "$mountpoint" "$installed"' EXIT
+          cleanup() {
+            local status=$?
+            if mount | grep -Fq " on $mountpoint "; then
+              if ! hdiutil detach "$mountpoint"; then
+                status=1
+              fi
+            fi
+            rm -rf "$mountpoint" "$installed"
+            return "$status"
+          }
+          trap cleanup EXIT
           hdiutil verify "${images[0]}"
           hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "${images[0]}"
-          bash scripts/verify-desktop-bundle.sh "$mountpoint/octopus_DSH.app"
+          team_args=()
+          if [[ "$DSH_DESKTOP_BUILD_MODE" == "public" ]]; then
+            [[ -n "${DSH_MAC_TEAM_ID:-}" ]] || { printf 'Mounted public verification requires DSH_MAC_TEAM_ID\n' >&2; exit 1; }
+            team_args=(--team-id "$DSH_MAC_TEAM_ID")
+          fi
+          node --import tsx/esm scripts/verify-desktop-macos-gates.ts verify-mounted-manifest \
+            "${manifests[0]}" "${images[0]}" "$mountpoint/octopus_DSH.app" \
+            --mode "$DSH_DESKTOP_BUILD_MODE" \
+            ${team_args[@]+"${team_args[@]}"}
+          bash scripts/verify-desktop-bundle.sh \
+            --phase mounted \
+            --mode "$DSH_DESKTOP_BUILD_MODE" \
+            ${team_args[@]+"${team_args[@]}"} \
+            --cua-mode "$DSH_DESKTOP_CUA_MODE" \
+            "$mountpoint/octopus_DSH.app"
           mkdir -p "$installed"
           ditto "$mountpoint/octopus_DSH.app" "$installed/octopus_DSH.app"
-          xattr -cr "$installed/octopus_DSH.app" || true
-          node scripts/verify-desktop-operation-macos-installed.mjs "$installed/octopus_DSH.app"
-          if [[ "$DSH_BUILD_ARCH" == "arm64" ]]; then
-            assist_out="$(node scripts/verify-desktop-operation-macos-installed.mjs --assist-only "$installed/octopus_DSH.app" || true)"
-            printf '%s\n' "$assist_out"
-            node -e '
-              const line = process.argv[1].split("\n").find(l => l.startsWith("macos-installed-assist: "));
-              if (!line) throw new Error("missing macos-installed-assist summary");
-              const s = JSON.parse(line.slice("macos-installed-assist: ".length));
-              if (s.failed !== 0 || s.executed < 14) {
-                throw new Error("noninteractive desktop-assist installed gate failed: " + JSON.stringify(s));
-              }
-            ' "$assist_out"
+          if [[ "$DSH_DESKTOP_BUILD_MODE" == "internal" ]]; then
+            xattr -cr "$installed/octopus_DSH.app"
           fi
+          qualify_args=()
+          if [[ "${DSH_DESKTOP_ASSIST_QUALIFICATION:-false}" == "true" ]]; then
+            qualify_args=(--require-assist-qualification)
+          fi
+          node --import tsx/esm scripts/verify-desktop-macos-gates.ts verify-installed \
+            "$installed/octopus_DSH.app" \
+            --arch "$DSH_BUILD_ARCH" \
+            --mode "$DSH_DESKTOP_BUILD_MODE" \
+            ${team_args[@]+"${team_args[@]}"} \
+            --cua-mode "$DSH_DESKTOP_CUA_MODE" \
+            ${qualify_args[@]+"${qualify_args[@]}"}
       - name: Upload the disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

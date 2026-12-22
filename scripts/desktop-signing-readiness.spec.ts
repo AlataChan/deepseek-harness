@@ -32,7 +32,7 @@ node() {
   if [[ "$*" == *'preparation.ts record'* ]]; then printf 'seal\\n' >> "$TRACE"; : > "$SEAL";
   elif [[ "$*" == *'preparation.ts verify'* ]]; then printf 'verify\\n' >> "$TRACE"; fi
 }
-bash() { printf 'readiness\\n' >> "$TRACE"; [[ "$FAIL_READINESS" == false ]]; }
+bash() { printf 'readiness:%s\\n' "$*" >> "$TRACE"; [[ "$FAIL_READINESS" == false ]]; }
 ${branch}
 `], { encoding: 'utf8', timeout: 5000, env: {
         PATH: process.env.PATH, HOME: root, REPO_ROOT: root, APP_BUNDLE: join(root, 'App'), RESOURCES: root,
@@ -43,8 +43,51 @@ ${branch}
       expect(result.status, result.stderr).toBe(failReadiness && phase === 'prepare' ? 1 : 0)
       expect(existsSync(seal)).toBe(phase === 'sign' || (phase === 'prepare' && !failReadiness))
       if (phase === 'sign') expect(calls).toEqual(['verify'])
-      else expect(calls).toContain('readiness')
+      else {
+        const readinessLine = calls.find(line => line.startsWith('readiness:'))
+        expect(readinessLine).toBeDefined()
+        expect(readinessLine).toContain('--phase prepare --mode internal')
+      }
       if (phase === 'prepare' && !failReadiness) expect(calls.at(-1)).toBe('seal')
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+it.skipIf(process.platform === 'win32')('runs only static signing checks during public --sign-prepared without executing bundled code', () => {
+  const pubStart = script.indexOf('if [[ "$BUILD_MODE" == public ]]; then\n  node --import')
+  const pubEnd = script.indexOf('if ! /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"; then', pubStart)
+  expect(pubStart).toBeGreaterThan(0)
+  expect(pubEnd).toBeGreaterThan(pubStart)
+  const pubBranch = script.slice(pubStart, pubEnd).replaceAll('/usr/bin/codesign', 'codesign_probe')
+  const root = mkdtempSync(join(tmpdir(), 'desktop-public-static-sign-'))
+  try {
+    for (const cuaMode of ['bundled', 'download-prep', 'excluded-baseline'] as const) {
+      const trace = join(root, `trace-${cuaMode}`)
+      writeFileSync(trace, '')
+      const result = spawnSync('bash', ['-c', `
+set -euo pipefail
+fail() { exit 1; }
+codesign_probe() { printf 'codesign:%s\\n' "$*" >> "$TRACE"; }
+node() { printf 'node:%s\\n' "$*" >> "$TRACE"; }
+bash() { printf 'FORBIDDEN_BASH:%s\\n' "$*" >> "$TRACE"; exit 99; }
+SIGN_ARGS=(--sign "Developer ID" --options runtime --timestamp)
+${pubBranch}
+`], { encoding: 'utf8', timeout: 5000, env: {
+        PATH: process.env.PATH, HOME: root, REPO_ROOT: root, APP_BUNDLE: join(root, 'App'),
+        ARCH: 'arm64', BUILD_MODE: 'public', CUA_MODE: cuaMode,
+        DSH_MAC_SIGNING_IDENTITY: 'Developer ID', DSH_MAC_TEAM_ID: 'SYNTH12345', TRACE: trace,
+      } })
+      expect(result.status, result.stderr).toBe(0)
+      const calls = readFileSync(trace, 'utf8').trim().split('\n')
+      expect(calls.some(line => line.startsWith('FORBIDDEN_BASH:'))).toBe(false)
+      expect(calls.some(line => line.includes('--verify-bundle') && line.includes('public SYNTH12345'))).toBe(true)
+      expect(calls.some(line => line.includes('--verify-assist ') && !line.includes('--verify-assist-static'))).toBe(false)
+      if (cuaMode === 'excluded-baseline') {
+        expect(calls.some(line => line.includes('verify-payload-absence') && line.includes('excluded-baseline'))).toBe(true)
+        expect(calls.some(line => line.includes('--verify-assist-static'))).toBe(false)
+      } else {
+        expect(calls.some(line => line.includes('--verify-assist-static') && line.includes('public SYNTH12345'))).toBe(true)
+      }
     }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
