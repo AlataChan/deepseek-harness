@@ -91,28 +91,60 @@ struct NativeConfirmView: View {
   }
 }
 
-/// Compact non-activating floating control bar.
-struct NativeControlBarView: View {
+/// Observable main-actor model backing the native floating control bar so mode-specific labels
+/// switch immediately between `Next` / `Take over` and `Resume` upon user takeover or resume.
+@MainActor
+final class NativeControlBarModel: ObservableObject {
   let i18n: SealedI18n
   let appName: String
   let mode: String
   let imagePolicy: String
-  let progressText: String
+  @Published var isPaused: Bool = false
+  @Published var progressText: String
+
+  init(i18n: SealedI18n, appName: String, mode: String, imagePolicy: String, progressText: String) {
+    self.i18n = i18n
+    self.appName = appName
+    self.mode = mode
+    self.imagePolicy = imagePolicy
+    self.progressText = progressText
+  }
+
+  var primaryButtonLabel: String {
+    if isPaused {
+      return i18n.text("bar.resume")
+    }
+    return mode == "edit" ? i18n.text("bar.takeOver") : i18n.text("bar.next")
+  }
+
+  func applyPausedState(_ paused: Bool) {
+    isPaused = paused
+    if paused {
+      progressText = i18n.text("bar.inControl")
+    } else {
+      progressText = i18n.text(mode == "edit" ? "confirm.modeEdit" : "confirm.modeGuide")
+    }
+  }
+}
+
+/// Compact non-activating floating control bar.
+struct NativeControlBarView: View {
+  @ObservedObject var model: NativeControlBarModel
   let onPrimary: () -> Void
   let onStop: () -> Void
 
   var body: some View {
     HStack(spacing: 10) {
       VStack(alignment: .leading, spacing: 2) {
-        Text(appName).font(.caption).bold()
-        Text(progressText).font(.caption2).foregroundColor(.secondary)
-        Text(imagePolicy == "masked" ? i18n.text("bar.maskedImages") : i18n.text("bar.textOnly"))
+        Text(model.appName).font(.caption).bold()
+        Text(model.progressText).font(.caption2).foregroundColor(.secondary)
+        Text(model.imagePolicy == "masked" ? model.i18n.text("bar.maskedImages") : model.i18n.text("bar.textOnly"))
           .font(.caption2)
           .foregroundColor(.secondary)
       }
       Spacer()
-      Button(mode == "edit" ? i18n.text("bar.takeOver") : i18n.text("bar.next"), action: onPrimary)
-      Button(i18n.text("bar.stop"), action: onStop)
+      Button(model.primaryButtonLabel, action: onPrimary)
+      Button(model.i18n.text("bar.stop"), action: onStop)
     }
     .padding(10)
     .frame(minWidth: 360)

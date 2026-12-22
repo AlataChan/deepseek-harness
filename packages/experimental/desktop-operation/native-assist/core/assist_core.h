@@ -177,6 +177,11 @@ bool assist_recv_frame(
   int32_t timeout_ms
 );
 
+/* Wait for either sock_fd readability (1), wake_fd readability after draining (2), timeout (0), or error/HUP (-1). */
+int assist_poll_socket_or_wake(int sock_fd, int wake_fd, int32_t timeout_ms);
+/* Clear FD_CLOEXEC on an inherited descriptor before execv in --setpgid-exec. */
+bool assist_clear_cloexec(int fd);
+
 void assist_free_buffer(void *ptr);
 
 /* AX & EventTap & Permissions (-O3 Objective-C core) */

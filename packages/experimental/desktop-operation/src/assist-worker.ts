@@ -200,6 +200,10 @@ export function createAsyncSocketHelperBridge(
   socketFd: number,
   sequencer: MonotonicChannelSequencer,
   onShutdown?: () => void,
+  options?: {
+    readonly onControlEvent?: (action: 'next' | 'resume' | 'takeover', revocationSeq?: number) => void
+    readonly heartbeatIntervalMs?: number
+  },
 ): AssistHelperBridge & {
   sendStopAndAwaitAck(): Promise<Record<string, unknown>>
   close(): void
@@ -207,10 +211,18 @@ export function createAsyncSocketHelperBridge(
   const sock = new Socket({ fd: socketFd, readable: true, writable: true })
   let rxBuf: Buffer = Buffer.alloc(0)
   let closed = false
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined
   let pending: {
     resolve: (obj: Record<string, unknown>) => void
     reject: (err: Error) => void
   } | undefined
+
+  const stopHeartbeat = (): void => {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = undefined
+    }
+  }
 
   const failPending = (err: Error): void => {
     const cur = pending
@@ -221,8 +233,22 @@ export function createAsyncSocketHelperBridge(
   const handleClose = (reason: string): void => {
     if (closed) return
     closed = true
+    stopHeartbeat()
     onShutdown?.()
     failPending(new Error(reason))
+  }
+
+  if (options?.heartbeatIntervalMs !== undefined && options.heartbeatIntervalMs > 0) {
+    heartbeatTimer = setInterval(() => {
+      if (closed || sock.destroyed) return
+      try {
+        const frame = sequencer.encodeNext(ASSIST_FRAME_TYPE_HEARTBEAT, Buffer.alloc(0))
+        sock.write(frame)
+      } catch {
+        // Ignore transient write errors; socket error/close handlers revoke cleanly.
+      }
+    }, Math.max(50, Math.floor(options.heartbeatIntervalMs)))
+    heartbeatTimer.unref?.()
   }
 
   sock.on('data', (chunk: Buffer) => {
@@ -255,7 +281,22 @@ export function createAsyncSocketHelperBridge(
         return
       }
       if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
-        failPending(new Error('desktop-assist-worker: unexpected heartbeat frame while awaiting JSON reply'))
+        /* Consume helper heartbeat_ack without disturbing any in-flight JSON RPC! */
+        try {
+          if (payload.length > 0) {
+            const ack = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+            if (ack.stopFlag === true) {
+              handleClose('desktop-assist-worker: helper heartbeat_ack signaled stopFlag')
+              sock.destroy()
+              return
+            }
+          }
+        } catch {
+          // Malformed heartbeat_ack payload closes fail-closed.
+          handleClose('desktop-assist-worker: malformed helper heartbeat_ack payload')
+          sock.destroy()
+          return
+        }
         continue
       }
       if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) {
@@ -269,9 +310,15 @@ export function createAsyncSocketHelperBridge(
           failPending(new Error('desktop-assist-worker: helper reply payload must be a JSON object'))
           continue
         }
+        const obj = parsed as Record<string, unknown>
+        if (obj.type === 'control_event' && (obj.action === 'next' || obj.action === 'resume' || obj.action === 'takeover')) {
+          const revSeq = typeof obj.revocationSeq === 'number' ? obj.revocationSeq : undefined
+          options?.onControlEvent?.(obj.action, revSeq)
+          continue
+        }
         const cur = pending
         pending = undefined
-        cur?.resolve(parsed as Record<string, unknown>)
+        cur?.resolve(obj)
       } catch (err: unknown) {
         failPending(err instanceof Error ? err : new Error(String(err)))
       }
@@ -362,6 +409,7 @@ export function createAsyncSocketHelperBridge(
     },
     close() {
       closed = true
+      stopHeartbeat()
       sock.destroy()
     },
   }
@@ -873,9 +921,30 @@ if (invokedAsAssistWorker(process.argv)) {
       })
 
       let liveRuntime: DesktopAssistRuntime | undefined
-      const bridge = createAsyncSocketHelperBridge(socketFd, sequencer, () => {
-        liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
-      })
+      const bridge = createAsyncSocketHelperBridge(
+        socketFd,
+        sequencer,
+        () => {
+          liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
+        },
+        {
+          heartbeatIntervalMs: Math.max(100, Math.floor(policy.helperHeartbeatMs / 2)),
+          onControlEvent: (action) => {
+            if (liveRuntime === undefined) return
+            try {
+              if (action === 'next') {
+                liveRuntime.grantNativeNext()
+              } else if (action === 'resume') {
+                liveRuntime.resumeFromNative()
+              } else if (action === 'takeover') {
+                liveRuntime.revokeAndPause()
+              }
+            } catch {
+              /* Ignore out-of-state control event if runtime already transitioned to stopping/terminated. */
+            }
+          },
+        },
+      )
       const sessionId = `sess_${ticketId}`
       try {
         const result = await runSealedAssistWorkerSession({

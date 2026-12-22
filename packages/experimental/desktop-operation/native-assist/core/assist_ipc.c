@@ -724,6 +724,49 @@ bool assist_recv_frame(
   return true;
 }
 
+int assist_poll_socket_or_wake(int sock_fd, int wake_fd, int32_t timeout_ms) {
+  if (sock_fd < 0 || timeout_ms < 0) return -1;
+  struct pollfd pfds[2];
+  nfds_t count = 1;
+  pfds[0].fd = sock_fd;
+  pfds[0].events = POLLIN;
+  pfds[0].revents = 0;
+  if (wake_fd >= 0) {
+    pfds[1].fd = wake_fd;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    count = 2;
+  }
+  int rc = poll(pfds, count, timeout_ms);
+  if (rc == 0) return 0;
+  if (rc < 0) {
+    if (errno == EINTR) return 2;
+    return -1;
+  }
+  if (count == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+    uint8_t drain[64];
+    while (read(wake_fd, drain, sizeof(drain)) > 0) {}
+    return 2;
+  }
+  if (pfds[0].revents & POLLIN) {
+    return 1;
+  }
+  if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+    return -1;
+  }
+  return 0;
+}
+
+bool assist_clear_cloexec(int fd) {
+  if (fd < 0) return false;
+  int flags = fcntl(fd, F_GETFD);
+  if (flags < 0) return false;
+  if ((flags & FD_CLOEXEC) != 0) {
+    if (fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) != 0) return false;
+  }
+  return true;
+}
+
 void assist_free_buffer(void *ptr) {
   free(ptr);
 }
