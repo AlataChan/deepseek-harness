@@ -599,6 +599,12 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/llm/llm-deepseek/src/index.ts', klass: 'A', reason: 'Re-exports DeepSeekPreDispatchRequest for the optional pre-dispatch authorization hook.' },
   { path: 'packages/llm/llm-deepseek/src/serialize.ts', klass: 'A', reason: 'Supports optional omission of image-handle text and rejection of tool-change blocks in fixed-tool strict inline mode.' },
   { path: 'packages/llm/llm-deepseek/src/types.ts', klass: 'A', reason: 'Declares optional inlineImagesOnly and beforeDispatch options on DeepSeekAdapterOptions.' },
+  { path: 'packages/preset/agent-preset-registry/src/index.ts', klass: 'A', reason: 'Adds registerReadOnlyHistoryPolicy and registerReservedPresetGuard for read-only cold desktop-assist history and ticket-gated reserved preset admission.' },
+  { path: 'packages/api/session-controller/src/types.ts', klass: 'A', reason: 'Adds optional readOnly and displayTitle metadata on SessionSummary and SessionWireHeader for read-only desktop-assist history.' },
+  { path: 'packages/api/session-controller/src/list.ts', klass: 'A', reason: 'Applies registered read-only cold history policy to session listing and search without promoting or exposing inconsistent cwd-less records.' },
+  { path: 'packages/api/session-controller/src/history.ts', klass: 'A', reason: 'Serves cold read-only snapshots for reserved desktop-assist sessions with readOnly header flag and without live Agent promotion.' },
+  { path: 'packages/api/session-controller/src/agent.ts', klass: 'A', reason: 'Rejects generic resume/activation of reserved read-only desktop-assist sessions before side effects.' },
+  { path: 'packages/api/session-controller/src/commands.ts', klass: 'A', reason: 'Rejects forking reserved read-only desktop-assist sessions before any side effect.' },
 ]
 
 /**

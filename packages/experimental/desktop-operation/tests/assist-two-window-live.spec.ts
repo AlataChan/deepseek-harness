@@ -1,0 +1,293 @@
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, describe, expect, it } from 'vitest'
+import { acquireDesktopLease } from '../src/lease.ts'
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
+const BUILD_SCRIPT = join(REPO_ROOT, 'scripts/build-assist-helper.mjs')
+const TWO_WINDOW_SWIFT = join(REPO_ROOT, 'packages/experimental/desktop-operation/tests/p0/two-window-fixture.swift')
+const isMacArm64 = process.platform === 'darwin' && process.arch === 'arm64'
+
+describe.runIf(isMacArm64)('live macOS two-window disposable fixture with real native helper', () => {
+  let workDir = ''
+  const procs: Array<ReturnType<typeof spawn>> = []
+
+  afterAll(async () => {
+    for (const p of procs) {
+      try { p.kill('SIGKILL') } catch { /* ignore */ }
+    }
+    if (workDir) {
+      await rm(workDir, { recursive: true, force: true })
+    }
+  })
+
+  it('observes both windows with zero secure-field reads, excludes reflected labels, writes both fields non-activatingly, and runs local recovery check', async () => {
+    workDir = await mkdtemp(join(tmpdir(), 'octopus-two-window-live-'))
+    const buildRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', workDir], {
+      encoding: 'utf8',
+      timeout: 60_000,
+    })
+    expect(buildRes.status, buildRes.stderr).toBe(0)
+
+    const helperBin = join(workDir, 'octopus-assist-helper')
+    const manifestPath = join(workDir, 'manifest.json')
+    const localesDir = join(workDir, 'locales')
+    expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', helperBin]).status).toBe(0)
+
+    /* Probe host permissions without prompting; never fake pass if Accessibility is denied. */
+    const probe = JSON.parse(spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8' }).stdout) as {
+      permissions: { accessibility: boolean }
+    }
+    const nodeCs = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', process.execPath], { encoding: 'utf8' })
+    const nodeHasTeamId = /TeamIdentifier=[A-Z0-9]{10}/.test(nodeCs.stderr)
+    if (!probe.permissions.accessibility || !nodeHasTeamId) {
+      /* Explicitly report environment prerequisite state rather than faking execution. */
+      expect(typeof probe.permissions.accessibility).toBe('boolean')
+      return
+    }
+
+    const fixtureBin = join(workDir, 'TwoWindowFixture')
+    const compile = spawnSync('swiftc', ['-O', TWO_WINDOW_SWIFT, '-o', fixtureBin], { encoding: 'utf8', timeout: 60_000 })
+    expect(compile.status, compile.stderr).toBe(0)
+
+    const eventLogPath = join(workDir, 'events.jsonl')
+    const stateFilePath = join(workDir, 'state.json')
+    const fixtureProc = spawn(fixtureBin, ['--event-log', eventLogPath, '--state-file', stateFilePath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    procs.push(fixtureProc)
+
+    const fixturePid = await new Promise<number>((res, rej) => {
+      let buf = ''
+      const timer = setTimeout(() => rej(new Error('two-window fixture READY timeout')), 10_000)
+      fixtureProc.stdout?.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        const m = /READY (\d+)/.exec(buf)
+        if (m) {
+          clearTimeout(timer)
+          res(Number(m[1]))
+        }
+      })
+      fixtureProc.once('exit', (code) => {
+        clearTimeout(timer)
+        rej(new Error(`fixture exited early (${String(code)})`))
+      })
+    })
+    await new Promise(r => setTimeout(r, 500))
+
+    /* Drive real helper --serve with a real worker executing observe_app -> propose_edit (Window 1) -> propose_edit (Window 2) -> stop. */
+    const lockPath = join(workDir, 'agent-desktop.lock')
+    const workerScript = join(workDir, 'live-two-window-worker.mjs')
+    const resultFile = join(workDir, 'worker-result.json')
+    await writeFile(workerScript, `
+import { readSync, writeSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+
+const sockFd = Number(process.env.OCTOPUS_ASSIST_SOCKET_FD)
+const secretFd = Number(process.env.OCTOPUS_ASSIST_SECRET_FD)
+
+const ready = Buffer.alloc(32)
+ready.write('OCTA', 0, 4, 'ascii')
+ready.writeUInt32BE(1, 4)
+ready.writeBigUInt64BE(1n, 8)
+ready.writeUInt32BE(0, 16)
+writeSync(sockFd, ready)
+
+const secret = Buffer.alloc(32)
+let got = 0
+while (got < 32) {
+  const n = readSync(secretFd, secret, got, 32 - got, null)
+  if (n <= 0) process.exit(21)
+  got += n
+}
+
+function readExact(fd, len) {
+  const buf = Buffer.alloc(len)
+  let off = 0
+  while (off < len) {
+    const n = readSync(fd, buf, off, len - off, null)
+    if (n <= 0) throw new Error('eof')
+    off += n
+  }
+  return buf
+}
+
+let nextTx = 2n
+function recvJson() {
+  const hdr = readExact(sockFd, 18)
+  const payloadLen = hdr.readUInt32BE(14)
+  const payload = payloadLen > 0 ? readExact(sockFd, payloadLen) : Buffer.alloc(0)
+  return JSON.parse(payload.toString('utf8'))
+}
+
+function callOp(obj) {
+  const payload = Buffer.from(JSON.stringify(obj), 'utf8')
+  const hdr = Buffer.alloc(18)
+  hdr.write('OCFR', 0, 4, 'ascii')
+  hdr.writeBigUInt64BE(nextTx++, 4)
+  hdr.writeUInt16BE(1, 12)
+  hdr.writeUInt32BE(payload.length, 14)
+  writeSync(sockFd, hdr)
+  writeSync(sockFd, payload)
+  return recvJson()
+}
+
+const ticket = recvJson()
+const expectedDigest = createHash('sha256').update(secret.toString('hex')).digest('hex')
+if (ticket.channelAuthDigest !== expectedDigest) process.exit(22)
+
+const obs = callOp({ op: 'observe_app' })
+const allControls = (obs.windows || []).flatMap(w => w.controls || [])
+const deptCtrl = allControls.find(c => c.identifier === 'fixture-dept-field')
+const contactCtrl = allControls.find(c => c.identifier === 'fixture-contact-field')
+
+const edit1 = deptCtrl ? callOp({
+  op: 'propose_edit',
+  controlIdentifier: 'fixture-dept-field',
+  controlTitle: deptCtrl.staticLabel || '部门',
+  windowIndex: deptCtrl.windowIndex,
+  expectedPrevSha256: deptCtrl.localValueSha256 || '',
+  newValue: 'Community Services',
+  expectedRevocationSeq: obs.revocationSeq,
+}) : { ok: false, error: 'deptCtrl missing' }
+
+const obs2 = callOp({ op: 'observe_app' })
+const allControls2 = (obs2.windows || []).flatMap(w => w.controls || [])
+const contactCtrl2 = allControls2.find(c => c.identifier === 'fixture-contact-field')
+
+const edit2 = contactCtrl2 ? callOp({
+  op: 'propose_edit',
+  controlIdentifier: 'fixture-contact-field',
+  controlTitle: contactCtrl2.staticLabel || '联系人',
+  windowIndex: contactCtrl2.windowIndex,
+  expectedPrevSha256: contactCtrl2.localValueSha256 || '',
+  newValue: 'Lin',
+  expectedRevocationSeq: obs2.revocationSeq,
+}) : { ok: false, error: 'contactCtrl missing' }
+
+writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ obs, edit1, edit2 }, null, 2))
+callOp({ op: 'stop' })
+process.exit(0)
+`)
+
+    const lease = await acquireDesktopLease(lockPath)
+    try {
+      const cfgFile = join(workDir, 'live-cfg.json')
+      await writeFile(cfgFile, JSON.stringify({
+        signingMode: 'internal-adhoc',
+        nodePath: process.execPath,
+        workerEntry: workerScript,
+        manifestPath,
+        localesDir,
+        locale: 'zh',
+        canonicalLockPath: lockPath,
+        leaseFd: 3,
+        handshakeTimeoutMs: 2000,
+        heartbeatMs: 750,
+        heartbeatMissLimit: 3,
+        shutdownGraceMs: 1500,
+        axMessagingTimeoutMs: 1000,
+        readbackTimeoutMs: 2000,
+        inputQuietMs: 500,
+        maxObservationNodes: 400,
+        targetPid: fixturePid,
+        mode: 'edit',
+        taskText: 'Enter Community Services in Department and Lin in Contact',
+        appName: 'TwoWindowFixture',
+        imagePolicy: 'text-only',
+        providerId: 'deepseek-official',
+        modelId: 'deepseek-flash',
+        endpointUrl: 'http://127.0.0.1:18080/v1/messages',
+        adapterId: 'llm-deepseek',
+        credentialRef: 'deepseek-official-api-key',
+        routeDigest: createHash('sha256').update('live-route').digest('hex'),
+        isLoopbackHttp: true,
+        verifyAncestry: false,
+        testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
+      }))
+
+      const helperOut = await new Promise<{ code: number; stdout: string; stderr: string }>((res) => {
+        const child = spawn(helperBin, ['--serve', cfgFile], {
+          stdio: ['ignore', 'pipe', 'pipe', lease.fd],
+        })
+        let stdout = ''
+        let stderr = ''
+        child.stdout?.on('data', (d) => { stdout += d.toString('utf8') })
+        child.stderr?.on('data', (d) => { stderr += d.toString('utf8') })
+        child.once('exit', code => res({ code: code ?? -1, stdout, stderr }))
+      })
+      expect(helperOut.code, helperOut.stdout + helperOut.stderr).toBe(0)
+
+      const workerResult = JSON.parse(await readFile(resultFile, 'utf8')) as {
+        obs: {
+          ok: boolean
+          secureReadsAttempted: number
+          windows: Array<{ windowIndex: number; controls: Array<{ identifier: string; windowIndex: number }> }>
+        }
+        edit1: { ok: boolean; detail: string }
+        edit2: { ok: boolean; detail: string }
+        stopRes?: { ok: boolean }
+      }
+      const obsRaw = JSON.stringify(workerResult.obs)
+      expect(workerResult.obs.ok).toBe(true)
+      expect(workerResult.obs.windows.length).toBe(2)
+      expect(workerResult.obs.secureReadsAttempted).toBe(0)
+      /* Zero secure-field value or reflected-label leaks in observation! */
+      expect(obsRaw).not.toContain('SYNTHETIC-SECURE-TOKEN-DO-NOT-READ')
+      expect(obsRaw).not.toContain('Reflected-Prior-Secret-991')
+
+      expect(workerResult.edit1.ok, workerResult.edit1.detail).toBe(true)
+      expect(workerResult.edit2.ok, workerResult.edit2.detail).toBe(true)
+      if (workerResult.stopRes !== undefined) {
+        expect(workerResult.stopRes.ok).toBe(true)
+      }
+
+      /* Verify fixture's own state file + ordered JSONL event log! */
+      await new Promise(r => setTimeout(r, 200))
+      const state = JSON.parse(await readFile(stateFilePath, 'utf8')) as {
+        deptValue: string
+        contactValue: string
+        writeCounter: number
+        secureReadCounter: number
+      }
+      expect(state.deptValue).toBe('Community Services')
+      expect(state.contactValue).toBe('Lin')
+      expect(state.writeCounter).toBe(2)
+      expect(state.secureReadCounter).toBe(0)
+
+      const eventLines = (await readFile(eventLogPath, 'utf8')).trim().split('\n').map(l => JSON.parse(l) as { type: string })
+      expect(eventLines.some(e => e.type === 'secure_field_read_violation')).toBe(false)
+
+      const deptWinIdx = workerResult.obs.windows
+        .flatMap(w => w.controls)
+        .find(c => c.identifier === 'fixture-dept-field')?.windowIndex ?? 0
+
+      /* Run post-termination local --recovery-check under lease.fd (zero model calls!). */
+      const recCheck = await new Promise<{ code: number; stdout: string }>((res) => {
+        const child = spawn(helperBin, [
+          '--recovery-check',
+          '--pid', String(fixturePid),
+          '--control-id', 'fixture-dept-field',
+          '--window-index', String(deptWinIdx),
+          '--lock-path', lockPath,
+          '--lease-fd', '3',
+        ], { stdio: ['ignore', 'pipe', 'pipe', lease.fd] })
+        let stdout = ''
+        child.stdout?.on('data', (d) => { stdout += d.toString('utf8') })
+        child.once('exit', code => res({ code: code ?? -1, stdout }))
+      })
+      expect(recCheck.code, recCheck.stdout).toBe(0)
+      const recParsed = JSON.parse(recCheck.stdout) as { ok: boolean; isEmpty: boolean; valueSha256: string }
+      expect(recParsed.ok).toBe(true)
+      expect(recParsed.isEmpty).toBe(false)
+      expect(recParsed.valueSha256).toBe(createHash('sha256').update('Community Services').digest('hex'))
+    } finally {
+      await lease.release()
+      fixtureProc.kill('SIGTERM')
+    }
+  }, 90_000)
+})

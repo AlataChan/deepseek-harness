@@ -622,10 +622,10 @@ static void collect_controls_recursive(
       @"role": role,
       @"identifier": identifier,
       @"staticLabel": static_label ?: @"",
-      @"enabled": @(enabled),
-      @"focused": @(focused),
-      @"editable": @(editable),
-      @"isEmpty": @(is_empty),
+      @"enabled": enabled ? @YES : @NO,
+      @"focused": focused ? @YES : @NO,
+      @"editable": editable ? @YES : @NO,
+      @"isEmpty": is_empty ? @YES : @NO,
       @"bounds": @{
         @"x": @(frame.origin.x),
         @"y": @(frame.origin.y),
@@ -681,6 +681,10 @@ char *assist_collect_app_controls_json(
       CFIndex win_count = CFArrayGetCount(win_arr);
       for (CFIndex w = 0; w < win_count; w++) {
         AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, w);
+        NSString *win_subrole = ax_copy_string(win, kAXSubroleAttribute) ?: @"";
+        if (win_subrole.length > 0 && ![win_subrole isEqualToString:@"AXStandardWindow"]) {
+          continue;
+        }
         NSString *title = ax_copy_string(win, kAXTitleAttribute) ?: @"";
         NSString *doc = ax_copy_string(win, kAXDocumentAttribute) ?: @"";
         CGRect frame = ax_copy_frame(win);
@@ -706,7 +710,7 @@ char *assist_collect_app_controls_json(
 
     CFRelease(app);
     return json_object_to_cstr(@{
-      @"ok": @(err == kAXErrorSuccess),
+      @"ok": (err == kAXErrorSuccess) ? @YES : @NO,
       @"pid": @(target_pid),
       @"secureReadsAttempted": @0,
       @"windows": windows_out,

@@ -1,0 +1,965 @@
+/**
+ * Host Service Provider for Octopus Desktop Assistance inside the sealed single-task worker.
+ * Owns launch-ticket consumption, live task state machine, grant generation & observation permits,
+ * closed mode-scoped tool surface (`observe_app`, `point_to_control`, `propose_edit`),
+ * pre-dispatch HTTP enforcement, managed file-only credentials, masked image attachment lifecycle,
+ * and read-only cold history policy evaluation.
+ * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-service
+ */
+
+import { createHash, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { load as loadYaml } from 'js-yaml'
+import type { SessionHeader } from '@deepseek-ai/dsh-session'
+import type { ReadOnlyHistoryPolicy } from '@deepseek-ai/dsh-agent-preset-registry'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { DeepSeekPreDispatchRequest } from '@deepseek-ai/dsh-llm-deepseek'
+import { createLaunchEnvironmentSnapshot, DSH_LAUNCH_ENVIRONMENT_KEY } from '@deepseek-ai/dsh-launch-environment'
+import {
+  ASSIST_APPROVED_MODEL_ID,
+  ASSIST_APPROVED_PROVIDER_ID,
+  deriveVerifiedRoute,
+  resolveAssistPolicyConfig,
+  type DesktopAssistPolicyConfig,
+  type VerifiedAssistRoute,
+} from './assist-config.ts'
+import {
+  type AssistActionPhase,
+  type AssistActionsWriter,
+  type AssistTaskRecord,
+} from './assist-actions-store.ts'
+
+/** Reserved unlisted preset identity for sealed desktop assistance runs. */
+export const DESKTOP_ASSIST_PRESET_ID = 'desktop-assist'
+
+/** Fixed tool identifiers admitted by desktop assistance. */
+export const DESKTOP_ASSIST_TOOL_NAMES = {
+  observe: 'observe_app',
+  point: 'point_to_control',
+  edit: 'propose_edit',
+} as const
+
+/** Shared Host/helper lifecycle states for one assistance task. */
+export type DesktopAssistState =
+  | 'starting'
+  | 'awaiting-confirmation'
+  | 'active'
+  | 'delivering'
+  | 'verifying'
+  | 'paused'
+  | 'stopping'
+  | 'unresolved'
+  | 'terminated'
+
+/** One-use unpredictable launch ticket issued by the signed native helper after Start. */
+export interface AssistLaunchTicket {
+  readonly ticketId: string
+  readonly issuedAtMs: number
+  readonly taskText: string
+  readonly taskTextDigest: string
+  readonly targetPid: number
+  readonly targetBundleId: string
+  readonly targetSigningTeam: string
+  readonly targetVersion: string
+  readonly appDisplayName: string
+  readonly mode: 'guide' | 'edit'
+  readonly imagePolicy: 'masked' | 'text-only'
+  readonly route: VerifiedAssistRoute
+  readonly observerHealthy: boolean
+  readonly channelAuthDigest: string
+}
+
+/** Sanitized control summary exposed to the model (zero raw field values or coordinates). */
+export interface SanitizedControlSummary {
+  readonly controlRef: string
+  readonly windowRef: string
+  readonly role: string
+  readonly staticLabel: string
+  readonly enabled: boolean
+  readonly focused: boolean
+  readonly editable: boolean
+  readonly isEmpty: boolean
+}
+
+/** Sanitized per-window observation summary sent to the model. */
+export interface SanitizedWindowObservation {
+  readonly observationId: string
+  readonly windowRef: string
+  readonly documentRef: string
+  readonly targetRevision: number
+  readonly digest: string
+  readonly controls: readonly SanitizedControlSummary[]
+}
+
+/** Helper-local raw control returned across the private helper-worker socket. */
+export interface HelperControlRecord {
+  readonly windowIndex: number
+  readonly role: string
+  readonly identifier: string
+  readonly staticLabel: string
+  readonly enabled: boolean
+  readonly focused: boolean
+  readonly editable: boolean
+  readonly isEmpty: boolean
+  readonly localValueSha256?: string
+}
+
+/** Helper-local window snapshot returned by `observe_app` over the private socket. */
+export interface HelperWindowRecord {
+  readonly windowIndex: number
+  readonly title: string
+  readonly document: string
+  readonly controls: readonly HelperControlRecord[]
+}
+
+/** Result of one helper edit execution returned over the private socket. */
+export interface HelperEditExecutionResult {
+  readonly outcome:
+    | 'refused-before-submission'
+    | 'refused-focused'
+    | 'refused-quiet-period'
+    | 'refused-value-changed'
+    | 'refused-revoked'
+    | 'verified'
+    | 'readback-mismatch'
+    | 'readback-timeout'
+    | 'revoked-after-submission'
+    | 'ax-error'
+  readonly detail: string
+}
+
+/** Narrow bridge to the signed native helper over the authenticated socketpair. */
+export interface AssistHelperBridge {
+  observeApp(targetPid: number): Promise<{
+    readonly ok: boolean
+    readonly revocationSeq: number
+    readonly secureReadsAttempted: number
+    readonly windows: readonly HelperWindowRecord[]
+    readonly error?: string
+  }>
+  pointToControl(input: {
+    readonly windowIndex: number
+    readonly controlIdentifier: string
+    readonly controlTitle: string
+    readonly label: string
+  }): Promise<{ readonly ok: boolean; readonly fallbackToText: boolean; readonly detail: string }>
+  proposeEdit(input: {
+    readonly targetPid: number
+    readonly windowIndex: number
+    readonly controlIdentifier: string
+    readonly controlTitle: string
+    readonly expectedPrevSha256: string
+    readonly newValue: string
+    readonly expectedRevocationSeq: number
+  }): Promise<HelperEditExecutionResult>
+}
+
+/** Schema-valid finalized result returned by `propose_edit.execute()` including on cancellation. */
+export interface ProposeEditToolResult {
+  readonly actionId: string
+  readonly status: AssistActionPhase
+  readonly render: string
+  readonly presentationMeta: {
+    readonly actionId: string
+    readonly status: AssistActionPhase
+    readonly fieldLabel: string
+    readonly windowRef: string
+    readonly recoveryEligible: boolean
+  }
+  readonly value?: { readonly verifiedCount: number }
+}
+
+/** Minimal attachment store seam for automatic masked image persistence and orphan cleanup. */
+export interface AssistAttachmentPort {
+  saveMaskedPng(bytes: Buffer, meta: { readonly sessionId: string; readonly observationId: string }): Promise<string>
+  deleteAttachment(attachmentId: string): Promise<void>
+}
+
+interface LocalControlBinding {
+  readonly controlRef: string
+  readonly windowRef: string
+  readonly windowIndex: number
+  readonly targetRevision: number
+  readonly role: string
+  readonly identifier: string
+  readonly staticLabel: string
+  readonly localValueSha256: string
+  readonly editable: boolean
+}
+
+const ALLOWED_REQUEST_HEADERS = new Set([
+  'user-agent',
+  'content-type',
+  'accept',
+  'anthropic-version',
+  'x-api-key',
+  'x-deepseek-harness-user-id',
+  'x-deepseek-harness-session-id',
+])
+
+const FORBIDDEN_REQUEST_HEADERS = new Set([
+  'anthropic-beta',
+  'x-deepseek-harness-compact',
+])
+
+/**
+ * Load the approved managed API key strictly from `$DSH_HOME/.credentials.yaml` (`source: 'file'`),
+ * creating a fresh empty launch environment snapshot under `DSH_LAUNCH_ENVIRONMENT_KEY`,
+ * skipping `loadLayeredEnv`, and refusing ambient process/env/.env fallbacks.
+ * @param dshHome - absolute `$DSH_HOME` directory.
+ * @param approvedCredentialRef - non-secret approved credential reference from sealed route.
+ * @returns managed key string and isolated empty launch environment snapshot.
+ */
+export async function loadAssistManagedCredential(
+  dshHome: string,
+  approvedCredentialRef: string,
+): Promise<{
+  readonly apiKey: string
+  readonly source: 'file'
+  readonly launchEnvKey: string
+  readonly launchEnvSnapshot: ReturnType<typeof createLaunchEnvironmentSnapshot>
+}> {
+  const launchEnvSnapshot = createLaunchEnvironmentSnapshot([])
+  const credFile = join(dshHome, '.credentials.yaml')
+  let raw: string
+  try {
+    raw = await readFile(credFile, 'utf8')
+  } catch (error: unknown) {
+    throw new Error(
+      `desktop-assist: managed credential file '${credFile}' is missing or unreadable (no ambient fallback): ${String(error)}`,
+    )
+  }
+
+  let parsed: unknown
+  try {
+    parsed = loadYaml(raw)
+  } catch (error: unknown) {
+    throw new Error(`desktop-assist: failed to parse managed credential YAML: ${String(error)}`)
+  }
+  if (typeof parsed !== 'object' || parsed === null) {
+    throw new Error('desktop-assist: managed credential file must be a YAML mapping')
+  }
+  const record = parsed as Record<string, unknown>
+  const entry = record[approvedCredentialRef]
+  let keyValue = ''
+  if (typeof entry === 'string') {
+    keyValue = entry.trim()
+  } else if (typeof entry === 'object' && entry !== null) {
+    const obj = entry as Record<string, unknown>
+    if (typeof obj.apiKey === 'string') keyValue = obj.apiKey.trim()
+    else if (typeof obj.value === 'string') keyValue = obj.value.trim()
+    else if (typeof obj.key === 'string') keyValue = obj.key.trim()
+  }
+  if (keyValue === '') {
+    throw new Error(
+      `desktop-assist: approved credentialRef '${approvedCredentialRef}' is missing or empty in managed file (source: 'file' required)`,
+    )
+  }
+
+  return {
+    apiKey: keyValue,
+    source: 'file',
+    launchEnvKey: DSH_LAUNCH_ENVIRONMENT_KEY,
+    launchEnvSnapshot,
+  }
+}
+
+/**
+ * Create the read-only cold history policy registered with `AgentPresetRegistry`.
+ * Reserves `header.agentPreset === 'desktop-assist'` for unseeded top-level sessions with
+ * `header.cwd === undefined`, no parent or subagent origin, a matching local task row,
+ * and confirmed teardown; rejects inconsistent reserved records even if `cwd` is present.
+ * @param readTaskRow - synchronous lookup returning the latest committed task row for `sessionId`.
+ * @returns {@link ReadOnlyHistoryPolicy}.
+ */
+export function createAssistReadOnlyHistoryPolicy(
+  readTaskRow: (sessionId: string) => AssistTaskRecord | undefined,
+): ReadOnlyHistoryPolicy {
+  return {
+    evaluateHeader(header: SessionHeader) {
+      if (header.agentPreset !== DESKTOP_ASSIST_PRESET_ID) {
+        return { visible: false, readOnly: true }
+      }
+      if (header.cwd !== undefined || header.isSeeded || header.parentSession !== undefined || header.origin !== undefined) {
+        return { visible: false, readOnly: true }
+      }
+      const task = readTaskRow(String(header.id))
+      if (task === undefined || !task.teardownConfirmed) {
+        return { visible: false, readOnly: true }
+      }
+      return {
+        visible: true,
+        readOnly: true,
+        displayTitle: task.appDisplayName,
+      }
+    },
+  }
+}
+
+/**
+ * Sealed-worker Host Service Provider owning live task authority, grant generation,
+ * single-use observation permits, mode-restricted tools, durable action writes, and
+ * pre-dispatch HTTP authorization.
+ */
+export class DesktopAssistRuntime {
+  private readonly policy: DesktopAssistPolicyConfig
+  private readonly consumedTickets = new Set<string>()
+  private state: DesktopAssistState = 'starting'
+  private owningAgentId: string | undefined
+  private owningSessionId: string | undefined
+  private activeTicket: AssistLaunchTicket | undefined
+  private verifiedRoute: VerifiedAssistRoute | undefined
+  private grantGeneration = 0
+  private transitionSeq = 0
+  private helperRevocationSeq = 1
+  private observationPermitGeneration: number | undefined
+  private observationPermitUsed = true
+  private verifiedEditCount = 0
+  private inFlightToolCall = false
+  private readonly windowRevisions = new Map<number, number>()
+  private readonly controlBindings = new Map<string, LocalControlBinding>()
+  private readonly loggedAttachments = new Set<string>()
+  private readonly nowMs: () => number
+
+  constructor(
+    policyInput: Partial<DesktopAssistPolicyConfig>,
+    private readonly helper: AssistHelperBridge,
+    private readonly writer: AssistActionsWriter,
+    private readonly attachments?: AssistAttachmentPort,
+    nowMs: () => number = () => Date.now(),
+  ) {
+    this.policy = resolveAssistPolicyConfig(policyInput)
+    this.nowMs = nowMs
+  }
+
+  /** Current shared lifecycle state. */
+  getState(): DesktopAssistState { return this.state }
+
+  /** Current grant generation (increments on start, takeover, pause, stop, ownership loss, resume). */
+  getGrantGeneration(): number { return this.grantGeneration }
+
+  /** Current transition sequence counter. */
+  getTransitionSeq(): number { return this.transitionSeq }
+
+  /** Fixed tool names admitted for the currently bound mode. */
+  admittedToolNames(): readonly string[] {
+    if (this.activeTicket === undefined) return []
+    return this.activeTicket.mode === 'edit'
+      ? [DESKTOP_ASSIST_TOOL_NAMES.observe, DESKTOP_ASSIST_TOOL_NAMES.point, DESKTOP_ASSIST_TOOL_NAMES.edit]
+      : [DESKTOP_ASSIST_TOOL_NAMES.observe, DESKTOP_ASSIST_TOOL_NAMES.point]
+  }
+
+  /**
+   * Consume a one-use launch ticket inside unpublished Agent setup, verify TTL, mode policy,
+   * and exact independent route + canonical digest match, and bind the grant to `agentId`.
+   * @param ticket - one-use ticket issued by the signed native helper after Start.
+   * @param agentId - unpublished Agent identity receiving exclusive ownership.
+   * @param sessionId - fresh reserved session identity.
+   * @returns synchronous publication commit verifier (`commit()`).
+   */
+  consumeTicketForAgentSetup(
+    ticket: AssistLaunchTicket,
+    agentId: string,
+    sessionId: string,
+  ): { commit(): void } {
+    if (this.consumedTickets.has(ticket.ticketId)) {
+      throw new Error('desktop-assist: launch ticket has already been consumed')
+    }
+    if (this.nowMs() - ticket.issuedAtMs > this.policy.launchTicketTtlMs) {
+      throw new Error('desktop-assist: launch ticket expired before Agent setup')
+    }
+    if (ticket.mode === 'guide' && !this.policy.guideEnabled) {
+      throw new Error('desktop-assist: guide mode is disabled by sealed policy')
+    }
+    if (ticket.mode === 'edit' && !this.policy.editEnabled) {
+      throw new Error('desktop-assist: edit mode is disabled by sealed policy')
+    }
+    if (ticket.mode === 'edit' && !ticket.observerHealthy) {
+      throw new Error('desktop-assist: Do it for me requires healthy Input Monitoring observer')
+    }
+
+    const expectedTaskDigest = createHash('sha256').update(ticket.taskText, 'utf8').digest('hex')
+    if (ticket.taskTextDigest !== expectedTaskDigest) {
+      throw new Error('desktop-assist: launch ticket taskTextDigest mismatch')
+    }
+
+    const derived = deriveVerifiedRoute(this.policy, {
+      providerId: ticket.route.providerId,
+      modelId: ticket.route.modelId,
+      preferTextOnly: ticket.imagePolicy === 'text-only',
+    })
+    const expected = derived.route
+    if (
+      ticket.route.providerId !== expected.providerId
+      || ticket.route.modelId !== expected.modelId
+      || ticket.route.canonicalEndpointUrl !== expected.canonicalEndpointUrl
+      || ticket.route.adapterId !== expected.adapterId
+      || ticket.route.credentialRef !== expected.credentialRef
+      || ticket.route.routeDigest !== expected.routeDigest
+    ) {
+      throw new Error('desktop-assist: launch ticket route does not match worker-verified canonical route and digest')
+    }
+    if (ticket.imagePolicy === 'masked' && !derived.effectiveImageAssist) {
+      throw new Error('desktop-assist: masked image policy requested while image assistance is disabled')
+    }
+
+    this.consumedTickets.add(ticket.ticketId)
+    let committed = false
+
+    return {
+      commit: () => {
+        if (committed) return
+        if (this.state === 'stopping' || this.state === 'terminated') {
+          throw new Error('desktop-assist: launch cancelled before Agent publication')
+        }
+        committed = true
+        this.owningAgentId = agentId
+        this.owningSessionId = sessionId
+        this.activeTicket = ticket
+        this.verifiedRoute = expected
+        this.grantGeneration += 1
+        this.transition('active')
+        this.issueObservationPermit()
+        this.writer.recordTaskStart({
+          sessionId,
+          createdAtMs: this.nowMs(),
+          appDisplayName: ticket.appDisplayName,
+          mode: ticket.mode,
+          teardownConfirmed: false,
+        })
+      },
+    }
+  }
+
+  /** Advance Guide me on native Next (grants one fresh observation permit). */
+  grantNativeNext(): void {
+    if (this.state !== 'active' || this.activeTicket?.mode !== 'guide') {
+      throw new Error('desktop-assist: native Next requires active Guide me task')
+    }
+    this.issueObservationPermit()
+  }
+
+  /** Pause and revoke current grant immediately on Take over or conflicting target input. */
+  revokeAndPause(): void {
+    if (this.state === 'terminated' || this.state === 'stopping') return
+    this.grantGeneration += 1
+    this.observationPermitUsed = true
+    this.controlBindings.clear()
+    this.transition('paused')
+  }
+
+  /** Resume a paused task ONLY via verified native Resume; unresolved submissions require termination. */
+  resumeFromNative(): void {
+    if (this.state !== 'paused') {
+      throw new Error(`desktop-assist: cannot resume from state '${this.state}'`)
+    }
+    this.grantGeneration += 1
+    this.transition('active')
+    this.issueObservationPermit()
+  }
+
+  /** Terminate the task immediately on Stop, bar closure, emergency shortcut, or ownership loss. */
+  revokeAndTerminate(): void {
+    if (this.state === 'terminated') return
+    this.grantGeneration += 1
+    this.observationPermitUsed = true
+    this.controlBindings.clear()
+    this.transition('terminated')
+    if (this.owningSessionId !== undefined) {
+      this.writer.markTaskTeardownConfirmed(this.owningSessionId)
+    }
+  }
+
+  /**
+   * Dispatch admission guard rejecting agentless calls, foreign Agents, revoked grants,
+   * and nested re-entrant tool calls within the owning Agent.
+   */
+  private assertToolCaller(callerAgentId: string | undefined): {
+    readonly ticket: AssistLaunchTicket
+    readonly sessionId: string
+    readonly generation: number
+  } {
+    if (callerAgentId === undefined || callerAgentId === '') {
+      throw new Error('desktop-assist: agentless tool invocation is forbidden')
+    }
+    if (this.owningAgentId === undefined || callerAgentId !== this.owningAgentId) {
+      throw new Error('desktop-assist: tool invocation from non-owning Agent is forbidden')
+    }
+    if (this.activeTicket === undefined || this.owningSessionId === undefined || this.state !== 'active') {
+      throw new Error(`desktop-assist: no active task grant (state=${this.state})`)
+    }
+    if (this.inFlightToolCall) {
+      throw new Error('desktop-assist: nested or concurrent tool calls are forbidden')
+    }
+    return {
+      ticket: this.activeTicket,
+      sessionId: this.owningSessionId,
+      generation: this.grantGeneration,
+    }
+  }
+
+  /**
+   * Execute `observe_app` under one consumed observation permit, sanitizing all field values
+   * and raw coordinates out of the model-visible summary and verifying zero secure field reads.
+   */
+  async executeObserveApp(callerAgentId: string | undefined): Promise<{
+    readonly status: 'observed' | 'waiting'
+    readonly windows?: readonly SanitizedWindowObservation[]
+  }> {
+    const { ticket, generation } = this.assertToolCaller(callerAgentId)
+    if (this.observationPermitUsed || this.observationPermitGeneration !== generation) {
+      return { status: 'waiting' }
+    }
+    this.observationPermitUsed = true
+    this.inFlightToolCall = true
+    try {
+      const raw = await this.helper.observeApp(ticket.targetPid)
+      if (!raw.ok) {
+        throw new Error(`desktop-assist: helper observation failed: ${raw.error ?? 'unknown'}`)
+      }
+      if (raw.secureReadsAttempted > 0) {
+        this.revokeAndTerminate()
+        throw new Error('desktop-assist: security invariant violation — secure field read attempted')
+      }
+      if (this.grantGeneration !== generation || this.state !== 'active') {
+        return { status: 'waiting' }
+      }
+      this.helperRevocationSeq = raw.revocationSeq
+      this.controlBindings.clear()
+
+      const sanitizedWindows: SanitizedWindowObservation[] = []
+      for (const win of raw.windows) {
+        const prevRev = this.windowRevisions.get(win.windowIndex) ?? 0
+        const nextRev = prevRev + 1
+        this.windowRevisions.set(win.windowIndex, nextRev)
+        const windowRef = `win_${String(win.windowIndex)}_r${String(nextRev)}`
+        const documentRef = `doc_${createHash('sha256').update(`${String(win.windowIndex)}:${win.document}`).digest('hex').slice(0, 12)}`
+        const obsId = `obs_${randomUUID().slice(0, 8)}`
+        const controls: SanitizedControlSummary[] = []
+
+        for (let idx = 0; idx < win.controls.length && controls.length < this.policy.maxObservationNodes; idx += 1) {
+          const ctrl = win.controls[idx]
+          if (ctrl === undefined) continue
+          const controlRef = `ctrl_${String(win.windowIndex)}_${String(idx)}_r${String(nextRev)}`
+          this.controlBindings.set(controlRef, {
+            controlRef,
+            windowRef,
+            windowIndex: win.windowIndex,
+            targetRevision: nextRev,
+            role: ctrl.role,
+            identifier: ctrl.identifier,
+            staticLabel: ctrl.staticLabel,
+            localValueSha256: ctrl.localValueSha256 ?? '',
+            editable: ctrl.editable,
+          })
+          controls.push({
+            controlRef,
+            windowRef,
+            role: ctrl.role,
+            staticLabel: ctrl.staticLabel,
+            enabled: ctrl.enabled,
+            focused: ctrl.focused,
+            editable: ctrl.editable,
+            isEmpty: ctrl.isEmpty,
+          })
+        }
+
+        const digest = createHash('sha256').update(JSON.stringify(controls)).digest('hex')
+        sanitizedWindows.push({
+          observationId: obsId,
+          windowRef,
+          documentRef,
+          targetRevision: nextRev,
+          digest,
+          controls,
+        })
+      }
+
+      const serializedBytes = Buffer.byteLength(JSON.stringify(sanitizedWindows), 'utf8')
+      if (serializedBytes > this.policy.maxObservationBytes) {
+        throw new Error(`desktop-assist: observation summary exceeds maxObservationBytes (${String(serializedBytes)})`)
+      }
+      return { status: 'observed', windows: sanitizedWindows }
+    } finally {
+      this.inFlightToolCall = false
+    }
+  }
+
+  /** Execute `point_to_control` in Guide me or Do it for me mode using opaque control references only. */
+  async executePointToControl(
+    callerAgentId: string | undefined,
+    input: { readonly controlRef: string; readonly instruction: string },
+  ): Promise<{ readonly ok: boolean; readonly fallbackToText: boolean; readonly detail: string }> {
+    this.assertToolCaller(callerAgentId)
+    const binding = this.controlBindings.get(input.controlRef)
+    if (binding === undefined) {
+      return { ok: false, fallbackToText: true, detail: 'stale or unknown controlRef' }
+    }
+    this.inFlightToolCall = true
+    try {
+      return await this.helper.pointToControl({
+        windowIndex: binding.windowIndex,
+        controlIdentifier: binding.identifier,
+        controlTitle: binding.staticLabel,
+        label: input.instruction,
+      })
+    } finally {
+      this.inFlightToolCall = false
+    }
+  }
+
+  /**
+   * Execute `propose_edit` in Do it for me mode:
+   * - Validates mode, allowlist, and control reference.
+   * - Persists durable `prepared` row BEFORE authorizing helper.
+   * - Runs single serialized non-activating helper edit + readback.
+   * - Catches cancellation after possible submission inside `execute()` and returns schema-valid
+   *   `unknown` result backed by durable evidence (preserving previously acknowledged `verified`
+   *   if cancellation arrives after durable verification!).
+   * - On durable `verified`, automatically grants a fresh observation permit so sequential edits
+   *   continue without per-edit confirmation clicks.
+   */
+  async executeProposeEdit(
+    callerAgentId: string | undefined,
+    input: {
+      readonly toolCallId: string
+      readonly controlRef: string
+      readonly requestedValue: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<ProposeEditToolResult> {
+    const { ticket, sessionId, generation } = this.assertToolCaller(callerAgentId)
+    if (ticket.mode !== 'edit') {
+      throw new Error('desktop-assist: propose_edit is not registered or permitted in Guide me mode')
+    }
+    const binding = this.controlBindings.get(input.controlRef)
+    if (binding === undefined || !binding.editable) {
+      return this.formatEditResult('none', 'rejected', 'Edit declined', 'unknown', 'unknown', false)
+    }
+
+    const allowlisted = this.policy.editAllowlist.some(entry =>
+      entry.bundleId === ticket.targetBundleId
+      && entry.signingTeam === ticket.targetSigningTeam
+      && entry.controlRole === binding.role
+      && (entry.controlIdentifier === undefined || entry.controlIdentifier === binding.identifier),
+    )
+    if (!allowlisted) {
+      return this.formatEditResult('none', 'rejected', 'Edit declined', binding.staticLabel, binding.windowRef, false)
+    }
+
+    if (input.signal?.aborted) {
+      return this.formatEditResult('none', 'not-submitted', 'Edit not submitted', binding.staticLabel, binding.windowRef, false)
+    }
+
+    this.inFlightToolCall = true
+    const actionId = `act_${randomUUID()}`
+    let verifiedAcked = false
+    try {
+      /* 1. Durable `prepared` write inside execute() BEFORE authorizing helper. */
+      this.writer.persistPrepared({
+        actionId,
+        sessionId,
+        toolCallId: input.toolCallId,
+        fieldLabel: binding.staticLabel || binding.identifier,
+        windowRef: binding.windowRef,
+        controlRef: binding.controlRef,
+        sanitizedEvidence: 'prepared before helper submission',
+        createdAtMs: this.nowMs(),
+        updatedAtMs: this.nowMs(),
+      })
+
+      this.transition('delivering')
+      const nativeResult = await this.helper.proposeEdit({
+        targetPid: ticket.targetPid,
+        windowIndex: binding.windowIndex,
+        controlIdentifier: binding.identifier,
+        controlTitle: binding.staticLabel,
+        expectedPrevSha256: binding.localValueSha256,
+        newValue: input.requestedValue,
+        expectedRevocationSeq: this.helperRevocationSeq,
+      })
+
+      if (nativeResult.outcome === 'refused-before-submission'
+        || nativeResult.outcome === 'refused-focused'
+        || nativeResult.outcome === 'refused-quiet-period'
+        || nativeResult.outcome === 'refused-value-changed'
+        || nativeResult.outcome === 'refused-revoked') {
+        this.tryPersistFinalPhase(actionId, 'not-submitted', nativeResult.detail)
+        if (nativeResult.outcome === 'refused-focused' || nativeResult.outcome === 'refused-revoked') {
+          this.revokeAndPause()
+        } else {
+          this.transition('active')
+        }
+        return this.formatEditResult(
+          actionId,
+          'not-submitted',
+          nativeResult.outcome === 'refused-focused'
+            ? 'Finish editing this field, then select Resume'
+            : 'Edit not submitted',
+          binding.staticLabel || binding.identifier,
+          binding.windowRef,
+          false,
+        )
+      }
+
+      this.transition('verifying')
+      if (nativeResult.outcome === 'verified' && !input.signal?.aborted && this.grantGeneration === generation) {
+        try {
+          this.writer.persistFinalPhase(actionId, 'verified', nativeResult.detail, this.nowMs())
+          verifiedAcked = true
+        } catch {
+          /* Durable verified write failed -> MUST treat as unresolved! */
+          this.tryPersistFinalPhase(actionId, 'unknown', 'durable verified write failed')
+          this.transition('unresolved')
+          return this.formatEditResult(
+            actionId,
+            'unknown',
+            'Result unknown. Check the field',
+            binding.staticLabel || binding.identifier,
+            binding.windowRef,
+            true,
+          )
+        }
+        this.verifiedEditCount += 1
+        this.transition('active')
+        /* Auto-continue under same live grant with fresh observation permit and fresh control refs. */
+        this.controlBindings.clear()
+        this.issueObservationPermit()
+        return this.formatEditResult(
+          actionId,
+          'verified',
+          'Edit verified',
+          binding.staticLabel || binding.identifier,
+          binding.windowRef,
+          false,
+          { verifiedCount: this.verifiedEditCount },
+        )
+      }
+
+      /* Readback mismatch, timeout, AX error, or revocation/cancellation after possible submission -> unknown! */
+      this.tryPersistFinalPhase(actionId, 'possibly-submitted', nativeResult.detail)
+      this.transition('unresolved')
+      return this.formatEditResult(
+        actionId,
+        'unknown',
+        'Result unknown. Check the field',
+        binding.staticLabel || binding.identifier,
+        binding.windowRef,
+        true,
+      )
+    } catch (_execError: unknown) {
+      if (verifiedAcked) {
+        return this.formatEditResult(
+          actionId,
+          'verified',
+          'Edit verified',
+          binding.staticLabel || binding.identifier,
+          binding.windowRef,
+          false,
+          { verifiedCount: this.verifiedEditCount },
+        )
+      }
+      /* Conservative schema-valid unknown result backed by acknowledged `prepared` record. */
+      this.tryPersistFinalPhase(actionId, 'unknown', 'interrupted after prepared')
+      this.transition('unresolved')
+      return this.formatEditResult(
+        actionId,
+        'unknown',
+        'Result unknown. Check the field',
+        binding.staticLabel || binding.identifier,
+        binding.windowRef,
+        true,
+      )
+    } finally {
+      this.inFlightToolCall = false
+    }
+  }
+
+  /**
+   * Automatically save a masked PNG view as a session attachment when qualified and permitted,
+   * rechecking policy, grant generation, pixel/byte caps, and cleaning up orphaned objects on
+   * failure before session reference logging.
+   */
+  async attachMaskedView(input: {
+    readonly observationId: string
+    readonly pngBytes: Buffer
+    readonly width: number
+    readonly height: number
+    readonly maskedVerified: boolean
+    readonly expectedGeneration: number
+    readonly logReference: (attachmentId: string) => Promise<void>
+  }): Promise<{ readonly stored: boolean; readonly attachmentId?: string; readonly reason?: string }> {
+    if (this.activeTicket === undefined || this.owningSessionId === undefined) {
+      return { stored: false, reason: 'no active task' }
+    }
+    if (this.activeTicket.imagePolicy !== 'masked' || !this.policy.imageAssistEnabled) {
+      return { stored: false, reason: 'text-only mode' }
+    }
+    if (!input.maskedVerified) {
+      return { stored: false, reason: 'mask verification failed' }
+    }
+    if (this.state !== 'active' || this.grantGeneration !== input.expectedGeneration) {
+      return { stored: false, reason: 'grant revoked or generation changed' }
+    }
+    if (input.width * input.height > this.policy.maxCropPixels || input.pngBytes.length > this.policy.maxCropBytes) {
+      return { stored: false, reason: 'crop exceeds pixel or byte limit' }
+    }
+    if (this.attachments === undefined) {
+      return { stored: false, reason: 'attachment store unavailable' }
+    }
+
+    const attachmentId = await this.attachments.saveMaskedPng(input.pngBytes, {
+      sessionId: this.owningSessionId,
+      observationId: input.observationId,
+    })
+
+    if (this.state !== 'active' || this.grantGeneration !== input.expectedGeneration) {
+      await this.attachments.deleteAttachment(attachmentId)
+      return { stored: false, reason: 'revoked before session reference logging (orphan cleaned)' }
+    }
+
+    try {
+      await input.logReference(attachmentId)
+      this.loggedAttachments.add(attachmentId)
+      return { stored: true, attachmentId }
+    } catch {
+      await this.attachments.deleteAttachment(attachmentId)
+      return { stored: false, reason: 'session reference logging failed (orphan cleaned)' }
+    }
+  }
+
+  /**
+   * Build the immediate pre-dispatch HTTP authorization gate passed to `DeepSeekAdapter.beforeDispatch`.
+   * Revalidates active grant, generation, owning session ID, verified route/URL/model,
+   * exact allowed headers, absence of `anthropic-beta` / compaction headers, fixed tool schemas,
+   * and absence of unauthorized fields on EVERY HTTP attempt including internal retries.
+   */
+  createPreDispatchGuard(expectedAnonymousUserId: string): (request: DeepSeekPreDispatchRequest) => void {
+    const expectedGeneration = this.grantGeneration
+    return (request: DeepSeekPreDispatchRequest) => {
+      if (this.state !== 'active' || this.activeTicket === undefined || this.verifiedRoute === undefined) {
+        throw new LlmError(`desktop-assist: blocked dispatch while state=${this.state}`, 'ABORTED')
+      }
+      if (this.grantGeneration !== expectedGeneration) {
+        throw new LlmError('desktop-assist: blocked dispatch after grant generation changed', 'ABORTED')
+      }
+      if (request.provider !== ASSIST_APPROVED_PROVIDER_ID || request.model !== ASSIST_APPROVED_MODEL_ID) {
+        throw new LlmError('desktop-assist: blocked dispatch for unapproved provider/model', 'INVALID_REQUEST')
+      }
+      if (request.url !== this.verifiedRoute.canonicalEndpointUrl) {
+        throw new LlmError(
+          `desktop-assist: blocked dispatch to mismatched endpoint '${request.url}' (expected '${this.verifiedRoute.canonicalEndpointUrl}')`,
+          'INVALID_REQUEST',
+        )
+      }
+      if (!expectedAnonymousUserId || expectedAnonymousUserId.trim() === '') {
+        throw new LlmError('desktop-assist: missing or invalid existing anonymous user ID', 'INVALID_REQUEST')
+      }
+      if (request.sessionId !== this.owningSessionId) {
+        throw new LlmError('desktop-assist: blocked dispatch with missing or foreign session ID', 'INVALID_REQUEST')
+      }
+
+      const lowerHeaders = new Map<string, string>()
+      for (const [k, v] of Object.entries(request.headers)) {
+        const lower = k.toLowerCase()
+        if (FORBIDDEN_REQUEST_HEADERS.has(lower)) {
+          throw new LlmError(`desktop-assist: blocked forbidden header '${lower}'`, 'INVALID_REQUEST')
+        }
+        if (!ALLOWED_REQUEST_HEADERS.has(lower)) {
+          throw new LlmError(`desktop-assist: blocked unallowlisted header '${lower}'`, 'INVALID_REQUEST')
+        }
+        lowerHeaders.set(lower, v)
+      }
+
+      if (lowerHeaders.get('content-type') !== 'application/json'
+        || lowerHeaders.get('accept') !== 'text/event-stream'
+        || lowerHeaders.get('anthropic-version') !== '2023-06-01'
+        || lowerHeaders.get('x-deepseek-harness-user-id') !== expectedAnonymousUserId
+        || lowerHeaders.get('x-deepseek-harness-session-id') !== this.owningSessionId
+        || !lowerHeaders.get('user-agent')
+        || !lowerHeaders.get('x-api-key')) {
+        throw new LlmError('desktop-assist: missing or mismatched required HTTP headers', 'INVALID_REQUEST')
+      }
+
+      /* Inspect serialized JSON body: allowlist top-level fields, fixed tools, zero Files/handles. */
+      let body: Record<string, unknown>
+      try {
+        body = JSON.parse(request.payload) as Record<string, unknown>
+      } catch {
+        throw new LlmError('desktop-assist: invalid serialized JSON payload', 'INVALID_REQUEST')
+      }
+
+      const allowedBodyKeys = new Set([
+        'model', 'stream', 'messages', 'max_tokens', 'thinking', 'output_config',
+        'system', 'temperature', 'stop_sequences', 'tools',
+      ])
+      for (const key of Object.keys(body)) {
+        if (!allowedBodyKeys.has(key)) {
+          throw new LlmError(`desktop-assist: blocked unapproved request extension field '${key}'`, 'INVALID_REQUEST')
+        }
+      }
+      if (body.model !== ASSIST_APPROVED_MODEL_ID) {
+        throw new LlmError('desktop-assist: payload model mismatch', 'INVALID_REQUEST')
+      }
+      const allowedTools = new Set(this.admittedToolNames())
+      if (Array.isArray(body.tools)) {
+        for (const t of body.tools) {
+          const name = typeof t === 'object' && t !== null && 'name' in t ? String(t.name) : ''
+          if (!allowedTools.has(name)) {
+            throw new LlmError(`desktop-assist: blocked unapproved tool '${name}' in serialized request`, 'INVALID_REQUEST')
+          }
+        }
+      }
+      if (request.payload.includes('"file_id"')) {
+        throw new LlmError('desktop-assist: blocked provider Files API file_id reference', 'INVALID_REQUEST')
+      }
+    }
+  }
+
+  private issueObservationPermit(): void {
+    this.observationPermitGeneration = this.grantGeneration
+    this.observationPermitUsed = false
+  }
+
+  private transition(next: DesktopAssistState): void {
+    this.state = next
+    this.transitionSeq += 1
+  }
+
+  private tryPersistFinalPhase(
+    actionId: string,
+    phase: Exclude<AssistActionPhase, 'prepared'>,
+    evidence: string,
+  ): void {
+    try {
+      this.writer.persistFinalPhase(actionId, phase, evidence, this.nowMs())
+    } catch {
+      /* Preserve acknowledged `prepared` row when every final SQLite write fails. */
+    }
+  }
+
+  private formatEditResult(
+    actionId: string,
+    status: AssistActionPhase,
+    render: string,
+    fieldLabel: string,
+    windowRef: string,
+    recoveryEligible: boolean,
+    value?: { readonly verifiedCount: number },
+  ): ProposeEditToolResult {
+    return {
+      actionId,
+      status,
+      render,
+      presentationMeta: {
+        actionId,
+        status,
+        fieldLabel,
+        windowRef,
+        recoveryEligible,
+      },
+      ...(value === undefined ? {} : { value }),
+    }
+  }
+}

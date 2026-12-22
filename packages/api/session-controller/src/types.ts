@@ -171,6 +171,10 @@ export interface SessionSummary {
   readonly origin?: 'subagent'
   /** True when the Session is a dedicated backing record hidden from ordinary lists and search. */
   readonly hidden?: boolean
+  /** True when the Session is a cold read-only record (e.g. `desktop-assist`) that never activates an Agent. */
+  readonly readOnly?: boolean
+  /** Optional local display title (e.g. recorded application name when projection cache is cold). */
+  readonly displayTitle?: string
   readonly cwd?: string
   readonly projections?: SessionProjectionHints
 }
@@ -1234,6 +1238,8 @@ export interface SessionWireHeader {
   readonly origin?: 'subagent'
   readonly delegationDepth?: number
   readonly agentPreset?: string
+  /** True when the Session is strictly read-only and refuses live promotion or mutation. */
+  readonly readOnly?: boolean
 }
 
 /** Browser wire surface operation; replacement endpoints are earlier event seqs in surface order. */

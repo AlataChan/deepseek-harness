@@ -32,6 +32,13 @@ export default clientBundle(
     },
     {
       ...supervisor,
+      name: '@deepseek-ai/dsh-experimental-desktop-operation/assist-worker',
+      entry: { 'assist-worker': 'lib/types/assist-worker.js' },
+      outputOptions: { codeSplitting: false, entryFileNames: '[name].js' },
+      deps: { neverBundle: [/^@deepseek-ai\//] },
+    },
+    {
+      ...supervisor,
       name: 'desktop-external-review',
       entry: { 'external-review': 'lib/types/external-review.js' },
       outputOptions: { codeSplitting: false, entryFileNames: '[name].js' },

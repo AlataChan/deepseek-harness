@@ -10,8 +10,10 @@
     "src/assist-actions-store.ts",
     "src/assist-config.ts",
     "src/assist-protocol.ts",
+    "src/assist-service.ts",
     "src/assist-supervisor.ts",
     "src/assist-teardown.ts",
+    "src/assist-worker.ts",
     "src/copy.ts",
     "src/index.ts",
     "src/lease.ts",
@@ -58,6 +60,18 @@
     },
     {
       "path": "../../storage/storage-sqlite"
+    },
+    {
+      "path": "../../util/launch-environment"
+    },
+    {
+      "path": "../../llm/llm"
+    },
+    {
+      "path": "../../llm/llm-deepseek"
+    },
+    {
+      "path": "../../session/session"
     }
   ]
 }

@@ -6,7 +6,7 @@ import { bindScopeParent, createScope, scopeOf, scopeParentOf, type Scope, type 
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
 import { dump } from 'js-yaml'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 // Type-only: the optional `settings` service this registry keeps off the generated pages.
 import type {} from '@deepseek-ai/dsh-settings'
@@ -50,6 +50,22 @@ interface Binding {
   generation: Generation
 }
 
+/** Read-only cold history policy registered for a reserved local preset (e.g. `desktop-assist`). */
+export interface ReadOnlyHistoryPolicy {
+  /**
+   * Evaluate one persisted session header for read-only visibility and display title.
+   * Returning `{ visible: false }` rejects the record even when `header.cwd` is present.
+   */
+  evaluateHeader(header: SessionHeader): {
+    readonly visible: boolean
+    readonly readOnly: true
+    readonly displayTitle?: string
+  }
+}
+
+/** Admission guard restricting generic mount/select/recompose/inheritance of a reserved preset. */
+export type ReservedPresetGuard = (operation: 'mount' | 'select' | 'recompose' | 'composeFrom', ctx?: Context) => void
+
 /** Registry of YAML-declared presets and the revisions live Agents retain. */
 export class AgentPresetRegistry extends TypertRemoteService {
   /** Blank-session selection reads `agents.turnBoundaryOf`. */
@@ -65,6 +81,8 @@ export class AgentPresetRegistry extends TypertRemoteService {
   private readonly bindings = new WeakMap<ScopeKey, Binding>()
   private readonly switches = new Map<string, Promise<unknown>>()
   private readonly admitSelectHooks = new Set<(agent: Agent, agentPreset: string) => void | Promise<void>>()
+  private readonly readOnlyHistoryPolicies = new Map<string, ReadOnlyHistoryPolicy>()
+  private readonly reservedPresetGuards = new Map<string, ReservedPresetGuard>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'agentPresets')
@@ -292,13 +310,51 @@ export class AgentPresetRegistry extends TypertRemoteService {
     }, 'agent-preset.binding')
   }
 
+  /** Register a read-only cold history policy for a reserved preset independent of task enablement.
+   * @param presetId - reserved preset identifier.
+   * @param policy - header evaluation policy.
+   * @returns disposer removing the registration.
+   */
+  registerReadOnlyHistoryPolicy(presetId: string, policy: ReadOnlyHistoryPolicy): () => void {
+    this.readOnlyHistoryPolicies.set(presetId, policy)
+    return () => {
+      if (this.readOnlyHistoryPolicies.get(presetId) === policy) {
+        this.readOnlyHistoryPolicies.delete(presetId)
+      }
+    }
+  }
+
+  /** Look up a registered read-only cold history policy for `presetId`.
+   * @param presetId - candidate preset identifier from a session header.
+   * @returns registered policy, or undefined for ordinary presets.
+   */
+  readOnlyHistoryPolicyFor(presetId: string | undefined): ReadOnlyHistoryPolicy | undefined {
+    return presetId === undefined ? undefined : this.readOnlyHistoryPolicies.get(presetId)
+  }
+
+  /** Register an admission guard preventing generic activation/inheritance of a reserved preset without a consumed ticket.
+   * @param presetId - reserved preset identifier.
+   * @param guard - synchronous guard throwing when the operation lacks authority.
+   * @returns disposer removing the guard.
+   */
+  registerReservedPresetGuard(presetId: string, guard: ReservedPresetGuard): () => void {
+    this.reservedPresetGuards.set(presetId, guard)
+    return () => {
+      if (this.reservedPresetGuards.get(presetId) === guard) {
+        this.reservedPresetGuards.delete(presetId)
+      }
+    }
+  }
+
   /** Bind an unpublished Agent to the current preset revision.
    * @param ctx Agent context from its setup callback.
    * @param id Requested preset, or the default.
    * @returns Bound preset identity.
    */
   async mount(ctx: Context, id?: string): Promise<AgentPreset> {
-    const generation = await this.retain(id)
+    const wanted = id ?? this.defaultId
+    this.reservedPresetGuards.get(wanted)?.('mount', ctx)
+    const generation = await this.retain(wanted)
     try {
       await this.bind(ctx, generation)
       return { id: generation.mount.presetId }
@@ -321,6 +377,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
       }
       return undefined
     }
+    this.reservedPresetGuards.get(generation.mount.presetId)?.('composeFrom', ctx)
     // A child has no existing binding, so this path has no asynchronous cleanup.
     const key = scopeOf(ctx)
     if (key === undefined) throw new Error('Child preset binding requires a scope')
@@ -351,6 +408,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns The bound identity.
    */
   async recompose(ctx: Context, id: string): Promise<AgentPreset> {
+    this.reservedPresetGuards.get(id)?.('recompose', ctx)
     const preset = await this.mount(ctx, id)
     try { this.owner.emit('tools/change') }
     catch (error) { this.owner.logger.warn(`Preset tools observer: ${String(error)}`) }
@@ -373,6 +431,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
    */
   @Remote('select')
   async select(agent: Agent, agentPreset: string): Promise<string> {
+    this.reservedPresetGuards.get(agentPreset)?.('select', agent.ctx)
     const turn = (this.switches.get(agent.id) ?? Promise.resolve()).then(async () => {
       const boundary = this.owner.agents.turnBoundaryOf(agent.session)
       if (boundary.openTurnStartSeq !== null || boundary.lastTurn > 0) {

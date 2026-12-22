@@ -51,6 +51,7 @@ function resolveAgentPresetRegistry(ctx: Context): OptionalAgentPresetRegistry |
 /** Agent presets strictly prohibited on IM-admitted conversations (direct local desktop only). */
 export const DISALLOWED_IM_AGENT_PRESETS: ReadonlySet<string> = new Set([
   'desktop-operation',
+  'desktop-assist',
 ])
 
 /**

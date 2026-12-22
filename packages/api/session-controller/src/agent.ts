@@ -12,6 +12,14 @@ import type { SessionInspection } from '@deepseek-ai/dsh-session-persistence'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+/** Session identity reserved as cold read-only history (e.g. `desktop-assist`). */
+export class ApiSessionReadOnly extends Error {
+  /** @param sessionId - read-only session identity. */
+  constructor(readonly sessionId: SessionId) {
+    super(`session "${sessionId}" is read-only`)
+  }
+}
+
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
 
@@ -205,6 +213,13 @@ export class ApiSessionAgentController {
       }
       if (error instanceof ApiSessionSubagentOwnership) {
         return { error: apiSessionSubagentOwnershipError(error.sessionId) }
+      }
+      if (error instanceof ApiSessionReadOnly) {
+        return {
+          error: new RemoteError('session/agent-busy', error.message, {
+            reason: 'read-only desktop assistance history',
+          }),
+        }
       }
       const raced = this.liveAgent(sessionId)
       if (raced !== undefined) return raced
@@ -491,6 +506,9 @@ export class ApiSessionAgentController {
     sessionId: SessionId,
     observation: SessionObservation,
   ): Promise<Agent> {
+    if (this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(observation.header.agentPreset) !== undefined) {
+      throw new ApiSessionReadOnly(sessionId)
+    }
     if (observation.header.id !== sessionId || observation.header.cwd === undefined) {
       throw new ApiSessionNotFound(`session "${sessionId}" not found`)
     }

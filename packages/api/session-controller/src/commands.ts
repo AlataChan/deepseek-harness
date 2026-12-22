@@ -244,6 +244,11 @@ export class SessionCommandController {
       )
     }
     using source = observed
+    if (this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(source.header.agentPreset) !== undefined) {
+      throw new RemoteError('session/fork-unavailable', `session "${request.sessionId}" is read-only and cannot be forked`, {
+        sessionId: request.sessionId,
+      })
+    }
     const boundary = atSeq ?? latestCompletedPrefixBoundary(source.events)
     if (boundary === undefined || source.events[boundary]?.seq !== boundary) {
       throw new RemoteError(

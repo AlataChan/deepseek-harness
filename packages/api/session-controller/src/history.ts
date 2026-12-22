@@ -190,9 +190,10 @@ export class SessionHistoryController {
       // including larger revisions from a retired Agent; later revision
       // resets reach Client continuity validation.
       const assistantStreamOrdinalCut = assistantStreamOrdinal
+      const isReadOnly = this.isReadOnlyHeader(source.header)
       yield {
         type: 'snapshot',
-        header: wireHeader(source.header),
+        header: wireHeader(source.header, isReadOnly),
         cursor,
         records: pageRecords(page.events),
         hasMore: page.hasMore,
@@ -201,7 +202,7 @@ export class SessionHistoryController {
           : projectionBlock(source.projections),
         ...assistantStream === undefined ? {} : { assistantStream },
       }
-      if (address.kind === 'session' && source.source === 'prepared') {
+      if (!isReadOnly && address.kind === 'session' && source.source === 'prepared') {
         const promotion = source.retain()
         try {
           this.promote(promotion)
@@ -240,6 +241,11 @@ export class SessionHistoryController {
     }
   }
 
+  private isReadOnlyHeader(header: SessionHeader): boolean {
+    const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(header.agentPreset)
+    return policy !== undefined && policy.evaluateHeader(header).visible
+  }
+
   private async sourceFor(
     address: SessionAddress,
     signal: AbortSignal,
@@ -251,7 +257,13 @@ export class SessionHistoryController {
         signal,
         projectionMode: withProjections || address.kind === 'subagent' ? 'all' : 'none',
       })
-      if (observation.header.cwd === undefined) {
+      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(observation.header.agentPreset)
+      if (policy !== undefined) {
+        if (!policy.evaluateHeader(observation.header).visible) {
+          observation[Symbol.dispose]()
+          rejectNotFound(address)
+        }
+      } else if (observation.header.cwd === undefined) {
         observation[Symbol.dispose]()
         rejectNotFound(address)
       }
@@ -427,8 +439,8 @@ function paginate(
 }
 
 /** Translate current logical Session metadata to the browser wire. */
-function wireHeader(header: SessionHeader): SessionWireHeader {
-  return { ...header }
+function wireHeader(header: SessionHeader, readOnly: boolean = false): SessionWireHeader {
+  return { ...header, ...(readOnly ? { readOnly: true } : {}) }
 }
 
 function entryFor(event: SessionEvent): SessionEventEntry {

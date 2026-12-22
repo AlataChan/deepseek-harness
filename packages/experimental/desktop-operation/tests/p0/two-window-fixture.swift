@@ -54,8 +54,8 @@ final class InstrumentedTextField: NSTextField {
   var delayMs: Int = 0
   var onWriteEvent: ((String, String, Int, String) -> Void)?
 
-  private func applySuperAccessibilityValue(_ value: Any?) {
-    super.setAccessibilityValue(value)
+  private func applySuperAccessibilityValue(_ value: String) {
+    self.stringValue = value
   }
 
   override func setAccessibilityValue(_ accessibilityValue: Any?) {
@@ -69,7 +69,7 @@ final class InstrumentedTextField: NSTextField {
       }
       return
     }
-    super.setAccessibilityValue(incoming)
+    self.stringValue = incoming
     onWriteEvent?(fieldKey, incoming, incarnation, "ax-set")
   }
 }
@@ -227,6 +227,8 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate {
       formWindow.orderFrontRegardless()
       contactWindow.orderFrontRegardless()
     }
+    formWindow.makeFirstResponder(nil)
+    contactWindow.makeFirstResponder(nil)
 
     appendEvent(["type": "fixture_ready", "windows": 2])
     writeState()

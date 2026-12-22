@@ -935,6 +935,11 @@ interface CapabilityClassification {
 const LOCAL_DESKTOP_TOOLS = new Set([
   'desktop-operation',
   'desktop_operation',
+  'desktop-assist',
+  'desktop_assist',
+  'observe_app',
+  'point_to_control',
+  'propose_edit',
   'agent-desktop',
   'agent_desktop',
   'cua-driver',

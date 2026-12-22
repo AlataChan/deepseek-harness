@@ -173,8 +173,15 @@ export class ApiSessionList {
       const live = this.ctx.sessions.get(record.header.id)
       if (live !== undefined) {
         items.push(this.summaryFor(live))
-      } else if (record.header.cwd !== undefined) {
-        cold.push(record.header)
+      } else {
+        const readOnlyEval = this.evaluateReadOnlyHistory(record.header)
+        if (readOnlyEval !== undefined) {
+          if (readOnlyEval.visible) {
+            cold.push(record.header)
+          }
+        } else if (record.header.cwd !== undefined) {
+          cold.push(record.header)
+        }
       }
       if (performance.now() >= yieldDeadline) {
         await scheduler.yield()
@@ -196,10 +203,20 @@ export class ApiSessionList {
     return items
   }
 
+  private evaluateReadOnlyHistory(header: SessionHeader): {
+    readonly visible: boolean
+    readonly readOnly: true
+    readonly displayTitle?: string
+  } | undefined {
+    const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(header.agentPreset)
+    return policy?.evaluateHeader(header)
+  }
+
   private summarizeCold(header: SessionHeader): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
     const hidden = this.isHiddenSession(header.id)
+    const readOnlyEval = this.evaluateReadOnlyHistory(header)
     return {
       sessionId: header.id,
       updatedAt: updatedAt(header, metadata),
@@ -208,6 +225,8 @@ export class ApiSessionList {
       // A large, metadata-less, or inaccessible cache miss remains unknown and visible.
       blank: metadata?.blank ?? false,
       ...(hidden ? { hidden: true } : {}),
+      ...(readOnlyEval?.readOnly ? { readOnly: true } : {}),
+      ...(readOnlyEval?.displayTitle === undefined ? {} : { displayTitle: readOnlyEval.displayTitle }),
       ...listFields(header),
       ...(projections === undefined ? {} : { projections }),
     }
@@ -239,7 +258,12 @@ export class ApiSessionList {
       const visible = await provider.listSessions(signal)
       signal.throwIfAborted()
       const visibleIds = new Set(visible
-        .filter(record => record.header.cwd !== undefined && !this.isHiddenSession(record.header.id))
+        .filter((record) => {
+          if (this.isHiddenSession(record.header.id)) return false
+          const readOnlyEval = this.evaluateReadOnlyHistory(record.header)
+          if (readOnlyEval !== undefined) return readOnlyEval.visible
+          return record.header.cwd !== undefined
+        })
         .map(record => record.header.id))
       if (visibleIds.size === 0) return { items: [], hasMore: false }
       const authorized: SessionSearchItem[] = []
