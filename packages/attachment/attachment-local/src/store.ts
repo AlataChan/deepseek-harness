@@ -182,23 +182,60 @@ async function ensureDurableHome(path: string): Promise<string> {
   return home
 }
 
+interface PublishObjectHooks {
+  readonly canPublish?: () => boolean
+  readonly onPublished?: (created: boolean) => void
+}
+
 /**
  * Publish one already verified normalized image below a versioned attachment root.
+ * When `options` is provided, `canPublish` runs synchronously after staging and
+ * directory preparation, immediately before hard-link submission; returning
+ * `false` or throwing denies publication without linking and removes the staging
+ * file. Hard-link submission is the irreversible publication point: once `link`
+ * succeeds or deduplicates against a digest-verified existing target,
+ * `onPublished` runs synchronously before any subsequent unlink, chmod, or
+ * directory fsync (`true` when this call created the target link, `false` when
+ * an existing object was reused) and cannot retroactively cancel or delete the
+ * published object. Callback exceptions are never classified as `EEXIST` or
+ * retried.
  * @param root - absolute `DSH_HOME/attachments/v1` root.
  * @param prepared - deterministic normalized bytes and reference.
+ * @param options - optional synchronous pre-link gate and post-link notification hooks.
  * @returns durable content-addressed normalized image reference.
  */
 export async function commitPreparedImageFile(
   root: string,
   prepared: PreparedImageFile,
+  options?: {
+    readonly canPublish?: () => boolean
+    readonly onPublished?: (created: boolean) => void
+  },
 ): Promise<ImageAttachmentRef> {
   const normalized = prepared.data
   const sha256 = ensureReference(prepared.ref)
   if (digest(normalized) !== sha256 || normalized.byteLength !== prepared.ref.bytes) {
     throw new AttachmentError('Prepared attachment bytes do not match their reference.', 'ATTACHMENT_CORRUPT')
   }
-  await publishImmutableObject(root, normalizedImagePath(root, prepared.ref), normalized, sha256)
+  await stageAndPublishImmutableObject(root, normalizedImagePath(root, prepared.ref), normalized, sha256, options)
   return prepared.ref
+}
+
+async function stageAndPublishImmutableObject(
+  root: string,
+  target: string,
+  data: Uint8Array,
+  sha256: string,
+  hooks?: PublishObjectHooks,
+): Promise<void> {
+  const staged = await stageImmutableObject(root, (function* (): Iterable<Uint8Array> {
+    yield data
+  })())
+  if (staged.sha256 !== sha256) {
+    await removeTemporary(staged.path)
+    throw new AttachmentError('Attachment bytes do not match their publication digest.', 'ATTACHMENT_CORRUPT')
+  }
+  await publishStagedObject(root, target, staged, hooks)
 }
 
 /**
@@ -217,14 +254,7 @@ export async function publishImmutableObject(
   data: Uint8Array,
   sha256: string,
 ): Promise<void> {
-  const staged = await stageImmutableObject(root, (function* (): Iterable<Uint8Array> {
-    yield data
-  })())
-  if (staged.sha256 !== sha256) {
-    await removeTemporary(staged.path)
-    throw new AttachmentError('Attachment bytes do not match their publication digest.', 'ATTACHMENT_CORRUPT')
-  }
-  await publishStagedObject(root, target, staged)
+  await stageAndPublishImmutableObject(root, target, data, sha256)
 }
 
 /** Digest and byte count produced while streaming one immutable object to disk. */
@@ -347,21 +377,51 @@ async function stageImmutableObject(
   }
 }
 
+class CallbackFailure extends Error {
+  readonly original: unknown
+
+  constructor(original: unknown) {
+    super('Attachment publication callback failed.')
+    this.original = original
+  }
+}
+
 async function publishStagedObject(
   root: string,
   target: string,
   staged: StagedImmutableObject,
+  hooks?: PublishObjectHooks,
 ): Promise<void> {
   const parent = dirname(target)
   try {
     await ensureDurableDirectory(parent, staged.boundary)
+    if (hooks?.canPublish !== undefined) {
+      let allowed: boolean
+      try {
+        allowed = hooks.canPublish()
+      } catch (error) {
+        throw new CallbackFailure(error)
+      }
+      if (!allowed) {
+        throw new AttachmentError('Attachment publication denied before linking.', 'ATTACHMENT_WRITE_FAILED')
+      }
+    }
+    let created = false
     try {
       await link(staged.path, target)
+      created = true
     } catch (error) {
       /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
       if (await digestFile(target) !== staged.sha256) {
         throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
+      }
+    }
+    if (hooks?.onPublished !== undefined) {
+      try {
+        hooks.onPublished(created)
+      } catch (error) {
+        throw new CallbackFailure(error)
       }
     }
     // Windows shares the read-only attribute across hard links and refuses to
@@ -382,6 +442,7 @@ async function publishStagedObject(
     }
   } catch (error) {
     await removeTemporary(staged.path)
+    if (error instanceof CallbackFailure) throw error.original
     if (error instanceof AttachmentError) throw error
     throw new AttachmentError('Unable to persist attachment.', 'ATTACHMENT_WRITE_FAILED', { cause: error })
   }

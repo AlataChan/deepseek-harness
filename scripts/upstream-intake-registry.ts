@@ -624,6 +624,7 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/client/ui-workspace/src/client/session-actions/ForkSession.tsx', klass: 'A', reason: 'Hides the sidebar fork action on explicit read-only history sessions.' },
   { path: 'packages/client/ui-workspace/src/client/session-actions/RenameSession.tsx', klass: 'A', reason: 'Hides the sidebar rename action on explicit read-only history sessions.' },
   { path: 'packages/client/ui-workspace/src/client/shortcuts.ts', klass: 'A', reason: 'Blocks session.rename and session.fork shortcuts with localized read-only feedback on explicit read-only history sessions.' },
+  { path: 'packages/attachment/attachment-local/src/store.ts', klass: 'A', reason: 'Adds optional synchronous canPublish and onPublished publication hooks to commitPreparedImageFile so callers can gate hard-link submission and record newly created versus deduplicated objects without altering two-argument callers.' },
 ]
 
 /**
