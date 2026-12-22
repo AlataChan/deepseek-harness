@@ -58,6 +58,7 @@ import {
   createRunTokenFile,
   launchTokenPath,
   listPendingTeardownConfirmations,
+  pendingConfirmationPath,
   posixFsTeardownOps,
   publishActiveTeardownRecord,
   publishPendingTeardownConfirmation,
@@ -1246,6 +1247,31 @@ async function createSentinelSocketPair(sockPath: string): Promise<SentinelSocke
   })
 }
 
+interface RetainedPartialCleanupOwner {
+  readonly ownerService: DesktopAssistService
+  readonly dshHome: string
+  readonly leaseSet: DesktopLeaseSet
+  readonly sentinel?: SentinelSocketPair | undefined
+  readonly recordPath: string
+  readonly record: ActiveTeardownRecord
+  readonly canonicalAppDataDir: string
+  readonly liveRunStarted: boolean
+  readonly teardownOps: TeardownPlatformOps
+  readonly child?: ChildProcess | undefined
+  postUnlinkDirSyncPending: boolean
+  proofPublishedBeforeUnlink: boolean
+  released: boolean
+  inFlight?: Promise<TeardownResult> | undefined
+  retryTimer?: ReturnType<typeof setInterval> | undefined
+}
+
+/**
+ * In-process registry of unresolved retained partial-cleanup owners keyed by canonical
+ * `$OCTOPUS_APP_DATA` so a fresh replacement `DesktopAssistService` in the same process can
+ * join and finish bounded teardown + durable proof handoff after disposal or timer exhaustion.
+ */
+const retainedPartialOwnersByAppData = new Map<string, RetainedPartialCleanupOwner>()
+
 /**
  * Plugin-owned Host service coordinating desktop-assist sealed policy enforcement, preset reservation,
  * non-blocking cold read-only history inspection, automatic startup crash reconciliation, carrier
@@ -1267,18 +1293,7 @@ export class DesktopAssistService {
     readonly retryKill?: () => void
     readonly retryTimer?: ReturnType<typeof setInterval>
   } | undefined
-  private retainedPartialCleanup: {
-    readonly leaseSet: DesktopLeaseSet
-    readonly sentinel?: SentinelSocketPair | undefined
-    readonly recordPath: string
-    readonly record: ActiveTeardownRecord
-    readonly canonicalAppDataDir: string
-    readonly liveRunStarted: boolean
-    readonly teardownOps: TeardownPlatformOps
-    readonly child?: ChildProcess | undefined
-    inFlight?: Promise<TeardownResult> | undefined
-    retryTimer?: ReturnType<typeof setInterval> | undefined
-  } | undefined
+  private retainedPartialCleanup: RetainedPartialCleanupOwner | undefined
   private startupReconcile: Promise<void> | undefined
   private pendingRetryTimer: ReturnType<typeof setTimeout> | undefined
   private readonly historyChangeListeners = new Set<() => void>()
@@ -1852,16 +1867,17 @@ export class DesktopAssistService {
   }
 
   private async isRecoveryCurrentlyBlocked(): Promise<boolean> {
+    const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (
       this.disposed
       || this.activeRun !== undefined
       || this.inFlightLaunch !== undefined
       || this.unresolvedRecovery !== undefined
       || this.retainedPartialCleanup !== undefined
+      || (canonicalAppData !== undefined && retainedPartialOwnersByAppData.has(canonicalAppData))
     ) {
       return true
     }
-    const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (canonicalAppData === undefined) return false
     const recordRes = await readActiveTeardownRecord(activeTeardownPath(canonicalAppData), posixFsTeardownOps)
     return recordRes.status !== 'absent'
@@ -2018,13 +2034,30 @@ export class DesktopAssistService {
     readonly liveRunStarted: boolean
     readonly teardownOps: TeardownPlatformOps
     readonly child?: ChildProcess | undefined
+    readonly postUnlinkDirSyncPending?: boolean
+    readonly proofPublishedBeforeUnlink?: boolean
   }): void {
-    const owned: NonNullable<DesktopAssistService['retainedPartialCleanup']> = { ...entry }
+    const owned: RetainedPartialCleanupOwner = {
+      ownerService: this,
+      dshHome: this.ops.dshHome(),
+      leaseSet: entry.leaseSet,
+      ...(entry.sentinel === undefined ? {} : { sentinel: entry.sentinel }),
+      recordPath: entry.recordPath,
+      record: entry.record,
+      canonicalAppDataDir: entry.canonicalAppDataDir,
+      liveRunStarted: entry.liveRunStarted,
+      teardownOps: entry.teardownOps,
+      ...(entry.child === undefined ? {} : { child: entry.child }),
+      postUnlinkDirSyncPending: entry.postUnlinkDirSyncPending === true,
+      proofPublishedBeforeUnlink: entry.proofPublishedBeforeUnlink === true,
+      released: false,
+    }
     this.retainedPartialCleanup = owned
+    retainedPartialOwnersByAppData.set(owned.canonicalAppDataDir, owned)
 
     const triggerRetry = (): void => {
-      if (this.retainedPartialCleanup !== owned) return
-      void this.retryRetainedPartialCleanup()
+      if (owned.released) return
+      void this.retryRetainedPartialCleanup(owned)
     }
 
     if (owned.child !== undefined && owned.child.exitCode === null && owned.child.signalCode === null) {
@@ -2034,9 +2067,10 @@ export class DesktopAssistService {
 
     if (this.disposed) return
 
+    const retryIntervalMs = Math.min(250, Math.max(20, this.policy.helperShutdownGraceMs))
     let ticks = 0
     const retryTimer = setInterval(() => {
-      if (this.retainedPartialCleanup !== owned || this.disposed) {
+      if (owned.released || this.disposed) {
         clearInterval(retryTimer)
         if (owned.retryTimer === retryTimer) owned.retryTimer = undefined
         return
@@ -2047,14 +2081,33 @@ export class DesktopAssistService {
         clearInterval(retryTimer)
         if (owned.retryTimer === retryTimer) owned.retryTimer = undefined
       }
-    }, 250)
+    }, retryIntervalMs)
     retryTimer.unref()
     owned.retryTimer = retryTimer
   }
 
-  private async retryRetainedPartialCleanup(): Promise<TeardownResult> {
-    const entry = this.retainedPartialCleanup
-    if (entry === undefined) {
+  private resolveRetryTeardownOps(entry: RetainedPartialCleanupOwner): TeardownPlatformOps {
+    if (this === entry.ownerService) {
+      return entry.teardownOps
+    }
+    if (this.ops.teardownOps === DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER) {
+      const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+      return createDarwinTeardownPlatformOps({
+        sentinelProbe: () => Promise.resolve(entry.sentinel?.isEof() ?? true),
+        canonicalLockPath: entry.record.canonicalLockPath,
+        ...(sealed === undefined ? {} : { sealedAppRoot: sealed.appRoot }),
+      })
+    }
+    const sentinel = entry.sentinel
+    return {
+      ...this.ops.teardownOps,
+      ...(sentinel === undefined ? {} : { probeSentinelEof: () => Promise.resolve(sentinel.isEof()) }),
+    }
+  }
+
+  private async retryRetainedPartialCleanup(target?: RetainedPartialCleanupOwner): Promise<TeardownResult> {
+    const entry = target ?? this.retainedPartialCleanup
+    if (entry === undefined || entry.released) {
       return {
         confirmed: true,
         removedRecord: false,
@@ -2068,6 +2121,7 @@ export class DesktopAssistService {
       return entry.inFlight
     }
     const task = (async (): Promise<TeardownResult> => {
+      const opsToUse = this.resolveRetryTeardownOps(entry)
       if (
         entry.child !== undefined
         && entry.child.exitCode === null
@@ -2086,49 +2140,140 @@ export class DesktopAssistService {
       }
       const combinedBudgetMs = (this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit)
         + this.policy.helperShutdownGraceMs
-      const proofState = { published: false }
+      const proofState = { published: entry.proofPublishedBeforeUnlink }
       let res: TeardownResult
-      try {
-        res = await teardownLiveAssistRun(
-          entry.recordPath,
-          entry.record,
-          {
-            deadlineMs: entry.teardownOps.nowMs() + combinedBudgetMs,
-            shutdownGraceMs: this.policy.helperShutdownGraceMs,
-          },
-          entry.teardownOps,
-          {
-            onBeforeRemoveRecord: async (rec) => {
-              proofState.published = await this.publishBoundTeardownProofBeforeUnlink(rec, entry.canonicalAppDataDir, {
-                isLiveRun: true,
-                liveRunStarted: entry.liveRunStarted,
+
+      if (entry.postUnlinkDirSyncPending) {
+        /* Distinct fail-closed recovery ONLY for this owner's already-completed runId-matched unlink
+           whose trailing directory fsync failed; still re-verifies child exit, sentinel EOF,
+           absent active record, and durable bound proof before completing fsyncDirectory! */
+        const childStillAlive = entry.child !== undefined
+          && entry.child.exitCode === null
+          && entry.child.signalCode === null
+        if (childStillAlive || (entry.sentinel !== undefined && !entry.sentinel.isEof())) {
+          return {
+            confirmed: false,
+            removedRecord: false,
+            postUnlinkDirSyncFailed: true,
+            unpublishedQuiescent: false,
+            ambiguousHoldersDetected: false,
+            signalsSent: [],
+            reason: 'retained post-unlink cleanup still awaiting child exit and sentinel EOF',
+          }
+        }
+        const diskCheck = await readActiveTeardownRecord(entry.recordPath, opsToUse)
+        if (diskCheck.status !== 'absent') {
+          return {
+            confirmed: false,
+            removedRecord: false,
+            unpublishedQuiescent: false,
+            ambiguousHoldersDetected: false,
+            signalsSent: [],
+            reason: 'unexpected active-teardown.json appeared during post-unlink directory fsync recovery',
+          }
+        }
+        try {
+          if (entry.proofPublishedBeforeUnlink) {
+            const proofFile = pendingConfirmationPath(entry.canonicalAppDataDir, entry.record.runId)
+            if (!existsSync(proofFile)) {
+              const targetSid = entry.record.boundSessionId ?? entry.record.sessionId
+              const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
+              const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+                busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+                hasAssistSessionTraces: true,
               })
+              const alreadyConfirmed = snap.status === 'ok'
+                && targetSid !== undefined
+                && snap.tasks.some(t => t.sessionId === targetSid && t.teardownConfirmed)
+              if (!alreadyConfirmed) {
+                proofState.published = await this.publishBoundTeardownProofBeforeUnlink(
+                  entry.record,
+                  entry.canonicalAppDataDir,
+                  { isLiveRun: true, liveRunStarted: entry.liveRunStarted },
+                )
+              }
+            }
+          }
+          await opsToUse.unlinkIfExists(entry.record.tokenPath)
+          await opsToUse.fsyncDirectory(dirname(entry.recordPath))
+          entry.postUnlinkDirSyncPending = false
+          res = {
+            confirmed: true,
+            removedRecord: true,
+            unpublishedQuiescent: false,
+            ambiguousHoldersDetected: false,
+            signalsSent: [],
+            reason: 'retained post-unlink directory fsync confirmed',
+          }
+        } catch (error: unknown) {
+          return {
+            confirmed: false,
+            removedRecord: false,
+            postUnlinkDirSyncFailed: true,
+            unpublishedQuiescent: false,
+            ambiguousHoldersDetected: false,
+            signalsSent: [],
+            reason: `retained post-unlink directory fsync failed: ${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
+      } else {
+        try {
+          res = await teardownLiveAssistRun(
+            entry.recordPath,
+            entry.record,
+            {
+              deadlineMs: opsToUse.nowMs() + combinedBudgetMs,
+              shutdownGraceMs: this.policy.helperShutdownGraceMs,
             },
-          },
-        )
-      } catch (error: unknown) {
-        return {
-          confirmed: false,
-          removedRecord: false,
-          unpublishedQuiescent: false,
-          ambiguousHoldersDetected: false,
-          signalsSent: [],
-          reason: `retained partial teardown failed: ${error instanceof Error ? error.message : String(error)}`,
+            opsToUse,
+            {
+              onBeforeRemoveRecord: async (rec) => {
+                const published = await this.publishBoundTeardownProofBeforeUnlink(rec, entry.canonicalAppDataDir, {
+                  isLiveRun: true,
+                  liveRunStarted: entry.liveRunStarted,
+                })
+                if (published) {
+                  proofState.published = true
+                  entry.proofPublishedBeforeUnlink = true
+                }
+              },
+            },
+          )
+        } catch (error: unknown) {
+          return {
+            confirmed: false,
+            removedRecord: false,
+            unpublishedQuiescent: false,
+            ambiguousHoldersDetected: false,
+            signalsSent: [],
+            reason: `retained partial teardown failed: ${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
+        if (res.postUnlinkDirSyncFailed === true) {
+          entry.postUnlinkDirSyncPending = true
+          return res
+        }
+        if (!res.confirmed) {
+          return res
         }
       }
-      if (!res.confirmed) {
-        return res
-      }
-      /* Physical quiescence + durable bound proof handoff + record removal confirmed:
-         release sentinel and lease explicitly so no FileHandle or flock is ever orphaned! */
-      if (entry.retryTimer !== undefined) {
-        clearInterval(entry.retryTimer)
-        entry.retryTimer = undefined
-      }
-      entry.sentinel?.closeRead()
-      try { await entry.leaseSet.release() } catch { /* already closed */ }
-      if (this.retainedPartialCleanup === entry) {
-        this.retainedPartialCleanup = undefined
+
+      /* Physical quiescence + durable bound proof handoff + record removal + dir fsync confirmed:
+         release sentinel and lease set explicitly ONCE so no FileHandle or flock is ever orphaned! */
+      if (!entry.released) {
+        entry.released = true
+        if (entry.retryTimer !== undefined) {
+          clearInterval(entry.retryTimer)
+          entry.retryTimer = undefined
+        }
+        entry.sentinel?.closeRead()
+        try { await entry.leaseSet.release() } catch { /* already closed */ }
+        if (retainedPartialOwnersByAppData.get(entry.canonicalAppDataDir) === entry) {
+          retainedPartialOwnersByAppData.delete(entry.canonicalAppDataDir)
+        }
+        if (entry.ownerService.retainedPartialCleanup === entry) {
+          entry.ownerService.retainedPartialCleanup = undefined
+        }
       }
       if (proofState.published || entry.record.sessionId !== undefined || entry.record.boundSessionId !== undefined) {
         const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
@@ -2153,16 +2298,35 @@ export class DesktopAssistService {
 
   /**
    * Reconcile any surviving `active-teardown.json` before permitting a new assistance launch.
+   * Joins any outstanding in-process retained owner for the same canonical app directory and
+   * `dshHome` so replacement services can recover after disposal, timer exhaustion, or a
+   * trailing post-unlink directory `fsync` fault while retaining exclusion until durable evidence.
    * @returns {@link TeardownResult} from bounded replacement reconciliation.
    */
   async reconcilePendingRun(): Promise<TeardownResult> {
-    if (this.retainedPartialCleanup !== undefined) {
-      const retainedRes = await this.retryRetainedPartialCleanup()
+    const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
+    const ownedEntry = this.retainedPartialCleanup
+      ?? (canonicalAppData !== undefined ? retainedPartialOwnersByAppData.get(canonicalAppData) : undefined)
+    if (ownedEntry !== undefined && !ownedEntry.released) {
+      if (
+        canonicalAppData === undefined
+        || ownedEntry.canonicalAppDataDir !== canonicalAppData
+        || ownedEntry.dshHome !== this.ops.dshHome()
+      ) {
+        return {
+          confirmed: false,
+          removedRecord: false,
+          unpublishedQuiescent: false,
+          ambiguousHoldersDetected: false,
+          signalsSent: [],
+          reason: 'unresolved retained partial cleanup belongs to a different app data directory or dshHome',
+        }
+      }
+      const retainedRes = await this.retryRetainedPartialCleanup(ownedEntry)
       if (!retainedRes.confirmed) {
         return retainedRes
       }
     }
-    const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (canonicalAppData === undefined) {
       return {
         confirmed: false,
@@ -2465,6 +2629,7 @@ export class DesktopAssistService {
           ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
         }
         const proofState = { published: false }
+        let postUnlinkDirSyncPending = false
         try {
           const partialResult = await teardownLiveAssistRun(
             recordPath,
@@ -2491,13 +2656,14 @@ export class DesktopAssistService {
               this.schedulePendingConfirmationRetry()
             }
           }
-          allowLeaseRelease = partialResult.confirmed || partialResult.removedRecord
+          postUnlinkDirSyncPending = partialResult.postUnlinkDirSyncFailed === true
+          allowLeaseRelease = partialResult.confirmed
         } catch {
           allowLeaseRelease = false
         }
         if (!allowLeaseRelease && leaseSet !== undefined) {
           /* Transfer unresolved lease, sentinel, and exact run-bound ownership to a retryable
-             service-owned handler so neither this Host nor a fresh service blocks permanently! */
+             owner registered by canonicalAppDataDir so same or fresh services can recover cleanly! */
           const retainedLease = leaseSet
           const retainedSentinel = sentinel
           leaseSet = undefined
@@ -2511,6 +2677,8 @@ export class DesktopAssistService {
             liveRunStarted: handshakeAccepted || startConfirmedSeen,
             teardownOps: opsToUse,
             ...(child === undefined ? {} : { child }),
+            postUnlinkDirSyncPending,
+            proofPublishedBeforeUnlink: proofState.published,
           })
           return
         }
@@ -3353,9 +3521,9 @@ export class DesktopAssistService {
               },
             },
           )
-          activeSentinel.closeRead()
           let finalResult: TeardownResult = result
           if (result.confirmed) {
+            activeSentinel.closeRead()
             if (proofState.published || activeSessionId !== undefined) {
               const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
               if (!dbFlush.allCommitted) {
@@ -3368,6 +3536,19 @@ export class DesktopAssistService {
               }
             }
             await activeLeaseSet.release()
+          } else {
+            this.retainPartialCleanupOwnership({
+              leaseSet: activeLeaseSet,
+              sentinel: activeSentinel,
+              recordPath,
+              record: recordForTeardown,
+              canonicalAppDataDir,
+              liveRunStarted: handshakeAccepted || startConfirmedSeen,
+              teardownOps: activeTeardownOps,
+              child: spawnedChild,
+              postUnlinkDirSyncPending: result.postUnlinkDirSyncFailed === true,
+              proofPublishedBeforeUnlink: proofState.published,
+            })
           }
           if (this.activeRun?.runId === runId) {
             this.activeRun = undefined

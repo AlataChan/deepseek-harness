@@ -1826,6 +1826,16 @@ rl.on('line', (line) => {
     }
   })
 
+  const probeRealFlockFree = async (lockPath: string): Promise<boolean> => {
+    try {
+      const lease = await acquireDesktopLease(lockPath)
+      await lease.release()
+      return true
+    } catch {
+      return false
+    }
+  }
+
   it('retains unresolved partial-cleanup lease/sentinel across failed proof and delayed exit and recovers on same and fresh service with real flock (audit45)', async () => {
     const delayedHelperScript = `
 import { createReadStream, createWriteStream, existsSync } from 'node:fs'
@@ -1897,15 +1907,7 @@ rl.on('line', (line) => {
   }
 })
 `
-    const realFlockProbe = async (lockPath: string): Promise<boolean> => {
-      try {
-        const l = await acquireDesktopLease(lockPath)
-        await l.release()
-        return true
-      } catch {
-        return false
-      }
-    }
+    const realFlockProbe = probeRealFlockFree
 
     /* 1. fail-proof: pending-confirmations/<runId>.json temporarily obstructed by a directory ->
        lease MUST stay held, active-teardown.json MUST stay on disk, both rows stay false,
@@ -2056,4 +2058,249 @@ rl.on('line', (line) => {
       expect(ownRows.every(t => t.teardownConfirmed)).toBe(true)
     }
   }, 20_000)
+
+  it('recovers retained owner via fresh service after disposal, timer exhaustion, and post-unlink dir fsync fault with real canonical+legacy flocks (lease2)', async () => {
+    const helperScript = `
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedTask = (dshHome, sessionId) => {
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify({
+        schemaRevision: 3,
+        sessionId,
+        createdAtMs: Date.now(),
+        appDisplayName: 'Lease2 Fixture',
+        mode: 'edit',
+        teardownConfirmed: false,
+      }),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+ctrl.on('end', () => { __cleanExit(0) })
+ctrl.on('close', () => { __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'ok'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const ownSid = 'sess_' + ticketId
+    seedTask(msg.helperConfig?.dshHome || '', ownSid)
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    if (mode === 'ok') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 0, summary: 'ok' })
+    } else {
+      setTimeout(() => { __clearMarker(); process.exit(4) }, 10)
+    }
+  } else if (msg.type === 'stop') {
+    __cleanExit(0)
+  }
+})
+`
+    const probeLockFree = probeRealFlockFree
+
+    /* 1 & 2. Proof obstruction past disposal AND past 24-tick timer exhaustion, both with canonical + 2 legacy real flocks ->
+       fresh service joins retained owner for exact canonicalAppDataDir, releases all 3 flocks once, confirms ONLY bound row! */
+    for (const kind of ['past-disposal', 'past-timer-exhaustion'] as const) {
+      const dir = await makeTempDir(`assist-lease2-${kind}-`)
+      const appData = join(dir, 'app-data')
+      const leg1 = join(dir, 'legacy-1.lock')
+      const leg2 = join(dir, 'legacy-2.lock')
+      await mkdir(appData, { recursive: true })
+      const w = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+      w.recordTaskStart({
+        sessionId: 'other-session',
+        createdAtMs: 1000,
+        appDisplayName: 'Unrelated Foreign Task',
+        mode: 'edit',
+        teardownConfirmed: false,
+      })
+      w.close()
+      const bundle = await createFakeSealedBundle(dir, helperScript)
+      let obstructedProofPath = ''
+      let blockedPhase3 = false
+      const svc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        sealedPolicy: makeEnabledPolicy({
+          helperHeartbeatMs: 60,
+          helperHeartbeatMissLimit: 2,
+          helperShutdownGraceMs: kind === 'past-timer-exhaustion' ? 20 : 40,
+        }),
+        teardownOps: makeSimulatedTeardownOps(dir, {
+          probeFlockFree: probeLockFree,
+          writeTempAndFsync: async (tempPath, content) => {
+            if (!blockedPhase3 && content.includes('"phase": "helper-published"')) {
+              blockedPhase3 = true
+              const rec = JSON.parse(content) as { runId: string }
+              obstructedProofPath = join(appData, 'assist-runs', 'pending-confirmations', `${rec.runId}.json`)
+              await mkdir(obstructedProofPath, { recursive: true })
+              throw new Error(`simulated phase-3 publish failure (${kind})`)
+            }
+            await posixFsTeardownOps.writeTempAndFsync(tempPath, content)
+          },
+        }).ops,
+      }))
+      const ctx = await createPresetContext()
+      svc.mountOnContext(ctx)
+
+      const fail1 = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'fail-proof' }))
+      expect(fail1.ok, kind).toBe(false)
+      expect(obstructedProofPath.length, kind).toBeGreaterThan(0)
+      /* Canonical + both legacy flocks remain held while obstructed. */
+      expect(await probeLockFree(lockFilePath(appData)), kind).toBe(false)
+      expect(await probeLockFree(leg1), kind).toBe(false)
+      expect(await probeLockFree(leg2), kind).toBe(false)
+
+      if (kind === 'past-disposal') {
+        await ctx.fiber.dispose()
+      } else {
+        /* Wait past all 24 × 20 ms ticks (~480 ms) so retry timer genuinely exhausts! */
+        await new Promise((r) => { setTimeout(r, 700) })
+      }
+      /* All 3 locks STILL held and both rows STILL false before clearing obstruction. */
+      expect(await probeLockFree(lockFilePath(appData)), kind).toBe(false)
+      expect(await probeLockFree(leg1), kind).toBe(false)
+      expect(await probeLockFree(leg2), kind).toBe(false)
+
+      /* Remove obstruction and recover via a FRESH DesktopAssistService (never touching old svc!). */
+      await rm(obstructedProofPath, { recursive: true, force: true })
+      const freshSvc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        teardownOps: makeSimulatedTeardownOps(dir, { probeFlockFree: probeLockFree }).ops,
+      }))
+      const next = await freshSvc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))
+      expect(next.ok, kind).toBe(true)
+      if (next.ok) {
+        expect((await next.handshakeReady).ok, kind).toBe(true)
+        expect((await next.stop()).confirmed, kind).toBe(true)
+        await next.exited
+      }
+      expect(await probeLockFree(lockFilePath(appData)), kind).toBe(true)
+      expect(await probeLockFree(leg1), kind).toBe(true)
+      expect(await probeLockFree(leg2), kind).toBe(true)
+      const hist = await freshSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+      expect(hist.status, kind).toBe('ok')
+      if (hist.status === 'ok') {
+        expect(hist.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed, kind).toBe(false)
+        const own = hist.tasks.filter(t => t.sessionId !== 'other-session')
+        expect(own.length, kind).toBe(2)
+        expect(own.every(t => t.teardownConfirmed), kind).toBe(true)
+      }
+      if (kind !== 'past-disposal') {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    /* 3. Single post-unlink fsyncDirectory fault after durable bound proof -> retains exclusion until dir fsync
+       succeeds, then recovers via BOTH same service and fresh service without stranding locks or confirming foreign rows! */
+    for (const recoverVia of ['same-service', 'fresh-service'] as const) {
+      const dir = await makeTempDir(`assist-lease2-fsync-${recoverVia}-`)
+      const appData = join(dir, 'app-data')
+      const leg1 = join(dir, 'legacy-1.lock')
+      const leg2 = join(dir, 'legacy-2.lock')
+      await mkdir(appData, { recursive: true })
+      const w = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+      w.recordTaskStart({
+        sessionId: 'other-session',
+        createdAtMs: 1000,
+        appDisplayName: 'Unrelated Foreign Task',
+        mode: 'edit',
+        teardownConfirmed: false,
+      })
+      w.close()
+      const bundle = await createFakeSealedBundle(dir, helperScript)
+      let blockedPhase3 = false
+      let recordUnlinked = false
+      let failedPostUnlinkFsyncOnce = false
+      const svc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 60, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
+        teardownOps: makeSimulatedTeardownOps(dir, {
+          probeFlockFree: probeLockFree,
+          writeTempAndFsync: async (tempPath, content) => {
+            if (!blockedPhase3 && content.includes('"phase": "helper-published"')) {
+              blockedPhase3 = true
+              throw new Error('simulated phase-3 publish failure (post-unlink fsync)')
+            }
+            await posixFsTeardownOps.writeTempAndFsync(tempPath, content)
+          },
+          unlinkIfExists: async (p) => {
+            await posixFsTeardownOps.unlinkIfExists(p)
+            if (p.endsWith('active-teardown.json')) {
+              recordUnlinked = true
+            }
+          },
+          fsyncDirectory: async (d) => {
+            if (recordUnlinked && !failedPostUnlinkFsyncOnce && d === join(appData, 'assist-runs')) {
+              failedPostUnlinkFsyncOnce = true
+              throw new Error('EIO simulated single post-unlink dir fsync fault')
+            }
+            await posixFsTeardownOps.fsyncDirectory(d)
+          },
+        }).ops,
+      }))
+
+      const fail = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'fail-fsync' }))
+      expect(fail.ok, recoverVia).toBe(false)
+      expect(failedPostUnlinkFsyncOnce, recoverVia).toBe(true)
+      /* Active record was unlinked, yet locks MUST remain held until trailing dir fsync completes! */
+      expect(await posixFsTeardownOps.readFileUtf8(activeTeardownPath(appData)), recoverVia).toBeUndefined()
+
+      const targetSvc = recoverVia === 'same-service'
+        ? svc
+        : new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
+          shellLivenessChannel: createFakeShellChannel(),
+          teardownOps: makeSimulatedTeardownOps(dir, { probeFlockFree: probeLockFree }).ops,
+        }))
+
+      const rec = await targetSvc.reconcilePendingRun()
+      expect(rec.confirmed, recoverVia).toBe(true)
+      expect(await probeLockFree(lockFilePath(appData)), recoverVia).toBe(true)
+      expect(await probeLockFree(leg1), recoverVia).toBe(true)
+      expect(await probeLockFree(leg2), recoverVia).toBe(true)
+
+      const next = await targetSvc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))
+      expect(next.ok, recoverVia).toBe(true)
+      if (next.ok) {
+        expect((await next.handshakeReady).ok, recoverVia).toBe(true)
+        expect((await next.stop()).confirmed, recoverVia).toBe(true)
+        await next.exited
+      }
+      const hist = await targetSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+      expect(hist.status, recoverVia).toBe('ok')
+      if (hist.status === 'ok') {
+        expect(hist.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed, recoverVia).toBe(false)
+        const own = hist.tasks.filter(t => t.sessionId !== 'other-session')
+        expect(own.length, recoverVia).toBe(2)
+        expect(own.every(t => t.teardownConfirmed), recoverVia).toBe(true)
+      }
+    }
+  }, 25_000)
 })

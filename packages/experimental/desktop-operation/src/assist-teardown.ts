@@ -96,6 +96,8 @@ export interface TeardownPlatformOps {
 export interface TeardownResult {
   readonly confirmed: boolean
   readonly removedRecord: boolean
+  /** True only when `runId`-matched record unlink succeeded and only the trailing directory `fsync` failed. */
+  readonly postUnlinkDirSyncFailed?: boolean
   readonly unpublishedQuiescent: boolean
   readonly ambiguousHoldersDetected: boolean
   readonly signalsSent: ReadonlyArray<{ readonly target: number; readonly signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL' }>
@@ -385,30 +387,42 @@ function matchesExpectedIdentity(
   return true
 }
 
+type RemoveArtifactsOutcome =
+  | { readonly status: 'removed' }
+  | { readonly status: 'fsync-failed-after-unlink'; readonly detail: string }
+  | { readonly status: 'failed' }
+
 /**
  * Remove `active-teardown.json` and the run's token file ONLY when the record on disk still
- * matches `expectedRunId` immediately before EVERY unlink. Returns `false` if concurrently
- * replaced by another run or if any filesystem cleanup call fails.
+ * matches `expectedRunId` immediately before EVERY unlink. Distinguishes a trailing directory
+ * `fsync` failure AFTER a verified `runId`-matched unlink from a missing/replaced record.
  */
 async function removeRunIdMatchedArtifacts(
   recordPath: string,
   expectedRunId: string,
   tokenPath: string,
   ops: Pick<TeardownPlatformOps, 'readFileUtf8' | 'unlinkIfExists' | 'fsyncDirectory'>,
-): Promise<boolean> {
+): Promise<RemoveArtifactsOutcome> {
   try {
     const beforeToken = await readActiveTeardownRecord(recordPath, ops)
-    if (beforeToken.status !== 'ok' || beforeToken.record.runId !== expectedRunId) return false
+    if (beforeToken.status !== 'ok' || beforeToken.record.runId !== expectedRunId) return { status: 'failed' }
     await ops.unlinkIfExists(tokenPath)
 
     /* Re-verify runId immediately before unlinking recordPath so a concurrently replaced run-2 is NEVER deleted! */
     const beforeRecord = await readActiveTeardownRecord(recordPath, ops)
-    if (beforeRecord.status !== 'ok' || beforeRecord.record.runId !== expectedRunId) return false
+    if (beforeRecord.status !== 'ok' || beforeRecord.record.runId !== expectedRunId) return { status: 'failed' }
     await ops.unlinkIfExists(recordPath)
-    await ops.fsyncDirectory(dirname(recordPath))
-    return true
   } catch {
-    return false
+    return { status: 'failed' }
+  }
+  try {
+    await ops.fsyncDirectory(dirname(recordPath))
+    return { status: 'removed' }
+  } catch (error: unknown) {
+    return {
+      status: 'fsync-failed-after-unlink',
+      detail: error instanceof Error ? error.message : String(error),
+    }
   }
 }
 
@@ -639,8 +653,19 @@ export async function teardownLiveAssistRun(
     }
   }
 
-  const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
-  if (!removed) {
+  const removeRes = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
+  if (removeRes.status === 'fsync-failed-after-unlink') {
+    return {
+      confirmed: false,
+      removedRecord: false,
+      postUnlinkDirSyncFailed: true,
+      unpublishedQuiescent,
+      ambiguousHoldersDetected: false,
+      signalsSent,
+      reason: `active-teardown.json unlinked for run '${record.runId}', but trailing directory fsync failed: ${removeRes.detail}`,
+    }
+  }
+  if (removeRes.status !== 'removed') {
     return {
       confirmed: false,
       removedRecord: false,
@@ -827,11 +852,22 @@ export async function reconcileReplacementTeardown(
           break
         }
       }
-      const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
+      const removeRes = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
       if (ops.nowMs() > deadlineMs) {
         break
       }
-      if (!removed) {
+      if (removeRes.status === 'fsync-failed-after-unlink') {
+        return {
+          confirmed: false,
+          removedRecord: false,
+          postUnlinkDirSyncFailed: true,
+          unpublishedQuiescent: false,
+          ambiguousHoldersDetected: false,
+          signalsSent,
+          reason: `replacement reconciliation unlinked active-teardown.json for run '${record.runId}', but trailing directory fsync failed: ${removeRes.detail}`,
+        }
+      }
+      if (removeRes.status !== 'removed') {
         return {
           confirmed: false,
           removedRecord: false,
