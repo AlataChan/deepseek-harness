@@ -726,15 +726,21 @@ export class DesktopAssistRuntime {
     this.inFlightToolCall = true
     try {
       const raw = await this.helper.observeApp(ticket.targetPid)
-      if (!raw.ok) {
-        throw new Error(`desktop-assist: helper observation failed: ${raw.error ?? 'unknown'}`)
-      }
       if (raw.secureReadsAttempted > 0) {
         this.revokeAndTerminate({ markTeardownConfirmed: false })
         throw new Error('desktop-assist: security invariant violation — secure field read attempted')
       }
       if (this.grantGeneration !== generation || this.state !== 'active') {
         return { status: 'waiting' }
+      }
+      if (!raw.ok) {
+        throw new Error(`desktop-assist: helper observation failed: ${raw.error ?? 'unknown'}`)
+      }
+      if (!Number.isFinite(raw.revocationSeq) || raw.revocationSeq < this.helperRevocationSeq) {
+        this.controlBindings.clear()
+        throw new Error(
+          `desktop-assist: rejected stale observation with regressive revocationSeq (${String(raw.revocationSeq)} < ${String(this.helperRevocationSeq)})`,
+        )
       }
       this.helperRevocationSeq = raw.revocationSeq
       this.controlBindings.clear()
@@ -914,12 +920,6 @@ export class DesktopAssistRuntime {
 
     this.inFlightToolCall = true
     const actionId = `act_${randomUUID()}`
-    let preparedCommitted = false
-    let verifiedAcked = false
-    const hasValidatedIdentity = ticket.targetStartTimeMs !== undefined
-      && ticket.targetStartTimeMs > 0
-      && binding.documentId.length > 0
-      && (binding.identifier.length > 0)
     try {
       /* 1. Durable `prepared` write inside execute() BEFORE authorizing helper. */
       try {
@@ -936,7 +936,6 @@ export class DesktopAssistRuntime {
           createdAtMs: this.nowMs(),
           updatedAtMs: this.nowMs(),
         })
-        preparedCommitted = true
       } catch {
         /* Re-read disk: a late deadline-exceeded INSERT may have committed! */
         const lateRow = this.writer.getAction(actionId)
@@ -1026,12 +1025,10 @@ export class DesktopAssistRuntime {
       if (nativeResult.outcome === 'verified' && !input.signal?.aborted && this.grantGeneration === generation && this.state !== 'terminated') {
         try {
           this.writer.persistFinalPhase(actionId, 'verified', nativeResult.detail, this.nowMs())
-          verifiedAcked = true
         } catch {
           /* Re-read disk: a late deadline-exceeded commit might have succeeded on disk! */
           const onDisk = this.writer.getAction(actionId)
           if (onDisk?.phase === 'verified') {
-            verifiedAcked = true
             this.verifiedEditCount += 1
             this.transition('active')
             this.controlBindings.clear()
@@ -1074,7 +1071,7 @@ export class DesktopAssistRuntime {
 
       /* Readback mismatch, timeout, AX error, or revocation/cancellation after possible submission -> unknown!
          Sticky termination: NEVER overwrite `terminated` back to `unresolved`.
-         Recovery check becomes eligible ONLY after confirmed teardown AND validated target identity. */
+         Recovery check becomes eligible only after post-termination reconciliation confirms teardown. */
       this.tryPersistFinalPhase(actionId, 'possibly-submitted', nativeResult.detail)
       if (this.state !== 'terminated') {
         this.transition('unresolved')
@@ -1085,30 +1082,9 @@ export class DesktopAssistRuntime {
         'Result unknown. Check the field',
         binding.staticLabel || binding.identifier,
         binding.windowRef,
-        this.state === 'terminated' && !this.pendingTeardownConfirmation && hasValidatedIdentity,
+        false,
       )
     } catch (_execError: unknown) {
-      if (verifiedAcked) {
-        return this.formatEditResult(
-          actionId,
-          'verified',
-          'Edit verified',
-          binding.staticLabel || binding.identifier,
-          binding.windowRef,
-          false,
-          { verifiedCount: this.verifiedEditCount },
-        )
-      }
-      if (!preparedCommitted) {
-        return this.formatEditResult(
-          actionId,
-          'not-submitted',
-          'Edit not submitted',
-          binding.staticLabel || binding.identifier,
-          binding.windowRef,
-          false,
-        )
-      }
       this.tryPersistFinalPhase(actionId, 'unknown', 'interrupted after prepared')
       if (this.state !== 'terminated') {
         this.transition('unresolved')
@@ -1119,7 +1095,7 @@ export class DesktopAssistRuntime {
         'Result unknown. Check the field',
         binding.staticLabel || binding.identifier,
         binding.windowRef,
-        this.state === 'terminated' && !this.pendingTeardownConfirmation && hasValidatedIdentity,
+        false,
       )
     } finally {
       this.inFlightToolCall = false
