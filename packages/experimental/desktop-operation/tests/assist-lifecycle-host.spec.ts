@@ -1726,4 +1726,234 @@ rl.on('line', (line) => {
       expect(burstOverview.tasks.find(t => t.sessionId !== 'other-session')?.teardownConfirmed).toBe(true)
     }
   })
+
+  it('retains unresolved partial-cleanup lease/sentinel across failed proof and delayed exit and recovers on same and fresh service with real flock (audit45)', async () => {
+    const delayedHelperScript = `
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedTask = (dshHome, sessionId) => {
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify({
+        schemaRevision: 3,
+        sessionId,
+        createdAtMs: Date.now(),
+        appDisplayName: 'Audit45 Fixture',
+        mode: 'edit',
+        teardownConfirmed: false,
+      }),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+let ignoreStop = false
+ctrl.on('end', () => { if (!ignoreStop) __cleanExit(0) })
+ctrl.on('close', () => { if (!ignoreStop) __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'ok'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const ownSid = 'sess_' + ticketId
+    seedTask(msg.helperConfig?.dshHome || '', ownSid)
+    if (mode === 'fail-delay') {
+      ignoreStop = true
+      /* Stay alive well past cleanupPartial's wait + teardown budget (~410ms), then exit 4 cleanly after ~850ms! */
+      setTimeout(() => { __clearMarker(); process.exit(4) }, 850)
+    }
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    if (mode === 'ok') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 0, summary: 'ok' })
+    } else if (mode === 'fail-proof') {
+      setTimeout(() => { __clearMarker(); process.exit(4) }, 10)
+    }
+  } else if (msg.type === 'stop') {
+    if (!ignoreStop) __cleanExit(0)
+  }
+})
+`
+    const realFlockProbe = async (lockPath: string): Promise<boolean> => {
+      try {
+        const l = await acquireDesktopLease(lockPath)
+        await l.release()
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    /* 1. fail-proof: pending-confirmations/<runId>.json temporarily obstructed by a directory ->
+       lease MUST stay held, active-teardown.json MUST stay on disk, both rows stay false,
+       same-service retry fails closed while obstructed, and recovers cleanly once obstruction clears! */
+    const dir1 = await makeTempDir('assist-audit45-proof-')
+    const appData1 = join(dir1, 'app-data')
+    await mkdir(appData1, { recursive: true })
+    const w1 = await AssistActionsWriter.open(join(dir1, 'desktop-assist-actions.sqlite'), 100)
+    w1.recordTaskStart({
+      sessionId: 'other-session',
+      createdAtMs: 1000,
+      appDisplayName: 'Unrelated Foreign Task',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    w1.close()
+    const bundle1 = await createFakeSealedBundle(dir1, delayedHelperScript)
+    let failProofRunId = ''
+    let obstructedProofPath = ''
+    let blockedPhase3 = false
+    const svc1 = new DesktopAssistService({}, [], makeHostOps(bundle1.nodePath, dir1, appData1, {
+      shellLivenessChannel: createFakeShellChannel(),
+      teardownOps: makeSimulatedTeardownOps(dir1, {
+        probeFlockFree: realFlockProbe,
+        writeTempAndFsync: async (tempPath, content) => {
+          if (!blockedPhase3 && content.includes('"phase": "helper-published"')) {
+            blockedPhase3 = true
+            const parsedRec = JSON.parse(content) as { readonly runId: string }
+            failProofRunId = parsedRec.runId
+            obstructedProofPath = join(appData1, 'assist-runs', 'pending-confirmations', `${failProofRunId}.json`)
+            await mkdir(obstructedProofPath, { recursive: true })
+            throw new Error('simulated phase-3 publish failure')
+          }
+          await posixFsTeardownOps.writeTempAndFsync(tempPath, content)
+        },
+      }).ops,
+    }))
+    const fail1 = await svc1.launchTask(makeLaunchRequest(bundle1.fixtureDocPath, { mode: 'edit', taskText: 'fail-proof' }))
+    expect(fail1.ok).toBe(false)
+    expect(failProofRunId.length).toBeGreaterThan(0)
+    /* While obstructed: active-teardown.json retained, real flock STILL held, both rows false, same-service retry refuses! */
+    expect(await posixFsTeardownOps.readFileUtf8(activeTeardownPath(appData1))).toBeDefined()
+    expect(await realFlockProbe(lockFilePath(appData1))).toBe(false)
+    expect(await svc1.launchTask(makeLaunchRequest(bundle1.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))).toMatchObject({
+      ok: false,
+      code: 'PRIOR_RUN_RECONCILIATION_BLOCKED',
+    })
+    const midOverview1 = await svc1.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(midOverview1.status).toBe('ok')
+    if (midOverview1.status === 'ok') {
+      expect(midOverview1.tasks.every(t => !t.teardownConfirmed)).toBe(true)
+    }
+    /* Clear directory obstruction -> same service immediately recovers, confirms ONLY first bound row, and launches next run! */
+    await rm(obstructedProofPath, { recursive: true, force: true })
+    const next1 = await svc1.launchTask(makeLaunchRequest(bundle1.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))
+    expect(next1.ok).toBe(true)
+    if (next1.ok) {
+      expect((await next1.handshakeReady).ok).toBe(true)
+      expect((await next1.stop()).confirmed).toBe(true)
+      await next1.exited
+    }
+    expect(await realFlockProbe(lockFilePath(appData1))).toBe(true)
+    const after1 = await svc1.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(after1.status).toBe('ok')
+    if (after1.status === 'ok') {
+      expect(after1.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed).toBe(false)
+      const ownRows = after1.tasks.filter(t => t.sessionId !== 'other-session')
+      expect(ownRows.length).toBe(2)
+      expect(ownRows.every(t => t.teardownConfirmed)).toBe(true)
+    }
+
+    /* 2. fail-delay: child refuses kill during cleanupPartial and exits 4 after ~450ms ->
+       lease MUST stay held while child is alive, then late-exit auto-completes teardown, confirms ONLY bound row,
+       releases real flock without GC, and lets a FRESH service launch cleanly! */
+    const dir2 = await makeTempDir('assist-audit45-delay-')
+    const appData2 = join(dir2, 'app-data')
+    await mkdir(appData2, { recursive: true })
+    const w2 = await AssistActionsWriter.open(join(dir2, 'desktop-assist-actions.sqlite'), 100)
+    w2.recordTaskStart({
+      sessionId: 'other-session',
+      createdAtMs: 1000,
+      appDisplayName: 'Unrelated Foreign Task',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    w2.close()
+    const bundle2 = await createFakeSealedBundle(dir2, delayedHelperScript)
+    let blockedDelayPhase3 = false
+    const isTrackedChildAlive = (pid: number): boolean => {
+      const child = childGuard.spawnedChildren.find(c => c.pid === pid)
+      return child !== undefined && child.exitCode === null && child.signalCode === null
+    }
+    const simDelay = makeSimulatedTeardownOps(dir2, {
+      probeFlockFree: realFlockProbe,
+      signalProcess: () => 'ok',
+      probeProcessGroupAlive: pgid => isTrackedChildAlive(pgid),
+      waitpidNoHang: pid => (isTrackedChildAlive(pid) ? 'running' : 'echild'),
+      writeTempAndFsync: async (tempPath, content) => {
+        if (!blockedDelayPhase3 && content.includes('"phase": "helper-published"')) {
+          blockedDelayPhase3 = true
+          throw new Error('simulated phase-3 publish failure on delayed child')
+        }
+        await posixFsTeardownOps.writeTempAndFsync(tempPath, content)
+      },
+    })
+    /* Prevent child.kill('SIGKILL') inside cleanupPartial from killing the real child prematurely so it exits at 450ms! */
+    const origChildSpawn = childGuard.spawnedChildren.length
+    const svc2 = new DesktopAssistService({}, [], makeHostOps(bundle2.nodePath, dir2, appData2, {
+      shellLivenessChannel: createFakeShellChannel(),
+      sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 60, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
+      teardownOps: simDelay.ops,
+    }))
+    /* Intercept child.kill once spawned to simulate kill refusal while letting the child exit naturally at 450ms. */
+    const delayLaunchP = svc2.launchTask(makeLaunchRequest(bundle2.fixtureDocPath, { mode: 'edit', taskText: 'fail-delay' }))
+    await expect.poll(() => childGuard.spawnedChildren.length > origChildSpawn, { timeout: 1_000 }).toBe(true)
+    const delayedChild = childGuard.spawnedChildren[childGuard.spawnedChildren.length - 1]
+    if (delayedChild !== undefined) {
+      delayedChild.kill = () => false
+    }
+    const fail2 = await delayLaunchP
+    expect(fail2.ok).toBe(false)
+    expect(delayedChild?.exitCode).toBeNull()
+    /* While delayed child is still alive: real flock stays held and active-teardown.json stays on disk! */
+    expect(await realFlockProbe(lockFilePath(appData2))).toBe(false)
+    expect(await posixFsTeardownOps.readFileUtf8(activeTeardownPath(appData2))).toBeDefined()
+
+    /* Once delayed child exits at ~1200ms, retained owner auto-completes teardown and releases real flock! */
+    await expect.poll(async () => realFlockProbe(lockFilePath(appData2)), { timeout: 3_500 }).toBe(true)
+
+    /* A FRESH DesktopAssistService in the same process can immediately reconcile and launch cleanly! */
+    const freshSvc2 = new DesktopAssistService({}, [], makeHostOps(bundle2.nodePath, dir2, appData2, {
+      shellLivenessChannel: createFakeShellChannel(),
+      teardownOps: makeSimulatedTeardownOps(dir2, { probeFlockFree: realFlockProbe }).ops,
+    }))
+    const next2 = await freshSvc2.launchTask(makeLaunchRequest(bundle2.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))
+    expect(next2.ok).toBe(true)
+    if (next2.ok) {
+      expect((await next2.handshakeReady).ok).toBe(true)
+      expect((await next2.stop()).confirmed).toBe(true)
+      await next2.exited
+    }
+    const after2 = await freshSvc2.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(after2.status).toBe('ok')
+    if (after2.status === 'ok') {
+      expect(after2.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed).toBe(false)
+      const ownRows = after2.tasks.filter(t => t.sessionId !== 'other-session')
+      expect(ownRows.length).toBe(2)
+      expect(ownRows.every(t => t.teardownConfirmed)).toBe(true)
+    }
+  }, 20_000)
 })

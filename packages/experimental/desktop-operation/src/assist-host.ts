@@ -1267,6 +1267,18 @@ export class DesktopAssistService {
     readonly retryKill?: () => void
     readonly retryTimer?: ReturnType<typeof setInterval>
   } | undefined
+  private retainedPartialCleanup: {
+    readonly leaseSet: DesktopLeaseSet
+    readonly sentinel?: SentinelSocketPair | undefined
+    readonly recordPath: string
+    readonly record: ActiveTeardownRecord
+    readonly canonicalAppDataDir: string
+    readonly liveRunStarted: boolean
+    readonly teardownOps: TeardownPlatformOps
+    readonly child?: ChildProcess | undefined
+    inFlight?: Promise<TeardownResult> | undefined
+    retryTimer?: ReturnType<typeof setInterval> | undefined
+  } | undefined
   private startupReconcile: Promise<void> | undefined
   private pendingRetryTimer: ReturnType<typeof setTimeout> | undefined
   private readonly historyChangeListeners = new Set<() => void>()
@@ -1373,6 +1385,13 @@ export class DesktopAssistService {
         const active = this.activeRun
         this.activeRun = undefined
         try { await active.stop() } catch { /* best-effort teardown on plugin disposal */ }
+      }
+      if (this.retainedPartialCleanup !== undefined) {
+        if (this.retainedPartialCleanup.retryTimer !== undefined) {
+          clearInterval(this.retainedPartialCleanup.retryTimer)
+          this.retainedPartialCleanup.retryTimer = undefined
+        }
+        try { await this.retryRetainedPartialCleanup() } catch { /* best-effort */ }
       }
     }, 'desktop-operation.assist-host')
   }
@@ -1838,6 +1857,7 @@ export class DesktopAssistService {
       || this.activeRun !== undefined
       || this.inFlightLaunch !== undefined
       || this.unresolvedRecovery !== undefined
+      || this.retainedPartialCleanup !== undefined
     ) {
       return true
     }
@@ -1989,11 +2009,159 @@ export class DesktopAssistService {
     )
   }
 
+  private retainPartialCleanupOwnership(entry: {
+    readonly leaseSet: DesktopLeaseSet
+    readonly sentinel?: SentinelSocketPair | undefined
+    readonly recordPath: string
+    readonly record: ActiveTeardownRecord
+    readonly canonicalAppDataDir: string
+    readonly liveRunStarted: boolean
+    readonly teardownOps: TeardownPlatformOps
+    readonly child?: ChildProcess | undefined
+  }): void {
+    const owned: NonNullable<DesktopAssistService['retainedPartialCleanup']> = { ...entry }
+    this.retainedPartialCleanup = owned
+
+    const triggerRetry = (): void => {
+      if (this.retainedPartialCleanup !== owned) return
+      void this.retryRetainedPartialCleanup()
+    }
+
+    if (owned.child !== undefined && owned.child.exitCode === null && owned.child.signalCode === null) {
+      owned.child.once('exit', triggerRetry)
+      owned.child.once('close', triggerRetry)
+    }
+
+    if (this.disposed) return
+
+    let ticks = 0
+    const retryTimer = setInterval(() => {
+      if (this.retainedPartialCleanup !== owned || this.disposed) {
+        clearInterval(retryTimer)
+        if (owned.retryTimer === retryTimer) owned.retryTimer = undefined
+        return
+      }
+      ticks += 1
+      triggerRetry()
+      if (ticks >= 24) {
+        clearInterval(retryTimer)
+        if (owned.retryTimer === retryTimer) owned.retryTimer = undefined
+      }
+    }, 250)
+    retryTimer.unref()
+    owned.retryTimer = retryTimer
+  }
+
+  private async retryRetainedPartialCleanup(): Promise<TeardownResult> {
+    const entry = this.retainedPartialCleanup
+    if (entry === undefined) {
+      return {
+        confirmed: true,
+        removedRecord: false,
+        unpublishedQuiescent: true,
+        ambiguousHoldersDetected: false,
+        signalsSent: [],
+        reason: 'no retained partial cleanup pending',
+      }
+    }
+    if (entry.inFlight !== undefined) {
+      return entry.inFlight
+    }
+    const task = (async (): Promise<TeardownResult> => {
+      if (
+        entry.child !== undefined
+        && entry.child.exitCode === null
+        && entry.child.signalCode === null
+        && entry.child.pid !== undefined
+        && entry.child.pid !== process.pid
+      ) {
+        try { entry.child.kill('SIGKILL') } catch { /* ignore */ }
+      }
+      if (
+        entry.sentinel !== undefined
+        && !entry.sentinel.isEof()
+        && (entry.child === undefined || entry.child.exitCode !== null || entry.child.signalCode !== null)
+      ) {
+        await new Promise<void>((r) => { setTimeout(r, 15) })
+      }
+      const combinedBudgetMs = (this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit)
+        + this.policy.helperShutdownGraceMs
+      const proofState = { published: false }
+      let res: TeardownResult
+      try {
+        res = await teardownLiveAssistRun(
+          entry.recordPath,
+          entry.record,
+          {
+            deadlineMs: entry.teardownOps.nowMs() + combinedBudgetMs,
+            shutdownGraceMs: this.policy.helperShutdownGraceMs,
+          },
+          entry.teardownOps,
+          {
+            onBeforeRemoveRecord: async (rec) => {
+              proofState.published = await this.publishBoundTeardownProofBeforeUnlink(rec, entry.canonicalAppDataDir, {
+                isLiveRun: true,
+                liveRunStarted: entry.liveRunStarted,
+              })
+            },
+          },
+        )
+      } catch (error: unknown) {
+        return {
+          confirmed: false,
+          removedRecord: false,
+          unpublishedQuiescent: false,
+          ambiguousHoldersDetected: false,
+          signalsSent: [],
+          reason: `retained partial teardown failed: ${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+      if (!res.confirmed) {
+        return res
+      }
+      /* Physical quiescence + durable bound proof handoff + record removal confirmed:
+         release sentinel and lease explicitly so no FileHandle or flock is ever orphaned! */
+      if (entry.retryTimer !== undefined) {
+        clearInterval(entry.retryTimer)
+        entry.retryTimer = undefined
+      }
+      entry.sentinel?.closeRead()
+      try { await entry.leaseSet.release() } catch { /* already closed */ }
+      if (this.retainedPartialCleanup === entry) {
+        this.retainedPartialCleanup = undefined
+      }
+      if (proofState.published || entry.record.sessionId !== undefined || entry.record.boundSessionId !== undefined) {
+        const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
+        if (!dbFlush.allCommitted) {
+          this.schedulePendingConfirmationRetry()
+          return {
+            ...res,
+            confirmed: false,
+            reason: `physical teardown confirmed, but ${String(dbFlush.pendingCount)} durable SQLite teardown confirmation(s) remain pending (${dbFlush.lastError ?? 'SQLITE_BUSY'})`,
+          }
+        }
+      }
+      return res
+    })().finally(() => {
+      if (entry.inFlight === task) {
+        entry.inFlight = undefined
+      }
+    })
+    entry.inFlight = task
+    return task
+  }
+
   /**
    * Reconcile any surviving `active-teardown.json` before permitting a new assistance launch.
    * @returns {@link TeardownResult} from bounded replacement reconciliation.
    */
   async reconcilePendingRun(): Promise<TeardownResult> {
+    if (this.retainedPartialCleanup !== undefined) {
+      const retainedRes = await this.retryRetainedPartialCleanup()
+      if (!retainedRes.confirmed) {
+        return retainedRes
+      }
+    }
     const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (canonicalAppData === undefined) {
       return {
@@ -2326,6 +2494,25 @@ export class DesktopAssistService {
           allowLeaseRelease = partialResult.confirmed || partialResult.removedRecord
         } catch {
           allowLeaseRelease = false
+        }
+        if (!allowLeaseRelease && leaseSet !== undefined) {
+          /* Transfer unresolved lease, sentinel, and exact run-bound ownership to a retryable
+             service-owned handler so neither this Host nor a fresh service blocks permanently! */
+          const retainedLease = leaseSet
+          const retainedSentinel = sentinel
+          leaseSet = undefined
+          sentinel = undefined
+          this.retainPartialCleanupOwnership({
+            leaseSet: retainedLease,
+            ...(retainedSentinel === undefined ? {} : { sentinel: retainedSentinel }),
+            recordPath,
+            record: recordForPartial,
+            canonicalAppDataDir,
+            liveRunStarted: handshakeAccepted || startConfirmedSeen,
+            teardownOps: opsToUse,
+            ...(child === undefined ? {} : { child }),
+          })
+          return
         }
       } else if (createdTokenPath !== undefined) {
         /* Unlink unpublished token file so setup exceptions leave zero stray tokens on disk! */
