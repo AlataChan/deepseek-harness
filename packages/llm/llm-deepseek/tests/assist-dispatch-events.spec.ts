@@ -93,7 +93,7 @@ describe('DeepSeekAdapter strict image dispatch, redirects, bounds, cancellation
     expect(redirectTarget.requests).toHaveLength(0)
   })
 
-  it('rejects inline images exceeding base64 byte or count budgets, unavailable vision modality, or missing attachment store before beforeDispatch and fetch', async () => {
+  it('rejects inline images exceeding base64 byte or count budgets or unavailable vision modality before beforeDispatch and fetch', async () => {
     const http = await server((res) => { res.end(sse(textEvents)) })
     cleanups.push(() => http.close())
 
@@ -226,6 +226,45 @@ describe('DeepSeekAdapter strict image dispatch, redirects, bounds, cancellation
       })) { /* consume */ }
     }
     await expect(runTextOnlyModel()).rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
+    expect(beforeDispatchSpy).not.toHaveBeenCalled()
+    expect(http.requests).toHaveLength(0)
+  })
+
+  it('rejects inline image input with UNSUPPORTED_CONTENT before beforeDispatch and fetch when attachment store is absent on a vision-capable model', async () => {
+    const http = await server((res) => { res.end(sse(textEvents)) })
+    cleanups.push(() => http.close())
+
+    const beforeDispatchSpy = vi.fn()
+    const imgRef = makeImageRef('att-no-store')
+
+    for (const resolveAttachments of [undefined, () => undefined] as const) {
+      const llm = new DeepSeekAdapter({
+        options: () => resolveAdapterOptions({
+          baseURL: http.url,
+          models: [{ id: APPROVED_ASSIST_MODEL, inputModalities: ['text', 'image'], maxTokens: 4096 }],
+        }),
+        resolveAuth: async () => ({ headers: { 'x-api-key': 'test-key' } }),
+        resolveUserId: () => '11111111-1111-4111-8111-111111111111' as AnonymousUserId,
+        ...(resolveAttachments === undefined ? {} : { resolveAttachments }),
+        prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
+        inlineImagesOnly: true,
+        beforeDispatch: beforeDispatchSpy,
+      })
+
+      const run = async (): Promise<void> => {
+        for await (const _chunk of llm.stream({
+          provider: 'deepseek-official',
+          model: APPROVED_ASSIST_MODEL,
+          sessionId: SessionId('sess-missing-store'),
+          messages: [createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'image', attachment: imgRef }],
+          })],
+        })) { /* consume */ }
+      }
+
+      await expect(run()).rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
+    }
     expect(beforeDispatchSpy).not.toHaveBeenCalled()
     expect(http.requests).toHaveLength(0)
   })
