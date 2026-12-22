@@ -11,8 +11,10 @@ import { dirname, resolve } from 'node:path'
 import type { KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 import {
   readSqliteUnitSnapshot,
+  readSqliteUnitSnapshotSync,
   STORAGE_SQLITE_SCHEMA_VERSION,
   type SqliteSnapshotUnavailableReason,
+  type SqliteUnitSnapshotResult,
 } from '@deepseek-ai/dsh-storage-sqlite'
 
 /** Registered storage domain name for desktop assistance task and action records. */
@@ -668,6 +670,40 @@ export async function readAssistActionsSnapshot(
     busyTimeoutMs: options.busyTimeoutMs ?? 100,
     ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
   })
+  return classifyAssistActionsSnapshot(snap, options)
+}
+
+/**
+ * Synchronous Companion read-only snapshot of `desktop_assist_actions` for synchronous
+ * `ReadOnlyHistoryPolicy.evaluateHeader` hooks. Shares the exact fail-closed validation of
+ * {@link readAssistActionsSnapshot} and performs zero database creation, DDL, or migrations.
+ * @param dbPath - expected `desktop_assist_actions` SQLite file path.
+ * @param options - busy timeout, optional monotonic deadline, and existing assist trace flags.
+ * @returns typed {@link CompanionAssistSnapshot}.
+ */
+export function readAssistActionsSnapshotSync(
+  dbPath: string,
+  options: {
+    readonly busyTimeoutMs?: number
+    readonly deadlineMs?: number
+    readonly hasAssistSessionTraces: boolean
+    readonly existingSessionLogIds?: ReadonlySet<string>
+  },
+): CompanionAssistSnapshot {
+  const snap = readSqliteUnitSnapshotSync(dbPath, DESKTOP_ASSIST_ACTIONS_DESCRIPTOR, {
+    busyTimeoutMs: options.busyTimeoutMs ?? 100,
+    ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
+  })
+  return classifyAssistActionsSnapshot(snap, options)
+}
+
+function classifyAssistActionsSnapshot(
+  snap: SqliteUnitSnapshotResult,
+  options: {
+    readonly hasAssistSessionTraces: boolean
+    readonly existingSessionLogIds?: ReadonlySet<string>
+  },
+): CompanionAssistSnapshot {
 
   if (snap.status === 'absent') {
     if (options.hasAssistSessionTraces) {

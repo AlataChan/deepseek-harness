@@ -16,6 +16,7 @@ import { SqliteKvUnit } from './unit.ts'
 export { STORAGE_SQLITE_SCHEMA_VERSION, type JournalMode } from './schema.ts'
 export {
   readSqliteUnitSnapshot,
+  readSqliteUnitSnapshotSync,
   type ReadSqliteSnapshotOptions,
   type SqliteSnapshotUnavailableReason,
   type SqliteUnitSnapshotResult,

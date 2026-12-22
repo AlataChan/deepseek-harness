@@ -17,6 +17,12 @@ import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveBackend, type BackendSpec } from './assets.ts'
+import type { DesktopAssistPolicyConfig } from './assist-config.ts'
+import {
+  createDarwinTeardownPlatformOps,
+  DesktopAssistService,
+  verifyDarwinCarrierAncestry,
+} from './assist-host.ts'
 import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
 import { assertNeverBackend, type DesktopOperationBackend } from './platform.ts'
 import {
@@ -55,6 +61,8 @@ export interface Config {
   assetDirectory: string
   /** How long to wait for the startup permission probe before publishing the unavailable sentence. */
   statusTimeoutMs: number
+  /** Optional Octopus Desktop Assistance P0 policy (both modes remain default-off unless explicitly configured). */
+  assist?: Partial<DesktopAssistPolicyConfig>
 }
 
 /** Largest delay `setTimeout` accepts without overflowing a 32-bit signed integer. */
@@ -86,6 +94,7 @@ export const Config: z<Config> = z.object({
   appDataDirectory: z.string().default(''),
   assetDirectory: z.string().default(''),
   statusTimeoutMs: z.number().step(1).min(1).max(MAX_STATUS_TIMEOUT_MS).default(5000),
+  assist: z.any().default({}),
 })
 
 /**
@@ -156,7 +165,36 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     plugins,
   })
   ctx.effect(() => unregister, 'desktop-operation.definition')
+
+  /* Mount plugin-owned DesktopAssistService (default-off): registers reserved preset admission guard,
+     live read-only cold history policy, cold history/recovery consumers, and fail-closed carrier launch controller. */
+  const assistService = new DesktopAssistService(
+    config.assist ?? {},
+    spec.legacyOverrideLockPaths,
+    {
+      execPath: () => process.execPath,
+      env: () => process.env,
+      dshHome: () => dshHomePath(),
+      platform: () => process.platform,
+      arch: () => process.arch,
+      teardownOps: createDarwinTeardownPlatformOps(),
+      verifyCarrierAncestry: verifyDarwinCarrierAncestry,
+    },
+  )
+  ctx.provide('desktopAssist', assistService)
+  assistService.mountOnContext(ctx)
 }
+
+export { DesktopAssistService } from './assist-host.ts'
+export type {
+  AssistLaunchRefusalCode,
+  CarrierShellLivenessChannel,
+  DesktopAssistCarrierReadiness,
+  DesktopAssistHostOps,
+  DesktopAssistLaunchOutcome,
+  DesktopAssistLaunchRequest,
+  SealedAssistBundlePaths,
+} from './assist-host.ts'
 
 async function probeBackendPermissions(
   spec: BackendSpec,

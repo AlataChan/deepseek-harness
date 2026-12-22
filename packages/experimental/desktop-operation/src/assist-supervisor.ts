@@ -10,7 +10,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createReadStream } from 'node:fs'
-import { basename } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   ASSIST_MAX_COMBINED_SHUTDOWN_MS,
@@ -18,6 +18,7 @@ import {
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
 } from './assist-config.ts'
+import { activeTeardownPath, posixFsTeardownOps, readActiveTeardownRecord } from './assist-teardown.ts'
 import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
 import { lockFilePath, resolveCanonicalAssistAppDataDirectory } from './state-directory.ts'
 
@@ -503,6 +504,14 @@ function parseSupervisedControlLaunchMessage(msg: Record<string, unknown>): Supe
  * @param argv - CLI arguments after the script path.
  * @returns process exit code (`0` clean exit, `2` untrusted direct invocation or busy lock, `1` error).
  */
+function deriveSealedAppRootFromExec(execPath: string): string | undefined {
+  const normalized = resolve(execPath)
+  const suffix = '/Contents/Resources/resources/node'
+  if (!normalized.endsWith(suffix)) return undefined
+  const appRoot = normalized.slice(0, -suffix.length)
+  return appRoot.endsWith('.app') ? appRoot : undefined
+}
+
 export async function executeAssistSupervisorCli(argv: readonly string[]): Promise<number> {
   const fdFlagIdx = argv.indexOf('--supervised-control-fd')
   const rawFd = fdFlagIdx === -1 ? undefined : argv[fdFlagIdx + 1]
@@ -510,6 +519,18 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
   if (!Number.isInteger(controlFd) || controlFd < 3) {
     process.stderr.write('desktop-assist: assist-supervisor is a private supervised child entrypoint\n')
     return 2
+  }
+  const extraInheritedFds: number[] = []
+  for (const flag of ['--token-fd', '--sentinel-write-fd']) {
+    const idx = argv.indexOf(flag)
+    if (idx !== -1) {
+      const parsedFd = Number(argv[idx + 1])
+      if (!Number.isInteger(parsedFd) || parsedFd < 3) {
+        process.stderr.write(`desktop-assist: invalid descriptor for ${flag}\n`)
+        return 2
+      }
+      extraInheritedFds.push(parsedFd)
+    }
   }
 
   const stream = createReadStream('', { fd: controlFd, encoding: 'utf8', autoClose: true })
@@ -524,12 +545,27 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
       process.stderr.write('desktop-assist: OCTOPUS_APP_DATA is required for canonical lock ownership\n')
       return 1
     }
+    const sealedAppRoot = deriveSealedAppRootFromExec(process.execPath)
     let childExitedEarly = false
     for await (const line of rl) {
       if (line.trim() === '') continue
       const msg = JSON.parse(line) as Record<string, unknown>
       if (msg.type === 'launch' && launched === undefined) {
         const launchMsg = parseSupervisedControlLaunchMessage(msg)
+        if (resolve(launchMsg.canonicalAppDataDir) !== resolve(canonicalRoot)) {
+          throw new Error('desktop-assist: caller canonicalAppDataDir disagrees with trusted OCTOPUS_APP_DATA')
+        }
+        if (sealedAppRoot !== undefined) {
+          const expectedHelper = join(sealedAppRoot, 'Contents/Helpers/octopus-assist-helper')
+          if (resolve(launchMsg.helperPath) !== resolve(expectedHelper)) {
+            throw new Error('desktop-assist: caller helperPath does not match sealed .app helper')
+          }
+        }
+        /* Fail closed if a corrupt active-teardown.json survives on disk! */
+        const teardownCheck = await readActiveTeardownRecord(activeTeardownPath(canonicalRoot), posixFsTeardownOps)
+        if (teardownCheck.status === 'invalid') {
+          throw new Error(`desktop-assist: refusing launch while active-teardown.json is corrupt (${teardownCheck.detail})`)
+        }
         const policy = resolveAssistPolicyConfig(launchMsg.policy)
         const canonicalLock = lockFilePath(canonicalRoot)
         leaseSet = await acquireDesktopLeaseSet(canonicalLock, launchMsg.legacyLockPaths ?? [])
@@ -539,7 +575,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
           signingMode: launchMsg.signingMode,
           ...(launchMsg.expectedTeamId === undefined ? {} : { expectedTeamId: launchMsg.expectedTeamId }),
           policy,
-          inheritedFds: leaseSet.fds,
+          inheritedFds: [...leaseSet.fds, ...extraInheritedFds],
         })
         void launched.exited.then(() => {
           childExitedEarly = true

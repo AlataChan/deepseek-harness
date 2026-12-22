@@ -5,7 +5,7 @@
  * @module @deepseek-ai/dsh-storage-sqlite/snapshot
  */
 
-import { constants as fsConstants } from 'node:fs'
+import { accessSync, constants as fsConstants, lstatSync, statSync } from 'node:fs'
 import { access, lstat, stat } from 'node:fs/promises'
 import { dirname, parse, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -210,6 +210,162 @@ export async function readSqliteUnitSnapshot(
     return { status: 'unavailable', reason: 'empty-file', detail: 'database file is empty (0 bytes)' }
   }
 
+  return querySqliteUnitSnapshotSync(actual, descriptor, busyTimeoutMs, deadlineNs)
+}
+
+function inspectAbsentAncestorsAndSidecarsSync(
+  actual: string,
+): { readonly reason: SqliteSnapshotUnavailableReason; readonly detail: string } | undefined {
+  const root = parse(actual).root
+  let cursor = dirname(actual)
+  const ancestors: string[] = []
+  while (cursor !== root) {
+    ancestors.push(cursor)
+    const next = dirname(cursor)
+    if (next === cursor) break
+    cursor = next
+  }
+  ancestors.reverse()
+
+  for (const dir of ancestors) {
+    let segStat
+    try {
+      segStat = lstatSync(dir)
+    } catch (error: unknown) {
+      const code = errorCode(error)
+      if (code === 'ENOENT') break
+      if (code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') {
+        return { reason: 'unreadable', detail: `ancestor path '${dir}' is unreadable: ${code}` }
+      }
+      return { reason: 'io-error', detail: errorMessage(error) }
+    }
+    if (segStat.isSymbolicLink()) {
+      try {
+        const targetStat = statSync(dir)
+        if (!targetStat.isDirectory()) {
+          return { reason: 'unreadable', detail: `ancestor symlink '${dir}' does not point to a directory` }
+        }
+      } catch (error: unknown) {
+        const code = errorCode(error)
+        if (code === 'ENOENT') return { reason: 'dangling-symlink', detail: `ancestor path '${dir}' is a dangling symlink` }
+        if (code === 'EACCES' || code === 'EPERM') {
+          return { reason: 'unreadable', detail: `ancestor symlink target '${dir}' is unreadable` }
+        }
+        return { reason: 'io-error', detail: errorMessage(error) }
+      }
+    } else if (!segStat.isDirectory()) {
+      return { reason: 'unreadable', detail: `ancestor path '${dir}' is not a directory` }
+    }
+  }
+
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    try {
+      lstatSync(`${actual}${suffix}`)
+      return {
+        reason: 'corrupt',
+        detail: `orphaned SQLite sidecar '${actual}${suffix}' exists without main database file`,
+      }
+    } catch (error: unknown) {
+      const code = errorCode(error)
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return { reason: 'unreadable', detail: `cannot inspect SQLite sidecar '${actual}${suffix}': ${code ?? errorMessage(error)}` }
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Synchronous read-only SQLite snapshot reader sharing the exact same fail-closed pre-open
+ * checks and `BEGIN DEFERRED` validation as {@link readSqliteUnitSnapshot}.
+ * Used by synchronous cold read-only history policy hooks without creating or migrating SQLite.
+ * @param dbPath - absolute or relative path to the SQLite database file.
+ * @param descriptor - unit descriptor naming version, compatible versions, and tables.
+ * @param options - optional busy timeout and monotonic deadline in milliseconds.
+ * @returns typed {@link SqliteUnitSnapshotResult}.
+ */
+export function readSqliteUnitSnapshotSync(
+  dbPath: string,
+  descriptor: KvUnitDescriptor,
+  options: ReadSqliteSnapshotOptions = {},
+): SqliteUnitSnapshotResult {
+  if (!UNIT_NAME_RE.test(descriptor.name)) {
+    throw new Error(`storage-sqlite: invalid unit name '${descriptor.name}'`)
+  }
+  for (const table of descriptor.tables) {
+    if (!UNIT_NAME_RE.test(table)) {
+      throw new Error(`storage-sqlite: invalid table name '${table}' in unit '${descriptor.name}'`)
+    }
+  }
+  const busyTimeoutMs = options.busyTimeoutMs ?? 100
+  if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 1) {
+    throw new Error(`storage-sqlite: busyTimeoutMs must be a positive integer (got ${String(busyTimeoutMs)})`)
+  }
+  const deadlineMs = options.deadlineMs
+  if (deadlineMs !== undefined && (!Number.isInteger(deadlineMs) || deadlineMs < 1)) {
+    throw new Error(`storage-sqlite: deadlineMs must be a positive integer (got ${String(deadlineMs)})`)
+  }
+  const deadlineNs = deadlineMs === undefined
+    ? undefined
+    : process.hrtime.bigint() + BigInt(deadlineMs) * 1_000_000n
+
+  const actual = resolve(dbPath)
+  let linkStat
+  try {
+    linkStat = lstatSync(actual)
+  } catch (error: unknown) {
+    const code = errorCode(error)
+    if (code === 'ENOENT') {
+      const ancestorIssue = inspectAbsentAncestorsAndSidecarsSync(actual)
+      if (ancestorIssue !== undefined) {
+        return { status: 'unavailable', reason: ancestorIssue.reason, detail: ancestorIssue.detail }
+      }
+      return { status: 'absent' }
+    }
+    if (code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') {
+      return { status: 'unavailable', reason: 'unreadable', detail: `cannot stat database path: ${code}` }
+    }
+    return { status: 'unavailable', reason: 'io-error', detail: errorMessage(error) }
+  }
+
+  let fileStat = linkStat
+  if (linkStat.isSymbolicLink()) {
+    try {
+      fileStat = statSync(actual)
+    } catch (error: unknown) {
+      if (errorCode(error) === 'ENOENT') {
+        return { status: 'unavailable', reason: 'dangling-symlink', detail: 'database path is a dangling symlink' }
+      }
+      if (errorCode(error) === 'EACCES' || errorCode(error) === 'EPERM') {
+        return { status: 'unavailable', reason: 'unreadable', detail: 'symlink target is unreadable' }
+      }
+      return { status: 'unavailable', reason: 'io-error', detail: errorMessage(error) }
+    }
+  }
+
+  if (!fileStat.isFile()) {
+    return { status: 'unavailable', reason: 'unreadable', detail: 'database path is not a regular file' }
+  }
+
+  try {
+    accessSync(actual, fsConstants.R_OK)
+  } catch (error: unknown) {
+    return { status: 'unavailable', reason: 'unreadable', detail: `database file is not readable: ${errorMessage(error)}` }
+  }
+
+  if (fileStat.size === 0) {
+    return { status: 'unavailable', reason: 'empty-file', detail: 'database file is empty (0 bytes)' }
+  }
+
+  return querySqliteUnitSnapshotSync(actual, descriptor, busyTimeoutMs, deadlineNs)
+}
+
+function querySqliteUnitSnapshotSync(
+  actual: string,
+  descriptor: KvUnitDescriptor,
+  busyTimeoutMs: number,
+  deadlineNs: bigint | undefined,
+): SqliteUnitSnapshotResult {
   let db: DatabaseSync | undefined
   let inTx = false
   try {

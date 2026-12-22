@@ -9,6 +9,7 @@
     "src/assets.ts",
     "src/assist-actions-store.ts",
     "src/assist-config.ts",
+    "src/assist-host.ts",
     "src/assist-protocol.ts",
     "src/assist-service.ts",
     "src/assist-supervisor.ts",
