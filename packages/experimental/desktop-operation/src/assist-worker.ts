@@ -20,8 +20,16 @@ import { basename, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime, { createUserMessage, LlmError, type ToolSchema } from '@deepseek-ai/dsh-llm'
-import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
+import LlmRuntime, { createUserMessage, LlmError, type ContentBlock, type ToolSchema } from '@deepseek-ai/dsh-llm'
+import {
+  DEFAULT_MAX_IMAGES_PER_REQUEST,
+  DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
+  DeepSeekAdapter,
+  resolveAdapterOptions,
+  type DeepSeekCatalogModel,
+} from '@deepseek-ai/dsh-llm-deepseek'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -40,6 +48,12 @@ import {
 } from './assist-config.ts'
 import { AssistActionsWriter } from './assist-actions-store.ts'
 export { AssistActionsWriter } from './assist-actions-store.ts'
+import {
+  createLocalAssistAttachmentPort,
+  createScopedAssistAttachmentStore,
+  parseHelperMaskedView,
+  sanitizeObserveImageLimits,
+} from './assist-masked-attachments.ts'
 import {
   ASSIST_FRAME_HEADER_SIZE,
   ASSIST_FRAME_TYPE_HEARTBEAT,
@@ -61,6 +75,7 @@ import {
   type AssistLaunchTicket,
   type HelperEditExecutionResult,
   type HelperWindowRecord,
+  type PendingMaskedViewPublication,
 } from './assist-service.ts'
 
 function readExactFd(fd: number, byteLength: number): Buffer {
@@ -419,13 +434,19 @@ export function createAsyncSocketHelperBridge(
   }
 
   return {
-    async observeApp() {
-      const resp = await requestJson({ op: 'observe_app' })
+    async observeApp(_targetPid, observeOpts) {
+      const imageLimits = sanitizeObserveImageLimits(observeOpts?.imageLimits)
+      const resp = await requestJson({
+        op: 'observe_app',
+        ...(imageLimits === undefined ? {} : { imageLimits }),
+      })
+      const maskedView = resp.ok === true ? parseHelperMaskedView(resp.maskedView) : undefined
       return {
         ok: resp.ok === true,
         revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
         secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
         windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
+        ...(maskedView === undefined ? {} : { maskedView }),
         ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
       }
     },
@@ -548,14 +569,20 @@ export function createSocketHelperBridge(
     error instanceof Error ? error : new Error(String(error)),
   )
   return {
-    observeApp() {
+    observeApp(_targetPid, observeOpts) {
       try {
-        const resp = callHelperJson(socketFd, sequencer, { op: 'observe_app' }, onShutdown)
+        const imageLimits = sanitizeObserveImageLimits(observeOpts?.imageLimits)
+        const resp = callHelperJson(socketFd, sequencer, {
+          op: 'observe_app',
+          ...(imageLimits === undefined ? {} : { imageLimits }),
+        }, onShutdown)
+        const maskedView = resp.ok === true ? parseHelperMaskedView(resp.maskedView) : undefined
         return Promise.resolve({
           ok: resp.ok === true,
           revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
           secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
           windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
+          ...(maskedView === undefined ? {} : { maskedView }),
           ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
         })
       } catch (error) {
@@ -729,12 +756,28 @@ export async function runSealedAssistWorkerSession(options: {
   const writer = await AssistActionsWriter.open(dbPath, options.policy.actionBusyTimeoutMs)
   const ctx = new Context()
   let runtime: DesktopAssistRuntime | undefined
+  let scopedAttachments: ReturnType<typeof createScopedAssistAttachmentStore> | undefined
   let verifiedEdits = 0
   let turns = 0
 
   try {
     const cred = await loadAssistManagedCredential(options.dshHome, options.ticket.route.credentialRef)
     const anonId = readAssistAnonymousUserId(options.dshHome)
+    const approvedModel: DeepSeekCatalogModel = {
+      id: ASSIST_APPROVED_MODEL_ID,
+      inputModalities: ['text', 'image'],
+      maxTokens: 4096,
+    }
+    const allowMaskedImages = options.ticket.imagePolicy === 'masked' && options.policy.imageAssistEnabled
+    await ctx.plugin(LocalAttachmentStore, { dshHome: options.dshHome })
+    if (!(ctx.attachments instanceof LocalAttachmentStore)) {
+      throw new Error('desktop-assist-worker: LocalAttachmentStore failed to initialize')
+    }
+    const localAttachmentStore = ctx.attachments
+    const attachmentPort = createLocalAssistAttachmentPort(localAttachmentStore, approvedModel, {
+      maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
+      maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
+    })
     const isCorrelatedObservationRevocation = (
       errorText: string | undefined,
     ): errorText is 'revoked_during_observation' | 'revoked_or_paused' =>
@@ -799,7 +842,15 @@ export async function runSealedAssistWorkerSession(options: {
           windows: [],
         })
         const runObserved = (): Promise<RawObserveResult> => {
-          const rawPromise = options.helper.observeApp(targetPid)
+          const observeOpts = allowMaskedImages
+            ? {
+              imageLimits: {
+                maxCropBytes: options.policy.maxCropBytes,
+                maxCropPixels: options.policy.maxCropPixels,
+              },
+            }
+            : undefined
+          const rawPromise = options.helper.observeApp(targetPid, observeOpts)
           const tracked: Promise<void> = rawPromise.then(
             () => { inFlightRawObserve = undefined },
             () => { inFlightRawObserve = undefined },
@@ -832,6 +883,11 @@ export async function runSealedAssistWorkerSession(options: {
                   return
                 }
                 settled = true
+                if (!allowMaskedImages && raw.maskedView !== undefined) {
+                  const { maskedView: _stripped, ...textOnlyRaw } = raw
+                  resolveObs(textOnlyRaw)
+                  return
+                }
                 resolveObs(raw)
               },
               (err: unknown) => {
@@ -852,7 +908,7 @@ export async function runSealedAssistWorkerSession(options: {
       },
       pointToControl: input => options.helper.pointToControl(input),
       proposeEdit: input => options.helper.proposeEdit(input),
-    }, writer)
+    }, writer, attachmentPort)
     const origRevokeAndPause = activeRuntime.revokeAndPause.bind(activeRuntime)
     const origResumeFromNative = activeRuntime.resumeFromNative.bind(activeRuntime)
     const origRevokeAndTerminate = activeRuntime.revokeAndTerminate.bind(activeRuntime)
@@ -904,6 +960,18 @@ export async function runSealedAssistWorkerSession(options: {
       current?: (request: Parameters<ReturnType<DesktopAssistRuntime['createPreDispatchGuard']>>[0]) => void
     } = {}
     const flushSessionRef: { current?: () => Promise<void> } = {}
+    const pendingMaskedViews = new Map<string, PendingMaskedViewPublication>()
+    const pendingToolRenderRefs = new Map<string, ImageAttachmentRef>()
+    const loggedSessionEventAttachmentIds = new Set<string>()
+    const extractFirstObservationId = (value: unknown): string | undefined => {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+      const rec = value as Record<string, unknown>
+      if (!Array.isArray(rec.windows) || rec.windows.length === 0) return undefined
+      const first: unknown = rec.windows[0]
+      if (typeof first !== 'object' || first === null || Array.isArray(first)) return undefined
+      const obsId = (first as Record<string, unknown>).observationId
+      return typeof obsId === 'string' && obsId.length > 0 ? obsId : undefined
+    }
     const flushDurableSessionLog = async (stage: 'dispatch' | 'observe_app' | 'edit'): Promise<void> => {
       if (flushSessionRef.current === undefined) return
       try {
@@ -918,14 +986,47 @@ export async function runSealedAssistWorkerSession(options: {
       }
     }
 
+    if (allowMaskedImages) {
+      scopedAttachments = createScopedAssistAttachmentStore(
+        localAttachmentStore,
+        async (ref, signal) => {
+          const existing = activeRuntime.getAuthorizedImage(ref)
+          if (existing !== undefined) {
+            return { ref: existing.ref, base64: existing.base64 }
+          }
+          const id = String(ref.attachmentId)
+          const pending = pendingMaskedViews.get(id)
+          if (
+            pending === undefined
+            || !loggedSessionEventAttachmentIds.has(id)
+            || pending.ref.mediaType !== ref.mediaType
+            || pending.ref.width !== ref.width
+            || pending.ref.height !== ref.height
+            || pending.ref.bytes !== ref.bytes
+          ) {
+            return undefined
+          }
+          await flushDurableSessionLog('dispatch')
+          signal?.throwIfAborted()
+          pendingMaskedViews.delete(id)
+          if (!activeRuntime.confirmLoggedMaskedView(pending)) {
+            return undefined
+          }
+          return { ref: pending.ref, base64: pending.normalizedBase64 }
+        },
+      )
+    }
+
+    const activeScopedAttachments = scopedAttachments
     const llm = new DeepSeekAdapter({
       options: () => resolveAdapterOptions({
         baseURL,
-        models: [{ id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'], maxTokens: 4096 }],
+        models: [approvedModel],
       }),
       resolveAuth: () => Promise.resolve({ headers: { 'x-api-key': cred.apiKey } }),
       resolveUserId: () => anonId,
       prepareExtensions: () => Promise.resolve({ fields: {}, accept: () => Promise.resolve() }),
+      ...(activeScopedAttachments === undefined ? {} : { resolveAttachments: () => activeScopedAttachments.store }),
       inlineImagesOnly: true,
       beforeDispatch: async (req) => {
         /* Durable flush checkpoint BEFORE every model HTTP attempt (blocks second edit when history cannot persist!). */
@@ -968,14 +1069,34 @@ export async function runSealedAssistWorkerSession(options: {
           parameters: {},
           output: {
             schema: { type: 'json' },
-            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+            render: (_args, value) => {
+              const textBlock: ContentBlock = { type: 'text', text: JSON.stringify(value) }
+              const obsId = extractFirstObservationId(value)
+              const imgRef = obsId === undefined ? undefined : pendingToolRenderRefs.get(obsId)
+              if (obsId !== undefined && imgRef !== undefined) {
+                pendingToolRenderRefs.delete(obsId)
+                return [textBlock, { type: 'image', attachment: imgRef }]
+              }
+              return [textBlock]
+            },
           },
           async execute(_args, exec): Promise<JsonValue> {
             /* Flush durable session log BEFORE allowing another observation (blocks post-failure reads!). */
             await flushDurableSessionLog('observe_app')
             const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
             const res = await activeRuntime.executeObserveApp(callerId)
-            return JSON.parse(JSON.stringify(res)) as JsonValue
+            if (res.pendingMaskedView !== undefined) {
+              pendingMaskedViews.set(String(res.pendingMaskedView.ref.attachmentId), res.pendingMaskedView)
+              const firstObsId = res.windows?.[0]?.observationId
+              if (firstObsId !== undefined) {
+                pendingToolRenderRefs.set(firstObsId, res.pendingMaskedView.ref)
+              }
+            }
+            const sanitizedResult = {
+              status: res.status,
+              ...(res.windows === undefined ? {} : { windows: res.windows }),
+            }
+            return JSON.parse(JSON.stringify(sanitizedResult)) as JsonValue
           },
         }))
 
@@ -1085,6 +1206,16 @@ export async function runSealedAssistWorkerSession(options: {
     let lastTurnEndError: string | undefined
     const disposeEventObserver = ctx.on('session/event', (subject, ev) => {
       if (subject.id !== handle.agent.session.id) return
+      if (ev.type === 'user/message') {
+        for (const blk of ev.data.content) {
+          if (blk.type === 'image') loggedSessionEventAttachmentIds.add(String(blk.attachment.attachmentId))
+        }
+      }
+      if (ev.type === 'tool/result') {
+        for (const blk of ev.data.message.content) {
+          if (blk.type === 'image') loggedSessionEventAttachmentIds.add(String(blk.attachment.attachmentId))
+        }
+      }
       if (ev.type === 'step/start') turns += 1
       if (ev.type === 'assistant/message') {
         const textParts: string[] = []
@@ -1123,6 +1254,7 @@ export async function runSealedAssistWorkerSession(options: {
     try {
       const authorizedUserTexts = new Set<string>()
       let nextUserMessageText: string | undefined
+      let nextUserMessageImageRef: ImageAttachmentRef | undefined
       let lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
 
       if (activeRuntime.getState() === 'active') {
@@ -1134,6 +1266,10 @@ export async function runSealedAssistWorkerSession(options: {
           const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(initialWindows)}`
           authorizedUserTexts.add(initialUserMessageText)
           nextUserMessageText = initialUserMessageText
+          if (obs.pendingMaskedView !== undefined) {
+            pendingMaskedViews.set(String(obs.pendingMaskedView.ref.attachmentId), obs.pendingMaskedView)
+            nextUserMessageImageRef = obs.pendingMaskedView.ref
+          }
         }
       }
 
@@ -1152,11 +1288,16 @@ export async function runSealedAssistWorkerSession(options: {
           })
           syncAbortSignal()
           const idlePromise = waitForAgentIdle(ctx, handle.agent)
+          const userContent: ContentBlock[] = [
+            { type: 'text', text: nextUserMessageText },
+            ...(nextUserMessageImageRef === undefined ? [] : [{ type: 'image' as const, attachment: nextUserMessageImageRef }]),
+          ]
           handle.agent.followup(createUserMessage({
             source: { kind: 'user' },
-            content: [{ type: 'text', text: nextUserMessageText }],
+            content: userContent,
           }))
           nextUserMessageText = undefined
+          nextUserMessageImageRef = undefined
           await idlePromise
         }
 
@@ -1176,6 +1317,10 @@ export async function runSealedAssistWorkerSession(options: {
             const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedWindows)}`
             authorizedUserTexts.add(resumedText)
             nextUserMessageText = resumedText
+            if (resumedObs.pendingMaskedView !== undefined) {
+              pendingMaskedViews.set(String(resumedObs.pendingMaskedView.ref.attachmentId), resumedObs.pendingMaskedView)
+              nextUserMessageImageRef = resumedObs.pendingMaskedView.ref
+            }
             continue
           }
           if (
@@ -1199,11 +1344,17 @@ export async function runSealedAssistWorkerSession(options: {
         turnEndError = lastTurnEndError
       }
     } finally {
+      for (const id of pendingMaskedViews.keys()) {
+        activeRuntime.recordOrphanMaskedView(id)
+      }
+      pendingMaskedViews.clear()
+      pendingToolRenderRefs.clear()
       clearPauseLease()
       stateListeners.clear()
       disposeEventObserver()
       boundAbortSignal.removeEventListener('abort', onRevoke)
       try { await handle.dispose() } catch { /* ignore persistence errors on teardown */ }
+      try { await scopedAttachments?.dispose() } catch { /* ignore secondary disposal error */ }
       try { await ctx.fiber.dispose() } catch { /* ignore persistence errors on teardown */ }
     }
 
@@ -1394,14 +1545,33 @@ export async function executeAssistWorkerCli(
     const ticketShutdownGraceMs = typeof ticketPayload.shutdownGraceMs === 'number' && Number.isInteger(ticketPayload.shutdownGraceMs) && ticketPayload.shutdownGraceMs > 0
       ? ticketPayload.shutdownGraceMs
       : undefined
+    const hasTicketMaxCropBytes = 'maxCropBytes' in ticketPayload && ticketPayload.maxCropBytes !== undefined
+    const hasTicketMaxCropPixels = 'maxCropPixels' in ticketPayload && ticketPayload.maxCropPixels !== undefined
+    const ticketMaxCropBytes = typeof ticketPayload.maxCropBytes === 'number'
+      && Number.isSafeInteger(ticketPayload.maxCropBytes)
+      && ticketPayload.maxCropBytes > 0
+      ? ticketPayload.maxCropBytes
+      : undefined
+    const ticketMaxCropPixels = typeof ticketPayload.maxCropPixels === 'number'
+      && Number.isSafeInteger(ticketPayload.maxCropPixels)
+      && ticketPayload.maxCropPixels > 0
+      ? ticketPayload.maxCropPixels
+      : undefined
+    const invalidTicketCropCap = (hasTicketMaxCropBytes && ticketMaxCropBytes === undefined)
+      || (hasTicketMaxCropPixels && ticketMaxCropPixels === undefined)
+    const effectiveImagePolicy: 'masked' | 'text-only' = imagePolicy === 'masked' && !invalidTicketCropCap
+      ? 'masked'
+      : 'text-only'
 
     const requestedPolicy: Partial<DesktopAssistPolicyConfig> = {
       guideEnabled: true,
       editEnabled: mode === 'edit',
-      imageAssistEnabled: imagePolicy === 'masked',
+      imageAssistEnabled: effectiveImagePolicy === 'masked',
       ...(ticketHeartbeatMs === undefined ? {} : { helperHeartbeatMs: ticketHeartbeatMs }),
       ...(ticketHeartbeatMissLimit === undefined ? {} : { helperHeartbeatMissLimit: ticketHeartbeatMissLimit }),
       ...(ticketShutdownGraceMs === undefined ? {} : { helperShutdownGraceMs: ticketShutdownGraceMs }),
+      ...(ticketMaxCropBytes === undefined ? {} : { maxCropBytes: ticketMaxCropBytes }),
+      ...(ticketMaxCropPixels === undefined ? {} : { maxCropPixels: ticketMaxCropPixels }),
       ...(mode === 'edit' ? {
         editAllowlist: [{
           bundleId: targetBundleId,
@@ -1643,7 +1813,7 @@ export async function executeAssistWorkerCli(
           targetVersion,
           appDisplayName: typeof ticketPayload.appName === 'string' ? ticketPayload.appName : '',
           mode,
-          imagePolicy,
+          imagePolicy: policy.imageAssistEnabled && effectiveImagePolicy === 'masked' ? 'masked' : 'text-only',
           route: {
             providerId,
             modelId,

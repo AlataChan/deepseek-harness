@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import LocalCredentialProvider from '@deepseek-ai/dsh-credentials-local'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
@@ -28,6 +29,7 @@ import {
   type DesktopAssistPolicyConfig,
   type VerifiedAssistRoute,
 } from './assist-config.ts'
+import { parseStrictPngBase64 } from './assist-masked-attachments.ts'
 import {
   type AssistActionPhase,
   type AssistActionsWriter,
@@ -206,13 +208,51 @@ export interface HelperEditExecutionResult {
   readonly detail: string
 }
 
+/** Narrowing crop limits forwarded in authenticated `observe_app` requests when masked images are enabled. */
+export interface HelperObserveImageLimits {
+  readonly maxCropBytes: number
+  readonly maxCropPixels: number
+}
+
+/** Optional masked-view PNG candidate bound to one window and observation sequence in `observe_app`. */
+export interface HelperMaskedViewCandidate {
+  readonly windowIndex: number
+  readonly revocationSeq: number
+  readonly width: number
+  readonly height: number
+  readonly pngBase64: string
+}
+
+/** Committed masked attachment awaiting session-log append and durable flush confirmation. */
+export interface PendingMaskedViewPublication {
+  readonly ref: ImageAttachmentRef
+  readonly normalizedBase64: string
+  readonly windowRef: string
+  readonly targetRevision: number
+  readonly revocationSeq: number
+  readonly generation: number
+}
+
+/** Session-logged, flush-verified masked attachment authorized for model dispatch. */
+export interface AuthorizedMaskedImageRecord {
+  readonly ref: ImageAttachmentRef
+  readonly base64: string
+  readonly windowRef: string
+  readonly targetRevision: number
+  readonly revocationSeq: number
+}
+
 /** Narrow bridge to the signed native helper over the authenticated socketpair. */
 export interface AssistHelperBridge {
-  observeApp(targetPid: number): Promise<{
+  observeApp(
+    targetPid: number,
+    options?: { readonly imageLimits?: HelperObserveImageLimits },
+  ): Promise<{
     readonly ok: boolean
     readonly revocationSeq: number
     readonly secureReadsAttempted: number
     readonly windows: readonly HelperWindowRecord[]
+    readonly maskedView?: HelperMaskedViewCandidate
     readonly error?: string
   }>
   pointToControl(input: {
@@ -254,10 +294,28 @@ export interface ProposeEditToolResult {
   readonly value?: { readonly verifiedCount: number }
 }
 
-/** Minimal attachment store seam for automatic masked image persistence and orphan cleanup. */
+/** Minimal attachment store seam for automatic masked image persistence and verified LocalAttachmentStore publication. */
 export interface AssistAttachmentPort {
-  saveMaskedPng(bytes: Buffer, meta: { readonly sessionId: string; readonly observationId: string }): Promise<string>
-  deleteAttachment(attachmentId: string): Promise<void>
+  saveMaskedPng?(bytes: Buffer, meta: { readonly sessionId: string; readonly observationId: string }): Promise<string>
+  deleteAttachment?(attachmentId: string): Promise<void>
+  publishVerifiedMaskedPng?(input: {
+    readonly sessionId: string
+    readonly observationId: string
+    readonly windowRef: string
+    readonly targetRevision: number
+    readonly revocationSeq: number
+    readonly pngBytes: Buffer
+    readonly width: number
+    readonly height: number
+    readonly maxCropPixels: number
+    readonly maxCropBytes: number
+    readonly existingInlineImageCount: number
+    readonly existingInlineBase64Bytes: number
+    readonly isStillActive: () => boolean
+  }): Promise<
+    | { readonly status: 'committed'; readonly ref: ImageAttachmentRef; readonly normalizedBase64: string }
+    | { readonly status: 'rejected'; readonly reason: string }
+  >
 }
 
 interface LocalControlBinding {
@@ -424,6 +482,11 @@ export class DesktopAssistRuntime {
   private readonly controlBindings = new Map<string, LocalControlBinding>()
   private readonly loggedAttachments = new Set<string>()
   private readonly loggedImageBase64s = new Set<string>()
+  private readonly authorizedImages = new Map<string, AuthorizedMaskedImageRecord>()
+  private readonly loggedImageVariants = new Set<string>()
+  private readonly orphanAttachmentIds = new Set<string>()
+  private committedInlineImageCount = 0
+  private committedInlineBase64Bytes = 0
   private readonly nowMs: () => number
   private revocationController = new AbortController()
 
@@ -732,6 +795,7 @@ export class DesktopAssistRuntime {
   async executeObserveApp(callerAgentId: string | undefined): Promise<{
     readonly status: 'observed' | 'waiting'
     readonly windows?: readonly SanitizedWindowObservation[]
+    readonly pendingMaskedView?: PendingMaskedViewPublication
   }> {
     const { ticket, generation } = this.assertToolCaller(callerAgentId)
     if (this.observationPermitUsed || this.observationPermitGeneration !== generation) {
@@ -840,7 +904,65 @@ export class DesktopAssistRuntime {
       if (serializedBytes > this.policy.maxObservationBytes) {
         throw new Error(`desktop-assist: observation summary exceeds maxObservationBytes (${String(serializedBytes)})`)
       }
-      return { status: 'observed', windows: sanitizedWindows }
+
+      let pendingMaskedView: PendingMaskedViewPublication | undefined
+      const candidate = raw.maskedView
+      if (
+        candidate !== undefined
+        && ticket.imagePolicy === 'masked'
+        && this.policy.imageAssistEnabled
+        && this.attachments?.publishVerifiedMaskedPng !== undefined
+        && this.owningSessionId !== undefined
+        && candidate.revocationSeq === raw.revocationSeq
+      ) {
+        const expectedPrefix = `win_${String(candidate.windowIndex)}_r`
+        const matchingWindows = sanitizedWindows.filter(win => win.windowRef.startsWith(expectedPrefix))
+        const matchedWin = matchingWindows.length === 1 ? matchingWindows[0] : undefined
+        const pngBytes = matchedWin === undefined
+          ? undefined
+          : parseStrictPngBase64(candidate.pngBase64, candidate.width, candidate.height, this.policy.maxCropBytes)
+        const isStillActive = (): boolean =>
+          this.state === 'active'
+          && this.grantGeneration === generation
+          && !this.revocationController.signal.aborted
+        if (matchedWin !== undefined && pngBytes !== undefined && isStillActive()) {
+          const pub = await this.attachments.publishVerifiedMaskedPng({
+            sessionId: this.owningSessionId,
+            observationId: matchedWin.observationId,
+            windowRef: matchedWin.windowRef,
+            targetRevision: matchedWin.targetRevision,
+            revocationSeq: raw.revocationSeq,
+            pngBytes,
+            width: candidate.width,
+            height: candidate.height,
+            maxCropPixels: this.policy.maxCropPixels,
+            maxCropBytes: this.policy.maxCropBytes,
+            existingInlineImageCount: this.committedInlineImageCount,
+            existingInlineBase64Bytes: this.committedInlineBase64Bytes,
+            isStillActive,
+          })
+          if (pub.status === 'committed') {
+            if (!isStillActive()) {
+              this.orphanAttachmentIds.add(String(pub.ref.attachmentId))
+              return { status: 'waiting' }
+            }
+            pendingMaskedView = {
+              ref: pub.ref,
+              normalizedBase64: pub.normalizedBase64,
+              windowRef: matchedWin.windowRef,
+              targetRevision: matchedWin.targetRevision,
+              revocationSeq: raw.revocationSeq,
+              generation,
+            }
+          }
+        }
+      }
+
+      return {
+        status: 'observed',
+        windows: sanitizedWindows,
+        ...(pendingMaskedView === undefined ? {} : { pendingMaskedView }),
+      }
     } finally {
       this.inFlightToolCall = false
       if (this.pendingTeardownConfirmation && this.owningSessionId !== undefined) {
@@ -1124,6 +1246,78 @@ export class DesktopAssistRuntime {
   }
 
   /**
+   * Authorize a committed masked attachment ONLY AFTER its {@link ImageAttachmentRef} has been
+   * appended to the session log and durably flushed to disk under the same active grant.
+   * Records the ID privately as an orphan (never deleting shared content-addressed objects) if
+   * the grant was revoked or image policy no longer allows it.
+   * @param pending - committed masked-view publication returned by {@link executeObserveApp}.
+   * @returns `true` when authorized for model dispatch; `false` when refused and recorded as orphaned.
+   */
+  confirmLoggedMaskedView(pending: PendingMaskedViewPublication): boolean {
+    const id = String(pending.ref.attachmentId)
+    if (
+      this.activeTicket === undefined
+      || this.activeTicket.imagePolicy !== 'masked'
+      || !this.policy.imageAssistEnabled
+      || this.state !== 'active'
+      || this.grantGeneration !== pending.generation
+      || this.revocationController.signal.aborted
+    ) {
+      this.orphanAttachmentIds.add(id)
+      return false
+    }
+    this.authorizedImages.set(id, {
+      ref: pending.ref,
+      base64: pending.normalizedBase64,
+      windowRef: pending.windowRef,
+      targetRevision: pending.targetRevision,
+      revocationSeq: pending.revocationSeq,
+    })
+    this.loggedAttachments.add(id)
+    this.loggedImageBase64s.add(pending.normalizedBase64)
+    this.loggedImageVariants.add(`${pending.ref.mediaType}:${pending.normalizedBase64}`)
+    this.committedInlineImageCount += 1
+    this.committedInlineBase64Bytes += pending.normalizedBase64.length
+    return true
+  }
+
+  /**
+   * Privately record an attachment ID that was committed to the content-addressed store but
+   * could not be durably logged before revocation or flush failure (without deleting shared objects).
+   * @param attachmentId - content-addressed attachment ID.
+   */
+  recordOrphanMaskedView(attachmentId: string): void {
+    this.orphanAttachmentIds.add(attachmentId)
+  }
+
+  /**
+   * Look up an authorized, session-logged masked attachment for the active task.
+   * @param ref - durable attachment reference requested by `DeepSeekAdapter`.
+   * @returns matching authorized record, or `undefined` when unlogged or mismatched.
+   */
+  getAuthorizedImage(ref: ImageAttachmentRef): AuthorizedMaskedImageRecord | undefined {
+    const entry = this.authorizedImages.get(String(ref.attachmentId))
+    if (entry === undefined) return undefined
+    if (
+      entry.ref.mediaType !== ref.mediaType
+      || entry.ref.width !== ref.width
+      || entry.ref.height !== ref.height
+      || entry.ref.bytes !== ref.bytes
+    ) {
+      return undefined
+    }
+    return entry
+  }
+
+  /**
+   * Return content-addressed attachment IDs committed by this task that were not durably logged.
+   * @returns list of orphaned attachment IDs.
+   */
+  getOrphanAttachmentIds(): readonly string[] {
+    return [...this.orphanAttachmentIds]
+  }
+
+  /**
    * Automatically save a masked PNG view as a session attachment when qualified and permitted,
    * rechecking policy, grant generation, pixel/byte caps, and cleaning up orphaned objects on
    * failure before session reference logging.
@@ -1158,6 +1352,55 @@ export class DesktopAssistRuntime {
       return { stored: false, reason: 'attachment store unavailable' }
     }
 
+    if (this.attachments.publishVerifiedMaskedPng !== undefined) {
+      const pub = await this.attachments.publishVerifiedMaskedPng({
+        sessionId: this.owningSessionId,
+        observationId: input.observationId,
+        windowRef: input.observationId,
+        targetRevision: 0,
+        revocationSeq: this.helperRevocationSeq,
+        pngBytes: input.pngBytes,
+        width: input.width,
+        height: input.height,
+        maxCropPixels: this.policy.maxCropPixels,
+        maxCropBytes: this.policy.maxCropBytes,
+        existingInlineImageCount: this.committedInlineImageCount,
+        existingInlineBase64Bytes: this.committedInlineBase64Bytes,
+        isStillActive: () => this.getState() === 'active'
+          && this.grantGeneration === input.expectedGeneration
+          && !this.revocationController.signal.aborted,
+      })
+      if (pub.status === 'rejected') {
+        return { stored: false, reason: pub.reason }
+      }
+      const attachmentId = String(pub.ref.attachmentId)
+      if (this.getState() !== 'active' || this.grantGeneration !== input.expectedGeneration) {
+        this.orphanAttachmentIds.add(attachmentId)
+        return { stored: false, reason: 'revoked before session reference logging (orphan recorded)' }
+      }
+      try {
+        await input.logReference(attachmentId)
+        const confirmed = this.confirmLoggedMaskedView({
+          ref: pub.ref,
+          normalizedBase64: pub.normalizedBase64,
+          windowRef: input.observationId,
+          targetRevision: 0,
+          revocationSeq: this.helperRevocationSeq,
+          generation: input.expectedGeneration,
+        })
+        if (!confirmed) {
+          return { stored: false, reason: 'revoked during session reference logging (orphan recorded)' }
+        }
+        return { stored: true, attachmentId }
+      } catch {
+        this.orphanAttachmentIds.add(attachmentId)
+        return { stored: false, reason: 'session reference logging failed (orphan recorded)' }
+      }
+    }
+
+    if (this.attachments.saveMaskedPng === undefined || this.attachments.deleteAttachment === undefined) {
+      return { stored: false, reason: 'attachment store unavailable' }
+    }
     const attachmentId = await this.attachments.saveMaskedPng(input.pngBytes, {
       sessionId: this.owningSessionId,
       observationId: input.observationId,
@@ -1408,7 +1651,15 @@ export class DesktopAssistRuntime {
           if (src?.type !== 'base64' || typeof src.data !== 'string') {
             throw new LlmError('desktop-assist: blocked non-base64 image source', 'INVALID_REQUEST')
           }
-          if (!effectiveAllowedImages.has(src.data)) {
+          if (authorized?.allowedImageBase64s !== undefined) {
+            if (!authorized.allowedImageBase64s.has(src.data)) {
+              throw new LlmError('desktop-assist: blocked unlogged or unauthorized image bytes', 'INVALID_REQUEST')
+            }
+          } else if (this.loggedImageVariants.size > 0) {
+            if (typeof src.media_type !== 'string' || !this.loggedImageVariants.has(`${src.media_type}:${src.data}`)) {
+              throw new LlmError('desktop-assist: blocked unlogged or unauthorized image variant', 'INVALID_REQUEST')
+            }
+          } else if (!effectiveAllowedImages.has(src.data)) {
             throw new LlmError('desktop-assist: blocked unlogged or unauthorized image bytes', 'INVALID_REQUEST')
           }
         }

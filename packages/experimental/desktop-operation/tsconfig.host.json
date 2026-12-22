@@ -10,6 +10,7 @@
     "src/assist-actions-store.ts",
     "src/assist-config.ts",
     "src/assist-host.ts",
+    "src/assist-masked-attachments.ts",
     "src/assist-protocol.ts",
     "src/assist-service.ts",
     "src/assist-supervisor.ts",
@@ -64,6 +65,12 @@
     },
     {
       "path": "../../util/launch-environment"
+    },
+    {
+      "path": "../../attachment/attachment"
+    },
+    {
+      "path": "../../attachment/attachment-local"
     },
     {
       "path": "../../credentials/credentials"
