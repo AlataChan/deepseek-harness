@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -502,7 +502,7 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
  * and fails closed whenever any required scenario skips or fails.
  */
 export async function verifyInstalledMacosDesktopAssist(appTarget, options = {}) {
-  const app = resolve(appTarget)
+  const app = existsSync(appTarget) ? realpathSync(appTarget) : resolve(appTarget)
   const helperBin = join(app, 'Contents/Helpers/octopus-assist-helper')
   const diagBin = join(app, 'Contents/Helpers/octopus-assist-diagnostic-fixture')
   const assistRes = join(app, 'Contents/Resources/resources/assist')
