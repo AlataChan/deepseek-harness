@@ -89,6 +89,19 @@ typedef enum {
   ASSIST_EDIT_AX_ERROR = 9,
 } AssistEditOutcome;
 
+typedef enum {
+  ASSIST_PAUSE_ORIGIN_NONE = 0,
+  ASSIST_PAUSE_ORIGIN_OBSERVER = 1,
+  ASSIST_PAUSE_ORIGIN_TAKEOVER = 2,
+} AssistPauseOriginKind;
+
+typedef enum {
+  ASSIST_STOP_ORIGIN_NONE = 0,
+  ASSIST_STOP_ORIGIN_EMERGENCY_KEY = 1,
+  ASSIST_STOP_ORIGIN_API = 2,
+  ASSIST_STOP_ORIGIN_OWNERSHIP_LOSS = 3,
+} AssistStopOriginKind;
+
 typedef struct {
   uint64_t revocation_seq;
   bool stop_flag;
@@ -97,6 +110,12 @@ typedef struct {
   bool tap_healthy;
   uint64_t last_target_input_ns;
   uint64_t last_revocation_latency_ns;
+  uint64_t pause_origin_ns;
+  uint64_t pause_origin_seq;
+  uint32_t pause_origin_kind;
+  uint64_t stop_origin_ns;
+  uint64_t stop_origin_seq;
+  uint32_t stop_origin_kind;
 } AssistObserverSnapshot;
 
 uint64_t assist_monotonic_ns(void);

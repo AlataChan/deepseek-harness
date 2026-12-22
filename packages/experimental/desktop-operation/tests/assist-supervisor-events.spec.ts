@@ -1179,7 +1179,6 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     fakeChild.emitLine({ event: 'helper_started', pgid: 61001 })
     fakeChild.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
     fakeChild.emitLine({ event: 'handshake_ready', workerPid: 61002, ticketId: 't-1', sessionId: 's-1' })
-    fakeChild.emitLine({ event: 'handshake_ready', workerPid: 61002, ticketId: 't-1', sessionId: 's-1' })
 
     fakeChild.emitLine({ event: 'step_guidance', label: 'Save', instruction: 'Click Save' })
     fakeChild.emitLine({ event: 'step_guidance', label: 123, instruction: null })
@@ -1982,6 +1981,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     hOk.child!.emitLine({ event: 'handshake_ready', workerPid: 64101, ticketId: 't-1', sessionId: 'sess_t-1' })
     hOk.child!.emitLine({ event: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 })
     hOk.child!.emitLine({ event: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3, path: '/drop' })
+    hOk.child!.emitLine({ event: 'control_event', action: 'next', monotonicNs: '9007199254740994', revocationSeq: 3 })
     hOk.child!.emitLine({ event: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 })
     hOk.child!.emitLine({ event: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 })
     hOk.setGroupAlive(false)
@@ -1995,6 +1995,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     expect(statuses).toContainEqual({ type: 'handshake_ready', workerPid: 64101, ticketId: 't-1', sessionId: 'sess_t-1' })
     expect(statuses).toContainEqual({ type: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 })
     expect(statuses).toContainEqual({ type: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'next', monotonicNs: '9007199254740994', revocationSeq: 3 })
     expect(statuses).toContainEqual({ type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 })
     expect(statuses).toContainEqual({ type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 })
 
@@ -2156,6 +2157,40 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
           { event: 'control_event', action: 'observer_pause', monotonicNs: '120', revocationSeq: 2 },
         ],
         expectedReason: 'duplicate control_event (observer_pause)',
+      },
+      {
+        name: 'same-generation-resume',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 1 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'observer_pause', monotonicNs: '110', revocationSeq: 2 },
+          { event: 'control_event', action: 'resume', monotonicNs: '120', revocationSeq: 2 },
+        ],
+        expectedReason: 'invalid, duplicate, or non-monotonic sequence metadata',
+      },
+      {
+        name: 'stale-pause-replay-at-resume-generation',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 1 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'observer_pause', monotonicNs: '110', revocationSeq: 2 },
+          { event: 'control_event', action: 'resume', monotonicNs: '120', revocationSeq: 3 },
+          { event: 'control_event', action: 'observer_pause', monotonicNs: '120', revocationSeq: 3 },
+        ],
+        expectedReason: 'invalid, duplicate, or non-monotonic sequence metadata',
+      },
+      {
+        name: 'duplicate-handshake-ready-blocks-next',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 1 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'next', monotonicNs: '120', revocationSeq: 1 },
+        ],
+        expectedReason: 'duplicate handshake_ready',
       },
       {
         name: 'regressing-adjacent-above-2^53',

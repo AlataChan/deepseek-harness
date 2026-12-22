@@ -1437,6 +1437,7 @@ rl.on('line', (line) => {
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 })
       emit({ type: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3, coordinates: [1, 2] })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '9007199254740994', revocationSeq: 3 })
       emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 })
       emit({ type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 })
     } else if (mode === 'happy-edit') {
@@ -1481,6 +1482,17 @@ rl.on('line', (line) => {
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '1100', revocationSeq: 1 })
       emit({ type: 'control_event', action: 'next', monotonicNs: '1200', revocationSeq: 1 })
+    } else if (mode === 'same-gen-resume') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 1 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '1100', revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: '1200', revocationSeq: 2 })
+    } else if (mode === 'stale-pause-after-resume') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 1 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '1100', revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: '1200', revocationSeq: 3 })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '1200', revocationSeq: 3 })
     } else if (mode === 'next-after-result') {
       emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
@@ -1536,7 +1548,7 @@ rl.on('line', (line) => {
     expect(out.ok).toBe(true)
     if (out.ok) {
       expect((await out.handshakeReady).ok).toBe(true)
-      await expect.poll(() => receivedEvents.length, { timeout: 2_000 }).toBe(6)
+      await expect.poll(() => receivedEvents.length, { timeout: 2_000 }).toBe(7)
       expect((await out.stop()).confirmed).toBe(true)
       await out.exited
     }
@@ -1554,6 +1566,7 @@ rl.on('line', (line) => {
       { type: 'control_event', action: 'observer_pause', monotonicNs: '10', revocationSeq: 2 },
       { type: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 },
       { type: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3 },
+      { type: 'control_event', action: 'next', monotonicNs: '9007199254740994', revocationSeq: 3 },
       { type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 },
       { type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 },
     ])
@@ -1602,6 +1615,8 @@ rl.on('line', (line) => {
       { taskText: 'resume-without-pause', mode: 'guide', forbidEvent: 'control_event' },
       { taskText: 'next-in-edit', mode: 'edit', forbidEvent: 'control_event' },
       { taskText: 'next-while-paused', mode: 'guide' },
+      { taskText: 'same-gen-resume', mode: 'guide' },
+      { taskText: 'stale-pause-after-resume', mode: 'guide' },
       { taskText: 'next-after-result', mode: 'guide', forbidEvent: 'control_event' },
       { taskText: 'start-after-error', mode: 'guide', forbidEvent: 'native_start_confirmed' },
       { taskText: 'post-stop-resume', mode: 'guide' },

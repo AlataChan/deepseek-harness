@@ -2996,6 +2996,7 @@ export class DesktopAssistService {
         rawMonotonic: unknown,
         rawRevocation: unknown,
         dedupKey: string,
+        requireFreshGeneration: boolean,
       ): { readonly monotonicNs: string; readonly revocationSeq: number } | undefined => {
         if (typeof rawMonotonic !== 'string' || !CANONICAL_UINT64_DECIMAL_RE.test(rawMonotonic)) {
           return undefined
@@ -3008,6 +3009,9 @@ export class DesktopAssistService {
           return undefined
         }
         if (monotonicBig < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
+          return undefined
+        }
+        if (requireFreshGeneration && rawRevocation <= lastNativeRevocationSeq) {
           return undefined
         }
         const compositeKey = `${dedupKey}:${rawMonotonic}:${String(rawRevocation)}`
@@ -3094,7 +3098,7 @@ export class DesktopAssistService {
                 )
                 return
               }
-              const coords = validateNativeSequence(ev.monotonicNs, ev.revocationSeq, 'native_start_confirmed')
+              const coords = validateNativeSequence(ev.monotonicNs, ev.revocationSeq, 'native_start_confirmed', false)
               if (coords === undefined) {
                 rejectStatusViolation(
                   'NATIVE_EVENT_PROTOCOL_VIOLATION',
@@ -3175,7 +3179,13 @@ export class DesktopAssistService {
                   return
                 }
               }
-              const coords = validateNativeSequence(ev.monotonicNs, ev.revocationSeq, `control_event:${action}`)
+              const requireFreshGeneration = action === 'observer_pause' || action === 'takeover' || action === 'resume'
+              const coords = validateNativeSequence(
+                ev.monotonicNs,
+                ev.revocationSeq,
+                `control_event:${action}`,
+                requireFreshGeneration,
+              )
               if (coords === undefined) {
                 rejectStatusViolation(
                   'NATIVE_EVENT_PROTOCOL_VIOLATION',

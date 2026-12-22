@@ -763,14 +763,27 @@ import Foundation
 import Darwin
 
 struct AssistObserverSnapshot {
-  var revocation_seq: UInt64 = 0
+  var revocation_seq: UInt64 = 1
   var stop_flag: Bool = false
   var paused_flag: Bool = false
   var ownership_lost_flag: Bool = false
   var tap_healthy: Bool = true
   var last_target_input_ns: UInt64 = 0
   var last_revocation_latency_ns: UInt64 = 0
+  var pause_origin_ns: UInt64 = 0
+  var pause_origin_seq: UInt64 = 0
+  var pause_origin_kind: UInt32 = 0
+  var stop_origin_ns: UInt64 = 0
+  var stop_origin_seq: UInt64 = 0
+  var stop_origin_kind: UInt32 = 0
 }
+
+struct AssistPauseOriginKind: RawRepresentable {
+  let rawValue: UInt32
+}
+let ASSIST_PAUSE_ORIGIN_NONE = AssistPauseOriginKind(rawValue: 0)
+let ASSIST_PAUSE_ORIGIN_OBSERVER = AssistPauseOriginKind(rawValue: 1)
+let ASSIST_PAUSE_ORIGIN_TAKEOVER = AssistPauseOriginKind(rawValue: 2)
 
 var fakeClockNs: UInt64 = 100
 var fakeObs = AssistObserverSnapshot()
@@ -779,24 +792,61 @@ var hookAfterTakeover: (() -> Void)? = nil
 func assist_monotonic_ns() -> UInt64 { return fakeClockNs }
 func assist_observer_snapshot(_ out: UnsafeMutablePointer<AssistObserverSnapshot>) { out.pointee = fakeObs }
 func assist_observer_trigger_takeover() {
-  fakeObs.revocation_seq += 1
   fakeObs.paused_flag = true
+  fakeObs.revocation_seq += 1
+  if fakeObs.pause_origin_kind == 0 {
+    fakeObs.pause_origin_ns = fakeClockNs
+    fakeObs.pause_origin_seq = fakeObs.revocation_seq
+    fakeObs.pause_origin_kind = 2
+  }
   hookAfterTakeover?()
 }
 func assist_observer_resume() -> Bool {
   if fakeObs.stop_flag || fakeObs.ownership_lost_flag || !fakeObs.paused_flag { return false }
   fakeObs.paused_flag = false
+  fakeObs.pause_origin_ns = 0
+  fakeObs.pause_origin_seq = 0
+  fakeObs.pause_origin_kind = 0
   fakeObs.revocation_seq += 1
   return true
 }
 func assist_observer_trigger_stop() {
   fakeObs.stop_flag = true
   fakeObs.revocation_seq += 1
+  if fakeObs.stop_origin_kind == 0 {
+    fakeObs.stop_origin_ns = fakeClockNs
+    fakeObs.stop_origin_seq = fakeObs.revocation_seq
+    fakeObs.stop_origin_kind = 2
+  }
 }
 func assist_observer_trigger_ownership_loss() {
   fakeObs.ownership_lost_flag = true
   fakeObs.stop_flag = true
   fakeObs.revocation_seq += 1
+  if fakeObs.stop_origin_kind == 0 {
+    fakeObs.stop_origin_ns = fakeClockNs
+    fakeObs.stop_origin_seq = fakeObs.revocation_seq
+    fakeObs.stop_origin_kind = 3
+  }
+}
+func simulateObserverTargetKey(_ atNs: UInt64) {
+  fakeObs.paused_flag = true
+  fakeObs.last_target_input_ns = atNs
+  fakeObs.revocation_seq += 1
+  if fakeObs.pause_origin_kind == 0 {
+    fakeObs.pause_origin_ns = atNs
+    fakeObs.pause_origin_seq = fakeObs.revocation_seq
+    fakeObs.pause_origin_kind = 1
+  }
+}
+func simulateEmergencyChord(_ atNs: UInt64) {
+  fakeObs.stop_flag = true
+  fakeObs.revocation_seq += 1
+  if fakeObs.stop_origin_kind == 0 {
+    fakeObs.stop_origin_ns = atNs
+    fakeObs.stop_origin_seq = fakeObs.revocation_seq
+    fakeObs.stop_origin_kind = 1
+  }
 }
 
 ${controlStateSlice}
@@ -817,7 +867,7 @@ func resetFake(_ clock: UInt64) {
 // 1. One Take over click yields ONE takeover Host event + ONE worker takeover even when a concurrent IPC flush runs during C takeover!
 resetFake(100)
 let s1 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
-assertEq(s1.recordStartConfirmed(monotonicNs: 100, revocationSeq: 0), true, "s1.start")
+assertEq(s1.recordStartConfirmed(monotonicNs: 100, revocationSeq: 1), true, "s1.start")
 var h1: [[String: Any]] = []
 s1.flushHostEvents { h1.append($0) }
 fakeClockNs = 200
@@ -825,9 +875,7 @@ let flushDone = DispatchSemaphore(value: 0)
 var concurrentObservedPause = false
 hookAfterTakeover = {
   DispatchQueue.global(qos: .userInitiated).async {
-    var snap = AssistObserverSnapshot()
-    assist_observer_snapshot(&snap)
-    concurrentObservedPause = s1.syncObserverStateFromSnapshot(snap)
+    concurrentObservedPause = s1.syncCurrentObserverState()
     flushDone.signal()
   }
   usleep(15_000)
@@ -848,12 +896,10 @@ assertEq(w1[0].pausedSnapshot, true, "s1.workerPaused")
 // 2. Observer pause at t=100 before stale active-label click at t=500 preserves observer_pause with t=100 (never lost!).
 resetFake(50)
 let s2 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
-assertEq(s2.recordStartConfirmed(monotonicNs: 50, revocationSeq: 0), true, "s2.start")
+assertEq(s2.recordStartConfirmed(monotonicNs: 50, revocationSeq: 1), true, "s2.start")
 var h2: [[String: Any]] = []
 s2.flushHostEvents { h2.append($0) }
-fakeObs.last_target_input_ns = 100
-fakeObs.revocation_seq = 1
-fakeObs.paused_flag = true
+simulateObserverTargetKey(100)
 fakeClockNs = 500
 let r2 = s2.handlePrimaryBarClick(mode: "guide", visiblePaused: false)
 assertEq(r2.action, "stale_label_rejected", "s2.staleReject")
@@ -863,6 +909,7 @@ let w2 = s2.drainWorkerControlEvents()
 assertEq(h2.count, 2, "s2.hostCount")
 assertEq(h2[1]["action"] as? String ?? "", "observer_pause", "s2.hostAction")
 assertEq(h2[1]["monotonicNs"] as? String ?? "", "100", "s2.sourceTsPreserved")
+assertEq(h2[1]["revocationSeq"] as? UInt64 ?? 0, 2, "s2.sourceSeq2")
 assertEq(w2.count, 1, "s2.workerCount")
 assertEq(w2[0].workerAction ?? "", "takeover", "s2.workerTakeover")
 assertEq(w2[0].pausedSnapshot, true, "s2.workerPaused")
@@ -870,18 +917,14 @@ assertEq(w2[0].pausedSnapshot, true, "s2.workerPaused")
 // 3. Observer pause at t=100 flushed at t=500 preserves source timestamp 100; Stop at t=500 NEVER precedes observer_pause or emits post-Stop pause!
 resetFake(50)
 let s3 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
-assertEq(s3.recordStartConfirmed(monotonicNs: 50, revocationSeq: 0), true, "s3.start")
+assertEq(s3.recordStartConfirmed(monotonicNs: 50, revocationSeq: 1), true, "s3.start")
 var h3: [[String: Any]] = []
 s3.flushHostEvents { h3.append($0) }
-fakeObs.last_target_input_ns = 100
-fakeObs.revocation_seq = 1
-fakeObs.paused_flag = true
+simulateObserverTargetKey(100)
 fakeClockNs = 500
-var snap3 = AssistObserverSnapshot()
-assist_observer_snapshot(&snap3)
-assertEq(s3.syncObserverStateFromSnapshot(snap3), true, "s3.obsPause")
+assertEq(s3.syncCurrentObserverState(), true, "s3.obsPause")
 assertEq(s3.requestStop(clean: true, emitToHost: true), true, "s3.stop")
-assertEq(s3.syncObserverStateFromSnapshot(snap3), false, "s3.noPostStopPause")
+assertEq(s3.syncCurrentObserverState(), false, "s3.noPostStopPause")
 s3.flushHostEvents { h3.append($0) }
 assertEq(h3.count, 3, "s3.hostCount")
 assertEq(h3[1]["action"] as? String ?? "", "observer_pause", "s3.obsFirst")
@@ -895,7 +938,7 @@ assertEq(h3.count, 3, "s3.stillNoPostStop")
 resetFake(100)
 let s4 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
 assertEq(s4.requestStop(clean: true, emitToHost: false), true, "s4.cancelDuringModal")
-assertEq(s4.recordStartConfirmed(monotonicNs: 100, revocationSeq: 0), false, "s4.startSuppressed")
+assertEq(s4.recordStartConfirmed(monotonicNs: 100, revocationSeq: 1), false, "s4.startSuppressed")
 var h4: [[String: Any]] = []
 s4.flushHostEvents { h4.append($0) }
 assertEq(h4.count, 0, "s4.zeroHostEvents")
@@ -903,7 +946,7 @@ assertEq(h4.count, 0, "s4.zeroHostEvents")
 // 5. During worker init: Next and Resume are inhibited (rejected_not_ready), Take over succeeds, ready unlocks Resume!
 resetFake(100)
 let s5 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
-assertEq(s5.recordStartConfirmed(monotonicNs: 100, revocationSeq: 0), true, "s5.start")
+assertEq(s5.recordStartConfirmed(monotonicNs: 100, revocationSeq: 1), true, "s5.start")
 var h5: [[String: Any]] = []
 s5.flushHostEvents { h5.append($0) }
 fakeClockNs = 150
@@ -917,6 +960,88 @@ fakeClockNs = 300
 assertEq(s5.handlePrimaryBarClick(mode: "edit", visiblePaused: true).action, "resume", "s5.postReadyResumeAllowed")
 s5.flushHostEvents { h5.append($0) }
 assertEq(h5.map { ($0["action"] as? String) ?? ($0["event"] as? String ?? "") }, ["native_start_confirmed", "takeover", "handshake_ready", "resume"], "s5.exactOrder")
+
+// 6. relay2 Finding 1: Take over@100/2 -> Resume@200/3 -> syncCurrentObserverState()@300 MUST NOT replay stale pause!
+resetFake(10)
+let s6 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+assertEq(s6.recordStartConfirmed(monotonicNs: 10, revocationSeq: 1), true, "s6.start")
+var h6: [[String: Any]] = []
+assertEq(s6.emitHandshakeReadyIfRunning({ h6.append($0) }) { ["event": "handshake_ready"] }, true, "s6.ready")
+fakeClockNs = 100
+assertEq(s6.handlePrimaryBarClick(mode: "edit", visiblePaused: false).action, "takeover", "s6.takeover")
+fakeClockNs = 200
+assertEq(s6.handlePrimaryBarClick(mode: "edit", visiblePaused: true).action, "resume", "s6.resume")
+fakeClockNs = 300
+assertEq(s6.syncCurrentObserverState(), false, "s6.noStaleReplayAfterResume")
+s6.flushHostEvents { h6.append($0) }
+assertEq(h6.map { ($0["action"] as? String) ?? ($0["event"] as? String ?? "") }, ["native_start_confirmed", "handshake_ready", "takeover", "resume"], "s6.noExtraPause")
+
+// 7. relay2 Finding 2: Emergency Stop@100/2 arriving right before emitHandshakeReadyIfRunning MUST win and emit stop@100/2 (not 500)!
+resetFake(10)
+let s7 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+assertEq(s7.recordStartConfirmed(monotonicNs: 10, revocationSeq: 1), true, "s7.start")
+var h7: [[String: Any]] = []
+s7.flushHostEvents { h7.append($0) }
+simulateEmergencyChord(100)
+fakeClockNs = 500
+assertEq(s7.emitHandshakeReadyIfRunning({ h7.append($0) }) { ["event": "handshake_ready"] }, false, "s7.emergencyWinsOverReady")
+assertEq(h7.count, 2, "s7.hostCount")
+assertEq(h7[1]["action"] as? String ?? "", "stop", "s7.stopAction")
+assertEq(h7[1]["monotonicNs"] as? String ?? "", "100", "s7.exactEmergencyTime100")
+assertEq(h7[1]["revocationSeq"] as? UInt64 ?? 0, 2, "s7.exactEmergencySeq2")
+
+// 8. relay2 Finding 3 (key-down-up): key down@100/2 + key up@250/3 preserves first pause@100/2 (not 250/3)!
+resetFake(10)
+let s8 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+assertEq(s8.recordStartConfirmed(monotonicNs: 10, revocationSeq: 1), true, "s8.start")
+var h8: [[String: Any]] = []
+assertEq(s8.emitHandshakeReadyIfRunning({ h8.append($0) }) { ["event": "handshake_ready"] }, true, "s8.ready")
+simulateObserverTargetKey(100)
+simulateObserverTargetKey(250)
+fakeClockNs = 500
+assertEq(s8.syncCurrentObserverState(), true, "s8.obsPause")
+s8.flushHostEvents { h8.append($0) }
+assertEq(h8.count, 3, "s8.hostCount")
+assertEq(h8[2]["action"] as? String ?? "", "observer_pause", "s8.obsAction")
+assertEq(h8[2]["monotonicNs"] as? String ?? "", "100", "s8.firstPauseTime100")
+assertEq(h8[2]["revocationSeq"] as? UInt64 ?? 0, 2, "s8.firstPauseSeq2")
+
+// 9. relay2 Finding 3 (refusal-after-resume): observer_pause@100/2 -> Resume@200/3 -> edit-refusal takeover@250/4 emits 250/4 (not stale 100/200)!
+resetFake(10)
+let s9 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+assertEq(s9.recordStartConfirmed(monotonicNs: 10, revocationSeq: 1), true, "s9.start")
+var h9: [[String: Any]] = []
+assertEq(s9.emitHandshakeReadyIfRunning({ h9.append($0) }) { ["event": "handshake_ready"] }, true, "s9.ready")
+simulateObserverTargetKey(100)
+assertEq(s9.syncCurrentObserverState(), true, "s9.firstPause")
+fakeClockNs = 200
+assertEq(s9.handlePrimaryBarClick(mode: "edit", visiblePaused: true).action, "resume", "s9.resume")
+fakeClockNs = 250
+assist_observer_trigger_takeover()
+assertEq(s9.syncCurrentObserverState(), true, "s9.refusalPause")
+s9.flushHostEvents { h9.append($0) }
+assertEq(h9.count, 5, "s9.hostCount")
+assertEq(h9[4]["action"] as? String ?? "", "observer_pause", "s9.refusalAction")
+assertEq(h9[4]["monotonicNs"] as? String ?? "", "250", "s9.refusalTime250")
+assertEq(h9[4]["revocationSeq"] as? UInt64 ?? 0, 4, "s9.refusalSeq4")
+
+// 10. relay2 Finding 3 (stop-pending-observer): target key@100/2 + UI Stop@200/3 before poll emits observer_pause@100/2 THEN stop@200/3!
+resetFake(10)
+let s10 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+assertEq(s10.recordStartConfirmed(monotonicNs: 10, revocationSeq: 1), true, "s10.start")
+var h10: [[String: Any]] = []
+assertEq(s10.emitHandshakeReadyIfRunning({ h10.append($0) }) { ["event": "handshake_ready"] }, true, "s10.ready")
+simulateObserverTargetKey(100)
+fakeClockNs = 200
+assertEq(s10.requestStop(clean: true, emitToHost: true), true, "s10.stop")
+s10.flushHostEvents { h10.append($0) }
+assertEq(h10.count, 4, "s10.hostCount")
+assertEq(h10[2]["action"] as? String ?? "", "observer_pause", "s10.priorPausePreserved")
+assertEq(h10[2]["monotonicNs"] as? String ?? "", "100", "s10.priorPauseTime100")
+assertEq(h10[2]["revocationSeq"] as? UInt64 ?? 0, 2, "s10.priorPauseSeq2")
+assertEq(h10[3]["action"] as? String ?? "", "stop", "s10.stopFollows")
+assertEq(h10[3]["monotonicNs"] as? String ?? "", "200", "s10.stopTime200")
+assertEq(h10[3]["revocationSeq"] as? UInt64 ?? 0, 3, "s10.stopSeq3")
 
 print("RELAY1_SWIFT_OK")
 `

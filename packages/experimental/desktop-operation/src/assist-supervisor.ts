@@ -1161,6 +1161,7 @@ export async function executeAssistSupervisorCli(
             rawMonotonic: unknown,
             rawRevocation: unknown,
             dedupKey: string,
+            requireFreshGeneration: boolean,
           ): {
             readonly monotonicNs: string
             readonly monotonicBig: bigint
@@ -1178,6 +1179,9 @@ export async function executeAssistSupervisorCli(
               return undefined
             }
             if (monotonicBig < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
+              return undefined
+            }
+            if (requireFreshGeneration && rawRevocation <= lastNativeRevocationSeq) {
               return undefined
             }
             const compositeKey = `${dedupKey}:${rawMonotonic}:${String(rawRevocation)}`
@@ -1247,7 +1251,7 @@ export async function executeAssistSupervisorCli(
                 return
               }
               if (!currentLaunch.watchdog.verifyLiveAtIngress() || !checkStageDeadline(currentLaunch)) return
-              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq, 'native_start_confirmed')
+              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq, 'native_start_confirmed', false)
               if (coords === undefined) {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
@@ -1329,7 +1333,13 @@ export async function executeAssistSupervisorCli(
                 }
               }
               if (!isRevocation && !currentLaunch.watchdog.verifyLiveAtIngress()) return
-              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq, `control_event:${action}`)
+              const requireFreshGeneration = action === 'observer_pause' || action === 'takeover' || action === 'resume'
+              const coords = isValidNativeEventCoords(
+                ev.monotonicNs,
+                ev.revocationSeq,
+                `control_event:${action}`,
+                requireFreshGeneration,
+              )
               if (coords === undefined) {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
@@ -1373,6 +1383,14 @@ export async function executeAssistSupervisorCli(
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
                   reason: 'helper emitted handshake_ready before native_start_confirmed',
+                })
+                return
+              }
+              if (stage === 'ready') {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  code: 'SESSION_LINKAGE_CONFLICT',
+                  reason: 'helper emitted duplicate handshake_ready after readiness',
                 })
                 return
               }

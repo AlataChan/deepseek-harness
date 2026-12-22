@@ -151,6 +151,7 @@ final class AssistControlState: @unchecked Sendable {
   private var _lastHostMonotonicNs: UInt64 = 0
   private var _lastHostRevocationSeq: UInt64 = 0
   private var _hasHostEvent = false
+  private var _lastConsumedPauseSeq: UInt64 = 0
   private var _pendingWorkerEvents: [RecordedControlTransition] = []
   private var _pendingHostEvents: [RecordedControlTransition] = []
   let wakeReadFd: Int32
@@ -288,18 +289,84 @@ final class AssistControlState: @unchecked Sendable {
   }
 
   private func recordObserverPauseLocked(_ snap: AssistObserverSnapshot) {
+    let pauseSeq = snap.pause_origin_seq > 0 ? snap.pause_origin_seq : snap.revocation_seq
+    let sourceNs = snap.pause_origin_ns > 0
+      ? snap.pause_origin_ns
+      : (snap.last_target_input_ns > 0 ? snap.last_target_input_ns : assist_monotonic_ns())
     _paused = true
     _observationPermitAvailable = false
-    let sourceNs = snap.last_target_input_ns > 0 ? snap.last_target_input_ns : assist_monotonic_ns()
+    _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, pauseSeq)
     let rec = appendHostEventLocked(
       event: "control_event",
       action: "observer_pause",
       workerAction: "takeover",
       rawMonotonicNs: sourceNs,
-      rawRevocationSeq: snap.revocation_seq,
+      rawRevocationSeq: pauseSeq,
       pausedSnapshot: true
     )
     _pendingWorkerEvents.append(rec)
+  }
+
+  /// Reconcile a fresh C observer snapshot sampled INSIDE `lock` so superseded snapshots can never
+  /// replay after Resume and emergency Stop always wins with its exact source timestamp/generation.
+  private func reconcileObserverLocked(_ cur: AssistObserverSnapshot, emitStopToHost: Bool = true) -> (newlyPaused: Bool, newlyStopped: Bool) {
+    var newlyPaused = false
+    var newlyStopped = false
+    let pauseSeq = cur.pause_origin_seq > 0 ? cur.pause_origin_seq : cur.revocation_seq
+    if cur.paused_flag && !_paused && pauseSeq > _lastConsumedPauseSeq && !_hostStopQueued {
+      if _startConfirmed {
+        recordObserverPauseLocked(cur)
+        newlyPaused = true
+      } else {
+        _paused = true
+        _observationPermitAvailable = false
+        _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, pauseSeq)
+      }
+    }
+    if cur.stop_flag || cur.ownership_lost_flag {
+      if _running {
+        let stopNs = cur.stop_origin_ns > 0 ? cur.stop_origin_ns : assist_monotonic_ns()
+        let stopSeq = cur.stop_origin_seq > 0 ? cur.stop_origin_seq : cur.revocation_seq
+        _observationPermitAvailable = false
+        if !cur.ownership_lost_flag { _cleanStopRequested = true }
+        _running = false
+        newlyStopped = true
+        if emitStopToHost && _startConfirmed {
+          let rec = appendHostEventLocked(
+            event: "control_event",
+            action: "stop",
+            workerAction: "stop",
+            rawMonotonicNs: stopNs,
+            rawRevocationSeq: stopSeq,
+            pausedSnapshot: _paused
+          )
+          _pendingWorkerEvents.append(rec)
+        } else {
+          _hostStopQueued = true
+          _pendingWorkerEvents.append(RecordedControlTransition(
+            hostEvent: "control_event",
+            hostAction: "stop",
+            workerAction: "stop",
+            monotonicNs: stopNs,
+            revocationSeq: stopSeq,
+            pausedSnapshot: _paused
+          ))
+        }
+      }
+    }
+    return (newlyPaused, newlyStopped)
+  }
+
+  /// Reconcile current C state under `lock` and report whether Stop or cancellation has latched.
+  func isCancelledOrStopped() -> Bool {
+    lock.lock()
+    var cur = AssistObserverSnapshot()
+    assist_observer_snapshot(&cur)
+    let (_, newlyStopped) = reconcileObserverLocked(cur, emitStopToHost: true)
+    let stopped = !_running || cur.stop_flag || cur.ownership_lost_flag
+    lock.unlock()
+    if newlyStopped { signalWake() }
+    return stopped
   }
 
   /// Record native Start acceptance once using the exact timestamp and sequence captured at acceptance.
@@ -307,8 +374,13 @@ final class AssistControlState: @unchecked Sendable {
   func recordStartConfirmed(monotonicNs: UInt64, revocationSeq: UInt64) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    guard _running && !_startConfirmed && !_hostStopQueued else { return false }
+    var cur = AssistObserverSnapshot()
+    assist_observer_snapshot(&cur)
+    guard _running && !cur.stop_flag && !cur.ownership_lost_flag && !_startConfirmed && !_hostStopQueued else {
+      return false
+    }
     _startConfirmed = true
+    _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, revocationSeq)
     _ = appendHostEventLocked(
       event: "native_start_confirmed",
       action: nil,
@@ -327,55 +399,20 @@ final class AssistControlState: @unchecked Sendable {
   }
 
   /// Handle native bar primary button click atomically:
-  /// - Rejects any click after Stop (`!_running || cur.stop_flag || cur.ownership_lost_flag`).
-  /// - Synchronizes any newly observed C-level observer pause FIRST so stale active-label clicks
-  ///   never swallow a real observer pause.
-  /// - Preserves local `Take over` (edit) even during initialization (`!_workerReady`), while
-  ///   inhibiting advancing grants (`Next` and `Resume`) until `worker_ready` settles.
-  /// - Executes C-level takeover/resume inside `lock` so concurrent IPC flushes can never emit
-  ///   both `observer_pause` and `takeover` for one click.
+  /// - Samples current C observer state INSIDE `lock` so superseded snapshots can never replay.
+  /// - Preserves any pending observer pause before rejecting stale clicks or applying Stop.
+  /// - Preserves local `Take over` (edit) during initialization while inhibiting `Next`/`Resume` until ready.
   /// Returns `(pausedAfter: Bool, action: String)`.
   func handlePrimaryBarClick(mode: String, visiblePaused: Bool) -> (pausedAfter: Bool, action: String) {
     lock.lock()
     var cur = AssistObserverSnapshot()
     assist_observer_snapshot(&cur)
+    let (recordedObserverPause, newlyStopped) = reconcileObserverLocked(cur, emitStopToHost: true)
     if !_running || cur.stop_flag || cur.ownership_lost_flag {
-      if _running {
-        let stopNs = assist_monotonic_ns()
-        _observationPermitAvailable = false
-        if !cur.ownership_lost_flag { _cleanStopRequested = true }
-        _running = false
-        if _startConfirmed {
-          let rec = appendHostEventLocked(
-            event: "control_event",
-            action: "stop",
-            workerAction: "stop",
-            rawMonotonicNs: stopNs,
-            rawRevocationSeq: cur.revocation_seq,
-            pausedSnapshot: _paused
-          )
-          _pendingWorkerEvents.append(rec)
-        } else {
-          _hostStopQueued = true
-          _pendingWorkerEvents.append(RecordedControlTransition(
-            hostEvent: "control_event",
-            hostAction: "stop",
-            workerAction: "stop",
-            monotonicNs: stopNs,
-            revocationSeq: cur.revocation_seq,
-            pausedSnapshot: _paused
-          ))
-        }
-      }
       let outPaused = _paused
       lock.unlock()
-      signalWake()
+      if recordedObserverPause || newlyStopped { signalWake() }
       return (outPaused, "rejected_stopped")
-    }
-    var recordedObserverPause = false
-    if cur.paused_flag && !_paused {
-      recordObserverPauseLocked(cur)
-      recordedObserverPause = true
     }
     if _paused {
       if !visiblePaused {
@@ -395,6 +432,7 @@ final class AssistControlState: @unchecked Sendable {
         assist_observer_snapshot(&afterSnap)
         _paused = false
         _observationPermitAvailable = true
+        _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, afterSnap.revocation_seq)
         let rec = appendHostEventLocked(
           event: "control_event",
           action: "resume",
@@ -433,17 +471,20 @@ final class AssistControlState: @unchecked Sendable {
       return (false, "next")
     }
     assist_observer_trigger_takeover()
-    let takeoverNs = assist_monotonic_ns()
+    let fallbackNs = assist_monotonic_ns()
     var afterSnap = AssistObserverSnapshot()
     assist_observer_snapshot(&afterSnap)
+    let takeoverNs = afterSnap.pause_origin_ns > 0 ? afterSnap.pause_origin_ns : fallbackNs
+    let takeoverSeq = afterSnap.pause_origin_seq > 0 ? afterSnap.pause_origin_seq : afterSnap.revocation_seq
     _paused = true
     _observationPermitAvailable = false
+    _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, takeoverSeq)
     let rec = appendHostEventLocked(
       event: "control_event",
       action: "takeover",
       workerAction: "takeover",
       rawMonotonicNs: takeoverNs,
-      rawRevocationSeq: afterSnap.revocation_seq,
+      rawRevocationSeq: takeoverSeq,
       pausedSnapshot: true
     )
     _pendingWorkerEvents.append(rec)
@@ -452,65 +493,42 @@ final class AssistControlState: @unchecked Sendable {
     return (true, "takeover")
   }
 
-  /// Record an observer-driven pause or emergency stop from a C snapshot once, preserving source time.
+  /// Sample current C observer state INSIDE `lock` and reconcile any newly observed pause or
+  /// emergency stop once using its exact source timestamp and generation.
   @discardableResult
-  func syncObserverStateFromSnapshot(_ obsSnap: AssistObserverSnapshot) -> Bool {
+  func syncCurrentObserverState() -> Bool {
     lock.lock()
     guard _running else {
       lock.unlock()
       return false
     }
-    if obsSnap.stop_flag || obsSnap.ownership_lost_flag {
-      let stopNs = assist_monotonic_ns()
-      _observationPermitAvailable = false
-      if !obsSnap.ownership_lost_flag { _cleanStopRequested = true }
-      _running = false
-      if _startConfirmed {
-        let rec = appendHostEventLocked(
-          event: "control_event",
-          action: "stop",
-          workerAction: "stop",
-          rawMonotonicNs: stopNs,
-          rawRevocationSeq: obsSnap.revocation_seq,
-          pausedSnapshot: _paused
-        )
-        _pendingWorkerEvents.append(rec)
-      } else {
-        _hostStopQueued = true
-        _pendingWorkerEvents.append(RecordedControlTransition(
-          hostEvent: "control_event",
-          hostAction: "stop",
-          workerAction: "stop",
-          monotonicNs: stopNs,
-          revocationSeq: obsSnap.revocation_seq,
-          pausedSnapshot: _paused
-        ))
-      }
-      lock.unlock()
-      signalWake()
-      return false
-    }
-    let newlyPaused = obsSnap.paused_flag && !_paused
-    if newlyPaused {
-      recordObserverPauseLocked(obsSnap)
-    }
+    var cur = AssistObserverSnapshot()
+    assist_observer_snapshot(&cur)
+    let (newlyPaused, newlyStopped) = reconcileObserverLocked(cur, emitStopToHost: true)
     lock.unlock()
-    if newlyPaused { signalWake() }
+    if newlyPaused || newlyStopped { signalWake() }
     return newlyPaused
   }
 
   func markPausedFromWorkerOrObserver() {
     lock.lock()
     assist_observer_trigger_takeover()
+    var afterSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&afterSnap)
     _paused = true
     _observationPermitAvailable = false
+    let pauseSeq = afterSnap.pause_origin_seq > 0 ? afterSnap.pause_origin_seq : afterSnap.revocation_seq
+    _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, pauseSeq)
     lock.unlock()
   }
 
   func markResumedFromTestHarness() {
     lock.lock()
+    var afterSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&afterSnap)
     _paused = false
     _observationPermitAvailable = true
+    _lastConsumedPauseSeq = max(_lastConsumedPauseSeq, afterSnap.revocation_seq)
     lock.unlock()
   }
 
@@ -522,22 +540,31 @@ final class AssistControlState: @unchecked Sendable {
     } else {
       assist_observer_trigger_ownership_loss()
     }
-    let stopNs = assist_monotonic_ns()
+    let fallbackStopNs = assist_monotonic_ns()
+    lock.lock()
     var stopSnap = AssistObserverSnapshot()
     assist_observer_snapshot(&stopSnap)
-    lock.lock()
     let newlyStopped = _running
+    if newlyStopped && emitToHost && _startConfirmed && !_hostStopQueued {
+      /* Preserve any prior unconsumed observer pause (e.g. key at 100 before UI Stop at 200) in chronological order! */
+      let pauseSeq = stopSnap.pause_origin_seq > 0 ? stopSnap.pause_origin_seq : stopSnap.revocation_seq
+      if stopSnap.paused_flag && !_paused && stopSnap.pause_origin_kind == ASSIST_PAUSE_ORIGIN_OBSERVER.rawValue && pauseSeq > _lastConsumedPauseSeq {
+        recordObserverPauseLocked(stopSnap)
+      }
+    }
     _observationPermitAvailable = false
     if clean { _cleanStopRequested = true }
     _running = false
     if newlyStopped {
+      let stopNs = stopSnap.stop_origin_ns > 0 ? stopSnap.stop_origin_ns : fallbackStopNs
+      let stopSeq = stopSnap.stop_origin_seq > 0 ? stopSnap.stop_origin_seq : stopSnap.revocation_seq
       if emitToHost && _startConfirmed {
         let rec = appendHostEventLocked(
           event: "control_event",
           action: "stop",
           workerAction: "stop",
           rawMonotonicNs: stopNs,
-          rawRevocationSeq: stopSnap.revocation_seq,
+          rawRevocationSeq: stopSeq,
           pausedSnapshot: _paused
         )
         _pendingWorkerEvents.append(rec)
@@ -548,7 +575,7 @@ final class AssistControlState: @unchecked Sendable {
           hostAction: "stop",
           workerAction: "stop",
           monotonicNs: stopNs,
-          revocationSeq: stopSnap.revocation_seq,
+          revocationSeq: stopSeq,
           pausedSnapshot: _paused
         ))
       }
@@ -612,22 +639,54 @@ final class AssistControlState: @unchecked Sendable {
     flushHostEventsHoldingEmitLock(sink)
   }
 
-  /// Flush pending pre-ready Host events and atomically emit `handshake_ready` only when Start
-  /// succeeded and no terminal Stop has been queued or emitted.
+  /// Reconcile current C state under `lock`, flush pending pre-ready Host events, and atomically
+  /// emit `handshake_ready` ONLY when Start succeeded and neither Swift nor C has latched Stop.
   func emitHandshakeReadyIfRunning(
     _ sink: ([String: Any]) -> Void,
+    onObserverPaused: ((Bool) -> Void)? = nil,
     payload: () -> [String: Any]
   ) -> Bool {
     hostEmitLock.lock()
     defer { hostEmitLock.unlock() }
-    flushHostEventsHoldingEmitLock(sink)
+
     lock.lock()
-    let canEmit = _running && _startConfirmed && !_workerReady && !_hostStopEmitted && !_hostStopQueued
+    var preSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&preSnap)
+    let (prePaused, preStopped) = reconcileObserverLocked(preSnap, emitStopToHost: true)
+    lock.unlock()
+    if prePaused { onObserverPaused?(true) }
+    if preStopped { signalWake() }
+
+    flushHostEventsHoldingEmitLock(sink)
+
+    lock.lock()
+    var finalSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&finalSnap)
+    let (latePaused, lateStopped) = reconcileObserverLocked(finalSnap, emitStopToHost: true)
+    if latePaused || lateStopped {
+      lock.unlock()
+      if latePaused { onObserverPaused?(true) }
+      if lateStopped { signalWake() }
+      flushHostEventsHoldingEmitLock(sink)
+      lock.lock()
+      assist_observer_snapshot(&finalSnap)
+      _ = reconcileObserverLocked(finalSnap, emitStopToHost: true)
+    }
+    let canEmit = _running
+      && _startConfirmed
+      && !_workerReady
+      && !_hostStopEmitted
+      && !_hostStopQueued
+      && !finalSnap.stop_flag
+      && !finalSnap.ownership_lost_flag
     if canEmit {
       _workerReady = true
     }
     lock.unlock()
-    guard canEmit else { return false }
+    if !canEmit {
+      flushHostEventsHoldingEmitLock(sink)
+      return false
+    }
     sink(payload())
     return true
   }
@@ -1887,14 +1946,21 @@ func runServe(configPath: String) {
   controlState.flushHostEvents(emitJSON)
   #endif
 
-  /* Reject spawn if supervisor already cancelled during Start confirmation! */
-  if !controlState.isRunning {
-    emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped by supervisor before worker spawn"])
+  /* Reject spawn if supervisor or emergency Stop already cancelled during Start confirmation! */
+  if controlState.isCancelledOrStopped() {
+    controlState.flushHostEvents(emitJSON)
+    emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped before worker spawn"])
     exit(6)
   }
 
   /* Start input observer BEFORE spawning worker; edit mode REQUIRES healthy observer! */
   let tapStarted = assist_observer_start(cfg.targetPid, true)
+  if controlState.isCancelledOrStopped() {
+    assist_observer_stop()
+    controlState.flushHostEvents(emitJSON)
+    emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped during observer startup"])
+    exit(6)
+  }
   if cfg.mode == "edit" && !tapStarted {
     #if !OCTOPUS_ALLOW_TEST_HARNESS
     assist_observer_stop()
@@ -1912,6 +1978,17 @@ func runServe(configPath: String) {
     assist_observer_stop()
     emitJSON(["ok": false, "phase": "channel", "error": "failed to create socketpair/pipe"])
     exit(7)
+  }
+
+  if controlState.isCancelledOrStopped() {
+    assist_observer_stop()
+    close(helperSock)
+    close(workerSock)
+    close(secretReadFd)
+    close(secretWriteFd)
+    controlState.flushHostEvents(emitJSON)
+    emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped before worker spawn"])
+    exit(6)
   }
 
   var inheritedFds: [Int32] = [workerSock, secretReadFd, cfg.leaseFd]
@@ -1989,6 +2066,22 @@ func runServe(configPath: String) {
   let workerSignMode: AssistSigningMode = (signingMode == ASSIST_SIGNING_PUBLIC_DEVELOPER_ID)
     ? ASSIST_SIGNING_PUBLIC_DEVELOPER_ID
     : ASSIST_SIGNING_UPSTREAM_NODE
+  if controlState.isCancelledOrStopped() {
+    assist_observer_stop()
+    close(secretWriteFd)
+    close(helperSock)
+    _ = terminateWorkerChecked(
+      workerPid: workerPid,
+      expectedStartSec: workerInfo.start_sec,
+      expectedStartUsec: workerInfo.start_usec,
+      expectedPath: resolvedNodePath,
+      graceMs: cfg.shutdownGraceMs
+    )
+    controlState.flushHostEvents(emitJSON)
+    emitJSON(["ok": false, "phase": "cancelled-before-handshake", "error": "stopped before worker peer handshake"])
+    exit(6)
+  }
+
   var negotiatedVer: UInt32 = 0
   var readySeq: UInt64 = 0
   let handshakeOk = assist_read_ready_and_verify_peer(
@@ -2020,6 +2113,22 @@ func runServe(configPath: String) {
     )
     emitJSON(["ok": false, "phase": "handshake", "error": String(cString: errBuf)])
     exit(10)
+  }
+
+  if controlState.isCancelledOrStopped() {
+    assist_observer_stop()
+    close(secretWriteFd)
+    close(helperSock)
+    _ = terminateWorkerChecked(
+      workerPid: workerPid,
+      expectedStartSec: workerInfo.start_sec,
+      expectedStartUsec: workerInfo.start_usec,
+      expectedPath: resolvedNodePath,
+      graceMs: cfg.shutdownGraceMs
+    )
+    controlState.flushHostEvents(emitJSON)
+    emitJSON(["ok": false, "phase": "cancelled-before-secret", "error": "stopped before secret handoff"])
+    exit(6)
   }
 
   /* 7. Deliver one-time 32-byte secret on pipe, close writer, and scrub buffer. */
@@ -2117,6 +2226,21 @@ func runServe(configPath: String) {
     "confirmTitle": i18n.text("confirm.title"),
   ]
 
+  if controlState.isCancelledOrStopped() {
+    assist_observer_stop()
+    close(helperSock)
+    _ = terminateWorkerChecked(
+      workerPid: workerPid,
+      expectedStartSec: workerInfo.start_sec,
+      expectedStartUsec: workerInfo.start_usec,
+      expectedPath: resolvedNodePath,
+      graceMs: cfg.shutdownGraceMs
+    )
+    controlState.flushHostEvents(emitJSON)
+    emitJSON(["ok": false, "phase": "cancelled-before-ticket", "error": "stopped before launch ticket send"])
+    exit(6)
+  }
+
   var txSeq: UInt64 = 1
   let rxSeq: UInt64 = 2
   if let ticketBytes = try? JSONSerialization.data(withJSONObject: ticketPayload) {
@@ -2173,9 +2297,7 @@ func runServe(configPath: String) {
     defer { assist_frame_read_state_reset(&readState) }
 
     func flushPendingControlEvents() -> Bool {
-      var obsSnap = AssistObserverSnapshot()
-      assist_observer_snapshot(&obsSnap)
-      if controlState.syncObserverStateFromSnapshot(obsSnap) {
+      if controlState.syncCurrentObserverState() {
         onObserverPaused(true)
       }
       controlState.flushHostEvents(emitJSON)
@@ -2314,8 +2436,7 @@ func runServe(configPath: String) {
 
       switch op {
       case "worker_ready":
-        if snap.stop_flag || snap.ownership_lost_flag || !controlState.isRunning {
-          _ = controlState.syncObserverStateFromSnapshot(snap)
+        if controlState.isCancelledOrStopped() {
           controlState.flushHostEvents(emitJSON)
           respObj = ["ok": false, "error": "revoked_by_stop"]
           break
@@ -2349,10 +2470,7 @@ func runServe(configPath: String) {
           respObj = ["ok": false, "error": "ticket_id_mismatch"]
           break
         }
-        if controlState.syncObserverStateFromSnapshot(snap) {
-          onObserverPaused(true)
-        }
-        let emittedReady = controlState.emitHandshakeReadyIfRunning(emitJSON) {
+        let emittedReady = controlState.emitHandshakeReadyIfRunning(emitJSON, onObserverPaused: onObserverPaused) {
           [
             "event": "handshake_ready",
             "workerPid": workerPidVal,

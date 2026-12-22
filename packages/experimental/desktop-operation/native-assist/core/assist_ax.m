@@ -22,6 +22,14 @@ static _Atomic int32_t g_target_pid = 0;
 static _Atomic bool g_emergency_shortcut_enabled = false;
 static _Atomic bool g_edit_in_flight = false;
 
+static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_pause_origin_ns = 0;
+static uint64_t g_pause_origin_seq = 0;
+static uint32_t g_pause_origin_kind = ASSIST_PAUSE_ORIGIN_NONE;
+static uint64_t g_stop_origin_ns = 0;
+static uint64_t g_stop_origin_seq = 0;
+static uint32_t g_stop_origin_kind = ASSIST_STOP_ORIGIN_NONE;
+
 static pthread_mutex_t g_observer_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_observer_thread;
 static bool g_observer_running = false;
@@ -209,8 +217,15 @@ static CGEventRef event_tap_callback(
     if (keycode == 53 && has_combo) {
       uint64_t now = assist_monotonic_ns();
       atomic_store(&g_stop_flag, true);
-      atomic_fetch_add(&g_revocation_seq, 1);
-      atomic_store(&g_last_revocation_latency_ns, now - event_start_ns);
+      pthread_mutex_lock(&g_state_lock);
+      uint64_t seq = atomic_fetch_add(&g_revocation_seq, 1) + 1;
+      if (g_stop_origin_kind == ASSIST_STOP_ORIGIN_NONE) {
+        g_stop_origin_ns = now;
+        g_stop_origin_seq = seq;
+        g_stop_origin_kind = ASSIST_STOP_ORIGIN_EMERGENCY_KEY;
+      }
+      atomic_store(&g_last_revocation_latency_ns, assist_monotonic_ns() - event_start_ns);
+      pthread_mutex_unlock(&g_state_lock);
       return event;
     }
   }
@@ -244,10 +259,18 @@ static CGEventRef event_tap_callback(
 
   if (decision == ASSIST_INPUT_TARGET_INTERFERENCE) {
     uint64_t now = assist_monotonic_ns();
-    atomic_store(&g_last_target_input_ns, now);
-    atomic_fetch_add(&g_revocation_seq, 1);
     atomic_store(&g_paused_flag, true);
+    pthread_mutex_lock(&g_state_lock);
+    atomic_store(&g_last_target_input_ns, now);
+    uint64_t seq = atomic_fetch_add(&g_revocation_seq, 1) + 1;
+    if (g_pause_origin_kind == ASSIST_PAUSE_ORIGIN_NONE) {
+      /* Preserve first pause transition origin & generation; later key-ups only advance latest input time. */
+      g_pause_origin_ns = now;
+      g_pause_origin_seq = seq;
+      g_pause_origin_kind = ASSIST_PAUSE_ORIGIN_OBSERVER;
+    }
     atomic_store(&g_last_revocation_latency_ns, now - event_start_ns);
+    pthread_mutex_unlock(&g_state_lock);
   }
 
   return event;
@@ -309,11 +332,24 @@ static void *observer_thread_main(void *arg) {
 
 bool assist_observer_start(int32_t target_app_pid, bool enable_emergency_shortcut) {
   pthread_mutex_lock(&g_observer_lock);
+  /* Never clear an already-latched terminal Stop or ownership loss during startup! */
+  if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag)) {
+    pthread_mutex_unlock(&g_observer_lock);
+    return false;
+  }
   atomic_store(&g_target_pid, target_app_pid);
   atomic_store(&g_emergency_shortcut_enabled, enable_emergency_shortcut);
-  atomic_store(&g_stop_flag, false);
+  pthread_mutex_lock(&g_state_lock);
+  if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag)) {
+    pthread_mutex_unlock(&g_state_lock);
+    pthread_mutex_unlock(&g_observer_lock);
+    return false;
+  }
   atomic_store(&g_paused_flag, false);
-  atomic_store(&g_ownership_lost_flag, false);
+  g_pause_origin_ns = 0;
+  g_pause_origin_seq = 0;
+  g_pause_origin_kind = ASSIST_PAUSE_ORIGIN_NONE;
+  pthread_mutex_unlock(&g_state_lock);
   if (g_observer_running) {
     pthread_mutex_unlock(&g_observer_lock);
     return atomic_load(&g_tap_healthy);
@@ -352,24 +388,44 @@ void assist_observer_stop(void) {
 void assist_observer_trigger_stop(void) {
   uint64_t t0 = assist_monotonic_ns();
   atomic_store(&g_stop_flag, true);
-  atomic_fetch_add(&g_revocation_seq, 1);
+  pthread_mutex_lock(&g_state_lock);
+  uint64_t seq = atomic_fetch_add(&g_revocation_seq, 1) + 1;
+  if (g_stop_origin_kind == ASSIST_STOP_ORIGIN_NONE) {
+    g_stop_origin_ns = t0;
+    g_stop_origin_seq = seq;
+    g_stop_origin_kind = ASSIST_STOP_ORIGIN_API;
+  }
   atomic_store(&g_last_revocation_latency_ns, assist_monotonic_ns() - t0);
+  pthread_mutex_unlock(&g_state_lock);
 }
 
 void assist_observer_trigger_takeover(void) {
   uint64_t t0 = assist_monotonic_ns();
   atomic_store(&g_paused_flag, true);
-  atomic_fetch_add(&g_revocation_seq, 1);
+  pthread_mutex_lock(&g_state_lock);
+  uint64_t seq = atomic_fetch_add(&g_revocation_seq, 1) + 1;
+  if (g_pause_origin_kind == ASSIST_PAUSE_ORIGIN_NONE) {
+    g_pause_origin_ns = t0;
+    g_pause_origin_seq = seq;
+    g_pause_origin_kind = ASSIST_PAUSE_ORIGIN_TAKEOVER;
+  }
   atomic_store(&g_last_revocation_latency_ns, assist_monotonic_ns() - t0);
+  pthread_mutex_unlock(&g_state_lock);
 }
 
 bool assist_observer_resume(void) {
   /* Termination permanently overrides pause: cannot resume after Stop, ownership loss, or when not paused. */
+  pthread_mutex_lock(&g_state_lock);
   if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || !atomic_load(&g_paused_flag)) {
+    pthread_mutex_unlock(&g_state_lock);
     return false;
   }
   atomic_store(&g_paused_flag, false);
+  g_pause_origin_ns = 0;
+  g_pause_origin_seq = 0;
+  g_pause_origin_kind = ASSIST_PAUSE_ORIGIN_NONE;
   atomic_fetch_add(&g_revocation_seq, 1);
+  pthread_mutex_unlock(&g_state_lock);
   return true;
 }
 
@@ -377,12 +433,20 @@ void assist_observer_trigger_ownership_loss(void) {
   uint64_t t0 = assist_monotonic_ns();
   atomic_store(&g_ownership_lost_flag, true);
   atomic_store(&g_stop_flag, true);
-  atomic_fetch_add(&g_revocation_seq, 1);
+  pthread_mutex_lock(&g_state_lock);
+  uint64_t seq = atomic_fetch_add(&g_revocation_seq, 1) + 1;
+  if (g_stop_origin_kind == ASSIST_STOP_ORIGIN_NONE) {
+    g_stop_origin_ns = t0;
+    g_stop_origin_seq = seq;
+    g_stop_origin_kind = ASSIST_STOP_ORIGIN_OWNERSHIP_LOSS;
+  }
   atomic_store(&g_last_revocation_latency_ns, assist_monotonic_ns() - t0);
+  pthread_mutex_unlock(&g_state_lock);
 }
 
 void assist_observer_snapshot(AssistObserverSnapshot *out_snapshot) {
   if (out_snapshot == NULL) return;
+  pthread_mutex_lock(&g_state_lock);
   out_snapshot->stop_flag = atomic_load(&g_stop_flag);
   out_snapshot->paused_flag = atomic_load(&g_paused_flag);
   out_snapshot->ownership_lost_flag = atomic_load(&g_ownership_lost_flag);
@@ -390,6 +454,13 @@ void assist_observer_snapshot(AssistObserverSnapshot *out_snapshot) {
   out_snapshot->tap_healthy = atomic_load(&g_tap_healthy);
   out_snapshot->last_target_input_ns = atomic_load(&g_last_target_input_ns);
   out_snapshot->last_revocation_latency_ns = atomic_load(&g_last_revocation_latency_ns);
+  out_snapshot->pause_origin_ns = g_pause_origin_ns;
+  out_snapshot->pause_origin_seq = g_pause_origin_seq;
+  out_snapshot->pause_origin_kind = g_pause_origin_kind;
+  out_snapshot->stop_origin_ns = g_stop_origin_ns;
+  out_snapshot->stop_origin_seq = g_stop_origin_seq;
+  out_snapshot->stop_origin_kind = g_stop_origin_kind;
+  pthread_mutex_unlock(&g_state_lock);
 }
 
 static char *json_object_to_cstr(id obj) {
