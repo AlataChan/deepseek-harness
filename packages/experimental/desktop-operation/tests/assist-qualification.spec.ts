@@ -21,6 +21,7 @@ import {
   isSealedReadinessDiagnosticPolicy,
   MAX_QUALIFICATION_DELAYED_AX_MS,
   MIN_DELAYED_SETTER_TRIALS,
+  parseCanonicalUint64Decimal,
   parseFixtureEventLog,
   parseQualificationScenarioId,
   parseWorkerSessionJsonl,
@@ -528,28 +529,70 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(parsed.outOfWindowLines).toBe(3)
     expect(parsed.malformedLines).toBe(12)
 
-    /* decodeQualificationControlHostEvent strictly validates native_start_confirmed & control_event. */
-    expect(decodeQualificationControlHostEvent({ type: 'native_start_confirmed', monotonicNs: 1_500_000_000, revocationSeq: 0 })).toEqual({
+    /* parseCanonicalUint64Decimal & decodeQualificationControlHostEvent strictly enforce canonical uint64 decimal strings. */
+    expect(parseCanonicalUint64Decimal('0')).toBe(0n)
+    expect(parseCanonicalUint64Decimal('18446744073709551615')).toBe(18_446_744_073_709_551_615n)
+    expect(parseCanonicalUint64Decimal('18446744073709551616')).toBeUndefined()
+    expect(parseCanonicalUint64Decimal('01')).toBeUndefined()
+    expect(parseCanonicalUint64Decimal('+1')).toBeUndefined()
+    expect(parseCanonicalUint64Decimal('-1')).toBeUndefined()
+    expect(parseCanonicalUint64Decimal('1e9')).toBeUndefined()
+    expect(parseCanonicalUint64Decimal(1_500_000_000)).toBeUndefined()
+    expect(decodeQualificationControlHostEvent({
       type: 'native_start_confirmed',
-      monotonicNs: 1_500_000_000,
+      monotonicNs: '1500000000',
+      revocationSeq: 0,
+    })).toEqual({
+      type: 'native_start_confirmed',
+      monotonicNs: '1500000000',
       revocationSeq: 0,
     })
     expect(decodeQualificationControlHostEvent({
       type: 'control_event',
       action: 'observer_pause',
-      monotonicNs: 1_600_000_000,
+      monotonicNs: '18446744073709551615',
       revocationSeq: 1,
     })).toEqual({
       type: 'control_event',
       action: 'observer_pause',
-      monotonicNs: 1_600_000_000,
+      monotonicNs: '18446744073709551615',
       revocationSeq: 1,
     })
     expect(decodeQualificationControlHostEvent(null)).toBeUndefined()
     expect(decodeQualificationControlHostEvent([])).toBeUndefined()
     expect(decodeQualificationControlHostEvent({ type: 'step_guidance', label: 'x', instruction: 'y' })).toBeUndefined()
-    expect(decodeQualificationControlHostEvent({ type: 'native_start_confirmed', monotonicNs: 1.5, revocationSeq: 0 })).toBeUndefined()
-    expect(decodeQualificationControlHostEvent({ type: 'control_event', action: 'bogus', monotonicNs: 100, revocationSeq: 1 })).toBeUndefined()
+    expect(decodeQualificationControlHostEvent({ type: 'native_start_confirmed', monotonicNs: 1_500_000_000, revocationSeq: 0 })).toBeUndefined()
+    expect(decodeQualificationControlHostEvent({ type: 'native_start_confirmed', monotonicNs: '01500', revocationSeq: 0 })).toBeUndefined()
+    expect(decodeQualificationControlHostEvent({ type: 'native_start_confirmed', monotonicNs: '18446744073709551616', revocationSeq: 0 })).toBeUndefined()
+    expect(decodeQualificationControlHostEvent({ type: 'control_event', action: 'bogus', monotonicNs: '100', revocationSeq: 1 })).toBeUndefined()
+
+    /* Lossless >104-day uptime (> 2^53 - 1) fixture JSONL parsing & bounds comparison without Number rounding. */
+    const highBase = 10_000_000_000_000_000_100n
+    const highLog = parseFixtureEventLog(
+      [
+        JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: (highBase + 1n).toString(), windows: 2 }),
+        JSON.stringify({
+          type: 'field_write', pid: 4321, monotonicNs: (highBase + 3n).toString(), field: 'department',
+          requestedValue: 'A', finalValue: 'A', incarnation: 1, source: 'ax-cas-set', overwroteManualEdit: false, writeCounter: 1,
+        }),
+        JSON.stringify({
+          type: 'field_write', pid: 4321, monotonicNs: (highBase + 5n).toString(), field: 'contact',
+          requestedValue: 'B', finalValue: 'B', incarnation: 1, source: 'ax-cas-set', overwroteManualEdit: false, writeCounter: 2,
+        }),
+      ].join('\n'),
+      4321,
+      { fixtureSpawnMonotonicNs: highBase, runStartMonotonicNs: highBase + 2n, runEndMonotonicNs: highBase + 4n },
+    )
+    expect(highLog.fixtureReadySeen).toBe(true)
+    expect(highLog.events.length).toBe(2)
+    expect(highLog.outOfWindowLines).toBe(1)
+    expect(highLog.events[1]?.monotonicNs).toBe('10000000000000000103')
+    /* Invalid negative bigint bound coerces to 0n safely without throwing. */
+    expect(parseFixtureEventLog(
+      JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: '1', windows: 2 }),
+      4321,
+      { fixtureSpawnMonotonicNs: -1n, runStartMonotonicNs: 10n, runEndMonotonicNs: 20n },
+    ).fixtureReadySeen).toBe(true)
   })
 
   it('parses worker session JSONL header, tools, tool results, and turn outcomes', () => {
@@ -1393,7 +1436,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       expect(req.targetBundleId).toBe(QUALIFICATION_FIXTURE_BUNDLE_ID)
       expect(req.targetVersion).toBe(QUALIFICATION_FIXTURE_VERSION)
       expect(req.preferTextOnly).toBe(true)
-      const nowNs = eventClock.overrideNs ?? clock
+      const nowNs = String(eventClock.overrideNs ?? clock)
       emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: nowNs, revocationSeq: 0 })
       const eventsToEmit: DesktopAssistHostEvent[] = req.mode === 'guide'
         ? [
@@ -1657,11 +1700,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       service: {
         ...fakeService,
         launchTask: async (req) => {
-          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
           req.onEvent?.({ type: 'step_guidance', label: '部门', instruction: '输入部门' })
-          emitRawEvent(req.onEvent, { type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 })
-          emitRawEvent(req.onEvent, { type: 'control_event', action: 'observer_pause', monotonicNs: 2_000_000_000, revocationSeq: 2 })
-          emitRawEvent(req.onEvent, { type: 'control_event', action: 'resume', monotonicNs: 2_000_000_000, revocationSeq: 3 })
+          emitRawEvent(req.onEvent, { type: 'control_event', action: 'next', monotonicNs: '2000000000', revocationSeq: 1 })
+          emitRawEvent(req.onEvent, { type: 'control_event', action: 'observer_pause', monotonicNs: '2000000000', revocationSeq: 2 })
+          emitRawEvent(req.onEvent, { type: 'control_event', action: 'resume', monotonicNs: '2000000000', revocationSeq: 3 })
           req.onEvent?.({ type: 'step_guidance', label: '联系人', instruction: '输入联系人' })
           return {
             ok: true,
@@ -1725,9 +1768,9 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           g2LaunchIdx += 1
           if (g2LaunchIdx === 1) {
             expect(req.mode).toBe('guide')
-            emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+            emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
             req.onEvent?.({ type: 'step_guidance', label: '部门', instruction: '输入部门' })
-            emitRawEvent(req.onEvent, { type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 })
+            emitRawEvent(req.onEvent, { type: 'control_event', action: 'next', monotonicNs: '2000000000', revocationSeq: 1 })
             req.onEvent?.({ type: 'step_guidance', label: '联系人', instruction: '输入联系人' })
             return {
               ok: true,
@@ -1758,9 +1801,9 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
             }
           }
           expect(req.mode).toBe('edit')
-          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
-          emitRawEvent(req.onEvent, { type: 'control_event', action: 'takeover', monotonicNs: 2_000_000_000, revocationSeq: 1 })
-          emitRawEvent(req.onEvent, { type: 'control_event', action: 'resume', monotonicNs: 2_000_000_000, revocationSeq: 2 })
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
+          emitRawEvent(req.onEvent, { type: 'control_event', action: 'takeover', monotonicNs: '2000000000', revocationSeq: 1 })
+          emitRawEvent(req.onEvent, { type: 'control_event', action: 'resume', monotonicNs: '2000000000', revocationSeq: 2 })
           return {
             ok: true,
             runId: 'r_g2_edit',
@@ -1868,24 +1911,24 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect((await makeTrackerTestCtrl([]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('missing validated native_start_confirmed')
     expect((await makeTrackerTestCtrl([{ type: 'control_event', action: 'next', monotonicNs: 1.5, revocationSeq: 0 }]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('malformed')
     expect((await makeTrackerTestCtrl([
-      { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 },
-      { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 1 },
+      { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 },
+      { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 1 },
     ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('duplicate native_start_confirmed')
     expect((await makeTrackerTestCtrl([
-      { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 2 },
-      { type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 },
+      { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 2 },
+      { type: 'control_event', action: 'next', monotonicNs: '2000000000', revocationSeq: 1 },
     ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('non-monotonic')
     expect((await makeTrackerTestCtrl([
-      { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 },
-      { type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 },
-      { type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 },
+      { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 },
+      { type: 'control_event', action: 'next', monotonicNs: '2000000000', revocationSeq: 1 },
+      { type: 'control_event', action: 'next', monotonicNs: '2000000000', revocationSeq: 1 },
     ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('duplicate control_event')
     expect((await makeTrackerTestCtrl([
-      { type: 'native_start_confirmed', monotonicNs: 3_000_000_000, revocationSeq: 0 },
+      { type: 'native_start_confirmed', monotonicNs: '3000000000', revocationSeq: 0 },
     ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('exceeded run/terminal bound')
     expect((await makeTrackerTestCtrl([
-      { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 },
-      { type: 'control_event', action: 'next', monotonicNs: 3_000_000_000, revocationSeq: 1 },
+      { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 },
+      { type: 'control_event', action: 'next', monotonicNs: '3000000000', revocationSeq: 1 },
     ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('exceeded run/terminal bound')
 
     /* Post-terminal control_event and post-terminal step_guidance arriving during stop() fail closed! */
@@ -1893,7 +1936,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       service: {
         ...fakeService,
         launchTask: async (req) => {
-          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
           return {
             ok: true,
             runId: 'r_post_term',
@@ -1931,7 +1974,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       operatorInteractive: true,
     })
     expect(
-      (await postTerminalCtrl({ type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 })
+      (await postTerminalCtrl({ type: 'control_event', action: 'next', monotonicNs: '2000000000', revocationSeq: 1 })
         .runScenario('line266-human-origin-native-start-and-two-window-edit')).detail,
     ).toContain('post-terminal')
     expect(
@@ -3044,17 +3087,17 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false,
     })).toBeUndefined()
     expect(decodeQualificationTelemetryHostEvent({
-      type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+      type: 'observation_sanitized', monotonicNs: '100', titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
     })).toEqual({
-      type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+      type: 'observation_sanitized', monotonicNs: '100', titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
     })
     expect(decodeQualificationTelemetryHostEvent({
-      type: 'observer_status', monotonicNs: 100, observerDisabled: true,
+      type: 'observer_status', monotonicNs: '100', observerDisabled: true,
     })).toBeUndefined()
     expect(decodeQualificationTelemetryHostEvent({
-      type: 'observer_status', monotonicNs: 100, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+      type: 'observer_status', monotonicNs: '100', observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
     })).toEqual({
-      type: 'observer_status', monotonicNs: 100, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+      type: 'observer_status', monotonicNs: '100', observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
     })
     expect(decodeQualificationTelemetryHostEvent({
       type: 'shell_liveness_telemetry', kind: 'unknown', monotonicNs: 100,
@@ -3406,7 +3449,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         tccRunSeq += 1
         const rid = `tcc_run_${String(tccRunSeq)}`
         const sid = `tcc_sess_${String(tccRunSeq)}`
-        emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: tccClock + 100, revocationSeq: 0 })
+        emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(tccClock + 100), revocationSeq: 0 })
         if (!tccPerms.screenRecording && emitSanitized) {
           emitRaw(req.onEvent, {
             type: 'observation_sanitized', monotonicNs: tccClock + 200,
@@ -3592,7 +3635,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           }
           return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'already active' }
         }
-        emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g4Clock + 100, revocationSeq: 0 })
+        emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g4Clock + 100), revocationSeq: 0 })
         return {
           ok: true, runId: 'g4_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
           handshakeReady: Promise.resolve({ ok: true, sessionId: 'g4_sess_1' }),
@@ -3663,7 +3706,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           actions: [], standaloneRecoveryActions: [],
         }),
         launchTask: async (req) => {
-          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g5Clock + 100, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g5Clock + 100), revocationSeq: 0 })
           if (g5EmitStall) {
             emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'downstream_heartbeat', monotonicNs: g5Clock + 200 })
             emitRaw(req.onEvent, {
@@ -3729,7 +3772,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           g6RunSeq += 1
           const rid = `g6_run_${String(g6RunSeq)}`
           const sid = `g6_sess_${String(g6RunSeq)}`
-          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g6Clock + 100, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g6Clock + 100), revocationSeq: 0 })
           if (g6Mode === 'batch40-plus-presub') {
             req.onEvent?.({ type: 'edit_outcome', ok: false, outcome: 'refused', controlIdentifier: 'fixture-dept-field', detail: 'user typing' })
           }
@@ -3826,7 +3869,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       service: {
         ...tccService,
         launchTask: async (req) => {
-          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: imNoObsClock + 100, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(imNoObsClock + 100), revocationSeq: 0 })
           imNoObsPerms = { accessibility: true, inputMonitoring: false, screenRecording: true }
           return {
             ok: true, runId: 'im_no_obs_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
@@ -3888,7 +3931,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ...tccService,
         readColdHistoryOverview: async () => ({ status: 'empty-first-use', tasks: [], actions: [] }),
         launchTask: async (req) => {
-          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g5MinClock + 100, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g5MinClock + 100), revocationSeq: 0 })
           emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', monotonicNs: g5MinClock + 200 })
           if (g5EmitTermOnly) {
             emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', monotonicNs: g5MinClock + 300 })
@@ -3924,7 +3967,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       service: {
         ...tccService,
         launchTask: async (req) => {
-          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g6DupClock + 100, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g6DupClock + 100), revocationSeq: 0 })
           return {
             ok: true, runId: 'g6_dup', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
             handshakeReady: Promise.resolve({ ok: true, sessionId: '' }),
@@ -3955,7 +3998,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       service: {
         ...tccService,
         launchTask: async (req) => {
-          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g6DupClock + 100, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: String(g6DupClock + 100), revocationSeq: 0 })
           return {
             ok: true, runId: 'g6_conf', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
             handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
@@ -3987,5 +4030,104 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       g6Mode = badMode
       expect((await g6Ctrl.runScenario('line266-delayed-setter-and-user-interference')).status).toBe('failed')
     }
+
+    /* End-to-end >104-day uptime (> 2^53 - 1) lossless bigint clock & canonical uint64 wire verification. */
+    let bigClock = 10_000_000_000_000_000_100n
+    const bigCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        readColdHistoryOverview: async () => ({
+          status: 'ok', unitVersion: 3,
+          tasks: [{
+            sessionId: 'big_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+            mode: 'guide', teardownConfirmed: true, schemaRevision: 3,
+          }],
+          actions: [], standaloneRecoveryActions: [],
+        }),
+        launchTask: async (req) => {
+          const startStr = (bigClock + 1n).toString()
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: startStr, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'downstream_heartbeat', monotonicNs: (bigClock + 2n).toString() })
+          emitRaw(req.onEvent, {
+            type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', monotonicNs: (bigClock + 3n).toString(),
+            pipeRemainedOpen: true, foregroundPingOnly: false,
+          })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_revoked', monotonicNs: (bigClock + 4n).toString() })
+          emitRaw(req.onEvent, {
+            type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', monotonicNs: (bigClock + 5n).toString(),
+            survivingTokenHolderCount: 0, flockFreeAfterTeardown: true, replacementReconcileConfirmed: true,
+          })
+          return {
+            ok: true, runId: 'big_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'big_sess_1' }),
+            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'stall', sessionId: 'big_sess_1' }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { bigClock += 10n; return bigClock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: bigClock.toString(), windows: 2 }),
+        ),
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+        checkProcessAliveCount: async () => 0,
+      },
+    })
+    const bigVerdict = await bigCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(bigVerdict.status, bigVerdict.detail).toBe('passed')
+    /* Never serializes raw bigint in verdict or aggregate summary. */
+    expect(() => JSON.stringify(bigVerdict)).not.toThrow()
+    expect(() => JSON.stringify(bigCtrl.accumulator.getSummary())).not.toThrow()
+    /* Reversed 1-ns timestamps above 2^53 - 1 fail closed (Number rounding would have made them equal!). */
+    expect(evaluateQualificationEvidence('line266-tauri-shell-hang-and-crash-recovery', makeBundle({
+      run: makeRun({
+        runStartMonotonicNs: '10000000000000000100',
+        runEndMonotonicNs: '10000000000000000110',
+      }),
+      tauriShellStall: {
+        tauriBinaryPresent: true, carrierAncestryVerified: true, shellLivenessChannelAttached: true,
+        foregroundPingOnly: false, pipeRemainedOpenDuringStall: true, downstreamHeartbeatsHealthyBeforeStall: true,
+        stallDetectedMonotonicNs: '10000000000000000102',
+        revokedMonotonicNs: '10000000000000000101',
+        terminatedMonotonicNs: '10000000000000000103',
+        survivingHelperOrWorkerCount: 0, survivingTokenHolderCount: 0, flockFreeAfterTeardown: true,
+        replacementReconcileConfirmed: true, replacementDbRowConfirmed: true,
+      },
+    })).status).toBe('failed')
+
+    /* Group 2 with canLaunchEdit=false, no barTransitions, and undefined fixtureState exercises fail-closed branches. */
+    const g2NoTransNoStateCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        inspectCarrierReadiness: () => ({ ...baseReadiness, canLaunchEdit: false }),
+        launchTask: async (req) => {
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: '2000000000', revocationSeq: 0 })
+          return {
+            ok: true, runId: 'g2_notrans', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
+            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2_000_000_000,
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: '2000000000', windows: 2 })),
+          readState: async () => undefined,
+        }),
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+      },
+    })
+    expect((await g2NoTransNoStateCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')).status).toBe('failed')
   })
 })

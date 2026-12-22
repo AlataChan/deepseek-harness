@@ -342,7 +342,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       if (req.onEvent !== undefined) {
         Reflect.apply(req.onEvent, undefined, [{
           type: 'native_start_confirmed',
-          monotonicNs: clockNs,
+          monotonicNs: String(clockNs),
           revocationSeq: 0,
         }])
       }
@@ -1280,7 +1280,9 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
 
     const defaultEdge = createDefaultQualificationOsEdge()
     expect(defaultEdge.pid()).toBe(process.pid)
-    expect(defaultEdge.nowMonotonicNs()).toBeGreaterThan(0)
+    const liveMono = defaultEdge.nowMonotonicNs()
+    expect(typeof liveMono).toBe('bigint')
+    expect(liveMono > 0n).toBe(true)
 
     /* Targeted checkProcessAliveCount uses `/bin/ps -o pid= -p <pid>` only on owned valid PIDs. */
     const psAliveCalls: string[][] = []

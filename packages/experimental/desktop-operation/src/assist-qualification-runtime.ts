@@ -80,7 +80,7 @@ export interface QualificationOwnedChildProcess {
 /** Narrow edge interface isolating real OS calls for deterministic unattended testing. */
 export interface QualificationOsEdge {
   readonly pid: () => number
-  readonly nowMonotonicNs: () => number
+  readonly nowMonotonicNs: () => bigint | number
   readonly tmpdir: () => string
   readonly existsSync: (path: string) => boolean
   readonly readFileUtf8: (path: string) => string
@@ -109,7 +109,7 @@ export interface QualificationOsEdge {
 export function createDefaultQualificationOsEdge(): QualificationOsEdge {
   return {
     pid: () => process.pid,
-    nowMonotonicNs: () => Number(process.hrtime.bigint()),
+    nowMonotonicNs: () => process.hrtime.bigint(),
     tmpdir: () => tmpdir(),
     existsSync: path => existsSync(path),
     readFileUtf8: path => readFileSync(path, 'utf8'),

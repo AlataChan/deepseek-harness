@@ -230,7 +230,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
   func appendEvent(_ event: [String: Any]) {
     guard !args.eventLogPath.isEmpty else { return }
     var full = event
-    full["monotonicNs"] = monotonicNs()
+    full["monotonicNs"] = String(monotonicNs())
     full["pid"] = ProcessInfo.processInfo.processIdentifier
     guard let data = try? JSONSerialization.data(withJSONObject: full, options: [.sortedKeys]),
           var line = String(data: data, encoding: .utf8)

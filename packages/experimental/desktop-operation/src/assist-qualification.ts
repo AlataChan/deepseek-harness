@@ -235,24 +235,32 @@ export interface DisposableFixtureStateSnapshot {
   readonly windowDisplays?: readonly WindowDisplayBinding[]
 }
 
+/**
+ * JSON-safe monotonic nanosecond timestamp representation (`CLOCK_UPTIME_RAW` origin).
+ * Canonical uint64 decimal strings (`"0"` through `"18446744073709551615"`) preserve full
+ * precision beyond 104 days of uptime; non-negative safe integers are accepted by pure
+ * evaluators and converted to `bigint` before any comparison.
+ */
+export type QualificationMonotonicNs = string | number
+
 /** Parsed fixture JSONL event emitted by `two-window-fixture.swift`. */
 export type FixtureEventRecord =
   | {
     readonly type: 'fixture_ready'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly windows: number
   }
   | {
     readonly type: 'fixture_focus_gained'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly focusGainedCount: number
   }
   | {
     readonly type: 'field_write'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly field: string
     readonly requestedValue: string
     readonly finalValue: string
@@ -264,7 +272,7 @@ export type FixtureEventRecord =
   | {
     readonly type: 'manual_user_edit'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly field: string
     readonly finalValue: string
     readonly incarnation: number
@@ -273,7 +281,7 @@ export type FixtureEventRecord =
   | {
     readonly type: 'conditional_refused'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly field: string
     readonly requestedValue: string
     readonly finalValue: string
@@ -284,20 +292,20 @@ export type FixtureEventRecord =
   | {
     readonly type: 'control_replaced'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly field: string
     readonly incarnation: number
   }
   | {
     readonly type: 'third_window_opened'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly windowCount: number
   }
   | {
     readonly type: 'secure_field_read_violation'
     readonly pid: number
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly secureReadCounter: number
   }
 
@@ -328,17 +336,17 @@ export interface ParsedWorkerSessionLog {
 /** Closed union of accepted native control bar actions in operator qualification. */
 export type QualificationControlAction = 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause'
 
-/** Decoded Host-originated native start or control bar transition event. */
+/** Decoded Host-originated native start or control bar transition event (canonical uint64 decimal string wire). */
 export type DecodedQualificationControlHostEvent =
   | {
     readonly type: 'native_start_confirmed'
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly revocationSeq: number
   }
   | {
     readonly type: 'control_event'
     readonly action: QualificationControlAction
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly revocationSeq: number
   }
 
@@ -348,7 +356,7 @@ export interface NativeBarTransitionObservation {
   readonly runId: string
   readonly sessionId: string
   readonly helperPid: number
-  readonly monotonicNs: number
+  readonly monotonicNs: QualificationMonotonicNs
   readonly revocationSeq: number
 }
 
@@ -359,14 +367,14 @@ export interface QualificationRunObservation {
   readonly supervisorPid: number
   readonly helperPid: number
   readonly helperPgid: number
-  readonly runStartMonotonicNs: number
-  readonly runEndMonotonicNs: number
+  readonly runStartMonotonicNs: QualificationMonotonicNs
+  readonly runEndMonotonicNs: QualificationMonotonicNs
   readonly handshakeOk: boolean
   readonly nativeStartConfirmed: boolean
   readonly workerOutcome: string
   readonly verifiedEdits: number
   readonly hostEvents: readonly DesktopAssistHostEvent[]
-  readonly guidanceTimestampsNs?: readonly number[]
+  readonly guidanceTimestampsNs?: readonly QualificationMonotonicNs[]
   readonly teardownConfirmed: boolean
   readonly fixtureReapConfirmed?: boolean
   readonly coldHistoryConfirmed: boolean
@@ -385,7 +393,7 @@ export interface TccPermutationObservation {
   readonly fixturePid: number
   readonly fixtureStartTime?: string
   readonly fixtureBundleId?: string
-  readonly probedAtMonotonicNs: number
+  readonly probedAtMonotonicNs: QualificationMonotonicNs
   readonly probeOk: boolean
   readonly helperCdHash: string
   readonly appVersion: string
@@ -413,7 +421,7 @@ export interface WindowDisplayBinding {
 export interface DualDisplayIsolationObservation {
   readonly windowDisplayBindings: readonly WindowDisplayBinding[]
   readonly secondSessionRefusalCode: string
-  readonly secondSessionRefusalMonotonicNs?: number
+  readonly secondSessionRefusalMonotonicNs?: QualificationMonotonicNs
   readonly secondHelperSpawned: boolean
   readonly observedHelperProcessCount: number
   readonly readsBeforeAndAfterRefusalConfirmed?: boolean
@@ -427,18 +435,18 @@ export interface TauriShellStallObservation {
   readonly foregroundPingOnly: boolean
   readonly pipeRemainedOpenDuringStall: boolean
   readonly downstreamHeartbeatsHealthyBeforeStall: boolean
-  readonly downstreamHeartbeatMonotonicNs?: number
-  readonly pipeOpenCheckedMonotonicNs?: number
-  readonly stallDetectedMonotonicNs: number
-  readonly revokedMonotonicNs: number
-  readonly terminatedMonotonicNs: number
-  readonly postTeardownCheckedMonotonicNs?: number
+  readonly downstreamHeartbeatMonotonicNs?: QualificationMonotonicNs
+  readonly pipeOpenCheckedMonotonicNs?: QualificationMonotonicNs
+  readonly stallDetectedMonotonicNs: QualificationMonotonicNs
+  readonly revokedMonotonicNs: QualificationMonotonicNs
+  readonly terminatedMonotonicNs: QualificationMonotonicNs
+  readonly postTeardownCheckedMonotonicNs?: QualificationMonotonicNs
   readonly survivingHelperOrWorkerCount: number
   readonly survivingTokenHolderCount: number
   readonly flockFreeAfterTeardown: boolean
   readonly replacementReconcileConfirmed: boolean
   readonly replacementDbRowConfirmed: boolean
-  readonly replacementDbCheckedMonotonicNs?: number
+  readonly replacementDbCheckedMonotonicNs?: QualificationMonotonicNs
   readonly replacementSessionId?: string
 }
 
@@ -450,8 +458,8 @@ export interface DelayedSetterTrialRecord {
   readonly field: string
   readonly incarnation: number
   readonly manualEditVersion: number
-  readonly manualEditMonotonicNs: number
-  readonly refusalMonotonicNs: number
+  readonly manualEditMonotonicNs: QualificationMonotonicNs
+  readonly refusalMonotonicNs: QualificationMonotonicNs
   readonly refusalSource: 'conditional_refused' | 'pre_submission_refused'
   readonly manualFinalValue: string
   readonly observedFinalValue: string
@@ -469,14 +477,14 @@ export interface DelayedSetterMatrixObservation {
 export type DecodedQualificationTelemetryHostEvent =
   | {
     readonly type: 'observation_sanitized'
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly titlesSuppressed: boolean
     readonly maskedCropEmitted: boolean
     readonly ambiguousTitleRefusal: boolean
   }
   | {
     readonly type: 'observer_status'
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly observerDisabled: boolean
     readonly observerDegradedOrStopped: boolean
     readonly editBlocked: boolean
@@ -484,7 +492,7 @@ export type DecodedQualificationTelemetryHostEvent =
   | {
     readonly type: 'shell_liveness_telemetry'
     readonly kind: 'downstream_heartbeat' | 'shell_stall_detected' | 'watchdog_revoked' | 'watchdog_terminated'
-    readonly monotonicNs: number
+    readonly monotonicNs: string
     readonly pipeRemainedOpen?: boolean
     readonly foregroundPingOnly?: boolean
     readonly survivingTokenHolderCount?: number
@@ -571,7 +579,7 @@ export interface OwnedDisposableFixtureHandle {
 
 /** Narrow injectable OS/operator seams for {@link DesktopAssistQualificationController}. */
 export interface QualificationRuntimeOps {
-  readonly nowMonotonicNs: () => number
+  readonly nowMonotonicNs: () => bigint | number
   readonly probePermissions: () => Promise<QualificationPermissionProbe>
   readonly probeDisplays: () => Promise<readonly QualificationDisplayInfo[]>
   readonly spawnDisposableFixture: (options: {
@@ -838,11 +846,47 @@ export function verifyDisposableFixtureProcess(
   return { ok: true }
 }
 
+const CANONICAL_UINT64_DECIMAL_RE = /^(0|[1-9][0-9]{0,19})$/
+const MAX_UINT64_BIGINT = 18_446_744_073_709_551_615n
+
+/**
+ * Strictly parse a canonical unsigned 64-bit decimal integer string (`"0"` or a nonzero ASCII
+ * digit followed by up to 19 digits, `<= 18446744073709551615`). Rejects numbers, leading zeros,
+ * signs, exponents, whitespace, and uint64 overflow fail-closed as `undefined`.
+ * @param raw - candidate wire value carrying a canonical uint64 decimal timestamp.
+ * @returns exact `bigint` value or `undefined` when invalid.
+ */
+export function parseCanonicalUint64Decimal(raw: unknown): bigint | undefined {
+  if (typeof raw !== 'string' || !CANONICAL_UINT64_DECIMAL_RE.test(raw)) return undefined
+  const parsed = BigInt(raw)
+  return parsed <= MAX_UINT64_BIGINT ? parsed : undefined
+}
+
+function toExactMonotonicBigInt(raw: unknown): bigint | undefined {
+  if (typeof raw === 'bigint') {
+    return raw >= 0n && raw <= MAX_UINT64_BIGINT ? raw : undefined
+  }
+  if (typeof raw === 'string') return parseCanonicalUint64Decimal(raw)
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+    return BigInt(raw)
+  }
+  return undefined
+}
+
+function readClockBigInt(nowMonotonicNs: () => bigint | number): bigint {
+  const raw = nowMonotonicNs()
+  return typeof raw === 'bigint' ? raw : BigInt(Math.trunc(raw))
+}
+
+function coerceBoundBigInt(v: QualificationMonotonicNs | bigint): bigint {
+  return toExactMonotonicBigInt(v) ?? 0n
+}
+
 /**
  * Parse and strictly filter JSONL events emitted by `two-window-fixture.swift` against the exact
  * owned fixture PID, startup window `[fixtureSpawnMonotonicNs, runStartMonotonicNs]` for
  * `fixture_ready`, and action window `[runStartMonotonicNs, runEndMonotonicNs]` for all live
- * action events.
+ * action events using exact `bigint` comparisons without rounding through `Number`.
  * @param rawJsonl - raw newline-delimited JSON contents from the fixture event log.
  * @param expectedPid - exact PID of the owned disposable fixture process.
  * @param bounds - monotonic nanosecond bounds separating fixture startup from the active run.
@@ -852,11 +896,14 @@ export function parseFixtureEventLog(
   rawJsonl: string,
   expectedPid: number,
   bounds: {
-    readonly fixtureSpawnMonotonicNs: number
-    readonly runStartMonotonicNs: number
-    readonly runEndMonotonicNs: number
+    readonly fixtureSpawnMonotonicNs: QualificationMonotonicNs | bigint
+    readonly runStartMonotonicNs: QualificationMonotonicNs | bigint
+    readonly runEndMonotonicNs: QualificationMonotonicNs | bigint
   },
 ): ParsedFixtureEventLog {
+  const spawnBoundNs = coerceBoundBigInt(bounds.fixtureSpawnMonotonicNs)
+  const startBoundNs = coerceBoundBigInt(bounds.runStartMonotonicNs)
+  const endBoundNs = coerceBoundBigInt(bounds.runEndMonotonicNs)
   const events: FixtureEventRecord[] = []
   let fixtureReadySeen = false
   let malformedLines = 0
@@ -881,13 +928,12 @@ export function parseFixtureEventLog(
     const obj = parsed as Record<string, unknown>
     const type = obj.type
     const pid = obj.pid
-    const monotonicNs = obj.monotonicNs
+    const monotonicBig = toExactMonotonicBigInt(obj.monotonicNs)
     if (
       typeof type !== 'string'
       || typeof pid !== 'number'
       || !Number.isInteger(pid)
-      || typeof monotonicNs !== 'number'
-      || !Number.isFinite(monotonicNs)
+      || monotonicBig === undefined
     ) {
       malformedLines += 1
       continue
@@ -896,12 +942,13 @@ export function parseFixtureEventLog(
       wrongPidLines += 1
       continue
     }
+    const monotonicNs = monotonicBig.toString()
     if (type === 'fixture_ready') {
       if (typeof obj.windows !== 'number') {
         malformedLines += 1
         continue
       }
-      if (monotonicNs < bounds.fixtureSpawnMonotonicNs || monotonicNs > bounds.runStartMonotonicNs) {
+      if (monotonicBig < spawnBoundNs || monotonicBig > startBoundNs) {
         outOfWindowLines += 1
         continue
       }
@@ -909,7 +956,7 @@ export function parseFixtureEventLog(
       events.push({ type, pid, monotonicNs, windows: obj.windows })
       continue
     }
-    if (monotonicNs < bounds.runStartMonotonicNs || monotonicNs > bounds.runEndMonotonicNs) {
+    if (monotonicBig < startBoundNs || monotonicBig > endBoundNs) {
       outOfWindowLines += 1
       continue
     }
@@ -1155,18 +1202,17 @@ export function decodeQualificationControlHostEvent(
   const obj = raw as Record<string, unknown>
   const type = obj.type
   if (type !== 'native_start_confirmed' && type !== 'control_event') return undefined
-  const monotonicNs = obj.monotonicNs
+  const monotonicBig = parseCanonicalUint64Decimal(obj.monotonicNs)
   const revocationSeq = obj.revocationSeq
   if (
-    typeof monotonicNs !== 'number'
-    || !Number.isSafeInteger(monotonicNs)
-    || monotonicNs <= 0
+    monotonicBig === undefined
     || typeof revocationSeq !== 'number'
     || !Number.isSafeInteger(revocationSeq)
     || revocationSeq < 0
   ) {
     return undefined
   }
+  const monotonicNs = monotonicBig.toString()
   if (type === 'native_start_confirmed') {
     return { type, monotonicNs, revocationSeq }
   }
@@ -1190,7 +1236,7 @@ const VALID_SHELL_LIVENESS_KINDS = new Set<string>([
 /**
  * Strictly decode bound Host-originated sanitized observation, observer status, or shell-liveness
  * watchdog telemetry events delivered via `launchTask({ onEvent })`. Rejects malformed or
- * non-monotonic timestamps fail-closed as `undefined`.
+ * out-of-range timestamps fail-closed as `undefined`.
  * @param raw - incoming Host event object delivered to `launchTask({ onEvent })`.
  * @returns validated {@link DecodedQualificationTelemetryHostEvent} or `undefined`.
  */
@@ -1200,10 +1246,11 @@ export function decodeQualificationTelemetryHostEvent(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const obj = raw as Record<string, unknown>
   const type = obj.type
-  const monotonicNs = obj.monotonicNs
-  if (typeof monotonicNs !== 'number' || !Number.isSafeInteger(monotonicNs) || monotonicNs <= 0) {
+  const monotonicBig = toExactMonotonicBigInt(obj.monotonicNs)
+  if (monotonicBig === undefined || monotonicBig === 0n) {
     return undefined
   }
+  const monotonicNs = monotonicBig.toString()
   if (type === 'observation_sanitized') {
     if (
       typeof obj.titlesSuppressed !== 'boolean'
@@ -1291,12 +1338,14 @@ export function createQualificationSessionAccumulator(
       ) {
         return { ok: false, reason: 'TCC observation build identity did not match mounted build' }
       }
+      const obsProbeBig = toExactMonotonicBigInt(obs.probedAtMonotonicNs)
       for (const existing of tccByPermutation.values()) {
         if (existing.permutation === obs.permutation) continue
         if (existing.runId === obs.runId) {
           return { ok: false, reason: `TCC observation reused runId '${obs.runId}' across permutations` }
         }
-        if (existing.probedAtMonotonicNs === obs.probedAtMonotonicNs) {
+        const existingProbeBig = toExactMonotonicBigInt(existing.probedAtMonotonicNs)
+        if (obsProbeBig !== undefined && existingProbeBig === obsProbeBig) {
           return { ok: false, reason: 'TCC observation reused identical probedAtMonotonicNs across permutations' }
         }
       }
@@ -1311,6 +1360,8 @@ export function createQualificationSessionAccumulator(
     recordDelayedSetterTrials(trials) {
       let added = 0
       for (const trial of trials) {
+        const manualNs = toExactMonotonicBigInt(trial.manualEditMonotonicNs)
+        const refusalNs = toExactMonotonicBigInt(trial.refusalMonotonicNs)
         if (
           trial.runId.trim() === ''
           || trial.sessionId.trim() === ''
@@ -1318,7 +1369,9 @@ export function createQualificationSessionAccumulator(
           || trial.fixturePid <= 1
           || !Number.isInteger(trial.manualEditVersion)
           || trial.manualEditVersion < 1
-          || trial.refusalMonotonicNs < trial.manualEditMonotonicNs
+          || manualNs === undefined
+          || refusalNs === undefined
+          || refusalNs < manualNs
           || trial.observedFinalValue !== trial.manualFinalValue
         ) {
           return {
@@ -1390,12 +1443,12 @@ interface DecodedSessionTelemetry {
   readonly observationSanitized?: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observation_sanitized' }>
   readonly observerStatus?: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observer_status' }>
   readonly shellLiveness: {
-    readonly downstreamHeartbeatMonotonicNs?: number
+    readonly downstreamHeartbeatMonotonicNs?: string
     readonly pipeRemainedOpenDuringStall?: boolean
     readonly foregroundPingOnly?: boolean
-    readonly stallDetectedMonotonicNs?: number
-    readonly revokedMonotonicNs?: number
-    readonly terminatedMonotonicNs?: number
+    readonly stallDetectedMonotonicNs?: string
+    readonly revokedMonotonicNs?: string
+    readonly terminatedMonotonicNs?: string
     readonly survivingTokenHolderCount?: number
     readonly flockFreeAfterTeardown?: boolean
     readonly replacementReconcileConfirmed?: boolean
@@ -1403,15 +1456,15 @@ interface DecodedSessionTelemetry {
 }
 
 interface BoundControlTracker {
-  record(raw: DesktopAssistHostEvent, observedAtNs: number): void
-  markTerminal(terminalMonotonicNs: number): void
-  readonly guidanceTimestampsNs: readonly number[]
+  record(raw: DesktopAssistHostEvent, observedAtNs: bigint): void
+  markTerminal(terminalMonotonicNs: bigint): void
+  readonly guidanceTimestampsNs: readonly string[]
   readonly telemetry: DecodedSessionTelemetry
   finalize(bound: {
     readonly runId: string
     readonly sessionId: string
     readonly helperPid: number
-    readonly runEndMonotonicNs: number
+    readonly runEndMonotonicNs: bigint
   }): {
     readonly nativeStartConfirmed: boolean
     readonly transitions: readonly NativeBarTransitionObservation[]
@@ -1419,28 +1472,29 @@ interface BoundControlTracker {
   }
 }
 
-function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControlTracker {
-  let nativeStart: { readonly monotonicNs: number; readonly revocationSeq: number } | undefined
-  let lastMonotonicNs = runStartMonotonicNs
+function createBoundRunControlTracker(runStartMonotonicNs: bigint): BoundControlTracker {
+  let nativeStart: { readonly monotonicBig: bigint; readonly revocationSeq: number } | undefined
+  let lastMonotonicBig = runStartMonotonicNs
   let lastSeq = -1
-  let terminalCutoffNs = Number.POSITIVE_INFINITY
+  let terminalCutoffNs: bigint | undefined
   let anomalyReason: string | undefined
-  const guidanceTimestampsNs: number[] = []
+  const guidanceTimestampsNs: string[] = []
   const rawTransitions: Array<{
     readonly action: QualificationControlAction
-    readonly monotonicNs: number
+    readonly monotonicNs: string
+    readonly monotonicBig: bigint
     readonly revocationSeq: number
   }> = []
   const seenKeys = new Set<string>()
   let observationSanitized: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observation_sanitized' }> | undefined
   let observerStatus: Extract<DecodedQualificationTelemetryHostEvent, { type: 'observer_status' }> | undefined
   const shellLiveness: {
-    downstreamHeartbeatMonotonicNs?: number
+    downstreamHeartbeatMonotonicNs?: string
     pipeRemainedOpenDuringStall?: boolean
     foregroundPingOnly?: boolean
-    stallDetectedMonotonicNs?: number
-    revokedMonotonicNs?: number
-    terminatedMonotonicNs?: number
+    stallDetectedMonotonicNs?: string
+    revokedMonotonicNs?: string
+    terminatedMonotonicNs?: string
     survivingTokenHolderCount?: number
     flockFreeAfterTeardown?: boolean
     replacementReconcileConfirmed?: boolean
@@ -1457,19 +1511,19 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
       }
     },
 
-    markTerminal(terminalMonotonicNs: number): void {
-      if (terminalCutoffNs === Number.POSITIVE_INFINITY) {
+    markTerminal(terminalMonotonicNs: bigint): void {
+      if (terminalCutoffNs === undefined) {
         terminalCutoffNs = terminalMonotonicNs
       }
     },
 
-    record(raw: DesktopAssistHostEvent, observedAtNs: number): void {
+    record(raw: DesktopAssistHostEvent, observedAtNs: bigint): void {
       if (raw.type === 'step_guidance') {
-        if (terminalCutoffNs !== Number.POSITIVE_INFINITY) {
+        if (terminalCutoffNs !== undefined) {
           anomalyReason ??= 'post-terminal step_guidance event rejected'
           return
         }
-        guidanceTimestampsNs.push(observedAtNs)
+        guidanceTimestampsNs.push(observedAtNs.toString())
         return
       }
       const tel = decodeQualificationTelemetryHostEvent(raw)
@@ -1506,16 +1560,17 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
       if (decoded === undefined) {
         const candidateType: string = raw.type
         if (candidateType === 'native_start_confirmed' || candidateType === 'control_event') {
-          anomalyReason ??= 'malformed or non-integer native_start_confirmed / control_event payload'
+          anomalyReason ??= 'malformed or non-canonical uint64 native_start_confirmed / control_event payload'
         }
         return
       }
-      if (terminalCutoffNs !== Number.POSITIVE_INFINITY) {
+      if (terminalCutoffNs !== undefined) {
         anomalyReason ??= `post-terminal Host event '${decoded.type}' rejected`
         return
       }
-      if (decoded.monotonicNs < lastMonotonicNs || decoded.revocationSeq < lastSeq) {
-        anomalyReason ??= `non-monotonic Host event '${decoded.type}' (ns=${String(decoded.monotonicNs)}, seq=${String(decoded.revocationSeq)})`
+      const decodedBig = BigInt(decoded.monotonicNs)
+      if (decodedBig < lastMonotonicBig || decoded.revocationSeq < lastSeq) {
+        anomalyReason ??= `non-monotonic Host event '${decoded.type}' (ns=${decoded.monotonicNs}, seq=${String(decoded.revocationSeq)})`
         return
       }
       if (decoded.type === 'native_start_confirmed') {
@@ -1523,12 +1578,12 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
           anomalyReason ??= 'duplicate native_start_confirmed Host event in one run'
           return
         }
-        nativeStart = { monotonicNs: decoded.monotonicNs, revocationSeq: decoded.revocationSeq }
-        lastMonotonicNs = decoded.monotonicNs
+        nativeStart = { monotonicBig: decodedBig, revocationSeq: decoded.revocationSeq }
+        lastMonotonicBig = decodedBig
         lastSeq = decoded.revocationSeq
         return
       }
-      const dedupeKey = `${decoded.action}:${String(decoded.monotonicNs)}:${String(decoded.revocationSeq)}`
+      const dedupeKey = `${decoded.action}:${decoded.monotonicNs}:${String(decoded.revocationSeq)}`
       if (seenKeys.has(dedupeKey)) {
         anomalyReason ??= `duplicate control_event '${decoded.action}'`
         return
@@ -1537,9 +1592,10 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
       rawTransitions.push({
         action: decoded.action,
         monotonicNs: decoded.monotonicNs,
+        monotonicBig: decodedBig,
         revocationSeq: decoded.revocationSeq,
       })
-      lastMonotonicNs = decoded.monotonicNs
+      lastMonotonicBig = decodedBig
       lastSeq = decoded.revocationSeq
     },
 
@@ -1547,8 +1603,10 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
       if (anomalyReason !== undefined) {
         return { nativeStartConfirmed: false, transitions: [], anomalyReason }
       }
-      const upperBoundNs = Math.min(bound.runEndMonotonicNs, terminalCutoffNs)
-      if (nativeStart !== undefined && nativeStart.monotonicNs > upperBoundNs) {
+      const upperBoundNs = terminalCutoffNs !== undefined && terminalCutoffNs < bound.runEndMonotonicNs
+        ? terminalCutoffNs
+        : bound.runEndMonotonicNs
+      if (nativeStart !== undefined && nativeStart.monotonicBig > upperBoundNs) {
         return {
           nativeStartConfirmed: false,
           transitions: [],
@@ -1557,7 +1615,7 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
       }
       const transitions: NativeBarTransitionObservation[] = []
       for (const item of rawTransitions) {
-        if (item.monotonicNs > upperBoundNs) {
+        if (item.monotonicBig > upperBoundNs) {
           return {
             nativeStartConfirmed: false,
             transitions: [],
@@ -1602,35 +1660,44 @@ function validateBuildIdentity(build: QualificationBuildIdentity): string | unde
 
 function validateCoreRunCorrelation(
   run: QualificationRunObservation,
-): string | undefined {
+):
+  | { readonly ok: true; readonly startNs: bigint; readonly endNs: bigint }
+  | { readonly ok: false; readonly reason: string } {
   if (run.runId.trim() === '' || run.sessionId.trim() === '') {
-    return 'run observation missing runId or sessionId'
+    return { ok: false, reason: 'run observation missing runId or sessionId' }
   }
   if (!Number.isInteger(run.supervisorPid) || run.supervisorPid <= 1
     || !Number.isInteger(run.helperPid) || run.helperPid <= 1
     || run.helperPgid !== run.helperPid) {
-    return `invalid supervisor/helper process identity (sup=${String(run.supervisorPid)}, helper=${String(run.helperPid)}, helperPgid=${String(run.helperPgid)})`
+    return {
+      ok: false,
+      reason: `invalid supervisor/helper process identity (sup=${String(run.supervisorPid)}, helper=${String(run.helperPid)}, helperPgid=${String(run.helperPgid)})`,
+    }
   }
-  if (!Number.isFinite(run.runStartMonotonicNs) || !Number.isFinite(run.runEndMonotonicNs)
-    || run.runEndMonotonicNs < run.runStartMonotonicNs) {
-    return 'invalid run monotonic timestamp bounds'
+  const runStartBig = toExactMonotonicBigInt(run.runStartMonotonicNs)
+  const runEndBig = toExactMonotonicBigInt(run.runEndMonotonicNs)
+  if (runStartBig === undefined || runEndBig === undefined || runEndBig < runStartBig) {
+    return { ok: false, reason: 'invalid run monotonic timestamp bounds' }
   }
   if (!run.handshakeOk || !run.nativeStartConfirmed) {
-    return 'native Start confirmation / worker handshake did not complete'
+    return { ok: false, reason: 'native Start confirmation / worker handshake did not complete' }
   }
   if (!run.teardownConfirmed) {
-    return 'Host teardown confirmation did not succeed'
+    return { ok: false, reason: 'Host teardown confirmation did not succeed' }
   }
   if (run.fixtureReapConfirmed === false) {
-    return 'owned disposable fixture reap was not confirmed within teardown bound'
+    return { ok: false, reason: 'owned disposable fixture reap was not confirmed within teardown bound' }
   }
   if (!run.coldHistoryConfirmed) {
-    return 'cold read-only SQLite history did not confirm teardown for session'
+    return { ok: false, reason: 'cold read-only SQLite history did not confirm teardown for session' }
   }
   if (run.sessionLog !== undefined && (!run.sessionLog.validHeader || run.sessionLog.sessionId !== run.sessionId)) {
-    return `worker session log header mismatch (expected ${run.sessionId} / ${DESKTOP_ASSIST_PRESET_ID} without cwd)`
+    return {
+      ok: false,
+      reason: `worker session log header mismatch (expected ${run.sessionId} / ${DESKTOP_ASSIST_PRESET_ID} without cwd)`,
+    }
   }
-  return undefined
+  return { ok: true, startNs: runStartBig, endNs: runEndBig }
 }
 
 function validateFixtureIntegrity(
@@ -1715,8 +1782,8 @@ export function evaluateQualificationEvidence(
           detail: `no live interactive two-window edit run executed (${buildTag})`,
         }
       }
-      const runErr = validateCoreRunCorrelation(bundle.run)
-      if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
+      const runCheck = validateCoreRunCorrelation(bundle.run)
+      if (!runCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: runCheck.reason }
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
       if (bundle.run.focusCheckFailedReason !== undefined) {
@@ -1860,8 +1927,8 @@ export function evaluateQualificationEvidence(
           detail: `no live interactive Guide Next / Take over / Resume run executed (${buildTag})`,
         }
       }
-      const runErr = validateCoreRunCorrelation(bundle.run)
-      if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
+      const runCheck = validateCoreRunCorrelation(bundle.run)
+      if (!runCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: runCheck.reason }
       if (bundle.run.workerOutcome !== 'completed') {
         return {
           id: scenarioId,
@@ -1890,9 +1957,10 @@ export function evaluateQualificationEvidence(
       }
       const guideTransitions = bundle.run.barTransitions ?? []
       let guidePrevSeq = -1
-      let guidePrevTimeNs = bundle.run.runStartMonotonicNs
+      let guidePrevTimeNs = runCheck.startNs
+      const guideEndNs = runCheck.endNs
       let guideNextIdx = -1
-      let guideNextTimeNs = -1
+      let guideNextTimeNs = -1n
       let guideObserverPauseIdx = -1
       let guideResumeIdx = -1
       for (const [i, t] of guideTransitions.entries()) {
@@ -1904,12 +1972,14 @@ export function evaluateQualificationEvidence(
             detail: 'Guide me uses Next in place of Take over; unexpected takeover bar event in Guide run',
           }
         }
+        const tNs = toExactMonotonicBigInt(t.monotonicNs)
         if (
-          t.runId !== bundle.run.runId
+          tNs === undefined
+          || t.runId !== bundle.run.runId
           || t.sessionId !== bundle.run.sessionId
           || t.helperPid !== bundle.run.helperPid
-          || t.monotonicNs < guidePrevTimeNs
-          || t.monotonicNs > bundle.run.runEndMonotonicNs
+          || tNs < guidePrevTimeNs
+          || tNs > guideEndNs
           || t.revocationSeq < guidePrevSeq
         ) {
           return {
@@ -1929,12 +1999,12 @@ export function evaluateQualificationEvidence(
         }
         if (t.action === 'next' && guideNextIdx === -1) {
           guideNextIdx = i
-          guideNextTimeNs = t.monotonicNs
+          guideNextTimeNs = tNs
         }
         if (t.action === 'observer_pause' && guideObserverPauseIdx === -1) guideObserverPauseIdx = i
         if (t.action === 'resume') guideResumeIdx = i
         guidePrevSeq = t.revocationSeq
-        guidePrevTimeNs = t.monotonicNs
+        guidePrevTimeNs = tNs
       }
       if (guideNextIdx === -1) {
         return {
@@ -1946,7 +2016,10 @@ export function evaluateQualificationEvidence(
       }
       if (
         bundle.run.guidanceTimestampsNs !== undefined
-        && !bundle.run.guidanceTimestampsNs.some(ns => ns >= guideNextTimeNs)
+        && !bundle.run.guidanceTimestampsNs.some((ns) => {
+          const big = toExactMonotonicBigInt(ns)
+          return big !== undefined && big >= guideNextTimeNs
+        })
       ) {
         return {
           id: scenarioId,
@@ -1985,8 +2058,8 @@ export function evaluateQualificationEvidence(
             detail: 'Take over + Resume Edit run must preserve distinct runId and sessionId from Guide run',
           }
         }
-        const editRunErr = validateCoreRunCorrelation(editRun)
-        if (editRunErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: `Edit Take over/Resume run invalid: ${editRunErr}` }
+        const editRunCheck = validateCoreRunCorrelation(editRun)
+        if (!editRunCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: `Edit Take over/Resume run invalid: ${editRunCheck.reason}` }
         if (editRun.workerOutcome !== 'completed') {
           return {
             id: scenarioId,
@@ -1997,16 +2070,19 @@ export function evaluateQualificationEvidence(
         }
         const editTransitions = editRun.barTransitions ?? []
         let editPrevSeq = -1
-        let editPrevTimeNs = editRun.runStartMonotonicNs
+        let editPrevTimeNs = editRunCheck.startNs
+        const editEndNs = editRunCheck.endNs
         let editTakeoverIdx = -1
         let editResumeIdx = -1
         for (const [i, t] of editTransitions.entries()) {
+          const tNs = toExactMonotonicBigInt(t.monotonicNs)
           if (
-            t.runId !== editRun.runId
+            tNs === undefined
+            || t.runId !== editRun.runId
             || t.sessionId !== editRun.sessionId
             || t.helperPid !== editRun.helperPid
-            || t.monotonicNs < editPrevTimeNs
-            || t.monotonicNs > editRun.runEndMonotonicNs
+            || tNs < editPrevTimeNs
+            || tNs > editEndNs
             || t.revocationSeq < editPrevSeq
           ) {
             return {
@@ -2027,7 +2103,7 @@ export function evaluateQualificationEvidence(
           if (t.action === 'takeover' && editTakeoverIdx === -1) editTakeoverIdx = i
           if (t.action === 'resume') editResumeIdx = i
           editPrevSeq = t.revocationSeq
-          editPrevTimeNs = t.monotonicNs
+          editPrevTimeNs = tNs
         }
         if (editTakeoverIdx === -1 || editResumeIdx === -1 || editResumeIdx <= editTakeoverIdx) {
           return {
@@ -2092,22 +2168,23 @@ export function evaluateQualificationEvidence(
       const observations = bundle.tccPermutations ?? []
       const seen = new Set<TccPermutationId>()
       const seenRunIds = new Set<string>()
-      const seenProbeTimes = new Set<number>()
+      const seenProbeTimes = new Set<bigint>()
       for (const obs of observations) {
         if (obs.hostTccMutated) {
           return { id: scenarioId, required: true, status: 'failed', detail: `permutation '${obs.permutation}' illegally mutated host TCC permissions` }
         }
+        const probedAtBig = toExactMonotonicBigInt(obs.probedAtMonotonicNs)
         if (
           obs.runId.trim() === ''
           || !Number.isInteger(obs.fixturePid)
           || obs.fixturePid <= 1
-          || !Number.isFinite(obs.probedAtMonotonicNs)
-          || obs.probedAtMonotonicNs <= 0
+          || probedAtBig === undefined
+          || probedAtBig === 0n
           || !obs.probeOk
         ) {
           return { id: scenarioId, required: true, status: 'failed', detail: `permutation '${obs.permutation}' missing per-run fixture or probe attribution` }
         }
-        if (seenRunIds.has(obs.runId) || seenProbeTimes.has(obs.probedAtMonotonicNs)) {
+        if (seenRunIds.has(obs.runId) || seenProbeTimes.has(probedAtBig)) {
           return {
             id: scenarioId,
             required: true,
@@ -2161,7 +2238,7 @@ export function evaluateQualificationEvidence(
           return { id: scenarioId, required: true, status: 'failed', detail: 'im-revoked-mid-task permutation must show before.im=true -> after.im=false, ax=true, guideObserved=true, observerDegradedOrStopped=true, editBlocked=true' }
         }
         seenRunIds.add(obs.runId)
-        seenProbeTimes.add(obs.probedAtMonotonicNs)
+        seenProbeTimes.add(probedAtBig)
         seen.add(obs.permutation)
       }
       const missing = REQUIRED_TCC_PERMUTATIONS.filter(p => !seen.has(p))
@@ -2199,8 +2276,8 @@ export function evaluateQualificationEvidence(
           detail: `no live dual-display & two-session isolation collector observation available (detectedDisplays=${String(uniqueDisplayIds.size)}, ${buildTag})`,
         }
       }
-      const runErr = validateCoreRunCorrelation(bundle.run)
-      if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
+      const runCheck = validateCoreRunCorrelation(bundle.run)
+      if (!runCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: runCheck.reason }
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
       const iso = bundle.dualDisplayIsolation
@@ -2215,14 +2292,11 @@ export function evaluateQualificationEvidence(
       if (iso.secondSessionRefusalCode !== 'TASK_ALREADY_ACTIVE' && iso.secondSessionRefusalCode !== 'SHARED_DESKTOP_LEASE_HELD') {
         return { id: scenarioId, required: true, status: 'failed', detail: `expected specific concurrent ownership refusal code (got '${iso.secondSessionRefusalCode}')` }
       }
-      if (
-        iso.secondSessionRefusalMonotonicNs !== undefined
-        && (
-          iso.secondSessionRefusalMonotonicNs < bundle.run.runStartMonotonicNs
-          || iso.secondSessionRefusalMonotonicNs > bundle.run.runEndMonotonicNs
-        )
-      ) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'concurrent second-session refusal timestamp outside correlated run interval' }
+      if (iso.secondSessionRefusalMonotonicNs !== undefined) {
+        const refusalNs = toExactMonotonicBigInt(iso.secondSessionRefusalMonotonicNs)
+        if (refusalNs === undefined || refusalNs < runCheck.startNs || refusalNs > runCheck.endNs) {
+          return { id: scenarioId, required: true, status: 'failed', detail: 'concurrent second-session refusal timestamp outside correlated run interval' }
+        }
       }
       if (iso.readsBeforeAndAfterRefusalConfirmed === false) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'fixture state reads before and after concurrent refusal were not both confirmed' }
@@ -2308,52 +2382,56 @@ export function evaluateQualificationEvidence(
       if (bundle.run === undefined) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'Tauri stall proof missing correlated active run observation' }
       }
-      const runErr = validateCoreRunCorrelation(bundle.run)
-      if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
+      const runCheck = validateCoreRunCorrelation(bundle.run)
+      if (!runCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: runCheck.reason }
+      const runStartNs = runCheck.startNs
+      const runEndNs = runCheck.endNs
+      const stallNs = toExactMonotonicBigInt(stall.stallDetectedMonotonicNs)
+      const revokedNs = toExactMonotonicBigInt(stall.revokedMonotonicNs)
+      const terminatedNs = toExactMonotonicBigInt(stall.terminatedMonotonicNs)
       if (
-        stall.stallDetectedMonotonicNs < bundle.run.runStartMonotonicNs
-        || stall.revokedMonotonicNs <= stall.stallDetectedMonotonicNs
-        || stall.terminatedMonotonicNs <= stall.revokedMonotonicNs
-        || stall.terminatedMonotonicNs > bundle.run.runEndMonotonicNs
+        stallNs === undefined
+        || revokedNs === undefined
+        || terminatedNs === undefined
+        || stallNs < runStartNs
+        || revokedNs <= stallNs
+        || terminatedNs <= revokedNs
+        || terminatedNs > runEndNs
       ) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'Tauri stall/revocation/termination timestamps outside correlated run interval or not strictly monotonic' }
       }
-      if (
-        stall.downstreamHeartbeatMonotonicNs !== undefined
-        && (
-          stall.downstreamHeartbeatMonotonicNs < bundle.run.runStartMonotonicNs
-          || stall.downstreamHeartbeatMonotonicNs >= stall.stallDetectedMonotonicNs
-        )
-      ) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'pre-stall downstream heartbeat timestamp must fall in [runStart, stallDetected)' }
+      if (stall.downstreamHeartbeatMonotonicNs !== undefined) {
+        const hbNs = toExactMonotonicBigInt(stall.downstreamHeartbeatMonotonicNs)
+        if (hbNs === undefined || hbNs < runStartNs || hbNs >= stallNs) {
+          return { id: scenarioId, required: true, status: 'failed', detail: 'pre-stall downstream heartbeat timestamp must fall in [runStart, stallDetected)' }
+        }
       }
-      if (
-        stall.pipeOpenCheckedMonotonicNs !== undefined
-        && (
-          stall.pipeOpenCheckedMonotonicNs < stall.stallDetectedMonotonicNs
-          || stall.pipeOpenCheckedMonotonicNs > stall.revokedMonotonicNs
-        )
-      ) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'open-pipe check timestamp must fall in [stallDetected, revoked]' }
+      if (stall.pipeOpenCheckedMonotonicNs !== undefined) {
+        const pipeNs = toExactMonotonicBigInt(stall.pipeOpenCheckedMonotonicNs)
+        if (pipeNs === undefined || pipeNs < stallNs || pipeNs > revokedNs) {
+          return { id: scenarioId, required: true, status: 'failed', detail: 'open-pipe check timestamp must fall in [stallDetected, revoked]' }
+        }
       }
-      if (
-        stall.postTeardownCheckedMonotonicNs !== undefined
-        && stall.postTeardownCheckedMonotonicNs < stall.terminatedMonotonicNs
-      ) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'post-teardown orphan check timestamp preceded forced termination' }
+      if (stall.postTeardownCheckedMonotonicNs !== undefined) {
+        const postNs = toExactMonotonicBigInt(stall.postTeardownCheckedMonotonicNs)
+        if (postNs === undefined || postNs < terminatedNs) {
+          return { id: scenarioId, required: true, status: 'failed', detail: 'post-teardown orphan check timestamp preceded forced termination' }
+        }
       }
-      if (
-        stall.replacementDbCheckedMonotonicNs !== undefined
-        && stall.replacementDbCheckedMonotonicNs < stall.terminatedMonotonicNs
-      ) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'replacement SQLite DB check timestamp preceded forced termination' }
+      if (stall.replacementDbCheckedMonotonicNs !== undefined) {
+        const dbNs = toExactMonotonicBigInt(stall.replacementDbCheckedMonotonicNs)
+        if (dbNs === undefined || dbNs < terminatedNs) {
+          return { id: scenarioId, required: true, status: 'failed', detail: 'replacement SQLite DB check timestamp preceded forced termination' }
+        }
       }
       if (stall.replacementSessionId !== undefined && stall.replacementSessionId !== bundle.run.sessionId) {
         return { id: scenarioId, required: true, status: 'failed', detail: `replacement SQLite sessionId '${stall.replacementSessionId}' did not match run sessionId '${bundle.run.sessionId}'` }
       }
-      const revocationMs = (stall.revokedMonotonicNs - stall.stallDetectedMonotonicNs) / 1_000_000
-      const terminationMs = (stall.terminatedMonotonicNs - stall.stallDetectedMonotonicNs) / 1_000_000
-      if (revocationMs > ASSIST_MAX_REVOCATION_BUDGET_MS) {
+      const revocationDeltaNs = revokedNs - stallNs
+      const terminationDeltaNs = terminatedNs - stallNs
+      const revocationMs = Number(revocationDeltaNs) / 1_000_000
+      const terminationMs = Number(terminationDeltaNs) / 1_000_000
+      if (revocationDeltaNs > BigInt(ASSIST_MAX_REVOCATION_BUDGET_MS) * 1_000_000n) {
         return {
           id: scenarioId,
           required: true,
@@ -2361,7 +2439,7 @@ export function evaluateQualificationEvidence(
           detail: `Tauri stall revocation latency ${revocationMs.toFixed(1)} ms exceeded ${String(ASSIST_MAX_REVOCATION_BUDGET_MS)} ms budget`,
         }
       }
-      if (terminationMs > ASSIST_MAX_COMBINED_SHUTDOWN_MS) {
+      if (terminationDeltaNs > BigInt(ASSIST_MAX_COMBINED_SHUTDOWN_MS) * 1_000_000n) {
         return {
           id: scenarioId,
           required: true,
@@ -2408,8 +2486,8 @@ export function evaluateQualificationEvidence(
           detail: `no live 100-trial delayed-setter matrix run executed (${buildTag})`,
         }
       }
-      const runErr = validateCoreRunCorrelation(bundle.run)
-      if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
+      const runCheck = validateCoreRunCorrelation(bundle.run)
+      if (!runCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: runCheck.reason }
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
       const mat = bundle.delayedSetterMatrix
@@ -2441,6 +2519,8 @@ export function evaluateQualificationEvidence(
 
       if (mat.trialRecords !== undefined && mat.trialRecords.length > 0) {
         for (const rec of mat.trialRecords) {
+          const manualNs = toExactMonotonicBigInt(rec.manualEditMonotonicNs)
+          const refusalNs = toExactMonotonicBigInt(rec.refusalMonotonicNs)
           if (
             rec.runId.trim() === ''
             || rec.sessionId.trim() === ''
@@ -2448,7 +2528,9 @@ export function evaluateQualificationEvidence(
             || rec.fixturePid <= 1
             || !Number.isInteger(rec.manualEditVersion)
             || rec.manualEditVersion < 1
-            || rec.refusalMonotonicNs < rec.manualEditMonotonicNs
+            || manualNs === undefined
+            || refusalNs === undefined
+            || refusalNs < manualNs
             || rec.observedFinalValue !== rec.manualFinalValue
           ) {
             return {
@@ -2486,7 +2568,7 @@ export function evaluateQualificationEvidence(
           const manual = manualByKey.get(mKey)
           if (
             manual === undefined
-            || ev.monotonicNs < manual.monotonicNs
+            || BigInt(ev.monotonicNs) < BigInt(manual.monotonicNs)
             || ev.finalValue !== manual.finalValue
           ) {
             return {
@@ -2571,19 +2653,19 @@ function formatErr(err: unknown): string {
 }
 
 function computeRemainingBudgetMs(
-  deadlineNs: number,
-  nowMonotonicNs: () => number,
+  deadlineNs: bigint,
+  nowMonotonicNs: () => bigint | number,
   label: string,
   signal?: AbortSignal,
 ): number {
   if (signal?.aborted) {
     throw new Error(`cancelled before ${label}`)
   }
-  const rem = Math.ceil((deadlineNs - nowMonotonicNs()) / 1_000_000)
-  if (rem <= 0) {
+  const deltaNs = deadlineNs - readClockBigInt(nowMonotonicNs)
+  if (deltaNs <= 0n) {
     throw new Error(`monotonic run budget exhausted before ${label}`)
   }
-  return rem
+  return Number((deltaNs + 999_999n) / 1_000_000n)
 }
 
 /** Options for {@link DesktopAssistQualificationController}. */
@@ -2626,7 +2708,7 @@ function extractRunDelayedSetterTrials(
     if (ev.type !== 'conditional_refused') continue
     const mKey = `${ev.field}:${String(ev.incarnation)}:${String(ev.manualEditVersion)}`
     const manual = manualByKey.get(mKey)
-    if (manual === undefined || ev.monotonicNs < manual.monotonicNs || ev.finalValue !== manual.finalValue) {
+    if (manual === undefined || BigInt(ev.monotonicNs) < BigInt(manual.monotonicNs) || ev.finalValue !== manual.finalValue) {
       return {
         ok: false,
         reason: `conditional_refused for '${mKey}' did not match manual_user_edit version, timestamp, or preserved finalValue`,
@@ -2662,7 +2744,7 @@ function extractRunDelayedSetterTrials(
         incarnation: manual.incarnation,
         manualEditVersion: manual.manualEditVersion,
         manualEditMonotonicNs: manual.monotonicNs,
-        refusalMonotonicNs: Math.max(manual.monotonicNs, run.runEndMonotonicNs),
+        refusalMonotonicNs: run.runEndMonotonicNs,
         refusalSource: 'pre_submission_refused',
         manualFinalValue: manual.finalValue,
         observedFinalValue: manual.finalValue,
@@ -2705,7 +2787,7 @@ export class DesktopAssistQualificationController {
       readonly allowedDocuments: readonly string[]
       readonly fixture: OwnedDisposableFixtureHandle
       readonly initialStartTime: string
-      readonly deadlineNs: number
+      readonly deadlineNs: bigint
       readonly signal?: AbortSignal | undefined
       readonly afterHandshake?: (ctx: {
         readonly runId: string
@@ -2760,7 +2842,7 @@ export class DesktopAssistQualificationController {
     }
 
     const hostEvents: DesktopAssistHostEvent[] = []
-    const runStartMonotonicNs = this.opts.ops.nowMonotonicNs()
+    const runStartMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs)
     const controlTracker = createBoundRunControlTracker(runStartMonotonicNs)
 
     let launchBudgetMs: number
@@ -2785,7 +2867,7 @@ export class DesktopAssistQualificationController {
       ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
       onEvent: (event) => {
         hostEvents.push(event)
-        controlTracker.record(event, this.opts.ops.nowMonotonicNs())
+        controlTracker.record(event, readClockBigInt(this.opts.ops.nowMonotonicNs))
       },
     })
 
@@ -2884,7 +2966,7 @@ export class DesktopAssistQualificationController {
         'worker_result',
         input.signal,
       )
-      controlTracker.markTerminal(this.opts.ops.nowMonotonicNs())
+      controlTracker.markTerminal(readClockBigInt(this.opts.ops.nowMonotonicNs))
 
       if (terminal !== undefined) {
         if (terminal.sessionId !== undefined && terminal.sessionId.length > 0) {
@@ -2916,7 +2998,7 @@ export class DesktopAssistQualificationController {
     } catch (err: unknown) {
       waitError = formatErr(err)
     } finally {
-      controlTracker.markTerminal(this.opts.ops.nowMonotonicNs())
+      controlTracker.markTerminal(readClockBigInt(this.opts.ops.nowMonotonicNs))
       try {
         const td = await raceWithBudgetAndSignal(
           launchOutcome.stop(),
@@ -2944,7 +3026,7 @@ export class DesktopAssistQualificationController {
       }
     }
 
-    const runEndMonotonicNs = this.opts.ops.nowMonotonicNs()
+    const runEndMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs)
     const controlSummary = controlTracker.finalize({
       runId: launchOutcome.runId,
       sessionId,
@@ -3000,8 +3082,8 @@ export class DesktopAssistQualificationController {
       supervisorPid: launchOutcome.supervisorPid,
       helperPid: launchOutcome.helperPid,
       helperPgid: launchOutcome.helperPgid,
-      runStartMonotonicNs,
-      runEndMonotonicNs,
+      runStartMonotonicNs: runStartMonotonicNs.toString(),
+      runEndMonotonicNs: runEndMonotonicNs.toString(),
       handshakeOk,
       nativeStartConfirmed: controlSummary.nativeStartConfirmed,
       workerOutcome,
@@ -3026,7 +3108,7 @@ export class DesktopAssistQualificationController {
   private async runProductionTccPermutation(input: {
     readonly permissions: QualificationPermissionProbe
     readonly displays: readonly QualificationDisplayInfo[]
-    readonly deadlineNs: number
+    readonly deadlineNs: bigint
     readonly signal?: AbortSignal | undefined
   }): Promise<QualificationScenarioResult> {
     const scenarioId: QualificationScenarioId = 'line266-tcc-permission-permutations-and-revocation'
@@ -3077,7 +3159,7 @@ export class DesktopAssistQualificationController {
     }
 
     const initialStartTime = fixture.probe.initialStartTime ?? fixture.probe.startTime
-    const probedAtMonotonicNs = this.opts.ops.nowMonotonicNs()
+    const probedAtMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs).toString()
     const perms = input.permissions
     const guideSpec = QUALIFICATION_SCENARIO_SPECS['line266-human-origin-guide-next-and-takeover-resume']
     const editSpec = QUALIFICATION_SCENARIO_SPECS['line266-human-origin-native-start-and-two-window-edit']
@@ -3125,7 +3207,7 @@ export class DesktopAssistQualificationController {
         const editBlocked = await tryBlockedLaunch('edit')
         observation = {
           permutation: 'ax-denied',
-          runId: `tcc_ax_denied_${String(probedAtMonotonicNs)}`,
+          runId: `tcc_ax_denied_${probedAtMonotonicNs}`,
           fixturePid: fixture.pid,
           fixtureStartTime: initialStartTime,
           fixtureBundleId: fixture.probe.bundleId,
@@ -3356,7 +3438,7 @@ export class DesktopAssistQualificationController {
     }
 
     const totalBudgetMs = runOptions?.runTimeoutMs ?? this.runTimeoutMs
-    const deadlineNs = this.opts.ops.nowMonotonicNs() + Math.max(10, totalBudgetMs) * 1_000_000
+    const deadlineNs = readClockBigInt(this.opts.ops.nowMonotonicNs) + BigInt(Math.max(10, totalBudgetMs)) * 1_000_000n
     const remainingMs = (label: string): number =>
       computeRemainingBudgetMs(deadlineNs, this.opts.ops.nowMonotonicNs, label, signal)
 
@@ -3454,7 +3536,7 @@ export class DesktopAssistQualificationController {
       }
     }
 
-    const fixtureSpawnMonotonicNs = this.opts.ops.nowMonotonicNs()
+    const fixtureSpawnMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs)
     let fixture: OwnedDisposableFixtureHandle
     try {
       const spawnBudgetMs = remainingMs('spawnDisposableFixture')
@@ -3555,7 +3637,7 @@ export class DesktopAssistQualificationController {
                   'concurrent second launchTask',
                   signal,
                 )
-                const refusalMonotonicNs = this.opts.ops.nowMonotonicNs()
+                const refusalMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs).toString()
                 let secondSessionRefusalCode: string
                 let secondHelperSpawned: boolean
                 let observedHelperProcessCount: number
@@ -3673,14 +3755,14 @@ export class DesktopAssistQualificationController {
                     'post-stall checkProcessAliveCount',
                     signal,
                   )
-                const postTeardownCheckedMonotonicNs = this.opts.ops.nowMonotonicNs()
+                const postTeardownCheckedMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs).toString()
                 const overview = await raceWithBudgetAndSignal(
                   this.opts.service.readColdHistoryOverview({ hasAssistSessionTraces: true }),
                   remainingMs('post-stall readColdHistoryOverview'),
                   'post-stall readColdHistoryOverview',
                   signal,
                 )
-                const replacementDbCheckedMonotonicNs = this.opts.ops.nowMonotonicNs()
+                const replacementDbCheckedMonotonicNs = readClockBigInt(this.opts.ops.nowMonotonicNs).toString()
                 const replacementRow = overview.status === 'ok'
                   ? overview.tasks.find(t => t.sessionId === primarySession.run.sessionId && t.teardownConfirmed)
                   : undefined
