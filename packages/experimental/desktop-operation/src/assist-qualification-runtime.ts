@@ -3,12 +3,12 @@
  * Assistance P0 operator qualification.
  *
  * Wires {@link DesktopAssistQualificationController} directly to real macOS probes
- * (`Info.plist`, `codesign`, `lipo`, `octopus-assist-helper --verify-seal` / `--probe`,
+ * (`Info.plist`, `codesign`, `lipo`, `octopus-assist-helper --verify-seal` / `--probe-permissions`,
  * `system_profiler`, `ps`, `osascript`), sealed signed fixture bundle verification against
- * `manifest.json`, complete newline-framed READY verification matching `child.pid`,
- * owned-handle fixture lifecycle joining/reaping, and on-disk worker session JSONL reading —
- * behind one narrow edge interface ({@link QualificationOsEdge}) so unattended tests can
- * substitute fake in-memory OS primitives without replacing product wiring.
+ * `manifest.json`, complete newline-framed READY verification matching `child.pid`, live birth
+ * identity & executable verification, bounded owned-handle fixture lifecycle joining/reaping, and
+ * on-disk worker session JSONL reading — behind one narrow edge interface ({@link QualificationOsEdge})
+ * so unattended tests can substitute fake in-memory OS primitives without replacing product wiring.
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-qualification-runtime
  */
 
@@ -16,7 +16,7 @@ import { spawn, spawnSync, type SpawnOptions, type SpawnSyncOptionsWithStringEnc
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
@@ -34,8 +34,10 @@ import {
   type DisposableFixtureProcessProbe,
   type DisposableFixtureStateSnapshot,
   type OwnedDisposableFixtureHandle,
+  type OwnedDisposableFixtureReapResult,
   type QualificationBuildIdentity,
   type QualificationDisplayInfo,
+  type QualificationFocusCheckResult,
   type QualificationHostService,
   type QualificationPermissionProbe,
   type QualificationRuntimeOps,
@@ -95,6 +97,7 @@ export interface QualificationOsEdge {
     options: SpawnOptions,
   ) => QualificationOwnedChildProcess
   readonly readyTimeoutMs?: number
+  readonly reapTimeoutMs?: number
 }
 
 /**
@@ -216,15 +219,32 @@ export function parseDisposableFixtureStateJson(rawJson: string): DisposableFixt
     }
     focusGainedCount = obj.focusGainedCount
   }
-  let windowDisplays: Array<{ readonly windowTitle: string; readonly displayId: string }> | undefined
+  let windowCount: number | undefined
+  if (obj.windowCount !== undefined) {
+    if (typeof obj.windowCount !== 'number' || !Number.isInteger(obj.windowCount) || obj.windowCount < 0) {
+      return undefined
+    }
+    windowCount = obj.windowCount
+  }
+  let windowDisplays: Array<{ readonly windowTitle: string; readonly displayId: string; readonly windowNumber?: number }> | undefined
   if (obj.windowDisplays !== undefined) {
     if (!Array.isArray(obj.windowDisplays)) return undefined
-    const parsedDisplays: Array<{ readonly windowTitle: string; readonly displayId: string }> = []
+    const parsedDisplays: Array<{ readonly windowTitle: string; readonly displayId: string; readonly windowNumber?: number }> = []
     for (const entry of obj.windowDisplays) {
       if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined
       const rec = entry as Record<string, unknown>
       if (typeof rec.windowTitle !== 'string' || typeof rec.displayId !== 'string') return undefined
-      parsedDisplays.push({ windowTitle: rec.windowTitle, displayId: rec.displayId })
+      if (
+        rec.windowNumber !== undefined
+        && (typeof rec.windowNumber !== 'number' || !Number.isInteger(rec.windowNumber) || rec.windowNumber <= 0)
+      ) {
+        return undefined
+      }
+      parsedDisplays.push({
+        windowTitle: rec.windowTitle,
+        displayId: rec.displayId,
+        ...(typeof rec.windowNumber === 'number' ? { windowNumber: rec.windowNumber } : {}),
+      })
     }
     windowDisplays = parsedDisplays
   }
@@ -235,6 +255,7 @@ export function parseDisposableFixtureStateJson(rawJson: string): DisposableFixt
     contactValue: obj.contactValue,
     documents,
     ...(focusGainedCount === undefined ? {} : { focusGainedCount }),
+    ...(windowCount === undefined ? {} : { windowCount }),
     ...(windowDisplays === undefined ? {} : { windowDisplays }),
   }
 }
@@ -464,7 +485,8 @@ export function createDarwinQualificationRuntimeOps(
     nowMonotonicNs: () => os.nowMonotonicNs(),
 
     probePermissions(): Promise<QualificationPermissionProbe> {
-      const res = os.spawnSync(sealed.helperPath, ['--probe', '--pid', String(os.pid())], {
+      /* Permission-only preflight: never invoke --probe --pid or enumerate on-screen windows. */
+      const res = os.spawnSync(sealed.helperPath, ['--probe-permissions'], {
         encoding: 'utf8',
         timeout: 5_000,
         env: {},
@@ -488,7 +510,7 @@ export function createDarwinQualificationRuntimeOps(
           screenRecording: p.screenRecording === true,
         })
       } catch (_probeErr: unknown) {
-        /* Malformed helper --probe JSON fails closed to all-false permissions. */
+        /* Malformed helper --probe-permissions JSON fails closed to all-false permissions. */
         return Promise.resolve({ accessibility: false, inputMonitoring: false, screenRecording: false })
       }
     },
@@ -502,7 +524,10 @@ export function createDarwinQualificationRuntimeOps(
       return Promise.resolve(parseQualificationDisplayTopologyJson(res.stdout))
     },
 
-    async spawnDisposableFixture({ delayedAxMs }): Promise<OwnedDisposableFixtureHandle> {
+    async spawnDisposableFixture({ delayedAxMs, signal, readyTimeoutMs: requestedReadyMs }): Promise<OwnedDisposableFixtureHandle> {
+      if (signal?.aborted) {
+        throw new Error('desktop-assist-qualification: cancelled before spawning disposable fixture')
+      }
       if (!Number.isInteger(delayedAxMs) || delayedAxMs < 0 || delayedAxMs > MAX_QUALIFICATION_DELAYED_AX_MS) {
         throw new Error(`desktop-assist-qualification: invalid delayedAxMs=${String(delayedAxMs)}`)
       }
@@ -513,8 +538,7 @@ export function createDarwinQualificationRuntimeOps(
       const { artifact } = verified
 
       const scratch = os.mkdtempSync(join(os.tmpdir(), 'octopus-p0-fixture-run-'))
-      let child: QualificationOwnedChildProcess | undefined
-      let exitedPromise: Promise<void> | undefined
+      let spawned: { readonly child: QualificationOwnedChildProcess; readonly exited: Promise<void> } | undefined
 
       const cleanupScratch = (): void => {
         try {
@@ -523,6 +547,20 @@ export function createDarwinQualificationRuntimeOps(
           /* Best-effort cleanup of private scratch dir after child join. */
         }
       }
+
+      const waitExitBounded = (exitPromise: Promise<void>, maxWaitMs: number): Promise<boolean> =>
+        new Promise<boolean>((resolveWait) => {
+          let settled = false
+          const finish = (exited: boolean): void => {
+            if (settled) return
+            settled = true
+            clearTimeout(boundTimer)
+            resolveWait(exited)
+          }
+          const boundTimer = setTimeout(() => { finish(false) }, Math.max(20, maxWaitMs))
+          boundTimer.unref()
+          void exitPromise.then(() => { finish(true) })
+        })
 
       try {
         const eventLogPath = join(scratch, 'events.jsonl')
@@ -536,25 +574,36 @@ export function createDarwinQualificationRuntimeOps(
         ]
 
         const spawnedChild = os.spawn(artifact.exePath, fixedArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
-        child = spawnedChild
         const childExited = new Promise<void>((resolveExit) => {
           spawnedChild.once('error', () => { resolveExit() })
           spawnedChild.once('exit', () => { resolveExit() })
         })
-        exitedPromise = childExited
+        spawned = { child: spawnedChild, exited: childExited }
 
         const ownedPid = spawnedChild.pid
         if (ownedPid === undefined || !Number.isInteger(ownedPid) || ownedPid <= 1) {
           throw new Error('disposable two-window fixture spawn did not yield a valid child PID')
         }
 
-        const readyTimeoutMs = os.readyTimeoutMs ?? 10_000
+        const effectiveReadyTimeoutMs = Math.max(20, requestedReadyMs ?? os.readyTimeoutMs ?? 10_000)
         const readyPid = await new Promise<number>((resolveReady, rejectReady) => {
           let buf = ''
+          let settled = false
+          const finish = (cb: () => void): void => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            signal?.removeEventListener('abort', onAbort)
+            cb()
+          }
+          const onAbort = (): void => {
+            finish(() => { rejectReady(new Error('disposable two-window fixture READY cancelled')) })
+          }
           const timer = setTimeout(() => {
-            rejectReady(new Error('disposable two-window fixture READY timeout'))
-          }, readyTimeoutMs)
+            finish(() => { rejectReady(new Error('disposable two-window fixture READY timeout')) })
+          }, effectiveReadyTimeoutMs)
           timer.unref()
+          signal?.addEventListener('abort', onAbort, { once: true })
           spawnedChild.stdout?.on('data', (chunk: Buffer) => {
             buf += chunk.toString('utf8')
             let nlIdx = buf.indexOf('\n')
@@ -563,20 +612,17 @@ export function createDarwinQualificationRuntimeOps(
               buf = buf.slice(nlIdx + 1)
               const m = /^READY (\d+)$/u.exec(completeLine)
               if (m?.[1] !== undefined) {
-                clearTimeout(timer)
-                resolveReady(Number(m[1]))
+                finish(() => { resolveReady(Number(m[1])) })
                 return
               }
               nlIdx = buf.indexOf('\n')
             }
           })
           spawnedChild.once('error', (err) => {
-            clearTimeout(timer)
-            rejectReady(err)
+            finish(() => { rejectReady(err) })
           })
           spawnedChild.once('exit', (code) => {
-            clearTimeout(timer)
-            rejectReady(new Error(`disposable two-window fixture exited early (${String(code)})`))
+            finish(() => { rejectReady(new Error(`disposable two-window fixture exited early (${String(code)})`)) })
           })
         })
 
@@ -589,29 +635,62 @@ export function createDarwinQualificationRuntimeOps(
           return parseDisposableFixtureStateJson(os.readFileUtf8(stateFilePath))
         }
 
-        const buildLiveProbe = (): DisposableFixtureProcessProbe => {
-          const psRes = os.spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(ownedPid)], {
+        const queryLiveStartAndExe = (): { readonly startTime: string; readonly executablePath: string } => {
+          const psStart = os.spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(ownedPid)], {
             encoding: 'utf8',
             timeout: 3_000,
           })
-          const startTime = psRes.status === 0 ? psRes.stdout.trim() : ''
+          const psComm = os.spawnSync('/bin/ps', ['-o', 'comm=', '-p', String(ownedPid)], {
+            encoding: 'utf8',
+            timeout: 3_000,
+          })
+          return {
+            startTime: psStart.status === 0 ? psStart.stdout.trim() : '',
+            executablePath: psComm.status === 0 ? psComm.stdout.trim() : '',
+          }
+        }
+
+        const initialPs = queryLiveStartAndExe()
+        const initialStartTime = initialPs.startTime
+
+        const buildLiveProbe = (expectedBirth: string): DisposableFixtureProcessProbe => {
+          if (spawnedChild.exitCode !== null || spawnedChild.signalCode !== null) {
+            return {
+              pid: ownedPid,
+              alive: false,
+              initialStartTime: expectedBirth,
+              startTime: '',
+              executablePath: '',
+              arch: 'unknown',
+              bundleId: '',
+              signingTeam: '',
+              version: '',
+              codeSignValid: false,
+              documents: [],
+            }
+          }
+          const livePs = queryLiveStartAndExe()
           const recheck = verifySealedFixtureApp(sealed, os)
+          const liveExeMatches = livePs.executablePath.length > 0
+            && resolve(livePs.executablePath) === resolve(artifact.exePath)
           const state = readLiveState()
           const documents = state !== undefined && state.pid === ownedPid ? state.documents : []
           return {
             pid: ownedPid,
-            startTime,
-            executablePath: artifact.exePath,
+            alive: true,
+            initialStartTime: expectedBirth,
+            startTime: livePs.startTime,
+            executablePath: livePs.executablePath,
             arch: recheck.ok ? recheck.artifact.arch : 'unknown',
             bundleId: recheck.ok ? recheck.artifact.bundleId : '',
             signingTeam: recheck.ok ? recheck.artifact.signingTeam : '',
             version: recheck.ok ? recheck.artifact.version : '',
-            codeSignValid: recheck.ok && recheck.artifact.codeSignValid,
+            codeSignValid: recheck.ok && recheck.artifact.codeSignValid && liveExeMatches,
             documents,
           }
         }
 
-        const initialProbe = buildLiveProbe()
+        const initialProbe = buildLiveProbe(initialStartTime)
 
         return {
           pid: ownedPid,
@@ -619,7 +698,7 @@ export function createDarwinQualificationRuntimeOps(
           stateFilePath,
           probe: initialProbe,
           revalidateProbe(): Promise<DisposableFixtureProcessProbe> {
-            return Promise.resolve(buildLiveProbe())
+            return Promise.resolve(buildLiveProbe(initialStartTime))
           },
           readEventLog(): Promise<string> {
             return Promise.resolve(os.existsSync(eventLogPath) ? os.readFileUtf8(eventLogPath) : '')
@@ -627,7 +706,9 @@ export function createDarwinQualificationRuntimeOps(
           readState(): Promise<DisposableFixtureStateSnapshot | undefined> {
             return Promise.resolve(readLiveState())
           },
-          async terminateAndJoin(graceMs: number): Promise<void> {
+          async terminateAndJoin(graceMs: number): Promise<OwnedDisposableFixtureReapResult> {
+            let reaped = true
+            let reason: string | undefined
             try {
               if (spawnedChild.exitCode === null && spawnedChild.signalCode === null) {
                 spawnedChild.kill('SIGTERM')
@@ -635,21 +716,26 @@ export function createDarwinQualificationRuntimeOps(
                   spawnedChild.kill('SIGKILL')
                 }, Math.max(50, graceMs))
                 killTimer.unref()
+                const hardBoundMs = os.reapTimeoutMs ?? (Math.max(50, graceMs) + 1_500)
                 try {
-                  await childExited
+                  reaped = await waitExitBounded(childExited, hardBoundMs)
                 } finally {
                   clearTimeout(killTimer)
                 }
+                if (!reaped) {
+                  reason = `owned disposable fixture pid ${String(ownedPid)} did not exit within ${String(hardBoundMs)} ms teardown bound`
+                }
               }
             } finally {
-              cleanupScratch()
+              if (reaped) cleanupScratch()
             }
+            return reason === undefined ? { reaped } : { reaped, reason }
           },
         }
       } catch (err: unknown) {
-        if (child !== undefined && child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGKILL')
-          await exitedPromise
+        if (spawned !== undefined && spawned.child.exitCode === null && spawned.child.signalCode === null) {
+          spawned.child.kill('SIGKILL')
+          await waitExitBounded(spawned.exited, os.reapTimeoutMs ?? 1_500)
         }
         cleanupScratch()
         throw err
@@ -669,14 +755,30 @@ export function createDarwinQualificationRuntimeOps(
       }
     },
 
-    checkFocusStolenToFixture(fixturePid: number): Promise<boolean> {
+    checkFocusStolenToFixture(fixturePid: number): Promise<QualificationFocusCheckResult> {
       const res = os.spawnSync(
         '/usr/bin/osascript',
         ['-e', 'tell application "System Events" to get unix id of first application process whose frontmost is true'],
         { encoding: 'utf8', timeout: 3_000 },
       )
-      if (res.status !== 0) return Promise.resolve(false)
-      return Promise.resolve(Number(res.stdout.trim()) === fixturePid)
+      if (res.status !== 0) {
+        return Promise.resolve({
+          ok: false,
+          reason: `osascript foreground focus probe exited with status ${String(res.status)}`,
+        })
+      }
+      const frontmostPid = Number(res.stdout.trim())
+      if (!Number.isInteger(frontmostPid) || frontmostPid <= 1) {
+        return Promise.resolve({
+          ok: false,
+          reason: `osascript foreground focus probe returned invalid PID (${JSON.stringify(res.stdout.trim())})`,
+        })
+      }
+      return Promise.resolve({
+        ok: true,
+        frontmostPid,
+        focusStolen: frontmostPid === fixturePid,
+      })
     },
   }
 }
@@ -774,6 +876,13 @@ export function mountReadinessQualificationHook(
   }
 
   const signingMode = options.signingMode ?? 'internal-adhoc'
+  const disposeAc = new AbortController()
+  const activeRuns = new Set<Promise<unknown>>()
+  ctx.effect(() => async () => {
+    disposeAc.abort()
+    await Promise.allSettled([...activeRuns])
+  }, 'desktop-operation.assist-p0-qualification-lifecycle')
+
   ctx.inject(['commands'], (commandCtx) => {
     commandCtx.effect(() => commandCtx.commands.register({
       definitionId: ASSIST_QUALIFY_COMMAND_DEFINITION_ID,
@@ -782,6 +891,13 @@ export function mountReadinessQualificationHook(
       input: { hint: 'status | <line266-scenario-id>' },
       recordInput: false,
       handler: async (invocation): Promise<CommandResult> => {
+        const combinedSignal = AbortSignal.any([invocation.signal, disposeAc.signal])
+        if (combinedSignal.aborted) {
+          return {
+            kind: 'error',
+            text: JSON.stringify({ status: 'failed', detail: 'desktop-assist-qualification: command cancelled before execution' }),
+          }
+        }
         const token = invocation.rawInput.trim()
         if (token === '' || token === 'status') {
           const readiness = readinessService.inspectCarrierReadiness(signingMode, options.expectedTeamId)
@@ -812,10 +928,16 @@ export function mountReadinessQualificationHook(
           }
         }
         const controller = buildControllerForSealed(sealed, readinessService, options)
-        const verdict = await controller.runScenario(scenarioId, { signal: invocation.signal })
-        return {
-          kind: verdict.status === 'passed' ? 'success' : 'error',
-          text: JSON.stringify(verdict),
+        const runPromise = controller.runScenario(scenarioId, { signal: combinedSignal })
+        activeRuns.add(runPromise)
+        try {
+          const verdict = await runPromise
+          return {
+            kind: verdict.status === 'passed' ? 'success' : 'error',
+            text: JSON.stringify(verdict),
+          }
+        } finally {
+          activeRuns.delete(runPromise)
         }
       },
     }), 'desktop-operation.assist-p0-qualification')

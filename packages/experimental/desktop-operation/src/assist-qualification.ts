@@ -176,11 +176,29 @@ export interface QualificationBuildIdentity {
   readonly manifestVerified: boolean
 }
 
-/** Non-prompting OS permission snapshot returned by `octopus-assist-helper --probe`. */
+/** Non-prompting OS permission snapshot returned by `octopus-assist-helper --probe-permissions`. */
 export interface QualificationPermissionProbe {
   readonly accessibility: boolean
   readonly inputMonitoring: boolean
   readonly screenRecording: boolean
+}
+
+/** Result of one foreground focus observation (never silently downgrades probe failure to false). */
+export type QualificationFocusCheckResult =
+  | {
+    readonly ok: true
+    readonly frontmostPid: number
+    readonly focusStolen: boolean
+  }
+  | {
+    readonly ok: false
+    readonly reason: string
+  }
+
+/** Outcome of joining and reaping an owned disposable fixture child process. */
+export interface OwnedDisposableFixtureReapResult {
+  readonly reaped: boolean
+  readonly reason?: string
 }
 
 /** One probed physical display reported by OS display topology inspection. */
@@ -193,6 +211,8 @@ export interface QualificationDisplayInfo {
 /** Probed process identity of the owned disposable two-window fixture application. */
 export interface DisposableFixtureProcessProbe {
   readonly pid: number
+  readonly alive?: boolean
+  readonly initialStartTime?: string
   readonly startTime: string
   readonly executablePath: string
   readonly arch: string
@@ -211,6 +231,7 @@ export interface DisposableFixtureStateSnapshot {
   readonly contactValue: string
   readonly documents: readonly string[]
   readonly focusGainedCount?: number
+  readonly windowCount?: number
   readonly windowDisplays?: readonly WindowDisplayBinding[]
 }
 
@@ -299,6 +320,9 @@ export interface ParsedWorkerSessionLog {
   readonly userMessageCount: number
   readonly toolCallNames: readonly string[]
   readonly turnEndKinds: readonly string[]
+  readonly completedToolNames?: readonly string[]
+  readonly failedToolResultCount?: number
+  readonly abortedToolResultCount?: number
 }
 
 /** Closed union of accepted native control bar actions in operator qualification. */
@@ -342,10 +366,14 @@ export interface QualificationRunObservation {
   readonly workerOutcome: string
   readonly verifiedEdits: number
   readonly hostEvents: readonly DesktopAssistHostEvent[]
+  readonly guidanceTimestampsNs?: readonly number[]
   readonly teardownConfirmed: boolean
+  readonly fixtureReapConfirmed?: boolean
   readonly coldHistoryConfirmed: boolean
   readonly focusChecksPerformed: number
   readonly focusStolenToFixture: boolean
+  readonly focusCheckFailedReason?: string
+  readonly independentForegroundPids?: readonly number[]
   readonly sessionLog?: ParsedWorkerSessionLog
   readonly barTransitions?: readonly NativeBarTransitionObservation[]
 }
@@ -374,6 +402,7 @@ export interface TccPermutationObservation {
 export interface WindowDisplayBinding {
   readonly windowTitle: string
   readonly displayId: string
+  readonly windowNumber?: number
 }
 
 /** Dual-display & two-session isolation observation for scenario 4. */
@@ -445,8 +474,8 @@ export interface OwnedDisposableFixtureHandle {
   revalidateProbe?(): Promise<DisposableFixtureProcessProbe>
   readEventLog(): Promise<string>
   readState(): Promise<DisposableFixtureStateSnapshot | undefined>
-  /** Gracefully stop and ALWAYS join/reap the owned fixture process (never raw `process.kill`). */
-  terminateAndJoin(graceMs: number): Promise<void>
+  /** Gracefully stop and ALWAYS join/reap the owned fixture process within a hard bound. */
+  terminateAndJoin(graceMs: number): Promise<OwnedDisposableFixtureReapResult | void>
 }
 
 /** Narrow injectable OS/operator seams for {@link DesktopAssistQualificationController}. */
@@ -456,9 +485,11 @@ export interface QualificationRuntimeOps {
   readonly probeDisplays: () => Promise<readonly QualificationDisplayInfo[]>
   readonly spawnDisposableFixture: (options: {
     readonly delayedAxMs: number
+    readonly signal?: AbortSignal
+    readonly readyTimeoutMs?: number
   }) => Promise<OwnedDisposableFixtureHandle>
   readonly readSessionJsonl: (sessionId: string) => Promise<string | undefined>
-  readonly checkFocusStolenToFixture?: (fixturePid: number) => Promise<boolean>
+  readonly checkFocusStolenToFixture?: (fixturePid: number) => Promise<QualificationFocusCheckResult>
   readonly collectBarTransitions?: (context: {
     readonly runId: string
     readonly sessionId: string
@@ -664,11 +695,20 @@ export function verifyDisposableFixtureProcess(
   probe: DisposableFixtureProcessProbe,
   expectedSigningTeam = 'adhoc',
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (probe.alive === false) {
+    return { ok: false, reason: `disposable fixture process pid ${String(probe.pid)} is no longer alive` }
+  }
   if (!Number.isInteger(probe.pid) || probe.pid <= 1) {
     return { ok: false, reason: `invalid disposable fixture PID (${String(probe.pid)})` }
   }
   if (probe.startTime.trim() === '') {
     return { ok: false, reason: 'disposable fixture probe missing kernel startTime' }
+  }
+  if (probe.initialStartTime !== undefined && probe.initialStartTime.trim() !== '' && probe.initialStartTime !== probe.startTime) {
+    return {
+      ok: false,
+      reason: `disposable fixture birth startTime changed from '${probe.initialStartTime}' to '${probe.startTime}' (PID reuse or restart)`,
+    }
   }
   if (probe.arch !== 'arm64') {
     return { ok: false, reason: `disposable fixture arch '${probe.arch}' does not match required 'arm64'` }
@@ -903,6 +943,8 @@ export function parseWorkerSessionJsonl(
 ): ParsedWorkerSessionLog {
   const lines = rawJsonl.split('\n').map(l => l.trim()).filter(l => l.length > 0)
   const toolCallNames: string[] = []
+  const callNameById = new Map<string, string>()
+  const completedToolNames: string[] = []
   const turnEndKinds: string[] = []
   let validHeader = false
   let sessionId = ''
@@ -910,6 +952,9 @@ export function parseWorkerSessionJsonl(
   let hasCwd = false
   let stepCount = 0
   let userMessageCount = 0
+  let toolResultSeen = false
+  let failedToolResultCount = 0
+  let abortedToolResultCount = 0
 
   const [first, ...rest] = lines
   if (first !== undefined) {
@@ -943,6 +988,36 @@ export function parseWorkerSessionJsonl(
       userMessageCount += 1
     } else if (ev.type === 'tool/call' && data !== undefined && typeof data.name === 'string') {
       toolCallNames.push(data.name)
+      const callId = typeof data.callId === 'string'
+        ? data.callId
+        : typeof data.toolCallId === 'string'
+          ? data.toolCallId
+          : typeof data.id === 'string'
+            ? data.id
+            : undefined
+      if (callId !== undefined && callId.length > 0) {
+        callNameById.set(callId, data.name)
+      }
+    } else if (ev.type === 'tool/result' && data !== undefined) {
+      toolResultSeen = true
+      const status = typeof data.status === 'string' ? data.status : undefined
+      if (status === 'aborted' || status === 'cancelled' || data.aborted === true) {
+        abortedToolResultCount += 1
+      } else if (data.isError === true || status === 'error') {
+        failedToolResultCount += 1
+      } else {
+        const callId = typeof data.callId === 'string'
+          ? data.callId
+          : typeof data.toolCallId === 'string'
+            ? data.toolCallId
+            : undefined
+        const resolvedName = typeof data.name === 'string'
+          ? data.name
+          : (callId !== undefined ? callNameById.get(callId) : undefined)
+        if (resolvedName !== undefined) {
+          completedToolNames.push(resolvedName)
+        }
+      }
     } else if (ev.type === 'turn/end' && data !== undefined) {
       const reason = typeof data.reason === 'object' && data.reason !== null && !Array.isArray(data.reason)
         ? (data.reason as Record<string, unknown>)
@@ -962,6 +1037,7 @@ export function parseWorkerSessionJsonl(
     userMessageCount,
     toolCallNames,
     turnEndKinds,
+    ...(toolResultSeen ? { completedToolNames, failedToolResultCount, abortedToolResultCount } : {}),
   }
 }
 
@@ -1013,7 +1089,9 @@ export function decodeQualificationControlHostEvent(
 }
 
 interface BoundControlTracker {
-  record(raw: DesktopAssistHostEvent): void
+  record(raw: DesktopAssistHostEvent, observedAtNs: number): void
+  markTerminal(terminalMonotonicNs: number): void
+  readonly guidanceTimestampsNs: readonly number[]
   finalize(bound: {
     readonly runId: string
     readonly sessionId: string
@@ -1030,7 +1108,9 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
   let nativeStart: { readonly monotonicNs: number; readonly revocationSeq: number } | undefined
   let lastMonotonicNs = runStartMonotonicNs
   let lastSeq = -1
+  let terminalCutoffNs = Number.POSITIVE_INFINITY
   let anomalyReason: string | undefined
+  const guidanceTimestampsNs: number[] = []
   const rawTransitions: Array<{
     readonly action: QualificationControlAction
     readonly monotonicNs: number
@@ -1039,13 +1119,33 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
   const seenKeys = new Set<string>()
 
   return {
-    record(raw: DesktopAssistHostEvent): void {
+    guidanceTimestampsNs,
+
+    markTerminal(terminalMonotonicNs: number): void {
+      if (terminalCutoffNs === Number.POSITIVE_INFINITY) {
+        terminalCutoffNs = terminalMonotonicNs
+      }
+    },
+
+    record(raw: DesktopAssistHostEvent, observedAtNs: number): void {
+      if (raw.type === 'step_guidance') {
+        if (terminalCutoffNs !== Number.POSITIVE_INFINITY) {
+          anomalyReason ??= 'post-terminal step_guidance event rejected'
+          return
+        }
+        guidanceTimestampsNs.push(observedAtNs)
+        return
+      }
       const decoded = decodeQualificationControlHostEvent(raw)
       if (decoded === undefined) {
         const candidateType: string = raw.type
         if (candidateType === 'native_start_confirmed' || candidateType === 'control_event') {
           anomalyReason ??= 'malformed or non-integer native_start_confirmed / control_event payload'
         }
+        return
+      }
+      if (terminalCutoffNs !== Number.POSITIVE_INFINITY) {
+        anomalyReason ??= `post-terminal Host event '${decoded.type}' rejected`
         return
       }
       if (decoded.monotonicNs < lastMonotonicNs || decoded.revocationSeq < lastSeq) {
@@ -1081,20 +1181,21 @@ function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControl
       if (anomalyReason !== undefined) {
         return { nativeStartConfirmed: false, transitions: [], anomalyReason }
       }
-      if (nativeStart !== undefined && nativeStart.monotonicNs > bound.runEndMonotonicNs) {
+      const upperBoundNs = Math.min(bound.runEndMonotonicNs, terminalCutoffNs)
+      if (nativeStart !== undefined && nativeStart.monotonicNs > upperBoundNs) {
         return {
           nativeStartConfirmed: false,
           transitions: [],
-          anomalyReason: 'native_start_confirmed timestamp exceeded runEndMonotonicNs',
+          anomalyReason: 'native_start_confirmed timestamp exceeded run/terminal bound',
         }
       }
       const transitions: NativeBarTransitionObservation[] = []
       for (const item of rawTransitions) {
-        if (item.monotonicNs > bound.runEndMonotonicNs) {
+        if (item.monotonicNs > upperBoundNs) {
           return {
             nativeStartConfirmed: false,
             transitions: [],
-            anomalyReason: `control_event '${item.action}' timestamp exceeded runEndMonotonicNs`,
+            anomalyReason: `control_event '${item.action}' timestamp exceeded run/terminal bound`,
           }
         }
         transitions.push({
@@ -1153,6 +1254,9 @@ function validateCoreRunCorrelation(
   }
   if (!run.teardownConfirmed) {
     return 'Host teardown confirmation did not succeed'
+  }
+  if (run.fixtureReapConfirmed === false) {
+    return 'owned disposable fixture reap was not confirmed within teardown bound'
   }
   if (!run.coldHistoryConfirmed) {
     return 'cold read-only SQLite history did not confirm teardown for session'
@@ -1249,13 +1353,36 @@ export function evaluateQualificationEvidence(
       if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
+      if (bundle.run.focusCheckFailedReason !== undefined) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `inconclusive foreground focus observation: ${bundle.run.focusCheckFailedReason}`,
+        }
+      }
       if (bundle.run.focusChecksPerformed < 1) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'missing foreground focus verification during background edits' }
+        return { id: scenarioId, required: true, status: 'failed', detail: 'missing affirmative foreground focus observation during background edits' }
       }
       const fixtureGainedFocus = fixCheck.fixtureEvents.events.some(e => e.type === 'fixture_focus_gained')
         || (fixCheck.fixtureState.focusGainedCount ?? 0) > 0
       if (bundle.run.focusStolenToFixture || fixtureGainedFocus) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'background edit stole focus to disposable fixture' }
+      }
+      if (
+        bundle.run.independentForegroundPids !== undefined
+        && (
+          bundle.run.independentForegroundPids.length === 0
+          || bundle.run.independentForegroundPids.some(p => !Number.isInteger(p) || p <= 1 || p === fixCheck.fixtureState.pid)
+        )
+      ) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'foreground focus history did not confirm continued independent foreground app' }
+      }
+      if (
+        fixCheck.fixtureEvents.events.some(e => e.type === 'third_window_opened')
+        || (fixCheck.fixtureState.windowCount !== undefined && fixCheck.fixtureState.windowCount !== 2)
+      ) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'unexpected extra window opened during two-window edit qualification' }
       }
       if (bundle.run.workerOutcome !== 'completed' || bundle.run.verifiedEdits < 2) {
         return {
@@ -1265,11 +1392,44 @@ export function evaluateQualificationEvidence(
           detail: `expected completed worker with >= 2 verified edits (got outcome=${bundle.run.workerOutcome}, verifiedEdits=${String(bundle.run.verifiedEdits)})`,
         }
       }
-      const proposeEditCount = bundle.run.sessionLog === undefined
-        ? 0
-        : bundle.run.sessionLog.toolCallNames.filter(n => n === 'propose_edit').length
+      const editLog = bundle.run.sessionLog
+      if (editLog === undefined) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'missing worker session JSONL for two-window edit run' }
+      }
+      const lastEditTurnEnd = editLog.turnEndKinds[editLog.turnEndKinds.length - 1]
+      if (lastEditTurnEnd !== 'completed') {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `worker session JSONL final turn ended as '${lastEditTurnEnd ?? 'none'}' contradicting completed worker outcome`,
+        }
+      }
+      if (!editLog.toolCallNames.includes('observe_app')) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'worker session JSONL missing observe_app call before two-window edits' }
+      }
+      const proposeEditCount = editLog.toolCallNames.filter(n => n === 'propose_edit').length
       if (proposeEditCount < 2) {
         return { id: scenarioId, required: true, status: 'failed', detail: `worker session JSONL expected >= 2 propose_edit tool calls (got ${String(proposeEditCount)})` }
+      }
+      if ((editLog.failedToolResultCount ?? 0) > 0 || (editLog.abortedToolResultCount ?? 0) > 0) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `worker session JSONL recorded failed/aborted tool results (failed=${String(editLog.failedToolResultCount ?? 0)}, aborted=${String(editLog.abortedToolResultCount ?? 0)})`,
+        }
+      }
+      if (editLog.completedToolNames !== undefined) {
+        const completedEditResults = editLog.completedToolNames.filter(n => n === 'propose_edit').length
+        if (completedEditResults < 2) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: `worker session JSONL expected >= 2 completed propose_edit tool results (got ${String(completedEditResults)})`,
+          }
+        }
       }
       const verifiedOutcomeControls = new Set(
         bundle.run.hostEvents
@@ -1336,25 +1496,37 @@ export function evaluateQualificationEvidence(
       }
       const runErr = validateCoreRunCorrelation(bundle.run)
       if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
+      if (bundle.run.workerOutcome !== 'completed') {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `Guide me worker outcome must be 'completed' (got '${bundle.run.workerOutcome}')`,
+        }
+      }
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
       const automatedWrites = fixCheck.fixtureEvents.events.filter(e => e.type === 'field_write')
       if (automatedWrites.length > 0) {
         return { id: scenarioId, required: true, status: 'failed', detail: `Guide me produced ${String(automatedWrites.length)} unexpected automated field_write event(s)` }
       }
-      const guidanceEvents = bundle.run.hostEvents.filter(e => e.type === 'step_guidance')
-      if (guidanceEvents.length < 2) {
+      const guidanceEvents = bundle.run.hostEvents.filter(
+        (e): e is Extract<DesktopAssistHostEvent, { type: 'step_guidance' }> => e.type === 'step_guidance',
+      )
+      const distinctGuidance = new Set(guidanceEvents.map(g => `${g.label.trim()}\0${g.instruction.trim()}`))
+      if (guidanceEvents.length < 2 || distinctGuidance.size < 2) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: `Guide me expected >= 2 step_guidance events proving fresh observation after Next (got ${String(guidanceEvents.length)})`,
+          detail: `Guide me expected >= 2 distinct step_guidance events proving fresh guidance after Next (total=${String(guidanceEvents.length)}, distinct=${String(distinctGuidance.size)})`,
         }
       }
       const guideTransitions = bundle.run.barTransitions ?? []
       let guidePrevSeq = -1
       let guidePrevTimeNs = bundle.run.runStartMonotonicNs
       let guideNextIdx = -1
+      let guideNextTimeNs = -1
       let guideObserverPauseIdx = -1
       let guideResumeIdx = -1
       for (const [i, t] of guideTransitions.entries()) {
@@ -1389,7 +1561,10 @@ export function evaluateQualificationEvidence(
             detail: `Guide '${t.action}' failed to advance monotonic revocationSeq`,
           }
         }
-        if (t.action === 'next' && guideNextIdx === -1) guideNextIdx = i
+        if (t.action === 'next' && guideNextIdx === -1) {
+          guideNextIdx = i
+          guideNextTimeNs = t.monotonicNs
+        }
         if (t.action === 'observer_pause' && guideObserverPauseIdx === -1) guideObserverPauseIdx = i
         if (t.action === 'resume') guideResumeIdx = i
         guidePrevSeq = t.revocationSeq
@@ -1403,19 +1578,32 @@ export function evaluateQualificationEvidence(
           detail: 'Guide run missing verified run-correlated Next control_event',
         }
       }
-      const guideSessionLog = bundle.run.sessionLog
       if (
-        guideSessionLog === undefined
-        || !guideSessionLog.toolCallNames.includes('point_to_control')
-        || guideSessionLog.stepCount < 2
-        || guideSessionLog.userMessageCount < 2
-        || !guideSessionLog.turnEndKinds.includes('completed')
+        bundle.run.guidanceTimestampsNs !== undefined
+        && !bundle.run.guidanceTimestampsNs.some(ns => ns >= guideNextTimeNs)
       ) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: 'Guide worker session JSONL missing point_to_control + refreshed post-Next step/completed turn',
+          detail: 'Guide run did not emit refreshed step_guidance after Next control_event',
+        }
+      }
+      const guideSessionLog = bundle.run.sessionLog
+      const guideLastTurnEnd = guideSessionLog?.turnEndKinds[guideSessionLog.turnEndKinds.length - 1]
+      if (
+        guideSessionLog === undefined
+        || !guideSessionLog.toolCallNames.includes('observe_app')
+        || !guideSessionLog.toolCallNames.includes('point_to_control')
+        || guideSessionLog.stepCount < 2
+        || guideSessionLog.userMessageCount < 2
+        || guideLastTurnEnd !== 'completed'
+      ) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: 'Guide worker session JSONL missing observe_app + point_to_control + refreshed post-Next completed turn',
         }
       }
 
@@ -1433,6 +1621,14 @@ export function evaluateQualificationEvidence(
         }
         const editRunErr = validateCoreRunCorrelation(editRun)
         if (editRunErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: `Edit Take over/Resume run invalid: ${editRunErr}` }
+        if (editRun.workerOutcome !== 'completed') {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: `Edit Take over/Resume worker outcome must be 'completed' (got '${editRun.workerOutcome}')`,
+          }
+        }
         const editTransitions = editRun.barTransitions ?? []
         let editPrevSeq = -1
         let editPrevTimeNs = editRun.runStartMonotonicNs
@@ -1819,6 +2015,26 @@ async function raceWithBudgetAndSignal<T>(
   })
 }
 
+function formatErr(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function computeRemainingBudgetMs(
+  deadlineNs: number,
+  nowMonotonicNs: () => number,
+  label: string,
+  signal?: AbortSignal,
+): number {
+  if (signal?.aborted) {
+    throw new Error(`cancelled before ${label}`)
+  }
+  const rem = Math.ceil((deadlineNs - nowMonotonicNs()) / 1_000_000)
+  if (rem <= 0) {
+    throw new Error(`monotonic run budget exhausted before ${label}`)
+  }
+  return rem
+}
+
 /** Options for {@link DesktopAssistQualificationController}. */
 export interface QualificationControllerOptions {
   readonly service: QualificationHostService
@@ -1828,26 +2044,344 @@ export interface QualificationControllerOptions {
   readonly fixtureSigningTeam?: string
   readonly fixtureReapGraceMs?: number
   readonly runTimeoutMs?: number
+  readonly teardownTimeoutMs?: number
   readonly locale?: 'en' | 'zh'
 }
 
 /**
  * Real invoking consumer of {@link DesktopAssistService.launchTask} strictly pinned to the
  * isolated, signed disposable two-window qualification fixture (`dev.octopus.assist.two-window-fixture`).
- * Always joins and reaps its owned disposable fixture process on every exit path and propagates
- * cancellation and monotonic timeouts into Host stop and fixture teardown.
+ * Enforces one absolute monotonic budget across probes, fixture spawn, launch, handshake, and result,
+ * separately bounds Host stop and fixture reap, refuses exited or restarted fixture processes, and
+ * converts every lifecycle error into a named {@link QualificationScenarioResult}.
  */
 export class DesktopAssistQualificationController {
   private readonly fixtureSigningTeam: string
   private readonly fixtureReapGraceMs: number
   private readonly runTimeoutMs: number
+  private readonly teardownTimeoutMs: number
   private readonly locale: 'en' | 'zh'
 
   constructor(private readonly opts: QualificationControllerOptions) {
     this.fixtureSigningTeam = opts.fixtureSigningTeam ?? 'adhoc'
     this.fixtureReapGraceMs = opts.fixtureReapGraceMs ?? 1500
     this.runTimeoutMs = opts.runTimeoutMs ?? 120_000
+    this.teardownTimeoutMs = opts.teardownTimeoutMs ?? 5_000
     this.locale = opts.locale ?? 'zh'
+  }
+
+  private async executePinnedHostSession(
+    input: {
+      readonly mode: 'guide' | 'edit'
+      readonly taskText: string
+      readonly allowedDocuments: readonly string[]
+      readonly fixture: OwnedDisposableFixtureHandle
+      readonly initialStartTime: string
+      readonly deadlineNs: number
+      readonly signal?: AbortSignal | undefined
+      readonly afterHandshake?: (ctx: {
+        readonly runId: string
+        readonly sessionId: string
+        readonly fixturePid: number
+      }) => Promise<void>
+    },
+  ): Promise<
+    | { readonly ok: true; readonly run: QualificationRunObservation; readonly liveProbe: DisposableFixtureProcessProbe }
+    | { readonly ok: false; readonly status: 'failed' | 'skipped'; readonly detail: string }
+  > {
+    const remainingMs = (label: string): number =>
+      computeRemainingBudgetMs(input.deadlineNs, this.opts.ops.nowMonotonicNs, label, input.signal)
+
+    let liveProbe: DisposableFixtureProcessProbe
+    try {
+      liveProbe = input.fixture.revalidateProbe !== undefined
+        ? await raceWithBudgetAndSignal(
+          input.fixture.revalidateProbe(),
+          remainingMs('fixture revalidateProbe'),
+          'fixture revalidateProbe',
+          input.signal,
+        )
+        : input.fixture.probe
+    } catch (err: unknown) {
+      return { ok: false, status: 'failed', detail: formatErr(err) }
+    }
+
+    if (input.fixture.pid !== liveProbe.pid) {
+      return {
+        ok: false,
+        status: 'failed',
+        detail: `disposable fixture handle PID (${String(input.fixture.pid)}) disagrees with revalidated probe PID (${String(liveProbe.pid)})`,
+      }
+    }
+    if (input.initialStartTime.trim() !== '' && liveProbe.startTime !== input.initialStartTime) {
+      return {
+        ok: false,
+        status: 'failed',
+        detail: `disposable fixture birth startTime changed from '${input.initialStartTime}' to '${liveProbe.startTime}' (PID reuse or restart)`,
+      }
+    }
+    const procCheck = verifyDisposableFixtureProcess(liveProbe, this.fixtureSigningTeam)
+    if (!procCheck.ok) {
+      return { ok: false, status: 'failed', detail: procCheck.reason }
+    }
+
+    const hostEvents: DesktopAssistHostEvent[] = []
+    const runStartMonotonicNs = this.opts.ops.nowMonotonicNs()
+    const controlTracker = createBoundRunControlTracker(runStartMonotonicNs)
+
+    let launchBudgetMs: number
+    try {
+      launchBudgetMs = remainingMs('DesktopAssistService.launchTask')
+    } catch (budgetErr: unknown) {
+      return { ok: false, status: 'failed', detail: formatErr(budgetErr) }
+    }
+
+    const launchPromise = this.opts.service.launchTask({
+      mode: input.mode,
+      taskText: input.taskText,
+      targetPid: liveProbe.pid,
+      targetBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
+      targetSigningTeam: this.fixtureSigningTeam,
+      targetVersion: QUALIFICATION_FIXTURE_VERSION,
+      appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+      allowedDocuments: input.allowedDocuments,
+      preferTextOnly: true,
+      locale: this.locale,
+      signingMode: this.opts.buildIdentity.signingMode,
+      ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
+      onEvent: (event) => {
+        hostEvents.push(event)
+        controlTracker.record(event, this.opts.ops.nowMonotonicNs())
+      },
+    })
+
+    let launchOutcome: DesktopAssistLaunchOutcome
+    try {
+      launchOutcome = await raceWithBudgetAndSignal(
+        launchPromise,
+        launchBudgetMs,
+        'DesktopAssistService.launchTask',
+        input.signal,
+      )
+    } catch (launchWaitErr: unknown) {
+      void launchPromise.then((late) => {
+        if (late.ok) {
+          void raceWithBudgetAndSignal(late.stop(), this.teardownTimeoutMs, 'late launch stop')
+        }
+      }, () => undefined)
+      return { ok: false, status: 'failed', detail: formatErr(launchWaitErr) }
+    }
+
+    if (!launchOutcome.ok) {
+      const preconditionRefusals = new Set([
+        'POLICY_DISABLED',
+        'CARRIER_ANCESTRY_UNVERIFIED',
+        'CARRIER_SHELL_LIVENESS_UNAVAILABLE',
+        'UNSUPPORTED_PLATFORM',
+      ])
+      return {
+        ok: false,
+        status: preconditionRefusals.has(launchOutcome.code) ? 'skipped' : 'failed',
+        detail: `DesktopAssistService.launchTask refused (${launchOutcome.code}): ${launchOutcome.reason}`,
+      }
+    }
+
+    let barTransitions: readonly NativeBarTransitionObservation[] | undefined
+    let focusChecksPerformed = 0
+    let focusStolenToFixture = false
+    let focusCheckFailedReason: string | undefined
+    const independentForegroundPids: number[] = []
+    let handshakeOk = false
+    let sessionId = ''
+    let sessionIdMismatch = false
+    let workerOutcome = 'incomplete'
+    let verifiedEdits = 0
+    let teardownConfirmed = false
+    let teardownError: string | undefined
+    let waitError: string | undefined
+
+    const recordFocusCheck = async (): Promise<void> => {
+      if (this.opts.ops.checkFocusStolenToFixture === undefined) return
+      const check = await raceWithBudgetAndSignal(
+        this.opts.ops.checkFocusStolenToFixture(liveProbe.pid),
+        remainingMs('checkFocusStolenToFixture'),
+        'checkFocusStolenToFixture',
+        input.signal,
+      )
+      if (!check.ok) {
+        focusCheckFailedReason ??= check.reason
+        return
+      }
+      focusChecksPerformed += 1
+      if (check.focusStolen) {
+        focusStolenToFixture = true
+      } else {
+        independentForegroundPids.push(check.frontmostPid)
+      }
+    }
+
+    try {
+      const policyHandshakeCapMs = this.opts.service.policy.confirmationTimeoutMs
+        + this.opts.service.policy.helperHandshakeTimeoutMs
+      const handshake = await raceWithBudgetAndSignal(
+        launchOutcome.handshakeReady,
+        Math.min(remainingMs('handshakeReady'), policyHandshakeCapMs),
+        'handshakeReady',
+        input.signal,
+      )
+      handshakeOk = handshake.ok
+      sessionId = handshake.sessionId ?? ''
+
+      if (handshakeOk) {
+        await recordFocusCheck()
+        if (input.afterHandshake !== undefined) {
+          await input.afterHandshake({ runId: launchOutcome.runId, sessionId, fixturePid: liveProbe.pid })
+        }
+      }
+
+      const terminal = await raceWithBudgetAndSignal(
+        launchOutcome.result,
+        remainingMs('worker_result'),
+        'worker_result',
+        input.signal,
+      )
+      controlTracker.markTerminal(this.opts.ops.nowMonotonicNs())
+
+      if (terminal !== undefined) {
+        if (terminal.sessionId !== undefined && terminal.sessionId.length > 0) {
+          if (sessionId.length > 0 && terminal.sessionId !== sessionId) {
+            sessionIdMismatch = true
+          } else {
+            sessionId = terminal.sessionId
+          }
+        }
+        workerOutcome = terminal.outcome
+        verifiedEdits = terminal.verifiedEdits
+      }
+
+      if (handshakeOk) {
+        await recordFocusCheck()
+        if (this.opts.ops.collectBarTransitions !== undefined) {
+          barTransitions = await raceWithBudgetAndSignal(
+            this.opts.ops.collectBarTransitions({
+              runId: launchOutcome.runId,
+              sessionId,
+              helperPid: launchOutcome.helperPid,
+            }),
+            remainingMs('collectBarTransitions'),
+            'collectBarTransitions',
+            input.signal,
+          )
+        }
+      }
+    } catch (err: unknown) {
+      waitError = formatErr(err)
+    } finally {
+      controlTracker.markTerminal(this.opts.ops.nowMonotonicNs())
+      try {
+        const td = await raceWithBudgetAndSignal(
+          launchOutcome.stop(),
+          this.teardownTimeoutMs,
+          'launchOutcome.stop',
+        )
+        teardownConfirmed = td.confirmed
+      } catch (stopErr: unknown) {
+        teardownConfirmed = false
+        teardownError = formatErr(stopErr)
+      }
+    }
+
+    if (waitError !== undefined) {
+      return { ok: false, status: 'failed', detail: waitError }
+    }
+    if (teardownError !== undefined) {
+      return { ok: false, status: 'failed', detail: `unconfirmed Host teardown: ${teardownError}` }
+    }
+    if (sessionIdMismatch) {
+      return {
+        ok: false,
+        status: 'failed',
+        detail: 'terminal worker_result sessionId disagreed with handshakeReady sessionId',
+      }
+    }
+
+    const runEndMonotonicNs = this.opts.ops.nowMonotonicNs()
+    const controlSummary = controlTracker.finalize({
+      runId: launchOutcome.runId,
+      sessionId,
+      helperPid: launchOutcome.helperPid,
+      runEndMonotonicNs,
+    })
+    if (controlSummary.anomalyReason !== undefined) {
+      return { ok: false, status: 'failed', detail: controlSummary.anomalyReason }
+    }
+    if (handshakeOk && !controlSummary.nativeStartConfirmed) {
+      return {
+        ok: false,
+        status: 'failed',
+        detail: 'missing validated native_start_confirmed Host event for this run (Primary native/control event producer required)',
+      }
+    }
+    const effectiveTransitions = controlSummary.transitions.length > 0
+      ? controlSummary.transitions
+      : barTransitions
+
+    let coldHistoryConfirmed = false
+    let sessionLog: ParsedWorkerSessionLog | undefined
+    try {
+      if (sessionId.length > 0) {
+        const overview = await raceWithBudgetAndSignal(
+          this.opts.service.readColdHistoryOverview({ hasAssistSessionTraces: true }),
+          remainingMs('readColdHistoryOverview'),
+          'readColdHistoryOverview',
+          input.signal,
+        )
+        if (overview.status === 'ok') {
+          coldHistoryConfirmed = overview.tasks.some(
+            t => t.sessionId === sessionId && t.teardownConfirmed,
+          )
+        }
+        const rawSession = await raceWithBudgetAndSignal(
+          this.opts.ops.readSessionJsonl(sessionId),
+          remainingMs('readSessionJsonl'),
+          'readSessionJsonl',
+          input.signal,
+        )
+        if (rawSession !== undefined) {
+          sessionLog = parseWorkerSessionJsonl(rawSession, sessionId)
+        }
+      }
+    } catch (postErr: unknown) {
+      return { ok: false, status: 'failed', detail: formatErr(postErr) }
+    }
+
+    const runObservation: QualificationRunObservation = {
+      runId: launchOutcome.runId,
+      sessionId,
+      supervisorPid: launchOutcome.supervisorPid,
+      helperPid: launchOutcome.helperPid,
+      helperPgid: launchOutcome.helperPgid,
+      runStartMonotonicNs,
+      runEndMonotonicNs,
+      handshakeOk,
+      nativeStartConfirmed: controlSummary.nativeStartConfirmed,
+      workerOutcome,
+      verifiedEdits,
+      hostEvents,
+      ...(controlTracker.guidanceTimestampsNs.length > 0
+        ? { guidanceTimestampsNs: [...controlTracker.guidanceTimestampsNs] }
+        : {}),
+      teardownConfirmed,
+      coldHistoryConfirmed,
+      focusChecksPerformed,
+      focusStolenToFixture,
+      ...(focusCheckFailedReason === undefined ? {} : { focusCheckFailedReason }),
+      ...(independentForegroundPids.length > 0 ? { independentForegroundPids } : {}),
+      ...(sessionLog === undefined ? {} : { sessionLog }),
+      ...(effectiveTransitions === undefined ? {} : { barTransitions: effectiveTransitions }),
+    }
+
+    return { ok: true, run: runObservation, liveProbe }
   }
 
   /**
@@ -1862,26 +2396,78 @@ export class DesktopAssistQualificationController {
     scenarioId: QualificationScenarioId,
     runOptions?: { readonly signal?: AbortSignal; readonly runTimeoutMs?: number },
   ): Promise<QualificationScenarioResult> {
+    const signal = runOptions?.signal
+    if (signal?.aborted) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'failed',
+        detail: `cancelled before starting ${scenarioId}`,
+      }
+    }
+
     const spec = QUALIFICATION_SCENARIO_SPECS[scenarioId]
     const buildErr = validateBuildIdentity(this.opts.buildIdentity)
     if (buildErr !== undefined) {
       return { id: scenarioId, required: true, status: 'failed', detail: buildErr }
     }
 
-    const permissions = await this.opts.ops.probePermissions()
-    const displays = await this.opts.ops.probeDisplays()
+    const totalBudgetMs = runOptions?.runTimeoutMs ?? this.runTimeoutMs
+    const deadlineNs = this.opts.ops.nowMonotonicNs() + Math.max(10, totalBudgetMs) * 1_000_000
+    const remainingMs = (label: string): number =>
+      computeRemainingBudgetMs(deadlineNs, this.opts.ops.nowMonotonicNs, label, signal)
+
+    let permissions: QualificationPermissionProbe
+    let displays: readonly QualificationDisplayInfo[]
+    try {
+      const permBudgetMs = remainingMs('probePermissions')
+      permissions = await raceWithBudgetAndSignal(
+        this.opts.ops.probePermissions(),
+        permBudgetMs,
+        'probePermissions',
+        signal,
+      )
+      const dispBudgetMs = remainingMs('probeDisplays')
+      displays = await raceWithBudgetAndSignal(
+        this.opts.ops.probeDisplays(),
+        dispBudgetMs,
+        'probeDisplays',
+        signal,
+      )
+    } catch (preflightErr: unknown) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'failed',
+        detail: formatErr(preflightErr),
+      }
+    }
 
     if (scenarioId === 'line266-tcc-permission-permutations-and-revocation') {
-      const tccPermutations = this.opts.ops.collectTccPermutations === undefined
-        ? []
-        : await this.opts.ops.collectTccPermutations()
-      return evaluateQualificationEvidence(scenarioId, {
-        build: this.opts.buildIdentity,
-        permissions,
-        displays,
-        operatorInteractive: this.opts.operatorInteractive,
-        tccPermutations,
-      })
+      try {
+        const tccPermutations = this.opts.ops.collectTccPermutations === undefined
+          ? []
+          : await raceWithBudgetAndSignal(
+            this.opts.ops.collectTccPermutations(),
+            remainingMs('collectTccPermutations'),
+            'collectTccPermutations',
+            signal,
+          )
+        return evaluateQualificationEvidence(scenarioId, {
+          build: this.opts.buildIdentity,
+          permissions,
+          displays,
+          operatorInteractive: this.opts.operatorInteractive,
+          tccPermutations,
+        })
+      } catch (tccErr: unknown) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: formatErr(tccErr),
+        }
+      }
     }
 
     if (!this.opts.operatorInteractive) {
@@ -1908,7 +2494,7 @@ export class DesktopAssistQualificationController {
 
     /* Fail/skip closed early for scenarios whose live OS/hardware collectors are not yet wired.
        Group 2 receives native_start_confirmed & control_event directly from the bound launch onEvent
-       closure without needing a separate bar-transition collector. */
+       closure and runs its separate Edit takeover/resume trial natively when needed. */
     if (scenarioId === 'line266-dual-display-and-two-session-isolation' && this.opts.ops.collectDualDisplayObservation === undefined) {
       return {
         id: scenarioId,
@@ -1952,269 +2538,206 @@ export class DesktopAssistQualificationController {
     }
 
     const fixtureSpawnMonotonicNs = this.opts.ops.nowMonotonicNs()
-    const fixture = await this.opts.ops.spawnDisposableFixture({ delayedAxMs: spec.delayedAxMs })
+    let fixture: OwnedDisposableFixtureHandle
     try {
-      const liveProbe = fixture.revalidateProbe !== undefined
-        ? await fixture.revalidateProbe()
-        : fixture.probe
-      if (fixture.pid !== liveProbe.pid) {
-        return {
-          id: scenarioId,
-          required: true,
-          status: 'failed',
-          detail: `disposable fixture handle PID (${String(fixture.pid)}) disagrees with revalidated probe PID (${String(liveProbe.pid)})`,
-        }
+      const spawnBudgetMs = remainingMs('spawnDisposableFixture')
+      fixture = await raceWithBudgetAndSignal(
+        this.opts.ops.spawnDisposableFixture({
+          delayedAxMs: spec.delayedAxMs,
+          ...(signal === undefined ? {} : { signal }),
+          readyTimeoutMs: spawnBudgetMs,
+        }),
+        spawnBudgetMs,
+        'spawnDisposableFixture',
+        signal,
+      )
+    } catch (spawnErr: unknown) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'failed',
+        detail: formatErr(spawnErr),
       }
-      const procCheck = verifyDisposableFixtureProcess(liveProbe, this.fixtureSigningTeam)
-      if (!procCheck.ok) {
-        return { id: scenarioId, required: true, status: 'failed', detail: procCheck.reason }
-      }
+    }
 
-      const hostEvents: DesktopAssistHostEvent[] = []
-      const runStartMonotonicNs = this.opts.ops.nowMonotonicNs()
-      const controlTracker = createBoundRunControlTracker(runStartMonotonicNs)
+    const initialStartTime = fixture.probe.initialStartTime ?? fixture.probe.startTime
+    let scenarioResult: QualificationScenarioResult | undefined
+    let dualDisplayIsolation: DualDisplayIsolationObservation | undefined
+    let tauriShellStall: TauriShellStallObservation | undefined
+    let delayedSetterMatrix: DelayedSetterMatrixObservation | undefined
+    let fixtureReapConfirmed = true
+    let fixtureReapReason = ''
 
-      const launchOutcome = await this.opts.service.launchTask({
+    try {
+      const primarySession = await this.executePinnedHostSession({
         mode: spec.mode,
         taskText: spec.taskText,
-        targetPid: liveProbe.pid,
-        targetBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
-        targetSigningTeam: this.fixtureSigningTeam,
-        targetVersion: QUALIFICATION_FIXTURE_VERSION,
-        appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
         allowedDocuments: spec.allowedDocuments,
-        preferTextOnly: true,
-        locale: this.locale,
-        signingMode: this.opts.buildIdentity.signingMode,
-        ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
-        onEvent: (event) => {
-          hostEvents.push(event)
-          controlTracker.record(event)
+        fixture,
+        initialStartTime,
+        deadlineNs,
+        signal,
+        afterHandshake: async ({ runId, sessionId, fixturePid }) => {
+          if (scenarioId === 'line266-dual-display-and-two-session-isolation'
+            && this.opts.ops.collectDualDisplayObservation !== undefined) {
+            dualDisplayIsolation = await raceWithBudgetAndSignal(
+              this.opts.ops.collectDualDisplayObservation({ runId, sessionId, fixturePid }),
+              remainingMs('collectDualDisplayObservation'),
+              'collectDualDisplayObservation',
+              signal,
+            )
+          }
+          if (scenarioId === 'line266-tauri-shell-hang-and-crash-recovery'
+            && this.opts.ops.collectTauriShellStall !== undefined) {
+            tauriShellStall = await raceWithBudgetAndSignal(
+              this.opts.ops.collectTauriShellStall({ runId, sessionId }),
+              remainingMs('collectTauriShellStall'),
+              'collectTauriShellStall',
+              signal,
+            )
+          }
+          if (scenarioId === 'line266-delayed-setter-and-user-interference'
+            && this.opts.ops.runDelayedSetterTrials !== undefined) {
+            delayedSetterMatrix = await raceWithBudgetAndSignal(
+              this.opts.ops.runDelayedSetterTrials({ fixture, delayedAxMs: spec.delayedAxMs }),
+              remainingMs('runDelayedSetterTrials'),
+              'runDelayedSetterTrials',
+              signal,
+            )
+          }
         },
       })
 
-      if (!launchOutcome.ok) {
-        const preconditionRefusals = new Set([
-          'POLICY_DISABLED',
-          'CARRIER_ANCESTRY_UNVERIFIED',
-          'CARRIER_SHELL_LIVENESS_UNAVAILABLE',
-          'UNSUPPORTED_PLATFORM',
-        ])
-        return {
+      if (!primarySession.ok) {
+        scenarioResult = {
           id: scenarioId,
           required: true,
-          status: preconditionRefusals.has(launchOutcome.code) ? 'skipped' : 'failed',
-          detail: `DesktopAssistService.launchTask refused (${launchOutcome.code}): ${launchOutcome.reason}`,
+          status: primarySession.status,
+          detail: primarySession.detail,
         }
-      }
-
-      let dualDisplayIsolation: DualDisplayIsolationObservation | undefined
-      let tauriShellStall: TauriShellStallObservation | undefined
-      let delayedSetterMatrix: DelayedSetterMatrixObservation | undefined
-      let barTransitions: readonly NativeBarTransitionObservation[] | undefined
-      let focusChecksPerformed = 0
-      let focusStolenToFixture = false
-      let handshakeOk = false
-      let sessionId = ''
-      let sessionIdMismatch = false
-      let workerOutcome = 'incomplete'
-      let verifiedEdits = 0
-      let teardownConfirmed = false
-      let waitError: string | undefined
-
-      const signal = runOptions?.signal
-      const totalBudgetMs = runOptions?.runTimeoutMs ?? this.runTimeoutMs
-      const handshakeBudgetMs = Math.min(
-        totalBudgetMs,
-        this.opts.service.policy.confirmationTimeoutMs + this.opts.service.policy.helperHandshakeTimeoutMs,
-      )
-
-      try {
-        const handshake = await raceWithBudgetAndSignal(
-          launchOutcome.handshakeReady,
-          handshakeBudgetMs,
-          'handshakeReady',
-          signal,
-        )
-        handshakeOk = handshake.ok
-        sessionId = handshake.sessionId ?? ''
-
-        if (handshakeOk && this.opts.ops.checkFocusStolenToFixture !== undefined) {
-          focusChecksPerformed += 1
-          if (await this.opts.ops.checkFocusStolenToFixture(liveProbe.pid)) {
-            focusStolenToFixture = true
+      } else {
+        let rawFixtureLog = ''
+        let fixtureState: DisposableFixtureStateSnapshot | undefined
+        try {
+          rawFixtureLog = await raceWithBudgetAndSignal(
+            fixture.readEventLog(),
+            remainingMs('fixture.readEventLog'),
+            'fixture.readEventLog',
+            signal,
+          )
+          fixtureState = await raceWithBudgetAndSignal(
+            fixture.readState(),
+            remainingMs('fixture.readState'),
+            'fixture.readState',
+            signal,
+          )
+        } catch (readErr: unknown) {
+          scenarioResult = {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: formatErr(readErr),
           }
         }
 
-        if (handshakeOk && scenarioId === 'line266-dual-display-and-two-session-isolation'
-          && this.opts.ops.collectDualDisplayObservation !== undefined) {
-          dualDisplayIsolation = await this.opts.ops.collectDualDisplayObservation({
-            runId: launchOutcome.runId,
-            sessionId,
-            fixturePid: liveProbe.pid,
+        if (scenarioResult === undefined) {
+          const fixtureEvents = parseFixtureEventLog(rawFixtureLog, primarySession.liveProbe.pid, {
+            fixtureSpawnMonotonicNs,
+            runStartMonotonicNs: primarySession.run.runStartMonotonicNs,
+            runEndMonotonicNs: primarySession.run.runEndMonotonicNs,
           })
-        }
 
-        if (handshakeOk && scenarioId === 'line266-tauri-shell-hang-and-crash-recovery'
-          && this.opts.ops.collectTauriShellStall !== undefined) {
-          tauriShellStall = await this.opts.ops.collectTauriShellStall({
-            runId: launchOutcome.runId,
-            sessionId,
-          })
-        }
-
-        if (handshakeOk && scenarioId === 'line266-delayed-setter-and-user-interference'
-          && this.opts.ops.runDelayedSetterTrials !== undefined) {
-          delayedSetterMatrix = await this.opts.ops.runDelayedSetterTrials({
-            fixture,
-            delayedAxMs: spec.delayedAxMs,
-          })
-        }
-
-        const terminal = await raceWithBudgetAndSignal(
-          launchOutcome.result,
-          totalBudgetMs,
-          'worker_result',
-          signal,
-        )
-        if (terminal !== undefined) {
-          if (terminal.sessionId !== undefined && terminal.sessionId.length > 0) {
-            if (sessionId.length > 0 && terminal.sessionId !== sessionId) {
-              sessionIdMismatch = true
-            } else {
-              sessionId = terminal.sessionId
+          let takeoverResumeRun: QualificationRunObservation | undefined
+          if (scenarioId === 'line266-human-origin-guide-next-and-takeover-resume') {
+            const guideTransitions = primarySession.run.barTransitions ?? []
+            const hasGuidePauseResume = guideTransitions.some(t => t.action === 'observer_pause')
+              && guideTransitions.some(t => t.action === 'resume')
+            if (!hasGuidePauseResume) {
+              if (this.opts.ops.collectTakeoverResumeRun !== undefined) {
+                try {
+                  takeoverResumeRun = await raceWithBudgetAndSignal(
+                    this.opts.ops.collectTakeoverResumeRun({ fixture }),
+                    remainingMs('collectTakeoverResumeRun'),
+                    'collectTakeoverResumeRun',
+                    signal,
+                  )
+                } catch (collectErr: unknown) {
+                  scenarioResult = {
+                    id: scenarioId,
+                    required: true,
+                    status: 'failed',
+                    detail: formatErr(collectErr),
+                  }
+                }
+              } else if (readiness.canLaunchEdit) {
+                const editSpec = QUALIFICATION_SCENARIO_SPECS['line266-human-origin-native-start-and-two-window-edit']
+                const editAttempt = await this.executePinnedHostSession({
+                  mode: 'edit',
+                  taskText: editSpec.taskText,
+                  allowedDocuments: editSpec.allowedDocuments,
+                  fixture,
+                  initialStartTime,
+                  deadlineNs,
+                  signal,
+                })
+                if (editAttempt.ok) {
+                  takeoverResumeRun = editAttempt.run
+                } else {
+                  scenarioResult = {
+                    id: scenarioId,
+                    required: true,
+                    status: editAttempt.status,
+                    detail: `separate Edit Take over/Resume trial failed: ${editAttempt.detail}`,
+                  }
+                }
+              }
             }
           }
-          workerOutcome = terminal.outcome
-          verifiedEdits = terminal.verifiedEdits
-        }
 
-        if (handshakeOk && this.opts.ops.checkFocusStolenToFixture !== undefined) {
-          focusChecksPerformed += 1
-          if (await this.opts.ops.checkFocusStolenToFixture(liveProbe.pid)) {
-            focusStolenToFixture = true
-          }
-        }
-
-        if (handshakeOk && this.opts.ops.collectBarTransitions !== undefined) {
-          barTransitions = await this.opts.ops.collectBarTransitions({
-            runId: launchOutcome.runId,
-            sessionId,
-            helperPid: launchOutcome.helperPid,
+          scenarioResult ??= evaluateQualificationEvidence(scenarioId, {
+            build: this.opts.buildIdentity,
+            permissions,
+            displays,
+            operatorInteractive: true,
+            fixtureProcess: primarySession.liveProbe,
+            expectedFixtureSigningTeam: this.fixtureSigningTeam,
+            fixtureEvents,
+            ...(fixtureState === undefined ? {} : { fixtureState }),
+            run: primarySession.run,
+            ...(takeoverResumeRun === undefined ? {} : { takeoverResumeRun }),
+            ...(dualDisplayIsolation === undefined ? {} : { dualDisplayIsolation }),
+            ...(tauriShellStall === undefined ? {} : { tauriShellStall }),
+            ...(delayedSetterMatrix === undefined ? {} : { delayedSetterMatrix }),
           })
         }
-      } catch (err: unknown) {
-        waitError = err instanceof Error ? err.message : String(err)
-      } finally {
-        const td = await launchOutcome.stop()
-        teardownConfirmed = td.confirmed
       }
-
-      if (waitError !== undefined) {
-        return { id: scenarioId, required: true, status: 'failed', detail: waitError }
-      }
-      if (sessionIdMismatch) {
-        return {
-          id: scenarioId,
-          required: true,
-          status: 'failed',
-          detail: 'terminal worker_result sessionId disagreed with handshakeReady sessionId',
-        }
-      }
-
-      const runEndMonotonicNs = this.opts.ops.nowMonotonicNs()
-      const controlSummary = controlTracker.finalize({
-        runId: launchOutcome.runId,
-        sessionId,
-        helperPid: launchOutcome.helperPid,
-        runEndMonotonicNs,
-      })
-      if (controlSummary.anomalyReason !== undefined) {
-        return { id: scenarioId, required: true, status: 'failed', detail: controlSummary.anomalyReason }
-      }
-      if (handshakeOk && !controlSummary.nativeStartConfirmed) {
-        return {
-          id: scenarioId,
-          required: true,
-          status: 'failed',
-          detail: 'missing validated native_start_confirmed Host event for this run (Primary native/control event producer required)',
-        }
-      }
-      const effectiveTransitions = controlSummary.transitions.length > 0
-        ? controlSummary.transitions
-        : barTransitions
-
-      let coldHistoryConfirmed = false
-      if (sessionId.length > 0) {
-        const overview = await this.opts.service.readColdHistoryOverview({ hasAssistSessionTraces: true })
-        if (overview.status === 'ok') {
-          coldHistoryConfirmed = overview.tasks.some(
-            t => t.sessionId === sessionId && t.teardownConfirmed,
-          )
-        }
-      }
-
-      const rawFixtureLog = await fixture.readEventLog()
-      const fixtureEvents = parseFixtureEventLog(rawFixtureLog, liveProbe.pid, {
-        fixtureSpawnMonotonicNs,
-        runStartMonotonicNs,
-        runEndMonotonicNs,
-      })
-      const fixtureState = await fixture.readState()
-
-      let sessionLog: ParsedWorkerSessionLog | undefined
-      if (sessionId.length > 0) {
-        const rawSession = await this.opts.ops.readSessionJsonl(sessionId)
-        if (rawSession !== undefined) {
-          sessionLog = parseWorkerSessionJsonl(rawSession, sessionId)
-        }
-      }
-
-      let takeoverResumeRun: QualificationRunObservation | undefined
-      if (scenarioId === 'line266-human-origin-guide-next-and-takeover-resume'
-        && this.opts.ops.collectTakeoverResumeRun !== undefined) {
-        takeoverResumeRun = await this.opts.ops.collectTakeoverResumeRun({ fixture })
-      }
-
-      const runObservation: QualificationRunObservation = {
-        runId: launchOutcome.runId,
-        sessionId,
-        supervisorPid: launchOutcome.supervisorPid,
-        helperPid: launchOutcome.helperPid,
-        helperPgid: launchOutcome.helperPgid,
-        runStartMonotonicNs,
-        runEndMonotonicNs,
-        handshakeOk,
-        nativeStartConfirmed: controlSummary.nativeStartConfirmed,
-        workerOutcome,
-        verifiedEdits,
-        hostEvents,
-        teardownConfirmed,
-        coldHistoryConfirmed,
-        focusChecksPerformed,
-        focusStolenToFixture,
-        ...(sessionLog === undefined ? {} : { sessionLog }),
-        ...(effectiveTransitions === undefined ? {} : { barTransitions: effectiveTransitions }),
-      }
-
-      return evaluateQualificationEvidence(scenarioId, {
-        build: this.opts.buildIdentity,
-        permissions,
-        displays,
-        operatorInteractive: true,
-        fixtureProcess: liveProbe,
-        expectedFixtureSigningTeam: this.fixtureSigningTeam,
-        fixtureEvents,
-        ...(fixtureState === undefined ? {} : { fixtureState }),
-        run: runObservation,
-        ...(takeoverResumeRun === undefined ? {} : { takeoverResumeRun }),
-        ...(dualDisplayIsolation === undefined ? {} : { dualDisplayIsolation }),
-        ...(tauriShellStall === undefined ? {} : { tauriShellStall }),
-        ...(delayedSetterMatrix === undefined ? {} : { delayedSetterMatrix }),
-      })
     } finally {
-      await fixture.terminateAndJoin(this.fixtureReapGraceMs)
+      try {
+        const reapRes = await raceWithBudgetAndSignal(
+          fixture.terminateAndJoin(this.fixtureReapGraceMs),
+          this.teardownTimeoutMs,
+          'fixture.terminateAndJoin',
+        )
+        if (reapRes !== undefined && !reapRes.reaped) {
+          fixtureReapConfirmed = false
+          fixtureReapReason = reapRes.reason ?? 'owned disposable fixture did not exit within teardown bound'
+        }
+      } catch (reapErr: unknown) {
+        fixtureReapConfirmed = false
+        fixtureReapReason = formatErr(reapErr)
+      }
     }
+
+    if (!fixtureReapConfirmed) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'failed',
+        detail: `unconfirmed disposable fixture teardown: ${fixtureReapReason} (prior=${scenarioResult.status}: ${scenarioResult.detail})`,
+      }
+    }
+
+    return scenarioResult
   }
 
   /**

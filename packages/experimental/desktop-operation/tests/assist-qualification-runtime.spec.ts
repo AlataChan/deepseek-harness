@@ -144,6 +144,7 @@ function makeSealedAppLayout(
 
 function makeFakeEdge(
   overrides: Partial<QualificationOsEdge> = {},
+  options: { readonly fixtureExePath?: string; readonly helperProbeCalls?: string[][] } = {},
 ): QualificationOsEdge {
   return {
     ...createDefaultQualificationOsEdge(),
@@ -169,7 +170,8 @@ function makeFakeEdge(
       if (cmd.endsWith('/octopus-assist-helper') && args.includes('--verify-seal')) {
         return { status: 0, stdout: JSON.stringify({ ok: true, manifestOk: true, allowTestHarness: false }), stderr: '' }
       }
-      if (cmd.endsWith('/octopus-assist-helper') && args.includes('--probe')) {
+      if (cmd.endsWith('/octopus-assist-helper') && args.includes('--probe-permissions')) {
+        options.helperProbeCalls?.push([...args])
         return {
           status: 0,
           stdout: JSON.stringify({
@@ -194,6 +196,9 @@ function makeFakeEdge(
         }
       }
       if (cmd === '/bin/ps') {
+        if (args.includes('comm=')) {
+          return { status: 0, stdout: `${options.fixtureExePath ?? ''}\n`, stderr: '' }
+        }
         return { status: 0, stdout: 'Mon Dec 22 12:00:00 2026\n', stderr: '' }
       }
       if (cmd === '/usr/bin/osascript') {
@@ -227,18 +232,24 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
         JSON.stringify({ version: 4, id: 'sess_real_cmd_1', agentPreset: 'desktop-assist' }),
         JSON.stringify({ type: 'user/message', data: {} }),
         JSON.stringify({ type: 'step/start', data: {} }),
-        JSON.stringify({ type: 'tool/call', data: { name: 'propose_edit' } }),
-        JSON.stringify({ type: 'tool/call', data: { name: 'propose_edit' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c0', name: 'observe_app' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c0', status: 'ok' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'propose_edit' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'ok' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c2', name: 'propose_edit' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c2', status: 'ok' } }),
         JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
       ].join('\n'),
     )
 
     let clockNs = 1_000_000_000
     const nextClock = (): number => {
-      clockNs += 100_000_000
+      clockNs += 10_000_000
       return clockNs
     }
 
+    const helperProbeCalls: string[][] = []
+    const expectedFixtureExe = join(sealed.appRoot, 'Contents/Resources/resources/assist', SEALED_FIXTURE_EXE_REL_PATH)
     const reapedSignals: string[] = []
     let capturedEventLog = ''
     let capturedStateFile = ''
@@ -255,6 +266,8 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
           JSON.stringify({
             pid: 5150,
             secureReadCounter: 0,
+            focusGainedCount: 0,
+            windowCount: 2,
             deptValue: 'Community Services',
             contactValue: 'Lin',
             documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form, QUALIFICATION_FIXTURE_DOCUMENTS.contact],
@@ -266,14 +279,14 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
             JSON.stringify({
               type: 'fixture_ready',
               pid: 5150,
-              monotonicNs: 1_100_000_000,
+              monotonicNs: 1_045_000_000,
               windows: 2,
               documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form, QUALIFICATION_FIXTURE_DOCUMENTS.contact],
             }),
             JSON.stringify({
               type: 'field_write',
               pid: 5150,
-              monotonicNs: 1_250_000_000,
+              monotonicNs: 1_085_000_000,
               field: 'department',
               requestedValue: 'Community Services',
               finalValue: 'Community Services',
@@ -285,7 +298,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
             JSON.stringify({
               type: 'field_write',
               pid: 5150,
-              monotonicNs: 1_260_000_000,
+              monotonicNs: 1_090_000_000,
               field: 'contact',
               requestedValue: 'Lin',
               finalValue: 'Lin',
@@ -319,7 +332,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
         })
         return child
       },
-    })
+    }, { fixtureExePath: expectedFixtureExe, helperProbeCalls })
 
     const launchTaskSpy = vi.fn<QualificationHostService['launchTask']>(async (req) => {
       expect(req.targetBundleId).toBe(QUALIFICATION_FIXTURE_BUNDLE_ID)
@@ -329,7 +342,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       if (req.onEvent !== undefined) {
         Reflect.apply(req.onEvent, undefined, [{
           type: 'native_start_confirmed',
-          monotonicNs: 1_210_000_000,
+          monotonicNs: clockNs,
           revocationSeq: 0,
         }])
       }
@@ -454,21 +467,28 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     const badRes = await invoke('com.apple.TextEdit')
     expect(badRes.kind).toBe('error')
 
-    /* 3. Real scenario invokes real production controller -> sealed fixture -> DesktopAssistService.launchTask -> reap! */
+    /* 3. Real scenario invokes real production controller -> --probe-permissions -> sealed fixture -> launchTask -> reap! */
     const editRes = await invoke('line266-human-origin-native-start-and-two-window-edit')
     expect(editRes.kind, editRes.text).toBe('success')
     const verdict = JSON.parse(editRes.text ?? '{}') as { readonly status?: string; readonly id?: string }
     expect(verdict.status).toBe('passed')
+    expect(helperProbeCalls).toEqual([['--probe-permissions']])
     expect(launchTaskSpy).toHaveBeenCalledTimes(1)
     expect(reapedSignals).toEqual(['SIGTERM'])
     expect(existsSync(capturedEventLog)).toBe(false)
+
+    /* 3b. Pre-aborted invocation fails closed immediately with ZERO probes, spawn, or launch! */
+    const preAbortedRes = await invoke('line266-human-origin-native-start-and-two-window-edit', AbortSignal.abort())
+    expect(preAbortedRes.kind).toBe('error')
+    expect(launchTaskSpy).toHaveBeenCalledTimes(1)
+    expect(helperProbeCalls).toHaveLength(1)
 
     /* 4. Unmet scenario returns error kind with truthful skipped verdict. */
     const tccRes = await invoke('line266-tcc-permission-permutations-and-revocation')
     expect(tccRes.kind).toBe('error')
     expect(JSON.parse(tccRes.text ?? '{}')).toMatchObject({ status: 'skipped' })
 
-    /* 5. Disposing context cleanly unregisters the command. */
+    /* 5. Disposing context cleanly aborts any active readiness command and unregisters it. */
     await ctx.fiber.dispose()
   })
 
@@ -610,7 +630,6 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       deptValue: 'A',
       contactValue: 'B',
       documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form],
-      focusGainedCount: 0,
       windowDisplays: [{ windowTitle: 'Form Draft', displayId: 'disp-1' }],
     }))).toEqual({
       pid: 42,
@@ -618,10 +637,28 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       deptValue: 'A',
       contactValue: 'B',
       documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form],
-      focusGainedCount: 0,
       windowDisplays: [{ windowTitle: 'Form Draft', displayId: 'disp-1' }],
     })
-    /* Malformed optional focusGainedCount or windowDisplays fail closed as undefined. */
+    expect(parseDisposableFixtureStateJson(JSON.stringify({
+      pid: 42,
+      secureReadCounter: 0,
+      deptValue: 'A',
+      contactValue: 'B',
+      documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form],
+      focusGainedCount: 0,
+      windowCount: 2,
+      windowDisplays: [{ windowNumber: 101, windowTitle: 'Form Draft', displayId: 'disp-1' }],
+    }))).toEqual({
+      pid: 42,
+      secureReadCounter: 0,
+      deptValue: 'A',
+      contactValue: 'B',
+      documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form],
+      focusGainedCount: 0,
+      windowCount: 2,
+      windowDisplays: [{ windowNumber: 101, windowTitle: 'Form Draft', displayId: 'disp-1' }],
+    })
+    /* Malformed optional focusGainedCount, windowCount, or windowDisplays fail closed as undefined. */
     expect(parseDisposableFixtureStateJson(JSON.stringify({
       pid: 42,
       secureReadCounter: 0,
@@ -629,6 +666,22 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       contactValue: '',
       documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form],
       focusGainedCount: -1,
+    }))).toBeUndefined()
+    expect(parseDisposableFixtureStateJson(JSON.stringify({
+      pid: 42,
+      secureReadCounter: 0,
+      deptValue: '',
+      contactValue: '',
+      documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form],
+      windowCount: -1,
+    }))).toBeUndefined()
+    expect(parseDisposableFixtureStateJson(JSON.stringify({
+      pid: 42,
+      secureReadCounter: 0,
+      deptValue: '',
+      contactValue: '',
+      documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form],
+      windowDisplays: [{ windowNumber: 0, windowTitle: 'Form Draft', displayId: 'disp-1' }],
     }))).toBeUndefined()
     expect(parseDisposableFixtureStateJson(JSON.stringify({
       pid: 42,
@@ -812,7 +865,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       },
     })).ok).toBe(false)
 
-    /* Runtime ops edge branches: probePermissions, probeDisplays, readSessionJsonl, checkFocusStolenToFixture. */
+    /* Runtime ops edge branches: probePermissions (--probe-permissions), probeDisplays, readSessionJsonl, checkFocusStolenToFixture. */
     const errOps = createDarwinQualificationRuntimeOps(sealed, {
       dshHome: () => dshHome,
       osEdge: {
@@ -821,7 +874,7 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     })
     expect(await errOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
     expect(await errOps.probeDisplays()).toEqual([])
-    expect(await errOps.checkFocusStolenToFixture!(123)).toBe(false)
+    expect(await errOps.checkFocusStolenToFixture!(123)).toMatchObject({ ok: false })
     expect(await errOps.readSessionJsonl('missing-sess')).toBeUndefined()
 
     const badProbeJsonOps = createDarwinQualificationRuntimeOps(sealed, {
@@ -831,13 +884,17 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
           .mockReturnValueOnce({ status: 0, stdout: '{bad', stderr: '' })
           .mockReturnValueOnce({ status: 0, stdout: '[]', stderr: '' })
           .mockReturnValueOnce({ status: 0, stdout: JSON.stringify({ ok: false }), stderr: '' })
-          .mockReturnValueOnce({ status: 0, stdout: '5150\n', stderr: '' }),
+          .mockReturnValueOnce({ status: 0, stdout: 'not-a-pid\n', stderr: '' })
+          .mockReturnValueOnce({ status: 0, stdout: '5150\n', stderr: '' })
+          .mockReturnValueOnce({ status: 0, stdout: '9999\n', stderr: '' }),
       },
     })
     expect(await badProbeJsonOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
     expect(await badProbeJsonOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
     expect(await badProbeJsonOps.probePermissions()).toEqual({ accessibility: false, inputMonitoring: false, screenRecording: false })
-    expect(await badProbeJsonOps.checkFocusStolenToFixture!(5150)).toBe(true)
+    expect(await badProbeJsonOps.checkFocusStolenToFixture!(5150)).toMatchObject({ ok: false })
+    expect(await badProbeJsonOps.checkFocusStolenToFixture!(5150)).toEqual({ ok: true, frontmostPid: 5150, focusStolen: true })
+    expect(await badProbeJsonOps.checkFocusStolenToFixture!(5150)).toEqual({ ok: true, frontmostPid: 9999, focusStolen: false })
 
     const emptySessDir = join(dshHome, 'sessions', '_no-cwd', 'empty-sess')
     mkdirSync(emptySessDir, { recursive: true })
@@ -850,6 +907,38 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       },
     })
     expect(await throwReadOps.readSessionJsonl('empty-sess')).toBeUndefined()
+
+    /* Pre-aborted and mid-READY aborted spawn fail closed cleanly without stale timers. */
+    await expect(
+      errOps.spawnDisposableFixture({ delayedAxMs: 0, signal: AbortSignal.abort() }),
+    ).rejects.toThrow(/cancelled before spawning/)
+
+    const readyAbortAc = new AbortController()
+    await expect(
+      createDarwinQualificationRuntimeOps(sealed, {
+        dshHome: () => dshHome,
+        osEdge: makeFakeEdge({
+          spawn: () => {
+            const ee = new EventEmitter()
+            const child: QualificationOwnedChildProcess = {
+              pid: 7009,
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              exitCode: null,
+              signalCode: null,
+              once(ev, listener) { return ee.once(ev, listener) },
+              kill(sig) {
+                Object.assign(child, { signalCode: sig ?? 'SIGKILL' })
+                queueMicrotask(() => { ee.emit('exit', null, sig ?? 'SIGKILL') })
+                return true
+              },
+            }
+            setTimeout(() => { readyAbortAc.abort() }, 10)
+            return child
+          },
+        }),
+      }).spawnDisposableFixture({ delayedAxMs: 0, signal: readyAbortAc.signal }),
+    ).rejects.toThrow(/READY cancelled/)
 
     /* spawnDisposableFixture error, mismatched READY PID, timeout, stubborn SIGKILL reap, revalidateProbe, and state-read branches. */
     await expect(errOps.spawnDisposableFixture({ delayedAxMs: -1 })).rejects.toThrow(/invalid delayedAxMs/)
@@ -1054,9 +1143,42 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     writeFileSync(handle.stateFilePath, '{bad')
     expect(await handle.readState()).toBeUndefined()
 
-    await handle.terminateAndJoin(50)
+    const reapOk = await handle.terminateAndJoin(50)
+    expect(reapOk).toEqual({ reaped: true })
     expect(stubbornSignals).toEqual(['SIGTERM', 'SIGKILL'])
-    await handle.terminateAndJoin(50)
+    /* Revalidating after exit reports alive: false fail-closed. */
+    expect((await handle.revalidateProbe?.())?.alive).toBe(false)
+    expect(await handle.terminateAndJoin(50)).toEqual({ reaped: true })
+
+    /* Unreapable child that ignores both SIGTERM and SIGKILL returns { reaped: false } within reapTimeoutMs,
+       and a late exit emitted after timeout is safely ignored by waitExitBounded. */
+    let lateStuckEmitter: EventEmitter | undefined
+    const stuckOps = createDarwinQualificationRuntimeOps(sealed, {
+      dshHome: () => dshHome,
+      osEdge: makeFakeEdge({
+        reapTimeoutMs: 40,
+        spawn: () => {
+          const ee = new EventEmitter()
+          lateStuckEmitter = ee
+          const stdout = new EventEmitter()
+          const child: QualificationOwnedChildProcess = {
+            pid: 6363,
+            stdout,
+            stderr: new EventEmitter(),
+            exitCode: null,
+            signalCode: null,
+            once(ev, listener) { return ee.once(ev, listener) },
+            kill: () => true,
+          }
+          queueMicrotask(() => { stdout.emit('data', Buffer.from('READY 6363\n')) })
+          return child
+        },
+      }),
+    })
+    const stuckHandle = await stuckOps.spawnDisposableFixture({ delayedAxMs: 0 })
+    const stuckReap = await stuckHandle.terminateAndJoin(20)
+    expect(stuckReap).toMatchObject({ reaped: false })
+    lateStuckEmitter?.emit('exit', null, 'SIGKILL')
 
     /* Tampering manifest between spawn and revalidateProbe degrades probe fail-closed. */
     const recheckTamperedOps = createDarwinQualificationRuntimeOps(sealed, {

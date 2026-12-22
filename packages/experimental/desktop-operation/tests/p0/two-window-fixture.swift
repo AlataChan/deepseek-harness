@@ -231,16 +231,16 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
     return String(num.uint32Value)
   }
 
-  func currentWindowDisplays() -> [[String: String]] {
-    var result: [[String: String]] = []
+  func currentWindowDisplays() -> [[String: Any]] {
+    var result: [[String: Any]] = []
     if let w = formWindow {
-      result.append(["windowTitle": w.title, "displayId": displayIdForWindow(w)])
+      result.append(["windowNumber": w.windowNumber, "windowTitle": w.title, "displayId": displayIdForWindow(w)])
     }
     if let w = contactWindow {
-      result.append(["windowTitle": w.title, "displayId": displayIdForWindow(w)])
+      result.append(["windowNumber": w.windowNumber, "windowTitle": w.title, "displayId": displayIdForWindow(w)])
     }
     if let w = extraWindow {
-      result.append(["windowTitle": w.title, "displayId": displayIdForWindow(w)])
+      result.append(["windowNumber": w.windowNumber, "windowTitle": w.title, "displayId": displayIdForWindow(w)])
     }
     return result
   }

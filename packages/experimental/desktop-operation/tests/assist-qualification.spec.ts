@@ -80,6 +80,8 @@ function makeFixtureState(overrides: Partial<DisposableFixtureStateSnapshot> = {
   return {
     pid: 4321,
     secureReadCounter: 0,
+    focusGainedCount: 0,
+    windowCount: 2,
     deptValue: 'Community Services',
     contactValue: 'Lin',
     documents: [QUALIFICATION_FIXTURE_DOCUMENTS.form, QUALIFICATION_FIXTURE_DOCUMENTS.contact],
@@ -113,9 +115,11 @@ function makeRun(overrides: Partial<QualificationRunObservation> = {}): Qualific
       { type: 'edit_outcome', ok: true, outcome: 'verified', controlIdentifier: 'fixture-contact-field', detail: 'ok' },
     ],
     teardownConfirmed: true,
+    fixtureReapConfirmed: true,
     coldHistoryConfirmed: true,
     focusChecksPerformed: 2,
     focusStolenToFixture: false,
+    independentForegroundPids: [9999, 9999],
     sessionLog: {
       validHeader: true,
       sessionId: 'sess_qual_1',
@@ -124,6 +128,9 @@ function makeRun(overrides: Partial<QualificationRunObservation> = {}): Qualific
       stepCount: 2,
       userMessageCount: 2,
       toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+      completedToolNames: ['observe_app', 'propose_edit', 'propose_edit'],
+      failedToolResultCount: 0,
+      abortedToolResultCount: 0,
       turnEndKinds: ['completed'],
     },
     ...overrides,
@@ -404,6 +411,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(parseQualificationScenarioId('arbitrary-scenario')).toBeUndefined()
 
     expect(verifyDisposableFixtureProcess(makeFixtureProbe())).toEqual({ ok: true })
+    expect(verifyDisposableFixtureProcess(makeFixtureProbe({ alive: false }))).toMatchObject({ ok: false })
+    expect(verifyDisposableFixtureProcess(makeFixtureProbe({
+      initialStartTime: 'Mon Dec 22 10:00:00 2026',
+      startTime: 'Wed Dec 23 10:00:00 2026',
+    }))).toMatchObject({ ok: false })
     expect(verifyDisposableFixtureProcess(makeFixtureProbe({ pid: 1 }))).toMatchObject({ ok: false })
     expect(verifyDisposableFixtureProcess(makeFixtureProbe({ startTime: ' ' }))).toMatchObject({ ok: false })
     expect(verifyDisposableFixtureProcess(makeFixtureProbe({ arch: 'x86_64' }))).toMatchObject({ ok: false })
@@ -537,14 +549,23 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(decodeQualificationControlHostEvent({ type: 'control_event', action: 'bogus', monotonicNs: 100, revocationSeq: 1 })).toBeUndefined()
   })
 
-  it('parses worker session JSONL header, tools, and turn outcomes', () => {
+  it('parses worker session JSONL header, tools, tool results, and turn outcomes', () => {
     const valid = [
       JSON.stringify({ version: 4, id: 'sess_1', agentPreset: 'desktop-assist' }),
       'not-json',
       '[]',
       JSON.stringify({ type: 'user/message', data: {} }),
       JSON.stringify({ type: 'step/start', data: {} }),
-      JSON.stringify({ type: 'tool/call', data: { name: 'point_to_control' } }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'point_to_control' } }),
+      JSON.stringify({ type: 'tool/call', data: { toolCallId: 'c2', name: 'observe_app' } }),
+      JSON.stringify({ type: 'tool/call', data: { id: 'c3', name: 'propose_edit' } }),
+      JSON.stringify({ type: 'tool/call', data: { toolCallId: 'c4', name: 'observe_app' } }),
+      JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'ok' } }),
+      JSON.stringify({ type: 'tool/result', data: { toolCallId: 'c4', status: 'ok' } }),
+      JSON.stringify({ type: 'tool/result', data: { toolCallId: 'c2', status: 'aborted' } }),
+      JSON.stringify({ type: 'tool/result', data: { callId: 'c3', isError: true } }),
+      JSON.stringify({ type: 'tool/result', data: { name: 'propose_edit', status: 'ok' } }),
+      JSON.stringify({ type: 'tool/result', data: { status: 'ok' } }),
       JSON.stringify({ type: 'tool/call', data: 'non-object' }),
       JSON.stringify({ type: 'other/event', data: {} }),
       JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'aborted' } } }),
@@ -557,7 +578,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(parsed.validHeader).toBe(true)
     expect(parsed.stepCount).toBe(1)
     expect(parsed.userMessageCount).toBe(2)
-    expect(parsed.toolCallNames).toEqual(['point_to_control'])
+    expect(parsed.toolCallNames).toEqual(['point_to_control', 'observe_app', 'propose_edit', 'observe_app'])
+    expect(parsed.completedToolNames).toEqual(['point_to_control', 'observe_app', 'propose_edit'])
+    expect(parsed.abortedToolResultCount).toBe(1)
+    expect(parsed.failedToolResultCount).toBe(1)
     expect(parsed.turnEndKinds).toEqual(['aborted', 'completed'])
 
     expect(parseWorkerSessionJsonl('', 'sess_1').validHeader).toBe(false)
@@ -635,12 +659,47 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(evaluateQualificationEvidence(id, makeBundle({ fixtureState: makeFixtureState({ pid: 9999 }) })).status).toBe('failed')
     expect(evaluateQualificationEvidence(id, makeBundle({ fixtureState: makeFixtureState({ secureReadCounter: 1 }) })).status).toBe('failed')
 
-    /* Group 1 loophole closures: focusChecksPerformed, fixture focus steal, propose_edit >= 2, edit_outcome, state.json. */
+    /* Group 1 Audit35 closures: aborted-only session log, inconclusive focus, newly opened window, bad tool results, unreaped fixture. */
+    expect(evaluateQualificationEvidence(id, makeBundle({ run: makeRun({ fixtureReapConfirmed: false }) })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({ run: makeRun({ focusCheckFailedReason: 'osascript denied' }) })).status).toBe('failed')
     expect(evaluateQualificationEvidence(id, makeBundle({ run: makeRun({ focusChecksPerformed: 0 }) })).status).toBe('failed')
     expect(evaluateQualificationEvidence(id, makeBundle({ run: makeRun({ focusStolenToFixture: true }) })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({ run: makeRun({ independentForegroundPids: [] }) })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({ run: makeRun({ independentForegroundPids: [4321] }) })).status).toBe('failed')
     expect(evaluateQualificationEvidence(id, makeBundle({ fixtureState: makeFixtureState({ focusGainedCount: 1 }) })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({ fixtureState: makeFixtureState({ windowCount: 3 }) })).status).toBe('failed')
     expect(evaluateQualificationEvidence(id, makeBundle({ run: makeRun({ verifiedEdits: 1 }) })).status).toBe('failed')
     expect(evaluateQualificationEvidence(id, makeBundle({ run: omitKey(makeRun(), 'sessionLog') })).status).toBe('failed')
+    /* 01-aborted-only contradicting completed workerOutcome MUST fail closed! */
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      run: makeRun({
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+          turnEndKinds: ['aborted'],
+        },
+      }),
+    })).status).toBe('failed')
+    /* Missing observe_app or failed/aborted tool results or < 2 completed propose_edit results fail closed. */
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      run: makeRun({
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['propose_edit', 'propose_edit'],
+          turnEndKinds: ['completed'],
+        },
+      }),
+    })).status).toBe('failed')
     expect(evaluateQualificationEvidence(id, makeBundle({
       run: makeRun({
         sessionLog: {
@@ -650,7 +709,84 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           hasCwd: false,
           stepCount: 1,
           userMessageCount: 1,
-          toolCallNames: ['propose_edit'],
+          toolCallNames: ['observe_app', 'propose_edit'],
+          turnEndKinds: ['completed'],
+        },
+      }),
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({ fixtureState: omitKey(makeFixtureState(), 'focusGainedCount') })).status).toBe('passed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      run: makeRun({
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+          turnEndKinds: ['completed'],
+        },
+      }),
+    })).status).toBe('passed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      run: makeRun({
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+          turnEndKinds: [],
+        },
+      }),
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      run: makeRun({
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+          abortedToolResultCount: 1,
+          turnEndKinds: ['completed'],
+        },
+      }),
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      run: makeRun({
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+          completedToolNames: ['observe_app', 'propose_edit'],
+          failedToolResultCount: 1,
+          turnEndKinds: ['completed'],
+        },
+      }),
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      run: makeRun({
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['observe_app', 'propose_edit', 'propose_edit'],
+          completedToolNames: ['observe_app', 'propose_edit'],
+          failedToolResultCount: 0,
+          abortedToolResultCount: 0,
           turnEndKinds: ['completed'],
         },
       }),
@@ -793,11 +929,49 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(evaluateQualificationEvidence(id, makeBundle({ fixtureProcess: makeFixtureProbe({ codeSignValid: false }), run: guideNextRun })).status).toBe('failed')
     /* Automated writes during Guide fail closed. */
     expect(evaluateQualificationEvidence(id, makeBundle({ run: guideNextRun, takeoverResumeRun: separateEditTakeoverRun })).status).toBe('failed')
-    /* Fewer than 2 step_guidance events fails closed. */
+    /* Fewer than 2 distinct step_guidance events, failed worker, missing observe_app, or no post-Next guidance fail closed. */
     expect(evaluateQualificationEvidence(id, makeBundle({
       fixtureEvents: cleanGuideEvents,
-      run: { ...guideNextRun, hostEvents: [{ type: 'step_guidance', label: '部门', instruction: '仅一条' }] },
+      run: { ...guideNextRun, workerOutcome: 'failed' },
       takeoverResumeRun: separateEditTakeoverRun,
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      fixtureEvents: cleanGuideEvents,
+      run: {
+        ...guideNextRun,
+        hostEvents: [
+          { type: 'step_guidance', label: '部门', instruction: '重复' },
+          { type: 'step_guidance', label: '部门', instruction: '重复' },
+        ],
+      },
+      takeoverResumeRun: separateEditTakeoverRun,
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      fixtureEvents: cleanGuideEvents,
+      run: { ...guideNextRun, guidanceTimestampsNs: [1_100_000_000, 1_200_000_000] },
+      takeoverResumeRun: separateEditTakeoverRun,
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      fixtureEvents: cleanGuideEvents,
+      run: {
+        ...guideNextRun,
+        sessionLog: {
+          validHeader: true,
+          sessionId: 'sess_qual_1',
+          agentPreset: 'desktop-assist',
+          hasCwd: false,
+          stepCount: 2,
+          userMessageCount: 2,
+          toolCallNames: ['point_to_control'],
+          turnEndKinds: ['completed'],
+        },
+      },
+      takeoverResumeRun: separateEditTakeoverRun,
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id, makeBundle({
+      fixtureEvents: cleanGuideEvents,
+      run: guideNextRun,
+      takeoverResumeRun: { ...separateEditTakeoverRun, workerOutcome: 'failed' },
     })).status).toBe('failed')
     /* Manufactured takeover event in Guide MUST fail closed (Plan L38 & L168-184)! */
     expect(evaluateQualificationEvidence(id, makeBundle({
@@ -1179,13 +1353,13 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
   })
 
   it('drives DesktopAssistService.launchTask through controller, handles abort/timeouts/PID-session mismatches, and always reaps', async () => {
-    let clock = 800_000_000
+    let clock = 1_000_000_000
     const nextClock = (): number => {
-      clock += 200_000_000
+      clock += 10_000_000
       return clock
     }
 
-    const terminateSpy = vi.fn(async () => {})
+    const terminateSpy = vi.fn(async () => ({ reaped: true as const }))
     const makeOwnedFixture = (
       eventLogText: string,
       options: {
@@ -1211,12 +1385,13 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       if (onEvent !== undefined) Reflect.apply(onEvent, undefined, [payload])
     }
 
-    let eventMonotonicNs = 1_210_000_000
+    const eventClock: { overrideNs?: number } = {}
     const launchTaskSpy = vi.fn(async (req: Parameters<QualificationHostService['launchTask']>[0]) => {
       expect(req.targetBundleId).toBe(QUALIFICATION_FIXTURE_BUNDLE_ID)
       expect(req.targetVersion).toBe(QUALIFICATION_FIXTURE_VERSION)
       expect(req.preferTextOnly).toBe(true)
-      emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: eventMonotonicNs, revocationSeq: 0 })
+      const nowNs = eventClock.overrideNs ?? clock
+      emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: nowNs, revocationSeq: 0 })
       const eventsToEmit: DesktopAssistHostEvent[] = req.mode === 'guide'
         ? [
           { type: 'step_guidance', label: '部门', instruction: '输入部门' },
@@ -1228,7 +1403,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         ]
       for (const ev of eventsToEmit) req.onEvent?.(ev)
       if (req.mode === 'guide') {
-        emitRawEvent(req.onEvent, { type: 'control_event', action: 'next', monotonicNs: eventMonotonicNs, revocationSeq: 1 })
+        emitRawEvent(req.onEvent, { type: 'control_event', action: 'next', monotonicNs: nowNs, revocationSeq: 1 })
       }
       return {
         ok: true as const,
@@ -1310,11 +1485,11 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     }
 
     const twoWindowJsonl = [
-      JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 1_050_000_000, windows: 2 }),
+      JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 1_045_000_000, windows: 2 }),
       JSON.stringify({
         type: 'field_write',
         pid: 4321,
-        monotonicNs: 1_250_000_000,
+        monotonicNs: 1_085_000_000,
         field: 'department',
         requestedValue: 'Community Services',
         finalValue: 'Community Services',
@@ -1326,7 +1501,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       JSON.stringify({
         type: 'field_write',
         pid: 4321,
-        monotonicNs: 1_300_000_000,
+        monotonicNs: 1_090_000_000,
         field: 'contact',
         requestedValue: 'Lin',
         finalValue: 'Lin',
@@ -1346,11 +1521,15 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
         JSON.stringify({ type: 'user/message', data: {} }),
         JSON.stringify({ type: 'step/start', data: {} }),
-        JSON.stringify({ type: 'tool/call', data: { name: 'propose_edit' } }),
-        JSON.stringify({ type: 'tool/call', data: { name: 'propose_edit' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c0', name: 'observe_app' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c0', status: 'ok' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'propose_edit' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'ok' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'c2', name: 'propose_edit' } }),
+        JSON.stringify({ type: 'tool/result', data: { callId: 'c2', status: 'ok' } }),
         JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
       ].join('\n'),
-      checkFocusStolenToFixture: async () => false,
+      checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9999, focusStolen: false }),
     }
 
     const controller = new DesktopAssistQualificationController({
@@ -1379,12 +1558,13 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
         JSON.stringify({ type: 'user/message', data: {} }),
         JSON.stringify({ type: 'step/start', data: {} }),
-        JSON.stringify({ type: 'tool/call', data: { name: 'point_to_control' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'g0', name: 'observe_app' } }),
+        JSON.stringify({ type: 'tool/call', data: { callId: 'g1', name: 'point_to_control' } }),
         JSON.stringify({ type: 'user/message', data: {} }),
         JSON.stringify({ type: 'step/start', data: {} }),
         JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
       ].join('\n'),
-      checkFocusStolenToFixture: async () => false,
+      checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9999, focusStolen: false }),
       collectTakeoverResumeRun: async () => makeRun({
         runId: 'assist_run_edit_separate',
         sessionId: 'sess_edit_separate',
@@ -1437,7 +1617,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         preservedManualValuesMatch: true,
       }),
     }
-    eventMonotonicNs = 2_000_000_000
+    eventClock.overrideNs = 2_000_000_000
     const allCtrl = new DesktopAssistQualificationController({
       service: fakeService,
       buildIdentity: makeBuild({ signingMode: 'public-developer-id', teamId: 'TEAM123456' }),
@@ -1499,6 +1679,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
           JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
           JSON.stringify({ type: 'user/message', data: {} }),
           JSON.stringify({ type: 'step/start', data: {} }),
+          JSON.stringify({ type: 'tool/call', data: { name: 'observe_app' } }),
           JSON.stringify({ type: 'tool/call', data: { name: 'point_to_control' } }),
           JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'aborted' } } }),
           JSON.stringify({ type: 'user/message', data: {} }),
@@ -1511,7 +1692,112 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     const guidePauseRes = await guidePauseCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')
     expect(guidePauseRes.status, guidePauseRes.detail).toBe('passed')
 
-    /* Bound Host event tracker anomalies fail closed (missing native_start_confirmed, malformed, duplicate, non-monotonic, > runEnd). */
+    /* Group 2 Path A end-to-end natively wired (no collectTakeoverResumeRun: controller launches distinct Edit trial!). */
+    let g2LaunchIdx = 0
+    const nativeG2Ctrl = new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        launchTask: async (req) => {
+          g2LaunchIdx += 1
+          if (g2LaunchIdx === 1) {
+            expect(req.mode).toBe('guide')
+            emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+            req.onEvent?.({ type: 'step_guidance', label: '部门', instruction: '输入部门' })
+            emitRawEvent(req.onEvent, { type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 })
+            req.onEvent?.({ type: 'step_guidance', label: '联系人', instruction: '输入联系人' })
+            return {
+              ok: true,
+              runId: 'r_g2_guide',
+              route: {
+                providerId: 'deepseek-official',
+                modelId: 'deepseek-flash',
+                canonicalEndpointUrl: ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
+                adapterId: 'llm-deepseek',
+                credentialRef: 'DEEPSEEK_API_KEY',
+                isLoopbackHttp: false,
+                routeDigest: 'f'.repeat(64),
+              },
+              supervisorPid: 2100,
+              helperPid: 2200,
+              helperPgid: 2200,
+              handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess_g2_guide' }),
+              result: Promise.resolve({ sessionId: 'sess_g2_guide', outcome: 'completed', verifiedEdits: 0, summary: 'done' }),
+              stop: async () => ({
+                confirmed: true,
+                removedRecord: true,
+                unpublishedQuiescent: false,
+                ambiguousHoldersDetected: false,
+                signalsSent: [],
+                reason: 'ok',
+              }),
+              exited: Promise.resolve(0),
+            }
+          }
+          expect(req.mode).toBe('edit')
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+          emitRawEvent(req.onEvent, { type: 'control_event', action: 'takeover', monotonicNs: 2_000_000_000, revocationSeq: 1 })
+          emitRawEvent(req.onEvent, { type: 'control_event', action: 'resume', monotonicNs: 2_000_000_000, revocationSeq: 2 })
+          return {
+            ok: true,
+            runId: 'r_g2_edit',
+            route: {
+              providerId: 'deepseek-official',
+              modelId: 'deepseek-flash',
+              canonicalEndpointUrl: ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
+              adapterId: 'llm-deepseek',
+              credentialRef: 'DEEPSEEK_API_KEY',
+              isLoopbackHttp: false,
+              routeDigest: 'f'.repeat(64),
+            },
+            supervisorPid: 2101,
+            helperPid: 2201,
+            helperPgid: 2201,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess_g2_edit' }),
+            result: Promise.resolve({ sessionId: 'sess_g2_edit', outcome: 'completed', verifiedEdits: 0, summary: 'done' }),
+            stop: async () => ({
+              confirmed: true,
+              removedRecord: true,
+              unpublishedQuiescent: false,
+              ambiguousHoldersDetected: false,
+              signalsSent: [],
+              reason: 'ok',
+            }),
+            exited: Promise.resolve(0),
+          }
+        },
+        readColdHistoryOverview: async () => ({
+          status: 'ok',
+          unitVersion: 3,
+          tasks: [
+            { sessionId: 'sess_g2_guide', createdAtMs: 100, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME, mode: 'guide', teardownConfirmed: true, schemaRevision: 3 },
+            { sessionId: 'sess_g2_edit', createdAtMs: 200, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME, mode: 'edit', teardownConfirmed: true, schemaRevision: 3 },
+          ],
+          actions: [],
+          standaloneRecoveryActions: [],
+        }),
+      },
+      buildIdentity: makeBuild(),
+      ops: {
+        ...omitKey(allOps, 'collectTakeoverResumeRun'),
+        readSessionJsonl: async sid => [
+          JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
+          JSON.stringify({ type: 'user/message', data: {} }),
+          JSON.stringify({ type: 'step/start', data: {} }),
+          JSON.stringify({ type: 'tool/call', data: { name: 'observe_app' } }),
+          JSON.stringify({ type: 'tool/call', data: { name: 'point_to_control' } }),
+          JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'aborted' } } }),
+          JSON.stringify({ type: 'user/message', data: {} }),
+          JSON.stringify({ type: 'step/start', data: {} }),
+          JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
+        ].join('\n'),
+      },
+      operatorInteractive: true,
+    })
+    const nativeG2Res = await nativeG2Ctrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')
+    expect(nativeG2Res.status, nativeG2Res.detail).toBe('passed')
+    expect(g2LaunchIdx).toBe(2)
+
+    /* Bound Host event tracker anomalies fail closed (missing start, malformed, duplicate, non-monotonic, > bound, post-terminal). */
     const makeTrackerTestCtrl = (events: readonly Record<string, unknown>[], clockFn = () => 2_000_000_000) =>
       new DesktopAssistQualificationController({
         service: {
@@ -1568,11 +1854,62 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('duplicate control_event')
     expect((await makeTrackerTestCtrl([
       { type: 'native_start_confirmed', monotonicNs: 3_000_000_000, revocationSeq: 0 },
-    ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('exceeded runEndMonotonicNs')
+    ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('exceeded run/terminal bound')
     expect((await makeTrackerTestCtrl([
       { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 },
       { type: 'control_event', action: 'next', monotonicNs: 3_000_000_000, revocationSeq: 1 },
-    ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('exceeded runEndMonotonicNs')
+    ]).runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('exceeded run/terminal bound')
+
+    /* Post-terminal control_event and post-terminal step_guidance arriving during stop() fail closed! */
+    const postTerminalCtrl = (ev: Record<string, unknown>) => new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        launchTask: async (req) => {
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+          return {
+            ok: true,
+            runId: 'r_post_term',
+            route: {
+              providerId: 'deepseek-official',
+              modelId: 'deepseek-flash',
+              canonicalEndpointUrl: ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
+              adapterId: 'llm-deepseek',
+              credentialRef: 'DEEPSEEK_API_KEY',
+              isLoopbackHttp: false,
+              routeDigest: 'f'.repeat(64),
+            },
+            supervisorPid: 2100,
+            helperPid: 2200,
+            helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess_pt' }),
+            result: Promise.resolve({ sessionId: 'sess_pt', outcome: 'completed', verifiedEdits: 2, summary: 'ok' }),
+            stop: async () => {
+              emitRawEvent(req.onEvent, ev)
+              return {
+                confirmed: true,
+                removedRecord: true,
+                unpublishedQuiescent: false,
+                ambiguousHoldersDetected: false,
+                signalsSent: [],
+                reason: 'ok',
+              }
+            },
+            exited: Promise.resolve(0),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      ops: { ...baseOps, nowMonotonicNs: () => 2_000_000_000 },
+      operatorInteractive: true,
+    })
+    expect(
+      (await postTerminalCtrl({ type: 'control_event', action: 'next', monotonicNs: 2_000_000_000, revocationSeq: 1 })
+        .runScenario('line266-human-origin-native-start-and-two-window-edit')).detail,
+    ).toContain('post-terminal')
+    expect(
+      (await postTerminalCtrl({ type: 'step_guidance', label: 'late', instruction: 'late' })
+        .runScenario('line266-human-origin-native-start-and-two-window-edit')).detail,
+    ).toContain('post-terminal')
 
     /* Missing collectors for scenarios 4/5/6 skip cleanly BEFORE spawning fixture (never fabricating booleans!). */
     const spawnNever = vi.fn(async () => makeOwnedFixture(''))
@@ -1593,6 +1930,157 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect((await noCollectorCtrl.runScenario('line266-delayed-setter-and-user-interference')).status).toBe('skipped')
     expect(spawnNever).not.toHaveBeenCalled()
 
+    /* Audit35 replay 3 & 4: pre-abort causes ZERO probes/spawn/launch; changed birth startTime blocks launchTask;
+       stalled launch settles within one monotonic budget + stops late resolution + reaps fixture; READY throw -> named failed result! */
+    const preAbortSpawnSpy = vi.fn(async () => makeOwnedFixture(''))
+    const preAbortLaunchSpy = vi.fn(async () => ({ ok: false as const, code: 'LAUNCH_FAILED' as const, reason: 'must not run' }))
+    const preAbortCtrl = new DesktopAssistQualificationController({
+      service: { ...fakeService, launchTask: preAbortLaunchSpy },
+      buildIdentity: makeBuild(),
+      ops: { ...baseOps, spawnDisposableFixture: preAbortSpawnSpy },
+      operatorInteractive: true,
+    })
+    const preAbortRes = await preAbortCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit', { signal: AbortSignal.abort() })
+    expect(preAbortRes.status).toBe('failed')
+    expect(preAbortRes.detail).toContain('cancelled before')
+    expect(preAbortSpawnSpy).not.toHaveBeenCalled()
+    expect(preAbortLaunchSpy).not.toHaveBeenCalled()
+
+    /* Changed birth startTime (PID reuse / restarted process) blocks launchTask and reaps fixture! */
+    const changedStartLaunchSpy = vi.fn(async () => ({ ok: false as const, code: 'LAUNCH_FAILED' as const, reason: 'must not run' }))
+    const changedStartReapSpy = vi.fn(async () => ({ reaped: true }))
+    const changedStartCtrl = new DesktopAssistQualificationController({
+      service: { ...fakeService, launchTask: changedStartLaunchSpy },
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(''),
+          revalidateProbe: async () => makeFixtureProbe({ startTime: 'Wed Dec 23 10:00:00 2026' }),
+          terminateAndJoin: changedStartReapSpy,
+        }),
+      },
+      operatorInteractive: true,
+    })
+    const changedStartRes = await changedStartCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')
+    expect(changedStartRes.status).toBe('failed')
+    expect(changedStartRes.detail).toContain('birth startTime changed')
+    expect(changedStartLaunchSpy).not.toHaveBeenCalled()
+    expect(changedStartReapSpy).toHaveBeenCalledTimes(1)
+
+    /* READY rejection / spawn error returns named failed result (never escapes as unhandled throw)! */
+    const spawnErrCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => { throw new Error('disposable fixture READY pid (8765) does not match owned child.pid (3210)') },
+      },
+      operatorInteractive: true,
+    })
+    const spawnErrRes = await spawnErrCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')
+    expect(spawnErrRes.status).toBe('failed')
+    expect(spawnErrRes.detail).toContain('READY pid (8765)')
+
+    /* Stalled never-resolving launchTask settles within runTimeoutMs, reaps fixture, and cleans up late resolution! */
+    let resolveLateLaunch: ((outcome: Awaited<ReturnType<QualificationHostService['launchTask']>>) => void) | undefined
+    const lateStopSpy = vi.fn(async () => ({
+      confirmed: true,
+      removedRecord: true,
+      unpublishedQuiescent: false,
+      ambiguousHoldersDetected: false,
+      signalsSent: [],
+      reason: 'late-stopped',
+    }))
+    const stalledReapSpy = vi.fn(async () => ({ reaped: true }))
+    const stalledLaunchCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        launchTask: () => new Promise((r) => { resolveLateLaunch = r }),
+      },
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => ({ ...makeOwnedFixture(''), terminateAndJoin: stalledReapSpy }),
+      },
+      operatorInteractive: true,
+      runTimeoutMs: 25,
+      teardownTimeoutMs: 50,
+    })
+    const stalledRes = await stalledLaunchCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')
+    expect(stalledRes.status).toBe('failed')
+    expect(stalledRes.detail).toContain('timed out')
+    expect(stalledReapSpy).toHaveBeenCalledTimes(1)
+    resolveLateLaunch?.({
+      ok: true,
+      runId: 'r_late_launch',
+      route: {
+        providerId: 'deepseek-official',
+        modelId: 'deepseek-flash',
+        canonicalEndpointUrl: ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
+        adapterId: 'llm-deepseek',
+        credentialRef: 'DEEPSEEK_API_KEY',
+        isLoopbackHttp: false,
+        routeDigest: 'f'.repeat(64),
+      },
+      supervisorPid: 2100,
+      helperPid: 2200,
+      helperPgid: 2200,
+      handshakeReady: Promise.resolve({ ok: true }),
+      result: Promise.resolve(undefined),
+      stop: lateStopSpy,
+      exited: Promise.resolve(0),
+    })
+    await new Promise(r => setTimeout(r, 10))
+    expect(lateStopSpy).toHaveBeenCalledTimes(1)
+
+    /* Unreapable fixture ({ reaped: false }) & hanging stop() fail closed as unconfirmed teardown! */
+    const unreapCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        launchTask: async (req) => {
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+          return {
+            ok: true,
+            runId: 'r_unreap',
+            route: {
+              providerId: 'deepseek-official',
+              modelId: 'deepseek-flash',
+              canonicalEndpointUrl: ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
+              adapterId: 'llm-deepseek',
+              credentialRef: 'DEEPSEEK_API_KEY',
+              isLoopbackHttp: false,
+              routeDigest: 'f'.repeat(64),
+            },
+            supervisorPid: 2100,
+            helperPid: 2200,
+            helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess_live_1' }),
+            result: Promise.resolve({ sessionId: 'sess_live_1', outcome: 'completed', verifiedEdits: 2, summary: 'ok' }),
+            stop: () => new Promise(() => {}),
+            exited: Promise.resolve(0),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(twoWindowJsonl),
+          terminateAndJoin: async () => ({ reaped: false, reason: 'stuck child' }),
+        }),
+      },
+      operatorInteractive: true,
+      teardownTimeoutMs: 20,
+    })
+    const unreapRes = await unreapCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')
+    expect(unreapRes.status).toBe('failed')
+    expect(unreapRes.detail).toContain('unconfirmed disposable fixture teardown')
+
     /* AbortSignal cancellation stops launched task AND reaps owned fixture! */
     const abortStopSpy = vi.fn(async () => ({
       confirmed: true,
@@ -1602,7 +2090,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       signalsSent: [],
       reason: 'aborted',
     }))
-    const abortReapSpy = vi.fn(async () => {})
+    const abortReapSpy = vi.fn(async () => ({ reaped: true }))
     const hangingService: QualificationHostService = {
       ...fakeService,
       launchTask: async () => ({
@@ -1631,17 +2119,12 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       buildIdentity: makeBuild(),
       ops: {
         ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
         spawnDisposableFixture: async () => ({ ...makeOwnedFixture(''), terminateAndJoin: abortReapSpy }),
       },
       operatorInteractive: true,
       runTimeoutMs: 30,
     })
-    /* Pre-aborted signal fails closed immediately. */
-    const preAborted = new AbortController()
-    preAborted.abort()
-    expect((await hangCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit', { signal: preAborted.signal })).status).toBe('failed')
-    expect(abortStopSpy).toHaveBeenCalledTimes(1)
-    expect(abortReapSpy).toHaveBeenCalledTimes(1)
 
     /* Live abort mid-wait triggers stop + reap; late promise settle after abort hits settled guard cleanly. */
     let resolveLateHandshake: ((v: { ok: boolean }) => void) | undefined
@@ -1672,6 +2155,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       buildIdentity: makeBuild(),
       ops: {
         ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
         spawnDisposableFixture: async () => ({ ...makeOwnedFixture(''), terminateAndJoin: abortReapSpy }),
       },
       operatorInteractive: true,
@@ -1685,8 +2169,8 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(
       (await lateSettleCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit', { signal: midAbort.signal })).status,
     ).toBe('failed')
-    expect(abortStopSpy).toHaveBeenCalledTimes(2)
-    expect(abortReapSpy).toHaveBeenCalledTimes(2)
+    expect(abortStopSpy).toHaveBeenCalledTimes(1)
+    expect(abortReapSpy).toHaveBeenCalledTimes(1)
 
     /* Rejected handshakeReady (Error and non-Error) + non-Error collector throw fail closed cleanly. */
     const rejectingSvc: QualificationHostService = {
@@ -1758,8 +2242,9 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       buildIdentity: makeBuild(),
       ops: {
         ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
         spawnDisposableFixture: async () => omitKey(makeOwnedFixture(''), 'revalidateProbe'),
-        checkFocusStolenToFixture: async () => true,
+        checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 4321, focusStolen: true }),
         collectBarTransitions: async () => { throw 'raw bar error' },
       },
       operatorInteractive: true,
@@ -1801,8 +2286,273 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
 
     /* Monotonic timeout triggers stop + reap. */
     expect((await hangCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).status).toBe('failed')
-    expect(abortStopSpy).toHaveBeenCalledTimes(7)
-    expect(abortReapSpy).toHaveBeenCalledTimes(3)
+    expect(abortStopSpy).toHaveBeenCalledTimes(6)
+    expect(abortReapSpy).toHaveBeenCalledTimes(2)
+
+    /* Failed focus probe (osascript denied) produces inconclusive failure rather than crediting focus check! */
+    const deniedFocusCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 }),
+        ),
+        checkFocusStolenToFixture: async () => ({ ok: false, reason: 'osascript permission denied' }),
+      },
+      operatorInteractive: true,
+    })
+    const deniedFocusRes = await deniedFocusCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')
+    expect(deniedFocusRes.status).toBe('failed')
+    expect(deniedFocusRes.detail).toContain('inconclusive foreground focus observation')
+
+    /* Remaining controller error/budget/abort branches for 100% coverage without exemptions. */
+    /* 1. probePermissions throwing & collectTccPermutations throwing & mid-preflight abort/budget exhaustion. */
+    const preflightErrCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: { ...baseOps, probePermissions: () => { throw 'raw sync probe boom' } },
+      operatorInteractive: true,
+    })
+    expect((await preflightErrCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('raw sync probe boom')
+
+    const tccErrCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: { ...baseOps, nowMonotonicNs: () => 2_000_000_000, collectTccPermutations: async () => { throw new Error('tcc boom') } },
+      operatorInteractive: true,
+    })
+    expect((await tccErrCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('tcc boom')
+
+    const midPreflightAc = new AbortController()
+    const midPreflightAbortCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        probePermissions: async () => {
+          midPreflightAc.abort()
+          return { accessibility: true, inputMonitoring: true, screenRecording: true }
+        },
+      },
+      operatorInteractive: true,
+    })
+    expect(
+      (await midPreflightAbortCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit', { signal: midPreflightAc.signal })).detail,
+    ).toContain('cancelled while waiting for probePermissions')
+
+    const betweenStepsAc = new AbortController()
+    const betweenStepsAbortCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        probePermissions: () => {
+          const p = Promise.resolve({ accessibility: true, inputMonitoring: true, screenRecording: true })
+          void p.then(() => { queueMicrotask(() => { betweenStepsAc.abort() }) })
+          return p
+        },
+      },
+      operatorInteractive: true,
+    })
+    expect(
+      (await betweenStepsAbortCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit', { signal: betweenStepsAc.signal })).detail,
+    ).toContain('cancelled before probeDisplays')
+
+    let jumpClock = 1_000_000_000
+    const budgetExhaustCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => {
+          jumpClock += 100_000_000
+          return jumpClock
+        },
+      },
+      operatorInteractive: true,
+      runTimeoutMs: 10,
+    })
+    expect((await budgetExhaustCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('budget exhausted')
+
+    /* 2. revalidateProbe throwing, launchTask budget exhausted, launchTask async rejection, readColdHistoryOverview throwing. */
+    const revalThrowCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(''),
+          revalidateProbe: async () => { throw new Error('reval boom') },
+        }),
+      },
+      operatorInteractive: true,
+    })
+    expect((await revalThrowCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('reval boom')
+
+    let launchBudgetClock = 1_000_000_000
+    let launchClockCalls = 0
+    const launchBudgetCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => {
+          launchClockCalls += 1
+          if (launchClockCalls >= 7) launchBudgetClock += 500_000_000
+          return launchBudgetClock
+        },
+      },
+      operatorInteractive: true,
+      runTimeoutMs: 50,
+    })
+    expect((await launchBudgetCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('budget exhausted')
+
+    const launchRejectCtrl = new DesktopAssistQualificationController({
+      service: { ...fakeService, launchTask: async () => { throw new Error('launch rejected') } },
+      buildIdentity: makeBuild(),
+      ops: { ...baseOps, nowMonotonicNs: () => 2_000_000_000 },
+      operatorInteractive: true,
+    })
+    expect((await launchRejectCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('launch rejected')
+
+    const lateRefusedCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        launchTask: () => new Promise((r) => {
+          setTimeout(() => { r({ ok: false, code: 'LAUNCH_FAILED', reason: 'late refused' }) }, 25)
+        }),
+      },
+      buildIdentity: makeBuild(),
+      ops: { ...baseOps, nowMonotonicNs: () => 2_000_000_000 },
+      operatorInteractive: true,
+      runTimeoutMs: 10,
+    })
+    expect((await lateRefusedCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).status).toBe('failed')
+    await new Promise(r => setTimeout(r, 35))
+
+    const coldThrowCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        readColdHistoryOverview: async () => { throw new Error('sqlite read boom') },
+      },
+      buildIdentity: makeBuild(),
+      ops: { ...baseOps, nowMonotonicNs: () => 2_000_000_000 },
+      operatorInteractive: true,
+    })
+    expect((await coldThrowCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('sqlite read boom')
+
+    /* 3. fixture.readEventLog throwing, collectTakeoverResumeRun throwing, Group 2 with canLaunchEdit=false & failing Edit trial,
+          terminateAndJoin throwing & { reaped: false } without reason, and handshakeOk=true without checkFocusStolenToFixture. */
+    const readLogThrowCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...baseOps,
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(''),
+          readEventLog: async () => { throw new Error('event log read boom') },
+          terminateAndJoin: async () => { throw new Error('reap boom') },
+        }),
+      },
+      operatorInteractive: true,
+    })
+    expect((await readLogThrowCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).detail).toContain('reap boom')
+
+    const collectTrThrowCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: {
+        ...allOps,
+        collectTakeoverResumeRun: async () => { throw new Error('tr collect boom') },
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 })),
+          terminateAndJoin: async () => ({ reaped: false }),
+        }),
+      },
+      operatorInteractive: true,
+    })
+    expect((await collectTrThrowCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')).detail).toContain('did not exit within teardown bound')
+
+    const g2NoEditReadyCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        launchTask: async (req) => {
+          emitRawEvent(req.onEvent, { type: 'native_start_confirmed', monotonicNs: 2_000_000_000, revocationSeq: 0 })
+          return {
+            ok: true,
+            runId: 'r_g2_no_ctrl',
+            route: {
+              providerId: 'deepseek-official',
+              modelId: 'deepseek-flash',
+              canonicalEndpointUrl: ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
+              adapterId: 'llm-deepseek',
+              credentialRef: 'DEEPSEEK_API_KEY',
+              isLoopbackHttp: false,
+              routeDigest: 'f'.repeat(64),
+            },
+            supervisorPid: 2100,
+            helperPid: 2200,
+            helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'sess_live_1' }),
+            result: Promise.resolve({ sessionId: 'sess_live_1', outcome: 'completed', verifiedEdits: 0, summary: 'done' }),
+            stop: async () => ({
+              confirmed: true,
+              removedRecord: true,
+              unpublishedQuiescent: false,
+              ambiguousHoldersDetected: false,
+              signalsSent: [],
+              reason: 'ok',
+            }),
+            exited: Promise.resolve(0),
+          }
+        },
+        inspectCarrierReadiness: () => ({
+          platformSupported: true,
+          policy: createReadinessDiagnosticSealedPolicy('adhoc'),
+          sealedBundleDetected: true,
+          canonicalAppDataDir: '/tmp/app-data',
+          carrierAncestryVerified: true,
+          shellLivenessChannelAttached: true,
+          canLaunchGuide: true,
+          canLaunchEdit: false,
+          blockers: [],
+        }),
+      },
+      buildIdentity: makeBuild(),
+      ops: omitKey(allOps, 'collectTakeoverResumeRun'),
+      operatorInteractive: true,
+    })
+    expect((await g2NoEditReadyCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')).status).toBe('failed')
+
+    let g2FailIdx = 0
+    const g2EditFailCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...fakeService,
+        launchTask: async (req) => {
+          g2FailIdx += 1
+          if (g2FailIdx === 1) return launchTaskSpy(req)
+          return { ok: false, code: 'LAUNCH_FAILED', reason: 'second edit denied' }
+        },
+      },
+      buildIdentity: makeBuild(),
+      ops: omitKey(allOps, 'collectTakeoverResumeRun'),
+      operatorInteractive: true,
+    })
+    expect((await g2EditFailCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')).detail).toContain('separate Edit Take over/Resume trial failed')
+
+    const noFocusOkHsCtrl = new DesktopAssistQualificationController({
+      service: fakeService,
+      buildIdentity: makeBuild(),
+      ops: { ...omitKey(baseOps, 'checkFocusStolenToFixture'), nowMonotonicNs: () => 2_000_000_000 },
+      operatorInteractive: true,
+    })
+    expect((await noFocusOkHsCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')).status).toBe('failed')
 
     /* Fixture PID mismatch (handle.pid !== probe.pid) fails closed and reaps. */
     const pidMismatchReap = vi.fn(async () => {})
