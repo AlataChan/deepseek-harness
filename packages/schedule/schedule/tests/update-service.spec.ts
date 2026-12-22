@@ -177,3 +177,49 @@ it('permits human cleanup of a missing or ended task and retains history until d
   expect(await test.service.edit({ id: task.id, action: 'update', patch: { title: 'Retained' } })).toMatchObject({ status: 'ended', title: 'Retained' })
   expect(await test.service.edit({ id: task.id, action: 'delete' })).toEqual({ id: task.id, deleted: true })
 })
+it('refuses retargeting to reserved new, new_once, live, or cold destinations without writing or emitting', async () => {
+  const test = await setup()
+  const task = await create(test)
+  const reservedLive = agentFor(test.ctx, 'reserved-live', { agentPreset: 'desktop-assist' })
+  const reservedColdId = SessionId('reserved-cold')
+  vi.spyOn(test.ctx.sessionPersistence, 'stat').mockImplementation(async (id) => {
+    if (id === reservedColdId) {
+      return {
+        header: { ...reservedLive.session.header, id: reservedColdId, agentPreset: 'desktop-assist' },
+        revision: 'reserved-cold-rev' as never,
+      }
+    }
+    return undefined
+  })
+  const put = vi.spyOn(table(test), 'put')
+  const changed = vi.fn()
+  test.ctx.on('schedule/changed', changed)
+
+  for (const target of [
+    { kind: 'new' as const, create: { cwd: '/tmp', agentPreset: 'desktop-assist' } },
+    { kind: 'new_once' as const, create: { cwd: '/tmp', agentPreset: 'desktop-assist' } },
+    { kind: 'session' as const, sessionId: reservedLive.id },
+    { kind: 'session' as const, sessionId: reservedColdId },
+  ]) {
+    await expect(test.service.edit(request(task, { target }))).rejects.toMatchObject({ code: 'invalid_rule' })
+    await expect(test.service.remoteEdit(request(task, { target }))).rejects.toMatchObject({
+      code: 'schedule/input-invalid',
+      details: { code: 'invalid_rule' },
+    })
+  }
+  expect(put).not.toHaveBeenCalled()
+  expect(changed).not.toHaveBeenCalled()
+  expect(await test.service.view({ id: task.id })).toEqual(task)
+
+  // A legacy stored reserved row can still be paused or deleted, while resume/retime is refused.
+  const raw = table(test).get(task.id)!
+  await table(test).put(task.id, {
+    ...raw,
+    target: { kind: 'new_once', sessionId: SessionId('legacy-ro'), create: { cwd: '/tmp', agentPreset: 'desktop-assist' } },
+  })
+  const paused = await test.service.edit({ id: task.id, action: 'update', patch: { active: false } })
+  expect(paused).toMatchObject({ id: task.id, status: 'paused' })
+  await expect(test.service.edit({ id: task.id, action: 'update', patch: { active: true } }))
+    .rejects.toMatchObject({ code: 'invalid_rule' })
+  expect(await test.service.edit({ id: task.id, action: 'delete' })).toEqual({ id: task.id, deleted: true })
+})

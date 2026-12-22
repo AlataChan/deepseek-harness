@@ -356,6 +356,18 @@ export class AgentPresetRegistry extends TypertRemoteService {
     return presetId === undefined ? undefined : this.readOnlyHistoryPolicies.get(presetId)
   }
 
+  /** Report whether `presetId` is reserved and barred from generic creation or delivery.
+   * Does not activate, mount, or resolve any preset definition.
+   * @param presetId - candidate preset identifier.
+   * @returns true when `presetId` is built-in reserved, carries a reserved preset guard, or carries a read-only history policy.
+   */
+  isReservedPreset(presetId: string | undefined): boolean {
+    if (presetId === undefined) return false
+    return BUILT_IN_RESERVED_PRESETS.has(presetId)
+      || this.reservedPresetGuards.has(presetId)
+      || this.readOnlyHistoryPolicies.has(presetId)
+  }
+
   /** Register an admission guard preventing generic activation/inheritance of a reserved preset without a consumed ticket.
    * @param presetId - reserved preset identifier.
    * @param guard - synchronous guard throwing when the operation lacks authority.

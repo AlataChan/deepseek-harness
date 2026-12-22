@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { assembleContextFor } from '@deepseek-ai/dsh-agent'
 import { entryListProblem } from '../src/index.ts'
@@ -430,4 +430,54 @@ it('hides built-in reserved and guard-protected presets from roster listing and 
     disposeGuard()
   }
   expect((await ctx.agentPresets.list()).map(p => p.id)).toEqual(['guarded-custom', 'standard'])
+})
+
+it('reports reserved identities via isReservedPreset without activating or mounting any preset', async () => {
+  const ctx = await setup()
+  const mountSpy = vi.spyOn(ctx.agentPresets, 'mount')
+  const resolveSpy = vi.spyOn(ctx.agentPresets, 'resolve')
+
+  expect(ctx.agentPresets.isReservedPreset(undefined)).toBe(false)
+  expect(ctx.agentPresets.isReservedPreset('standard')).toBe(false)
+  expect(ctx.agentPresets.isReservedPreset('desktop-operation')).toBe(false)
+  expect(ctx.agentPresets.isReservedPreset('desktop-assist')).toBe(true)
+  expect(ctx.agentPresets.isReservedPreset('guarded-custom')).toBe(false)
+  expect(ctx.agentPresets.isReservedPreset('ro-custom')).toBe(false)
+  expect(ctx.agentPresets.inspectCompositions()).toEqual([])
+
+  const disposeGuard = ctx.agentPresets.registerReservedPresetGuard('guarded-custom', () => {
+    throw new Error('reserved')
+  })
+  const disposePolicy = ctx.agentPresets.registerReadOnlyHistoryPolicy('ro-custom', {
+    evaluateHeader: () => ({ visible: true, readOnly: true }),
+  })
+  try {
+    expect(ctx.agentPresets.isReservedPreset('guarded-custom')).toBe(true)
+    expect(ctx.agentPresets.isReservedPreset('ro-custom')).toBe(true)
+    expect(ctx.agentPresets.readOnlyHistoryPolicyFor(undefined)).toBeUndefined()
+    expect(ctx.agentPresets.readOnlyHistoryPolicyFor('ro-custom')).toBeDefined()
+    expect(ctx.agentPresets.inspectCompositions()).toEqual([])
+
+    // Replacing a guard/policy keeps the newer registration when the older disposer runs.
+    const disposeGuard2 = ctx.agentPresets.registerReservedPresetGuard('guarded-custom', () => {
+      throw new Error('reserved-2')
+    })
+    const disposePolicy2 = ctx.agentPresets.registerReadOnlyHistoryPolicy('ro-custom', {
+      evaluateHeader: () => ({ visible: true, readOnly: true }),
+    })
+    disposeGuard()
+    disposePolicy()
+    expect(ctx.agentPresets.isReservedPreset('guarded-custom')).toBe(true)
+    expect(ctx.agentPresets.isReservedPreset('ro-custom')).toBe(true)
+    disposeGuard2()
+    disposePolicy2()
+  } finally {
+    disposeGuard()
+    disposePolicy()
+  }
+  expect(ctx.agentPresets.isReservedPreset('guarded-custom')).toBe(false)
+  expect(ctx.agentPresets.isReservedPreset('ro-custom')).toBe(false)
+  expect(mountSpy).not.toHaveBeenCalled()
+  expect(resolveSpy).not.toHaveBeenCalled()
+  expect(ctx.agentPresets.inspectCompositions()).toEqual([])
 })

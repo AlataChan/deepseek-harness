@@ -45,7 +45,7 @@ kind: "package-reference"
 
 Web 内置定义来自 `dsh-web-app` bundle。定义使用普通插件行；注册表不扫描目录，也不接受 preset 路径。`agent-preset-registry` 条目的 volatile 字段 `selectedDefault` 保留用户默认值，新会话优先使用它而不是部署 `default`。profile patch 仍可能带有已废弃的 `modeSelectionEnabled` 字段；注册表未声明该字段，既不读取也不重写它。
 
-注册表不写入任何声明。`read` Remote 把一条声明的子插件列表按 entry-list YAML 方言（含 `!!js` 条件）渲染回来，供客户端展示 preset 的组成；没有任何接口接受 YAML 写回。新建 preset 或覆盖内置 preset 都是 bundle 补丁：插入一行 `@deepseek-ai/dsh-agent-preset`，或按该行 id 写覆盖补丁，再用 `plugin_manager` 安装到 profile；创造模式在对话中编写这类 bundle。标记 `listed: false` 的声明、内置保留预设以及受 `registerReservedPresetGuard` 保护的预设均不会出现在名册列表（`list()` 与 `compositionInventory()`）中，同时 `registerReservedPresetGuard` 拦截通用激活，而 `registerReadOnlyHistoryPolicy`（`ReadOnlyHistoryPolicy`，通过 `readOnlyHistoryPolicyFor` 查询）使只读冷历史在不激活 Agent 的前提下保持可查阅。
+注册表不写入任何声明。`read` Remote 把一条声明的子插件列表按 entry-list YAML 方言（含 `!!js` 条件）渲染回来，供客户端展示 preset 的组成；没有任何接口接受 YAML 写回。新建 preset 或覆盖内置 preset 都是 bundle 补丁：插入一行 `@deepseek-ai/dsh-agent-preset`，或按该行 id 写覆盖补丁，再用 `plugin_manager` 安装到 profile；创造模式在对话中编写这类 bundle。标记 `listed: false` 的声明、内置保留预设以及受 `registerReservedPresetGuard` 保护的预设均不会出现在名册列表（`list()` 与 `compositionInventory()`）中，同时 `registerReservedPresetGuard` 拦截通用激活，`isReservedPreset(presetId)` 在不激活或不挂载任何预设的前提下报告标识是否属于保留预设，而 `registerReadOnlyHistoryPolicy`（`ReadOnlyHistoryPolicy`，通过 `readOnlyHistoryPolicyFor` 查询）使只读冷历史在不激活 Agent 的前提下保持可查阅。
 
 <a id="understand-the-implementation"></a>
 ## 理解实现

@@ -161,3 +161,52 @@ it('presents each current tool and validates edit operations before storage', as
   vi.spyOn(test.service, 'edit').mockRejectedValueOnce(new Error('private write failure'))
   expect(await execute(test, 'schedule_edit', { id: task.id, action: 'delete' })).toMatchObject({ value: { code: 'internal_error' } })
 })
+
+it('refuses reserved new, new_once, and existing destinations in schedule_create and schedule_edit while allowing ordinary presets', async () => {
+  const test = await setup()
+  const reservedLive = agentFor(test.ctx, 'reserved-live', { agentPreset: 'desktop-assist' })
+  const changed = vi.fn()
+  test.ctx.on('schedule/changed', changed)
+
+  for (const target of [
+    { kind: 'new' as const, create: { cwd: '/tmp', agentPreset: 'desktop-assist' } },
+    { kind: 'new_once' as const, create: { cwd: '/tmp', agentPreset: 'desktop-assist' } },
+    { kind: 'session' as const, sessionId: reservedLive.id },
+  ]) {
+    const created = await execute(test, 'schedule_create', {
+      title: 'Blocked', prompt: 'Blocked', timing: timings[0], target,
+    })
+    expect(created).toMatchObject({ isError: false, value: { code: 'invalid_rule' } })
+    expect((created.value as { message: string }).message).toMatch(/reserved/)
+  }
+  expect(await test.service.catalog()).toEqual([])
+  expect(changed).not.toHaveBeenCalled()
+
+  // Ordinary standard and advanced presets succeed via schedule_create.
+  const stdCreated = await execute(test, 'schedule_create', {
+    title: 'Standard', prompt: 'Run standard', timing: timings[0],
+    target: { kind: 'new_once', create: { cwd: '/tmp', agentPreset: 'standard' } },
+  })
+  expect(stdCreated).toMatchObject({ isError: false, value: { status: 'active', target: { kind: 'new_once', create: { agentPreset: 'standard' } } } })
+  const advCreated = await execute(test, 'schedule_create', {
+    title: 'Advanced', prompt: 'Run advanced', timing: timings[0],
+    target: { kind: 'new', create: { cwd: '/tmp', agentPreset: 'desktop-operation' } },
+  })
+  expect(advCreated).toMatchObject({ isError: false, value: { status: 'active', target: { kind: 'new', create: { agentPreset: 'desktop-operation' } } } })
+
+  // Retargeting an existing standard task to a reserved preset fails with invalid_rule and leaves the row intact.
+  const stdEntry = stdCreated.value as { id: string; updatedAt?: string }
+  changed.mockClear()
+  const rejectedEdit = await execute(test, 'schedule_edit', {
+    id: stdEntry.id,
+    action: 'update',
+    expectedUpdatedAt: stdEntry.updatedAt,
+    patch: { target: { kind: 'new_once', create: { cwd: '/tmp', agentPreset: 'desktop-assist' } } },
+  })
+  expect(rejectedEdit).toMatchObject({ isError: false, value: { code: 'invalid_rule' } })
+  expect(changed).not.toHaveBeenCalled()
+  expect(await test.service.view({ id: stdEntry.id as never })).toMatchObject({
+    id: stdEntry.id,
+    target: { kind: 'new_once', create: { agentPreset: 'standard' } },
+  })
+})

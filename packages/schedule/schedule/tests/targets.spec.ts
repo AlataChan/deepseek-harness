@@ -45,6 +45,7 @@ it('announces reused-target completion so Run now becomes available after whole-
     timing: { kind: 'after', after_seconds: 3600 }, target: { kind: 'session', sessionId: agent.id },
   })
   await test.service.run({ id: task.id })
+  expect(await test.service.run({ id: task.id })).toEqual({ id: task.id, code: 'schedule_execution_pending' })
   expect(await test.service.view({ id: task.id })).toHaveProperty('executionActive', true)
   const changed = vi.fn()
   test.ctx.on('schedule/changed', changed)
@@ -119,4 +120,95 @@ it('rejects delegated cold Session metadata without activating the stored destin
     target: { kind: 'session', sessionId: id },
   })).toHaveProperty('target.sessionId', id)
   expect(test.resolve).not.toHaveBeenCalled()
+})
+
+it('refuses reserved new, new_once, live, attached, and cold destinations before storage while keeping omitted defaults and ordinary presets', async () => {
+  const test = await harness(); tests.push(test)
+  const changed = vi.fn()
+  test.ctx.on('schedule/changed', changed)
+
+  // 1. Without agentPresets mounted, built-in desktop-assist still fails closed across new, new_once, live, attached, and cold targets.
+  for (const kind of ['new', 'new_once'] as const) {
+    await expect(test.service.create({
+      title: 'Blocked', prompt: 'Blocked', timing: { kind: 'after', after_seconds: 60 },
+      target: { kind, create: { cwd: '/tmp', agentPreset: 'desktop-assist' } },
+    })).rejects.toMatchObject({ code: 'invalid_rule' })
+    await expect(test.service.remoteCreate({
+      title: 'Blocked', prompt: 'Blocked', timing: { kind: 'after', after_seconds: 60 },
+      target: { kind, create: { cwd: '/tmp', agentPreset: 'desktop-assist' } },
+    })).rejects.toMatchObject({ code: 'schedule/input-invalid', details: { code: 'invalid_rule' } })
+  }
+
+  const attachedOnlyId = SessionId('attached-reserved')
+  test.ctx.sessions.create(attachedOnlyId, { meta: { agentPreset: 'desktop-assist' } })
+  await expect(test.service.create({
+    title: 'Blocked attached', prompt: 'Blocked', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'session', sessionId: attachedOnlyId },
+  })).rejects.toMatchObject({ code: 'invalid_rule' })
+
+  const coldReservedId = SessionId('cold-reserved')
+  const owner = agentFor(test.ctx)
+  const stat = vi.spyOn(test.ctx.sessionPersistence, 'stat')
+  stat.mockResolvedValueOnce({
+    header: { ...owner.session.header, id: coldReservedId, agentPreset: 'desktop-assist' },
+    revision: SessionPersistenceRevision('cold-reserved-rev'),
+  })
+  await expect(test.service.create({
+    title: 'Blocked cold', prompt: 'Blocked', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'session', sessionId: coldReservedId },
+  })).rejects.toMatchObject({ code: 'invalid_rule' })
+
+  // 2. With agentPresets mounted, dynamic reserved presets are refused on create, live composedPreset,
+  //    and logged presetOf without activating any preset.
+  const reservedSet = new Set(['desktop-assist', 'custom-reserved'])
+  const composedByCtx = new WeakMap<object, string>()
+  const selectedBySession = new WeakMap<object, string>()
+  test.ctx.provide('agentPresets', {
+    isReservedPreset: (id: string | undefined) => id !== undefined && reservedSet.has(id),
+    composedPreset: (ctx: object) => composedByCtx.get(ctx),
+    presetOf: (session: object) => selectedBySession.get(session),
+  } as never)
+
+  await expect(test.service.create({
+    title: 'Blocked custom', prompt: 'Blocked', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'new_once', create: { cwd: '/tmp', agentPreset: 'custom-reserved' } },
+  })).rejects.toMatchObject({ code: 'invalid_rule' })
+
+  const composedReservedAgent = agentFor(test.ctx, 'composed-reserved')
+  test.ctx.effect(() => test.ctx.agents.enter(composedReservedAgent, undefined))
+  composedByCtx.set(composedReservedAgent.ctx, 'custom-reserved')
+  await expect(test.service.create({
+    title: 'Blocked composed', prompt: 'Blocked', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'session', sessionId: composedReservedAgent.id },
+  })).rejects.toMatchObject({ code: 'invalid_rule' })
+
+  const selectedReservedAgent = agentFor(test.ctx, 'selected-reserved', { agentPreset: 'standard' })
+  test.ctx.effect(() => test.ctx.agents.enter(selectedReservedAgent, undefined))
+  selectedBySession.set(selectedReservedAgent.session, 'custom-reserved')
+  await expect(test.service.create({
+    title: 'Blocked selected', prompt: 'Blocked', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'session', sessionId: selectedReservedAgent.id },
+  })).rejects.toMatchObject({ code: 'invalid_rule' })
+
+  expect(await test.service.catalog()).toEqual([])
+  expect(changed).not.toHaveBeenCalled()
+  expect(test.create).not.toHaveBeenCalled()
+  expect(test.resolve).not.toHaveBeenCalled()
+
+  // 3. Ordinary standard, advanced desktop-operation, and omitted mutable default targets remain accepted.
+  const implicit = await test.service.create({
+    title: 'Implicit', prompt: 'Implicit', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'new_once', create: { cwd: '/tmp' } },
+  })
+  const standard = await test.service.create({
+    title: 'Standard', prompt: 'Standard', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'new', create: { cwd: '/tmp', agentPreset: 'standard' } },
+  })
+  const advanced = await test.service.create({
+    title: 'Advanced', prompt: 'Advanced', timing: { kind: 'after', after_seconds: 60 },
+    target: { kind: 'new_once', create: { cwd: '/tmp', agentPreset: 'desktop-operation' } },
+  })
+  expect(implicit.status).toBe('active')
+  expect(standard.target).toMatchObject({ kind: 'new', create: { agentPreset: 'standard' } })
+  expect(advanced.target).toMatchObject({ kind: 'new_once', create: { agentPreset: 'desktop-operation' } })
 })

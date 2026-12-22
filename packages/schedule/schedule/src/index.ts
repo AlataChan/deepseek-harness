@@ -4,9 +4,11 @@ import z from '@deepseek-ai/schemastery'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { TypertRemoteService, Remote, RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import type { SessionActivity } from '@deepseek-ai/dsh-workspace'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { ScheduleRuntime } from './runtime.ts'
 import { scheduleDomain, scheduleTaskSchema, type ScheduleTask } from './storage.ts'
 import { deliveryHistoryPage } from './delivery-history.ts'
@@ -466,8 +468,32 @@ export class ScheduleService extends TypertRemoteService {
     return { kind: 'new', create }
   }
 
+  private isReservedPreset(presetId: string | undefined): boolean {
+    if (presetId === undefined) return false
+    const presets = this.ctx.get('agentPresets')
+    return presets !== undefined ? presets.isReservedPreset(presetId) : presetId === 'desktop-assist'
+  }
+
+  private reservedPresetOfSession(session: Session, agent: Agent | undefined): string | undefined {
+    const presets = this.ctx.get('agentPresets')
+    const candidates = [
+      session.header.agentPreset,
+      agent === undefined ? undefined : presets?.composedPreset(agent.ctx),
+      presets?.presetOf(session) ?? undefined,
+    ]
+    return candidates.find(candidate => this.isReservedPreset(candidate))
+  }
+
   private async validateTarget(target: ScheduleTarget, signal?: AbortSignal): Promise<void> {
-    if (target.kind === 'new') return
+    if (target.kind === 'new' || target.kind === 'new_once') {
+      if (this.isReservedPreset(target.create.agentPreset)) {
+        throw new ScheduleInputError(
+          'invalid_rule',
+          `Preset "${target.create.agentPreset}" is reserved and cannot be used as a schedule destination.`,
+        )
+      }
+      if (target.kind === 'new') return
+    }
     if (this.ctx.get('workspaceRegistry')?.archivedSessionIds.includes(target.sessionId)) {
       throw new ScheduleInputError('invalid_rule', 'The target Session is archived.')
     }
@@ -477,12 +503,25 @@ export class ScheduleService extends TypertRemoteService {
       if ((session.header.delegationDepth ?? 0) > 0 || (agent !== undefined && delegationDepthOf(agent) > 0)) {
         throw new ScheduleInputError('subagent_session', 'This Session belongs to subagent routing, which never receives reminder delivery.')
       }
+      const reserved = this.reservedPresetOfSession(session, agent)
+      if (reserved !== undefined) {
+        throw new ScheduleInputError(
+          'invalid_rule',
+          `The target Session uses reserved preset "${reserved}" and cannot receive reminder delivery.`,
+        )
+      }
       return
     }
     if (target.kind === 'new_once') return
     const stored = await this.ctx.sessionPersistence.stat(target.sessionId, signal === undefined ? undefined : { signal })
     if (stored === undefined) throw new ScheduleInputError('invalid_rule', 'The target Session does not exist.')
     if ((stored.header.delegationDepth ?? 0) > 0) throw new ScheduleInputError('subagent_session', 'The target Session belongs to subagent routing.')
+    if (this.isReservedPreset(stored.header.agentPreset)) {
+      throw new ScheduleInputError(
+        'invalid_rule',
+        `The target Session uses reserved preset "${stored.header.agentPreset}" and cannot receive reminder delivery.`,
+      )
+    }
   }
 
   /**
