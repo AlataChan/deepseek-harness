@@ -2260,7 +2260,15 @@ func runServe(configPath: String) {
     }
     return obj
   }
-  let ticketPayload: [String: Any] = [
+  let resolvedLaunchImage = CaptureMask.resolveEffectiveLaunchImagePolicyAndCaps(
+    requestedImagePolicy: effectiveImagePolicy,
+    launchMaxCropBytes: cfg.maxCropBytes,
+    launchMaxCropPixels: cfg.maxCropPixels,
+    manifestData: try? Data(contentsOf: URL(fileURLWithPath: cfg.manifestPath)),
+    inSealedAppBundle: deriveAppBundleRoot(fromHelperPath: cStringFromTuple(helperSelfInfo.path)) != nil
+  )
+  effectiveImagePolicy = resolvedLaunchImage.imagePolicy
+  var ticketPayload: [String: Any] = [
     "type": "launch_ticket",
     "ticketId": ticketId,
     "issuedAtMs": Int64(Date().timeIntervalSince1970 * 1000.0),
@@ -2289,6 +2297,7 @@ func runServe(configPath: String) {
     "observerHealthy": tapStarted,
     "confirmTitle": i18n.text("confirm.title"),
   ]
+  CaptureMask.applyLaunchImagePolicyToTicket(&ticketPayload, resolved: resolvedLaunchImage)
 
   if controlState.isCancelledOrStopped() {
     assist_observer_stop()
@@ -2351,8 +2360,8 @@ func runServe(configPath: String) {
   let cfgInputQuietMs = cfg.inputQuietMs
   let cfgReadbackTimeoutMs = cfg.readbackTimeoutMs
   let effectiveImagePolicyVal = effectiveImagePolicy
-  let cfgMaxCropBytes = cfg.maxCropBytes
-  let cfgMaxCropPixels = cfg.maxCropPixels
+  let cfgMaxCropBytes = resolvedLaunchImage.limits?.maxCropBytes
+  let cfgMaxCropPixels = resolvedLaunchImage.limits?.maxCropPixels
   let cfgSigningMode = signingMode
   let cfgTargetStartSec: UInt64
   let cfgTargetStartUsec: UInt64
@@ -2720,6 +2729,7 @@ func runServe(configPath: String) {
               respObj = ["ok": false, "error": "revoked_during_observation", "revocationSeq": postSnap.revocation_seq, "windows": []]
             } else if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
               var textOnlyResp = parsed
+              let visualScopeComplete = (textOnlyResp.removeValue(forKey: "_visualScopeComplete") as? Bool) ?? false
               let rawWindows = (parsed["windows"] as? [[String: Any]]) ?? []
               let (sanitizedWindows, visualCandidates) = CaptureMask.extractVisualCandidatesAndSanitizeWindows(rawWindows: rawWindows)
               textOnlyResp["windows"] = sanitizedWindows
@@ -2729,6 +2739,7 @@ func runServe(configPath: String) {
               var maskedData: Data? = nil
               if parsed["ok"] as? Bool == true,
                  collectVisualAudit,
+                 visualScopeComplete,
                  case .captureAllowed(let limits) = obsReqDecision,
                  !visualCandidates.isEmpty
               {
@@ -2741,6 +2752,7 @@ func runServe(configPath: String) {
                 if capNow < capDeadline {
                   let maskedView = CaptureMask.captureEligibleMaskedViewLive(
                     candidates: visualCandidates,
+                    scopeComplete: visualScopeComplete,
                     limits: limits,
                     expectedRevocationSeq: postSnap.revocation_seq,
                     captureDeadlineNs: capDeadline,
@@ -2759,11 +2771,13 @@ func runServe(configPath: String) {
                   )
                   if let mv = maskedView {
                     let matchingWinCount = sanitizedWindows.filter { ($0["windowIndex"] as? NSNumber)?.intValue == mv.windowIndex }.count
+                    let (pixelProd, pixelOverflow) = mv.width.multipliedReportingOverflow(by: mv.height)
                     if matchingWinCount == 1,
                        mv.revocationSeq == postSnap.revocation_seq,
                        mv.width > 0,
                        mv.height > 0,
-                       mv.width * mv.height <= limits.maxCropPixels,
+                       !pixelOverflow,
+                       pixelProd <= limits.maxCropPixels,
                        mv.pngData.count <= limits.maxCropBytes
                     {
                       var maskedResp = textOnlyResp
@@ -2780,41 +2794,50 @@ func runServe(configPath: String) {
                 }
               }
 
-              /* Final pre-dispatch revalidation directly before handing serialized bytes to assist_send_frame. */
+              /* Final pre-dispatch revalidation: run slow permission check BEFORE taking a fresh authority/seq/deadline snapshot,
+                 and recheck authority immediately before handing bytes to assist_send_frame! */
               if let textOnlyData = try? JSONSerialization.data(withJSONObject: textOnlyResp) {
-                let hasMasked = (maskedData != nil)
                 let outcome = CaptureMask.dispatchObserveAppReply(
                   textOnlyData: textOnlyData,
                   maskedData: maskedData,
                   expectedRevocationSeq: postSnap.revocation_seq,
-                  checkFinalAuthority: {
+                  snapshotAuthority: {
                     var finalSnap = AssistObserverSnapshot()
                     assist_observer_snapshot(&finalSnap)
                     let nowNs = assist_monotonic_ns()
                     let deadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
                     let hardStopped = !controlState.isRunning || finalSnap.stop_flag || finalSnap.ownership_lost_flag || nowNs >= deadlineNs
                     let grantActive = !hardStopped && !finalSnap.paused_flag && finalSnap.revocation_seq == postSnap.revocation_seq
-                    var permsOk = true
-                    if hasMasked && grantActive {
-                      var perms = AssistPermissions()
-                      assist_check_permissions(&perms)
-                      permsOk = perms.accessibility && perms.screen_recording
-                    }
-                    return CaptureMask.FinalDispatchAuthority(
+                    return CaptureMask.FinalAuthoritySnapshot(
                       grantActive: grantActive,
                       hardStopped: hardStopped,
-                      permissionsOk: permsOk,
                       currentRevocationSeq: finalSnap.revocation_seq
                     )
+                  },
+                  checkPermissions: {
+                    var perms = AssistPermissions()
+                    assist_check_permissions(&perms)
+                    return perms.accessibility && perms.screen_recording
                   },
                   buildRevokedData: { revSeq in
                     let revObj: [String: Any] = ["ok": false, "error": "revoked_during_observation", "revocationSeq": revSeq, "windows": []]
                     return (try? JSONSerialization.data(withJSONObject: revObj)) ?? Data()
                   },
                   sendData: { payload in
+                    var sendSnap = AssistObserverSnapshot()
+                    assist_observer_snapshot(&sendSnap)
                     let sendNowNs = assist_monotonic_ns()
                     let sendDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
-                    guard sendNowNs < sendDeadlineNs else { return false }
+                    guard controlState.isRunning,
+                          !sendSnap.stop_flag,
+                          !sendSnap.ownership_lost_flag,
+                          sendNowNs < sendDeadlineNs
+                    else { return false }
+                    if let masked = maskedData, payload == masked {
+                      guard !sendSnap.paused_flag, sendSnap.revocation_seq == postSnap.revocation_seq else {
+                        return false
+                      }
+                    }
                     let sendBudgetMs = Int32(max(1, min(Int64(heartbeatMsVal * heartbeatMissLimitVal), Int64((sendDeadlineNs - sendNowNs) / 1_000_000))))
                     let sent = payload.withUnsafeBytes { p in
                       assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(payload.count), sendBudgetMs)
