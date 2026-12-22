@@ -77,7 +77,7 @@ jobs:
       - name: Verify desktop release decisions and native unsigned refusal
         shell: pwsh
         run: |
-          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts scripts/sign-desktop-macos.spec.ts scripts/verify-desktop-macos-gates.spec.ts --maxWorkers=2
+          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts scripts/sign-desktop-macos.spec.ts scripts/prepare-cua-driver-macos.spec.ts scripts/verify-desktop-macos-gates.spec.ts --maxWorkers=2
           if ($LASTEXITCODE -ne 0) { throw "Desktop release controls failed" }
       - name: Build workspace libraries and clients
         run: pnpm run build
@@ -94,7 +94,7 @@ jobs:
             "https://github.com/lahfir/agent-desktop/releases/download/v1.2.0/agent-desktop-v1.2.0-aarch64-apple-darwin.tar.gz" \
             -o "$ad_archive"
           echo "AGENT_DESKTOP_ARCHIVE=$ad_archive" >> "$GITHUB_ENV"
-          if [[ "${DSH_DESKTOP_CUA_MODE:-bundled}" == "bundled" ]]; then
+          if [[ "${DSH_DESKTOP_CUA_MODE:-bundled}" == "bundled" || "${DSH_DESKTOP_CUA_MODE:-bundled}" == "download-prep" ]]; then
             cua_pin="packages/experimental/desktop-operation/native/CUA_PIN.json"
             cua_url="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].url' "$cua_pin")"
             cua_archive="$RUNNER_TEMP/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz"
@@ -185,12 +185,18 @@ jobs:
           if [[ "${DSH_DESKTOP_ASSIST_QUALIFICATION:-false}" == "true" ]]; then
             qualify_args=(--require-assist-qualification)
           fi
+          cua_prep_args=()
+          if [[ "$DSH_DESKTOP_CUA_MODE" == "download-prep" ]]; then
+            [[ -n "${CUA_DRIVER_ARCHIVE:-}" ]] || { printf 'download-prep installed verification requires CUA_DRIVER_ARCHIVE\n' >&2; exit 1; }
+            cua_prep_args=(--cua-driver-archive "$CUA_DRIVER_ARCHIVE")
+          fi
           node --import tsx/esm scripts/verify-desktop-macos-gates.ts verify-installed \
             "$installed/octopus_DSH.app" \
             --arch "$DSH_BUILD_ARCH" \
             --mode "$DSH_DESKTOP_BUILD_MODE" \
             ${team_args[@]+"${team_args[@]}"} \
             --cua-mode "$DSH_DESKTOP_CUA_MODE" \
+            ${cua_prep_args[@]+"${cua_prep_args[@]}"} \
             ${qualify_args[@]+"${qualify_args[@]}"}
       - name: Upload the disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

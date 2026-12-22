@@ -14,21 +14,33 @@ import {
   constants,
   existsSync,
   lstatSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
-  readSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { payloadDigest, validateReleaseManifest, type DesktopReleaseManifest } from './desktop-release-manifest.ts'
+import { validateReleaseManifest, payloadDigest, type DesktopReleaseManifest } from './desktop-release-manifest.ts'
+import {
+  prepareVerifiedCuaDriver,
+  readMachOArchitectures,
+  verifyPreparedCuaDriverRoot,
+  type MacosArch,
+  type PreparedCuaDriverResult,
+  type SpawnSyncLike,
+} from './prepare-cua-driver-macos.ts'
 import { verifyDesktopBundleSignatures } from './sign-desktop-macos.ts'
 import { assertArtifactBytes, verifyNativeSignatures } from './verify-desktop-release.ts'
+
+export { readMachOArchitectures, type MacosArch, type SpawnSyncLike }
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const INSTALLED_VERIFIER_SCRIPT = join(REPO_ROOT, 'scripts/verify-desktop-operation-macos-installed.mjs')
@@ -43,9 +55,6 @@ export type MacosBuildMode = 'internal' | 'public'
 
 /** Supported macOS Cua staging modes. */
 export type MacosCuaMode = 'bundled' | 'download-prep' | 'excluded-baseline'
-
-/** Supported macOS build architectures. */
-export type MacosArch = 'arm64' | 'x64'
 
 /** Installed desktop-assist verification suite selection. */
 export type AssistVerificationSuite = 'smoke' | 'qualification'
@@ -223,24 +232,17 @@ export interface InstalledMacosGatesResult {
   readonly arch: MacosArch
   readonly mode: MacosBuildMode
   readonly qualifiedForP0: boolean
+  readonly downloadPrepDriverStagedAndSigned: boolean | null
+  readonly downloadPrepDriverQualified: boolean | null
   readonly downloadPrepDriverVerified: boolean | null
+  readonly downloadPrepDriverArchLimit: string | null
   readonly legacyCuaVerified: boolean
   readonly offlineAgentDesktopVerified: boolean
   readonly assistSummary: ValidatedAssistSummary | null
 }
 
-/** Injectable command runner signature matching `child_process.spawnSync`. */
-export type SpawnSyncLike = (
-  command: string,
-  args: readonly string[],
-  options: { readonly encoding: 'utf8'; readonly env?: NodeJS.ProcessEnv; readonly timeout?: number },
-) => {
-  readonly status: number | null
-  readonly signal?: NodeJS.Signals | null
-  readonly stdout: string
-  readonly stderr: string
-  readonly error?: Error
-}
+/** Output prefix emitted by the installed Cua verifier. */
+export const INSTALLED_CUA_SUMMARY_PREFIX = 'macos-installed-cua OK: '
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -403,69 +405,6 @@ export function resolveMacosVerificationContext(input: {
 
 function sha256File(filePath: string): string {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex')
-}
-
-function cpuTypeToArch(cpuType: number): string {
-  const CPU_TYPE_ARM64 = 0x0100000c
-  const CPU_TYPE_X86_64 = 0x01000007
-  const CPU_TYPE_X86 = 7
-  const CPU_TYPE_ARM = 12
-  if (cpuType === CPU_TYPE_ARM64) return 'arm64'
-  if (cpuType === CPU_TYPE_X86_64) return 'x86_64'
-  if (cpuType === CPU_TYPE_X86) return 'i386'
-  if (cpuType === CPU_TYPE_ARM) return 'arm'
-  return `unknown(0x${cpuType.toString(16)})`
-}
-
-/**
- * Inspect a Mach-O thin or fat binary header and return the list of CPU architectures present.
- * Returns an empty array when the file is not a valid Mach-O binary.
- * @param filePath - path to native executable.
- * @returns CPU architecture names encoded in the Mach-O header.
- */
-export function readMachOArchitectures(filePath: string): readonly string[] {
-  const fd = openSync(filePath, 'r')
-  try {
-    const header = Buffer.alloc(8)
-    const size = readSync(fd, header, 0, 8, 0)
-    if (size < 8) return []
-    const magic = header.readUInt32BE(0)
-    if (magic === 0xcffaedfe || magic === 0xcefaedfe) {
-      return [cpuTypeToArch(header.readUInt32LE(4))]
-    }
-    if (magic === 0xfeedfacf || magic === 0xfeedface) {
-      return [cpuTypeToArch(header.readUInt32BE(4))]
-    }
-    if (magic === 0xcafebabe || magic === 0xcafebabf) {
-      const count = header.readUInt32BE(4)
-      if (count <= 0 || count > 32) return []
-      const stride = magic === 0xcafebabf ? 32 : 20
-      const table = Buffer.alloc(count * stride)
-      const readBytes = readSync(fd, table, 0, table.length, 8)
-      if (readBytes < table.length) return []
-      const archs: string[] = []
-      for (let i = 0; i < count; i += 1) {
-        archs.push(cpuTypeToArch(table.readUInt32BE(i * stride)))
-      }
-      return archs
-    }
-    if (magic === 0xbebafeca || magic === 0xbfbafeca) {
-      const count = header.readUInt32LE(4)
-      if (count <= 0 || count > 32) return []
-      const stride = magic === 0xbfbafeca ? 32 : 20
-      const table = Buffer.alloc(count * stride)
-      const readBytes = readSync(fd, table, 0, table.length, 8)
-      if (readBytes < table.length) return []
-      const archs: string[] = []
-      for (let i = 0; i < count; i += 1) {
-        archs.push(cpuTypeToArch(table.readUInt32LE(i * stride)))
-      }
-      return archs
-    }
-    return []
-  } finally {
-    closeSync(fd)
-  }
 }
 
 function assertInsideRoot(rootReal: string, targetPath: string, label: string): string {
@@ -1625,15 +1564,79 @@ try {
 }
 
 /**
+ * Validate output emitted by `scripts/verify-desktop-operation-macos-installed.mjs` when qualifying
+ * a prepared `cua-driver` binary through an explicit staged `assetDirectory` offline.
+ * Never infers qualification from file existence alone or accepts nonzero exit status.
+ * @param exitCode - process exit code (must be strictly `0`).
+ * @param stdout - captured stdout text.
+ * @param stderr - captured stderr text.
+ * @param expectedAssetRoot - exact promoted `assetDirectory` expected to have been qualified.
+ * @returns parsed summary record.
+ */
+export function validateInstalledDownloadPrepCuaOutput(
+  exitCode: number | null,
+  stdout: string,
+  stderr: string,
+  expectedAssetRoot: string,
+): Readonly<Record<string, unknown>> {
+  if (exitCode !== 0) {
+    throw new Error(
+      `Post-preparation installed cua-driver qualification exited with nonzero status ${String(exitCode)}${stderr.trim() ? `: ${stderr.trim()}` : ''}`,
+    )
+  }
+  const matches = stdout.split(/\r?\n/).filter(line => line.startsWith(INSTALLED_CUA_SUMMARY_PREFIX))
+  const line = matches[0]
+  if (matches.length !== 1 || line === undefined) {
+    throw new Error(`Expected exactly 1 "${INSTALLED_CUA_SUMMARY_PREFIX}" summary line, found ${String(matches.length)}`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line.slice(INSTALLED_CUA_SUMMARY_PREFIX.length))
+  } catch (error) {
+    throw new Error(
+      `Invalid JSON in "${INSTALLED_CUA_SUMMARY_PREFIX}" summary: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new Error('Post-preparation installed cua-driver summary must be a JSON object')
+  }
+  const normalizedExpected = resolve(expectedAssetRoot)
+  const expectedBinaryPath = resolve(normalizedExpected, 'cua-driver')
+  const reportedAssetDir = typeof parsed.assetDirectory === 'string' ? resolve(parsed.assetDirectory) : ''
+  const reportedBinaryPath = typeof parsed.resolvedBinaryPath === 'string' ? resolve(parsed.resolvedBinaryPath) : ''
+  if (
+    parsed.ok !== true
+    || parsed.offline !== true
+    || parsed.backend !== 'cua-driver'
+    || reportedAssetDir !== normalizedExpected
+    || reportedBinaryPath !== expectedBinaryPath
+    || parsed.toolCount !== 56
+    || parsed.contentionExitCode !== 2
+    || parsed.leaseReleasedOnClose !== true
+  ) {
+    throw new Error(
+      `Post-preparation installed cua-driver qualification summary failed invariants (expected ok=true, offline=true, backend=cua-driver, assetDirectory=${normalizedExpected}, resolvedBinaryPath=${expectedBinaryPath}, toolCount=56, contentionExitCode=2, leaseReleasedOnClose=true): ${JSON.stringify(parsed)}`,
+    )
+  }
+  return parsed
+}
+
+/**
  * Execute the mode-explicit installed macOS verification gates after DMG mount and copy.
  * - `excluded-baseline`: verifies absence of both native Cua driver and assistance payloads only;
  *   never invokes live Cua or assist verifiers.
- * - `download-prep`: verifies absence of bundled Cua driver, runs offline default `agent-desktop`
- *   startup, and on `arm64` runs `--assist-smoke` (or `--assist-only` when qualification is requested).
+ * - `download-prep`: verifies absence of bundled Cua driver, validates offline default
+ *   `agent-desktop` Companion startup BEFORE preparation (zero startup download), requires an
+ *   explicit verified preparation source (`cuaDriverArchive` or `allowPinnedCuaDownload: true`),
+ *   stages and verifies archive + universal + selected slice bytes/SHA-256/Mach-O/Developer ID
+ *   (`YCK386LBJ7`) before and after atomic promotion, on `arm64` runs post-preparation offline
+ *   installed qualification through the staged `assetDirectory` plus `--assist-smoke` (or
+ *   `--assist-only` when qualification is requested), and on `x64` records that staging/signature
+ *   verified while runtime qualification is unsupported on `darwin-x64`.
  * - `bundled`: runs the legacy bundled Cua verifier and on `arm64` runs `--assist-smoke`
  *   (or `--assist-only` when qualification is requested).
- * @param options - installed app path, arch, build mode, Cua mode, qualification toggle, and test hooks.
- * @returns aggregated gate result with explicit `qualifiedForP0` and `downloadPrepDriverVerified` flags.
+ * @param options - installed app path, arch, build mode, Cua mode, qualification toggle, preparation source, and test hooks.
+ * @returns aggregated gate result with independent, accurately named verification flags.
  */
 export async function verifyInstalledMacosGates(options: {
   readonly app: string
@@ -1642,10 +1645,19 @@ export async function verifyInstalledMacosGates(options: {
   readonly teamId?: string
   readonly cuaMode: MacosCuaMode
   readonly requireAssistQualification?: boolean
+  readonly cuaDriverArchive?: string
+  readonly allowPinnedCuaDownload?: boolean
   readonly verifierScript?: string
   readonly nodeBin?: string
   readonly runSpawn?: SpawnSyncLike
   readonly runDownloadPrepOffline?: (app: string, arch: MacosArch) => Promise<void>
+  readonly runPrepareCuaDriver?: (input: {
+    readonly appDataDirectory: string
+    readonly arch: MacosArch
+    readonly archivePath?: string
+    readonly allowPinnedDownload?: boolean
+  }) => Promise<PreparedCuaDriverResult>
+  readonly runVerifyPreparedCuaRoot?: (assetRoot: string, arch: MacosArch) => Promise<void>
 }): Promise<InstalledMacosGatesResult> {
   const expectedTeam = options.mode === 'public' ? validatePublicTeamId(options.teamId) : undefined
   const requireQualification = options.requireAssistQualification === true
@@ -1663,6 +1675,18 @@ export async function verifyInstalledMacosGates(options: {
     )
   }
 
+  const trimmedArchive = typeof options.cuaDriverArchive === 'string' ? options.cuaDriverArchive.trim() : ''
+  const hasArchive = trimmedArchive !== ''
+  const allowDownload = options.allowPinnedCuaDownload === true
+  if (options.cuaMode !== 'download-prep' && (hasArchive || allowDownload)) {
+    throw new Error(
+      `--cua-driver-archive and --allow-pinned-cua-download are valid only in download-prep mode (got cuaMode=${options.cuaMode})`,
+    )
+  }
+  if (hasArchive && allowDownload) {
+    throw new Error('Specify either --cua-driver-archive or --allow-pinned-cua-download, not both')
+  }
+
   if (options.cuaMode === 'excluded-baseline') {
     const absence = verifyPayloadAbsence(options.app, 'excluded-baseline', options.arch)
     if (!absence.ok) {
@@ -1674,7 +1698,10 @@ export async function verifyInstalledMacosGates(options: {
       arch: options.arch,
       mode: options.mode,
       qualifiedForP0: false,
+      downloadPrepDriverStagedAndSigned: null,
+      downloadPrepDriverQualified: null,
       downloadPrepDriverVerified: null,
+      downloadPrepDriverArchLimit: null,
       legacyCuaVerified: false,
       offlineAgentDesktopVerified: false,
       assistSummary: null,
@@ -1687,6 +1714,10 @@ export async function verifyInstalledMacosGates(options: {
 
   let legacyCuaVerified = false
   let offlineAgentDesktopVerified = false
+  let downloadPrepDriverStagedAndSigned: boolean | null = null
+  let downloadPrepDriverQualified: boolean | null = null
+  let downloadPrepDriverVerified: boolean | null = null
+  let downloadPrepDriverArchLimit: string | null = null
 
   if (options.cuaMode === 'download-prep') {
     const absence = verifyPayloadAbsence(options.app, 'download-prep', options.arch)
@@ -1696,6 +1727,74 @@ export async function verifyInstalledMacosGates(options: {
     const runOffline = options.runDownloadPrepOffline ?? verifyDownloadPrepOfflineStartup
     await runOffline(options.app, options.arch)
     offlineAgentDesktopVerified = true
+
+    if (!hasArchive && !allowDownload) {
+      throw new Error(
+        'download-prep installed verification requires explicit --cua-driver-archive <path> or --allow-pinned-cua-download; refusing to succeed with an unverified driver',
+      )
+    }
+
+    const prepScratch = mkdtempSync(join(tmpdir(), 'dsh-download-prep-runtime-'))
+    chmodSync(prepScratch, 0o700)
+    try {
+      const appDataDir = join(prepScratch, 'app-data')
+      const expectedAssetRoot = resolve(appDataDir, 'runtimes', 'desktop-operation')
+      const expectedBinaryPath = resolve(expectedAssetRoot, 'cua-driver')
+      const prepareFn = options.runPrepareCuaDriver ?? (async input => prepareVerifiedCuaDriver(input))
+      const prepared = await prepareFn({
+        appDataDirectory: appDataDir,
+        arch: options.arch,
+        ...(hasArchive ? { archivePath: trimmedArchive } : {}),
+        allowPinnedDownload: allowDownload,
+      })
+      if (resolve(prepared.assetRoot) !== expectedAssetRoot || resolve(prepared.binaryPath) !== expectedBinaryPath) {
+        throw new Error(
+          `Verified cua-driver preparation returned unexpected asset paths (expected ${expectedAssetRoot}, got ${prepared.assetRoot})`,
+        )
+      }
+      if (options.runVerifyPreparedCuaRoot !== undefined) {
+        await options.runVerifyPreparedCuaRoot(prepared.assetRoot, options.arch)
+      } else if (options.runPrepareCuaDriver === undefined) {
+        await verifyPreparedCuaDriverRoot(prepared.assetRoot, options.arch)
+      }
+      downloadPrepDriverStagedAndSigned = true
+
+      if (options.arch === 'arm64') {
+        const qualRes = runner(
+          nodeBin,
+          [
+            verifierScript,
+            '--cua-asset-dir',
+            prepared.assetRoot,
+            '--app-data-dir',
+            appDataDir,
+            '--offline',
+            options.app,
+          ],
+          {
+            encoding: 'utf8',
+            env: process.env,
+            timeout: 180_000,
+          },
+        )
+        if (qualRes.stdout) process.stdout.write(qualRes.stdout)
+        if (qualRes.stderr) process.stderr.write(qualRes.stderr)
+        if (qualRes.error !== undefined || qualRes.signal) {
+          throw new Error(
+            `Post-preparation installed cua-driver qualification failed to execute (signal=${qualRes.signal ?? ''}): ${qualRes.error?.message ?? qualRes.stderr}`,
+          )
+        }
+        validateInstalledDownloadPrepCuaOutput(qualRes.status, qualRes.stdout, qualRes.stderr, prepared.assetRoot)
+        downloadPrepDriverQualified = true
+        downloadPrepDriverVerified = true
+      } else {
+        downloadPrepDriverQualified = false
+        downloadPrepDriverVerified = false
+        downloadPrepDriverArchLimit = 'darwin-x64 is unsupported for cua-driver runtime qualification; staged archive/slice digest and Developer ID signature verified only'
+      }
+    } finally {
+      rmSync(prepScratch, { recursive: true, force: true })
+    }
   } else {
     const cuaRes = runner(nodeBin, [verifierScript, options.app], {
       encoding: 'utf8',
@@ -1735,7 +1834,10 @@ export async function verifyInstalledMacosGates(options: {
     arch: options.arch,
     mode: options.mode,
     qualifiedForP0: assistSummary?.qualifiedForP0 ?? false,
-    downloadPrepDriverVerified: options.cuaMode === 'download-prep' ? false : null,
+    downloadPrepDriverStagedAndSigned,
+    downloadPrepDriverQualified,
+    downloadPrepDriverVerified,
+    downloadPrepDriverArchLimit,
     legacyCuaVerified,
     offlineAgentDesktopVerified,
     assistSummary,
@@ -1937,17 +2039,19 @@ async function runCli(argv: readonly string[]): Promise<void> {
   if (command === 'verify-installed') {
     const parsed = parseStrictCliArgs(
       rest,
-      new Set(['--arch', '--mode', '--team-id', '--cua-mode']),
-      new Set(['--require-assist-qualification']),
+      new Set(['--arch', '--mode', '--team-id', '--cua-mode', '--cua-driver-archive']),
+      new Set(['--require-assist-qualification', '--allow-pinned-cua-download']),
     )
     const [app] = parsed.positionals
     if (!app || parsed.positionals.length !== 1) {
-      throw new Error('Usage: verify-installed <app> --arch <arm64|x64> --mode <internal|public> [--team-id TEAM] --cua-mode <mode> [--require-assist-qualification]')
+      throw new Error('Usage: verify-installed <app> --arch <arm64|x64> --mode <internal|public> [--team-id TEAM] --cua-mode <mode> [--cua-driver-archive <path> | --allow-pinned-cua-download] [--require-assist-qualification]')
     }
     const arch = parseArch(parsed.values.get('--arch') ?? process.env.DSH_BUILD_ARCH ?? '')
     const mode = parseBuildMode(parsed.values.get('--mode') ?? process.env.DSH_DESKTOP_BUILD_MODE ?? '')
     const teamId = parsed.values.get('--team-id') ?? process.env.DSH_MAC_TEAM_ID
     const cuaMode = parseCuaMode(parsed.values.get('--cua-mode') ?? process.env.DSH_DESKTOP_CUA_MODE ?? 'bundled')
+    const cuaDriverArchive = parsed.values.get('--cua-driver-archive')
+    const allowPinnedCuaDownload = parsed.flags.has('--allow-pinned-cua-download')
     const requireAssistQualification = parsed.flags.has('--require-assist-qualification')
     const result = await verifyInstalledMacosGates({
       app,
@@ -1955,6 +2059,8 @@ async function runCli(argv: readonly string[]): Promise<void> {
       mode,
       ...(teamId === undefined ? {} : { teamId }),
       cuaMode,
+      ...(cuaDriverArchive === undefined ? {} : { cuaDriverArchive }),
+      allowPinnedCuaDownload,
       requireAssistQualification,
     })
     process.stdout.write(`macos-installed-gates OK: ${JSON.stringify(result)}\n`)

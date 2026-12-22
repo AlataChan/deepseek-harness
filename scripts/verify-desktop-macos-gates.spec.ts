@@ -31,6 +31,7 @@ import {
   resolveMacosVerificationContext,
   runInstalledAssistGate,
   validateInstalledAssistOutput,
+  validateInstalledDownloadPrepCuaOutput,
   validateReadinessManifestObject,
   verifyInstalledMacosGates,
   verifyMountedManifest,
@@ -467,10 +468,10 @@ describe('installed mode branching and mounted manifest checks', () => {
       runSpawn: stubSpawn,
     })).rejects.toThrow(/Full P0 assist qualification requires arm64/)
 
-    /* download-prep: runs absence + offline agent-desktop startup + --assist-smoke on arm64, NEVER legacy bundled Cua! */
+    /* download-prep: fails closed if neither cuaDriverArchive nor allowPinnedCuaDownload is supplied! */
     const dlApp = createSyntheticApp(makeTempDir('dl-prep-app-'), { includeCua: false, includeAssist: true })
     let offlineCalls = 0
-    const dlRes = await verifyInstalledMacosGates({
+    await expect(verifyInstalledMacosGates({
       app: dlApp,
       arch: 'arm64',
       mode: 'public',
@@ -478,18 +479,214 @@ describe('installed mode branching and mounted manifest checks', () => {
       cuaMode: 'download-prep',
       runSpawn: stubSpawn,
       runDownloadPrepOffline: async () => { offlineCalls += 1 },
-    })
+    })).rejects.toThrow(/requires explicit --cua-driver-archive <path> or --allow-pinned-cua-download/)
     expect(offlineCalls).toBe(1)
+    expect(calls).toEqual([])
+
+    /* download-prep arm64: offline startup BEFORE prep, verify root, --cua-asset-dir --offline, then --assist-smoke! */
+    const events: string[] = []
+    let capturedAssetRoot = ''
+    const dlSpawn = (_cmd: string, args: readonly string[]) => {
+      calls.push([...args])
+      if (args.includes('--cua-asset-dir')) {
+        events.push('qualify-cua')
+        const idx = args.indexOf('--cua-asset-dir')
+        const rootArg = idx !== -1 ? (args[idx + 1] ?? '') : ''
+        return {
+          status: 0,
+          stdout: `macos-installed-cua OK: ${JSON.stringify({
+            ok: true,
+            offline: true,
+            backend: 'cua-driver',
+            assetDirectory: rootArg,
+            resolvedBinaryPath: join(rootArg, 'cua-driver'),
+            toolCount: 56,
+            contentionExitCode: 2,
+            leaseReleasedOnClose: true,
+          })}\n`,
+          stderr: '',
+        }
+      }
+      if (args.includes('--assist-smoke')) {
+        events.push('assist-smoke')
+        return { status: 0, stdout: `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('smoke'))}\n`, stderr: '' }
+      }
+      return { status: 1, stdout: '', stderr: `unexpected args: ${args.join(' ')}` }
+    }
+    const fakeArchive = join(root, 'pinned-cua.tar.gz')
+    writeFileSync(fakeArchive, 'synthetic')
+    const makeStubPrepared = (appDataDirectory: string, arch: 'arm64' | 'x64') => {
+      const assetRoot = join(appDataDirectory, 'runtimes', 'desktop-operation')
+      return {
+        ok: true as const,
+        target: arch === 'x64' ? 'darwin-x64' as const : 'darwin-arm64' as const,
+        arch,
+        runtimeSupported: arch === 'arm64',
+        sourceKind: 'offline-archive' as const,
+        assetRoot,
+        binaryPath: join(assetRoot, 'cua-driver'),
+        archiveBytes: 10,
+        archiveSha256: 'a'.repeat(64),
+        universalBytes: 20,
+        universalSha256: 'b'.repeat(64),
+        universalCdHash: 'c'.repeat(40),
+        binaryBytes: 15,
+        binarySha256: 'd'.repeat(64),
+        binaryCdHash: 'e'.repeat(40),
+        teamId: 'YCK386LBJ7' as const,
+      }
+    }
+    const dlRes = await verifyInstalledMacosGates({
+      app: dlApp,
+      arch: 'arm64',
+      mode: 'public',
+      teamId: 'SYNTH12345',
+      cuaMode: 'download-prep',
+      cuaDriverArchive: fakeArchive,
+      runSpawn: dlSpawn,
+      runDownloadPrepOffline: async () => { events.push('offline-startup') },
+      runPrepareCuaDriver: async (input) => {
+        events.push('prepare')
+        expect(input.archivePath).toBe(fakeArchive)
+        const res = makeStubPrepared(input.appDataDirectory, input.arch)
+        capturedAssetRoot = res.assetRoot
+        return res
+      },
+      runVerifyPreparedCuaRoot: async (assetRoot) => {
+        events.push('verify-root')
+        expect(assetRoot).toBe(capturedAssetRoot)
+      },
+    })
+    expect(events).toEqual(['offline-startup', 'prepare', 'verify-root', 'qualify-cua', 'assist-smoke'])
     expect(dlRes.legacyCuaVerified).toBe(false)
     expect(dlRes.offlineAgentDesktopVerified).toBe(true)
-    expect(dlRes.downloadPrepDriverVerified).toBe(false)
+    expect(dlRes.downloadPrepDriverStagedAndSigned).toBe(true)
+    expect(dlRes.downloadPrepDriverQualified).toBe(true)
+    expect(dlRes.downloadPrepDriverVerified).toBe(true)
+    expect(dlRes.downloadPrepDriverArchLimit).toBeNull()
     expect(dlRes.qualifiedForP0).toBe(false)
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).toContain('--cua-asset-dir')
+    expect(calls[0]).toContain('--offline')
+    expect(calls[1]).toContain('--assist-smoke')
+
+    /* download-prep aborts before running --assist-smoke if preparation or post-prep Cua qualification fails! */
+    calls.length = 0
+    await expect(verifyInstalledMacosGates({
+      app: dlApp,
+      arch: 'arm64',
+      mode: 'internal',
+      cuaMode: 'download-prep',
+      cuaDriverArchive: fakeArchive,
+      runSpawn: dlSpawn,
+      runDownloadPrepOffline: async () => {},
+      runPrepareCuaDriver: async () => { throw new Error('signature mismatch during prep') },
+    })).rejects.toThrow(/signature mismatch during prep/)
+    expect(calls).toEqual([])
+
+    await expect(verifyInstalledMacosGates({
+      app: dlApp,
+      arch: 'arm64',
+      mode: 'internal',
+      cuaMode: 'download-prep',
+      cuaDriverArchive: fakeArchive,
+      runSpawn: (_cmd, args) => {
+        calls.push([...args])
+        return { status: 1, stdout: '', stderr: 'post-prep driver failure' }
+      },
+      runDownloadPrepOffline: async () => {},
+      runPrepareCuaDriver: async input => makeStubPrepared(input.appDataDirectory, input.arch),
+      runVerifyPreparedCuaRoot: async () => {},
+    })).rejects.toThrow(/nonzero status 1/)
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toContain('--assist-smoke')
+    expect(calls[0]).toContain('--cua-asset-dir')
+
+    /* download-prep x64: stages + verifies signature, does NOT invoke runtime qualification, reports explicit arch limit. */
+    calls.length = 0
+    const dlX64 = await verifyInstalledMacosGates({
+      app: dlApp,
+      arch: 'x64',
+      mode: 'internal',
+      cuaMode: 'download-prep',
+      cuaDriverArchive: fakeArchive,
+      runSpawn: dlSpawn,
+      runDownloadPrepOffline: async () => {},
+      runPrepareCuaDriver: async input => makeStubPrepared(input.appDataDirectory, input.arch),
+      runVerifyPreparedCuaRoot: async () => {},
+    })
+    expect(dlX64.downloadPrepDriverStagedAndSigned).toBe(true)
+    expect(dlX64.downloadPrepDriverQualified).toBe(false)
+    expect(dlX64.downloadPrepDriverVerified).toBe(false)
+    expect(dlX64.downloadPrepDriverArchLimit).toContain('darwin-x64 is unsupported')
+    expect(calls).toEqual([])
+
+    /* Mode isolation: reject download-prep options on bundled / excluded-baseline and reject conflicting options. */
+    const bundledApp = createSyntheticApp(makeTempDir('bundled-app-'), { includeCua: true, includeAssist: true })
+    await expect(verifyInstalledMacosGates({
+      app: bundledApp,
+      arch: 'arm64',
+      mode: 'internal',
+      cuaMode: 'bundled',
+      cuaDriverArchive: fakeArchive,
+      runSpawn: stubSpawn,
+    })).rejects.toThrow(/valid only in download-prep mode/)
+    await expect(verifyInstalledMacosGates({
+      app: dlApp,
+      arch: 'arm64',
+      mode: 'internal',
+      cuaMode: 'download-prep',
+      cuaDriverArchive: fakeArchive,
+      allowPinnedCuaDownload: true,
+      runSpawn: dlSpawn,
+    })).rejects.toThrow(/not both/)
+
+    /* Post-preparation Cua qualification parser rejects nonzero exit, wrong assetDirectory, missing offline=true, or wrong toolCount. */
+    const expectedRoot = '/tmp/example/runtimes/desktop-operation'
+    const validObj = {
+      ok: true,
+      offline: true,
+      backend: 'cua-driver',
+      assetDirectory: expectedRoot,
+      resolvedBinaryPath: join(expectedRoot, 'cua-driver'),
+      toolCount: 56,
+      contentionExitCode: 2,
+      leaseReleasedOnClose: true,
+    }
+    const validSummary = JSON.stringify(validObj)
+    expect(validateInstalledDownloadPrepCuaOutput(0, `macos-installed-cua OK: ${validSummary}\n`, '', expectedRoot).ok).toBe(true)
+    expect(() => validateInstalledDownloadPrepCuaOutput(
+      1,
+      `macos-installed-cua OK: ${validSummary}\n`,
+      'boom',
+      expectedRoot,
+    )).toThrow(/nonzero status 1/)
+    expect(() => validateInstalledDownloadPrepCuaOutput(
+      0,
+      `macos-installed-cua OK: ${JSON.stringify({ ...validObj, offline: false })}\n`,
+      '',
+      expectedRoot,
+    )).toThrow(/failed invariants/)
+    expect(() => validateInstalledDownloadPrepCuaOutput(
+      0,
+      `macos-installed-cua OK: ${JSON.stringify({ ...validObj, assetDirectory: '/tmp/other' })}\n`,
+      '',
+      expectedRoot,
+    )).toThrow(/failed invariants/)
+    expect(() => validateInstalledDownloadPrepCuaOutput(
+      0,
+      `macos-installed-cua OK: ${JSON.stringify({ ...validObj, resolvedBinaryPath: '/tmp/other/cua-driver' })}\n`,
+      '',
+      expectedRoot,
+    )).toThrow(/failed invariants/)
+    expect(() => validateInstalledDownloadPrepCuaOutput(
+      0,
+      `macos-installed-cua OK: ${JSON.stringify({ ...validObj, toolCount: 55 })}\n`,
+      '',
+      expectedRoot,
+    )).toThrow(/failed invariants/)
 
     /* bundled arm64: runs legacy bundled Cua + --assist-smoke (or --assist-only when qualification is requested). */
     calls.length = 0
-    const bundledApp = createSyntheticApp(makeTempDir('bundled-app-'), { includeCua: true, includeAssist: true })
     const bundledSmoke = await verifyInstalledMacosGates({
       app: bundledApp,
       arch: 'arm64',
@@ -689,8 +886,15 @@ describe('off-by-one 15 MB installer size delta limit and macOS workflow control
     expect(mountedRun).toContain('--mode "$DSH_DESKTOP_BUILD_MODE"')
     expect(mountedRun).toContain('--cua-mode "$DSH_DESKTOP_CUA_MODE"')
     expect(mountedRun).toContain('verify-desktop-macos-gates.ts verify-installed')
+    expect(mountedRun).toContain('--cua-driver-archive "$CUA_DRIVER_ARCHIVE"')
     expect(mountedRun).not.toContain('--assist-only "$installed/octopus_DSH.app" || true')
     expect(mountedRun).not.toContain('s.executed < 14')
+
+    const prebuildTests = steps.find(s => s.run?.includes('scripts/verify-desktop-macos-gates.spec.ts'))
+    expect(prebuildTests?.run).toContain('scripts/prepare-cua-driver-macos.spec.ts')
+
+    const fetchStep = steps.find(s => s.name === 'Fetch pinned desktop-operation archives')
+    expect(fetchStep?.run).toContain('download-prep')
   })
 
   it.skipIf(process.platform === 'win32')('exercises verify-desktop-bundle.sh signature and assist/baseline shell branches with controlled fixture commands', () => {
