@@ -12,6 +12,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { closeSync, createReadStream, createWriteStream } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import type { Readable } from 'node:stream'
 import {
   ASSIST_MAX_COMBINED_SHUTDOWN_MS,
   ASSIST_MAX_REVOCATION_BUDGET_MS,
@@ -20,14 +21,65 @@ import {
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
 } from './assist-config.ts'
-import { activeTeardownPath, posixFsTeardownOps, readActiveTeardownRecord } from './assist-teardown.ts'
-import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
+import {
+  activeTeardownPath,
+  posixFsTeardownOps,
+  readActiveTeardownRecord,
+  type ActiveTeardownReadResult,
+} from './assist-teardown.ts'
+import { acquireDesktopLeaseSet, DesktopLeaseBusyError, type DesktopLeaseSet } from './lease.ts'
 import { lockFilePath, resolveCanonicalAssistAppDataDirectory } from './state-directory.ts'
 
 /** Signing mode enforced by the pre-launch helper signature verifier. */
 export type AssistSigningVerificationMode = 'internal-adhoc' | 'public-developer-id'
 
-/** Injectable pre-launch signature and liveness callbacks for deterministic unit and macOS testing. */
+/** Maximum duration for one synchronous `codesign` pre-launch probe. */
+const SYNC_CODESIGN_PROBE_TIMEOUT_MS = 5_000
+
+/** Maximum duration for one synchronous `/bin/ps` self-PGID probe. */
+const SYNC_PS_PROBE_TIMEOUT_MS = 1_000
+
+/** Result fields inspected from a synchronous `codesign` or `/bin/ps` probe. */
+export interface AssistSyncResult {
+  /** Exit status, or `null` when terminated by signal or timeout. */
+  readonly status: number | null
+  /** Captured UTF-8 standard output, or `null` on spawn failure. */
+  readonly stdout: string | null
+  /** Captured UTF-8 standard error, or `null` on spawn failure. */
+  readonly stderr: string | null
+  /** Spawn or timeout error, if any. */
+  readonly error?: Error
+}
+
+/** Narrow synchronous command runner signature used for bounded `codesign` and `ps` probes. */
+export type AssistSyncRunner = (
+  command: string,
+  args: readonly string[],
+  options: { readonly encoding: 'utf8'; readonly timeout: number },
+) => AssistSyncResult
+
+/** Narrow child-process spawner signature used by {@link launchSupervisedAssistHelper}. */
+export type AssistHelperSpawner = (
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly stdio: Array<'pipe' | 'ignore' | number>
+    readonly detached: false
+    readonly env: Record<string, string>
+  },
+) => ChildProcess
+
+/** Narrow platform primitives injected into {@link createDarwinAssistSupervisorOps}. */
+export interface DarwinAssistPlatformOps {
+  /** Synchronous command runner used for `codesign` probes (defaults to `node:child_process` `spawnSync`). */
+  readonly spawnSync?: AssistSyncRunner
+  /** POSIX signal or liveness probe callback (defaults to `process.kill`). */
+  readonly kill?: (pid: number, signal?: NodeJS.Signals | number) => boolean
+  /** Monotonic millisecond clock (defaults to `Math.trunc(performance.now())`). */
+  readonly nowMs?: () => number
+}
+
+/** Injectable pre-launch signature, liveness, and optional process-launch callbacks for deterministic unit and macOS testing. */
 export interface AssistSupervisorRuntimeOps {
   /** Verify strict macOS code signature and designated requirement on the helper executable. */
   verifyHelperSignature(
@@ -41,69 +93,138 @@ export interface AssistSupervisorRuntimeOps {
   isProcessGroupAlive(pgid: number): boolean
   /** Send a signal to a process or negative PGID. */
   killTarget(pidOrNegPgid: number, signal: NodeJS.Signals): void
+  /** Optional child spawner for helper launch (defaults to `node:child_process` `spawn`). */
+  spawnHelper?: AssistHelperSpawner
+  /** Optional current-PGID resolver (defaults to {@link queryOwnPgid}). */
+  queryOwnPgid?: () => number
+  /** Optional environment source for child `HOME`/`TMPDIR` forwarding (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv
+}
+
+function defaultNowMs(): number {
+  return Math.trunc(performance.now())
+}
+
+function isEsrchError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ESRCH'
+}
+
+function formatSyncProbeFailure(res: AssistSyncResult): string {
+  const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : ''
+  if (stderr !== '') return stderr
+  return res.error?.message ?? `exit status ${String(res.status)}`
+}
+
+function deliverSignal(
+  customKill: ((pid: number, signal?: NodeJS.Signals | number) => boolean) | undefined,
+  pid: number,
+  signal: NodeJS.Signals | number,
+): boolean {
+  return customKill !== undefined ? customKill(pid, signal) : process.kill(pid, signal)
+}
+
+function runSyncBounded(
+  customRunSync: AssistSyncRunner | undefined,
+  command: string,
+  args: readonly string[],
+  timeout: number,
+): AssistSyncResult {
+  return customRunSync !== undefined
+    ? customRunSync(command, args, { encoding: 'utf8', timeout })
+    : spawnSync(command, args, { encoding: 'utf8', timeout })
+}
+
+/**
+ * Create macOS `codesign` and POSIX process-group runtime operations for `assist-supervisor`.
+ * Default `process.kill` and `spawnSync` bindings resolve lazily at call time so guards and spies
+ * installed after module import still intercept default calls.
+ * @param platform - optional platform overrides for deterministic testing without live OS calls.
+ * @returns {@link AssistSupervisorRuntimeOps} bound to `platform` or default Node/macOS primitives.
+ */
+export function createDarwinAssistSupervisorOps(
+  platform: DarwinAssistPlatformOps = {},
+): AssistSupervisorRuntimeOps {
+  const readClock = platform.nowMs ?? defaultNowMs
+  return {
+    verifyHelperSignature(helperPath, mode, expectedTeamId) {
+      const verify = runSyncBounded(
+        platform.spawnSync,
+        '/usr/bin/codesign',
+        ['--verify', '--strict', helperPath],
+        SYNC_CODESIGN_PROBE_TIMEOUT_MS,
+      )
+      if (verify.error !== undefined || verify.status !== 0) {
+        return { ok: false, error: `codesign --verify --strict failed: ${formatSyncProbeFailure(verify)}` }
+      }
+      const display = runSyncBounded(
+        platform.spawnSync,
+        '/usr/bin/codesign',
+        ['--display', '--verbose=4', helperPath],
+        SYNC_CODESIGN_PROBE_TIMEOUT_MS,
+      )
+      if (display.error !== undefined || display.status !== 0) {
+        return { ok: false, error: `codesign --display failed: ${formatSyncProbeFailure(display)}` }
+      }
+      const detail = display.stderr ?? ''
+      if (!/^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(detail)) {
+        return { ok: false, error: 'helper signature identifier does not match com.octopus.dsh.assist-helper' }
+      }
+      const reqCheck = runSyncBounded(
+        platform.spawnSync,
+        '/usr/bin/codesign',
+        ['--display', '-r-', helperPath],
+        SYNC_CODESIGN_PROBE_TIMEOUT_MS,
+      )
+      if (reqCheck.error !== undefined || reqCheck.status !== 0) {
+        return { ok: false, error: `codesign --display -r- failed: ${formatSyncProbeFailure(reqCheck)}` }
+      }
+      const reqText = `${reqCheck.stdout ?? ''}\n${reqCheck.stderr ?? ''}`
+      if (!reqText.includes('designated =>')) {
+        return { ok: false, error: 'helper signature lacks designated requirement' }
+      }
+      if (mode === 'internal-adhoc') {
+        if (!/designated\s*=>\s*cdhash\s+H"[0-9a-f]+"/i.test(reqText)) {
+          return { ok: false, error: 'internal-adhoc helper lacks cdhash-bound designated requirement' }
+        }
+      } else {
+        if (!expectedTeamId || !detail.split('\n').includes(`TeamIdentifier=${expectedTeamId}`)) {
+          return { ok: false, error: 'helper TeamIdentifier does not match expected Developer ID team' }
+        }
+        if (!/flags=.*runtime/.test(detail)) {
+          return { ok: false, error: 'helper lacks hardened runtime flag in public mode' }
+        }
+        if (!/^Timestamp=/m.test(detail)) {
+          return { ok: false, error: 'helper lacks secure timestamp in public mode' }
+        }
+        if (!reqText.includes(`"${expectedTeamId}"`)) {
+          return { ok: false, error: 'helper designated requirement does not pin expected TeamIdentifier' }
+        }
+      }
+      return { ok: true }
+    },
+    nowMs: readClock,
+    isProcessGroupAlive(pgid: number): boolean {
+      if (!Number.isInteger(pgid) || pgid <= 0) return false
+      try {
+        deliverSignal(platform.kill, -pgid, 0)
+        return true
+      } catch (error: unknown) {
+        /* Only kernel ESRCH confirms absence; EPERM or unknown errors fail closed as alive. */
+        return !isEsrchError(error)
+      }
+    },
+    killTarget(pidOrNegPgid: number, signal: NodeJS.Signals): void {
+      try {
+        deliverSignal(platform.kill, pidOrNegPgid, signal)
+      } catch {
+        // Target already exited (`ESRCH`) or signal rejected.
+      }
+    },
+  }
 }
 
 /** Default macOS `codesign` pre-launch verifier for `assist-supervisor`. */
-export const darwinAssistSupervisorOps: AssistSupervisorRuntimeOps = {
-  verifyHelperSignature(helperPath, mode, expectedTeamId) {
-    const verify = spawnSync('/usr/bin/codesign', ['--verify', '--strict', helperPath], { encoding: 'utf8' })
-    if (verify.status !== 0) {
-      return { ok: false, error: `codesign --verify --strict failed: ${verify.stderr.trim()}` }
-    }
-    const display = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', helperPath], { encoding: 'utf8' })
-    if (display.status !== 0) {
-      return { ok: false, error: `codesign --display failed: ${display.stderr.trim()}` }
-    }
-    const detail = display.stderr
-    if (!/^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(detail)) {
-      return { ok: false, error: 'helper signature identifier does not match com.octopus.dsh.assist-helper' }
-    }
-    const reqCheck = spawnSync('/usr/bin/codesign', ['--display', '-r-', helperPath], { encoding: 'utf8' })
-    if (reqCheck.status !== 0) {
-      return { ok: false, error: `codesign --display -r- failed: ${reqCheck.stderr.trim()}` }
-    }
-    const reqText = `${reqCheck.stdout}\n${reqCheck.stderr}`
-    if (!reqText.includes('designated =>')) {
-      return { ok: false, error: 'helper signature lacks designated requirement' }
-    }
-    if (mode === 'internal-adhoc') {
-      if (!/designated\s*=>\s*cdhash\s+H"[0-9a-f]+"/i.test(reqText)) {
-        return { ok: false, error: 'internal-adhoc helper lacks cdhash-bound designated requirement' }
-      }
-    } else {
-      if (!expectedTeamId || !detail.split('\n').includes(`TeamIdentifier=${expectedTeamId}`)) {
-        return { ok: false, error: 'helper TeamIdentifier does not match expected Developer ID team' }
-      }
-      if (!/flags=.*runtime/.test(detail)) {
-        return { ok: false, error: 'helper lacks hardened runtime flag in public mode' }
-      }
-      if (!/^Timestamp=/m.test(detail)) {
-        return { ok: false, error: 'helper lacks secure timestamp in public mode' }
-      }
-      if (!reqText.includes(`"${expectedTeamId}"`)) {
-        return { ok: false, error: 'helper designated requirement does not pin expected TeamIdentifier' }
-      }
-    }
-    return { ok: true }
-  },
-  nowMs: () => Math.trunc(performance.now()),
-  isProcessGroupAlive(pgid: number): boolean {
-    if (!Number.isInteger(pgid) || pgid <= 0) return false
-    try {
-      process.kill(-pgid, 0)
-      return true
-    } catch {
-      return false
-    }
-  },
-  killTarget(pidOrNegPgid: number, signal: NodeJS.Signals): void {
-    try {
-      process.kill(pidOrNegPgid, signal)
-    } catch {
-      // Target already exited (`ESRCH`).
-    }
-  },
-}
+export const darwinAssistSupervisorOps: AssistSupervisorRuntimeOps = createDarwinAssistSupervisorOps()
 
 /** Timing telemetry collected by {@link ChainLivenessWatchdog}. */
 export interface WatchdogTerminationReport {
@@ -126,7 +247,6 @@ export class ChainLivenessWatchdog {
   private lastShellVerifiedMs: number
   private lastDownstreamVerifiedMs: number
   private awaitingConsent = false
-  private revoked = false
   private terminated = false
   private forceKillIssued = false
   private timer: ReturnType<typeof setInterval> | undefined
@@ -159,38 +279,48 @@ export class ChainLivenessWatchdog {
 
   /**
    * Record a verified Tauri shell end-to-end liveness pong (updates upstream deadline).
-   * Rejects late pongs once the monotonic deadline has already expired.
-   * @returns `true` if the pong arrived within budget; `false` if already expired or revoked.
+   * Verifies both upstream shell and active post-consent downstream deadlines before refreshing
+   * so an expired downstream heartbeat is never masked by a late pong.
+   * @returns `true` if active deadlines remain within budget; `false` if already expired or revoked.
    */
   recordShellPong(): boolean {
-    if (this.revoked) return false
-    const now = this.ops.nowMs()
-    if (now - this.lastShellVerifiedMs >= this.revocationBudgetMs) {
-      this.triggerLoss('shell-hang', this.lastShellVerifiedMs)
-      return false
-    }
-    this.lastShellVerifiedMs = now
+    if (!this.verifyLiveAtIngress()) return false
+    this.lastShellVerifiedMs = this.ops.nowMs()
     return true
   }
 
   /**
    * Record a verified downstream helper/worker heartbeat (NEVER extends upstream shell deadline).
-   * Rejects late heartbeats once either upstream or downstream deadline has expired.
-   * @returns `true` if both upstream and downstream deadlines remain within budget.
+   * During native Start consent (`awaitingConsent === true`), ignores the pre-consent downstream
+   * baseline while still enforcing upstream shell liveness.
+   * Rejects late heartbeats once an active deadline has expired.
+   * @returns `true` if active deadlines remain within budget.
    */
   recordDownstreamHeartbeat(): boolean {
-    if (this.revoked) return false
+    if (this.report !== undefined) return false
     const now = this.ops.nowMs()
     if (now - this.lastShellVerifiedMs >= this.revocationBudgetMs) {
       this.triggerLoss('shell-hang', this.lastShellVerifiedMs)
       return false
     }
-    if (now - this.lastDownstreamVerifiedMs >= this.revocationBudgetMs) {
+    if (!this.awaitingConsent && now - this.lastDownstreamVerifiedMs >= this.revocationBudgetMs) {
       this.triggerLoss('downstream-heartbeat-miss', this.lastDownstreamVerifiedMs)
       return false
     }
-    this.lastDownstreamVerifiedMs = now
+    if (!this.awaitingConsent) {
+      this.lastDownstreamVerifiedMs = now
+    }
     return true
+  }
+
+  /**
+   * Synchronously verify upstream shell and active downstream deadlines at exact `revocationBudgetMs`
+   * on event ingress before admitting positive statuses or advancing lifecycle stage.
+   * @returns `true` if within budget; `false` if already revoked or expired now.
+   */
+  verifyLiveAtIngress(): boolean {
+    if (this.report !== undefined) return false
+    return this.checkDeadlines(this.revocationBudgetMs)
   }
 
   /**
@@ -212,7 +342,7 @@ export class ChainLivenessWatchdog {
    */
   setAwaitingConsent(active: boolean): void {
     this.awaitingConsent = active
-    if (!active && !this.revoked) {
+    if (!active && this.report === undefined) {
       this.lastDownstreamVerifiedMs = this.ops.nowMs()
     }
   }
@@ -220,10 +350,11 @@ export class ChainLivenessWatchdog {
   /** Evaluate deadlines immediately with scheduling jitter reserve; invokes revocation and schedules cancelable forced kill on overrun. */
   evaluate(): void {
     const jitterMarginMs = 20
-    if (this.revoked) {
-      if (!this.terminated && this.ops.isChildExited()) {
+    if (this.report !== undefined) {
+      if (this.terminated) return
+      if (this.ops.isChildExited()) {
         this.markChildExited()
-      } else if (!this.terminated && !this.forceKillIssued && this.report !== undefined) {
+      } else {
         const totalBudgetEnd = this.report.lastVerifiedEndToEndMs + this.revocationBudgetMs + this.shutdownGraceMs
         if (this.ops.nowMs() >= totalBudgetEnd - jitterMarginMs) {
           this.issueForceKill()
@@ -231,22 +362,27 @@ export class ChainLivenessWatchdog {
       }
       return
     }
+    this.checkDeadlines(Math.max(1, this.revocationBudgetMs - jitterMarginMs))
+  }
+
+  private checkDeadlines(cutoffMs: number): boolean {
     const now = this.ops.nowMs()
-    const cutoffMs = Math.max(1, this.revocationBudgetMs - jitterMarginMs)
     const shellExpired = now - this.lastShellVerifiedMs >= cutoffMs
     const downstreamExpired = !this.awaitingConsent && (now - this.lastDownstreamVerifiedMs >= cutoffMs)
     if (shellExpired && downstreamExpired) {
       const oldest = Math.min(this.lastShellVerifiedMs, this.lastDownstreamVerifiedMs)
       this.triggerLoss(this.lastShellVerifiedMs <= this.lastDownstreamVerifiedMs ? 'shell-hang' : 'downstream-heartbeat-miss', oldest)
-      return
+      return false
     }
     if (shellExpired) {
       this.triggerLoss('shell-hang', this.lastShellVerifiedMs)
-      return
+      return false
     }
     if (downstreamExpired) {
       this.triggerLoss('downstream-heartbeat-miss', this.lastDownstreamVerifiedMs)
+      return false
     }
+    return true
   }
 
   /**
@@ -254,7 +390,7 @@ export class ChainLivenessWatchdog {
    * @param reason - immediate revocation trigger (`shell-pipe-closed` or `explicit-stop`).
    */
   triggerImmediate(reason: 'shell-pipe-closed' | 'explicit-stop'): void {
-    if (this.revoked) return
+    if (this.report !== undefined) return
     const oldest = Math.min(this.lastShellVerifiedMs, this.lastDownstreamVerifiedMs)
     this.triggerLoss(reason, oldest)
   }
@@ -312,7 +448,7 @@ export class ChainLivenessWatchdog {
   }
 
   private issueForceKill(): void {
-    if (this.forceKillIssued || this.terminated) return
+    if (this.forceKillIssued) return
     this.forceKillIssued = true
     if (this.graceTimer !== undefined) {
       clearTimeout(this.graceTimer)
@@ -328,7 +464,6 @@ export class ChainLivenessWatchdog {
   }
 
   private triggerLoss(reason: WatchdogTerminationReport['triggeredBy'], baselineMs: number): void {
-    this.revoked = true
     const revokedAt = this.ops.nowMs()
     this.report = {
       triggeredBy: reason,
@@ -366,17 +501,32 @@ export interface SupervisedAssistLaunchOptions {
   readonly policy: DesktopAssistPolicyConfig
   readonly inheritedFds?: readonly number[]
   readonly ops?: AssistSupervisorRuntimeOps
+  /** Optional synchronous hook invoked before any watchdog stop write or signal dispatch. */
+  readonly onBeforeRevoke?: (reason: WatchdogTerminationReport['triggeredBy']) => void
+  /** Optional synchronous hook invoked when an already-spawned child (`pid > 0`) emits a runtime `'error'` event. */
+  readonly onChildFault?: (error: Error) => void
 }
 
-function queryOwnPgid(): number {
-  if (process.platform === 'win32') return process.pid
+/**
+ * Resolve the current POSIX process group ID, falling back to `pid` on Windows or when `/bin/ps` is unavailable.
+ * @param deps - optional platform, pid, and synchronous command runner overrides for deterministic testing.
+ * @returns positive integer process group ID or `pid` fallback.
+ */
+export function queryOwnPgid(deps?: {
+  readonly platform?: NodeJS.Platform
+  readonly pid?: number
+  readonly spawnSync?: AssistSyncRunner
+}): number {
+  const platform = deps?.platform ?? process.platform
+  const pid = deps?.pid ?? process.pid
+  if (platform === 'win32') return pid
   try {
-    const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
-    if (out.error !== undefined || typeof out.stdout !== 'string') return process.pid
+    const out = runSyncBounded(deps?.spawnSync, '/bin/ps', ['-o', 'pgid=', '-p', String(pid)], SYNC_PS_PROBE_TIMEOUT_MS)
+    if (out.error !== undefined || typeof out.stdout !== 'string') return pid
     const parsed = Number(out.stdout.trim())
-    return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : pid
   } catch {
-    return process.pid
+    return pid
   }
 }
 
@@ -384,10 +534,11 @@ function queryOwnPgid(): number {
  * Verify policy (`guideEnabled === true`) and helper signature under `signingMode`, then launch
  * the helper WITHOUT `detached`/`setsid` (helper establishes its own subordinate `helperPgid === helperPid`
  * via `setpgid(0, 0)` on startup, preserving parent chain and Apple responsible-code attribution),
- * writing `helperConfig` as line 1 on stdin and starting the shared monotonic liveness watchdog.
+ * registering ownership and exit handlers before writing `helperConfig` as line 1 on stdin and
+ * starting the shared monotonic liveness watchdog.
  * Group signals (`-helperPgid`) are armed ONLY once a distinct `helperPgid !== supervisorPgid` is confirmed.
  * @param options - launch options, signing policy, optional helper config, and inherited FDs.
- * @returns running handle with watchdog, child PID/PGID, control writers, and bounded stop control.
+ * @returns running handle with watchdog, child PID/PGID, control writers, absence probe, and bounded stop control.
  */
 export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOptions): {
   readonly child: ChildProcess
@@ -395,12 +546,18 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   readonly helperPgid: number
   readonly watchdog: ChainLivenessWatchdog
   readonly exited: Promise<number>
+  readonly initialConfigWriteError?: Error
+  nowMs(): number
   confirmSubordinatePgid(pgid: number): boolean
+  isAbsenceConfirmed(): boolean
   sendShellPong(): void
   sendStop(): void
   stop(): Promise<void>
 } {
   const ops = options.ops ?? darwinAssistSupervisorOps
+  const spawnChild = ops.spawnHelper ?? spawn
+  const resolveOwnPgid = ops.queryOwnPgid ?? queryOwnPgid
+  const childEnvSource = ops.env ?? process.env
   const policy = resolveAssistPolicyConfig(options.policy)
   if (!policy.guideEnabled) {
     throw new Error('desktop-assist: refusing to launch helper while policy.guideEnabled is false (default-off)')
@@ -411,7 +568,7 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     throw new Error(`desktop-assist: refusing to launch unverified helper: ${sigCheck.error ?? 'signature invalid'}`)
   }
 
-  const ownPgid = queryOwnPgid()
+  const ownPgid = resolveOwnPgid()
   const stdio: Array<'pipe' | 'ignore' | number> = ['pipe', 'pipe', 'pipe']
   for (const fd of options.inheritedFds ?? []) {
     stdio.push(fd)
@@ -419,19 +576,20 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
 
   /* NEVER use `detached: true` (`setsid`): helper establishes `setpgid(0, 0)` on startup while
      preserving the parent session and Apple responsible-code attribution chain. */
-  const child = spawn(options.helperPath, [...options.helperArgs], {
+  const child = spawnChild(options.helperPath, [...options.helperArgs], {
     stdio,
     detached: false,
     env: {
       PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-      HOME: process.env.HOME ?? '',
-      TMPDIR: process.env.TMPDIR ?? '/tmp',
+      HOME: childEnvSource.HOME ?? '',
+      TMPDIR: childEnvSource.TMPDIR ?? '/tmp',
     },
   })
 
-  if (options.helperConfig !== undefined && child.stdin !== null && !child.stdin.destroyed) {
+  /* Register stdin error handling, exit ownership, and watchdog BEFORE writing initial helperConfig
+     so a synchronous EPIPE never leaks an untracked child or releases locks prematurely. */
+  if (child.stdin !== null) {
     child.stdin.on('error', () => { /* ignore EPIPE if helper exits before reading */ })
-    child.stdin.write(`${JSON.stringify(options.helperConfig)}\n`)
   }
 
   const helperPid = child.pid ?? -1
@@ -439,10 +597,20 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   let pgidIsolated = false
   let childExited = false
   let retiredPgid = false
+  let killIssued = false
+  let stopPromise: Promise<void> | undefined
+
   const exited = new Promise<number>((resolveExit) => {
-    child.once('error', () => {
-      childExited = true
-      resolveExit(1)
+    child.once('error', (error: Error) => {
+      /* Only a pre-spawn failure without an OS PID proves no child exists; an error on a live PID
+         is a fault that must trigger fail-closed teardown without treating the child as exited. */
+      if (helperPid <= 0) {
+        childExited = true
+        resolveExit(1)
+        return
+      }
+      options.onChildFault?.(error)
+      watchdog.triggerImmediate('explicit-stop')
     })
     child.once('exit', (code) => {
       childExited = true
@@ -468,6 +636,10 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   const isGroupAndChildGone = (): boolean => childExited && !probeGroupActive()
 
   const signalHelperOrGroup = (sig: NodeJS.Signals): void => {
+    if (sig === 'SIGKILL') {
+      if (killIssued) return
+      killIssued = true
+    }
     if (probeGroupActive()) {
       ops.killTarget(-helperPgid, sig)
     } else if (!childExited && helperPid > 1 && helperPid !== process.pid) {
@@ -475,13 +647,21 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     }
   }
 
+  const writeChildStdin = (line: string, endAfter: boolean): void => {
+    if (child.stdin === null || child.stdin.destroyed || child.stdin.writableEnded) return
+    try { child.stdin.write(line) } catch { /* ignore EPIPE on closing pipe */ }
+    if (endAfter) {
+      try { child.stdin.end() } catch { /* ignore EPIPE on closing pipe */ }
+    }
+  }
+
+  const readNow = (): number => ops.nowMs()
+
   const watchdog = new ChainLivenessWatchdog(policy, {
-    nowMs: () => ops.nowMs(),
-    onRevoke: () => {
-      if (child.stdin !== null && !child.stdin.destroyed) {
-        try { child.stdin.write('{"type":"stop"}\n') } catch { /* ignore */ }
-        try { child.stdin.end() } catch { /* ignore */ }
-      }
+    nowMs: readNow,
+    onRevoke: (reason) => {
+      options.onBeforeRevoke?.(reason)
+      writeChildStdin('{"type":"stop"}\n', true)
       signalHelperOrGroup('SIGTERM')
     },
     onForceKill: () => {
@@ -494,30 +674,23 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   void exited.then(() => {
     if (isGroupAndChildGone()) {
       watchdog.markChildExited()
-    } else if (pgidIsolated && helperPgid > 1) {
+    } else {
       watchdog.evaluate()
     }
   })
 
-  return {
-    child,
-    helperPid,
-    helperPgid,
-    watchdog,
-    exited,
-    confirmSubordinatePgid,
-    sendShellPong(): void {
-      if (child.stdin !== null && !child.stdin.destroyed) {
-        try { child.stdin.write('{"type":"shell_pong"}\n') } catch { /* ignore */ }
-      }
-    },
-    sendStop(): void {
-      if (child.stdin !== null && !child.stdin.destroyed) {
-        try { child.stdin.write('{"type":"stop"}\n') } catch { /* ignore */ }
-        try { child.stdin.end() } catch { /* ignore */ }
-      }
-    },
-    async stop(): Promise<void> {
+  let initialConfigWriteError: Error | undefined
+  if (options.helperConfig !== undefined && child.stdin !== null && !child.stdin.destroyed && !child.stdin.writableEnded) {
+    try {
+      child.stdin.write(`${JSON.stringify(options.helperConfig)}\n`)
+    } catch (error: unknown) {
+      initialConfigWriteError = error instanceof Error ? error : new Error(String(error))
+    }
+  }
+
+  const stop = (): Promise<void> => {
+    if (stopPromise !== undefined) return stopPromise
+    stopPromise = (async () => {
       watchdog.triggerImmediate('explicit-stop')
       const boundedExitWait = new Promise<void>((resolveWait) => {
         const timer = setTimeout(() => {
@@ -531,15 +704,36 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
         })
       })
       await boundedExitWait
-      const waitEnd = ops.nowMs() + Math.min(policy.helperShutdownGraceMs, 500)
-      while (probeGroupActive() && ops.nowMs() < waitEnd) {
+      const groupPollBudgetMs = Math.min(policy.helperShutdownGraceMs, 500)
+      const waitEnd = ops.nowMs() + groupPollBudgetMs
+      for (let elapsed = 0; probeGroupActive() && elapsed < groupPollBudgetMs && ops.nowMs() < waitEnd; elapsed += 15) {
         await new Promise((r) => { setTimeout(r, 15) })
       }
       if (probeGroupActive()) {
-        ops.killTarget(-helperPgid, 'SIGKILL')
+        signalHelperOrGroup('SIGKILL')
       }
       watchdog.markChildExited()
+    })()
+    return stopPromise
+  }
+
+  return {
+    child,
+    helperPid,
+    helperPgid,
+    watchdog,
+    exited,
+    ...(initialConfigWriteError === undefined ? {} : { initialConfigWriteError }),
+    nowMs: readNow,
+    confirmSubordinatePgid,
+    isAbsenceConfirmed: isGroupAndChildGone,
+    sendShellPong(): void {
+      writeChildStdin('{"type":"shell_pong"}\n', false)
     },
+    sendStop(): void {
+      writeChildStdin('{"type":"stop"}\n', true)
+    },
+    stop,
   }
 }
 
@@ -551,7 +745,7 @@ interface SupervisedControlLaunchMessage {
   readonly signingMode: AssistSigningVerificationMode
   readonly expectedTeamId?: string
   readonly canonicalAppDataDir: string
-  readonly legacyLockPaths?: readonly string[]
+  readonly legacyLockPaths: readonly string[]
   readonly policy: Partial<DesktopAssistPolicyConfig>
 }
 
@@ -621,19 +815,88 @@ function parseRepeatedFdFlag(argv: readonly string[], flag: string): number[] {
   return fds
 }
 
+/** Minimal writable stream surface used by the supervisor status pipe. */
+export interface AssistSupervisorStatusWriter {
+  /** Whether the status stream has already been destroyed. */
+  readonly destroyed: boolean
+  /** Attach an error listener to ignore peer-closed EPIPE events. */
+  on(event: 'error', listener: (error: Error) => void): unknown
+  /** Write one UTF-8 NDJSON status line. */
+  write(chunk: string): unknown
+  /** Flush and close the status stream during teardown. */
+  end(): unknown
+}
+
+/** Injectable I/O and platform adapters for deterministic {@link executeAssistSupervisorCli} tests. */
+export interface AssistSupervisorCliIo {
+  /** Process environment providing `OCTOPUS_APP_DATA` (defaults to `process.env`). */
+  readonly env?: NodeJS.ProcessEnv
+  /** Executable path inspected for sealed `.app` bundle detection (defaults to `process.execPath`). */
+  readonly execPath?: string
+  /** Standard error writer for refusal and diagnostic lines (defaults to `process.stderr`). */
+  readonly stderr?: { write(chunk: string): unknown }
+  /** Open the authenticated control input stream for `controlFd` (defaults to `createReadStream`). */
+  readonly openControlStream?: (fd: number) => Readable
+  /** Open the status output stream for `statusFd` (defaults to `createWriteStream`). */
+  readonly openStatusStream?: (fd: number) => AssistSupervisorStatusWriter
+  /** Close an inherited transient descriptor after helper spawn or failure (defaults to `closeSync`). */
+  readonly closeFd?: (fd: number) => void
+  /** Read and classify `active-teardown.json` before launch (defaults to `readActiveTeardownRecord`). */
+  readonly readActiveTeardown?: (recordPath: string) => Promise<ActiveTeardownReadResult>
+  /** Load the sealed `.app` assist policy ceiling (defaults to `loadSealedAssistPolicy`). */
+  readonly loadSealedPolicy?: (manifestPath: string) => DesktopAssistPolicyConfig
+  /** Acquire canonical and legacy desktop locks when `--lease-fd` is not inherited (defaults to `acquireDesktopLeaseSet`). */
+  readonly acquireLeaseSet?: (
+    canonicalLockPath: string,
+    legacyLockPaths: readonly string[],
+  ) => Promise<DesktopLeaseSet>
+  /** Runtime operations forwarded to {@link launchSupervisedAssistHelper}. */
+  readonly runtimeOps?: AssistSupervisorRuntimeOps
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function openDefaultControlStream(fd: number): Readable {
+  return createReadStream('', { fd, encoding: 'utf8', autoClose: true })
+}
+
+function openDefaultStatusStream(fd: number): AssistSupervisorStatusWriter {
+  return createWriteStream('', { fd, encoding: 'utf8', autoClose: true })
+}
+
+function readDefaultActiveTeardown(recordPath: string): Promise<ActiveTeardownReadResult> {
+  return readActiveTeardownRecord(recordPath, posixFsTeardownOps)
+}
+
 /**
  * Supervised CLI entrypoint accepting an authenticated control pipe descriptor
  * (`--supervised-control-fd <fd>`). Direct untrusted invocations without a valid
  * control FD exit 2 immediately without spawning anything.
  * @param argv - CLI arguments after the script path.
+ * @param io - optional injectable streams, environment, and runtime adapters for deterministic testing.
  * @returns process exit code (`0` clean exit, `2` untrusted direct invocation or busy lock, `1` error).
  */
-export async function executeAssistSupervisorCli(argv: readonly string[]): Promise<number> {
+export async function executeAssistSupervisorCli(
+  argv: readonly string[],
+  io: AssistSupervisorCliIo = {},
+): Promise<number> {
+  const env = io.env ?? process.env
+  const execPath = io.execPath ?? process.execPath
+  const stderr = io.stderr ?? process.stderr
+  const openControlStream = io.openControlStream ?? openDefaultControlStream
+  const openStatusStream = io.openStatusStream ?? openDefaultStatusStream
+  const closeFd = io.closeFd ?? closeSync
+  const readActiveTeardown = io.readActiveTeardown ?? readDefaultActiveTeardown
+  const loadSealedPolicy = io.loadSealedPolicy ?? loadSealedAssistPolicy
+  const acquireLeaseSet = io.acquireLeaseSet ?? acquireDesktopLeaseSet
+
   const fdFlagIdx = argv.indexOf('--supervised-control-fd')
   const rawFd = fdFlagIdx === -1 ? undefined : argv[fdFlagIdx + 1]
   const controlFd = rawFd === undefined ? Number.NaN : Number(rawFd)
   if (!Number.isInteger(controlFd) || controlFd < 3) {
-    process.stderr.write('desktop-assist: assist-supervisor is a private supervised child entrypoint\n')
+    stderr.write('desktop-assist: assist-supervisor is a private supervised child entrypoint\n')
     return 2
   }
 
@@ -649,12 +912,12 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
     tokenFd = parseOptionalFdFlag(argv, '--token-fd')
     sentinelWriteFd = parseOptionalFdFlag(argv, '--sentinel-write-fd')
   } catch (error: unknown) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    stderr.write(`${formatErrorMessage(error)}\n`)
     return 2
   }
 
-  const stream = createReadStream('', { fd: controlFd, encoding: 'utf8', autoClose: true })
-  const statusStream = statusFd === undefined ? undefined : createWriteStream('', { fd: statusFd, encoding: 'utf8', autoClose: true })
+  const stream = openControlStream(controlFd)
+  const statusStream = statusFd === undefined ? undefined : openStatusStream(statusFd)
   statusStream?.on('error', () => { /* ignore EPIPE if Host already closed status pipe */ })
   const emitStatus = (payload: Record<string, unknown>): void => {
     if (statusStream !== undefined && !statusStream.destroyed) {
@@ -664,30 +927,101 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
   const rl = createInterface({ input: stream, crlfDelay: Infinity })
 
   let launched: ReturnType<typeof launchSupervisedAssistHelper> | undefined
-  let leaseSet: Awaited<ReturnType<typeof acquireDesktopLeaseSet>> | undefined
+  let leaseSet: DesktopLeaseSet | undefined
   let handshakeTimer: ReturnType<typeof setTimeout> | undefined
+  let consentTimer: ReturnType<typeof setTimeout> | undefined
+  let helperRl: ReturnType<typeof createInterface> | undefined
+  const cliState = { shuttingDown: false }
   let closedTokenFd = false
   let closedSentinelFd = false
+
+  const clearHandshakeTimer = (): void => {
+    if (handshakeTimer !== undefined) {
+      clearTimeout(handshakeTimer)
+      handshakeTimer = undefined
+    }
+  }
+
+  const clearConsentTimer = (): void => {
+    if (consentTimer !== undefined) {
+      clearTimeout(consentTimer)
+      consentTimer = undefined
+    }
+  }
+
+  const detachHelperRl = (): void => {
+    if (helperRl !== undefined) {
+      helperRl.removeAllListeners('line')
+      helperRl.close()
+      helperRl = undefined
+    }
+  }
+
+  const beginTerminalShutdown = (statusError?: Record<string, unknown>): void => {
+    if (cliState.shuttingDown) return
+    cliState.shuttingDown = true
+    clearHandshakeTimer()
+    clearConsentTimer()
+    detachHelperRl()
+    if (statusError !== undefined) {
+      emitStatus(statusError)
+    }
+  }
+
+  const initiateTerminalStop = (
+    target: ReturnType<typeof launchSupervisedAssistHelper>,
+    statusError?: Record<string, unknown>,
+  ): void => {
+    beginTerminalShutdown(statusError)
+    void target.stop().then(() => {
+      rl.close()
+      stream.destroy()
+    })
+  }
 
   const closeInheritedTransientFds = (): void => {
     if (!closedTokenFd && tokenFd !== undefined) {
       closedTokenFd = true
-      try { closeSync(tokenFd) } catch { /* already closed */ }
+      try { closeFd(tokenFd) } catch { /* already closed */ }
     }
     if (!closedSentinelFd && sentinelWriteFd !== undefined) {
       closedSentinelFd = true
-      try { closeSync(sentinelWriteFd) } catch { /* already closed */ }
+      try { closeFd(sentinelWriteFd) } catch { /* already closed */ }
     }
   }
 
   try {
-    const canonicalRoot = resolveCanonicalAssistAppDataDirectory(process.env)
+    const canonicalRoot = resolveCanonicalAssistAppDataDirectory(env)
     if (canonicalRoot === undefined) {
-      process.stderr.write('desktop-assist: OCTOPUS_APP_DATA is required for canonical lock ownership\n')
+      stderr.write('desktop-assist: OCTOPUS_APP_DATA is required for canonical lock ownership\n')
       return 1
     }
-    const sealedAppRoot = deriveSealedAppRootFromExec(process.execPath)
-    const childState = { exitedEarly: false }
+    const sealedAppRoot = deriveSealedAppRootFromExec(execPath)
+    const childState = { exitedEarly: false, faultBeforeCompletion: false }
+    let stage: 'starting' | 'consent' | 'ready' | 'completed' = 'starting'
+    let handshakeDeadlineMs = 0
+    let consentDeadlineMs = 0
+    const errorStatusUnlessCompleted = (reason: string): Record<string, unknown> | undefined =>
+      stage === 'completed' ? undefined : { type: 'error', reason }
+    const checkStageDeadline = (target: ReturnType<typeof launchSupervisedAssistHelper>): boolean => {
+      const now = target.nowMs()
+      if (stage === 'starting' && now >= handshakeDeadlineMs) {
+        initiateTerminalStop(target, {
+          type: 'error',
+          reason: 'helper failed to report helper_started within helperHandshakeTimeoutMs',
+        })
+        return false
+      }
+      if (stage === 'consent' && now >= consentDeadlineMs) {
+        initiateTerminalStop(target, {
+          type: 'error',
+          reason: 'native Start confirmation timed out within confirmationTimeoutMs',
+        })
+        return false
+      }
+      return true
+    }
+
     for await (const line of rl) {
       if (line.trim() === '') continue
       const msg = JSON.parse(line) as Record<string, unknown>
@@ -703,14 +1037,14 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
           }
         }
         /* Fail closed if a corrupt active-teardown.json survives on disk! */
-        const teardownCheck = await readActiveTeardownRecord(activeTeardownPath(canonicalRoot), posixFsTeardownOps)
+        const teardownCheck = await readActiveTeardown(activeTeardownPath(canonicalRoot))
         if (teardownCheck.status === 'invalid') {
           throw new Error(`desktop-assist: refusing launch while active-teardown.json is corrupt (${teardownCheck.detail})`)
         }
         /* Independently enforce sealed policy ceiling when running inside sealed .app (never widen!). */
         const policy = sealedAppRoot !== undefined
           ? intersectAssistPolicyWithSealedCeiling(
-            loadSealedAssistPolicy(join(sealedAppRoot, 'Contents/Resources/resources/assist/manifest.json')),
+            loadSealedPolicy(join(sealedAppRoot, 'Contents/Resources/resources/assist/manifest.json')),
             launchMsg.policy,
           )
           : resolveAssistPolicyConfig(launchMsg.policy)
@@ -720,7 +1054,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
         if (inheritedLeaseFd !== undefined) {
           lockFds = [inheritedLeaseFd, ...inheritedLegacyLockFds]
         } else {
-          leaseSet = await acquireDesktopLeaseSet(canonicalLock, launchMsg.legacyLockPaths ?? [])
+          leaseSet = await acquireLeaseSet(canonicalLock, launchMsg.legacyLockPaths)
           lockFds = [...leaseSet.fds]
         }
 
@@ -765,30 +1099,52 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
           ...(launchMsg.expectedTeamId === undefined ? {} : { expectedTeamId: launchMsg.expectedTeamId }),
           policy,
           inheritedFds: childInheritedFds,
+          ...(io.runtimeOps === undefined ? {} : { ops: io.runtimeOps }),
+          onBeforeRevoke: (reason) => {
+            if (reason === 'shell-hang' || reason === 'downstream-heartbeat-miss') {
+              const detail = reason === 'shell-hang'
+                ? 'upstream Tauri shell liveness deadline expired'
+                : 'downstream helper/worker heartbeat deadline expired'
+              beginTerminalShutdown(errorStatusUnlessCompleted(detail))
+              queueMicrotask(() => {
+                void currentLaunch.stop().then(() => {
+                  rl.close()
+                  stream.destroy()
+                })
+              })
+            } else {
+              beginTerminalShutdown()
+            }
+          },
+          onChildFault: (error) => {
+            if (stage !== 'completed') {
+              childState.faultBeforeCompletion = true
+            }
+            initiateTerminalStop(currentLaunch, errorStatusUnlessCompleted(`helper process error: ${error.message}`))
+          },
         })
         /* Immediately close supervisor's own copies of tokenFd and sentinelWriteFd after helper spawn! */
         closeInheritedTransientFds()
 
         const currentLaunch = launched
+        if (currentLaunch.initialConfigWriteError !== undefined) {
+          throw currentLaunch.initialConfigWriteError
+        }
         /* Keep upstream shell_pong watchdog active during human Start consent while pausing
            worker downstream heartbeat checks until handshake_ready! */
         currentLaunch.watchdog.setAwaitingConsent(true)
-        let helperPublished = false
-        let handshakeCompleted = false
-        let consentTimer: ReturnType<typeof setTimeout> | undefined
+        handshakeDeadlineMs = currentLaunch.nowMs() + policy.helperHandshakeTimeoutMs
         handshakeTimer = setTimeout(() => {
-          if (!helperPublished) {
-            emitStatus({ type: 'error', reason: 'helper failed to report helper_started within helperHandshakeTimeoutMs' })
-            void currentLaunch.stop().then(() => {
-              rl.close()
-              stream.destroy()
-            })
-          }
+          handshakeTimer = undefined
+          initiateTerminalStop(currentLaunch, {
+            type: 'error',
+            reason: 'helper failed to report helper_started within helperHandshakeTimeoutMs',
+          })
         }, policy.helperHandshakeTimeoutMs)
         handshakeTimer.unref()
 
         if (currentLaunch.child.stdout !== null) {
-          const helperRl = createInterface({ input: currentLaunch.child.stdout, crlfDelay: Infinity })
+          helperRl = createInterface({ input: currentLaunch.child.stdout, crlfDelay: Infinity })
           helperRl.on('line', (helperLine) => {
             if (helperLine.trim() === '') return
             let parsed: unknown
@@ -799,23 +1155,22 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
             }
             if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
             const ev = parsed as Record<string, unknown>
-            if (ev.event === 'helper_started' && !helperPublished) {
+            if (ev.event === 'helper_started') {
+              if (stage !== 'starting') return
+              if (!currentLaunch.watchdog.verifyLiveAtIngress() || !checkStageDeadline(currentLaunch)) return
               const pgid = typeof ev.pgid === 'number' ? ev.pgid : -1
+              clearHandshakeTimer()
               if (currentLaunch.confirmSubordinatePgid(pgid)) {
-                helperPublished = true
-                if (handshakeTimer !== undefined) {
-                  clearTimeout(handshakeTimer)
-                  handshakeTimer = undefined
-                }
+                stage = 'consent'
+                const consentBudgetMs = policy.confirmationTimeoutMs + policy.helperHandshakeTimeoutMs
+                consentDeadlineMs = currentLaunch.nowMs() + consentBudgetMs
                 consentTimer = setTimeout(() => {
-                  if (!handshakeCompleted) {
-                    emitStatus({ type: 'error', reason: 'native Start confirmation timed out within confirmationTimeoutMs' })
-                    void currentLaunch.stop().then(() => {
-                      rl.close()
-                      stream.destroy()
-                    })
-                  }
-                }, policy.confirmationTimeoutMs + policy.helperHandshakeTimeoutMs)
+                  consentTimer = undefined
+                  initiateTerminalStop(currentLaunch, {
+                    type: 'error',
+                    reason: 'native Start confirmation timed out within confirmationTimeoutMs',
+                  })
+                }, consentBudgetMs)
                 consentTimer.unref()
                 emitStatus({
                   type: 'helper_published',
@@ -826,18 +1181,23 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
                   helperPath: ev.path,
                 })
               } else {
-                emitStatus({ type: 'error', reason: `helper reported invalid subordinate PGID (${String(pgid)})` })
-                void currentLaunch.stop().then(() => {
-                  rl.close()
-                  stream.destroy()
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: `helper reported invalid subordinate PGID (${String(pgid)})`,
                 })
               }
             } else if (ev.event === 'handshake_ready') {
-              handshakeCompleted = true
-              if (consentTimer !== undefined) {
-                clearTimeout(consentTimer)
-                consentTimer = undefined
+              if (stage === 'starting') {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: 'helper emitted handshake_ready before helper_started',
+                })
+                return
               }
+              if (stage !== 'consent') return
+              if (!currentLaunch.watchdog.verifyLiveAtIngress() || !checkStageDeadline(currentLaunch)) return
+              stage = 'ready'
+              clearConsentTimer()
               currentLaunch.watchdog.setAwaitingConsent(false)
               emitStatus({
                 type: 'handshake_ready',
@@ -846,39 +1206,47 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
                 sessionId: ev.sessionId,
               })
             } else if (ev.event === 'worker_init_failed') {
-              if (consentTimer !== undefined) {
-                clearTimeout(consentTimer)
-                consentTimer = undefined
-              }
-              emitStatus({
+              initiateTerminalStop(currentLaunch, {
                 type: 'error',
                 ...(typeof ev.code === 'string' ? { code: ev.code } : {}),
                 reason: typeof ev.error === 'string' ? ev.error : 'worker initialization failed',
               })
-            } else if (ev.event === 'step_guidance') {
-              emitStatus({
-                type: 'step_guidance',
-                label: typeof ev.label === 'string' ? ev.label : '',
-                instruction: typeof ev.instruction === 'string' ? ev.instruction : '',
-              })
-            } else if (ev.event === 'edit_outcome') {
-              emitStatus({
-                type: 'edit_outcome',
-                ok: ev.ok === true,
-                ...(typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
-                ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
-                controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
-                detail: typeof ev.detail === 'string' ? ev.detail : '',
-              })
-            } else if (ev.event === 'worker_result') {
-              emitStatus({
-                type: 'worker_result',
-                sessionId: typeof ev.sessionId === 'string' ? ev.sessionId : '',
-                outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
-                verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
-                summary: typeof ev.summary === 'string' ? ev.summary : '',
-                ...(typeof ev.error === 'string' && ev.error.length > 0 ? { error: ev.error } : {}),
-              })
+            } else if (ev.event === 'step_guidance' || ev.event === 'edit_outcome' || ev.event === 'worker_result') {
+              if (stage !== 'ready') {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: `helper emitted ${ev.event} before handshake_ready`,
+                })
+                return
+              }
+              if (!currentLaunch.watchdog.verifyLiveAtIngress()) return
+              if (ev.event === 'step_guidance') {
+                emitStatus({
+                  type: 'step_guidance',
+                  label: typeof ev.label === 'string' ? ev.label : '',
+                  instruction: typeof ev.instruction === 'string' ? ev.instruction : '',
+                })
+              } else if (ev.event === 'edit_outcome') {
+                emitStatus({
+                  type: 'edit_outcome',
+                  ok: ev.ok === true,
+                  ...(typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
+                  ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
+                  controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
+                  detail: typeof ev.detail === 'string' ? ev.detail : '',
+                })
+              } else {
+                stage = 'completed'
+                detachHelperRl()
+                emitStatus({
+                  type: 'worker_result',
+                  sessionId: typeof ev.sessionId === 'string' ? ev.sessionId : '',
+                  outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
+                  verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
+                  summary: typeof ev.summary === 'string' ? ev.summary : '',
+                  ...(typeof ev.error === 'string' && ev.error.length > 0 ? { error: ev.error } : {}),
+                })
+              }
             } else if (ev.event === 'heartbeat') {
               currentLaunch.watchdog.recordDownstreamHeartbeat()
             }
@@ -887,23 +1255,18 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
 
         void currentLaunch.exited.then(() => {
           childState.exitedEarly = true
-          if (handshakeTimer !== undefined) {
-            clearTimeout(handshakeTimer)
-            handshakeTimer = undefined
-          }
-          if (consentTimer !== undefined) {
-            clearTimeout(consentTimer)
-            consentTimer = undefined
-          }
+          clearHandshakeTimer()
+          clearConsentTimer()
           /* Destroy blocking control stream immediately so readline never holds supervisor past 4.5 s budget! */
           rl.close()
           stream.destroy()
         })
       } else if (msg.type === 'shell_pong' && launched !== undefined) {
-        if (launched.watchdog.recordShellPong()) {
+        if (!cliState.shuttingDown && checkStageDeadline(launched) && launched.watchdog.recordShellPong()) {
           launched.sendShellPong()
         }
       } else if (msg.type === 'stop' && launched !== undefined) {
+        beginTerminalShutdown()
         launched.sendStop()
         await launched.stop()
         break
@@ -911,35 +1274,50 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
     }
 
     if (launched !== undefined) {
-      if (!childState.exitedEarly) {
-        launched.watchdog.triggerImmediate('shell-pipe-closed')
+      if (!childState.exitedEarly || !launched.isAbsenceConfirmed()) {
+        beginTerminalShutdown()
+        if (!childState.exitedEarly) {
+          launched.watchdog.triggerImmediate('shell-pipe-closed')
+        }
+        await launched.stop()
       }
-      const code = await launched.exited
-      return code
+      if (!launched.isAbsenceConfirmed()) {
+        stderr.write('desktop-assist: helper or process group exit not confirmed within shutdown budget\n')
+        return 1
+      }
+      const exitCode = await launched.exited
+      return childState.faultBeforeCompletion && exitCode === 0 ? 1 : exitCode
     }
     return 2
   } catch (error: unknown) {
     if (error instanceof DesktopLeaseBusyError) {
-      emitStatus({ type: 'error', reason: error.message })
-      process.stderr.write(`${error.message}\n`)
+      beginTerminalShutdown({ type: 'error', reason: error.message })
+      stderr.write(`${error.message}\n`)
       return 2
     }
-    const detail = error instanceof Error ? error.message : String(error)
-    emitStatus({ type: 'error', reason: detail })
-    process.stderr.write(`desktop-assist: ${detail}\n`)
+    const detail = formatErrorMessage(error)
+    beginTerminalShutdown({ type: 'error', reason: detail })
+    stderr.write(`desktop-assist: ${detail}\n`)
     return 1
   } finally {
-    if (handshakeTimer !== undefined) {
-      clearTimeout(handshakeTimer)
-      handshakeTimer = undefined
-    }
+    beginTerminalShutdown()
     closeInheritedTransientFds()
     if (launched !== undefined) {
-      try { await launched.stop() } catch { /* best-effort teardown before releasing locks */ }
+      try { await launched.stop() } catch { /* best-effort teardown before checking absence */ }
       launched.watchdog.dispose()
     }
     if (leaseSet !== undefined) {
-      await leaseSet.release()
+      if (launched === undefined || launched.isAbsenceConfirmed()) {
+        await leaseSet.release()
+      } else {
+        const heldLease = leaseSet
+        const pendingLaunch = launched
+        void pendingLaunch.exited.then(() => {
+          if (pendingLaunch.isAbsenceConfirmed()) {
+            void heldLease.release()
+          }
+        })
+      }
     }
     if (statusStream !== undefined && !statusStream.destroyed) {
       statusStream.end()
@@ -955,8 +1333,29 @@ function invokedAsAssistSupervisor(argv: readonly string[]): boolean {
   return name === 'assist-supervisor.js' || name === 'assist-supervisor.ts'
 }
 
-if (invokedAsAssistSupervisor(process.argv)) {
-  void executeAssistSupervisorCli(process.argv.slice(2)).then((code) => {
-    process.exit(code)
+/**
+ * Start the private supervised CLI when `argv` names this program.
+ * The module calls this with `process.argv`; tests may pass explicit arguments and an injected exit callback.
+ * When `exit` is omitted, `process.exit` is resolved lazily at completion so late spies still intercept it.
+ * @param argv - full process arguments, including the executable.
+ * @param io - optional injectable CLI I/O overrides for deterministic testing.
+ * @param exit - optional process exit callback (defaults lazily to `process.exit`).
+ * @returns promise resolving to the exit code when invoked as this program, or `undefined` otherwise.
+ */
+export function launchAssistSupervisorCli(
+  argv: readonly string[],
+  io?: AssistSupervisorCliIo,
+  exit?: (code: number) => void,
+): Promise<number> | undefined {
+  if (!invokedAsAssistSupervisor(argv)) return undefined
+  return executeAssistSupervisorCli(argv.slice(2), io).then((code) => {
+    if (exit !== undefined) {
+      exit(code)
+    } else {
+      process.exit(code)
+    }
+    return code
   })
 }
+
+void launchAssistSupervisorCli(process.argv)
