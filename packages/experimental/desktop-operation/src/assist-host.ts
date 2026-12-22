@@ -58,11 +58,11 @@ import {
   createRunTokenFile,
   launchTokenPath,
   listPendingTeardownConfirmations,
-  pendingConfirmationPath,
   posixFsTeardownOps,
   publishActiveTeardownRecord,
   publishPendingTeardownConfirmation,
   readActiveTeardownRecord,
+  readPendingTeardownConfirmation,
   reconcileReplacementTeardown,
   removePendingTeardownConfirmation,
   teardownLiveAssistRun,
@@ -1367,7 +1367,7 @@ export class DesktopAssistService {
     const canonicalAtMount = resolveCanonicalAssistAppDataDirectory(this.ops.env())
     if (canonicalAtMount !== undefined) {
       this.startupReconcile = this.reconcilePendingRun().then((res) => {
-        if (!res.confirmed && !this.disposed) {
+        if (!res.confirmed && !this.disposed && !this.isBlockedByForeignRetainedOwner()) {
           this.schedulePendingConfirmationRetry()
         }
       }, () => undefined)
@@ -1435,14 +1435,22 @@ export class DesktopAssistService {
     }
   }
 
+  private isBlockedByForeignRetainedOwner(): boolean {
+    const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
+    if (canonicalAppData === undefined) return false
+    const retained = retainedPartialOwnersByAppData.get(canonicalAppData)
+    if (retained === undefined || retained.released) return false
+    return resolve(retained.dshHome) !== resolve(this.ops.dshHome())
+  }
+
   private schedulePendingConfirmationRetry(): void {
-    if (this.disposed || this.pendingRetryTimer !== undefined) return
+    if (this.disposed || this.pendingRetryTimer !== undefined || this.isBlockedByForeignRetainedOwner()) return
     const delayMs = Math.max(150, Math.min(2_000, this.policy.actionBusyTimeoutMs * 4))
     this.pendingRetryTimer = setTimeout(() => {
       this.pendingRetryTimer = undefined
-      if (this.disposed) return
+      if (this.disposed || this.isBlockedByForeignRetainedOwner()) return
       void this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2)).then((res) => {
-        if (!res.allCommitted && res.pendingCount > 0 && !this.disposed) {
+        if (!res.allCommitted && res.pendingCount > 0 && !this.disposed && !this.isBlockedByForeignRetainedOwner()) {
           this.schedulePendingConfirmationRetry()
         }
       }, () => undefined)
@@ -1507,6 +1515,16 @@ export class DesktopAssistService {
     if (canonicalAppData === undefined) {
       return { allCommitted: true, pendingCount: 0, committedCount: 0 }
     }
+    const callerHome = resolve(this.ops.dshHome())
+    const retainedOwner = retainedPartialOwnersByAppData.get(canonicalAppData)
+    if (retainedOwner !== undefined && !retainedOwner.released && resolve(retainedOwner.dshHome) !== callerHome) {
+      return {
+        allCommitted: false,
+        pendingCount: 1,
+        committedCount: 0,
+        lastError: 'retained teardown owner for canonical app data directory belongs to a different dshHome',
+      }
+    }
     const pending = await listPendingTeardownConfirmations(canonicalAppData)
     if (pending.length === 0) {
       return { allCommitted: true, pendingCount: 0, committedCount: 0 }
@@ -1520,7 +1538,22 @@ export class DesktopAssistService {
     while (remaining.length > 0) {
       if (signal?.aborted) break
       const nextRemaining: typeof remaining = []
+      let progressed = false
       for (const item of remaining) {
+        /* Never consume a proof bound to another dshHome or held by an active unreleased retained owner! */
+        if (item.record.dshHome !== undefined && resolve(item.record.dshHome) !== callerHome) {
+          lastError = `pending confirmation proof '${item.record.runId}' belongs to a different dshHome; retaining untouched`
+          nextRemaining.push(item)
+          continue
+        }
+        const liveRetained = retainedPartialOwnersByAppData.get(canonicalAppData)
+        if (liveRetained !== undefined && !liveRetained.released) {
+          if (resolve(liveRetained.dshHome) !== callerHome || liveRetained.record.runId === item.record.runId) {
+            lastError = `pending confirmation proof '${item.record.runId}' is still owned by an unreleased teardown; retaining untouched`
+            nextRemaining.push(item)
+            continue
+          }
+        }
         if (!existsSync(dbPath)) {
           lastError = `desktop-assist-actions.sqlite is missing while confirming task '${item.record.sessionId}'; retaining pending confirmation proof`
           nextRemaining.push(item)
@@ -1536,6 +1569,7 @@ export class DesktopAssistService {
           }
           await removePendingTeardownConfirmation(item.path)
           committedCount += 1
+          progressed = true
         } catch (error: unknown) {
           lastError = error instanceof Error ? error.message : String(error)
           nextRemaining.push(item)
@@ -1543,6 +1577,12 @@ export class DesktopAssistService {
       }
       remaining = nextRemaining
       if (remaining.length === 0 || Date.now() >= deadlineMs || signal?.aborted) break
+      if (!progressed && remaining.every(r => (
+        (r.record.dshHome !== undefined && resolve(r.record.dshHome) !== callerHome)
+        || (retainedPartialOwnersByAppData.get(canonicalAppData)?.released === false)
+      ))) {
+        break
+      }
       await new Promise(r => setTimeout(r, 25))
     }
 
@@ -1935,6 +1975,7 @@ export class DesktopAssistService {
         schemaVersion: 1,
         runId: record.runId,
         sessionId: targetSid,
+        dshHome: resolve(this.ops.dshHome()),
         physicalTeardownConfirmedAtMs: Date.now(),
       })
       return true
@@ -1968,6 +2009,7 @@ export class DesktopAssistService {
         schemaVersion: 1,
         runId: record.runId,
         sessionId: boundSid,
+        dshHome: resolve(this.ops.dshHome()),
         physicalTeardownConfirmedAtMs: Date.now(),
       })
       return true
@@ -1995,6 +2037,7 @@ export class DesktopAssistService {
             schemaVersion: 1,
             runId: record.runId,
             sessionId: boundSid,
+            dshHome: resolve(this.ops.dshHome()),
             physicalTeardownConfirmedAtMs: Date.now(),
           })
           return true
@@ -2174,16 +2217,53 @@ export class DesktopAssistService {
         }
         try {
           if (entry.proofPublishedBeforeUnlink) {
-            const proofFile = pendingConfirmationPath(entry.canonicalAppDataDir, entry.record.runId)
-            if (!existsSync(proofFile)) {
-              const targetSid = entry.record.boundSessionId ?? entry.record.sessionId
+            const targetSid = entry.record.boundSessionId ?? entry.record.sessionId
+            if (targetSid === undefined) {
+              return {
+                confirmed: false,
+                removedRecord: false,
+                postUnlinkDirSyncFailed: true,
+                unpublishedQuiescent: false,
+                ambiguousHoldersDetected: false,
+                signalsSent: [],
+                reason: `retained post-unlink cleanup for '${entry.record.runId}' lacks bound session identity`,
+              }
+            }
+            const expectedHome = resolve(entry.dshHome)
+            const proofRead = await readPendingTeardownConfirmation(entry.canonicalAppDataDir, entry.record.runId)
+            if (proofRead.status === 'invalid') {
+              return {
+                confirmed: false,
+                removedRecord: false,
+                postUnlinkDirSyncFailed: true,
+                unpublishedQuiescent: false,
+                ambiguousHoldersDetected: false,
+                signalsSent: [],
+                reason: `retained pending confirmation proof for '${entry.record.runId}' is invalid (${proofRead.detail}); retaining locks fail-closed`,
+              }
+            }
+            if (proofRead.status === 'ok') {
+              const homeMatches = proofRead.record.dshHome === undefined
+                || resolve(proofRead.record.dshHome) === expectedHome
+              if (proofRead.record.sessionId !== targetSid || !homeMatches) {
+                return {
+                  confirmed: false,
+                  removedRecord: false,
+                  postUnlinkDirSyncFailed: true,
+                  unpublishedQuiescent: false,
+                  ambiguousHoldersDetected: false,
+                  signalsSent: [],
+                  reason: `retained pending confirmation proof for '${entry.record.runId}' does not match bound session '${targetSid}' or home; retaining locks fail-closed`,
+                }
+              }
+            } else {
+              /* status === 'absent': accept ONLY if bound SQLite row is already confirmed OR safely republish and re-verify! */
               const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
               const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
                 busyTimeoutMs: this.policy.actionBusyTimeoutMs,
                 hasAssistSessionTraces: true,
               })
               const alreadyConfirmed = snap.status === 'ok'
-                && targetSid !== undefined
                 && snap.tasks.some(t => t.sessionId === targetSid && t.teardownConfirmed)
               if (!alreadyConfirmed) {
                 proofState.published = await this.publishBoundTeardownProofBeforeUnlink(
@@ -2191,6 +2271,22 @@ export class DesktopAssistService {
                   entry.canonicalAppDataDir,
                   { isLiveRun: true, liveRunStarted: entry.liveRunStarted },
                 )
+                const verified = await readPendingTeardownConfirmation(entry.canonicalAppDataDir, entry.record.runId)
+                if (
+                  verified.status !== 'ok'
+                  || verified.record.sessionId !== targetSid
+                  || (verified.record.dshHome !== undefined && resolve(verified.record.dshHome) !== expectedHome)
+                ) {
+                  return {
+                    confirmed: false,
+                    removedRecord: false,
+                    postUnlinkDirSyncFailed: true,
+                    unpublishedQuiescent: false,
+                    ambiguousHoldersDetected: false,
+                    signalsSent: [],
+                    reason: `regenerated pending confirmation proof for '${entry.record.runId}' failed verification; retaining locks fail-closed`,
+                  }
+                }
               }
             }
           }
@@ -2311,7 +2407,7 @@ export class DesktopAssistService {
       if (
         canonicalAppData === undefined
         || ownedEntry.canonicalAppDataDir !== canonicalAppData
-        || ownedEntry.dshHome !== this.ops.dshHome()
+        || resolve(ownedEntry.dshHome) !== resolve(this.ops.dshHome())
       ) {
         return {
           confirmed: false,

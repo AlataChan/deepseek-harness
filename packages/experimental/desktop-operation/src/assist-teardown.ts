@@ -7,7 +7,7 @@
  */
 
 import { mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 /** Publication phases recorded in `<OCTOPUS_APP_DATA>/assist-runs/active-teardown.json`. */
 export type ActiveTeardownPhase = 'pending-spawn' | 'supervisor-spawned' | 'helper-published'
@@ -42,7 +42,15 @@ export interface PendingTeardownConfirmationRecord {
   readonly runId: string
   readonly sessionId: string
   readonly physicalTeardownConfirmedAtMs: number
+  /** Canonical owner `dshHome` path when recorded by the publishing Host service. */
+  readonly dshHome?: string
 }
+
+/** Strict classification of reading one expected `<runId>.json` pending confirmation proof. */
+export type PendingTeardownConfirmationReadResult =
+  | { readonly status: 'absent'; readonly path: string }
+  | { readonly status: 'ok'; readonly path: string; readonly record: PendingTeardownConfirmationRecord }
+  | { readonly status: 'invalid'; readonly path: string; readonly detail: string }
 
 /** Observed OS identity of a running process for pre-signal validation. */
 export interface ProcessIdentityProbe {
@@ -974,7 +982,76 @@ export async function publishPendingTeardownConfirmation(
 }
 
 /**
- * List all durable owner-confirmed pending SQLite teardown confirmations on disk.
+ * Strictly read and validate one durable pending confirmation proof for `expectedRunId`,
+ * binding filename and parsed `runId` so corrupt or stale-run records are never mistaken
+ * for valid owner evidence.
+ * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
+ * @param expectedRunId - exact run identifier expected in both filename and JSON body.
+ * @returns {@link PendingTeardownConfirmationReadResult}.
+ */
+export async function readPendingTeardownConfirmation(
+  canonicalAppDataDir: string,
+  expectedRunId: string,
+): Promise<PendingTeardownConfirmationReadResult> {
+  const filePath = pendingConfirmationPath(canonicalAppDataDir, expectedRunId)
+  let raw: string
+  try {
+    raw = await readFile(filePath, 'utf8')
+  } catch (error: unknown) {
+    if (isEnoent(error)) return { status: 'absent', path: filePath }
+    return {
+      status: 'invalid',
+      path: filePath,
+      detail: error instanceof Error ? error.message : String(error),
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error: unknown) {
+    return {
+      status: 'invalid',
+      path: filePath,
+      detail: `malformed JSON: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { status: 'invalid', path: filePath, detail: 'proof JSON must be an object' }
+  }
+  const obj = parsed as Record<string, unknown>
+  if (
+    obj.schemaVersion !== 1
+    || typeof obj.runId !== 'string' || obj.runId.length === 0
+    || typeof obj.sessionId !== 'string' || obj.sessionId.length === 0
+    || typeof obj.physicalTeardownConfirmedAtMs !== 'number'
+    || !Number.isFinite(obj.physicalTeardownConfirmedAtMs)
+    || (obj.dshHome !== undefined && (typeof obj.dshHome !== 'string' || obj.dshHome.length === 0))
+  ) {
+    return { status: 'invalid', path: filePath, detail: 'proof JSON failed required field validation' }
+  }
+  if (obj.runId !== expectedRunId) {
+    return {
+      status: 'invalid',
+      path: filePath,
+      detail: `proof runId '${obj.runId}' does not match expected runId '${expectedRunId}'`,
+    }
+  }
+  return {
+    status: 'ok',
+    path: filePath,
+    record: {
+      schemaVersion: 1,
+      runId: obj.runId,
+      sessionId: obj.sessionId,
+      physicalTeardownConfirmedAtMs: obj.physicalTeardownConfirmedAtMs,
+      ...(typeof obj.dshHome === 'string' ? { dshHome: obj.dshHome } : {}),
+    },
+  }
+}
+
+/**
+ * List all durable owner-confirmed pending SQLite teardown confirmations on disk whose
+ * filename matches their parsed `runId` (excluding corrupt, partial, or mismatched files).
  * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
  * @returns array of parsed pending confirmation records with their file paths.
  */
@@ -1009,7 +1086,12 @@ export async function listPendingTeardownConfirmations(
         && typeof obj.runId === 'string' && obj.runId.length > 0
         && typeof obj.sessionId === 'string' && obj.sessionId.length > 0
         && typeof obj.physicalTeardownConfirmedAtMs === 'number'
+        && Number.isFinite(obj.physicalTeardownConfirmedAtMs)
+        && (obj.dshHome === undefined || (typeof obj.dshHome === 'string' && obj.dshHome.length > 0))
       ) {
+        /* Filename MUST match the canonical safe filename for obj.runId so stale-run files are never consumed! */
+        const expectedFileName = basename(pendingConfirmationPath(canonicalAppDataDir, obj.runId))
+        if (name !== expectedFileName) continue
         out.push({
           path: filePath,
           record: {
@@ -1017,6 +1099,7 @@ export async function listPendingTeardownConfirmations(
             runId: obj.runId,
             sessionId: obj.sessionId,
             physicalTeardownConfirmedAtMs: obj.physicalTeardownConfirmedAtMs,
+            ...(typeof obj.dshHome === 'string' ? { dshHome: obj.dshHome } : {}),
           },
         })
       }

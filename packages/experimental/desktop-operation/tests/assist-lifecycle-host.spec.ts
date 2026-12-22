@@ -2256,7 +2256,7 @@ rl.on('line', (line) => {
       let failedPostUnlinkFsyncOnce = false
       const svc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
         shellLivenessChannel: createFakeShellChannel(),
-        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 60, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
+        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 500, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
         teardownOps: makeSimulatedTeardownOps(dir, {
           probeFlockFree: probeLockFree,
           writeTempAndFsync: async (tempPath, content) => {
@@ -2318,4 +2318,330 @@ rl.on('line', (line) => {
       }
     }
   }, 25_000)
+
+  it('rejects malformed, wrong-session, or stale-run pending proofs before lock release and blocks mounted foreign-home proof consumption (lease3)', async () => {
+    const helperScript = `
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedTask = (dshHome, sessionId) => {
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify({
+        schemaRevision: 3,
+        sessionId,
+        createdAtMs: Date.now(),
+        appDisplayName: 'Lease3 Fixture',
+        mode: 'edit',
+        teardownConfirmed: false,
+      }),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+ctrl.on('end', () => { __cleanExit(0) })
+ctrl.on('close', () => { __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'ok'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const ownSid = 'sess_' + ticketId
+    seedTask(msg.helperConfig?.dshHome || '', ownSid)
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    if (mode === 'ok' || mode === 'active-stop') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      if (mode === 'ok') {
+        emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 0, summary: 'ok' })
+      }
+    } else {
+      setTimeout(() => { __clearMarker(); process.exit(4) }, 10)
+    }
+  } else if (msg.type === 'stop') {
+    __cleanExit(0)
+  }
+})
+`
+    /* 1. Mutated proofs (truncated JSON, same-run wrong-session, different-run same-session) across BOTH
+       cleanupPartial and active stop() transfer MUST fail closed before release, never confirm other-session,
+       and recover cleanly once valid matching proof is restored! */
+    const mutationMatrix: Array<{
+      readonly label: string
+      readonly origin: 'partial' | 'active-stop'
+      readonly mutation: 'truncated' | 'wrong-session' | 'wrong-run'
+    }> = [
+      { label: 'partial-truncated', origin: 'partial', mutation: 'truncated' },
+      { label: 'partial-wrong-session', origin: 'partial', mutation: 'wrong-session' },
+      { label: 'partial-wrong-run', origin: 'partial', mutation: 'wrong-run' },
+      { label: 'active-truncated', origin: 'active-stop', mutation: 'truncated' },
+      { label: 'active-wrong-session', origin: 'active-stop', mutation: 'wrong-session' },
+    ]
+
+    for (const tc of mutationMatrix) {
+      const dir = await makeTempDir(`assist-lease3-${tc.label}-`)
+      const appData = join(dir, 'app-data')
+      const leg1 = join(dir, 'legacy-1.lock')
+      const leg2 = join(dir, 'legacy-2.lock')
+      await mkdir(appData, { recursive: true })
+      const w = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+      w.recordTaskStart({
+        sessionId: 'other-session',
+        createdAtMs: 1000,
+        appDisplayName: 'Unrelated Foreign Task',
+        mode: 'edit',
+        teardownConfirmed: false,
+      })
+      w.close()
+      const bundle = await createFakeSealedBundle(dir, helperScript)
+      let blockedPhase3 = false
+      let recordUnlinked = false
+      let failDirFsync = true
+      const svc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 500, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
+        teardownOps: makeSimulatedTeardownOps(dir, {
+          probeFlockFree: probeRealFlockFree,
+          writeTempAndFsync: async (tempPath, content) => {
+            if (tc.origin === 'partial' && !blockedPhase3 && content.includes('"phase": "helper-published"')) {
+              blockedPhase3 = true
+              throw new Error('simulated phase-3 publish failure')
+            }
+            await posixFsTeardownOps.writeTempAndFsync(tempPath, content)
+          },
+          unlinkIfExists: async (p) => {
+            await posixFsTeardownOps.unlinkIfExists(p)
+            if (p.endsWith('active-teardown.json')) recordUnlinked = true
+          },
+          fsyncDirectory: async (d) => {
+            if (recordUnlinked && failDirFsync && d === join(appData, 'assist-runs')) {
+              throw new Error('simulated trailing dir fsync fault')
+            }
+            await posixFsTeardownOps.fsyncDirectory(d)
+          },
+        }).ops,
+      }))
+      const ctx = await createPresetContext()
+      svc.mountOnContext(ctx)
+
+      if (tc.origin === 'partial') {
+        const out = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'fail-partial' }))
+        expect(out.ok, tc.label).toBe(false)
+      } else {
+        const out = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'active-stop' }))
+        expect(out.ok, tc.label).toBe(true)
+        if (out.ok) {
+          expect((await out.handshakeReady).ok, tc.label).toBe(true)
+          const stopRes = await out.stop()
+          expect(stopRes.confirmed, tc.label).toBe(false)
+          await out.exited
+        }
+      }
+      await ctx.fiber.dispose()
+      expect(await probeRealFlockFree(lockFilePath(appData)), tc.label).toBe(false)
+      expect(await probeRealFlockFree(leg1), tc.label).toBe(false)
+      expect(await probeRealFlockFree(leg2), tc.label).toBe(false)
+
+      const pendingDir = join(appData, 'assist-runs', 'pending-confirmations')
+      const { readdir: readDirFs, writeFile: writeFileFs } = await import('node:fs/promises')
+      const proofNames = (await readDirFs(pendingDir)).filter(f => f.endsWith('.json'))
+      expect(proofNames.length, tc.label).toBe(1)
+      const proofFile = join(pendingDir, proofNames[0]!)
+      const originalRaw = await readFile(proofFile, 'utf8')
+      const originalObj = JSON.parse(originalRaw) as {
+        runId: string
+        sessionId: string
+        physicalTeardownConfirmedAtMs: number
+        dshHome?: string
+      }
+
+      if (tc.mutation === 'truncated') {
+        await writeFileFs(proofFile, '{"schemaVersion":1,"runId":', 'utf8')
+      } else if (tc.mutation === 'wrong-session') {
+        await writeFileFs(proofFile, `${JSON.stringify({ ...originalObj, sessionId: 'other-session' })}\n`, 'utf8')
+      } else {
+        await writeFileFs(proofFile, `${JSON.stringify({ ...originalObj, runId: 'assist_stale_wrong_run' })}\n`, 'utf8')
+      }
+
+      failDirFsync = false
+      const freshSvc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        teardownOps: makeSimulatedTeardownOps(dir, { probeFlockFree: probeRealFlockFree }).ops,
+      }))
+      const blockedLaunch = await freshSvc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))
+      expect(blockedLaunch.ok, tc.label).toBe(false)
+      if (!blockedLaunch.ok) expect(blockedLaunch.code, tc.label).toBe('PRIOR_RUN_RECONCILIATION_BLOCKED')
+      /* All 3 locks MUST remain held and BOTH rows MUST remain false while proof is corrupt/mismatched! */
+      expect(await probeRealFlockFree(lockFilePath(appData)), tc.label).toBe(false)
+      expect(await probeRealFlockFree(leg1), tc.label).toBe(false)
+      expect(await probeRealFlockFree(leg2), tc.label).toBe(false)
+      const midHist = await freshSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+      expect(midHist.status, tc.label).toBe('ok')
+      if (midHist.status === 'ok') {
+        expect(midHist.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed, tc.label).toBe(false)
+        expect(midHist.tasks.find(t => t.sessionId === originalObj.sessionId)?.teardownConfirmed, tc.label).toBe(false)
+      }
+
+      /* Restore valid matching proof -> fresh service immediately completes fsync, releases locks ONCE, confirms ONLY bound row! */
+      await writeFileFs(proofFile, originalRaw, 'utf8')
+      const recoveredLaunch = await freshSvc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))
+      expect(recoveredLaunch.ok, tc.label).toBe(true)
+      if (recoveredLaunch.ok) {
+        expect((await recoveredLaunch.handshakeReady).ok, tc.label).toBe(true)
+        expect((await recoveredLaunch.stop()).confirmed, tc.label).toBe(true)
+        await recoveredLaunch.exited
+      }
+      expect(await probeRealFlockFree(lockFilePath(appData)), tc.label).toBe(true)
+      expect(await probeRealFlockFree(leg1), tc.label).toBe(true)
+      expect(await probeRealFlockFree(leg2), tc.label).toBe(true)
+      const endHist = await freshSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+      expect(endHist.status, tc.label).toBe('ok')
+      if (endHist.status === 'ok') {
+        expect(endHist.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed, tc.label).toBe(false)
+        const ownRows = endHist.tasks.filter(t => t.sessionId !== 'other-session')
+        expect(ownRows.length, tc.label).toBe(2)
+        expect(ownRows.every(t => t.teardownConfirmed), tc.label).toBe(true)
+      }
+    }
+
+    /* 2. Mounted foreign-home replacement on same canonicalAppDataDir with colliding sessionId key MUST NOT
+       consume the valid proof or confirm foreign DB across repeated startup/retry intervals! */
+    const homeA = await makeTempDir('assist-lease3-homeA-')
+    const homeB = await makeTempDir('assist-lease3-homeB-')
+    const sharedAppData = join(homeA, 'shared-app-data')
+    const legA1 = join(homeA, 'legacy-1.lock')
+    const legA2 = join(homeA, 'legacy-2.lock')
+    await mkdir(sharedAppData, { recursive: true })
+    const wA = await AssistActionsWriter.open(join(homeA, 'desktop-assist-actions.sqlite'), 100)
+    wA.recordTaskStart({
+      sessionId: 'other-session',
+      createdAtMs: 1000,
+      appDisplayName: 'HomeA Foreign',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    wA.close()
+    const bundleA = await createFakeSealedBundle(homeA, helperScript)
+    let blockedA = false
+    let unlinkedA = false
+    let failFsyncA = true
+    const svcA = new DesktopAssistService({}, [legA1, legA2], makeHostOps(bundleA.nodePath, homeA, sharedAppData, {
+      shellLivenessChannel: createFakeShellChannel(),
+      sealedPolicy: makeEnabledPolicy({
+        helperHeartbeatMs: 60,
+        helperHeartbeatMissLimit: 2,
+        helperShutdownGraceMs: 40,
+        actionBusyTimeoutMs: 40,
+      }),
+      teardownOps: makeSimulatedTeardownOps(homeA, {
+        probeFlockFree: probeRealFlockFree,
+        writeTempAndFsync: async (tempPath, content) => {
+          if (!blockedA && content.includes('"phase": "helper-published"')) {
+            blockedA = true
+            throw new Error('simulated phase-3 publish failure (homeA)')
+          }
+          await posixFsTeardownOps.writeTempAndFsync(tempPath, content)
+        },
+        unlinkIfExists: async (p) => {
+          await posixFsTeardownOps.unlinkIfExists(p)
+          if (p.endsWith('active-teardown.json')) unlinkedA = true
+        },
+        fsyncDirectory: async (d) => {
+          if (unlinkedA && failFsyncA && d === join(sharedAppData, 'assist-runs')) {
+            throw new Error('simulated trailing dir fsync fault (homeA)')
+          }
+          await posixFsTeardownOps.fsyncDirectory(d)
+        },
+      }).ops,
+    }))
+    const ctxA = await createPresetContext()
+    svcA.mountOnContext(ctxA)
+    const failA = await svcA.launchTask(makeLaunchRequest(bundleA.fixtureDocPath, { mode: 'edit', taskText: 'fail-homeA' }))
+    expect(failA.ok).toBe(false)
+    await ctxA.fiber.dispose()
+
+    const { readdir: readDirFs2 } = await import('node:fs/promises')
+    const proofDirA = join(sharedAppData, 'assist-runs', 'pending-confirmations')
+    const proofFilesA = (await readDirFs2(proofDirA)).filter(f => f.endsWith('.json'))
+    expect(proofFilesA.length).toBe(1)
+    const proofObjA = JSON.parse(await readFile(join(proofDirA, proofFilesA[0]!), 'utf8')) as { sessionId: string }
+
+    /* Seed homeB DB with the EXACT SAME sessionId key! */
+    const wB = await AssistActionsWriter.open(join(homeB, 'desktop-assist-actions.sqlite'), 100)
+    wB.recordTaskStart({
+      sessionId: proofObjA.sessionId,
+      createdAtMs: 2000,
+      appDisplayName: 'HomeB Colliding Task',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    wB.close()
+
+    const svcB = new DesktopAssistService({}, [legA1, legA2], makeHostOps(bundleA.nodePath, homeB, sharedAppData, {
+      shellLivenessChannel: createFakeShellChannel(),
+      sealedPolicy: makeEnabledPolicy({ actionBusyTimeoutMs: 40 }),
+      teardownOps: makeSimulatedTeardownOps(homeB, { probeFlockFree: probeRealFlockFree }).ops,
+    }))
+    /* Direct call refuses different dshHome; mounted service + repeated retry windows MUST NOT touch homeB or remove proof! */
+    expect((await svcB.reconcilePendingRun()).confirmed).toBe(false)
+    const ctxB = await createPresetContext()
+    svcB.mountOnContext(ctxB)
+    await new Promise((r) => { setTimeout(r, 450) })
+    await ctxB.fiber.dispose()
+
+    expect(existsSync(join(proofDirA, proofFilesA[0]!))).toBe(true)
+    const histB = await svcB.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(histB.status).toBe('ok')
+    if (histB.status === 'ok') {
+      expect(histB.tasks.find(t => t.sessionId === proofObjA.sessionId)?.teardownConfirmed).toBe(false)
+    }
+
+    /* Restore sync and recover via fresh HomeA service -> confirms ONLY HomeA's bound row, leaving HomeB & other-session false! */
+    failFsyncA = false
+    const freshA = new DesktopAssistService({}, [legA1, legA2], makeHostOps(bundleA.nodePath, homeA, sharedAppData, {
+      shellLivenessChannel: createFakeShellChannel(),
+      teardownOps: makeSimulatedTeardownOps(homeA, { probeFlockFree: probeRealFlockFree }).ops,
+    }))
+    const nextA = await freshA.launchTask(makeLaunchRequest(bundleA.fixtureDocPath, { mode: 'edit', taskText: 'ok' }))
+    expect(nextA.ok).toBe(true)
+    if (nextA.ok) {
+      expect((await nextA.handshakeReady).ok).toBe(true)
+      expect((await nextA.stop()).confirmed).toBe(true)
+      await nextA.exited
+    }
+    const histAAfter = await freshA.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(histAAfter.status).toBe('ok')
+    if (histAAfter.status === 'ok') {
+      expect(histAAfter.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed).toBe(false)
+      expect(histAAfter.tasks.find(t => t.sessionId === proofObjA.sessionId)?.teardownConfirmed).toBe(true)
+    }
+    const histBAfter = await svcB.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(histBAfter.status).toBe('ok')
+    if (histBAfter.status === 'ok') {
+      expect(histBAfter.tasks.find(t => t.sessionId === proofObjA.sessionId)?.teardownConfirmed).toBe(false)
+    }
+  }, 30_000)
 })
