@@ -12,8 +12,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, stat } from 'node:fs/promises'
 import { createServer, type Server, type Socket } from 'node:net'
 import { basename, isAbsolute, join, win32 } from 'node:path'
-import { acquireDesktopLease, DesktopLeaseBusyError, DesktopLeaseUnstableError, SHARED_DESKTOP_LEASE_HELD } from './lease.ts'
-import type { DesktopLease } from './lease.ts'
+import { acquireDesktopLeaseSet, DesktopLeaseBusyError, DesktopLeaseUnstableError, SHARED_DESKTOP_LEASE_HELD } from './lease.ts'
+import type { DesktopLeaseSet } from './lease.ts'
 import { assertNeverBackend, isDesktopOperationPlatform, type DesktopOperationBackend } from './platform.ts'
 
 /** How the child inherits the supervisor's standard streams. */
@@ -31,6 +31,8 @@ export interface SupervisorOptions {
   readonly home: string
   /** Absolute lock file (`<appData>/agent-desktop.lock`). */
   readonly lockPath: string
+  /** Distinct legacy override lock paths held alongside `lockPath` and inherited by the child. */
+  readonly legacyLockPaths?: readonly string[]
   /** Executable to spawn after the lock is held. */
   readonly binary: string
   /** Helper path forwarded as `AGENT_DESKTOP_MACOS_HELPER_PATH` (`agent-desktop` only). */
@@ -177,6 +179,10 @@ export async function startSupervisor(options: SupervisorOptions): Promise<Super
   if (!isDesktopOperationPlatform(options.platform, options.arch, backend)) return settled(0)
   if (options.home.trim() === '' || !isAbsoluteForPlatform(options.home, options.platform)) return settled(1)
   if (options.lockPath.trim() === '' || !isAbsoluteForPlatform(options.lockPath, options.platform)) return settled(1)
+  const legacyLockPaths = options.legacyLockPaths ?? []
+  for (const legacyPath of legacyLockPaths) {
+    if (legacyPath.trim() === '' || !isAbsoluteForPlatform(legacyPath, options.platform)) return settled(1)
+  }
 
   if (options.platform === 'win32' && options.spawn !== false) {
     const launcher = options.win32Launcher?.trim() ?? ''
@@ -191,9 +197,9 @@ export async function startSupervisor(options: SupervisorOptions): Promise<Super
     }
   }
 
-  let lease: DesktopLease
+  let lease: DesktopLeaseSet
   try {
-    lease = await acquireDesktopLease(options.lockPath, {
+    lease = await acquireDesktopLeaseSet(options.lockPath, legacyLockPaths, {
       platform: options.platform,
       ...(options.windowsEndpointOverride === undefined ? {} : { windowsEndpointOverride: options.windowsEndpointOverride }),
     })
@@ -239,7 +245,7 @@ function settled(code: number): SupervisorRun {
 }
 
 function bind(
-  lease: DesktopLease,
+  lease: DesktopLeaseSet,
   options: SupervisorOptions,
   backend: DesktopOperationBackend,
   stopChannel: StopChannel | undefined,
@@ -333,8 +339,8 @@ function bind(
     } else {
       child = spawn(options.binary, [...options.args], {
         stdio: options.stdio === 'ignore'
-          ? ['ignore', 'ignore', 'ignore', lease.fd]
-          : ['inherit', 'inherit', 'inherit', lease.fd],
+          ? ['ignore', 'ignore', 'ignore', ...lease.fds]
+          : ['inherit', 'inherit', 'inherit', ...lease.fds],
         env: childEnv,
       })
     }
@@ -349,6 +355,8 @@ export interface SupervisorCliArguments {
   readonly backend?: DesktopOperationBackend
   /** Absolute lock file from `--lock`. */
   readonly lock: string
+  /** Optional repeatable legacy override lock files from `--legacy-lock`. */
+  readonly legacyLocks?: readonly string[]
   /** Executable from `--binary`. */
   readonly binary: string
   /** Optional Windows Job-containment launcher from `--win32-launcher`. */
@@ -380,15 +388,17 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorCli
   const own = separator === -1 ? argv : argv.slice(0, separator)
   const args = separator === -1 ? [] : argv.slice(separator + 1)
   let lock = ''
+  const legacyLocks: string[] = []
   let binary = ''
   let backend: DesktopOperationBackend | undefined
   let win32Launcher: string | undefined
   for (let index = 0; index < own.length; index += 1) {
     const flag = own[index]
     const value = own[index + 1]
-    if (flag === '--lock' || flag === '--binary' || flag === '--backend' || flag === '--win32-launcher') {
+    if (flag === '--lock' || flag === '--legacy-lock' || flag === '--binary' || flag === '--backend' || flag === '--win32-launcher') {
       if (value === undefined || value.startsWith('--')) return undefined
       if (flag === '--lock') lock = value
+      else if (flag === '--legacy-lock') legacyLocks.push(value)
       else if (flag === '--binary') binary = value
       else if (flag === '--win32-launcher') win32Launcher = value
       else {
@@ -402,6 +412,7 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorCli
   return {
     ...(backend === undefined ? {} : { backend }),
     lock,
+    ...(legacyLocks.length === 0 ? {} : { legacyLocks }),
     binary,
     ...(win32Launcher === undefined ? {} : { win32Launcher }),
     args,
@@ -435,6 +446,7 @@ export async function executeSupervisorCli(argv: readonly string[], io: Supervis
       backend,
       home,
       lockPath: parsed.lock,
+      ...(parsed.legacyLocks === undefined ? {} : { legacyLockPaths: parsed.legacyLocks }),
       binary: parsed.binary,
       helper,
       ...(parsed.win32Launcher === undefined ? {} : { win32Launcher: parsed.win32Launcher }),

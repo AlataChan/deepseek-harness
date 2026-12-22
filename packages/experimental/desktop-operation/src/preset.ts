@@ -33,6 +33,8 @@ export interface ComposeInput {
   readonly home: string
   /** Absolute lock file, or empty when app data is missing. */
   readonly lockPath: string
+  /** Distinct legacy override lock files held alongside `lockPath` for mixed-version exclusion. */
+  readonly legacyLockPaths?: readonly string[]
   /** Pinned executable. */
   readonly binary: string
   /** Pinned helper (`agent-desktop` only). */
@@ -263,6 +265,10 @@ export function desktopMcpLaunch(input: ComposeInput, rows: PresetDefinition['pl
   if (!isDesktopOperationPlatform(input.platform, input.arch, backend)) return undefined
   const timeout = toolCallTimeoutMs(rows)
 
+  const legacyArgs = (input.legacyLockPaths ?? [])
+    .filter(p => p !== '' && p !== input.lockPath)
+    .flatMap(p => ['--legacy-lock', p])
+
   switch (backend) {
     case 'agent-desktop': {
       const mcpArgs = input.mcpArgs ?? ['mcp']
@@ -274,7 +280,7 @@ export function desktopMcpLaunch(input: ComposeInput, rows: PresetDefinition['pl
         transport: 'stdio',
         serverName: 'agent-desktop',
         command: input.node,
-        args: [input.supervisor, '--lock', input.lockPath, '--binary', input.binary, '--', ...mcpArgs],
+        args: [input.supervisor, '--lock', input.lockPath, ...legacyArgs, '--binary', input.binary, '--', ...mcpArgs],
         env,
         cwd: '',
         ...timeout === undefined ? {} : { toolCallTimeoutMs: timeout },
@@ -304,6 +310,7 @@ export function desktopMcpLaunch(input: ComposeInput, rows: PresetDefinition['pl
           'cua-driver',
           '--lock',
           input.lockPath,
+          ...legacyArgs,
           '--binary',
           input.binary,
           ...launcherArgs,

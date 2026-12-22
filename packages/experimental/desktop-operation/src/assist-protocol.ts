@@ -23,6 +23,12 @@ export const ASSIST_FRAME_TYPE_JSON = 1
 export const ASSIST_FRAME_TYPE_HEARTBEAT = 2
 export const ASSIST_FRAME_TYPE_SHUTDOWN = 3
 
+const VALID_ASSIST_FRAME_TYPES = new Set<number>([
+  ASSIST_FRAME_TYPE_JSON,
+  ASSIST_FRAME_TYPE_HEARTBEAT,
+  ASSIST_FRAME_TYPE_SHUTDOWN,
+])
+
 const READY_MAGIC = Buffer.from('OCTA', 'ascii')
 const FRAME_MAGIC = Buffer.from('OCFR', 'ascii')
 
@@ -100,6 +106,9 @@ export function encodeMessageFrame(seq: bigint, frameType: number, payload: Buff
   if (seq < 1n) {
     throw new Error(`desktop-assist: frame sequence must be >= 1 (got ${String(seq)})`)
   }
+  if (!VALID_ASSIST_FRAME_TYPES.has(frameType)) {
+    throw new Error(`desktop-assist: unsupported frame type ${String(frameType)}`)
+  }
   if (payload.length > ASSIST_MAX_FRAME_PAYLOAD_BYTES) {
     throw new Error(`desktop-assist: frame payload exceeds limit (${String(payload.length)} bytes)`)
   }
@@ -133,6 +142,9 @@ export function decodeMessageHeader(
     throw new Error(`desktop-assist: sequence mismatch (expected ${String(expectedSeq)}, got ${String(seq)})`)
   }
   const frameType = header.readUInt16BE(12)
+  if (!VALID_ASSIST_FRAME_TYPES.has(frameType)) {
+    throw new Error(`desktop-assist: unsupported frame type ${String(frameType)}`)
+  }
   const payloadLength = header.readUInt32BE(14)
   if (payloadLength > ASSIST_MAX_FRAME_PAYLOAD_BYTES) {
     throw new Error(`desktop-assist: frame payload length exceeds limit (${String(payloadLength)})`)

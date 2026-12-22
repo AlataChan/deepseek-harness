@@ -17,7 +17,7 @@ import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveBackend, type BackendSpec } from './assets.ts'
-import { acquireDesktopLease, DesktopLeaseBusyError } from './lease.ts'
+import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
 import { assertNeverBackend, type DesktopOperationBackend } from './platform.ts'
 import {
   compositionPath,
@@ -133,6 +133,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     backend: spec.backend,
     home: spec.stateHome,
     lockPath: spec.lockPath,
+    legacyLockPaths: spec.legacyOverrideLockPaths,
     binary: spec.binary,
     helper: spec.helper,
     win32Launcher: spec.win32Launcher,
@@ -173,6 +174,7 @@ async function probeBackendPermissions(
         mcpArgs: spec.mcpArgs,
         home: spec.stateHome,
         lockPath: spec.lockPath,
+        legacyLockPaths: spec.legacyOverrideLockPaths,
         win32Launcher: spec.win32Launcher,
         timeoutMs,
       })
@@ -251,6 +253,8 @@ export interface CuaPermissionProbeOptions {
   readonly home: string
   /** Shared desktop lock path (`<appData>/agent-desktop.lock`). */
   readonly lockPath: string
+  /** Distinct legacy override lock paths held alongside `lockPath`. */
+  readonly legacyLockPaths?: readonly string[]
   /** Windows native Job-containment launcher path (`win32` only). */
   readonly win32Launcher?: string
   /** Validated probe timeout in milliseconds. */
@@ -273,7 +277,7 @@ export async function probeCuaPermissions(options: CuaPermissionProbeOptions): P
   assertStatusTimeoutMs(options.timeoutMs)
   let lease
   try {
-    lease = await acquireDesktopLease(options.lockPath, {
+    lease = await acquireDesktopLeaseSet(options.lockPath, options.legacyLockPaths ?? [], {
       platform: options.platform,
       ...(options.windowsEndpointOverride === undefined ? {} : { windowsEndpointOverride: options.windowsEndpointOverride }),
     })
@@ -318,7 +322,7 @@ export async function probeCuaPermissions(options: CuaPermissionProbeOptions): P
       await mkdir(options.home, { recursive: true, mode: 0o700 })
       await mkdir(join(options.home, 'telemetry'), { recursive: true, mode: 0o700 })
       child = spawn(options.binary, [...options.mcpArgs], {
-        stdio: ['pipe', 'pipe', 'ignore', lease.fd],
+        stdio: ['pipe', 'pipe', 'ignore', ...lease.fds],
         env: childEnv,
       })
     }

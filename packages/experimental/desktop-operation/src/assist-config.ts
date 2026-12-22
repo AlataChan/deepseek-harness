@@ -250,12 +250,40 @@ export function computeCanonicalRouteDigest(route: {
 export function resolveAssistPolicyConfig(
   partial: Partial<DesktopAssistPolicyConfig> = {},
 ): DesktopAssistPolicyConfig {
-  const config: DesktopAssistPolicyConfig = {
+  const rawAllowlist = partial.editAllowlist ?? DEFAULT_ASSIST_POLICY_CONFIG.editAllowlist
+  const rawRoutes = partial.approvedRoutes ?? DEFAULT_ASSIST_POLICY_CONFIG.approvedRoutes
+
+  const frozenAllowlist: readonly EditAllowlistEntry[] = Object.freeze(
+    rawAllowlist.map(entry => Object.freeze({
+      bundleId: entry.bundleId,
+      signingTeam: entry.signingTeam,
+      minVersion: entry.minVersion,
+      maxVersion: entry.maxVersion,
+      controlRole: entry.controlRole,
+      ...(entry.controlIdentifier === undefined ? {} : { controlIdentifier: entry.controlIdentifier }),
+    })),
+  )
+
+  const frozenRoutes: readonly ApprovedCatalogRoute[] = Object.freeze(
+    rawRoutes.map((route) => {
+      const { canonicalUrl } = canonicalizeAndValidateEndpoint(route.endpointUrl, route.allowLoopbackHttp === true)
+      return Object.freeze({
+        providerId: route.providerId,
+        modelId: route.modelId,
+        endpointUrl: canonicalUrl,
+        adapterId: route.adapterId,
+        credentialRef: route.credentialRef,
+        allowLoopbackHttp: route.allowLoopbackHttp === true,
+      })
+    }),
+  )
+
+  const config: DesktopAssistPolicyConfig = Object.freeze({
     ...DEFAULT_ASSIST_POLICY_CONFIG,
     ...partial,
-    editAllowlist: partial.editAllowlist ?? DEFAULT_ASSIST_POLICY_CONFIG.editAllowlist,
-    approvedRoutes: partial.approvedRoutes ?? DEFAULT_ASSIST_POLICY_CONFIG.approvedRoutes,
-  }
+    editAllowlist: frozenAllowlist,
+    approvedRoutes: frozenRoutes,
+  })
 
   const positiveFields: ReadonlyArray<readonly [string, number]> = [
     ['confirmationTimeoutMs', config.confirmationTimeoutMs],

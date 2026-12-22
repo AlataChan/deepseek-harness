@@ -6,7 +6,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-teardown
  */
 
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 /** Publication phases recorded in `<OCTOPUS_APP_DATA>/assist-runs/active-teardown.json`. */
@@ -88,6 +88,12 @@ export interface TeardownResult {
   readonly reason: string
 }
 
+/** Classification of reading `active-teardown.json` so genuine absence never conflates with corruption. */
+export type ActiveTeardownReadResult =
+  | { readonly status: 'absent' }
+  | { readonly status: 'ok'; readonly record: ActiveTeardownRecord }
+  | { readonly status: 'invalid'; readonly detail: string }
+
 /** Compute the canonical `<appData>/assist-runs/active-teardown.json` path. */
 export function activeTeardownPath(canonicalAppDataDir: string): string {
   return join(canonicalAppDataDir, 'assist-runs', 'active-teardown.json')
@@ -153,7 +159,7 @@ export const posixFsTeardownOps: Pick<
       throw error
     }
   },
-  nowMs: () => Date.now(),
+  nowMs: () => Math.trunc(performance.now()),
   sleep: (ms: number) => new Promise((resolve) => { setTimeout(resolve, ms) }),
 }
 
@@ -172,6 +178,9 @@ export async function publishActiveTeardownRecord(
   record: ActiveTeardownRecord,
   ops: Pick<TeardownPlatformOps, 'mkdir' | 'writeTempAndFsync' | 'renameAtomic' | 'fsyncDirectory' | 'unlinkIfExists'>,
 ): Promise<void> {
+  if (parseActiveTeardownRecord(JSON.stringify(record)) === undefined) {
+    throw new Error(`desktop-assist: refusing to publish incomplete active-teardown record for phase '${record.phase}'`)
+  }
   const dir = dirname(targetPath)
   await ops.mkdir(dir)
   const tempPath = `${targetPath}.${record.runId}.${record.phase}.tmp`
@@ -197,10 +206,20 @@ export async function publishActiveTeardownRecord(
   }
 }
 
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+}
+
+function isNonEmptyStr(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
 /**
- * Parse an `active-teardown.json` payload strictly, returning undefined on missing or malformed data.
+ * Parse an `active-teardown.json` payload strictly, enforcing phase-specific mandatory
+ * process identity fields (`supervisor-spawned` requires supervisor PID/PGID/startTime/path;
+ * `helper-published` requires BOTH supervisor AND helper PID/PGID/startTime/path).
  * @param raw - UTF-8 JSON content.
- * @returns parsed record or undefined.
+ * @returns parsed record or undefined when invalid or incomplete.
  */
 export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardownRecord | undefined {
   if (raw === undefined || raw.trim() === '') return undefined
@@ -210,47 +229,99 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
   } catch {
     return undefined
   }
-  if (typeof parsed !== 'object' || parsed === null) return undefined
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
   const rec = parsed as Record<string, unknown>
-  if (rec.schemaVersion !== 1 || typeof rec.runId !== 'string' || rec.runId === '') return undefined
+  if (rec.schemaVersion !== 1 || !isNonEmptyStr(rec.runId)) return undefined
   if (rec.phase !== 'pending-spawn' && rec.phase !== 'supervisor-spawned' && rec.phase !== 'helper-published') {
     return undefined
   }
-  if (typeof rec.canonicalLockPath !== 'string' || typeof rec.tokenPath !== 'string') return undefined
-  if (typeof rec.createdAtMs !== 'number' || typeof rec.tokenDev !== 'string' || typeof rec.tokenInode !== 'string') {
+  if (!isNonEmptyStr(rec.canonicalLockPath) || !isNonEmptyStr(rec.tokenPath)) return undefined
+  if (typeof rec.createdAtMs !== 'number' || !Number.isFinite(rec.createdAtMs) || !isNonEmptyStr(rec.tokenDev) || !isNonEmptyStr(rec.tokenInode)) {
     return undefined
   }
-  const legacyLockPaths = Array.isArray(rec.legacyLockPaths)
-    ? rec.legacyLockPaths.filter((item): item is string => typeof item === 'string')
-    : []
+  if (!Array.isArray(rec.legacyLockPaths) || !rec.legacyLockPaths.every(item => typeof item === 'string')) {
+    return undefined
+  }
+
+  /* Enforce phase-specific mandatory identity fields. */
+  if (rec.phase === 'supervisor-spawned' || rec.phase === 'helper-published') {
+    if (!isPositiveInt(rec.supervisorPid) || !isPositiveInt(rec.supervisorPgid)
+      || !isNonEmptyStr(rec.supervisorStartTime) || !isNonEmptyStr(rec.supervisorPath)) {
+      return undefined
+    }
+  }
+  if (rec.phase === 'helper-published') {
+    if (!isPositiveInt(rec.helperPid) || !isPositiveInt(rec.helperPgid)
+      || !isNonEmptyStr(rec.helperStartTime) || !isNonEmptyStr(rec.helperPath)) {
+      return undefined
+    }
+  }
+
   return {
     schemaVersion: 1,
     runId: rec.runId,
     phase: rec.phase,
     createdAtMs: rec.createdAtMs,
     canonicalLockPath: rec.canonicalLockPath,
-    legacyLockPaths,
+    legacyLockPaths: [...rec.legacyLockPaths],
     tokenPath: rec.tokenPath,
     tokenDev: rec.tokenDev,
     tokenInode: rec.tokenInode,
-    ...(typeof rec.supervisorPid === 'number' ? { supervisorPid: rec.supervisorPid } : {}),
-    ...(typeof rec.supervisorPgid === 'number' ? { supervisorPgid: rec.supervisorPgid } : {}),
-    ...(typeof rec.supervisorStartTime === 'string' ? { supervisorStartTime: rec.supervisorStartTime } : {}),
-    ...(typeof rec.supervisorPath === 'string' ? { supervisorPath: rec.supervisorPath } : {}),
-    ...(typeof rec.helperPid === 'number' ? { helperPid: rec.helperPid } : {}),
-    ...(typeof rec.helperPgid === 'number' ? { helperPgid: rec.helperPgid } : {}),
-    ...(typeof rec.helperStartTime === 'string' ? { helperStartTime: rec.helperStartTime } : {}),
-    ...(typeof rec.helperPath === 'string' ? { helperPath: rec.helperPath } : {}),
+    ...(isPositiveInt(rec.supervisorPid) ? { supervisorPid: rec.supervisorPid } : {}),
+    ...(isPositiveInt(rec.supervisorPgid) ? { supervisorPgid: rec.supervisorPgid } : {}),
+    ...(isNonEmptyStr(rec.supervisorStartTime) ? { supervisorStartTime: rec.supervisorStartTime } : {}),
+    ...(isNonEmptyStr(rec.supervisorPath) ? { supervisorPath: rec.supervisorPath } : {}),
+    ...(isPositiveInt(rec.helperPid) ? { helperPid: rec.helperPid } : {}),
+    ...(isPositiveInt(rec.helperPgid) ? { helperPgid: rec.helperPgid } : {}),
+    ...(isNonEmptyStr(rec.helperStartTime) ? { helperStartTime: rec.helperStartTime } : {}),
+    ...(isNonEmptyStr(rec.helperPath) ? { helperPath: rec.helperPath } : {}),
   }
+}
+
+/**
+ * Read and classify `active-teardown.json`, distinguishing genuine file absence (`absent`)
+ * from malformed, truncated, phase-incomplete, or unreadable files (`invalid`).
+ */
+export async function readActiveTeardownRecord(
+  recordPath: string,
+  ops: Pick<TeardownPlatformOps, 'readFileUtf8'>,
+): Promise<ActiveTeardownReadResult> {
+  let raw: string | undefined
+  try {
+    raw = await ops.readFileUtf8(recordPath)
+  } catch (error: unknown) {
+    return { status: 'invalid', detail: `unreadable active-teardown record: ${error instanceof Error ? error.message : String(error)}` }
+  }
+  if (raw === undefined) {
+    return { status: 'absent' }
+  }
+  const parsed = parseActiveTeardownRecord(raw)
+  if (parsed === undefined) {
+    return { status: 'invalid', detail: 'malformed or phase-incomplete active-teardown record' }
+  }
+  return { status: 'ok', record: parsed }
+}
+
+function isPgidAliveAndActive(
+  pgid: number | undefined,
+  retiredPgids: Set<number>,
+  ops: Pick<TeardownPlatformOps, 'probeProcessGroupAlive'>,
+): boolean {
+  if (pgid === undefined || retiredPgids.has(pgid)) return false
+  const alive = ops.probeProcessGroupAlive(pgid)
+  if (!alive) retiredPgids.add(pgid)
+  return alive
 }
 
 function matchesExpectedIdentity(
   probe: ProcessIdentityProbe | undefined,
+  expectedPgid: number | undefined,
   expectedStartTime: string | undefined,
   expectedPath: string | undefined,
   requireRecoveryFds: boolean,
 ): boolean {
   if (probe === undefined || !probe.alive || !probe.codeSignValid) return false
+  if (expectedPgid !== undefined && probe.pgid !== expectedPgid) return false
   if (expectedStartTime !== undefined && probe.startTime !== expectedStartTime) return false
   if (expectedPath !== undefined && probe.executablePath !== expectedPath) return false
   if (requireRecoveryFds && (probe.holdsLeaseFd !== true || probe.holdsTokenFd !== true)) return false
@@ -259,7 +330,8 @@ function matchesExpectedIdentity(
 
 /**
  * Remove `active-teardown.json` and the run's token file ONLY when the record on disk still
- * matches `expectedRunId`.
+ * matches `expectedRunId` immediately before EVERY unlink. Returns `false` if concurrently
+ * replaced by another run or if any filesystem cleanup call fails.
  */
 async function removeRunIdMatchedArtifacts(
   recordPath: string,
@@ -267,21 +339,29 @@ async function removeRunIdMatchedArtifacts(
   tokenPath: string,
   ops: Pick<TeardownPlatformOps, 'readFileUtf8' | 'unlinkIfExists' | 'fsyncDirectory'>,
 ): Promise<boolean> {
-  const current = parseActiveTeardownRecord(await ops.readFileUtf8(recordPath))
-  if (current === undefined || current.runId !== expectedRunId) return false
-  await ops.unlinkIfExists(tokenPath)
-  await ops.unlinkIfExists(recordPath)
-  await ops.fsyncDirectory(dirname(recordPath))
-  return true
+  try {
+    const beforeToken = await readActiveTeardownRecord(recordPath, ops)
+    if (beforeToken.status !== 'ok' || beforeToken.record.runId !== expectedRunId) return false
+    await ops.unlinkIfExists(tokenPath)
+
+    /* Re-verify runId immediately before unlinking recordPath so a concurrently replaced run-2 is NEVER deleted! */
+    const beforeRecord = await readActiveTeardownRecord(recordPath, ops)
+    if (beforeRecord.status !== 'ok' || beforeRecord.record.runId !== expectedRunId) return false
+    await ops.unlinkIfExists(recordPath)
+    await ops.fsyncDirectory(dirname(recordPath))
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
  * Execute live-owner teardown for an active assistance run within one shared monotonic deadline.
- * Validates fresh process identity immediately before every `SIGSTOP`, `SIGTERM`, and delayed
- * `SIGKILL`, cancels per-target escalation on `-pgid` `ESRCH`, never signals ambiguous same-UID
- * `tokenFd` readers, and requires `-supervisorPgid` `ESRCH`, `-helperPgid` `ESRCH` (or confirmed
- * non-spawn / `unpublished-quiescent`), zero token holders, AND `sentinelReadFd` `EOF` before
- * `runId`-matched cleanup.
+ * Validates fresh process + PGID identity immediately before every `SIGSTOP`, `SIGTERM`, and
+ * delayed `SIGKILL`, retires each PGID permanently once observed absent (`ESRCH`), requires
+ * confirmed stopped/exited supervisor state before descendant reconciliation, never signals
+ * ambiguous same-UID `tokenFd` readers or incomplete scans, and enforces the monotonic deadline
+ * after every blocking scan before `runId`-matched cleanup.
  * @param recordPath - path to `active-teardown.json`.
  * @param record - active run teardown record.
  * @param budget - shared monotonic deadline and grace timing.
@@ -294,19 +374,33 @@ export async function teardownLiveAssistRun(
   budget: { readonly deadlineMs: number; readonly shutdownGraceMs: number },
   ops: TeardownPlatformOps,
 ): Promise<TeardownResult> {
+  if (parseActiveTeardownRecord(JSON.stringify(record)) === undefined) {
+    return {
+      confirmed: false,
+      removedRecord: false,
+      unpublishedQuiescent: false,
+      ambiguousHoldersDetected: false,
+      signalsSent: [],
+      reason: 'invalid or phase-incomplete teardown record; refusing teardown',
+    }
+  }
+
   const signalsSent: Array<{ readonly target: number; readonly signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL' }> = []
+  const retiredPgids = new Set<number>()
   let unpublishedQuiescent = false
 
   const sendChecked = (
     targetPid: number,
+    expectedPgid: number | undefined,
     signalTarget: number,
     expectedStartTime: string | undefined,
     expectedPath: string | undefined,
     signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL',
     requireRecoveryFds: boolean,
   ): boolean => {
+    if (expectedPgid !== undefined && retiredPgids.has(expectedPgid)) return false
     const probe = ops.inspectProcess(targetPid)
-    if (!matchesExpectedIdentity(probe, expectedStartTime, expectedPath, requireRecoveryFds)) {
+    if (!matchesExpectedIdentity(probe, expectedPgid, expectedStartTime, expectedPath, requireRecoveryFds)) {
       return false
     }
     const rc = ops.signalProcess(signalTarget, signal)
@@ -314,80 +408,123 @@ export async function teardownLiveAssistRun(
       signalsSent.push({ target: signalTarget, signal })
       return true
     }
+    if (rc === 'esrch' && expectedPgid !== undefined && signalTarget === -expectedPgid) {
+      retiredPgids.add(expectedPgid)
+    }
     return false
   }
 
   if (record.phase === 'helper-published') {
-    /* Issue SIGTERM to helper group first, then supervisor group, with cancelable SIGKILL bounded by remaining deadline. */
     const graceEnd = Math.min(budget.deadlineMs, ops.nowMs() + budget.shutdownGraceMs)
     if (record.helperPid !== undefined && record.helperPgid !== undefined
-      && ops.probeProcessGroupAlive(record.helperPgid)) {
-      sendChecked(record.helperPid, -record.helperPgid, record.helperStartTime, record.helperPath, 'SIGTERM', false)
+      && isPgidAliveAndActive(record.helperPgid, retiredPgids, ops)) {
+      sendChecked(record.helperPid, record.helperPgid, -record.helperPgid, record.helperStartTime, record.helperPath, 'SIGTERM', false)
     }
     if (record.supervisorPid !== undefined && record.supervisorPgid !== undefined
-      && ops.probeProcessGroupAlive(record.supervisorPgid)) {
-      sendChecked(record.supervisorPid, -record.supervisorPgid, record.supervisorStartTime, record.supervisorPath, 'SIGTERM', false)
+      && isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)) {
+      sendChecked(record.supervisorPid, record.supervisorPgid, -record.supervisorPgid, record.supervisorStartTime, record.supervisorPath, 'SIGTERM', false)
     }
 
     while (ops.nowMs() < graceEnd) {
-      const helperAlive = record.helperPgid !== undefined && ops.probeProcessGroupAlive(record.helperPgid)
-      const supAlive = record.supervisorPgid !== undefined && ops.probeProcessGroupAlive(record.supervisorPgid)
+      const helperAlive = isPgidAliveAndActive(record.helperPgid, retiredPgids, ops)
+      const supAlive = isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)
       if (!helperAlive && !supAlive) break
       await ops.sleep(20)
     }
 
-    /* Per-target SIGKILL only if group is still alive AND fresh identity still matches. */
+    /* Per-target SIGKILL only if PGID was NEVER observed absent, is still alive, AND fresh identity + PGID still match. */
     if (record.helperPid !== undefined && record.helperPgid !== undefined
-      && ops.probeProcessGroupAlive(record.helperPgid)) {
-      sendChecked(record.helperPid, -record.helperPgid, record.helperStartTime, record.helperPath, 'SIGKILL', false)
+      && isPgidAliveAndActive(record.helperPgid, retiredPgids, ops)) {
+      sendChecked(record.helperPid, record.helperPgid, -record.helperPgid, record.helperStartTime, record.helperPath, 'SIGKILL', false)
     }
     if (record.supervisorPid !== undefined && record.supervisorPgid !== undefined
-      && ops.probeProcessGroupAlive(record.supervisorPgid)) {
-      sendChecked(record.supervisorPid, -record.supervisorPgid, record.supervisorStartTime, record.supervisorPath, 'SIGKILL', false)
+      && isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)) {
+      sendChecked(record.supervisorPid, record.supervisorPgid, -record.supervisorPgid, record.supervisorStartTime, record.supervisorPath, 'SIGKILL', false)
     }
   } else {
-    /* pending-spawn or supervisor-spawned: verify supervisorStartTime before SIGSTOP + WIFSTOPPED freeze,
-       then SIGKILL frozen -supervisorPgid and terminate any verified tokenFd holders. */
+    /* pending-spawn or supervisor-spawned: require observed stopped/exited supervisor before group escalation! */
+    let supervisorFrozenOrGone = record.supervisorPid === undefined
     if (record.supervisorPid !== undefined && record.supervisorPgid !== undefined) {
-      const stopped = sendChecked(
-        record.supervisorPid,
-        record.supervisorPid,
-        record.supervisorStartTime,
-        record.supervisorPath,
-        'SIGSTOP',
-        false,
-      )
-      if (stopped) {
-        const freezeLimit = Math.min(budget.deadlineMs, ops.nowMs() + 200)
-        while (ops.nowMs() < freezeLimit) {
-          const state = ops.waitpidNoHang(record.supervisorPid)
-          if (state === 'stopped' || state === 'exited' || state === 'echild') break
-          await ops.sleep(10)
+      if (!isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)) {
+        supervisorFrozenOrGone = true
+      } else {
+        const stoppedSent = sendChecked(
+          record.supervisorPid,
+          record.supervisorPgid,
+          record.supervisorPid,
+          record.supervisorStartTime,
+          record.supervisorPath,
+          'SIGSTOP',
+          false,
+        )
+        if (stoppedSent) {
+          const freezeLimit = Math.min(budget.deadlineMs, ops.nowMs() + 200)
+          while (ops.nowMs() <= freezeLimit) {
+            const state = ops.waitpidNoHang(record.supervisorPid)
+            if (state === 'stopped' || state === 'exited' || state === 'echild') {
+              supervisorFrozenOrGone = true
+              break
+            }
+            if (ops.nowMs() + 10 > freezeLimit) break
+            await ops.sleep(10)
+          }
+        }
+        /* NEVER escalate to group SIGKILL when supervisor stop was never confirmed! */
+        if (supervisorFrozenOrGone && isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)) {
+          sendChecked(record.supervisorPid, record.supervisorPgid, -record.supervisorPgid, record.supervisorStartTime, record.supervisorPath, 'SIGKILL', false)
         }
       }
-      if (ops.probeProcessGroupAlive(record.supervisorPgid)) {
-        sendChecked(record.supervisorPid, -record.supervisorPgid, record.supervisorStartTime, record.supervisorPath, 'SIGKILL', false)
+    }
+
+    if (!supervisorFrozenOrGone) {
+      return {
+        confirmed: false,
+        removedRecord: false,
+        unpublishedQuiescent: false,
+        ambiguousHoldersDetected: false,
+        signalsSent,
+        reason: 'supervisor did not reach confirmed stopped state; refusing group escalation and keeping admission blocked',
       }
     }
 
     const scanBefore = await ops.scanTokenHolders(record.tokenPath, record.tokenDev, record.tokenInode)
+    if (ops.nowMs() > budget.deadlineMs) {
+      return {
+        confirmed: false,
+        removedRecord: false,
+        unpublishedQuiescent: false,
+        ambiguousHoldersDetected: false,
+        signalsSent,
+        reason: 'live teardown exceeded monotonic deadline during token holder scan',
+      }
+    }
     if (scanBefore.complete && scanBefore.holders.length === 0) {
       unpublishedQuiescent = true
     } else if (scanBefore.complete) {
       for (const holder of scanBefore.holders) {
-        /* NEVER signal ambiguous same-UID readers that are not verified assist binaries holding lease.fd! */
         if (!holder.verifiedAssistBinary || !holder.holdsLeaseFd) continue
-        sendChecked(holder.pid, -holder.pgid, holder.startTime, holder.executablePath, 'SIGKILL', true)
+        sendChecked(holder.pid, holder.pgid, -holder.pgid, holder.startTime, holder.executablePath, 'SIGKILL', true)
       }
     }
   }
 
-  /* Final verification barrier: both PGIDs ESRCH, complete zero-holder scan, and sentinelReadFd EOF. */
-  const supStillAlive = record.supervisorPgid !== undefined && ops.probeProcessGroupAlive(record.supervisorPgid)
-  const helperStillAlive = record.helperPgid !== undefined && ops.probeProcessGroupAlive(record.helperPgid)
+  /* Final verification barrier: both PGIDs retired/ESRCH, complete zero-holder scan, sentinelReadFd EOF, AND within budget. */
+  const supStillAlive = isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)
+  const helperStillAlive = isPgidAliveAndActive(record.helperPgid, retiredPgids, ops)
   const finalScan = await ops.scanTokenHolders(record.tokenPath, record.tokenDev, record.tokenInode)
   const ambiguous = finalScan.holders.some(h => !h.verifiedAssistBinary || !h.holdsLeaseFd)
   const sentinelEof = await ops.probeSentinelEof()
+
+  if (ops.nowMs() > budget.deadlineMs) {
+    return {
+      confirmed: false,
+      removedRecord: false,
+      unpublishedQuiescent,
+      ambiguousHoldersDetected: ambiguous,
+      signalsSent,
+      reason: 'live teardown exceeded monotonic deadline before final verification completed',
+    }
+  }
 
   if (supStillAlive || helperStillAlive || !finalScan.complete || finalScan.holders.length > 0 || !sentinelEof) {
     return {
@@ -407,9 +544,20 @@ export async function teardownLiveAssistRun(
   }
 
   const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
+  if (!removed) {
+    return {
+      confirmed: false,
+      removedRecord: false,
+      unpublishedQuiescent,
+      ambiguousHoldersDetected: false,
+      signalsSent,
+      reason: 'teardown record could not be removed or was replaced by a newer runId',
+    }
+  }
+
   return {
     confirmed: true,
-    removedRecord: removed,
+    removedRecord: true,
     unpublishedQuiescent,
     ambiguousHoldersDetected: false,
     signalsSent,
@@ -419,10 +567,10 @@ export async function teardownLiveAssistRun(
 
 /**
  * Replacement Companion startup reconciliation when `active-teardown.json` survives a crash or 5 s exit.
- * Runs bounded `attemptBudgetMs` retry cycles using non-parent OS probes (never `waitpid` `ECHILD`),
- * handles `ENOENT` unlinked token files via PGID + vnode checks, verifies signed identity + `lease.fd`
- * + `tokenFd` before signalling, refuses to signal ambiguous same-UID readers, and verifies clean
- * canonical + legacy `flock` probes before `runId`-matched record removal.
+ * Distinguishes genuinely absent records from malformed/unreadable records (failing closed on any invalid
+ * record), retires PGIDs permanently on first `ESRCH`, refuses to signal during incomplete scans or PGID
+ * mismatches, enforces one monotonic deadline across every blocking scan, and removes `active-teardown.json`
+ * ONLY when `runId` still matches and cleanup succeeds.
  * @param recordPath - path to `active-teardown.json`.
  * @param attemptBudgetMs - bounded duration per reconciliation attempt (`replacementReconcileAttemptMs`).
  * @param ops - injectable OS and filesystem probes.
@@ -433,8 +581,8 @@ export async function reconcileReplacementTeardown(
   attemptBudgetMs: number,
   ops: TeardownPlatformOps,
 ): Promise<TeardownResult> {
-  const record = parseActiveTeardownRecord(await ops.readFileUtf8(recordPath))
-  if (record === undefined) {
+  const readRes = await readActiveTeardownRecord(recordPath, ops)
+  if (readRes.status === 'absent') {
     return {
       confirmed: true,
       removedRecord: false,
@@ -444,12 +592,26 @@ export async function reconcileReplacementTeardown(
       reason: 'no active teardown record present',
     }
   }
+  if (readRes.status === 'invalid') {
+    return {
+      confirmed: false,
+      removedRecord: false,
+      unpublishedQuiescent: false,
+      ambiguousHoldersDetected: false,
+      signalsSent: [],
+      reason: `${readRes.detail}; keeping admission blocked fail-closed`,
+    }
+  }
 
+  const record = readRes.record
   const signalsSent: Array<{ readonly target: number; readonly signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL' }> = []
+  const retiredPgids = new Set<number>()
   const deadlineMs = ops.nowMs() + attemptBudgetMs
 
   while (ops.nowMs() <= deadlineMs) {
     const scan = await ops.scanTokenHolders(record.tokenPath, record.tokenDev, record.tokenInode)
+    if (ops.nowMs() > deadlineMs) break
+
     const ambiguous = scan.holders.some(h => !h.verifiedAssistBinary || !h.holdsLeaseFd)
     if (ambiguous) {
       return {
@@ -462,32 +624,39 @@ export async function reconcileReplacementTeardown(
       }
     }
 
-    if (scan.complete) {
-      for (const holder of scan.holders) {
-        const probe = ops.inspectProcess(holder.pid)
-        if (matchesExpectedIdentity(probe, holder.startTime, holder.executablePath, true)) {
-          const rc = ops.signalProcess(-holder.pgid, 'SIGKILL')
-          if (rc === 'ok') signalsSent.push({ target: -holder.pgid, signal: 'SIGKILL' })
-        }
+    /* NEVER signal any process group while holder scan is incomplete! */
+    if (!scan.complete) {
+      if (ops.nowMs() + 25 > deadlineMs) break
+      await ops.sleep(25)
+      continue
+    }
+
+    for (const holder of scan.holders) {
+      if (retiredPgids.has(holder.pgid)) continue
+      const probe = ops.inspectProcess(holder.pid)
+      if (matchesExpectedIdentity(probe, holder.pgid, holder.startTime, holder.executablePath, true)) {
+        const rc = ops.signalProcess(-holder.pgid, 'SIGKILL')
+        if (rc === 'ok') signalsSent.push({ target: -holder.pgid, signal: 'SIGKILL' })
+        else if (rc === 'esrch') retiredPgids.add(holder.pgid)
       }
     }
 
-    /* Terminate surviving verified PGIDs even if token file was already unlinked (ENOENT). */
     const checkAndKillPgid = (
       pid: number | undefined,
       pgid: number | undefined,
       startTime: string | undefined,
       exePath: string | undefined,
     ): boolean => {
-      if (pgid === undefined || !ops.probeProcessGroupAlive(pgid)) return false
-      if (pid !== undefined) {
+      if (!isPgidAliveAndActive(pgid, retiredPgids, ops)) return false
+      if (pid !== undefined && pgid !== undefined) {
         const probe = ops.inspectProcess(pid)
-        if (matchesExpectedIdentity(probe, startTime, exePath, true)) {
+        if (matchesExpectedIdentity(probe, pgid, startTime, exePath, true)) {
           const rc = ops.signalProcess(-pgid, 'SIGKILL')
           if (rc === 'ok') signalsSent.push({ target: -pgid, signal: 'SIGKILL' })
+          else if (rc === 'esrch') retiredPgids.add(pgid)
         }
       }
-      return ops.probeProcessGroupAlive(pgid)
+      return isPgidAliveAndActive(pgid, retiredPgids, ops)
     }
 
     const supAlive = checkAndKillPgid(
@@ -510,7 +679,13 @@ export async function reconcileReplacementTeardown(
         locksClean = false
         break
       }
+      if (ops.nowMs() > deadlineMs) {
+        locksClean = false
+        break
+      }
     }
+
+    if (ops.nowMs() > deadlineMs) break
 
     const pgidsClear = record.phase === 'pending-spawn' && record.supervisorPgid === undefined
       ? !helperAlive
@@ -518,9 +693,19 @@ export async function reconcileReplacementTeardown(
 
     if (scan.complete && scan.holders.length === 0 && pgidsClear && locksClean) {
       const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
+      if (!removed) {
+        return {
+          confirmed: false,
+          removedRecord: false,
+          unpublishedQuiescent: false,
+          ambiguousHoldersDetected: false,
+          signalsSent,
+          reason: 'replacement reconciliation could not remove record or runId was concurrently replaced',
+        }
+      }
       return {
         confirmed: true,
-        removedRecord: removed,
+        removedRecord: true,
         unpublishedQuiescent: record.phase === 'pending-spawn',
         ambiguousHoldersDetected: false,
         signalsSent,
@@ -543,7 +728,9 @@ export async function reconcileReplacementTeardown(
 }
 
 /**
- * Create a unique run token file and return its open FD alongside `(dev, ino)` metadata.
+ * Exclusively create a unique run token file (`wx`, mode `0o600`) and return its open FD
+ * alongside `(dev, ino)` metadata. Fails with `EEXIST` if the path already exists so an
+ * existing inode is never silently reopened.
  * @param tokenPath - absolute `<OCTOPUS_APP_DATA>/assist-runs/<launchId>.token` path.
  * @returns open handle with descriptor, device, and inode identifiers.
  */
@@ -554,14 +741,20 @@ export async function createRunTokenFile(tokenPath: string): Promise<{
   close(): Promise<void>
 }> {
   await mkdir(dirname(tokenPath), { recursive: true, mode: 0o700 })
-  await writeFile(tokenPath, 'octopus-assist-run-token\n', { mode: 0o600 })
-  const handle = await open(tokenPath, 'r')
-  const info = await handle.stat({ bigint: true })
-  return {
-    fd: handle.fd,
-    dev: info.dev.toString(),
-    ino: info.ino.toString(),
-    close: () => handle.close(),
+  const handle = await open(tokenPath, 'wx+', 0o600)
+  try {
+    await handle.writeFile('octopus-assist-run-token\n', 'utf8')
+    await handle.sync()
+    const info = await handle.stat({ bigint: true })
+    return {
+      fd: handle.fd,
+      dev: info.dev.toString(),
+      ino: info.ino.toString(),
+      close: () => handle.close(),
+    }
+  } catch (error: unknown) {
+    await handle.close()
+    throw error
   }
 }
 

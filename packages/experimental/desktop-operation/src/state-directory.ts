@@ -65,6 +65,22 @@ export function lockFilePath(appDataDirectory: string): string {
 }
 
 /**
+ * Resolve the canonical app-data directory strictly from `OCTOPUS_APP_DATA` for Octopus Desktop
+ * Assistance. Never substitutes a plugin `appDataDirectory` override as the canonical root.
+ * @param env - process environment carrying `OCTOPUS_APP_DATA`.
+ * @returns canonical absolute app-data directory, or undefined when `OCTOPUS_APP_DATA` is unset.
+ * @throws {Error} when `OCTOPUS_APP_DATA` is non-empty and relative.
+ */
+export function resolveCanonicalAssistAppDataDirectory(env: NodeJS.ProcessEnv): string | undefined {
+  const envRaw = env.OCTOPUS_APP_DATA?.trim() ?? ''
+  if (envRaw === '') return undefined
+  if (!isAbsolute(envRaw) && !win32.isAbsolute(envRaw)) {
+    throw new Error('desktop-operation: OCTOPUS_APP_DATA must be absolute')
+  }
+  return envRaw
+}
+
+/**
  * Resolve the canonical shared desktop lock path (`<OCTOPUS_APP_DATA>/agent-desktop.lock`)
  * and any applicable legacy override lock path (`<appDataDirectory>/agent-desktop.lock`)
  * when `appDataDirectory` overrides `OCTOPUS_APP_DATA` to a different directory.
