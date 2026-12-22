@@ -9,6 +9,7 @@
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -604,6 +605,285 @@ describe('macOS compressed installer size delta CI gate', () => {
     expect(runGate().ok).toBe(true)
     expect(BASELINE_PROOF_KIND).toBe('macos-installer-excluded-baseline-v1')
     expect(CANDIDATE_META_KIND).toBe('macos-installer-candidate-meta-v1')
+  })
+
+  it('rejects inconsistent runtimeVersion and missing/empty/symlinked Node across both internal and public modes with fully fresh receipts (controls6)', () => {
+    type Variant =
+      | 'ok'
+      | 'different-runtime'
+      | 'missing-runtime'
+      | 'missing-cand-node'
+      | 'missing-base-node'
+      | 'empty-cand-node'
+      | 'symlink-cand-node'
+      | 'different-node'
+
+    const buildFreshFromTemplate = (mode: 'internal' | 'public', cuaMode: CandidateCuaMode, variant: Variant) => {
+      const root = makeTempDir(`controls6-${mode}-${variant}-`)
+      const distDir = join(root, 'dist')
+      const baselineDir = join(root, 'private-baseline')
+      const metaDir = join(root, 'private-meta')
+      mkdirSync(distDir, { recursive: true })
+      mkdirSync(baselineDir, { recursive: true, mode: 0o700 })
+      mkdirSync(metaDir, { recursive: true, mode: 0o700 })
+
+      const tauriBin = join(root, 'dsh-desktop')
+      writeFileSync(tauriBin, 'synthetic-tauri-release-binary-v1\n')
+      const commit = 'a'.repeat(40)
+      const version = '0.2.1-alpha.1'
+
+      const template = createSyntheticBundle(root, 'pristine', { cuaMode: 'excluded-baseline', commit, version })
+      const baselineApp = join(root, 'baseline.app')
+      const candidateApp = join(root, 'candidate.app')
+      cpSync(template, baselineApp, { recursive: true })
+      cpSync(template, candidateApp, { recursive: true })
+
+      const baseRes = join(baselineApp, 'Contents/Resources/resources')
+      const candRes = join(candidateApp, 'Contents/Resources/resources')
+
+      /* Populate candidate assistance + Cua mode payloads. */
+      if (cuaMode === 'bundled') {
+        writeFileSync(join(candRes, 'profile-plugins', PLUGIN_NAME, 'native/cua-driver'), 'stub-cua-driver\n')
+      }
+      mkdirSync(join(candidateApp, 'Contents/Helpers'), { recursive: true })
+      writeFileSync(join(candidateApp, 'Contents/Helpers/octopus-assist-helper'), 'stub-assist-helper\n')
+      mkdirSync(join(candRes, 'assist'), { recursive: true })
+      writeFileSync(join(candRes, 'assist/manifest.json'), JSON.stringify({ schemaVersion: 1, files: {} }))
+
+      /* In public mode, simulate independent Developer ID timestamp seals on Node (different bytes, both physical & non-empty). */
+      if (mode === 'public') {
+        writeFileSync(join(baseRes, 'node'), 'stub-node-v24-public-seal-baseline\n')
+        writeFileSync(join(candRes, 'node'), 'stub-node-v24-public-seal-candidate\n')
+      }
+
+      /* Apply variant BEFORE recording receipts or generating fresh matching manifests. */
+      if (variant === 'different-runtime') {
+        const infoPath = join(candRes, 'build-info.json')
+        const info = JSON.parse(readFileSync(infoPath, 'utf8')) as Record<string, unknown>
+        info.runtimeVersion = '9.9.9'
+        writeFileSync(infoPath, JSON.stringify(info))
+      } else if (variant === 'missing-runtime') {
+        const infoPath = join(baseRes, 'build-info.json')
+        const info = JSON.parse(readFileSync(infoPath, 'utf8')) as Record<string, unknown>
+        delete info.runtimeVersion
+        writeFileSync(infoPath, JSON.stringify(info))
+      } else if (variant === 'missing-cand-node') {
+        rmSync(join(candRes, 'node'))
+      } else if (variant === 'missing-base-node') {
+        rmSync(join(baseRes, 'node'))
+      } else if (variant === 'empty-cand-node') {
+        writeFileSync(join(candRes, 'node'), '')
+      } else if (variant === 'symlink-cand-node') {
+        /* Internal relative symlink passes payloadDigest containment yet MUST be rejected by assertRegularNonEmptyFile. */
+        rmSync(join(candRes, 'node'))
+        symlinkSync('build-info.json', join(candRes, 'node'))
+      } else if (variant === 'different-node') {
+        writeFileSync(join(candRes, 'node'), 'stub-different-v23\n')
+      }
+
+      const baselineDmg = join(baselineDir, `octopus_DSH-excluded-baseline-${mode}-macos-arm64.dmg`)
+      const candidateDmg = join(distDir, mode === 'public' ? `octopus_DSH-${version}-macos-arm64.dmg` : 'octopus_DSH.dmg')
+      writeFileSync(baselineDmg, Buffer.alloc(8192, 0x42))
+      writeFileSync(candidateDmg, Buffer.alloc(16384, 0x43))
+
+      const candidateManifest = `${candidateDmg}.release.json`
+      const manifestObj: DesktopReleaseManifest = {
+        schemaVersion: 1,
+        mode,
+        repository: 'AlataChan/deepseek-harness',
+        ref: 'refs/heads/release',
+        sourceState: { modifiedAtBuild: false, modifiedAtPackaging: false },
+        release: { version, commit },
+        shellVersion: '0.2.1',
+        target: 'macos-arm64',
+        payloadSha256: payloadDigest(candRes),
+        artifact: artifactDigest(candidateDmg),
+        ...(mode === 'public' ? {
+          workflow: {
+            path: '.github/workflows/desktop-macos.yml',
+            commit,
+            runId: 101,
+            attempt: 1,
+            artifactName: 'octopus_DSH_DMG-arm64-101-1',
+          },
+        } : {}),
+      }
+      writeFileSync(candidateManifest, `${JSON.stringify(manifestObj, null, 2)}\n`)
+
+      const baselineProof = `${baselineDmg}.baseline-proof.json`
+      const candidateMeta = join(metaDir, 'candidate.delta-meta.json')
+      const writeFreshManualReceipts = () => {
+        const baseDigest = artifactDigest(baselineDmg)
+        const candDigest = artifactDigest(candidateDmg)
+        const tauriSha = artifactDigest(tauriBin).sha256
+        writeFileSync(baselineProof, `${JSON.stringify({
+          schemaVersion: 1,
+          kind: BASELINE_PROOF_KIND,
+          distributable: false,
+          promotableToRelease: false,
+          notarized: false,
+          cuaMode: 'excluded-baseline',
+          architecture: 'arm64',
+          mode,
+          gitCommit: commit,
+          releaseVersion: version,
+          sourceState: { modifiedAtBuild: false, modifiedAtPackaging: false },
+          tauriBinarySha256: tauriSha,
+          dmgGenerator: 'hdiutil-udzo',
+          compressionFormat: 'UDZO',
+          dmgPath: baselineDmg,
+          dmgBytes: baseDigest.bytes,
+          dmgSha256: baseDigest.sha256,
+          payloadSha256: payloadDigest(baseRes),
+        }, null, 2)}\n`, { mode: 0o600 })
+        writeFileSync(candidateMeta, `${JSON.stringify({
+          schemaVersion: 1,
+          kind: CANDIDATE_META_KIND,
+          cuaMode,
+          architecture: 'arm64',
+          mode,
+          gitCommit: commit,
+          releaseVersion: version,
+          sourceState: { modifiedAtBuild: false, modifiedAtPackaging: false },
+          tauriBinarySha256: tauriSha,
+          dmgGenerator: 'hdiutil-udzo',
+          compressionFormat: 'UDZO',
+          dmgPath: candidateDmg,
+          dmgBytes: candDigest.bytes,
+          dmgSha256: candDigest.sha256,
+        }, null, 2)}\n`, { mode: 0o600 })
+      }
+
+      return {
+        distDir,
+        tauriBin,
+        baselineApp,
+        candidateApp,
+        baselineDmg,
+        candidateDmg,
+        candidateManifest,
+        baselineProof,
+        candidateMeta,
+        writeFreshManualReceipts,
+      }
+    }
+
+    /* 1. Positive fresh-template runs pass for internal download-prep and public bundled (distinct public Node seals). */
+    for (const [mode, cuaMode] of [['internal', 'download-prep'], ['public', 'bundled']] as const) {
+      const ok = buildFreshFromTemplate(mode, cuaMode, 'ok')
+      recordInstallerBaselineProof({
+        dmgPath: ok.baselineDmg,
+        appPath: ok.baselineApp,
+        tauriBinaryPath: ok.tauriBin,
+        arch: 'arm64',
+        mode,
+        dmgGenerator: 'hdiutil-udzo',
+        compressionFormat: 'UDZO',
+        outPath: ok.baselineProof,
+        distDir: ok.distDir,
+      })
+      recordCandidateDeltaMeta({
+        dmgPath: ok.candidateDmg,
+        appPath: ok.candidateApp,
+        tauriBinaryPath: ok.tauriBin,
+        cuaMode,
+        arch: 'arm64',
+        mode,
+        dmgGenerator: 'hdiutil-udzo',
+        compressionFormat: 'UDZO',
+        outPath: ok.candidateMeta,
+        distDir: ok.distDir,
+      })
+      const res = verifyInstallerDeltaGate({
+        candidateDmg: ok.candidateDmg,
+        candidateManifest: ok.candidateManifest,
+        candidateApp: ok.candidateApp,
+        candidateMeta: ok.candidateMeta,
+        baselineDmg: ok.baselineDmg,
+        baselineProof: ok.baselineProof,
+        baselineApp: ok.baselineApp,
+        cuaMode,
+        arch: 'arm64',
+        mode,
+        distDir: ok.distDir,
+      })
+      expect(res.ok).toBe(true)
+      expect(res.deltaBytes).toBe(8192)
+    }
+
+    /* 2. All controls6 reproductions + empty/symlink/missing-base Node fail at both recording and standalone verify-delta! */
+    const rejectedVariants: ReadonlyArray<{ readonly variant: Variant; readonly pattern: RegExp }> = [
+      { variant: 'different-runtime', pattern: /runtimeVersion \(9\.9\.9\) must equal release\.version/ },
+      { variant: 'missing-runtime', pattern: /Missing or empty runtimeVersion/ },
+      { variant: 'missing-cand-node', pattern: /ENOENT/ },
+      { variant: 'missing-base-node', pattern: /ENOENT/ },
+      { variant: 'empty-cand-node', pattern: /non-empty regular file/ },
+      { variant: 'symlink-cand-node', pattern: /physical regular file, not a symlink/ },
+    ]
+    for (const [mode, cuaMode] of [['internal', 'download-prep'], ['public', 'bundled']] as const) {
+      for (const { variant, pattern } of rejectedVariants) {
+        const fx = buildFreshFromTemplate(mode, cuaMode, variant)
+        /* Record step itself refuses inconsistent runtime/Node inputs. */
+        if (variant === 'missing-runtime' || variant === 'missing-base-node') {
+          expect(() => recordInstallerBaselineProof({
+            dmgPath: fx.baselineDmg,
+            appPath: fx.baselineApp,
+            tauriBinaryPath: fx.tauriBin,
+            arch: 'arm64',
+            mode,
+            dmgGenerator: 'hdiutil-udzo',
+            compressionFormat: 'UDZO',
+            outPath: fx.baselineProof,
+            distDir: fx.distDir,
+          }), `record baseline ${mode}/${variant}`).toThrow(pattern)
+        } else {
+          expect(() => recordCandidateDeltaMeta({
+            dmgPath: fx.candidateDmg,
+            appPath: fx.candidateApp,
+            tauriBinaryPath: fx.tauriBin,
+            cuaMode,
+            arch: 'arm64',
+            mode,
+            dmgGenerator: 'hdiutil-udzo',
+            compressionFormat: 'UDZO',
+            outPath: fx.candidateMeta,
+            distDir: fx.distDir,
+          }), `record candidate ${mode}/${variant}`).toThrow(pattern)
+        }
+        /* Standalone verify-delta ALSO refuses independently even with freshly regenerated matching receipts! */
+        fx.writeFreshManualReceipts()
+        expect(() => verifyInstallerDeltaGate({
+          candidateDmg: fx.candidateDmg,
+          candidateManifest: fx.candidateManifest,
+          candidateApp: fx.candidateApp,
+          candidateMeta: fx.candidateMeta,
+          baselineDmg: fx.baselineDmg,
+          baselineProof: fx.baselineProof,
+          baselineApp: fx.baselineApp,
+          cuaMode,
+          arch: 'arm64',
+          mode,
+          distDir: fx.distDir,
+        }), `verify-delta ${mode}/${variant}`).toThrow(pattern)
+      }
+    }
+
+    /* 3. Internal different-node with fully fresh matching receipts MUST still fail byte-identity check. */
+    const diffInternal = buildFreshFromTemplate('internal', 'download-prep', 'different-node')
+    diffInternal.writeFreshManualReceipts()
+    expect(() => verifyInstallerDeltaGate({
+      candidateDmg: diffInternal.candidateDmg,
+      candidateManifest: diffInternal.candidateManifest,
+      candidateApp: diffInternal.candidateApp,
+      candidateMeta: diffInternal.candidateMeta,
+      baselineDmg: diffInternal.baselineDmg,
+      baselineProof: diffInternal.baselineProof,
+      baselineApp: diffInternal.baselineApp,
+      cuaMode: 'download-prep',
+      arch: 'arm64',
+      mode: 'internal',
+      distDir: diffInternal.distDir,
+    })).toThrow(/node binaries are not byte-identical/)
   })
 
   it.skipIf(process.platform === 'win32')('dry-runs build-dmg.sh DMG section with mocked tools proving excluded-baseline never notarizes or writes release manifests', () => {

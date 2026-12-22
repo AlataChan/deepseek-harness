@@ -153,9 +153,22 @@ function assertNotInDistDir(filePath: string, distDir: string, label: string): v
   }
 }
 
+function assertRegularNonEmptyFile(filePath: string, label: string): { readonly size: number; readonly sha256: string } {
+  const abs = resolve(filePath)
+  const st = lstatSync(abs)
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`${label} must be a physical regular file, not a symlink: ${abs}`)
+  }
+  if (st.size <= 0) {
+    throw new Error(`${label} must be a non-empty regular file: ${abs}`)
+  }
+  return { size: st.size, sha256: createHash('sha256').update(readFileSync(abs)).digest('hex') }
+}
+
 function readBuildInfoIdentity(appPath: string): {
   readonly gitCommit: string
   readonly releaseVersion: string
+  readonly runtimeVersion: string
   readonly sourceState: InstallerSourceState
   readonly resourcesDir: string
 } {
@@ -170,6 +183,7 @@ function readBuildInfoIdentity(appPath: string): {
   }
   const commit = parsed.release.commit
   const version = parsed.release.version
+  const runtimeVersion = parsed.runtimeVersion
   const modifiedAtBuild = parsed.sourceState.modifiedAtBuild
   const modifiedAtPackaging = parsed.sourceState.modifiedAtPackaging
   if (typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit)) {
@@ -178,12 +192,19 @@ function readBuildInfoIdentity(appPath: string): {
   if (typeof version !== 'string' || version.trim() === '') {
     throw new Error(`Invalid release.version in ${infoPath}: ${String(version)}`)
   }
+  if (typeof runtimeVersion !== 'string' || runtimeVersion.trim() === '') {
+    throw new Error(`Missing or empty runtimeVersion in ${infoPath}`)
+  }
+  if (runtimeVersion !== version) {
+    throw new Error(`build-info.json runtimeVersion (${runtimeVersion}) must equal release.version (${version}) in ${infoPath}`)
+  }
   if (typeof modifiedAtBuild !== 'boolean' || typeof modifiedAtPackaging !== 'boolean') {
     throw new Error(`Invalid sourceState booleans in ${infoPath}`)
   }
   return {
     gitCommit: commit,
     releaseVersion: version,
+    runtimeVersion,
     sourceState: { modifiedAtBuild, modifiedAtPackaging },
     resourcesDir,
   }
@@ -321,6 +342,7 @@ export function recordInstallerBaselineProof(options: {
   }
 
   const buildInfo = readBuildInfoIdentity(appPath)
+  assertRegularNonEmptyFile(join(buildInfo.resourcesDir, 'node'), 'Excluded-baseline Resources/resources/node')
   const tauriBinarySha256 = sha256RegularFile(options.tauriBinaryPath, 'Raw Tauri binary')
   const dmgDigest = artifactDigest(dmgPath)
   const proof: InstallerBaselineProof = {
@@ -382,6 +404,7 @@ export function recordCandidateDeltaMeta(options: {
   }
 
   const buildInfo = readBuildInfoIdentity(appPath)
+  assertRegularNonEmptyFile(join(buildInfo.resourcesDir, 'node'), 'Candidate Resources/resources/node')
   const tauriBinarySha256 = sha256RegularFile(options.tauriBinaryPath, 'Raw Tauri binary')
   const dmgDigest = artifactDigest(dmgPath)
   const meta: CandidateInstallerDeltaMeta = {
@@ -660,14 +683,10 @@ export function verifyInstallerDeltaGate(options: {
   if (liveCandPayloadSha === liveBasePayloadSha) {
     throw new Error('Mounted assistance-bearing candidate payload must not be identical to excluded-baseline payload')
   }
-  if (options.mode === 'internal') {
-    const candNode = join(candInfo.resourcesDir, 'node')
-    const baseNode = join(baseInfo.resourcesDir, 'node')
-    if (existsSync(candNode) && existsSync(baseNode)) {
-      if (sha256RegularFile(candNode, 'Candidate mounted node') !== sha256RegularFile(baseNode, 'Baseline mounted node')) {
-        throw new Error('Mounted internal baseline and candidate Resources/resources/node binaries are not byte-identical')
-      }
-    }
+  const candNode = assertRegularNonEmptyFile(join(candInfo.resourcesDir, 'node'), 'Mounted candidate Resources/resources/node')
+  const baseNode = assertRegularNonEmptyFile(join(baseInfo.resourcesDir, 'node'), 'Mounted excluded-baseline Resources/resources/node')
+  if (options.mode === 'internal' && candNode.sha256 !== baseNode.sha256) {
+    throw new Error('Mounted internal baseline and candidate Resources/resources/node binaries are not byte-identical')
   }
 
   /* Verify mounted candidate & baseline bundle invariants: no operator-readiness residue; strict mode separation. */

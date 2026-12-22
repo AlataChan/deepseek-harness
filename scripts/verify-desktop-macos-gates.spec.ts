@@ -984,6 +984,9 @@ rl.on('line', (line) => {
   const frame = JSON.parse(wire.encoded)
   if (frame.type === 'control/hello') {
     send({ type: 'control/ready' })
+  } else if (frame.type === 'control/shutdown') {
+    rl.close()
+    process.exit(0)
   } else if (frame.type === 'rpc/message' && frame.message?.type === 'client-request') {
     if (frame.message.method === 'agentPresets/list') {
       send({
