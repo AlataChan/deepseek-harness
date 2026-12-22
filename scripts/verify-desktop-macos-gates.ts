@@ -30,6 +30,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url'
 import { validateReleaseManifest, payloadDigest, type DesktopReleaseManifest } from './desktop-release-manifest.ts'
 import {
+  CUA_DRIVER_UPSTREAM_TEAM_ID,
   prepareVerifiedCuaDriver,
   readMachOArchitectures,
   verifyPreparedCuaDriverRoot,
@@ -1571,6 +1572,7 @@ try {
  * @param stdout - captured stdout text.
  * @param stderr - captured stderr text.
  * @param expectedAssetRoot - exact promoted `assetDirectory` expected to have been qualified.
+ * @param expectedBinarySha256 - optional expected SHA-256 of the prepared `cua-driver` binary.
  * @returns parsed summary record.
  */
 export function validateInstalledDownloadPrepCuaOutput(
@@ -1578,6 +1580,7 @@ export function validateInstalledDownloadPrepCuaOutput(
   stdout: string,
   stderr: string,
   expectedAssetRoot: string,
+  expectedBinarySha256?: string,
 ): Readonly<Record<string, unknown>> {
   if (exitCode !== 0) {
     throw new Error(
@@ -1604,18 +1607,24 @@ export function validateInstalledDownloadPrepCuaOutput(
   const expectedBinaryPath = resolve(normalizedExpected, 'cua-driver')
   const reportedAssetDir = typeof parsed.assetDirectory === 'string' ? resolve(parsed.assetDirectory) : ''
   const reportedBinaryPath = typeof parsed.resolvedBinaryPath === 'string' ? resolve(parsed.resolvedBinaryPath) : ''
+  const shaOk = expectedBinarySha256 === undefined
+    || (typeof parsed.binarySha256 === 'string' && parsed.binarySha256 === expectedBinarySha256)
   if (
     parsed.ok !== true
     || parsed.offline !== true
     || parsed.backend !== 'cua-driver'
     || reportedAssetDir !== normalizedExpected
     || reportedBinaryPath !== expectedBinaryPath
+    || parsed.codesignTeamId !== CUA_DRIVER_UPSTREAM_TEAM_ID
+    || !shaOk
+    || parsed.priorSkillRemoved !== true
+    || parsed.userEditedSkillPreserved !== true
     || parsed.toolCount !== 56
     || parsed.contentionExitCode !== 2
     || parsed.leaseReleasedOnClose !== true
   ) {
     throw new Error(
-      `Post-preparation installed cua-driver qualification summary failed invariants (expected ok=true, offline=true, backend=cua-driver, assetDirectory=${normalizedExpected}, resolvedBinaryPath=${expectedBinaryPath}, toolCount=56, contentionExitCode=2, leaseReleasedOnClose=true): ${JSON.stringify(parsed)}`,
+      `Post-preparation installed cua-driver qualification summary failed invariants (expected ok=true, offline=true, backend=cua-driver, assetDirectory=${normalizedExpected}, resolvedBinaryPath=${expectedBinaryPath}, codesignTeamId=${CUA_DRIVER_UPSTREAM_TEAM_ID}, toolCount=56, contentionExitCode=2, leaseReleasedOnClose=true): ${JSON.stringify(parsed)}`,
     )
   }
   return parsed
@@ -1784,7 +1793,13 @@ export async function verifyInstalledMacosGates(options: {
             `Post-preparation installed cua-driver qualification failed to execute (signal=${qualRes.signal ?? ''}): ${qualRes.error?.message ?? qualRes.stderr}`,
           )
         }
-        validateInstalledDownloadPrepCuaOutput(qualRes.status, qualRes.stdout, qualRes.stderr, prepared.assetRoot)
+        validateInstalledDownloadPrepCuaOutput(
+          qualRes.status,
+          qualRes.stdout,
+          qualRes.stderr,
+          prepared.assetRoot,
+          prepared.binarySha256,
+        )
         downloadPrepDriverQualified = true
         downloadPrepDriverVerified = true
       } else {

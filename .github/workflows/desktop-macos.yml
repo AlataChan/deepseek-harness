@@ -77,7 +77,7 @@ jobs:
       - name: Verify desktop release decisions and native unsigned refusal
         shell: pwsh
         run: |
-          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts scripts/sign-desktop-macos.spec.ts scripts/prepare-cua-driver-macos.spec.ts scripts/verify-desktop-macos-gates.spec.ts --maxWorkers=2
+          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts scripts/sign-desktop-macos.spec.ts scripts/prepare-cua-driver-macos.spec.ts scripts/verify-desktop-operation-prepared-cua.spec.ts scripts/verify-desktop-macos-gates.spec.ts --maxWorkers=2
           if ($LASTEXITCODE -ne 0) { throw "Desktop release controls failed" }
       - name: Build workspace libraries and clients
         run: pnpm run build

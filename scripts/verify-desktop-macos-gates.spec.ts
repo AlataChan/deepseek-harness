@@ -500,6 +500,10 @@ describe('installed mode branching and mounted manifest checks', () => {
             backend: 'cua-driver',
             assetDirectory: rootArg,
             resolvedBinaryPath: join(rootArg, 'cua-driver'),
+            codesignTeamId: 'YCK386LBJ7',
+            binarySha256: 'd'.repeat(64),
+            priorSkillRemoved: true,
+            userEditedSkillPreserved: true,
             toolCount: 56,
             contentionExitCode: 2,
             leaseReleasedOnClose: true,
@@ -642,18 +646,37 @@ describe('installed mode branching and mounted manifest checks', () => {
 
     /* Post-preparation Cua qualification parser rejects nonzero exit, wrong assetDirectory, missing offline=true, or wrong toolCount. */
     const expectedRoot = '/tmp/example/runtimes/desktop-operation'
+    const expectedSha = 'd'.repeat(64)
     const validObj = {
       ok: true,
       offline: true,
       backend: 'cua-driver',
       assetDirectory: expectedRoot,
       resolvedBinaryPath: join(expectedRoot, 'cua-driver'),
+      codesignTeamId: 'YCK386LBJ7',
+      binarySha256: expectedSha,
+      priorSkillRemoved: true,
+      userEditedSkillPreserved: true,
       toolCount: 56,
       contentionExitCode: 2,
       leaseReleasedOnClose: true,
     }
     const validSummary = JSON.stringify(validObj)
-    expect(validateInstalledDownloadPrepCuaOutput(0, `macos-installed-cua OK: ${validSummary}\n`, '', expectedRoot).ok).toBe(true)
+    expect(validateInstalledDownloadPrepCuaOutput(0, `macos-installed-cua OK: ${validSummary}\n`, '', expectedRoot, expectedSha).ok).toBe(true)
+    expect(() => validateInstalledDownloadPrepCuaOutput(
+      0,
+      `macos-installed-cua OK: ${JSON.stringify({ ...validObj, binarySha256: 'e'.repeat(64) })}\n`,
+      '',
+      expectedRoot,
+      expectedSha,
+    )).toThrow(/failed invariants/)
+    expect(() => validateInstalledDownloadPrepCuaOutput(
+      0,
+      `macos-installed-cua OK: ${JSON.stringify({ ...validObj, codesignTeamId: 'WRONG12345' })}\n`,
+      '',
+      expectedRoot,
+      expectedSha,
+    )).toThrow(/failed invariants/)
     expect(() => validateInstalledDownloadPrepCuaOutput(
       1,
       `macos-installed-cua OK: ${validSummary}\n`,
@@ -892,6 +915,7 @@ describe('off-by-one 15 MB installer size delta limit and macOS workflow control
 
     const prebuildTests = steps.find(s => s.run?.includes('scripts/verify-desktop-macos-gates.spec.ts'))
     expect(prebuildTests?.run).toContain('scripts/prepare-cua-driver-macos.spec.ts')
+    expect(prebuildTests?.run).toContain('scripts/verify-desktop-operation-prepared-cua.spec.ts')
 
     const fetchStep = steps.find(s => s.name === 'Fetch pinned desktop-operation archives')
     expect(fetchStep?.run).toContain('download-prep')

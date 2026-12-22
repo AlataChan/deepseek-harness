@@ -25,6 +25,11 @@ import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { InstalledCompanionRunner, validateInstalledTarget } from './verify-dsh-context-installed-flows.mjs'
+import {
+  PREPARED_OFFLINE_POLICY,
+  parsePreparedCuaCliArgs,
+  resolvePreparedCuaOptions,
+} from './verify-desktop-operation-prepared-cua.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const PLUGIN_NAME = '@deepseek-ai/dsh-experimental-desktop-operation'
@@ -37,37 +42,45 @@ function sleep(ms) {
   return new Promise(r => setTimeout(r, ms))
 }
 
-function installDesktopOperationIntoProfile(bundle, home, backend = 'cua-driver') {
-  const runner = new InstalledCompanionRunner(bundle, home, join(home, 'workspace'))
-  mkdirSync(join(home, 'workspace'), { recursive: true })
+function installDesktopOperationIntoProfile(bundle, home, backend = 'cua-driver', assetDirectory = '', testHooks = undefined) {
+  const workspace = join(home, 'workspace')
+  const runner = testHooks?.createRunner
+    ? testHooks.createRunner(bundle, home, workspace)
+    : new InstalledCompanionRunner(bundle, home, workspace)
+  mkdirSync(workspace, { recursive: true })
   runner.seedProfile()
   const profileDir = join(home, '.dsh', 'profiles', 'desktop')
   const pluginSrc = join(bundle.pluginRoot, PLUGIN_NAME)
-  const installRes = spawnSync(
-    bundle.node,
-    [
-      join(REPO_ROOT, 'scripts/seed-desktop-profile-plugin.mjs'),
-      'install',
-      '--from',
-      pluginSrc,
-      '--profile-dir',
-      profileDir,
-    ],
-    { encoding: 'utf8' },
-  )
-  assert.equal(installRes.status, 0, `Failed to install ${PLUGIN_NAME}: ${installRes.stderr}`)
+  if (testHooks?.installPlugin) {
+    testHooks.installPlugin(bundle, pluginSrc, profileDir)
+  } else {
+    const installRes = spawnSync(
+      bundle.node,
+      [
+        join(REPO_ROOT, 'scripts/seed-desktop-profile-plugin.mjs'),
+        'install',
+        '--from',
+        pluginSrc,
+        '--profile-dir',
+        profileDir,
+      ],
+      { encoding: 'utf8' },
+    )
+    assert.equal(installRes.status, 0, `Failed to install ${PLUGIN_NAME}: ${installRes.stderr}`)
+  }
 
   const patchPath = join(profileDir, 'cordis.patch.yml')
-  writeFileSync(
-    patchPath,
-    [
-      '- id: desktop-operation',
-      `  name: '${PLUGIN_NAME}'`,
-      '  config:',
-      `    backend: ${backend}`,
-      '',
-    ].join('\n'),
-  )
+  const configLines = [
+    '- id: desktop-operation',
+    `  name: '${PLUGIN_NAME}'`,
+    '  config:',
+    `    backend: ${backend}`,
+  ]
+  if (assetDirectory) {
+    configLines.push(`    assetDirectory: ${JSON.stringify(assetDirectory)}`)
+  }
+  configLines.push('')
+  writeFileSync(patchPath, configLines.join('\n'))
   return runner
 }
 
@@ -191,24 +204,32 @@ function collectElementTokens(node, out = []) {
   return out
 }
 
-export async function verifyInstalledMacosDesktopOperation(appTarget) {
-  const coldNode = join(resolve(appTarget), 'Contents/Resources/resources/node')
-  if (existsSync(coldNode)) {
-    // Warm macOS syspolicyd/amfid vnode hash cache on newly mounted or copied 75 MB Node binaries
-    // before validateInstalledTarget's 5s --version check.
-    spawnSync(coldNode, ['--version'], { encoding: 'utf8', timeout: 30_000, env: {} })
+export async function verifyInstalledMacosDesktopOperation(appTarget, options = {}) {
+  const testHooks = options?.testHooks
+  if (!testHooks?.validateTarget) {
+    const coldNode = join(resolve(appTarget), 'Contents/Resources/resources/node')
+    if (existsSync(coldNode)) {
+      // Warm macOS syspolicyd/amfid vnode hash cache on newly mounted or copied 75 MB Node binaries
+      // before validateInstalledTarget's 5s --version check.
+      spawnSync(coldNode, ['--version'], { encoding: 'utf8', timeout: 30_000, env: {} })
+    }
   }
-  const bundle = validateInstalledTarget(appTarget)
+  const bundle = testHooks?.validateTarget ? testHooks.validateTarget(appTarget) : validateInstalledTarget(appTarget)
   const pluginDir = join(bundle.pluginRoot, PLUGIN_NAME)
   const nativeDir = join(pluginDir, 'native')
-  const cuaBin = join(nativeDir, 'cua-driver')
   const supervisorJs = join(pluginDir, 'lib', 'supervisor.js')
-
-  assert(existsSync(cuaBin), `Missing staged cua-driver at ${cuaBin}`)
   assert(existsSync(supervisorJs), `Missing built supervisor.js at ${supervisorJs}`)
-  assert(existsSync(join(nativeDir, 'CUA_LICENSE')), 'Missing staged CUA_LICENSE')
-  assert(existsSync(join(nativeDir, 'CUA_PIN.json')), 'Missing staged CUA_PIN.json')
-  assert(existsSync(join(nativeDir, 'skills/cua-driver/SKILL.md')), 'Missing staged cua-driver SKILL.md')
+
+  const prepared = resolvePreparedCuaOptions(appTarget, pluginDir, options)
+  const offlineMode = prepared !== null
+  const assetDirForPatch = prepared ? prepared.assetDirectory : ''
+  const cuaBin = prepared ? prepared.binaryPath : join(nativeDir, 'cua-driver')
+  if (!prepared) {
+    assert(existsSync(cuaBin), `Missing staged cua-driver at ${cuaBin}`)
+    assert(existsSync(join(nativeDir, 'CUA_LICENSE')), 'Missing staged CUA_LICENSE')
+    assert(existsSync(join(nativeDir, 'CUA_PIN.json')), 'Missing staged CUA_PIN.json')
+    assert(existsSync(join(nativeDir, 'skills/cua-driver/SKILL.md')), 'Missing staged cua-driver SKILL.md')
+  }
 
   const scratch = mkdtempSync(join(tmpdir(), 'dsh-cua-macos-installed-'))
   const cleanupProcs = []
@@ -223,9 +244,10 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
     cpSync(join(nativeDir, 'skills/agent-desktop/SKILL.md'), join(preset1, 'skills/agent-desktop/SKILL.md'))
 
     let rosterDescription1 = ''
-    const runner1 = installDesktopOperationIntoProfile(bundle, home1, 'cua-driver')
+    let priorSkillRemoved = false
+    const runner1 = installDesktopOperationIntoProfile(bundle, home1, 'cua-driver', assetDirForPatch, testHooks)
     try {
-      await runner1.start({ offline: false, timeout: 30_000 })
+      await runner1.start({ offline: offlineMode, timeout: 30_000 })
       const roster1 = await runner1.call('agentPresets/list', {})
       const doRow1 = roster1.presets.find(p => p.id === 'desktop-operation')
       assert(doRow1, 'desktop-operation preset missing from companion roster')
@@ -234,8 +256,9 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
         rosterDescription1.length > 0,
         'desktop-operation description must be non-empty',
       )
+      priorSkillRemoved = !existsSync(join(preset1, 'skills/agent-desktop/SKILL.md'))
       assert(
-        !existsSync(join(preset1, 'skills/agent-desktop/SKILL.md')),
+        priorSkillRemoved,
         'Unmodified legacy skills/agent-desktop/SKILL.md should have been removed during upgrade',
       )
     } finally {
@@ -252,9 +275,10 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
     writeFileSync(join(preset2, 'skills/agent-desktop/SKILL.md'), '# User Edited Skill\n')
     writeFileSync(join(preset2, 'skills/user-custom/SKILL.md'), '---\nname: user-custom\ndescription: Custom\n---\nBody\n')
 
-    const runner2 = installDesktopOperationIntoProfile(bundle, home2, 'cua-driver')
+    let userEditedSkillPreserved = false
+    const runner2 = installDesktopOperationIntoProfile(bundle, home2, 'cua-driver', assetDirForPatch, testHooks)
     try {
-      await runner2.start({ offline: false, timeout: 30_000 })
+      await runner2.start({ offline: offlineMode, timeout: 30_000 })
       assert.equal(
         readFileSync(join(preset2, 'skills/agent-desktop/SKILL.md'), 'utf8'),
         '# User Edited Skill\n',
@@ -264,56 +288,78 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
         existsSync(join(preset2, 'skills/user-custom/SKILL.md')),
         'Custom user skill must be preserved',
       )
+      userEditedSkillPreserved = true
     } finally {
       await runner2.stop()
     }
 
     // ── 3. Real installed cua-driver supervised MCP, background fixture, contention, teardown ──
-    const binDir = join(scratch, 'fixture-bins')
-    mkdirSync(binDir, { recursive: true })
-    const fixtureBin = join(binDir, 'OctopusStage0Fixture')
-    compileSwiftFixture(BENIGN_FIXTURE_SWIFT, fixtureBin)
-    const controlsExe = createFixtureAppBundle(binDir, fixtureBin, 'OctopusStage0Controls', 'dev.octopus.dmg.controls')
-    const holderExe = createFixtureAppBundle(binDir, fixtureBin, 'OctopusStage0FocusHolder', 'dev.octopus.dmg.holder')
+    let controlsApp
+    let controlsStateFile = join(scratch, 'controls-state.json')
+    let focusPidBefore = -1
+    if (testHooks?.launchFixtures) {
+      const fx = await testHooks.launchFixtures(scratch, cleanupProcs)
+      controlsApp = fx.controlsApp
+      controlsStateFile = fx.controlsStateFile
+      focusPidBefore = fx.focusPidBefore
+    } else {
+      const binDir = join(scratch, 'fixture-bins')
+      mkdirSync(binDir, { recursive: true })
+      const fixtureBin = join(binDir, 'OctopusStage0Fixture')
+      compileSwiftFixture(BENIGN_FIXTURE_SWIFT, fixtureBin)
+      const controlsExe = createFixtureAppBundle(binDir, fixtureBin, 'OctopusStage0Controls', 'dev.octopus.dmg.controls')
+      const holderExe = createFixtureAppBundle(binDir, fixtureBin, 'OctopusStage0FocusHolder', 'dev.octopus.dmg.holder')
 
-    const controlsStateFile = join(scratch, 'controls-state.json')
-    const focusStateFile = join(scratch, 'focus-state.json')
-    const controlsApp = await launchFixtureApp(controlsExe, 'native-controls', controlsStateFile, true, cleanupProcs)
-    await launchFixtureApp(holderExe, 'focus-holder', focusStateFile, true, cleanupProcs)
-
-    const focusPidBefore = getFrontmostPid()
+      const focusStateFile = join(scratch, 'focus-state.json')
+      controlsApp = await launchFixtureApp(controlsExe, 'native-controls', controlsStateFile, true, cleanupProcs)
+      await launchFixtureApp(holderExe, 'focus-holder', focusStateFile, true, cleanupProcs)
+      focusPidBefore = getFrontmostPid()
+    }
 
     const appData = join(scratch, 'live-appdata')
     mkdirSync(appData, { recursive: true })
     const lockFile = join(appData, 'agent-desktop.lock')
     const cuaHome = join(appData, 'cua-driver')
-
-    const sup1 = spawn(
-      bundle.node,
-      [
-        supervisorJs,
-        '--backend',
-        'cua-driver',
-        '--lock',
-        lockFile,
-        '--binary',
-        cuaBin,
-        '--',
-        'mcp',
-        '--direct',
-      ],
-      {
-        env: {
-          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-          HOME: join(scratch, 'live-home'),
-          CUA_DRIVER_RS_HOME: cuaHome,
-          CUA_DRIVER_TELEMETRY_HOME: join(cuaHome, 'telemetry'),
-          CUA_DRIVER_RS_TELEMETRY_ENABLED: '0',
-          CUA_TELEMETRY_ENABLED: '0',
-        },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      },
-    )
+    const offlineEnv = offlineMode
+      ? {
+          HTTP_PROXY: 'http://127.0.0.1:0',
+          HTTPS_PROXY: 'http://127.0.0.1:0',
+          ALL_PROXY: 'http://127.0.0.1:0',
+          NO_PROXY: 'none',
+        }
+      : {}
+    const supArgs = [
+      supervisorJs,
+      '--backend',
+      'cua-driver',
+      '--lock',
+      lockFile,
+      '--binary',
+      cuaBin,
+      '--',
+      'mcp',
+      '--direct',
+    ]
+    const sup1Env = {
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      HOME: join(scratch, 'live-home'),
+      CUA_DRIVER_RS_HOME: cuaHome,
+      CUA_DRIVER_TELEMETRY_HOME: join(cuaHome, 'telemetry'),
+      CUA_DRIVER_RS_TELEMETRY_ENABLED: '0',
+      CUA_TELEMETRY_ENABLED: '0',
+      ...offlineEnv,
+    }
+    const sup1 = testHooks?.spawnSupervisor
+      ? testHooks.spawnSupervisor({ node: bundle.node, args: supArgs, env: sup1Env, offline: offlineMode })
+      : offlineMode && process.platform === 'darwin'
+        ? spawn('/usr/bin/sandbox-exec', ['-p', PREPARED_OFFLINE_POLICY, bundle.node, ...supArgs], {
+            env: sup1Env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+        : spawn(bundle.node, supArgs, {
+            env: sup1Env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
     cleanupProcs.push(sup1)
 
     const mcp = new JsonRpcMcpClient(sup1)
@@ -338,7 +384,8 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
     assert.equal(typeof permStruct.accessibility, 'boolean')
     assert.equal(typeof permStruct.screen_recording, 'boolean')
 
-    const expectedRosterDescription = process.arch !== 'arm64'
+    const runtimeArch = testHooks?.arch ?? process.arch
+    const expectedRosterDescription = runtimeArch !== 'arm64'
       ? '桌面操作（Cua Driver）仅支持搭载 Apple 芯片的 macOS 与 64 位 Windows。'
       : permStruct.accessibility && permStruct.screen_recording
           ? '在这台 Mac 上观察并操作桌面应用。同一时间只有一个桌面操作会话。'
@@ -350,32 +397,28 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
     )
 
     // Second concurrent supervisor MUST exit 2 with SHARED_DESKTOP_LEASE_HELD and spawn zero second cua-driver!
-    const driverCountDuring = spawnSync('pgrep', ['-f', `${cuaBin} mcp --direct`], { encoding: 'utf8' })
-      .stdout.trim().split('\n').filter(Boolean)
+    const driverCountDuring = testHooks?.checkDriverCount
+      ? testHooks.checkDriverCount(cuaBin)
+      : spawnSync('pgrep', ['-f', `${cuaBin} mcp --direct`], { encoding: 'utf8' })
+          .stdout.trim().split('\n').filter(Boolean)
     assert.equal(driverCountDuring.length, 1, `Expected 1 cua-driver process, saw ${driverCountDuring.length}`)
 
-    const sup2 = spawnSync(
-      bundle.node,
-      [
-        supervisorJs,
-        '--backend',
-        'cua-driver',
-        '--lock',
-        lockFile,
-        '--binary',
-        cuaBin,
-        '--',
-        'mcp',
-        '--direct',
-      ],
-      {
-        env: {
-          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-          CUA_DRIVER_RS_HOME: cuaHome,
-        },
-        encoding: 'utf8',
-      },
-    )
+    const sup2Env = {
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      CUA_DRIVER_RS_HOME: cuaHome,
+      ...offlineEnv,
+    }
+    const sup2 = testHooks?.runContentionCheck
+      ? testHooks.runContentionCheck({ node: bundle.node, args: supArgs, env: sup2Env, offline: offlineMode })
+      : offlineMode && process.platform === 'darwin'
+        ? spawnSync('/usr/bin/sandbox-exec', ['-p', PREPARED_OFFLINE_POLICY, bundle.node, ...supArgs], {
+            env: sup2Env,
+            encoding: 'utf8',
+          })
+        : spawnSync(bundle.node, supArgs, {
+            env: sup2Env,
+            encoding: 'utf8',
+          })
     assert.equal(sup2.status, 2, `Expected contention exit code 2, got ${sup2.status}`)
     assert(sup2.stderr.includes('desktop-operation: shared desktop lease is held'))
 
@@ -455,38 +498,51 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
     sup1.kill('SIGTERM')
     await new Promise(res => sup1.once('exit', res))
 
-    const sup3 = spawn(
+    const sup3Args = [
+      supervisorJs,
+      '--backend',
+      'cua-driver',
+      '--lock',
+      lockFile,
+      '--binary',
       bundle.node,
-      [
-        supervisorJs,
-        '--backend',
-        'cua-driver',
-        '--lock',
-        lockFile,
-        '--binary',
-        bundle.node,
-        '--',
-        '-e',
-        'process.exit(0)',
-      ],
-      {
-        env: { PATH: '/usr/bin:/bin', CUA_DRIVER_RS_HOME: cuaHome },
-        stdio: 'ignore',
-      },
-    )
-    const sup3Exit = await new Promise(res => sup3.once('exit', code => res(code)))
+      '--',
+      '-e',
+      'process.exit(0)',
+    ]
+    const sup3Exit = testHooks?.runLeaseReleaseCheck
+      ? await testHooks.runLeaseReleaseCheck({ node: bundle.node, args: sup3Args, lockFile, offline: offlineMode })
+      : await new Promise((res) => {
+          const sup3 = spawn(bundle.node, sup3Args, {
+            env: { PATH: '/usr/bin:/bin', CUA_DRIVER_RS_HOME: cuaHome, ...offlineEnv },
+            stdio: 'ignore',
+          })
+          sup3.once('exit', code => res(code))
+        })
     assert.equal(sup3Exit, 0, `Post-close lease re-acquisition failed with exit ${sup3Exit}`)
 
-    return {
+    const baseSummary = {
       ok: true,
       toolCount: toolNames.length,
       permissions: permStruct,
       rosterDescription: rosterDescription1,
-      priorSkillRemoved: true,
-      userEditedSkillPreserved: true,
+      priorSkillRemoved,
+      userEditedSkillPreserved,
       contentionExitCode: sup2.status,
-      leaseReleasedOnClose: true,
+      leaseReleasedOnClose: sup3Exit === 0,
     }
+    if (prepared) {
+      return {
+        ...baseSummary,
+        offline: true,
+        backend: 'cua-driver',
+        assetDirectory: prepared.assetDirectory,
+        resolvedBinaryPath: cuaBin,
+        codesignTeamId: prepared.revalidated.codesign.teamId,
+        binarySha256: prepared.revalidated.binarySha256,
+      }
+    }
+    return baseSummary
   } finally {
     for (const p of cleanupProcs) {
       try { p.kill('SIGKILL') } catch {}
@@ -1693,6 +1749,16 @@ process.stdout.write(JSON.stringify({
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2)
+  const preparedCli = parsePreparedCuaCliArgs(args)
+  if (preparedCli !== null) {
+    const summary = await verifyInstalledMacosDesktopOperation(preparedCli.appTarget, {
+      cuaAssetDir: preparedCli.cuaAssetDir,
+      appDataDir: preparedCli.appDataDir,
+      offline: preparedCli.offline,
+    })
+    await new Promise(resolveWrite => process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`, resolveWrite))
+    process.exit(0)
+  }
   const assistOnly = args.includes('--assist-only')
   const assistSmoke = args.includes('--assist-smoke')
   const allowedFlags = new Set(['--assist-only', '--assist-smoke'])
