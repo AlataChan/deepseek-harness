@@ -740,6 +740,10 @@ assert.equal(typeof policy.prepareOperation, 'function', 'non-blocking prepareOp
 const emptyEval = await policy.prepareOperation()
 assert.equal(emptyEval.evaluateHeader({ version: 4, id: SessionId('s-none'), createdAt: 1, isSeeded: false, agentPreset: 'desktop-assist' }).visible, false)
 
+const diagRes = ctx.desktopAssist.runInstalledDiagnostic('internal-adhoc')
+assert.equal(diagRes.ok, true, 'seeded Host runInstalledDiagnostic must pass: ' + JSON.stringify(diagRes))
+assert.ok(diagRes.diagnostic && diagRes.diagnostic.executed > 0 && diagRes.diagnostic.failed === 0)
+
 const refusal = await ctx.desktopAssist.launchTask({
   mode: 'guide',
   taskText: 'Check fields',
@@ -784,6 +788,41 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
       seededOk
         ? 'installed plugin mounted default-off DesktopAssistService, reserved guard, live cold history, and fail-closed carrier checks'
         : `seeded host failed (status=${String(seededRes.status)}): ${seededRes.stderr || seededRes.stdout}`,
+    )
+
+    /* 7b. Real seeded offline InstalledCompanionRunner check (guards against ps EPERM or failed plugin imports!). */
+    let seededOfflineOk = false
+    let seededOfflineDetail = ''
+    try {
+      const offlineBundle = validateInstalledTarget(app)
+      const offlineHome = join(scratchRoot, 'seeded-offline-home')
+      mkdirSync(offlineHome, { recursive: true })
+      const offlineRunner = installDesktopOperationIntoProfile(offlineBundle, offlineHome, 'cua-driver')
+      try {
+        await offlineRunner.start({ offline: true, timeout: 30_000 })
+        const roster = await offlineRunner.call('agentPresets/list', {})
+        const presets = Array.isArray(roster?.presets) ? roster.presets : []
+        const hasLegacy = presets.some(p => p.id === 'desktop-operation')
+        const hasStandard = presets.some(p => p.id === 'standard')
+        const hasAssist = presets.some(p => p.id === 'desktop-assist')
+        const logs = typeof offlineRunner.stderr === 'string' ? offlineRunner.stderr : ''
+        const hasImportErr = /failed to import|TypeError:/i.test(logs)
+        seededOfflineOk = hasLegacy && hasStandard && !hasAssist && !hasImportErr
+        seededOfflineDetail = seededOfflineOk
+          ? 'seeded offline Companion retained desktop-operation + standard, hid desktop-assist, and logged zero import errors'
+          : `offline Companion roster mismatch: hasLegacy=${String(hasLegacy)} hasStandard=${String(hasStandard)} hasAssist=${String(hasAssist)} hasImportErr=${String(hasImportErr)}`
+      } finally {
+        await offlineRunner.stop()
+      }
+    } catch (err) {
+      seededOfflineOk = false
+      seededOfflineDetail = `seeded offline Companion failed: ${err instanceof Error ? err.message : String(err)}`
+    }
+    recordCase(
+      'seeded-offline-companion-roster',
+      true,
+      seededOfflineOk ? 'passed' : 'failed',
+      seededOfflineDetail,
     )
 
     /* 8. Real sealed Cordis AgentLoop + JsonlSessionPersistence (_no-cwd) E2E inside installed bundled Node! */
@@ -1003,7 +1042,7 @@ process.stdout.write(JSON.stringify({ ok: true, verifiedEdits: result.verifiedEd
         : `installed worker E2E failed (status=${String(wrkE2eRes.status)}): ${wrkE2eRes.stderr || wrkE2eRes.stdout}`,
     )
 
-    /* 9. Real supervisor CLI enforcement in installed bundled Node (isolated fixtures + specific refusal evidence)! */
+    /* 9. Real supervisor CLI enforcement in installed bundled Node (independent isolated negative cases)! */
     const supAppDataCorrupt = join(scratchRoot, 'sup-app-data-corrupt')
     const supAppDataClean = join(scratchRoot, 'sup-app-data-clean')
     mkdirSync(join(supAppDataCorrupt, 'assist-runs'), { recursive: true, mode: 0o700 })
@@ -1013,7 +1052,6 @@ process.stdout.write(JSON.stringify({ ok: true, verifiedEdits: result.verifiedEd
     writeFileSync(
       supDriver,
       `
-import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 
@@ -1043,9 +1081,6 @@ const corruptRes = await runLaunch(appDataCorrupt, {
   canonicalAppDataDir: appDataCorrupt,
   policy: { guideEnabled: true },
 })
-assert.equal(corruptRes.code, 1, 'corrupt active-teardown.json must refuse launch with exit 1: ' + corruptRes.stderr)
-assert.match(corruptRes.stderr, /active-teardown\\.json is corrupt/i, 'expected specific corrupt teardown diagnostic: ' + corruptRes.stderr)
-
 const mismatchRes = await runLaunch(appDataClean, {
   type: 'launch',
   helperPath: '/tmp/untrusted-helper',
@@ -1054,9 +1089,12 @@ const mismatchRes = await runLaunch(appDataClean, {
   canonicalAppDataDir: appDataClean,
   policy: { guideEnabled: true },
 })
-assert.equal(mismatchRes.code, 1, 'mismatched helperPath outside .app must refuse launch with exit 1: ' + mismatchRes.stderr)
-assert.match(mismatchRes.stderr, /does not match sealed \\.app helper/i, 'expected specific helperPath mismatch diagnostic: ' + mismatchRes.stderr)
-process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
+process.stdout.write(JSON.stringify({
+  corruptOk: corruptRes.code === 1 && /active-teardown\\.json is corrupt/i.test(corruptRes.stderr),
+  corruptStderr: corruptRes.stderr.trim(),
+  mismatchOk: mismatchRes.code === 1 && /does not match sealed \\.app helper/i.test(mismatchRes.stderr),
+  mismatchStderr: mismatchRes.stderr.trim(),
+}) + '\\n')
 `,
     )
     const supNegRes = spawnSync(
@@ -1064,20 +1102,25 @@ process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
       [supDriver, nodeBin, supervisorJs, helperBin, supAppDataCorrupt, supAppDataClean],
       { encoding: 'utf8', timeout: 15_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } },
     )
-    let supNegOk = false
+    let corruptOk = false
+    let corruptDetail = `status=${String(supNegRes.status)}: ${supNegRes.stderr || supNegRes.stdout}`
+    let mismatchOk = false
+    let mismatchDetail = `status=${String(supNegRes.status)}: ${supNegRes.stderr || supNegRes.stdout}`
     if (supNegRes.status === 0) {
       try {
-        supNegOk = JSON.parse(supNegRes.stdout.trim()).ok === true
+        const parsed = JSON.parse(supNegRes.stdout.trim())
+        corruptOk = parsed.corruptOk === true
+        corruptDetail = corruptOk
+          ? 'installed assist-supervisor.js rejected corrupt active-teardown.json with exact diagnostic'
+          : `unexpected corrupt teardown output: ${String(parsed.corruptStderr ?? '')}`
+        mismatchOk = parsed.mismatchOk === true
+        mismatchDetail = mismatchOk
+          ? 'installed assist-supervisor.js rejected untrusted helperPath outside sealed .app'
+          : `unexpected helperPath mismatch output: ${String(parsed.mismatchStderr ?? '')}`
       } catch { /* invalid JSON */ }
     }
-    recordCase(
-      'supervisor-corrupt-teardown-and-path-refusal',
-      true,
-      supNegOk ? 'passed' : 'failed',
-      supNegOk
-        ? 'installed assist-supervisor.js rejected corrupt active-teardown.json and untrusted helperPath with exact diagnostics'
-        : `installed supervisor negative checks failed (status=${String(supNegRes.status)}): ${supNegRes.stderr || supNegRes.stdout}`,
-    )
+    recordCase('supervisor-corrupt-teardown-refusal', true, corruptOk ? 'passed' : 'failed', corruptDetail)
+    recordCase('supervisor-untrusted-helper-path-refusal', true, mismatchOk ? 'passed' : 'failed', mismatchDetail)
 
     /* 10. Real --setpgid-exec PGID isolation check inside installed .app (no detached/setsid, rejects invalid FD & bad path)! */
     const setpgidRes = spawnSync(

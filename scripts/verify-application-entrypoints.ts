@@ -4,6 +4,7 @@
  * rather than implicit holes.
  */
 
+import { spawnSync } from 'node:child_process'
 import { existsSync, globSync, readFileSync } from 'node:fs'
 import { resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -122,9 +123,22 @@ function privateSupervisedEntryViolations(root: string): string[] {
         failures.push(`${rel}: declared private supervised entry is missing`)
         continue
       }
-      const text = readFileSync(abs, 'utf8')
-      if (!text.includes('private supervised child')) {
-        failures.push(`${rel}: private supervised entry must enforce direct-invocation refusal`)
+      /* Behavior-based enforcement: execute the entry directly with zero inherited FDs and verify exit code 2! */
+      const tsxLoader = import.meta.resolve('tsx/esm')
+      const probe = spawnSync(
+        process.execPath,
+        ['--import', tsxLoader, abs],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 15_000,
+          env: { PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin' },
+        },
+      )
+      if (probe.status !== 2) {
+        failures.push(
+          `${rel}: private supervised entry must refuse direct invocation with exit 2 (got status=${String(probe.status)})`,
+        )
       }
     }
   }

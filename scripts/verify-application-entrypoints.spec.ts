@@ -132,4 +132,16 @@ describe('application entrypoints', () => {
       'package.json scripts.demo:new-app: demo launcher has no explicit dsh or in-process classification',
     ])
   })
+
+  it('rejects comment-only private supervised entries that do not refuse direct launch with exit 2', () => {
+    const root = fixture()
+    write(root, 'packages/experimental/desktop-operation/package.json', JSON.stringify({ name: '@deepseek-ai/dsh-experimental-desktop-operation' }))
+    write(root, 'packages/experimental/desktop-operation/src/assist-supervisor.ts', '// private supervised child\nprocess.exit(0)\n')
+    write(root, 'packages/experimental/desktop-operation/src/assist-worker.ts', '// private supervised child\nprocess.exit(0)\n')
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'packages/experimental/desktop-operation/src/assist-supervisor.ts: private supervised entry must refuse direct invocation with exit 2 (got status=0)',
+      'packages/experimental/desktop-operation/src/assist-worker.ts: private supervised entry must refuse direct invocation with exit 2 (got status=0)',
+    ])
+  })
 })

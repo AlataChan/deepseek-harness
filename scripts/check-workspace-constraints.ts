@@ -201,7 +201,8 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-experimental-browser-operation': ['lib/tools.js', 'lib/server.js', 'lib/shared-*.js', 'dependency-lock.json'],
   '@deepseek-ai/dsh-tools': ['lib/pipeline.js', 'lib/shared-*.js'],
   '@deepseek-ai/dsh-experimental-desktop-operation': [
-    'lib/supervisor.js', 'lib/external-review.js', 'preset/**', 'native/LICENSE', 'native/PIN.json',
+    'lib/supervisor.js', 'lib/external-review.js', 'lib/assist-supervisor.js', 'lib/assist-worker.js',
+    'preset/**', 'native/LICENSE', 'native/PIN.json',
     'native/CUA_LICENSE', 'native/CUA_COMPONENT_NOTICES', 'native/CUA_PIN.json', 'native/skills/**',
   ],
   // Versioned linear Flow ships its Cordis plugin entry beside the library entry.
