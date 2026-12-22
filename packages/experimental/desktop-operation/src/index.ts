@@ -204,6 +204,8 @@ export type {
   DesktopAssistRecoveryActionSummary,
   DesktopAssistRecoveryCheckRequest,
   DesktopAssistRecoveryCheckResult,
+  DesktopAssistShellLivenessKind,
+  DesktopAssistTelemetryEnvelope,
   SealedAssistBundlePaths,
 } from './assist-host.ts'
 

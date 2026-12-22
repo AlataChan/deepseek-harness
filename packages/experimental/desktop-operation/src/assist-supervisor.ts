@@ -1076,6 +1076,12 @@ export async function executeAssistSupervisorCli(
           childInheritedFds.push(sentinelWriteFd)
         }
 
+        const telemetryEnabled = launchMsg.signingMode === 'internal-adhoc'
+          && launchMsg.helperConfig?.internalQualificationTelemetry === true
+        const monotonicPositiveNs = (): string => {
+          const ns = process.hrtime.bigint()
+          return (ns > 0n ? ns : 1n).toString()
+        }
         const effectiveHelperConfig: Record<string, unknown> | undefined = launchMsg.helperConfig === undefined
           ? undefined
           : {
@@ -1087,12 +1093,14 @@ export async function executeAssistSupervisorCli(
             editAllowlist: policy.editAllowlist,
             maxCropPixels: policy.maxCropPixels,
             maxCropBytes: policy.maxCropBytes,
+            ...(telemetryEnabled ? { internalQualificationTelemetry: true } : { internalQualificationTelemetry: false }),
             ...(childLegacyLockFds.length > 0 ? { legacyLockFds: childLegacyLockFds } : {}),
             ...(childTokenFd !== undefined ? { tokenFd: childTokenFd } : {}),
             ...(childSentinelFd !== undefined ? { sentinelWriteFd: childSentinelFd } : {}),
             supervisorControlPipe: true,
           }
 
+        let lastTelemetryHeartbeatMs = -1
         launched = launchSupervisedAssistHelper({
           helperPath: launchMsg.helperPath,
           helperArgs: launchMsg.helperArgs,
@@ -1104,6 +1112,23 @@ export async function executeAssistSupervisorCli(
           ...(io.runtimeOps === undefined ? {} : { ops: io.runtimeOps }),
           onBeforeRevoke: (reason) => {
             if (reason === 'shell-hang' || reason === 'downstream-heartbeat-miss') {
+              const pipeRemainedOpen = !stream.destroyed && !stream.readableEnded
+              if (telemetryEnabled && !cliState.shuttingDown) {
+                if (reason === 'shell-hang') {
+                  emitStatus({
+                    type: 'shell_liveness_telemetry',
+                    kind: 'shell_stall_detected',
+                    monotonicNs: monotonicPositiveNs(),
+                    pipeRemainedOpen,
+                  })
+                }
+                emitStatus({
+                  type: 'shell_liveness_telemetry',
+                  kind: 'watchdog_revoked',
+                  monotonicNs: monotonicPositiveNs(),
+                  pipeRemainedOpen,
+                })
+              }
               const detail = reason === 'shell-hang'
                 ? 'upstream Tauri shell liveness deadline expired'
                 : 'downstream helper/worker heartbeat deadline expired'
@@ -1454,8 +1479,70 @@ export async function executeAssistSupervisorCli(
                   ...(typeof ev.error === 'string' && ev.error.length > 0 ? { error: ev.error } : {}),
                 })
               }
+            } else if (ev.event === 'observation_sanitized') {
+              if (!telemetryEnabled || stage !== 'ready' || nativeStopEmitted) return
+              const rawMono = ev.monotonicNs
+              const rawGen = ev.controlGeneration
+              if (
+                typeof rawMono !== 'string'
+                || !/^[1-9][0-9]{0,19}$/.test(rawMono)
+                || BigInt(rawMono) > MAX_UINT64
+                || typeof rawGen !== 'number'
+                || !Number.isSafeInteger(rawGen)
+                || rawGen < 0
+                || typeof ev.titlesSuppressed !== 'boolean'
+                || typeof ev.maskedCropEmitted !== 'boolean'
+                || typeof ev.ambiguousTitleRefusal !== 'boolean'
+              ) {
+                return
+              }
+              emitStatus({
+                type: 'observation_sanitized',
+                monotonicNs: rawMono,
+                controlGeneration: rawGen,
+                titlesSuppressed: ev.titlesSuppressed,
+                maskedCropEmitted: ev.maskedCropEmitted,
+                ambiguousTitleRefusal: ev.ambiguousTitleRefusal,
+              })
+            } else if (ev.event === 'observer_status') {
+              if (!telemetryEnabled || (stage !== 'consent' && stage !== 'ready') || nativeStopEmitted) return
+              const rawMono = ev.monotonicNs
+              const rawGen = ev.controlGeneration
+              if (
+                typeof rawMono !== 'string'
+                || !/^[1-9][0-9]{0,19}$/.test(rawMono)
+                || BigInt(rawMono) > MAX_UINT64
+                || typeof rawGen !== 'number'
+                || !Number.isSafeInteger(rawGen)
+                || rawGen < 0
+                || typeof ev.observerDisabled !== 'boolean'
+                || typeof ev.observerDegradedOrStopped !== 'boolean'
+                || typeof ev.editBlocked !== 'boolean'
+              ) {
+                return
+              }
+              emitStatus({
+                type: 'observer_status',
+                monotonicNs: rawMono,
+                controlGeneration: rawGen,
+                observerDisabled: ev.observerDisabled,
+                observerDegradedOrStopped: ev.observerDegradedOrStopped,
+                editBlocked: ev.editBlocked,
+              })
             } else if (ev.event === 'heartbeat') {
               currentLaunch.watchdog.recordDownstreamHeartbeat()
+              if (telemetryEnabled && !cliState.shuttingDown && (stage === 'consent' || stage === 'ready')) {
+                const nowMs = currentLaunch.nowMs()
+                const minIntervalMs = Math.max(1, Math.floor(policy.helperHeartbeatMs / 2))
+                if (lastTelemetryHeartbeatMs < 0 || nowMs - lastTelemetryHeartbeatMs >= minIntervalMs) {
+                  lastTelemetryHeartbeatMs = nowMs
+                  emitStatus({
+                    type: 'shell_liveness_telemetry',
+                    kind: 'downstream_heartbeat',
+                    monotonicNs: monotonicPositiveNs(),
+                  })
+                }
+              }
             }
           })
         }

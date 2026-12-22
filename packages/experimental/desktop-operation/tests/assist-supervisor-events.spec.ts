@@ -2297,4 +2297,133 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       expect(typeof errEntry?.reason === 'string' ? errEntry.reason : '', tc.name).toContain(tc.expectedReason)
     }
   })
+
+  it('gates opt-in qualification telemetry on internal-adhoc and forwards validated observer/observation/watchdog events only when opted in', async () => {
+    vi.useFakeTimers()
+    const makeTelLaunch = (signingMode: 'internal-adhoc' | 'public-developer-id', optIn?: boolean) => ({
+      type: 'launch',
+      helperPath: '/virtual/helper',
+      helperArgs: ['--serve', '-'],
+      helperConfig: {
+        mode: 'guide',
+        ...(optIn === undefined ? {} : { internalQualificationTelemetry: optIn }),
+      },
+      signingMode,
+      ...(signingMode === 'public-developer-id' ? { expectedTeamId: 'TEAM123456' } : {}),
+      canonicalAppDataDir: '/virtual/app-data',
+      legacyLockPaths: [],
+      policy: makeGuidePolicy({
+        helperHandshakeTimeoutMs: 500,
+        confirmationTimeoutMs: 1_000,
+        helperHeartbeatMs: 100,
+        helperHeartbeatMissLimit: 2,
+      }),
+    })
+
+    /* 1. Default (omitted) and public-developer-id (even with optIn=true) MUST stay completely inert! */
+    for (const cfg of [
+      { label: 'default-off', signingMode: 'internal-adhoc' as const, optIn: undefined },
+      { label: 'public-blocked', signingMode: 'public-developer-id' as const, optIn: true },
+    ]) {
+      const h = createCliHarness({ childPid: 64200 })
+      const p = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], h.io)
+      h.sendControl(makeTelLaunch(cfg.signingMode, cfg.optIn))
+      await vi.advanceTimersByTimeAsync(10)
+      const sentCfg = JSON.parse(h.child!.stdinChunks[0]!.trim()) as Record<string, unknown>
+      expect(sentCfg.internalQualificationTelemetry, cfg.label).toBe(false)
+      h.child!.emitLine({ event: 'helper_started', pgid: 64200, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+      h.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 1 })
+      h.child!.emitLine({
+        event: 'observer_status',
+        monotonicNs: '110',
+        controlGeneration: 1,
+        observerDisabled: false,
+        observerDegradedOrStopped: false,
+        editBlocked: false,
+      })
+      h.child!.emitLine({ event: 'handshake_ready', workerPid: 64201, ticketId: 't-1', sessionId: 'sess_t-1' })
+      h.child!.emitLine({
+        event: 'observation_sanitized',
+        monotonicNs: '120',
+        controlGeneration: 1,
+        titlesSuppressed: true,
+        maskedCropEmitted: false,
+        ambiguousTitleRefusal: false,
+      })
+      h.child!.emitLine({ event: 'heartbeat' })
+      h.child!.emitLine({ event: 'worker_result', sessionId: 'sess_t-1', outcome: 'completed', verifiedEdits: 0, summary: 'ok' })
+      h.setGroupAlive(false)
+      h.child!.emitExit(0)
+      await vi.advanceTimersByTimeAsync(20)
+      expect(await p, cfg.label).toBe(0)
+      const telTypes = h.parsedStatus().filter(s => (
+        s.type === 'observer_status' || s.type === 'observation_sanitized' || s.type === 'shell_liveness_telemetry'
+      ))
+      expect(telTypes, cfg.label).toEqual([])
+    }
+
+    /* 2. Opt-in internal-adhoc forwards validated telemetry, drops malformed '0'/non-boolean payloads, and emits stall/revoked! */
+    const hOn = createCliHarness({ childPid: 64210, autoExitOnSig: 'none' })
+    const pOn = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], hOn.io)
+    hOn.sendControl(makeTelLaunch('internal-adhoc', true))
+    await vi.advanceTimersByTimeAsync(10)
+    const sentOnCfg = JSON.parse(hOn.child!.stdinChunks[0]!.trim()) as Record<string, unknown>
+    expect(sentOnCfg.internalQualificationTelemetry).toBe(true)
+    hOn.child!.emitLine({ event: 'helper_started', pgid: 64210, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+    hOn.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 1 })
+    hOn.child!.emitLine({
+      event: 'observer_status',
+      monotonicNs: '0',
+      controlGeneration: 1,
+      observerDisabled: false,
+      observerDegradedOrStopped: false,
+      editBlocked: false,
+    })
+    hOn.child!.emitLine({
+      event: 'observer_status',
+      monotonicNs: '110',
+      controlGeneration: 1,
+      observerDisabled: false,
+      observerDegradedOrStopped: false,
+      editBlocked: false,
+    })
+    hOn.child!.emitLine({ event: 'handshake_ready', workerPid: 64211, ticketId: 't-on', sessionId: 'sess_t-on' })
+    hOn.child!.emitLine({
+      event: 'observation_sanitized',
+      monotonicNs: '120',
+      controlGeneration: 1,
+      titlesSuppressed: true,
+      maskedCropEmitted: false,
+      ambiguousTitleRefusal: false,
+    })
+    hOn.child!.emitLine({ event: 'heartbeat' })
+    /* Advance past upstream shell heartbeat budget (200ms) so watchdog triggers real shell-hang stall telemetry! */
+    hOn.advanceNow(250)
+    await vi.advanceTimersByTimeAsync(250)
+    hOn.setGroupAlive(false)
+    hOn.child!.emitExit(0)
+    await vi.advanceTimersByTimeAsync(20)
+    await pOn
+
+    const out = hOn.parsedStatus()
+    expect(out).toContainEqual({
+      type: 'observer_status',
+      monotonicNs: '110',
+      controlGeneration: 1,
+      observerDisabled: false,
+      observerDegradedOrStopped: false,
+      editBlocked: false,
+    })
+    expect(out).toContainEqual({
+      type: 'observation_sanitized',
+      monotonicNs: '120',
+      controlGeneration: 1,
+      titlesSuppressed: true,
+      maskedCropEmitted: false,
+      ambiguousTitleRefusal: false,
+    })
+    const liveness = out.filter(s => s.type === 'shell_liveness_telemetry')
+    expect(liveness.map(e => e.kind)).toEqual(['downstream_heartbeat', 'shell_stall_detected', 'watchdog_revoked'])
+    expect(liveness[1]?.pipeRemainedOpen).toBe(true)
+  })
 })

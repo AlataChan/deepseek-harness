@@ -153,7 +153,25 @@ export type AssistLaunchRefusalCode =
 /** Native control bar or observer transition action emitted by the signed helper. */
 export type DesktopAssistControlAction = 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause'
 
-/** Typed progress, native control, refusal, or terminal event relayed from the sealed helper and worker. */
+/** Top-level correlation envelope stamped by the owning Host launch onto opt-in qualification telemetry. */
+export interface DesktopAssistTelemetryEnvelope {
+  readonly runId: string
+  readonly identityBound: boolean
+  readonly sessionId?: string
+  readonly controlGeneration: number
+  readonly helperPid: number
+  readonly workerPid?: number
+  readonly monotonicNs: string
+}
+
+/** Valid shell-liveness watchdog telemetry milestones emitted under opt-in qualification telemetry. */
+export type DesktopAssistShellLivenessKind =
+  | 'downstream_heartbeat'
+  | 'shell_stall_detected'
+  | 'watchdog_revoked'
+  | 'watchdog_terminated'
+
+/** Typed progress, native control, refusal, opt-in telemetry, or terminal event relayed from the sealed helper and worker. */
 export type DesktopAssistHostEvent =
   | { readonly type: 'native_start_confirmed'; readonly monotonicNs: string; readonly revocationSeq: number }
   | {
@@ -162,6 +180,27 @@ export type DesktopAssistHostEvent =
     readonly monotonicNs: string
     readonly revocationSeq: number
   }
+  | (DesktopAssistTelemetryEnvelope & {
+    readonly type: 'observation_sanitized'
+    readonly titlesSuppressed: boolean
+    readonly maskedCropEmitted: boolean
+    readonly ambiguousTitleRefusal: boolean
+  })
+  | (DesktopAssistTelemetryEnvelope & {
+    readonly type: 'observer_status'
+    readonly observerDisabled: boolean
+    readonly observerDegradedOrStopped: boolean
+    readonly editBlocked: boolean
+  })
+  | (DesktopAssistTelemetryEnvelope & {
+    readonly type: 'shell_liveness_telemetry'
+    readonly kind: DesktopAssistShellLivenessKind
+    readonly pipeRemainedOpen?: boolean
+    readonly foregroundPingOnly?: boolean
+    readonly survivingTokenHolderCount?: number
+    readonly flockFreeAfterTeardown?: boolean
+    readonly replacementReconcileConfirmed?: boolean
+  })
   | { readonly type: 'step_guidance'; readonly label: string; readonly instruction: string }
   | {
     readonly type: 'edit_outcome'
@@ -194,6 +233,12 @@ export interface DesktopAssistLaunchRequest {
   readonly locale?: 'en' | 'zh'
   readonly signingMode?: AssistSigningVerificationMode
   readonly expectedTeamId?: string
+  /**
+   * Opt-in internal qualification telemetry flag (default `false`). Active ONLY when combined with
+   * a verified sealed `internal-adhoc` bundle and valid fixture target; completely inert on public
+   * or unverified profiles and never grants any capability.
+   */
+  readonly internalQualificationTelemetry?: boolean
   readonly onEvent?: (event: DesktopAssistHostEvent) => void
 }
 
@@ -3041,8 +3086,21 @@ export class DesktopAssistService {
       }
 
       const CANONICAL_UINT64_DECIMAL_RE = /^(0|[1-9][0-9]{0,19})$/
+      const POSITIVE_UINT64_DECIMAL_RE = /^[1-9][0-9]{0,19}$/
       const MAX_UINT64 = 18_446_744_073_709_551_615n
+      const telemetryEnabled = request.internalQualificationTelemetry === true
+        && signingMode === 'internal-adhoc'
+        && request.targetPid > 1
+        && request.targetBundleId.trim().length > 0
+      const monotonicPositiveNs = (): string => {
+        const ns = process.hrtime.bigint()
+        return (ns > 0n ? ns : 1n).toString()
+      }
       let helperPublishedSeen = false
+      let publishedHelperPid: number | undefined
+      let verifiedWorkerPid: number | undefined
+      let latestControlGeneration = 0
+      let watchdogRevokedRun = false
       let nativeStopSeen = false
       let nativePaused = false
       let supervisorErrorSeen = false
@@ -3055,6 +3113,36 @@ export class DesktopAssistService {
       let terminalResultReceived = false
       let terminalResultSettled = false
       let terminalResult: DesktopAssistTerminalResult | undefined
+      const buildTelemetryEnvelope = (
+        rawMonotonicNs: unknown,
+        rawControlGeneration?: unknown,
+      ): DesktopAssistTelemetryEnvelope | undefined => {
+        if (!telemetryEnabled || publishedHelperPid === undefined || publishedHelperPid <= 1) return undefined
+        if (typeof rawMonotonicNs !== 'string' || !POSITIVE_UINT64_DECIMAL_RE.test(rawMonotonicNs)) return undefined
+        if (BigInt(rawMonotonicNs) > MAX_UINT64) return undefined
+        let controlGeneration = latestControlGeneration
+        if (
+          typeof rawControlGeneration === 'number'
+          && Number.isSafeInteger(rawControlGeneration)
+          && rawControlGeneration >= 0
+        ) {
+          controlGeneration = Math.max(controlGeneration, rawControlGeneration)
+          latestControlGeneration = controlGeneration
+        }
+        const wPid = verifiedWorkerPid
+        const identityBound = handshakeAccepted
+          && wPid !== undefined
+          && wPid > 1
+          && activeSessionId === boundSessionId
+        return {
+          runId,
+          identityBound,
+          ...(identityBound ? { sessionId: boundSessionId, workerPid: wPid } : {}),
+          controlGeneration,
+          helperPid: publishedHelperPid,
+          monotonicNs: rawMonotonicNs,
+        }
+      }
       let resolveTerminalResult!: (res: DesktopAssistTerminalResult | undefined) => void
       const resultPromise = new Promise<DesktopAssistTerminalResult | undefined>((res) => {
         resolveTerminalResult = res
@@ -3175,6 +3263,7 @@ export class DesktopAssistService {
               const hpath = typeof ev.helperPath === 'string' ? ev.helperPath : sealed.helperPath
               if (hp > 1 && hpg === hp && hpg !== hostPgid && hpg !== verifiedSupPgid) {
                 helperPublishedSeen = true
+                publishedHelperPid = hp
                 finishPub({ ok: true, helperPid: hp, helperPgid: hpg, helperPath: hpath })
               } else {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
@@ -3203,6 +3292,7 @@ export class DesktopAssistService {
                 return
               }
               startConfirmedSeen = true
+              latestControlGeneration = Math.max(latestControlGeneration, coords.revocationSeq)
               void enqueueRecordPublish(latest => ({
                 ...latest,
                 startConfirmed: true,
@@ -3296,6 +3386,7 @@ export class DesktopAssistService {
               } else if (action === 'resume') {
                 nativePaused = false
               }
+              latestControlGeneration = Math.max(latestControlGeneration, coords.revocationSeq)
               request.onEvent?.({
                 type: 'control_event',
                 action,
@@ -3341,6 +3432,9 @@ export class DesktopAssistService {
               })).then(() => {
                 if (linkageViolatedError !== undefined || supervisorErrorSeen) return
                 handshakeAccepted = true
+                if (rawWorkerPid !== undefined && Number.isSafeInteger(rawWorkerPid) && rawWorkerPid > 1) {
+                  verifiedWorkerPid = rawWorkerPid
+                }
                 settleHandshakeReady({
                   ok: true,
                   ...(rawWorkerPid === undefined ? {} : { workerPid: rawWorkerPid }),
@@ -3352,6 +3446,72 @@ export class DesktopAssistService {
                   'SESSION_ID_PUBLISH_FAILED',
                   `failed to durably associate sessionId '${boundSessionId}' in active-teardown.json: ${errMsg}`,
                 )
+              })
+            } else if (ev.type === 'observation_sanitized') {
+              if (!telemetryEnabled || isStatusTerminal() || !helperPublishedSeen || !handshakeSeen || nativeStopSeen) return
+              if (
+                typeof ev.titlesSuppressed !== 'boolean'
+                || typeof ev.maskedCropEmitted !== 'boolean'
+                || typeof ev.ambiguousTitleRefusal !== 'boolean'
+              ) {
+                return
+              }
+              const env = buildTelemetryEnvelope(ev.monotonicNs, ev.controlGeneration)
+              if (env === undefined) return
+              request.onEvent?.({
+                ...env,
+                type: 'observation_sanitized',
+                titlesSuppressed: ev.titlesSuppressed,
+                maskedCropEmitted: ev.maskedCropEmitted,
+                ambiguousTitleRefusal: ev.ambiguousTitleRefusal,
+              })
+            } else if (ev.type === 'observer_status') {
+              if (!telemetryEnabled || isStatusTerminal() || !helperPublishedSeen || nativeStopSeen) return
+              if (
+                typeof ev.observerDisabled !== 'boolean'
+                || typeof ev.observerDegradedOrStopped !== 'boolean'
+                || typeof ev.editBlocked !== 'boolean'
+              ) {
+                return
+              }
+              const env = buildTelemetryEnvelope(ev.monotonicNs, ev.controlGeneration)
+              if (env === undefined) return
+              request.onEvent?.({
+                ...env,
+                type: 'observer_status',
+                observerDisabled: ev.observerDisabled,
+                observerDegradedOrStopped: ev.observerDegradedOrStopped,
+                editBlocked: ev.editBlocked,
+              })
+            } else if (ev.type === 'shell_liveness_telemetry') {
+              if (!telemetryEnabled || isStatusTerminal() || !helperPublishedSeen) return
+              const kind = ev.kind
+              if (
+                kind !== 'downstream_heartbeat'
+                && kind !== 'shell_stall_detected'
+                && kind !== 'watchdog_revoked'
+                && kind !== 'watchdog_terminated'
+              ) {
+                return
+              }
+              const env = buildTelemetryEnvelope(ev.monotonicNs, ev.controlGeneration)
+              if (env === undefined) return
+              if (kind === 'shell_stall_detected' || kind === 'watchdog_revoked') {
+                watchdogRevokedRun = true
+              }
+              request.onEvent?.({
+                ...env,
+                type: 'shell_liveness_telemetry',
+                kind,
+                ...(typeof ev.pipeRemainedOpen === 'boolean' ? { pipeRemainedOpen: ev.pipeRemainedOpen } : {}),
+                foregroundPingOnly: shellChannel.carrierKind === 'tauri-ax-probe',
+                ...(typeof ev.survivingTokenHolderCount === 'number' && Number.isSafeInteger(ev.survivingTokenHolderCount) && ev.survivingTokenHolderCount >= 0
+                  ? { survivingTokenHolderCount: ev.survivingTokenHolderCount }
+                  : {}),
+                ...(typeof ev.flockFreeAfterTeardown === 'boolean' ? { flockFreeAfterTeardown: ev.flockFreeAfterTeardown } : {}),
+                ...(typeof ev.replacementReconcileConfirmed === 'boolean'
+                  ? { replacementReconcileConfirmed: ev.replacementReconcileConfirmed }
+                  : {}),
               })
             } else if (ev.type === 'step_guidance') {
               if (isStatusTerminal() || !helperPublishedSeen || !handshakeSeen || nativeStopSeen) return
@@ -3459,9 +3619,37 @@ export class DesktopAssistService {
       const upstreamBudgetMs = this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit
       const hostStopRef: { current?: () => void } = {}
 
+      const emitHostWatchdogStallTelemetry = (): void => {
+        if (!telemetryEnabled || watchdogRevokedRun || !helperPublishedSeen) return
+        watchdogRevokedRun = true
+        const pipeRemainedOpen = controlStream !== undefined && controlStream !== null && !controlStream.destroyed
+        const foregroundPingOnly = shellChannel.carrierKind === 'tauri-ax-probe'
+        const stallEnv = buildTelemetryEnvelope(monotonicPositiveNs())
+        if (stallEnv !== undefined) {
+          request.onEvent?.({
+            ...stallEnv,
+            type: 'shell_liveness_telemetry',
+            kind: 'shell_stall_detected',
+            pipeRemainedOpen,
+            foregroundPingOnly,
+          })
+        }
+        const revokeEnv = buildTelemetryEnvelope(monotonicPositiveNs())
+        if (revokeEnv !== undefined) {
+          request.onEvent?.({
+            ...revokeEnv,
+            type: 'shell_liveness_telemetry',
+            kind: 'watchdog_revoked',
+            pipeRemainedOpen,
+            foregroundPingOnly,
+          })
+        }
+      }
+
       disposePong = shellChannel.onVerifiedShellPong(() => {
         const now = activeHostOps.nowMs()
         if (now - lastVerifiedShellPongMs >= upstreamBudgetMs) {
+          emitHostWatchdogStallTelemetry()
           hostStopRef.current?.()
           return
         }
@@ -3480,6 +3668,7 @@ export class DesktopAssistService {
             clearInterval(hostWatchdogTimer)
             hostWatchdogTimer = undefined
           }
+          emitHostWatchdogStallTelemetry()
           sendControl({ type: 'stop' })
           if (controlStream && 'end' in controlStream) controlStream.end()
           hostStopRef.current?.()
@@ -3490,6 +3679,7 @@ export class DesktopAssistService {
       const helperConfig = {
         ticketId: runTicketId,
         signingMode,
+        ...(telemetryEnabled ? { internalQualificationTelemetry: true } : {}),
         ...(request.expectedTeamId === undefined ? {} : { expectedTeamId: request.expectedTeamId }),
         nodePath: sealed.nodePath,
         workerEntry: sealed.workerEntry,
@@ -3642,6 +3832,20 @@ export class DesktopAssistService {
               }
             }
             await activeLeaseSet.release()
+            if (telemetryEnabled && watchdogRevokedRun) {
+              const flockFree = await activeTeardownOps.probeFlockFree(canonicalLockPath)
+              const termEnv = buildTelemetryEnvelope(monotonicPositiveNs())
+              if (termEnv !== undefined) {
+                request.onEvent?.({
+                  ...termEnv,
+                  type: 'shell_liveness_telemetry',
+                  kind: 'watchdog_terminated',
+                  foregroundPingOnly: shellChannel.carrierKind === 'tauri-ax-probe',
+                  survivingTokenHolderCount: 0,
+                  flockFreeAfterTeardown: flockFree,
+                })
+              }
+            }
           } else {
             this.retainPartialCleanupOwnership({
               leaseSet: activeLeaseSet,

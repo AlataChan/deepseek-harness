@@ -152,6 +152,8 @@ final class AssistControlState: @unchecked Sendable {
   private var _lastHostRevocationSeq: UInt64 = 0
   private var _hasHostEvent = false
   private var _lastConsumedPauseSeq: UInt64 = 0
+  private var _qualificationTelemetryEnabled = false
+  private var _lastObserverTelemetryKey: String? = nil
   private var _pendingWorkerEvents: [RecordedControlTransition] = []
   private var _pendingHostEvents: [RecordedControlTransition] = []
   let wakeReadFd: Int32
@@ -396,6 +398,50 @@ final class AssistControlState: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return _workerReady
+  }
+
+  func setQualificationTelemetryEnabled(_ enabled: Bool) {
+    lock.lock()
+    _qualificationTelemetryEnabled = enabled
+    lock.unlock()
+  }
+
+  var isQualificationTelemetryEnabled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _qualificationTelemetryEnabled
+  }
+
+  /// Emit one bounded `observer_status` telemetry transition ONLY when opted in and state changes.
+  func emitObserverStatusTransitionIfChanged(
+    observerDisabled: Bool,
+    observerDegradedOrStopped: Bool,
+    editBlocked: Bool,
+    controlGeneration: UInt64,
+    sink: ([String: Any]) -> Void
+  ) {
+    lock.lock()
+    guard _qualificationTelemetryEnabled else {
+      lock.unlock()
+      return
+    }
+    let key = "\(observerDisabled ? 1 : 0):\(observerDegradedOrStopped ? 1 : 0):\(editBlocked ? 1 : 0)"
+    if _lastObserverTelemetryKey == key {
+      lock.unlock()
+      return
+    }
+    _lastObserverTelemetryKey = key
+    let ts = assist_monotonic_ns()
+    lock.unlock()
+    guard ts > 0 else { return }
+    sink([
+      "event": "observer_status",
+      "monotonicNs": String(ts),
+      "controlGeneration": controlGeneration,
+      "observerDisabled": observerDisabled,
+      "observerDegradedOrStopped": observerDegradedOrStopped,
+      "editBlocked": editBlocked,
+    ])
   }
 
   /// Handle native bar primary button click atomically:
@@ -1679,6 +1725,10 @@ func runServe(configPath: String) {
     exit(1)
   }
 
+  let rawCfgObj = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any]
+  let telemetryOptIn = cfg.signingMode == "internal-adhoc"
+    && ((rawCfgObj?["internalQualificationTelemetry"] as? Bool) == true)
+
   guard cfg.mode == "guide" || cfg.mode == "edit" else {
     emitJSON(["ok": false, "phase": "config", "error": "invalid assistance mode: \(cfg.mode)"])
     exit(1)
@@ -1954,7 +2004,19 @@ func runServe(configPath: String) {
   }
 
   /* Start input observer BEFORE spawning worker; edit mode REQUIRES healthy observer! */
+  controlState.setQualificationTelemetryEnabled(telemetryOptIn)
   let tapStarted = assist_observer_start(cfg.targetPid, true)
+  if telemetryOptIn {
+    var obsInitSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&obsInitSnap)
+    controlState.emitObserverStatusTransitionIfChanged(
+      observerDisabled: !tapStarted,
+      observerDegradedOrStopped: !tapStarted,
+      editBlocked: (cfg.mode == "edit") && !tapStarted,
+      controlGeneration: obsInitSnap.revocation_seq,
+      sink: emitJSON
+    )
+  }
   if controlState.isCancelledOrStopped() {
     assist_observer_stop()
     controlState.flushHostEvents(emitJSON)
@@ -2299,6 +2361,19 @@ func runServe(configPath: String) {
     func flushPendingControlEvents() -> Bool {
       if controlState.syncCurrentObserverState() {
         onObserverPaused(true)
+      }
+      if controlState.isQualificationTelemetryEnabled {
+        var healthSnap = AssistObserverSnapshot()
+        assist_observer_snapshot(&healthSnap)
+        if !healthSnap.tap_healthy {
+          controlState.emitObserverStatusTransitionIfChanged(
+            observerDisabled: false,
+            observerDegradedOrStopped: true,
+            editBlocked: cfgMode == "edit",
+            controlGeneration: healthSnap.revocation_seq,
+            sink: emitJSON
+          )
+        }
       }
       controlState.flushHostEvents(emitJSON)
       let events = controlState.drainWorkerControlEvents()
@@ -2734,6 +2809,62 @@ func runServe(configPath: String) {
         respObj = ["ok": true, "revocationSeq": postSnap.revocation_seq, "latencyNs": postSnap.last_revocation_latency_ns]
       default:
         respObj = ["ok": false, "error": "unsupported op: \(op)"]
+      }
+
+      if controlState.isQualificationTelemetryEnabled {
+        if op == "observe_app" {
+          let obsOk = (respObj["ok"] as? Bool) == true
+          let obsErr = (respObj["error"] as? String) ?? ""
+          let ambiguousRefusal = !obsOk && (
+            obsErr.contains("ambiguous") || obsErr.contains("duplicate_title") || obsErr.contains("title")
+          )
+          if obsOk || ambiguousRefusal {
+            var perms = AssistPermissions()
+            assist_check_permissions(&perms)
+            var telSnap = AssistObserverSnapshot()
+            assist_observer_snapshot(&telSnap)
+            let windowsArr = respObj["windows"] as? [[String: Any]] ?? []
+            let explicitSuppressed = respObj["titlesSuppressed"] as? Bool
+            let allTitlesBlank = !windowsArr.isEmpty && windowsArr.allSatisfy {
+              (($0["title"] as? String) ?? "").isEmpty
+            }
+            let titlesSuppressed = explicitSuppressed ?? (!perms.screen_recording || allTitlesBlank)
+            let maskedCropEmitted = (respObj["maskedCropEmitted"] as? Bool == true)
+              || (respObj["maskedImage"] != nil)
+              || (respObj["maskedCrop"] != nil)
+            let telNs = assist_monotonic_ns()
+            if telNs > 0 {
+              emitJSON([
+                "event": "observation_sanitized",
+                "monotonicNs": String(telNs),
+                "controlGeneration": telSnap.revocation_seq,
+                "titlesSuppressed": titlesSuppressed,
+                "maskedCropEmitted": maskedCropEmitted,
+                "ambiguousTitleRefusal": ambiguousRefusal,
+              ])
+            }
+          }
+        } else if op == "propose_edit" {
+          let editOk = (respObj["ok"] as? Bool) == true
+          let editDetail = (respObj["detail"] as? String) ?? ""
+          if !editOk && editDetail.contains("ambiguous") {
+            var perms = AssistPermissions()
+            assist_check_permissions(&perms)
+            var telSnap = AssistObserverSnapshot()
+            assist_observer_snapshot(&telSnap)
+            let telNs = assist_monotonic_ns()
+            if telNs > 0 {
+              emitJSON([
+                "event": "observation_sanitized",
+                "monotonicNs": String(telNs),
+                "controlGeneration": telSnap.revocation_seq,
+                "titlesSuppressed": !perms.screen_recording,
+                "maskedCropEmitted": false,
+                "ambiguousTitleRefusal": true,
+              ])
+            }
+          }
+        }
       }
 
       if let d = try? JSONSerialization.data(withJSONObject: respObj) {

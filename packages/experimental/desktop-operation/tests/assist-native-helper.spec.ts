@@ -1043,6 +1043,22 @@ assertEq(h10[3]["action"] as? String ?? "", "stop", "s10.stopFollows")
 assertEq(h10[3]["monotonicNs"] as? String ?? "", "200", "s10.stopTime200")
 assertEq(h10[3]["revocationSeq"] as? UInt64 ?? 0, 3, "s10.stopSeq3")
 
+// 11. Opt-in observer_status telemetry is inert by default, deduplicates identical states, and emits bounded transitions!
+resetFake(100)
+let s11 = AssistControlState(initialUpstreamDeadlineNs: 10_000)
+var t11: [[String: Any]] = []
+s11.emitObserverStatusTransitionIfChanged(observerDisabled: false, observerDegradedOrStopped: false, editBlocked: false, controlGeneration: 1) { t11.append($0) }
+assertEq(t11.count, 0, "s11.inertByDefault")
+s11.setQualificationTelemetryEnabled(true)
+s11.emitObserverStatusTransitionIfChanged(observerDisabled: false, observerDegradedOrStopped: false, editBlocked: false, controlGeneration: 1) { t11.append($0) }
+s11.emitObserverStatusTransitionIfChanged(observerDisabled: false, observerDegradedOrStopped: false, editBlocked: false, controlGeneration: 1) { t11.append($0) }
+assertEq(t11.count, 1, "s11.boundedDedup")
+fakeClockNs = 200
+s11.emitObserverStatusTransitionIfChanged(observerDisabled: false, observerDegradedOrStopped: true, editBlocked: true, controlGeneration: 2) { t11.append($0) }
+assertEq(t11.count, 2, "s11.degradedTransitionEmitted")
+assertEq(t11[1]["monotonicNs"] as? String ?? "", "200", "s11.ts200")
+assertEq(t11[1]["observerDegradedOrStopped"] as? Bool ?? false, true, "s11.degradedTrue")
+
 print("RELAY1_SWIFT_OK")
 `
       const harnessPath = join(swiftDir, 'relay1_harness.swift')

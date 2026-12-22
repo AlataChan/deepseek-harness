@@ -2256,7 +2256,7 @@ rl.on('line', (line) => {
       let failedPostUnlinkFsyncOnce = false
       const svc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
         shellLivenessChannel: createFakeShellChannel(),
-        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 500, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
+        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 1000, helperHeartbeatMissLimit: 3, helperShutdownGraceMs: 40 }),
         teardownOps: makeSimulatedTeardownOps(dir, {
           probeFlockFree: probeLockFree,
           writeTempAndFsync: async (tempPath, content) => {
@@ -2422,7 +2422,7 @@ rl.on('line', (line) => {
       let failDirFsync = true
       const svc = new DesktopAssistService({}, [leg1, leg2], makeHostOps(bundle.nodePath, dir, appData, {
         shellLivenessChannel: createFakeShellChannel(),
-        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 500, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
+        sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 1000, helperHeartbeatMissLimit: 3, helperShutdownGraceMs: 40 }),
         teardownOps: makeSimulatedTeardownOps(dir, {
           probeFlockFree: probeRealFlockFree,
           writeTempAndFsync: async (tempPath, content) => {
@@ -2644,4 +2644,250 @@ rl.on('line', (line) => {
       expect(histBAfter.tasks.find(t => t.sessionId === proofObjA.sessionId)?.teardownConfirmed).toBe(false)
     }
   }, 30_000)
+
+  it('stamps authoritative Host run/session/PID correlation on opt-in qualification telemetry and keeps default/public launches inert', async () => {
+    const telHelperScript = `
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedTask = (dshHome, sessionId) => {
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify({
+        schemaRevision: 3,
+        sessionId,
+        createdAtMs: Date.now(),
+        appDisplayName: 'Telemetry Fixture',
+        mode: 'guide',
+        teardownConfirmed: false,
+      }),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+ctrl.on('end', () => { __cleanExit(0) })
+ctrl.on('close', () => { __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'opt-in'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const ownSid = 'sess_' + ticketId
+    seedTask(msg.helperConfig?.dshHome || '', ownSid)
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 1 })
+    /* Pre-handshake observer_status (spoofed foreign tags MUST be ignored and identityBound MUST be false!). */
+    emit({
+      type: 'observer_status',
+      runId: 'spoofed-foreign-run',
+      sessionId: 'spoofed-foreign-session',
+      helperPid: 999999,
+      workerPid: 888888,
+      monotonicNs: '110',
+      controlGeneration: 1,
+      observerDisabled: false,
+      observerDegradedOrStopped: false,
+      editBlocked: false,
+    })
+    /* Malformed '0' timestamp MUST be dropped silently! */
+    emit({
+      type: 'observer_status',
+      monotonicNs: '0',
+      controlGeneration: 1,
+      observerDisabled: true,
+      observerDegradedOrStopped: true,
+      editBlocked: true,
+    })
+    emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+    if (mode !== 'stall') {
+      setTimeout(() => {
+        emit({
+          type: 'observation_sanitized',
+          runId: 'spoofed-run',
+          sessionId: 'spoofed-session',
+          monotonicNs: '200',
+          controlGeneration: 1,
+          titlesSuppressed: true,
+          maskedCropEmitted: false,
+          ambiguousTitleRefusal: false,
+        })
+        emit({
+          type: 'shell_liveness_telemetry',
+          kind: 'downstream_heartbeat',
+          monotonicNs: '210',
+        })
+      }, 30)
+    }
+  } else if (msg.type === 'stop') {
+    __cleanExit(0)
+  }
+})
+`
+    /* 1. Default-off (omitted) and public-developer-id MUST emit ZERO telemetry events! */
+    for (const offCase of [
+      { label: 'default-off', signingMode: 'internal-adhoc' as const, optIn: undefined },
+      { label: 'public-denied', signingMode: 'public-developer-id' as const, optIn: true },
+    ]) {
+      const dir = await makeTempDir(`assist-tel-${offCase.label}-`)
+      const appData = join(dir, 'app-data')
+      await mkdir(appData, { recursive: true })
+      const w = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+      w.close()
+      const bundle = await createFakeSealedBundle(dir, telHelperScript)
+      const events: Array<Record<string, unknown>> = []
+      const svc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        teardownOps: makeSimulatedTeardownOps(dir).ops,
+      }))
+      const out = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, {
+        mode: 'guide',
+        taskText: 'opt-in',
+        signingMode: offCase.signingMode,
+        ...(offCase.signingMode === 'public-developer-id' ? { expectedTeamId: 'TEAM123456' } : {}),
+        ...(offCase.optIn === undefined ? {} : { internalQualificationTelemetry: offCase.optIn }),
+        onEvent: (ev) => { events.push({ ...ev }) },
+      }))
+      expect(out.ok, offCase.label).toBe(true)
+      if (out.ok) {
+        expect((await out.handshakeReady).ok, offCase.label).toBe(true)
+        await new Promise(r => setTimeout(r, 80))
+        expect((await out.stop()).confirmed, offCase.label).toBe(true)
+        await out.exited
+      }
+      expect(events.filter(e => (
+        e.type === 'observer_status' || e.type === 'observation_sanitized' || e.type === 'shell_liveness_telemetry'
+      )), offCase.label).toEqual([])
+    }
+
+    /* 2. Opt-in internal-adhoc stamps exact Host runId/helperPid, leaves pre-handshake identityBound=false without sessionId/workerPid,
+       and binds sessionId + workerPid ONLY once handshake settles (overwriting any spoofed tags)! */
+    const dirOn = await makeTempDir('assist-tel-opt-in-')
+    const appDataOn = join(dirOn, 'app-data')
+    await mkdir(appDataOn, { recursive: true })
+    const wOn = await AssistActionsWriter.open(join(dirOn, 'desktop-assist-actions.sqlite'), 100)
+    wOn.close()
+    const bundleOn = await createFakeSealedBundle(dirOn, telHelperScript)
+    const eventsOn: Array<Record<string, unknown>> = []
+    const svcOn = new DesktopAssistService({}, [], makeHostOps(bundleOn.nodePath, dirOn, appDataOn, {
+      shellLivenessChannel: createFakeShellChannel(),
+      teardownOps: makeSimulatedTeardownOps(dirOn).ops,
+    }))
+    const outOn = await svcOn.launchTask(makeLaunchRequest(bundleOn.fixtureDocPath, {
+      mode: 'guide',
+      taskText: 'opt-in',
+      internalQualificationTelemetry: true,
+      onEvent: (ev) => { eventsOn.push({ ...ev }) },
+    }))
+    expect(outOn.ok).toBe(true)
+    if (outOn.ok) {
+      const hs = await outOn.handshakeReady
+      expect(hs.ok).toBe(true)
+      await expect.poll(() => eventsOn.some(e => e.type === 'shell_liveness_telemetry'), { timeout: 2_000 }).toBe(true)
+      expect((await outOn.stop()).confirmed).toBe(true)
+      await outOn.exited
+
+      const preObs = eventsOn.find(e => e.type === 'observer_status')
+      expect(preObs).toMatchObject({
+        type: 'observer_status',
+        runId: outOn.runId,
+        identityBound: false,
+        controlGeneration: 1,
+        helperPid: SYNTHETIC_HELPER_PID,
+        monotonicNs: '110',
+        observerDisabled: false,
+        observerDegradedOrStopped: false,
+        editBlocked: false,
+      })
+      expect(preObs?.sessionId).toBeUndefined()
+      expect(preObs?.workerPid).toBeUndefined()
+
+      const postSan = eventsOn.find(e => e.type === 'observation_sanitized')
+      expect(postSan).toMatchObject({
+        type: 'observation_sanitized',
+        runId: outOn.runId,
+        identityBound: true,
+        sessionId: hs.sessionId,
+        workerPid: SYNTHETIC_WORKER_PID,
+        helperPid: SYNTHETIC_HELPER_PID,
+        controlGeneration: 1,
+        monotonicNs: '200',
+        titlesSuppressed: true,
+        maskedCropEmitted: false,
+        ambiguousTitleRefusal: false,
+      })
+
+      const postHb = eventsOn.find(e => e.type === 'shell_liveness_telemetry' && e.kind === 'downstream_heartbeat')
+      expect(postHb).toMatchObject({
+        type: 'shell_liveness_telemetry',
+        kind: 'downstream_heartbeat',
+        runId: outOn.runId,
+        identityBound: true,
+        sessionId: hs.sessionId,
+        workerPid: SYNTHETIC_WORKER_PID,
+        helperPid: SYNTHETIC_HELPER_PID,
+        monotonicNs: '210',
+      })
+    }
+
+    /* 3. Host watchdog stall emits shell_stall_detected -> watchdog_revoked -> watchdog_terminated with measured teardown! */
+    const dirStall = await makeTempDir('assist-tel-stall-')
+    const appDataStall = join(dirStall, 'app-data')
+    await mkdir(appDataStall, { recursive: true })
+    const wStall = await AssistActionsWriter.open(join(dirStall, 'desktop-assist-actions.sqlite'), 100)
+    wStall.close()
+    const bundleStall = await createFakeSealedBundle(dirStall, telHelperScript)
+    const stallEvents: Array<Record<string, unknown>> = []
+    const svcStall = new DesktopAssistService({}, [], makeHostOps(bundleStall.nodePath, dirStall, appDataStall, {
+      shellLivenessChannel: createFakeShellChannel(),
+      sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 180, helperHeartbeatMissLimit: 2, helperShutdownGraceMs: 40 }),
+      teardownOps: makeSimulatedTeardownOps(dirStall, { probeFlockFree: probeRealFlockFree }).ops,
+    }))
+    const outStall = await svcStall.launchTask(makeLaunchRequest(bundleStall.fixtureDocPath, {
+      mode: 'guide',
+      taskText: 'stall',
+      internalQualificationTelemetry: true,
+      onEvent: (ev) => { stallEvents.push({ ...ev }) },
+    }))
+    expect(outStall.ok).toBe(true)
+    if (outStall.ok) {
+      expect((await outStall.handshakeReady).ok).toBe(true)
+      await outStall.exited
+      await expect.poll(
+        () => stallEvents.some(e => e.type === 'shell_liveness_telemetry' && e.kind === 'watchdog_terminated'),
+        { timeout: 2_500 },
+      ).toBe(true)
+      const livenessKinds = stallEvents
+        .filter(e => e.type === 'shell_liveness_telemetry')
+        .map(e => e.kind)
+      expect(livenessKinds).toEqual(['shell_stall_detected', 'watchdog_revoked', 'watchdog_terminated'])
+      const termEv = stallEvents.find(e => e.type === 'shell_liveness_telemetry' && e.kind === 'watchdog_terminated')
+      expect(termEv?.runId).toBe(outStall.runId)
+      expect(termEv?.survivingTokenHolderCount).toBe(0)
+      expect(termEv?.flockFreeAfterTeardown).toBe(true)
+      expect(termEv?.replacementReconcileConfirmed).toBeUndefined()
+    }
+  }, 20_000)
 })
