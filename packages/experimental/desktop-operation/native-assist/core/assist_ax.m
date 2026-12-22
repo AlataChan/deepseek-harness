@@ -717,30 +717,39 @@ static bool register_observed_control(
   return true;
 }
 
-/* Normalize an absolute POSIX path without stripping leading or trailing whitespace.
-   Resolves `.` and `..` segments and collapses redundant slashes while preserving exact
-   literal filename bytes (so `/tmp/fixtureA` and `/tmp/fixtureA ` remain strictly distinct). */
-static NSString *normalize_posix_abs_path(NSString *fsPath) {
+/* Reject any path containing `.` or `..` traversal segments before URL or lexical normalization
+   so symlinks such as `scope/jump/../fixtureA` can NEVER be lexically collapsed onto `scope/fixtureA`. */
+static bool path_has_dot_segments(NSString *path) {
+  if (path == nil || path.length == 0) return true;
+  NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
+  for (NSString *seg in parts) {
+    if ([seg isEqualToString:@"."] || [seg isEqualToString:@".."]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Collapse redundant slashes without stripping whitespace or collapsing `.`/`..` segments. */
+static NSString *collapse_redundant_slashes(NSString *fsPath) {
   if (fsPath == nil || fsPath.length == 0 || ![fsPath hasPrefix:@"/"]) return nil;
   NSArray<NSString *> *parts = [fsPath componentsSeparatedByString:@"/"];
-  NSMutableArray<NSString *> *stack = [NSMutableArray arrayWithCapacity:parts.count];
+  NSMutableArray<NSString *> *kept = [NSMutableArray arrayWithCapacity:parts.count];
   for (NSString *seg in parts) {
-    if (seg.length == 0 || [seg isEqualToString:@"."]) continue;
-    if ([seg isEqualToString:@".."]) {
-      if (stack.count > 0) [stack removeLastObject];
-      continue;
-    }
-    [stack addObject:seg];
+    if (seg.length == 0) continue;
+    if ([seg isEqualToString:@"."] || [seg isEqualToString:@".."]) return nil;
+    [kept addObject:seg];
   }
-  if (stack.count == 0) return @"/";
-  return [@"/" stringByAppendingString:[stack componentsJoinedByString:@"/"]];
+  if (kept.count == 0) return @"/";
+  return [@"/" stringByAppendingString:[kept componentsJoinedByString:@"/"]];
 }
 
 /* Canonicalize an unambiguous local document identity (`file://` URL with empty/localhost
-   authority or absolute POSIX path). Never trims leading/trailing whitespace so distinct
-   paths such as `fixtureA` and `fixtureA ` never collide. Rejects empty strings, embedded
-   NUL bytes, remote `file://` hosts, query/fragment/credential components, bare basenames,
-   window titles, and relative paths. */
+   authority or absolute POSIX path). Rejects `.` / `..` parent traversal segments BEFORE
+   URL parsing or lexical normalization so symlink parent aliases can never collide with
+   an authorized document. Preserves leading/trailing whitespace verbatim and rejects empty
+   strings, embedded NUL bytes, remote `file://` hosts, query/fragment/credential components,
+   bare basenames, window titles, and relative paths. */
 static NSString *canonicalize_document_identity(NSString *raw) {
   if (raw == nil || raw.length == 0) return nil;
   if ([raw rangeOfString:@"\0"].location != NSNotFound) return nil;
@@ -751,6 +760,19 @@ static NSString *canonicalize_document_identity(NSString *raw) {
     unichar firstCh = [raw characterAtIndex:0];
     unichar lastCh = [raw characterAtIndex:raw.length - 1];
     if (firstCh <= 0x20 || lastCh <= 0x20) return nil;
+
+    /* Inspect raw URI path BEFORE NSURLComponents/URL resolution can collapse `..` or percent-encoded dots/slashes. */
+    NSString *afterScheme = [raw substringFromIndex:7];
+    NSRange slashRange = [afterScheme rangeOfString:@"/"];
+    if (slashRange.location == NSNotFound) return nil;
+    NSString *rawPathPart = [afterScheme substringFromIndex:slashRange.location];
+    if ([rawPathPart rangeOfString:@"%2e" options:NSCaseInsensitiveSearch].location != NSNotFound
+        || [rawPathPart rangeOfString:@"%2f" options:NSCaseInsensitiveSearch].location != NSNotFound
+        || [rawPathPart rangeOfString:@"%00" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+      return nil;
+    }
+    if (path_has_dot_segments(rawPathPart)) return nil;
+
     NSURLComponents *comps = [NSURLComponents componentsWithString:raw];
     if (comps == nil || ![comps.scheme.lowercaseString isEqualToString:@"file"]) return nil;
     if (comps.query != nil || comps.fragment != nil || comps.user != nil
@@ -765,15 +787,17 @@ static NSString *canonicalize_document_identity(NSString *raw) {
     NSString *decodedPath = comps.path;
     if (decodedPath == nil || decodedPath.length == 0 || ![decodedPath hasPrefix:@"/"]) return nil;
     if ([decodedPath rangeOfString:@"\0"].location != NSNotFound) return nil;
+    if (path_has_dot_segments(decodedPath)) return nil;
     fsPath = decodedPath;
   } else if ([raw hasPrefix:@"/"]) {
+    if (path_has_dot_segments(raw)) return nil;
     fsPath = raw;
   } else {
     /* Bare basename, title, or non-file scheme is NEVER a unique document identity! */
     return nil;
   }
 
-  NSString *standardized = normalize_posix_abs_path(fsPath);
+  NSString *standardized = collapse_redundant_slashes(fsPath);
   if (standardized == nil || standardized.length == 0 || ![standardized hasPrefix:@"/"]) return nil;
   char resolved[PATH_MAX];
   const char *utf8Path = standardized.UTF8String;
@@ -1763,6 +1787,11 @@ bool assist_recovery_read_field(
   @autoreleasepool {
     if (!AXIsProcessTrusted() || target_pid <= 0) {
       snprintf(out_detail, out_detail_len, "accessibility unavailable");
+      return false;
+    }
+    if (expected_document == NULL || expected_document[0] == '\0'
+        || canonicalize_document_identity([NSString stringWithUTF8String:expected_document]) == nil) {
+      snprintf(out_detail, out_detail_len, "recovery check requires valid canonical local document identity");
       return false;
     }
     AXUIElementRef app = AXUIElementCreateApplication(target_pid);

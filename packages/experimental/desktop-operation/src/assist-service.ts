@@ -9,7 +9,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
-import { join, posix } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
@@ -76,9 +76,18 @@ export interface AssistLaunchTicket {
   readonly channelAuthDigest: string
 }
 
+function hasDotPathSegments(path: string): boolean {
+  for (const seg of path.split('/')) {
+    if (seg === '.' || seg === '..') return true
+  }
+  return false
+}
+
 /**
  * Canonicalize an unambiguous local document identity (`file://` URL with empty/localhost authority
- * or absolute POSIX path) to a standardized `file://` URL. Preserves leading/trailing whitespace
+ * or absolute POSIX path) to a standardized `file://` URL. Rejects `.` / `..` parent traversal
+ * segments BEFORE URL parsing or lexical normalization so symlink parent aliases (e.g. `jump/../a`)
+ * can never collapse onto an unrelated authorized document. Preserves leading/trailing whitespace
  * in path bytes so distinct filenames (`fixtureA` vs `fixtureA `) never collide, and rejects empty
  * strings, NUL bytes, remote `file://` hosts, query/fragment/credential components, bare basenames,
  * window titles, and relative paths.
@@ -91,6 +100,12 @@ export function canonicalizeDocumentScopeIdentity(raw: string): string | undefin
   if (raw.startsWith('file://')) {
     /* Reject unencoded leading/trailing ASCII whitespace or control chars before WHATWG URL parsing strips them. */
     if (raw.charCodeAt(0) <= 0x20 || raw.charCodeAt(raw.length - 1) <= 0x20) return undefined
+    /* Inspect raw URI path BEFORE WHATWG URL() can lexically collapse `..` or percent-encoded dots/slashes! */
+    const afterScheme = raw.slice(7)
+    const slashIdx = afterScheme.indexOf('/')
+    if (slashIdx === -1) return undefined
+    const rawPathPart = afterScheme.slice(slashIdx)
+    if (/%2e|%2f|%00/i.test(rawPathPart) || hasDotPathSegments(rawPathPart)) return undefined
     try {
       const parsed = new URL(raw)
       if (parsed.protocol !== 'file:') return undefined
@@ -105,18 +120,16 @@ export function canonicalizeDocumentScopeIdentity(raw: string): string | undefin
     } catch {
       return undefined
     }
-    if (fsPath.length === 0 || fsPath.includes('\0')) return undefined
+    if (fsPath.length === 0 || fsPath.includes('\0') || hasDotPathSegments(fsPath)) return undefined
   } else if (raw.startsWith('/')) {
+    if (hasDotPathSegments(raw)) return undefined
     fsPath = raw
   } else {
     /* Bare basename, window title, or non-file scheme is never a unique document identity. */
     return undefined
   }
-  let normalized = posix.normalize(fsPath)
-  if (!normalized.startsWith('/')) return undefined
-  if (normalized.length > 1 && normalized.endsWith('/')) {
-    normalized = normalized.slice(0, -1)
-  }
+  const kept = fsPath.split('/').filter(seg => seg.length > 0)
+  const normalized = kept.length === 0 ? '/' : `/${kept.join('/')}`
   let canonicalPath = normalized
   try {
     canonicalPath = realpathSync(normalized)

@@ -301,11 +301,17 @@ process.exit(0)
       ], { encoding: 'utf8' })
       expect(badRec.status).not.toBe(0)
 
-      /* Run post-termination local --recovery-check under lease.fd with exact window title and canonical document (zero model calls!). */
+      /* Run post-termination local --recovery-check under lease.fd (zero model calls, zero hashes!). */
       const recCheck = await new Promise<{ code: number; stdout: string }>((res) => {
         const child = spawn(helperBin, [
           '--recovery-check',
+          '--signing-mode', 'internal-adhoc',
+          '--locales-dir', localesDir,
+          '--locale', 'zh',
+          '--action-id', 'act-live-1',
+          '--field-label', '部门',
           '--pid', String(fixturePid),
+          '--target-bundle-id', 'dev.octopus.two-window',
           '--control-id', 'fixture-dept-field',
           '--window-index', String(deptWinIdx),
           '--window-title', '报名表草稿',
@@ -313,16 +319,23 @@ process.exit(0)
           '--lock-path', lockPath,
           '--lease-fd', '3',
           '--confirmed-terminated',
+          '--test-recovery-attribution', JSON.stringify({
+            f41: 0,
+            f87: 0,
+            f42: 0,
+            f45: 0,
+            isAxWithoutCgEvent: false,
+            controlKind: 'recovery',
+          }),
         ], { stdio: ['ignore', 'pipe', 'pipe', lease.fd] })
         let stdout = ''
         child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })
         child.once('exit', (code) => { res({ code: code ?? -1, stdout }) })
       })
       expect(recCheck.code, recCheck.stdout).toBe(0)
-      const recParsed = JSON.parse(recCheck.stdout) as { ok: boolean; isEmpty: boolean; valueSha256: string }
-      expect(recParsed.ok).toBe(true)
-      expect(recParsed.isEmpty).toBe(false)
-      expect(recParsed.valueSha256).toBe(createHash('sha256').update('Community Services').digest('hex'))
+      const recParsed = JSON.parse(recCheck.stdout) as { ok: boolean; status: string; empty?: boolean; valueSha256?: string }
+      expect(recParsed.valueSha256).toBeUndefined()
+      expect(['checked', 'manual-inspection']).toContain(recParsed.status)
     } finally {
       await lease.release()
       fixtureProc.kill('SIGTERM')

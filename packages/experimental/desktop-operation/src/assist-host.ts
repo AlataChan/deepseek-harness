@@ -492,12 +492,25 @@ function parseLsofMatchedPids(
   const matchedPids = new Set<number>()
   let inconclusive = false
   let curPid = 0
+  let curPidHasDescriptor = false
+  let curFdOpen = false
   let curDev: string | undefined
   let curDevMalformed = false
   let curIno: string | undefined
 
   const flushEntry = (): void => {
     if (curPid <= 0) return
+    if (pathSpecific && curFdOpen) {
+      /* In linked-path mode, EVERY reported descriptor must carry valid exact (tokenDev, tokenInode)! */
+      if (curIno === undefined || curDevMalformed || curDev === undefined) {
+        inconclusive = true
+      } else if (curIno === tokenInode && curDev === tokenDev) {
+        matchedPids.add(curPid)
+      } else {
+        inconclusive = true
+      }
+      return
+    }
     if (curIno === tokenInode) {
       if (curDevMalformed || curDev === undefined) {
         /* Missing or malformed device on an inode-matched descriptor MUST fail closed! */
@@ -517,14 +530,21 @@ function parseLsofMatchedPids(
   for (const line of stdout.split('\n')) {
     if (line.startsWith('p')) {
       flushEntry()
+      if (pathSpecific && curPid > 0 && !curPidHasDescriptor) {
+        inconclusive = true
+      }
       const parsedPid = Number(line.slice(1).trim())
       curPid = Number.isInteger(parsedPid) && parsedPid > 0 ? parsedPid : 0
       if (pathSpecific && curPid === 0) inconclusive = true
+      curPidHasDescriptor = false
+      curFdOpen = false
       curDev = undefined
       curDevMalformed = false
       curIno = undefined
     } else if (line.startsWith('f')) {
       flushEntry()
+      curPidHasDescriptor = true
+      curFdOpen = true
       curDev = undefined
       curDevMalformed = false
       curIno = undefined
@@ -541,7 +561,10 @@ function parseLsofMatchedPids(
     }
   }
   flushEntry()
-  if (pathSpecific && stdout.trim().length > 0 && matchedPids.size === 0) {
+  if (pathSpecific && curPid > 0 && !curPidHasDescriptor) {
+    inconclusive = true
+  }
+  if (pathSpecific && (stdout.trim().length === 0 || matchedPids.size === 0)) {
     inconclusive = true
   }
   return { pids: matchedPids, inconclusive }
@@ -1442,7 +1465,7 @@ export class DesktopAssistService {
       const runner = this.ops.runRecoveryHelper ?? defaultRunRecoveryHelper
       const res = await runner(sealed, helperArgs, leaseSet.fds, timeoutMs, signal)
       if (signal?.aborted) return { status: 'cancelled' }
-      return parseSanitizedRecoveryHelperOutput(res.stdout)
+      return parseSanitizedRecoveryHelperOutput(res.exitCode, res.stdout)
     } catch {
       return signal?.aborted ? { status: 'cancelled' } : { status: 'unavailable' }
     } finally {
@@ -1501,6 +1524,7 @@ export class DesktopAssistService {
       })
       : this.ops.teardownOps
     const recordPath = activeTeardownPath(canonicalAppData)
+    const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
     const physResult = await reconcileReplacementTeardown(
       recordPath,
       this.policy.replacementReconcileAttemptMs,
@@ -1514,6 +1538,27 @@ export class DesktopAssistService {
               sessionId: record.sessionId,
               physicalTeardownConfirmedAtMs: Date.now(),
             })
+            return
+          }
+          /* Incomplete active-teardown record lacking sessionId (e.g. crash before late publication):
+             inspect SQLite read-only before unlinking so no unconfirmed task row can ever be stranded! */
+          const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+            busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+            hasAssistSessionTraces: false,
+          })
+          if (snap.status === 'unavailable') {
+            throw new Error(`desktop_assist_actions unavailable while recovering session-less teardown record (${snap.detail})`)
+          }
+          if (snap.status === 'ok') {
+            const unconfirmed = snap.tasks.filter(t => !t.teardownConfirmed)
+            for (const task of unconfirmed) {
+              await publishPendingTeardownConfirmation(canonicalAppData, {
+                schemaVersion: 1,
+                runId: `${record.runId}__${task.sessionId}`,
+                sessionId: task.sessionId,
+                physicalTeardownConfirmedAtMs: Date.now(),
+              })
+            }
           }
         },
       },
@@ -2078,21 +2123,38 @@ export class DesktopAssistService {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
               }
             } else if (ev.type === 'handshake_ready') {
+              const rawWorkerPid = typeof ev.workerPid === 'number' ? ev.workerPid : undefined
               if (typeof ev.sessionId === 'string' && ev.sessionId.trim().length > 0) {
                 const sid = ev.sessionId
                 activeSessionId = sid
+                /* Durably persist sessionId to active-teardown.json BEFORE acknowledging handshake_ready!
+                   If publication fails, abort the run fail-closed and report SESSION_ID_PUBLISH_FAILED. */
                 void enqueueRecordPublish(latest => ({
                   ...latest,
                   sessionId: sid,
-                })).catch(() => {
-                  /* Best-effort sessionId enrichment; physical record already durable. */
+                })).then(() => {
+                  settleHandshakeReady({
+                    ok: true,
+                    ...(rawWorkerPid === undefined ? {} : { workerPid: rawWorkerPid }),
+                    sessionId: sid,
+                  })
+                }, (pubErr: unknown) => {
+                  const errMsg = pubErr instanceof Error ? pubErr.message : String(pubErr)
+                  sendControl({ type: 'stop' })
+                  if (controlStream && 'end' in controlStream) controlStream.end()
+                  hostStopRef.current?.()
+                  settleHandshakeReady({
+                    ok: false,
+                    code: 'SESSION_ID_PUBLISH_FAILED',
+                    error: `failed to durably associate sessionId '${sid}' in active-teardown.json: ${errMsg}`,
+                  })
+                })
+              } else {
+                settleHandshakeReady({
+                  ok: true,
+                  ...(rawWorkerPid === undefined ? {} : { workerPid: rawWorkerPid }),
                 })
               }
-              settleHandshakeReady({
-                ok: true,
-                ...(typeof ev.workerPid === 'number' ? { workerPid: ev.workerPid } : {}),
-                ...(typeof ev.sessionId === 'string' ? { sessionId: ev.sessionId } : {}),
-              })
             } else if (ev.type === 'step_guidance') {
               request.onEvent?.({
                 type: 'step_guidance',
@@ -2496,6 +2558,8 @@ async function readSessionToolEvidenceReadOnly(
   jsonlPath: string,
 ): Promise<ReadonlyMap<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>> {
   const result = new Map<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>()
+  const callTurns = new Map<string, number>()
+  const abortedTurns = new Set<number>()
   try {
     const raw = await readFile(jsonlPath, 'utf8')
     const lines = raw.split('\n')
@@ -2506,21 +2570,56 @@ async function readSessionToolEvidenceReadOnly(
       try { parsed = JSON.parse(line) } catch { continue }
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
       const ev = parsed as Record<string, unknown>
-      if (ev.type !== 'tool/result' || typeof ev.data !== 'object' || ev.data === null) continue
+      if (typeof ev.data !== 'object' || ev.data === null || Array.isArray(ev.data)) continue
       const data = ev.data as Record<string, unknown>
-      const callId = typeof data.callId === 'string'
-        ? data.callId
-        : typeof data.toolCallId === 'string'
-          ? data.toolCallId
+
+      if (ev.type === 'turn/end') {
+        const turn = typeof data.turn === 'number' ? data.turn : undefined
+        const reason = typeof data.reason === 'object' && data.reason !== null && !Array.isArray(data.reason)
+          ? data.reason as Record<string, unknown>
           : undefined
-      if (callId === undefined || callId.length === 0) continue
-      const status = typeof data.status === 'string' ? data.status : undefined
-      if (status === 'aborted' || status === 'cancelled' || data.aborted === true) {
+        if (turn !== undefined && reason?.kind === 'aborted') {
+          abortedTurns.add(turn)
+        }
+        continue
+      }
+
+      if (ev.type !== 'tool/result') continue
+      /* Real v4 SessionEvent<'tool/result'> carries callId at data.message.source.callId (and data.message.toolCallId). */
+      const msg = typeof data.message === 'object' && data.message !== null && !Array.isArray(data.message)
+        ? data.message as Record<string, unknown>
+        : undefined
+      if (msg === undefined) continue
+      const src = typeof msg.source === 'object' && msg.source !== null && !Array.isArray(msg.source)
+        ? msg.source as Record<string, unknown>
+        : undefined
+      const callId = typeof src?.callId === 'string' && src.callId.length > 0
+        ? src.callId
+        : typeof msg.toolCallId === 'string' && msg.toolCallId.length > 0
+          ? msg.toolCallId
+          : undefined
+      if (callId === undefined) continue
+
+      const turn = typeof data.turn === 'number' ? data.turn : undefined
+      if (turn !== undefined) callTurns.set(callId, turn)
+
+      const errObj = typeof data.error === 'object' && data.error !== null && !Array.isArray(data.error)
+        ? data.error as Record<string, unknown>
+        : undefined
+      const isAbortErr = errObj?.code === 'ABORTED' || errObj?.name === 'AbortError'
+      const isError = msg.isError === true || errObj !== undefined
+      if (isAbortErr) {
         result.set(callId, 'aborted')
-      } else if (data.isError === true || status === 'error') {
+      } else if (isError) {
         result.set(callId, 'missing-or-unknown')
       } else {
         result.set(callId, 'succeeded')
+      }
+    }
+
+    for (const [callId, turn] of callTurns) {
+      if (abortedTurns.has(turn)) {
+        result.set(callId, 'aborted')
       }
     }
   } catch {
@@ -2572,14 +2671,20 @@ function defaultRunRecoveryHelper(
   })
 }
 
-function parseSanitizedRecoveryHelperOutput(rawStdout: string): DesktopAssistRecoveryCheckResult {
+function parseSanitizedRecoveryHelperOutput(
+  exitCode: number,
+  rawStdout: string,
+): DesktopAssistRecoveryCheckResult {
+  if (exitCode !== 0) {
+    return { status: 'unavailable' }
+  }
   const lines = rawStdout.trim().split('\n').filter(l => l.trim().length > 0)
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]
     if (line === undefined) continue
     try {
       const parsed = JSON.parse(line) as Record<string, unknown>
-      if (parsed.status === 'checked' && typeof parsed.empty === 'boolean') {
+      if (parsed.ok === true && parsed.status === 'checked' && typeof parsed.empty === 'boolean') {
         return { status: 'checked', empty: parsed.empty }
       }
       if (parsed.status === 'cancelled') {

@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -584,11 +584,22 @@ print(String(data: outData, encoding: .utf8)!)
       /* 1. Compile native Obj-C probe directly against assist_ax.m canonicalize_document_identity & document_matches_scope. */
       const axSourcePath = join(REPO_ROOT, 'packages/experimental/desktop-operation/native-assist/core/assist_ax.m')
       const axSrc = await readFile(axSourcePath, 'utf8')
-      const startIdx = axSrc.indexOf('static NSString *normalize_posix_abs_path')
+      const startIdx = axSrc.indexOf('static bool path_has_dot_segments')
       const endIdx = axSrc.indexOf('static bool control_matches_allowlist_rules')
       expect(startIdx).toBeGreaterThan(-1)
       expect(endIdx).toBeGreaterThan(startIdx)
       const docScopeImpl = axSrc.slice(startIdx, endIdx)
+
+      /* Create a real symlink parent traversal fixture (`scope/jump -> real/sub`)! */
+      const scopeDir = join(probeDir, 'scope')
+      const realSub = join(probeDir, 'real', 'sub')
+      await mkdir(scopeDir, { recursive: true })
+      await mkdir(realSub, { recursive: true })
+      await writeFile(join(scopeDir, 'fixtureA'), 'authorized')
+      await writeFile(join(probeDir, 'real', 'fixtureA'), 'unauthorized')
+      await symlink(realSub, join(scopeDir, 'jump'))
+      const grantedDoc = join(scopeDir, 'fixtureA')
+      const symlinkAliasPath = `${scopeDir}/jump/../fixtureA`
 
       const probeObjC = join(probeDir, 'docscope_probe.m')
       const probeBin = join(probeDir, 'docscope_probe')
@@ -604,22 +615,28 @@ ${docScopeImpl}
 
 int main(void) {
   @autoreleasepool {
-    const char *allowed[] = { "/tmp/fixtureA" };
-    bool exactMatch = document_matches_scope(@"/tmp/fixtureA", allowed, 1);
-    bool localhostMatch = document_matches_scope(@"file://localhost/tmp/fixtureA", allowed, 1);
-    bool trailingSpaceMatch = document_matches_scope(@"/tmp/fixtureA ", allowed, 1);
-    bool encodedTrailingSpaceMatch = document_matches_scope(@"file:///tmp/fixtureA%20", allowed, 1);
-    bool remoteHostMatch = document_matches_scope(@"file://other-host/tmp/fixtureA", allowed, 1);
-    bool queryMatch = document_matches_scope(@"file:///tmp/fixtureA?x=1", allowed, 1);
-    bool unencodedSpaceUrlMatch = document_matches_scope(@"file:///tmp/fixtureA ", allowed, 1);
-    printf("{\\"exact\\":%s,\\"localhost\\":%s,\\"trailingSpace\\":%s,\\"encodedTrailingSpace\\":%s,\\"remoteHost\\":%s,\\"query\\":%s,\\"unencodedSpaceUrl\\":%s}\\n",
+    const char *allowed[] = { "/tmp/fixtureA", "${grantedDoc}" };
+    bool exactMatch = document_matches_scope(@"/tmp/fixtureA", allowed, 2);
+    bool localhostMatch = document_matches_scope(@"file://localhost/tmp/fixtureA", allowed, 2);
+    bool trailingSpaceMatch = document_matches_scope(@"/tmp/fixtureA ", allowed, 2);
+    bool encodedTrailingSpaceMatch = document_matches_scope(@"file:///tmp/fixtureA%20", allowed, 2);
+    bool remoteHostMatch = document_matches_scope(@"file://other-host/tmp/fixtureA", allowed, 2);
+    bool queryMatch = document_matches_scope(@"file:///tmp/fixtureA?x=1", allowed, 2);
+    bool unencodedSpaceUrlMatch = document_matches_scope(@"file:///tmp/fixtureA ", allowed, 2);
+    bool symlinkParentMatch = document_matches_scope(@"${symlinkAliasPath}", allowed, 2);
+    bool symlinkParentUrlMatch = document_matches_scope(@"file://${symlinkAliasPath}", allowed, 2);
+    bool encodedDotDotMatch = document_matches_scope(@"file://${scopeDir}/jump/%2e%2e/fixtureA", allowed, 2);
+    printf("{\\"exact\\":%s,\\"localhost\\":%s,\\"trailingSpace\\":%s,\\"encodedTrailingSpace\\":%s,\\"remoteHost\\":%s,\\"query\\":%s,\\"unencodedSpaceUrl\\":%s,\\"symlinkParent\\":%s,\\"symlinkParentUrl\\":%s,\\"encodedDotDot\\":%s}\\n",
       exactMatch ? "true" : "false",
       localhostMatch ? "true" : "false",
       trailingSpaceMatch ? "true" : "false",
       encodedTrailingSpaceMatch ? "true" : "false",
       remoteHostMatch ? "true" : "false",
       queryMatch ? "true" : "false",
-      unencodedSpaceUrlMatch ? "true" : "false");
+      unencodedSpaceUrlMatch ? "true" : "false",
+      symlinkParentMatch ? "true" : "false",
+      symlinkParentUrlMatch ? "true" : "false",
+      encodedDotDotMatch ? "true" : "false");
   }
   return 0;
 }
@@ -641,21 +658,19 @@ int main(void) {
         remoteHost: false,
         query: false,
         unencodedSpaceUrl: false,
+        symlinkParent: false,
+        symlinkParentUrl: false,
+        encodedDotDot: false,
       })
 
-      /* 2. Test compiled test-harness helper --recovery-check --require-native-confirm attribution & target instance revalidation. */
+      /* 2. Production & test-harness helper --recovery-check MUST enforce mandatory confirmation, exact identity, and zero hash return! */
       const lockPath = join(probeDir, 'agent-desktop.lock')
       const lease = await acquireDesktopLeaseSet(lockPath, [])
       try {
-        /* Synthetic attribution (f41 != 0) MUST cancel without touching AX! */
-        const synthRes = await new Promise<{ code: number; stdout: string }>((res) => {
-          const child = spawn(helperBin, [
+        /* Production helper without action/identity/carrier ancestry MUST fail closed (NO legacy fallback)! */
+        const prodBypassRes = await new Promise<{ code: number; stdout: string }>((res) => {
+          const child = spawn(prodHelperBin, [
             '--recovery-check',
-            '--signing-mode', 'internal-adhoc',
-            '--locales-dir', localesDir,
-            '--locale', 'zh',
-            '--action-id', 'act-test-1',
-            '--field-label', '部门',
             '--pid', String(process.pid),
             '--control-id', 'dept-field',
             '--window-index', '0',
@@ -663,24 +678,15 @@ int main(void) {
             '--lock-path', lockPath,
             '--lease-fd', '3',
             '--confirmed-terminated',
-            '--require-native-confirm',
-            '--test-recovery-attribution', JSON.stringify({
-              f41: 9999,
-              f87: 0,
-              f42: 0,
-              f45: 0,
-              isAxWithoutCgEvent: false,
-              controlKind: 'recovery',
-            }),
           ], { stdio: ['ignore', 'pipe', 'pipe', ...lease.fds] })
           let stdout = ''
           child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })
           child.once('exit', (code) => { res({ code: code ?? -1, stdout }) })
         })
-        expect(synthRes.code).toBe(0)
-        expect(JSON.parse(synthRes.stdout.trim())).toMatchObject({ status: 'cancelled' })
+        expect(prodBypassRes.code).not.toBe(0)
+        expect(prodBypassRes.stdout).not.toContain('valueSha256')
 
-        /* Mismatched targetStartTimeMs MUST fail closed to manual-inspection before confirmation! */
+        /* Exact process start-time drift (1500 ms off) MUST fail closed to manual-inspection (ZERO loose tolerance!). */
         const staleInstRes = await new Promise<{ code: number; stdout: string }>((res) => {
           const child = spawn(helperBin, [
             '--recovery-check',
@@ -690,14 +696,14 @@ int main(void) {
             '--action-id', 'act-test-1',
             '--field-label', '部门',
             '--pid', String(process.pid),
-            '--target-start-time-ms', '1000',
+            '--target-start-time-ms', String(Date.now() - 1500),
+            '--target-bundle-id', 'dev.octopus.two-window',
             '--control-id', 'dept-field',
             '--window-index', '0',
             '--document', 'file:///private/tmp/fixtureA',
             '--lock-path', lockPath,
             '--lease-fd', '3',
             '--confirmed-terminated',
-            '--require-native-confirm',
           ], { stdio: ['ignore', 'pipe', 'pipe', ...lease.fds] })
           let stdout = ''
           child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })

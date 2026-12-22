@@ -874,15 +874,87 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
       )
       writeFileSync(join(sharedDshHome, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
 
+      const formatRpcErr = (err) => {
+        if (err instanceof Error) return err.message
+        if (typeof err === 'object' && err !== null) {
+          try { return JSON.stringify(err) } catch { return String(err) }
+        }
+        return String(err ?? '')
+      }
+
       const isReservedPresetRefusal = (err) => {
-        const text = typeof err === 'object' && err !== null
-          ? JSON.stringify(err)
-          : String(err ?? '')
-        if (/404|not-found|arguments-invalid|invalid arguments|unknown method/i.test(text)) {
+        if (typeof err !== 'object' || err === null) return false
+        const code = typeof err.code === 'string' ? err.code : ''
+        const message = typeof err.message === 'string' ? err.message : ''
+        if (code === 'gateway/not-found'
+          || code === 'gateway/arguments-invalid'
+          || code === 'gateway/bad-request'
+          || code === 'gateway/method-not-found') {
           return false
         }
-        return /reserved|desktop-assist/i.test(text)
+        /* Match the exact ReservedPresetError contract (never trips on UUIDs containing f404 or unrelated import errors!). */
+        return /preset\s+"desktop-assist"\s+is\s+reserved\s+for\s+sealed\s+desktop\s+assistance/i.test(message)
       }
+
+      const openFollowOpeningSnapshot = (runner, sessionId, timeoutMs = 15_000) => new Promise((resolveSnap, rejectSnap) => {
+        const streamId = `assist-follow-${String(Date.now())}`
+        let buf = ''
+        let settled = false
+        const cleanup = () => {
+          clearTimeout(timer)
+          runner.child?.stdout?.off('data', onData)
+          try { runner.send({ type: 'stream/close', streamId }) } catch { /* closing */ }
+        }
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          cleanup()
+          rejectSnap(new Error(`session/follow opening snapshot timed out for ${sessionId}`))
+        }, timeoutMs)
+        const onData = (chunk) => {
+          buf += chunk.toString('utf8')
+          for (let idx; (idx = buf.indexOf('\n')) >= 0;) {
+            const line = buf.slice(0, idx)
+            buf = buf.slice(idx + 1)
+            let wire
+            try { wire = JSON.parse(line) } catch { continue }
+            if (wire.type !== 'wire/message') continue
+            let frame
+            try { frame = JSON.parse(wire.encoded) } catch { continue }
+            if (frame.streamId !== streamId) continue
+            if (frame.type === 'stream/frame' && frame.value?.type === 'snapshot') {
+              if (!settled) {
+                settled = true
+                cleanup()
+                resolveSnap(frame.value)
+              }
+              return
+            }
+            if (frame.type === 'stream/error') {
+              if (!settled) {
+                settled = true
+                cleanup()
+                rejectSnap(new Error(`session/follow stream/error: ${String(frame.message ?? '')}`))
+              }
+              return
+            }
+          }
+        }
+        runner.child?.stdout?.on('data', onData)
+        runner.send({
+          type: 'stream/open',
+          streamId,
+          endpoint: 'session/follow',
+          payload: {
+            args: {
+              request: {
+                address: { kind: 'session', sessionId },
+                maxMessages: 50,
+              },
+            },
+          },
+        })
+      })
 
       const offlineBackend = hasBundledCuaDriver ? 'cua-driver' : 'agent-desktop'
       const offlineRunner = installDesktopOperationIntoProfile(offlineBundle, sharedHome, offlineBackend)
@@ -901,7 +973,7 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
             request: { cwd: join(sharedHome, 'workspace'), agentPreset: 'desktop-assist' },
           })
         } catch (err) {
-          reservedCreateErr = typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err)
+          reservedCreateErr = formatRpcErr(err)
           reservedCreateRefused = isReservedPresetRefusal(err)
         }
         const logs = typeof offlineRunner.stderr === 'string' ? offlineRunner.stderr : ''
@@ -1111,14 +1183,20 @@ process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
         const reopenRunner = new InstalledCompanionRunner(offlineBundle, sharedHome, join(sharedHome, 'workspace'))
         try {
           await reopenRunner.start({ offline: true, timeout: 30_000 })
-          const listed = await reopenRunner.call('session/list', { request: {} })
+          /* Generated session/list RPC parameter name is `_request` (packages/api/session-controller/src/index.ts). */
+          const listed = await reopenRunner.call('session/list', { _request: {} })
           const listItems = Array.isArray(listed?.items) ? listed.items : []
           const assistSummary = listItems.find(item => item.sessionId === 'sess-single-home-1')
-          const readOnlyHeader = assistSummary?.readOnly === true && assistSummary?.agentAvailable === false
+          const listReadOnlyOk = assistSummary?.readOnly === true && assistSummary?.agentAvailable === false
+          /* Obtain the real opening cursor via session/follow before requesting session/page! */
+          const followSnapshot = await openFollowOpeningSnapshot(reopenRunner, 'sess-single-home-1')
+          const followReadOnlyOk = followSnapshot?.header?.readOnly === true
+            && typeof followSnapshot?.cursor === 'number'
+            && followSnapshot.cursor >= 0
           const page = await reopenRunner.call('session/page', {
             request: {
               address: { kind: 'session', sessionId: 'sess-single-home-1' },
-              throughSeq: 1000,
+              throughSeq: followSnapshot.cursor,
               maxMessages: 50,
             },
           })
@@ -1130,23 +1208,24 @@ process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
               request: { cwd: join(sharedHome, 'workspace'), agentPreset: 'desktop-assist' },
             })
           } catch (err) {
-            genericCreateErr = typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err)
+            genericCreateErr = formatRpcErr(err)
             genericCreateRefused = isReservedPresetRefusal(err)
           }
-          singleHomeOk = pageRecords.length > 0 && readOnlyHeader && genericCreateRefused
+          singleHomeOk = pageRecords.length > 0 && listReadOnlyOk && followReadOnlyOk && genericCreateRefused
           singleHomeDetail = singleHomeOk
-            ? `single synthetic home reopened cold read-only history (${String(pageRecords.length)} records, readOnly=true, agentAvailable=false) across Companion -> worker -> restart with DEEPSEEK_API_KEY and refused typed session/create`
-            : `single-home cold reopen mismatch: records=${String(pageRecords.length)} readOnly=${String(readOnlyHeader)} createRefused=${String(genericCreateRefused)} err=${genericCreateErr}`
+            ? `single synthetic home reopened cold read-only history (${String(pageRecords.length)} records through cursor ${String(followSnapshot.cursor)}, readOnly=true, agentAvailable=false) across Companion -> worker -> restart with DEEPSEEK_API_KEY and refused typed session/create`
+            : `single-home cold reopen mismatch: records=${String(pageRecords.length)} listReadOnly=${String(listReadOnlyOk)} followReadOnly=${String(followReadOnlyOk)} cursor=${String(followSnapshot?.cursor)} createRefused=${String(genericCreateRefused)} err=${genericCreateErr}`
         } finally {
           await reopenRunner.stop()
         }
       }
     } catch (err) {
+      const errDetail = formatRpcErr(err)
       if (!seededOfflineOk) {
-        seededOfflineDetail = `seeded offline Companion failed: ${err instanceof Error ? err.message : String(err)}`
+        seededOfflineDetail = `seeded offline Companion failed: ${errDetail}`
       }
       singleHomeOk = false
-      singleHomeDetail = `single-home round-trip failed: ${err instanceof Error ? err.message : String(err)}`
+      singleHomeDetail = `single-home round-trip failed: ${errDetail}`
     }
     recordCase(
       'seeded-offline-companion-roster',
