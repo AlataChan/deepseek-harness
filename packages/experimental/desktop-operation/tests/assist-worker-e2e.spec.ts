@@ -273,6 +273,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
         maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
         maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
       },
+      dir,
     )
 
     const policy = resolveAssistPolicyConfig({
@@ -341,11 +342,12 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     /* 1. First observation across both windows; duplicate poll returns waiting without re-reading. */
     const obs1 = await runtime.executeObserveApp('agent-owner-1')
     expect(obs1.status).toBe('observed')
-    expect(obs1.windows?.length).toBe(2)
+    if (obs1.status !== 'observed') throw new Error('expected observed')
+    expect(obs1.windows.length).toBe(2)
     expect((await runtime.executeObserveApp('agent-owner-1')).status).toBe('waiting')
 
     /* 2. Edit Window 1 (Department) -> durable verified + automatic fresh observation permit! */
-    const deptRef = obs1.windows![0]!.controls[0]!.controlRef
+    const deptRef = obs1.windows[0]!.controls[0]!.controlRef
     const edit1 = await runtime.executeProposeEdit('agent-owner-1', {
       toolCallId: 'tc-1',
       controlRef: deptRef,
@@ -357,7 +359,8 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     /* 3. Automatic continuation without extra confirmation -> fresh observation + Window 2 edit (Contact)! */
     const obs2 = await runtime.executeObserveApp('agent-owner-1')
     expect(obs2.status).toBe('observed')
-    const contactRef = obs2.windows![1]!.controls[0]!.controlRef
+    if (obs2.status !== 'observed') throw new Error('expected observed')
+    const contactRef = obs2.windows[1]!.controls[0]!.controlRef
     const edit2 = await runtime.executeProposeEdit('agent-owner-1', {
       toolCallId: 'tc-2',
       controlRef: contactRef,
@@ -377,7 +380,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       'base64',
     )
     const attachOk = await runtime.attachMaskedView({
-      observationId: obs2.windows![0]!.observationId,
+      observationId: obs2.windows[0]!.observationId,
       pngBytes: syntheticPng1x1,
       width: 1,
       height: 1,
@@ -401,17 +404,22 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       expect(Buffer.from(readBack.data).equals(onDisk)).toBe(true)
     }
 
+    const syntheticPng2x2 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQ6o77D8IMMAYARKYIKSA1ob0AAAAASUVORK5CYII=',
+      'base64',
+    )
     const attachOrphan = await runtime.attachMaskedView({
-      observationId: obs2.windows![0]!.observationId,
-      pngBytes: syntheticPng1x1,
-      width: 1,
-      height: 1,
+      observationId: obs2.windows[0]!.observationId,
+      pngBytes: syntheticPng2x2,
+      width: 2,
+      height: 2,
       maskedVerified: true,
       expectedGeneration: runtime.getGrantGeneration(),
       logReference: async () => { throw new Error('session log write failed') },
     })
     expect(attachOrphan.stored).toBe(false)
-    expect(runtime.getOrphanAttachmentIds()).toEqual([attachOk.attachmentId])
+    expect(runtime.getOrphanAttachmentIds()).toHaveLength(1)
+    expect(runtime.getOrphanAttachmentIds()[0]).toMatch(/^sha256:[0-9a-f]{64}$/)
 
     /* 5. Real DeepSeekAdapter HTTP dispatch with pre-dispatch authorization guard! */
     const llm = new DeepSeekAdapter({
@@ -442,10 +450,11 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     /* 6. Revocation after submission during readback -> durable possibly-submitted + schema-valid unknown result!
        Before teardown completes, recoveryEligible is false (plan line 228). */
     const obs3 = await runtime.executeObserveApp('agent-owner-1')
+    if (obs3.status !== 'observed') throw new Error('expected observed')
     nextEditOutcome = { outcome: 'revoked-after-submission', detail: 'user intervened during readback' }
     const edit3 = await runtime.executeProposeEdit('agent-owner-1', {
       toolCallId: 'tc-3',
-      controlRef: obs3.windows![0]!.controls[0]!.controlRef,
+      controlRef: obs3.windows[0]!.controls[0]!.controlRef,
       requestedValue: 'Late Value',
     })
     expect(edit3.status).toBe('unknown')

@@ -4,6 +4,9 @@
  * Never exported from the package barrel.
  */
 
+import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs'
+import { chmod, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import {
   AttachmentError,
@@ -25,6 +28,8 @@ import {
   resolveRequestImageTarget,
   type DeepSeekCatalogModel,
 } from '@deepseek-ai/dsh-llm-deepseek'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type {
   AssistAttachmentPort,
   AuthorizedMaskedImageRecord,
@@ -36,6 +41,215 @@ import type {
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 const ALLOWED_MASKED_VIEW_KEYS = new Set(['windowIndex', 'revocationSeq', 'width', 'height', 'pngBase64'])
+
+/** Private append-only publication journal written synchronously on new object link creation. */
+export const ASSIST_ATTACHMENT_JOURNAL_FILENAME = 'desktop-assist-attachment-journal.jsonl'
+
+/** Private reconciled report of newly created attachment IDs lacking any durable session reference. */
+export const ASSIST_ORPHAN_REPORT_FILENAME = 'desktop-assist-orphans.json'
+
+/** Metadata-only record for one newly published desktop-assist attachment (zero image or app content). */
+export interface AssistAttachmentOrphanRecord {
+  readonly sessionId: string
+  readonly attachmentId: string
+  readonly createdAtMs: number
+}
+
+/**
+ * Synchronously append and fsync one metadata-only record for a newly linked attachment object.
+ * Invoked exclusively from `commitPreparedImageFile`'s synchronous `onPublished(true)` callback
+ * before any subsequent await, chmod, directory sync, readback, or abrupt process exit.
+ * @param dshHome - sealed worker `$DSH_HOME`.
+ * @param sessionId - owning desktop-assist session identifier.
+ * @param attachmentId - content-addressed `sha256:` attachment identifier.
+ */
+export function appendAssistAttachmentJournalSync(
+  dshHome: string,
+  sessionId: string,
+  attachmentId: string,
+): void {
+  const journalPath = join(dshHome, ASSIST_ATTACHMENT_JOURNAL_FILENAME)
+  const line = `${JSON.stringify({ sessionId, attachmentId, createdAtMs: Date.now() })}\n`
+  const fd = openSync(journalPath, 'a', 0o600)
+  try {
+    writeSync(fd, line, null, 'utf8')
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function parseOrphanRecord(value: unknown): AssistAttachmentOrphanRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const rec = value as Record<string, unknown>
+  if (
+    typeof rec.sessionId !== 'string' || rec.sessionId.length === 0
+    || typeof rec.attachmentId !== 'string' || !rec.attachmentId.startsWith('sha256:')
+    || typeof rec.createdAtMs !== 'number' || !Number.isFinite(rec.createdAtMs)
+  ) {
+    return undefined
+  }
+  return {
+    sessionId: rec.sessionId,
+    attachmentId: rec.attachmentId,
+    createdAtMs: rec.createdAtMs,
+  }
+}
+
+/**
+ * Read the persisted private orphan report under `$DSH_HOME`, if present.
+ * @param dshHome - sealed worker `$DSH_HOME`.
+ * @returns persisted metadata-only orphan records.
+ */
+export async function readAssistOrphanReport(dshHome: string): Promise<readonly AssistAttachmentOrphanRecord[]> {
+  let raw: string
+  try {
+    raw = await readFile(join(dshHome, ASSIST_ORPHAN_REPORT_FILENAME), 'utf8')
+  } catch {
+    return []
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || !Array.isArray((parsed as Record<string, unknown>).orphans)) {
+      return []
+    }
+    return ((parsed as Record<string, unknown>).orphans as unknown[])
+      .map(parseOrphanRecord)
+      .filter((item): item is AssistAttachmentOrphanRecord => item !== undefined)
+  } catch {
+    return []
+  }
+}
+
+async function collectDurableSessionAttachmentIds(dshHome: string): Promise<Set<string>> {
+  const referenced = new Set<string>()
+  const sessionsRoot = join(dshHome, 'sessions')
+  const noCwdRoot = join(sessionsRoot, '_no-cwd')
+  let sessionDirs: string[]
+  try {
+    sessionDirs = await readdir(noCwdRoot)
+  } catch {
+    return referenced
+  }
+  if (sessionDirs.length === 0) return referenced
+
+  const ctx = new Context()
+  await ctx.plugin(JsonlSessionPersistence, { root: sessionsRoot })
+  try {
+    for (const encodedDir of sessionDirs) {
+      let decodedId: string
+      try {
+        decodedId = decodeURIComponent(encodedDir)
+      } catch {
+        continue
+      }
+      let handle
+      try {
+        handle = await ctx.sessionPersistence.open(SessionId(decodedId), 'read')
+      } catch {
+        continue
+      }
+      try {
+        const loaded = await handle.read()
+        for (const ev of loaded.events) {
+          if (ev.type === 'user/message') {
+            for (const blk of ev.data.content) {
+              if (blk.type === 'image') referenced.add(String(blk.attachment.attachmentId))
+            }
+          } else if (ev.type === 'tool/result') {
+            for (const blk of ev.data.message.content) {
+              if (blk.type === 'image') referenced.add(String(blk.attachment.attachmentId))
+            }
+          }
+        }
+      } catch {
+        /* Ignore unreadable or torn session files; unreferenced journal entries remain conservatively reported. */
+      } finally {
+        await handle.close()
+      }
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+  return referenced
+}
+
+async function writeAtomicPrivateFile(filePath: string, content: string): Promise<void> {
+  const tmpPath = `${filePath}.tmp.${String(process.pid)}.${String(Date.now())}`
+  await writeFile(tmpPath, content, { mode: 0o600 })
+  await chmod(tmpPath, 0o600)
+  await rename(tmpPath, filePath)
+}
+
+/**
+ * Reconcile the private attachment publication journal and any prior orphan report against
+ * genuine durable session logs on disk under `$DSH_HOME/sessions/_no-cwd/`.
+ * Clears any attachment ID that is durably referenced in a persisted session log (zero false
+ * orphans), persists unreferenced newly created attachment IDs in `$DSH_HOME/desktop-assist-orphans.json`
+ * (`0o600`, metadata-only), prunes the journal, and never deletes shared content-addressed objects.
+ * @param dshHome - sealed worker `$DSH_HOME`.
+ * @returns reconciled unreferenced orphan records.
+ */
+export async function reconcileAssistOrphanAttachments(
+  dshHome: string,
+): Promise<readonly AssistAttachmentOrphanRecord[]> {
+  const journalPath = join(dshHome, ASSIST_ATTACHMENT_JOURNAL_FILENAME)
+  const reportPath = join(dshHome, ASSIST_ORPHAN_REPORT_FILENAME)
+  const candidates = new Map<string, AssistAttachmentOrphanRecord>()
+
+  for (const prev of await readAssistOrphanReport(dshHome)) {
+    candidates.set(`${prev.sessionId}\0${prev.attachmentId}`, prev)
+  }
+
+  let hasJournal = false
+  try {
+    const journalText = await readFile(journalPath, 'utf8')
+    hasJournal = true
+    for (const line of journalText.split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      try {
+        const rec = parseOrphanRecord(JSON.parse(trimmed))
+        if (rec !== undefined) {
+          const key = `${rec.sessionId}\0${rec.attachmentId}`
+          if (!candidates.has(key)) candidates.set(key, rec)
+        }
+      } catch {
+        /* Ignore truncated trailing journal line from abrupt crash. */
+      }
+    }
+  } catch {
+    /* Journal absent when no new objects were linked in this home. */
+  }
+
+  if (candidates.size === 0) {
+    if (hasJournal) {
+      await rm(journalPath, { force: true })
+    }
+    return []
+  }
+
+  const durableRefs = await collectDurableSessionAttachmentIds(dshHome)
+  const remaining: AssistAttachmentOrphanRecord[] = []
+  for (const rec of candidates.values()) {
+    if (!durableRefs.has(rec.attachmentId)) {
+      remaining.push(rec)
+    }
+  }
+
+  if (remaining.length > 0) {
+    await writeAtomicPrivateFile(
+      reportPath,
+      `${JSON.stringify({ version: 1, orphans: remaining }, null, 2)}\n`,
+    )
+  } else {
+    await rm(reportPath, { force: true })
+  }
+  if (hasJournal) {
+    await rm(journalPath, { force: true })
+  }
+  return remaining
+}
 
 function isStrictPositiveSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
@@ -146,6 +360,7 @@ export function parseStrictPngBase64(
  * @param store - mounted {@link LocalAttachmentStore} rooted under the sealed worker `$DSH_HOME`.
  * @param model - approved DeepSeek catalog model metadata used to resolve request image target.
  * @param inlineBudget - route-level inline image count and aggregate base64 byte ceilings.
+ * @param dshHome - sealed worker `$DSH_HOME` root for the synchronous publication journal.
  * @returns verified {@link AssistAttachmentPort}.
  */
 export function createLocalAssistAttachmentPort(
@@ -155,6 +370,7 @@ export function createLocalAssistAttachmentPort(
     readonly maxImagesPerRequest: number
     readonly maxInlineRequestImageBytes: number
   },
+  dshHome: string,
 ): AssistAttachmentPort {
   return {
     async publishVerifiedMaskedPng(input) {
@@ -209,7 +425,45 @@ export function createLocalAssistAttachmentPort(
       if (!input.isStillActive()) {
         return { status: 'rejected', reason: 'grant revoked before attachment commit' }
       }
-      const ref = await commitPreparedImageFile(store.root, prepared)
+
+      /* Pass synchronous pre-link gate and post-link journal callback to attachment-local:
+         - canPublish denies linking if revoked during async staging/dir preparation (zero new objects)
+         - onPublished(true) synchronously fsyncs the newly created attachment ID before any chmod/dirSync/readback/exit
+         - onPublished(false) records nothing because an existing shared object was reused */
+      const publishState: {
+        deniedPreLink: boolean
+        publishedAny: boolean
+        createdNewObject: boolean | undefined
+      } = {
+        deniedPreLink: false,
+        publishedAny: false,
+        createdNewObject: undefined,
+      }
+      const preparedId = String(prepared.ref.attachmentId)
+      let ref: ImageAttachmentRef
+      try {
+        ref = await commitPreparedImageFile(store.root, prepared, {
+          canPublish: () => {
+            const allowed = input.isStillActive()
+            if (!allowed) publishState.deniedPreLink = true
+            return allowed
+          },
+          onPublished: (created) => {
+            publishState.publishedAny = true
+            publishState.createdNewObject = created
+            if (created) {
+              appendAssistAttachmentJournalSync(dshHome, input.sessionId, preparedId)
+              input.onPublishedNew?.(preparedId)
+            }
+          },
+        })
+      } catch (commitErr: unknown) {
+        if (publishState.deniedPreLink && !publishState.publishedAny) {
+          return { status: 'rejected', reason: 'grant revoked before attachment publication' }
+        }
+        throw commitErr
+      }
+
       const saved = await store.readImage(ref)
       if (
         saved.ref.attachmentId !== ref.attachmentId
@@ -221,7 +475,12 @@ export function createLocalAssistAttachmentPort(
       ) {
         return { status: 'rejected', reason: 'committed attachment readback verification mismatch' }
       }
-      return { status: 'committed', ref, normalizedBase64 }
+      return {
+        status: 'committed',
+        ref,
+        normalizedBase64,
+        createdNewObject: publishState.createdNewObject,
+      }
     },
   }
 }

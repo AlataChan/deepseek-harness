@@ -52,9 +52,11 @@ import {
   createAssistSessionImageCoordinator,
   createLocalAssistAttachmentPort,
   parseHelperMaskedView,
+  reconcileAssistOrphanAttachments,
   sanitizeObserveImageLimits,
   type AssistSessionImageCoordinator,
 } from './assist-masked-attachments.ts'
+export { readAssistOrphanReport, reconcileAssistOrphanAttachments } from './assist-masked-attachments.ts'
 import {
   ASSIST_FRAME_HEADER_SIZE,
   ASSIST_FRAME_TYPE_HEARTBEAT,
@@ -773,7 +775,7 @@ export async function runSealedAssistWorkerSession(options: {
     const attachmentPort = createLocalAssistAttachmentPort(localAttachmentStore, approvedModel, {
       maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
       maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
-    })
+    }, options.dshHome)
     const isCorrelatedObservationRevocation = (
       errorText: string | undefined,
     ): errorText is 'revoked_during_observation' | 'revoked_or_paused' =>
@@ -1319,6 +1321,16 @@ export async function runSealedAssistWorkerSession(options: {
       try { await handle.dispose() } catch { /* ignore persistence errors on teardown */ }
       try { await activeImageCoordinator?.dispose() } catch { /* ignore secondary disposal error */ }
       try { await ctx.fiber.dispose() } catch { /* ignore persistence errors on teardown */ }
+      /* Real lifecycle consumer: reconcile the private publication journal against genuine durable
+         session logs on disk into `$DSH_HOME/desktop-assist-orphans.json` without deleting shared objects. */
+      try {
+        const reconciled = await reconcileAssistOrphanAttachments(options.dshHome)
+        for (const rec of reconciled) {
+          if (rec.sessionId === options.sessionId) {
+            activeRuntime.recordOrphanMaskedView(rec.attachmentId)
+          }
+        }
+      } catch { /* ignore secondary reconciliation error on teardown */ }
     }
 
     const runtimeState = activeRuntime.getState()
@@ -1365,6 +1377,7 @@ export async function runSealedAssistWorkerSession(options: {
   } catch (error: unknown) {
     try { await ctx.fiber.dispose() } catch { /* ignore secondary disposal error */ }
     runtime?.revokeAndTerminate({ markTeardownConfirmed: false })
+    try { await reconcileAssistOrphanAttachments(options.dshHome) } catch { /* ignore secondary reconciliation error */ }
     throw error
   } finally {
     writer.close()

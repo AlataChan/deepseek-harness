@@ -231,6 +231,7 @@ export interface PendingMaskedViewPublication {
   readonly targetRevision: number
   readonly revocationSeq: number
   readonly generation: number
+  readonly createdNewObject?: boolean
 }
 
 /** Session-logged, flush-verified masked attachment authorized for model dispatch. */
@@ -312,8 +313,14 @@ export interface AssistAttachmentPort {
     readonly existingInlineImageCount: number
     readonly existingInlineBase64Bytes: number
     readonly isStillActive: () => boolean
+    readonly onPublishedNew?: (attachmentId: string) => void
   }): Promise<
-    | { readonly status: 'committed'; readonly ref: ImageAttachmentRef; readonly normalizedBase64: string }
+    | {
+      readonly status: 'committed'
+      readonly ref: ImageAttachmentRef
+      readonly normalizedBase64: string
+      readonly createdNewObject?: boolean | undefined
+    }
     | { readonly status: 'rejected'; readonly reason: string }
   >
 }
@@ -948,6 +955,7 @@ export class DesktopAssistRuntime {
             existingInlineImageCount: this.committedInlineImageCount,
             existingInlineBase64Bytes: this.committedInlineBase64Bytes,
             isStillActive,
+            onPublishedNew: (id) => { this.recordOrphanMaskedView(id) },
           })
           if (pub.status === 'committed') {
             pendingMaskedView = {
@@ -957,6 +965,7 @@ export class DesktopAssistRuntime {
               targetRevision: matchedWin.targetRevision,
               revocationSeq: raw.revocationSeq,
               generation,
+              ...(pub.createdNewObject === undefined ? {} : { createdNewObject: pub.createdNewObject }),
             }
           }
         }
@@ -965,7 +974,11 @@ export class DesktopAssistRuntime {
       /* Revalidate generation, active state, and abort signal after EVERY async observation/publication outcome
          (including normalization rejections or missing images) so stale text or controls never leak across Take over / Resume! */
       if (!isStillActive()) {
-        if (pendingMaskedView !== undefined && !this.durableLoggedImages.has(String(pendingMaskedView.ref.attachmentId))) {
+        if (
+          pendingMaskedView !== undefined
+          && pendingMaskedView.createdNewObject !== false
+          && !this.durableLoggedImages.has(String(pendingMaskedView.ref.attachmentId))
+        ) {
           this.orphanAttachmentIds.add(String(pendingMaskedView.ref.attachmentId))
         }
         this.controlBindings.clear()
@@ -1443,13 +1456,16 @@ export class DesktopAssistRuntime {
         isStillActive: () => this.getState() === 'active'
           && this.grantGeneration === input.expectedGeneration
           && !this.revocationController.signal.aborted,
+        onPublishedNew: (id) => { this.recordOrphanMaskedView(id) },
       })
       if (pub.status === 'rejected') {
         return { stored: false, reason: pub.reason }
       }
       const attachmentId = String(pub.ref.attachmentId)
       if (this.getState() !== 'active' || this.grantGeneration !== input.expectedGeneration) {
-        this.orphanAttachmentIds.add(attachmentId)
+        if (pub.createdNewObject !== false) {
+          this.recordOrphanMaskedView(attachmentId)
+        }
         return { stored: false, reason: 'revoked before session reference logging (orphan recorded)' }
       }
       try {
@@ -1461,13 +1477,16 @@ export class DesktopAssistRuntime {
           targetRevision: 0,
           revocationSeq: this.helperRevocationSeq,
           generation: input.expectedGeneration,
+          ...(pub.createdNewObject === undefined ? {} : { createdNewObject: pub.createdNewObject }),
         })
         if (!confirmed) {
           return { stored: false, reason: 'revoked during session reference logging (orphan recorded)' }
         }
         return { stored: true, attachmentId }
       } catch {
-        this.orphanAttachmentIds.add(attachmentId)
+        if (pub.createdNewObject !== false) {
+          this.recordOrphanMaskedView(attachmentId)
+        }
         return { stored: false, reason: 'session reference logging failed (orphan recorded)' }
       }
     }

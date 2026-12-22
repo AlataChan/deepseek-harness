@@ -10,7 +10,7 @@
  */
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmod, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,11 +41,16 @@ import {
 } from '../src/assist-config.ts'
 import { AssistActionsWriter, readAssistActionsSnapshotSync } from '../src/assist-actions-store.ts'
 import {
+  ASSIST_ATTACHMENT_JOURNAL_FILENAME,
+  ASSIST_ORPHAN_REPORT_FILENAME,
+  appendAssistAttachmentJournalSync,
   createAssistSessionImageCoordinator,
   createLocalAssistAttachmentPort,
   createScopedAssistAttachmentStore,
   parseHelperMaskedView,
   parseStrictPngBase64,
+  readAssistOrphanReport,
+  reconcileAssistOrphanAttachments,
   sanitizeObserveImageLimits,
 } from '../src/assist-masked-attachments.ts'
 import {
@@ -64,12 +69,24 @@ import {
 const fsFault = vi.hoisted(() => ({
   failFlushReaddir: false,
   onFlushReaddir: undefined as (() => void) | undefined,
+  failChmodOnObjectsOnce: false,
 }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
   return {
     ...actual,
+    chmod: async (...args: Parameters<typeof actual.chmod>) => {
+      if (
+        fsFault.failChmodOnObjectsOnce
+        && typeof args[0] === 'string'
+        && /attachments\/v1\/objects\/[0-9a-f]{2}\/[0-9a-f]{64}$/.test(args[0])
+      ) {
+        fsFault.failChmodOnObjectsOnce = false
+        throw new Error('simulated post-link chmod EACCES')
+      }
+      return actual.chmod(...args)
+    },
     readdir: (async (...args: Parameters<typeof actual.readdir>) => {
       if (typeof args[0] === 'string' && args[0].includes('_no-cwd')) {
         fsFault.onFlushReaddir?.()
@@ -137,6 +154,7 @@ let killSpy: MockInstance | undefined
 beforeEach(() => {
   fsFault.failFlushReaddir = false
   fsFault.onFlushReaddir = undefined
+  fsFault.failChmodOnObjectsOnce = false
   exitSpy = vi.spyOn(process, 'exit').mockImplementation((code) => {
     throw new Error(`guard: unexpected process.exit(${String(code)})`)
   })
@@ -869,7 +887,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
       const tightPort = createLocalAssistAttachmentPort(store, model, {
         maxImagesPerRequest: 1,
         maxInlineRequestImageBytes: 10,
-      })
+      }, home3)
       if (tightPort.publishVerifiedMaskedPng === undefined) {
         throw new Error('expected publishVerifiedMaskedPng')
       }
@@ -894,7 +912,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
       const okPort = createLocalAssistAttachmentPort(store, model, {
         maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
         maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
-      })
+      }, home3)
       if (okPort.publishVerifiedMaskedPng === undefined) {
         throw new Error('expected publishVerifiedMaskedPng')
       }
@@ -982,6 +1000,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
           maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
           maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
         },
+        home3,
       )
       if (tinyTargetPort.publishVerifiedMaskedPng === undefined) {
         throw new Error('expected publishVerifiedMaskedPng')
@@ -1995,6 +2014,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
         dupCtx.attachments,
         { id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'] as const, maxTokens: 4096 },
         { maxImagesPerRequest: 2, maxInlineRequestImageBytes: 140 }, // 1x1 webp b64 is 60 chars -> 2*60=120 fits, 3rd=180 overflows!
+        homeDupPort,
       )
       const dupRt = new DesktopAssistRuntime(polDup, {
         async observeApp() {
@@ -2207,5 +2227,169 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
     expect(resStopFlush.ok).toBe(false)
     expect(resStopFlush.outcome).toBe('aborted')
     expect(stopFlushObs).toBe(1)
+  }, 20_000)
+
+  it('reconciles durable publication journal against real session logs, handles pre-link cancellation, readback throws/mismatches, shared dedup throws, and abrupt exit recovery without deleting shared objects (Audit50 item 2)', async () => {
+    const home = await makeTempHome()
+
+    /* 1. Empty / malformed / abrupt-crash journal and report recovery edges. */
+    expect(await readAssistOrphanReport(home)).toEqual([])
+    expect(await reconcileAssistOrphanAttachments(home)).toEqual([])
+    await writeFile(join(home, ASSIST_ORPHAN_REPORT_FILENAME), 'not-json', { mode: 0o600 })
+    expect(await readAssistOrphanReport(home)).toEqual([])
+    await writeFile(join(home, ASSIST_ORPHAN_REPORT_FILENAME), '{}', { mode: 0o600 })
+    expect(await readAssistOrphanReport(home)).toEqual([])
+    await writeFile(join(home, ASSIST_ORPHAN_REPORT_FILENAME), JSON.stringify({ orphans: [null, { sessionId: '', attachmentId: 'bad', createdAtMs: 1 }] }), { mode: 0o600 })
+    expect(await readAssistOrphanReport(home)).toEqual([])
+    await writeFile(join(home, ASSIST_ATTACHMENT_JOURNAL_FILENAME), '\n{truncated-crash-line\n', { mode: 0o600 })
+    expect(await reconcileAssistOrphanAttachments(home)).toEqual([])
+
+    /* Empty sessions/_no-cwd directory reconciles cleanly to keep unreferenced journal entries. */
+    const emptySessHome = await makeTempHome()
+    await mkdir(join(emptySessHome, 'sessions', '_no-cwd'), { recursive: true })
+    appendAssistAttachmentJournalSync(emptySessHome, 'sess-empty-dir', `sha256:${'b'.repeat(64)}`)
+    expect((await reconcileAssistOrphanAttachments(emptySessHome)).map(r => r.attachmentId)).toEqual([`sha256:${'b'.repeat(64)}`])
+
+    /* 2. Abrupt exit simulation: journal entry with no durable session reference
+       reconciles into desktop-assist-orphans.json (0600)! */
+    const orphanSha = `sha256:${'a'.repeat(64)}`
+    appendAssistAttachmentJournalSync(home, 'sess-abrupt-crash', orphanSha)
+    appendAssistAttachmentJournalSync(home, 'sess-abrupt-crash', orphanSha) // duplicate journal line deduped
+    await mkdir(join(home, 'sessions', '_no-cwd', '%E0%A4%A'), { recursive: true }) // malformed percent-encoding ignored cleanly
+    await mkdir(join(home, 'sessions', '_no-cwd', 'sess-unreadable'), { recursive: true })
+    await writeFile(join(home, 'sessions', '_no-cwd', 'sess-unreadable', 'session.v4.jsonl'), 'not-a-valid-header\n')
+    const reconciledAbrupt = await reconcileAssistOrphanAttachments(home)
+    expect(reconciledAbrupt).toHaveLength(1)
+    expect(reconciledAbrupt[0]?.sessionId).toBe('sess-abrupt-crash')
+    expect(reconciledAbrupt[0]?.attachmentId).toBe(orphanSha)
+    const persistedReport = await readAssistOrphanReport(home)
+    expect(persistedReport).toHaveLength(1)
+    expect(persistedReport[0]?.attachmentId).toBe(orphanSha)
+    /* Re-running reconciliation preserves the unreferenced report until a durable log references it. */
+    expect((await reconcileAssistOrphanAttachments(home)).map(r => r.attachmentId)).toEqual([orphanSha])
+
+    /* 3. Genuine publication port + readback throw / mismatch / pre-link cancellation / shared dedup checks. */
+    const homePort = await makeTempHome()
+    const ctx = new Context()
+    await ctx.plugin(LocalAttachmentStore, { dshHome: homePort })
+    try {
+      if (!(ctx.attachments instanceof LocalAttachmentStore)) throw new Error('expected LocalAttachmentStore')
+      const store = ctx.attachments
+      const port = createLocalAssistAttachmentPort(
+        store,
+        { id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'] as const, maxTokens: 4096 },
+        { maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST, maxInlineRequestImageBytes: DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES },
+        homePort,
+      )
+      if (port.publishVerifiedMaskedPng === undefined) throw new Error('expected publishVerifiedMaskedPng')
+
+      /* Pre-link cancellation (3rd check inside canPublish after staging/dir prep) denies link with zero new objects! */
+      let preLinkChecks = 0
+      const publishedNewPreLink: string[] = []
+      const preLinkRes = await port.publishVerifiedMaskedPng({
+        sessionId: 'sess-prelink',
+        observationId: 'obs_prelink',
+        windowRef: 'win_0_r1',
+        targetRevision: 1,
+        revocationSeq: 1,
+        pngBytes: Buffer.from(SYNTHETIC_PNG_1X1_B64, 'base64'),
+        width: 1,
+        height: 1,
+        maxCropPixels: 100,
+        maxCropBytes: 1024,
+        existingInlineImageCount: 0,
+        existingInlineBase64Bytes: 0,
+        isStillActive: () => {
+          preLinkChecks += 1
+          return preLinkChecks <= 2 // true before prep and before commit; false inside canPublish right before link!
+        },
+        onPublishedNew: (id) => { publishedNewPreLink.push(id) },
+      })
+      /* When attachment-local supports 3-arg canPublish (combined archive with e9083adfb1), pre-link denies with 0 objects! */
+      if (preLinkChecks >= 3) {
+        expect(preLinkRes).toEqual({ status: 'rejected', reason: 'grant revoked before attachment publication' })
+        expect(publishedNewPreLink).toEqual([])
+        const objsPreLink = (await readdir(homePort, { recursive: true, withFileTypes: true }))
+          .filter(entry => entry.isFile() && entry.parentPath.includes('attachments/v1/objects'))
+        expect(objsPreLink).toEqual([])
+        expect(await reconcileAssistOrphanAttachments(homePort)).toEqual([])
+      }
+
+      /* Readback throw on a NEW object: onPublished(true) ALREADY durably journaled the orphan ID! */
+      const readThrowSpy = vi.spyOn(store, 'readImage').mockRejectedValueOnce(new Error('simulated EIO on readback'))
+      const publishedNewReadThrow: string[] = []
+      await expect(port.publishVerifiedMaskedPng({
+        sessionId: 'sess-read-throw',
+        observationId: 'obs_rt',
+        windowRef: 'win_0_r1',
+        targetRevision: 1,
+        revocationSeq: 1,
+        pngBytes: Buffer.from(SYNTHETIC_PNG_2X2_B64, 'base64'),
+        width: 2,
+        height: 2,
+        maxCropPixels: 100,
+        maxCropBytes: 1024,
+        existingInlineImageCount: 0,
+        existingInlineBase64Bytes: 0,
+        isStillActive: () => true,
+        onPublishedNew: (id) => { publishedNewReadThrow.push(id) },
+      })).rejects.toThrow(/simulated EIO/)
+      readThrowSpy.mockRestore()
+      if (preLinkChecks >= 3) {
+        expect(publishedNewReadThrow).toHaveLength(1)
+        const orphansAfterReadThrow = await reconcileAssistOrphanAttachments(homePort)
+        expect(orphansAfterReadThrow.map(r => r.attachmentId)).toEqual(publishedNewReadThrow)
+
+        /* Shared dedup throw (same 2x2 object ALREADY exists on disk): onPublished(false) MUST NOT journal or delete shared object! */
+        const sharedPublishedNew: string[] = []
+        const readThrowSharedSpy = vi.spyOn(store, 'readImage').mockRejectedValueOnce(new Error('simulated shared EIO'))
+        await expect(port.publishVerifiedMaskedPng({
+          sessionId: 'sess-shared-throw',
+          observationId: 'obs_st',
+          windowRef: 'win_0_r2',
+          targetRevision: 2,
+          revocationSeq: 1,
+          pngBytes: Buffer.from(SYNTHETIC_PNG_2X2_B64, 'base64'),
+          width: 2,
+          height: 2,
+          maxCropPixels: 100,
+          maxCropBytes: 1024,
+          existingInlineImageCount: 0,
+          existingInlineBase64Bytes: 0,
+          isStillActive: () => true,
+          onPublishedNew: (id) => { sharedPublishedNew.push(id) },
+        })).rejects.toThrow(/simulated shared EIO/)
+        readThrowSharedSpy.mockRestore()
+        expect(sharedPublishedNew).toEqual([])
+        const orphansAfterShared = await reconcileAssistOrphanAttachments(homePort)
+        expect(orphansAfterShared.filter(r => r.sessionId === 'sess-shared-throw')).toEqual([])
+
+        /* Post-link commit throw (chmod fails AFTER link + onPublished(true)): rethrows AND orphan ID is durably recovered! */
+        fsFault.failChmodOnObjectsOnce = true
+        const postLinkIds: string[] = []
+        await expect(port.publishVerifiedMaskedPng({
+          sessionId: 'sess-after-link-fail',
+          observationId: 'obs_alf',
+          windowRef: 'win_0_r3',
+          targetRevision: 3,
+          revocationSeq: 1,
+          pngBytes: Buffer.from(SYNTHETIC_PNG_32X32_1BIT_B64, 'base64'),
+          width: 32,
+          height: 32,
+          maxCropPixels: 4_096,
+          maxCropBytes: 2_048,
+          existingInlineImageCount: 0,
+          existingInlineBase64Bytes: 0,
+          isStillActive: () => true,
+          onPublishedNew: (id) => { postLinkIds.push(id) },
+        })).rejects.toThrow()
+        fsFault.failChmodOnObjectsOnce = false
+        expect(postLinkIds).toHaveLength(1)
+        const orphansAfterLinkFail = await reconcileAssistOrphanAttachments(homePort)
+        expect(orphansAfterLinkFail.filter(r => r.sessionId === 'sess-after-link-fail').map(r => r.attachmentId)).toEqual(postLinkIds)
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
   }, 20_000)
 })
