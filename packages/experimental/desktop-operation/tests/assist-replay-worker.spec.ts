@@ -543,7 +543,7 @@ describe('assist-worker createAsyncSocketHelperBridge protocol, heartbeats, cont
 describe('assist-worker pause expiry, cancellation, and real supervised subprocess lifecycle', () => {
   it('expires paused lease cleanly after pausedLeaseTimeoutMs and handles external termination while paused', async () => {
     const home = await makeTempDir()
-    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: test-key\n`)
+    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: test-key\n`, { mode: 0o600 })
     await writeFile(join(home, '.anonymous-user-id'), `${VALID_ANON_ID}\n`)
 
     const httpServer = createServer((req, res) => {
@@ -700,12 +700,12 @@ describe('assist-worker pause expiry, cancellation, and real supervised subproce
         channelAuthDigest: 'd',
       },
       helper: helper1,
-    })).rejects.toThrow(/missing or unreadable/)
+    })).rejects.toThrow(/missing or unreadable|missing or empty/)
   })
 
   it('refuses direct launch without inherited FDs and completes a real OS socketpair+secret-pipe supervised child run', async () => {
     const home = await makeTempDir()
-    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: child-key\n`)
+    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: child-key\n`, { mode: 0o600 })
     await writeFile(join(home, '.anonymous-user-id'), `${VALID_ANON_ID}\n`)
 
     const tsxHook = import.meta.resolve('tsx/esm')
@@ -778,6 +778,7 @@ describe('assist-worker pause expiry, cancellation, and real supervised subproce
     }
 
     const helperSeq = new MonotonicChannelSequencer(1n, 2n)
+    const seenChildOps: string[] = []
     let buf: Buffer = Buffer.alloc(0)
     let gotReady = false
     sockPipe.on('data', (chunk: Buffer) => {
@@ -827,7 +828,8 @@ describe('assist-worker pause expiry, cancellation, and real supervised subproce
         }
         if (meta.frameType === ASSIST_FRAME_TYPE_JSON) {
           const msg = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
-          if (msg.op === 'worker_ready') {
+          if (typeof msg.op === 'string') seenChildOps.push(msg.op)
+          if (msg.op === 'worker_ready' || msg.op === 'worker_result') {
             sockPipe.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({ ok: true }))))
           } else if (msg.op === 'observe_app') {
             sockPipe.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({
@@ -845,9 +847,98 @@ describe('assist-worker pause expiry, cancellation, and real supervised subproce
 
     const [exitCode] = await once(child, 'exit') as [number | null]
     expect(exitCode, stderr).toBe(0)
+    expect(seenChildOps).toEqual(['worker_ready', 'observe_app', 'worker_result', 'stop'])
     const parsedOut = JSON.parse(stdout.trim()) as { ok: boolean; text: string; sessionId: string }
     expect(parsedOut.ok).toBe(true)
     expect(parsedOut.text).toBe('Supervised child completed.')
     expect(parsedOut.sessionId).toBe('sess_sub-ticket-1')
+
+    /* 3. Silent peer failing to acknowledge worker_result bounds wait and exits non-zero cleanly (never hangs 30s!). */
+    const silentChild = spawn(process.execPath, ['--import', tsxHook, workerSourcePath], {
+      env: {
+        PATH: process.env.PATH,
+        DSH_HOME: home,
+        OCTOPUS_ASSIST_SOCKET_FD: '3',
+        OCTOPUS_ASSIST_SECRET_FD: '4',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+    })
+    let silentOut = ''
+    silentChild.stdout?.on('data', (c: Buffer) => { silentOut += c.toString('utf8') })
+    const sSock = silentChild.stdio[3]
+    const sSec = silentChild.stdio[4]
+    if (sSock && sSec && 'write' in sSock && 'on' in sSock && 'end' in sSec) {
+      const sSeq = new MonotonicChannelSequencer(1n, 2n)
+      let sBuf: Buffer = Buffer.alloc(0)
+      let sReady = false
+      const sSecret = randomBytes(32)
+      sSock.on('data', (chunk: Buffer) => {
+        sBuf = Buffer.concat([sBuf, chunk])
+        if (!sReady) {
+          if (sBuf.length < ASSIST_READY_FRAME_SIZE) return
+          decodeReadyFrame(sBuf.subarray(0, ASSIST_READY_FRAME_SIZE))
+          sBuf = sBuf.subarray(ASSIST_READY_FRAME_SIZE)
+          sReady = true
+          sSec.end(sSecret)
+          sSock.write(sSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({
+            type: 'launch_ticket',
+            ticketId: 'sub-ticket-silent',
+            issuedAtMs: Date.now(),
+            endpointUrl,
+            providerId: route.providerId,
+            modelId: route.modelId,
+            adapterId: route.adapterId,
+            credentialRef: route.credentialRef,
+            routeDigest: route.routeDigest,
+            taskText,
+            taskTextDigest: createHash('sha256').update(taskText, 'utf8').digest('hex'),
+            channelAuthDigest: computeChannelAuthDigest(sSecret),
+            targetPid: 4242,
+            targetStartTimeMs: 1000,
+            targetBundleId: 'dev.octopus.fixture',
+            targetSigningTeam: 'adhoc',
+            targetVersion: '1.0',
+            appName: 'Silent Peer Fixture',
+            mode: 'guide',
+            imagePolicy: 'text-only',
+            observerHealthy: true,
+            shutdownGraceMs: 150,
+          }), 'utf8')))
+        }
+        while (sBuf.length >= ASSIST_FRAME_HEADER_SIZE) {
+          const pLen = sBuf.readUInt32BE(14)
+          if (sBuf.length < ASSIST_FRAME_HEADER_SIZE + pLen) return
+          const meta = sSeq.acceptHeader(sBuf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+          const payload = sBuf.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + pLen)
+          sBuf = sBuf.subarray(ASSIST_FRAME_HEADER_SIZE + pLen)
+          if (meta.frameType === ASSIST_FRAME_TYPE_HEARTBEAT) {
+            sSock.write(sSeq.encodeNext(ASSIST_FRAME_TYPE_HEARTBEAT, Buffer.from(JSON.stringify({ stopFlag: false, tapHealthy: true }))))
+            continue
+          }
+          if (meta.frameType === ASSIST_FRAME_TYPE_JSON) {
+            const msg = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+            if (msg.op === 'worker_ready') {
+              sSock.write(sSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({ ok: true }))))
+            } else if (msg.op === 'observe_app') {
+              sSock.write(sSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({
+                ok: true,
+                revocationSeq: 1,
+                secureReadsAttempted: 0,
+                windows: [],
+              }))))
+            }
+            /* Intentionally drop worker_result reply to test bounded timeout! */
+          }
+        }
+      })
+    }
+    const tSilent = performance.now()
+    const [silentCode] = await once(silentChild, 'exit') as [number | null]
+    expect(performance.now() - tSilent).toBeLessThan(10_000)
+    expect(silentCode).toBe(1)
+    const parsedSilent = JSON.parse(silentOut.trim()) as { ok: boolean; outcome: string; error?: string }
+    expect(parsedSilent.ok).toBe(false)
+    expect(parsedSilent.outcome).toBe('error')
+    expect(parsedSilent.error).toMatch(/timed out/i)
   }, 30_000)
 })

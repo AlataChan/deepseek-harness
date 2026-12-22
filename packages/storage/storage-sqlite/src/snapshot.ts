@@ -61,9 +61,7 @@ async function inspectAbsentAncestorsAndSidecars(
   const ancestors: string[] = []
   while (cursor !== root) {
     ancestors.push(cursor)
-    const next = dirname(cursor)
-    if (next === cursor) break
-    cursor = next
+    cursor = dirname(cursor)
   }
   ancestors.reverse()
 
@@ -130,7 +128,8 @@ async function inspectAbsentAncestorsAndSidecars(
  * Opens `DatabaseSync(path, { readOnly: true })`, applies `PRAGMA busy_timeout` capped to
  * the remaining monotonic deadline before the first query, runs one short `BEGIN DEFERRED`
  * read transaction, verifies schema, unit version, and presence of all required physical
- * tables, and always closes the handle.
+ * tables, materializes null-prototype dictionaries preserving all string keys (including
+ * `__proto__`), and always closes the handle.
  * Performs zero database creation, zero DDL, zero journal changes, and zero migrations.
  * @param dbPath - absolute or relative path to the SQLite database file.
  * @param descriptor - unit descriptor naming version, compatible versions, and tables.
@@ -221,9 +220,7 @@ function inspectAbsentAncestorsAndSidecarsSync(
   const ancestors: string[] = []
   while (cursor !== root) {
     ancestors.push(cursor)
-    const next = dirname(cursor)
-    if (next === cursor) break
-    cursor = next
+    cursor = dirname(cursor)
   }
   ancestors.reverse()
 
@@ -383,8 +380,7 @@ function querySqliteUnitSnapshotSync(
     db.exec('BEGIN DEFERRED')
     inTx = true
 
-    const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined
-    const schemaVersion = versionRow?.user_version ?? 0
+    const { user_version: schemaVersion } = db.prepare('PRAGMA user_version').get() as { user_version: number }
     if (schemaVersion !== STORAGE_SQLITE_SCHEMA_VERSION) {
       return {
         status: 'unavailable',
@@ -450,7 +446,7 @@ function querySqliteUnitSnapshotSync(
       }
     }
 
-    const tables: Record<string, Record<string, unknown>> = {}
+    const tables = Object.create(null) as Record<string, Record<string, unknown>>
     for (const table of descriptor.tables) {
       const physical = recordTableName(descriptor.name, table)
       const exists = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
@@ -470,7 +466,7 @@ function querySqliteUnitSnapshotSync(
           detail: `physical table '${physical}' is missing its PRIMARY KEY constraint`,
         }
       }
-      const records: Record<string, unknown> = {}
+      const records = Object.create(null) as Record<string, unknown>
       const rows = db.prepare(`SELECT key, value FROM "${physical}"`).all() as Array<{ key: string; value: string }>
       for (const row of rows) {
         if (Object.hasOwn(records, row.key)) {
@@ -480,9 +476,20 @@ function querySqliteUnitSnapshotSync(
             detail: `duplicate key '${row.key}' in physical table '${physical}'`,
           }
         }
-        records[row.key] = JSON.parse(row.value)
+        const parsedValue: unknown = JSON.parse(row.value)
+        Object.defineProperty(records, row.key, {
+          value: parsedValue,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
       }
-      tables[table] = records
+      Object.defineProperty(tables, table, {
+        value: records,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
     }
 
     let globalValue: unknown

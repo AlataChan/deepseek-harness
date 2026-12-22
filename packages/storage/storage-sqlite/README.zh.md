@@ -54,7 +54,7 @@ kind: "package-reference"
 
 ### 可观察行为
 
-缺失的目录与数据库文件会以仅所有者可访问的权限创建（`0o700`／`0o600`）；已有数据库保持其既有模式。单元戳既不是描述符版本、也不在列出的 `compatibleVersions` 中时，拒绝 `version-mismatch`。列出的旧戳可以打开并保持原样：之后的写入不会改写 `units.version` 或已有行。`PRAGMA user_version` 不是当前物理布局的数据库会直接拒绝——不做迁移。失败携带稳定的 `StorageError` 代码，写入操作完成后即已持久化。只读快照读取器（`readSqliteUnitSnapshot` 与 `readSqliteUnitSnapshotSync`）通过 `node:sqlite` 以 `readOnly: true` 打开已有数据库并执行零 DDL、零结构写入的只读 SQL（打开 WAL 模式数据库时仍可能在磁盘上生成 `-wal`／`-shm` 伴随文件），将缺失文件与繁忙、损坏或版本不匹配的数据库明确区分，并把有界重试调度交由调用层处理。
+缺失的目录与数据库文件会以仅所有者可访问的权限创建（`0o700`／`0o600`）；已有数据库保持其既有模式。单元戳既不是描述符版本、也不在列出的 `compatibleVersions` 中时，拒绝 `version-mismatch`。列出的旧戳可以打开并保持原样：之后的写入不会改写 `units.version` 或已有行。`PRAGMA user_version` 不是当前物理布局的数据库会直接拒绝——不做迁移。失败携带稳定的 `StorageError` 代码，写入操作完成后即已持久化。只读快照读取器（`readSqliteUnitSnapshot` 与 `readSqliteUnitSnapshotSync`）通过 `node:sqlite` 以 `readOnly: true` 打开已有数据库并执行零 DDL、零结构写入的只读 SQL（打开 WAL 模式数据库时仍可能在磁盘上生成 `-wal`／`-shm` 伴随文件），返回的 `tables` 与逐表记录字典均采用空原型对象加显式自有属性定义，既保留包括 `__proto__` 和 `constructor` 在内的全部合法字符串键，又将重复键拒判为 `unavailable`（`corrupt`），同时明确区分缺失文件与繁忙、损坏或版本不匹配的数据库，并把有界重试调度交由调用层处理。
 
 -----
 

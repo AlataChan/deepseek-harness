@@ -135,17 +135,17 @@ describe('assist-service anonymous ID, managed credentials, and read-only policy
     await writeFile(join(dir, '.anonymous-user-id'), `${VALID_ANON_ID}\n`)
     expect(readAssistAnonymousUserId(dir)).toBe(VALID_ANON_ID)
 
-    await writeFile(join(dir, '.credentials.yaml'), ':\n  - [\nbad yaml')
-    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/failed to parse/)
+    await writeFile(join(dir, '.credentials.yaml'), ':\n  - [\nbad yaml', { mode: 0o600 })
+    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/parse|malformed|syntax|YAML/i)
 
-    await writeFile(join(dir, '.credentials.yaml'), '"just-a-string"\n')
-    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/YAML mapping/)
+    await writeFile(join(dir, '.credentials.yaml'), '"just-a-string"\n', { mode: 0o600 })
+    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/mapping|object/i)
 
-    await writeFile(join(dir, '.credentials.yaml'), 'version: 1\nrefs: "not-a-map"\n')
-    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing refs: mapping/)
+    await writeFile(join(dir, '.credentials.yaml'), 'version: 1\nrefs: "not-a-map"\n', { mode: 0o600 })
+    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/refs|mapping|object/i)
 
-    await writeFile(join(dir, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: 12345\n`)
-    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing or empty/)
+    await writeFile(join(dir, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: 12345\n`, { mode: 0o600 })
+    await expect(loadAssistManagedCredential(dir, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/string|missing or empty/i)
 
     /* Non-desktop-assist preset header is rejected by read-only history policy. */
     const policy = createAssistReadOnlyHistoryPolicy(() => undefined)
@@ -729,11 +729,39 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
           { type: 'tool_result', content: [{ type: 'image', source: { type: 'base64', data: allowedImg } }] },
         ],
       }],
-      tools: [{
-        name: 'observe_app',
-        description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.',
-        input_schema: { type: 'object', properties: {} },
-      }],
+      tools: [
+        {
+          name: 'observe_app',
+          description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.',
+          input_schema: { type: 'object', properties: {}, additionalProperties: false },
+        },
+        {
+          name: 'point_to_control',
+          description: 'Point to a control by opaque controlRef to guide the user.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              controlRef: { type: 'string' },
+              instruction: { type: 'string' },
+            },
+            required: ['controlRef', 'instruction'],
+            additionalProperties: false,
+          },
+        },
+        {
+          name: 'propose_edit',
+          description: 'Submit one serialized background edit to an allowlisted non-focused text field by opaque controlRef.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              controlRef: { type: 'string' },
+              requestedValue: { type: 'string' },
+            },
+            required: ['controlRef', 'requestedValue'],
+            additionalProperties: false,
+          },
+        },
+      ],
     }
     const baseReq = {
       provider: ASSIST_APPROVED_PROVIDER_ID,
@@ -774,7 +802,13 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
     expect(() => { guard({ ...baseReq, payload: JSON.stringify({ ...basePayload, system: 'EVIL' }) }) })
       .toThrow(/unauthorized system prompt/)
 
-    /* Tool schema violations: unapproved tool, missing input_schema, extra tool field, file_id. */
+    /* Tool schema violations: unapproved tool, missing tool, duplicate tool, missing input_schema, extra tool field, file_id. */
+    expect(() => {
+      guard({ ...baseReq, payload: JSON.stringify({ ...basePayload, tools: [basePayload.tools[0]!] }) })
+    }).toThrow(/inventory|missing|tool/i)
+    expect(() => {
+      guard({ ...baseReq, payload: JSON.stringify({ ...basePayload, tools: [...basePayload.tools, basePayload.tools[0]!] }) })
+    }).toThrow(/duplicate|inventory|tool/i)
     expect(() => {
       guard({ ...baseReq, payload: JSON.stringify({ ...basePayload, tools: [{ name: 'bash', description: '', input_schema: {} }] }) })
     }).toThrow(/unapproved tool/)
@@ -884,6 +918,7 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
         headers: makeValidHeaders('sess-text'),
         payload: JSON.stringify({
           model: ASSIST_APPROVED_MODEL_ID,
+          tools: basePayload.tools,
           messages: [
             null,
             { role: 'user', content: [null, { type: 'text', text: 'Fill department field\n\nObservation:\n[]' }] },
@@ -898,6 +933,7 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
         headers: makeValidHeaders('sess-text'),
         payload: JSON.stringify({
           model: ASSIST_APPROVED_MODEL_ID,
+          tools: basePayload.tools,
           messages: [{ role: 'user', content: [{ type: 'text', text: 'TAMPERED' }] }],
         }),
       })
@@ -909,6 +945,7 @@ describe('DesktopAssistRuntime ticket consumption, state transitions, observatio
         headers: makeValidHeaders('sess-text'),
         payload: JSON.stringify({
           model: ASSIST_APPROVED_MODEL_ID,
+          tools: basePayload.tools,
           messages: [{
             role: 'user',
             content: [

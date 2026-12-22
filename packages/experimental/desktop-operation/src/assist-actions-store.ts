@@ -435,6 +435,7 @@ export class AssistActionsWriter {
 
   /**
    * Mark a task row's teardown confirmed once termination completes.
+   * Already-confirmed rows remain idempotent no-ops; a zero-row compare-and-swap update throws so callers can retry.
    * @param sessionId - reserved desktop-assist session ID.
    * @param deadlineMs - optional bounded transaction retry deadline in ms.
    */
@@ -449,9 +450,14 @@ export class AssistActionsWriter {
         const existing = JSON.parse(row.value) as AssistTaskRecord
         if (existing.teardownConfirmed) return
         const updated: AssistTaskRecord = { ...existing, teardownConfirmed: true }
-        this.db.prepare(
+        const res = this.db.prepare(
           `UPDATE "${tasksTableName()}" SET value = ? WHERE key = ? AND value = ?`,
         ).run(JSON.stringify(updated), sessionId, row.value)
+        if (res.changes !== 1) {
+          throw new Error(
+            `desktop-assist: concurrent modification prevented teardown confirmation of task '${sessionId}'`,
+          )
+        }
       })
     }, deadlineMs)
   }
@@ -788,14 +794,10 @@ function classifyAssistActionsSnapshot(
     return { status: 'empty-first-use', tasks: [], actions: [] }
   }
 
-  const tasksMap = snap.tables.tasks
-  const actionsMap = snap.tables.actions
-  if (tasksMap === undefined || actionsMap === undefined) {
-    return {
-      status: 'unavailable',
-      reason: 'corrupt',
-      detail: 'desktop_assist_actions snapshot missing required tasks or actions table',
-    }
+  /* `readSqliteUnitSnapshot` verifies every declared descriptor table exists before returning `status: 'ok'`. */
+  const { tasks: tasksMap, actions: actionsMap } = snap.tables as {
+    readonly tasks: Record<string, unknown>
+    readonly actions: Record<string, unknown>
   }
 
   const tasks: AssistTaskRecord[] = []
@@ -808,19 +810,11 @@ function classifyAssistActionsSnapshot(
         detail: `malformed or key-mismatched task record '${dbKey}'`,
       }
     }
-    if (taskBySession.has(val.sessionId)) {
-      return {
-        status: 'unavailable',
-        reason: 'corrupt',
-        detail: `duplicate task sessionId '${val.sessionId}'`,
-      }
-    }
     tasks.push(val)
     taskBySession.set(val.sessionId, val)
   }
 
   const actions: AssistActionRecord[] = []
-  const seenActionIds = new Set<string>()
   const seenSessionCalls = new Set<string>()
   for (const [dbKey, val] of Object.entries(actionsMap)) {
     if (!isValidAssistActionRecord(dbKey, val)) {
@@ -830,14 +824,6 @@ function classifyAssistActionsSnapshot(
         detail: `malformed or key-mismatched action record '${dbKey}'`,
       }
     }
-    if (seenActionIds.has(val.actionId)) {
-      return {
-        status: 'unavailable',
-        reason: 'corrupt',
-        detail: `duplicate actionId '${val.actionId}'`,
-      }
-    }
-    seenActionIds.add(val.actionId)
 
     const callKey = `${val.sessionId}\0${val.toolCallId}`
     if (seenSessionCalls.has(callKey)) {
