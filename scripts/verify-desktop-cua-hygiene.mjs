@@ -335,7 +335,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       `cua-hygiene OK: scanned ${report.scannedFiles} files (${report.scannedManifests} manifests), 0 violations\n`,
     )
   }
-  if (opts.installerPath !== '' && opts.baselineBytes !== undefined) {
+  if (opts.installerPath !== '') {
+    if (opts.baselineBytes === undefined) {
+      process.stderr.write('cua-size-budget FAIL: --installer requires an explicit --baseline-bytes comparison value\n')
+      process.exit(1)
+    }
     const sizeReport = verifyInstallerSizeDelta(opts.installerPath, opts.baselineBytes, opts.maxDeltaBytes)
     if (!sizeReport.ok) {
       process.stderr.write(

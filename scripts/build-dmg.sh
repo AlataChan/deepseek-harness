@@ -253,25 +253,26 @@ else
   info "Skipping bundled cua-driver staging (--cua-mode $CUA_MODE)"
 fi
 
-if [[ "$ARCH" == arm64 ]]; then
+if [[ "$ARCH" == arm64 && "$CUA_MODE" != excluded-baseline ]]; then
   info "Building and staging Octopus native assistance helper, diagnostic fixture, and sealed resources..."
   ASSIST_HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
   ASSIST_RES_DIR="$RESOURCES/assist"
+  HARNESS_ASSIST_LIB="$RESOURCES/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib"
   rm -rf "$ASSIST_RES_DIR"
-  mkdir -p "$ASSIST_HELPERS_DIR" "$ASSIST_RES_DIR"
+  mkdir -p "$ASSIST_HELPERS_DIR" "$ASSIST_RES_DIR" "$HARNESS_ASSIST_LIB"
   ASSIST_SUP_JS="$DESKTOP_OPERATION_PLUGIN/lib/assist-supervisor.js"
   ASSIST_WRK_JS="$DESKTOP_OPERATION_PLUGIN/lib/assist-worker.js"
   [[ -f "$ASSIST_SUP_JS" && -f "$ASSIST_WRK_JS" ]] \
     || fail "Missing built assist-supervisor.js or assist-worker.js in $DESKTOP_OPERATION_PLUGIN/lib"
-  cp "$ASSIST_SUP_JS" "$ASSIST_RES_DIR/assist-supervisor.js"
-  cp "$ASSIST_WRK_JS" "$ASSIST_RES_DIR/assist-worker.js"
+  cp "$ASSIST_SUP_JS" "$HARNESS_ASSIST_LIB/assist-supervisor.js"
+  cp "$ASSIST_WRK_JS" "$HARNESS_ASSIST_LIB/assist-worker.js"
   node "$REPO_ROOT/scripts/build-assist-helper.mjs" \
     --out "$ASSIST_HELPERS_DIR" \
     --resources-out "$ASSIST_RES_DIR" \
-    --include-js "assist-supervisor.js:$ASSIST_RES_DIR/assist-supervisor.js" \
-    --include-js "assist-worker.js:$ASSIST_RES_DIR/assist-worker.js" \
+    --include-js "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js:$HARNESS_ASSIST_LIB/assist-supervisor.js" \
+    --include-js "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js:$HARNESS_ASSIST_LIB/assist-worker.js" \
     || fail "Failed to build and seal Octopus native assistance helper"
-  ok "Octopus native assistance helper and sealed manifest staged"
+  ok "Octopus native assistance helper and sealed harness-lib manifest staged"
 fi
 
 if [[ "$ARCH" == arm64 ]]; then
@@ -342,12 +343,12 @@ else
   /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
   node --import tsx/esm "$REPO_ROOT/scripts/desktop-macos-preparation.ts" refresh "$APP_BUNDLE"
   /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
-  if [[ "$ARCH" == arm64 ]]; then
+  if [[ "$ARCH" == arm64 && "${CUA_MODE:-bundled}" != excluded-baseline ]]; then
     node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-assist "$APP_BUNDLE" internal \
       || fail "Post-seal assist helper identity check failed (internal)"
   fi
   info "Running readiness checklist before sealing prepared bytes..."
-  if ! DSH_DESKTOP_CUA_MODE="$CUA_MODE" bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" "$APP_BUNDLE"; then
+  if ! DSH_DESKTOP_CUA_MODE="${CUA_MODE:-bundled}" bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" "$APP_BUNDLE"; then
     fail "Readiness checklist failed — no prepared application or DMG produced"
   fi
   if [[ "$PHASE" == prepare ]]; then
@@ -360,7 +361,7 @@ if [[ "$BUILD_MODE" == public ]]; then
   node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" "$APP_BUNDLE" \
     "$DSH_MAC_SIGNING_IDENTITY" "$DSH_MAC_TEAM_ID" "$REPO_ROOT/scripts/desktop-node-entitlements.plist"
   /usr/bin/codesign --force --entitlements "$REPO_ROOT/scripts/desktop-app-entitlements.plist" "${SIGN_ARGS[@]}" "$APP_BUNDLE"
-  if [[ "$ARCH" == arm64 ]]; then
+  if [[ "$ARCH" == arm64 && "${CUA_MODE:-bundled}" != excluded-baseline ]]; then
     node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-assist "$APP_BUNDLE" public "$DSH_MAC_TEAM_ID" \
       || fail "Post-seal assist helper identity check failed (public)"
   fi

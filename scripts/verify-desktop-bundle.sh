@@ -734,10 +734,11 @@ else
   bad "desktop-operation is missing the flock addon copied by stage-agent-desktop-assets"
 fi
 
-if "$RES/node" "$REPO_ROOT/scripts/verify-desktop-cua-hygiene.mjs" --resources "$RES" --require-cua --platform darwin >/dev/null 2>&1; then
-  ok "desktop-operation carries standalone cua-driver + MIT notice/skill and zero perception/AGPL/MPL artifacts"
+CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
+if "$RES/node" "$REPO_ROOT/scripts/verify-desktop-cua-hygiene.mjs" --resources "$RES" --require-cua --cua-mode "$CUA_MODE" --platform darwin >/dev/null 2>&1; then
+  ok "desktop-operation Cua hygiene passed (--cua-mode $CUA_MODE)"
 else
-  bad "desktop-operation Cua asset or license hygiene check failed"
+  bad "desktop-operation Cua asset or license hygiene check failed (--cua-mode $CUA_MODE)"
 fi
 
 # desktop-browser carries the dual-face browser-operation UI + platform-gated
@@ -1170,29 +1171,52 @@ else
   bad "Installed IM settings acceptance failed"
 fi
 
-# Octopus Desktop Assistance P0 native helper, sealed manifest, and SQLite closure checks (arm64).
-if [[ "$(uname -m)" == "arm64" && -d "$APP/Contents/Helpers" ]]; then
+# Octopus Desktop Assistance P0 native helper, sealed manifest, and harness-lib closure checks (target arm64).
+CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
+TARGET_BUNDLE_ARCH="$("$RES/node" -p process.arch 2>/dev/null || uname -m)"
+if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]]; then
   head_ "Checking Octopus Desktop Assistance P0 helper, sealed closure, and diagnostic fixture"
-  ASSIST_HELPER="$APP/Contents/Helpers/octopus-assist-helper"
-  ASSIST_DIAG="$APP/Contents/Helpers/octopus-assist-diagnostic-fixture"
+  ASSIST_HELPERS_DIR="$APP/Contents/Helpers"
+  ASSIST_HELPER="$ASSIST_HELPERS_DIR/octopus-assist-helper"
+  ASSIST_DIAG="$ASSIST_HELPERS_DIR/octopus-assist-diagnostic-fixture"
   ASSIST_RES="$RES/assist"
+  HARNESS_ASSIST_LIB="$HARNESS/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib"
+  ASSIST_SUP_JS="$HARNESS_ASSIST_LIB/assist-supervisor.js"
+  ASSIST_WRK_JS="$HARNESS_ASSIST_LIB/assist-worker.js"
+  if [[ -d "$ASSIST_HELPERS_DIR" ]]; then
+    HELPER_COUNT="$(find "$ASSIST_HELPERS_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+    [[ "$HELPER_COUNT" == "2" ]] \
+      && ok "Contents/Helpers contains exact expected count (2 Mach-O binaries)" \
+      || bad "Contents/Helpers must contain exactly 2 binaries (found $HELPER_COUNT)"
+  else
+    bad "Missing Contents/Helpers directory for arm64 assistance payload"
+  fi
   [[ -x "$ASSIST_HELPER" ]] && ok "Single octopus-assist-helper present in Contents/Helpers/" || bad "Missing Contents/Helpers/octopus-assist-helper"
   [[ -x "$ASSIST_DIAG" ]] && ok "Diagnostic fixture present in Contents/Helpers/" || bad "Missing Contents/Helpers/octopus-assist-diagnostic-fixture"
   [[ -f "$ASSIST_RES/manifest.json" && -f "$ASSIST_RES/locales/en.json" && -f "$ASSIST_RES/locales/zh.json" ]] \
     && ok "Sealed assist manifest and en/zh locale dictionaries present" \
     || bad "Missing sealed assist manifest or locale dictionaries under Resources/resources/assist/"
-  [[ -f "$ASSIST_RES/assist-supervisor.js" && -f "$ASSIST_RES/assist-worker.js" ]] \
-    && ok "Sealed assist-supervisor.js and assist-worker.js present" \
-    || bad "Missing sealed assist-supervisor.js or assist-worker.js"
-  [[ -d "$HARNESS/node_modules/@deepseek-ai/dsh-storage-sqlite" ]] \
-    && ok "@deepseek-ai/dsh-storage-sqlite present in harness/node_modules closure" \
-    || bad "@deepseek-ai/dsh-storage-sqlite missing from harness/node_modules"
-  if [[ -x "$ASSIST_HELPER" && -f "$ASSIST_RES/manifest.json" ]]; then
-    if "$ASSIST_HELPER" --verify-seal --signing-mode internal-adhoc --manifest "$ASSIST_RES/manifest.json" >/dev/null 2>&1 \
-      || "$ASSIST_HELPER" --verify-seal --signing-mode public-developer-id --manifest "$ASSIST_RES/manifest.json" >/dev/null 2>&1; then
-      ok "octopus-assist-helper --verify-seal passed"
+  [[ -f "$ASSIST_SUP_JS" && -f "$ASSIST_WRK_JS" ]] \
+    && ok "Sealed assist-supervisor.js and assist-worker.js present in harness package lib" \
+    || bad "Missing sealed assist-supervisor.js or assist-worker.js under $HARNESS_ASSIST_LIB"
+  [[ -d "$HARNESS/node_modules/@deepseek-ai/dsh-storage-sqlite" && -d "$HARNESS/node_modules/@deepseek-ai/dsh-llm-deepseek" ]] \
+    && ok "@deepseek-ai/dsh-storage-sqlite and @deepseek-ai/dsh-llm-deepseek present in harness/node_modules closure" \
+    || bad "Missing @deepseek-ai/dsh-storage-sqlite or @deepseek-ai/dsh-llm-deepseek in harness/node_modules"
+  if [[ -f "$ASSIST_SUP_JS" && -f "$ASSIST_WRK_JS" ]]; then
+    if "$RES/node" -e "await import(process.argv[1]); await import(process.argv[2]);" "$ASSIST_SUP_JS" "$ASSIST_WRK_JS" >/dev/null 2>&1; then
+      ok "Bundled Node resolves real ESM imports of assist-supervisor.js and assist-worker.js from harness closure"
     else
-      bad "octopus-assist-helper --verify-seal failed"
+      bad "Bundled Node failed to import assist-supervisor.js or assist-worker.js from harness closure"
+    fi
+  fi
+  if [[ -x "$ASSIST_HELPER" && -f "$ASSIST_RES/manifest.json" ]]; then
+    SEAL_JSON="$("$ASSIST_HELPER" --verify-seal --signing-mode internal-adhoc --require-js-closure --manifest "$ASSIST_RES/manifest.json" 2>/dev/null \
+      || "$ASSIST_HELPER" --verify-seal --signing-mode public-developer-id --require-js-closure --manifest "$ASSIST_RES/manifest.json" 2>/dev/null \
+      || true)"
+    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.manifestOk === true && d.allowTestHarness === false ? 0 : 1)' "$SEAL_JSON" 2>/dev/null; then
+      ok "octopus-assist-helper --verify-seal --require-js-closure passed (production build verified)"
+    else
+      bad "octopus-assist-helper --verify-seal --require-js-closure failed or test-harness helper detected"
     fi
     if "$ASSIST_HELPER" --self-test-capture-mask >/dev/null 2>&1; then
       ok "octopus-assist-helper --self-test-capture-mask passed"
@@ -1201,10 +1225,11 @@ if [[ "$(uname -m)" == "arm64" && -d "$APP/Contents/Helpers" ]]; then
     fi
   fi
   if [[ -x "$ASSIST_DIAG" ]]; then
-    if "$ASSIST_DIAG" >/dev/null 2>&1; then
-      ok "octopus-assist-diagnostic-fixture default suite passed"
+    DIAG_JSON="$("$ASSIST_DIAG" 2>/dev/null || true)"
+    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.executed > 0 && d.failed === 0 ? 0 : 1)' "$DIAG_JSON" 2>/dev/null; then
+      ok "octopus-assist-diagnostic-fixture default suite passed with executed > 0 and failed === 0"
     else
-      bad "octopus-assist-diagnostic-fixture default suite failed"
+      bad "octopus-assist-diagnostic-fixture default suite failed or reported zero executed cases"
     fi
   fi
 fi

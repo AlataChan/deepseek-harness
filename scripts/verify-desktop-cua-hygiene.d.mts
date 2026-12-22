@@ -5,6 +5,7 @@ export function scanDesktopCuaHygiene(
   resourcesDir: string,
   options?: {
     requireCua?: boolean
+    cuaMode?: 'bundled' | 'download-prep' | 'excluded-baseline'
     platform?: 'darwin' | 'win32'
   },
 ): {

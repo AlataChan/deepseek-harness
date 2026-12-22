@@ -508,61 +508,160 @@ export async function verifyInstalledMacosDesktopAssist(appTarget) {
   const assistRes = join(app, 'Contents/Resources/resources/assist')
   const manifestPath = join(assistRes, 'manifest.json')
   const nodeBin = join(app, 'Contents/Resources/resources/node')
-  const supervisorJs = join(assistRes, 'assist-supervisor.js')
+  const harnessAssistLib = join(
+    app,
+    'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib',
+  )
+  const supervisorJs = join(harnessAssistLib, 'assist-supervisor.js')
+  const workerJs = join(harnessAssistLib, 'assist-worker.js')
 
-  let executed = 0
-  let skipped = 0
-  let requiredSkipped = 0
+  const cases = []
   const blockers = []
+
+  const recordCase = (id, required, status, detail) => {
+    cases.push({ id, required, status, detail })
+    if (required && (status === 'skipped' || status === 'failed')) {
+      blockers.push(`${id}: ${detail}`)
+    }
+  }
 
   assert(existsSync(helperBin), `Missing installed helper at ${helperBin}`)
   assert(existsSync(diagBin), `Missing installed diagnostic fixture at ${diagBin}`)
   assert(existsSync(manifestPath), `Missing installed sealed manifest at ${manifestPath}`)
   assert(existsSync(supervisorJs), `Missing installed assist-supervisor.js at ${supervisorJs}`)
+  assert(existsSync(workerJs), `Missing installed assist-worker.js at ${workerJs}`)
 
-  /* 1. Helper seal & manifest check. */
-  const sealRes = spawnSync(helperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', manifestPath], { encoding: 'utf8' })
-  assert.equal(sealRes.status, 0, `Installed helper --verify-seal failed: ${sealRes.stdout}\n${sealRes.stderr}`)
-  executed += 1
+  /* 1. Helper seal, production-build check (allowTestHarness === false), & complete JS+locale manifest check. */
+  const sealRes = spawnSync(
+    helperBin,
+    ['--verify-seal', '--signing-mode', 'internal-adhoc', '--require-js-closure', '--manifest', manifestPath],
+    { encoding: 'utf8', env: {} },
+  )
+  let sealOk = false
+  if (sealRes.status === 0) {
+    try {
+      const parsed = JSON.parse(sealRes.stdout)
+      sealOk = parsed.ok === true && parsed.manifestOk === true && parsed.allowTestHarness === false
+    } catch { /* invalid JSON */ }
+  }
+  recordCase(
+    'seal-and-production-manifest',
+    true,
+    sealOk ? 'passed' : 'failed',
+    sealOk ? 'production helper verified with complete JS+locale manifest' : `seal failed: ${sealRes.stdout}\n${sealRes.stderr}`,
+  )
 
-  /* 2. Mask-alignment & geometry self-test. */
-  const maskRes = spawnSync(helperBin, ['--self-test-capture-mask'], { encoding: 'utf8' })
-  assert.equal(maskRes.status, 0, `Installed helper --self-test-capture-mask failed: ${maskRes.stdout}`)
-  executed += 1
+  /* 2. Real ESM import resolution of both sealed entries under bundled Node + direct invocation exit 2. */
+  const importRes = spawnSync(
+    nodeBin,
+    ['-e', 'await import(process.argv[1]); await import(process.argv[2]);', supervisorJs, workerJs],
+    { encoding: 'utf8', env: {} },
+  )
+  recordCase(
+    'sealed-harness-esm-import',
+    true,
+    importRes.status === 0 ? 'passed' : 'failed',
+    importRes.status === 0 ? 'bundled Node resolved assist-supervisor.js and assist-worker.js' : `import failed: ${importRes.stderr}`,
+  )
 
-  /* 3. Diagnostic attribution suite. */
-  const diagRes = spawnSync(diagBin, [], { encoding: 'utf8' })
-  assert.equal(diagRes.status, 0, `Installed diagnostic fixture failed: ${diagRes.stdout}`)
-  executed += 1
-
-  /* 4. Direct untrusted invocation of assist-supervisor.js MUST exit 2. */
   const supDirect = spawnSync(nodeBin, [supervisorJs], { encoding: 'utf8', env: {} })
-  assert.equal(supDirect.status, 2, `Untrusted direct assist-supervisor.js must exit 2 (got ${supDirect.status})`)
-  executed += 1
+  const wrkDirect = spawnSync(nodeBin, [workerJs], { encoding: 'utf8', env: {} })
+  const directRefused = supDirect.status === 2 && wrkDirect.status === 2
+  recordCase(
+    'untrusted-direct-entry-refusal',
+    true,
+    directRefused ? 'passed' : 'failed',
+    directRefused ? 'both private entries exited 2 without inherited FDs' : `expected exit 2 (got sup=${supDirect.status}, wrk=${wrkDirect.status})`,
+  )
 
-  /* 5. Non-prompting OS permission probe — report exact blockers if Accessibility or Input Monitoring is missing! */
-  const probeRes = spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8' })
+  /* 3. Mask-alignment & geometry self-test. */
+  const maskRes = spawnSync(helperBin, ['--self-test-capture-mask'], { encoding: 'utf8', env: {} })
+  let maskOk = false
+  if (maskRes.status === 0) {
+    try {
+      const parsed = JSON.parse(maskRes.stdout)
+      maskOk = parsed.ok === true
+    } catch { /* invalid JSON */ }
+  }
+  recordCase(
+    'capture-mask-geometry-selftest',
+    true,
+    maskOk ? 'passed' : 'failed',
+    maskOk ? 'built-in mask transforms verified' : `mask self-test failed: ${maskRes.stdout}`,
+  )
+
+  /* 4. Diagnostic attribution suite — MUST verify JSON executed > 0 && failed === 0! */
+  const diagRes = spawnSync(diagBin, [], { encoding: 'utf8', env: {} })
+  let diagOk = false
+  let diagDetail = `diagnostic exit ${String(diagRes.status)}: ${diagRes.stdout}`
+  if (diagRes.status === 0) {
+    try {
+      const parsed = JSON.parse(diagRes.stdout)
+      diagOk = parsed.ok === true && Number(parsed.executed) > 0 && Number(parsed.failed) === 0
+      diagDetail = `executed=${String(parsed.executed)} failed=${String(parsed.failed)}`
+    } catch { /* invalid JSON */ }
+  }
+  recordCase('diagnostic-attribution-suite', true, diagOk ? 'passed' : 'failed', diagDetail)
+
+  /* 5. Non-prompting OS permission probe. */
+  const probeRes = spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8', env: {} })
   assert.equal(probeRes.status, 0, `Installed helper --probe failed: ${probeRes.stderr}`)
   const probe = JSON.parse(probeRes.stdout)
-  executed += 1
+  recordCase('permission-probe', true, 'passed', JSON.stringify(probe.permissions ?? {}))
 
-  if (!probe.permissions?.accessibility) {
-    skipped += 1
-    requiredSkipped += 1
-    blockers.push('Accessibility permission unavailable on installed .app (required for live two-window AX verification)')
-  }
-  if (!probe.permissions?.inputMonitoring) {
-    skipped += 1
-    requiredSkipped += 1
-    blockers.push('Input Monitoring permission unavailable on installed .app (required for live Do it for me observer)')
-  }
+  /* 6. Required Plan Line 266 interactive / live installed P0 scenarios — NEVER faked or silently passed! */
+  const hasAx = probe.permissions?.accessibility === true
+  const hasIm = probe.permissions?.inputMonitoring === true
+  const hasSr = probe.permissions?.screenRecording === true
+
+  recordCase(
+    'line266-native-start-and-control-bar',
+    true,
+    'skipped',
+    'interactive native Start modal (silence, close, text-only toggle) and floating control bar Stop/Take-over/Resume require isolated interactive GUI desktop session',
+  )
+  recordCase(
+    'line266-two-window-live-sequential-edits',
+    true,
+    'skipped',
+    hasAx && hasIm
+      ? 'live two-window installed Companion+Agent+Helper run not yet executed in headless verifier'
+      : `unavailable OS permissions (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)})`,
+  )
+  recordCase(
+    'line266-permission-revocation-matrix',
+    true,
+    'skipped',
+    `installed permission revocation matrix (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)}) requires isolated TCC environment`,
+  )
+  recordCase(
+    'line266-hung-shell-and-crash-reconciliation',
+    true,
+    'skipped',
+    'installed Companion hung-shell and replacement crash reconciliation requires full installed Tauri+Companion run',
+  )
+  recordCase(
+    'line266-profile-isolation-and-cold-history',
+    true,
+    'skipped',
+    'installed seeded-app writable-profile isolation and cold read-only history inspection require full installed Companion session',
+  )
+
+  const executed = cases.filter(c => c.status === 'passed' || c.status === 'failed').length
+  const passed = cases.filter(c => c.status === 'passed').length
+  const failed = cases.filter(c => c.status === 'failed').length
+  const skipped = cases.filter(c => c.status === 'skipped').length
+  const requiredSkipped = cases.filter(c => c.required && c.status === 'skipped').length
 
   return {
-    ok: requiredSkipped === 0,
+    ok: failed === 0 && requiredSkipped === 0,
     executed,
+    passed,
+    failed,
     skipped,
     requiredSkipped,
     permissions: probe.permissions,
+    cases,
     blockers,
   }
 }

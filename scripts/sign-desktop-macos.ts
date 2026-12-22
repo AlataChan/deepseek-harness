@@ -120,9 +120,18 @@ export function verifyAssistHelperAfterSeal(
   mode: 'internal' | 'public',
   team?: string,
 ): AssistSealVerification {
-  const helperPath = join(app, 'Contents/Helpers/octopus-assist-helper')
-  const diagnosticPath = join(app, 'Contents/Helpers/octopus-assist-diagnostic-fixture')
+  const helpersDir = join(app, 'Contents/Helpers')
+  const helperEntries = readdirSync(helpersDir).sort()
+  if (helperEntries.length !== 2
+    || helperEntries[0] !== 'octopus-assist-diagnostic-fixture'
+    || helperEntries[1] !== 'octopus-assist-helper') {
+    throw new Error(`Contents/Helpers must contain exactly octopus-assist-helper and octopus-assist-diagnostic-fixture (got [${helperEntries.join(', ')}])`)
+  }
+
+  const helperPath = join(helpersDir, 'octopus-assist-helper')
+  const diagnosticPath = join(helpersDir, 'octopus-assist-diagnostic-fixture')
   const nodePath = join(app, 'Contents/Resources/resources/node')
+  const manifestPath = join(app, 'Contents/Resources/resources/assist/manifest.json')
 
   for (const bin of [helperPath, diagnosticPath, nodePath]) {
     const verify = spawnSync('/usr/bin/codesign', ['--verify', '--strict', bin], { encoding: 'utf8' })
@@ -131,33 +140,60 @@ export function verifyAssistHelperAfterSeal(
     }
   }
 
-  const display = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', helperPath], { encoding: 'utf8' })
-  if (display.status !== 0) {
-    throw new Error(`Post-seal codesign --display failed for ${helperPath}: ${display.stderr}`)
-  }
-  const detail = display.stderr
-  if (!/^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(detail)) {
-    throw new Error(`Helper lost Identifier=com.octopus.dsh.assist-helper after outer seal:\n${detail}`)
-  }
-  if (!/^Info\.plist entries=/m.test(detail)) {
-    throw new Error(`Helper lost embedded __TEXT,__info_plist after outer seal:\n${detail}`)
-  }
-  const cdhashMatch = /^CDHash=([0-9a-f]+)/m.exec(detail)
-  const helperCdHash = cdhashMatch?.[1] ?? ''
-  if (helperCdHash.length < 40) {
-    throw new Error(`Helper missing CDHash after outer seal:\n${detail}`)
-  }
-
-  const req = spawnSync('/usr/bin/codesign', ['--display', '-r-', helperPath], { encoding: 'utf8' })
-  if (req.status !== 0 || !`${req.stdout}\n${req.stderr}`.includes('designated =>')) {
-    throw new Error(`Helper missing designated requirement after outer seal: ${req.stderr}`)
-  }
-
-  if (mode === 'public') {
-    if (!team || !detail.split('\n').includes(`TeamIdentifier=${team}`)
-      || !/flags=.*runtime/.test(detail) || !/^Timestamp=/m.test(detail)) {
-      throw new Error(`Helper lacks Developer ID TeamIdentifier, hardened runtime, or timestamp after outer seal:\n${detail}`)
+  const checkSignedIdentity = (binPath: string, expectedId: string): string => {
+    const display = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', binPath], { encoding: 'utf8' })
+    if (display.status !== 0) {
+      throw new Error(`Post-seal codesign --display failed for ${binPath}: ${display.stderr}`)
     }
+    const detail = display.stderr
+    if (!new RegExp(`^Identifier=${expectedId.replace(/\./g, '\\.')}$`, 'm').test(detail)) {
+      throw new Error(`${binPath} lost Identifier=${expectedId} after outer seal:\n${detail}`)
+    }
+    if (!/^Info\.plist entries=/m.test(detail)) {
+      throw new Error(`${binPath} lost embedded __TEXT,__info_plist after outer seal:\n${detail}`)
+    }
+    const cdhashMatch = /^CDHash=([0-9a-f]+)/m.exec(detail)
+    const cdHash = cdhashMatch?.[1] ?? ''
+    if (cdHash.length < 40) {
+      throw new Error(`${binPath} missing CDHash after outer seal:\n${detail}`)
+    }
+    const req = spawnSync('/usr/bin/codesign', ['--display', '-r-', binPath], { encoding: 'utf8' })
+    if (req.status !== 0 || !`${req.stdout}\n${req.stderr}`.includes('designated =>')) {
+      throw new Error(`${binPath} missing designated requirement after outer seal: ${req.stderr}`)
+    }
+    if (mode === 'public') {
+      if (!team || !detail.split('\n').includes(`TeamIdentifier=${team}`)
+        || !/flags=.*runtime/.test(detail) || !/^Timestamp=/m.test(detail)) {
+        throw new Error(`${binPath} lacks Developer ID TeamIdentifier, hardened runtime, or timestamp after outer seal:\n${detail}`)
+      }
+    }
+    return cdHash
+  }
+
+  const helperCdHash = checkSignedIdentity(helperPath, 'com.octopus.dsh.assist-helper')
+  checkSignedIdentity(diagnosticPath, 'com.octopus.dsh.assist-diagnostic-fixture')
+
+  /* Verify bundled Node is genuinely Node (rejects swapped Mach-O binaries such as a diagnostic binary). */
+  const nodeVer = spawnSync(nodePath, ['-v'], { encoding: 'utf8', env: {} })
+  if (nodeVer.status !== 0 || !/^v\d+\.\d+\.\d+/.test(nodeVer.stdout.trim())) {
+    throw new Error(`Bundled node at ${nodePath} failed identity version check: status=${String(nodeVer.status)} out=${nodeVer.stdout}`)
+  }
+
+  /* Verify helper is a production build (allowTestHarness === false) and complete sealed manifest matches! */
+  const sealArgs = [
+    '--verify-seal',
+    '--signing-mode', mode === 'public' ? 'public-developer-id' : 'internal-adhoc',
+    '--require-js-closure',
+    '--manifest', manifestPath,
+    ...(mode === 'public' && team ? ['--team-id', team] : []),
+  ]
+  const sealRes = spawnSync(helperPath, sealArgs, { encoding: 'utf8', env: {} })
+  if (sealRes.status !== 0) {
+    throw new Error(`Post-seal helper --verify-seal --require-js-closure failed: ${sealRes.stdout}\n${sealRes.stderr}`)
+  }
+  const sealParsed = JSON.parse(sealRes.stdout) as { ok?: boolean; allowTestHarness?: boolean; manifestOk?: boolean }
+  if (sealParsed.ok !== true || sealParsed.manifestOk !== true || sealParsed.allowTestHarness !== false) {
+    throw new Error(`Post-seal helper rejected (must be production build with complete manifest): ${sealRes.stdout}`)
   }
 
   return {

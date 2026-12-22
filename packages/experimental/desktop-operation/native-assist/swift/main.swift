@@ -107,16 +107,29 @@ func verifyManifest(manifestPath: String, baseDir: URL, requireJsClosure: Bool =
     return (false, "invalid manifest schemaVersion or empty file list", nil)
   }
   /* Require BOTH sealed locale dictionaries (`en.json` and `zh.json`) unconditionally! */
-  let requiredEntries = requireJsClosure
-    ? ["locales/en.json", "locales/zh.json", "assist-supervisor.js", "assist-worker.js"]
-    : ["locales/en.json", "locales/zh.json"]
-  for req in requiredEntries {
+  for req in ["locales/en.json", "locales/zh.json"] {
     if manifest.files[req] == nil {
       return (false, "manifest missing required sealed entry: \(req)", nil)
     }
   }
+  if requireJsClosure {
+    let harnessSup = "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js"
+    let harnessWrk = "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js"
+    let hasSup = manifest.files[harnessSup] != nil || manifest.files["assist-supervisor.js"] != nil
+    let hasWrk = manifest.files[harnessWrk] != nil || manifest.files["assist-worker.js"] != nil
+    if !hasSup {
+      return (false, "manifest missing required sealed entry: assist-supervisor.js", nil)
+    }
+    if !hasWrk {
+      return (false, "manifest missing required sealed entry: assist-worker.js", nil)
+    }
+  }
+  let resourcesRoot = baseDir.deletingLastPathComponent().standardizedFileURL.path
   for (relPath, expectedHex) in manifest.files {
-    let fileURL = baseDir.appendingPathComponent(relPath)
+    let fileURL = baseDir.appendingPathComponent(relPath).standardizedFileURL
+    if !fileURL.path.hasPrefix(resourcesRoot + "/") && fileURL.path != resourcesRoot {
+      return (false, "manifest entry escapes sealed resources tree: \(relPath)", nil)
+    }
     guard let actualHex = try? sha256File(fileURL) else {
       return (false, "manifest entry missing on disk: \(relPath)", nil)
     }
@@ -1190,9 +1203,15 @@ if argv.contains("--verify-seal") {
     manifestPath = argv[idx + 1]
   }
   var res = verifySelfAndAncestry(signingMode: mode, expectedTeamId: teamId, requireTauriAncestry: requireAncestry)
+  #if OCTOPUS_ALLOW_TEST_HARNESS
+  res["allowTestHarness"] = true
+  #else
+  res["allowTestHarness"] = false
+  #endif
+  let requireJsClosure = argv.contains("--require-js-closure")
   if let mp = manifestPath {
     let base = URL(fileURLWithPath: mp).deletingLastPathComponent()
-    let mc = verifyManifest(manifestPath: mp, baseDir: base)
+    let mc = verifyManifest(manifestPath: mp, baseDir: base, requireJsClosure: requireJsClosure)
     res["manifestOk"] = mc.ok
     if let err = mc.error { res["manifestError"] = err }
     res["ok"] = ((res["ok"] as? Bool) == true) && mc.ok

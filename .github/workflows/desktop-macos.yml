@@ -89,11 +89,13 @@ jobs:
             "https://github.com/lahfir/agent-desktop/releases/download/v1.2.0/agent-desktop-v1.2.0-aarch64-apple-darwin.tar.gz" \
             -o "$ad_archive"
           echo "AGENT_DESKTOP_ARCHIVE=$ad_archive" >> "$GITHUB_ENV"
-          cua_pin="packages/experimental/desktop-operation/native/CUA_PIN.json"
-          cua_url="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].url' "$cua_pin")"
-          cua_archive="$RUNNER_TEMP/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz"
-          curl --fail --silent --show-error --location --retry 2 --max-time 300 "$cua_url" -o "$cua_archive"
-          echo "CUA_DRIVER_ARCHIVE=$cua_archive" >> "$GITHUB_ENV"
+          if [[ "${DSH_DESKTOP_CUA_MODE:-bundled}" == "bundled" ]]; then
+            cua_pin="packages/experimental/desktop-operation/native/CUA_PIN.json"
+            cua_url="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].url' "$cua_pin")"
+            cua_archive="$RUNNER_TEMP/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz"
+            curl --fail --silent --show-error --location --retry 2 --max-time 300 "$cua_url" -o "$cua_archive"
+            echo "CUA_DRIVER_ARCHIVE=$cua_archive" >> "$GITHUB_ENV"
+          fi
       - name: Assemble and verify application before importing credentials
         run: bash scripts/build-dmg.sh --arch "$DSH_BUILD_ARCH" --prepare-only
       - name: Import public Developer ID and notary credentials

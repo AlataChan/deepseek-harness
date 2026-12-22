@@ -54,11 +54,31 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
     ].join('\n'))
 
     const assistResDir = join(resDir, 'assist')
+    const harnessAssistLib = join(
+      resDir,
+      'harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib',
+    )
     mkdirSync(assistResDir, { recursive: true })
-    const buildRes = spawnSync(process.execPath, [BUILD_HELPER, '--out', helpersDir, '--resources-out', assistResDir], {
-      encoding: 'utf8',
-      timeout: 60_000,
-    })
+    mkdirSync(harnessAssistLib, { recursive: true })
+    const supPath = join(harnessAssistLib, 'assist-supervisor.js')
+    const wrkPath = join(harnessAssistLib, 'assist-worker.js')
+    writeFileSync(supPath, 'export const sealedSupervisor = true\n')
+    writeFileSync(wrkPath, 'export const sealedWorker = true\n')
+
+    const buildRes = spawnSync(
+      process.execPath,
+      [
+        BUILD_HELPER,
+        '--out', helpersDir,
+        '--resources-out', assistResDir,
+        '--include-js', `../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js:${supPath}`,
+        '--include-js', `../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js:${wrkPath}`,
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    )
     expect(buildRes.status, buildRes.stderr).toBe(0)
 
     /* Use the diagnostic binary as a tiny valid Mach-O executable for Contents/MacOS/dsh-desktop. */
@@ -87,6 +107,24 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
 
     /* Verify bundled Node bytes remained untouched across prepare + outer seal + refresh. */
     expect(sha256(nodeCopy)).toBe(nodeShaBefore)
+
+    /* Negative control 1: tampering with harness-lib assist-worker.js MUST fail verifyAssistHelperAfterSeal! */
+    const origWrk = readFileSync(wrkPath, 'utf8')
+    writeFileSync(wrkPath, 'export const tampered = true\n')
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/--verify-seal/)
+    writeFileSync(wrkPath, origWrk)
+
+    /* Negative control 2: an extra unexpected binary in Contents/Helpers MUST fail! */
+    const extraHelper = join(helpersDir, 'extra-helper')
+    cpSync(join(helpersDir, 'octopus-assist-diagnostic-fixture'), extraHelper)
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/exactly octopus-assist-helper/)
+    rmSync(extraHelper)
+
+    /* Negative control 3: replacing bundled Node with a signed diagnostic binary MUST fail! */
+    cpSync(join(helpersDir, 'octopus-assist-diagnostic-fixture'), nodeCopy)
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/failed identity version check/)
+    cpSync(process.execPath, nodeCopy)
+    expect(verifyAssistHelperAfterSeal(app, 'internal').nodeVerified).toBe(true)
   }, 90_000)
 
   it('supports excluded-baseline and download-prep Cua modes and enforces the 15 MB installer size delta ceiling', () => {
