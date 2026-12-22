@@ -348,6 +348,42 @@ bool assist_recovery_read_field(
   size_t out_detail_len
 );
 
+typedef struct {
+  bool ok;
+  uint32_t cg_window_id;
+  uint32_t display_id;
+  double window_x;
+  double window_y;
+  double window_width;
+  double window_height;
+  bool has_overlay_above;
+  bool ax_identity_valid;
+  bool screen_recording_granted;
+  bool accessibility_granted;
+  char detail[256];
+} AssistCaptureWindowValidation;
+
+bool assist_validate_window_for_capture(
+  int32_t target_pid,
+  int32_t window_index,
+  uint32_t expected_cg_window_id,
+  const char *expected_window_title,
+  const char *expected_document,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  double crop_x,
+  double crop_y,
+  double crop_width,
+  double crop_height,
+  double expected_window_x,
+  double expected_window_y,
+  double expected_window_width,
+  double expected_window_height,
+  uint32_t expected_display_id,
+  int32_t ax_timeout_ms,
+  AssistCaptureWindowValidation *out_validation
+);
+
 #ifdef __cplusplus
 }
 #endif

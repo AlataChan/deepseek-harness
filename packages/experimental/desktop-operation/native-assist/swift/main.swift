@@ -45,6 +45,8 @@ struct LaunchConfig: Codable {
   let readbackTimeoutMs: Int32
   let inputQuietMs: Int32
   let maxObservationNodes: Int32
+  let maxCropPixels: Int?
+  let maxCropBytes: Int?
   let targetPid: Int32
   let targetBundleId: String?
   let targetSigningTeam: String?
@@ -2348,6 +2350,37 @@ func runServe(configPath: String) {
   let cfgMaxObsNodes = cfg.maxObservationNodes
   let cfgInputQuietMs = cfg.inputQuietMs
   let cfgReadbackTimeoutMs = cfg.readbackTimeoutMs
+  let effectiveImagePolicyVal = effectiveImagePolicy
+  let cfgMaxCropBytes = cfg.maxCropBytes
+  let cfgMaxCropPixels = cfg.maxCropPixels
+  let cfgSigningMode = signingMode
+  let cfgTargetStartSec: UInt64
+  let cfgTargetStartUsec: UInt64
+  do {
+    var targetBootInfo = AssistProcessInfo()
+    if assist_get_process_info(cfgTargetPid, &targetBootInfo) {
+      let liveMs = Int64(targetBootInfo.start_sec) * 1000 + Int64(targetBootInfo.start_usec / 1000)
+      if let expectedMs = cfg.targetStartTimeMs, expectedMs > 0, abs(liveMs - expectedMs) > 2 {
+        cfgTargetStartSec = 0
+        cfgTargetStartUsec = 0
+      } else {
+        cfgTargetStartSec = targetBootInfo.start_sec
+        cfgTargetStartUsec = targetBootInfo.start_usec
+      }
+    } else {
+      cfgTargetStartSec = 0
+      cfgTargetStartUsec = 0
+    }
+  }
+  let sealedFixtureExePath: String? = {
+    guard let files = manifestCheck.manifest?.files,
+          files[CaptureMask.p0FixtureExeManifestKey] != nil,
+          files[CaptureMask.p0FixturePlistManifestKey] != nil
+    else { return nil }
+    let url = manifestBase.appendingPathComponent(CaptureMask.p0FixtureExeManifestKey)
+      .standardizedFileURL.resolvingSymlinksInPath()
+    return FileManager.default.isExecutableFile(atPath: url.path) ? url.path : nil
+  }()
 
   let makeIpcLoop: (@escaping @Sendable (Bool) -> Void, @escaping @Sendable (String) -> Void, @escaping @Sendable () -> Void) -> @Sendable () -> Void = { onObserverPaused, onStatusText, onWorkerReady in
     return {
@@ -2607,7 +2640,15 @@ func runServe(configPath: String) {
         emitJSON(resultEvent)
         respObj = ["ok": true]
       case "observe_app":
-        if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
+        let obsReqDecision = CaptureMask.validateObserveAppRequest(
+          reqObj: reqObj,
+          launchMaxCropBytes: cfgMaxCropBytes,
+          launchMaxCropPixels: cfgMaxCropPixels,
+          effectiveImagePolicy: effectiveImagePolicyVal
+        )
+        if case .rejectForbidden(let errCode) = obsReqDecision {
+          respObj = ["ok": false, "error": errCode, "revocationSeq": snap.revocation_seq, "windows": []]
+        } else if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
           respObj = ["ok": false, "error": "revoked_or_paused", "revocationSeq": snap.revocation_seq, "windows": []]
         } else if !controlState.consumeObservationPermit() {
           respObj = ["ok": false, "error": "observation_permit_exhausted", "revocationSeq": snap.revocation_seq, "windows": []]
@@ -2654,14 +2695,72 @@ func runServe(configPath: String) {
             assist_free_buffer(cjson)
             var postSnap = AssistObserverSnapshot()
             assist_observer_snapshot(&postSnap)
-            if postSnap.stop_flag || postSnap.ownership_lost_flag || postSnap.paused_flag {
+            if postSnap.stop_flag || postSnap.ownership_lost_flag || postSnap.paused_flag || postSnap.revocation_seq != snap.revocation_seq {
               respObj = ["ok": false, "error": "revoked_during_observation", "revocationSeq": postSnap.revocation_seq, "windows": []]
             } else if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-              respObj = parsed
-              respObj["revocationSeq"] = postSnap.revocation_seq
-              respObj["secureReadsAttempted"] = secureReads
-              if parsed["ok"] as? Bool == true {
-                controlState.markObserved()
+              var outParsed = parsed
+              let rawWindows = (parsed["windows"] as? [[String: Any]]) ?? []
+              let (sanitizedWindows, visualCandidates) = CaptureMask.extractVisualCandidatesAndSanitizeWindows(rawWindows: rawWindows)
+              outParsed["windows"] = sanitizedWindows
+              outParsed["revocationSeq"] = postSnap.revocation_seq
+              outParsed["secureReadsAttempted"] = secureReads
+
+              var revokedDuringCapture = false
+              if parsed["ok"] as? Bool == true,
+                 case .captureAllowed(let limits) = obsReqDecision,
+                 !visualCandidates.isEmpty
+              {
+                let capNow = assist_monotonic_ns()
+                let capOuterDeadline = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+                let capStepBudget = UInt64(max(100, cfgAxTimeoutMs)) * 1_000_000
+                let capDeadline = min(capNow + capStepBudget, capOuterDeadline)
+                let maskedView = CaptureMask.captureEligibleMaskedViewLive(
+                  candidates: visualCandidates,
+                  limits: limits,
+                  expectedRevocationSeq: postSnap.revocation_seq,
+                  captureDeadlineNs: capDeadline,
+                  targetPid: cfgTargetPid,
+                  expectedStartSec: cfgTargetStartSec,
+                  expectedStartUsec: cfgTargetStartUsec,
+                  targetBundleId: cfgTargetBundleId,
+                  targetVersion: cfgTargetVersion,
+                  targetSigningTeam: cfgTargetSigningTeam,
+                  helperSigningMode: cfgSigningMode,
+                  sealedFixtureExePath: sealedFixtureExePath,
+                  allowedDocuments: cfgAllowedDocuments,
+                  axTimeoutMs: cfgAxTimeoutMs,
+                  isHelperRunning: { controlState.isRunning }
+                )
+                var afterCapSnap = AssistObserverSnapshot()
+                assist_observer_snapshot(&afterCapSnap)
+                if afterCapSnap.stop_flag || afterCapSnap.ownership_lost_flag || afterCapSnap.paused_flag || afterCapSnap.revocation_seq != postSnap.revocation_seq {
+                  revokedDuringCapture = true
+                  respObj = ["ok": false, "error": "revoked_during_observation", "revocationSeq": afterCapSnap.revocation_seq, "windows": []]
+                } else if let mv = maskedView {
+                  let matchingWinCount = sanitizedWindows.filter { ($0["windowIndex"] as? NSNumber)?.intValue == mv.windowIndex }.count
+                  if matchingWinCount == 1,
+                     mv.revocationSeq == postSnap.revocation_seq,
+                     mv.width > 0,
+                     mv.height > 0,
+                     mv.width * mv.height <= limits.maxCropPixels,
+                     mv.pngData.count <= limits.maxCropBytes
+                  {
+                    outParsed["maskedView"] = [
+                      "windowIndex": mv.windowIndex,
+                      "revocationSeq": mv.revocationSeq,
+                      "width": mv.width,
+                      "height": mv.height,
+                      "pngBase64": mv.pngData.base64EncodedString(),
+                    ]
+                  }
+                }
+              }
+
+              if !revokedDuringCapture {
+                respObj = outParsed
+                if parsed["ok"] as? Bool == true {
+                  controlState.markObserved()
+                }
               }
             }
           }
