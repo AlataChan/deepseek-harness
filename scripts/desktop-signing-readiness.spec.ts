@@ -100,13 +100,20 @@ it.skipIf(process.platform === 'win32')('refuses the unphased public build befor
   expect(result.stderr).toContain('Public builds require --prepare-only')
 })
 
-it.skipIf(process.platform === 'win32')('restricts --assist-operator-readiness strictly to local internal arm64 --prepare-only with assistance payload', () => {
-  const disallowedCases: ReadonlyArray<{ readonly args: readonly string[]; readonly env?: Record<string, string> }> = [
-    { args: ['--arch', 'arm64', '--assist-operator-readiness'] },
-    { args: ['--arch', 'arm64', '--sign-prepared', '--assist-operator-readiness'] },
-    { args: ['--arch', 'arm64', '--prepare-only', '--assist-operator-readiness'], env: { DSH_DESKTOP_BUILD_MODE: 'public' } },
-    { args: ['--arch', 'x64', '--prepare-only', '--assist-operator-readiness'] },
-    { args: ['--arch', 'arm64', '--prepare-only', '--cua-mode', 'excluded-baseline', '--assist-operator-readiness'] },
+it.skipIf(process.platform === 'win32')('restricts --assist-operator-readiness strictly to local internal arm64 --prepare-only with assistance payload and rejects contradictory flags or CI/release env', () => {
+  const disallowedCases: ReadonlyArray<{
+    readonly args: readonly string[]
+    readonly env?: Record<string, string>
+    readonly pattern: RegExp
+  }> = [
+    { args: ['--arch', 'arm64', '--assist-operator-readiness'], pattern: /local internal arm64 --prepare-only/ },
+    { args: ['--arch', 'arm64', '--sign-prepared', '--assist-operator-readiness'], pattern: /local internal arm64 --prepare-only/ },
+    { args: ['--arch', 'arm64', '--sign-prepared', '--prepare-only', '--assist-operator-readiness'], pattern: /Conflicting or duplicate phase flags/ },
+    { args: ['--arch', 'arm64', '--prepare-only', '--assist-operator-readiness'], env: { DSH_DESKTOP_BUILD_MODE: 'public' }, pattern: /local internal arm64 --prepare-only/ },
+    { args: ['--arch', 'x64', '--prepare-only', '--assist-operator-readiness'], pattern: /local internal arm64 --prepare-only/ },
+    { args: ['--arch', 'arm64', '--prepare-only', '--cua-mode', 'excluded-baseline', '--assist-operator-readiness'], pattern: /local internal arm64 --prepare-only/ },
+    { args: ['--arch', 'arm64', '--prepare-only', '--assist-operator-readiness'], env: { CI: 'true', GITHUB_ACTIONS: 'true', DSH_RELEASE_OPERATION: 'release' }, pattern: /conflicting CI or release environment/ },
+    { args: ['--arch', 'arm64', '--prepare-only', '--assist-operator-readiness'], env: { DSH_BUILD_ARCH: 'x64' }, pattern: /conflicting CI or release environment/ },
   ]
   for (const testCase of disallowedCases) {
     const result = spawnSync('bash', ['scripts/build-dmg.sh', ...testCase.args], {
@@ -115,16 +122,17 @@ it.skipIf(process.platform === 'win32')('restricts --assist-operator-readiness s
       env: { PATH: process.env.PATH, ...(testCase.env ?? {}) },
     })
     expect(result.status, `expected refusal for ${testCase.args.join(' ')}`).not.toBe(0)
-    expect(result.stderr).toContain('--assist-operator-readiness is permitted only for local internal arm64 --prepare-only')
+    expect(result.stderr).toMatch(testCase.pattern)
   }
 })
 
-it.skipIf(process.platform === 'win32')('records non-promotable operator-readiness receipt without .prepared.json and blocks --sign-prepared on residue', () => {
+it.skipIf(process.platform === 'win32')('records non-promotable operator-readiness receipt with explicit flags, runs assist-smoke on ordinary prepare, and blocks --sign-prepared before credential preflight', () => {
   const root = mkdtempSync(join(tmpdir(), 'desktop-op-readiness-phase-'))
   try {
     const branch = script.slice(start, end).replaceAll('/usr/bin/codesign', 'codesign_probe')
 
-    /* 1. Operator readiness prepare branch passes --assist-operator-readiness, writes receipt (no .prepared.json), and exits before DMG. */
+    /* 1. Operator readiness prepare branch passes explicit phase/mode/arch/cua-mode to
+       record-operator-readiness, writes no .prepared.json, and exits before DMG. */
     const opTrace = join(root, 'op.trace')
     const preparedSeal = `${root}/App.prepared.json`
     writeFileSync(opTrace, '')
@@ -162,10 +170,55 @@ printf 'REACHED_DMG\\n' >> "$TRACE"
     expect(opCalls).toContain('verify-bundle:')
     expect(opCalls).toContain('--assist-operator-readiness')
     expect(opCalls).toContain('record-operator-readiness')
+    expect(opCalls).toContain('--phase prepare --mode internal --arch arm64 --cua-mode bundled')
     expect(opCalls).not.toContain('desktop-macos-preparation.ts record')
     expect(opCalls).not.toContain('REACHED_DMG')
 
-    /* 2. Re-running --sign-prepared WITHOUT --assist-operator-readiness MUST run
+    /* 2. Ordinary arm64 prepare invokes 14-case assist-smoke BEFORE recording .prepared.json, and aborts without sealing if smoke fails. */
+    const normTrace = join(root, 'norm.trace')
+    writeFileSync(normTrace, '')
+    const normFailSmoke = spawnSync('bash', ['-c', `
+set -euo pipefail
+info() { :; }
+ok() { :; }
+fail() { printf 'FAIL:%s\\n' "$1" >&2; exit 1; }
+codesign_probe() { :; }
+node() {
+  printf 'node:%s\\n' "$*" >> "$TRACE"
+  if [[ "$*" == *'assist-smoke'* ]]; then return 1; fi
+}
+bash() { printf 'verify-bundle:%s\\n' "$*" >> "$TRACE"; }
+${branch}
+`], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        REPO_ROOT: root,
+        APP_BUNDLE: join(root, 'App'),
+        RESOURCES: root,
+        ARCH: 'arm64',
+        BUILD_MODE: 'internal',
+        CUA_MODE: 'bundled',
+        PHASE: 'prepare',
+        ASSIST_OPERATOR_READINESS: '0',
+        TRACE: normTrace,
+      },
+    })
+    expect(normFailSmoke.status).not.toBe(0)
+    expect(normFailSmoke.stderr).toContain('14-case desktop-assist smoke failed')
+    const normCalls = readFileSync(normTrace, 'utf8')
+    expect(normCalls).toContain('verify-desktop-macos-gates.ts assist-smoke')
+    expect(normCalls).not.toContain('desktop-macos-preparation.ts record')
+
+    /* 3. Public --sign-prepared checks verify-no-operator-readiness-residue BEFORE
+       credential preflight (zero keychain probe on operator app). */
+    expect(script.indexOf('verify-no-operator-readiness-residue')).toBeLessThan(
+      script.indexOf('verify-desktop-release.ts" preflight'),
+    )
+
+    /* 4. Re-running --sign-prepared WITHOUT --assist-operator-readiness MUST run
        verify-no-operator-readiness-residue and refuse promotion. */
     const signTrace = join(root, 'sign.trace')
     writeFileSync(signTrace, '')

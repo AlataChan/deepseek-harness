@@ -22,17 +22,32 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH=arm64
+ARCH_SET=0
 PHASE=complete
+PHASE_SET=0
 CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
+CUA_MODE_SET=0
 ASSIST_OPERATOR_READINESS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch) ARCH="${2:?Missing architecture}"; shift 2 ;;
-    --cua-mode) CUA_MODE="${2:?Missing --cua-mode value}"; shift 2 ;;
-    --prepare-only) PHASE=prepare; shift ;;
-    --sign-prepared) PHASE=sign; shift ;;
-    --assist-operator-readiness) ASSIST_OPERATOR_READINESS=1; shift ;;
-    arm64|x64) ARCH="$1"; shift ;;
+    --arch)
+      [[ "$ARCH_SET" == 0 ]] || { printf 'Duplicate or conflicting --arch argument\n' >&2; exit 1; }
+      ARCH="${2:?Missing architecture}"; ARCH_SET=1; shift 2 ;;
+    --cua-mode)
+      [[ "$CUA_MODE_SET" == 0 ]] || { printf 'Duplicate or conflicting --cua-mode argument\n' >&2; exit 1; }
+      CUA_MODE="${2:?Missing --cua-mode value}"; CUA_MODE_SET=1; shift 2 ;;
+    --prepare-only)
+      [[ "$PHASE_SET" == 0 ]] || { printf 'Conflicting or duplicate phase flags (--prepare-only / --sign-prepared)\n' >&2; exit 1; }
+      PHASE=prepare; PHASE_SET=1; shift ;;
+    --sign-prepared)
+      [[ "$PHASE_SET" == 0 ]] || { printf 'Conflicting or duplicate phase flags (--prepare-only / --sign-prepared)\n' >&2; exit 1; }
+      PHASE=sign; PHASE_SET=1; shift ;;
+    --assist-operator-readiness)
+      [[ "$ASSIST_OPERATOR_READINESS" == 0 ]] || { printf 'Duplicate --assist-operator-readiness flag\n' >&2; exit 1; }
+      ASSIST_OPERATOR_READINESS=1; shift ;;
+    arm64|x64)
+      [[ "$ARCH_SET" == 0 ]] || { printf 'Duplicate or conflicting architecture argument\n' >&2; exit 1; }
+      ARCH="$1"; ARCH_SET=1; shift ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 1 ;;
   esac
 done
@@ -51,9 +66,17 @@ if [[ "$BUILD_MODE" == public && "$PHASE" == complete ]]; then
   exit 1
 fi
 if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
-  if [[ "$BUILD_MODE" != internal || "$ARCH" != arm64 || "$PHASE" != prepare || "$CUA_MODE" == excluded-baseline ]]; then
+  if [[ "$BUILD_MODE" != internal || "$ARCH" != arm64 || "$PHASE_SET" != 1 || "$PHASE" != prepare || "$CUA_MODE" == excluded-baseline ]]; then
     printf -- '--assist-operator-readiness is permitted only for local internal arm64 --prepare-only builds with an assistance-bearing payload (bundled or download-prep); got mode=%s arch=%s phase=%s cua_mode=%s.\n' \
       "$BUILD_MODE" "$ARCH" "$PHASE" "$CUA_MODE" >&2
+    exit 1
+  fi
+  if [[ -n "${DSH_RELEASE_OPERATION:-}" ]] \
+    || [[ -n "${DSH_DESKTOP_VERIFY_PHASE:-}" && "${DSH_DESKTOP_VERIFY_PHASE}" != prepare ]] \
+    || [[ -n "${DSH_DESKTOP_VERIFY_MODE:-}" && "${DSH_DESKTOP_VERIFY_MODE}" != internal ]] \
+    || [[ -n "${DSH_BUILD_ARCH:-}" && "${DSH_BUILD_ARCH}" != arm64 ]] \
+    || [[ "${CI:-}" == true || "${CI:-}" == 1 || "${GITHUB_ACTIONS:-}" == true || "${GITHUB_ACTIONS:-}" == 1 ]]; then
+    printf -- '--assist-operator-readiness is strictly local internal arm64 prepare-only and refuses conflicting CI or release environment settings.\n' >&2
     exit 1
   fi
 fi
@@ -62,6 +85,10 @@ RELEASE_VERSION="$(node -p "require('$REPO_ROOT/apps/cli/package.json').version"
 DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}.dmg"
 if [[ "$BUILD_MODE" == public ]]; then DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}-${RELEASE_VERSION}-macos-${ARCH}.dmg"; fi
 node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-release.ts" config-preflight "$BUILD_MODE" "macos-$ARCH"
+if [[ "$PHASE" == sign ]] && [[ -d "$APP_BUNDLE" || -e "${APP_BUNDLE}.operator-readiness.json" || -L "${APP_BUNDLE}.operator-readiness.json" ]]; then
+  node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-no-operator-readiness-residue "$APP_BUNDLE" \
+    || { printf 'Refusing to sign or promote an operator-readiness bundle or bundle with diagnostic residue\n' >&2; exit 1; }
+fi
 if [[ "$PHASE" != prepare ]]; then
   node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-release.ts" preflight "$BUILD_MODE" "macos-$ARCH"
 fi
@@ -394,14 +421,19 @@ else
     bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" --phase prepare --mode internal --cua-mode "${CUA_MODE:-bundled}" ${VERIFY_BUNDLE_EXTRA_ARGS[@]+"${VERIFY_BUNDLE_EXTRA_ARGS[@]}"} "$APP_BUNDLE"; then
     fail "Readiness checklist failed — no prepared application or DMG produced"
   fi
+  if [[ "$PHASE" == prepare && "${ASSIST_OPERATOR_READINESS:-0}" == 1 ]]; then
+    rm -f "${APP_BUNDLE}.prepared.json"
+    node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" record-operator-readiness "$APP_BUNDLE" \
+      --phase prepare --mode internal --arch "$ARCH" --cua-mode "${CUA_MODE:-bundled}" \
+      || fail "Failed to pass 14-case assist smoke or record private operator-readiness receipt"
+    ok "Operator-readiness application prepared (private, non-distributable, no DMG); receipt at ${APP_BUNDLE}.operator-readiness.json"
+    exit 0
+  fi
+  if [[ "$ARCH" == arm64 && "${CUA_MODE:-bundled}" != excluded-baseline ]]; then
+    node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" assist-smoke "$APP_BUNDLE" --mode internal \
+      || fail "14-case desktop-assist smoke failed during preparation — no prepared application or DMG produced"
+  fi
   if [[ "$PHASE" == prepare ]]; then
-    if [[ "${ASSIST_OPERATOR_READINESS:-0}" == 1 ]]; then
-      rm -f "${APP_BUNDLE}.prepared.json"
-      node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" record-operator-readiness "$APP_BUNDLE" --arch "$ARCH" --cua-mode "${CUA_MODE:-bundled}" \
-        || fail "Failed to record private operator-readiness receipt"
-      ok "Operator-readiness application prepared (private, non-distributable, no DMG); receipt at ${APP_BUNDLE}.operator-readiness.json"
-      exit 0
-    fi
     node --import tsx/esm "$REPO_ROOT/scripts/desktop-macos-preparation.ts" record "$APP_BUNDLE" "$ARCH" "$BUILD_MODE"
     ok "Readiness-verified application prepared; import signing credentials before --sign-prepared"
     exit 0

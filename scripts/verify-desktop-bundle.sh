@@ -18,11 +18,21 @@ OPERATOR_READINESS_ARG=0
 APP=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --phase) VERIFY_PHASE_ARG="${2:?Missing --phase value}"; shift 2 ;;
-    --mode) VERIFY_MODE_ARG="${2:?Missing --mode value}"; shift 2 ;;
-    --team-id) VERIFY_TEAM_ID_ARG="${2:?Missing --team-id value}"; shift 2 ;;
-    --cua-mode) CUA_MODE_ARG="${2:?Missing --cua-mode value}"; shift 2 ;;
-    --assist-operator-readiness) OPERATOR_READINESS_ARG=1; shift ;;
+    --phase)
+      [[ -z "$VERIFY_PHASE_ARG" ]] || { printf 'Duplicate or conflicting --phase option\n' >&2; exit 1; }
+      VERIFY_PHASE_ARG="${2:?Missing --phase value}"; shift 2 ;;
+    --mode)
+      [[ -z "$VERIFY_MODE_ARG" ]] || { printf 'Duplicate or conflicting --mode option\n' >&2; exit 1; }
+      VERIFY_MODE_ARG="${2:?Missing --mode value}"; shift 2 ;;
+    --team-id)
+      [[ -z "$VERIFY_TEAM_ID_ARG" ]] || { printf 'Duplicate or conflicting --team-id option\n' >&2; exit 1; }
+      VERIFY_TEAM_ID_ARG="${2:?Missing --team-id value}"; shift 2 ;;
+    --cua-mode)
+      [[ -z "$CUA_MODE_ARG" ]] || { printf 'Duplicate or conflicting --cua-mode option\n' >&2; exit 1; }
+      CUA_MODE_ARG="${2:?Missing --cua-mode value}"; shift 2 ;;
+    --assist-operator-readiness)
+      [[ "$OPERATOR_READINESS_ARG" == 0 ]] || { printf 'Duplicate --assist-operator-readiness option\n' >&2; exit 1; }
+      OPERATOR_READINESS_ARG=1; shift ;;
     --*) printf 'Unknown verify-desktop-bundle.sh option: %s\n' "$1" >&2; exit 1 ;;
     *)
       if [[ -n "$APP" ]]; then
@@ -1303,7 +1313,8 @@ fi
 
 if [[ "${OPERATOR_READINESS:-false}" == "true" ]]; then
   head_ "Checking sealed internal operator-readiness policy and disposable fixture (arm64 internal prepare-only)"
-  if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-operator-readiness-bundle "$APP" --arch "$TARGET_BUNDLE_ARCH" --cua-mode "$CUA_MODE" >/dev/null; then
+  if node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-operator-readiness-bundle "$APP" \
+    --phase "$VERIFY_PHASE" --mode "$VERIFY_MODE" --arch "$TARGET_BUNDLE_ARCH" --cua-mode "$CUA_MODE" >/dev/null; then
     ok "Operator-readiness sealed diagnostic policy, manifest hashes, and ad-hoc OctopusTwoWindowFixture.app verified"
   else
     bad "Operator-readiness sealed policy or disposable fixture verification failed"
@@ -1321,7 +1332,11 @@ fi
 
 echo ""
 if [[ "$FAIL" -eq 0 ]]; then
-  printf '\033[1;32m✓ READY: %s checks passed. Safe to package.\033[0m\n' "$PASS"
+  if [[ "${OPERATOR_READINESS:-false}" == "true" ]]; then
+    printf '\033[1;32m✓ OPERATOR-READINESS READY: %s checks passed. Private internal testing only — do not package or distribute.\033[0m\n' "$PASS"
+  else
+    printf '\033[1;32m✓ READY: %s checks passed. Safe to package.\033[0m\n' "$PASS"
+  fi
   exit 0
 fi
 printf '\033[1;31m✗ NOT READY: %s failed, %s passed. Do not distribute.\033[0m\n' "$FAIL" "$PASS"

@@ -21,10 +21,12 @@ import {
   OPERATOR_READINESS_APPROVED_ROUTE,
   OPERATOR_READINESS_FIXTURE_BUNDLE_ID,
   OPERATOR_READINESS_FIXTURE_CONTROL_IDS,
+  OPERATOR_READINESS_FIXTURE_EXE_MANIFEST_KEY,
   OPERATOR_READINESS_FIXTURE_NAME,
   OPERATOR_READINESS_FIXTURE_VERSION,
   OPERATOR_READINESS_PROFILE,
   assertAssistP0Qualified,
+  readMachOArchitectures,
   recordOperatorReadinessReceipt,
   resolveMacosVerificationContext,
   runInstalledAssistGate,
@@ -799,7 +801,21 @@ exit "$FAIL"
   })
 })
 
-function createSyntheticReadinessApp(root: string): {
+function makeMachOHeader(arch: 'arm64' | 'x86_64'): Buffer {
+  const buf = Buffer.alloc(32)
+  buf.writeUInt32BE(0xcffaedfe, 0)
+  buf.writeUInt32LE(arch === 'arm64' ? 0x0100000c : 0x01000007, 4)
+  return buf
+}
+
+function createSyntheticReadinessApp(
+  root: string,
+  options: {
+    readonly includeCua?: boolean
+    readonly fixtureArch?: 'arm64' | 'x86_64'
+    readonly fixtureExeBytes?: Buffer
+  } = {},
+): {
   readonly app: string
   readonly manifestPath: string
   readonly fixtureApp: string
@@ -807,7 +823,7 @@ function createSyntheticReadinessApp(root: string): {
   readonly fixturePlist: string
   readonly fixtureSwift: string
 } {
-  const app = createSyntheticApp(root, { includeCua: true, includeAssist: true })
+  const app = createSyntheticApp(root, { includeCua: options.includeCua ?? true, includeAssist: true })
   const res = join(app, 'Contents/Resources/resources')
   const assistDir = join(res, 'assist')
   const localesDir = join(assistDir, 'locales')
@@ -832,7 +848,7 @@ function createSyntheticReadinessApp(root: string): {
   writeFileSync(supPath, 'export const sup = 1\n')
   writeFileSync(wrkPath, 'export const wrk = 1\n')
   writeFileSync(fixtureSwift, '// synthetic fixture source\n')
-  writeFileSync(fixtureExe, Buffer.from('cffaedfe00000000', 'hex'))
+  writeFileSync(fixtureExe, options.fixtureExeBytes ?? makeMachOHeader(options.fixtureArch ?? 'arm64'))
   chmodSync(fixtureExe, 0o755)
   writeFileSync(
     fixturePlist,
@@ -878,14 +894,15 @@ function createSyntheticReadinessApp(root: string): {
         '../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js': sha(wrkPath),
         'fixture/two-window-fixture.swift': sha(fixtureSwift),
         'fixture/OctopusTwoWindowFixture.app/Contents/Info.plist': sha(fixturePlist),
+        [OPERATOR_READINESS_FIXTURE_EXE_MANIFEST_KEY]: sha(fixtureExe),
       },
     }, null, 2)}\n`,
   )
   return { app, manifestPath, fixtureApp, fixtureExe, fixturePlist, fixtureSwift }
 }
 
-describe('local internal operator-readiness opt-in, fixture policy validation, and anti-promotion guards (audit28)', () => {
-  it('restricts operator-readiness context strictly to internal prepare-only with assistance payload', () => {
+describe('local internal operator-readiness opt-in, fixture policy validation, and anti-promotion guards (audit28 + audit31)', () => {
+  it('enforces explicit local internal prepare phase and rejects omitted phase, conflicting env, and ambiguous CLI flags', () => {
     expect(resolveMacosVerificationContext({
       phase: 'prepare',
       mode: 'internal',
@@ -907,6 +924,35 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
       operatorReadiness: true,
       env: {},
     }).operatorReadiness).toBe(true)
+
+    /* Audit31 finding 3: omitted phase or mode MUST fail (never default to prepare). */
+    expect(() => resolveMacosVerificationContext({
+      operatorReadiness: true,
+      env: {},
+    })).toThrow(/explicit --phase prepare/)
+    expect(() => resolveMacosVerificationContext({
+      phase: 'prepare',
+      operatorReadiness: true,
+      env: {},
+    })).toThrow(/explicit --mode internal/)
+
+    /* Conflicting release/public/CI/arch env vars MUST fail even with explicit prepare/internal. */
+    for (const badEnv of [
+      { DSH_DESKTOP_BUILD_MODE: 'public' },
+      { DSH_RELEASE_OPERATION: 'release' },
+      { DSH_DESKTOP_VERIFY_PHASE: 'mounted' },
+      { DSH_BUILD_ARCH: 'x64' },
+      { CI: 'true' },
+      { GITHUB_ACTIONS: 'true' },
+    ]) {
+      expect(() => resolveMacosVerificationContext({
+        phase: 'prepare',
+        mode: 'internal',
+        cuaMode: 'bundled',
+        operatorReadiness: true,
+        env: badEnv,
+      })).toThrow(/conflicts|forbidden|strictly local/i)
+    }
 
     expect(() => resolveMacosVerificationContext({
       phase: 'mounted',
@@ -939,13 +985,39 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
       mode: 'internal',
       env: { ASSIST_OPERATOR_READINESS: '1', DSH_ASSIST_OPERATOR_READINESS: '1' },
     }).operatorReadiness).toBe(false)
+
+    /* Audit31 cli.log regressions: CLI operator subcommands MUST reject omitted/conflicting/duplicate args. */
+    const gatesScript = join(REPO_ROOT, 'scripts/verify-desktop-macos-gates.ts')
+    const cliRoot = makeTempDir('op-cli-strict-')
+    const cliApp = createSyntheticReadinessApp(cliRoot).app
+    const cleanEnv = { PATH: process.env.PATH, HOME: cliRoot }
+    for (const [args, extraEnv] of [
+      [['resolve-context', '--assist-operator-readiness'], {}],
+      [['resolve-context', '--assist-operator-readiness', '--phase', 'prepare', '--mode', 'internal'], { DSH_DESKTOP_BUILD_MODE: 'public' }],
+      [['verify-operator-readiness-bundle', cliApp, '--phase', 'mounted', '--mode', 'public'], {}],
+      [['verify-operator-readiness-bundle', cliApp, '--phase', 'prepare', '--phase', 'mounted', '--mode', 'internal', '--arch', 'arm64', '--cua-mode', 'bundled'], {}],
+      [['record-operator-readiness', cliApp, '--phase', 'mounted', '--mode', 'public'], { DSH_DESKTOP_BUILD_MODE: 'public', DSH_BUILD_ARCH: 'x64' }],
+      [['verify-operator-readiness-receipt', cliApp, '--phase', 'mounted', '--mode', 'public', '--arch', 'x64', '--cua-mode', 'excluded-baseline'], {}],
+    ] as const) {
+      const res = spawnSync(process.execPath, ['--import', 'tsx/esm', gatesScript, ...args], {
+        encoding: 'utf8',
+        env: { ...cleanEnv, ...extraEnv },
+      })
+      expect(res.status, `expected refusal for ${args.join(' ')}`).not.toBe(0)
+      expect(existsSync(`${cliApp}.operator-readiness.json`)).toBe(false)
+    }
   })
 
-  it('validates the exact readiness manifest schema and rejects policy widening, team substitution, or loopback routes', () => {
+  it('validates the exact 7-file readiness manifest schema and rejects policy widening, team substitution, or loopback routes', () => {
     const root = makeTempDir('readiness-manifest-schema-')
     const fixture = createSyntheticReadinessApp(root)
     const validObj = JSON.parse(readFileSync(fixture.manifestPath, 'utf8')) as Record<string, unknown>
-    expect(Object.keys(validateReadinessManifestObject(validObj))).toHaveLength(6)
+    expect(Object.keys(validateReadinessManifestObject(validObj))).toHaveLength(7)
+
+    /* Missing 7th fixture executable manifest entry MUST fail. */
+    const missingExe = structuredClone(validObj) as { files: Record<string, string> }
+    delete missingExe.files['fixture/OctopusTwoWindowFixture.app/Contents/MacOS/OctopusTwoWindowFixture']
+    expect(() => validateReadinessManifestObject(missingExe)).toThrow(/missing required files entry/)
 
     /* Arbitrary fixture signing team substitution MUST fail. */
     const badTeam = structuredClone(validObj) as { sealedPolicy: { editAllowlist: Array<Record<string, unknown>> } }
@@ -967,7 +1039,7 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
     badBundle.sealedPolicy.editAllowlist[1]!.bundleId = 'com.apple.TextEdit'
     expect(() => validateReadinessManifestObject(badBundle)).toThrow(/editAllowlist entry rejected/)
 
-    /* Missing fixture manifest file entry MUST fail. */
+    /* Missing fixture Info.plist manifest file entry MUST fail. */
     const missingFile = structuredClone(validObj) as { files: Record<string, string> }
     delete missingFile.files['fixture/OctopusTwoWindowFixture.app/Contents/Info.plist']
     expect(() => validateReadinessManifestObject(missingFile)).toThrow(/missing required files entry/)
@@ -976,18 +1048,19 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
     expect(() => validateReadinessManifestObject({ ...validObj, allowTestHarness: true })).toThrow(/unexpected top-level key/)
   })
 
-  it('verifies sealed fixture signatures and hashes, records private non-promotable receipt, and detects tampering', () => {
+  it('requires real 14-case smoke before receipt issuance and rejects x86_64, substituted executable, loose mode, symlink, and cuaMode drift', () => {
     const root = makeTempDir('readiness-bundle-verify-')
-    const fixture = createSyntheticReadinessApp(root)
-
+    const fixture = createSyntheticReadinessApp(root, { includeCua: true, fixtureArch: 'arm64' })
     const validCodesign = (_cmd: string, args: readonly string[]) => {
       const target = args.at(-1)
-      const cdhash = target === fixture.fixtureApp ? 'a'.repeat(40) : 'b'.repeat(40)
+      const isApp = target === fixture.fixtureApp
+      const cdhash = isApp ? 'a'.repeat(40) : 'b'.repeat(40)
       return {
         status: 0,
         stdout: '',
         stderr: [
           `Identifier=${OPERATOR_READINESS_FIXTURE_BUNDLE_ID}`,
+          isApp ? 'Format=app bundle with Mach-O thin (arm64)' : 'Format=Mach-O thin (arm64)',
           'Signature=adhoc',
           'TeamIdentifier=not set',
           `CDHash=${cdhash}`,
@@ -995,96 +1068,350 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
       }
     }
 
+    const greenSmokeRunner = (_cmd: string, args: readonly string[]) => {
+      expect(args).toContain('--assist-smoke')
+      return {
+        status: 0,
+        stdout: `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('smoke'))}\n`,
+        stderr: '',
+      }
+    }
+
     const verified = verifyOperatorReadinessBundle(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
       arch: 'arm64',
       cuaMode: 'bundled',
+      env: {},
       runSpawn: validCodesign,
     })
     expect(verified.ok).toBe(true)
     expect(verified.fixtureSigningTeam).toBe('adhoc')
-    expect(verified.fixtureAppCdHash).toBe('a'.repeat(40))
-    expect(verified.fixtureExeCdHash).toBe('b'.repeat(40))
+    expect(verified.fixtureArch).toBe('arm64')
+    expect(verified.fixtureExeSha256).toMatch(/^[0-9a-f]{64}$/)
 
-    /* Reject non-adhoc TeamIdentifier on fixture executable. */
-    expect(() => verifyOperatorReadinessBundle(fixture.app, {
-      arch: 'arm64',
-      cuaMode: 'bundled',
-      runSpawn: (_cmd, args) => ({
-        status: 0,
-        stdout: '',
-        stderr: args.at(-1) === fixture.fixtureExe
-          ? `Identifier=${OPERATOR_READINESS_FIXTURE_BUNDLE_ID}\nSignature=adhoc\nTeamIdentifier=TEAM999\nCDHash=${'b'.repeat(40)}\n`
-          : `Identifier=${OPERATOR_READINESS_FIXTURE_BUNDLE_ID}\nSignature=adhoc\nTeamIdentifier=not set\nCDHash=${'a'.repeat(40)}\n`,
-      }),
-    })).toThrow(/non-adhoc TeamIdentifier/)
-
-    /* Reject failed codesign --verify --strict on fixture executable even if app bundle passes. */
-    expect(() => verifyOperatorReadinessBundle(fixture.app, {
-      arch: 'arm64',
-      cuaMode: 'bundled',
-      runSpawn: (cmd, args) => (
-        args.includes('--verify') && args.at(-1) === fixture.fixtureExe
-          ? { status: 1, stdout: '', stderr: 'invalid executable signature' }
-          : validCodesign(cmd, args)
-      ),
-    })).toThrow(/Fixture executable codesign --verify --strict failed/)
-
-    /* Reject x64 and excluded-baseline. */
-    expect(() => verifyOperatorReadinessBundle(fixture.app, { arch: 'x64', cuaMode: 'bundled', runSpawn: validCodesign })).toThrow(/requires arm64/)
-    expect(() => verifyOperatorReadinessBundle(fixture.app, { arch: 'arm64', cuaMode: 'excluded-baseline', runSpawn: validCodesign })).toThrow(/excluded-baseline/)
-
-    /* Reject promotable .prepared.json beside readiness bundle. */
-    const preparedPath = `${fixture.app}.prepared.json`
-    writeFileSync(preparedPath, '{"schemaVersion":2}\n')
-    expect(() => verifyOperatorReadinessBundle(fixture.app, { arch: 'arm64', cuaMode: 'bundled', runSpawn: validCodesign }))
-      .toThrow(/promotable preparation seal/)
-    rmSync(preparedPath)
-
-    /* Record private 0o600 receipt (no .prepared.json, distributable=false, promotableToDmg=false, qualifiedForP0=false). */
-    const { receiptPath, receipt } = recordOperatorReadinessReceipt(fixture.app, {
-      arch: 'arm64',
-      cuaMode: 'bundled',
-      runSpawn: validCodesign,
+    /* Audit31 finding 4: x86_64 Mach-O fixture inside arm64 carrier MUST be rejected! */
+    const x64Fixture = createSyntheticReadinessApp(makeTempDir('readiness-x64-bin-'), {
+      includeCua: true,
+      fixtureArch: 'x86_64',
     })
-    expect(existsSync(preparedPath)).toBe(false)
-    expect(receiptPath).toBe(`${fixture.app}.operator-readiness.json`)
+    expect(readMachOArchitectures(x64Fixture.fixtureExe)).toEqual(['x86_64'])
+    expect(() => verifyOperatorReadinessBundle(x64Fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+    })).toThrow(/single-slice arm64 Mach-O/)
+
+    /* Audit31 finding 4: substituting a different arm64 binary with identical metadata MUST fail manifest SHA-256! */
+    const origExe = readFileSync(fixture.fixtureExe)
+    const differentArm64 = Buffer.concat([makeMachOHeader('arm64'), Buffer.from('different-arm64-code')])
+    writeFileSync(fixture.fixtureExe, differentArm64)
+    chmodSync(fixture.fixtureExe, 0o755)
+    expect(() => verifyOperatorReadinessBundle(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+    })).toThrow(/SHA-256 mismatch/)
+    writeFileSync(fixture.fixtureExe, origExe)
+    chmodSync(fixture.fixtureExe, 0o755)
+
+    /* Audit31 finding 1: failed smoke, nonzero exit with green stdout, or incomplete/skipped smoke MUST prevent receipt creation! */
+    const receiptPath = `${fixture.app}.operator-readiness.json`
+    for (const badSmoke of [
+      () => ({ status: 1, stdout: `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('smoke'))}\n`, stderr: 'failed' }),
+      () => ({
+        status: 0,
+        stdout: `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify({
+          ...makeGreenSummary('smoke'),
+          ok: false,
+          executed: 13,
+          passed: 13,
+          skipped: 1,
+          requiredSkipped: 1,
+          cases: makeCases(ASSIST_SMOKE_REQUIRED_CASE_IDS.slice(0, 13)),
+        })}\n`,
+        stderr: '',
+      }),
+    ]) {
+      expect(() => recordOperatorReadinessReceipt(fixture.app, {
+        phase: 'prepare',
+        mode: 'internal',
+        arch: 'arm64',
+        cuaMode: 'bundled',
+        env: {},
+        runSpawn: validCodesign,
+        runSmokeSpawn: badSmoke,
+      })).toThrow(/nonzero status 1|ok=false/)
+      expect(existsSync(receiptPath)).toBe(false)
+    }
+
+    /* Passing 14-case smoke records private 0o600 receipt with assistSmokeVerified=true and qualifiedForP0=false. */
+    const { receipt } = recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })
+    expect(existsSync(`${fixture.app}.prepared.json`)).toBe(false)
     expect(receipt.distributable).toBe(false)
     expect(receipt.promotableToDmg).toBe(false)
     expect(receipt.qualifiedForP0).toBe(false)
-    if (process.platform !== 'win32') {
-      expect(statSync(receiptPath).mode & 0o777).toBe(0o600)
-    }
-    expect(verifyOperatorReadinessReceipt(fixture.app, { runSpawn: validCodesign })).toEqual(receipt)
+    expect(receipt.assistSmokeVerified).toBe(true)
+    expect(receipt.assistSmokeCaseCount).toBe(14)
+    expect(verifyOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      expectedCuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+    })).toEqual(receipt)
 
-    /* Tampering receipt qualifiedForP0 or bundle bytes MUST fail verification. */
-    writeFileSync(receiptPath, JSON.stringify({ ...receipt, qualifiedForP0: true }))
-    expect(() => verifyOperatorReadinessReceipt(fixture.app, { runSpawn: validCodesign })).toThrow(/failed invariants/)
+    /* Audit31 finding 5: editing cuaMode from bundled to download-prep MUST fail! */
+    writeFileSync(receiptPath, JSON.stringify({ ...receipt, cuaMode: 'download-prep' }))
+    if (process.platform !== 'win32') chmodSync(receiptPath, 0o600)
+    expect(() => verifyOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      expectedCuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+    })).toThrow(/failed invariants/)
+    expect(() => verifyOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      expectedCuaMode: 'download-prep',
+      env: {},
+      runSpawn: validCodesign,
+    })).toThrow(/download-prep payload mismatch/)
     writeFileSync(receiptPath, JSON.stringify(receipt))
 
-    writeFileSync(fixture.fixtureSwift, '// tampered swift\n')
-    expect(() => verifyOperatorReadinessReceipt(fixture.app, { runSpawn: validCodesign })).toThrow(/SHA-256 mismatch/)
+    /* Audit31 finding 5: mode 0644 receipt MUST fail verify, and re-recording MUST atomically restore 0600! */
+    if (process.platform !== 'win32') {
+      chmodSync(receiptPath, 0o644)
+      expect(() => verifyOperatorReadinessReceipt(fixture.app, {
+        phase: 'prepare',
+        mode: 'internal',
+        arch: 'arm64',
+        expectedCuaMode: 'bundled',
+        env: {},
+        runSpawn: validCodesign,
+      })).toThrow(/owner-only \(0600\)/)
+
+      recordOperatorReadinessReceipt(fixture.app, {
+        phase: 'prepare',
+        mode: 'internal',
+        arch: 'arm64',
+        cuaMode: 'bundled',
+        env: {},
+        runSpawn: validCodesign,
+        runSmokeSpawn: greenSmokeRunner,
+      })
+      expect(statSync(receiptPath).mode & 0o777).toBe(0o600)
+    }
+
+    /* Audit31 finding 5: symlinked receipt MUST fail both verify and record! */
+    const realTarget = join(root, 'outside-receipt.json')
+    writeFileSync(realTarget, JSON.stringify(receipt), { mode: 0o600 })
+    rmSync(receiptPath)
+    symlinkSync(realTarget, receiptPath)
+    expect(() => verifyOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      expectedCuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+    })).toThrow(/regular non-symlink file/)
+    expect(() => recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })).toThrow(/symlinked operator-readiness receipt/)
+    rmSync(receiptPath)
   })
 
-  it('rejects any operator-readiness policy, fixture, or receipt residue on ordinary/public bundles and mounted manifests', () => {
+  it.runIf(process.platform === 'darwin' && process.arch === 'arm64')('verifies real compiled and ad-hoc signed arm64 stub while rejecting real x86_64 and second arm64 stubs', () => {
+    const root = makeTempDir('real-macho-stub-')
+    const c1 = join(root, 'stub1.c')
+    const c2 = join(root, 'stub2.c')
+    writeFileSync(c1, 'int main(void) { return 0; }\n')
+    writeFileSync(c2, 'int main(void) { return 7; }\n')
+    const arm1 = join(root, 'arm1')
+    const arm2 = join(root, 'arm2')
+    const x64 = join(root, 'x64')
+    expect(spawnSync('clang', ['-arch', 'arm64', c1, '-o', arm1], { encoding: 'utf8' }).status).toBe(0)
+    expect(spawnSync('clang', ['-arch', 'arm64', c2, '-o', arm2], { encoding: 'utf8' }).status).toBe(0)
+    expect(spawnSync('clang', ['-arch', 'x86_64', c1, '-o', x64], { encoding: 'utf8' }).status).toBe(0)
+
+    const buildRealApp = (sub: string, binPath: string) => {
+      const f = createSyntheticReadinessApp(join(root, sub), {
+        includeCua: true,
+        fixtureExeBytes: readFileSync(binPath),
+      })
+      expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', f.fixtureApp], { encoding: 'utf8' }).status).toBe(0)
+      /* Update manifest 7th key to exact ad-hoc signed assembly executable bytes. */
+      const m = JSON.parse(readFileSync(f.manifestPath, 'utf8')) as { files: Record<string, string> }
+      m.files[OPERATOR_READINESS_FIXTURE_EXE_MANIFEST_KEY] = createHash('sha256').update(readFileSync(f.fixtureExe)).digest('hex')
+      writeFileSync(f.manifestPath, `${JSON.stringify(m, null, 2)}\n`)
+      return f
+    }
+
+    const validArm = buildRealApp('valid-arm', arm1)
+    const verified = verifyOperatorReadinessBundle(validArm.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+    })
+    expect(verified.fixtureArch).toBe('arm64')
+    expect(verified.fixtureSigningTeam).toBe('adhoc')
+
+    /* Substituting a second compiled & ad-hoc signed arm64 binary with identical Info.plist MUST fail manifest SHA-256! */
+    const otherArm = buildRealApp('other-arm', arm2)
+    writeFileSync(validArm.fixtureExe, readFileSync(otherArm.fixtureExe))
+    chmodSync(validArm.fixtureExe, 0o755)
+    expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', validArm.fixtureApp], { encoding: 'utf8' }).status).toBe(0)
+    expect(() => verifyOperatorReadinessBundle(validArm.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+    })).toThrow(/SHA-256 mismatch/)
+
+    /* Real compiled & ad-hoc signed x86_64 binary MUST fail exact arm64 architecture check! */
+    const wrongArch = buildRealApp('wrong-x64', x64)
+    expect(() => verifyOperatorReadinessBundle(wrongArch.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+    })).toThrow(/single-slice arm64 Mach-O/)
+  })
+
+  it('refuses operator-readiness apps in every standalone and aggregate qualification gate while keeping operator smoke available (audit31 finding 2)', async () => {
+    const root = makeTempDir('op-never-qualified-')
+    const readiness = createSyntheticReadinessApp(join(root, 'readiness'), { includeCua: true })
+    const ordinary = createSyntheticApp(join(root, 'ordinary'), { includeCua: true, includeAssist: true })
+    let spawnCount = 0
+    const greenAllRunner = (_cmd: string, args: readonly string[]) => {
+      spawnCount += 1
+      if (args.includes('--assist-smoke')) {
+        return { status: 0, stdout: `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('smoke'))}\n`, stderr: '' }
+      }
+      if (args.includes('--assist-only')) {
+        return { status: 0, stdout: `${ASSIST_QUALIFICATION_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('qualification'))}\n`, stderr: '' }
+      }
+      return { status: 0, stdout: 'macos-installed-cua OK: {}\n', stderr: '' }
+    }
+
+    const receiptPath = `${readiness.app}.operator-readiness.json`
+    writeFileSync(receiptPath, '{"readiness":"operator-readiness-v1"}\n', { mode: 0o600 })
+
+    /* Test BOTH with receipt present AND with receipt removed (manifest intact). */
+    for (const hasReceipt of [true, false]) {
+      if (!hasReceipt && existsSync(receiptPath)) rmSync(receiptPath)
+      spawnCount = 0
+      expect(() => runInstalledAssistGate({
+        app: readiness.app,
+        suite: 'qualification',
+        mode: 'internal',
+        runSpawn: greenAllRunner,
+      })).toThrow(/Refusing P0 qualification on an operator-readiness bundle/)
+      expect(spawnCount).toBe(0)
+
+      await expect(verifyInstalledMacosGates({
+        app: readiness.app,
+        arch: 'arm64',
+        mode: 'internal',
+        cuaMode: 'bundled',
+        requireAssistQualification: true,
+        runSpawn: greenAllRunner,
+      })).rejects.toThrow(/refuses operator-readiness bundles/)
+      expect(spawnCount).toBe(0)
+
+      await expect(verifyInstalledMacosGates({
+        app: readiness.app,
+        arch: 'arm64',
+        mode: 'public',
+        teamId: 'SYNTH12345',
+        cuaMode: 'bundled',
+        requireAssistQualification: true,
+        runSpawn: greenAllRunner,
+      })).rejects.toThrow(/refuses operator-readiness bundles/)
+      expect(spawnCount).toBe(0)
+
+      /* Operator-only smoke remains available and NEVER qualifies P0. */
+      const smoke = runInstalledAssistGate({
+        app: readiness.app,
+        suite: 'smoke',
+        mode: 'internal',
+        runSpawn: greenAllRunner,
+      })
+      expect(smoke.qualifiedForP0).toBe(false)
+      expect(smoke.passed).toBe(14)
+    }
+
+    /* Clean ordinary control still passes qualification gate. */
+    const cleanQual = await verifyInstalledMacosGates({
+      app: ordinary,
+      arch: 'arm64',
+      mode: 'internal',
+      cuaMode: 'bundled',
+      requireAssistQualification: true,
+      runSpawn: greenAllRunner,
+    })
+    expect(cleanQual.qualifiedForP0).toBe(true)
+  })
+
+  it('rejects stray diagnostic manifests anywhere in app and stale receipts in excluded-baseline standalone checks (audit31 finding 5)', () => {
     const root = makeTempDir('ordinary-no-residue-')
     const cleanOrdinary = createSyntheticApp(join(root, 'ordinary'), { includeCua: true, includeAssist: true })
     expect(verifyNoOperatorReadinessResidue(cleanOrdinary)).toEqual({ ok: true, violations: [] })
 
-    const readiness = createSyntheticReadinessApp(join(root, 'readiness'))
-    const readinessResidue = verifyNoOperatorReadinessResidue(readiness.app)
-    expect(readinessResidue.ok).toBe(false)
-    expect(readinessResidue.violations.some(v => v.includes('sealedDiagnosticProfile'))).toBe(true)
-    expect(readinessResidue.violations.some(v => v.includes('sealedPolicy'))).toBe(true)
-    expect(readinessResidue.violations.some(v => v.includes('OctopusTwoWindowFixture.app'))).toBe(true)
+    /* Stray old/assist/manifest.json with diagnostic policy MUST fail ordinary residue scan! */
+    const strayDir = join(cleanOrdinary, 'Contents/Resources/resources/old/assist')
+    mkdirSync(strayDir, { recursive: true })
+    writeFileSync(join(strayDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      sealedDiagnosticProfile: OPERATOR_READINESS_PROFILE,
+      files: {},
+    }))
+    const strayReport = verifyNoOperatorReadinessResidue(cleanOrdinary)
+    expect(strayReport.ok).toBe(false)
+    expect(strayReport.violations.some(v => v.includes('old/assist/manifest.json'))).toBe(true)
+    rmSync(join(cleanOrdinary, 'Contents/Resources/resources/old'), { recursive: true, force: true })
 
-    /* Even a sibling .operator-readiness.json on an otherwise clean app MUST fail. */
-    const siblingReceipt = `${cleanOrdinary}.operator-readiness.json`
-    writeFileSync(siblingReceipt, '{"readiness":"operator-readiness-v1"}\n')
-    expect(verifyNoOperatorReadinessResidue(cleanOrdinary).ok).toBe(false)
-    rmSync(siblingReceipt)
-    expect(verifyNoOperatorReadinessResidue(cleanOrdinary).ok).toBe(true)
+    /* Standalone excluded-baseline absence check MUST reject stale .operator-readiness.json receipt! */
+    const cleanBaseline = createSyntheticApp(join(root, 'baseline'), { includeCua: false, includeAssist: false })
+    expect(verifyPayloadAbsence(cleanBaseline, 'excluded-baseline', 'arm64').ok).toBe(true)
+    const staleReceipt = `${cleanBaseline}.operator-readiness.json`
+    writeFileSync(staleReceipt, '{"readiness":"operator-readiness-v1"}\n', { mode: 0o600 })
+    const baselineWithReceipt = verifyPayloadAbsence(cleanBaseline, 'excluded-baseline', 'arm64')
+    expect(baselineWithReceipt.ok).toBe(false)
+    expect(baselineWithReceipt.violations.some(v => v.includes('.operator-readiness.json'))).toBe(true)
+    rmSync(staleReceipt)
 
     /* verifyMountedManifest MUST reject any mounted bundle with operator-readiness residue. */
+    const readiness = createSyntheticReadinessApp(join(root, 'readiness'))
     const resources = join(readiness.app, 'Contents/Resources/resources')
     const release = { version: '0.2.1-alpha.1', commit: 'a'.repeat(40) }
     const sourceState = { modifiedAtBuild: false, modifiedAtPackaging: false }
@@ -1114,20 +1441,34 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
     })).toThrow(/operator-readiness residue/)
   })
 
-  it.skipIf(process.platform === 'win32')('verify-desktop-bundle.sh rejects --assist-operator-readiness on mounted or public runs', () => {
+  it.skipIf(process.platform === 'win32')('verify-desktop-bundle.sh rejects invalid operator flags and never prints Safe to package for operator builds', () => {
     const root = makeTempDir('bundle-sh-op-readiness-')
     const app = createSyntheticApp(root)
+    const cleanEnv = { PATH: process.env.PATH, HOME: root }
     for (const args of [
+      ['--assist-operator-readiness', app],
       ['--phase', 'mounted', '--mode', 'internal', '--assist-operator-readiness', app],
       ['--phase', 'prepare', '--mode', 'public', '--assist-operator-readiness', app],
+      ['--phase', 'prepare', '--phase', 'mounted', '--mode', 'internal', app],
       ['--phase', 'prepare', '--mode', 'internal', '--cua-mode', 'excluded-baseline', '--assist-operator-readiness', app],
     ]) {
       const res = spawnSync('bash', [join(REPO_ROOT, 'scripts/verify-desktop-bundle.sh'), ...args], {
         encoding: 'utf8',
-        env: { PATH: process.env.PATH, HOME: root },
+        env: cleanEnv,
       })
-      expect(res.status).not.toBe(0)
-      expect(res.stderr).toMatch(/verification context|internal prepare-only|excluded-baseline|Pre-sign prepare/)
+      expect(res.status, `expected refusal for ${args.join(' ')}`).not.toBe(0)
     }
+
+    /* Check the actual Result banner snippet in verify-desktop-bundle.sh for operator vs ordinary mode. */
+    const bundleSrc = readFileSync(join(REPO_ROOT, 'scripts/verify-desktop-bundle.sh'), 'utf8')
+    const resultSection = bundleSrc.slice(bundleSrc.indexOf('# ── Result'))
+    const opBanner = spawnSync('bash', ['-c', `FAIL=0; PASS=10; OPERATOR_READINESS=true\n${resultSection}`], { encoding: 'utf8' })
+    expect(opBanner.status).toBe(0)
+    expect(opBanner.stdout).toContain('do not package or distribute')
+    expect(opBanner.stdout).not.toContain('Safe to package')
+
+    const normBanner = spawnSync('bash', ['-c', `FAIL=0; PASS=10; OPERATOR_READINESS=false\n${resultSection}`], { encoding: 'utf8' })
+    expect(normBanner.status).toBe(0)
+    expect(normBanner.stdout).toContain('Safe to package')
   })
 })

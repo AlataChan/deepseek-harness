@@ -6,8 +6,24 @@
  * `excluded-baseline` / `download-prep`, and strict noninteractive smoke vs full P0 qualification.
  */
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  accessSync,
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { payloadDigest, validateReleaseManifest, type DesktopReleaseManifest } from './desktop-release-manifest.ts'
@@ -103,7 +119,7 @@ export const OPERATOR_READINESS_APPROVED_ROUTE = {
   allowLoopbackHttp: false,
 } as const
 
-/** Exact manifest file keys required in an operator-readiness `manifest.json`. */
+/** Exact 7 manifest file keys required in an operator-readiness `manifest.json`. */
 export const OPERATOR_READINESS_MANIFEST_REQUIRED_FILES = [
   'locales/en.json',
   'locales/zh.json',
@@ -111,7 +127,11 @@ export const OPERATOR_READINESS_MANIFEST_REQUIRED_FILES = [
   '../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js',
   'fixture/two-window-fixture.swift',
   'fixture/OctopusTwoWindowFixture.app/Contents/Info.plist',
+  'fixture/OctopusTwoWindowFixture.app/Contents/MacOS/OctopusTwoWindowFixture',
 ] as const
+
+/** Relative manifest key for the compiled and ad-hoc signed fixture executable. */
+export const OPERATOR_READINESS_FIXTURE_EXE_MANIFEST_KEY = 'fixture/OctopusTwoWindowFixture.app/Contents/MacOS/OctopusTwoWindowFixture'
 
 /** Resolved verification phase, signing mode, and Cua staging mode. */
 export interface MacosVerificationContext {
@@ -136,11 +156,14 @@ export interface OperatorReadinessVerification {
   readonly appPath: string
   readonly appPayloadSha256: string
   readonly manifestSha256: string
+  readonly cuaMode: 'bundled' | 'download-prep'
   readonly fixtureAppPath: string
   readonly fixtureExePath: string
   readonly fixtureBundleId: typeof OPERATOR_READINESS_FIXTURE_BUNDLE_ID
   readonly fixtureVersion: typeof OPERATOR_READINESS_FIXTURE_VERSION
   readonly fixtureSigningTeam: 'adhoc'
+  readonly fixtureArch: 'arm64'
+  readonly fixtureExeSha256: string
   readonly fixtureAppCdHash: string
   readonly fixtureExeCdHash: string
 }
@@ -163,8 +186,13 @@ export interface OperatorReadinessReceipt {
   readonly fixtureBundleId: typeof OPERATOR_READINESS_FIXTURE_BUNDLE_ID
   readonly fixtureVersion: typeof OPERATOR_READINESS_FIXTURE_VERSION
   readonly fixtureSigningTeam: 'adhoc'
+  readonly fixtureArch: 'arm64'
+  readonly fixtureExeSha256: string
   readonly fixtureAppCdHash: string
   readonly fixtureExeCdHash: string
+  readonly assistSmokeVerified: true
+  readonly assistSmokeCaseCount: number
+  readonly assistSmokeCaseIds: readonly string[]
 }
 
 /** Result of verifying absent or required payload files for a Cua mode. */
@@ -246,6 +274,38 @@ function validatePublicTeamId(raw: string | undefined): string {
   return trimmed
 }
 
+function rejectConflictingOperatorEnv(env: NodeJS.ProcessEnv): void {
+  const buildMode = env.DSH_DESKTOP_BUILD_MODE?.trim() || ''
+  if (buildMode && buildMode !== 'internal') {
+    throw new Error(`Operator-readiness verification conflicts with DSH_DESKTOP_BUILD_MODE=${buildMode}`)
+  }
+  const verifyPhase = env.DSH_DESKTOP_VERIFY_PHASE?.trim() || ''
+  if (verifyPhase && verifyPhase !== 'prepare') {
+    throw new Error(`Operator-readiness verification conflicts with DSH_DESKTOP_VERIFY_PHASE=${verifyPhase}`)
+  }
+  const verifyMode = env.DSH_DESKTOP_VERIFY_MODE?.trim() || ''
+  if (verifyMode && verifyMode !== 'internal') {
+    throw new Error(`Operator-readiness verification conflicts with DSH_DESKTOP_VERIFY_MODE=${verifyMode}`)
+  }
+  const buildArch = env.DSH_BUILD_ARCH?.trim() || ''
+  if (buildArch && buildArch !== 'arm64') {
+    throw new Error(`Operator-readiness verification conflicts with DSH_BUILD_ARCH=${buildArch}`)
+  }
+  const releaseOp = env.DSH_RELEASE_OPERATION?.trim() || ''
+  if (releaseOp) {
+    throw new Error(`Operator-readiness verification is forbidden during release operation DSH_RELEASE_OPERATION=${releaseOp}`)
+  }
+  const cuaMode = env.DSH_DESKTOP_CUA_MODE?.trim() || ''
+  if (cuaMode === 'excluded-baseline') {
+    throw new Error('Operator-readiness verification conflicts with DSH_DESKTOP_CUA_MODE=excluded-baseline')
+  }
+  const ciFlag = (env.CI ?? '').trim().toLowerCase()
+  const ghFlag = (env.GITHUB_ACTIONS ?? '').trim().toLowerCase()
+  if (ciFlag === 'true' || ciFlag === '1' || ghFlag === 'true' || ghFlag === '1') {
+    throw new Error('Operator-readiness verification is strictly local and forbidden under CI/GITHUB_ACTIONS')
+  }
+}
+
 /**
  * Resolve verification phase, expected signing mode, Team ID, and Cua staging mode from explicit
  * arguments and trusted process environment variables, never from bundled app metadata.
@@ -265,6 +325,37 @@ export function resolveMacosVerificationContext(input: {
   const explicitPhase = input.phase?.trim() || env.DSH_DESKTOP_VERIFY_PHASE?.trim() || ''
   const releaseOp = env.DSH_RELEASE_OPERATION?.trim() || ''
   const envBuildMode = env.DSH_DESKTOP_BUILD_MODE?.trim() || ''
+
+  if (operatorReadiness) {
+    rejectConflictingOperatorEnv(env)
+    if (!explicitPhase) {
+      throw new Error('Operator-readiness verification requires explicit --phase prepare (never implicit default)')
+    }
+    const opPhase = parsePhase(explicitPhase)
+    const explicitOpMode = input.mode?.trim() || env.DSH_DESKTOP_VERIFY_MODE?.trim() || ''
+    if (!explicitOpMode) {
+      throw new Error('Operator-readiness verification requires explicit --mode internal')
+    }
+    const opMode = parseBuildMode(explicitOpMode)
+    if (opPhase !== 'prepare' || opMode !== 'internal') {
+      throw new Error('Operator-readiness verification is permitted only in internal prepare-only phase (never mounted or public)')
+    }
+    if (input.teamId?.trim()) {
+      throw new Error('Operator-readiness verification forbids a public Developer ID Team ID')
+    }
+    const opCuaRaw = input.cuaMode?.trim() || env.DSH_DESKTOP_CUA_MODE?.trim() || 'bundled'
+    const opCuaMode = parseCuaMode(opCuaRaw)
+    if (opCuaMode === 'excluded-baseline') {
+      throw new Error('Operator-readiness verification requires an assistance-bearing payload (bundled or download-prep), never excluded-baseline')
+    }
+    return {
+      phase: 'prepare',
+      mode: 'internal',
+      cuaMode: opCuaMode,
+      assistSigningMode: 'internal-adhoc',
+      operatorReadiness: true,
+    }
+  }
 
   const phase: MacosVerifyPhase = explicitPhase
     ? parsePhase(explicitPhase)
@@ -288,15 +379,6 @@ export function resolveMacosVerificationContext(input: {
     mode = parseBuildMode(resolvedMode)
   }
 
-  if (operatorReadiness) {
-    if (phase !== 'prepare' || mode !== 'internal') {
-      throw new Error('Operator-readiness verification is permitted only in internal prepare-only phase (never mounted or public)')
-    }
-    if (cuaMode === 'excluded-baseline') {
-      throw new Error('Operator-readiness verification requires an assistance-bearing payload (bundled or download-prep), never excluded-baseline')
-    }
-  }
-
   const teamId = mode === 'public'
     ? validatePublicTeamId(input.teamId ?? env.DSH_MAC_TEAM_ID)
     : undefined
@@ -307,7 +389,7 @@ export function resolveMacosVerificationContext(input: {
     ...(teamId === undefined ? {} : { teamId }),
     cuaMode,
     assistSigningMode: mode === 'public' ? 'public-developer-id' : 'internal-adhoc',
-    operatorReadiness,
+    operatorReadiness: false,
   }
 }
 
@@ -315,23 +397,67 @@ function sha256File(filePath: string): string {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex')
 }
 
-function isMachOFile(filePath: string): boolean {
+function cpuTypeToArch(cpuType: number): string {
+  const CPU_TYPE_ARM64 = 0x0100000c
+  const CPU_TYPE_X86_64 = 0x01000007
+  const CPU_TYPE_X86 = 7
+  const CPU_TYPE_ARM = 12
+  if (cpuType === CPU_TYPE_ARM64) return 'arm64'
+  if (cpuType === CPU_TYPE_X86_64) return 'x86_64'
+  if (cpuType === CPU_TYPE_X86) return 'i386'
+  if (cpuType === CPU_TYPE_ARM) return 'arm'
+  return `unknown(0x${cpuType.toString(16)})`
+}
+
+/**
+ * Inspect a Mach-O thin or fat binary header and return the list of CPU architectures present.
+ * Returns an empty array when the file is not a valid Mach-O binary.
+ * @param filePath - path to native executable.
+ * @returns CPU architecture names encoded in the Mach-O header.
+ */
+export function readMachOArchitectures(filePath: string): readonly string[] {
   const fd = openSync(filePath, 'r')
-  const header = Buffer.alloc(8)
-  let size: number
   try {
-    size = readSync(fd, header, 0, 8, 0)
+    const header = Buffer.alloc(8)
+    const size = readSync(fd, header, 0, 8, 0)
+    if (size < 8) return []
+    const magic = header.readUInt32BE(0)
+    if (magic === 0xcffaedfe || magic === 0xcefaedfe) {
+      return [cpuTypeToArch(header.readUInt32LE(4))]
+    }
+    if (magic === 0xfeedfacf || magic === 0xfeedface) {
+      return [cpuTypeToArch(header.readUInt32BE(4))]
+    }
+    if (magic === 0xcafebabe || magic === 0xcafebabf) {
+      const count = header.readUInt32BE(4)
+      if (count <= 0 || count > 32) return []
+      const stride = magic === 0xcafebabf ? 32 : 20
+      const table = Buffer.alloc(count * stride)
+      const readBytes = readSync(fd, table, 0, table.length, 8)
+      if (readBytes < table.length) return []
+      const archs: string[] = []
+      for (let i = 0; i < count; i += 1) {
+        archs.push(cpuTypeToArch(table.readUInt32BE(i * stride)))
+      }
+      return archs
+    }
+    if (magic === 0xbebafeca || magic === 0xbfbafeca) {
+      const count = header.readUInt32LE(4)
+      if (count <= 0 || count > 32) return []
+      const stride = magic === 0xbfbafeca ? 32 : 20
+      const table = Buffer.alloc(count * stride)
+      const readBytes = readSync(fd, table, 0, table.length, 8)
+      if (readBytes < table.length) return []
+      const archs: string[] = []
+      for (let i = 0; i < count; i += 1) {
+        archs.push(cpuTypeToArch(table.readUInt32LE(i * stride)))
+      }
+      return archs
+    }
+    return []
   } finally {
     closeSync(fd)
   }
-  if (size < 4) return false
-  const magic = header.readUInt32BE(0)
-  const thin = [0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe].includes(magic)
-  const universal = [0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca].includes(magic)
-  const count = size === 8
-    ? ([0xbebafeca, 0xbfbafeca].includes(magic) ? header.readUInt32LE(4) : header.readUInt32BE(4))
-    : 0
-  return thin || (universal && count > 0 && count <= 32)
 }
 
 function assertInsideRoot(rootReal: string, targetPath: string, label: string): string {
@@ -515,32 +641,16 @@ export function verifyNoOperatorReadinessResidue(app: string): OperatorReadiness
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
   }
 
-  const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir).sort()) {
-      const full = join(dir, entry)
-      const st = lstatSync(full)
-      if (
-        entry === `${OPERATOR_READINESS_FIXTURE_NAME}.app`
-        || entry === OPERATOR_READINESS_FIXTURE_NAME
-        || entry === 'two-window-fixture.swift'
-      ) {
-        violations.push(`Operator-readiness fixture artifact present on ordinary/public bundle: ${full}`)
-      }
-      if (st.isDirectory()) {
-        walk(full)
-      }
-    }
-  }
-  walk(root)
-
-  const manifestPath = join(root, 'Contents/Resources/resources/assist/manifest.json')
-  if (existsSync(manifestPath)) {
+  const canonicalManifestPath = join(root, 'Contents/Resources/resources/assist/manifest.json')
+  const inspectManifest = (manifestPath: string, isCanonical: boolean): void => {
     let parsed: unknown
     try {
       parsed = JSON.parse(readFileSync(manifestPath, 'utf8'))
     } catch (error) {
-      violations.push(`Unreadable assist manifest.json (${manifestPath}): ${error instanceof Error ? error.message : String(error)}`)
-      return { ok: false, violations }
+      if (isCanonical) {
+        violations.push(`Unreadable assist manifest.json (${manifestPath}): ${error instanceof Error ? error.message : String(error)}`)
+      }
+      return
     }
     if (isPlainRecord(parsed)) {
       for (const forbiddenKey of ['sealedDiagnosticProfile', 'sealedPolicy', 'sealedDiagnosticPolicy'] as const) {
@@ -558,32 +668,79 @@ export function verifyNoOperatorReadinessResidue(app: string): OperatorReadiness
     }
   }
 
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir).sort()) {
+      const full = join(dir, entry)
+      const st = lstatSync(full)
+      if (
+        entry === `${OPERATOR_READINESS_FIXTURE_NAME}.app`
+        || entry === OPERATOR_READINESS_FIXTURE_NAME
+        || entry === 'two-window-fixture.swift'
+      ) {
+        violations.push(`Operator-readiness fixture artifact present on ordinary/public bundle: ${full}`)
+      }
+      if (entry === 'manifest.json' && st.isFile()) {
+        inspectManifest(full, full === canonicalManifestPath)
+      }
+      if (st.isDirectory()) {
+        walk(full)
+      }
+    }
+  }
+  walk(root)
+
   return {
     ok: violations.length === 0,
     violations,
   }
 }
 
+function assertCuaModePayloadMatches(root: string, cuaMode: 'bundled' | 'download-prep', arch: MacosArch): void {
+  const nativeDir = join(root, 'Contents/Resources/resources/profile-plugins', PLUGIN_NAME, 'native')
+  if (cuaMode === 'bundled') {
+    const cuaBin = join(nativeDir, 'cua-driver')
+    if (!existsSync(cuaBin) || lstatSync(cuaBin).isSymbolicLink() || !statSync(cuaBin).isFile()) {
+      throw new Error(`Operator-readiness bundled mode requires staged cua-driver at ${cuaBin}`)
+    }
+  } else {
+    const absence = verifyPayloadAbsence(root, 'download-prep', arch)
+    if (!absence.ok) {
+      throw new Error(`Operator-readiness download-prep payload mismatch:\n${absence.violations.join('\n')}`)
+    }
+  }
+}
+
 /**
- * Verify a local internal `arm64` operator-readiness `.app` bundle: validates the exact pinned
- * readiness `manifest.json` policy and all 6 sealed file SHA-256 digests, enforces exact single
- * `OctopusTwoWindowFixture.app` presence/Info.plist/Mach-O executable, verifies strict ad-hoc
- * `codesign` signatures on both fixture `.app` and fixture executable (rejecting any non-adhoc Team ID),
- * and rejects any promotable `.prepared.json` seal.
+ * Verify a local internal `arm64` operator-readiness `.app` bundle: validates explicit local
+ * `prepare` + `internal` context, exact pinned readiness `manifest.json` policy and all 7 sealed
+ * file SHA-256 digests (including the compiled ad-hoc signed `OctopusTwoWindowFixture` binary),
+ * enforces exact single-slice `arm64` Mach-O architecture, exact `Info.plist`, matching Cua mode
+ * payload, strict ad-hoc `codesign` signatures on both fixture `.app` and fixture executable
+ * (rejecting any non-adhoc Team ID), and rejects any promotable `.prepared.json` seal.
  * @param app - path to assembled local operator-readiness `.app` bundle.
- * @param options - target arch, Cua mode, and optional injectable spawn runner.
+ * @param options - explicit phase/mode/arch/cuaMode context, env, and optional injectable spawn runner.
  * @returns verified operator-readiness identity facts.
  */
 export function verifyOperatorReadinessBundle(
   app: string,
   options: {
+    readonly phase?: string
+    readonly mode?: string
     readonly arch?: MacosArch
     readonly cuaMode?: MacosCuaMode
+    readonly env?: NodeJS.ProcessEnv
     readonly runSpawn?: SpawnSyncLike
   } = {},
 ): OperatorReadinessVerification {
+  const ctx = resolveMacosVerificationContext({
+    phase: options.phase ?? 'prepare',
+    mode: options.mode ?? 'internal',
+    ...(options.cuaMode === undefined ? {} : { cuaMode: options.cuaMode }),
+    operatorReadiness: true,
+    ...(options.env === undefined ? {} : { env: options.env }),
+  })
   const arch = options.arch ?? 'arm64'
-  const cuaMode = options.cuaMode ?? 'bundled'
+  const cuaMode = ctx.cuaMode
   if (arch !== 'arm64') {
     throw new Error(`Operator-readiness bundle verification requires arm64 (got ${arch})`)
   }
@@ -602,6 +759,8 @@ export function verifyOperatorReadinessBundle(
   } catch (error) {
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
   }
+
+  assertCuaModePayloadMatches(root, cuaMode, arch)
 
   const rootReal = realpathSync(root)
   const assistDir = join(root, 'Contents/Resources/resources/assist')
@@ -623,6 +782,10 @@ export function verifyOperatorReadinessBundle(
     if (actualSha !== expectedSha) {
       throw new Error(`Operator-readiness manifest SHA-256 mismatch for ${relPath}: expected ${expectedSha}, got ${actualSha}`)
     }
+  }
+  const fixtureExeSha256 = filesMap[OPERATOR_READINESS_FIXTURE_EXE_MANIFEST_KEY]
+  if (fixtureExeSha256 === undefined) {
+    throw new Error(`Operator-readiness manifest.json missing ${OPERATOR_READINESS_FIXTURE_EXE_MANIFEST_KEY}`)
   }
 
   const expectedFixtureApp = join(assistDir, 'fixture', `${OPERATOR_READINESS_FIXTURE_NAME}.app`)
@@ -661,8 +824,11 @@ export function verifyOperatorReadinessBundle(
     throw new Error(`Fixture executable must be a physical regular file: ${expectedFixtureExe}`)
   }
   accessSync(expectedFixtureExe, constants.X_OK)
-  if (!isMachOFile(expectedFixtureExe)) {
-    throw new Error(`Fixture executable is not a valid Mach-O binary: ${expectedFixtureExe}`)
+  const machOArchs = readMachOArchitectures(expectedFixtureExe)
+  if (machOArchs.length !== 1 || machOArchs[0] !== 'arm64') {
+    throw new Error(
+      `Fixture executable must be a single-slice arm64 Mach-O binary (got [${machOArchs.join(', ')}]): ${expectedFixtureExe}`,
+    )
   }
 
   const plistStrings = parseSimpleXmlPlistStrings(readFileSync(expectedFixturePlist, 'utf8'), expectedFixturePlist)
@@ -704,6 +870,10 @@ export function verifyOperatorReadinessBundle(
     if (teamMatch?.[1] !== undefined && teamMatch[1].trim() !== 'not set') {
       throw new Error(`Fixture ${label} must not carry a non-adhoc TeamIdentifier (got "${teamMatch[1].trim()}"):\n${out}`)
     }
+    const formatMatch = /^Format=(.+)$/m.exec(out)
+    if (formatMatch?.[1] !== undefined && !formatMatch[1].includes('Mach-O thin (arm64)')) {
+      throw new Error(`Fixture ${label} codesign Format must be Mach-O thin (arm64) (got "${formatMatch[1].trim()}"):\n${out}`)
+    }
     const cdHashMatch = /^CDHash=([0-9a-f]{40,})$/m.exec(out)
     const cdHash = cdHashMatch?.[1] ?? ''
     if (cdHash.length < 40) {
@@ -722,30 +892,67 @@ export function verifyOperatorReadinessBundle(
     appPath: root,
     appPayloadSha256,
     manifestSha256,
+    cuaMode,
     fixtureAppPath: expectedFixtureApp,
     fixtureExePath: expectedFixtureExe,
     fixtureBundleId: OPERATOR_READINESS_FIXTURE_BUNDLE_ID,
     fixtureVersion: OPERATOR_READINESS_FIXTURE_VERSION,
     fixtureSigningTeam: 'adhoc',
+    fixtureArch: 'arm64',
+    fixtureExeSha256,
     fixtureAppCdHash,
     fixtureExeCdHash,
   }
 }
 
+function writePrivateRegularFileAtomically(targetPath: string, content: string): void {
+  try {
+    const existing = lstatSync(targetPath)
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular or symlinked operator-readiness receipt: ${targetPath}`)
+    }
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+  }
+  const tmpPath = `${targetPath}.${randomBytes(8).toString('hex')}.tmp`
+  const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
+  try {
+    writeSync(fd, content, 0, 'utf8')
+  } finally {
+    closeSync(fd)
+  }
+  try {
+    if (process.platform !== 'win32') {
+      chmodSync(tmpPath, 0o600)
+    }
+    renameSync(tmpPath, targetPath)
+  } catch (error) {
+    try { unlinkSync(tmpPath) } catch { /* best-effort cleanup of temp file after rename failure */ }
+    throw error
+  }
+}
+
 /**
- * Verify a local internal `arm64` operator-readiness `.app` bundle and write a truthful,
- * hash-bound, non-distributable receipt to `<app>.operator-readiness.json` (`0o600`).
- * Never writes `<app>.prepared.json` and never reports physical P0 qualification.
+ * Verify a local internal `arm64` operator-readiness `.app` bundle, run the real 14-case
+ * unattended `--assist-smoke` gate once (never trusting injected JSON or static metadata alone),
+ * and atomically write a fresh private (`0o600`), hash-bound, non-distributable receipt to
+ * `<app>.operator-readiness.json`. Never writes `<app>.prepared.json` and never reports physical P0 qualification.
  * @param app - path to verified local operator-readiness `.app` bundle.
- * @param options - arch, Cua mode, and optional injectable spawn runner.
+ * @param options - explicit phase/mode/arch/cuaMode context and optional test hooks.
  * @returns written receipt object and path.
  */
 export function recordOperatorReadinessReceipt(
   app: string,
   options: {
+    readonly phase?: string
+    readonly mode?: string
     readonly arch: MacosArch
     readonly cuaMode: MacosCuaMode
+    readonly env?: NodeJS.ProcessEnv
+    readonly verifierScript?: string
+    readonly nodeBin?: string
     readonly runSpawn?: SpawnSyncLike
+    readonly runSmokeSpawn?: SpawnSyncLike
   },
 ): { readonly receiptPath: string; readonly receipt: OperatorReadinessReceipt } {
   if (options.arch !== 'arm64') {
@@ -755,10 +962,24 @@ export function recordOperatorReadinessReceipt(
     throw new Error('Operator-readiness receipt is forbidden in excluded-baseline mode')
   }
   const verified = verifyOperatorReadinessBundle(app, {
+    ...(options.phase === undefined ? {} : { phase: options.phase }),
+    ...(options.mode === undefined ? {} : { mode: options.mode }),
     arch: options.arch,
     cuaMode: options.cuaMode,
+    ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.runSpawn === undefined ? {} : { runSpawn: options.runSpawn }),
   })
+  const smokeSummary = runInstalledAssistGate({
+    app: verified.appPath,
+    suite: 'smoke',
+    mode: 'internal',
+    ...(options.verifierScript === undefined ? {} : { verifierScript: options.verifierScript }),
+    ...(options.nodeBin === undefined ? {} : { nodeBin: options.nodeBin }),
+    ...(options.runSmokeSpawn === undefined ? {} : { runSpawn: options.runSmokeSpawn }),
+  })
+  if (smokeSummary.qualifiedForP0 || smokeSummary.suite !== 'smoke' || smokeSummary.passed !== ASSIST_SMOKE_REQUIRED_CASE_IDS.length) {
+    throw new Error('Operator-readiness receipt requires a valid 14-case non-qualifying assist smoke summary')
+  }
   const receipt: OperatorReadinessReceipt = {
     schemaVersion: 1,
     readiness: 'operator-readiness-v1',
@@ -767,7 +988,7 @@ export function recordOperatorReadinessReceipt(
     qualifiedForP0: false,
     architecture: 'arm64',
     mode: 'internal',
-    cuaMode: options.cuaMode,
+    cuaMode: verified.cuaMode,
     sealedDiagnosticProfile: verified.profile,
     appPath: verified.appPath,
     appPayloadSha256: verified.appPayloadSha256,
@@ -776,31 +997,73 @@ export function recordOperatorReadinessReceipt(
     fixtureBundleId: verified.fixtureBundleId,
     fixtureVersion: verified.fixtureVersion,
     fixtureSigningTeam: verified.fixtureSigningTeam,
+    fixtureArch: verified.fixtureArch,
+    fixtureExeSha256: verified.fixtureExeSha256,
     fixtureAppCdHash: verified.fixtureAppCdHash,
     fixtureExeCdHash: verified.fixtureExeCdHash,
+    assistSmokeVerified: true,
+    assistSmokeCaseCount: smokeSummary.passed,
+    assistSmokeCaseIds: [...smokeSummary.caseIds],
   }
   const receiptPath = `${verified.appPath}.operator-readiness.json`
-  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 })
+  writePrivateRegularFileAtomically(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`)
   return { receiptPath, receipt }
 }
 
 /**
- * Re-verify a persisted `<app>.operator-readiness.json` receipt against the live bundle bytes,
- * manifest SHA-256, and fixture code signatures, failing closed on any drift or tampering.
+ * Re-verify a persisted `<app>.operator-readiness.json` receipt against independent expected
+ * context, regular-file and owner-only (`0o600`) file permissions, live bundle bytes, manifest
+ * SHA-256, exact arm64 fixture executable digest, and fixture code signatures, failing closed on any drift.
  * @param app - path to operator-readiness `.app` bundle.
- * @param options - optional injectable spawn runner.
+ * @param options - explicit expected Cua mode, phase/mode/arch context, and optional injectable spawn runner.
  * @returns verified receipt object.
  */
 export function verifyOperatorReadinessReceipt(
   app: string,
-  options: { readonly runSpawn?: SpawnSyncLike } = {},
+  options: {
+    readonly expectedCuaMode: MacosCuaMode
+    readonly phase?: string
+    readonly mode?: string
+    readonly arch?: MacosArch
+    readonly env?: NodeJS.ProcessEnv
+    readonly runSpawn?: SpawnSyncLike
+  },
 ): OperatorReadinessReceipt {
+  const ctx = resolveMacosVerificationContext({
+    phase: options.phase ?? 'prepare',
+    mode: options.mode ?? 'internal',
+    cuaMode: options.expectedCuaMode,
+    operatorReadiness: true,
+    ...(options.env === undefined ? {} : { env: options.env }),
+  })
+  const arch = options.arch ?? 'arm64'
+  if (arch !== 'arm64') {
+    throw new Error(`Operator-readiness receipt verification requires arm64 (got ${arch})`)
+  }
+  if (ctx.cuaMode === 'excluded-baseline') {
+    throw new Error('Operator-readiness receipt verification is forbidden in excluded-baseline mode')
+  }
+
   const root = resolve(app)
   const receiptPath = `${root}.operator-readiness.json`
+  const st = lstatSync(receiptPath)
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Operator-readiness receipt must be a regular non-symlink file: ${receiptPath}`)
+  }
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    throw new Error(
+      `Operator-readiness receipt must be owner-only (0600), got mode 0${(st.mode & 0o777).toString(8)}: ${receiptPath}`,
+    )
+  }
+
   const parsed: unknown = JSON.parse(readFileSync(receiptPath, 'utf8'))
   if (!isPlainRecord(parsed)) {
     throw new Error(`Invalid operator-readiness receipt at ${receiptPath}`)
   }
+  const rawCaseIds = parsed.assistSmokeCaseIds
+  const caseIdsValid = Array.isArray(rawCaseIds)
+    && rawCaseIds.length === ASSIST_SMOKE_REQUIRED_CASE_IDS.length
+    && ASSIST_SMOKE_REQUIRED_CASE_IDS.every((id, index) => rawCaseIds[index] === id)
   if (
     parsed.schemaVersion !== 1
     || parsed.readiness !== 'operator-readiness-v1'
@@ -809,14 +1072,21 @@ export function verifyOperatorReadinessReceipt(
     || parsed.qualifiedForP0 !== false
     || parsed.architecture !== 'arm64'
     || parsed.mode !== 'internal'
-    || (parsed.cuaMode !== 'bundled' && parsed.cuaMode !== 'download-prep')
+    || parsed.cuaMode !== ctx.cuaMode
     || parsed.sealedDiagnosticProfile !== OPERATOR_READINESS_PROFILE
+    || parsed.fixtureArch !== 'arm64'
+    || parsed.assistSmokeVerified !== true
+    || parsed.assistSmokeCaseCount !== ASSIST_SMOKE_REQUIRED_CASE_IDS.length
+    || !caseIdsValid
   ) {
     throw new Error(`Operator-readiness receipt failed invariants at ${receiptPath}`)
   }
   const verified = verifyOperatorReadinessBundle(root, {
+    phase: ctx.phase,
+    mode: ctx.mode,
     arch: 'arm64',
-    cuaMode: parsed.cuaMode,
+    cuaMode: ctx.cuaMode,
+    ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.runSpawn === undefined ? {} : { runSpawn: options.runSpawn }),
   })
   if (
@@ -827,6 +1097,7 @@ export function verifyOperatorReadinessReceipt(
     || parsed.fixtureBundleId !== verified.fixtureBundleId
     || parsed.fixtureVersion !== verified.fixtureVersion
     || parsed.fixtureSigningTeam !== 'adhoc'
+    || parsed.fixtureExeSha256 !== verified.fixtureExeSha256
     || parsed.fixtureAppCdHash !== verified.fixtureAppCdHash
     || parsed.fixtureExeCdHash !== verified.fixtureExeCdHash
   ) {
@@ -840,7 +1111,7 @@ export function verifyOperatorReadinessReceipt(
     qualifiedForP0: false,
     architecture: 'arm64',
     mode: 'internal',
-    cuaMode: parsed.cuaMode,
+    cuaMode: ctx.cuaMode,
     sealedDiagnosticProfile: verified.profile,
     appPath: verified.appPath,
     appPayloadSha256: verified.appPayloadSha256,
@@ -849,8 +1120,13 @@ export function verifyOperatorReadinessReceipt(
     fixtureBundleId: verified.fixtureBundleId,
     fixtureVersion: verified.fixtureVersion,
     fixtureSigningTeam: verified.fixtureSigningTeam,
+    fixtureArch: verified.fixtureArch,
+    fixtureExeSha256: verified.fixtureExeSha256,
     fixtureAppCdHash: verified.fixtureAppCdHash,
     fixtureExeCdHash: verified.fixtureExeCdHash,
+    assistSmokeVerified: true,
+    assistSmokeCaseCount: ASSIST_SMOKE_REQUIRED_CASE_IDS.length,
+    assistSmokeCaseIds: [...ASSIST_SMOKE_REQUIRED_CASE_IDS],
   }
 }
 
@@ -930,6 +1206,12 @@ export function verifyPayloadAbsence(
       violations.push(`Stale Octopus assistance resources present in excluded-baseline bundle: ${assistResources}`)
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+    }
+    const residue = verifyNoOperatorReadinessResidue(root)
+    for (const violation of residue.violations) {
+      if (!violations.includes(violation)) {
+        violations.push(violation)
+      }
     }
   } else if (cuaMode === 'download-prep') {
     for (const stale of foundCuaBins) {
@@ -1129,6 +1411,14 @@ export function runInstalledAssistGate(options: {
   readonly timeoutMs?: number
   readonly runSpawn?: SpawnSyncLike
 }): ValidatedAssistSummary {
+  if (options.suite === 'qualification') {
+    const residue = verifyNoOperatorReadinessResidue(options.app)
+    if (!residue.ok) {
+      throw new Error(
+        `Refusing P0 qualification on an operator-readiness bundle or bundle with diagnostic residue:\n${residue.violations.join('\n')}`,
+      )
+    }
+  }
   const expectedTeam = options.mode === 'public' ? validatePublicTeamId(options.teamId) : undefined
   const flag = options.suite === 'smoke' ? '--assist-smoke' : '--assist-only'
   const verifierScript = options.verifierScript ?? INSTALLED_VERIFIER_SCRIPT
@@ -1302,6 +1592,13 @@ export async function verifyInstalledMacosGates(options: {
   const expectedTeam = options.mode === 'public' ? validatePublicTeamId(options.teamId) : undefined
   const requireQualification = options.requireAssistQualification === true
 
+  const residue = verifyNoOperatorReadinessResidue(options.app)
+  if (!residue.ok) {
+    throw new Error(
+      `Installed macOS verification refuses operator-readiness bundles or diagnostic residue:\n${residue.violations.join('\n')}`,
+    )
+  }
+
   if (requireQualification && (options.arch !== 'arm64' || options.cuaMode === 'excluded-baseline')) {
     throw new Error(
       `Full P0 assist qualification requires arm64 with bundled or download-prep payload (got arch=${options.arch}, cuaMode=${options.cuaMode})`,
@@ -1387,41 +1684,76 @@ export async function verifyInstalledMacosGates(options: {
   }
 }
 
-function parseFlagValue(argv: readonly string[], flag: string): string | undefined {
-  const index = argv.indexOf(flag)
-  if (index === -1) return undefined
-  const value = argv[index + 1]
-  if (value === undefined || value.startsWith('--')) {
-    throw new Error(`Missing value for ${flag}`)
+interface ParsedStrictCli {
+  readonly values: ReadonlyMap<string, string>
+  readonly flags: ReadonlySet<string>
+  readonly positionals: readonly string[]
+}
+
+function parseStrictCliArgs(
+  argv: readonly string[],
+  allowedValueFlags: ReadonlySet<string>,
+  allowedBooleanFlags: ReadonlySet<string>,
+): ParsedStrictCli {
+  const values = new Map<string, string>()
+  const flags = new Set<string>()
+  const positionals: string[] = []
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === undefined) continue
+    if (allowedValueFlags.has(arg)) {
+      if (values.has(arg)) {
+        throw new Error(`Duplicate CLI option: ${arg}`)
+      }
+      const next = argv[i + 1]
+      if (next === undefined || next.startsWith('--')) {
+        throw new Error(`Missing value for ${arg}`)
+      }
+      values.set(arg, next)
+      i += 1
+      continue
+    }
+    if (allowedBooleanFlags.has(arg)) {
+      if (flags.has(arg)) {
+        throw new Error(`Duplicate CLI flag: ${arg}`)
+      }
+      flags.add(arg)
+      continue
+    }
+    if (arg.startsWith('--')) {
+      throw new Error(`Unknown CLI option: ${arg}`)
+    }
+    positionals.push(arg)
+  }
+  return { values, flags, positionals }
+}
+
+function requireFlag(parsed: ParsedStrictCli, flag: string, usage: string): string {
+  const value = parsed.values.get(flag)
+  if (value === undefined) {
+    throw new Error(`Missing required ${flag} (${usage})`)
   }
   return value
 }
 
-function positionalArgs(argv: readonly string[], valueFlags: ReadonlySet<string>): string[] {
-  const result: string[] = []
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]
-    if (arg === undefined) continue
-    if (valueFlags.has(arg)) {
-      i += 1
-      continue
-    }
-    if (arg.startsWith('--')) continue
-    result.push(arg)
-  }
-  return result
-}
-
 async function runCli(argv: readonly string[]): Promise<void> {
   const [command, ...rest] = argv
-  const valueFlags = new Set(['--phase', '--mode', '--team-id', '--cua-mode', '--arch'])
+  const emptySet = new Set<string>()
 
   if (command === 'resolve-context') {
-    const phase = parseFlagValue(rest, '--phase')
-    const mode = parseFlagValue(rest, '--mode')
-    const teamId = parseFlagValue(rest, '--team-id')
-    const cuaMode = parseFlagValue(rest, '--cua-mode')
-    const operatorReadiness = rest.includes('--assist-operator-readiness')
+    const parsed = parseStrictCliArgs(
+      rest,
+      new Set(['--phase', '--mode', '--team-id', '--cua-mode']),
+      new Set(['--assist-operator-readiness']),
+    )
+    if (parsed.positionals.length > 0) {
+      throw new Error(`Unexpected positional arguments for resolve-context: ${parsed.positionals.join(' ')}`)
+    }
+    const phase = parsed.values.get('--phase')
+    const mode = parsed.values.get('--mode')
+    const teamId = parsed.values.get('--team-id')
+    const cuaMode = parsed.values.get('--cua-mode')
+    const operatorReadiness = parsed.flags.has('--assist-operator-readiness')
     const ctx = resolveMacosVerificationContext({
       ...(phase === undefined ? {} : { phase }),
       ...(mode === undefined ? {} : { mode }),
@@ -1434,8 +1766,9 @@ async function runCli(argv: readonly string[]): Promise<void> {
   }
 
   if (command === 'verify-no-operator-readiness-residue') {
-    const [app] = positionalArgs(rest, valueFlags)
-    if (!app) throw new Error('Usage: verify-no-operator-readiness-residue <app>')
+    const parsed = parseStrictCliArgs(rest, emptySet, emptySet)
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) throw new Error('Usage: verify-no-operator-readiness-residue <app>')
     const report = verifyNoOperatorReadinessResidue(app)
     if (!report.ok) {
       for (const violation of report.violations) {
@@ -1448,38 +1781,53 @@ async function runCli(argv: readonly string[]): Promise<void> {
   }
 
   if (command === 'verify-operator-readiness-bundle') {
-    const [app] = positionalArgs(rest, valueFlags)
-    if (!app) throw new Error('Usage: verify-operator-readiness-bundle <app> [--arch arm64] [--cua-mode bundled|download-prep]')
-    const arch = parseArch(parseFlagValue(rest, '--arch') ?? 'arm64')
-    const cuaMode = parseCuaMode(parseFlagValue(rest, '--cua-mode') ?? process.env.DSH_DESKTOP_CUA_MODE ?? 'bundled')
-    const verified = verifyOperatorReadinessBundle(app, { arch, cuaMode })
+    const usage = 'Usage: verify-operator-readiness-bundle <app> --phase prepare --mode internal --arch arm64 --cua-mode <bundled|download-prep>'
+    const parsed = parseStrictCliArgs(rest, new Set(['--phase', '--mode', '--arch', '--cua-mode']), emptySet)
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) throw new Error(usage)
+    const phase = requireFlag(parsed, '--phase', usage)
+    const mode = requireFlag(parsed, '--mode', usage)
+    const arch = parseArch(requireFlag(parsed, '--arch', usage))
+    const cuaMode = parseCuaMode(requireFlag(parsed, '--cua-mode', usage))
+    const verified = verifyOperatorReadinessBundle(app, { phase, mode, arch, cuaMode })
     process.stdout.write(`macos-operator-readiness-bundle OK: ${JSON.stringify(verified)}\n`)
     return
   }
 
   if (command === 'record-operator-readiness') {
-    const [app] = positionalArgs(rest, valueFlags)
-    if (!app) throw new Error('Usage: record-operator-readiness <app> --arch arm64 --cua-mode <bundled|download-prep>')
-    const arch = parseArch(parseFlagValue(rest, '--arch') ?? 'arm64')
-    const cuaMode = parseCuaMode(parseFlagValue(rest, '--cua-mode') ?? process.env.DSH_DESKTOP_CUA_MODE ?? 'bundled')
-    const recorded = recordOperatorReadinessReceipt(app, { arch, cuaMode })
+    const usage = 'Usage: record-operator-readiness <app> --phase prepare --mode internal --arch arm64 --cua-mode <bundled|download-prep>'
+    const parsed = parseStrictCliArgs(rest, new Set(['--phase', '--mode', '--arch', '--cua-mode']), emptySet)
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) throw new Error(usage)
+    const phase = requireFlag(parsed, '--phase', usage)
+    const mode = requireFlag(parsed, '--mode', usage)
+    const arch = parseArch(requireFlag(parsed, '--arch', usage))
+    const cuaMode = parseCuaMode(requireFlag(parsed, '--cua-mode', usage))
+    const recorded = recordOperatorReadinessReceipt(app, { phase, mode, arch, cuaMode })
     process.stdout.write(`macos-operator-readiness-receipt OK: ${JSON.stringify(recorded)}\n`)
     return
   }
 
   if (command === 'verify-operator-readiness-receipt') {
-    const [app] = positionalArgs(rest, valueFlags)
-    if (!app) throw new Error('Usage: verify-operator-readiness-receipt <app>')
-    const verified = verifyOperatorReadinessReceipt(app)
+    const usage = 'Usage: verify-operator-readiness-receipt <app> --phase prepare --mode internal --arch arm64 --cua-mode <bundled|download-prep>'
+    const parsed = parseStrictCliArgs(rest, new Set(['--phase', '--mode', '--arch', '--cua-mode']), emptySet)
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) throw new Error(usage)
+    const phase = requireFlag(parsed, '--phase', usage)
+    const mode = requireFlag(parsed, '--mode', usage)
+    const arch = parseArch(requireFlag(parsed, '--arch', usage))
+    const cuaMode = parseCuaMode(requireFlag(parsed, '--cua-mode', usage))
+    const verified = verifyOperatorReadinessReceipt(app, { phase, mode, arch, expectedCuaMode: cuaMode })
     process.stdout.write(`macos-operator-readiness-receipt-verified OK: ${JSON.stringify(verified)}\n`)
     return
   }
 
   if (command === 'verify-payload-absence') {
-    const [app] = positionalArgs(rest, valueFlags)
-    if (!app) throw new Error('Usage: verify-payload-absence <app> --cua-mode <mode> [--arch arm64|x64]')
-    const cuaMode = parseCuaMode(parseFlagValue(rest, '--cua-mode') ?? process.env.DSH_DESKTOP_CUA_MODE ?? '')
-    const arch = parseArch(parseFlagValue(rest, '--arch') ?? 'arm64')
+    const parsed = parseStrictCliArgs(rest, new Set(['--cua-mode', '--arch']), emptySet)
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) throw new Error('Usage: verify-payload-absence <app> --cua-mode <mode> [--arch arm64|x64]')
+    const cuaMode = parseCuaMode(parsed.values.get('--cua-mode') ?? process.env.DSH_DESKTOP_CUA_MODE ?? '')
+    const arch = parseArch(parsed.values.get('--arch') ?? 'arm64')
     const report = verifyPayloadAbsence(app, cuaMode, arch)
     if (!report.ok) {
       for (const violation of report.violations) {
@@ -1492,12 +1840,13 @@ async function runCli(argv: readonly string[]): Promise<void> {
   }
 
   if (command === 'verify-mounted-manifest') {
-    const [manifestPath, dmgPath, appPath] = positionalArgs(rest, valueFlags)
-    if (!manifestPath || !dmgPath || !appPath) {
+    const parsed = parseStrictCliArgs(rest, new Set(['--mode', '--team-id']), emptySet)
+    const [manifestPath, dmgPath, appPath] = parsed.positionals
+    if (!manifestPath || !dmgPath || !appPath || parsed.positionals.length !== 3) {
       throw new Error('Usage: verify-mounted-manifest <manifest> <dmg> <app> --mode <internal|public> [--team-id TEAM]')
     }
-    const mode = parseBuildMode(parseFlagValue(rest, '--mode') ?? process.env.DSH_DESKTOP_BUILD_MODE ?? '')
-    const teamId = parseFlagValue(rest, '--team-id') ?? process.env.DSH_MAC_TEAM_ID
+    const mode = parseBuildMode(parsed.values.get('--mode') ?? process.env.DSH_DESKTOP_BUILD_MODE ?? '')
+    const teamId = parsed.values.get('--team-id') ?? process.env.DSH_MAC_TEAM_ID
     const manifest = verifyMountedManifest({
       manifestPath,
       dmgPath,
@@ -1510,10 +1859,11 @@ async function runCli(argv: readonly string[]): Promise<void> {
   }
 
   if (command === 'assist-smoke' || command === 'assist-qualify') {
-    const [app] = positionalArgs(rest, valueFlags)
-    if (!app) throw new Error(`Usage: ${command} <app> --mode <internal|public> [--team-id TEAM]`)
-    const mode = parseBuildMode(parseFlagValue(rest, '--mode') ?? process.env.DSH_DESKTOP_BUILD_MODE ?? '')
-    const teamId = parseFlagValue(rest, '--team-id') ?? process.env.DSH_MAC_TEAM_ID
+    const parsed = parseStrictCliArgs(rest, new Set(['--mode', '--team-id']), emptySet)
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) throw new Error(`Usage: ${command} <app> --mode <internal|public> [--team-id TEAM]`)
+    const mode = parseBuildMode(parsed.values.get('--mode') ?? process.env.DSH_DESKTOP_BUILD_MODE ?? '')
+    const teamId = parsed.values.get('--team-id') ?? process.env.DSH_MAC_TEAM_ID
     const suite: AssistVerificationSuite = command === 'assist-qualify' ? 'qualification' : 'smoke'
     const summary = runInstalledAssistGate({
       app,
@@ -1527,15 +1877,20 @@ async function runCli(argv: readonly string[]): Promise<void> {
   }
 
   if (command === 'verify-installed') {
-    const [app] = positionalArgs(rest, valueFlags)
-    if (!app) {
+    const parsed = parseStrictCliArgs(
+      rest,
+      new Set(['--arch', '--mode', '--team-id', '--cua-mode']),
+      new Set(['--require-assist-qualification']),
+    )
+    const [app] = parsed.positionals
+    if (!app || parsed.positionals.length !== 1) {
       throw new Error('Usage: verify-installed <app> --arch <arm64|x64> --mode <internal|public> [--team-id TEAM] --cua-mode <mode> [--require-assist-qualification]')
     }
-    const arch = parseArch(parseFlagValue(rest, '--arch') ?? process.env.DSH_BUILD_ARCH ?? '')
-    const mode = parseBuildMode(parseFlagValue(rest, '--mode') ?? process.env.DSH_DESKTOP_BUILD_MODE ?? '')
-    const teamId = parseFlagValue(rest, '--team-id') ?? process.env.DSH_MAC_TEAM_ID
-    const cuaMode = parseCuaMode(parseFlagValue(rest, '--cua-mode') ?? process.env.DSH_DESKTOP_CUA_MODE ?? 'bundled')
-    const requireAssistQualification = rest.includes('--require-assist-qualification')
+    const arch = parseArch(parsed.values.get('--arch') ?? process.env.DSH_BUILD_ARCH ?? '')
+    const mode = parseBuildMode(parsed.values.get('--mode') ?? process.env.DSH_DESKTOP_BUILD_MODE ?? '')
+    const teamId = parsed.values.get('--team-id') ?? process.env.DSH_MAC_TEAM_ID
+    const cuaMode = parseCuaMode(parsed.values.get('--cua-mode') ?? process.env.DSH_DESKTOP_CUA_MODE ?? 'bundled')
+    const requireAssistQualification = parsed.flags.has('--require-assist-qualification')
     const result = await verifyInstalledMacosGates({
       app,
       arch,
@@ -1548,7 +1903,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
     return
   }
 
-  throw new Error('Usage: verify-desktop-macos-gates.ts resolve-context|verify-payload-absence|verify-mounted-manifest|assist-smoke|assist-qualify|verify-installed ...')
+  throw new Error('Usage: verify-desktop-macos-gates.ts resolve-context|verify-no-operator-readiness-residue|verify-operator-readiness-bundle|record-operator-readiness|verify-operator-readiness-receipt|verify-payload-absence|verify-mounted-manifest|assist-smoke|assist-qualify|verify-installed ...')
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
