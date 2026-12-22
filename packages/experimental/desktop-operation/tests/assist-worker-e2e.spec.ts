@@ -128,12 +128,13 @@ describe('managed credentials isolation (no ambient fallback)', () => {
     /* Missing managed file MUST fail despite ambient DEEPSEEK_API_KEY. */
     await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing or empty/)
 
-    /* Non-owner-only permissions (0o644) MUST be rejected by LocalCredentialProvider. */
+    /* Non-owner-only permissions (0o644) MUST be rejected by LocalCredentialProvider even under umask 077. */
     await writeFile(
       join(home, '.credentials.yaml'),
       `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: unsafe-perms-key\n`,
       { mode: 0o644 },
     )
+    await chmod(join(home, '.credentials.yaml'), 0o644)
     await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/readable beyond its owner/)
 
     /* Empty managed entry under version 1 refs MUST fail. */

@@ -111,7 +111,7 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
     /* Negative control 1: tampering with harness-lib assist-worker.js MUST fail verifyAssistHelperAfterSeal! */
     const origWrk = readFileSync(wrkPath, 'utf8')
     writeFileSync(wrkPath, 'export const tampered = true\n')
-    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/--verify-seal/)
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/SHA-256 mismatch|--verify-seal/)
     writeFileSync(wrkPath, origWrk)
 
     /* Negative control 2: an extra unexpected binary in Contents/Helpers MUST fail! */
@@ -138,9 +138,29 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
 
     /* Negative control 3: replacing bundled Node with a signed diagnostic binary MUST fail! */
     cpSync(join(helpersDir, 'octopus-assist-diagnostic-fixture'), nodeCopy)
-    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/failed identity version check/)
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/replaced with an assist helper|failed identity version check/)
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal', undefined, { allowBundledExecution: false }))
+      .toThrow(/replaced with an assist helper/)
     cpSync(process.execPath, nodeCopy)
+
+    /* Static-only verification passes without executing bundled Node or helper, and still rejects tampered manifest files. */
+    const staticCheck = verifyAssistHelperAfterSeal(app, 'internal', undefined, { allowBundledExecution: false })
+    expect(staticCheck.nodeVerified).toBe(true)
+    writeFileSync(wrkPath, 'export const staticTamper = true\n')
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal', undefined, { allowBundledExecution: false }))
+      .toThrow(/SHA-256 mismatch/)
+    writeFileSync(wrkPath, origWrk)
     expect(verifyAssistHelperAfterSeal(app, 'internal').nodeVerified).toBe(true)
+
+    /* Verify build-dmg.sh public signing phase uses --verify-assist-static (never executes bundled code while signing keychain is live)
+       and excluded-baseline removes generated assist payloads. */
+    const buildDmgSrc = readFileSync(join(REPO_ROOT, 'scripts/build-dmg.sh'), 'utf8')
+    expect(buildDmgSrc).toContain('--verify-assist-static "$APP_BUNDLE" public')
+    expect(buildDmgSrc).not.toContain('--verify-assist "$APP_BUNDLE" public')
+    expect(buildDmgSrc).toContain('excluded-baseline')
+    expect(buildDmgSrc).toContain('Contents/Helpers/octopus-assist-helper')
+    const verifyBundleSrc = readFileSync(join(REPO_ROOT, 'scripts/verify-desktop-bundle.sh'), 'utf8')
+    expect(verifyBundleSrc).toContain('Stale Octopus assistance payload detected in excluded-baseline bundle')
   }, 90_000)
 
   it('supports excluded-baseline and download-prep Cua modes and enforces the 15 MB installer size delta ceiling', () => {

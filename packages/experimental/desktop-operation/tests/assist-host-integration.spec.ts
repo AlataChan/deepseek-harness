@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { closeSync, openSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -40,7 +41,9 @@ import {
   launchTokenPath,
   listPendingTeardownConfirmations,
   posixFsTeardownOps,
+  publishActiveTeardownRecord,
   publishPendingTeardownConfirmation,
+  reconcileReplacementTeardown,
   type TeardownPlatformOps,
 } from '../src/assist-teardown.ts'
 
@@ -758,7 +761,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     clearTimeout(t)
     expect(timerFired).toBe(true)
     expect(timedOutRes).toEqual({ complete: false, holders: [] })
-    expect(calls[0]).toEqual(['-n', '-P', '-l', '-F', 'pni', '--', tokenPath])
+    expect(calls[0]).toEqual(['-n', '-P', '-l', '-F', 'pDni', '--', tokenPath])
 
     /* 2. Truncated output, fatal stderr, and non-1 error exit codes fail closed (never prove zero holders). */
     for (const badResult of [
@@ -776,19 +779,168 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       })
     }
 
-    /* 3. Unlinked token fallback uses -n -P -l -F pni -u <uid> and fails closed on non-zero exit. */
+    /* 3. Unlinked token fallback uses -n -P -l -F pDni -u <uid>, requires BOTH dev AND inode, and fails closed on non-zero exit. */
     const unlinkedCalls: string[][] = []
     const unlinkedOps = createDarwinTeardownPlatformOps({
       runLsof: async (args) => {
         unlinkedCalls.push([...args])
-        return { ok: true, timedOut: false, truncated: false, status: 1, stdout: 'p123\ni999\n', stderr: '' }
+        return { ok: true, timedOut: false, truncated: false, status: 1, stdout: 'p123\nD0x1\ni999\n', stderr: '' }
       },
     })
-    expect(await unlinkedOps.scanTokenHolders(join(dir, 'missing.token'), '0', '999')).toEqual({
+    expect(await unlinkedOps.scanTokenHolders(join(dir, 'missing.token'), '1', '999')).toEqual({
       complete: false,
       holders: [],
     })
-    expect(unlinkedCalls[0]?.slice(0, 6)).toEqual(['-n', '-P', '-l', '-F', 'pni', '-u'])
+    expect(unlinkedCalls[0]?.slice(0, 6)).toEqual(['-n', '-P', '-l', '-F', 'pDni', '-u'])
+
+    /* 4. Same inode on a DIFFERENT device MUST NOT match as a token holder! */
+    const diffDevOps = createDarwinTeardownPlatformOps({
+      runLsof: async () => ({
+        ok: true,
+        timedOut: false,
+        truncated: false,
+        status: 0,
+        stdout: 'p7777\nf4\nD0x2\ni999\n',
+        stderr: '',
+      }),
+      inspectProcess: () => { throw new Error('must not inspect different-device inode collision') },
+    })
+    expect(await diffDevOps.scanTokenHolders(join(dir, 'missing.token'), '1', '999')).toEqual({
+      complete: true,
+      holders: [],
+    })
+
+    /* 5. Exact (dev, ino) match whose ps inspection returns undefined MUST fail closed (complete: false) and preserve record + token! */
+    const appData = join(dir, 'app-data')
+    const recPath = activeTeardownPath(appData)
+    const tokFile = launchTokenPath(appData, 'run-unresolved-ps')
+    const createdTok = await createRunTokenFile(tokFile)
+    await createdTok.close()
+    await publishActiveTeardownRecord(recPath, {
+      schemaVersion: 1,
+      runId: 'run-unresolved-ps',
+      phase: 'supervisor-spawned',
+      createdAtMs: 1000,
+      canonicalLockPath: join(appData, 'agent-desktop.lock'),
+      legacyLockPaths: [],
+      tokenPath: tokFile,
+      tokenDev: createdTok.dev,
+      tokenInode: createdTok.ino,
+      supervisorPid: 40001,
+      supervisorPgid: 40001,
+      supervisorStartTime: 'Mon Jan  1 00:00:00 2026',
+      supervisorPath: '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+    }, posixFsTeardownOps)
+    const unresolvedPsOps = createDarwinTeardownPlatformOps({
+      runLsof: async () => ({
+        ok: true,
+        timedOut: false,
+        truncated: false,
+        status: 0,
+        stdout: `p40001\nf4\nD${createdTok.dev}\ni${createdTok.ino}\n`,
+        stderr: '',
+      }),
+      inspectProcess: () => undefined,
+    })
+    const unresolvedScan = await unresolvedPsOps.scanTokenHolders(tokFile, createdTok.dev, createdTok.ino)
+    expect(unresolvedScan).toEqual({ complete: false, holders: [] })
+
+    const signalsSentInTest: number[] = []
+    const injectedReconcileOps: TeardownPlatformOps = {
+      ...unresolvedPsOps,
+      probeProcessGroupAlive: () => false,
+      signalProcess: (target) => { signalsSentInTest.push(target); return 'esrch' },
+      probeFlockFree: async () => true,
+      nowMs: (() => { let tNow = 0; return () => (tNow += 40) })(),
+      sleep: async () => {},
+    }
+    const recRes = await reconcileReplacementTeardown(recPath, 100, injectedReconcileOps)
+    expect(recRes.confirmed).toBe(false)
+    expect(signalsSentInTest).toEqual([])
+    expect(await posixFsTeardownOps.readFileUtf8(recPath)).toBeDefined()
+    expect(await posixFsTeardownOps.statPath(tokFile)).toBeDefined()
+
+    /* 6. Per-PID lsof returning status 2 + fatal stderr with partial stdout MUST return complete: false! */
+    let lsofCallCount = 0
+    const partialPerPidOps = createDarwinTeardownPlatformOps({
+      canonicalLockPath: join(appData, 'agent-desktop.lock'),
+      runLsof: async () => {
+        lsofCallCount += 1
+        if (lsofCallCount === 1) {
+          return {
+            ok: true,
+            timedOut: false,
+            truncated: false,
+            status: 0,
+            stdout: `p${String(process.pid)}\nf4\nD${createdTok.dev}\ni${createdTok.ino}\n`,
+            stderr: '',
+          }
+        }
+        return {
+          ok: true,
+          timedOut: false,
+          truncated: false,
+          status: 2,
+          stdout: `f4\nD${createdTok.dev}\ni${createdTok.ino}\n`,
+          stderr: 'lsof: fatal descriptor read error',
+        }
+      },
+    })
+    expect(await partialPerPidOps.scanTokenHolders(tokFile, createdTok.dev, createdTok.ino)).toEqual({
+      complete: false,
+      holders: [],
+    })
+
+    /* 7. Fresh inspectProcess receives record (tokenDev, tokenInode) so verified recovery checks bind holdsTokenFd + holdsLeaseFd! */
+    const seenExpectedTokens: Array<{ readonly tokenDev: string; readonly tokenInode: string } | undefined> = []
+    let killedGroup = false
+    const verifiedRecoveryOps: TeardownPlatformOps = {
+      ...posixFsTeardownOps,
+      probeProcessGroupAlive: pgid => pgid === 40001 && !killedGroup,
+      inspectProcess: (pid, expectedToken) => {
+        seenExpectedTokens.push(expectedToken)
+        if (pid !== 40001 || killedGroup) return undefined
+        return {
+          alive: true,
+          pid: 40001,
+          pgid: 40001,
+          startTime: 'Mon Jan  1 00:00:00 2026',
+          executablePath: '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+          codeSignValid: true,
+          holdsLeaseFd: true,
+          holdsTokenFd: expectedToken?.tokenDev === createdTok.dev && expectedToken?.tokenInode === createdTok.ino,
+        }
+      },
+      waitpidNoHang: () => 'echild',
+      signalProcess: (target, sig) => {
+        if (target === -40001 && sig === 'SIGKILL') {
+          killedGroup = true
+          return 'ok'
+        }
+        return 'esrch'
+      },
+      scanTokenHolders: async () => killedGroup
+        ? { complete: true, holders: [] }
+        : {
+          complete: true,
+          holders: [{
+            pid: 40001,
+            pgid: 40001,
+            startTime: 'Mon Jan  1 00:00:00 2026',
+            executablePath: '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+            verifiedAssistBinary: true,
+            holdsLeaseFd: true,
+          }],
+        },
+      probeSentinelEof: async () => true,
+      probeFlockFree: async () => killedGroup,
+      nowMs: (() => { let tNow = 0; return () => (tNow += 10) })(),
+      sleep: async () => {},
+    }
+    const verifiedRes = await reconcileReplacementTeardown(recPath, 500, verifiedRecoveryOps)
+    expect(verifiedRes.confirmed).toBe(true)
+    expect(verifiedRes.signalsSent).toEqual([{ target: -40001, signal: 'SIGKILL' }])
+    expect(seenExpectedTokens.some(t => t?.tokenDev === createdTok.dev && t?.tokenInode === createdTok.ino)).toBe(true)
   })
 
   it('resolves DEEPSEEK_API_KEY solely via LocalCredentialProvider (watch: false, empty launch env) and rejects env-only or missing keys', async () => {
@@ -808,11 +960,15 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(resolved.source).toBe('file')
   })
 
-  it('returns rejected promises instead of synchronous throws on a closed createSocketHelperBridge descriptor', async () => {
-    const bridge = createSocketHelperBridge(-1, new MonotonicChannelSequencer(1))
-    const p1 = bridge.observeApp()
+  it('returns rejected promises with EBADF instead of synchronous throws on a closed createSocketHelperBridge descriptor', async () => {
+    const dir = await makeTempDir()
+    const closedFd = openSync(join(dir, 'closed-bridge.fd'), 'w+')
+    closeSync(closedFd)
+    const bridge = createSocketHelperBridge(closedFd, new MonotonicChannelSequencer(1n, 1n))
+    const p1 = bridge.observeApp(process.pid)
     const p2 = bridge.pointToControl({ windowIndex: 0, controlIdentifier: 'f1', controlTitle: 'F1', label: 'Fill' })
     const p3 = bridge.proposeEdit({
+      targetPid: process.pid,
       controlIdentifier: 'f1',
       controlTitle: 'F1',
       windowIndex: 0,
@@ -825,9 +981,9 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(p1).toBeInstanceOf(Promise)
     expect(p2).toBeInstanceOf(Promise)
     expect(p3).toBeInstanceOf(Promise)
-    await expect(p1).rejects.toThrow()
-    await expect(p2).rejects.toThrow()
-    await expect(p3).rejects.toThrow()
+    await expect(p1).rejects.toThrow(/EBADF/)
+    await expect(p2).rejects.toThrow(/EBADF/)
+    await expect(p3).rejects.toThrow(/EBADF/)
   })
 
   it('retains durable owner proof across SQLite BEGIN IMMEDIATE contention and recovers visible history after lock release and restart', async () => {

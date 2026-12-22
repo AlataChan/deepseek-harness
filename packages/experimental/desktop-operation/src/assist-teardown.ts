@@ -74,7 +74,10 @@ export interface TeardownPlatformOps {
   unlinkIfExists(path: string): Promise<void>
   statPath(path: string): Promise<{ readonly dev: string; readonly ino: string } | undefined>
   probeProcessGroupAlive(pgid: number): boolean
-  inspectProcess(pid: number): ProcessIdentityProbe | undefined
+  inspectProcess(
+    pid: number,
+    expectedToken?: { readonly tokenDev: string; readonly tokenInode: string },
+  ): ProcessIdentityProbe | undefined
   waitpidNoHang(pid: number): 'running' | 'stopped' | 'exited' | 'echild'
   signalProcess(pidOrNegPgid: number, signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL'): 'ok' | 'esrch'
   scanTokenHolders(tokenPath: string, tokenDev: string, tokenInode: string): Promise<{
@@ -435,7 +438,7 @@ export async function teardownLiveAssistRun(
     requireRecoveryFds: boolean,
   ): boolean => {
     if (expectedPgid !== undefined && retiredPgids.has(expectedPgid)) return false
-    const probe = ops.inspectProcess(targetPid)
+    const probe = ops.inspectProcess(targetPid, { tokenDev: record.tokenDev, tokenInode: record.tokenInode })
     if (!matchesExpectedIdentity(probe, expectedPgid, expectedStartTime, expectedPath, requireRecoveryFds)) {
       return false
     }
@@ -682,7 +685,7 @@ export async function reconcileReplacementTeardown(
 
     for (const holder of scan.holders) {
       if (retiredPgids.has(holder.pgid)) continue
-      const probe = ops.inspectProcess(holder.pid)
+      const probe = ops.inspectProcess(holder.pid, { tokenDev: record.tokenDev, tokenInode: record.tokenInode })
       if (matchesExpectedIdentity(probe, holder.pgid, holder.startTime, holder.executablePath, true)) {
         const rc = ops.signalProcess(-holder.pgid, 'SIGKILL')
         if (rc === 'ok') signalsSent.push({ target: -holder.pgid, signal: 'SIGKILL' })
@@ -698,7 +701,7 @@ export async function reconcileReplacementTeardown(
     ): boolean => {
       if (!isPgidAliveAndActive(pgid, retiredPgids, ops)) return false
       if (pid !== undefined && pgid !== undefined) {
-        const probe = ops.inspectProcess(pid)
+        const probe = ops.inspectProcess(pid, { tokenDev: record.tokenDev, tokenInode: record.tokenInode })
         if (matchesExpectedIdentity(probe, pgid, startTime, exePath, true)) {
           const rc = ops.signalProcess(-pgid, 'SIGKILL')
           if (rc === 'ok') signalsSent.push({ target: -pgid, signal: 'SIGKILL' })

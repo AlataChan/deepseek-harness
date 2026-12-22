@@ -219,4 +219,159 @@ describe('Session log export Fetch route', () => {
       }
     }
   })
+
+  it('rejects stale ordinary children resolving to an independent confirmed top-level desktop-assist root at any depth while keeping direct export and ordinary siblings', async () => {
+    for (const depth of ['stale-top', 'stale-nested'] as const) {
+      const ctx = new Context()
+      ctx.provide('commands', { register: () => () => {} } as never)
+      const rootHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: sid('parent-root'),
+        createdAt: 1,
+        isSeeded: false,
+        cwd: '/workspace',
+        delegationDepth: 0,
+      }
+      const ordinarySiblingHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: sid('ordinary-sibling'),
+        createdAt: 2,
+        isSeeded: false,
+        cwd: '/workspace',
+        parentSession: sid('parent-root'),
+        origin: 'subagent',
+        delegationDepth: 1,
+      }
+      const staleQueryAssistNodeHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: sid('standalone-assist-1'),
+        createdAt: 3,
+        isSeeded: false,
+        cwd: '/workspace',
+        parentSession: depth === 'stale-top' ? sid('parent-root') : sid('ordinary-sibling'),
+        origin: 'subagent',
+        delegationDepth: depth === 'stale-top' ? 1 : 2,
+      }
+      const standaloneAssistStoredHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: sid('standalone-assist-1'),
+        createdAt: 3,
+        isSeeded: false,
+        agentPreset: 'desktop-assist',
+        delegationDepth: 0,
+      }
+      const purportedChildHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: sid('purported-grandchild'),
+        createdAt: 4,
+        isSeeded: false,
+        cwd: '/workspace',
+        parentSession: sid('standalone-assist-1'),
+        origin: 'subagent',
+        delegationDepth: 2,
+      }
+      const assistImageEvent = {
+        seq: 0,
+        time: 4,
+        type: 'user/message',
+        data: {
+          content: [{
+            type: 'image',
+            attachment: {
+              attachmentId: 'sha256:standalone-assist-img',
+              mediaType: 'image/png',
+              bytes: 4,
+              width: 1,
+              height: 1,
+            },
+          }],
+        },
+      }
+      let assistImageReads = 0
+      const assistPolicy = {
+        evaluateHeader: (header: SessionHeader) => ({
+          visible: header.agentPreset === 'desktop-assist'
+            && header.cwd === undefined
+            && !header.isSeeded
+            && header.parentSession === undefined
+            && header.origin === undefined
+            && String(header.id) === 'standalone-assist-1',
+          readOnly: true,
+        }),
+      }
+      ctx.provide('agentPresets', {
+        readOnlyHistoryPolicyFor: (preset: string | undefined) => (preset === 'desktop-assist' ? assistPolicy : undefined),
+      } as never)
+      const staleAssistSubtree = {
+        session: { header: staleQueryAssistNodeHeader },
+        descendants: [{ session: { header: purportedChildHeader }, descendants: [] }],
+      }
+      ctx.provide('sessionQuery', {
+        traceSession: async () => ({
+          descendants: depth === 'stale-top'
+            ? [
+              { session: { header: ordinarySiblingHeader }, descendants: [] },
+              staleAssistSubtree,
+            ]
+            : [
+              { session: { header: ordinarySiblingHeader }, descendants: [staleAssistSubtree] },
+            ],
+        }),
+      } as never)
+      const byId = new Map<string, { header: SessionHeader; events: unknown[] }>([
+        ['parent-root', { header: rootHeader, events: [] }],
+        ['ordinary-sibling', { header: ordinarySiblingHeader, events: [] }],
+        ['standalone-assist-1', { header: standaloneAssistStoredHeader, events: [assistImageEvent] }],
+        ['purported-grandchild', { header: purportedChildHeader, events: [] }],
+      ])
+      ctx.provide('sessionPersistence', {
+        open: async (id: SessionId) => {
+          const entry = byId.get(String(id))!
+          return {
+            id: entry.header.id,
+            header: entry.header,
+            access: 'read',
+            read: async () => ({ eventState: 'detached', events: entry.events }),
+            close: async () => {},
+          } as never
+        },
+      } as never)
+      ctx.provide('attachments', {
+        readImage: async () => {
+          assistImageReads += 1
+          return { data: new Uint8Array([9, 8, 7, 6]) }
+        },
+      } as never)
+
+      const connection = new HostConnectionService(ctx, [], {} as BrowserAuth)
+      const fiber = ctx.plugin({ inject: [...inject], apply })
+      await fiber
+      try {
+        const shared = connection.createSharedFetchHandler('/api')
+
+        /* Direct export of the valid standalone confirmed desktop-assist root MUST still return 200! */
+        const direct = await shared.fetch(new Request(
+          `http://host${SESSION_LOG_EXPORT_PATH}?sessionId=standalone-assist-1`,
+        ))
+        expect(direct.status).toBe(200)
+        await direct.arrayBuffer()
+        expect(assistImageReads).toBe(1)
+
+        /* Parent ZIP MUST exclude standalone-assist-1 + its purported subtree, read ZERO images, and keep ordinary-sibling! */
+        assistImageReads = 0
+        const parentZip = await shared.fetch(new Request(
+          `http://host${SESSION_LOG_EXPORT_PATH}?sessionId=parent-root&includeDescendants=true`,
+        ))
+        expect(parentZip.status).toBe(200)
+        const files = unzipSync(new Uint8Array(await parentZip.arrayBuffer()))
+        expect(Object.keys(files).sort()).toEqual([
+          SESSION_LOG_FILENAME,
+          `subagents/ordinary-sibling/${SESSION_LOG_FILENAME}`,
+        ])
+        expect(assistImageReads).toBe(0)
+      } finally {
+        await fiber.dispose()
+      }
+    }
+  })
 })

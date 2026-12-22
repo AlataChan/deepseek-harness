@@ -273,6 +273,13 @@ if [[ "$ARCH" == arm64 && "$CUA_MODE" != excluded-baseline ]]; then
     --include-js "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js:$HARNESS_ASSIST_LIB/assist-worker.js" \
     || fail "Failed to build and seal Octopus native assistance helper"
   ok "Octopus native assistance helper and sealed harness-lib manifest staged"
+elif [[ "$ARCH" == arm64 && "$CUA_MODE" == excluded-baseline ]]; then
+  info "Removing generated Octopus assistance payloads for excluded-baseline mode..."
+  rm -rf \
+    "$APP_BUNDLE/Contents/Helpers/octopus-assist-helper" \
+    "$APP_BUNDLE/Contents/Helpers/octopus-assist-diagnostic-fixture" \
+    "$RESOURCES/assist"
+  ok "Removed generated Octopus assistance payloads for excluded-baseline"
 fi
 
 if [[ "$ARCH" == arm64 ]]; then
@@ -362,8 +369,10 @@ if [[ "$BUILD_MODE" == public ]]; then
     "$DSH_MAC_SIGNING_IDENTITY" "$DSH_MAC_TEAM_ID" "$REPO_ROOT/scripts/desktop-node-entitlements.plist"
   /usr/bin/codesign --force --entitlements "$REPO_ROOT/scripts/desktop-app-entitlements.plist" "${SIGN_ARGS[@]}" "$APP_BUNDLE"
   if [[ "$ARCH" == arm64 && "${CUA_MODE:-bundled}" != excluded-baseline ]]; then
-    node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-assist "$APP_BUNDLE" public "$DSH_MAC_TEAM_ID" \
-      || fail "Post-seal assist helper identity check failed (public)"
+    # Static codesign + Team ID + manifest digest checks ONLY while signing keychain is live;
+    # runtime execution checks run after keychain removal in verify-desktop-bundle.sh.
+    node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-assist-static "$APP_BUNDLE" public "$DSH_MAC_TEAM_ID" \
+      || fail "Post-seal static assist helper identity check failed (public)"
   fi
 fi
 if ! /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"; then

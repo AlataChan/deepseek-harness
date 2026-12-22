@@ -268,29 +268,59 @@ function queryHostPgid(): number {
   }
 }
 
+function normalizeLsofDevice(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  try {
+    if (/^0x[0-9a-f]+$/i.test(trimmed)) {
+      return BigInt(trimmed).toString(10)
+    }
+    if (/^\d+$/.test(trimmed)) {
+      return BigInt(trimmed).toString(10)
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
 function inspectProcessDarwin(
   pid: number,
   options?: {
     readonly canonicalLockPath?: string
+    readonly tokenDev?: string
     readonly tokenInode?: string
+    readonly lsofTimeoutMs?: number
   },
 ): ProcessIdentityProbe | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined
-  const ps = spawnSync('/bin/ps', ['-o', 'pid=,pgid=,lstart=,comm=', '-p', String(pid)], { encoding: 'utf8' })
-  if (ps.status !== 0 || ps.stdout.trim().length === 0) return undefined
+  const ps = spawnSync('/bin/ps', ['-o', 'pid=,pgid=,lstart=,comm=', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: Math.max(50, options?.lsofTimeoutMs ?? 1_000),
+  })
+  if (ps.error !== undefined || ps.status !== 0 || ps.stdout.trim().length === 0) return undefined
   const line = ps.stdout.trim()
   const match = /^(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line)
   if (match === null) return undefined
   const pgid = Number(match[2])
   const startTime = match[3] ?? ''
   const executablePath = (match[4] ?? '').trim()
-  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', executablePath], { encoding: 'utf8' })
+  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', executablePath], {
+    encoding: 'utf8',
+    timeout: Math.max(50, options?.lsofTimeoutMs ?? 1_000),
+  })
   let holdsLeaseFd: boolean | undefined
   let holdsTokenFd: boolean | undefined
   if (options?.canonicalLockPath !== undefined || options?.tokenInode !== undefined) {
-    const fdCheck = inspectPidOpenDescriptorsDarwin(pid, options.canonicalLockPath, options.tokenInode)
-    if (options.canonicalLockPath !== undefined) holdsLeaseFd = fdCheck.holdsLeaseFd
-    if (options.tokenInode !== undefined) holdsTokenFd = fdCheck.holdsTokenFd
+    const fdCheck = inspectPidOpenDescriptorsDarwin(
+      pid,
+      options.canonicalLockPath,
+      options.tokenDev,
+      options.tokenInode,
+      options.lsofTimeoutMs,
+    )
+    if (options.canonicalLockPath !== undefined) holdsLeaseFd = fdCheck.ok && fdCheck.holdsLeaseFd
+    if (options.tokenInode !== undefined) holdsTokenFd = fdCheck.ok && fdCheck.holdsTokenFd
   }
   return {
     alive: true,
@@ -307,54 +337,119 @@ function inspectProcessDarwin(
 function inspectPidOpenDescriptorsDarwin(
   pid: number,
   canonicalLockPath?: string,
+  tokenDev?: string,
   tokenInode?: string,
   timeoutMs = 1_000,
-): { readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean } {
+): { readonly ok: boolean; readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean } {
+  let lockDev: string | undefined
   let lockIno: string | undefined
   if (canonicalLockPath !== undefined && existsSync(canonicalLockPath)) {
-    const st = spawnSync('/usr/bin/stat', ['-f', '%i', canonicalLockPath], { encoding: 'utf8', timeout: timeoutMs })
+    const st = spawnSync('/usr/bin/stat', ['-f', '%d %i', canonicalLockPath], { encoding: 'utf8', timeout: timeoutMs })
     if (st.status === 0 && st.stdout.trim().length > 0) {
-      lockIno = st.stdout.trim()
+      const parts = st.stdout.trim().split(/\s+/)
+      if (parts.length === 2) {
+        lockDev = parts[0]
+        lockIno = parts[1]
+      }
     }
   }
-  const lsof = spawnSync('/usr/sbin/lsof', ['-n', '-P', '-l', '-F', 'fni', '-p', String(pid)], {
+  const lsof = spawnSync('/usr/sbin/lsof', ['-n', '-P', '-l', '-F', 'fDni', '-p', String(pid)], {
     encoding: 'utf8',
     timeout: Math.max(50, timeoutMs),
     maxBuffer: 4 * 1024 * 1024,
   })
-  if (lsof.error !== undefined || (lsof.status !== 0 && lsof.stdout.trim() === '')) {
-    return { holdsLeaseFd: false, holdsTokenFd: false }
+  if (lsof.error !== undefined || lsof.status !== 0 || lsofStderrHasFatalError(lsof.stderr)) {
+    return { ok: false, holdsLeaseFd: false, holdsTokenFd: false }
   }
-  return parseLsofDescriptorOutput(lsof.stdout, canonicalLockPath, lockIno, tokenInode)
+  const parsed = parseLsofDescriptorOutput(lsof.stdout, canonicalLockPath, lockDev, lockIno, tokenDev, tokenInode)
+  return { ok: true, holdsLeaseFd: parsed.holdsLeaseFd, holdsTokenFd: parsed.holdsTokenFd }
 }
 
 function parseLsofDescriptorOutput(
   stdout: string,
   canonicalLockPath?: string,
+  lockDev?: string,
   lockIno?: string,
+  tokenDev?: string,
   tokenInode?: string,
 ): { readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean } {
   let holdsLeaseFd = false
   let holdsTokenFd = false
-  let curIno = ''
+  let curDev: string | undefined
+  let curIno: string | undefined
+  let curName: string | undefined
   const resolvedLockPath = canonicalLockPath === undefined ? undefined : resolve(canonicalLockPath)
-  for (const line of stdout.split('\n')) {
-    if (line.startsWith('i')) {
-      curIno = line.slice(1).trim()
-      if (tokenInode !== undefined && curIno === tokenInode) {
+
+  const flushFd = (): void => {
+    if (tokenInode !== undefined && curIno === tokenInode) {
+      if (tokenDev === undefined || (curDev !== undefined && curDev === tokenDev)) {
         holdsTokenFd = true
       }
-      if (lockIno !== undefined && curIno === lockIno) {
+    }
+    if (lockIno !== undefined && curIno === lockIno) {
+      if (lockDev === undefined || (curDev !== undefined && curDev === lockDev)) {
         holdsLeaseFd = true
       }
-    } else if (line.startsWith('n')) {
-      const pathVal = line.slice(1).trim()
-      if (resolvedLockPath !== undefined && pathVal === resolvedLockPath) {
+    }
+    if (resolvedLockPath !== undefined && curName === resolvedLockPath) {
+      if (lockDev === undefined || curDev === undefined || curDev === lockDev) {
         holdsLeaseFd = true
       }
     }
   }
+
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('f')) {
+      flushFd()
+      curDev = undefined
+      curIno = undefined
+      curName = undefined
+    } else if (line.startsWith('D')) {
+      curDev = normalizeLsofDevice(line.slice(1))
+    } else if (line.startsWith('i')) {
+      curIno = line.slice(1).trim()
+    } else if (line.startsWith('n')) {
+      curName = line.slice(1).trim()
+    }
+  }
+  flushFd()
   return { holdsLeaseFd, holdsTokenFd }
+}
+
+function parseLsofMatchedPids(
+  stdout: string,
+  tokenDev: string,
+  tokenInode: string,
+): Set<number> {
+  const matchedPids = new Set<number>()
+  let curPid = 0
+  let curDev: string | undefined
+  let curIno: string | undefined
+
+  const flushEntry = (): void => {
+    if (curPid > 0 && curIno === tokenInode && curDev === tokenDev) {
+      matchedPids.add(curPid)
+    }
+  }
+
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('p')) {
+      flushEntry()
+      curPid = Number(line.slice(1))
+      curDev = undefined
+      curIno = undefined
+    } else if (line.startsWith('f')) {
+      flushEntry()
+      curDev = undefined
+      curIno = undefined
+    } else if (line.startsWith('D')) {
+      curDev = normalizeLsofDevice(line.slice(1))
+    } else if (line.startsWith('i')) {
+      curIno = line.slice(1).trim()
+    }
+  }
+  flushEntry()
+  return matchedPids
 }
 
 function lsofStderrHasFatalError(stderr: string): boolean {
@@ -418,7 +513,10 @@ export function createDarwinTeardownPlatformOps(options?: {
     readonly stdout: string
     readonly stderr: string
   }>
-  readonly inspectProcess?: (pid: number) => ProcessIdentityProbe | undefined
+  readonly inspectProcess?: (
+    pid: number,
+    expectedToken?: { readonly tokenDev: string; readonly tokenInode: string },
+  ) => ProcessIdentityProbe | undefined
 }): TeardownPlatformOps {
   let cachedHostPgid: number | undefined
   const getHostPgid = (): number => {
@@ -497,9 +595,14 @@ export function createDarwinTeardownPlatformOps(options?: {
         return false
       }
     },
-    inspectProcess: (pid: number) => inspectProcessDarwin(pid, {
-      ...(canonicalLockPath === undefined ? {} : { canonicalLockPath }),
-    }),
+    inspectProcess: (pid: number, expectedToken?: { readonly tokenDev: string; readonly tokenInode: string }) =>
+      options?.inspectProcess
+        ? options.inspectProcess(pid, expectedToken)
+        : inspectProcessDarwin(pid, {
+          ...(canonicalLockPath === undefined ? {} : { canonicalLockPath }),
+          ...(expectedToken === undefined ? {} : { tokenDev: expectedToken.tokenDev, tokenInode: expectedToken.tokenInode }),
+          lsofTimeoutMs,
+        }),
     waitpidNoHang(pid: number): 'running' | 'stopped' | 'exited' | 'echild' {
       if (!Number.isInteger(pid) || pid <= 0) return 'echild'
       const ps = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' })
@@ -535,10 +638,10 @@ export function createDarwinTeardownPlatformOps(options?: {
         && currentStat.dev === tokenDev
         && currentStat.ino === tokenInode
 
-      const matchedPids = new Set<number>()
+      let matchedPids = new Set<number>()
       if (pathMatchesIdentity) {
-        /* Always pass -n -P -l so lsof NEVER blocks on reverse DNS, port names, or UID login lookups! */
-        const res = await runLsof(['-n', '-P', '-l', '-F', 'pni', '--', tokenPath], lsofTimeoutMs)
+        /* Always pass -n -P -l -F pDni so lsof NEVER blocks on DNS/port/UID lookups and reports exact (dev, ino)! */
+        const res = await runLsof(['-n', '-P', '-l', '-F', 'pDni', '--', tokenPath], lsofTimeoutMs)
         if (!res.ok || res.timedOut || res.truncated === true || res.status === null) {
           return { complete: false, holders: [] }
         }
@@ -552,50 +655,47 @@ export function createDarwinTeardownPlatformOps(options?: {
           }
           return { complete: false, holders: [] }
         }
-        let curPid = 0
-        for (const line of res.stdout.split('\n')) {
-          if (line.startsWith('p')) {
-            curPid = Number(line.slice(1))
-          } else if (line.startsWith('i') && curPid > 0) {
-            if (line.slice(1).trim() === tokenInode) {
-              matchedPids.add(curPid)
-            }
-          }
-        }
+        matchedPids = parseLsofMatchedPids(res.stdout, tokenDev, tokenInode)
       } else {
-        /* Unlinked (`ENOENT`) or replaced token path: bounded non-blocking same-UID scan with -n -P -l! */
+        /* Unlinked (`ENOENT`) or replaced token path: bounded non-blocking same-UID scan with exact (dev, ino)! */
         const uid = typeof process.getuid === 'function' ? process.getuid() : -1
         if (uid < 0) return { complete: false, holders: [] }
-        const res = await runLsof(['-n', '-P', '-l', '-F', 'pni', '-u', String(uid)], lsofTimeoutMs)
+        const res = await runLsof(['-n', '-P', '-l', '-F', 'pDni', '-u', String(uid)], lsofTimeoutMs)
         if (!res.ok || res.timedOut || res.truncated === true || res.status !== 0 || lsofStderrHasFatalError(res.stderr)) {
           return { complete: false, holders: [] }
         }
-        let curPid = 0
-        for (const line of res.stdout.split('\n')) {
-          if (line.startsWith('p')) {
-            curPid = Number(line.slice(1))
-          } else if (line.startsWith('i') && curPid > 0) {
-            if (line.slice(1).trim() === tokenInode) {
-              matchedPids.add(curPid)
-            }
-          }
-        }
+        matchedPids = parseLsofMatchedPids(res.stdout, tokenDev, tokenInode)
       }
 
       const lockStat = canonicalLockPath === undefined ? undefined : await posixFsTeardownOps.statPath(canonicalLockPath)
       const holders: TokenHolderProbe[] = []
       for (const curPid of matchedPids) {
         const info = options?.inspectProcess
-          ? options.inspectProcess(curPid)
-          : inspectProcessDarwin(curPid)
-        if (info === undefined) continue
+          ? options.inspectProcess(curPid, { tokenDev, tokenInode })
+          : inspectProcessDarwin(curPid, { lsofTimeoutMs })
+        /* NEVER drop a token match on unresolved ps identity! Fail closed (complete: false) and require a fresh complete scan. */
+        if (info === undefined) {
+          return { complete: false, holders: [] }
+        }
         let holdsLeaseFd = info.holdsLeaseFd === true
-        if (options?.inspectProcess === undefined && canonicalLockPath !== undefined) {
-          const fdRes = await runLsof(['-n', '-P', '-l', '-F', 'fni', '-p', String(curPid)], lsofTimeoutMs)
-          if (!fdRes.ok || fdRes.timedOut || fdRes.truncated === true) {
+        if (options?.inspectProcess === undefined) {
+          const fdRes = await runLsof(['-n', '-P', '-l', '-F', 'fDni', '-p', String(curPid)], lsofTimeoutMs)
+          if (!fdRes.ok || fdRes.timedOut || fdRes.truncated === true || fdRes.status !== 0 || lsofStderrHasFatalError(fdRes.stderr)) {
             return { complete: false, holders: [] }
           }
-          holdsLeaseFd = parseLsofDescriptorOutput(fdRes.stdout, canonicalLockPath, lockStat?.ino, tokenInode).holdsLeaseFd
+          const fdParsed = parseLsofDescriptorOutput(
+            fdRes.stdout,
+            canonicalLockPath,
+            lockStat?.dev,
+            lockStat?.ino,
+            tokenDev,
+            tokenInode,
+          )
+          if (!fdParsed.holdsTokenFd) {
+            /* Token holder vanished or changed mid-scan: fail closed so a fresh complete scan confirms absence! */
+            return { complete: false, holders: [] }
+          }
+          holdsLeaseFd = fdParsed.holdsLeaseFd
         }
         holders.push({
           pid: info.pid,

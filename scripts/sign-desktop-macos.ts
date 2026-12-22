@@ -1,6 +1,7 @@
 /** Sign every embedded Mach-O file before sealing the enclosing application. */
-import { closeSync, lstatSync, openSync, readSync, readdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { closeSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -106,20 +107,22 @@ export interface AssistSealVerification {
 }
 
 /**
- * Verify that `Contents/Helpers/octopus-assist-helper` and `octopus-assist-diagnostic-fixture`
- * retained their embedded `Info.plist`, expected signing identifier, designated requirement, and
- * signing-mode invariants AFTER outer `.app` bundle sealing and preparation refresh, while
- * `Contents/Resources/resources/node` remains strictly valid.
+ * Verify static post-seal signatures, embedded `Info.plist`, TeamIdentifier, hardened runtime,
+ * timestamp, single-helper count across the entire `.app` tree, and sealed manifest SHA-256
+ * hashes WITHOUT executing any bundled binary (safe while a signing keychain is live).
  * @param app - sealed `.app` bundle path.
- * @param mode - `'internal'` (ad-hoc with cdhash-bound designated requirement) or `'public'` (Developer ID).
+ * @param mode - `'internal'` (ad-hoc) or `'public'` (Developer ID).
  * @param team - expected Developer ID TeamIdentifier when `mode === 'public'`.
+ * @param options - set `allowBundledExecution: true` only outside live signing keychain phases.
  * @returns verified helper identity facts.
  */
 export function verifyAssistHelperAfterSeal(
   app: string,
   mode: 'internal' | 'public',
   team?: string,
+  options?: { readonly allowBundledExecution?: boolean },
 ): AssistSealVerification {
+  const allowExecution = options?.allowBundledExecution ?? (mode === 'internal')
   const helpersDir = join(app, 'Contents/Helpers')
   const helperEntries = readdirSync(helpersDir).sort()
   if (helperEntries.length !== 2
@@ -191,27 +194,71 @@ export function verifyAssistHelperAfterSeal(
   const helperCdHash = checkSignedIdentity(helperPath, 'com.octopus.dsh.assist-helper')
   checkSignedIdentity(diagnosticPath, 'com.octopus.dsh.assist-diagnostic-fixture')
 
-  /* Verify bundled Node is genuinely Node (rejects swapped Mach-O binaries such as a diagnostic binary). */
-  const nodeVer = spawnSync(nodePath, ['-v'], { encoding: 'utf8', env: {} })
-  if (nodeVer.status !== 0 || !/^v\d+\.\d+\.\d+/.test(nodeVer.stdout.trim())) {
-    throw new Error(`Bundled node at ${nodePath} failed identity version check: status=${String(nodeVer.status)} out=${nodeVer.stdout}`)
+  /* Static check of bundled Node codesign identity (zero execution of bundled code!). */
+  const nodeDisplay = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', nodePath], { encoding: 'utf8' })
+  if (nodeDisplay.status !== 0) {
+    throw new Error(`Post-seal codesign --display failed for ${nodePath}: ${nodeDisplay.stderr}`)
+  }
+  if (/^Identifier=com\.octopus\.dsh\.assist-/m.test(nodeDisplay.stderr)) {
+    throw new Error(`Bundled node at ${nodePath} was replaced with an assist helper/diagnostic binary`)
+  }
+  if (mode === 'public') {
+    if (!team || !nodeDisplay.stderr.split('\n').includes(`TeamIdentifier=${team}`)
+      || !/flags=.*runtime/.test(nodeDisplay.stderr) || !/^Timestamp=/m.test(nodeDisplay.stderr)) {
+      throw new Error(`Bundled node at ${nodePath} lacks Developer ID TeamIdentifier, hardened runtime, or timestamp:\n${nodeDisplay.stderr}`)
+    }
   }
 
-  /* Verify helper is a production build (allowTestHarness === false) and complete sealed manifest matches! */
-  const sealArgs = [
-    '--verify-seal',
-    '--signing-mode', mode === 'public' ? 'public-developer-id' : 'internal-adhoc',
-    '--require-js-closure',
-    '--manifest', manifestPath,
-    ...(mode === 'public' && team ? ['--team-id', team] : []),
-  ]
-  const sealRes = spawnSync(helperPath, sealArgs, { encoding: 'utf8', env: {} })
-  if (sealRes.status !== 0) {
-    throw new Error(`Post-seal helper --verify-seal --require-js-closure failed: ${sealRes.stdout}\n${sealRes.stderr}`)
+  /* Static manifest SHA-256 verification of sealed locales and harness-lib JS entries (zero bundled code execution!). */
+  const manifestDir = dirname(manifestPath)
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+    files?: Record<string, string> | null
   }
-  const sealParsed = JSON.parse(sealRes.stdout) as { ok?: boolean; allowTestHarness?: boolean; manifestOk?: boolean }
-  if (sealParsed.ok !== true || sealParsed.manifestOk !== true || sealParsed.allowTestHarness !== false) {
-    throw new Error(`Post-seal helper rejected (must be production build with complete manifest): ${sealRes.stdout}`)
+  const filesMap = manifest.files
+  if (filesMap === undefined || filesMap === null || typeof filesMap !== 'object') {
+    throw new Error(`Invalid assist manifest at ${manifestPath}: missing files map`)
+  }
+  const requiredEntries = [
+    'locales/en.json',
+    'locales/zh.json',
+    '../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js',
+    '../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js',
+  ]
+  for (const rel of requiredEntries) {
+    const expectedSha = filesMap[rel]
+    if (typeof expectedSha !== 'string' || !/^[0-9a-f]{64}$/.test(expectedSha)) {
+      throw new Error(`Assist manifest missing valid SHA-256 entry for ${rel}`)
+    }
+    const targetPath = resolve(manifestDir, rel)
+    const actualSha = createHash('sha256').update(readFileSync(targetPath)).digest('hex')
+    if (actualSha !== expectedSha) {
+      throw new Error(`Assist manifest SHA-256 mismatch for ${rel}: expected ${expectedSha}, got ${actualSha}`)
+    }
+  }
+
+  if (allowExecution) {
+    /* Verify bundled Node is genuinely Node (only outside live signing keychain phases!). */
+    const nodeVer = spawnSync(nodePath, ['-v'], { encoding: 'utf8', env: {} })
+    if (nodeVer.status !== 0 || !/^v\d+\.\d+\.\d+/.test(nodeVer.stdout.trim())) {
+      throw new Error(`Bundled node at ${nodePath} failed identity version check: status=${String(nodeVer.status)} out=${nodeVer.stdout}`)
+    }
+
+    /* Verify helper is a production build (allowTestHarness === false) and complete sealed manifest matches! */
+    const sealArgs = [
+      '--verify-seal',
+      '--signing-mode', mode === 'public' ? 'public-developer-id' : 'internal-adhoc',
+      '--require-js-closure',
+      '--manifest', manifestPath,
+      ...(mode === 'public' && team ? ['--team-id', team] : []),
+    ]
+    const sealRes = spawnSync(helperPath, sealArgs, { encoding: 'utf8', env: {} })
+    if (sealRes.status !== 0) {
+      throw new Error(`Post-seal helper --verify-seal --require-js-closure failed: ${sealRes.stdout}\n${sealRes.stderr}`)
+    }
+    const sealParsed = JSON.parse(sealRes.stdout) as { ok?: boolean; allowTestHarness?: boolean; manifestOk?: boolean }
+    if (sealParsed.ok !== true || sealParsed.manifestOk !== true || sealParsed.allowTestHarness !== false) {
+      throw new Error(`Post-seal helper rejected (must be production build with complete manifest): ${sealRes.stdout}`)
+    }
   }
 
   return {
@@ -226,8 +273,11 @@ export function verifyAssistHelperAfterSeal(
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [app, identity, team, entitlements] = process.argv.slice(2)
   if (app === '--prepare' && identity) prepareDesktopMachO(identity)
-  else if (app === '--verify-assist' && identity && (team === 'internal' || team === 'public')) {
-    const res = verifyAssistHelperAfterSeal(identity, team, entitlements)
+  else if (app === '--verify-assist-static' && identity && (team === 'internal' || team === 'public')) {
+    const res = verifyAssistHelperAfterSeal(identity, team, entitlements, { allowBundledExecution: false })
+    process.stdout.write(`verify-assist-seal-static OK: ${JSON.stringify(res)}\n`)
+  } else if (app === '--verify-assist' && identity && (team === 'internal' || team === 'public')) {
+    const res = verifyAssistHelperAfterSeal(identity, team, entitlements, { allowBundledExecution: true })
     process.stdout.write(`verify-assist-seal OK: ${JSON.stringify(res)}\n`)
   } else {
     if (!app || !identity || !team || !entitlements) throw new Error('Expected app, identity, team and Node entitlements')

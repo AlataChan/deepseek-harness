@@ -1214,13 +1214,20 @@ if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]];
     fi
   fi
   if [[ -x "$ASSIST_HELPER" && -f "$ASSIST_RES/manifest.json" ]]; then
-    SEAL_JSON="$("$ASSIST_HELPER" --verify-seal --signing-mode internal-adhoc --require-js-closure --manifest "$ASSIST_RES/manifest.json" 2>/dev/null \
-      || "$ASSIST_HELPER" --verify-seal --signing-mode public-developer-id --require-js-closure --manifest "$ASSIST_RES/manifest.json" 2>/dev/null \
-      || true)"
-    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.manifestOk === true && d.allowTestHarness === false ? 0 : 1)' "$SEAL_JSON" 2>/dev/null; then
-      ok "octopus-assist-helper --verify-seal --require-js-closure passed (production build verified)"
+    BUNDLE_BUILD_MODE="$("$RES/node" -e 'try { const b = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(b.buildMode === "public" ? "public" : "internal"); } catch { process.stdout.write("internal"); }' "$RES/build-info.json" 2>/dev/null || echo internal)"
+    if [[ "$BUNDLE_BUILD_MODE" == "public" ]]; then
+      SEAL_TEAM_ARGS=()
+      if [[ -n "${DSH_MAC_TEAM_ID:-}" ]]; then
+        SEAL_TEAM_ARGS=(--team-id "$DSH_MAC_TEAM_ID")
+      fi
+      SEAL_JSON="$("$ASSIST_HELPER" --verify-seal --signing-mode public-developer-id --require-js-closure --manifest "$ASSIST_RES/manifest.json" "${SEAL_TEAM_ARGS[@]}" 2>/dev/null || true)"
     else
-      bad "octopus-assist-helper --verify-seal --require-js-closure failed or test-harness helper detected"
+      SEAL_JSON="$("$ASSIST_HELPER" --verify-seal --signing-mode internal-adhoc --require-js-closure --manifest "$ASSIST_RES/manifest.json" 2>/dev/null || true)"
+    fi
+    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.manifestOk === true && d.allowTestHarness === false ? 0 : 1)' "$SEAL_JSON" 2>/dev/null; then
+      ok "octopus-assist-helper --verify-seal --require-js-closure passed (production build verified, mode=$BUNDLE_BUILD_MODE)"
+    else
+      bad "octopus-assist-helper --verify-seal --require-js-closure failed or test-harness helper detected (mode=$BUNDLE_BUILD_MODE)"
     fi
     if "$ASSIST_HELPER" --self-test-capture-mask >/dev/null 2>&1; then
       ok "octopus-assist-helper --self-test-capture-mask passed"
@@ -1235,6 +1242,18 @@ if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]];
     else
       bad "octopus-assist-diagnostic-fixture default suite failed or reported zero executed cases"
     fi
+  fi
+elif [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" == "excluded-baseline" ]]; then
+  head_ "Checking excluded-baseline removes stale Octopus Desktop Assistance payloads"
+  STALE_ASSIST_FOUND=0
+  if [[ -e "$APP/Contents/Helpers/octopus-assist-helper" || -e "$APP/Contents/Helpers/octopus-assist-diagnostic-fixture" || -e "$RES/assist" ]]; then
+    STALE_ASSIST_FOUND=1
+  fi
+  STALE_APP_WIDE="$(find "$APP" \( -name 'octopus-assist-helper' -o -name 'octopus-assist-diagnostic-fixture' \) | wc -l | tr -d ' ')"
+  if [[ "$STALE_ASSIST_FOUND" -eq 0 && "$STALE_APP_WIDE" == "0" ]]; then
+    ok "Zero stale octopus-assist-helper, diagnostic fixture, or resources/assist payloads in excluded-baseline bundle"
+  else
+    bad "Stale Octopus assistance payload detected in excluded-baseline bundle"
   fi
 fi
 

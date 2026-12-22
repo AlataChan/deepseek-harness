@@ -407,12 +407,17 @@ export async function* sessionLogZipEntries(
     const seen = new Set<SessionId>([sessionId])
     const collect = async function* (
       nodes: readonly SessionLineageNode[],
+      expectedParentId: SessionId,
     ): AsyncGenerator<SessionLogZipEntry> {
       for (const node of nodes) {
         signal?.throwIfAborted()
         const id = node.session.header.id
         if (seen.has(id)) continue
         seen.add(id)
+        /* Reserved desktop-assist sessions are strictly standalone top-level records, never subagent descendants! */
+        if (node.session.header.agentPreset === 'desktop-assist') {
+          continue
+        }
         if (admitHeader !== undefined && !admitHeader(node.session.header)) {
           continue
         }
@@ -422,7 +427,12 @@ export async function* sessionLogZipEntries(
         if (stored === undefined) {
           throw new Error(`subagent "${id}" has no stored log`)
         }
-        if (String(stored.header.id) !== String(id)) {
+        if (
+          stored.header.agentPreset === 'desktop-assist'
+          || String(stored.header.id) !== String(id)
+          || stored.header.parentSession === undefined
+          || String(stored.header.parentSession) !== String(expectedParentId)
+        ) {
           continue
         }
         if (admitHeader !== undefined && !admitHeader(stored.header)) {
@@ -433,12 +443,12 @@ export async function* sessionLogZipEntries(
           path: `subagents/${safeSessionIdSegment(id)}/${SESSION_LOG_FILENAME}`,
           content: stored.content,
         }
-        yield* collect(node.descendants)
+        yield* collect(node.descendants, id)
       }
     }
     const lineage = await deps.sessionQuery.traceSession(sessionId, signal)
     signal?.throwIfAborted()
-    yield* collect(lineage.descendants)
+    yield* collect(lineage.descendants, sessionId)
   }
   for (const ref of media.values()) {
     signal?.throwIfAborted()
