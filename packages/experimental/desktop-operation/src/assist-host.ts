@@ -149,8 +149,18 @@ export type AssistLaunchRefusalCode =
   | 'TASK_ALREADY_ACTIVE'
   | 'LAUNCH_FAILED'
 
-/** Typed progress, refusal, or terminal event relayed from the sealed helper and worker. */
+/** Native control bar or observer transition action emitted by the signed helper. */
+export type DesktopAssistControlAction = 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause'
+
+/** Typed progress, native control, refusal, or terminal event relayed from the sealed helper and worker. */
 export type DesktopAssistHostEvent =
+  | { readonly type: 'native_start_confirmed'; readonly monotonicNs: number; readonly revocationSeq: number }
+  | {
+    readonly type: 'control_event'
+    readonly action: DesktopAssistControlAction
+    readonly monotonicNs: number
+    readonly revocationSeq: number
+  }
   | { readonly type: 'step_guidance'; readonly label: string; readonly instruction: string }
   | {
     readonly type: 'edit_outcome'
@@ -2517,6 +2527,11 @@ export class DesktopAssistService {
       }
 
       let activeSessionId: string | undefined
+      let startConfirmedSeen = false
+      let nativeStopSeen = false
+      let lastNativeMonotonicNs = -1
+      let lastNativeRevocationSeq = -1
+      let lastNativeEventKey: string | undefined
       let handshakeSeen = false
       let handshakeAccepted = false
       let handshakeFailedError: string | undefined
@@ -2556,6 +2571,36 @@ export class DesktopAssistService {
           error: detail,
         })
       }
+      const validateNativeSequence = (
+        rawMonotonic: unknown,
+        rawRevocation: unknown,
+        dedupKey: string,
+      ): { readonly monotonicNs: number; readonly revocationSeq: number } | undefined => {
+        if (typeof rawMonotonic !== 'number' || !Number.isSafeInteger(rawMonotonic) || rawMonotonic < 0) {
+          return undefined
+        }
+        if (typeof rawRevocation !== 'number' || !Number.isSafeInteger(rawRevocation) || rawRevocation < 0) {
+          return undefined
+        }
+        if (rawMonotonic < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
+          return undefined
+        }
+        const compositeKey = `${dedupKey}:${String(rawMonotonic)}:${String(rawRevocation)}`
+        if (compositeKey === lastNativeEventKey) {
+          return undefined
+        }
+        lastNativeMonotonicNs = rawMonotonic
+        lastNativeRevocationSeq = rawRevocation
+        lastNativeEventKey = compositeKey
+        return { monotonicNs: rawMonotonic, revocationSeq: rawRevocation }
+      }
+      const isControlAction = (value: unknown): value is DesktopAssistControlAction => (
+        value === 'next'
+        || value === 'takeover'
+        || value === 'resume'
+        || value === 'stop'
+        || value === 'observer_pause'
+      )
 
       /* 5. Wait for verified `helper_published` on status-fd within helperHandshakeTimeoutMs BEFORE admitting launch! */
       const helperPublishedPromise = new Promise<
@@ -2596,6 +2641,67 @@ export class DesktopAssistService {
               } else {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
               }
+            } else if (ev.type === 'native_start_confirmed') {
+              if (linkageViolatedError !== undefined) return
+              if (startConfirmedSeen || handshakeSeen || nativeStopSeen) {
+                abortOnLinkageViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  'duplicate or out-of-order native_start_confirmed event',
+                )
+                return
+              }
+              const coords = validateNativeSequence(ev.monotonicNs, ev.revocationSeq, 'native_start_confirmed')
+              if (coords === undefined) {
+                abortOnLinkageViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  'invalid or non-monotonic native_start_confirmed sequence metadata',
+                )
+                return
+              }
+              startConfirmedSeen = true
+              void enqueueRecordPublish(latest => ({
+                ...latest,
+                startConfirmed: true,
+              }))
+              request.onEvent?.({
+                type: 'native_start_confirmed',
+                monotonicNs: coords.monotonicNs,
+                revocationSeq: coords.revocationSeq,
+              })
+            } else if (ev.type === 'control_event') {
+              if (linkageViolatedError !== undefined) return
+              const action = ev.action
+              if (!isControlAction(action)) {
+                abortOnLinkageViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  'unsupported control_event action from helper',
+                )
+                return
+              }
+              if (nativeStopSeen || (!handshakeSeen && action !== 'stop')) {
+                abortOnLinkageViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  `out-of-order control_event (${action})`,
+                )
+                return
+              }
+              const coords = validateNativeSequence(ev.monotonicNs, ev.revocationSeq, `control_event:${action}`)
+              if (coords === undefined) {
+                abortOnLinkageViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  `invalid, duplicate, or non-monotonic control_event (${action}) sequence metadata`,
+                )
+                return
+              }
+              if (action === 'stop') {
+                nativeStopSeen = true
+              }
+              request.onEvent?.({
+                type: 'control_event',
+                action,
+                monotonicNs: coords.monotonicNs,
+                revocationSeq: coords.revocationSeq,
+              })
             } else if (ev.type === 'handshake_ready') {
               if (linkageViolatedError !== undefined) return
               if (handshakeSeen) {
@@ -2782,6 +2888,8 @@ export class DesktopAssistService {
         readbackTimeoutMs: this.policy.readbackTimeoutMs,
         inputQuietMs: this.policy.inputQuietMs,
         maxObservationNodes: this.policy.maxObservationNodes,
+        maxCropPixels: this.policy.maxCropPixels,
+        maxCropBytes: this.policy.maxCropBytes,
         targetPid: request.targetPid,
         targetBundleId: request.targetBundleId,
         targetSigningTeam: request.targetSigningTeam,
@@ -2836,7 +2944,7 @@ export class DesktopAssistService {
         helperPgid: pubOutcome.helperPgid,
         helperStartTime,
         helperPath,
-        startConfirmed: latest.startConfirmed === true || activeSessionId !== undefined,
+        startConfirmed: latest.startConfirmed === true || startConfirmedSeen || activeSessionId !== undefined,
         ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
       }))
       const helperPublishedRecord = currentRecord
@@ -2892,7 +3000,7 @@ export class DesktopAssistService {
                 /* Unified bound-owner proof logic matching cold reconcilePendingRun()! */
                 proofState.published = await this.publishBoundTeardownProofBeforeUnlink(rec, canonicalAppDataDir, {
                   isLiveRun: true,
-                  liveRunStarted: handshakeAccepted,
+                  liveRunStarted: handshakeAccepted || startConfirmedSeen,
                 })
               },
             },

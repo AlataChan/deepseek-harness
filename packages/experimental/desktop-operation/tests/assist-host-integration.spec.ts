@@ -2262,7 +2262,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     writer.close()
 
     let resolveLate!: () => void
-    const lateExitPromise = new Promise<void>((r) => { resolveLate = r })
+    let lateExitPromise = new Promise<void>((r) => { resolveLate = r })
     let retryCount = 0
     let runnerMode: 'hang' | 'overflow' | 'ok' = 'hang'
     const svc = new DesktopAssistService({}, [], {
@@ -2301,18 +2301,53 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       },
     })
 
-    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
-    /* Overlapping recovery check MUST be refused while unresolved child still owns the lease! */
-    runnerMode = 'ok'
-    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
-    /* Once lateExit resolves, lease is released and subsequent overflow/positive checks behave cleanly! */
-    resolveLate()
-    await new Promise(r => setTimeout(r, 20))
-    expect(retryCount).toBeGreaterThanOrEqual(0)
-    runnerMode = 'overflow'
-    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
-    runnerMode = 'ok'
-    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'checked', empty: false })
+    /* Deterministic fake-clock proof: bounded retry count before cap, hard cap at 20, lease held until lateExit,
+       and zero retries after lateExit (msg_a2782e77dc51). Keep setImmediate real so real fs.close() finishes cleanly. */
+    const flushRealIo = async (): Promise<void> => {
+      for (let i = 0; i < 4; i += 1) {
+        await new Promise<void>((r) => { setImmediate(r) })
+      }
+    }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
+      expect(retryCount).toBe(0)
+
+      /* Count before cap (4 ticks at 250 ms = 1000 ms) while lease remains held and blocks overlapping recovery. */
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(retryCount).toBe(4)
+      runnerMode = 'ok'
+      expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
+
+      /* Bounded retry cap stops strictly at 20 retries and never grows past cap. */
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(retryCount).toBe(20)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(retryCount).toBe(20)
+
+      /* Lease releases only once lateExit resolves and real fs.close finishes. */
+      resolveLate()
+      await flushRealIo()
+
+      /* Second hang run proves lateExit stops retries immediately with zero further retries afterward. */
+      retryCount = 0
+      lateExitPromise = new Promise<void>((r) => { resolveLate = r })
+      runnerMode = 'hang'
+      expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
+      await vi.advanceTimersByTimeAsync(500)
+      expect(retryCount).toBe(2)
+      resolveLate()
+      await flushRealIo()
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(retryCount).toBe(2)
+
+      runnerMode = 'overflow'
+      expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
+      runnerMode = 'ok'
+      expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'checked', empty: false })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('cleans up both stdin listeners symmetrically before callbacks across end, close, failed reinspection, and pending-probe disposal', async () => {

@@ -1929,4 +1929,120 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     hEmpty.controlStream.end()
     expect(await executeAssistSupervisorCli(['--supervised-control-fd', '3'], hEmpty.io)).toBe(2)
   })
+
+  it('relays validated native_start_confirmed and control_event sequences, enforces sealed maxCropPixels/maxCropBytes, and rejects protocol violations', async () => {
+    vi.useFakeTimers()
+    const baseLaunch = {
+      type: 'launch',
+      helperPath: '/virtual/helper',
+      helperArgs: ['--serve', '-'],
+      helperConfig: {
+        mode: 'guide',
+        /* Attempt to widen beyond sealed policy — supervisor MUST overwrite with ceiling-intersected caps! */
+        maxCropPixels: 99_999_999,
+        maxCropBytes: 99_999_999,
+      },
+      signingMode: 'internal-adhoc',
+      canonicalAppDataDir: '/virtual/app-data',
+      legacyLockPaths: [],
+      policy: makeGuidePolicy({
+        helperHandshakeTimeoutMs: 500,
+        confirmationTimeoutMs: 1_000,
+        helperHeartbeatMs: 300,
+        helperHeartbeatMissLimit: 3,
+        maxCropPixels: 200_000,
+        maxCropBytes: 100_000,
+      }),
+    }
+
+    /* 1. Positive relay + ceiling-enforced maxCropPixels/maxCropBytes propagation. */
+    const hOk = createCliHarness({ childPid: 64100 })
+    const pOk = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], hOk.io)
+    hOk.sendControl(baseLaunch)
+    await vi.advanceTimersByTimeAsync(10)
+    const sentConfig = JSON.parse(hOk.child!.stdinChunks[0]!.trim()) as Record<string, unknown>
+    expect(sentConfig.maxCropPixels).toBe(200_000)
+    expect(sentConfig.maxCropBytes).toBe(100_000)
+
+    hOk.child!.emitLine({ event: 'helper_started', pgid: 64100, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+    hOk.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: 100, revocationSeq: 1, extraSecret: 'drop-me' })
+    hOk.child!.emitLine({ event: 'handshake_ready', workerPid: 64101, ticketId: 't-1', sessionId: 'sess_t-1' })
+    hOk.child!.emitLine({ event: 'control_event', action: 'next', monotonicNs: 110, revocationSeq: 1, path: '/drop' })
+    hOk.child!.emitLine({ event: 'control_event', action: 'takeover', monotonicNs: 120, revocationSeq: 2 })
+    hOk.child!.emitLine({ event: 'control_event', action: 'resume', monotonicNs: 130, revocationSeq: 2 })
+    hOk.child!.emitLine({ event: 'control_event', action: 'observer_pause', monotonicNs: 140, revocationSeq: 3 })
+    hOk.child!.emitLine({ event: 'control_event', action: 'stop', monotonicNs: 150, revocationSeq: 4 })
+    hOk.child!.emitLine({ event: 'worker_result', sessionId: 'sess_t-1', outcome: 'stopped', verifiedEdits: 0, summary: 'done' })
+    hOk.child!.emitExit(0)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(await pOk).toBe(0)
+
+    const statuses = hOk.parsedStatus()
+    expect(statuses).toContainEqual({ type: 'native_start_confirmed', monotonicNs: 100, revocationSeq: 1 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'next', monotonicNs: 110, revocationSeq: 1 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'takeover', monotonicNs: 120, revocationSeq: 2 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'resume', monotonicNs: 130, revocationSeq: 2 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'observer_pause', monotonicNs: 140, revocationSeq: 3 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'stop', monotonicNs: 150, revocationSeq: 4 })
+
+    /* 2. Negative supervisor checks: duplicate native_start_confirmed, regressing sequence, bad action, and post-stop event fail closed! */
+    const negCases: Array<{
+      readonly name: string
+      readonly lines: readonly Record<string, unknown>[]
+      readonly expectedReason: string
+    }> = [
+      {
+        name: 'duplicate-start',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: 100, revocationSeq: 1 },
+          { event: 'native_start_confirmed', monotonicNs: 120, revocationSeq: 1 },
+        ],
+        expectedReason: 'invalid or duplicate native_start_confirmed',
+      },
+      {
+        name: 'regressing-monotonic',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: 200, revocationSeq: 1 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'next', monotonicNs: 150, revocationSeq: 1 },
+        ],
+        expectedReason: 'invalid or non-monotonic sequence metadata',
+      },
+      {
+        name: 'bad-action',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'invalid_action', monotonicNs: 200, revocationSeq: 1 },
+        ],
+        expectedReason: 'unsupported action',
+      },
+      {
+        name: 'post-stop-control',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'stop', monotonicNs: 200, revocationSeq: 2 },
+          { event: 'control_event', action: 'resume', monotonicNs: 210, revocationSeq: 2 },
+        ],
+        expectedReason: 'after stop',
+      },
+    ]
+
+    for (const tc of negCases) {
+      const hNeg = createCliHarness({ childPid: 64110 })
+      const pNeg = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], hNeg.io)
+      hNeg.sendControl(baseLaunch)
+      await vi.advanceTimersByTimeAsync(10)
+      for (const line of tc.lines) {
+        hNeg.child!.emitLine(line)
+      }
+      await vi.advanceTimersByTimeAsync(20)
+      await pNeg
+      const errEntry = hNeg.parsedStatus().find(s => s.type === 'error')
+      expect(typeof errEntry?.reason === 'string' ? errEntry.reason : '', tc.name).toContain(tc.expectedReason)
+    }
+  })
 })

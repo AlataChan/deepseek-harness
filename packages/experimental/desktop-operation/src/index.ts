@@ -193,6 +193,8 @@ export type {
   AssistLaunchRefusalCode,
   CarrierShellLivenessChannel,
   DesktopAssistCarrierReadiness,
+  DesktopAssistControlAction,
+  DesktopAssistHostEvent,
   DesktopAssistHostOps,
   DesktopAssistLaunchOutcome,
   DesktopAssistLaunchRequest,

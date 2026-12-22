@@ -1083,8 +1083,10 @@ export async function executeAssistSupervisorCli(
             canonicalLockPath: canonicalLock,
             canonicalAppDataDir: canonicalRoot,
             leaseFd: childLeaseFd,
-            /* Supervisor ALWAYS binds its own ceiling-intersected editAllowlist (never trust caller raw rules!). */
+            /* Supervisor ALWAYS binds its own ceiling-intersected editAllowlist and crop caps! */
             editAllowlist: policy.editAllowlist,
+            maxCropPixels: policy.maxCropPixels,
+            maxCropBytes: policy.maxCropBytes,
             ...(childLegacyLockFds.length > 0 ? { legacyLockFds: childLegacyLockFds } : {}),
             ...(childTokenFd !== undefined ? { tokenFd: childTokenFd } : {}),
             ...(childSentinelFd !== undefined ? { sentinelWriteFd: childSentinelFd } : {}),
@@ -1144,6 +1146,35 @@ export async function executeAssistSupervisorCli(
         handshakeTimer.unref()
 
         if (currentLaunch.child.stdout !== null) {
+          let startConfirmedEmitted = false
+          let nativeStopEmitted = false
+          let lastNativeMonotonicNs = -1
+          let lastNativeRevocationSeq = -1
+          const isValidNativeEventCoords = (
+            rawMonotonic: unknown,
+            rawRevocation: unknown,
+          ): { readonly monotonicNs: number; readonly revocationSeq: number } | undefined => {
+            if (typeof rawMonotonic !== 'number' || !Number.isSafeInteger(rawMonotonic) || rawMonotonic < 0) {
+              return undefined
+            }
+            if (typeof rawRevocation !== 'number' || !Number.isSafeInteger(rawRevocation) || rawRevocation < 0) {
+              return undefined
+            }
+            if (rawMonotonic < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
+              return undefined
+            }
+            return { monotonicNs: rawMonotonic, revocationSeq: rawRevocation }
+          }
+          const isAllowedControlAction = (
+            value: unknown,
+          ): value is 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause' => (
+            value === 'next'
+            || value === 'takeover'
+            || value === 'resume'
+            || value === 'stop'
+            || value === 'observer_pause'
+          )
+
           helperRl = createInterface({ input: currentLaunch.child.stdout, crlfDelay: Infinity })
           helperRl.on('line', (helperLine) => {
             if (helperLine.trim() === '') return
@@ -1186,6 +1217,75 @@ export async function executeAssistSupervisorCli(
                   reason: `helper reported invalid subordinate PGID (${String(pgid)})`,
                 })
               }
+            } else if (ev.event === 'native_start_confirmed') {
+              if (stage !== 'consent' || startConfirmedEmitted || nativeStopEmitted) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: 'helper emitted invalid or duplicate native_start_confirmed event',
+                })
+                return
+              }
+              if (!currentLaunch.watchdog.verifyLiveAtIngress() || !checkStageDeadline(currentLaunch)) return
+              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq)
+              if (coords === undefined) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: 'helper emitted native_start_confirmed with invalid or non-monotonic sequence metadata',
+                })
+                return
+              }
+              startConfirmedEmitted = true
+              lastNativeMonotonicNs = coords.monotonicNs
+              lastNativeRevocationSeq = coords.revocationSeq
+              emitStatus({
+                type: 'native_start_confirmed',
+                monotonicNs: coords.monotonicNs,
+                revocationSeq: coords.revocationSeq,
+              })
+            } else if (ev.event === 'control_event') {
+              const action = ev.action
+              if (!isAllowedControlAction(action)) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: 'helper emitted control_event with unsupported action',
+                })
+                return
+              }
+              const isRevocation = action === 'stop' || action === 'takeover' || action === 'observer_pause'
+              if (stage === 'starting' || stage === 'completed' || (stage === 'consent' && action !== 'stop')) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: `helper emitted control_event (${action}) outside valid lifecycle stage`,
+                })
+                return
+              }
+              if (nativeStopEmitted) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: `helper emitted control_event (${action}) after stop`,
+                })
+                return
+              }
+              if (!isRevocation && !currentLaunch.watchdog.verifyLiveAtIngress()) return
+              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq)
+              if (coords === undefined) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: `helper emitted control_event (${action}) with invalid or non-monotonic sequence metadata`,
+                })
+                return
+              }
+              if (action === 'stop') {
+                nativeStopEmitted = true
+              }
+              lastNativeMonotonicNs = coords.monotonicNs
+              lastNativeRevocationSeq = coords.revocationSeq
+              emitStatus({
+                type: 'control_event',
+                action,
+                monotonicNs: coords.monotonicNs,
+                revocationSeq: coords.revocationSeq,
+              })
             } else if (ev.event === 'handshake_ready') {
               if (stage === 'starting') {
                 initiateTerminalStop(currentLaunch, {

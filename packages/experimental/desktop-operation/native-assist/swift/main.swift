@@ -321,19 +321,22 @@ final class AssistControlState: @unchecked Sendable {
     lock.unlock()
   }
 
-  func requestStop(clean: Bool) {
+  @discardableResult
+  func requestStop(clean: Bool) -> Bool {
     if clean {
       assist_observer_trigger_stop()
     } else {
       assist_observer_trigger_ownership_loss()
     }
     lock.lock()
+    let newlyStopped = _running
     _observationPermitAvailable = false
     if clean { _cleanStopRequested = true }
     _running = false
     _pendingEvents.append("stop")
     lock.unlock()
     signalWake()
+    return newlyStopped
   }
 
   func drainControlEvents() -> [String] {
@@ -1556,6 +1559,13 @@ func runServe(configPath: String) {
     if modalRes.forceTextOnly {
       effectiveImagePolicy = "text-only"
     }
+    var startSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&startSnap)
+    emitJSON([
+      "event": "native_start_confirmed",
+      "monotonicNs": assist_monotonic_ns(),
+      "revocationSeq": startSnap.revocation_seq,
+    ])
   }
   #else
   let modalRes = MainActor.assumeIsolated {
@@ -1572,6 +1582,13 @@ func runServe(configPath: String) {
   if modalRes.forceTextOnly {
     effectiveImagePolicy = "text-only"
   }
+  var startSnap = AssistObserverSnapshot()
+  assist_observer_snapshot(&startSnap)
+  emitJSON([
+    "event": "native_start_confirmed",
+    "monotonicNs": assist_monotonic_ns(),
+    "revocationSeq": startSnap.revocation_seq,
+  ])
   #endif
 
   /* Reject spawn if supervisor already cancelled during Start confirmation! */
@@ -1863,6 +1880,12 @@ func runServe(configPath: String) {
       var obsSnap = AssistObserverSnapshot()
       assist_observer_snapshot(&obsSnap)
       if controlState.syncObserverPausedIfNeeded(obsSnap.paused_flag) {
+        emitJSON([
+          "event": "control_event",
+          "action": "observer_pause",
+          "monotonicNs": assist_monotonic_ns(),
+          "revocationSeq": obsSnap.revocation_seq,
+        ])
         onObserverPaused(true)
       }
       let events = controlState.drainControlEvents()
@@ -2333,9 +2356,29 @@ func runServe(configPath: String) {
           }
           let outcome = controlState.handlePrimaryBarClick(mode: cfgMode, visiblePaused: visiblePaused)
           barModel.applyPausedState(outcome.pausedAfter)
+          if outcome.action == "next" || outcome.action == "takeover" || outcome.action == "resume" {
+            var barSnap = AssistObserverSnapshot()
+            assist_observer_snapshot(&barSnap)
+            emitJSON([
+              "event": "control_event",
+              "action": outcome.action,
+              "monotonicNs": assist_monotonic_ns(),
+              "revocationSeq": barSnap.revocation_seq,
+            ])
+          }
         },
         onStopAction: {
-          controlState.requestStop(clean: true)
+          let newlyStopped = controlState.requestStop(clean: true)
+          if newlyStopped {
+            var stopSnap = AssistObserverSnapshot()
+            assist_observer_snapshot(&stopSnap)
+            emitJSON([
+              "event": "control_event",
+              "action": "stop",
+              "monotonicNs": assist_monotonic_ns(),
+              "revocationSeq": stopSnap.revocation_seq,
+            ])
+          }
         }
       )
       barPanel.orderFront(nil)

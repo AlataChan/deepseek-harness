@@ -1367,4 +1367,161 @@ rl.on('line', (line) => {
       }
     }
   })
+
+  it('propagates sealed maxCropPixels/maxCropBytes in launch config and strictly validates native_start_confirmed and control_event sequences', async () => {
+    const nativeEventsHelperScript = `
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedTask = (dshHome, sessionId) => {
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify({
+        schemaRevision: 3,
+        sessionId,
+        createdAtMs: Date.now(),
+        appDisplayName: 'Native Events Fixture',
+        mode: 'edit',
+        teardownConfirmed: false,
+      }),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+ctrl.on('end', () => { __cleanExit(0) })
+ctrl.on('close', () => { __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'happy-events'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const ownSid = 'sess_' + ticketId
+    seedTask(msg.helperConfig?.dshHome || '', ownSid)
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    if (mode === 'happy-events') {
+      emit({ type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 1, path: '/secret/strip', windowId: 99 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'next', monotonicNs: 1100, revocationSeq: 1, coordinates: [1, 2] })
+      emit({ type: 'control_event', action: 'takeover', monotonicNs: 1200, revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: 1300, revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: 1400, revocationSeq: 3 })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: 1500, revocationSeq: 4 })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'stopped', verifiedEdits: 0, summary: 'stopped' })
+    } else if (mode === 'dup-start') {
+      emit({ type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 1 })
+      emit({ type: 'native_start_confirmed', monotonicNs: 1100, revocationSeq: 1 })
+    } else if (mode === 'regress-seq') {
+      emit({ type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 2 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'next', monotonicNs: 900, revocationSeq: 2 })
+    } else if (mode === 'bad-action') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'bogus', monotonicNs: 1100, revocationSeq: 1 })
+    } else if (mode === 'pre-hs-next') {
+      emit({ type: 'control_event', action: 'next', monotonicNs: 1100, revocationSeq: 1 })
+    } else if (mode === 'post-stop-resume') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: 1100, revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: 1200, revocationSeq: 2 })
+    }
+  } else if (msg.type === 'stop') {
+    __cleanExit(0)
+  }
+})
+`
+    /* 1. Positive path: maxCropPixels/maxCropBytes forwarded from sealed policy & sanitized events relayed in order. */
+    const dir = await makeTempDir('assist-native-ev-ok-')
+    const appData = join(dir, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const writer = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+    writer.close()
+    const bundle = await createFakeSealedBundle(dir, nativeEventsHelperScript)
+    const receivedEvents: Array<Record<string, unknown>> = []
+    const svc = new DesktopAssistService(
+      { maxCropPixels: 262_144, maxCropBytes: 131_072 },
+      [],
+      makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        teardownOps: makeSimulatedTeardownOps(dir).ops,
+        sealedPolicy: makeEnabledPolicy({ maxCropPixels: 524_288, maxCropBytes: 262_144 }),
+      }),
+    )
+    const out = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, {
+      mode: 'edit',
+      taskText: 'happy-events',
+      onEvent: (ev) => { receivedEvents.push({ ...ev }) },
+    }))
+    expect(out.ok).toBe(true)
+    if (out.ok) {
+      expect((await out.handshakeReady).ok).toBe(true)
+      expect((await out.result)?.outcome).toBe('stopped')
+      expect((await out.stop()).confirmed).toBe(true)
+      await out.exited
+    }
+    const launchLine = (await readFile(join(dir, 'control-received.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .map(l => JSON.parse(l) as Record<string, unknown>)
+      .find(m => m.type === 'launch')
+    const cfg = launchLine?.helperConfig as Record<string, unknown> | undefined
+    expect(cfg?.maxCropPixels).toBe(262_144)
+    expect(cfg?.maxCropBytes).toBe(131_072)
+    /* Sanitized events carry ONLY typed metadata (no leaked path/windowId/coordinates!). */
+    expect(receivedEvents.slice(0, 6)).toEqual([
+      { type: 'native_start_confirmed', monotonicNs: 1000, revocationSeq: 1 },
+      { type: 'control_event', action: 'next', monotonicNs: 1100, revocationSeq: 1 },
+      { type: 'control_event', action: 'takeover', monotonicNs: 1200, revocationSeq: 2 },
+      { type: 'control_event', action: 'resume', monotonicNs: 1300, revocationSeq: 2 },
+      { type: 'control_event', action: 'observer_pause', monotonicNs: 1400, revocationSeq: 3 },
+      { type: 'control_event', action: 'stop', monotonicNs: 1500, revocationSeq: 4 },
+    ])
+
+    /* 2. Negative sequence/protocol violation paths MUST abort fail-closed! */
+    for (const badMode of ['dup-start', 'regress-seq', 'bad-action', 'pre-hs-next', 'post-stop-resume'] as const) {
+      const badDir = await makeTempDir(`assist-native-ev-${badMode}-`)
+      const badAppData = join(badDir, 'app-data')
+      await mkdir(badAppData, { recursive: true })
+      const wBad = await AssistActionsWriter.open(join(badDir, 'desktop-assist-actions.sqlite'), 100)
+      wBad.close()
+      const badBundle = await createFakeSealedBundle(badDir, nativeEventsHelperScript)
+      const badSvc = new DesktopAssistService({}, [], makeHostOps(badBundle.nodePath, badDir, badAppData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        teardownOps: makeSimulatedTeardownOps(badDir).ops,
+      }))
+      const badOut = await badSvc.launchTask(makeLaunchRequest(badBundle.fixtureDocPath, {
+        mode: 'edit',
+        taskText: badMode,
+      }))
+      expect(badOut.ok, `badMode=${badMode}`).toBe(true)
+      if (badOut.ok) {
+        const res = await badOut.result
+        expect(res?.outcome, `badMode=${badMode}`).toBe('failed')
+        expect((await badOut.stop()).confirmed, `badMode=${badMode}`).toBe(true)
+        await badOut.exited
+      }
+    }
+  })
 })
