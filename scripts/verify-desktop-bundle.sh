@@ -1170,6 +1170,45 @@ else
   bad "Installed IM settings acceptance failed"
 fi
 
+# Octopus Desktop Assistance P0 native helper, sealed manifest, and SQLite closure checks (arm64).
+if [[ "$(uname -m)" == "arm64" && -d "$APP/Contents/Helpers" ]]; then
+  head_ "Checking Octopus Desktop Assistance P0 helper, sealed closure, and diagnostic fixture"
+  ASSIST_HELPER="$APP/Contents/Helpers/octopus-assist-helper"
+  ASSIST_DIAG="$APP/Contents/Helpers/octopus-assist-diagnostic-fixture"
+  ASSIST_RES="$RES/assist"
+  [[ -x "$ASSIST_HELPER" ]] && ok "Single octopus-assist-helper present in Contents/Helpers/" || bad "Missing Contents/Helpers/octopus-assist-helper"
+  [[ -x "$ASSIST_DIAG" ]] && ok "Diagnostic fixture present in Contents/Helpers/" || bad "Missing Contents/Helpers/octopus-assist-diagnostic-fixture"
+  [[ -f "$ASSIST_RES/manifest.json" && -f "$ASSIST_RES/locales/en.json" && -f "$ASSIST_RES/locales/zh.json" ]] \
+    && ok "Sealed assist manifest and en/zh locale dictionaries present" \
+    || bad "Missing sealed assist manifest or locale dictionaries under Resources/resources/assist/"
+  [[ -f "$ASSIST_RES/assist-supervisor.js" && -f "$ASSIST_RES/assist-worker.js" ]] \
+    && ok "Sealed assist-supervisor.js and assist-worker.js present" \
+    || bad "Missing sealed assist-supervisor.js or assist-worker.js"
+  [[ -d "$HARNESS/node_modules/@deepseek-ai/dsh-storage-sqlite" ]] \
+    && ok "@deepseek-ai/dsh-storage-sqlite present in harness/node_modules closure" \
+    || bad "@deepseek-ai/dsh-storage-sqlite missing from harness/node_modules"
+  if [[ -x "$ASSIST_HELPER" && -f "$ASSIST_RES/manifest.json" ]]; then
+    if "$ASSIST_HELPER" --verify-seal --signing-mode internal-adhoc --manifest "$ASSIST_RES/manifest.json" >/dev/null 2>&1 \
+      || "$ASSIST_HELPER" --verify-seal --signing-mode public-developer-id --manifest "$ASSIST_RES/manifest.json" >/dev/null 2>&1; then
+      ok "octopus-assist-helper --verify-seal passed"
+    else
+      bad "octopus-assist-helper --verify-seal failed"
+    fi
+    if "$ASSIST_HELPER" --self-test-capture-mask >/dev/null 2>&1; then
+      ok "octopus-assist-helper --self-test-capture-mask passed"
+    else
+      bad "octopus-assist-helper --self-test-capture-mask failed"
+    fi
+  fi
+  if [[ -x "$ASSIST_DIAG" ]]; then
+    if "$ASSIST_DIAG" >/dev/null 2>&1; then
+      ok "octopus-assist-diagnostic-fixture default suite passed"
+    else
+      bad "octopus-assist-diagnostic-fixture default suite failed"
+    fi
+  fi
+fi
+
 # ── Result ──────────────────────────────────────────────────────────────────
 
 echo ""

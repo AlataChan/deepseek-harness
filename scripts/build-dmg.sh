@@ -23,9 +23,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH=arm64
 PHASE=complete
+CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="${2:?Missing architecture}"; shift 2 ;;
+    --cua-mode) CUA_MODE="${2:?Missing --cua-mode value}"; shift 2 ;;
     --prepare-only) PHASE=prepare; shift ;;
     --sign-prepared) PHASE=sign; shift ;;
     arm64|x64) ARCH="$1"; shift ;;
@@ -33,6 +35,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ "$ARCH" == arm64 || "$ARCH" == x64 ]] || exit 1
+[[ "$CUA_MODE" == bundled || "$CUA_MODE" == download-prep || "$CUA_MODE" == excluded-baseline ]] || {
+  printf 'Invalid --cua-mode: %s (expected bundled|download-prep|excluded-baseline)\n' "$CUA_MODE" >&2
+  exit 1
+}
 
 NODE_VERSION="24.14.0"
 APP_NAME="octopus_DSH"
@@ -215,33 +221,58 @@ node --import tsx/esm "$REPO_ROOT/scripts/verify-agent-desktop-digest.ts" \
   || fail "Unsigned agent-desktop digest check failed"
 ok "Pinned agent-desktop assets staged and verified unsigned"
 
-CUA_PIN_JSON="$REPO_ROOT/packages/experimental/desktop-operation/native/CUA_PIN.json"
-CUA_ARCHIVE_FILE="${CUA_DRIVER_ARCHIVE:-}"
-if [[ -z "$CUA_ARCHIVE_FILE" ]]; then
-  CUA_CACHE_DIR="$REPO_ROOT/dist/.cache/cua-driver"
-  mkdir -p "$CUA_CACHE_DIR"
-  CUA_ARCHIVE_NAME="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].name' "$CUA_PIN_JSON")"
-  CUA_ARCHIVE_URL="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].url' "$CUA_PIN_JSON")"
-  CUA_ARCHIVE_SHA="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].sha256' "$CUA_PIN_JSON")"
-  CUA_ARCHIVE_FILE="$CUA_CACHE_DIR/$CUA_ARCHIVE_NAME"
-  if [[ ! -f "$CUA_ARCHIVE_FILE" ]] || [[ "$(shasum -a 256 "$CUA_ARCHIVE_FILE" | awk '{print $1}')" != "$CUA_ARCHIVE_SHA" ]]; then
-    info "Downloading pinned Cua Driver macOS archive..."
-    curl --fail --silent --show-error --location --retry 2 --max-time 300 "$CUA_ARCHIVE_URL" -o "$CUA_ARCHIVE_FILE" \
-      || fail "Failed to download Cua Driver archive from $CUA_ARCHIVE_URL"
+if [[ "$CUA_MODE" == bundled ]]; then
+  CUA_PIN_JSON="$REPO_ROOT/packages/experimental/desktop-operation/native/CUA_PIN.json"
+  CUA_ARCHIVE_FILE="${CUA_DRIVER_ARCHIVE:-}"
+  if [[ -z "$CUA_ARCHIVE_FILE" ]]; then
+    CUA_CACHE_DIR="$REPO_ROOT/dist/.cache/cua-driver"
+    mkdir -p "$CUA_CACHE_DIR"
+    CUA_ARCHIVE_NAME="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].name' "$CUA_PIN_JSON")"
+    CUA_ARCHIVE_URL="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].url' "$CUA_PIN_JSON")"
+    CUA_ARCHIVE_SHA="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].sha256' "$CUA_PIN_JSON")"
+    CUA_ARCHIVE_FILE="$CUA_CACHE_DIR/$CUA_ARCHIVE_NAME"
+    if [[ ! -f "$CUA_ARCHIVE_FILE" ]] || [[ "$(shasum -a 256 "$CUA_ARCHIVE_FILE" | awk '{print $1}')" != "$CUA_ARCHIVE_SHA" ]]; then
+      info "Downloading pinned Cua Driver macOS archive..."
+      curl --fail --silent --show-error --location --retry 2 --max-time 300 "$CUA_ARCHIVE_URL" -o "$CUA_ARCHIVE_FILE" \
+        || fail "Failed to download Cua Driver archive from $CUA_ARCHIVE_URL"
+    fi
   fi
+  info "Staging pinned standalone cua-driver ($ARCH)..."
+  node --import tsx/esm "$REPO_ROOT/scripts/stage-cua-driver-assets.ts" \
+    --archive "$CUA_ARCHIVE_FILE" \
+    --dest "$DESKTOP_OPERATION_PLUGIN" \
+    --target "darwin-$ARCH" \
+    || fail "Failed to stage standalone cua-driver assets"
+  node --import tsx/esm "$REPO_ROOT/scripts/verify-cua-driver-digest.ts" \
+    --unsigned \
+    --target "darwin-$ARCH" \
+    --root "$DESKTOP_OPERATION_PLUGIN" \
+    || fail "Unsigned cua-driver digest check failed"
+  ok "Pinned standalone cua-driver staged and verified unsigned"
+else
+  info "Skipping bundled cua-driver staging (--cua-mode $CUA_MODE)"
 fi
-info "Staging pinned standalone cua-driver ($ARCH)..."
-node --import tsx/esm "$REPO_ROOT/scripts/stage-cua-driver-assets.ts" \
-  --archive "$CUA_ARCHIVE_FILE" \
-  --dest "$DESKTOP_OPERATION_PLUGIN" \
-  --target "darwin-$ARCH" \
-  || fail "Failed to stage standalone cua-driver assets"
-node --import tsx/esm "$REPO_ROOT/scripts/verify-cua-driver-digest.ts" \
-  --unsigned \
-  --target "darwin-$ARCH" \
-  --root "$DESKTOP_OPERATION_PLUGIN" \
-  || fail "Unsigned cua-driver digest check failed"
-ok "Pinned standalone cua-driver staged and verified unsigned"
+
+if [[ "$ARCH" == arm64 ]]; then
+  info "Building and staging Octopus native assistance helper, diagnostic fixture, and sealed resources..."
+  ASSIST_HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
+  ASSIST_RES_DIR="$RESOURCES/assist"
+  rm -rf "$ASSIST_RES_DIR"
+  mkdir -p "$ASSIST_HELPERS_DIR" "$ASSIST_RES_DIR"
+  ASSIST_SUP_JS="$DESKTOP_OPERATION_PLUGIN/lib/assist-supervisor.js"
+  ASSIST_WRK_JS="$DESKTOP_OPERATION_PLUGIN/lib/assist-worker.js"
+  [[ -f "$ASSIST_SUP_JS" && -f "$ASSIST_WRK_JS" ]] \
+    || fail "Missing built assist-supervisor.js or assist-worker.js in $DESKTOP_OPERATION_PLUGIN/lib"
+  cp "$ASSIST_SUP_JS" "$ASSIST_RES_DIR/assist-supervisor.js"
+  cp "$ASSIST_WRK_JS" "$ASSIST_RES_DIR/assist-worker.js"
+  node "$REPO_ROOT/scripts/build-assist-helper.mjs" \
+    --out "$ASSIST_HELPERS_DIR" \
+    --resources-out "$ASSIST_RES_DIR" \
+    --include-js "assist-supervisor.js:$ASSIST_RES_DIR/assist-supervisor.js" \
+    --include-js "assist-worker.js:$ASSIST_RES_DIR/assist-worker.js" \
+    || fail "Failed to build and seal Octopus native assistance helper"
+  ok "Octopus native assistance helper and sealed manifest staged"
+fi
 
 if [[ "$ARCH" == arm64 ]]; then
   info "Staging pinned agent-browser for first use without a network download..."
@@ -311,8 +342,12 @@ else
   /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
   node --import tsx/esm "$REPO_ROOT/scripts/desktop-macos-preparation.ts" refresh "$APP_BUNDLE"
   /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
+  if [[ "$ARCH" == arm64 ]]; then
+    node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-assist "$APP_BUNDLE" internal \
+      || fail "Post-seal assist helper identity check failed (internal)"
+  fi
   info "Running readiness checklist before sealing prepared bytes..."
-  if ! bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" "$APP_BUNDLE"; then
+  if ! DSH_DESKTOP_CUA_MODE="$CUA_MODE" bash "$REPO_ROOT/scripts/verify-desktop-bundle.sh" "$APP_BUNDLE"; then
     fail "Readiness checklist failed — no prepared application or DMG produced"
   fi
   if [[ "$PHASE" == prepare ]]; then
@@ -325,6 +360,10 @@ if [[ "$BUILD_MODE" == public ]]; then
   node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" "$APP_BUNDLE" \
     "$DSH_MAC_SIGNING_IDENTITY" "$DSH_MAC_TEAM_ID" "$REPO_ROOT/scripts/desktop-node-entitlements.plist"
   /usr/bin/codesign --force --entitlements "$REPO_ROOT/scripts/desktop-app-entitlements.plist" "${SIGN_ARGS[@]}" "$APP_BUNDLE"
+  if [[ "$ARCH" == arm64 ]]; then
+    node --import tsx/esm "$REPO_ROOT/scripts/sign-desktop-macos.ts" --verify-assist "$APP_BUNDLE" public "$DSH_MAC_TEAM_ID" \
+      || fail "Post-seal assist helper identity check failed (public)"
+  fi
 fi
 if ! /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"; then
   fail "codesign --verify failed after embedding"

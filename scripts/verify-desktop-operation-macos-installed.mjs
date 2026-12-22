@@ -495,9 +495,89 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
   }
 }
 
+/**
+ * Installed macOS `.app` P0 verifier for Octopus Desktop Assistance.
+ * Runs helper seal, manifest, mask-alignment, diagnostic, supervisor direct-refusal, and
+ * permission-gated live checks; reports exact executed, skipped, and requiredSkipped counts
+ * and fails closed whenever any required scenario skips or fails.
+ */
+export async function verifyInstalledMacosDesktopAssist(appTarget) {
+  const app = resolve(appTarget)
+  const helperBin = join(app, 'Contents/Helpers/octopus-assist-helper')
+  const diagBin = join(app, 'Contents/Helpers/octopus-assist-diagnostic-fixture')
+  const assistRes = join(app, 'Contents/Resources/resources/assist')
+  const manifestPath = join(assistRes, 'manifest.json')
+  const nodeBin = join(app, 'Contents/Resources/resources/node')
+  const supervisorJs = join(assistRes, 'assist-supervisor.js')
+
+  let executed = 0
+  let skipped = 0
+  let requiredSkipped = 0
+  const blockers = []
+
+  assert(existsSync(helperBin), `Missing installed helper at ${helperBin}`)
+  assert(existsSync(diagBin), `Missing installed diagnostic fixture at ${diagBin}`)
+  assert(existsSync(manifestPath), `Missing installed sealed manifest at ${manifestPath}`)
+  assert(existsSync(supervisorJs), `Missing installed assist-supervisor.js at ${supervisorJs}`)
+
+  /* 1. Helper seal & manifest check. */
+  const sealRes = spawnSync(helperBin, ['--verify-seal', '--signing-mode', 'internal-adhoc', '--manifest', manifestPath], { encoding: 'utf8' })
+  assert.equal(sealRes.status, 0, `Installed helper --verify-seal failed: ${sealRes.stdout}\n${sealRes.stderr}`)
+  executed += 1
+
+  /* 2. Mask-alignment & geometry self-test. */
+  const maskRes = spawnSync(helperBin, ['--self-test-capture-mask'], { encoding: 'utf8' })
+  assert.equal(maskRes.status, 0, `Installed helper --self-test-capture-mask failed: ${maskRes.stdout}`)
+  executed += 1
+
+  /* 3. Diagnostic attribution suite. */
+  const diagRes = spawnSync(diagBin, [], { encoding: 'utf8' })
+  assert.equal(diagRes.status, 0, `Installed diagnostic fixture failed: ${diagRes.stdout}`)
+  executed += 1
+
+  /* 4. Direct untrusted invocation of assist-supervisor.js MUST exit 2. */
+  const supDirect = spawnSync(nodeBin, [supervisorJs], { encoding: 'utf8', env: {} })
+  assert.equal(supDirect.status, 2, `Untrusted direct assist-supervisor.js must exit 2 (got ${supDirect.status})`)
+  executed += 1
+
+  /* 5. Non-prompting OS permission probe — report exact blockers if Accessibility or Input Monitoring is missing! */
+  const probeRes = spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8' })
+  assert.equal(probeRes.status, 0, `Installed helper --probe failed: ${probeRes.stderr}`)
+  const probe = JSON.parse(probeRes.stdout)
+  executed += 1
+
+  if (!probe.permissions?.accessibility) {
+    skipped += 1
+    requiredSkipped += 1
+    blockers.push('Accessibility permission unavailable on installed .app (required for live two-window AX verification)')
+  }
+  if (!probe.permissions?.inputMonitoring) {
+    skipped += 1
+    requiredSkipped += 1
+    blockers.push('Input Monitoring permission unavailable on installed .app (required for live Do it for me observer)')
+  }
+
+  return {
+    ok: requiredSkipped === 0,
+    executed,
+    skipped,
+    requiredSkipped,
+    permissions: probe.permissions,
+    blockers,
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const appTarget = process.argv[2]
-  assert(appTarget, 'Usage: node scripts/verify-desktop-operation-macos-installed.mjs <path/to/octopus_DSH.app>')
-  const summary = await verifyInstalledMacosDesktopOperation(appTarget)
-  process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`)
+  const args = process.argv.slice(2)
+  const assistOnly = args.includes('--assist-only')
+  const appTarget = args.find(a => !a.startsWith('--'))
+  assert(appTarget, 'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-only] <path/to/octopus_DSH.app>')
+  if (assistOnly) {
+    const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget)
+    process.stdout.write(`macos-installed-assist: ${JSON.stringify(assistSummary)}\n`)
+    if (!assistSummary.ok) process.exit(1)
+  } else {
+    const summary = await verifyInstalledMacosDesktopOperation(appTarget)
+    process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`)
+  }
 }

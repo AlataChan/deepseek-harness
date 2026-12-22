@@ -14,6 +14,11 @@ on:
         type: choice
         options: [internal, public]
         default: internal
+      cua_mode:
+        description: Cua Driver staging mode (bundled, download-prep, or excluded-baseline for size delta checks)
+        type: choice
+        options: [bundled, download-prep, excluded-baseline]
+        default: bundled
 permissions:
   contents: read
 concurrency:
@@ -29,6 +34,7 @@ jobs:
       RAYON_NUM_THREADS: '2'
       DSH_TELEMETRY_DISABLED: '1'
       DSH_DESKTOP_BUILD_MODE: ${{ inputs.build_mode || 'internal' }}
+      DSH_DESKTOP_CUA_MODE: ${{ inputs.cua_mode || 'bundled' }}
       DSH_BUILD_ARTIFACT_NAME: octopus_DSH_DMG-${{ inputs.architecture || 'arm64' }}-${{ github.run_id }}-${{ github.run_attempt }}
       DSH_BUILD_WORKFLOW: .github/workflows/desktop-macos.yml
       DSH_MAC_SIGNING_IDENTITY: ${{ vars.DSH_MAC_SIGNING_IDENTITY }}

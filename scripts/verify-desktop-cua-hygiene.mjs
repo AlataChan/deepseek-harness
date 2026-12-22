@@ -43,7 +43,7 @@ const FORBIDDEN_LICENSE_PATTERN = /\b(?:AGPL|GPL)(?:-[0-9.]+)?(?:-only|-or-later
  * Scan a packaged desktop `resources` directory for forbidden Cua perception, MPL Node runtime,
  * `ego-lite`, or GPL/AGPL artifacts and dependencies, and optionally verify staged Cua assets.
  * @param {string} resourcesDir
- * @param {{ requireCua?: boolean; platform?: 'darwin' | 'win32' }} [options]
+ * @param {{ requireCua?: boolean; cuaMode?: 'bundled' | 'download-prep' | 'excluded-baseline'; platform?: 'darwin' | 'win32' }} [options]
  * @returns {{ violations: string[]; scannedFiles: number; scannedManifests: number }}
  */
 export function scanDesktopCuaHygiene(resourcesDir, options = {}) {
@@ -95,7 +95,8 @@ export function scanDesktopCuaHygiene(resourcesDir, options = {}) {
     walk(root)
   }
 
-  if (options.requireCua === true) {
+  const cuaMode = options.cuaMode ?? 'bundled'
+  if (options.requireCua === true && cuaMode === 'bundled') {
     const platform = options.platform ?? (process.platform === 'win32' ? 'win32' : 'darwin')
     verifyStagedCuaTree(resourcesDir, platform, violations)
   }
@@ -273,6 +274,8 @@ export function verifyInstallerSizeDelta(
 function parseCli(argv) {
   let resourcesDir = ''
   let requireCua = false
+  /** @type {'bundled' | 'download-prep' | 'excluded-baseline'} */
+  let cuaMode = 'bundled'
   /** @type {'darwin' | 'win32' | undefined} */
   let platform
   let installerPath = ''
@@ -285,6 +288,12 @@ function parseCli(argv) {
       resourcesDir = resolve(argv[++i] ?? '')
     } else if (arg === '--require-cua') {
       requireCua = true
+    } else if (arg === '--cua-mode') {
+      const val = argv[++i]
+      if (val !== 'bundled' && val !== 'download-prep' && val !== 'excluded-baseline') {
+        throw new Error(`invalid --cua-mode: ${val}`)
+      }
+      cuaMode = val
     } else if (arg === '--platform') {
       const val = argv[++i]
       if (val !== 'darwin' && val !== 'win32') throw new Error(`invalid --platform: ${val}`)
@@ -305,7 +314,7 @@ function parseCli(argv) {
       throw new Error(`unknown argument: ${arg}`)
     }
   }
-  return { resourcesDir, requireCua, platform, installerPath, baselineBytes, maxDeltaBytes }
+  return { resourcesDir, requireCua, cuaMode, platform, installerPath, baselineBytes, maxDeltaBytes }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -313,6 +322,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (opts.resourcesDir !== '') {
     const report = scanDesktopCuaHygiene(opts.resourcesDir, {
       requireCua: opts.requireCua,
+      cuaMode: opts.cuaMode,
       ...(opts.platform === undefined ? {} : { platform: opts.platform }),
     })
     if (report.violations.length > 0) {

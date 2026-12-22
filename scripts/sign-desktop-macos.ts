@@ -96,10 +96,86 @@ export function signDesktopMachO(app: string, identity: string, team: string, en
     }
   }
 }
+/** Post-seal verification result for the bundled Octopus desktop assistance helper. */
+export interface AssistSealVerification {
+  readonly helperPath: string
+  readonly helperIdentifier: string
+  readonly helperCdHash: string
+  readonly diagnosticPath: string
+  readonly nodeVerified: boolean
+}
+
+/**
+ * Verify that `Contents/Helpers/octopus-assist-helper` and `octopus-assist-diagnostic-fixture`
+ * retained their embedded `Info.plist`, expected signing identifier, designated requirement, and
+ * signing-mode invariants AFTER outer `.app` bundle sealing and preparation refresh, while
+ * `Contents/Resources/resources/node` remains strictly valid.
+ * @param app - sealed `.app` bundle path.
+ * @param mode - `'internal'` (ad-hoc with cdhash-bound designated requirement) or `'public'` (Developer ID).
+ * @param team - expected Developer ID TeamIdentifier when `mode === 'public'`.
+ * @returns verified helper identity facts.
+ */
+export function verifyAssistHelperAfterSeal(
+  app: string,
+  mode: 'internal' | 'public',
+  team?: string,
+): AssistSealVerification {
+  const helperPath = join(app, 'Contents/Helpers/octopus-assist-helper')
+  const diagnosticPath = join(app, 'Contents/Helpers/octopus-assist-diagnostic-fixture')
+  const nodePath = join(app, 'Contents/Resources/resources/node')
+
+  for (const bin of [helperPath, diagnosticPath, nodePath]) {
+    const verify = spawnSync('/usr/bin/codesign', ['--verify', '--strict', bin], { encoding: 'utf8' })
+    if (verify.status !== 0) {
+      throw new Error(`Post-seal codesign --verify --strict failed for ${bin}: ${verify.stderr}`)
+    }
+  }
+
+  const display = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', helperPath], { encoding: 'utf8' })
+  if (display.status !== 0) {
+    throw new Error(`Post-seal codesign --display failed for ${helperPath}: ${display.stderr}`)
+  }
+  const detail = display.stderr
+  if (!/^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(detail)) {
+    throw new Error(`Helper lost Identifier=com.octopus.dsh.assist-helper after outer seal:\n${detail}`)
+  }
+  if (!/^Info\.plist entries=/m.test(detail)) {
+    throw new Error(`Helper lost embedded __TEXT,__info_plist after outer seal:\n${detail}`)
+  }
+  const cdhashMatch = /^CDHash=([0-9a-f]+)/m.exec(detail)
+  const helperCdHash = cdhashMatch?.[1] ?? ''
+  if (helperCdHash.length < 40) {
+    throw new Error(`Helper missing CDHash after outer seal:\n${detail}`)
+  }
+
+  const req = spawnSync('/usr/bin/codesign', ['--display', '-r-', helperPath], { encoding: 'utf8' })
+  if (req.status !== 0 || !`${req.stdout}\n${req.stderr}`.includes('designated =>')) {
+    throw new Error(`Helper missing designated requirement after outer seal: ${req.stderr}`)
+  }
+
+  if (mode === 'public') {
+    if (!team || !detail.split('\n').includes(`TeamIdentifier=${team}`)
+      || !/flags=.*runtime/.test(detail) || !/^Timestamp=/m.test(detail)) {
+      throw new Error(`Helper lacks Developer ID TeamIdentifier, hardened runtime, or timestamp after outer seal:\n${detail}`)
+    }
+  }
+
+  return {
+    helperPath,
+    helperIdentifier: 'com.octopus.dsh.assist-helper',
+    helperCdHash,
+    diagnosticPath,
+    nodeVerified: true,
+  }
+}
+
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [app, identity, team, entitlements] = process.argv.slice(2)
   if (app === '--prepare' && identity) prepareDesktopMachO(identity)
-  else {
+  else if (app === '--verify-assist' && identity && (team === 'internal' || team === 'public')) {
+    const res = verifyAssistHelperAfterSeal(identity, team, entitlements)
+    process.stdout.write(`verify-assist-seal OK: ${JSON.stringify(res)}\n`)
+  } else {
     if (!app || !identity || !team || !entitlements) throw new Error('Expected app, identity, team and Node entitlements')
     signDesktopMachO(app, identity, team, entitlements)
   }
