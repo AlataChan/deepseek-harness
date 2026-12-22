@@ -29,6 +29,10 @@ export interface SessionListEntry {
   origin?: 'subagent'
   /** Dedicated backing session hidden from ordinary sidebar lists and search. */
   hidden?: boolean
+  /** Read-only history entry that cannot be resumed, renamed, forked, or sent turns. */
+  readOnly?: boolean
+  /** Optional policy-derived display title for read-only history entries. */
+  displayTitle?: string
   cwd?: string
   /** Current host-computed projection values for list consumers. */
   projectionValues?: Readonly<Partial<SessionProjectionMap>>

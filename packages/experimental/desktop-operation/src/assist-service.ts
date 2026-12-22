@@ -265,23 +265,25 @@ export async function loadAssistManagedCredential(
   } catch (error: unknown) {
     throw new Error(`desktop-assist: failed to parse managed credential YAML: ${String(error)}`)
   }
-  if (typeof parsed !== 'object' || parsed === null) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('desktop-assist: managed credential file must be a YAML mapping')
   }
   const record = parsed as Record<string, unknown>
-  const entry = record[approvedCredentialRef]
-  let keyValue = ''
-  if (typeof entry === 'string') {
-    keyValue = entry.trim()
-  } else if (typeof entry === 'object' && entry !== null) {
-    const obj = entry as Record<string, unknown>
-    if (typeof obj.apiKey === 'string') keyValue = obj.apiKey.trim()
-    else if (typeof obj.value === 'string') keyValue = obj.value.trim()
-    else if (typeof obj.key === 'string') keyValue = obj.key.trim()
+  /* Require the official credentials-local version 1 layout (`version: 1` + `refs:`). */
+  if (record.version !== 1) {
+    throw new Error(
+      `desktop-assist: managed credential file must declare version: 1 with refs: (got ${String(record.version)})`,
+    )
   }
+  if (typeof record.refs !== 'object' || record.refs === null || Array.isArray(record.refs)) {
+    throw new Error('desktop-assist: managed credential file missing refs: mapping')
+  }
+  const refs = record.refs as Record<string, unknown>
+  const entry = refs[approvedCredentialRef]
+  const keyValue = typeof entry === 'string' ? entry.trim() : ''
   if (keyValue === '') {
     throw new Error(
-      `desktop-assist: approved credentialRef '${approvedCredentialRef}' is missing or empty in managed file (source: 'file' required)`,
+      `desktop-assist: approved credentialRef '${approvedCredentialRef}' is missing or empty in managed refs: (source: 'file' required)`,
     )
   }
 
@@ -313,7 +315,7 @@ export function createAssistReadOnlyHistoryPolicy(
         return { visible: false, readOnly: true }
       }
       const task = readTaskRow(String(header.id))
-      if (task === undefined || !task.teardownConfirmed) {
+      if (task === undefined || task.sessionId !== String(header.id) || !task.teardownConfirmed) {
         return { visible: false, readOnly: true }
       }
       return {
@@ -345,6 +347,7 @@ export class DesktopAssistRuntime {
   private observationPermitUsed = true
   private verifiedEditCount = 0
   private inFlightToolCall = false
+  private pendingTeardownConfirmation = false
   private readonly windowRevisions = new Map<number, number>()
   private readonly controlBindings = new Map<string, LocalControlBinding>()
   private readonly loggedAttachments = new Set<string>()
@@ -445,6 +448,25 @@ export class DesktopAssistRuntime {
         if (this.state === 'stopping' || this.state === 'terminated') {
           throw new Error('desktop-assist: launch cancelled before Agent publication')
         }
+        /* Durably record Start BEFORE granting live Agent authority! */
+        const targetStartTimeMs = ticket.targetStartTimeMs
+        const validStartTimeMs = typeof targetStartTimeMs === 'number' && Number.isFinite(targetStartTimeMs) && targetStartTimeMs > 0
+          ? targetStartTimeMs
+          : undefined
+        this.writer.recordTaskStart({
+          sessionId,
+          createdAtMs: this.nowMs(),
+          appDisplayName: ticket.appDisplayName,
+          mode: ticket.mode,
+          teardownConfirmed: false,
+          ...(validStartTimeMs !== undefined ? {
+            targetAppInstance: {
+              pid: ticket.targetPid,
+              startTimeMs: validStartTimeMs,
+              bundleId: ticket.targetBundleId,
+            },
+          } : {}),
+        })
         committed = true
         this.owningAgentId = agentId
         this.owningSessionId = sessionId
@@ -454,18 +476,6 @@ export class DesktopAssistRuntime {
         this.revocationController = new AbortController()
         this.transition('active')
         this.issueObservationPermit()
-        this.writer.recordTaskStart({
-          sessionId,
-          createdAtMs: this.nowMs(),
-          appDisplayName: ticket.appDisplayName,
-          mode: ticket.mode,
-          teardownConfirmed: false,
-          targetAppInstance: {
-            pid: ticket.targetPid,
-            startTimeMs: ticket.targetStartTimeMs ?? 0,
-            bundleId: ticket.targetBundleId,
-          },
-        })
       },
     }
   }
@@ -480,7 +490,7 @@ export class DesktopAssistRuntime {
 
   /** Pause and revoke current grant immediately on Take over or conflicting target input. */
   revokeAndPause(): void {
-    if (this.state === 'terminated' || this.state === 'stopping') return
+    if (this.state === 'terminated' || this.state === 'stopping' || this.state === 'unresolved') return
     this.grantGeneration += 1
     this.observationPermitUsed = true
     this.controlBindings.clear()
@@ -511,7 +521,10 @@ export class DesktopAssistRuntime {
     if (!this.revocationController.signal.aborted) {
       this.revocationController.abort(new LlmError('desktop-assist: grant revoked and terminated', 'ABORTED'))
     }
-    if (this.owningSessionId !== undefined) {
+    if (this.inFlightToolCall) {
+      /* Defer teardownConfirmed until in-flight helper execution settles! */
+      this.pendingTeardownConfirmation = true
+    } else if (this.owningSessionId !== undefined) {
       this.writer.markTaskTeardownConfirmed(this.owningSessionId)
     }
   }
@@ -590,7 +603,7 @@ export class DesktopAssistRuntime {
           this.controlBindings.set(controlRef, {
             controlRef,
             windowRef,
-            documentId: win.document || `win:${String(win.windowIndex)}`,
+            documentId: win.document.trim(),
             windowIndex: win.windowIndex,
             targetRevision: nextRev,
             role: ctrl.role,
@@ -687,6 +700,8 @@ export class DesktopAssistRuntime {
     const allowlisted = this.policy.editAllowlist.some(entry =>
       entry.bundleId === ticket.targetBundleId
       && entry.signingTeam === ticket.targetSigningTeam
+      && compareDottedVersions(ticket.targetVersion, entry.minVersion) >= 0
+      && compareDottedVersions(ticket.targetVersion, entry.maxVersion) <= 0
       && entry.controlRole === binding.role
       && (entry.controlIdentifier === undefined || entry.controlIdentifier === binding.identifier),
     )
@@ -700,24 +715,44 @@ export class DesktopAssistRuntime {
 
     this.inFlightToolCall = true
     const actionId = `act_${randomUUID()}`
+    let preparedCommitted = false
     let verifiedAcked = false
+    const hasValidatedIdentity = ticket.targetStartTimeMs !== undefined
+      && ticket.targetStartTimeMs > 0
+      && binding.documentId.length > 0
+      && (binding.identifier.length > 0)
     try {
       /* 1. Durable `prepared` write inside execute() BEFORE authorizing helper. */
-      this.writer.persistPrepared({
-        actionId,
-        sessionId,
-        toolCallId: input.toolCallId,
-        fieldLabel: binding.staticLabel || binding.identifier,
-        windowRef: binding.windowRef,
-        controlRef: binding.controlRef,
-        documentId: binding.documentId,
-        controlIdentifier: binding.identifier || binding.staticLabel,
-        sanitizedEvidence: 'prepared before helper submission',
-        createdAtMs: this.nowMs(),
-        updatedAtMs: this.nowMs(),
-      })
+      try {
+        this.writer.persistPrepared({
+          actionId,
+          sessionId,
+          toolCallId: input.toolCallId,
+          fieldLabel: binding.staticLabel || binding.identifier,
+          windowRef: binding.windowRef,
+          controlRef: binding.controlRef,
+          ...(binding.documentId.length > 0 ? { documentId: binding.documentId } : {}),
+          ...(binding.identifier.length > 0 ? { controlIdentifier: binding.identifier } : {}),
+          sanitizedEvidence: 'prepared before helper submission',
+          createdAtMs: this.nowMs(),
+          updatedAtMs: this.nowMs(),
+        })
+        preparedCommitted = true
+      } catch {
+        /* Prepared INSERT failed BEFORE helper was ever called -> guaranteed not-submitted, zero recovery! */
+        return this.formatEditResult(
+          actionId,
+          'not-submitted',
+          'Edit not submitted',
+          binding.staticLabel || binding.identifier,
+          binding.windowRef,
+          false,
+        )
+      }
 
-      this.transition('delivering')
+      if (this.state !== 'terminated') {
+        this.transition('delivering')
+      }
       const nativeResult = await this.helper.proposeEdit({
         targetPid: ticket.targetPid,
         windowIndex: binding.windowIndex,
@@ -733,11 +768,26 @@ export class DesktopAssistRuntime {
         || nativeResult.outcome === 'refused-quiet-period'
         || nativeResult.outcome === 'refused-value-changed'
         || nativeResult.outcome === 'refused-revoked') {
-        this.tryPersistFinalPhase(actionId, 'not-submitted', nativeResult.detail)
-        if (nativeResult.outcome === 'refused-focused' || nativeResult.outcome === 'refused-revoked') {
-          this.revokeAndPause()
-        } else {
-          this.transition('active')
+        const finalizedNotSubmitted = this.tryPersistFinalPhase(actionId, 'not-submitted', nativeResult.detail)
+        if (!finalizedNotSubmitted) {
+          /* `prepared` row still survives on disk -> MUST NOT claim not-submitted! */
+          if (this.state !== 'terminated') this.transition('unresolved')
+          return this.formatEditResult(
+            actionId,
+            'unknown',
+            'Result unknown. Check the field',
+            binding.staticLabel || binding.identifier,
+            binding.windowRef,
+            false,
+          )
+        }
+        /* Sticky termination: late refusal after Stop MUST NEVER flip terminated back to active! */
+        if (this.state !== 'terminated') {
+          if (nativeResult.outcome === 'refused-focused' || nativeResult.outcome === 'refused-revoked') {
+            this.revokeAndPause()
+          } else {
+            this.transition('active')
+          }
         }
         return this.formatEditResult(
           actionId,
@@ -751,13 +801,32 @@ export class DesktopAssistRuntime {
         )
       }
 
-      this.transition('verifying')
-      if (nativeResult.outcome === 'verified' && !input.signal?.aborted && this.grantGeneration === generation) {
+      if (this.state !== 'terminated') {
+        this.transition('verifying')
+      }
+      if (nativeResult.outcome === 'verified' && !input.signal?.aborted && this.grantGeneration === generation && this.state !== 'terminated') {
         try {
           this.writer.persistFinalPhase(actionId, 'verified', nativeResult.detail, this.nowMs())
           verifiedAcked = true
         } catch {
-          /* Durable verified write failed -> MUST treat as unresolved! */
+          /* Re-read disk: a late deadline-exceeded commit might have succeeded on disk! */
+          const onDisk = this.writer.getAction(actionId)
+          if (onDisk?.phase === 'verified') {
+            verifiedAcked = true
+            this.verifiedEditCount += 1
+            this.transition('active')
+            this.controlBindings.clear()
+            this.issueObservationPermit()
+            return this.formatEditResult(
+              actionId,
+              'verified',
+              'Edit verified',
+              binding.staticLabel || binding.identifier,
+              binding.windowRef,
+              false,
+              { verifiedCount: this.verifiedEditCount },
+            )
+          }
           this.tryPersistFinalPhase(actionId, 'unknown', 'durable verified write failed')
           this.transition('unresolved')
           return this.formatEditResult(
@@ -766,12 +835,11 @@ export class DesktopAssistRuntime {
             'Result unknown. Check the field',
             binding.staticLabel || binding.identifier,
             binding.windowRef,
-            true,
+            false,
           )
         }
         this.verifiedEditCount += 1
         this.transition('active')
-        /* Auto-continue under same live grant with fresh observation permit and fresh control refs. */
         this.controlBindings.clear()
         this.issueObservationPermit()
         return this.formatEditResult(
@@ -785,16 +853,20 @@ export class DesktopAssistRuntime {
         )
       }
 
-      /* Readback mismatch, timeout, AX error, or revocation/cancellation after possible submission -> unknown! */
+      /* Readback mismatch, timeout, AX error, or revocation/cancellation after possible submission -> unknown!
+         Sticky termination: NEVER overwrite `terminated` back to `unresolved`.
+         Recovery check becomes eligible ONLY after confirmed teardown AND validated target identity. */
       this.tryPersistFinalPhase(actionId, 'possibly-submitted', nativeResult.detail)
-      this.transition('unresolved')
+      if (this.state !== 'terminated') {
+        this.transition('unresolved')
+      }
       return this.formatEditResult(
         actionId,
         'unknown',
         'Result unknown. Check the field',
         binding.staticLabel || binding.identifier,
         binding.windowRef,
-        true,
+        this.state === 'terminated' && !this.pendingTeardownConfirmation && hasValidatedIdentity,
       )
     } catch (_execError: unknown) {
       if (verifiedAcked) {
@@ -808,19 +880,34 @@ export class DesktopAssistRuntime {
           { verifiedCount: this.verifiedEditCount },
         )
       }
-      /* Conservative schema-valid unknown result backed by acknowledged `prepared` record. */
+      if (!preparedCommitted) {
+        return this.formatEditResult(
+          actionId,
+          'not-submitted',
+          'Edit not submitted',
+          binding.staticLabel || binding.identifier,
+          binding.windowRef,
+          false,
+        )
+      }
       this.tryPersistFinalPhase(actionId, 'unknown', 'interrupted after prepared')
-      this.transition('unresolved')
+      if (this.state !== 'terminated') {
+        this.transition('unresolved')
+      }
       return this.formatEditResult(
         actionId,
         'unknown',
         'Result unknown. Check the field',
         binding.staticLabel || binding.identifier,
         binding.windowRef,
-        true,
+        this.state === 'terminated' && !this.pendingTeardownConfirmation && hasValidatedIdentity,
       )
     } finally {
       this.inFlightToolCall = false
+      if (this.pendingTeardownConfirmation && this.owningSessionId !== undefined) {
+        this.pendingTeardownConfirmation = false
+        this.writer.markTaskTeardownConfirmed(this.owningSessionId)
+      }
     }
   }
 
@@ -883,10 +970,21 @@ export class DesktopAssistRuntime {
    * exact allowed headers, absence of `anthropic-beta` / compaction headers, fixed tool schemas,
    * and absence of unauthorized fields on EVERY HTTP attempt including internal retries.
    */
-  createPreDispatchGuard(expectedAnonymousUserId: string): (request: DeepSeekPreDispatchRequest) => void {
+  createPreDispatchGuard(
+    expectedAnonymousUserId: string,
+    authorized?: {
+      readonly expectedApiKey?: string
+      readonly expectedSystemPrompt?: string
+      readonly expectedTaskText?: string
+      readonly allowedImageBase64s?: ReadonlySet<string>
+    },
+  ): (request: DeepSeekPreDispatchRequest) => void {
     const expectedGeneration = this.grantGeneration
     return (request: DeepSeekPreDispatchRequest) => {
-      if (this.state !== 'active' || this.activeTicket === undefined || this.verifiedRoute === undefined) {
+      if (this.revocationController.signal.aborted
+        || this.state !== 'active'
+        || this.activeTicket === undefined
+        || this.verifiedRoute === undefined) {
         throw new LlmError(`desktop-assist: blocked dispatch while state=${this.state}`, 'ABORTED')
       }
       if (this.grantGeneration !== expectedGeneration) {
@@ -929,8 +1027,11 @@ export class DesktopAssistRuntime {
         || !lowerHeaders.get('x-api-key')) {
         throw new LlmError('desktop-assist: missing or mismatched required HTTP headers', 'INVALID_REQUEST')
       }
+      if (authorized?.expectedApiKey !== undefined && lowerHeaders.get('x-api-key') !== authorized.expectedApiKey) {
+        throw new LlmError('desktop-assist: blocked dispatch with mismatched API key', 'INVALID_REQUEST')
+      }
 
-      /* Inspect serialized JSON body: allowlist top-level fields, fixed tools, zero Files/handles. */
+      /* Inspect serialized JSON body: allowlist top-level fields, fixed tools, exact content & image policy. */
       let body: Record<string, unknown>
       try {
         body = JSON.parse(request.payload) as Record<string, unknown>
@@ -950,6 +1051,9 @@ export class DesktopAssistRuntime {
       if (body.model !== ASSIST_APPROVED_MODEL_ID) {
         throw new LlmError('desktop-assist: payload model mismatch', 'INVALID_REQUEST')
       }
+      if (authorized?.expectedSystemPrompt !== undefined && body.system !== authorized.expectedSystemPrompt) {
+        throw new LlmError('desktop-assist: blocked dispatch with unauthorized system prompt', 'INVALID_REQUEST')
+      }
       const allowedTools = new Set(this.admittedToolNames())
       if (Array.isArray(body.tools)) {
         for (const t of body.tools) {
@@ -961,6 +1065,43 @@ export class DesktopAssistRuntime {
       }
       if (request.payload.includes('"file_id"')) {
         throw new LlmError('desktop-assist: blocked provider Files API file_id reference', 'INVALID_REQUEST')
+      }
+
+      /* Verify image blocks against active imagePolicy (zero images in text-only mode; only logged masked bytes in masked mode). */
+      const allowImages = this.activeTicket.imagePolicy === 'masked' && this.policy.imageAssistEnabled
+      const messages = Array.isArray(body.messages) ? body.messages : []
+      let sawExpectedTask = authorized?.expectedTaskText === undefined
+      const inspectContentBlock = (blk: unknown): void => {
+        if (typeof blk !== 'object' || blk === null) return
+        const b = blk as Record<string, unknown>
+        if (b.type === 'text' && typeof b.text === 'string' && authorized?.expectedTaskText !== undefined) {
+          if (b.text.includes(authorized.expectedTaskText)) sawExpectedTask = true
+        }
+        if (b.type === 'image') {
+          if (!allowImages) {
+            throw new LlmError('desktop-assist: blocked image block while task is text-only', 'INVALID_REQUEST')
+          }
+          const src = typeof b.source === 'object' && b.source !== null ? b.source as Record<string, unknown> : undefined
+          if (src?.type !== 'base64' || typeof src.data !== 'string') {
+            throw new LlmError('desktop-assist: blocked non-base64 image source', 'INVALID_REQUEST')
+          }
+          if (authorized?.allowedImageBase64s !== undefined && !authorized.allowedImageBase64s.has(src.data)) {
+            throw new LlmError('desktop-assist: blocked unlogged or unauthorized image bytes', 'INVALID_REQUEST')
+          }
+        }
+        if (b.type === 'tool_result' && Array.isArray(b.content)) {
+          for (const nested of b.content) inspectContentBlock(nested)
+        }
+      }
+      for (const msg of messages) {
+        if (typeof msg !== 'object' || msg === null) continue
+        const content = (msg as Record<string, unknown>).content
+        if (Array.isArray(content)) {
+          for (const blk of content) inspectContentBlock(blk)
+        }
+      }
+      if (!sawExpectedTask) {
+        throw new LlmError('desktop-assist: blocked dispatch missing authorized task text', 'INVALID_REQUEST')
       }
     }
   }
@@ -979,11 +1120,13 @@ export class DesktopAssistRuntime {
     actionId: string,
     phase: Exclude<AssistActionPhase, 'prepared'>,
     evidence: string,
-  ): void {
+  ): boolean {
     try {
       this.writer.persistFinalPhase(actionId, phase, evidence, this.nowMs())
+      return true
     } catch {
-      /* Preserve acknowledged `prepared` row when every final SQLite write fails. */
+      /* Preserve acknowledged `prepared` row when final SQLite write fails. */
+      return false
     }
   }
 
@@ -1010,4 +1153,16 @@ export class DesktopAssistRuntime {
       ...(value === undefined ? {} : { value }),
     }
   }
+}
+
+function compareDottedVersions(a: string, b: string): number {
+  const pa = a.split('.').map(part => Number.parseInt(part, 10) || 0)
+  const pb = b.split('.').map(part => Number.parseInt(part, 10) || 0)
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] ?? 0
+    const db = pb[i] ?? 0
+    if (da !== db) return da < db ? -1 : 1
+  }
+  return 0
 }

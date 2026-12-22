@@ -82,7 +82,8 @@ export class SessionHistoryController {
     const beforeSeq = request.beforeSeq === undefined
       ? undefined
       : SessionLogOffset(request.beforeSeq)
-    using source = await this.sourceFor(request.address, signal, false)
+    const resolved = await this.sourceFor(request.address, signal, false)
+    using source = resolved.observation
     signal.throwIfAborted()
     const sourceLog = source.events
     const sourceCursor: SessionSeqCursor = sourceLog.at(-1)?.seq ?? -1
@@ -176,7 +177,8 @@ export class SessionHistoryController {
     const onAbort = (): void => { notify() }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      using source = await this.sourceFor(address, signal, true)
+      const { observation: source, isReadOnly } = await this.sourceFor(address, signal, true)
+      using _ownedSource = source
       const events = source.events
       signal.throwIfAborted()
       const cursor = source.cursor
@@ -190,7 +192,6 @@ export class SessionHistoryController {
       // including larger revisions from a retired Agent; later revision
       // resets reach Client continuity validation.
       const assistantStreamOrdinalCut = assistantStreamOrdinal
-      const isReadOnly = this.isReadOnlyHeader(source.header)
       yield {
         type: 'snapshot',
         header: wireHeader(source.header, isReadOnly),
@@ -202,7 +203,11 @@ export class SessionHistoryController {
           : projectionBlock(source.projections),
         ...assistantStream === undefined ? {} : { assistantStream },
       }
-      if (!isReadOnly && address.kind === 'session' && source.source === 'prepared') {
+      /* Cold read-only history closes right after yielding its frozen snapshot without promoting or tailing. */
+      if (isReadOnly) {
+        return
+      }
+      if (address.kind === 'session' && source.source === 'prepared') {
         const promotion = source.retain()
         try {
           this.promote(promotion)
@@ -241,16 +246,11 @@ export class SessionHistoryController {
     }
   }
 
-  private isReadOnlyHeader(header: SessionHeader): boolean {
-    const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(header.agentPreset)
-    return policy !== undefined && policy.evaluateHeader(header).visible
-  }
-
   private async sourceFor(
     address: SessionAddress,
     signal: AbortSignal,
     withProjections: boolean,
-  ): Promise<SessionObservation> {
+  ): Promise<{ readonly observation: SessionObservation; readonly isReadOnly: boolean }> {
     const sessionId = addressId(address)
     try {
       const observation = await this.ctx.sessionQuery.observeSession(sessionId, {
@@ -258,12 +258,15 @@ export class SessionHistoryController {
         projectionMode: withProjections || address.kind === 'subagent' ? 'all' : 'none',
       })
       const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(observation.header.agentPreset)
+      let isReadOnly = false
       if (policy !== undefined) {
-        if (!policy.evaluateHeader(observation.header).visible) {
+        const decision = policy.evaluateHeader(observation.header)
+        if (!decision.visible) {
           observation[Symbol.dispose]()
           rejectNotFound(address)
         }
-      } else if (observation.header.cwd === undefined) {
+        isReadOnly = true
+      } else if (observation.header.agentPreset === 'desktop-assist' || observation.header.cwd === undefined) {
         observation[Symbol.dispose]()
         rejectNotFound(address)
       }
@@ -278,7 +281,7 @@ export class SessionHistoryController {
         observation[Symbol.dispose]()
         throw error
       }
-      return observation
+      return { observation, isReadOnly }
     } catch (error: unknown) {
       if (error instanceof SessionQueryError
         && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') rejectNotFound(address)

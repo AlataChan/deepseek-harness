@@ -422,9 +422,21 @@ export class ApiSessionAgentController {
     return { agent: handle.agent, handle }
   }
 
+  private isReservedReadOnlyPreset(preset: string | undefined): boolean {
+    return preset === 'desktop-assist'
+      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(preset) !== undefined
+  }
+
   private liveAgent(sessionId: SessionId): ApiSessionAgentResult | undefined {
     const agent = this.ctx.agents.get(sessionId)
     if (agent === undefined) return undefined
+    if (this.isReservedReadOnlyPreset(agent.session.header.agentPreset)) {
+      return {
+        error: new RemoteError('session/agent-busy', `session "${sessionId}" is read-only desktop assistance history`, {
+          reason: 'read-only desktop assistance history',
+        }),
+      }
+    }
     return hasApiSessionSubagentOwner(this.ctx, agent.session, agent)
       ? { error: apiSessionSubagentOwnershipError(sessionId) }
       : { agent }
@@ -506,7 +518,7 @@ export class ApiSessionAgentController {
     sessionId: SessionId,
     observation: SessionObservation,
   ): Promise<Agent> {
-    if (this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(observation.header.agentPreset) !== undefined) {
+    if (this.isReservedReadOnlyPreset(observation.header.agentPreset)) {
       throw new ApiSessionReadOnly(sessionId)
     }
     if (observation.header.id !== sessionId || observation.header.cwd === undefined) {

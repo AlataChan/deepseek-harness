@@ -136,6 +136,7 @@ export function reconcileAssistActionOutcome(
   action: AssistActionRecord,
   sessionEvidence: SessionActionEvidence,
   taskTerminated: boolean,
+  hasValidatedTargetIdentity?: boolean,
 ): ReconciledActionPresentation {
   const effectivePhase: AssistActionPhase = action.phase === 'prepared' && taskTerminated
     ? 'possibly-submitted'
@@ -189,13 +190,18 @@ export function reconcileAssistActionOutcome(
     }
   }
 
-  /* `prepared`, `possibly-submitted`, or `unknown` -> unresolved; Recovery check eligible once terminated. */
+  /* `prepared`, `possibly-submitted`, or `unknown` -> unresolved; Recovery check eligible ONLY once terminated
+     AND validated original app instance, document, and control identity exist (plan line 228). */
+  const actionHasIdentity = isNonEmptyString(action.documentId)
+    && !action.documentId.startsWith('win:')
+    && isNonEmptyString(action.controlIdentifier)
+  const identityOk = hasValidatedTargetIdentity ?? actionHasIdentity
   return {
     actionId: action.actionId,
     durablePhase: action.phase,
     effectivePhase,
     label: 'Result unknown. Check the field',
-    recoveryEligible: taskTerminated,
+    recoveryEligible: taskTerminated && identityOk,
   }
 }
 
@@ -250,8 +256,28 @@ export class AssistActionsWriter {
     let existed = false
     try {
       const st = await lstat(actual)
-      existed = st.size > 0
-    } catch {
+      if (!st.isFile()) {
+        throw new Error(`desktop-assist: database path '${actual}' is not a regular file`)
+      }
+      if (st.size === 0) {
+        throw new Error(`desktop-assist: refusing to bootstrap pre-existing 0-byte database file '${actual}'`)
+      }
+      existed = true
+    } catch (error: unknown) {
+      const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : undefined
+      if (code !== 'ENOENT') throw error
+      /* Main DB does not exist yet: refuse to bootstrap if orphaned SQLite sidecars survive! */
+      for (const suffix of ['-wal', '-shm', '-journal']) {
+        try {
+          await lstat(`${actual}${suffix}`)
+          throw new Error(`desktop-assist: refusing to bootstrap new database while orphaned sidecar '${actual}${suffix}' exists`)
+        } catch (sidecarErr: unknown) {
+          const sCode = typeof sidecarErr === 'object' && sidecarErr !== null && 'code' in sidecarErr
+            ? String(sidecarErr.code)
+            : undefined
+          if (sCode !== 'ENOENT' && sCode !== 'ENOTDIR') throw sidecarErr
+        }
+      }
       existed = false
     }
 
@@ -285,8 +311,22 @@ export class AssistActionsWriter {
         const preUnit = db.prepare('SELECT version FROM units WHERE name = ?').get(DESKTOP_ASSIST_ACTIONS_DOMAIN) as
           | { version: number }
           | undefined
-        if (preUnit !== undefined && (preUnit.version > DESKTOP_ASSIST_ACTIONS_VERSION || preUnit.version < 1)) {
-          throw new Error(`desktop-assist: unsupported desktop_assist_actions version ${String(preUnit.version)}`)
+        if (preUnit !== undefined) {
+          if (preUnit.version > DESKTOP_ASSIST_ACTIONS_VERSION || preUnit.version < 1) {
+            throw new Error(`desktop-assist: unsupported desktop_assist_actions version ${String(preUnit.version)}`)
+          }
+          /* Never silently recreate dropped physical tables for an already-initialized domain! */
+          for (const table of [tasksTableName(), actionsTableName()]) {
+            const tbl = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as
+              | { name: string; sql: string | null }
+              | undefined
+            if (tbl === undefined) {
+              throw new Error(`desktop-assist: corrupt database missing required table '${table}' for initialized unit`)
+            }
+            if (typeof tbl.sql !== 'string' || !/\bPRIMARY\s+KEY\b/i.test(tbl.sql)) {
+              throw new Error(`desktop-assist: corrupt database table '${table}' missing PRIMARY KEY constraint`)
+            }
+          }
         }
         if (preUnit === undefined) {
           for (const table of [tasksTableName(), actionsTableName()]) {
@@ -728,7 +768,9 @@ export async function readAssistActionsSnapshot(
     if (task === undefined || !task.teardownConfirmed) return false
     /* Plan line 228: require validated original app instance, window, document, and control identity. */
     if (task.targetAppInstance === undefined) return false
-    if (!isNonEmptyString(action.documentId) || !isNonEmptyString(action.controlIdentifier)) return false
+    if (!isNonEmptyString(action.documentId) || action.documentId.startsWith('win:') || !isNonEmptyString(action.controlIdentifier)) {
+      return false
+    }
     const sessionLogMissing = options.existingSessionLogIds !== undefined
       && !options.existingSessionLogIds.has(action.sessionId)
     const unresolved = action.phase === 'prepared'
@@ -758,7 +800,7 @@ function isValidTargetAppInstance(value: unknown): value is AssistTargetAppInsta
     && r.pid > 0
     && typeof r.startTimeMs === 'number'
     && Number.isFinite(r.startTimeMs)
-    && r.startTimeMs >= 0
+    && r.startTimeMs > 0
     && isNonEmptyString(r.bundleId)
 }
 

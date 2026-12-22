@@ -129,6 +129,23 @@ function connectionOf(ctx: Context): SessionLogConnection {
  * @param request - authenticated Fetch request with a required `sessionId` query.
  * @returns the Markdown response, or a sanitized status for invalid, missing, or unavailable reads.
  */
+function isExportHeaderAdmitted(
+  ctx: Context,
+  header: { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string },
+): boolean {
+  const presets = ctx.get('agentPresets') as {
+    readOnlyHistoryPolicyFor?: (preset: string | undefined) => { evaluateHeader: (h: unknown) => { visible: boolean } } | undefined
+  } | undefined
+  const policy = presets?.readOnlyHistoryPolicyFor?.(header.agentPreset)
+  if (policy !== undefined) {
+    return policy.evaluateHeader(header).visible
+  }
+  if (header.agentPreset === 'desktop-assist') {
+    return false
+  }
+  return true
+}
+
 async function sessionMarkdownResponse(ctx: Context, request: Request): Promise<Response> {
   const sessionIdValue = new URL(request.url).searchParams.get('sessionId')
   if (sessionIdValue === null || sessionIdValue.length === 0) {
@@ -145,6 +162,9 @@ async function sessionMarkdownResponse(ctx: Context, request: Request): Promise<
     request.signal.throwIfAborted()
     const snapshot = await sessionQuery.readSession(sessionId)
     request.signal.throwIfAborted()
+    if (!isExportHeaderAdmitted(ctx, snapshot.session)) {
+      return new Response('session not found', { status: 404 })
+    }
     return new Response(formatSessionMarkdown(snapshot.events), {
       headers: { 'content-type': 'text/markdown; charset=utf-8' },
     })
@@ -200,14 +220,28 @@ async function sessionLogExportResponse(
     await flushLiveSessionLog(deps, sessionId, request.signal)
     rootContent = await readSessionLogText(deps.sessionPersistence, sessionId, request.signal)
     request.signal.throwIfAborted()
-  } catch {
+  } catch (error: unknown) {
     request.signal.throwIfAborted()
+    if (isSessionNotFound(error)) return new Response('session not found', { status: 404 })
     // Root preparation failure (flush, open, or read): answer 500 without
     // echoing the error, which may carry absolute host paths into the
     // browser error bar.
     return new Response('session log export failed to read the stored log', { status: 500 })
   }
   if (rootContent === undefined) {
+    return new Response('session not found', { status: 404 })
+  }
+  const firstLine = rootContent.split('\n', 1)[0] ?? ''
+  try {
+    const parsed: unknown = JSON.parse(firstLine)
+    if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) {
+      return new Response('session not found', { status: 404 })
+    }
+    const header = parsed as { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string }
+    if (!isExportHeaderAdmitted(ctx, header)) {
+      return new Response('session not found', { status: 404 })
+    }
+  } catch {
     return new Response('session not found', { status: 404 })
   }
   const response = new Response(

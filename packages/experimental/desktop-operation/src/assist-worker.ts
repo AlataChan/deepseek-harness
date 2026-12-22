@@ -130,6 +130,9 @@ export function callHelperJson(
   writeAllFd(socketFd, frame)
   const hdr = readExactFd(socketFd, ASSIST_FRAME_HEADER_SIZE)
   const meta = sequencer.acceptHeader(hdr)
+  if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) {
+    throw new Error(`desktop-assist-worker: expected JSON reply frame (got type ${String(meta.frameType)})`)
+  }
   const payload = meta.payloadLength > 0 ? readExactFd(socketFd, meta.payloadLength) : Buffer.alloc(0)
   return JSON.parse(payload.toString('utf8')) as Record<string, unknown>
 }

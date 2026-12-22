@@ -63,8 +63,14 @@ export interface ReadOnlyHistoryPolicy {
   }
 }
 
-/** Admission guard restricting generic mount/select/recompose/inheritance of a reserved preset. */
-export type ReservedPresetGuard = (operation: 'mount' | 'select' | 'recompose' | 'composeFrom', ctx?: Context) => void
+/** Reserved unlisted preset IDs denied from generic operations unless an authorized guard admits the caller. */
+const BUILT_IN_RESERVED_PRESETS = new Set<string>(['desktop-assist'])
+
+/** Admission guard restricting generic mount/select/recompose/inheritance/resolve/acquireScope of a reserved preset. */
+export type ReservedPresetGuard = (
+  operation: 'mount' | 'select' | 'recompose' | 'composeFrom' | 'resolve' | 'acquireScope',
+  ctx?: Context,
+) => void
 
 /** Registry of YAML-declared presets and the revisions live Agents retain. */
 export class AgentPresetRegistry extends TypertRemoteService {
@@ -240,6 +246,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
    */
   async resolve(id?: string): Promise<AgentPreset> {
     const wanted = id ?? this.defaultId
+    this.assertPresetAdmitted(wanted, 'resolve')
     const record = this.definitions.get(wanted)
     if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
       { agentPreset: wanted, available: [...this.definitions.keys()] })
@@ -346,6 +353,26 @@ export class AgentPresetRegistry extends TypertRemoteService {
     }
   }
 
+  private assertPresetAdmitted(
+    presetId: string | undefined,
+    operation: 'mount' | 'select' | 'recompose' | 'composeFrom' | 'resolve' | 'acquireScope',
+    ctx?: Context,
+  ): void {
+    if (presetId === undefined) return
+    const guard = this.reservedPresetGuards.get(presetId)
+    if (guard !== undefined) {
+      guard(operation, ctx)
+      return
+    }
+    if (BUILT_IN_RESERVED_PRESETS.has(presetId)) {
+      throw new RemoteError(
+        'agent-preset/reserved',
+        `preset "${presetId}" is reserved and cannot be used through generic ${operation}`,
+        { agentPreset: presetId, operation },
+      )
+    }
+  }
+
   /** Bind an unpublished Agent to the current preset revision.
    * @param ctx Agent context from its setup callback.
    * @param id Requested preset, or the default.
@@ -353,7 +380,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
    */
   async mount(ctx: Context, id?: string): Promise<AgentPreset> {
     const wanted = id ?? this.defaultId
-    this.reservedPresetGuards.get(wanted)?.('mount', ctx)
+    this.assertPresetAdmitted(wanted, 'mount', ctx)
     const generation = await this.retain(wanted)
     try {
       await this.bind(ctx, generation)
@@ -377,7 +404,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
       }
       return undefined
     }
-    this.reservedPresetGuards.get(generation.mount.presetId)?.('composeFrom', ctx)
+    this.assertPresetAdmitted(generation.mount.presetId, 'composeFrom', ctx)
     // A child has no existing binding, so this path has no asynchronous cleanup.
     const key = scopeOf(ctx)
     if (key === undefined) throw new Error('Child preset binding requires a scope')
@@ -408,7 +435,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns The bound identity.
    */
   async recompose(ctx: Context, id: string): Promise<AgentPreset> {
-    this.reservedPresetGuards.get(id)?.('recompose', ctx)
+    this.assertPresetAdmitted(id, 'recompose', ctx)
     const preset = await this.mount(ctx, id)
     try { this.owner.emit('tools/change') }
     catch (error) { this.owner.logger.warn(`Preset tools observer: ${String(error)}`) }
@@ -431,7 +458,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
    */
   @Remote('select')
   async select(agent: Agent, agentPreset: string): Promise<string> {
-    this.reservedPresetGuards.get(agentPreset)?.('select', agent.ctx)
+    this.assertPresetAdmitted(agentPreset, 'select', agent.ctx)
     const turn = (this.switches.get(agent.id) ?? Promise.resolve()).then(async () => {
       const boundary = this.owner.agents.turnBoundaryOf(agent.session)
       if (boundary.openTurnStartSeq !== null || boundary.lastTurn > 0) {
@@ -454,7 +481,9 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns A revision lease; dispose it after the scoped read completes.
    */
   async acquireScope(id?: string): Promise<{ key: ScopeKey } & AsyncDisposable> {
-    const generation = await this.retain(id)
+    const wanted = id ?? this.defaultId
+    this.assertPresetAdmitted(wanted, 'acquireScope')
+    const generation = await this.retain(wanted)
     let disposed = false
     return { key: generation.key, [Symbol.asyncDispose]: async () => {
       if (disposed) return

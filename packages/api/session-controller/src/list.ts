@@ -179,7 +179,7 @@ export class ApiSessionList {
           if (readOnlyEval.visible) {
             cold.push(record.header)
           }
-        } else if (record.header.cwd !== undefined) {
+        } else if (record.header.agentPreset !== 'desktop-assist' && record.header.cwd !== undefined) {
           cold.push(record.header)
         }
       }
@@ -262,7 +262,7 @@ export class ApiSessionList {
           if (this.isHiddenSession(record.header.id)) return false
           const readOnlyEval = this.evaluateReadOnlyHistory(record.header)
           if (readOnlyEval !== undefined) return readOnlyEval.visible
-          return record.header.cwd !== undefined
+          return record.header.agentPreset !== 'desktop-assist' && record.header.cwd !== undefined
         })
         .map(record => record.header.id))
       if (visibleIds.size === 0) return { items: [], hasMore: false }

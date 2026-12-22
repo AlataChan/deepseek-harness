@@ -258,7 +258,7 @@ describe('durable 3-phase publication, live teardown, and replacement reconcilia
     now: number
   } {
     const files = new Map<string, string>()
-    const state = {
+    const state: TeardownPlatformOps & { readonly files: Map<string, string>; now: number } = {
       files,
       now: 1000,
       async mkdir() {},
@@ -275,8 +275,8 @@ describe('durable 3-phase publication, live teardown, and replacement reconcilia
       async statPath() { return { dev: '1', ino: '2' } },
       probeProcessGroupAlive: () => false,
       inspectProcess: () => undefined,
-      waitpidNoHang: () => 'exited' as const,
-      signalProcess: () => 'ok' as const,
+      waitpidNoHang: () => 'exited',
+      signalProcess: () => 'ok',
       scanTokenHolders: async () => ({ complete: true, holders: [] }),
       probeSentinelEof: async () => true,
       probeFlockFree: async () => true,
@@ -426,7 +426,21 @@ describe('durable 3-phase publication, live teardown, and replacement reconcilia
         : undefined,
       waitpidNoHang: () => 'running',
     })
-    const supRec: ActiveTeardownRecord = { ...baseRecord, phase: 'supervisor-spawned', helperPid: undefined, helperPgid: undefined, helperStartTime: undefined, helperPath: undefined }
+    const supRec: ActiveTeardownRecord = {
+      schemaVersion: 1,
+      runId: baseRecord.runId,
+      phase: 'supervisor-spawned',
+      createdAtMs: baseRecord.createdAtMs,
+      canonicalLockPath: baseRecord.canonicalLockPath,
+      legacyLockPaths: baseRecord.legacyLockPaths,
+      tokenPath: baseRecord.tokenPath,
+      tokenDev: baseRecord.tokenDev,
+      tokenInode: baseRecord.tokenInode,
+      supervisorPid: 200,
+      supervisorPgid: 200,
+      supervisorStartTime: 't-sup',
+      supervisorPath: '/app/node',
+    }
     await publishActiveTeardownRecord(path, supRec, noStopOps)
     const noStopRes = await teardownLiveAssistRun(path, supRec, { deadlineMs: 1300, shutdownGraceMs: 50 }, noStopOps)
     expect(noStopRes.confirmed).toBe(false)

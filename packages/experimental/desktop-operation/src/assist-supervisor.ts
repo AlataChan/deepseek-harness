@@ -18,8 +18,8 @@ import {
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
 } from './assist-config.ts'
-import { acquireDesktopLeaseSet } from './lease.ts'
-import { lockFilePath } from './state-directory.ts'
+import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
+import { lockFilePath, resolveCanonicalAssistAppDataDirectory } from './state-directory.ts'
 
 /** Signing mode enforced by the pre-launch helper signature verifier. */
 export type AssistSigningVerificationMode = 'internal-adhoc' | 'public-developer-id'
@@ -188,7 +188,7 @@ export class ChainLivenessWatchdog {
   }
 
   /** Start periodic deadline evaluation at `tickMs`. */
-  start(tickMs: number = 25): void {
+  start(tickMs: number = 10): void {
     if (this.timer !== undefined) return
     this.timer = setInterval(() => {
       this.evaluate()
@@ -210,11 +210,18 @@ export class ChainLivenessWatchdog {
       return
     }
     const now = this.ops.nowMs()
-    if (now - this.lastShellVerifiedMs >= this.revocationBudgetMs) {
+    const shellExpired = now - this.lastShellVerifiedMs >= this.revocationBudgetMs
+    const downstreamExpired = now - this.lastDownstreamVerifiedMs >= this.revocationBudgetMs
+    if (shellExpired && downstreamExpired) {
+      const oldest = Math.min(this.lastShellVerifiedMs, this.lastDownstreamVerifiedMs)
+      this.triggerLoss(this.lastShellVerifiedMs <= this.lastDownstreamVerifiedMs ? 'shell-hang' : 'downstream-heartbeat-miss', oldest)
+      return
+    }
+    if (shellExpired) {
       this.triggerLoss('shell-hang', this.lastShellVerifiedMs)
       return
     }
-    if (now - this.lastDownstreamVerifiedMs >= this.revocationBudgetMs) {
+    if (downstreamExpired) {
       this.triggerLoss('downstream-heartbeat-miss', this.lastDownstreamVerifiedMs)
     }
   }
@@ -307,7 +314,7 @@ export class ChainLivenessWatchdog {
     }
 
     const totalBudgetEnd = baselineMs + this.revocationBudgetMs + this.shutdownGraceMs
-    const remainingGrace = Math.max(0, Math.min(this.shutdownGraceMs, totalBudgetEnd - this.ops.nowMs()))
+    const remainingGrace = Math.max(0, Math.min(this.shutdownGraceMs, totalBudgetEnd - this.ops.nowMs() - 15))
     this.graceTimer = setTimeout(() => {
       this.graceTimer = undefined
       this.issueForceKill()
@@ -373,6 +380,7 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   const helperPid = child.pid ?? -1
   const helperPgid = helperPid
   let childExited = false
+  let retiredPgid = false
   const exited = new Promise<number>((resolve) => {
     child.once('error', () => {
       childExited = true
@@ -384,19 +392,26 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     })
   })
 
-  const isGroupAndChildGone = (): boolean => childExited && (helperPgid <= 0 || !ops.isProcessGroupAlive(helperPgid))
+  const probeGroupActive = (): boolean => {
+    if (helperPgid <= 0 || retiredPgid) return false
+    const alive = ops.isProcessGroupAlive(helperPgid)
+    if (!alive) retiredPgid = true
+    return alive
+  }
+
+  const isGroupAndChildGone = (): boolean => childExited && !probeGroupActive()
 
   const watchdog = new ChainLivenessWatchdog(policy, {
     nowMs: ops.nowMs,
     onRevoke: () => {
-      if (helperPgid > 0 && ops.isProcessGroupAlive(helperPgid)) {
+      if (probeGroupActive()) {
         ops.killTarget(-helperPgid, 'SIGTERM')
       } else if (!childExited && helperPid > 0) {
         ops.killTarget(helperPid, 'SIGTERM')
       }
     },
     onForceKill: () => {
-      if (helperPgid > 0 && ops.isProcessGroupAlive(helperPgid)) {
+      if (probeGroupActive()) {
         ops.killTarget(-helperPgid, 'SIGKILL')
       } else if (!childExited && helperPid > 0) {
         ops.killTarget(helperPid, 'SIGKILL')
@@ -404,7 +419,7 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     },
     isChildExited: isGroupAndChildGone,
   })
-  watchdog.start(25)
+  watchdog.start(10)
 
   void exited.then(() => {
     if (isGroupAndChildGone()) {
@@ -501,13 +516,19 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
   let leaseSet: Awaited<ReturnType<typeof acquireDesktopLeaseSet>> | undefined
 
   try {
+    const canonicalRoot = resolveCanonicalAssistAppDataDirectory(process.env)
+    if (canonicalRoot === undefined) {
+      process.stderr.write('desktop-assist: OCTOPUS_APP_DATA is required for canonical lock ownership\n')
+      return 1
+    }
+    let childExitedEarly = false
     for await (const line of rl) {
       if (line.trim() === '') continue
       const msg = JSON.parse(line) as Record<string, unknown>
       if (msg.type === 'launch' && launched === undefined) {
         const launchMsg = parseSupervisedControlLaunchMessage(msg)
         const policy = resolveAssistPolicyConfig(launchMsg.policy)
-        const canonicalLock = lockFilePath(launchMsg.canonicalAppDataDir)
+        const canonicalLock = lockFilePath(canonicalRoot)
         leaseSet = await acquireDesktopLeaseSet(canonicalLock, launchMsg.legacyLockPaths ?? [])
         launched = launchSupervisedAssistHelper({
           helperPath: launchMsg.helperPath,
@@ -516,6 +537,10 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
           ...(launchMsg.expectedTeamId === undefined ? {} : { expectedTeamId: launchMsg.expectedTeamId }),
           policy,
           inheritedFds: leaseSet.fds,
+        })
+        void launched.exited.then(() => {
+          childExitedEarly = true
+          rl.close()
         })
       } else if (msg.type === 'shell_pong' && launched !== undefined) {
         launched.watchdog.recordShellPong()
@@ -526,16 +551,23 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
     }
 
     if (launched !== undefined) {
-      launched.watchdog.triggerImmediate('shell-pipe-closed')
+      if (!childExitedEarly) {
+        launched.watchdog.triggerImmediate('shell-pipe-closed')
+      }
       const code = await launched.exited
       return code
     }
     return 2
   } catch (error: unknown) {
+    if (error instanceof DesktopLeaseBusyError) {
+      process.stderr.write(`${error.message}\n`)
+      return 2
+    }
     process.stderr.write(`desktop-assist: ${error instanceof Error ? error.message : String(error)}\n`)
     return 1
   } finally {
     if (launched !== undefined) {
+      try { await launched.stop() } catch { /* best-effort teardown before releasing locks */ }
       launched.watchdog.dispose()
     }
     if (leaseSet !== undefined) {

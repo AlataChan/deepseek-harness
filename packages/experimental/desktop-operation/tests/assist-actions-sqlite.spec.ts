@@ -460,6 +460,8 @@ describe('desktop_assist_actions SQLite first-use classification, corruption rej
       fieldLabel: '部门',
       windowRef: 'w1',
       controlRef: 'c1',
+      documentId: 'form.draft',
+      controlIdentifier: 'fixture-dept-field',
       sanitizedEvidence: 'ok',
       createdAtMs: 1,
       updatedAtMs: 2,
@@ -480,6 +482,12 @@ describe('desktop_assist_actions SQLite first-use classification, corruption rej
       effectivePhase: 'possibly-submitted',
       label: 'Result unknown. Check the field',
       recoveryEligible: true,
+    })
+    /* Missing validated identity MUST keep recoveryEligible false while still warning user to check the field. */
+    expect(reconcileAssistActionOutcome({ ...base, phase: 'prepared', documentId: undefined }, 'succeeded', true)).toMatchObject({
+      effectivePhase: 'possibly-submitted',
+      label: 'Result unknown. Check the field',
+      recoveryEligible: false,
     })
     expect(reconcileAssistActionOutcome({ ...base, phase: 'rejected' }, 'succeeded', true)).toMatchObject({
       label: 'Edit declined',

@@ -35,6 +35,8 @@ export interface SessionSummary {
   origin?: 'subagent'
   /** Dedicated backing session hidden from ordinary sidebar lists and search. */
   hidden?: boolean
+  /** Read-only cold assistance history (composer, model, and workspace mutations disabled). */
+  readOnly?: boolean
   /** Host running state for `ids` members; a display fallback for other rows. */
   running: boolean
   /** Local ownership counts; Host metadata refreshes cannot overwrite them. */
@@ -619,7 +621,7 @@ export class ClientSessions implements ISessions {
       ids.push(entry.sessionId)
       byId[entry.sessionId] = {
         id: entry.sessionId,
-        displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
+        displayTitle: entry.displayTitle ?? displayTitleOf(entry.title, entry.cwd, entry.sessionId),
         running: entry.running,
         retainedBy: this.retentionSnapshot(entry.sessionId).retainedBy,
         blank: entry.blank,
@@ -632,6 +634,7 @@ export class ClientSessions implements ISessions {
         ...(entry.parentSessionId !== undefined ? { parentId: entry.parentSessionId } : {}),
         ...(entry.origin !== undefined ? { origin: entry.origin } : {}),
         ...(entry.hidden ? { hidden: true } : {}),
+        ...(entry.readOnly ? { readOnly: true } : {}),
       }
     }
     for (const [parentId, projection] of Object.entries(projectionsBySession)) {

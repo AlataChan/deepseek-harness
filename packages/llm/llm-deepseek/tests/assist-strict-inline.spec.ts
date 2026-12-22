@@ -286,7 +286,7 @@ describe('DeepSeekAdapter strict inline-only and pre-dispatch gate (desktop-assi
         messages: [
           createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }),
           createDeveloperMessage({
-            source: { kind: 'tool-change', headerId: 'hdr-1' },
+            source: { kind: 'tool-registry' },
             content: [{ type: 'tool-addition', toolName: 'propose_edit' }],
           }),
         ],

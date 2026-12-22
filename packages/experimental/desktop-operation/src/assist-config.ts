@@ -285,6 +285,12 @@ export function resolveAssistPolicyConfig(
     approvedRoutes: frozenRoutes,
   })
 
+  if (typeof config.guideEnabled !== 'boolean'
+    || typeof config.editEnabled !== 'boolean'
+    || typeof config.imageAssistEnabled !== 'boolean') {
+    throw new Error('desktop-assist: guideEnabled, editEnabled, and imageAssistEnabled must be booleans')
+  }
+
   const positiveFields: ReadonlyArray<readonly [string, number]> = [
     ['confirmationTimeoutMs', config.confirmationTimeoutMs],
     ['launchTicketTtlMs', config.launchTicketTtlMs],
@@ -426,8 +432,8 @@ export function deriveVerifiedRoute(
     && selector.imageAssistEnabled !== false
     && selector.preferTextOnly !== true
 
-  return {
-    route: {
+  return Object.freeze({
+    route: Object.freeze({
       providerId: ASSIST_APPROVED_PROVIDER_ID,
       modelId: ASSIST_APPROVED_MODEL_ID,
       canonicalEndpointUrl: canonicalUrl,
@@ -435,7 +441,7 @@ export function deriveVerifiedRoute(
       credentialRef: catalogEntry.credentialRef,
       isLoopbackHttp,
       routeDigest,
-    },
+    }),
     effectiveImageAssist,
-  }
+  })
 }

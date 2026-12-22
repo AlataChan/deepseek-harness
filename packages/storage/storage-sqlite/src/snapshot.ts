@@ -104,8 +104,8 @@ async function inspectAbsentAncestorsAndSidecars(
     }
   }
 
-  /* Check for orphaned SQLite WAL/SHM sidecars when the main database file is absent. */
-  for (const suffix of ['-wal', '-shm']) {
+  /* Check for orphaned SQLite WAL/SHM/rollback-journal sidecars when the main database file is absent. */
+  for (const suffix of ['-wal', '-shm', '-journal']) {
     try {
       await lstat(`${actual}${suffix}`)
       return {
@@ -297,8 +297,8 @@ export async function readSqliteUnitSnapshot(
     const tables: Record<string, Record<string, unknown>> = {}
     for (const table of descriptor.tables) {
       const physical = recordTableName(descriptor.name, table)
-      const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
-        | { name: string }
+      const exists = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
+        | { name: string; sql: string | null }
         | undefined
       if (exists === undefined) {
         return {
@@ -307,9 +307,23 @@ export async function readSqliteUnitSnapshot(
           detail: `database missing required physical table '${physical}' for initialized unit '${descriptor.name}'`,
         }
       }
+      if (typeof exists.sql !== 'string' || !/\bPRIMARY\s+KEY\b/i.test(exists.sql)) {
+        return {
+          status: 'unavailable',
+          reason: 'corrupt',
+          detail: `physical table '${physical}' is missing its PRIMARY KEY constraint`,
+        }
+      }
       const records: Record<string, unknown> = {}
       const rows = db.prepare(`SELECT key, value FROM "${physical}"`).all() as Array<{ key: string; value: string }>
       for (const row of rows) {
+        if (Object.hasOwn(records, row.key)) {
+          return {
+            status: 'unavailable',
+            reason: 'corrupt',
+            detail: `duplicate key '${row.key}' in physical table '${physical}'`,
+          }
+        }
         records[row.key] = JSON.parse(row.value)
       }
       tables[table] = records

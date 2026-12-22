@@ -113,12 +113,16 @@ describe('managed credentials isolation (no ambient fallback)', () => {
     /* Missing managed file MUST fail despite ambient DEEPSEEK_API_KEY. */
     await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing or unreadable/)
 
-    /* Empty managed entry MUST fail. */
-    await writeFile(join(home, '.credentials.yaml'), `${ASSIST_APPROVED_CREDENTIAL_REF}: ""\n`)
+    /* Legacy flat format MUST fail (requires version: 1 + refs:). */
+    await writeFile(join(home, '.credentials.yaml'), `${ASSIST_APPROVED_CREDENTIAL_REF}: flat-legacy-key\n`)
+    await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/version: 1/)
+
+    /* Empty managed entry under version 1 refs MUST fail. */
+    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: ""\n`)
     await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing or empty/)
 
-    /* Valid managed entry succeeds with source: 'file' and empty launch snapshot. */
-    await writeFile(join(home, '.credentials.yaml'), `${ASSIST_APPROVED_CREDENTIAL_REF}:\n  apiKey: managed-test-key-42\n`)
+    /* Valid official version 1 refs entry succeeds with source: 'file' and empty launch snapshot. */
+    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-test-key-42\n`)
     const loaded = await loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)
     expect(loaded.apiKey).toBe('managed-test-key-42')
     expect(loaded.source).toBe('file')
@@ -269,6 +273,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       taskText,
       taskTextDigest: createHash('sha256').update(taskText, 'utf8').digest('hex'),
       targetPid: 4242,
+      targetStartTimeMs: 1000,
       targetBundleId: 'dev.octopus.two-window',
       targetSigningTeam: 'adhoc',
       targetVersion: '1.0',
@@ -374,7 +379,8 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     expect(outChunks.join('')).toBe('Department and contact filled in. Form not submitted.')
     expect(receivedRequests.length).toBe(1)
 
-    /* 6. Revocation after submission during readback -> durable possibly-submitted + schema-valid unknown result! */
+    /* 6. Revocation after submission during readback -> durable possibly-submitted + schema-valid unknown result!
+       Before teardown completes, recoveryEligible is false (plan line 228). */
     const obs3 = await runtime.executeObserveApp('agent-owner-1')
     nextEditOutcome = { outcome: 'revoked-after-submission', detail: 'user intervened during readback' }
     const edit3 = await runtime.executeProposeEdit('agent-owner-1', {
@@ -384,7 +390,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     })
     expect(edit3.status).toBe('unknown')
     expect(edit3.render).toBe('Result unknown. Check the field')
-    expect(edit3.presentationMeta.recoveryEligible).toBe(true)
+    expect(edit3.presentationMeta.recoveryEligible).toBe(false)
 
     /* 7. Termination blocks all subsequent HTTP dispatches cleanly (0 additional requests sent). */
     runtime.revokeAndTerminate()

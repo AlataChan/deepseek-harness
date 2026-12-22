@@ -543,6 +543,7 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/llm/llm-pi-ai/package.json', klass: 'A', reason: 'Fork pins @earendil-works/pi-ai at ^1.3.0 for the desktop model catalog (0.87.1 predates the opencode free models); the streaming-arguments patch and release-age exception that travel with the pin live in patches/ and pnpm-workspace.yaml.' },
   { path: 'packages/llm/llm-pi-ai/src/catalog.ts', klass: 'A', reason: "Mechanical drift-gate classification for pi-ai 1.3.0's new OpenAIResponsesCompat field supportsMidConvoEffort (withhold), required for catalog.ts to compile against the upgraded upstream type." },
   { path: 'packages/preset/agent-preset-registry/src/index.ts', klass: 'A', reason: 'Ported fork admitSelect hook (was agent-presets before the upstream split): the data-source gate must run before every preset swap, including a direct Remote select.' },
+  { path: 'packages/preset/agent-preset-registry/src/types.ts', klass: 'A', reason: 'Declares agent-preset/reserved RemoteError details for built-in reserved presets such as desktop-assist.' },
   { path: 'packages/preset/agent-preset-registry/src/definition.ts', klass: 'A', reason: 'Fork `listed` flag on PresetDefinition: the 公益项目助手 preset installs through the profile seed while its roster menu entry stays on the fork capabilities chip, so the menu omits it but id selection still works.' },
   { path: 'packages/web/tool-web/src/search.ts', klass: 'A', reason: 'Fork web search behaviour.' },
   { path: 'packages/web/tool-web/src/fetch.ts', klass: 'A', reason: 'Fork web fetch behaviour.' },
@@ -598,13 +599,11 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/llm/llm-deepseek/src/adapter.ts', klass: 'A', reason: 'Adds optional strict inline-only image mode and pre-dispatch authorization hook immediately before every HTTP attempt for Octopus desktop assistance while leaving standard sessions unchanged.' },
   { path: 'packages/llm/llm-deepseek/src/index.ts', klass: 'A', reason: 'Re-exports DeepSeekPreDispatchRequest for the optional pre-dispatch authorization hook.' },
   { path: 'packages/llm/llm-deepseek/src/serialize.ts', klass: 'A', reason: 'Supports optional omission of image-handle text and rejection of tool-change blocks in fixed-tool strict inline mode.' },
-  { path: 'packages/llm/llm-deepseek/src/types.ts', klass: 'A', reason: 'Declares optional inlineImagesOnly and beforeDispatch options on DeepSeekAdapterOptions.' },
-  { path: 'packages/preset/agent-preset-registry/src/index.ts', klass: 'A', reason: 'Adds registerReadOnlyHistoryPolicy and registerReservedPresetGuard for read-only cold desktop-assist history and ticket-gated reserved preset admission.' },
-  { path: 'packages/api/session-controller/src/types.ts', klass: 'A', reason: 'Adds optional readOnly and displayTitle metadata on SessionSummary and SessionWireHeader for read-only desktop-assist history.' },
-  { path: 'packages/api/session-controller/src/list.ts', klass: 'A', reason: 'Applies registered read-only cold history policy to session listing and search without promoting or exposing inconsistent cwd-less records.' },
-  { path: 'packages/api/session-controller/src/history.ts', klass: 'A', reason: 'Serves cold read-only snapshots for reserved desktop-assist sessions with readOnly header flag and without live Agent promotion.' },
-  { path: 'packages/api/session-controller/src/agent.ts', klass: 'A', reason: 'Rejects generic resume/activation of reserved read-only desktop-assist sessions before side effects.' },
-  { path: 'packages/api/session-controller/src/commands.ts', klass: 'A', reason: 'Rejects forking reserved read-only desktop-assist sessions before any side effect.' },
+  { path: 'packages/llm/llm-deepseek/src/types.ts', klass: 'A', reason: 'Declares optional inlineImagesOnly, beforeDispatch, and assertDispatchSync options on DeepSeekAdapterOptions.' },
+  { path: 'packages/api/session-controller/src/list.ts', klass: 'A', reason: 'Applies registered read-only cold history policy to session listing and search without promoting or exposing inconsistent cwd-less or unconfirmed desktop-assist records.' },
+  { path: 'packages/api/session-controller/src/history.ts', klass: 'A', reason: 'Serves frozen cold read-only snapshots for reserved desktop-assist sessions with readOnly header flag and immediate close without live Agent promotion.' },
+  { path: 'packages/api/session-controller/src/commands.ts', klass: 'A', reason: 'Rejects forking and cancelling reserved read-only desktop-assist sessions before any side effect.' },
+  { path: 'packages/session-query/session-log-export/src/index.ts', klass: 'A', reason: 'Applies shared read-only cold history admission to GET/HEAD ZIP and Markdown export routes so unconfirmed desktop-assist transcripts stay hidden.' },
 ]
 
 /**
