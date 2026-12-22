@@ -5,6 +5,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <errno.h>
 #import <libproc.h>
 #import <math.h>
 #import <pthread.h>
@@ -585,9 +586,11 @@ static NSString *ax_copy_string(AXUIElementRef el, CFStringRef attr) {
   return ax_copy_string_strict(el, attr, NULL);
 }
 
-static bool ax_copy_bool_strict(AXUIElementRef el, CFStringRef attr, bool *out_val) {
+static bool ax_copy_bool_strict_err(AXUIElementRef el, CFStringRef attr, bool *out_val, AXError *out_err) {
   CFTypeRef val = NULL;
-  if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || val == NULL) return false;
+  AXError err = AXUIElementCopyAttributeValue(el, attr, &val);
+  if (out_err != NULL) *out_err = err;
+  if (err != kAXErrorSuccess || val == NULL) return false;
   bool ok = false;
   if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
     if (out_val != NULL) *out_val = CFBooleanGetValue((CFBooleanRef)val) ? true : false;
@@ -597,9 +600,15 @@ static bool ax_copy_bool_strict(AXUIElementRef el, CFStringRef attr, bool *out_v
     CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &n);
     if (out_val != NULL) *out_val = (n != 0);
     ok = true;
+  } else if (out_err != NULL) {
+    *out_err = kAXErrorIllegalArgument;
   }
   CFRelease(val);
   return ok;
+}
+
+static bool ax_copy_bool_strict(AXUIElementRef el, CFStringRef attr, bool *out_val) {
+  return ax_copy_bool_strict_err(el, attr, out_val, NULL);
 }
 
 static bool ax_copy_bool(AXUIElementRef el, CFStringRef attr, bool fallback) {
@@ -837,6 +846,7 @@ typedef struct {
   char window_title[256];
   char document[512];
   char layout_digest[65];
+  char layout_revision[64];
   CGRect bounds;
 } AssistObservedWindowEntry;
 
@@ -861,7 +871,7 @@ static void clear_observed_controls_locked(void) {
   g_obs_windows_count = 0;
 }
 
-static void register_observed_window(
+static bool register_observed_window(
   int32_t pid,
   uint64_t start_sec,
   uint64_t start_usec,
@@ -871,9 +881,10 @@ static void register_observed_window(
   NSString *window_title,
   NSString *document,
   const char *layout_digest,
+  const char *layout_revision,
   CGRect bounds
 ) {
-  if (window_ref == NULL) return;
+  if (window_ref == NULL) return false;
   pthread_mutex_lock(&g_obs_registry_mutex);
   if (g_obs_windows_count < MAX_OBSERVED_WINDOWS) {
     AssistObservedWindowEntry *w = &g_obs_windows[g_obs_windows_count];
@@ -887,10 +898,51 @@ static void register_observed_window(
     strlcpy(w->window_title, window_title ? window_title.UTF8String : "", sizeof(w->window_title));
     strlcpy(w->document, document ? document.UTF8String : "", sizeof(w->document));
     strlcpy(w->layout_digest, layout_digest ? layout_digest : "", sizeof(w->layout_digest));
+    strlcpy(w->layout_revision, layout_revision ? layout_revision : "", sizeof(w->layout_revision));
     w->bounds = bounds;
     g_obs_windows_count++;
+    pthread_mutex_unlock(&g_obs_registry_mutex);
+    return true;
   }
   pthread_mutex_unlock(&g_obs_registry_mutex);
+  return false;
+}
+
+static size_t observed_window_count_for_pid(int32_t target_pid) {
+  pthread_mutex_lock(&g_obs_registry_mutex);
+  size_t count = 0;
+  for (size_t i = 0; i < g_obs_windows_count; i++) {
+    if (g_obs_windows[i].pid == target_pid) count++;
+  }
+  pthread_mutex_unlock(&g_obs_registry_mutex);
+  return count;
+}
+
+static bool lookup_observed_window_by_ref(
+  int32_t target_pid,
+  AXUIElementRef live_ref,
+  AssistObservedWindowEntry *out_copy
+) {
+  if (live_ref == NULL) return false;
+  pthread_mutex_lock(&g_obs_registry_mutex);
+  int match_idx = -1;
+  int match_count = 0;
+  for (size_t i = 0; i < g_obs_windows_count; i++) {
+    AssistObservedWindowEntry *w = &g_obs_windows[i];
+    if (w->pid != target_pid || w->window_ref == NULL) continue;
+    if (CFEqual(w->window_ref, live_ref)) {
+      match_idx = (int)i;
+      match_count++;
+    }
+  }
+  if (match_count == 1 && match_idx >= 0) {
+    *out_copy = g_obs_windows[match_idx];
+    out_copy->window_ref = (AXUIElementRef)CFRetain(out_copy->window_ref);
+    pthread_mutex_unlock(&g_obs_registry_mutex);
+    return true;
+  }
+  pthread_mutex_unlock(&g_obs_registry_mutex);
+  return false;
 }
 
 static bool lookup_observed_window(
@@ -1138,10 +1190,61 @@ static bool ax_optional_string_ok(AXError err) {
   return err == kAXErrorSuccess || err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue;
 }
 
+static CFStringRef const kAssistLayoutRevisionAttr = CFSTR("AXOctopusLayoutRevision");
+
+static bool parse_canonical_positive_u64(const char *s, uint64_t *out_val) {
+  if (s == NULL || s[0] == '\0' || s[0] < '1' || s[0] > '9') return false;
+  size_t len = 0;
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') return false;
+    len++;
+    if (len > 20) return false;
+  }
+  errno = 0;
+  char *endptr = NULL;
+  unsigned long long v = strtoull(s, &endptr, 10);
+  if (errno == ERANGE || endptr == NULL || *endptr != '\0' || v == 0ULL) return false;
+  if (out_val != NULL) *out_val = (uint64_t)v;
+  return true;
+}
+
+/* Parse canonical read-only structural fixture layout revision "<windowIncarnation>:<monotonicLayoutSeq>".
+   Both components must be positive canonical UInt64 decimal (no leading zero, sign, whitespace, or overflow). */
+static bool parse_layout_revision(NSString *rev, uint64_t *out_incarnation, uint64_t *out_seq) {
+  if (rev == nil || rev.length < 3 || rev.length > 42) return false;
+  const char *cstr = rev.UTF8String;
+  if (cstr == NULL) return false;
+  const char *colon = strchr(cstr, ':');
+  if (colon == NULL || strchr(colon + 1, ':') != NULL) return false;
+  size_t inc_len = (size_t)(colon - cstr);
+  if (inc_len == 0 || inc_len > 20) return false;
+  char inc_buf[24];
+  memcpy(inc_buf, cstr, inc_len);
+  inc_buf[inc_len] = '\0';
+  uint64_t inc = 0;
+  uint64_t seq = 0;
+  if (!parse_canonical_positive_u64(inc_buf, &inc) || !parse_canonical_positive_u64(colon + 1, &seq)) {
+    return false;
+  }
+  if (out_incarnation != NULL) *out_incarnation = inc;
+  if (out_seq != NULL) *out_seq = seq;
+  return true;
+}
+
+static NSString *read_layout_revision_strict(AXUIElementRef win) {
+  if (win == NULL) return nil;
+  AXError err = kAXErrorSuccess;
+  NSString *rev = ax_copy_string_strict(win, kAssistLayoutRevisionAttr, &err);
+  if (err != kAXErrorSuccess || rev == nil) return nil;
+  if (!parse_layout_revision(rev, NULL, NULL)) return nil;
+  return rev;
+}
+
 static bool compute_window_layout_digest(
   uint32_t cg_window_id,
   NSString *title,
   NSString *doc,
+  NSString *layout_revision,
   CGRect win_bounds,
   const AssistWindowVisualAudit *audit,
   NSArray *visual_cues,
@@ -1155,6 +1258,7 @@ static bool compute_window_layout_digest(
     @"cgWindowId": @(cg_window_id),
     @"title": title ?: @"",
     @"document": doc ?: @"",
+    @"layoutRevision": layout_revision ?: @"",
     @"bounds": @{
       @"x": @(win_bounds.origin.x),
       @"y": @(win_bounds.origin.y),
@@ -1178,6 +1282,13 @@ static bool compute_window_layout_digest(
   }
   out_hex[64] = '\0';
   return true;
+}
+
+static bool collect_deadline_or_revoked(uint64_t deadline_ns) {
+  return atomic_load(&g_stop_flag)
+    || atomic_load(&g_ownership_lost_flag)
+    || atomic_load(&g_paused_flag)
+    || (deadline_ns > 0 && assist_monotonic_ns() >= deadline_ns);
 }
 
 static void collect_controls_recursive(
@@ -1205,8 +1316,7 @@ static void collect_controls_recursive(
   uint64_t *out_secure_reads_attempted
 ) {
   if (element == NULL) return;
-  if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)
-      || (deadline_ns > 0 && assist_monotonic_ns() >= deadline_ns)) {
+  if (collect_deadline_or_revoked(deadline_ns)) {
     audit->enumeration_complete = false;
     return;
   }
@@ -1219,6 +1329,10 @@ static void collect_controls_recursive(
   /* Classification-first: resolve role, subrole, and identifier errors BEFORE ANY value-bearing access. */
   AXError role_err = kAXErrorSuccess;
   NSString *role = ax_copy_string_strict(element, kAXRoleAttribute, &role_err);
+  if (collect_deadline_or_revoked(deadline_ns)) {
+    audit->enumeration_complete = false;
+    return;
+  }
   if (role_err != kAXErrorSuccess || role == nil || role.length == 0) {
     audit->unknown_child_encountered = true;
     audit->enumeration_complete = false;
@@ -1226,6 +1340,10 @@ static void collect_controls_recursive(
   }
   AXError sub_err = kAXErrorSuccess;
   NSString *subrole = ax_copy_string_strict(element, kAXSubroleAttribute, &sub_err);
+  if (collect_deadline_or_revoked(deadline_ns)) {
+    audit->enumeration_complete = false;
+    return;
+  }
   if (!ax_optional_string_ok(sub_err)) {
     /* Fail closed immediately on uncertain subrole: zero value-bearing reads and no control/cue emission! */
     audit->unknown_child_encountered = true;
@@ -1235,6 +1353,10 @@ static void collect_controls_recursive(
   if (subrole == nil) subrole = @"";
   AXError id_err = kAXErrorSuccess;
   NSString *identifier = ax_copy_string_strict(element, kAXIdentifierAttribute, &id_err);
+  if (collect_deadline_or_revoked(deadline_ns)) {
+    audit->enumeration_complete = false;
+    return;
+  }
   if (!ax_optional_string_ok(id_err)) {
     /* Fail closed immediately on uncertain identifier: zero value-bearing reads and no control/cue emission! */
     audit->unknown_child_encountered = true;
@@ -1292,8 +1414,20 @@ static void collect_controls_recursive(
     }
     if (is_allowlisted_static_visual_cue_meta(role, subrole, identifier)) {
       /* ZERO kAXValueAttribute reads on AXImage! Only inspect non-value-bearing metadata and strict frame. */
+      if (collect_deadline_or_revoked(deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       bool no_title = ax_attr_is_empty_or_absent(element, kAXTitleAttribute);
+      if (collect_deadline_or_revoked(deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       bool no_desc = ax_attr_is_empty_or_absent(element, kAXDescriptionAttribute);
+      if (collect_deadline_or_revoked(deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       CFTypeRef img_children = NULL;
       AXError ch_err = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &img_children);
       bool zero_children = false;
@@ -1303,9 +1437,17 @@ static void collect_controls_recursive(
         zero_children = (CFArrayGetCount((CFArrayRef)img_children) == 0);
       }
       if (img_children != NULL) CFRelease(img_children);
+      if (collect_deadline_or_revoked(deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
 
       CGRect cue_frame = CGRectZero;
       bool frame_ok = ax_copy_frame_strict(element, &cue_frame);
+      if (collect_deadline_or_revoked(deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       if (no_title && no_desc && zero_children && frame_ok) {
         [visual_cues addObject:@{
           @"identifier": identifier,
@@ -1593,42 +1735,98 @@ char *assist_collect_app_controls_scoped_visual_json(
     CFTypeRef windows_ref = NULL;
     AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windows_ref);
     NSMutableArray *windows_out = [NSMutableArray array];
+    bool all_windows_visual_complete = collect_visual_audit && (err == kAXErrorSuccess);
 
     if (err == kAXErrorSuccess && windows_ref != NULL && CFGetTypeID(windows_ref) == CFArrayGetTypeID()) {
       CFArrayRef win_arr = (CFArrayRef)windows_ref;
       CFIndex win_count = CFArrayGetCount(win_arr);
       for (CFIndex w = 0; w < win_count; w++) {
-        if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)
-            || (deadline_ns > 0 && assist_monotonic_ns() >= deadline_ns)) {
+        if (collect_deadline_or_revoked(deadline_ns)) {
+          all_windows_visual_complete = false;
           break;
         }
         AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, w);
-        /* Classification-first window filter: exclude non-standard, minimized, hidden, or out-of-scope windows BEFORE traversing children. */
-        NSString *win_subrole = ax_copy_string(win, kAXSubroleAttribute) ?: @"";
-        if (win_subrole.length > 0 && ![win_subrole isEqualToString:@"AXStandardWindow"]) {
+        /* Classification-first window filter: distinguish confirmed exclusions from unreadable/unresolved windows. */
+        AXError sub_err = kAXErrorSuccess;
+        NSString *win_subrole = ax_copy_string_strict(win, kAXSubroleAttribute, &sub_err);
+        if (!ax_optional_string_ok(sub_err)) {
+          all_windows_visual_complete = false;
           continue;
+        }
+        if (win_subrole != nil && win_subrole.length > 0 && ![win_subrole isEqualToString:@"AXStandardWindow"]) {
+          /* Confirmed non-standard window exclusion. */
+          continue;
+        }
+        if (collect_deadline_or_revoked(deadline_ns)) {
+          all_windows_visual_complete = false;
+          break;
         }
         bool minimized = false;
-        if (ax_copy_bool_strict(win, kAXMinimizedAttribute, &minimized) && minimized) {
+        AXError min_err = kAXErrorSuccess;
+        bool min_ok = ax_copy_bool_strict_err(win, kAXMinimizedAttribute, &minimized, &min_err);
+        if (!ax_optional_string_ok(min_err)) {
+          all_windows_visual_complete = false;
           continue;
         }
-        NSString *title = ax_copy_string(win, kAXTitleAttribute) ?: @"";
-        NSString *doc = ax_copy_string(win, kAXDocumentAttribute) ?: @"";
+        if (min_ok && minimized) {
+          /* Confirmed minimized window exclusion. */
+          continue;
+        }
+        if (collect_deadline_or_revoked(deadline_ns)) {
+          all_windows_visual_complete = false;
+          break;
+        }
+        AXError doc_err = kAXErrorSuccess;
+        NSString *doc = ax_copy_string_strict(win, kAXDocumentAttribute, &doc_err);
+        if (!ax_optional_string_ok(doc_err)) {
+          /* Unreadable document identity cannot confirm exclusion; taint visual audit completeness. */
+          all_windows_visual_complete = false;
+          continue;
+        }
+        if (doc == nil) doc = @"";
         if (!document_matches_scope(doc, allowed_documents, allowed_documents_count)) {
-          /* Strictly skip out-of-scope windows with ZERO child traversal and ZERO value reads! */
+          /* Confirmed out-of-scope document exclusion with ZERO child traversal and ZERO value reads! */
           continue;
         }
+        if (collect_deadline_or_revoked(deadline_ns)) {
+          all_windows_visual_complete = false;
+          break;
+        }
+        AXError title_err = kAXErrorSuccess;
+        NSString *title = ax_copy_string_strict(win, kAXTitleAttribute, &title_err);
+        if (!ax_optional_string_ok(title_err)) {
+          all_windows_visual_complete = false;
+        }
+        if (title == nil) title = @"";
         CGRect frame = CGRectZero;
         if (!ax_copy_frame_strict(win, &frame)) {
+          /* In-scope window with unreadable frame cannot establish visual completeness. */
+          all_windows_visual_complete = false;
           continue;
         }
         uint32_t cg_win_id = collect_visual_audit ? ax_window_cg_id(win) : 0;
+        if (collect_visual_audit && cg_win_id == 0) {
+          all_windows_visual_complete = false;
+        }
+
+        NSString *layout_rev_pre = nil;
+        if (collect_visual_audit) {
+          if (collect_deadline_or_revoked(deadline_ns)) {
+            all_windows_visual_complete = false;
+            break;
+          }
+          layout_rev_pre = read_layout_revision_strict(win);
+        }
 
         bool sheets_err = false;
         bool has_sheets = collect_visual_audit ? ax_window_has_sheets(win, &sheets_err) : false;
         AssistWindowVisualAudit audit;
         memset(&audit, 0, sizeof(audit));
-        audit.enumeration_complete = collect_visual_audit && !(has_sheets || sheets_err);
+        audit.enumeration_complete = collect_visual_audit
+          && !(has_sheets || sheets_err)
+          && (cg_win_id != 0)
+          && (layout_rev_pre != nil)
+          && ax_optional_string_ok(title_err);
         audit.has_sheets_or_overlays = (has_sheets || sheets_err);
         audit.window_bounds = frame;
 
@@ -1661,16 +1859,35 @@ char *assist_collect_app_controls_scoped_visual_json(
           out_secure_reads_attempted
         );
         if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+          all_windows_visual_complete = false;
           break;
         }
 
         char layout_digest[65] = {0};
+        NSString *final_layout_rev = @"";
         if (collect_visual_audit) {
-          if (!compute_window_layout_digest(cg_win_id, title, doc, frame, &audit, visual_cues, visual_mask_rects, layout_digest, sizeof(layout_digest))) {
+          if (collect_deadline_or_revoked(deadline_ns)) {
             audit.enumeration_complete = false;
-            layout_digest[0] = '\0';
+          } else {
+            NSString *layout_rev_post = read_layout_revision_strict(win);
+            if (layout_rev_pre == nil || layout_rev_post == nil || ![layout_rev_pre isEqualToString:layout_rev_post]) {
+              audit.enumeration_complete = false;
+            } else {
+              final_layout_rev = layout_rev_post;
+            }
           }
-          register_observed_window(
+          if (!audit.enumeration_complete
+              || audit.unknown_child_encountered
+              || audit.missing_mask_geometry
+              || audit.has_sheets_or_overlays
+              || final_layout_rev.length == 0
+              || !compute_window_layout_digest(cg_win_id, title, doc, final_layout_rev, frame, &audit, visual_cues, visual_mask_rects, layout_digest, sizeof(layout_digest))) {
+            audit.enumeration_complete = false;
+            all_windows_visual_complete = false;
+            layout_digest[0] = '\0';
+            final_layout_rev = @"";
+          }
+          if (!register_observed_window(
             target_pid,
             proc_info.start_sec,
             proc_info.start_usec,
@@ -1680,8 +1897,14 @@ char *assist_collect_app_controls_scoped_visual_json(
             title,
             doc,
             layout_digest,
+            final_layout_rev.UTF8String,
             frame
-          );
+          )) {
+            audit.enumeration_complete = false;
+            all_windows_visual_complete = false;
+            layout_digest[0] = '\0';
+            final_layout_rev = @"";
+          }
         }
 
         NSMutableDictionary *winEntry = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -1705,6 +1928,7 @@ char *assist_collect_app_controls_scoped_visual_json(
             @"missingMaskGeometry": audit.missing_mask_geometry ? @YES : @NO,
             @"hasSheetsOrOverlays": audit.has_sheets_or_overlays ? @YES : @NO,
             @"layoutDigest": [NSString stringWithUTF8String:layout_digest],
+            @"layoutRevision": final_layout_rev,
             @"visualCues": visual_cues,
             @"visualMaskRects": visual_mask_rects,
           };
@@ -1712,6 +1936,9 @@ char *assist_collect_app_controls_scoped_visual_json(
         [windows_out addObject:winEntry];
       }
       CFRelease(windows_ref);
+    } else {
+      all_windows_visual_complete = false;
+      if (windows_ref != NULL) CFRelease(windows_ref);
     }
 
     CFRelease(app);
@@ -1723,12 +1950,16 @@ char *assist_collect_app_controls_scoped_visual_json(
       });
     }
     uint64_t measured_secure_reads = out_secure_reads_attempted != NULL ? *out_secure_reads_attempted : 0;
-    return json_object_to_cstr(@{
+    NSMutableDictionary *rootObj = [NSMutableDictionary dictionaryWithDictionary:@{
       @"ok": (err == kAXErrorSuccess) ? @YES : @NO,
       @"pid": @(target_pid),
       @"secureReadsAttempted": @(measured_secure_reads),
       @"windows": windows_out,
-    });
+    }];
+    if (collect_visual_audit) {
+      rootObj[@"_visualScopeComplete"] = all_windows_visual_complete ? @YES : @NO;
+    }
+    return json_object_to_cstr(rootObj);
   }
 }
 
@@ -2465,6 +2696,10 @@ static void audit_window_visual_layout_only(
 
   AXError role_err = kAXErrorSuccess;
   NSString *role = ax_copy_string_strict(element, kAXRoleAttribute, &role_err);
+  if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+    audit->enumeration_complete = false;
+    return;
+  }
   if (role_err != kAXErrorSuccess || role == nil || role.length == 0) {
     audit->unknown_child_encountered = true;
     audit->enumeration_complete = false;
@@ -2472,6 +2707,10 @@ static void audit_window_visual_layout_only(
   }
   AXError sub_err = kAXErrorSuccess;
   NSString *subrole = ax_copy_string_strict(element, kAXSubroleAttribute, &sub_err);
+  if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+    audit->enumeration_complete = false;
+    return;
+  }
   if (!ax_optional_string_ok(sub_err)) {
     audit->unknown_child_encountered = true;
     audit->enumeration_complete = false;
@@ -2480,6 +2719,10 @@ static void audit_window_visual_layout_only(
   if (subrole == nil) subrole = @"";
   AXError id_err = kAXErrorSuccess;
   NSString *identifier = ax_copy_string_strict(element, kAXIdentifierAttribute, &id_err);
+  if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+    audit->enumeration_complete = false;
+    return;
+  }
   if (!ax_optional_string_ok(id_err)) {
     audit->unknown_child_encountered = true;
     audit->enumeration_complete = false;
@@ -2519,7 +2762,15 @@ static void audit_window_visual_layout_only(
   if ([role isEqualToString:@"AXImage"]) {
     if (is_allowlisted_static_visual_cue_meta(role, subrole, identifier)) {
       bool no_title = ax_attr_is_empty_or_absent(element, kAXTitleAttribute);
+      if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       bool no_desc = ax_attr_is_empty_or_absent(element, kAXDescriptionAttribute);
+      if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       CFTypeRef img_children = NULL;
       AXError ch_err = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &img_children);
       bool zero_children = false;
@@ -2529,8 +2780,16 @@ static void audit_window_visual_layout_only(
         zero_children = (CFArrayGetCount((CFArrayRef)img_children) == 0);
       }
       if (img_children != NULL) CFRelease(img_children);
+      if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       CGRect cue_frame = CGRectZero;
       bool frame_ok = ax_copy_frame_strict(element, &cue_frame);
+      if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+        audit->enumeration_complete = false;
+        return;
+      }
       if (no_title && no_desc && zero_children && frame_ok) {
         [visual_cues addObject:@{
           @"identifier": identifier,
@@ -2565,11 +2824,19 @@ static void audit_window_visual_layout_only(
       audit->missing_mask_geometry = true;
       audit->enumeration_complete = false;
     }
+    if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+      audit->enumeration_complete = false;
+      return;
+    }
   } else if (!is_known_container_role(role)) {
     audit->unknown_child_encountered = true;
     audit->enumeration_complete = false;
   }
 
+  if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+    audit->enumeration_complete = false;
+    return;
+  }
   CFTypeRef children_ref = NULL;
   AXError children_err = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_ref);
   if (children_err == kAXErrorSuccess && children_ref != NULL) {
@@ -2620,6 +2887,7 @@ bool assist_validate_window_for_capture(
   const char *expected_window_title,
   const char *expected_document,
   const char *expected_layout_digest,
+  const char *expected_layout_revision,
   const char * const *allowed_documents,
   size_t allowed_documents_count,
   double crop_x,
@@ -2652,6 +2920,8 @@ bool assist_validate_window_for_capture(
       return false;
     }
     if (target_pid <= 0 || expected_cg_window_id == 0 || max_nodes <= 0
+        || expected_layout_revision == NULL || expected_layout_revision[0] == '\0'
+        || !parse_layout_revision([NSString stringWithUTF8String:expected_layout_revision], NULL, NULL)
         || !isfinite(crop_x) || !isfinite(crop_y) || !isfinite(crop_width) || !isfinite(crop_height)
         || crop_width <= 0.0 || crop_height <= 0.0
         || !isfinite(expected_window_x) || !isfinite(expected_window_y)
@@ -2664,15 +2934,21 @@ bool assist_validate_window_for_capture(
     AssistObservedWindowEntry reg;
     memset(&reg, 0, sizeof(reg));
     if (!lookup_observed_window(target_pid, window_index, expected_cg_window_id, &reg)
-        || reg.layout_digest[0] == '\0') {
+        || reg.layout_digest[0] == '\0'
+        || reg.layout_revision[0] == '\0') {
       if (reg.window_ref != NULL) CFRelease(reg.window_ref);
-      snprintf(out_validation->detail, sizeof(out_validation->detail), "window or layout digest not found in latest observation registry");
+      snprintf(out_validation->detail, sizeof(out_validation->detail), "window, layout digest, or layout revision not found in latest observation registry");
       return false;
     }
     if (expected_layout_digest != NULL && expected_layout_digest[0] != '\0'
         && strcmp(reg.layout_digest, expected_layout_digest) != 0) {
       CFRelease(reg.window_ref);
       snprintf(out_validation->detail, sizeof(out_validation->detail), "expected layout digest mismatch with registered observation");
+      return false;
+    }
+    if (strcmp(reg.layout_revision, expected_layout_revision) != 0) {
+      CFRelease(reg.window_ref);
+      snprintf(out_validation->detail, sizeof(out_validation->detail), "expected layout revision mismatch with registered observation");
       return false;
     }
 
@@ -2707,9 +2983,105 @@ bool assist_validate_window_for_capture(
       return false;
     }
 
+    CFArrayRef win_arr = (CFArrayRef)windows_ref;
+    CFIndex win_count = CFArrayGetCount(win_arr);
+
+    /* Revalidate the ENTIRE multi-window set: confirm every non-scope window is cleanly excluded and
+       every in-scope window matches the observed set with unchanged layout revision and zero sheets. */
+    size_t expected_scope_count = observed_window_count_for_pid(target_pid);
+    size_t matched_scope_count = 0;
+    for (CFIndex i = 0; i < win_count; i++) {
+      if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
+        CFRelease(windows_ref);
+        CFRelease(app);
+        CFRelease(reg.window_ref);
+        snprintf(out_validation->detail, sizeof(out_validation->detail), "revoked or deadline exceeded during multi-window revalidation");
+        return false;
+      }
+      AXUIElementRef cand = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, i);
+      AXUIElementSetMessagingTimeout(cand, remaining_ax_timeout_seconds(ax_timeout_ms, deadline_ns));
+
+      AXError c_sub_err = kAXErrorSuccess;
+      NSString *c_sub = ax_copy_string_strict(cand, kAXSubroleAttribute, &c_sub_err);
+      if (!ax_optional_string_ok(c_sub_err)) {
+        CFRelease(windows_ref);
+        CFRelease(app);
+        CFRelease(reg.window_ref);
+        snprintf(out_validation->detail, sizeof(out_validation->detail), "unreadable sibling window subrole during capture validation");
+        return false;
+      }
+      if (c_sub != nil && c_sub.length > 0 && ![c_sub isEqualToString:@"AXStandardWindow"]) {
+        continue;
+      }
+      bool c_min = false;
+      AXError c_min_err = kAXErrorSuccess;
+      bool c_min_ok = ax_copy_bool_strict_err(cand, kAXMinimizedAttribute, &c_min, &c_min_err);
+      if (!ax_optional_string_ok(c_min_err)) {
+        CFRelease(windows_ref);
+        CFRelease(app);
+        CFRelease(reg.window_ref);
+        snprintf(out_validation->detail, sizeof(out_validation->detail), "unreadable sibling window minimized state");
+        return false;
+      }
+      if (c_min_ok && c_min) {
+        continue;
+      }
+      AXError c_doc_err = kAXErrorSuccess;
+      NSString *c_doc = ax_copy_string_strict(cand, kAXDocumentAttribute, &c_doc_err);
+      if (!ax_optional_string_ok(c_doc_err)) {
+        CFRelease(windows_ref);
+        CFRelease(app);
+        CFRelease(reg.window_ref);
+        snprintf(out_validation->detail, sizeof(out_validation->detail), "unreadable sibling window document during capture validation");
+        return false;
+      }
+      if (c_doc == nil) c_doc = @"";
+      if (!document_matches_scope(c_doc, allowed_documents, allowed_documents_count)) {
+        continue;
+      }
+
+      /* In-scope window must match an observed window entry with unchanged layout revision, zero sheets, and valid frame. */
+      AssistObservedWindowEntry sib_reg;
+      memset(&sib_reg, 0, sizeof(sib_reg));
+      if (!lookup_observed_window_by_ref(target_pid, cand, &sib_reg) || sib_reg.layout_revision[0] == '\0') {
+        if (sib_reg.window_ref != NULL) CFRelease(sib_reg.window_ref);
+        CFRelease(windows_ref);
+        CFRelease(app);
+        CFRelease(reg.window_ref);
+        snprintf(out_validation->detail, sizeof(out_validation->detail), "new or unrecognized in-scope window appeared");
+        return false;
+      }
+      CFRelease(sib_reg.window_ref);
+
+      bool sib_sheets_err = false;
+      bool sib_has_sheets = ax_window_has_sheets(cand, &sib_sheets_err);
+      CGRect sib_frame = CGRectZero;
+      bool sib_frame_ok = ax_copy_frame_strict(cand, &sib_frame);
+      NSString *sib_rev = read_layout_revision_strict(cand);
+      if (sib_sheets_err || sib_has_sheets || !sib_frame_ok
+          || !rect_exact_equal(sib_frame, sib_reg.bounds)
+          || sib_rev == nil
+          || strcmp(sib_rev.UTF8String, sib_reg.layout_revision) != 0) {
+        CFRelease(windows_ref);
+        CFRelease(app);
+        CFRelease(reg.window_ref);
+        snprintf(out_validation->detail, sizeof(out_validation->detail), "sibling in-scope window layout revision, sheets, or geometry changed");
+        return false;
+      }
+      matched_scope_count++;
+    }
+
+    if (matched_scope_count != expected_scope_count) {
+      CFRelease(windows_ref);
+      CFRelease(app);
+      CFRelease(reg.window_ref);
+      snprintf(out_validation->detail, sizeof(out_validation->detail), "in-scope window set membership changed");
+      return false;
+    }
+
     char resolve_err[256] = {0};
     AXUIElementRef live_win = resolve_exact_window(
-      (CFArrayRef)windows_ref,
+      win_arr,
       window_index,
       expected_window_title,
       expected_document,
@@ -2727,31 +3099,41 @@ bool assist_validate_window_for_capture(
     CFRelease(reg.window_ref);
 
     AXUIElementSetMessagingTimeout(live_win, remaining_ax_timeout_seconds(ax_timeout_ms, deadline_ns));
-    NSString *live_title = ax_copy_string(live_win, kAXTitleAttribute) ?: @"";
-    NSString *live_doc = ax_copy_string(live_win, kAXDocumentAttribute) ?: @"";
-    if (!document_matches_scope(live_doc, allowed_documents, allowed_documents_count)) {
+    AXError live_title_err = kAXErrorSuccess;
+    AXError live_doc_err = kAXErrorSuccess;
+    AXError live_sub_err = kAXErrorSuccess;
+    AXError live_min_err = kAXErrorSuccess;
+    NSString *live_title = ax_copy_string_strict(live_win, kAXTitleAttribute, &live_title_err) ?: @"";
+    NSString *live_doc = ax_copy_string_strict(live_win, kAXDocumentAttribute, &live_doc_err) ?: @"";
+    if (!ax_optional_string_ok(live_title_err) || !ax_optional_string_ok(live_doc_err)
+        || !document_matches_scope(live_doc, allowed_documents, allowed_documents_count)) {
       CFRelease(live_win);
       CFRelease(app);
-      snprintf(out_validation->detail, sizeof(out_validation->detail), "live document outside allowedDocuments");
+      snprintf(out_validation->detail, sizeof(out_validation->detail), "live document outside allowedDocuments or unreadable");
       return false;
     }
-    NSString *live_subrole = ax_copy_string(live_win, kAXSubroleAttribute) ?: @"";
+    NSString *live_subrole = ax_copy_string_strict(live_win, kAXSubroleAttribute, &live_sub_err) ?: @"";
     bool minimized = false;
-    bool minimized_ok = ax_copy_bool_strict(live_win, kAXMinimizedAttribute, &minimized);
+    bool minimized_ok = ax_copy_bool_strict_err(live_win, kAXMinimizedAttribute, &minimized, &live_min_err);
     bool sheets_err = false;
     bool has_sheets = ax_window_has_sheets(live_win, &sheets_err);
     CGRect live_ax_frame = CGRectZero;
     uint32_t live_cg_id = ax_window_cg_id(live_win);
     bool ax_frame_ok = ax_copy_frame_strict(live_win, &live_ax_frame);
+    NSString *live_rev_pre = read_layout_revision_strict(live_win);
 
-    if ((live_subrole.length > 0 && ![live_subrole isEqualToString:@"AXStandardWindow"])
+    if (!ax_optional_string_ok(live_sub_err)
+        || !ax_optional_string_ok(live_min_err)
+        || (live_subrole.length > 0 && ![live_subrole isEqualToString:@"AXStandardWindow"])
         || (minimized_ok && minimized)
         || has_sheets || sheets_err || !ax_frame_ok
         || live_cg_id != expected_cg_window_id
-        || !rect_exact_equal(live_ax_frame, expected_bounds)) {
+        || !rect_exact_equal(live_ax_frame, expected_bounds)
+        || live_rev_pre == nil
+        || strcmp(live_rev_pre.UTF8String, reg.layout_revision) != 0) {
       CFRelease(live_win);
       CFRelease(app);
-      snprintf(out_validation->detail, sizeof(out_validation->detail), "live AX window state, sheets, cgWindowId, or exact geometry drifted");
+      snprintf(out_validation->detail, sizeof(out_validation->detail), "live AX window state, layout revision, sheets, cgWindowId, or exact geometry drifted");
       return false;
     }
 
@@ -2772,6 +3154,9 @@ bool assist_validate_window_for_capture(
       live_masks,
       &live_audit
     );
+    NSString *live_rev_post = capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)
+      ? nil
+      : read_layout_revision_strict(live_win);
     CFRelease(live_win);
     CFRelease(app);
 
@@ -2780,13 +3165,16 @@ bool assist_validate_window_for_capture(
         || live_audit.unknown_child_encountered
         || live_audit.missing_mask_geometry
         || live_audit.has_sheets_or_overlays
-        || !compute_window_layout_digest(live_cg_id, live_title, live_doc, live_ax_frame, &live_audit, live_cues, live_masks, live_digest, sizeof(live_digest))
+        || live_rev_post == nil
+        || ![live_rev_post isEqualToString:live_rev_pre]
+        || !compute_window_layout_digest(live_cg_id, live_title, live_doc, live_rev_post, live_ax_frame, &live_audit, live_cues, live_masks, live_digest, sizeof(live_digest))
         || strcmp(live_digest, reg.layout_digest) != 0) {
-      snprintf(out_validation->detail, sizeof(out_validation->detail), "live AX child layout, visual cue, or protected mask geometry changed");
+      snprintf(out_validation->detail, sizeof(out_validation->detail), "live AX child layout, layout revision, visual cue, or protected mask geometry changed");
       return false;
     }
     out_validation->ax_identity_valid = true;
     strlcpy(out_validation->layout_digest, live_digest, sizeof(out_validation->layout_digest));
+    strlcpy(out_validation->layout_revision, live_rev_post.UTF8String, sizeof(out_validation->layout_revision));
 
     if (capture_deadline_or_revoked(expected_revocation_seq, deadline_ns)) {
       snprintf(out_validation->detail, sizeof(out_validation->detail), "revoked or deadline exceeded before CGWindowList check");
@@ -2847,7 +3235,7 @@ bool assist_validate_window_for_capture(
       return false;
     }
 
-    /* Exclude any overlapping window above target window (other apps, menus, overlays, sheets, or sibling windows). */
+    /* Exclude any overlapping window above target window; fail closed on missing/unparseable overlay bounds. */
     CFArrayRef above_list = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenAboveWindow | kCGWindowListExcludeDesktopElements,
       (CGWindowID)expected_cg_window_id
@@ -2864,11 +3252,17 @@ bool assist_validate_window_for_capture(
       if (a_alpha != nil && a_alpha.doubleValue <= 0.0) continue;
       NSDictionary *a_bounds_dict = info[(__bridge NSString *)kCGWindowBounds];
       CGRect a_bounds = CGRectZero;
-      if (a_bounds_dict != nil && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)a_bounds_dict, &a_bounds)) {
-        if (CGRectIntersectsRect(a_bounds, crop_rect)) {
-          overlay_found = true;
-          break;
-        }
+      if (a_bounds_dict == nil
+          || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)a_bounds_dict, &a_bounds)
+          || !isfinite(a_bounds.origin.x) || !isfinite(a_bounds.origin.y)
+          || !isfinite(a_bounds.size.width) || !isfinite(a_bounds.size.height)) {
+        /* Fail closed on ambiguous visible above-window with missing or unreadable bounds. */
+        overlay_found = true;
+        break;
+      }
+      if (CGRectIntersectsRect(a_bounds, crop_rect)) {
+        overlay_found = true;
+        break;
       }
     }
     CFRelease(above_list);

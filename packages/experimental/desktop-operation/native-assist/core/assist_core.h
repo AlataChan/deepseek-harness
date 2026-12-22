@@ -377,6 +377,7 @@ typedef struct {
   bool screen_recording_granted;
   bool accessibility_granted;
   char layout_digest[65];
+  char layout_revision[64];
   char detail[256];
 } AssistCaptureWindowValidation;
 
@@ -387,6 +388,7 @@ bool assist_validate_window_for_capture(
   const char *expected_window_title,
   const char *expected_document,
   const char *expected_layout_digest,
+  const char *expected_layout_revision,
   const char * const *allowed_documents,
   size_t allowed_documents_count,
   double crop_x,
