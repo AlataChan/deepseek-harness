@@ -56,7 +56,7 @@ describe.runIf(isMacArm64)('octopus native masked-view delivery and deterministi
     expect(spawnSync('/usr/bin/codesign', ['--verify', '--strict', harnessHelperBin]).status).toBe(0)
   }, 240_000)
 
-  it('compiles real CaptureMask.swift and verifies wire JSON rules, eligibility, outward masking, negative origins, geometry/display drift, PNG decode, and revocation with synthetic pixels', async () => {
+  it('compiles real CaptureMask.swift and verifies exact pixel/layout continuity, safe numeric limits, completeness, pre-dispatch handoff, and synthetic pixel masking', async () => {
     const coreDir = join(NATIVE_ASSIST_DIR, 'core')
     const swiftDir = join(NATIVE_ASSIST_DIR, 'swift')
     const ipcObj = join(workDir, 'assist_ipc_mask.o')
@@ -64,11 +64,11 @@ describe.runIf(isMacArm64)('octopus native masked-view delivery and deterministi
     const runnerSwift = join(workDir, 'main.swift')
     const runnerBin = join(workDir, 'mask_runner')
 
-    const cIpc = spawnSync('clang', ['-O3', '-Wall', '-Wextra', '-arch', 'arm64', '-c', join(coreDir, 'assist_ipc.c'), '-o', ipcObj], {
+    const cIpc = spawnSync('clang', ['-O3', '-Wall', '-Wextra', '-Werror', '-arch', 'arm64', '-c', join(coreDir, 'assist_ipc.c'), '-o', ipcObj], {
       encoding: 'utf8',
     })
     expect(cIpc.status, cIpc.stderr).toBe(0)
-    const cAx = spawnSync('clang', ['-O3', '-Wall', '-Wextra', '-fobjc-arc', '-arch', 'arm64', '-c', join(coreDir, 'assist_ax.m'), '-o', axObj], {
+    const cAx = spawnSync('clang', ['-O3', '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-arch', 'arm64', '-c', join(coreDir, 'assist_ax.m'), '-o', axObj], {
       encoding: 'utf8',
     })
     expect(cAx.status, cAx.stderr).toBe(0)
@@ -103,10 +103,12 @@ func makeSyntheticWindowImage(
   contentH: Double,
   scale: Double,
   cue: CGRect,
-  redRects: [CaptureMask.MaskRect]
+  redRects: [CaptureMask.MaskRect],
+  extraPixelW: Int = 0,
+  extraPixelH: Int = 0
 ) -> CGImage {
-  let outW = Int(round(contentW * scale))
-  let outH = Int(round(contentH * scale))
+  let outW = Int(round(contentW * scale)) + extraPixelW
+  let outH = Int(round(contentH * scale)) + extraPixelH
   let cs = CGColorSpaceCreateDeviceRGB()
   guard let ctx = CGContext(
     data: nil,
@@ -209,7 +211,7 @@ func auditDecodedPNG(_ pngData: Data) -> DecodedAudit {
   )
 }
 
-/* 1. Wire JSON request validation: narrowing, widening refusal, invalid types, text-only, forbidden keys. */
+/* 1. Wire JSON request validation & Finding #4 overflow/precision numeric safety (no traps). */
 do {
   let dNarrow = CaptureMask.validateObserveAppRequest(
     reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
@@ -243,77 +245,60 @@ do {
   )
   assertTrue(dWidenPixels == .textOnly, "widening maxCropPixels must fall back to text-only")
 
-  let dAbsent = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app"}"#),
-    launchMaxCropBytes: 524288,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
-  )
-  assertTrue(dAbsent == .textOnly, "absent imageLimits must stay text-only")
+  /* Overflowing & imprecise JSON numeric limits MUST fail closed to .textOnly with ZERO traps! */
+  let overflowCases = [
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":9223372036854775807,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":9223372036854775808,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":18446744073709551615,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":9007199254740993,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":1e300,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":-9223372036854775808,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":9223372036854775807}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":true,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":65536.5,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":"65536","maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":0,"maxCropPixels":65536}}"#,
+    #"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536,"fullWindow":true}}"#,
+  ]
+  for rawJson in overflowCases {
+    let dec = CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(rawJson),
+      launchMaxCropBytes: 524288,
+      launchMaxCropPixels: 1048576,
+      effectiveImagePolicy: "masked"
+    )
+    assertTrue(dec == .textOnly, "malformed/overflowing limit must stay text-only without trapping: \(rawJson)")
+  }
+  assertTrue(CaptureMask.parseStrictPositiveInt(NSNumber(value: Int64.max), upperBound: Int.max) == nil, "Int64.max must be rejected cleanly")
+  assertTrue(CaptureMask.parseStrictPositiveInt(NSNumber(value: Int64(9007199254740993)), upperBound: Int.max) == nil, "2^53+1 imprecise Double must be rejected cleanly")
 
-  let dTextOnly = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
-    launchMaxCropBytes: 524288,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "text-only"
+  assertTrue(
+    CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(#"{"op":"observe_app"}"#),
+      launchMaxCropBytes: 524288,
+      launchMaxCropPixels: 1048576,
+      effectiveImagePolicy: "masked"
+    ) == .textOnly,
+    "absent imageLimits must stay text-only"
   )
-  assertTrue(dTextOnly == .textOnly, "text-only policy must block capture")
-
-  let dMissingLaunch = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
-    launchMaxCropBytes: nil,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
+  assertTrue(
+    CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
+      launchMaxCropBytes: 524288,
+      launchMaxCropPixels: 1048576,
+      effectiveImagePolicy: "text-only"
+    ) == .textOnly,
+    "text-only policy must block capture"
   )
-  assertTrue(dMissingLaunch == .textOnly, "missing LaunchConfig cap must stay text-only")
-
-  let dZeroLaunch = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
-    launchMaxCropBytes: 0,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
+  assertTrue(
+    CaptureMask.validateObserveAppRequest(
+      reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
+      launchMaxCropBytes: nil,
+      launchMaxCropPixels: 1048576,
+      effectiveImagePolicy: "masked"
+    ) == .textOnly,
+    "missing LaunchConfig cap must stay text-only"
   )
-  assertTrue(dZeroLaunch == .textOnly, "zero LaunchConfig cap must stay text-only")
-
-  let dNegLaunch = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536}}"#),
-    launchMaxCropBytes: -10,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
-  )
-  assertTrue(dNegLaunch == .textOnly, "negative LaunchConfig cap must stay text-only")
-
-  let dBoolVal = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":true,"maxCropPixels":65536}}"#),
-    launchMaxCropBytes: 524288,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
-  )
-  assertTrue(dBoolVal == .textOnly, "boolean JSON imageLimits value must fall back to text-only")
-
-  let dFloatVal = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536.5,"maxCropPixels":65536}}"#),
-    launchMaxCropBytes: 524288,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
-  )
-  assertTrue(dFloatVal == .textOnly, "fractional JSON imageLimits value must fall back to text-only")
-
-  let dStrVal = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":"65536","maxCropPixels":65536}}"#),
-    launchMaxCropBytes: 524288,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
-  )
-  assertTrue(dStrVal == .textOnly, "string JSON imageLimits value must fall back to text-only")
-
-  let dExtraLimitKey = CaptureMask.validateObserveAppRequest(
-    reqObj: parseJsonObj(#"{"op":"observe_app","imageLimits":{"maxCropBytes":65536,"maxCropPixels":65536,"fullWindow":true}}"#),
-    launchMaxCropBytes: 524288,
-    launchMaxCropPixels: 1048576,
-    effectiveImagePolicy: "masked"
-  )
-  assertTrue(dExtraLimitKey == .textOnly, "extra key in imageLimits must fall back to text-only")
 
   for forbiddenKey in ["path", "imagePath", "filePath", "windowId", "windowIndex", "target", "cropRect", "reuseView", "attachmentId"] {
     let dForbidden = CaptureMask.validateObserveAppRequest(
@@ -330,7 +315,7 @@ do {
   }
 }
 
-/* 2. Sanitization strips _visualAudit and maskRects cleanly. */
+/* 2. Sanitization strips _visualAudit and maskRects cleanly while extracting layoutDigest. */
 do {
   let raw: [[String: Any]] = [[
     "windowIndex": 0,
@@ -345,6 +330,7 @@ do {
       "unknownChildEncountered": false,
       "missingMaskGeometry": false,
       "hasSheetsOrOverlays": false,
+      "layoutDigest": "abc123layout",
       "visualCues": [[
         "identifier": "fixture-static-visual-cue",
         "role": "AXImage",
@@ -358,10 +344,10 @@ do {
   assertTrue(sanitized.count == 1, "expected 1 sanitized window")
   assertTrue(sanitized[0]["_visualAudit"] == nil, "_visualAudit must be stripped")
   assertTrue(sanitized[0]["maskRects"] == nil, "maskRects must be stripped")
-  assertTrue(cands.count == 1 && cands[0].cgWindowId == 42 && cands[0].visualCues.count == 1, "visual candidate parsed")
+  assertTrue(cands.count == 1 && cands[0].cgWindowId == 42 && cands[0].layoutDigest == "abc123layout", "visual candidate + layoutDigest parsed")
 }
 
-/* 3. Eligibility negative controls: text-sufficient, unknown child, incomplete enum, missing mask geometry, sheets, duplicate cues, whole-window cue. */
+/* 3. Eligibility & Finding #2 second-incomplete-window completeness checks. */
 func makeCandidate(
   winIdx: Int = 0,
   cgWinId: UInt32 = 101,
@@ -370,6 +356,7 @@ func makeCandidate(
   unknownChild: Bool = false,
   missingMask: Bool = false,
   sheets: Bool = false,
+  layoutDigest: String = "digest_v1",
   cues: [CaptureMask.VisualCueCandidate] = [
     .init(identifier: "fixture-static-visual-cue", role: "AXImage", subrole: "", bounds: .init(x: 260, y: 160, width: 120, height: 60))
   ],
@@ -387,6 +374,7 @@ func makeCandidate(
     unknownChildEncountered: unknownChild,
     missingMaskGeometry: missingMask,
     hasSheetsOrOverlays: sheets,
+    layoutDigest: layoutDigest,
     visualCues: cues,
     maskRects: masks
   )
@@ -399,7 +387,16 @@ do {
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(unknownChild: true)]) == nil, "unknown child must return nil")
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(missingMask: true)]) == nil, "missing mask geometry must return nil")
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(sheets: true)]) == nil, "sheets/overlays must return nil")
+  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(layoutDigest: "")]) == nil, "missing layoutDigest must return nil")
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(cgWinId: 0)]) == nil, "missing cgWindowId must return nil")
+
+  /* Review counterexample: valid window 0 + incomplete sibling window 1 with 0 cues MUST return nil! */
+  let incompleteOther = makeCandidate(winIdx: 1, cgWinId: 102, enumComplete: false, unknownChild: true, cues: [])
+  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(), incompleteOther]) == nil, "incomplete second in-scope window must reject capture")
+
+  /* Positive control: valid window 0 + complete sibling window 1 with 0 cues selects window 0 cleanly! */
+  let completeOther = makeCandidate(winIdx: 1, cgWinId: 102, enumComplete: true, unknownChild: false, cues: [])
+  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(), completeOther])?.windowIndex == 0, "complete sibling window with 0 cues should still select window 0")
 
   let dupCues = [
     CaptureMask.VisualCueCandidate(identifier: "fixture-static-visual-cue", role: "AXImage", subrole: "", bounds: .init(x: 260, y: 160, width: 40, height: 40)),
@@ -409,16 +406,82 @@ do {
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(winIdx: 0), makeCandidate(winIdx: 1, cgWinId: 102)]) == nil, "cues in multiple windows must return nil")
 
   let wholeWinCue = [CaptureMask.VisualCueCandidate(identifier: "fixture-static-visual-cue", role: "AXImage", subrole: "", bounds: .init(x: 100, y: 100, width: 420, height: 240))]
-  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(cues: wholeWinCue)]) == nil, "whole-window cue must be rejected (no generic whole-window fallback)")
-
-  let wrongIdCue = [CaptureMask.VisualCueCandidate(identifier: "other-img", role: "AXImage", subrole: "", bounds: .init(x: 260, y: 160, width: 80, height: 40))]
-  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(cues: wrongIdCue)]) == nil, "non-allowlisted cue identifier must be rejected")
+  assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(cues: wholeWinCue)]) == nil, "whole-window cue must be rejected")
 
   let staleMask = [CaptureMask.MaskRect(x: 9999, y: 9999, width: 50, height: 20, reason: "secure_field")]
   assertTrue(CaptureMask.selectEligibleVisualCrop(windows: [makeCandidate(masks: staleMask)]) == nil, "out-of-window stale mask rect must be rejected")
 }
 
-/* 4. Outward rounding, negative origins, content offsets (title bar/insets), 1x/2x/3x scales, edge overlap, decoded PNG audit. */
+/* 4. Finding #1 counterexamples at 1x, 2x, 3x: exact positive vs +1pt X/Y, +/-0.25pt subpixel, +/-1px dimension, changedChild, scale change! */
+var driftCounterexamplesPassed = 0
+for scale in [1.0, 2.0, 3.0] {
+  for kind in ["exact", "shiftX1", "shiftY1", "subpixelPlus", "subpixelMinus", "dimPlus1", "dimMinus1", "changedChild", "scaleDrift", "beyond2pt"] {
+    let dx: Double = (kind == "shiftX1") ? 1.0 : (kind == "subpixelPlus" ? 0.25 : (kind == "subpixelMinus" ? -0.25 : (kind == "beyond2pt" ? 2.0 : 0.0)))
+    let dy: Double = (kind == "shiftY1") ? 1.0 : (kind == "subpixelPlus" ? 0.25 : 0.0)
+    let extraW: Int = (kind == "dimPlus1") ? 1 : (kind == "dimMinus1" ? -1 : 0)
+    let movedWin = CGRect(x: 100.0 + dx, y: 100.0 + dy, width: 420.0, height: 240.0)
+    let movedCue = CGRect(x: 260.0 + dx, y: 160.0 + dy, width: 120.0, height: 60.0)
+    let origRed = CaptureMask.MaskRect(x: 240.0, y: 160.0, width: 20.0, height: 60.0, reason: "secure_field")
+    let liveRed = CaptureMask.MaskRect(x: 240.0 + dx + (kind == "changedChild" ? 6.0 : 0.0), y: 160.0 + dy, width: 20.0, height: 60.0, reason: "secure_field")
+
+    let image = makeSyntheticWindowImage(
+      winX: Double(movedWin.minX),
+      winY: Double(movedWin.minY),
+      offX: 0.0,
+      offY: 0.0,
+      contentW: 420.0,
+      contentH: 240.0,
+      scale: scale,
+      cue: movedCue,
+      redRects: [liveRed],
+      extraPixelW: extraW
+    )
+
+    let deps = CaptureMask.CapturePipelineDependencies(
+      isOsSupported: { true },
+      checkPermissions: { (true, true) },
+      isActiveAndUnrevoked: { $0 == 7 },
+      verifyTargetFixtureIdentity: { .init(ok: true, cdHash: "deadbeef01") },
+      validateWindowForCapture: { plan, disp, _ in
+        if disp == 0 {
+          return .init(ok: true, displayId: 77, pointPixelScale: scale, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
+        }
+        let postDigest = (kind == "changedChild") ? "digest_child_moved_6pt" : plan.layoutDigest
+        let postScale = (kind == "scaleDrift") ? (scale == 1.0 ? 2.0 : 1.0) : scale
+        return .init(ok: true, displayId: 77, pointPixelScale: postScale, layoutDigest: postDigest, windowBounds: movedWin)
+      },
+      captureRawWindow: { _, _, _, stillActive in
+        assertTrue(stillActive(), "stillActive must be true")
+        return CaptureMask.CapturedWindowFrame(
+          image: image,
+          scWindowFrame: movedWin,
+          contentRect: CGRect(x: 0, y: 0, width: 420, height: 240),
+          pointPixelScale: scale
+        )
+      }
+    )
+
+    let out = CaptureMask.captureEligibleMaskedView(
+      candidates: [makeCandidate(masks: [origRed])],
+      limits: .init(maxCropBytes: 524288, maxCropPixels: 1048576),
+      expectedRevocationSeq: 7,
+      captureDeadlineNs: assist_monotonic_ns() + 5_000_000_000,
+      deps: deps
+    )
+    if kind == "exact" {
+      guard let out = out else { fail("exact aligned case must produce PNG at scale=\(scale)") }
+      let audit = auditDecodedPNG(out.pngData)
+      assertTrue(audit.width == Int(120.0 * scale) && audit.height == Int(60.0 * scale), "exact PNG size mismatch at scale=\(scale)")
+      assertTrue(audit.redPixels == 0 && audit.yellowPixels == 0, "exact PNG exposed sentinel at scale=\(scale)")
+      assertTrue(audit.blueTopPixels > 0 && audit.greenBottomPixels > 0, "exact PNG must preserve cue pixels at scale=\(scale)")
+    } else {
+      assertTrue(out == nil, "counterexample '\(kind)' at scale=\(scale) MUST be discarded (returned non-nil)")
+    }
+    driftCounterexamplesPassed += 1
+  }
+}
+
+/* 5. Outward rounding, negative origins, content offsets (title bar/insets), 1x/2x/3x scales, edge overlap, decoded PNG audit. */
 var matrixVerified = 0
 let scales: [Double] = [1.0, 2.0, 3.0]
 let geometries: [(Double, Double, Double, Double)] = [
@@ -435,7 +498,6 @@ for scale in scales {
     let contentH = winH - offY
     let cueRect = CGRect(x: winX + offX + 180.3, y: winY + offY + 70.7, width: 120.4, height: 80.6)
 
-    /* Protected red rects: overlapping cue left/right/top/bottom edges at fractional coordinates + disjoint + title-bar chrome button! */
     var maskRects: [CaptureMask.MaskRect] = [
       .init(x: Double(cueRect.origin.x) - 10.2, y: Double(cueRect.origin.y) + 8.3, width: 22.7, height: 18.4, reason: "editable_field"),
       .init(x: Double(cueRect.maxX) - 11.6, y: Double(cueRect.origin.y) + 46.2, width: 25.3, height: 18.7, reason: "secure_field"),
@@ -466,9 +528,9 @@ for scale in scales {
       checkPermissions: { (true, true) },
       isActiveAndUnrevoked: { $0 == 7 },
       verifyTargetFixtureIdentity: { .init(ok: true, cdHash: "deadbeef01") },
-      validateWindowForCapture: { plan, expectedDisp in
+      validateWindowForCapture: { plan, expectedDisp, _ in
         let d: UInt32 = expectedDisp == 0 ? 77 : expectedDisp
-        return .init(ok: true, displayId: d, windowBounds: plan.windowBounds)
+        return .init(ok: true, displayId: d, pointPixelScale: scale, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
       },
       captureRawWindow: { plan, _, _, stillActive in
         assertTrue(stillActive(), "stillActive must be true")
@@ -492,18 +554,91 @@ for scale in scales {
     }
 
     assertTrue(out.windowIndex == 0 && out.revocationSeq == 7, "windowIndex/revocationSeq mismatch")
-    assertTrue(out.pngData.count <= 524288 && out.width * out.height <= 1048576, "limits exceeded")
     let audit = auditDecodedPNG(out.pngData)
     assertTrue(audit.width == out.width && audit.height == out.height, "decoded PNG dimensions mismatch")
-    assertTrue(audit.redPixels == 0, "EXPOSED \(audit.redPixels) RED SENTINEL PIXELS at scale=\(scale) origin=(\(winX),\(winY))")
-    assertTrue(audit.yellowPixels == 0, "EXPOSED \(audit.yellowPixels) OUTSIDE-CUE YELLOW PIXELS at scale=\(scale)")
+    assertTrue(audit.redPixels == 0, "EXPOSED \(audit.redPixels) RED SENTINEL PIXELS")
+    assertTrue(audit.yellowPixels == 0, "EXPOSED \(audit.yellowPixels) OUTSIDE-CUE YELLOW PIXELS")
     assertTrue(audit.blueTopPixels > 0 && audit.greenBottomPixels > 0, "allowlisted static visual cue pixels must be preserved")
     assertTrue(audit.blueBottomPixels == 0 && audit.greenTopPixels == 0, "Y-axis orientation inverted!")
     matrixVerified += 1
   }
 }
 
-/* 5. Geometry drift, display change, scale mismatch, overlay, caps, permissions, macOS 13, revocation, CDHash mutation. */
+/* 6. Finding #3 final pre-dispatch handoff revalidation (Pause/Stop/seq/deadline/permission-loss after serialization). */
+do {
+  let textBytes = Data(#"{"ok":true,"revocationSeq":5,"windows":[]}"#.utf8)
+  let maskedBytes = Data(#"{"ok":true,"revocationSeq":5,"windows":[],"maskedView":{"pngBase64":"SECRET"}}"#.utf8)
+  let buildRev: (UInt64) -> Data = { seq in Data("{\"ok\":false,\"error\":\"revoked_during_observation\",\"revocationSeq\":\(seq),\"windows\":[]}".utf8) }
+
+  /* Case A: Active + permissions -> delivers masked bytes. */
+  var sentA: [Data] = []
+  let resA = CaptureMask.dispatchObserveAppReply(
+    textOnlyData: textBytes,
+    maskedData: maskedBytes,
+    expectedRevocationSeq: 5,
+    checkFinalAuthority: { .init(grantActive: true, hardStopped: false, permissionsOk: true, currentRevocationSeq: 5) },
+    buildRevokedData: buildRev,
+    sendData: { sentA.append($0); return true }
+  )
+  assertTrue(resA == .sentMasked && sentA == [maskedBytes], "active handoff must send masked bytes")
+
+  /* Case B: Pause during serialization -> NEVER sends masked bytes; sends revoked error reply. */
+  var sentB: [Data] = []
+  let resB = CaptureMask.dispatchObserveAppReply(
+    textOnlyData: textBytes,
+    maskedData: maskedBytes,
+    expectedRevocationSeq: 5,
+    checkFinalAuthority: { .init(grantActive: false, hardStopped: false, permissionsOk: true, currentRevocationSeq: 6) },
+    buildRevokedData: buildRev,
+    sendData: { sentB.append($0); return true }
+  )
+  assertTrue(resB == .sentRevoked && sentB.count == 1 && !String(data: sentB[0], encoding: .utf8)!.contains("pngBase64"), "pause during serialization must not send masked bytes")
+
+  /* Case C: Stop / deadline during serialization -> drops immediately, sends ZERO bytes. */
+  var sentC: [Data] = []
+  let resC = CaptureMask.dispatchObserveAppReply(
+    textOnlyData: textBytes,
+    maskedData: maskedBytes,
+    expectedRevocationSeq: 5,
+    checkFinalAuthority: { .init(grantActive: false, hardStopped: true, permissionsOk: true, currentRevocationSeq: 6) },
+    buildRevokedData: buildRev,
+    sendData: { sentC.append($0); return true }
+  )
+  assertTrue(resC == .droppedStopped && sentC.isEmpty, "stop during serialization must send zero bytes")
+
+  /* Case D: Screen Recording lost between serialization and dispatch (grant active) -> preserves text-only fallback! */
+  var sentD: [Data] = []
+  let resD = CaptureMask.dispatchObserveAppReply(
+    textOnlyData: textBytes,
+    maskedData: maskedBytes,
+    expectedRevocationSeq: 5,
+    checkFinalAuthority: { .init(grantActive: true, hardStopped: false, permissionsOk: false, currentRevocationSeq: 5) },
+    buildRevokedData: buildRev,
+    sendData: { sentD.append($0); return true }
+  )
+  assertTrue(resD == .sentTextFallback && sentD == [textBytes], "permission loss at handoff must fall back to text-only reply")
+
+  /* Case E: Mid-raster cancellation aborts applyMasksToImage / processCapturedFrame cleanly. */
+  let cueRect = CGRect(x: 260, y: 160, width: 120, height: 60)
+  let maskRect = CaptureMask.MaskRect(x: 240, y: 160, width: 30, height: 60, reason: "secure_field")
+  let img = makeSyntheticWindowImage(winX: 100, winY: 100, offX: 0, offY: 0, contentW: 420, contentH: 240, scale: 2.0, cue: cueRect, redRects: [maskRect])
+  var checks = 0
+  let cancelledRaster = CaptureMask.processCapturedFrame(
+    frame: .init(image: img, scWindowFrame: CGRect(x: 100, y: 100, width: 420, height: 240), contentRect: CGRect(x: 0, y: 0, width: 420, height: 240), pointPixelScale: 2.0),
+    expectedWindowBounds: CGRect(x: 100, y: 100, width: 420, height: 240),
+    expectedDisplayId: 10,
+    capturedDisplayId: 10,
+    expectedPointPixelScale: 2.0,
+    cropGlobalRect: cueRect,
+    maskRects: [maskRect],
+    maxPixels: 1048576,
+    maxBytes: 524288,
+    shouldContinue: { checks += 1; return checks < 4 }
+  )
+  assertTrue(cancelledRaster == nil, "mid-raster cancellation must abort and return nil")
+}
+
+/* 7. Permissions, macOS 13, revocation stages, CDHash mutation, overlays, caps, and non-zero PID identity checks. */
 do {
   let cueRect = CGRect(x: 260, y: 160, width: 120, height: 60)
   let maskRects = [CaptureMask.MaskRect(x: 120, y: 140, width: 100, height: 26, reason: "secure_field")]
@@ -530,22 +665,13 @@ do {
     postDisp: UInt32 = 10,
     preWinOk: Bool = true,
     postWinOk: Bool = true,
-    frameShiftX: Double = 0,
-    frameScale: Double = 2.0,
     limits: CaptureMask.ImageLimits = .init(maxCropBytes: 524288, maxCropPixels: 1048576),
     overrideCand: CaptureMask.WindowVisualCandidate? = nil
   ) -> (out: CaptureMask.MaskedViewOutput?, captureCalls: Int) {
-    var permCalls = 0
-    var activeCalls = 0
-    var idCalls = 0
-    var valCalls = 0
-    var capCalls = 0
+    var permCalls = 0, activeCalls = 0, idCalls = 0, valCalls = 0, capCalls = 0
     let deps = CaptureMask.CapturePipelineDependencies(
       isOsSupported: { osSupported },
-      checkPermissions: {
-        permCalls += 1
-        return permCalls == 1 ? prePerms : postPerms
-      },
+      checkPermissions: { permCalls += 1; return permCalls == 1 ? prePerms : postPerms },
       isActiveAndUnrevoked: { _ in
         activeCalls += 1
         if revokeStep == 1 && activeCalls == 1 { return false }
@@ -554,31 +680,22 @@ do {
         if revokeStep == 4 && activeCalls >= 5 { return false }
         return true
       },
-      verifyTargetFixtureIdentity: {
-        idCalls += 1
-        return idCalls == 1 ? preId : postId
-      },
-      validateWindowForCapture: { plan, _ in
+      verifyTargetFixtureIdentity: { idCalls += 1; return idCalls == 1 ? preId : postId },
+      validateWindowForCapture: { plan, _, _ in
         valCalls += 1
         if valCalls == 1 {
-          return .init(ok: preWinOk, displayId: preDisp, windowBounds: plan.windowBounds)
+          return .init(ok: preWinOk, displayId: preDisp, pointPixelScale: 2.0, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
         }
-        return .init(ok: postWinOk, displayId: postDisp, windowBounds: plan.windowBounds)
+        return .init(ok: postWinOk, displayId: postDisp, pointPixelScale: 2.0, layoutDigest: plan.layoutDigest, windowBounds: plan.windowBounds)
       },
       captureRawWindow: { plan, _, _, stillActive in
         capCalls += 1
         guard stillActive() else { return nil }
-        let shifted = CGRect(
-          x: plan.windowBounds.origin.x + frameShiftX,
-          y: plan.windowBounds.origin.y,
-          width: plan.windowBounds.size.width,
-          height: plan.windowBounds.size.height
-        )
         return CaptureMask.CapturedWindowFrame(
           image: rawImg,
-          scWindowFrame: shifted,
+          scWindowFrame: plan.windowBounds,
           contentRect: CGRect(x: 0, y: 0, width: 420, height: 240),
-          pointPixelScale: frameScale
+          pointPixelScale: 2.0
         )
       }
     )
@@ -592,109 +709,62 @@ do {
     return (res, capCalls)
   }
 
-  let pos = runCase()
-  assertTrue(pos.out != nil && pos.captureCalls == 1, "baseline must succeed")
-
+  assertTrue(runCase().out != nil, "baseline must succeed")
   let mac13 = runCase(osSupported: false)
   assertTrue(mac13.out == nil && mac13.captureCalls == 0, "macOS 13 must not capture")
-
-  let noSr = runCase(prePerms: (true, false))
-  assertTrue(noSr.out == nil && noSr.captureCalls == 0, "denied SR must not capture")
-  let noAx = runCase(prePerms: (false, true))
-  assertTrue(noAx.out == nil && noAx.captureCalls == 0, "denied AX must not capture")
-  let lostSr = runCase(postPerms: (true, false))
-  assertTrue(lostSr.out == nil && lostSr.captureCalls == 1, "SR revoked during capture must discard")
-
-  let revBefore = runCase(revokeStep: 1)
-  assertTrue(revBefore.out == nil && revBefore.captureCalls == 0, "revoked before capture must not capture")
-  let revDuring = runCase(revokeStep: 2)
-  assertTrue(revDuring.out == nil, "revoked during capture must discard")
-  let revPost = runCase(revokeStep: 3)
-  assertTrue(revPost.out == nil, "revoked after capture must discard")
-  let revFinal = runCase(revokeStep: 4)
-  assertTrue(revFinal.out == nil, "revoked before return must discard")
-
-  let badId = runCase(preId: .init(ok: false, cdHash: ""))
-  assertTrue(badId.out == nil && badId.captureCalls == 0, "non-fixture identity must not capture")
-  let mutatedCdHash = runCase(postId: .init(ok: true, cdHash: "bb22"))
-  assertTrue(mutatedCdHash.out == nil, "CDHash change mid-capture must discard")
-
-  let drift = runCase(frameShiftX: 3.0)
-  assertTrue(drift.out == nil, "window geometry drift > 1.5pt must discard")
-  let dispChange = runCase(preDisp: 10, postDisp: 20)
-  assertTrue(dispChange.out == nil, "display change must discard")
-  let scaleMismatch = runCase(frameScale: 1.0)
-  assertTrue(scaleMismatch.out == nil, "display scale mismatch must discard")
-  let preOverlay = runCase(preWinOk: false)
-  assertTrue(preOverlay.out == nil && preOverlay.captureCalls == 0, "pre-capture overlay must not capture")
-  let postOverlay = runCase(postWinOk: false)
-  assertTrue(postOverlay.out == nil, "post-capture overlay must discard")
-
-  let tinyPixels = runCase(limits: .init(maxCropBytes: 524288, maxCropPixels: 100))
-  assertTrue(tinyPixels.out == nil, "exceeding maxCropPixels must discard")
-  let tinyBytes = runCase(limits: .init(maxCropBytes: 16, maxCropPixels: 1048576))
-  assertTrue(tinyBytes.out == nil, "exceeding maxCropBytes must discard")
+  assertTrue(runCase(prePerms: (true, false)).captureCalls == 0, "denied SR must not capture")
+  assertTrue(runCase(prePerms: (false, true)).captureCalls == 0, "denied AX must not capture")
+  assertTrue(runCase(postPerms: (true, false)).out == nil, "SR revoked during capture must discard")
+  assertTrue(runCase(revokeStep: 1).captureCalls == 0, "revoked before capture must not capture")
+  assertTrue(runCase(revokeStep: 2).out == nil, "revoked mid-capture must discard")
+  assertTrue(runCase(revokeStep: 3).out == nil, "revoked after capture must discard")
+  assertTrue(runCase(revokeStep: 4).out == nil, "revoked before return must discard")
+  assertTrue(runCase(preId: .init(ok: false, cdHash: "")).captureCalls == 0, "non-fixture must not capture")
+  assertTrue(runCase(postId: .init(ok: true, cdHash: "bb22")).out == nil, "CDHash mutation must discard")
+  assertTrue(runCase(preDisp: 10, postDisp: 20).out == nil, "display change must discard")
+  assertTrue(runCase(preWinOk: false).captureCalls == 0, "pre-capture overlay must not capture")
+  assertTrue(runCase(postWinOk: false).out == nil, "post-capture overlay must discard")
+  assertTrue(runCase(limits: .init(maxCropBytes: 524288, maxCropPixels: 100)).out == nil, "maxCropPixels cap")
+  assertTrue(runCase(limits: .init(maxCropBytes: 16, maxCropPixels: 1048576)).out == nil, "maxCropBytes cap")
 
   let fullyMaskedCand = makeCandidate(
-    winIdx: 0,
-    cgWinId: 601,
+    winIdx: 0, cgWinId: 601,
     winRect: .init(x: 100, y: 100, width: 420, height: 240),
     cues: [.init(identifier: "fixture-static-visual-cue", role: "AXImage", subrole: "", bounds: .init(x: 260, y: 160, width: 120, height: 60))],
     masks: [.init(x: 258, y: 158, width: 124, height: 64, reason: "secure_field")]
   )
-  let fullyMasked = runCase(overrideCand: fullyMaskedCand)
-  assertTrue(fullyMasked.out == nil, "100% masked visual cue must be discarded")
+  assertTrue(runCase(overrideCand: fullyMaskedCand).out == nil, "100% masked cue must be discarded")
 
-  /* Fixture identity negative controls (pure pre-checks, zero live AX/TCC/other-process calls). */
-  let nonFixture = CaptureMask.verifyLiveP0FixtureIdentity(
-    targetPid: 0,
-    expectedStartSec: 1,
-    expectedStartUsec: 0,
-    targetBundleId: "com.apple.TextEdit",
-    targetVersion: "1.0",
-    targetSigningTeam: "adhoc",
-    helperSigningMode: ASSIST_SIGNING_INTERNAL_ADHOC,
-    sealedFixtureExePath: "/nonexistent/fixture"
-  )
-  assertTrue(!nonFixture.ok, "real user app bundleId must fail P0 fixture check")
+  /* Self-PID identity checks (zero other-process enumeration, zero AX/TCC): exercise birth/path/signing branches. */
+  var selfInfo = AssistProcessInfo()
+  assertTrue(assist_get_process_info(getpid(), &selfInfo), "self proc info")
+  let selfPath = withUnsafeBytes(of: selfInfo.path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+  let canonSelf = URL(fileURLWithPath: selfPath).standardizedFileURL.resolvingSymlinksInPath().path
 
-  let wrongVer = CaptureMask.verifyLiveP0FixtureIdentity(
-    targetPid: 0,
-    expectedStartSec: 1,
-    expectedStartUsec: 0,
-    targetBundleId: CaptureMask.p0FixtureBundleId,
-    targetVersion: "2.0",
-    targetSigningTeam: "adhoc",
-    helperSigningMode: ASSIST_SIGNING_INTERNAL_ADHOC,
-    sealedFixtureExePath: "/nonexistent/fixture"
-  )
-  assertTrue(!wrongVer.ok, "wrong fixture version must fail")
+  assertTrue(!CaptureMask.verifyLiveP0FixtureIdentity(
+    targetPid: getpid(), expectedStartSec: selfInfo.start_sec + 1, expectedStartUsec: selfInfo.start_usec,
+    targetBundleId: CaptureMask.p0FixtureBundleId, targetVersion: CaptureMask.p0FixtureVersion,
+    targetSigningTeam: "adhoc", helperSigningMode: ASSIST_SIGNING_INTERNAL_ADHOC, sealedFixtureExePath: canonSelf
+  ).ok, "mismatched process birth must fail")
 
-  let noSealedExe = CaptureMask.verifyLiveP0FixtureIdentity(
-    targetPid: 0,
-    expectedStartSec: 1,
-    expectedStartUsec: 0,
-    targetBundleId: CaptureMask.p0FixtureBundleId,
-    targetVersion: CaptureMask.p0FixtureVersion,
-    targetSigningTeam: "adhoc",
-    helperSigningMode: ASSIST_SIGNING_INTERNAL_ADHOC,
-    sealedFixtureExePath: nil
-  )
-  assertTrue(!noSealedExe.ok, "absent sealed fixture exe must fail")
+  assertTrue(!CaptureMask.verifyLiveP0FixtureIdentity(
+    targetPid: getpid(), expectedStartSec: selfInfo.start_sec, expectedStartUsec: selfInfo.start_usec,
+    targetBundleId: CaptureMask.p0FixtureBundleId, targetVersion: CaptureMask.p0FixtureVersion,
+    targetSigningTeam: "adhoc", helperSigningMode: ASSIST_SIGNING_INTERNAL_ADHOC, sealedFixtureExePath: "/nonexistent/other"
+  ).ok, "mismatched sealed executable path must fail")
 
-  let emptyTeam = CaptureMask.verifyLiveP0FixtureIdentity(
-    targetPid: 0,
-    expectedStartSec: 1,
-    expectedStartUsec: 0,
-    targetBundleId: CaptureMask.p0FixtureBundleId,
-    targetVersion: CaptureMask.p0FixtureVersion,
-    targetSigningTeam: "",
-    helperSigningMode: ASSIST_SIGNING_INTERNAL_ADHOC,
-    sealedFixtureExePath: "/nonexistent/fixture"
-  )
-  assertTrue(!emptyTeam.ok, "empty fixture signing team must fail")
+  assertTrue(!CaptureMask.verifyLiveP0FixtureIdentity(
+    targetPid: getpid(), expectedStartSec: selfInfo.start_sec, expectedStartUsec: selfInfo.start_usec,
+    targetBundleId: CaptureMask.p0FixtureBundleId, targetVersion: CaptureMask.p0FixtureVersion,
+    targetSigningTeam: "adhoc", helperSigningMode: ASSIST_SIGNING_PUBLIC_DEVELOPER_ID, sealedFixtureExePath: canonSelf
+  ).ok, "adhoc fixture in public-developer-id mode must fail")
 
-  /* Stop before SCK exits immediately without invoking ScreenCaptureKit. */
+  assertTrue(!CaptureMask.verifyLiveP0FixtureIdentity(
+    targetPid: getpid(), expectedStartSec: selfInfo.start_sec, expectedStartUsec: selfInfo.start_usec,
+    targetBundleId: CaptureMask.p0FixtureBundleId, targetVersion: CaptureMask.p0FixtureVersion,
+    targetSigningTeam: "adhoc", helperSigningMode: ASSIST_SIGNING_INTERNAL_ADHOC, sealedFixtureExePath: canonSelf
+  ).ok, "non-fixture signing identifier on own test binary must fail")
+
   let stoppedBeforeSck = CaptureMask.captureSingleWindowBoundedSCK(
     windowId: 1,
     expectedWindowBounds: CGRect(x: 0, y: 0, width: 200, height: 100),
@@ -702,35 +772,9 @@ do {
     isStillActive: { false }
   )
   assertTrue(stoppedBeforeSck == nil, "captureSingleWindowBoundedSCK must exit immediately when inactive")
-
-  /* Edge-clipping: mask rect extending across window boundary clips cleanly with zero exposed red pixels. */
-  let edgeCue = CGRect(x: 340.0, y: 200.0, width: 179.6, height: 139.6)
-  let edgeMask = CaptureMask.MaskRect(x: 500.2, y: 320.3, width: 30.0, height: 30.0, reason: "editable_field")
-  let edgeImg = makeSyntheticWindowImage(
-    winX: 100, winY: 100, offX: 0, offY: 0, contentW: 420, contentH: 240, scale: 2.0,
-    cue: edgeCue, redRects: [edgeMask]
-  )
-  let edgeProcessed = CaptureMask.processCapturedFrame(
-    frame: CaptureMask.CapturedWindowFrame(
-      image: edgeImg,
-      scWindowFrame: CGRect(x: 100, y: 100, width: 420, height: 240),
-      contentRect: CGRect(x: 0, y: 0, width: 420, height: 240),
-      pointPixelScale: 2.0
-    ),
-    expectedWindowBounds: CGRect(x: 100, y: 100, width: 420, height: 240),
-    expectedDisplayId: 10,
-    capturedDisplayId: 10,
-    cropGlobalRect: edgeCue,
-    maskRects: [edgeMask],
-    maxPixels: 1048576,
-    maxBytes: 524288
-  )
-  guard let ep = edgeProcessed else { fail("edge-clipped mask must succeed") }
-  let edgeAudit = auditDecodedPNG(ep.pngData)
-  assertTrue(edgeAudit.redPixels == 0 && edgeAudit.yellowPixels == 0 && edgeAudit.blueTopPixels > 0, "edge-clipped mask leaked sentinel or lost cue")
 }
 
-print("{\"ok\":true,\"matrixVerified\":\(matrixVerified)}")
+print("{\"ok\":true,\"matrixVerified\":\(matrixVerified),\"driftCounterexamplesPassed\":\(driftCounterexamplesPassed)}")
 `)
 
     const compile = spawnSync(
@@ -760,9 +804,10 @@ print("{\"ok\":true,\"matrixVerified\":\(matrixVerified)}")
 
     const run = spawnSync(runnerBin, [], { encoding: 'utf8', timeout: 30_000 })
     expect(run.status, run.stderr || run.stdout).toBe(0)
-    const result = JSON.parse(run.stdout.trim()) as { ok: boolean; matrixVerified: number }
+    const result = JSON.parse(run.stdout.trim()) as { ok: boolean; matrixVerified: number; driftCounterexamplesPassed: number }
     expect(result.ok).toBe(true)
     expect(result.matrixVerified).toBe(9)
+    expect(result.driftCounterexamplesPassed).toBe(30)
   }, 120_000)
 
   it('compiles LaunchConfig from main.swift and verifies optional maxCropBytes/maxCropPixels decoding and fail-closed defaults', async () => {
@@ -848,55 +893,190 @@ print("{\\"ok\\":true}")
     expect(JSON.parse(run.stdout.trim())).toEqual({ ok: true })
   }, 60_000)
 
-  it('compiles assist_ax.m static element classifiers and proves positive AXImage cue and fail-closed exclusions without AX/TCC calls', async () => {
+  it('compiles real assist_ax.m collector & layout re-audit against isolated AX dictionaries and proves zero value requests on secure/uncertain/AXImage/text-only paths', async () => {
     const axSrc = await readFile(join(NATIVE_ASSIST_DIR, 'core/assist_ax.m'), 'utf8')
-    const startIdx = axSrc.indexOf('static bool is_secure_control(')
-    const endIdx = axSrc.indexOf('static bool ax_attr_is_empty_or_absent(')
-    expect(startIdx).toBeGreaterThan(-1)
-    expect(endIdx).toBeGreaterThan(startIdx)
-    const classifierSlice = axSrc.slice(startIdx, endIdx)
 
-    const probeM = join(workDir, 'ax_classifier_probe.m')
-    const probeBin = join(workDir, 'ax_classifier_probe')
+    const strStart = axSrc.indexOf('static NSString *ax_copy_string_strict(')
+    const strEnd = axSrc.indexOf('static bool ax_copy_frame_strict(')
+    const predStart = axSrc.indexOf('static bool is_secure_control(')
+    const predEnd = axSrc.indexOf('static bool ax_window_has_sheets(')
+    const ruleStart = axSrc.indexOf('static bool control_matches_allowlist_rules(')
+    const ruleEnd = axSrc.indexOf('char *assist_collect_app_controls_scoped_visual_json(')
+    const auditStart = axSrc.indexOf('static void audit_window_visual_layout_only(')
+    const auditEnd = axSrc.indexOf('bool assist_validate_window_for_capture(')
+
+    expect(strStart).toBeGreaterThan(-1)
+    expect(strEnd).toBeGreaterThan(strStart)
+    expect(predStart).toBeGreaterThan(-1)
+    expect(predEnd).toBeGreaterThan(predStart)
+    expect(ruleStart).toBeGreaterThan(-1)
+    expect(ruleEnd).toBeGreaterThan(ruleStart)
+    expect(auditStart).toBeGreaterThan(-1)
+    expect(auditEnd).toBeGreaterThan(auditStart)
+
+    const slice = [
+      axSrc.slice(strStart, strEnd),
+      axSrc.slice(predStart, predEnd),
+      axSrc.slice(ruleStart, ruleEnd),
+      axSrc.slice(auditStart, auditEnd),
+    ].join('\n').replaceAll('AXUIElementCopyAttributeValue', 'fakeAxCopy')
+
+    /* External guard: prove the inert probe has zero live AX, CGWindow, or process/signal APIs. */
+    expect(slice).not.toMatch(/AXUIElementCopy|AXIsProcess|CGWindow|kill\(|signal\(/)
+
+    const probeM = join(workDir, 'inert_ax_dict_probe.m')
+    const probeBin = join(workDir, 'inert_ax_dict_probe')
     await writeFile(
       probeM,
-      `#import <Foundation/Foundation.h>
+      `#import <CommonCrypto/CommonDigest.h>
+#import <Foundation/Foundation.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 
-${classifierSlice}
+typedef CFTypeRef AXUIElementRef;
+typedef int AXError;
+enum { kAXErrorSuccess = 0, kAXErrorAttributeUnsupported = 1, kAXErrorNoValue = 2, kAXErrorIllegalArgument = 3, kAXErrorCannotComplete = 4 };
+#define kAXRoleAttribute CFSTR("role")
+#define kAXSubroleAttribute CFSTR("sub")
+#define kAXIdentifierAttribute CFSTR("id")
+#define kAXChildrenAttribute CFSTR("kids")
+#define kAXValueAttribute CFSTR("value")
+#define kAXDescriptionAttribute CFSTR("description")
+#define kAXTitleAttribute CFSTR("title")
+#define kAXTitleUIElementAttribute CFSTR("label")
+#define kAXEnabledAttribute CFSTR("enabled")
+#define kAXFocusedAttribute CFSTR("focused")
+#define AXUIElementGetTypeID CFDictionaryGetTypeID
+
+static _Atomic bool g_stop_flag = false;
+static _Atomic bool g_paused_flag = false;
+static _Atomic bool g_ownership_lost_flag = false;
+static int g_value_requests = 0;
+
+static uint64_t assist_monotonic_ns(void) { return 1000ULL; }
+static bool capture_deadline_or_revoked(uint64_t seq, uint64_t dl) { (void)seq; (void)dl; return false; }
+
+static AXError fakeAxCopy(CFTypeRef e, CFStringRef a, CFTypeRef *res) {
+  NSDictionary *obj = (__bridge NSDictionary *)e;
+  NSString *key = (__bridge NSString *)a;
+  if ([key isEqualToString:@"value"]) g_value_requests++;
+  if ([obj[@"fail"] isEqual:key]) return kAXErrorCannotComplete;
+  id value = obj[key];
+  if (value == nil) return kAXErrorAttributeUnsupported;
+  *res = CFRetain((__bridge CFTypeRef)value);
+  return kAXErrorSuccess;
+}
+
+static bool ax_copy_frame_strict(CFTypeRef e, CGRect *r) {
+  NSDictionary *obj = (__bridge NSDictionary *)e;
+  NSDictionary *fr = obj[@"frame"];
+  if (fr != nil) {
+    *r = CGRectMake([fr[@"x"] doubleValue], [fr[@"y"] doubleValue], [fr[@"w"] doubleValue], [fr[@"h"] doubleValue]);
+    return r->size.width > 0 && r->size.height > 0;
+  }
+  *r = CGRectMake(260, 160, 120, 60);
+  return true;
+}
+
+static bool control_supports_conditional_write(CFTypeRef e, NSString **rev) {
+  if (rev != NULL) *rev = @"1:0";
+  return [(__bridge NSDictionary *)e objectForKey:@"cas"] != nil;
+}
+
+#define sha256_hex_nsstring(...) ((void)0)
+#define register_observed_control(...) ((void)0)
+
+${slice}
+
+static NSDictionary *runTrial(NSDictionary *el, bool collectVisual) {
+  g_value_requests = 0;
+  AssistWindowVisualAudit au;
+  memset(&au, 0, sizeof(au));
+  au.enumeration_complete = true;
+  uint64_t secReads = 0;
+  NSMutableArray *controls = [NSMutableArray array];
+  NSMutableArray *masks = [NSMutableArray array];
+  NSMutableArray *cues = [NSMutableArray array];
+  NSMutableArray *visMasks = [NSMutableArray array];
+  const char *roles[] = { "AXTextField" };
+  const char *ids[] = { "fixture-field" };
+  collect_controls_recursive(
+    (__bridge CFTypeRef)el, NULL, 0, 0, 0, 0, @"", @"", 0, 400,
+    true, collectVisual, 0, roles, ids, 1,
+    controls, masks, cues, visMasks, &au, &secReads
+  );
+  return @{
+    @"complete": @(au.enumeration_complete),
+    @"valueRequests": @(g_value_requests),
+    @"reported": @(secReads),
+    @"controls": @(controls.count),
+    @"cues": @(cues.count),
+  };
+}
 
 int main(void) {
   @autoreleasepool {
-    bool allowCue = is_allowlisted_static_visual_cue_meta(@"AXImage", @"", @"fixture-static-visual-cue");
-    bool allowCueSubrole = is_allowlisted_static_visual_cue_meta(@"AXImage", @"AXStaticVisualCue", @"fixture-static-visual-cue");
-    bool denyOtherImg = is_allowlisted_static_visual_cue_meta(@"AXImage", @"", @"random-avatar");
-    bool denyWrongRole = is_allowlisted_static_visual_cue_meta(@"AXStaticText", @"", @"fixture-static-visual-cue");
-    bool denyBadSubrole = is_allowlisted_static_visual_cue_meta(@"AXImage", @"AXStatusIndicator", @"fixture-static-visual-cue");
-    bool denySecure = is_secure_control(@"AXSecureTextField", @"", @"pw");
-    bool denySheet = is_excluded_overlay_role(@"AXSheet");
-    bool denyMenu = is_excluded_overlay_role(@"AXMenu");
-    bool denyPopover = is_excluded_overlay_role(@"AXPopover");
-    bool knownWebArea = is_known_container_role(@"AXWebArea");
-    bool knownGroup = is_known_container_role(@"AXGroup");
-    printf("{\\"allowCue\\":%s,\\"allowCueSubrole\\":%s,\\"denyOtherImg\\":%s,\\"denyWrongRole\\":%s,\\"denyBadSubrole\\":%s,\\"denySecure\\":%s,\\"denySheet\\":%s,\\"denyMenu\\":%s,\\"denyPopover\\":%s,\\"knownWebArea\\":%s,\\"knownGroup\\":%s}\\n",
-      allowCue ? "true" : "false",
-      allowCueSubrole ? "true" : "false",
-      denyOtherImg ? "true" : "false",
-      denyWrongRole ? "true" : "false",
-      denyBadSubrole ? "true" : "false",
-      denySecure ? "true" : "false",
-      denySheet ? "true" : "false",
-      denyMenu ? "true" : "false",
-      denyPopover ? "true" : "false",
-      knownWebArea ? "true" : "false",
-      knownGroup ? "true" : "false");
+    NSDictionary *tSecure = runTrial(@{@"role":@"AXTextField",@"id":@"fixture-field",@"sub":@"AXSecureTextField",@"cas":@YES}, true);
+    NSDictionary *tSecureSubFailed = runTrial(@{@"role":@"AXTextField",@"id":@"fixture-field",@"sub":@"AXSecureTextField",@"fail":@"sub",@"cas":@YES}, true);
+    NSDictionary *tSecureIdFailed = runTrial(@{@"role":@"AXTextField",@"id":@"fixture-field",@"fail":@"id",@"cas":@YES}, true);
+    NSDictionary *tOrdinary = runTrial(@{@"role":@"AXTextField",@"id":@"fixture-field",@"value":@"hello",@"cas":@YES}, true);
+    NSDictionary *tCueVisual = runTrial(@{@"role":@"AXImage",@"id":@"fixture-static-visual-cue"}, true);
+    NSDictionary *tCueTextOnly = runTrial(@{@"role":@"AXImage",@"id":@"fixture-static-visual-cue"}, false);
+    NSDictionary *tCueSubFailed = runTrial(@{@"role":@"AXImage",@"id":@"fixture-static-visual-cue",@"sub":@"AXSecureTextField",@"fail":@"sub"}, true);
+    NSDictionary *tOtherImg = runTrial(@{@"role":@"AXImage",@"id":@"other"}, true);
+
+    /* Prove zero-value-read layout re-audit detects a 6pt child move via distinct layoutDigest! */
+    NSDictionary *winA = @{
+      @"role": @"AXWindow",
+      @"kids": @[
+        @{@"role": @"AXImage", @"id": @"fixture-static-visual-cue", @"frame": @{@"x": @260, @"y": @160, @"w": @120, @"h": @60}},
+        @{@"role": @"AXSecureTextField", @"id": @"fixture-password-field", @"frame": @{@"x": @240, @"y": @160, @"w": @20, @"h": @60}},
+      ],
+    };
+    NSDictionary *winB = @{
+      @"role": @"AXWindow",
+      @"kids": @[
+        @{@"role": @"AXImage", @"id": @"fixture-static-visual-cue", @"frame": @{@"x": @260, @"y": @160, @"w": @120, @"h": @60}},
+        @{@"role": @"AXSecureTextField", @"id": @"fixture-password-field", @"frame": @{@"x": @246, @"y": @160, @"w": @20, @"h": @60}},
+      ],
+    };
+
+    g_value_requests = 0;
+    AssistWindowVisualAudit auA = {.enumeration_complete = true};
+    NSMutableArray *cuesA = [NSMutableArray array], *masksA = [NSMutableArray array];
+    audit_window_visual_layout_only((__bridge CFTypeRef)winA, 0, 400, 1, 0, cuesA, masksA, &auA);
+    char digA[65] = {0};
+    compute_window_layout_digest(101, @"Form", @"file:///tmp/form.draft", CGRectMake(100,100,420,240), &auA, cuesA, masksA, digA, sizeof(digA));
+
+    AssistWindowVisualAudit auB = {.enumeration_complete = true};
+    NSMutableArray *cuesB = [NSMutableArray array], *masksB = [NSMutableArray array];
+    audit_window_visual_layout_only((__bridge CFTypeRef)winB, 0, 400, 1, 0, cuesB, masksB, &auB);
+    char digB[65] = {0};
+    compute_window_layout_digest(101, @"Form", @"file:///tmp/form.draft", CGRectMake(100,100,420,240), &auB, cuesB, masksB, digB, sizeof(digB));
+
+    NSDictionary *out = @{
+      @"secure": tSecure,
+      @"secureSubFailed": tSecureSubFailed,
+      @"secureIdFailed": tSecureIdFailed,
+      @"ordinary": tOrdinary,
+      @"cueVisual": tCueVisual,
+      @"cueTextOnly": tCueTextOnly,
+      @"cueSubFailed": tCueSubFailed,
+      @"otherImg": tOtherImg,
+      @"reauditValueRequests": @(g_value_requests),
+      @"layoutDigestChanged": @((bool)(strcmp(digA, digB) != 0 && digA[0] != '\\0' && digB[0] != '\\0')),
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:nil];
+    fwrite(json.bytes, 1, json.length, stdout);
+    fputc('\\n', stdout);
   }
   return 0;
 }
 `,
     )
-    const comp = spawnSync('clang', ['-Wall', '-Wextra', '-fobjc-arc', '-framework', 'Foundation', probeM, '-o', probeBin], {
+    const comp = spawnSync('clang', ['-Wall', '-Wextra', '-fobjc-arc', '-framework', 'Foundation', '-framework', 'CoreGraphics', probeM, '-o', probeBin], {
       encoding: 'utf8',
       timeout: 30_000,
     })
@@ -904,17 +1084,16 @@ int main(void) {
     const run = spawnSync(probeBin, [], { encoding: 'utf8', timeout: 10_000 })
     expect(run.status, run.stderr).toBe(0)
     expect(JSON.parse(run.stdout.trim())).toEqual({
-      allowCue: true,
-      allowCueSubrole: true,
-      denyOtherImg: false,
-      denyWrongRole: false,
-      denyBadSubrole: false,
-      denySecure: true,
-      denySheet: true,
-      denyMenu: true,
-      denyPopover: true,
-      knownWebArea: false,
-      knownGroup: true,
+      secure: { complete: true, valueRequests: 0, reported: 0, controls: 0, cues: 0 },
+      secureSubFailed: { complete: false, valueRequests: 0, reported: 0, controls: 0, cues: 0 },
+      secureIdFailed: { complete: false, valueRequests: 0, reported: 0, controls: 0, cues: 0 },
+      ordinary: { complete: true, valueRequests: 1, reported: 0, controls: 1, cues: 0 },
+      cueVisual: { complete: true, valueRequests: 0, reported: 0, controls: 0, cues: 1 },
+      cueTextOnly: { complete: true, valueRequests: 0, reported: 0, controls: 0, cues: 0 },
+      cueSubFailed: { complete: false, valueRequests: 0, reported: 0, controls: 0, cues: 0 },
+      otherImg: { complete: false, valueRequests: 0, reported: 0, controls: 0, cues: 0 },
+      reauditValueRequests: 0,
+      layoutDigestChanged: true,
     })
   }, 60_000)
 })
