@@ -56,6 +56,36 @@ func monotonicNs() -> UInt64 {
   clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 }
 
+final class InertStaticVisualCueView: NSImageView {
+  override var acceptsFirstResponder: Bool { false }
+
+  override func isAccessibilityElement() -> Bool { true }
+  override func accessibilityRole() -> NSAccessibility.Role? { .image }
+  override func accessibilitySubrole() -> NSAccessibility.Subrole? { nil }
+  override func accessibilityChildren() -> [Any]? { [] }
+  override func accessibilityValue() -> Any? { nil }
+  override func accessibilityLabel() -> String? { nil }
+  override func accessibilityTitle() -> String? { nil }
+  override func accessibilityHelp() -> String? { nil }
+
+  static func makeInertGeometricImage() -> NSImage {
+    NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+      NSColor.systemTeal.withAlphaComponent(0.25).setFill()
+      NSBezierPath(roundedRect: rect.insetBy(dx: 2, dy: 2), xRadius: 6, yRadius: 6).fill()
+      NSColor.systemTeal.setStroke()
+      let diamond = NSBezierPath()
+      diamond.move(to: NSPoint(x: rect.midX, y: rect.maxY - 6))
+      diamond.line(to: NSPoint(x: rect.maxX - 6, y: rect.midY))
+      diamond.line(to: NSPoint(x: rect.midX, y: rect.minY + 6))
+      diamond.line(to: NSPoint(x: rect.minX + 6, y: rect.midY))
+      diamond.close()
+      diamond.lineWidth = 2
+      diamond.stroke()
+      return true
+    }
+  }
+}
+
 final class SpySecureTextField: NSSecureTextField {
   var onAxValueRead: (() -> Void)?
 
@@ -432,6 +462,13 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowD
     submitBtn.frame = NSRect(x: 20, y: 24, width: 120, height: 32)
     submitBtn.setAccessibilityIdentifier("fixture-submit-button")
     formView.addSubview(submitBtn)
+
+    let visualCue = InertStaticVisualCueView(frame: NSRect(x: 314, y: 22, width: 32, height: 32))
+    visualCue.isEditable = false
+    visualCue.imageFrameStyle = .none
+    visualCue.image = InertStaticVisualCueView.makeInertGeometricImage()
+    visualCue.setAccessibilityIdentifier("fixture-static-visual-cue")
+    formView.addSubview(visualCue)
 
     formWindow.delegate = self
     formWindow.contentView = formView
