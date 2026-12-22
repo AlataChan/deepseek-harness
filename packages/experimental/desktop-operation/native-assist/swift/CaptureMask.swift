@@ -7,7 +7,7 @@ import ScreenCaptureKit
 #endif
 
 /// Coordinate-mapped outward-rounded masking, P0 fixture visual-cue selection,
-/// and ScreenCaptureKit single-window capture.
+/// exact pixel/layout continuity verification, and ScreenCaptureKit single-window capture.
 enum CaptureMask {
   static let p0FixtureBundleId = "dev.octopus.assist.two-window-fixture"
   static let p0FixtureVersion = "1.0"
@@ -20,7 +20,7 @@ enum CaptureMask {
   static let hardMaxCropPixels = 4_194_304
   static let hardMaxWindowCapturePixels = 16_777_216
   static let minVisualCuePoints = 16.0
-  static let maxBoundsDriftPoints = 1.5
+  private static let maxExactDoubleInt: Double = 9_007_199_254_740_991.0
 
   private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
   private static let allowedObserveAppKeys: Set<String> = ["op", "imageLimits"]
@@ -98,6 +98,7 @@ enum CaptureMask {
     let unknownChildEncountered: Bool
     let missingMaskGeometry: Bool
     let hasSheetsOrOverlays: Bool
+    let layoutDigest: String
     let visualCues: [VisualCueCandidate]
     let maskRects: [MaskRect]
   }
@@ -107,6 +108,7 @@ enum CaptureMask {
     let cgWindowId: UInt32
     let title: String
     let document: String
+    let layoutDigest: String
     let windowBounds: CGRect
     let cropGlobalRect: CGRect
     let maskRects: [MaskRect]
@@ -135,6 +137,8 @@ enum CaptureMask {
   struct WindowValidationResult: Sendable {
     let ok: Bool
     let displayId: UInt32
+    let pointPixelScale: Double
+    let layoutDigest: String
     let windowBounds: CGRect
   }
 
@@ -143,29 +147,51 @@ enum CaptureMask {
     let checkPermissions: () -> (accessibility: Bool, screenRecording: Bool)
     let isActiveAndUnrevoked: (UInt64) -> Bool
     let verifyTargetFixtureIdentity: () -> FixtureIdentityVerification
-    let validateWindowForCapture: (SelectedCropPlan, UInt32) -> WindowValidationResult
+    let validateWindowForCapture: (SelectedCropPlan, UInt32, String) -> WindowValidationResult
     let captureRawWindow: (SelectedCropPlan, UInt32, UInt64, @escaping @Sendable () -> Bool) -> CapturedWindowFrame?
   }
 
-  private static func parseStrictPositiveInt(_ raw: Any?) -> Int? {
-    guard let num = raw as? NSNumber else { return nil }
-    if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
-    let d = num.doubleValue
-    guard d.isFinite, d >= 1.0, d <= Double(Int.max), floor(d) == d else { return nil }
-    return Int(d)
+  struct FinalDispatchAuthority: Sendable {
+    let grantActive: Bool
+    let hardStopped: Bool
+    let permissionsOk: Bool
+    let currentRevocationSeq: UInt64
   }
 
-  private static func rectWithinTolerance(_ a: CGRect, _ b: CGRect, tolerance: Double = maxBoundsDriftPoints) -> Bool {
-    abs(Double(a.origin.x - b.origin.x)) <= tolerance
-      && abs(Double(a.origin.y - b.origin.y)) <= tolerance
-      && abs(Double(a.size.width - b.size.width)) <= tolerance
-      && abs(Double(a.size.height - b.size.height)) <= tolerance
+  enum ObserveAppDispatchOutcome: Equatable, Sendable {
+    case sentMasked
+    case sentTextOnly
+    case sentTextFallback
+    case sentRevoked
+    case droppedStopped
+    case sendFailed
+  }
+
+  /// Parse a JSON numeric value strictly as an exact positive integer within `[1, upperBound]`.
+  /// Rejects booleans, non-numbers, non-finite values, fractional values, overflowing or imprecise
+  /// values (e.g. `Int.max` / `2^63-1`, `2^53+1`, `1e300`) without ever trapping.
+  static func parseStrictPositiveInt(_ raw: Any?, upperBound: Int) -> Int? {
+    guard upperBound >= 1, let num = raw as? NSNumber else { return nil }
+    if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+    let d = num.doubleValue
+    let safeMax = min(Double(upperBound), maxExactDoubleInt)
+    guard d.isFinite, d >= 1.0, d <= safeMax, floor(d) == d else { return nil }
+    guard let exact = Int(exactly: d), exact >= 1, exact <= upperBound else { return nil }
+    guard num.int64Value == Int64(exact) else { return nil }
+    return exact
+  }
+
+  static func rectExactEqual(_ a: CGRect, _ b: CGRect) -> Bool {
+    a.origin.x == b.origin.x
+      && a.origin.y == b.origin.y
+      && a.size.width == b.size.width
+      && a.size.height == b.size.height
   }
 
   /// Validate authenticated `observe_app` request keys and optional narrowing `imageLimits`.
   /// - Rejects any unknown/forbidden targeting keys (e.g. `path`, `windowId`, `target`, `cropRect`, `reuseView`) with zero side effects.
   /// - Falls back to `.textOnly` whenever `effectiveImagePolicy != "masked"`, LaunchConfig caps are missing/invalid,
-  ///   or `imageLimits` is absent, malformed, non-integer, non-positive, or widens LaunchConfig caps.
+  ///   or `imageLimits` is absent, malformed, non-integer, non-positive, overflowing, or widens LaunchConfig caps.
   static func validateObserveAppRequest(
     reqObj: [String: Any],
     launchMaxCropBytes: Int?,
@@ -193,8 +219,8 @@ enum CaptureMask {
       return .textOnly
     }
     guard Set(rawLimits.keys) == allowedImageLimitsKeys,
-          let reqBytes = parseStrictPositiveInt(rawLimits["maxCropBytes"]),
-          let reqPixels = parseStrictPositiveInt(rawLimits["maxCropPixels"])
+          let reqBytes = parseStrictPositiveInt(rawLimits["maxCropBytes"], upperBound: hardMaxCropBytes),
+          let reqPixels = parseStrictPositiveInt(rawLimits["maxCropPixels"], upperBound: hardMaxCropPixels)
     else {
       return .textOnly
     }
@@ -241,6 +267,7 @@ enum CaptureMask {
       let unknownChildEncountered = (audit["unknownChildEncountered"] as? Bool) ?? true
       let missingMaskGeometry = (audit["missingMaskGeometry"] as? Bool) ?? true
       let hasSheetsOrOverlays = (audit["hasSheetsOrOverlays"] as? Bool) ?? true
+      let layoutDigest = (audit["layoutDigest"] as? String) ?? ""
       let title = (raw["title"] as? String) ?? ""
       let document = (raw["document"] as? String) ?? ""
 
@@ -279,6 +306,7 @@ enum CaptureMask {
         unknownChildEncountered: unknownChildEncountered,
         missingMaskGeometry: missingMaskGeometry,
         hasSheetsOrOverlays: hasSheetsOrOverlays,
+        layoutDigest: layoutDigest,
         visualCues: cues,
         maskRects: masks
       ))
@@ -288,20 +316,27 @@ enum CaptureMask {
   }
 
   /// Select the single unambiguous P0 static visual cue crop when sanitized text is insufficient.
-  /// Never falls back to whole-window capture; fails closed on incomplete enumeration, unknown
-  /// children, missing mask geometry, sheets/overlays, duplicate cues, or stale/invalid rects.
+  /// Checks completeness across ALL in-scope windows before skipping any cue-less window so an
+  /// incomplete sibling window can never hide a second cue or unclassified content.
+  /// Never falls back to whole-window capture; requires exact containment with zero drift slack.
   static func selectEligibleVisualCrop(windows: [WindowVisualCandidate]) -> SelectedCropPlan? {
     var selected: SelectedCropPlan? = nil
 
     for w in windows {
-      guard !w.visualCues.isEmpty else { continue }
+      /* Verify completeness on EVERY in-scope window before skipping windows without cues. */
       guard w.windowIndex >= 0,
-            w.cgWindowId != 0,
             w.enumerationComplete,
             !w.unknownChildEncountered,
             !w.missingMaskGeometry,
             !w.hasSheetsOrOverlays,
-            w.windowBounds.isValidPositive,
+            w.windowBounds.isValidPositive
+      else {
+        return nil
+      }
+
+      guard !w.visualCues.isEmpty else { continue }
+      guard w.cgWindowId != 0,
+            !w.layoutDigest.isEmpty,
             w.visualCues.count == 1
       else {
         return nil
@@ -320,27 +355,21 @@ enum CaptureMask {
 
       let winRect = w.windowBounds.cgRect
       let cueRect = cue.bounds.cgRect
-      let expandedWin = winRect.insetBy(dx: -0.5, dy: -0.5)
-      guard expandedWin.contains(cueRect) else { return nil }
-      let clippedCue = cueRect.intersection(winRect)
-      guard !clippedCue.isNull,
-            clippedCue.width >= minVisualCuePoints,
-            clippedCue.height >= minVisualCuePoints
-      else { return nil }
+      /* Exact containment inside window bounds with zero slack. */
+      guard winRect.contains(cueRect) else { return nil }
 
       /* No generic whole-window fallback: cue must be strictly smaller than the full window. */
-      guard clippedCue.width < winRect.width - 1.0 || clippedCue.height < winRect.height - 1.0 else {
+      guard cueRect.width < winRect.width || cueRect.height < winRect.height else {
         return nil
       }
 
-      /* Validate every collected mask rect lies within the observed window bounds (rejects stale/corrupt geometry). */
-      let maskExpandedWin = winRect.insetBy(dx: -maxBoundsDriftPoints, dy: -maxBoundsDriftPoints)
+      /* Validate every collected mask rect lies within the observed window bounds (zero drift slack). */
       for m in w.maskRects {
         guard m.x.isFinite, m.y.isFinite, m.width.isFinite, m.height.isFinite,
               m.width > 0, m.height > 0
         else { return nil }
         let mr = CGRect(x: m.x, y: m.y, width: m.width, height: m.height)
-        guard maskExpandedWin.intersects(mr) else { return nil }
+        guard winRect.intersects(mr) else { return nil }
       }
 
       /* Reject ambiguity across multiple windows having visual cues. */
@@ -351,8 +380,9 @@ enum CaptureMask {
         cgWindowId: w.cgWindowId,
         title: w.title,
         document: w.document,
+        layoutDigest: w.layoutDigest,
         windowBounds: winRect,
-        cropGlobalRect: clippedCue,
+        cropGlobalRect: cueRect,
         maskRects: w.maskRects
       )
     }
@@ -445,12 +475,15 @@ enum CaptureMask {
   }
 
   /// Apply opaque masks in private memory before any resize or encoding.
-  /// FAILS CLOSED (returns nil) if ANY required mask rect cannot be mapped accurately onto the image!
+  /// FAILS CLOSED (returns nil) if ANY required mask rect cannot be mapped accurately onto the image
+  /// or if `shouldContinue` signals revocation/timeout.
   static func applyMasksToImage(
     image: CGImage,
     maskRects: [MaskRect],
-    transform: CaptureTransform
+    transform: CaptureTransform,
+    shouldContinue: () -> Bool = { true }
   ) -> (maskedImage: CGImage, maskedCount: Int)? {
+    guard shouldContinue() else { return nil }
     let w = image.width
     let h = image.height
     guard w == transform.outputWidth, h == transform.outputHeight else {
@@ -473,6 +506,7 @@ enum CaptureMask {
 
     var applied = 0
     for rect in maskRects {
+      guard shouldContinue() else { return nil }
       /* Fail closed: never skip an unmappable mask rect (shifted origin / stale geometry -> discard image!). */
       guard let px = mapGlobalAxRectToPixels(rect: rect, transform: transform) else {
         return nil
@@ -483,7 +517,7 @@ enum CaptureMask {
       applied += 1
     }
 
-    guard applied == maskRects.count else {
+    guard applied == maskRects.count, shouldContinue() else {
       return nil
     }
     guard let out = ctx.makeImage() else { return nil }
@@ -511,7 +545,13 @@ enum CaptureMask {
   }
 
   /// Check whether at least one pixel inside `cropPx` remains uncovered by `maskedPxRects`.
-  private static func hasUnmaskedUsefulPixels(cropPx: CGRect, maskedPxRects: [CGRect]) -> Bool {
+  /// Aborts promptly when `shouldContinue()` becomes false.
+  private static func hasUnmaskedUsefulPixels(
+    cropPx: CGRect,
+    maskedPxRects: [CGRect],
+    shouldContinue: () -> Bool
+  ) -> Bool {
+    guard shouldContinue() else { return false }
     let x0 = Int(cropPx.origin.x)
     let y0 = Int(cropPx.origin.y)
     let cw = Int(cropPx.size.width)
@@ -534,6 +574,7 @@ enum CaptureMask {
     if clipped.isEmpty { return true }
 
     for py in y0..<(y0 + ch) {
+      if !shouldContinue() { return false }
       let cy = Double(py) + 0.5
       for px in x0..<(x0 + cw) {
         let cx = Double(px) + 0.5
@@ -551,49 +592,60 @@ enum CaptureMask {
     return false
   }
 
-  /// Private-memory frame processing: verify geometry/display/scale, apply outward-rounded masks
-  /// to ALL protected rects first, crop inward strictly to the allowlisted visual cue, encode PNG,
-  /// enforce byte/pixel limits, and re-decode PNG to verify integrity and exact dimensions.
+  /// Private-memory frame processing: enforce EXACT zero-tolerance window/content/scale/output-size
+  /// alignment, apply outward-rounded masks to ALL protected rects first, crop inward strictly to
+  /// the allowlisted visual cue, encode PNG, enforce byte/pixel limits, and re-decode PNG to verify
+  /// integrity and exact dimensions. Aborts promptly if `shouldContinue()` becomes false.
   static func processCapturedFrame(
     frame: CapturedWindowFrame,
     expectedWindowBounds: CGRect,
     expectedDisplayId: UInt32,
     capturedDisplayId: UInt32,
+    expectedPointPixelScale: Double,
     cropGlobalRect: CGRect,
     maskRects: [MaskRect],
     maxPixels: Int,
-    maxBytes: Int
+    maxBytes: Int,
+    shouldContinue: () -> Bool = { true }
   ) -> (width: Int, height: Int, pngData: Data)? {
-    guard maxPixels >= 1,
+    guard shouldContinue(),
+          maxPixels >= 1,
           maxPixels <= hardMaxCropPixels,
           maxBytes >= 1,
           maxBytes <= hardMaxCropBytes,
           expectedDisplayId != 0,
           capturedDisplayId == expectedDisplayId,
+          expectedPointPixelScale.isFinite,
+          expectedPointPixelScale > 0,
           frame.pointPixelScale.isFinite,
           frame.pointPixelScale > 0,
+          frame.pointPixelScale == expectedPointPixelScale,
           frame.contentRect.origin.x.isFinite,
           frame.contentRect.origin.y.isFinite,
           frame.contentRect.size.width.isFinite,
           frame.contentRect.size.height.isFinite,
+          frame.contentRect.origin.x >= 0,
+          frame.contentRect.origin.y >= 0,
           frame.contentRect.size.width > 0,
           frame.contentRect.size.height > 0
     else { return nil }
 
-    guard rectWithinTolerance(frame.scWindowFrame, expectedWindowBounds, tolerance: maxBoundsDriftPoints) else {
+    /* Zero tolerance: reject ANY window movement or resize (including subpixel or 1pt drift). */
+    guard rectExactEqual(frame.scWindowFrame, expectedWindowBounds) else {
       return nil
     }
-    guard Double(frame.contentRect.size.width) <= Double(frame.scWindowFrame.size.width) + maxBoundsDriftPoints,
-          Double(frame.contentRect.size.height) <= Double(frame.scWindowFrame.size.height) + maxBoundsDriftPoints
+    guard frame.contentRect.maxX <= frame.scWindowFrame.size.width,
+          frame.contentRect.maxY <= frame.scWindowFrame.size.height
     else { return nil }
 
-    let expectedImgW = Double(frame.contentRect.size.width) * frame.pointPixelScale
-    let expectedImgH = Double(frame.contentRect.size.height) * frame.pointPixelScale
-    guard abs(Double(frame.image.width) - expectedImgW) <= 2.0,
-          abs(Double(frame.image.height) - expectedImgH) <= 2.0,
-          frame.image.width > 0,
-          frame.image.height > 0,
-          frame.image.width * frame.image.height <= hardMaxWindowCapturePixels
+    /* Zero pixel-dimension drift: captured output width/height MUST exactly match contentRect * scale. */
+    guard let exactW = Int(exactly: Double(frame.contentRect.size.width) * frame.pointPixelScale),
+          let exactH = Int(exactly: Double(frame.contentRect.size.height) * frame.pointPixelScale),
+          exactW > 0,
+          exactH > 0,
+          frame.image.width == exactW,
+          frame.image.height == exactH,
+          exactW * exactH <= hardMaxWindowCapturePixels
     else { return nil }
 
     let fullTransform = CaptureTransform(
@@ -608,15 +660,14 @@ enum CaptureMask {
       outputHeight: frame.image.height
     )
 
-    let expandedWindowFrame = frame.scWindowFrame.insetBy(dx: -maxBoundsDriftPoints, dy: -maxBoundsDriftPoints)
     let contentGlobalRect = CGRect(
       x: frame.scWindowFrame.origin.x + frame.contentRect.origin.x,
       y: frame.scWindowFrame.origin.y + frame.contentRect.origin.y,
       width: frame.contentRect.size.width,
       height: frame.contentRect.size.height
     )
-    /* Visual cue crop MUST lie strictly within the captured content rect (accounting for title bars and insets). */
-    guard contentGlobalRect.insetBy(dx: -0.5, dy: -0.5).contains(cropGlobalRect) else {
+    /* Visual cue crop MUST lie strictly within the captured content rect (zero slack). */
+    guard contentGlobalRect.contains(cropGlobalRect) else {
       return nil
     }
 
@@ -625,12 +676,13 @@ enum CaptureMask {
     contentMaskRects.reserveCapacity(maskRects.count)
     mappedMaskPx.reserveCapacity(maskRects.count)
     for rect in maskRects {
-      guard rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite,
+      guard shouldContinue(),
+            rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite,
             rect.width > 0, rect.height > 0
       else { return nil }
       let mr = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
-      /* Fail closed on any shifted/out-of-window mask rect. */
-      guard expandedWindowFrame.intersects(mr) else { return nil }
+      /* Fail closed on any shifted/out-of-window mask rect (zero drift slack). */
+      guard frame.scWindowFrame.intersects(mr) else { return nil }
       if contentGlobalRect.intersects(mr) {
         guard let px = mapGlobalAxRectToPixels(rect: rect, transform: fullTransform) else {
           return nil
@@ -648,7 +700,7 @@ enum CaptureMask {
     guard cropW >= 1, cropH >= 1, cropW * cropH <= maxPixels else {
       return nil
     }
-    guard hasUnmaskedUsefulPixels(cropPx: cropPx, maskedPxRects: mappedMaskPx) else {
+    guard hasUnmaskedUsefulPixels(cropPx: cropPx, maskedPxRects: mappedMaskPx, shouldContinue: shouldContinue) else {
       return nil
     }
 
@@ -656,8 +708,9 @@ enum CaptureMask {
     guard let (maskedFull, appliedCount) = applyMasksToImage(
       image: frame.image,
       maskRects: contentMaskRects,
-      transform: fullTransform
-    ), appliedCount == contentMaskRects.count else {
+      transform: fullTransform,
+      shouldContinue: shouldContinue
+    ), appliedCount == contentMaskRects.count, shouldContinue() else {
       return nil
     }
 
@@ -665,22 +718,55 @@ enum CaptureMask {
     guard let cropped = maskedFull.cropping(to: cropPx),
           cropped.width == cropW,
           cropped.height == cropH,
-          cropped.width * cropped.height <= maxPixels
+          cropped.width * cropped.height <= maxPixels,
+          shouldContinue()
     else { return nil }
 
     guard let png = encodePNG(cropped),
           png.count > pngSignature.count,
           png.count <= maxBytes,
-          verifyDecodedPNG(png, expectedWidth: cropW, expectedHeight: cropH)
+          shouldContinue(),
+          verifyDecodedPNG(png, expectedWidth: cropW, expectedHeight: cropH),
+          shouldContinue()
     else { return nil }
 
     return (cropW, cropH, png)
   }
 
+  /// Final pre-dispatch handoff gate for `observe_app` replies.
+  /// Rechecks active grant, sequence, permissions, and deadline IMMEDIATELY before submitting
+  /// already-serialized masked bytes. Pause/Stop/seq-advance during serialization NEVER delivers
+  /// obsolete masked bytes; permission loss alone preserves the text-only fallback cleanly.
+  static func dispatchObserveAppReply(
+    textOnlyData: Data,
+    maskedData: Data?,
+    expectedRevocationSeq: UInt64,
+    checkFinalAuthority: () -> FinalDispatchAuthority,
+    buildRevokedData: (UInt64) -> Data,
+    sendData: (Data) -> Bool
+  ) -> ObserveAppDispatchOutcome {
+    let auth = checkFinalAuthority()
+    if !auth.grantActive || auth.currentRevocationSeq != expectedRevocationSeq {
+      if auth.hardStopped {
+        return .droppedStopped
+      }
+      let revData = buildRevokedData(auth.currentRevocationSeq)
+      return sendData(revData) ? .sentRevoked : .sendFailed
+    }
+    if let masked = maskedData {
+      if !auth.permissionsOk {
+        /* Grant is still active and unrevoked; only capture permission was lost -> preserve text-only fallback. */
+        return sendData(textOnlyData) ? .sentTextFallback : .sendFailed
+      }
+      return sendData(masked) ? .sentMasked : .sendFailed
+    }
+    return sendData(textOnlyData) ? .sentTextOnly : .sendFailed
+  }
+
   /// Deterministic injectable pipeline for P0 masked visual-cue delivery.
   /// Enforces OS support, active non-revoked grant, permissions, target fixture identity (including
-  /// CDHash stability), single-cue selection, pre- and post-capture window/display/overlay validation,
-  /// private-memory masking/cropping, and PNG verification.
+  /// CDHash stability), single-cue selection across complete in-scope windows, pre- and post-capture
+  /// exact window/display/scale/child-layout continuity, private-memory masking/cropping, and PNG decode.
   static func captureEligibleMaskedView(
     candidates: [WindowVisualCandidate],
     limits: ImageLimits,
@@ -703,8 +789,15 @@ enum CaptureMask {
       return nil
     }
 
-    let preWin = deps.validateWindowForCapture(plan, 0)
-    guard preWin.ok, preWin.displayId != 0 else { return nil }
+    let preWin = deps.validateWindowForCapture(plan, 0, plan.layoutDigest)
+    guard preWin.ok,
+          preWin.displayId != 0,
+          preWin.pointPixelScale.isFinite,
+          preWin.pointPixelScale > 0,
+          rectExactEqual(preWin.windowBounds, plan.windowBounds),
+          !preWin.layoutDigest.isEmpty,
+          preWin.layoutDigest == plan.layoutDigest
+    else { return nil }
 
     guard deps.isActiveAndUnrevoked(expectedRevocationSeq) else { return nil }
 
@@ -724,10 +817,12 @@ enum CaptureMask {
     let postIdentity = deps.verifyTargetFixtureIdentity()
     guard postIdentity.ok, postIdentity.cdHash == preIdentity.cdHash else { return nil }
 
-    let postWin = deps.validateWindowForCapture(plan, preWin.displayId)
+    let postWin = deps.validateWindowForCapture(plan, preWin.displayId, plan.layoutDigest)
     guard postWin.ok,
           postWin.displayId == preWin.displayId,
-          rectWithinTolerance(postWin.windowBounds, preWin.windowBounds, tolerance: maxBoundsDriftPoints)
+          postWin.pointPixelScale == preWin.pointPixelScale,
+          rectExactEqual(postWin.windowBounds, preWin.windowBounds),
+          postWin.layoutDigest == plan.layoutDigest
     else { return nil }
 
     guard let processed = processCapturedFrame(
@@ -735,10 +830,12 @@ enum CaptureMask {
       expectedWindowBounds: preWin.windowBounds,
       expectedDisplayId: preWin.displayId,
       capturedDisplayId: postWin.displayId,
+      expectedPointPixelScale: preWin.pointPixelScale,
       cropGlobalRect: plan.cropGlobalRect,
       maskRects: plan.maskRects,
       maxPixels: limits.maxCropPixels,
-      maxBytes: limits.maxCropBytes
+      maxBytes: limits.maxCropBytes,
+      shouldContinue: stillActive
     ) else { return nil }
 
     guard deps.isActiveAndUnrevoked(expectedRevocationSeq) else { return nil }
@@ -822,6 +919,25 @@ enum CaptureMask {
     return FixtureIdentityVerification(ok: true, cdHash: csCdHash)
   }
 
+  /// Async-safe synchronous mutex box so NSLock is never called directly from an async context.
+  private final class LockedFrameBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: CapturedWindowFrame? = nil
+
+    func store(_ frame: CapturedWindowFrame) {
+      lock.lock()
+      value = frame
+      lock.unlock()
+    }
+
+    func load() -> CapturedWindowFrame? {
+      lock.lock()
+      let out = value
+      lock.unlock()
+      return out
+    }
+  }
+
   /// Bounded synchronous wrapper around ScreenCaptureKit `SCScreenshotManager.captureImage`
   /// on macOS 14+ that respects `captureDeadlineNs` and `isStillActive` without blocking Stop
   /// or leaving unowned timers.
@@ -836,11 +952,7 @@ enum CaptureMask {
     }
     #if canImport(ScreenCaptureKit)
     if #available(macOS 14.0, *) {
-      final class ResultBox: @unchecked Sendable {
-        let lock = NSLock()
-        var frame: CapturedWindowFrame? = nil
-      }
-      let box = ResultBox()
+      let box = LockedFrameBox()
       let done = DispatchSemaphore(value: 0)
       let task = Task {
         defer { done.signal() }
@@ -851,19 +963,22 @@ enum CaptureMask {
           guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else {
             return
           }
-          guard rectWithinTolerance(scWindow.frame, expectedWindowBounds, tolerance: maxBoundsDriftPoints) else {
+          guard rectExactEqual(scWindow.frame, expectedWindowBounds) else {
             return
           }
           let filter = SCContentFilter(desktopIndependentWindow: scWindow)
           let contentRect = filter.contentRect
           let scale = Double(filter.pointPixelScale)
           guard scale.isFinite, scale > 0,
+                contentRect.origin.x.isFinite, contentRect.origin.y.isFinite,
+                contentRect.origin.x >= 0, contentRect.origin.y >= 0,
                 contentRect.width.isFinite, contentRect.height.isFinite,
-                contentRect.width > 0, contentRect.height > 0
+                contentRect.width > 0, contentRect.height > 0,
+                let outW = Int(exactly: Double(contentRect.width) * scale),
+                let outH = Int(exactly: Double(contentRect.height) * scale),
+                outW > 0, outH > 0,
+                outW * outH <= hardMaxWindowCapturePixels
           else { return }
-          let outW = max(1, Int(round(Double(contentRect.width) * scale)))
-          let outH = max(1, Int(round(Double(contentRect.height) * scale)))
-          guard outW * outH <= hardMaxWindowCapturePixels else { return }
 
           let config = SCStreamConfiguration()
           config.showsCursor = false
@@ -873,14 +988,12 @@ enum CaptureMask {
 
           let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
           guard !Task.isCancelled, isStillActive() else { return }
-          box.lock.lock()
-          box.frame = CapturedWindowFrame(
+          box.store(CapturedWindowFrame(
             image: image,
             scWindowFrame: scWindow.frame,
             contentRect: contentRect,
             pointPixelScale: scale
-          )
-          box.lock.unlock()
+          ))
         } catch {
           return
         }
@@ -899,17 +1012,14 @@ enum CaptureMask {
       guard isStillActive(), assist_monotonic_ns() < captureDeadlineNs else {
         return nil
       }
-      box.lock.lock()
-      let result = box.frame
-      box.lock.unlock()
-      return result
+      return box.load()
     }
     #endif
     return nil
   }
 
   /// Production `observe_app` entry point wired with real macOS permission, process, codesign,
-  /// AX/CG window revalidation, and bounded ScreenCaptureKit single-window capture.
+  /// AX/CG exact window+layout revalidation, and bounded ScreenCaptureKit single-window capture.
   static func captureEligibleMaskedViewLive(
     candidates: [WindowVisualCandidate],
     limits: ImageLimits,
@@ -924,6 +1034,7 @@ enum CaptureMask {
     helperSigningMode: AssistSigningMode,
     sealedFixtureExePath: String?,
     allowedDocuments: [String],
+    maxObsNodes: Int32,
     axTimeoutMs: Int32,
     isHelperRunning: @escaping @Sendable () -> Bool
   ) -> MaskedViewOutput? {
@@ -957,7 +1068,7 @@ enum CaptureMask {
           sealedFixtureExePath: sealedFixtureExePath
         )
       },
-      validateWindowForCapture: { plan, expectedDispId in
+      validateWindowForCapture: { plan, expectedDispId, expectedDigest in
         let docCStrings: [UnsafeMutablePointer<CChar>?] = allowedDocuments.map { strdup($0) }
         defer {
           for p in docCStrings { if let p = p { free(p) } }
@@ -967,28 +1078,37 @@ enum CaptureMask {
         let ok = constDocs.withUnsafeBufferPointer { docsBuf in
           plan.title.withCString { titlePtr in
             plan.document.withCString { docPtr in
-              assist_validate_window_for_capture(
-                targetPid,
-                Int32(plan.windowIndex),
-                plan.cgWindowId,
-                titlePtr,
-                docPtr,
-                docsBuf.baseAddress,
-                constDocs.count,
-                Double(plan.cropGlobalRect.origin.x),
-                Double(plan.cropGlobalRect.origin.y),
-                Double(plan.cropGlobalRect.size.width),
-                Double(plan.cropGlobalRect.size.height),
-                Double(plan.windowBounds.origin.x),
-                Double(plan.windowBounds.origin.y),
-                Double(plan.windowBounds.size.width),
-                Double(plan.windowBounds.size.height),
-                expectedDispId,
-                axTimeoutMs,
-                &validation
-              )
+              expectedDigest.withCString { digestPtr in
+                assist_validate_window_for_capture(
+                  targetPid,
+                  Int32(plan.windowIndex),
+                  plan.cgWindowId,
+                  titlePtr,
+                  docPtr,
+                  digestPtr,
+                  docsBuf.baseAddress,
+                  constDocs.count,
+                  Double(plan.cropGlobalRect.origin.x),
+                  Double(plan.cropGlobalRect.origin.y),
+                  Double(plan.cropGlobalRect.size.width),
+                  Double(plan.cropGlobalRect.size.height),
+                  Double(plan.windowBounds.origin.x),
+                  Double(plan.windowBounds.origin.y),
+                  Double(plan.windowBounds.size.width),
+                  Double(plan.windowBounds.size.height),
+                  expectedDispId,
+                  maxObsNodes,
+                  expectedRevocationSeq,
+                  captureDeadlineNs,
+                  axTimeoutMs,
+                  &validation
+                )
+              }
             }
           }
+        }
+        let digestOut = withUnsafeBytes(of: validation.layout_digest) { raw in
+          String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
         }
         let bounds = CGRect(
           x: validation.window_x,
@@ -996,7 +1116,13 @@ enum CaptureMask {
           width: validation.window_width,
           height: validation.window_height
         )
-        return WindowValidationResult(ok: ok && validation.ok, displayId: validation.display_id, windowBounds: bounds)
+        return WindowValidationResult(
+          ok: ok && validation.ok,
+          displayId: validation.display_id,
+          pointPixelScale: validation.point_pixel_scale,
+          layoutDigest: digestOut,
+          windowBounds: bounds
+        )
       },
       captureRawWindow: { plan, _, deadlineNs, stillActive in
         captureSingleWindowBoundedSCK(
@@ -1157,7 +1283,7 @@ enum CaptureMask {
   }
 
   /// Capture a single window using ScreenCaptureKit on macOS 14+ (returns nil on macOS 13 -> text-only).
-  /// Revalidates window bounds, `contentRect`, `pointPixelScale`, and caller-supplied identity/revision
+  /// Revalidates exact window bounds, `contentRect`, `pointPixelScale`, and caller-supplied identity/revision
   /// before AND after capture; discards capture cleanly (nil -> text-only fallback) on any drift or unmappable mask.
   static func captureWindowPNG(
     windowId: CGWindowID,
@@ -1178,29 +1304,31 @@ enum CaptureMask {
         guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else {
           return nil
         }
-        /* Reject capture if window moved or resized compared to classified AX bounds. */
-        guard rectWithinTolerance(scWindow.frame, expectedWindowBounds, tolerance: maxBoundsDriftPoints) else {
+        guard rectExactEqual(scWindow.frame, expectedWindowBounds) else {
           return nil
         }
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let contentRect = filter.contentRect
         let scale = Double(filter.pointPixelScale)
         guard scale.isFinite, scale > 0,
+              contentRect.origin.x.isFinite, contentRect.origin.y.isFinite,
+              contentRect.origin.x >= 0, contentRect.origin.y >= 0,
               contentRect.width.isFinite, contentRect.height.isFinite,
-              contentRect.width > 0, contentRect.height > 0
+              contentRect.width > 0, contentRect.height > 0,
+              let outW = Int(exactly: Double(contentRect.width) * scale),
+              let outH = Int(exactly: Double(contentRect.height) * scale),
+              outW > 0, outH > 0,
+              outW * outH <= maxPixels
         else { return nil }
 
         let config = SCStreamConfiguration()
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
-        let outW = max(1, Int(round(Double(contentRect.width) * scale)))
-        let outH = max(1, Int(round(Double(contentRect.height) * scale)))
-        guard outW * outH <= maxPixels else { return nil }
         config.width = outW
         config.height = outH
 
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        guard revalidateIdentity() else { return nil }
+        guard revalidateIdentity(), image.width == outW, image.height == outH else { return nil }
 
         let transform = CaptureTransform(
           windowOriginX: Double(scWindow.frame.origin.x),

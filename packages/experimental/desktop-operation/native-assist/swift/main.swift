@@ -2672,14 +2672,35 @@ func runServe(configPath: String) {
           let constRoles: [UnsafePointer<CChar>?] = roleCStrings.map { $0.map { UnsafePointer($0) } }
           let constIds: [UnsafePointer<CChar>?] = idCStrings.map { $0.map { UnsafePointer($0) } }
           let allowEditReads = (cfgMode == "edit") && (cfgEditAllowlist.isEmpty || !matchingRules.isEmpty)
+          let collectVisualAudit: Bool
+          if case .captureAllowed = obsReqDecision,
+             MacOSCompat.currentStrategy().imageAssistSupportedByOS,
+             CaptureMask.verifyLiveP0FixtureIdentity(
+               targetPid: cfgTargetPid,
+               expectedStartSec: cfgTargetStartSec,
+               expectedStartUsec: cfgTargetStartUsec,
+               targetBundleId: cfgTargetBundleId,
+               targetVersion: cfgTargetVersion,
+               targetSigningTeam: cfgTargetSigningTeam,
+               helperSigningMode: cfgSigningMode,
+               sealedFixtureExePath: sealedFixtureExePath
+             ).ok
+          {
+            collectVisualAudit = true
+          } else {
+            collectVisualAudit = false
+          }
+          let obsDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
           let cjson: UnsafeMutablePointer<CChar>? = constDocs.withUnsafeBufferPointer { docsBuf in
             constRoles.withUnsafeBufferPointer { rolesBuf in
               constIds.withUnsafeBufferPointer { idsBuf in
-                assist_collect_app_controls_scoped_json(
+                assist_collect_app_controls_scoped_visual_json(
                   cfgTargetPid,
                   cfgAxTimeoutMs,
                   cfgMaxObsNodes,
                   allowEditReads,
+                  collectVisualAudit,
+                  obsDeadlineNs,
                   docsBuf.baseAddress,
                   constDocs.count,
                   rolesBuf.baseAddress,
@@ -2698,68 +2719,121 @@ func runServe(configPath: String) {
             if postSnap.stop_flag || postSnap.ownership_lost_flag || postSnap.paused_flag || postSnap.revocation_seq != snap.revocation_seq {
               respObj = ["ok": false, "error": "revoked_during_observation", "revocationSeq": postSnap.revocation_seq, "windows": []]
             } else if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-              var outParsed = parsed
+              var textOnlyResp = parsed
               let rawWindows = (parsed["windows"] as? [[String: Any]]) ?? []
               let (sanitizedWindows, visualCandidates) = CaptureMask.extractVisualCandidatesAndSanitizeWindows(rawWindows: rawWindows)
-              outParsed["windows"] = sanitizedWindows
-              outParsed["revocationSeq"] = postSnap.revocation_seq
-              outParsed["secureReadsAttempted"] = secureReads
+              textOnlyResp["windows"] = sanitizedWindows
+              textOnlyResp["revocationSeq"] = postSnap.revocation_seq
+              textOnlyResp["secureReadsAttempted"] = secureReads
 
-              var revokedDuringCapture = false
+              var maskedData: Data? = nil
               if parsed["ok"] as? Bool == true,
+                 collectVisualAudit,
                  case .captureAllowed(let limits) = obsReqDecision,
                  !visualCandidates.isEmpty
               {
                 let capNow = assist_monotonic_ns()
                 let capOuterDeadline = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+                let sendReserveNs: UInt64 = 150_000_000
+                let capMaxDeadline = capOuterDeadline > sendReserveNs ? (capOuterDeadline - sendReserveNs) : capOuterDeadline
                 let capStepBudget = UInt64(max(100, cfgAxTimeoutMs)) * 1_000_000
-                let capDeadline = min(capNow + capStepBudget, capOuterDeadline)
-                let maskedView = CaptureMask.captureEligibleMaskedViewLive(
-                  candidates: visualCandidates,
-                  limits: limits,
-                  expectedRevocationSeq: postSnap.revocation_seq,
-                  captureDeadlineNs: capDeadline,
-                  targetPid: cfgTargetPid,
-                  expectedStartSec: cfgTargetStartSec,
-                  expectedStartUsec: cfgTargetStartUsec,
-                  targetBundleId: cfgTargetBundleId,
-                  targetVersion: cfgTargetVersion,
-                  targetSigningTeam: cfgTargetSigningTeam,
-                  helperSigningMode: cfgSigningMode,
-                  sealedFixtureExePath: sealedFixtureExePath,
-                  allowedDocuments: cfgAllowedDocuments,
-                  axTimeoutMs: cfgAxTimeoutMs,
-                  isHelperRunning: { controlState.isRunning }
-                )
-                var afterCapSnap = AssistObserverSnapshot()
-                assist_observer_snapshot(&afterCapSnap)
-                if afterCapSnap.stop_flag || afterCapSnap.ownership_lost_flag || afterCapSnap.paused_flag || afterCapSnap.revocation_seq != postSnap.revocation_seq {
-                  revokedDuringCapture = true
-                  respObj = ["ok": false, "error": "revoked_during_observation", "revocationSeq": afterCapSnap.revocation_seq, "windows": []]
-                } else if let mv = maskedView {
-                  let matchingWinCount = sanitizedWindows.filter { ($0["windowIndex"] as? NSNumber)?.intValue == mv.windowIndex }.count
-                  if matchingWinCount == 1,
-                     mv.revocationSeq == postSnap.revocation_seq,
-                     mv.width > 0,
-                     mv.height > 0,
-                     mv.width * mv.height <= limits.maxCropPixels,
-                     mv.pngData.count <= limits.maxCropBytes
-                  {
-                    outParsed["maskedView"] = [
-                      "windowIndex": mv.windowIndex,
-                      "revocationSeq": mv.revocationSeq,
-                      "width": mv.width,
-                      "height": mv.height,
-                      "pngBase64": mv.pngData.base64EncodedString(),
-                    ]
+                let capDeadline = min(capNow + capStepBudget, capMaxDeadline)
+                if capNow < capDeadline {
+                  let maskedView = CaptureMask.captureEligibleMaskedViewLive(
+                    candidates: visualCandidates,
+                    limits: limits,
+                    expectedRevocationSeq: postSnap.revocation_seq,
+                    captureDeadlineNs: capDeadline,
+                    targetPid: cfgTargetPid,
+                    expectedStartSec: cfgTargetStartSec,
+                    expectedStartUsec: cfgTargetStartUsec,
+                    targetBundleId: cfgTargetBundleId,
+                    targetVersion: cfgTargetVersion,
+                    targetSigningTeam: cfgTargetSigningTeam,
+                    helperSigningMode: cfgSigningMode,
+                    sealedFixtureExePath: sealedFixtureExePath,
+                    allowedDocuments: cfgAllowedDocuments,
+                    maxObsNodes: cfgMaxObsNodes,
+                    axTimeoutMs: cfgAxTimeoutMs,
+                    isHelperRunning: { controlState.isRunning }
+                  )
+                  if let mv = maskedView {
+                    let matchingWinCount = sanitizedWindows.filter { ($0["windowIndex"] as? NSNumber)?.intValue == mv.windowIndex }.count
+                    if matchingWinCount == 1,
+                       mv.revocationSeq == postSnap.revocation_seq,
+                       mv.width > 0,
+                       mv.height > 0,
+                       mv.width * mv.height <= limits.maxCropPixels,
+                       mv.pngData.count <= limits.maxCropBytes
+                    {
+                      var maskedResp = textOnlyResp
+                      maskedResp["maskedView"] = [
+                        "windowIndex": mv.windowIndex,
+                        "revocationSeq": mv.revocationSeq,
+                        "width": mv.width,
+                        "height": mv.height,
+                        "pngBase64": mv.pngData.base64EncodedString(),
+                      ]
+                      maskedData = try? JSONSerialization.data(withJSONObject: maskedResp)
+                    }
                   }
                 }
               }
 
-              if !revokedDuringCapture {
-                respObj = outParsed
-                if parsed["ok"] as? Bool == true {
-                  controlState.markObserved()
+              /* Final pre-dispatch revalidation directly before handing serialized bytes to assist_send_frame. */
+              if let textOnlyData = try? JSONSerialization.data(withJSONObject: textOnlyResp) {
+                let hasMasked = (maskedData != nil)
+                let outcome = CaptureMask.dispatchObserveAppReply(
+                  textOnlyData: textOnlyData,
+                  maskedData: maskedData,
+                  expectedRevocationSeq: postSnap.revocation_seq,
+                  checkFinalAuthority: {
+                    var finalSnap = AssistObserverSnapshot()
+                    assist_observer_snapshot(&finalSnap)
+                    let nowNs = assist_monotonic_ns()
+                    let deadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+                    let hardStopped = !controlState.isRunning || finalSnap.stop_flag || finalSnap.ownership_lost_flag || nowNs >= deadlineNs
+                    let grantActive = !hardStopped && !finalSnap.paused_flag && finalSnap.revocation_seq == postSnap.revocation_seq
+                    var permsOk = true
+                    if hasMasked && grantActive {
+                      var perms = AssistPermissions()
+                      assist_check_permissions(&perms)
+                      permsOk = perms.accessibility && perms.screen_recording
+                    }
+                    return CaptureMask.FinalDispatchAuthority(
+                      grantActive: grantActive,
+                      hardStopped: hardStopped,
+                      permissionsOk: permsOk,
+                      currentRevocationSeq: finalSnap.revocation_seq
+                    )
+                  },
+                  buildRevokedData: { revSeq in
+                    let revObj: [String: Any] = ["ok": false, "error": "revoked_during_observation", "revocationSeq": revSeq, "windows": []]
+                    return (try? JSONSerialization.data(withJSONObject: revObj)) ?? Data()
+                  },
+                  sendData: { payload in
+                    let sendNowNs = assist_monotonic_ns()
+                    let sendDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
+                    guard sendNowNs < sendDeadlineNs else { return false }
+                    let sendBudgetMs = Int32(max(1, min(Int64(heartbeatMsVal * heartbeatMissLimitVal), Int64((sendDeadlineNs - sendNowNs) / 1_000_000))))
+                    let sent = payload.withUnsafeBytes { p in
+                      assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(payload.count), sendBudgetMs)
+                    }
+                    localTxSeq += 1
+                    return sent
+                  }
+                )
+                switch outcome {
+                case .sentMasked, .sentTextOnly, .sentTextFallback:
+                  if parsed["ok"] as? Bool == true {
+                    controlState.markObserved()
+                  }
+                  continue
+                case .sentRevoked:
+                  continue
+                case .droppedStopped, .sendFailed:
+                  controlState.requestStop(clean: false)
+                  continue
                 }
               }
             }
