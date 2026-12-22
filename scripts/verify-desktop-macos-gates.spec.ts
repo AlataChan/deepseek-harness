@@ -33,6 +33,7 @@ import {
   validateInstalledAssistOutput,
   validateInstalledDownloadPrepCuaOutput,
   validateReadinessManifestObject,
+  verifyDownloadPrepOfflineStartup,
   verifyInstalledMacosGates,
   verifyMountedManifest,
   verifyNoOperatorReadinessResidue,
@@ -928,9 +929,93 @@ describe('off-by-one 15 MB installer size delta limit and macOS workflow control
     expect(steps[postFetchArchiveIdx]?.run).toContain('scripts/prepare-cua-driver-macos.spec.ts')
     expect(steps[postFetchArchiveIdx]?.run).toContain('scripts/verify-desktop-operation-prepared-cua.spec.ts')
 
-    /* Inherited startup side-effect guard: verifyDownloadPrepOfflineStartup must pass a neutral argv[1] sentinel, not flowsScript. */
+    /* Inherited startup side-effect guard: verifyDownloadPrepOfflineStartup must pass existing neutral process.execPath as argv[1]. */
     const gatesSrc = readFileSync(join(REPO_ROOT, 'scripts/verify-desktop-macos-gates.ts'), 'utf8')
-    expect(gatesSrc).toContain("'--input-type=module', '-e', probeScript, 'download-prep-offline-probe', flowsScript")
+    expect(gatesSrc).toContain("'--input-type=module', '-e', probeScript, process.execPath, flowsScript")
+  })
+
+  it.runIf(process.platform === 'darwin')('runs real verifyDownloadPrepOfflineStartup import from a fresh empty cwd for arm64 and x64 without triggering dsh-context CLI', async () => {
+    const root = makeTempDir('dl-prep-offline-real-')
+    const freshCwd = join(root, 'empty-cwd')
+    mkdirSync(freshCwd, { recursive: true })
+    const app = createSyntheticApp(root, { includeCua: false, includeAssist: true })
+    const resources = join(app, 'Contents/Resources/resources')
+    const pluginRoot = join(resources, 'profile-plugins')
+    const dshContextDir = join(pluginRoot, 'dsh-context')
+    const desktopOpDir = join(pluginRoot, '@deepseek-ai/dsh-experimental-desktop-operation')
+    mkdirSync(join(dshContextDir, 'lib'), { recursive: true })
+    mkdirSync(join(resources, 'harness/lib'), { recursive: true })
+    writeFileSync(join(pluginRoot, 'plugins.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        'dsh-context': { version: '0.74.0', defaultEnabled: false },
+      },
+    }))
+    writeFileSync(join(dshContextDir, 'package.json'), JSON.stringify({
+      name: 'dsh-context',
+      version: '0.74.0',
+      exports: { './client': './lib/client.js' },
+    }))
+    writeFileSync(join(dshContextDir, 'lib/client.js'), 'export const ok = true\n')
+    mkdirSync(join(desktopOpDir, 'lib'), { recursive: true })
+    writeFileSync(join(desktopOpDir, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-experimental-desktop-operation',
+      version: '0.2.1-alpha.1',
+      main: 'lib/index.js',
+      exports: { '.': './lib/index.js', './client': './lib/client.js' },
+      dsh: { bundle: { patch: './cordis.patch.yml' }, client: { inject: [], platform: 'web' } },
+    }))
+    writeFileSync(join(desktopOpDir, 'cordis.patch.yml'), '[]\n')
+    writeFileSync(join(desktopOpDir, 'lib/index.js'), 'export const name = "desktop-operation"\n')
+    writeFileSync(join(desktopOpDir, 'lib/client.js'), 'export default {}\n')
+    writeFileSync(
+      join(resources, 'node'),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`,
+      { mode: 0o755 },
+    )
+    const companionStub = `
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const send = (frame) => process.stdout.write(JSON.stringify({ type: 'wire/message', encoded: JSON.stringify(frame) }) + '\\n')
+rl.on('line', (line) => {
+  let wire
+  try { wire = JSON.parse(line) } catch { return }
+  if (wire.type !== 'wire/message') return
+  const frame = JSON.parse(wire.encoded)
+  if (frame.type === 'control/hello') {
+    send({ type: 'control/ready' })
+  } else if (frame.type === 'rpc/message' && frame.message?.type === 'client-request') {
+    if (frame.message.method === 'agentPresets/list') {
+      send({
+        type: 'rpc/message',
+        message: {
+          type: 'server-response',
+          rpcId: frame.message.rpcId,
+          result: {
+            ok: true,
+            value: {
+              presets: [
+                { id: 'standard', isDefault: true },
+                { id: 'desktop-operation', isDefault: false },
+              ],
+            },
+          },
+        },
+      })
+    }
+  }
+})
+`
+    writeFileSync(join(resources, 'harness/lib/desktop-companion.js'), companionStub)
+
+    const prevCwd = process.cwd()
+    process.chdir(freshCwd)
+    try {
+      await verifyDownloadPrepOfflineStartup(app, 'arm64')
+      await verifyDownloadPrepOfflineStartup(app, 'x64')
+    } finally {
+      process.chdir(prevCwd)
+    }
   })
 
   it.skipIf(process.platform === 'win32')('exercises verify-desktop-bundle.sh signature and assist/baseline shell branches with controlled fixture commands', () => {

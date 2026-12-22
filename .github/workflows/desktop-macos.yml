@@ -113,6 +113,14 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          cleanup_prepare_on_fail() {
+            local status=$?
+            if [[ "$status" -ne 0 ]]; then
+              rm -rf "$RUNNER_TEMP/installer-baseline" "$RUNNER_TEMP/installer-candidate"
+            fi
+            return "$status"
+          }
+          trap cleanup_prepare_on_fail EXIT
           if [[ "$DSH_BUILD_ARCH" == "arm64" && "$DSH_DESKTOP_CUA_MODE" != "excluded-baseline" ]]; then
             baseline_root="$RUNNER_TEMP/installer-baseline"
             baseline_app="$baseline_root/app/octopus_DSH.app"
@@ -181,6 +189,14 @@ jobs:
       - name: Assemble DMG with freshly frozen sidecar
         run: |
           set -eu
+          cleanup_sign_on_fail() {
+            local status=$?
+            if [[ "$status" -ne 0 ]]; then
+              rm -rf "$RUNNER_TEMP/installer-baseline" "$RUNNER_TEMP/installer-candidate"
+            fi
+            return "$status"
+          }
+          trap cleanup_sign_on_fail EXIT
           if [[ "$DSH_BUILD_ARCH" == "arm64" && "$DSH_DESKTOP_CUA_MODE" != "excluded-baseline" ]]; then
             [[ -n "${DSH_BASELINE_APP:-}" && -n "${DSH_BASELINE_ARTIFACT_DIR:-}" && -n "${DSH_CANDIDATE_DELTA_META:-}" ]] \
               || { printf 'Missing prepared excluded-baseline paths for installer size delta gate\n' >&2; exit 1; }
@@ -215,6 +231,43 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          mountpoint=""
+          mounted_attached=0
+          installed=""
+          detach_mount() {
+            local mp="$1"
+            local attempt
+            for attempt in 1 2 3; do
+              if hdiutil detach "$mp"; then
+                return 0
+              fi
+              if [[ "$attempt" == 3 ]]; then
+                return 1
+              fi
+            done
+            return 1
+          }
+          cleanup_mounted() {
+            local status=$?
+            if [[ "$mounted_attached" == 1 && -n "$mountpoint" ]]; then
+              if detach_mount "$mountpoint"; then
+                mounted_attached=0
+                rm -rf "$mountpoint"
+              else
+                status=1
+              fi
+            elif [[ -n "$mountpoint" ]]; then
+              rm -rf "$mountpoint"
+            fi
+            if [[ -n "$installed" ]]; then
+              rm -rf "$installed"
+            fi
+            if [[ "$DSH_DESKTOP_CUA_MODE" == "excluded-baseline" || "$status" -ne 0 ]]; then
+              rm -rf "$RUNNER_TEMP/installer-baseline" "$RUNNER_TEMP/installer-candidate"
+            fi
+            return "$status"
+          }
+          trap cleanup_mounted EXIT
           team_args=()
           if [[ "$DSH_DESKTOP_BUILD_MODE" == "public" ]]; then
             [[ -n "${DSH_MAC_TEAM_ID:-}" ]] || { printf 'Mounted public verification requires DSH_MAC_TEAM_ID\n' >&2; exit 1; }
@@ -227,17 +280,9 @@ jobs:
             [[ ${#baseline_images[@]} == 1 ]] || { printf 'Expected exactly 1 private excluded-baseline DMG, found %s\n' "${#baseline_images[@]}" >&2; exit 1; }
             mountpoint="$(mktemp -d)"
             installed="$RUNNER_TEMP/installed-baseline-check"
-            cleanup_baseline() {
-              local status=$?
-              if mount | grep -Fq " on $mountpoint "; then
-                if ! hdiutil detach "$mountpoint"; then status=1; fi
-              fi
-              rm -rf "$mountpoint" "$installed" "$RUNNER_TEMP/installer-baseline"
-              return "$status"
-            }
-            trap cleanup_baseline EXIT
             hdiutil verify "${baseline_images[0]}"
             hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "${baseline_images[0]}"
+            mounted_attached=1
             bash scripts/verify-desktop-bundle.sh \
               --phase mounted \
               --mode "$DSH_DESKTOP_BUILD_MODE" \
@@ -263,19 +308,9 @@ jobs:
           [[ ${#manifests[@]} == 1 ]] || { printf 'Expected exactly 1 release manifest in dist/, found %s\n' "${#manifests[@]}" >&2; exit 1; }
           mountpoint="$(mktemp -d)"
           installed="$RUNNER_TEMP/installed-cua-check"
-          cleanup() {
-            local status=$?
-            if mount | grep -Fq " on $mountpoint "; then
-              if ! hdiutil detach "$mountpoint"; then
-                status=1
-              fi
-            fi
-            rm -rf "$mountpoint" "$installed"
-            return "$status"
-          }
-          trap cleanup EXIT
           hdiutil verify "${images[0]}"
           hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "${images[0]}"
+          mounted_attached=1
           node --import tsx/esm scripts/verify-desktop-macos-gates.ts verify-mounted-manifest \
             "${manifests[0]}" "${images[0]}" "$mountpoint/octopus_DSH.app" \
             --mode "$DSH_DESKTOP_BUILD_MODE" \
@@ -313,6 +348,51 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          cand_mount=""
+          base_mount=""
+          cand_attached=0
+          base_attached=0
+          detach_mount() {
+            local mp="$1"
+            local attempt
+            for attempt in 1 2 3; do
+              if hdiutil detach "$mp"; then
+                return 0
+              fi
+              if [[ "$attempt" == 3 ]]; then
+                return 1
+              fi
+            done
+            return 1
+          }
+          cleanup_delta() {
+            local status=$?
+            if [[ "$cand_attached" == 1 && -n "$cand_mount" ]]; then
+              if detach_mount "$cand_mount"; then
+                cand_attached=0
+                rm -rf "$cand_mount"
+              else
+                status=1
+              fi
+            elif [[ -n "$cand_mount" ]]; then
+              rm -rf "$cand_mount"
+            fi
+            if [[ "$base_attached" == 1 && -n "$base_mount" ]]; then
+              if detach_mount "$base_mount"; then
+                base_attached=0
+                rm -rf "$base_mount"
+              else
+                status=1
+              fi
+            elif [[ -n "$base_mount" ]]; then
+              rm -rf "$base_mount"
+            fi
+            if [[ "$base_attached" == 0 ]]; then
+              rm -rf "$RUNNER_TEMP/installer-baseline" "$RUNNER_TEMP/installer-candidate"
+            fi
+            return "$status"
+          }
+          trap cleanup_delta EXIT
           [[ "$DSH_BUILD_ARCH" == "arm64" && "$DSH_DESKTOP_CUA_MODE" != "excluded-baseline" ]] || exit 0
           [[ -n "${DSH_BASELINE_ARTIFACT_DIR:-}" && -n "${DSH_CANDIDATE_DELTA_META:-}" ]] \
             || { printf 'Missing private excluded-baseline artifact dir or candidate delta metadata\n' >&2; exit 1; }
@@ -324,21 +404,11 @@ jobs:
           [[ ${#baseline_images[@]} == 1 ]] || { printf 'Expected exactly 1 private excluded-baseline DMG, found %s\n' "${#baseline_images[@]}" >&2; exit 1; }
           cand_mount="$(mktemp -d)"
           base_mount="$(mktemp -d)"
-          cleanup_delta() {
-            local status=$?
-            for mp in "$cand_mount" "$base_mount"; do
-              if mount | grep -Fq " on $mp "; then
-                if ! hdiutil detach "$mp"; then status=1; fi
-              fi
-              rm -rf "$mp"
-            done
-            rm -rf "$RUNNER_TEMP/installer-baseline" "$RUNNER_TEMP/installer-candidate"
-            return "$status"
-          }
-          trap cleanup_delta EXIT
           hdiutil verify "${baseline_images[0]}"
           hdiutil attach -readonly -nobrowse -mountpoint "$base_mount" "${baseline_images[0]}"
+          base_attached=1
           hdiutil attach -readonly -nobrowse -mountpoint "$cand_mount" "${images[0]}"
+          cand_attached=1
           team_args=()
           if [[ "$DSH_DESKTOP_BUILD_MODE" == "public" ]]; then
             [[ -n "${DSH_MAC_TEAM_ID:-}" ]] || { printf 'Mounted public verification requires DSH_MAC_TEAM_ID\n' >&2; exit 1; }
@@ -371,3 +441,12 @@ jobs:
             dist/*.dmg
             dist/*.dmg.release.json
           if-no-files-found: error
+      - name: Clean up private installer delta roots
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf \
+            "$RUNNER_TEMP/installer-baseline" \
+            "$RUNNER_TEMP/installer-candidate" \
+            "$RUNNER_TEMP/installed-cua-check" \
+            "$RUNNER_TEMP/installed-baseline-check"

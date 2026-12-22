@@ -505,8 +505,14 @@ info "Creating DMG..."
 mkdir -p "$(dirname "$DMG_OUTPUT")"
 rm -f "$DMG_OUTPUT" "${DMG_OUTPUT}.release.json" "${DMG_OUTPUT}.baseline-proof.json"
 
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/dsh-dmg-root.XXXXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
+if [[ "${CUA_MODE:-bundled}" == excluded-baseline ]]; then
+  STAGE="$(mktemp -d "${TMPDIR:-/tmp}/dsh-dmg-root.XXXXXXXX")"
+  trap 'rm -rf "$STAGE"' EXIT
+else
+  STAGE="$REPO_ROOT/dist/.cache/dmg-root"
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE"
+fi
 node "$REPO_ROOT/scripts/stage-desktop-dmg.mjs" "$BUILD_MODE" "$APP_BUNDLE" "$STAGE"
 DMG_HELPER_ARGS=()
 if [[ "$BUILD_MODE" == internal ]]; then
@@ -514,9 +520,10 @@ if [[ "$BUILD_MODE" == internal ]]; then
   DMG_HELPER_ARGS=(--icon "安装并打开.command" 560 180)
 fi
 
-DMG_GENERATOR="hdiutil-udzo"
+DMG_GENERATOR=""
 DMG_COMPRESSION="UDZO"
 if command -v create-dmg &>/dev/null; then
+  CREATE_DMG_STATUS=0
   create-dmg \
     --volname "$APP_NAME" \
     --window-pos 200 120 \
@@ -524,23 +531,43 @@ if command -v create-dmg &>/dev/null; then
     --icon-size 80 \
     --icon "$APP_NAME.app" 140 180 \
     --app-drop-link 360 180 \
+    --format "$DMG_COMPRESSION" \
     ${DMG_HELPER_ARGS[@]+"${DMG_HELPER_ARGS[@]}"} \
     "$DMG_OUTPUT" \
-    "$STAGE" || true
-  # create-dmg exits 2 when signing is skipped; the DMG is still usable
-  if [[ -f "$DMG_OUTPUT" ]]; then
-    DMG_GENERATOR="create-dmg"
-    ok "DMG created at $DMG_OUTPUT"
-  else
-    hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_OUTPUT"
-    ok "DMG created at $DMG_OUTPUT (hdiutil fallback)"
+    "$STAGE" || CREATE_DMG_STATUS=$?
+  if [[ "$CREATE_DMG_STATUS" != 0 ]]; then
+    rm -f "$DMG_OUTPUT"
+    fail "create-dmg failed (status=$CREATE_DMG_STATUS) — refusing partial or placeholder DMG"
   fi
+  [[ -f "$DMG_OUTPUT" ]] || fail "create-dmg exited 0 without producing $DMG_OUTPUT"
+  DMG_GENERATOR="create-dmg"
+  ok "DMG created at $DMG_OUTPUT"
 else
-  hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_OUTPUT"
+  if ! hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format "$DMG_COMPRESSION" "$DMG_OUTPUT"; then
+    rm -f "$DMG_OUTPUT"
+    fail "hdiutil create failed for $DMG_OUTPUT"
+  fi
+  [[ -f "$DMG_OUTPUT" ]] || fail "hdiutil create exited 0 without producing $DMG_OUTPUT"
+  DMG_GENERATOR="hdiutil-udzo"
   ok "DMG created at $DMG_OUTPUT"
 fi
 
 echo ""
+DMG_IMAGEINFO=""
+if ! DMG_IMAGEINFO="$(hdiutil imageinfo "$DMG_OUTPUT")"; then
+  rm -f "$DMG_OUTPUT"
+  fail "hdiutil imageinfo failed for $DMG_OUTPUT"
+fi
+DMG_ACTUAL_FORMAT=""
+while IFS= read -r line; do
+  case "$line" in
+    "Format: "*) DMG_ACTUAL_FORMAT="${line#Format: }"; break ;;
+  esac
+done <<< "$DMG_IMAGEINFO"
+if [[ "$DMG_ACTUAL_FORMAT" != "$DMG_COMPRESSION" ]]; then
+  rm -f "$DMG_OUTPUT"
+  fail "Produced DMG format mismatch: expected $DMG_COMPRESSION, got '${DMG_ACTUAL_FORMAT:-unknown}'"
+fi
 CARGO_TAURI_BIN="$REPO_ROOT/apps/desktop/src-tauri/target/release/dsh-desktop"
 if [[ "$CUA_MODE" == excluded-baseline ]]; then
   if [[ "$BUILD_MODE" == public ]]; then

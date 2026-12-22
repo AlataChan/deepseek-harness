@@ -540,8 +540,28 @@ export function verifyInstallerDeltaGate(options: {
   const distDir = options.distDir ?? DEFAULT_DIST_DIR
   const candidateDmg = resolve(options.candidateDmg)
   const baselineDmg = resolve(options.baselineDmg)
-  if (candidateDmg === baselineDmg) {
-    throw new Error(`Candidate DMG and excluded-baseline DMG must be distinct files: ${candidateDmg}`)
+  const candDmgStat = lstatSync(candidateDmg)
+  if (candDmgStat.isSymbolicLink() || !candDmgStat.isFile()) {
+    throw new Error(`Candidate DMG must be a physical regular file, not a symlink: ${candidateDmg}`)
+  }
+  const baseDmgStat = lstatSync(baselineDmg)
+  if (baseDmgStat.isSymbolicLink() || !baseDmgStat.isFile()) {
+    throw new Error(`Excluded-baseline DMG must be a physical regular file, not a symlink: ${baselineDmg}`)
+  }
+  if (
+    candidateDmg === baselineDmg
+    || realpathSync(candidateDmg) === realpathSync(baselineDmg)
+    || (candDmgStat.dev === baseDmgStat.dev && candDmgStat.ino === baseDmgStat.ino)
+  ) {
+    throw new Error(`Candidate DMG and excluded-baseline DMG must be distinct physical files (not aliases or hard links): ${candidateDmg}`)
+  }
+  const candAppStat = lstatSync(resolve(options.candidateApp))
+  const baseAppStat = lstatSync(resolve(options.baselineApp))
+  if (
+    realpathSync(resolve(options.candidateApp)) === realpathSync(resolve(options.baselineApp))
+    || (candAppStat.dev === baseAppStat.dev && candAppStat.ino === baseAppStat.ino)
+  ) {
+    throw new Error('Candidate mounted app and excluded-baseline mounted app must be distinct physical directories')
   }
   assertNotInDistDir(baselineDmg, distDir, 'Excluded-baseline DMG')
   assertNotInDistDir(options.baselineProof, distDir, 'Excluded-baseline proof')
@@ -612,8 +632,12 @@ export function verifyInstallerDeltaGate(options: {
     || proof.sourceState.modifiedAtPackaging !== meta.sourceState.modifiedAtPackaging
     || proof.sourceState.modifiedAtBuild !== manifest.sourceState.modifiedAtBuild
     || proof.sourceState.modifiedAtPackaging !== manifest.sourceState.modifiedAtPackaging
+    || candInfo.sourceState.modifiedAtBuild !== manifest.sourceState.modifiedAtBuild
+    || candInfo.sourceState.modifiedAtPackaging !== manifest.sourceState.modifiedAtPackaging
+    || baseInfo.sourceState.modifiedAtBuild !== proof.sourceState.modifiedAtBuild
+    || baseInfo.sourceState.modifiedAtPackaging !== proof.sourceState.modifiedAtPackaging
   ) {
-    throw new Error('Incomparable sourceState between baseline and candidate installers')
+    throw new Error('Incomparable or drifted sourceState across baseline, candidate, and mounted build-info.json')
   }
   if (proof.tauriBinarySha256 !== meta.tauriBinarySha256) {
     throw new Error(
@@ -628,6 +652,13 @@ export function verifyInstallerDeltaGate(options: {
   const liveBasePayloadSha = payloadDigest(baseInfo.resourcesDir)
   if (liveBasePayloadSha !== proof.payloadSha256) {
     throw new Error('Mounted excluded-baseline payload digest does not match baseline proof')
+  }
+  const liveCandPayloadSha = payloadDigest(candInfo.resourcesDir)
+  if (liveCandPayloadSha !== manifest.payloadSha256) {
+    throw new Error('Mounted candidate payload digest does not match candidate release manifest')
+  }
+  if (liveCandPayloadSha === liveBasePayloadSha) {
+    throw new Error('Mounted assistance-bearing candidate payload must not be identical to excluded-baseline payload')
   }
   if (options.mode === 'internal') {
     const candNode = join(candInfo.resourcesDir, 'node')
@@ -651,6 +682,25 @@ export function verifyInstallerDeltaGate(options: {
   const baseAbsence = verifyPayloadAbsence(options.baselineApp, 'excluded-baseline', options.arch)
   if (!baseAbsence.ok) {
     throw new Error(`Mounted excluded-baseline app contains disallowed payloads:\n${baseAbsence.violations.join('\n')}`)
+  }
+
+  /* Assistance-bearing arm64 candidates (both bundled and download-prep) MUST retain octopus-assist-helper and assist/manifest.json. */
+  const candHelper = join(resolve(options.candidateApp), 'Contents/Helpers/octopus-assist-helper')
+  if (
+    !existsSync(candHelper)
+    || lstatSync(candHelper).isSymbolicLink()
+    || !statSync(candHelper).isFile()
+    || statSync(candHelper).size === 0
+  ) {
+    throw new Error(`Assistance-bearing candidate (${options.cuaMode}) is missing required octopus-assist-helper: ${candHelper}`)
+  }
+  const candAssistManifest = join(candInfo.resourcesDir, 'assist/manifest.json')
+  if (!existsSync(candAssistManifest) || lstatSync(candAssistManifest).isSymbolicLink() || !statSync(candAssistManifest).isFile()) {
+    throw new Error(`Assistance-bearing candidate (${options.cuaMode}) is missing required assist/manifest.json: ${candAssistManifest}`)
+  }
+  const parsedAssistManifest: unknown = JSON.parse(readFileSync(candAssistManifest, 'utf8'))
+  if (!isPlainRecord(parsedAssistManifest)) {
+    throw new Error(`Assistance-bearing candidate assist/manifest.json must be a JSON object: ${candAssistManifest}`)
   }
 
   const candCuaBin = join(

@@ -1553,7 +1553,7 @@ try {
 `
   const res = spawnSync(
     process.execPath,
-    ['--input-type=module', '-e', probeScript, 'download-prep-offline-probe', flowsScript, appTarget, SEED_PLUGIN_SCRIPT, PLUGIN_NAME],
+    ['--input-type=module', '-e', probeScript, process.execPath, flowsScript, appTarget, SEED_PLUGIN_SCRIPT, PLUGIN_NAME],
     { encoding: 'utf8', timeout: 90_000 },
   )
   if (res.error !== undefined || res.signal || res.status !== 0) {
