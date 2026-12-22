@@ -174,6 +174,70 @@ export async function acquireDesktopLease(
   }
 }
 
+/** Held canonical lease alongside any distinct legacy override leases for mixed-version exclusion. */
+export interface DesktopLeaseSet {
+  /** Primary canonical `<OCTOPUS_APP_DATA>/agent-desktop.lock` lease. */
+  readonly canonical: DesktopLease
+  /** Distinct non-blocking legacy override leases held simultaneously. */
+  readonly legacyOverrides: readonly DesktopLease[]
+  /** All POSIX lock descriptors to inherit across supervised descendants. */
+  readonly fds: readonly number[]
+  /** Release all held leases idempotently in reverse acquisition order. */
+  release(): Promise<void>
+}
+
+/**
+ * Acquire the canonical desktop lock plus any distinct non-blocking legacy override locks.
+ * Fails closed on unresolved prior ownership (e.g., an older driver holding the override lock)
+ * and releases every already-acquired lock before rethrowing.
+ * @param canonicalLockPath - canonical `<OCTOPUS_APP_DATA>/agent-desktop.lock` path.
+ * @param legacyOverrideLockPaths - distinct `<appDataDirectory>/agent-desktop.lock` override paths.
+ * @param options - optional platform and endpoint overrides.
+ * @returns combined {@link DesktopLeaseSet}.
+ */
+export async function acquireDesktopLeaseSet(
+  canonicalLockPath: string,
+  legacyOverrideLockPaths: readonly string[] = [],
+  options: {
+    readonly platform?: NodeJS.Platform
+    readonly windowsEndpointOverride?: string
+  } = {},
+): Promise<DesktopLeaseSet> {
+  const canonical = await acquireDesktopLease(canonicalLockPath, options)
+  const acquiredOverrides: DesktopLease[] = []
+  const uniqueOverrides = [...new Set(legacyOverrideLockPaths.filter(p => p !== '' && p !== canonicalLockPath))]
+  try {
+    for (const overridePath of uniqueOverrides) {
+      acquiredOverrides.push(await acquireDesktopLease(overridePath, options))
+    }
+  } catch (error: unknown) {
+    for (const held of [...acquiredOverrides].reverse()) {
+      await held.release()
+    }
+    await canonical.release()
+    throw error
+  }
+
+  let released = false
+  const fds = options.platform === 'win32'
+    ? []
+    : [canonical.fd, ...acquiredOverrides.map(item => item.fd)]
+
+  return {
+    canonical,
+    legacyOverrides: acquiredOverrides,
+    fds,
+    async release(): Promise<void> {
+      if (released) return
+      released = true
+      for (const held of [...acquiredOverrides].reverse()) {
+        await held.release()
+      }
+      await canonical.release()
+    },
+  }
+}
+
 function errorCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined
   return typeof error.code === 'string' ? error.code : undefined

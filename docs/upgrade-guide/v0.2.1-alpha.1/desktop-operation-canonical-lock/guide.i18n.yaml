@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.1-alpha.1/desktop-operation-canonical-lock/guide.md
+/:
+  en: 5f536b96aa2c8959
+  zh: 646828a0541505f7
+/canonical-shared-desktop-lock-with-appdatadirectory-overrides:
+  en: 728817119735f595
+  zh: 1ae5c808b6ff989f
+/canonical-shared-desktop-lock-with-appdatadirectory-overrides/change:
+  en: 4a50f9e7b4f6460e
+  zh: 98ca10e5523261fc
+/canonical-shared-desktop-lock-with-appdatadirectory-overrides/migration:
+  en: 1b23ee866c4ae239
+  zh: e055fcf42bad54d5

@@ -7,6 +7,10 @@
   },
   "files": [
     "src/assets.ts",
+    "src/assist-config.ts",
+    "src/assist-protocol.ts",
+    "src/assist-supervisor.ts",
+    "src/assist-teardown.ts",
     "src/copy.ts",
     "src/index.ts",
     "src/lease.ts",

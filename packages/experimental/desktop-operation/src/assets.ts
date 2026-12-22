@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs'
 import { isAbsolute, join, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertNeverBackend, isDesktopOperationPlatform, type DesktopOperationBackend } from './platform.ts'
-import { lockFilePath, resolveAppDataDirectory, stateDirectory } from './state-directory.ts'
+import { resolveAppDataDirectory, resolveCanonicalAndLegacyLockPaths, stateDirectory } from './state-directory.ts'
 
 /** Absolute paths of one staged agent-desktop asset set. */
 export interface NativeAssets {
@@ -39,8 +39,10 @@ export interface BackendSpec {
   readonly appData: string | undefined
   /** Backend-specific state directory (`<appData>/agent-desktop` or `<appData>/cua-driver`), or empty when unset. */
   readonly stateHome: string
-  /** Shared desktop lock path (`<appData>/agent-desktop.lock`), or empty when unset. */
+  /** Canonical shared desktop lock path (`<OCTOPUS_APP_DATA>/agent-desktop.lock`), or empty when unset. */
   readonly lockPath: string
+  /** Distinct legacy override lock paths held alongside `lockPath` when `appDataDirectory` overrides `OCTOPUS_APP_DATA`. */
+  readonly legacyOverrideLockPaths: readonly string[]
   /** Resolved native asset root directory. */
   readonly assetRoot: string
   /** Pinned backend executable path. */
@@ -126,7 +128,9 @@ export function resolveBackend(input: ResolveBackendInput): BackendSpec {
   const appData = resolveAppDataDirectory(input.appDataDirectory, input.env)
   const supported = isDesktopOperationPlatform(input.platform, input.arch, input.backend)
   const stateHome = appData === undefined ? '' : stateDirectory(appData, input.backend)
-  const lockPath = appData === undefined ? '' : lockFilePath(appData)
+  const locks = resolveCanonicalAndLegacyLockPaths(input.appDataDirectory, input.env)
+  const lockPath = locks?.canonicalLockPath ?? ''
+  const legacyOverrideLockPaths = locks?.legacyOverrideLockPaths ?? []
   const candidateSkillDir = join(root, 'skills', input.backend)
   const bundledSkillDir = join(bundledRoot, 'skills', input.backend)
   const skillDirectory = existsSync(join(candidateSkillDir, 'SKILL.md')) || !existsSync(join(bundledSkillDir, 'SKILL.md'))
@@ -151,6 +155,7 @@ export function resolveBackend(input: ResolveBackendInput): BackendSpec {
         appData,
         stateHome,
         lockPath,
+        legacyOverrideLockPaths,
         assetRoot: root,
         binary: join(root, 'agent-desktop'),
         helper,
@@ -179,6 +184,7 @@ export function resolveBackend(input: ResolveBackendInput): BackendSpec {
         appData,
         stateHome,
         lockPath,
+        legacyOverrideLockPaths,
         assetRoot: root,
         binary: join(root, binaryName),
         helper: '',

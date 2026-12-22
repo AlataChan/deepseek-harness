@@ -56,12 +56,46 @@ export function stateDirectory(
 }
 
 /**
- * Stable lock path for the shared desktop lease across both backends.
- * @param appDataDirectory - absolute app-data directory.
+ * Stable lock path for the shared desktop lease across all desktop backends.
+ * @param appDataDirectory - absolute canonical app-data directory.
  * @returns `<appDataDirectory>/agent-desktop.lock`.
  */
 export function lockFilePath(appDataDirectory: string): string {
   return join(appDataDirectory, 'agent-desktop.lock')
+}
+
+/**
+ * Resolve the canonical shared desktop lock path (`<OCTOPUS_APP_DATA>/agent-desktop.lock`)
+ * and any applicable legacy override lock path (`<appDataDirectory>/agent-desktop.lock`)
+ * when `appDataDirectory` overrides `OCTOPUS_APP_DATA` to a different directory.
+ * `appDataDirectory` keeps per-backend state directories configurable while all three
+ * backends (`agent-desktop`, `cua-driver`, `desktop-assist`) coordinate on the canonical lock.
+ * @param configuredAppData - plugin `appDataDirectory` override, if any.
+ * @param env - process environment carrying `OCTOPUS_APP_DATA`.
+ * @returns canonical lock path plus distinct legacy override lock paths, or undefined when unset.
+ */
+export function resolveCanonicalAndLegacyLockPaths(
+  configuredAppData: string,
+  env: NodeJS.ProcessEnv,
+): { readonly canonicalLockPath: string; readonly legacyOverrideLockPaths: readonly string[] } | undefined {
+  const effectiveAppData = resolveAppDataDirectory(configuredAppData, env)
+  if (effectiveAppData === undefined) return undefined
+  const envRaw = env.OCTOPUS_APP_DATA?.trim() ?? ''
+  if (envRaw !== '') {
+    if (!isAbsolute(envRaw) && !win32.isAbsolute(envRaw)) {
+      throw new Error('desktop-operation: OCTOPUS_APP_DATA must be absolute')
+    }
+    const canonicalLockPath = lockFilePath(envRaw)
+    const overrideLockPath = lockFilePath(effectiveAppData)
+    return {
+      canonicalLockPath,
+      legacyOverrideLockPaths: overrideLockPath === canonicalLockPath ? [] : [overrideLockPath],
+    }
+  }
+  return {
+    canonicalLockPath: lockFilePath(effectiveAppData),
+    legacyOverrideLockPaths: [],
+  }
 }
 
 /**
