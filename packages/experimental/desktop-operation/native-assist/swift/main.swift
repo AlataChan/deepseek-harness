@@ -23,6 +23,7 @@ struct AllowlistRuleConfig: Codable, Sendable {
 }
 
 struct LaunchConfig: Codable {
+  let ticketId: String?
   let signingMode: String // "internal-adhoc" | "public-developer-id"
   let expectedTeamId: String?
   let nodePath: String
@@ -511,6 +512,53 @@ func verifySelfAndAncestry(signingMode: AssistSigningMode, expectedTeamId: Strin
   ]
 }
 
+/// Verify the direct production Recovery topology:
+///   signed helper (`<App>.app/Contents/Helpers/octopus-assist-helper`)
+///   <- immediate parent signed Companion Node (`<App>.app/Contents/Resources/resources/node`)
+///   <- grandparent signed Tauri desktop shell (`<App>.app/Contents/MacOS/dsh-desktop`).
+/// Distinct from `verifySelfAndAncestry` (which enforces the supervised task chain with supervisor Node).
+func verifyDirectRecoveryAncestry(signingMode: AssistSigningMode, expectedTeamId: String?) -> [String: Any] {
+  let myPid = getpid()
+  var myInfo = AssistProcessInfo()
+  let gotMyInfo = assist_get_process_info(myPid, &myInfo)
+  let myPath = gotMyInfo ? cStringFromTuple(myInfo.path) : ""
+  let bundleRoot = deriveAppBundleRoot(fromHelperPath: myPath)
+
+  var myCs = AssistCodeSignInfo()
+  let selfCsOk = assist_verify_codesign_pid(myPid, signingMode, expectedTeamId, &myCs)
+
+  let nodeSignMode: AssistSigningMode = (signingMode == ASSIST_SIGNING_PUBLIC_DEVELOPER_ID)
+    ? ASSIST_SIGNING_PUBLIC_DEVELOPER_ID
+    : ASSIST_SIGNING_UPSTREAM_NODE
+
+  var parentInfo = AssistProcessInfo()
+  let gotParent = gotMyInfo && myInfo.ppid > 1 && assist_get_process_info(myInfo.ppid, &parentInfo)
+  let parentPath = gotParent ? cStringFromTuple(parentInfo.path) : ""
+  var parentCs = AssistCodeSignInfo()
+  let parentCsOk = gotParent && assist_verify_codesign_pid(myInfo.ppid, nodeSignMode, expectedTeamId, &parentCs)
+
+  var grandInfo = AssistProcessInfo()
+  let gotGrand = gotParent && parentInfo.ppid > 1 && assist_get_process_info(parentInfo.ppid, &grandInfo)
+  let grandPath = gotGrand ? cStringFromTuple(grandInfo.path) : ""
+  var grandCs = AssistCodeSignInfo()
+  let grandCsOk = gotGrand && assist_verify_codesign_pid(parentInfo.ppid, signingMode, expectedTeamId, &grandCs)
+
+  let expectedNodePath = bundleRoot.map { "\($0)/Contents/Resources/resources/node" }
+  let expectedTauriPath = bundleRoot.map { "\($0)/Contents/MacOS/dsh-desktop" }
+  let parentMatchesCompanion = expectedNodePath != nil && parentPath == expectedNodePath && parentCsOk
+  let grandMatchesTauri = expectedTauriPath != nil && grandPath == expectedTauriPath && grandCsOk
+  let directAncestryOk = bundleRoot != nil && parentMatchesCompanion && grandMatchesTauri
+
+  return [
+    "ok": selfCsOk && directAncestryOk,
+    "bundleRoot": bundleRoot ?? "",
+    "selfCodeSignOk": selfCsOk,
+    "parentMatchesCompanion": parentMatchesCompanion,
+    "grandMatchesTauri": grandMatchesTauri,
+    "ancestryOk": directAncestryOk,
+  ]
+}
+
 func emitJSON(_ obj: Any) {
   if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
      let text = String(data: data, encoding: .utf8)
@@ -753,10 +801,26 @@ func runRecoveryCheck(args: [String]) {
     exit(1)
   }
   #if !OCTOPUS_ALLOW_TEST_HARNESS
-  /* Production builds ALWAYS verify enclosing sealed bundle & Companion/Tauri carrier ancestry! */
-  let ancestryRes = verifySelfAndAncestry(signingMode: sm, expectedTeamId: expectedTeamId, requireTauriAncestry: true)
-  if (ancestryRes["ok"] as? Bool) != true {
-    emitJSON(["ok": false, "status": "unavailable", "error": "sealed carrier ancestry verification failed for recovery check"])
+  /* Production builds ALWAYS verify the direct Recovery topology (helper <- Companion Node <- Tauri)
+     AND derive locales/manifest strictly from the enclosing sealed .app bundle with SHA-256 pinning! */
+  let directAncestryRes = verifyDirectRecoveryAncestry(signingMode: sm, expectedTeamId: expectedTeamId)
+  guard (directAncestryRes["ok"] as? Bool) == true,
+        let sealedBundleRoot = directAncestryRes["bundleRoot"] as? String,
+        !sealedBundleRoot.isEmpty else {
+    emitJSON(["ok": false, "status": "unavailable", "error": "direct sealed carrier ancestry verification failed for recovery check"])
+    exit(1)
+  }
+  let sealedManifestPath = "\(sealedBundleRoot)/Contents/Resources/resources/assist/manifest.json"
+  let sealedLocalesDir = "\(sealedBundleRoot)/Contents/Resources/resources/assist/locales"
+  let manifestBase = URL(fileURLWithPath: sealedManifestPath).deletingLastPathComponent()
+  let manifestCheck = verifyManifest(manifestPath: sealedManifestPath, baseDir: manifestBase, requireJsClosure: true)
+  guard manifestCheck.ok, let sealedManifest = manifestCheck.manifest else {
+    emitJSON(["ok": false, "status": "unavailable", "error": manifestCheck.error ?? "sealed recovery manifest verification failed"])
+    exit(1)
+  }
+  let expectedRecoveryLocaleSha = sealedManifest.files["locales/\(locale).json"]
+  guard let pinnedLocaleSha = expectedRecoveryLocaleSha, !pinnedLocaleSha.isEmpty else {
+    emitJSON(["ok": false, "status": "unavailable", "error": "sealed manifest missing locale digest for \(locale)"])
     exit(1)
   }
   #endif
@@ -823,9 +887,12 @@ func runRecoveryCheck(args: [String]) {
     }
   }
   #else
-  guard !localesDir.isEmpty,
-        let i18n = try? SealedI18n(localeRaw: locale, localesDirectory: URL(fileURLWithPath: localesDir), expectedSha256: nil) else {
-    emitJSON(["ok": false, "status": "unavailable", "error": "failed to load sealed recovery locales"])
+  guard let i18n = try? SealedI18n(
+    localeRaw: locale,
+    localesDirectory: URL(fileURLWithPath: sealedLocalesDir),
+    expectedSha256: pinnedLocaleSha
+  ) else {
+    emitJSON(["ok": false, "status": "unavailable", "error": "failed to load verified sealed recovery locales"])
     exit(1)
   }
   let accepted = MainActor.assumeIsolated {
@@ -1657,7 +1724,13 @@ func runServe(configPath: String) {
   }
 
   /* 8. Issue one-use launch ticket over authenticated sequenced channel. */
-  let ticketId = UUID().uuidString
+  let ticketId: String
+  if let supplied = cfg.ticketId, !supplied.isEmpty, supplied.count <= 128,
+     supplied.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) {
+    ticketId = supplied
+  } else {
+    ticketId = UUID().uuidString
+  }
   let taskDigest = SHA256.hash(data: Data(cfg.taskText.utf8)).map { String(format: "%02x", $0) }.joined()
   var resolvedTargetStartTimeMs = cfg.targetStartTimeMs ?? 0
   if resolvedTargetStartTimeMs <= 0 {

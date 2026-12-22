@@ -1065,11 +1065,18 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(canonicalizeDocumentScopeIdentity('file://remote.example/tmp/fixtureA')).toBeUndefined()
     expect(canonicalizeDocumentScopeIdentity('file://192.168.1.50/tmp/fixtureA')).toBeUndefined()
 
-    /* Unencoded whitespace, query, fragment, credentials, or NUL in file:// URIs MUST fail closed. */
+    /* Unencoded whitespace, control chars (tab/CR/LF), backslashes, empty or populated ?/# delimiters,
+       credentials, or NUL in file:// URIs MUST fail closed identically to native assist_ax.m! */
     expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA ')).toBeUndefined()
     expect(canonicalizeDocumentScopeIdentity(' file:///tmp/fixtureA')).toBeUndefined()
     expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA?x=1')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA?')).toBeUndefined()
     expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA#top')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA#')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fix\ttureA')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fix\\tureA')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fix%09tureA')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fix%5ctureA')).toBeUndefined()
     expect(canonicalizeDocumentScopeIdentity('/tmp/fixtureA\0bad')).toBeUndefined()
 
     /* Symlink parent traversal (`scope/jump/../fixtureA`) MUST NEVER collapse onto `scope/fixtureA`! */
@@ -1253,7 +1260,10 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     await mkdir(sessionsDir, { recursive: true })
     const dbPath = join(home, 'desktop-assist-actions.sqlite')
 
-    /* Seed one present session JSONL using REAL v4 tool/result + turn/end schema, plus one truly orphaned session! */
+    /* Seed one present session JSONL using REAL v4 tool/result + turn/end schema:
+       - tc-ver succeeds in turn 1 even though turn 1 later ends aborted (per-call evidence MUST stay verified!)
+       - tc-repaired-unknown has TOOL_OUTCOME_UNKNOWN in turn 1 (MUST stay verified-unavailable despite turn abort!)
+       - tc-cancel has explicit AbortError / ABORTED in turn 2 (MUST classify as verified-cancelled!) */
     const presentSessionId = SessionId('sess-rec-present-1')
     const orphanedSessionId = SessionId('sess-rec-orphan-1')
     await writeFile(
@@ -1277,10 +1287,28 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
           },
           surfaceOp: 'append',
         }),
-        JSON.stringify({ type: 'turn/end', seq: 2, time: 1015, data: { turn: 1, reason: { kind: 'completed' } } }),
         JSON.stringify({
           type: 'tool/result',
-          seq: 3,
+          seq: 2,
+          time: 1012,
+          data: {
+            turn: 1,
+            step: 2,
+            message: {
+              role: 'tool',
+              source: { kind: 'tool', callId: 'tc-repaired-unknown' },
+              toolCallId: 'tc-repaired-unknown',
+              content: [{ type: 'text', text: 'Error: tool outcome unknown' }],
+              isError: true,
+            },
+            error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' },
+          },
+          surfaceOp: 'append',
+        }),
+        JSON.stringify({ type: 'turn/end', seq: 3, time: 1015, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } }),
+        JSON.stringify({
+          type: 'tool/result',
+          seq: 4,
           time: 1020,
           data: {
             turn: 2,
@@ -1296,7 +1324,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
           },
           surfaceOp: 'append',
         }),
-        JSON.stringify({ type: 'turn/end', seq: 4, time: 1025, data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } }),
+        JSON.stringify({ type: 'turn/end', seq: 5, time: 1025, data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } }),
       ].join('\n') + '\n',
     )
 
@@ -1323,6 +1351,21 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       updatedAtMs: 1001,
     })
     writer.persistFinalPhase('act-ver', 'verified', 'ok', 1002)
+
+    writer.persistPrepared({
+      actionId: 'act-repaired',
+      sessionId: presentSessionId,
+      toolCallId: 'tc-repaired-unknown',
+      fieldLabel: 'Email',
+      windowRef: 'win_0_r2',
+      controlRef: 'ctrl_1b',
+      documentId: 'file:///tmp/fixtureA',
+      controlIdentifier: 'email-field',
+      sanitizedEvidence: 'prep',
+      createdAtMs: 1002,
+      updatedAtMs: 1002,
+    })
+    writer.persistFinalPhase('act-repaired', 'verified', 'ok', 1003)
 
     writer.persistPrepared({
       actionId: 'act-cancel',
@@ -1380,9 +1423,10 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
 
     let capturedHelperArgs: readonly string[] = []
     let capturedLeaseFdCount = 0
-    let helperReply: { readonly exitCode: number; readonly stdout: string } = {
+    let helperReply: { readonly exitCode: number; readonly stdout: string; readonly exited?: boolean } = {
       exitCode: 0,
       stdout: JSON.stringify({ ok: true, status: 'checked', empty: false }) + '\n',
+      exited: true,
     }
     const svc = new DesktopAssistService({}, [], {
       execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
@@ -1399,12 +1443,13 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       },
     })
 
-    /* 1. Session-scoped readRecoveryActions returns exact sanitized DTOs. */
+    /* 1. Session-scoped readRecoveryActions preserves per-call v4 evidence even when turn 1 ended aborted! */
     const sessRec = await svc.readRecoveryActions({ kind: 'session', sessionId: presentSessionId })
     expect(sessRec.status).toBe('ok')
     if (sessRec.status === 'ok') {
       expect(sessRec.actions).toEqual([
         { sessionId: presentSessionId, actionId: 'act-ver', fieldLabel: 'Department Label', outcome: 'verified', recoveryEligible: false },
+        { sessionId: presentSessionId, actionId: 'act-repaired', fieldLabel: 'Email', outcome: 'verified-unavailable', recoveryEligible: false },
         { sessionId: presentSessionId, actionId: 'act-cancel', fieldLabel: 'Contact', outcome: 'verified-cancelled', recoveryEligible: false },
         { sessionId: presentSessionId, actionId: 'act-unresolved', fieldLabel: 'Notes Field', outcome: 'unresolved', recoveryEligible: true },
       ])
@@ -1436,14 +1481,35 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(capturedHelperArgs).toContain('notes-field')
     expect(capturedHelperArgs).toContain('file:///private/tmp/fixtureB')
 
-    /* Non-zero helper exit or ok:false or malformed stdout MUST NEVER report checked! */
-    helperReply = { exitCode: 9, stdout: JSON.stringify({ ok: false, status: 'checked', empty: false }) + '\n' }
+    /* Non-zero exit, ok:false, malformed, multi-line/conflicting stdout, or unexited child MUST NEVER report checked! */
+    helperReply = { exitCode: 9, stdout: JSON.stringify({ ok: false, status: 'checked', empty: false }) + '\n', exited: true }
     expect(await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' }))
       .toEqual({ status: 'unavailable' })
-    helperReply = { exitCode: 0, stdout: JSON.stringify({ ok: false, status: 'checked', empty: false }) + '\n' }
+    helperReply = { exitCode: 0, stdout: JSON.stringify({ ok: false, status: 'checked', empty: false }) + '\n', exited: true }
     expect(await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' }))
       .toEqual({ status: 'unavailable' })
-    helperReply = { exitCode: 0, stdout: 'not-json\n' }
+    helperReply = { exitCode: 0, stdout: 'not-json\n', exited: true }
+    expect(await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' }))
+      .toEqual({ status: 'unavailable' })
+    helperReply = {
+      exitCode: 0,
+      stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: false })}\nnot-json\n`,
+      exited: true,
+    }
+    expect(await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' }))
+      .toEqual({ status: 'unavailable' })
+    helperReply = {
+      exitCode: 0,
+      stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n${JSON.stringify({ ok: false, status: 'checked', empty: false })}\n`,
+      exited: true,
+    }
+    expect(await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' }))
+      .toEqual({ status: 'unavailable' })
+    helperReply = {
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: true, status: 'checked', empty: false }) + '\n',
+      exited: false,
+    }
     expect(await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' }))
       .toEqual({ status: 'unavailable' })
 
@@ -1610,30 +1676,27 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(recordedSignals).toEqual([])
   })
 
-  it('recovers unconfirmed SQLite task rows even when a crashed active-teardown.json lacks sessionId', async () => {
+  it('enforces exact single-session boundSessionId linkage without bulk-confirming unrelated rows or dropping missing DB/row proofs', async () => {
     const home = await makeTempDir()
     const appData = join(home, 'app-data')
+    const sessionsDir = join(home, 'sessions', '_no-cwd')
     await mkdir(appData, { recursive: true })
+    await mkdir(sessionsDir, { recursive: true })
     const dbPath = join(home, 'desktop-assist-actions.sqlite')
 
-    const writer = await AssistActionsWriter.open(dbPath, 100)
-    writer.recordTaskStart({
-      sessionId: 'sess-crash-no-id',
-      createdAtMs: 4000,
-      appDisplayName: 'Crash Recovery Fixture',
-      mode: 'edit',
-      teardownConfirmed: false,
-      targetAppInstance: { pid: 6161, startTimeMs: 4000, bundleId: 'dev.octopus.two-window' },
-    })
-    writer.close()
+    const ownSession = 'sess-bound-own-1'
+    const otherSession = 'sess-unrelated-guide-2'
+    await writeFile(
+      join(sessionsDir, `${ownSession}.jsonl`),
+      `${JSON.stringify({ version: 4, id: ownSession, createdAt: 4000, isSeeded: false, agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
 
-    /* Publish an incomplete active-teardown.json WITHOUT sessionId (simulating crash before late sessionId write). */
     const recPath = activeTeardownPath(appData)
-    const tokenPath = launchTokenPath(appData, 'run-no-sid')
-    await publishActiveTeardownRecord(recPath, {
-      schemaVersion: 1,
-      runId: 'run-no-sid',
-      phase: 'helper-published',
+    const tokenPath = launchTokenPath(appData, 'run-bound-1')
+    const baseRecord = {
+      schemaVersion: 1 as const,
+      runId: 'run-bound-1',
+      phase: 'helper-published' as const,
       createdAtMs: Date.now(),
       canonicalLockPath: join(appData, 'agent-desktop.lock'),
       legacyLockPaths: [],
@@ -1648,35 +1711,72 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       helperPgid: 9302,
       helperStartTime: 'Mon Dec 22 00:00:00 2026',
       helperPath: '/Applications/octopus_DSH.app/Contents/Helpers/octopus-assist-helper',
-    }, posixFsTeardownOps)
+    }
 
-    const svc = new DesktopAssistService({}, [], {
+    const quietOps: TeardownPlatformOps = {
+      ...posixFsTeardownOps,
+      nowMs: () => Date.now(),
+      sleep: () => Promise.resolve(),
+      inspectProcess: () => undefined,
+      probeProcessGroupAlive: () => false,
+      signalProcess: () => 'esrch',
+      waitpidNoHang: () => 'exited',
+      scanTokenHolders: async () => ({ complete: true, holders: [] }),
+      probeSentinelEof: async () => true,
+      probeFlockFree: async () => true,
+    }
+    const makeRecSvc = (rootHome: string) => new DesktopAssistService({}, [], {
       execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
       env: () => ({ OCTOPUS_APP_DATA: appData }),
-      dshHome: () => home,
+      dshHome: () => rootHome,
       platform: () => 'darwin',
       arch: () => 'arm64',
-      teardownOps: {
-        ...posixFsTeardownOps,
-        nowMs: () => Date.now(),
-        sleep: () => Promise.resolve(),
-        inspectProcess: () => undefined,
-        probeProcessGroupAlive: () => false,
-        signalProcess: () => 'esrch',
-        waitpidNoHang: () => 'exited',
-        scanTokenHolders: async () => ({ complete: true, holders: [] }),
-        probeSentinelEof: async () => true,
-        probeFlockFree: async () => true,
-      },
+      teardownOps: quietOps,
       verifyCarrierAncestry: () => false,
     })
 
-    const res = await svc.reconcilePendingRun()
-    expect(res.confirmed).toBe(true)
-    const snap = await svc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    /* 1. Missing DB while v4 Assist header exists for boundSessionId MUST fail closed and retain active-teardown.json! */
+    await publishActiveTeardownRecord(recPath, { ...baseRecord, boundSessionId: ownSession }, posixFsTeardownOps)
+    expect((await makeRecSvc(home).reconcilePendingRun()).confirmed).toBe(false)
+    expect(await posixFsTeardownOps.readFileUtf8(recPath)).toBeDefined()
+
+    /* 2. DB exists with unrelated Guide row ONLY (ownSession row missing while v4 trace exists) -> MUST fail closed! */
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    writer.recordTaskStart({
+      sessionId: otherSession,
+      createdAtMs: 4100,
+      appDisplayName: 'Unrelated Guide Task',
+      mode: 'guide',
+      teardownConfirmed: false,
+    })
+    writer.close()
+    expect((await makeRecSvc(home).reconcilePendingRun()).confirmed).toBe(false)
+    expect(await posixFsTeardownOps.readFileUtf8(recPath)).toBeDefined()
+
+    /* 3. Post-spawn record with NEITHER sessionId NOR boundSessionId while store exists -> MUST fail closed (no bulk confirm)! */
+    await publishActiveTeardownRecord(recPath, baseRecord, posixFsTeardownOps)
+    expect((await makeRecSvc(home).reconcilePendingRun()).confirmed).toBe(false)
+    expect(await posixFsTeardownOps.readFileUtf8(recPath)).toBeDefined()
+
+    /* 4. Restore ownSession row and boundSessionId -> confirms ONLY ownSession and leaves otherSession untouched! */
+    const writer2 = await AssistActionsWriter.open(dbPath, 100)
+    writer2.recordTaskStart({
+      sessionId: ownSession,
+      createdAtMs: 4000,
+      appDisplayName: 'Bound Edit Task',
+      mode: 'edit',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 6161, startTimeMs: 4000, bundleId: 'dev.octopus.two-window' },
+    })
+    writer2.close()
+
+    await publishActiveTeardownRecord(recPath, { ...baseRecord, boundSessionId: ownSession }, posixFsTeardownOps)
+    expect((await makeRecSvc(home).reconcilePendingRun()).confirmed).toBe(true)
+    const snap = await makeRecSvc(home).readColdHistoryOverview({ hasAssistSessionTraces: true })
     expect(snap.status).toBe('ok')
     if (snap.status === 'ok') {
-      expect(snap.tasks.find(t => t.sessionId === 'sess-crash-no-id')?.teardownConfirmed).toBe(true)
+      expect(snap.tasks.find(t => t.sessionId === ownSession)?.teardownConfirmed).toBe(true)
+      expect(snap.tasks.find(t => t.sessionId === otherSession)?.teardownConfirmed).toBe(false)
     }
   })
 })

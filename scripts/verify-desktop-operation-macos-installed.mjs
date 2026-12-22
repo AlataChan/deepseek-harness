@@ -875,11 +875,23 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
       writeFileSync(join(sharedDshHome, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
 
       const formatRpcErr = (err) => {
-        if (err instanceof Error) return err.message
-        if (typeof err === 'object' && err !== null) {
-          try { return JSON.stringify(err) } catch { return String(err) }
+        const cap = (text, maxLen = 200) => {
+          const clean = String(text ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim()
+          return clean.length > maxLen ? `${clean.slice(0, maxLen)}…[truncated]` : clean
         }
-        return String(err ?? '')
+        if (err instanceof Error) {
+          const code = typeof err.code === 'string' ? cap(err.code, 64) : undefined
+          return JSON.stringify({ ...(code ? { code } : {}), message: cap(err.message, 200) })
+        }
+        if (typeof err === 'object' && err !== null) {
+          /* Emit ONLY safe bounded fields (`code`, `message`); strip unknown/oversized payload properties! */
+          const safe = {}
+          if (typeof err.code === 'string') safe.code = cap(err.code, 64)
+          if (typeof err.message === 'string') safe.message = cap(err.message, 200)
+          if (Object.keys(safe).length > 0) return JSON.stringify(safe)
+          return '{"message":"[redacted structured error]"}'
+        }
+        return cap(err, 200)
       }
 
       const isReservedPresetRefusal = (err) => {

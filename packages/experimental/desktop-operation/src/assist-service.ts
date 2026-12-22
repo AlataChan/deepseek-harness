@@ -98,14 +98,22 @@ export function canonicalizeDocumentScopeIdentity(raw: string): string | undefin
   if (raw.length === 0 || raw.includes('\0')) return undefined
   let fsPath: string
   if (raw.startsWith('file://')) {
-    /* Reject unencoded leading/trailing ASCII whitespace or control chars before WHATWG URL parsing strips them. */
+    /* Reject unencoded leading/trailing whitespace, ANY ASCII control char (tabs/CR/LF/NUL/DEL),
+       backslashes, and raw query/fragment delimiters (including empty `?` or `#`) BEFORE WHATWG
+       URL() strips or normalizes them so TS and native Objective-C stay 100% identical! */
     if (raw.charCodeAt(0) <= 0x20 || raw.charCodeAt(raw.length - 1) <= 0x20) return undefined
-    /* Inspect raw URI path BEFORE WHATWG URL() can lexically collapse `..` or percent-encoded dots/slashes! */
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i)
+      if (code < 0x20 || code === 0x7f || code === 0x5c || code === 0x3f || code === 0x23) {
+        return undefined
+      }
+    }
+    /* Inspect raw URI path BEFORE WHATWG URL() can lexically collapse `..` or percent-encoded dots/slashes/controls! */
     const afterScheme = raw.slice(7)
     const slashIdx = afterScheme.indexOf('/')
     if (slashIdx === -1) return undefined
     const rawPathPart = afterScheme.slice(slashIdx)
-    if (/%2e|%2f|%00/i.test(rawPathPart) || hasDotPathSegments(rawPathPart)) return undefined
+    if (/%2e|%2f|%5c|%00|%09|%0a|%0d/i.test(rawPathPart) || hasDotPathSegments(rawPathPart)) return undefined
     try {
       const parsed = new URL(raw)
       if (parsed.protocol !== 'file:') return undefined

@@ -756,19 +756,31 @@ static NSString *canonicalize_document_identity(NSString *raw) {
 
   NSString *fsPath = nil;
   if ([raw hasPrefix:@"file://"]) {
-    /* Reject unencoded leading/trailing ASCII whitespace or control chars in file:// URIs. */
+    /* Reject unencoded leading/trailing whitespace, ANY ASCII control char (tabs/CR/LF/NUL/DEL),
+       backslashes, and raw query/fragment delimiters (including empty `?` or `#`) BEFORE URL parsing
+       so TS and native Objective-C canonicalization stay 100% identical! */
     unichar firstCh = [raw characterAtIndex:0];
     unichar lastCh = [raw characterAtIndex:raw.length - 1];
     if (firstCh <= 0x20 || lastCh <= 0x20) return nil;
+    for (NSUInteger idx = 0; idx < raw.length; idx++) {
+      unichar ch = [raw characterAtIndex:idx];
+      if (ch < 0x20 || ch == 0x7F || ch == '\\' || ch == '?' || ch == '#') {
+        return nil;
+      }
+    }
 
-    /* Inspect raw URI path BEFORE NSURLComponents/URL resolution can collapse `..` or percent-encoded dots/slashes. */
+    /* Inspect raw URI path BEFORE NSURLComponents/URL resolution can collapse `..` or percent-encoded dots/slashes/controls. */
     NSString *afterScheme = [raw substringFromIndex:7];
     NSRange slashRange = [afterScheme rangeOfString:@"/"];
     if (slashRange.location == NSNotFound) return nil;
     NSString *rawPathPart = [afterScheme substringFromIndex:slashRange.location];
     if ([rawPathPart rangeOfString:@"%2e" options:NSCaseInsensitiveSearch].location != NSNotFound
         || [rawPathPart rangeOfString:@"%2f" options:NSCaseInsensitiveSearch].location != NSNotFound
-        || [rawPathPart rangeOfString:@"%00" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        || [rawPathPart rangeOfString:@"%5c" options:NSCaseInsensitiveSearch].location != NSNotFound
+        || [rawPathPart rangeOfString:@"%00" options:NSCaseInsensitiveSearch].location != NSNotFound
+        || [rawPathPart rangeOfString:@"%09" options:NSCaseInsensitiveSearch].location != NSNotFound
+        || [rawPathPart rangeOfString:@"%0a" options:NSCaseInsensitiveSearch].location != NSNotFound
+        || [rawPathPart rangeOfString:@"%0d" options:NSCaseInsensitiveSearch].location != NSNotFound) {
       return nil;
     }
     if (path_has_dot_segments(rawPathPart)) return nil;

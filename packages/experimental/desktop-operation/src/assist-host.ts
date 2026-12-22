@@ -299,7 +299,7 @@ export interface DesktopAssistHostOps {
     leaseFds: readonly number[],
     timeoutMs: number,
     signal?: AbortSignal,
-  ) => Promise<{ readonly exitCode: number; readonly stdout: string }>
+  ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly exited?: boolean }>
   /** Test-only immutable sealed policy ceiling override (production `index.ts` NEVER sets this). */
   readonly sealedPolicy?: DesktopAssistPolicyConfig
 }
@@ -307,7 +307,7 @@ export interface DesktopAssistHostOps {
 function queryHostPgid(): number {
   if (process.platform === 'win32') return process.pid
   try {
-    const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
+    const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 1_000 })
     if (out.error !== undefined || typeof out.stdout !== 'string') return process.pid
     const parsed = Number(out.stdout.trim())
     return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
@@ -942,11 +942,26 @@ export function createDarwinAxCarrierLivenessChannel(
   const closeListeners = new Set<() => void>()
   let disposed = false
   let probing = false
+  let activeProbeChild: ChildProcess | undefined
+  let activeProbeTimer: ReturnType<typeof setTimeout> | undefined
+
+  const stopActiveProbe = (): void => {
+    if (activeProbeTimer !== undefined) {
+      clearTimeout(activeProbeTimer)
+      activeProbeTimer = undefined
+    }
+    const child = activeProbeChild
+    activeProbeChild = undefined
+    if (child !== undefined && child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL') } catch { /* exited */ }
+    }
+  }
 
   const emitClose = (): void => {
     if (disposed) return
     disposed = true
     clearInterval(timer)
+    stopActiveProbe()
     for (const cb of closeListeners) cb()
   }
 
@@ -958,10 +973,27 @@ export function createDarwinAxCarrierLivenessChannel(
       ['--probe-ancestor-ax-liveness', '--pid', String(ancestor.pid), '--timeout-ms', String(heartbeatMs)],
       { stdio: ['ignore', 'pipe', 'ignore'] },
     )
+    activeProbeChild = proc
     let out = ''
-    proc.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
-    proc.once('exit', (code) => {
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (out.length < 8_192) out += chunk.toString('utf8')
+    })
+    const parentDeadlineMs = Math.max(200, heartbeatMs + 250)
+    const killTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { proc.kill('SIGKILL') } catch { /* exited */ }
+      }
+    }, parentDeadlineMs)
+    killTimer.unref()
+    activeProbeTimer = killTimer
+    const clearProbe = (): void => {
+      clearTimeout(killTimer)
+      if (activeProbeTimer === killTimer) activeProbeTimer = undefined
+      if (activeProbeChild === proc) activeProbeChild = undefined
       probing = false
+    }
+    proc.once('exit', (code) => {
+      clearProbe()
       if (disposed) return
       if (code === 0) {
         try {
@@ -979,7 +1011,7 @@ export function createDarwinAxCarrierLivenessChannel(
       }
     })
     proc.once('error', () => {
-      probing = false
+      clearProbe()
     })
   }
 
@@ -1003,6 +1035,7 @@ export function createDarwinAxCarrierLivenessChannel(
       if (disposed) return
       disposed = true
       clearInterval(timer)
+      stopActiveProbe()
       process.stdin.off('end', onStdinClosed)
       process.stdin.off('close', onStdinClosed)
       pongListeners.clear()
@@ -1439,8 +1472,12 @@ export class DesktopAssistService {
       return { status: 'unavailable' }
     }
 
+    let helperConfirmedExited = false
     try {
-      if (signal?.aborted) return { status: 'cancelled' }
+      if (signal?.aborted) {
+        helperConfirmedExited = true
+        return { status: 'cancelled' }
+      }
       const helperArgs: string[] = [
         '--recovery-check',
         '--signing-mode', signingMode,
@@ -1464,12 +1501,20 @@ export class DesktopAssistService {
       const timeoutMs = this.policy.confirmationTimeoutMs + this.policy.axMessagingTimeoutMs + 2_000
       const runner = this.ops.runRecoveryHelper ?? defaultRunRecoveryHelper
       const res = await runner(sealed, helperArgs, leaseSet.fds, timeoutMs, signal)
+      helperConfirmedExited = res.exited !== false
+      if (!helperConfirmedExited) {
+        return { status: 'unavailable' }
+      }
       if (signal?.aborted) return { status: 'cancelled' }
-      return parseSanitizedRecoveryHelperOutput(res.exitCode, res.stdout)
+      return parseSanitizedRecoveryHelperOutput(res.exitCode, res.stdout, helperConfirmedExited)
     } catch {
-      return signal?.aborted ? { status: 'cancelled' } : { status: 'unavailable' }
+      helperConfirmedExited = false
+      return { status: 'unavailable' }
     } finally {
-      await leaseSet.release()
+      /* Release Host lease descriptors ONLY once the recovery helper has confirmed exit! */
+      if (helperConfirmedExited) {
+        await leaseSet.release()
+      }
     }
   }
 
@@ -1524,13 +1569,20 @@ export class DesktopAssistService {
       })
       : this.ops.teardownOps
     const recordPath = activeTeardownPath(canonicalAppData)
-    const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
+    const dshHome = this.ops.dshHome()
+    const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+    const sessionsDir = join(dshHome, 'sessions')
     const physResult = await reconcileReplacementTeardown(
       recordPath,
       this.policy.replacementReconcileAttemptMs,
       opsToUse,
       {
         onBeforeRemoveRecord: async (record) => {
+          /* Phase 1 (`pending-spawn`) never spawned any child process; genuinely pre-start. */
+          if (record.phase === 'pending-spawn') {
+            return
+          }
+          /* Confirmed started session: publish exact pending confirmation for THAT sessionId ONLY. */
           if (record.sessionId !== undefined) {
             await publishPendingTeardownConfirmation(canonicalAppData, {
               schemaVersion: 1,
@@ -1540,25 +1592,53 @@ export class DesktopAssistService {
             })
             return
           }
-          /* Incomplete active-teardown record lacking sessionId (e.g. crash before late publication):
-             inspect SQLite read-only before unlinking so no unconfirmed task row can ever be stranded! */
+          /* Post-spawn record without confirmed sessionId: NEVER bulk-confirm all unconfirmed rows!
+             Use ONLY the exact run-bound sessionId (if present) and real v4 Assist session traces. */
+          const sessionScan = await scanExistingSessionLogsReadOnly(sessionsDir)
+          if (!sessionScan.ok) {
+            throw new Error('unable to inspect sessions directory while reconciling incomplete active-teardown record')
+          }
+          if (record.boundSessionId === undefined) {
+            const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+              busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+              hasAssistSessionTraces: sessionScan.hasAssistLogs,
+            })
+            if (snap.status === 'empty-first-use' && !sessionScan.hasAssistLogs) {
+              return
+            }
+            throw new Error(
+              `incomplete post-spawn active-teardown record '${record.runId}' lacks session linkage while assistance store/traces exist; retaining record fail-closed`,
+            )
+          }
+          const boundSid = record.boundSessionId
+          const hasBoundTrace = sessionScan.ids.has(boundSid)
           const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
             busyTimeoutMs: this.policy.actionBusyTimeoutMs,
-            hasAssistSessionTraces: false,
+            hasAssistSessionTraces: hasBoundTrace || sessionScan.hasAssistLogs,
           })
           if (snap.status === 'unavailable') {
-            throw new Error(`desktop_assist_actions unavailable while recovering session-less teardown record (${snap.detail})`)
+            throw new Error(
+              `desktop_assist_actions unavailable while recovering bound session '${boundSid}' (${snap.detail})`,
+            )
           }
-          if (snap.status === 'ok') {
-            const unconfirmed = snap.tasks.filter(t => !t.teardownConfirmed)
-            for (const task of unconfirmed) {
-              await publishPendingTeardownConfirmation(canonicalAppData, {
-                schemaVersion: 1,
-                runId: `${record.runId}__${task.sessionId}`,
-                sessionId: task.sessionId,
-                physicalTeardownConfirmedAtMs: Date.now(),
-              })
+          if (snap.status === 'empty-first-use') {
+            if (hasBoundTrace) {
+              throw new Error(`desktop_assist_actions missing despite v4 session trace for '${boundSid}'`)
             }
+            return
+          }
+          const ownTask = snap.tasks.find(t => t.sessionId === boundSid)
+          if (ownTask !== undefined && !ownTask.teardownConfirmed) {
+            await publishPendingTeardownConfirmation(canonicalAppData, {
+              schemaVersion: 1,
+              runId: record.runId,
+              sessionId: boundSid,
+              physicalTeardownConfirmedAtMs: Date.now(),
+            })
+            return
+          }
+          if (ownTask === undefined && hasBoundTrace) {
+            throw new Error(`task row for bound session '${boundSid}' is missing despite v4 session trace`)
           }
         },
       },
@@ -1848,6 +1928,8 @@ export class DesktopAssistService {
       }
 
       const runId = `assist_${randomUUID()}`
+      const runTicketId = randomUUID()
+      const boundSessionId = `sess_${runTicketId}`
       recordPath = activeTeardownPath(canonicalAppDataDir)
       const tokenPath = launchTokenPath(canonicalAppDataDir, runId)
       /* Keep Unix socket path short (< 32 bytes) in /tmp independent of HOME / Application Support length (macOS SUN_LEN=104). */
@@ -1903,6 +1985,7 @@ export class DesktopAssistService {
       const pendingRecord: ActiveTeardownRecord = {
         schemaVersion: 1,
         runId,
+        boundSessionId,
         phase: 'pending-spawn',
         createdAtMs: Date.now(),
         canonicalLockPath,
@@ -2077,6 +2160,7 @@ export class DesktopAssistService {
       }
 
       let activeSessionId: string | undefined
+      let handshakeFailedError: string | undefined
       let terminalResult: DesktopAssistTerminalResult | undefined
       let resolveTerminalResult!: (res: DesktopAssistTerminalResult | undefined) => void
       const resultPromise = new Promise<DesktopAssistTerminalResult | undefined>((res) => {
@@ -2140,14 +2224,24 @@ export class DesktopAssistService {
                   })
                 }, (pubErr: unknown) => {
                   const errMsg = pubErr instanceof Error ? pubErr.message : String(pubErr)
+                  handshakeFailedError = `failed to durably associate sessionId '${sid}' in active-teardown.json: ${errMsg}`
                   sendControl({ type: 'stop' })
                   if (controlStream && 'end' in controlStream) controlStream.end()
                   hostStopRef.current?.()
                   settleHandshakeReady({
                     ok: false,
                     code: 'SESSION_ID_PUBLISH_FAILED',
-                    error: `failed to durably associate sessionId '${sid}' in active-teardown.json: ${errMsg}`,
+                    error: handshakeFailedError,
                   })
+                  const failedResult: DesktopAssistTerminalResult = {
+                    sessionId: sid,
+                    outcome: 'failed',
+                    verifiedEdits: 0,
+                    summary: '',
+                    error: handshakeFailedError,
+                  }
+                  terminalResult = failedResult
+                  resolveTerminalResult(failedResult)
                 })
               } else {
                 settleHandshakeReady({
@@ -2171,23 +2265,39 @@ export class DesktopAssistService {
                 detail: typeof ev.detail === 'string' ? ev.detail : '',
               })
             } else if (ev.type === 'worker_result') {
-              const wr: DesktopAssistTerminalResult = {
+              const rawWr: DesktopAssistTerminalResult = {
                 ...(typeof ev.sessionId === 'string' ? { sessionId: ev.sessionId } : {}),
                 outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
                 verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
                 summary: typeof ev.summary === 'string' ? ev.summary : '',
                 ...(typeof ev.error === 'string' && ev.error.length > 0 ? { error: ev.error } : {}),
               }
-              terminalResult = wr
-              request.onEvent?.({
-                type: 'worker_result',
-                sessionId: wr.sessionId ?? activeSessionId ?? '',
-                outcome: wr.outcome,
-                verifiedEdits: wr.verifiedEdits,
-                summary: wr.summary,
-                ...(wr.error === undefined ? {} : { error: wr.error }),
+              /* Never let a rapid terminal worker_result mask a failed or pending sessionId publication! */
+              void handshakeReady.then((hs) => {
+                if (!hs.ok || handshakeFailedError !== undefined) {
+                  const errText = handshakeFailedError ?? hs.error ?? 'handshake failed'
+                  const failedWr: DesktopAssistTerminalResult = {
+                    ...(rawWr.sessionId === undefined ? {} : { sessionId: rawWr.sessionId }),
+                    outcome: 'failed',
+                    verifiedEdits: 0,
+                    summary: '',
+                    error: errText,
+                  }
+                  terminalResult = failedWr
+                  resolveTerminalResult(failedWr)
+                  return
+                }
+                terminalResult = rawWr
+                request.onEvent?.({
+                  type: 'worker_result',
+                  sessionId: rawWr.sessionId ?? activeSessionId ?? '',
+                  outcome: rawWr.outcome,
+                  verifiedEdits: rawWr.verifiedEdits,
+                  summary: rawWr.summary,
+                  ...(rawWr.error === undefined ? {} : { error: rawWr.error }),
+                })
+                resolveTerminalResult(rawWr)
               })
-              resolveTerminalResult(wr)
             } else if (ev.type === 'error') {
               const errMsg = typeof ev.reason === 'string' ? ev.reason : 'supervisor reported launch error'
               const errCode = typeof ev.code === 'string' ? ev.code : undefined
@@ -2244,6 +2354,7 @@ export class DesktopAssistService {
       hostWatchdogTimer.unref()
 
       const helperConfig = {
+        ticketId: runTicketId,
         signingMode,
         ...(request.expectedTeamId === undefined ? {} : { expectedTeamId: request.expectedTeamId }),
         nodePath: sealed.nodePath,
@@ -2558,8 +2669,6 @@ async function readSessionToolEvidenceReadOnly(
   jsonlPath: string,
 ): Promise<ReadonlyMap<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>> {
   const result = new Map<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>()
-  const callTurns = new Map<string, number>()
-  const abortedTurns = new Set<number>()
   try {
     const raw = await readFile(jsonlPath, 'utf8')
     const lines = raw.split('\n')
@@ -2570,22 +2679,12 @@ async function readSessionToolEvidenceReadOnly(
       try { parsed = JSON.parse(line) } catch { continue }
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
       const ev = parsed as Record<string, unknown>
+      if (ev.type !== 'tool/result') continue
       if (typeof ev.data !== 'object' || ev.data === null || Array.isArray(ev.data)) continue
       const data = ev.data as Record<string, unknown>
-
-      if (ev.type === 'turn/end') {
-        const turn = typeof data.turn === 'number' ? data.turn : undefined
-        const reason = typeof data.reason === 'object' && data.reason !== null && !Array.isArray(data.reason)
-          ? data.reason as Record<string, unknown>
-          : undefined
-        if (turn !== undefined && reason?.kind === 'aborted') {
-          abortedTurns.add(turn)
-        }
-        continue
-      }
-
-      if (ev.type !== 'tool/result') continue
-      /* Real v4 SessionEvent<'tool/result'> carries callId at data.message.source.callId (and data.message.toolCallId). */
+      /* Real v4 SessionEvent<'tool/result'> carries callId at data.message.source.callId (and data.message.toolCallId).
+         Preserve per-call evidence strictly without letting a later turn-level abort overwrite already-succeeded
+         or repaired TOOL_OUTCOME_UNKNOWN tool results! */
       const msg = typeof data.message === 'object' && data.message !== null && !Array.isArray(data.message)
         ? data.message as Record<string, unknown>
         : undefined
@@ -2600,9 +2699,6 @@ async function readSessionToolEvidenceReadOnly(
           : undefined
       if (callId === undefined) continue
 
-      const turn = typeof data.turn === 'number' ? data.turn : undefined
-      if (turn !== undefined) callTurns.set(callId, turn)
-
       const errObj = typeof data.error === 'object' && data.error !== null && !Array.isArray(data.error)
         ? data.error as Record<string, unknown>
         : undefined
@@ -2614,12 +2710,6 @@ async function readSessionToolEvidenceReadOnly(
         result.set(callId, 'missing-or-unknown')
       } else {
         result.set(callId, 'succeeded')
-      }
-    }
-
-    for (const [callId, turn] of callTurns) {
-      if (abortedTurns.has(turn)) {
-        result.set(callId, 'aborted')
       }
     }
   } catch {
@@ -2634,15 +2724,23 @@ function defaultRunRecoveryHelper(
   leaseFds: readonly number[],
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<{ readonly exitCode: number; readonly stdout: string }> {
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly exited: boolean }> {
   return new Promise((resolveRun) => {
     let settled = false
-    const finish = (exitCode: number, stdout: string): void => {
+    let killGraceTimer: ReturnType<typeof setTimeout> | undefined
+    let hardJoinTimer: ReturnType<typeof setTimeout> | undefined
+    const finish = (exitCode: number, stdout: string, exited: boolean): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (killGraceTimer !== undefined) clearTimeout(killGraceTimer)
+      if (hardJoinTimer !== undefined) clearTimeout(hardJoinTimer)
       signal?.removeEventListener('abort', onAbort)
-      resolveRun({ exitCode, stdout })
+      resolveRun({ exitCode, stdout, exited })
+    }
+    if (signal?.aborted) {
+      finish(-1, '', true)
+      return
     }
     const child = spawn(sealed.helperPath, [...args], {
       stdio: ['ignore', 'pipe', 'pipe', ...leaseFds],
@@ -2652,53 +2750,71 @@ function defaultRunRecoveryHelper(
     child.stdout?.on('data', (chunk: Buffer) => {
       if (stdout.length < 32_768) stdout += chunk.toString('utf8')
     })
-    const onAbort = (): void => {
-      try { child.kill('SIGKILL') } catch { /* exited */ }
-      finish(-1, '')
+    child.stderr?.on('data', () => { /* drain stderr so child never blocks on pipe buffer */ })
+    const terminateAndAwaitExit = (): void => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish(child.exitCode ?? -1, stdout, true)
+        return
+      }
+      try { child.kill('SIGTERM') } catch { /* exited */ }
+      killGraceTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL') } catch { /* exited */ }
+        }
+      }, 250)
+      killGraceTimer.unref()
+      /* Never claim exited=true unless child actually emits exit/close within bounded join window! */
+      hardJoinTimer = setTimeout(() => {
+        const actuallyExited = child.exitCode !== null || child.signalCode !== null
+        finish(child.exitCode ?? -1, stdout, actuallyExited)
+      }, 1_500)
+      hardJoinTimer.unref()
     }
-    if (signal?.aborted) {
-      onAbort()
-      return
+    const onAbort = (): void => {
+      terminateAndAwaitExit()
     }
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL') } catch { /* exited */ }
-      finish(-1, stdout)
+      terminateAndAwaitExit()
     }, Math.max(500, timeoutMs))
     timer.unref()
-    child.once('error', () => { finish(-1, stdout) })
-    child.once('exit', (code) => { finish(code ?? -1, stdout) })
+    child.once('error', () => { finish(-1, stdout, true) })
+    child.once('exit', (code) => { finish(code ?? -1, stdout, true) })
   })
 }
 
 function parseSanitizedRecoveryHelperOutput(
   exitCode: number,
   rawStdout: string,
+  exited: boolean,
 ): DesktopAssistRecoveryCheckResult {
-  if (exitCode !== 0) {
+  if (!exited || exitCode !== 0) {
     return { status: 'unavailable' }
   }
-  const lines = rawStdout.trim().split('\n').filter(l => l.trim().length > 0)
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i]
-    if (line === undefined) continue
-    try {
-      const parsed = JSON.parse(line) as Record<string, unknown>
-      if (parsed.ok === true && parsed.status === 'checked' && typeof parsed.empty === 'boolean') {
-        return { status: 'checked', empty: parsed.empty }
-      }
-      if (parsed.status === 'cancelled') {
-        return { status: 'cancelled' }
-      }
-      if (parsed.status === 'manual-inspection') {
-        return { status: 'manual-inspection' }
-      }
-      if (parsed.status === 'unavailable') {
-        return { status: 'unavailable' }
-      }
-    } catch {
-      continue
-    }
+  const lines = rawStdout.trim().split('\n').map(l => l.trim()).filter(l => l.length > 0)
+  /* Require EXACTLY ONE valid JSON response line; reject multi-line, conflicting, or trailing malformed output! */
+  if (lines.length !== 1) {
+    return { status: 'unavailable' }
   }
-  return { status: 'unavailable' }
+  const line = lines[0]
+  if (line === undefined) return { status: 'unavailable' }
+  try {
+    const raw: unknown = JSON.parse(line)
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return { status: 'unavailable' }
+    }
+    const parsed = raw as Record<string, unknown>
+    if (parsed.ok === true && parsed.status === 'checked' && typeof parsed.empty === 'boolean') {
+      return { status: 'checked', empty: parsed.empty }
+    }
+    if (parsed.ok === false && parsed.status === 'cancelled') {
+      return { status: 'cancelled' }
+    }
+    if (parsed.ok === false && parsed.status === 'manual-inspection') {
+      return { status: 'manual-inspection' }
+    }
+    return { status: 'unavailable' }
+  } catch {
+    return { status: 'unavailable' }
+  }
 }

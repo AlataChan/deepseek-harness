@@ -31,6 +31,7 @@ export interface ActiveTeardownRecord {
   readonly helperPgid?: number
   readonly helperStartTime?: string
   readonly helperPath?: string
+  readonly boundSessionId?: string
   readonly sessionId?: string
 }
 
@@ -281,6 +282,9 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
   if (rec.sessionId !== undefined && !isNonEmptyStr(rec.sessionId)) {
     return undefined
   }
+  if (rec.boundSessionId !== undefined && !isNonEmptyStr(rec.boundSessionId)) {
+    return undefined
+  }
 
   /* Enforce phase-specific mandatory identity fields. */
   if (rec.phase === 'supervisor-spawned' || rec.phase === 'helper-published') {
@@ -299,6 +303,7 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
   return {
     schemaVersion: 1,
     runId: rec.runId,
+    ...(isNonEmptyStr(rec.boundSessionId) ? { boundSessionId: rec.boundSessionId } : {}),
     ...(isNonEmptyStr(rec.sessionId) ? { sessionId: rec.sessionId } : {}),
     phase: rec.phase,
     createdAtMs: rec.createdAtMs,

@@ -622,17 +622,25 @@ int main(void) {
     bool encodedTrailingSpaceMatch = document_matches_scope(@"file:///tmp/fixtureA%20", allowed, 2);
     bool remoteHostMatch = document_matches_scope(@"file://other-host/tmp/fixtureA", allowed, 2);
     bool queryMatch = document_matches_scope(@"file:///tmp/fixtureA?x=1", allowed, 2);
+    bool emptyQueryMatch = document_matches_scope(@"file:///tmp/fixtureA?", allowed, 2);
+    bool emptyHashMatch = document_matches_scope(@"file:///tmp/fixtureA#", allowed, 2);
+    bool tabUriMatch = document_matches_scope(@"file:///tmp/fix\\ttureA", allowed, 2);
+    bool backslashUriMatch = document_matches_scope(@"file:///tmp/fix\\\\tureA", allowed, 2);
     bool unencodedSpaceUrlMatch = document_matches_scope(@"file:///tmp/fixtureA ", allowed, 2);
     bool symlinkParentMatch = document_matches_scope(@"${symlinkAliasPath}", allowed, 2);
     bool symlinkParentUrlMatch = document_matches_scope(@"file://${symlinkAliasPath}", allowed, 2);
     bool encodedDotDotMatch = document_matches_scope(@"file://${scopeDir}/jump/%2e%2e/fixtureA", allowed, 2);
-    printf("{\\"exact\\":%s,\\"localhost\\":%s,\\"trailingSpace\\":%s,\\"encodedTrailingSpace\\":%s,\\"remoteHost\\":%s,\\"query\\":%s,\\"unencodedSpaceUrl\\":%s,\\"symlinkParent\\":%s,\\"symlinkParentUrl\\":%s,\\"encodedDotDot\\":%s}\\n",
+    printf("{\\"exact\\":%s,\\"localhost\\":%s,\\"trailingSpace\\":%s,\\"encodedTrailingSpace\\":%s,\\"remoteHost\\":%s,\\"query\\":%s,\\"emptyQuery\\":%s,\\"emptyHash\\":%s,\\"tabUri\\":%s,\\"backslashUri\\":%s,\\"unencodedSpaceUrl\\":%s,\\"symlinkParent\\":%s,\\"symlinkParentUrl\\":%s,\\"encodedDotDot\\":%s}\\n",
       exactMatch ? "true" : "false",
       localhostMatch ? "true" : "false",
       trailingSpaceMatch ? "true" : "false",
       encodedTrailingSpaceMatch ? "true" : "false",
       remoteHostMatch ? "true" : "false",
       queryMatch ? "true" : "false",
+      emptyQueryMatch ? "true" : "false",
+      emptyHashMatch ? "true" : "false",
+      tabUriMatch ? "true" : "false",
+      backslashUriMatch ? "true" : "false",
       unencodedSpaceUrlMatch ? "true" : "false",
       symlinkParentMatch ? "true" : "false",
       symlinkParentUrlMatch ? "true" : "false",
@@ -657,6 +665,10 @@ int main(void) {
         encodedTrailingSpace: false,
         remoteHost: false,
         query: false,
+        emptyQuery: false,
+        emptyHash: false,
+        tabUri: false,
+        backslashUri: false,
         unencodedSpaceUrl: false,
         symlinkParent: false,
         symlinkParentUrl: false,
