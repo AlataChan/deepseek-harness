@@ -116,10 +116,6 @@ export function canonicalizeDocumentScopeIdentity(raw: string): string | undefin
     if (/%2e|%2f|%5c|%00|%09|%0a|%0d/i.test(rawPathPart) || hasDotPathSegments(rawPathPart)) return undefined
     try {
       const parsed = new URL(raw)
-      if (parsed.protocol !== 'file:') return undefined
-      if (parsed.search !== '' || parsed.hash !== '' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '') {
-        return undefined
-      }
       if (parsed.hostname !== '' && parsed.hostname.toLowerCase() !== 'localhost') {
         /* Reject remote file:// authority (e.g. file://remote-host/tmp/a). */
         return undefined
@@ -128,7 +124,6 @@ export function canonicalizeDocumentScopeIdentity(raw: string): string | undefin
     } catch {
       return undefined
     }
-    if (fsPath.length === 0 || fsPath.includes('\0') || hasDotPathSegments(fsPath)) return undefined
   } else if (raw.startsWith('/')) {
     if (hasDotPathSegments(raw)) return undefined
     fsPath = raw
@@ -320,6 +315,11 @@ const FORBIDDEN_REQUEST_HEADERS = new Set([
   'x-deepseek-harness-compact',
 ])
 
+const NATIVE_OBSERVATION_REVOCATION_ERRORS = new Set([
+  'revoked_during_observation',
+  'revoked_or_paused',
+])
+
 /**
  * Load the approved managed API key strictly from `$DSH_HOME/.credentials.yaml` (`source: 'file'`),
  * creating a fresh empty launch environment snapshot under `DSH_LAUNCH_ENVIRONMENT_KEY`,
@@ -412,6 +412,7 @@ export class DesktopAssistRuntime {
   private grantGeneration = 0
   private transitionSeq = 0
   private helperRevocationSeq = 1
+  private lastPausedRevocationSeq = 0
   private observationPermitGeneration: number | undefined
   private observationPermitUsed = true
   private preDispatchGuardBound = false
@@ -594,12 +595,18 @@ export class DesktopAssistRuntime {
 
   /**
    * Pause and revoke current grant immediately on Take over or conflicting target input.
+   * Sequenced callbacks with a regressive or already-applied `revocationSeq` coalesce cleanly
+   * so delayed duplicates cannot disturb a newer resumed generation.
    * @param revocationSeq - optional helper revocation sequence number.
    */
   revokeAndPause(revocationSeq?: number): void {
     if (this.state === 'terminated' || this.state === 'stopping' || this.state === 'unresolved') return
-    if (typeof revocationSeq === 'number' && Number.isFinite(revocationSeq) && revocationSeq > this.helperRevocationSeq) {
+    if (typeof revocationSeq === 'number' && Number.isFinite(revocationSeq)) {
+      if (revocationSeq < this.helperRevocationSeq || revocationSeq <= this.lastPausedRevocationSeq) {
+        return
+      }
       this.helperRevocationSeq = revocationSeq
+      this.lastPausedRevocationSeq = revocationSeq
     }
     this.grantGeneration += 1
     this.observationPermitUsed = true
@@ -734,6 +741,16 @@ export class DesktopAssistRuntime {
         return { status: 'waiting' }
       }
       if (!raw.ok) {
+        if (raw.error !== undefined && NATIVE_OBSERVATION_REVOCATION_ERRORS.has(raw.error)) {
+          if (!Number.isFinite(raw.revocationSeq) || raw.revocationSeq < this.helperRevocationSeq) {
+            this.controlBindings.clear()
+            throw new Error(
+              `desktop-assist: rejected stale observation with regressive revocationSeq (${String(raw.revocationSeq)} < ${String(this.helperRevocationSeq)})`,
+            )
+          }
+          this.revokeAndPause(raw.revocationSeq > this.lastPausedRevocationSeq ? raw.revocationSeq : undefined)
+          return { status: 'waiting' }
+        }
         throw new Error(`desktop-assist: helper observation failed: ${raw.error ?? 'unknown'}`)
       }
       if (!Number.isFinite(raw.revocationSeq) || raw.revocationSeq < this.helperRevocationSeq) {
@@ -942,7 +959,7 @@ export class DesktopAssistRuntime {
         if (lateRow !== undefined) {
           const finalizedLate = this.tryPersistFinalPhase(actionId, 'not-submitted', 'late prepared commit cancelled before helper submission')
           if (!finalizedLate) {
-            if (this.state !== 'terminated') this.transition('unresolved')
+            this.transitionIfNotTerminated('unresolved')
             return this.formatEditResult(
               actionId,
               'unknown',
@@ -963,9 +980,7 @@ export class DesktopAssistRuntime {
         )
       }
 
-      if (this.state !== 'terminated') {
-        this.transition('delivering')
-      }
+      this.transitionIfNotTerminated('delivering')
       const nativeResult = await this.helper.proposeEdit({
         targetPid: ticket.targetPid,
         windowIndex: binding.windowIndex,
@@ -989,7 +1004,7 @@ export class DesktopAssistRuntime {
         const finalizedNotSubmitted = this.tryPersistFinalPhase(actionId, 'not-submitted', nativeResult.detail)
         if (!finalizedNotSubmitted) {
           /* `prepared` row still survives on disk -> MUST NOT claim not-submitted! */
-          if (this.state !== 'terminated') this.transition('unresolved')
+          this.transitionIfNotTerminated('unresolved')
           return this.formatEditResult(
             actionId,
             'unknown',
@@ -1019,9 +1034,7 @@ export class DesktopAssistRuntime {
         )
       }
 
-      if (this.state !== 'terminated') {
-        this.transition('verifying')
-      }
+      this.transitionIfNotTerminated('verifying')
       if (nativeResult.outcome === 'verified' && !input.signal?.aborted && this.grantGeneration === generation && this.state !== 'terminated') {
         try {
           this.writer.persistFinalPhase(actionId, 'verified', nativeResult.detail, this.nowMs())
@@ -1073,9 +1086,7 @@ export class DesktopAssistRuntime {
          Sticky termination: NEVER overwrite `terminated` back to `unresolved`.
          Recovery check becomes eligible only after post-termination reconciliation confirms teardown. */
       this.tryPersistFinalPhase(actionId, 'possibly-submitted', nativeResult.detail)
-      if (this.state !== 'terminated') {
-        this.transition('unresolved')
-      }
+      this.transitionIfNotTerminated('unresolved')
       return this.formatEditResult(
         actionId,
         'unknown',
@@ -1086,9 +1097,7 @@ export class DesktopAssistRuntime {
       )
     } catch (_execError: unknown) {
       this.tryPersistFinalPhase(actionId, 'unknown', 'interrupted after prepared')
-      if (this.state !== 'terminated') {
-        this.transition('unresolved')
-      }
+      this.transitionIfNotTerminated('unresolved')
       return this.formatEditResult(
         actionId,
         'unknown',
@@ -1426,6 +1435,12 @@ export class DesktopAssistRuntime {
   private transition(next: DesktopAssistState): void {
     this.state = next
     this.transitionSeq += 1
+  }
+
+  private transitionIfNotTerminated(next: DesktopAssistState): void {
+    if (this.state !== 'terminated') {
+      this.transition(next)
+    }
   }
 
   private tryPersistFinalPhase(

@@ -397,11 +397,17 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     /* Duplicate observation without fresh permit returns waiting without re-reading. */
     expect(await rt.executeObserveApp('agent-1')).toEqual({ status: 'waiting' })
 
-    /* Pause twice (second call exercises already-aborted signal branch) & reject stale Resume seq. */
+    /* Pause at seq=6: duplicate revokeAndPause(6) coalesces; newer seq=7 advances while already aborted; stale Resume(6) rejected. */
+    const genBeforePause = rt.getGrantGeneration()
     rt.revokeAndPause(6)
     expect(sig1.aborted).toBe(true)
+    const genAfterFirstPause = rt.getGrantGeneration()
+    expect(genAfterFirstPause).toBe(genBeforePause + 1)
     rt.revokeAndPause(6)
-    expect(() => { rt.resumeFromNative(5) }).toThrow(/rejected stale native Resume/)
+    expect(rt.getGrantGeneration()).toBe(genAfterFirstPause)
+    rt.revokeAndPause(7)
+    expect(rt.getGrantGeneration()).toBe(genAfterFirstPause + 1)
+    expect(() => { rt.resumeFromNative(6) }).toThrow(/rejected stale native Resume/)
 
     /* Resume with monotonic seq=7: regressive helper seq=2 MUST be rejected without binding stale controls! */
     rt.resumeFromNative(7)
@@ -417,13 +423,17 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     })).toEqual({ ok: false, fallbackToText: true, detail: 'stale or unknown controlRef' })
     expect(await rt.executeObserveApp('agent-1')).toEqual({ status: 'waiting' })
 
-    /* Positive control: fresh pause + monotonic Resume seq=8 + observation seq=8 succeeds cleanly. */
+    /* Positive control: fresh pause + monotonic Resume seq=8 + observation seq=8 with typed sparse control slot succeeds cleanly. */
     rt.revokeAndPause(8)
     rt.resumeFromNative(8)
     helperSeq = 8
+    const sparseControls: HelperWindowRecord['controls'][number][] = []
+    sparseControls[1] = nextWindows[0]!.controls[0]!
+    nextWindows = [{ ...nextWindows[0]!, controls: sparseControls }]
     const obs2 = await rt.executeObserveApp('agent-1')
     expect(obs2.status).toBe('observed')
     expect(obs2.windows).toHaveLength(1)
+    expect(obs2.windows![0]!.controls).toHaveLength(1)
     expect(rt.getLastObservedRevocationSeq()).toBe(8)
 
     /* RevokeAndPause then revokeAndTerminate (already aborted signal + default markTeardownConfirmed=true). */
@@ -532,6 +542,176 @@ describe('DesktopAssistRuntime observation scoping, authority changes, and fault
     rtUnbound.revokeAndTerminate({ markTeardownConfirmed: false })
     rtUnbound.confirmTeardown()
     expect(rtUnbound.getState()).toBe('terminated')
+  })
+
+  it('synchronously revokes, aborts, and invalidates dispatch guard and bindings when native revoked_during_observation or revoked_or_paused arrives before control callback', async () => {
+    const dir = await makeTempDir()
+    const writer = await AssistActionsWriter.open(join(dir, 'obs-order.sqlite'))
+    cleanups.push(async () => { writer.close() })
+    const policy = makePolicy()
+
+    for (const nativeErr of ['revoked_during_observation', 'revoked_or_paused'] as const) {
+      let obsFn: AssistHelperBridge['observeApp'] = async () => ({
+        ok: true,
+        revocationSeq: 3,
+        secureReadsAttempted: 0,
+        windows: [{
+          windowIndex: 1,
+          title: 'Fixture',
+          document: 'file:///tmp/order-fixture.txt',
+          controls: [{
+            windowIndex: 1,
+            role: 'AXTextField',
+            identifier: 'dept-field',
+            staticLabel: 'Department',
+            enabled: true,
+            focused: false,
+            editable: true,
+            isEmpty: true,
+            elementToken: 'elem-ord',
+            editRevision: 'rev-1',
+          }],
+        }],
+      })
+      const helper: AssistHelperBridge = {
+        observeApp: pid => obsFn(pid),
+        async pointToControl() { return { ok: true, fallbackToText: false, detail: 'ok' } },
+        async proposeEdit() { return { outcome: 'verified', detail: 'ok' } },
+      }
+
+      const sid = `sess-ord-${nativeErr}`
+      const rt = new DesktopAssistRuntime(policy, helper, writer, undefined, () => 1_500)
+      rt.consumeTicketForAgentSetup(
+        makeTicket(policy, { ticketId: `t-${nativeErr}` }),
+        sid,
+        sid,
+      ).commit()
+
+      const initial = await rt.executeObserveApp(sid)
+      expect(initial.status).toBe('observed')
+      const userText = `Fill department field\n\nObservation:\n${JSON.stringify(initial.windows)}`
+      const guard = rt.createPreDispatchGuard(VALID_ANON_ID, {
+        expectedApiKey: 'managed-key',
+        expectedSystemPrompt: 'fixture',
+        expectedTaskText: 'Fill department field',
+        authorizedUserTexts: new Set([userText]),
+      })
+      const req = {
+        provider: ASSIST_APPROVED_PROVIDER_ID,
+        model: ASSIST_APPROVED_MODEL_ID,
+        url: ENDPOINT_URL,
+        method: 'POST' as const,
+        attempt: 1,
+        sessionId: sid,
+        headers: makeValidHeaders(sid),
+        payload: JSON.stringify({
+          model: ASSIST_APPROVED_MODEL_ID,
+          system: 'fixture',
+          tools: makeEditTools(),
+          messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+        }),
+      }
+      expect(() => { guard(req) }).not.toThrow()
+
+      /* One verified edit issues a fresh observation permit under the same active generation. */
+      const edit1 = await rt.executeProposeEdit(sid, {
+        toolCallId: 'tc-ord-1',
+        controlRef: initial.windows![0]!.controls[0]!.controlRef,
+        requestedValue: 'Fixture',
+      })
+      expect(edit1.status).toBe('verified')
+
+      const originalSignal = rt.getRevocationSignal()
+      const genBeforeReply = rt.getGrantGeneration()
+
+      /* Reply-first ordering: native revocation reply arrives BEFORE any control callback. */
+      obsFn = async () => ({
+        ok: false,
+        revocationSeq: 4,
+        secureReadsAttempted: 0,
+        windows: [],
+        error: nativeErr,
+      })
+      expect(await rt.executeObserveApp(sid)).toEqual({ status: 'waiting' })
+      expect(rt.getState()).toBe('paused')
+      expect(originalSignal.aborted).toBe(true)
+      expect(rt.getLastObservedRevocationSeq()).toBe(4)
+      expect(rt.getGrantGeneration()).toBe(genBeforeReply + 1)
+
+      /* Old guard is IMMEDIATELY rejected BEFORE any control callback arrives. */
+      expect(() => { guard(req) }).toThrow(/blocked dispatch/)
+      /* Stale resume (seq=3 < 4) is rejected; actual user Resume is still required. */
+      expect(() => { rt.resumeFromNative(3) }).toThrow(/rejected stale native Resume/)
+      await expect(rt.executeObserveApp(sid)).rejects.toThrow(/no active task grant \(state=paused\)/)
+
+      /* Delayed duplicate control callback for seq=4 coalesces without disturbing generation/state. */
+      const genAfterReply = rt.getGrantGeneration()
+      rt.revokeAndPause(4)
+      expect(rt.getGrantGeneration()).toBe(genAfterReply)
+      expect(rt.getState()).toBe('paused')
+
+      /* Valid user Resume restores active state; delayed stale callback seq=4 MUST NOT revoke resumed generation! */
+      rt.resumeFromNative(4)
+      const resumedSignal = rt.getRevocationSignal()
+      const resumedGen = rt.getGrantGeneration()
+      rt.revokeAndPause(4)
+      expect(rt.getState()).toBe('active')
+      expect(resumedSignal.aborted).toBe(false)
+      expect(rt.getGrantGeneration()).toBe(resumedGen)
+
+      /* Same-seq live revoked_or_paused reply in the resumed generation STILL pauses synchronously! */
+      const resumedGuard = rt.createPreDispatchGuard(VALID_ANON_ID, {
+        expectedApiKey: 'managed-key',
+        expectedSystemPrompt: 'fixture',
+        expectedTaskText: 'Fill department field',
+        authorizedUserTexts: new Set([userText]),
+      })
+      expect(() => { resumedGuard(req) }).not.toThrow()
+      obsFn = async () => ({
+        ok: false,
+        revocationSeq: 4,
+        secureReadsAttempted: 0,
+        windows: [],
+        error: 'revoked_or_paused',
+      })
+      expect(await rt.executeObserveApp(sid)).toEqual({ status: 'waiting' })
+      expect(rt.getState()).toBe('paused')
+      expect(resumedSignal.aborted).toBe(true)
+      expect(() => { resumedGuard(req) }).toThrow(/blocked dispatch/)
+
+      /* Regressive seq on a native revocation reply in a fresh resumed generation (seq=5 -> reply seq=3) is rejected. */
+      rt.resumeFromNative(5)
+      obsFn = async () => ({
+        ok: false,
+        revocationSeq: 3,
+        secureReadsAttempted: 0,
+        windows: [],
+        error: nativeErr,
+      })
+      await expect(rt.executeObserveApp(sid)).rejects.toThrow(/regressive revocationSeq/)
+      expect(rt.getLastObservedRevocationSeq()).toBe(5)
+
+      /* Stale reply from an earlier generation arriving after pause+resume does NOT revoke the newer resumed generation. */
+      rt.revokeAndPause(6)
+      rt.resumeFromNative(6)
+      let newerSignal!: AbortSignal
+      obsFn = async () => {
+        rt.revokeAndPause(7)
+        rt.resumeFromNative(7)
+        newerSignal = rt.getRevocationSignal()
+        return {
+          ok: false,
+          revocationSeq: 6,
+          secureReadsAttempted: 0,
+          windows: [],
+          error: nativeErr,
+        }
+      }
+      expect(await rt.executeObserveApp(sid)).toEqual({ status: 'waiting' })
+      expect(rt.getState()).toBe('active')
+      expect(newerSignal.aborted).toBe(false)
+      expect(rt.getLastObservedRevocationSeq()).toBe(7)
+    }
   })
 })
 
