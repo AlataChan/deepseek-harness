@@ -34,6 +34,7 @@ import {
   type VerifiedAssistRoute,
 } from './assist-config.ts'
 import {
+  AssistActionsWriter,
   readAssistActionsSnapshot,
   readAssistActionsSnapshotNonBlocking,
   readAssistActionsSnapshotSync,
@@ -141,6 +142,25 @@ export type AssistLaunchRefusalCode =
   | 'TASK_ALREADY_ACTIVE'
   | 'LAUNCH_FAILED'
 
+/** Typed progress, refusal, or terminal event relayed from the sealed helper and worker. */
+export type DesktopAssistHostEvent =
+  | { readonly type: 'step_guidance'; readonly label: string; readonly instruction: string }
+  | {
+    readonly type: 'edit_outcome'
+    readonly ok: boolean
+    readonly outcome?: string
+    readonly outcomeCode?: number
+    readonly controlIdentifier: string
+    readonly detail: string
+  }
+  | {
+    readonly type: 'worker_result'
+    readonly sessionId: string
+    readonly outcome: string
+    readonly verifiedEdits: number
+    readonly summary: string
+  }
+
 /** Request to launch one supervised desktop assistance task through the sealed bundle. */
 export interface DesktopAssistLaunchRequest {
   readonly mode: 'guide' | 'edit'
@@ -150,10 +170,12 @@ export interface DesktopAssistLaunchRequest {
   readonly targetSigningTeam: string
   readonly targetVersion: string
   readonly appDisplayName: string
+  readonly allowedDocuments?: readonly string[]
   readonly preferTextOnly?: boolean
   readonly locale?: 'en' | 'zh'
   readonly signingMode?: AssistSigningVerificationMode
   readonly expectedTeamId?: string
+  readonly onEvent?: (event: DesktopAssistHostEvent) => void
 }
 
 /** Result of inspecting carrier and policy readiness (never prompts or mutates OS state). */
@@ -174,7 +196,16 @@ export interface DesktopAssistHandshakeResult {
   readonly ok: boolean
   readonly workerPid?: number
   readonly sessionId?: string
+  readonly code?: string
   readonly error?: string
+}
+
+/** Typed terminal outcome relayed from the worker before shutdown. */
+export interface DesktopAssistTerminalResult {
+  readonly sessionId?: string
+  readonly outcome: string
+  readonly verifiedEdits: number
+  readonly summary: string
 }
 
 /** Outcome of one {@link DesktopAssistService.launchTask} attempt. */
@@ -192,6 +223,7 @@ export type DesktopAssistLaunchOutcome =
     readonly helperPid: number
     readonly helperPgid: number
     readonly handshakeReady: Promise<DesktopAssistHandshakeResult>
+    readonly result: Promise<DesktopAssistTerminalResult | undefined>
     readonly stop: () => Promise<TeardownResult>
     readonly exited: Promise<number>
   }
@@ -1289,6 +1321,13 @@ export class DesktopAssistService {
         resolveHandshakeReady(v)
       }
 
+      let activeSessionId: string | undefined
+      let terminalResult: DesktopAssistTerminalResult | undefined
+      let resolveTerminalResult!: (res: DesktopAssistTerminalResult | undefined) => void
+      const resultPromise = new Promise<DesktopAssistTerminalResult | undefined>((res) => {
+        resolveTerminalResult = res
+      })
+
       /* 5. Wait for verified `helper_published` on status-fd within helperHandshakeTimeoutMs BEFORE admitting launch! */
       const helperPublishedPromise = new Promise<
         | { readonly ok: true; readonly helperPid: number; readonly helperPgid: number; readonly helperPath: string }
@@ -1329,15 +1368,52 @@ export class DesktopAssistService {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
               }
             } else if (ev.type === 'handshake_ready') {
+              if (typeof ev.sessionId === 'string') activeSessionId = ev.sessionId
               settleHandshakeReady({
                 ok: true,
                 ...(typeof ev.workerPid === 'number' ? { workerPid: ev.workerPid } : {}),
                 ...(typeof ev.sessionId === 'string' ? { sessionId: ev.sessionId } : {}),
               })
+            } else if (ev.type === 'step_guidance') {
+              request.onEvent?.({
+                type: 'step_guidance',
+                label: typeof ev.label === 'string' ? ev.label : '',
+                instruction: typeof ev.instruction === 'string' ? ev.instruction : '',
+              })
+            } else if (ev.type === 'edit_outcome') {
+              request.onEvent?.({
+                type: 'edit_outcome',
+                ok: ev.ok === true,
+                ...(typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
+                ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
+                controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
+                detail: typeof ev.detail === 'string' ? ev.detail : '',
+              })
+            } else if (ev.type === 'worker_result') {
+              const wr: DesktopAssistTerminalResult = {
+                ...(typeof ev.sessionId === 'string' ? { sessionId: ev.sessionId } : {}),
+                outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
+                verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
+                summary: typeof ev.summary === 'string' ? ev.summary : '',
+              }
+              terminalResult = wr
+              request.onEvent?.({
+                type: 'worker_result',
+                sessionId: wr.sessionId ?? activeSessionId ?? '',
+                outcome: wr.outcome,
+                verifiedEdits: wr.verifiedEdits,
+                summary: wr.summary,
+              })
+              resolveTerminalResult(wr)
             } else if (ev.type === 'error') {
               const errMsg = typeof ev.reason === 'string' ? ev.reason : 'supervisor reported launch error'
+              const errCode = typeof ev.code === 'string' ? ev.code : undefined
               finishPub({ ok: false, reason: errMsg })
-              settleHandshakeReady({ ok: false, error: errMsg })
+              settleHandshakeReady({
+                ok: false,
+                ...(errCode === undefined ? {} : { code: errCode }),
+                error: errMsg,
+              })
             }
           })
         }
@@ -1346,6 +1422,7 @@ export class DesktopAssistService {
           const msg = `Supervisor exited with code ${String(code)} before helper handshake completed`
           finishPub({ ok: false, reason: msg })
           settleHandshakeReady({ ok: false, error: msg })
+          resolveTerminalResult(terminalResult)
         })
       })
 
@@ -1420,6 +1497,10 @@ export class DesktopAssistService {
         credentialRef: verifiedRoute.credentialRef,
         routeDigest: verifiedRoute.routeDigest,
         isLoopbackHttp: verifiedRoute.isLoopbackHttp,
+        editAllowlist: this.policy.editAllowlist,
+        ...(request.allowedDocuments !== undefined && request.allowedDocuments.length > 0
+          ? { allowedDocuments: [...request.allowedDocuments] }
+          : {}),
       }
 
       sendControl({
@@ -1500,8 +1581,24 @@ export class DesktopAssistService {
             activeTeardownOps,
           )
           activeSentinel?.closeRead()
-          if (result.confirmed && activeLeaseSet !== undefined) {
-            await activeLeaseSet.release()
+          if (result.confirmed) {
+            /* True Host owner records teardownConfirmed=true ONLY AFTER physical teardown confirms! */
+            if (activeSessionId !== undefined) {
+              try {
+                const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
+                if (existsSync(dbPath)) {
+                  const ownerWriter = await AssistActionsWriter.open(dbPath, this.policy.actionBusyTimeoutMs)
+                  try {
+                    ownerWriter.markTaskTeardownConfirmed(activeSessionId)
+                  } finally {
+                    ownerWriter.close()
+                  }
+                }
+              } catch { /* best-effort owner confirmation when DB absent or busy */ }
+            }
+            if (activeLeaseSet !== undefined) {
+              await activeLeaseSet.release()
+            }
           }
           if (this.activeRun?.runId === runId) {
             this.activeRun = undefined
@@ -1525,6 +1622,7 @@ export class DesktopAssistService {
         helperPid: pubOutcome.helperPid,
         helperPgid: pubOutcome.helperPgid,
         handshakeReady,
+        result: resultPromise,
         stop,
         exited,
       }
@@ -1540,6 +1638,42 @@ export class DesktopAssistService {
         this.inFlightLaunch = undefined
       }
       resolveSettled()
+    }
+  }
+
+  /**
+   * Run the sealed native attribution diagnostic fixture (`octopus-assist-diagnostic-fixture`)
+   * through the Host service without weakening default-off policy or mutating OS permissions.
+   * @param signingMode - signature verification mode (`internal-adhoc` or `public-developer-id`).
+   * @returns structured carrier readiness plus executed diagnostic counts.
+   */
+  runInstalledDiagnostic(signingMode: AssistSigningVerificationMode = 'internal-adhoc'): {
+    readonly ok: boolean
+    readonly readiness: DesktopAssistCarrierReadiness
+    readonly diagnostic?: { readonly executed: number; readonly passed: number; readonly failed: number }
+    readonly error?: string
+  } {
+    const readiness = this.inspectCarrierReadiness(signingMode)
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    if (sealed === undefined || !existsSync(sealed.diagnosticPath)) {
+      return { ok: false, readiness, error: 'sealed octopus-assist-diagnostic-fixture binary is absent' }
+    }
+    const res = spawnSync(sealed.diagnosticPath, [], { encoding: 'utf8', timeout: 10_000 })
+    if (res.status !== 0) {
+      return { ok: false, readiness, error: `diagnostic fixture exited ${String(res.status ?? 'null')}` }
+    }
+    try {
+      const parsed = JSON.parse(res.stdout.trim()) as Record<string, unknown>
+      const executed = typeof parsed.executed === 'number' ? parsed.executed : 0
+      const passed = typeof parsed.passed === 'number' ? parsed.passed : 0
+      const failed = typeof parsed.failed === 'number' ? parsed.failed : 1
+      return {
+        ok: parsed.ok === true && executed > 0 && passed === executed && failed === 0,
+        readiness,
+        diagnostic: { executed, passed, failed },
+      }
+    } catch {
+      return { ok: false, readiness, error: 'diagnostic fixture returned non-JSON output' }
     }
   }
 }

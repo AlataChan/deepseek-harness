@@ -259,8 +259,41 @@ char *assist_collect_app_controls_json(
   uint64_t *out_secure_reads_attempted
 );
 
+char *assist_collect_app_controls_scoped_json(
+  int32_t target_pid,
+  int32_t ax_timeout_ms,
+  int32_t max_nodes,
+  bool allow_edit_value_reads,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
+  const char * const *allowed_roles,
+  const char * const *allowed_identifiers,
+  size_t allowed_rules_count,
+  uint64_t *out_secure_reads_attempted
+);
+
 AssistEditOutcome assist_execute_background_edit(
   int32_t target_pid,
+  const char *control_identifier,
+  const char *control_title,
+  int32_t window_index,
+  const char *expected_window_title,
+  const char *expected_document,
+  const char *expected_prev_sha256,
+  const char *new_value,
+  uint64_t expected_revocation_seq,
+  uint64_t ownership_deadline_ns,
+  bool require_observer_healthy,
+  int32_t input_quiet_ms,
+  int32_t ax_timeout_ms,
+  int32_t readback_timeout_ms,
+  char *out_detail,
+  size_t out_detail_len
+);
+
+AssistEditOutcome assist_execute_background_edit_with_token(
+  int32_t target_pid,
+  const char *element_token,
   const char *control_identifier,
   const char *control_title,
   int32_t window_index,

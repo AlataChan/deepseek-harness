@@ -25,7 +25,7 @@ describe.runIf(isMacArm64)('live macOS two-window disposable fixture with real n
     }
   })
 
-  it('observes both windows with zero secure-field reads, excludes reflected labels, writes both fields non-activatingly, and runs local recovery check', async () => {
+  it('observes both windows with zero secure-field reads, excludes reflected labels, writes both fields non-activatingly, and runs local recovery check', async (ctx) => {
     workDir = await mkdtemp(join(tmpdir(), 'octopus-two-window-live-'))
     const buildRes = spawnSync(process.execPath, [BUILD_SCRIPT, '--out', workDir, '--allow-test-harness'], {
       encoding: 'utf8',
@@ -38,16 +38,16 @@ describe.runIf(isMacArm64)('live macOS two-window disposable fixture with real n
     const localesDir = join(workDir, 'locales')
     expect(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', helperBin]).status).toBe(0)
 
-    /* Probe host permissions without prompting; never fake pass if Accessibility is denied. */
+    /* Probe host permissions without prompting; report a genuine skip when prerequisites are absent. */
     const probe = JSON.parse(spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8' }).stdout) as {
       permissions: { accessibility: boolean }
     }
     const nodeCs = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', process.execPath], { encoding: 'utf8' })
     const nodeHasTeamId = /TeamIdentifier=[A-Z0-9]{10}/.test(nodeCs.stderr)
     if (!probe.permissions.accessibility || !nodeHasTeamId) {
-      /* Explicitly report environment prerequisite state rather than faking execution. */
-      expect(typeof probe.permissions.accessibility).toBe('boolean')
-      return
+      ctx.skip(
+        `live two-window fixture prerequisites unavailable (accessibility=${String(probe.permissions.accessibility)}, nodeTeamId=${String(nodeHasTeamId)})`,
+      )
     }
 
     const fixtureBin = join(workDir, 'TwoWindowFixture')

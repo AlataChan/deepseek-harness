@@ -106,6 +106,7 @@ export interface HelperControlRecord {
   readonly editable: boolean
   readonly isEmpty: boolean
   readonly localValueSha256?: string
+  readonly elementToken?: string
 }
 
 /** Helper-local window snapshot returned by `observe_app` over the private socket. */
@@ -146,6 +147,8 @@ export interface AssistHelperBridge {
     readonly controlIdentifier: string
     readonly controlTitle: string
     readonly label: string
+    readonly instruction?: string
+    readonly staticLabel?: string
   }): Promise<{ readonly ok: boolean; readonly fallbackToText: boolean; readonly detail: string }>
   proposeEdit(input: {
     readonly targetPid: number
@@ -154,6 +157,8 @@ export interface AssistHelperBridge {
     readonly expectedDocument: string
     readonly controlIdentifier: string
     readonly controlTitle: string
+    readonly controlRole?: string
+    readonly elementToken?: string
     readonly expectedPrevSha256: string
     readonly newValue: string
     readonly expectedRevocationSeq: number
@@ -192,6 +197,7 @@ interface LocalControlBinding {
   readonly identifier: string
   readonly staticLabel: string
   readonly localValueSha256: string
+  readonly elementToken?: string
   readonly editable: boolean
 }
 
@@ -664,6 +670,7 @@ export class DesktopAssistRuntime {
             identifier: ctrl.identifier,
             staticLabel: ctrl.staticLabel,
             localValueSha256: ctrl.localValueSha256 ?? '',
+            ...(ctrl.elementToken === undefined ? {} : { elementToken: ctrl.elementToken }),
             editable: ctrl.editable,
           })
           controls.push({
@@ -720,6 +727,8 @@ export class DesktopAssistRuntime {
         controlIdentifier: binding.identifier,
         controlTitle: binding.staticLabel,
         label: input.instruction,
+        instruction: input.instruction,
+        staticLabel: binding.staticLabel,
       })
       if (this.grantGeneration !== generation || this.state !== 'active') {
         return { ok: false, fallbackToText: true, detail: 'revoked during point_to_control' }
@@ -848,6 +857,8 @@ export class DesktopAssistRuntime {
         expectedDocument: binding.documentId,
         controlIdentifier: binding.identifier,
         controlTitle: binding.staticLabel,
+        controlRole: binding.role,
+        ...(binding.elementToken === undefined ? {} : { elementToken: binding.elementToken }),
         expectedPrevSha256: binding.localValueSha256,
         newValue: input.requestedValue,
         expectedRevocationSeq: this.helperRevocationSeq,
@@ -1068,6 +1079,7 @@ export class DesktopAssistRuntime {
       readonly expectedSystemPrompt?: string
       readonly expectedTaskText?: string
       readonly expectedInitialUserText?: string
+      readonly authorizedUserTexts?: ReadonlySet<string>
       readonly allowedImageBase64s?: ReadonlySet<string>
     },
   ): (request: DeepSeekPreDispatchRequest) => void {
@@ -1188,38 +1200,50 @@ export class DesktopAssistRuntime {
           },
         },
       }
-      if (Array.isArray(body.tools)) {
-        for (const t of body.tools) {
-          const obj = typeof t === 'object' && t !== null ? t as Record<string, unknown> : undefined
-          const name = obj !== undefined && typeof obj.name === 'string' ? obj.name : ''
-          if (!allowedTools.has(name)) {
-            throw new LlmError(`desktop-assist: blocked unapproved tool '${name}' in serialized request`, 'INVALID_REQUEST')
-          }
-          const expected = expectedToolSpecs[name]
-          const schema = obj !== undefined && typeof obj.input_schema === 'object' && obj.input_schema !== null
-            ? obj.input_schema as Record<string, unknown>
-            : undefined
-          if (obj === undefined || expected === undefined || schema === undefined) {
-            throw new LlmError(`desktop-assist: blocked invalid tool input_schema for '${name}'`, 'INVALID_REQUEST')
-          }
-          if (obj.description !== expected.description) {
-            throw new LlmError(`desktop-assist: blocked altered tool description for '${name}'`, 'INVALID_REQUEST')
-          }
-          /* Normalize absent additionalProperties from defineTool while rejecting explicit additionalProperties=true or extra keywords! */
-          const normalizedExpected = { ...expected.input_schema }
-          const normalizedActual = { ...schema }
-          if (normalizedActual.additionalProperties === undefined) {
-            delete normalizedExpected.additionalProperties
-          }
-          if (canonicalizeJson(normalizedActual) !== canonicalizeJson(normalizedExpected)) {
-            throw new LlmError(`desktop-assist: blocked altered tool input_schema for '${name}'`, 'INVALID_REQUEST')
-          }
-          for (const toolKey of Object.keys(obj)) {
-            if (toolKey !== 'name' && toolKey !== 'description' && toolKey !== 'input_schema') {
-              throw new LlmError(`desktop-assist: blocked extra tool field '${toolKey}' on '${name}'`, 'INVALID_REQUEST')
-            }
+      if (!Array.isArray(body.tools)) {
+        throw new LlmError('desktop-assist: blocked request missing required mode-specific tool inventory', 'INVALID_REQUEST')
+      }
+      const seenToolNames = new Set<string>()
+      for (const t of body.tools) {
+        const obj = typeof t === 'object' && t !== null ? t as Record<string, unknown> : undefined
+        const name = obj !== undefined && typeof obj.name === 'string' ? obj.name : ''
+        if (!allowedTools.has(name)) {
+          throw new LlmError(`desktop-assist: blocked unapproved tool '${name}' in serialized request`, 'INVALID_REQUEST')
+        }
+        if (seenToolNames.has(name)) {
+          throw new LlmError(`desktop-assist: blocked duplicate tool '${name}' in serialized request`, 'INVALID_REQUEST')
+        }
+        seenToolNames.add(name)
+        const expected = expectedToolSpecs[name]
+        const schema = obj !== undefined && typeof obj.input_schema === 'object' && obj.input_schema !== null
+          ? obj.input_schema as Record<string, unknown>
+          : undefined
+        if (obj === undefined || expected === undefined || schema === undefined) {
+          throw new LlmError(`desktop-assist: blocked invalid tool input_schema for '${name}'`, 'INVALID_REQUEST')
+        }
+        if (obj.description !== expected.description) {
+          throw new LlmError(`desktop-assist: blocked altered tool description for '${name}'`, 'INVALID_REQUEST')
+        }
+        /* Normalize absent additionalProperties from defineTool while rejecting explicit additionalProperties=true or extra keywords! */
+        const normalizedExpected = { ...expected.input_schema }
+        const normalizedActual = { ...schema }
+        if (normalizedActual.additionalProperties === undefined) {
+          delete normalizedExpected.additionalProperties
+        }
+        if (canonicalizeJson(normalizedActual) !== canonicalizeJson(normalizedExpected)) {
+          throw new LlmError(`desktop-assist: blocked altered tool input_schema for '${name}'`, 'INVALID_REQUEST')
+        }
+        for (const toolKey of Object.keys(obj)) {
+          if (toolKey !== 'name' && toolKey !== 'description' && toolKey !== 'input_schema') {
+            throw new LlmError(`desktop-assist: blocked extra tool field '${toolKey}' on '${name}'`, 'INVALID_REQUEST')
           }
         }
+      }
+      if (seenToolNames.size !== allowedTools.size) {
+        throw new LlmError(
+          `desktop-assist: blocked incomplete tool inventory (got ${String(seenToolNames.size)}, expected ${String(allowedTools.size)})`,
+          'INVALID_REQUEST',
+        )
       }
       if (request.payload.includes('"file_id"')) {
         throw new LlmError('desktop-assist: blocked provider Files API file_id reference', 'INVALID_REQUEST')
@@ -1230,13 +1254,19 @@ export class DesktopAssistRuntime {
       const effectiveAllowedImages = authorized?.allowedImageBase64s ?? this.loggedImageBase64s
       const expectedTask = authorized?.expectedTaskText ?? this.activeTicket.taskText
       const expectedInitial = authorized?.expectedInitialUserText
+      const authorizedTexts = authorized?.authorizedUserTexts
       const messages = Array.isArray(body.messages) ? body.messages : []
       let sawExpectedTask = expectedTask.length === 0
-      const inspectContentBlock = (blk: unknown, isFirstUserMsg: boolean): void => {
+      const inspectContentBlock = (blk: unknown, isUserMsg: boolean, isFirstUserMsg: boolean): void => {
         if (typeof blk !== 'object' || blk === null) return
         const b = blk as Record<string, unknown>
         if (b.type === 'text' && typeof b.text === 'string' && expectedTask.length > 0) {
-          if (expectedInitial !== undefined && isFirstUserMsg) {
+          if (authorizedTexts !== undefined && authorizedTexts.size > 0 && isUserMsg) {
+            if (!authorizedTexts.has(b.text)) {
+              throw new LlmError('desktop-assist: blocked altered observation/task payload in user message', 'INVALID_REQUEST')
+            }
+            sawExpectedTask = true
+          } else if (expectedInitial !== undefined && isFirstUserMsg) {
             if (b.text !== expectedInitial) {
               throw new LlmError('desktop-assist: blocked altered initial observation/task payload', 'INVALID_REQUEST')
             }
@@ -1267,18 +1297,19 @@ export class DesktopAssistRuntime {
           }
         }
         if (b.type === 'tool_result' && Array.isArray(b.content)) {
-          for (const nested of b.content) inspectContentBlock(nested, false)
+          for (const nested of b.content) inspectContentBlock(nested, false, false)
         }
       }
       let seenFirstUser = false
       for (const msg of messages) {
         if (typeof msg !== 'object' || msg === null) continue
         const msgRec = msg as Record<string, unknown>
-        const isFirstUser = !seenFirstUser && msgRec.role === 'user'
+        const isUserMsg = msgRec.role === 'user'
+        const isFirstUser = !seenFirstUser && isUserMsg
         if (isFirstUser) seenFirstUser = true
         const content = msgRec.content
         if (Array.isArray(content)) {
-          for (const blk of content) inspectContentBlock(blk, isFirstUser)
+          for (const blk of content) inspectContentBlock(blk, isUserMsg, isFirstUser)
         }
       }
       if (!sawExpectedTask) {

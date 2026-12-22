@@ -733,6 +733,8 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
             canonicalLockPath: canonicalLock,
             canonicalAppDataDir: canonicalRoot,
             leaseFd: childLeaseFd,
+            /* Supervisor ALWAYS binds its own ceiling-intersected editAllowlist (never trust caller raw rules!). */
+            editAllowlist: policy.editAllowlist,
             ...(childLegacyLockFds.length > 0 ? { legacyLockFds: childLegacyLockFds } : {}),
             ...(childTokenFd !== undefined ? { tokenFd: childTokenFd } : {}),
             ...(childSentinelFd !== undefined ? { sentinelWriteFd: childSentinelFd } : {}),
@@ -834,7 +836,31 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
               }
               emitStatus({
                 type: 'error',
+                ...(typeof ev.code === 'string' ? { code: ev.code } : {}),
                 reason: typeof ev.error === 'string' ? ev.error : 'worker initialization failed',
+              })
+            } else if (ev.event === 'step_guidance') {
+              emitStatus({
+                type: 'step_guidance',
+                label: typeof ev.label === 'string' ? ev.label : '',
+                instruction: typeof ev.instruction === 'string' ? ev.instruction : '',
+              })
+            } else if (ev.event === 'edit_outcome') {
+              emitStatus({
+                type: 'edit_outcome',
+                ok: ev.ok === true,
+                ...(typeof ev.outcome === 'string' ? { outcome: ev.outcome } : {}),
+                ...(typeof ev.outcomeCode === 'number' ? { outcomeCode: ev.outcomeCode } : {}),
+                controlIdentifier: typeof ev.controlIdentifier === 'string' ? ev.controlIdentifier : '',
+                detail: typeof ev.detail === 'string' ? ev.detail : '',
+              })
+            } else if (ev.event === 'worker_result') {
+              emitStatus({
+                type: 'worker_result',
+                sessionId: typeof ev.sessionId === 'string' ? ev.sessionId : '',
+                outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
+                verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
+                summary: typeof ev.summary === 'string' ? ev.summary : '',
               })
             } else if (ev.event === 'heartbeat') {
               currentLaunch.watchdog.recordDownstreamHeartbeat()

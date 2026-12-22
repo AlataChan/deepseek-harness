@@ -210,6 +210,13 @@ export function createAsyncSocketHelperBridge(
   },
 ): AssistHelperBridge & {
   notifyWorkerReady(sessionId: string): Promise<void>
+  notifyWorkerSetupError(code: string, detail: string): Promise<void>
+  notifyWorkerResult(input: {
+    readonly sessionId: string
+    readonly outcome: string
+    readonly verifiedEdits: number
+    readonly summary: string
+  }): Promise<void>
   sendStopAndAwaitAck(timeoutMs?: number, minRevocationSeq?: number): Promise<Record<string, unknown>>
   close(): void
 } {
@@ -385,6 +392,8 @@ export function createAsyncSocketHelperBridge(
         controlIdentifier: input.controlIdentifier,
         controlTitle: input.controlTitle,
         label: input.label,
+        instruction: input.instruction ?? input.label,
+        staticLabel: input.staticLabel ?? input.controlTitle,
       })
       return {
         ok: resp.ok === true,
@@ -395,6 +404,8 @@ export function createAsyncSocketHelperBridge(
     async proposeEdit(input) {
       const resp = await requestJson({
         op: 'propose_edit',
+        ...(input.elementToken === undefined ? {} : { elementToken: input.elementToken }),
+        ...(input.controlRole === undefined ? {} : { controlRole: input.controlRole }),
         controlIdentifier: input.controlIdentifier,
         controlTitle: input.controlTitle,
         windowIndex: input.windowIndex,
@@ -425,6 +436,18 @@ export function createAsyncSocketHelperBridge(
     },
     async notifyWorkerReady(sessionId: string) {
       await requestJson({ op: 'worker_ready', sessionId })
+    },
+    async notifyWorkerSetupError(code: string, detail: string) {
+      await requestJson({ op: 'worker_setup_error', code, detail })
+    },
+    async notifyWorkerResult(input) {
+      await requestJson({
+        op: 'worker_result',
+        sessionId: input.sessionId,
+        outcome: input.outcome,
+        verifiedEdits: input.verifiedEdits,
+        summary: input.summary,
+      })
     },
     async sendStopAndAwaitAck(timeoutMs: number = 1500, minRevocationSeq: number = 0) {
       const ackPromise = requestJson({ op: 'stop' })
@@ -593,6 +616,8 @@ export async function runSealedAssistWorkerSession(options: {
   readonly policy: DesktopAssistPolicyConfig
   readonly ticket: AssistLaunchTicket
   readonly helper: AssistHelperBridge
+  /** When true (supervised Host mode), leave teardownConfirmed=false for the true Host owner to set after physical teardown. */
+  readonly deferTeardownConfirmationToOwner?: boolean
   readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
   readonly onWorkerInitialized?: (sessionId: string) => Promise<void> | void
   readonly onBeforeConfirmTeardown?: () => Promise<void> | void
@@ -820,20 +845,51 @@ export async function runSealedAssistWorkerSession(options: {
     let observedWindows = 0
     let turnEndKind: 'completed' | 'aborted' | 'error' | undefined
     let turnEndError: string | undefined
+    let lastTurnEndKind: 'completed' | 'aborted' | 'error' | undefined
+    let lastTurnEndError: string | undefined
+    const disposeEventObserver = ctx.on('session/event', (subject, ev) => {
+      if (subject.id !== handle.agent.session.id) return
+      if (ev.type === 'step/start') turns += 1
+      if (ev.type === 'assistant/message') {
+        const textParts: string[] = []
+        for (const blk of ev.data.message.content) {
+          if (blk.type === 'text') textParts.push(blk.text)
+        }
+        if (textParts.length > 0) finalText = textParts.join('')
+      }
+      if (ev.type === 'turn/end') {
+        const reason = ev.data.reason
+        if (reason.kind === 'completed') {
+          lastTurnEndKind = 'completed'
+          lastTurnEndError = undefined
+        } else if (reason.kind === 'aborted' || reason.kind === 'interrupted') {
+          lastTurnEndKind = 'aborted'
+          lastTurnEndError = undefined
+        } else {
+          lastTurnEndKind = 'error'
+          lastTurnEndError = 'error' in reason && typeof reason.error === 'string'
+            ? reason.error
+            : JSON.stringify(reason)
+        }
+      }
+    }, { global: true })
     try {
       const obs = await activeRuntime.executeObserveApp(owningAgentId)
       observedWindows = obs.windows?.length ?? 0
       const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}`
+      const authorizedUserTexts = new Set<string>([initialUserMessageText])
       let nextUserMessageText: string | undefined = initialUserMessageText
 
-      /* Run active turns; if native Take over pauses the task, keep the session alive without
-         disposing and resume seamlessly with fresh guard + abort signal on verified native Resume! */
+      /* Run active turns; if native Take over pauses the task (even with an immediate Resume
+         while HTTP is still aborting!), keep the session alive, observe fresh state, and resume
+         with exact authorized logged observations across coalesced user messages! */
       while (nextUserMessageText !== undefined) {
+        const turnGrantGeneration = activeRuntime.getGrantGeneration()
         guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
           expectedApiKey: cred.apiKey,
           expectedSystemPrompt: systemPrompt,
           expectedTaskText: options.ticket.taskText,
-          expectedInitialUserText: initialUserMessageText,
+          authorizedUserTexts,
         })
         const currentSignal = activeRuntime.getRevocationSignal()
         if (currentSignal !== boundAbortSignal) {
@@ -852,12 +908,12 @@ export async function runSealedAssistWorkerSession(options: {
 
         if (activeRuntime.getState() === 'paused') {
           /* Wait up to pausedLeaseTimeoutMs for native Resume or termination (never auto-resume!). */
-          const waitOutcome = await new Promise<'resumed' | 'terminated'>((resolveWait) => {
+          await new Promise<'resumed' | 'terminated'>((resolveWait) => {
             const deadline = setTimeout(() => {
               activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
               resolveWait('terminated')
             }, options.policy.pausedLeaseTimeoutMs)
-            deadline.unref?.()
+            deadline.unref()
             const poll = setInterval(() => {
               const st = activeRuntime.getState()
               if (st === 'active') {
@@ -870,12 +926,22 @@ export async function runSealedAssistWorkerSession(options: {
                 resolveWait('terminated')
               }
             }, 15)
-            poll.unref?.()
+            poll.unref()
           })
-          if (waitOutcome === 'resumed' && activeRuntime.getState() === 'active') {
-            const resumedObs = await activeRuntime.executeObserveApp(owningAgentId)
+        }
+
+        /* Handle BOTH delayed Resume (after waiting in 'paused') AND immediate Resume that
+           already advanced grantGeneration back to 'active' before idlePromise settled! */
+        if (activeRuntime.getState() === 'active' && activeRuntime.getGrantGeneration() !== turnGrantGeneration) {
+          const resumedObs = await activeRuntime.executeObserveApp(owningAgentId)
+          if (resumedObs.status === 'observed') {
             observedWindows = resumedObs.windows?.length ?? observedWindows
-            nextUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedObs.windows ?? [])}`
+            const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedObs.windows ?? [])}`
+            authorizedUserTexts.add(resumedText)
+            nextUserMessageText = resumedText
+            continue
+          }
+          if (activeRuntime.getState() === 'paused') {
             continue
           }
         }
@@ -888,39 +954,12 @@ export async function runSealedAssistWorkerSession(options: {
         turnEndError = `durable session flush failed: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`
       }
 
-      const events = handle.agent.session.snapshotEvents()
-      let lastTurnEndKind: 'completed' | 'aborted' | 'error' | undefined
-      let lastTurnEndError: string | undefined
-      for (const ev of events) {
-        if (ev.type === 'step/start') turns += 1
-        if (ev.type === 'assistant/message') {
-          const textParts: string[] = []
-          for (const blk of ev.data.message.content) {
-            if (blk.type === 'text') textParts.push(blk.text)
-          }
-          if (textParts.length > 0) finalText = textParts.join('')
-        }
-        if (ev.type === 'turn/end') {
-          const reason = ev.data.reason
-          if (reason.kind === 'completed') {
-            lastTurnEndKind = 'completed'
-            lastTurnEndError = undefined
-          } else if (reason.kind === 'aborted' || reason.kind === 'interrupted') {
-            lastTurnEndKind = 'aborted'
-            lastTurnEndError = undefined
-          } else {
-            lastTurnEndKind = 'error'
-            lastTurnEndError = 'error' in reason && typeof reason.error === 'string'
-              ? reason.error
-              : JSON.stringify(reason)
-          }
-        }
-      }
       if (turnEndKind === undefined && lastTurnEndKind !== undefined) {
         turnEndKind = lastTurnEndKind
         turnEndError = lastTurnEndError
       }
     } finally {
+      disposeEventObserver()
       boundAbortSignal.removeEventListener('abort', onRevoke)
       try { await handle.dispose() } catch { /* ignore persistence errors on teardown */ }
       try { await ctx.fiber.dispose() } catch { /* ignore persistence errors on teardown */ }
@@ -934,10 +973,11 @@ export async function runSealedAssistWorkerSession(options: {
         : turnEndKind ?? 'error'
     const ok = outcome === 'completed'
 
-    /* Revoke grant BEFORE requesting Stop ACK, but defer teardownConfirmed until AFTER Stop ACK! */
+    /* Revoke grant BEFORE requesting Stop ACK; when supervised by Host, leave teardownConfirmed=false
+       for the true Host owner to set ONLY after physical process-group teardown confirms! */
     activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
     await options.onBeforeConfirmTeardown?.()
-    if (ok) {
+    if (ok && options.deferTeardownConfirmationToOwner !== true) {
       activeRuntime.confirmTeardown()
     }
     return {
@@ -1068,8 +1108,8 @@ if (invokedAsAssistWorker(process.argv)) {
           allowLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
         }],
       }
-      /* When executing inside a sealed `.app`, independently intersect against sealed manifest ceiling
-         while matching verified target against actual inclusive version ranges and roles (e.g. 1.0–2.0)! */
+      /* Parse narrowed editAllowlist from authenticated launch_ticket and strictly intersect
+         with the worker's sealed manifest ceiling (NEVER widen excluded identifiers or versions!). */
       const compareDotted = (a: string, b: string): number => {
         const pa = a.split('.').map(n => Number.parseInt(n, 10) || 0)
         const pb = b.split('.').map(n => Number.parseInt(n, 10) || 0)
@@ -1080,6 +1120,39 @@ if (invokedAsAssistWorker(process.argv)) {
         }
         return 0
       }
+      interface ParsedAllowlistRule {
+        readonly bundleId: string
+        readonly signingTeam: string
+        readonly minVersion: string
+        readonly maxVersion: string
+        readonly controlRole: 'AXTextField' | 'AXTextArea'
+        readonly controlIdentifier?: string
+      }
+      const parseTicketAllowlist = (raw: unknown): ParsedAllowlistRule[] | undefined => {
+        if (!Array.isArray(raw)) return undefined
+        const out: ParsedAllowlistRule[] = []
+        for (const item of raw) {
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+          const r = item as Record<string, unknown>
+          const role = r.controlRole === 'AXTextArea' ? 'AXTextArea' : (r.controlRole === 'AXTextField' ? 'AXTextField' : undefined)
+          if (typeof r.bundleId !== 'string' || typeof r.signingTeam !== 'string'
+            || typeof r.minVersion !== 'string' || typeof r.maxVersion !== 'string' || role === undefined) {
+            continue
+          }
+          out.push({
+            bundleId: r.bundleId,
+            signingTeam: r.signingTeam,
+            minVersion: r.minVersion,
+            maxVersion: r.maxVersion,
+            controlRole: role,
+            ...(typeof r.controlIdentifier === 'string' && r.controlIdentifier.length > 0
+              ? { controlIdentifier: r.controlIdentifier }
+              : {}),
+          })
+        }
+        return out
+      }
+      const ticketAllowlist = parseTicketAllowlist(ticketPayload.editAllowlist)
       const execNorm = process.execPath
       const sealedSuffix = '/Contents/Resources/resources/node'
       let policy: DesktopAssistPolicyConfig
@@ -1087,20 +1160,38 @@ if (invokedAsAssistWorker(process.argv)) {
         const sealedCeiling = loadSealedAssistPolicy(
           join(execNorm.slice(0, -sealedSuffix.length), 'Contents/Resources/resources/assist/manifest.json'),
         )
-        const matchedAllowlist = mode === 'edit'
-          ? sealedCeiling.editAllowlist.filter(entry =>
-            entry.bundleId === targetBundleId
-            && entry.signingTeam === targetSigningTeam
-            && compareDotted(targetVersion, entry.minVersion) >= 0
-            && compareDotted(targetVersion, entry.maxVersion) <= 0,
-          )
+        const candidateRules: readonly ParsedAllowlistRule[] = ticketAllowlist !== undefined
+          ? ticketAllowlist
+          : sealedCeiling.editAllowlist
+        /* Intersect candidate rules against sealed ceiling (every rule MUST be covered by a sealed entry!)
+           AND filter to the verified target bundle/team/version! */
+        const narrowedAllowlist = mode === 'edit'
+          ? candidateRules.filter((rule) => {
+            if (rule.bundleId !== targetBundleId
+              || rule.signingTeam !== targetSigningTeam
+              || compareDotted(targetVersion, rule.minVersion) < 0
+              || compareDotted(targetVersion, rule.maxVersion) > 0) {
+              return false
+            }
+            return sealedCeiling.editAllowlist.some(sealed =>
+              sealed.bundleId === rule.bundleId
+              && sealed.signingTeam === rule.signingTeam
+              && sealed.controlRole === rule.controlRole
+              && compareDotted(rule.minVersion, sealed.minVersion) >= 0
+              && compareDotted(rule.maxVersion, sealed.maxVersion) <= 0
+              && (sealed.controlIdentifier === undefined || sealed.controlIdentifier === rule.controlIdentifier),
+            )
+          })
           : []
         policy = intersectAssistPolicyWithSealedCeiling(sealedCeiling, {
           ...requestedPolicy,
-          ...(mode === 'edit' ? { editAllowlist: matchedAllowlist } : {}),
+          ...(mode === 'edit' ? { editAllowlist: narrowedAllowlist } : {}),
         })
       } else {
-        policy = resolveAssistPolicyConfig(requestedPolicy)
+        policy = resolveAssistPolicyConfig({
+          ...requestedPolicy,
+          ...(mode === 'edit' && ticketAllowlist !== undefined ? { editAllowlist: ticketAllowlist } : {}),
+        })
       }
 
       let liveRuntime: DesktopAssistRuntime | undefined
@@ -1134,12 +1225,23 @@ if (invokedAsAssistWorker(process.argv)) {
         },
       )
       const sessionId = `sess_${ticketId}`
+      const classifySetupError = (err: unknown): string => {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('.credentials.yaml') || msg.includes('credential')) return 'missing-credential'
+        if (msg.includes('.anonymous-user-id') || msg.includes('UUID')) return 'missing-anonymous-id'
+        if (msg.includes('route') || msg.includes('endpoint')) return 'route-unapproved'
+        if (msg.includes('disabled by sealed policy')) return 'policy-disabled'
+        if (msg.includes('version')) return 'version-excluded'
+        return 'worker-init-failed'
+      }
+      let workerInitialized = false
       try {
         const result = await runSealedAssistWorkerSession({
           dshHome,
           sessionId,
           agentId: `agent_${ticketId}`,
           policy,
+          deferTeardownConfirmationToOwner: true,
           ticket: {
             ticketId,
             issuedAtMs,
@@ -1150,7 +1252,7 @@ if (invokedAsAssistWorker(process.argv)) {
             targetBundleId,
             targetSigningTeam,
             targetVersion,
-            appDisplayName: String(ticketPayload.appName ?? ''),
+            appDisplayName: typeof ticketPayload.appName === 'string' ? ticketPayload.appName : '',
             mode,
             imagePolicy,
             route: {
@@ -1170,6 +1272,7 @@ if (invokedAsAssistWorker(process.argv)) {
             liveRuntime = rt
           },
           onWorkerInitialized: async (sid) => {
+            workerInitialized = true
             await bridge.notifyWorkerReady(sid)
           },
           onBeforeConfirmTeardown: async () => {
@@ -1177,9 +1280,25 @@ if (invokedAsAssistWorker(process.argv)) {
             await bridge.sendStopAndAwaitAck(policy.helperShutdownGraceMs, minSeq)
           },
         })
+        try {
+          await bridge.notifyWorkerResult({
+            sessionId,
+            outcome: result.outcome,
+            verifiedEdits: result.verifiedEdits,
+            summary: result.text,
+          })
+        } catch { /* helper may already be closing after Stop ACK */ }
         process.stdout.write(`${JSON.stringify({ sessionId, ...result })}\n`)
         bridge.close()
         process.exit(result.ok ? 0 : 1)
+      } catch (sessionErr: unknown) {
+        if (!workerInitialized) {
+          const detail = sessionErr instanceof Error ? sessionErr.message : String(sessionErr)
+          try {
+            await bridge.notifyWorkerSetupError(classifySetupError(sessionErr), detail)
+          } catch { /* helper socket closed */ }
+        }
+        throw sessionErr
       } finally {
         bridge.close()
       }

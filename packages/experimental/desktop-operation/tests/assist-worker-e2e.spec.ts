@@ -31,7 +31,7 @@ import {
   ASSIST_FRAME_TYPE_SHUTDOWN,
   MonotonicChannelSequencer,
 } from '../src/assist-protocol.ts'
-import { callHelperJson, runSealedAssistWorkerSession } from '../src/assist-worker.ts'
+import { buildAssistToolSchemas, callHelperJson, runSealedAssistWorkerSession } from '../src/assist-worker.ts'
 import {
   createAssistReadOnlyHistoryPolicy,
   DESKTOP_ASSIST_PRESET_ID,
@@ -381,6 +381,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       model: ASSIST_APPROVED_MODEL_ID,
       sessionId: SessionId('sess-assist-e2e'),
       system: 'Sealed desktop assistance prompt.',
+      tools: buildAssistToolSchemas('edit'),
       messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: taskText }] })],
     })) {
       if (chunk.type === 'text-delta') outChunks.push(chunk.text)
@@ -1022,6 +1023,40 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
         payload,
       })).toThrow(/blocked altered tool (description|input_schema)/)
     }
+    /* Reject missing tools, incomplete inventory (only observe_app), and duplicate tool names! */
+    const inventoryMutations = [
+      JSON.stringify({
+        model: ASSIST_APPROVED_MODEL_ID,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check schema' }] }],
+      }),
+      JSON.stringify({
+        model: ASSIST_APPROVED_MODEL_ID,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check schema' }] }],
+        tools: [
+          { name: 'observe_app', description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.', input_schema: { type: 'object', properties: {}, additionalProperties: false } },
+        ],
+      }),
+      JSON.stringify({
+        model: ASSIST_APPROVED_MODEL_ID,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check schema' }] }],
+        tools: [
+          { name: 'observe_app', description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.', input_schema: { type: 'object', properties: {}, additionalProperties: false } },
+          { name: 'observe_app', description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.', input_schema: { type: 'object', properties: {}, additionalProperties: false } },
+        ],
+      }),
+    ]
+    for (const payload of inventoryMutations) {
+      expect(() => guard({
+        provider: ASSIST_APPROVED_PROVIDER_ID,
+        model: ASSIST_APPROVED_MODEL_ID,
+        url: endpointUrl,
+        method: 'POST',
+        attempt: 1,
+        sessionId: 'sess-schema',
+        headers: validHeaders,
+        payload,
+      })).toThrow(/missing required mode-specific tool inventory|incomplete tool inventory|duplicate tool/)
+    }
 
     /* 2. Pause -> stale Resume seq rejected -> valid Resume seq completes turn! */
     let capturedRuntime: DesktopAssistRuntime | undefined
@@ -1101,5 +1136,131 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     expect(res.outcome).toBe('completed')
     expect(res.text).toBe('Resumed and completed guidance.')
     expect(httpTurn).toBe(2)
+  })
+
+  it('survives two Take over + Resume cycles during pending HTTP requests (immediate + delayed) with coalesced user observations and keeps teardownConfirmed false when owner-deferred', async () => {
+    const home = await makeTempDir()
+    await writeFile(
+      join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-http-resume-key\n`,
+    )
+    await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
+
+    let capturedRuntime: DesktopAssistRuntime | undefined
+    let httpCalls = 0
+    let currentRevSeq = 1
+
+    const httpServer = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c as Buffer))
+      req.on('end', () => {
+        httpCalls += 1
+        if (httpCalls === 1) {
+          /* Cycle 1: Pause AND IMMEDIATE Resume while HTTP #1 is still in-flight (before any assistant response!). */
+          currentRevSeq = 2
+          capturedRuntime?.revokeAndPause(2)
+          capturedRuntime?.resumeFromNative(2)
+          req.once('close', () => { if (!res.writableEnded) res.end() })
+          return
+        }
+        if (httpCalls === 2) {
+          /* Cycle 2: Pause AND DELAYED (80 ms) Resume while HTTP #2 is in-flight! */
+          currentRevSeq = 3
+          capturedRuntime?.revokeAndPause(3)
+          setTimeout(() => {
+            capturedRuntime?.resumeFromNative(3)
+          }, 80)
+          req.once('close', () => { if (!res.writableEnded) res.end() })
+          return
+        }
+        /* Cycle 3: Completes cleanly after both adjacent coalesced observations! */
+        res.setHeader('content-type', 'text/event-stream')
+        const events: Array<Record<string, unknown>> = [
+          { type: 'message_start', message: { id: 'msg_hr_3', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 20, output_tokens: 8 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Completed after two HTTP pause-resume cycles.' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 8 } },
+          { type: 'message_stop' },
+        ]
+        res.end(events.map(e => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
+      })
+    })
+    await new Promise<void>((r) => { httpServer.listen(0, '127.0.0.1', () => { r() }) })
+    cleanups.push(() => new Promise<void>((r) => { httpServer.close(() => { r() }) }))
+    const port = (httpServer.address() as { port: number }).port
+    const endpointUrl = `http://127.0.0.1:${String(port)}/anthropic/v1/messages`
+
+    const policy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      editEnabled: false,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const { route } = deriveVerifiedRoute(policy, {})
+    let observeCalls = 0
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        observeCalls += 1
+        return {
+          ok: true,
+          revocationSeq: currentRevSeq,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: `Window obs ${String(observeCalls)}`,
+            document: 'doc-a',
+            controls: [],
+          }],
+        }
+      },
+      async pointToControl() { return { ok: true, fallbackToText: true, detail: 'ok' } },
+      async proposeEdit() { return { outcome: 'refused-revoked', detail: 'guide' } },
+    }
+
+    const res = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-http-pause-resume',
+      policy,
+      deferTeardownConfirmationToOwner: true,
+      ticket: {
+        ticketId: 'ticket-http-pr',
+        issuedAtMs: Date.now(),
+        taskText: 'Guide across HTTP interruptions',
+        taskTextDigest: createHash('sha256').update('Guide across HTTP interruptions', 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.two-window',
+        targetSigningTeam: 'adhoc',
+        targetVersion: '1.0',
+        appDisplayName: 'Fixture',
+        mode: 'guide',
+        imagePolicy: 'text-only',
+        route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper,
+      onRuntimeReady: (rt) => { capturedRuntime = rt },
+    })
+
+    expect(res.ok).toBe(true)
+    expect(res.outcome).toBe('completed')
+    expect(res.text).toBe('Completed after two HTTP pause-resume cycles.')
+    expect(observeCalls).toBe(3)
+    expect(httpCalls).toBe(3)
+
+    /* Because deferTeardownConfirmationToOwner=true, worker Stop ACK alone MUST NOT mark teardownConfirmed=true! */
+    const snap = await readAssistActionsSnapshot(join(home, 'desktop-assist-actions.sqlite'), { hasAssistSessionTraces: true })
+    expect(snap.status).toBe('ok')
+    if (snap.status === 'ok') {
+      expect(snap.tasks.find(t => t.sessionId === 'sess-http-pause-resume')?.teardownConfirmed).toBe(false)
+    }
   })
 })

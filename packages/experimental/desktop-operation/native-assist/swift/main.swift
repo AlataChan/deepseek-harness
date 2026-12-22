@@ -13,6 +13,15 @@ struct ManifestFile: Codable {
   let files: [String: String]
 }
 
+struct AllowlistRuleConfig: Codable, Sendable {
+  let bundleId: String
+  let signingTeam: String
+  let minVersion: String
+  let maxVersion: String
+  let controlRole: String
+  let controlIdentifier: String?
+}
+
 struct LaunchConfig: Codable {
   let signingMode: String // "internal-adhoc" | "public-developer-id"
   let expectedTeamId: String?
@@ -51,6 +60,10 @@ struct LaunchConfig: Codable {
   let credentialRef: String
   let routeDigest: String
   let isLoopbackHttp: Bool
+  /// Narrowed edit allowlist rules already intersected with the sealed ceiling by Host & supervisor.
+  let editAllowlist: [AllowlistRuleConfig]?
+  /// Optional task-scoped document allowlist enforced BEFORE AX traversal and value reads.
+  let allowedDocuments: [String]?
   let workerEnvExtra: [String: String]?
   /// Validated absolute `$DSH_HOME` passed to the sealed single-task worker.
   let dshHome: String?
@@ -62,6 +75,49 @@ struct LaunchConfig: Codable {
   let testConfirmAttribution: TestAttribution?
   /// Strictly gated behind `-DOCTOPUS_ALLOW_TEST_HARNESS` (production `.app` ALWAYS verifies ancestry).
   let verifyAncestry: Bool?
+}
+
+private func compareDottedVersions(_ a: String, _ b: String) -> Int {
+  let pa = a.split(separator: ".").map { Int($0) ?? 0 }
+  let pb = b.split(separator: ".").map { Int($0) ?? 0 }
+  let len = max(pa.count, pb.count)
+  for i in 0..<len {
+    let va = i < pa.count ? pa[i] : 0
+    let vb = i < pb.count ? pb[i] : 0
+    if va != vb { return va < vb ? -1 : 1 }
+  }
+  return 0
+}
+
+private func allowlistRuleMatchesTarget(
+  _ rule: AllowlistRuleConfig,
+  bundleId: String,
+  signingTeam: String,
+  version: String
+) -> Bool {
+  rule.bundleId == bundleId
+    && rule.signingTeam == signingTeam
+    && compareDottedVersions(version, rule.minVersion) >= 0
+    && compareDottedVersions(version, rule.maxVersion) <= 0
+}
+
+private func allowlistRulesMatchControl(
+  _ rules: [AllowlistRuleConfig],
+  bundleId: String,
+  signingTeam: String,
+  version: String,
+  role: String,
+  identifier: String
+) -> Bool {
+  for rule in rules {
+    guard allowlistRuleMatchesTarget(rule, bundleId: bundleId, signingTeam: signingTeam, version: version) else {
+      continue
+    }
+    if !role.isEmpty && rule.controlRole != role { continue }
+    if let reqId = rule.controlIdentifier, !reqId.isEmpty, reqId != identifier { continue }
+    return true
+  }
+  return false
 }
 
 /// Thread-safe control & wakeup coordinator shared across AppKit UI, supervisor stdin monitor,
@@ -1399,6 +1455,19 @@ func runServe(configPath: String) {
       resolvedTargetStartTimeMs = Int64(targetInfo.start_sec) * 1000 + Int64(targetInfo.start_usec / 1000)
     }
   }
+  let serializedAllowlist: [[String: Any]] = (cfg.editAllowlist ?? []).map { rule in
+    var obj: [String: Any] = [
+      "bundleId": rule.bundleId,
+      "signingTeam": rule.signingTeam,
+      "minVersion": rule.minVersion,
+      "maxVersion": rule.maxVersion,
+      "controlRole": rule.controlRole,
+    ]
+    if let cid = rule.controlIdentifier, !cid.isEmpty {
+      obj["controlIdentifier"] = cid
+    }
+    return obj
+  }
   let ticketPayload: [String: Any] = [
     "type": "launch_ticket",
     "ticketId": ticketId,
@@ -1420,6 +1489,8 @@ func runServe(configPath: String) {
     "adapterId": cfg.adapterId,
     "credentialRef": cfg.credentialRef,
     "routeDigest": cfg.routeDigest,
+    "editAllowlist": serializedAllowlist,
+    "allowedDocuments": cfg.allowedDocuments ?? [],
     "heartbeatMs": cfg.heartbeatMs,
     "heartbeatMissLimit": cfg.heartbeatMissLimit,
     "shutdownGraceMs": cfg.shutdownGraceMs,
@@ -1462,12 +1533,17 @@ func runServe(configPath: String) {
   let heartbeatMissLimitVal = cfg.heartbeatMissLimit
   let cfgMode = cfg.mode
   let cfgTargetPid = cfg.targetPid
+  let cfgTargetBundleId = cfg.targetBundleId ?? ""
+  let cfgTargetSigningTeam = cfg.targetSigningTeam ?? ""
+  let cfgTargetVersion = cfg.targetVersion ?? ""
+  let cfgEditAllowlist = cfg.editAllowlist ?? []
+  let cfgAllowedDocuments = cfg.allowedDocuments ?? []
   let cfgAxTimeoutMs = cfg.axMessagingTimeoutMs
   let cfgMaxObsNodes = cfg.maxObservationNodes
   let cfgInputQuietMs = cfg.inputQuietMs
   let cfgReadbackTimeoutMs = cfg.readbackTimeoutMs
 
-  let makeIpcLoop: (@escaping @Sendable (Bool) -> Void) -> @Sendable () -> Void = { onObserverPaused in
+  let makeIpcLoop: (@escaping @Sendable (Bool) -> Void, @escaping @Sendable (String) -> Void) -> @Sendable () -> Void = { onObserverPaused, onStatusText in
     return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
@@ -1628,6 +1704,33 @@ func runServe(configPath: String) {
           "sessionId": sid,
         ])
         respObj = ["ok": true]
+      case "worker_setup_error":
+        workerReadyEmitted = true
+        let errCode = (reqObj["code"] as? String) ?? "worker_init_failed"
+        let errDetail = (reqObj["detail"] as? String) ?? "worker initialization failed"
+        emitJSON([
+          "event": "worker_init_failed",
+          "workerPid": workerPidVal,
+          "code": errCode,
+          "error": errDetail,
+        ])
+        respObj = ["ok": true]
+      case "worker_result":
+        let sid = (reqObj["sessionId"] as? String) ?? "sess_\(ticketIdVal)"
+        let outcomeStr = (reqObj["outcome"] as? String) ?? "completed"
+        let summaryStr = (reqObj["summary"] as? String) ?? ""
+        let verifiedEditsNum = (reqObj["verifiedEdits"] as? Int) ?? 0
+        if !summaryStr.isEmpty {
+          onStatusText(String(summaryStr.prefix(120)))
+        }
+        emitJSON([
+          "event": "worker_result",
+          "sessionId": sid,
+          "outcome": outcomeStr,
+          "verifiedEdits": verifiedEditsNum,
+          "summary": String(summaryStr.prefix(400)),
+        ])
+        respObj = ["ok": true]
       case "observe_app":
         if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
           respObj = ["ok": false, "error": "revoked_or_paused", "revocationSeq": snap.revocation_seq, "windows": []]
@@ -1635,7 +1738,43 @@ func runServe(configPath: String) {
           respObj = ["ok": false, "error": "observation_permit_exhausted", "revocationSeq": snap.revocation_seq, "windows": []]
         } else {
           var secureReads: UInt64 = 0
-          if let cjson = assist_collect_app_controls_json(cfgTargetPid, cfgAxTimeoutMs, cfgMaxObsNodes, &secureReads) {
+          let matchingRules = cfgEditAllowlist.filter {
+            allowlistRuleMatchesTarget($0, bundleId: cfgTargetBundleId, signingTeam: cfgTargetSigningTeam, version: cfgTargetVersion)
+          }
+          let docCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
+          let roleCStrings: [UnsafeMutablePointer<CChar>?] = matchingRules.map { strdup($0.controlRole) }
+          let idCStrings: [UnsafeMutablePointer<CChar>?] = matchingRules.map {
+            if let cid = $0.controlIdentifier, !cid.isEmpty { return strdup(cid) }
+            return nil
+          }
+          defer {
+            for p in docCStrings { if let p = p { free(p) } }
+            for p in roleCStrings { if let p = p { free(p) } }
+            for p in idCStrings { if let p = p { free(p) } }
+          }
+          let constDocs: [UnsafePointer<CChar>?] = docCStrings.map { $0.map { UnsafePointer($0) } }
+          let constRoles: [UnsafePointer<CChar>?] = roleCStrings.map { $0.map { UnsafePointer($0) } }
+          let constIds: [UnsafePointer<CChar>?] = idCStrings.map { $0.map { UnsafePointer($0) } }
+          let allowEditReads = (cfgMode == "edit") && (cfgEditAllowlist.isEmpty || !matchingRules.isEmpty)
+          let cjson: UnsafeMutablePointer<CChar>? = constDocs.withUnsafeBufferPointer { docsBuf in
+            constRoles.withUnsafeBufferPointer { rolesBuf in
+              constIds.withUnsafeBufferPointer { idsBuf in
+                assist_collect_app_controls_scoped_json(
+                  cfgTargetPid,
+                  cfgAxTimeoutMs,
+                  cfgMaxObsNodes,
+                  allowEditReads,
+                  docsBuf.baseAddress,
+                  constDocs.count,
+                  rolesBuf.baseAddress,
+                  idsBuf.baseAddress,
+                  matchingRules.count,
+                  &secureReads
+                )
+              }
+            }
+          }
+          if let cjson = cjson {
             let s = String(cString: cjson)
             assist_free_buffer(cjson)
             var postSnap = AssistObserverSnapshot()
@@ -1658,7 +1797,18 @@ func runServe(configPath: String) {
         } else if !controlState.hasObservedAtLeastOnce {
           respObj = ["ok": false, "fallbackToText": true, "detail": "cannot point_to_control before observation"]
         } else {
-          respObj = ["ok": true, "fallbackToText": true, "detail": "text guidance fallback"]
+          let instruction = ((reqObj["instruction"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let label = ((reqObj["staticLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          let displayStep = instruction.isEmpty ? label : String(instruction.prefix(120))
+          if !displayStep.isEmpty {
+            onStatusText(displayStep)
+          }
+          emitJSON([
+            "event": "step_guidance",
+            "label": String(label.prefix(80)),
+            "instruction": String(instruction.prefix(200)),
+          ])
+          respObj = ["ok": true, "fallbackToText": true, "detail": displayStep.isEmpty ? "text guidance fallback" : displayStep]
         }
       case "propose_edit":
         if cfgMode != "edit" {
@@ -1668,8 +1818,10 @@ func runServe(configPath: String) {
         } else if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
           respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_REVOKED.rawValue, "detail": "revoked or paused"]
         } else if let expectedRevNum = reqObj["expectedRevocationSeq"] as? NSNumber {
+          let elemToken = reqObj["elementToken"] as? String ?? ""
           let cid = reqObj["controlIdentifier"] as? String ?? ""
           let ctitle = reqObj["controlTitle"] as? String ?? ""
+          let crole = reqObj["controlRole"] as? String ?? "AXTextField"
           let winIdx = Int32(reqObj["windowIndex"] as? Int ?? 0)
           let winTitle = reqObj["expectedWindowTitle"] as? String ?? ""
           let docId = reqObj["expectedDocument"] as? String ?? ""
@@ -1678,6 +1830,21 @@ func runServe(configPath: String) {
           let expectedRev = expectedRevNum.uint64Value
           if winTitle.isEmpty && docId.isEmpty {
             respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedWindowTitle or expectedDocument"]
+          } else if !cfgEditAllowlist.isEmpty && !allowlistRulesMatchControl(
+            cfgEditAllowlist,
+            bundleId: cfgTargetBundleId,
+            signingTeam: cfgTargetSigningTeam,
+            version: cfgTargetVersion,
+            role: crole,
+            identifier: cid
+          ) {
+            emitJSON([
+              "event": "edit_outcome",
+              "outcome": "refused-allowlist",
+              "controlIdentifier": cid,
+              "detail": "control is outside authenticated editAllowlist",
+            ])
+            respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "control is outside authenticated editAllowlist"]
           } else {
             #if OCTOPUS_ALLOW_TEST_HARNESS
             let requireHealthy = (reqObj["requireObserverHealthy"] as? Bool) ?? tapStarted
@@ -1686,8 +1853,9 @@ func runServe(configPath: String) {
             #endif
             var detailBuf = [CChar](repeating: 0, count: 256)
             let editOwnershipDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
-            let editRes = assist_execute_background_edit(
+            let editRes = assist_execute_background_edit_with_token(
               cfgTargetPid,
+              elemToken.isEmpty ? nil : elemToken,
               cid,
               ctitle,
               winIdx,
@@ -1704,17 +1872,26 @@ func runServe(configPath: String) {
               &detailBuf,
               detailBuf.count
             )
+            let detailStr = String(cString: detailBuf)
             if editRes == ASSIST_EDIT_VERIFIED {
               controlState.grantSingleObservationPermit()
+              onStatusText(ctitle.isEmpty ? cid : ctitle)
             } else if editRes == ASSIST_EDIT_REFUSED_FOCUSED || editRes == ASSIST_EDIT_REFUSED_REVOKED {
               /* Trigger observer takeover without suppressing syncObserverPausedIfNeeded so BOTH barModel and worker receive the transition! */
               assist_observer_trigger_takeover()
               _ = flushPendingControlEvents()
             }
+            emitJSON([
+              "event": "edit_outcome",
+              "outcomeCode": editRes.rawValue,
+              "ok": editRes == ASSIST_EDIT_VERIFIED,
+              "controlIdentifier": cid,
+              "detail": String(detailStr.prefix(160)),
+            ])
             respObj = [
               "ok": editRes == ASSIST_EDIT_VERIFIED,
               "outcome": editRes.rawValue,
-              "detail": String(cString: detailBuf),
+              "detail": detailStr,
             ]
           }
         } else {
@@ -1798,13 +1975,24 @@ func runServe(configPath: String) {
         }
       )
       barPanel.orderFront(nil)
-      let runIpcLoop = makeIpcLoop { paused in
-        DispatchQueue.main.async {
-          MainActor.assumeIsolated {
-            barModel.applyPausedState(paused)
+      let runIpcLoop = makeIpcLoop(
+        { paused in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              barModel.applyPausedState(paused)
+            }
+          }
+        },
+        { statusText in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              if !barModel.isPaused {
+                barModel.progressText = statusText
+              }
+            }
           }
         }
-      }
+      )
       DispatchQueue.global(qos: .userInitiated).async {
         runIpcLoop()
         DispatchQueue.main.async {
@@ -1829,7 +2017,7 @@ func runServe(configPath: String) {
       app.run()
     }
   } else {
-    let runIpcLoop = makeIpcLoop { _ in }
+    let runIpcLoop = makeIpcLoop({ _ in }, { _ in })
     runIpcLoop()
   }
 

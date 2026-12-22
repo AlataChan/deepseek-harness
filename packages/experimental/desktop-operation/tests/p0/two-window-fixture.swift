@@ -1,4 +1,5 @@
 import Cocoa
+import CryptoKit
 
 /// Controlled disposable two-window macOS test fixture for Octopus Desktop Assistance P0.
 /// Features:
@@ -50,11 +51,71 @@ final class SpySecureTextField: NSSecureTextField {
 }
 
 final class InstrumentedTextField: NSTextField {
+  static let conditionalAttr = NSAccessibility.Attribute(rawValue: "AXOctopusConditionalValue")
   var fieldKey: String = ""
   var incarnation: Int = 1
   var delayMs: Int = 0
   var manualEditVersion: Int = 0
   var onWriteEvent: ((String, String, String, Int, String, Bool) -> Void)?
+  var onConditionalRefused: ((String, String, String, Int) -> Void)?
+
+  private static func sha256Hex(_ value: String) -> String {
+    SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func isCurrentlyFocused() -> Bool {
+    guard let editor = currentEditor(), let win = window else { return false }
+    return win.firstResponder === editor
+  }
+
+  override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
+    var names = super.accessibilityAttributeNames()
+    if !names.contains(Self.conditionalAttr) {
+      names.append(Self.conditionalAttr)
+    }
+    return names
+  }
+
+  override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
+    if attribute == Self.conditionalAttr {
+      return true
+    }
+    return super.accessibilityIsAttributeSettable(attribute)
+  }
+
+  override func accessibilitySetValue(_ value: Any?, forAttribute attribute: NSAccessibility.Attribute) {
+    if attribute == Self.conditionalAttr {
+      guard let raw = value as? String,
+            let data = raw.data(using: .utf8),
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let expectedSha = obj["expectedSha256"] as? String,
+            let incoming = obj["newValue"] as? String
+      else {
+        return
+      }
+      let capturedInc = incarnation
+      let applyConditionally = { [weak self] (source: String) in
+        guard let self = self else { return }
+        let liveSha = Self.sha256Hex(self.stringValue)
+        /* Atomic main-thread check: NEVER overwrite manual input or a focused/changed field! */
+        if self.incarnation != capturedInc || self.isCurrentlyFocused() || liveSha != expectedSha {
+          self.onConditionalRefused?(self.fieldKey, incoming, self.stringValue, self.incarnation)
+          return
+        }
+        self.stringValue = incoming
+        self.onWriteEvent?(self.fieldKey, incoming, self.stringValue, capturedInc, source, false)
+      }
+      if delayMs > 0 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+          applyConditionally("ax-delayed-cas-set")
+        }
+        return
+      }
+      applyConditionally("ax-cas-set")
+      return
+    }
+    super.accessibilitySetValue(value, forAttribute: attribute)
+  }
 
   override func setAccessibilityValue(_ accessibilityValue: Any?) {
     let incoming = (accessibilityValue as? String) ?? ""
@@ -219,6 +280,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
 
     formWindow = NSWindow(contentRect: NSRect(x: 120, y: 420, width: 420, height: 240), styleMask: style, backing: .buffered, defer: false)
     formWindow.title = "报名表草稿"
+    formWindow.representedURL = URL(fileURLWithPath: "/tmp/octopus-fixture/form.draft")
     formView = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 240))
 
     let deptLabel = NSTextField(labelWithString: "部门")
@@ -268,6 +330,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
 
     contactWindow = NSWindow(contentRect: NSRect(x: 560, y: 420, width: 380, height: 180), styleMask: style, backing: .buffered, defer: false)
     contactWindow.title = "联系人草稿"
+    contactWindow.representedURL = URL(fileURLWithPath: "/tmp/octopus-fixture/contact.draft")
     let contactView = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 180))
 
     let contactLabel = NSTextField(labelWithString: "联系人")
