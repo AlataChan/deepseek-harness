@@ -1,0 +1,1159 @@
+/**
+ * Deterministic lifecycle, carrier detection, disposal-race, and safety-guard coverage for
+ * `src/assist-host.ts`:
+ * - `deriveSealedAppBundlePaths` valid and malformed `.app` layouts
+ * - `createDarwinTeardownPlatformOps` hard safety guards (refusing Host PID, 0, -1, 1, invalid
+ *   PGID/PID inputs before any OS signal or probe, fail-closed `probeSentinelEof`, and local
+ *   temp-dir `probeFlockFree`) — verified with zero real `process.kill` calls
+ * - `DesktopAssistService`:
+ *   - `mountOnContext` startup reconciliation, sync + async `prepareOperation` cold history, and disposal cleanup
+ *   - `readColdHistoryOverview`, `reconcileActionOutcome`, `reconcilePendingRun`, `inspectCarrierReadiness`
+ *   - `launchTask` refusal matrix, lease contention, partial-publication failure cleanup, disposal races
+ *     at every async checkpoint (prior reconciliation, pending-spawn, supervisor-spawned, helper handshake,
+ *     helper-published), invalid `helper_published`, timeout, error event, early exit, and full live run
+ *     with wholly in-memory teardown/probe adapters recording attempted signals without real OS signals
+ */
+import { spawnSync, type ChildProcess } from 'node:child_process'
+import { existsSync, writeFileSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
+import { SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
+import { AssistActionsWriter } from '../src/assist-actions-store.ts'
+import {
+  ASSIST_APPROVED_ADAPTER_ID,
+  ASSIST_APPROVED_CREDENTIAL_REF,
+  ASSIST_APPROVED_MODEL_ID,
+  ASSIST_APPROVED_PROVIDER_ID,
+  resolveAssistPolicyConfig,
+  type DesktopAssistPolicyConfig,
+} from '../src/assist-config.ts'
+import {
+  createDarwinTeardownPlatformOps,
+  DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
+  deriveSealedAppBundlePaths,
+  DesktopAssistService,
+  type CarrierShellLivenessChannel,
+  type DesktopAssistHostOps,
+  type DesktopAssistLaunchRequest,
+} from '../src/assist-host.ts'
+import { DESKTOP_ASSIST_PRESET_ID } from '../src/assist-service.ts'
+import {
+  activeTeardownPath,
+  posixFsTeardownOps,
+  type TeardownPlatformOps,
+} from '../src/assist-teardown.ts'
+import { acquireDesktopLease } from '../src/lease.ts'
+import { lockFilePath } from '../src/state-directory.ts'
+
+const childGuard = vi.hoisted(() => ({
+  selfPgidQueries: [] as Array<readonly string[]>,
+  rejectedSpawnSyncCalls: [] as Array<{ readonly command: string; readonly args: readonly string[] }>,
+  spawnedChildren: [] as ChildProcess[],
+  ownedSpawnedPids: new Set<number>(),
+}))
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawnSync: ((command: string, args?: readonly string[]) => {
+      const argList: string[] = args === undefined ? [] : [...args]
+      if (
+        command === '/bin/ps'
+        && argList.length === 4
+        && argList[0] === '-o'
+        && argList[1] === 'pgid='
+        && argList[2] === '-p'
+        && argList[3] === String(process.pid)
+      ) {
+        childGuard.selfPgidQueries.push(argList)
+        const stdout = `${String(process.pid)}\n`
+        return {
+          pid: 0,
+          output: [null, stdout, ''],
+          stdout,
+          stderr: '',
+          status: 0,
+          signal: null,
+        }
+      }
+      childGuard.rejectedSpawnSyncCalls.push({ command, args: argList })
+      throw new Error(`assist-lifecycle-host safety guard: unexpected spawnSync(${command} ${argList.join(' ')})`)
+    }) as typeof actual.spawnSync,
+    spawn: ((command: string, ...rest: unknown[]) => {
+      const last = rest.at(-1)
+      if (typeof last === 'object' && last !== null && 'detached' in last && (last as { detached?: boolean }).detached === true) {
+        throw new Error(`assist-lifecycle-host safety guard: detached spawn(${command}) is forbidden`)
+      }
+      const child = (actual.spawn as (...params: unknown[]) => ChildProcess)(command, ...rest)
+      childGuard.spawnedChildren.push(child)
+      if (child.pid !== undefined) {
+        childGuard.ownedSpawnedPids.add(child.pid)
+      }
+      return child
+    }) as typeof actual.spawn,
+  }
+})
+
+/** Non-OS synthetic helper and worker IDs used exclusively with in-memory probes (never passed to `process.kill`). */
+const SYNTHETIC_HELPER_PID = 2_000_000_001
+const SYNTHETIC_WORKER_PID = 2_000_000_002
+
+const cleanups: Array<() => Promise<unknown>> = []
+let processKillSpy: MockInstance | undefined
+
+beforeEach(() => {
+  childGuard.selfPgidQueries.length = 0
+  childGuard.rejectedSpawnSyncCalls.length = 0
+  childGuard.spawnedChildren.length = 0
+  childGuard.ownedSpawnedPids.clear()
+  processKillSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+    throw new Error('assist-lifecycle-host safety guard: real process.kill is forbidden in this suite')
+  })
+})
+
+afterEach(async () => {
+  try {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+    for (const child of childGuard.spawnedChildren) {
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+        await new Promise<void>((done) => { child.once('exit', () => { done() }) })
+      }
+      if (child.pid !== undefined) {
+        expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
+      }
+    }
+    expect(processKillSpy).not.toHaveBeenCalled()
+  } finally {
+    processKillSpy?.mockRestore()
+    processKillSpy = undefined
+  }
+})
+
+async function makeTempDir(prefix = 'assist-host-lc-'): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  return dir
+}
+
+async function createPresetContext(): Promise<Context> {
+  const ctx = new Context()
+  ctx.baseUrl = import.meta.url
+  cleanups.push(() => ctx.fiber.dispose())
+  await ctx.plugin(Loader)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(AgentPresetRegistry, { default: 'standard' })
+  return ctx
+}
+
+function makeEnabledPolicy(overrides: Partial<DesktopAssistPolicyConfig> = {}): DesktopAssistPolicyConfig {
+  return resolveAssistPolicyConfig({
+    guideEnabled: true,
+    editEnabled: true,
+    editAllowlist: [{
+      bundleId: 'com.example.target',
+      signingTeam: 'TEAM123456',
+      minVersion: '1.0',
+      maxVersion: '2.0',
+      controlRole: 'AXTextField',
+    }],
+    approvedRoutes: [{
+      providerId: ASSIST_APPROVED_PROVIDER_ID,
+      modelId: ASSIST_APPROVED_MODEL_ID,
+      endpointUrl: 'http://127.0.0.1:18080/v1/messages',
+      adapterId: ASSIST_APPROVED_ADAPTER_ID,
+      credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+      allowLoopbackHttp: true,
+    }],
+    helperHandshakeTimeoutMs: 3000,
+    helperHeartbeatMs: 250,
+    helperHeartbeatMissLimit: 3,
+    helperShutdownGraceMs: 120,
+    confirmationTimeoutMs: 3000,
+    replacementReconcileAttemptMs: 1000,
+    ...overrides,
+  })
+}
+
+function makeLaunchRequest(
+  allowedDocPath: string | undefined,
+  overrides: Partial<DesktopAssistLaunchRequest> = {},
+): DesktopAssistLaunchRequest {
+  return {
+    mode: 'guide',
+    taskText: 'Show me where to click',
+    targetPid: 4242,
+    targetBundleId: 'com.example.target',
+    targetSigningTeam: 'TEAM123456',
+    targetVersion: '1.5',
+    appDisplayName: 'Target App',
+    ...(allowedDocPath === undefined ? {} : { allowedDocuments: [allowedDocPath] }),
+    ...overrides,
+  }
+}
+
+interface FakeShellChannel extends CarrierShellLivenessChannel {
+  emitPong(): void
+  emitClosed(): void
+  readonly disposedCount: () => number
+}
+
+function createFakeShellChannel(): FakeShellChannel {
+  const pongs = new Set<() => void>()
+  const closes = new Set<() => void>()
+  let disposed = 0
+  return {
+    carrierKind: 'tauri-shell-ipc',
+    onVerifiedShellPong(listener) {
+      pongs.add(listener)
+      return () => { pongs.delete(listener) }
+    },
+    onShellClosed(listener) {
+      closes.add(listener)
+      return () => { closes.delete(listener) }
+    },
+    dispose() {
+      disposed += 1
+      pongs.clear()
+      closes.clear()
+    },
+    emitPong() {
+      for (const cb of pongs) cb()
+    },
+    emitClosed() {
+      for (const cb of closes) cb()
+    },
+    disposedCount: () => disposed,
+  }
+}
+
+interface SimulatedTeardownHarness {
+  readonly ops: TeardownPlatformOps
+  readonly recordedSignals: Array<{ readonly target: number; readonly signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL' }>
+  readonly observedExpectedTokens: Array<{
+    readonly pid: number
+    readonly expectedToken?: { readonly tokenDev: string; readonly tokenInode: string }
+  }>
+}
+
+/**
+ * Wholly in-memory/temp-marker teardown adapter for `DesktopAssistService` tests.
+ * Never calls `process.kill`, `/bin/ps`, or `/usr/sbin/lsof`. Tracks ONLY the disposable local
+ * fake helper spawned by this test (admitted at `inspectProcess`, cleared via `exited-<pid>.flag`
+ * or simulated `SIGKILL`), and records every attempted signal and expected token device/inode.
+ */
+function makeSimulatedTeardownOps(
+  markerDir?: string,
+  overrides: Partial<TeardownPlatformOps> = {},
+): SimulatedTeardownHarness {
+  const recordedSignals: Array<{ readonly target: number; readonly signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL' }> = []
+  const observedExpectedTokens: Array<{
+    readonly pid: number
+    readonly expectedToken?: { readonly tokenDev: string; readonly tokenInode: string }
+  }> = []
+  const admittedOwnedPids = new Set<number>()
+  const stoppedPids = new Set<number>()
+  const killedPids = new Set<number>()
+
+  const hasExitedMarker = (pid: number): boolean => (
+    markerDir !== undefined && existsSync(join(markerDir, `exited-${String(pid)}.flag`))
+  )
+
+  const isOwnedAlivePid = (pid: number): boolean => (
+    admittedOwnedPids.has(pid) && !killedPids.has(pid) && !hasExitedMarker(pid)
+  )
+
+  const ops: TeardownPlatformOps = {
+    ...posixFsTeardownOps,
+    probeProcessGroupAlive: pgid => isOwnedAlivePid(pgid),
+    inspectProcess: (pid, expectedToken) => {
+      observedExpectedTokens.push({ pid, ...(expectedToken === undefined ? {} : { expectedToken }) })
+      if (pid === SYNTHETIC_HELPER_PID) {
+        return {
+          alive: false,
+          pid,
+          pgid: pid,
+          startTime: 'Mon Dec 22 10:00:01 2026',
+          executablePath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+          codeSignValid: true,
+          holdsLeaseFd: true,
+          holdsTokenFd: true,
+        }
+      }
+      if (
+        markerDir !== undefined
+        && childGuard.ownedSpawnedPids.has(pid)
+        && pid !== process.pid
+        && !killedPids.has(pid)
+        && !hasExitedMarker(pid)
+      ) {
+        admittedOwnedPids.add(pid)
+        return {
+          alive: true,
+          pid,
+          pgid: pid,
+          startTime: 'Mon Dec 22 10:00:00 2026',
+          executablePath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+          codeSignValid: true,
+          holdsLeaseFd: true,
+          holdsTokenFd: true,
+        }
+      }
+      return undefined
+    },
+    waitpidNoHang: (pid) => {
+      if (!isOwnedAlivePid(pid)) return 'echild'
+      return stoppedPids.has(pid) ? 'stopped' : 'running'
+    },
+    signalProcess: (target, signal) => {
+      recordedSignals.push({ target, signal })
+      const pid = Math.abs(target)
+      if (!isOwnedAlivePid(pid)) return 'esrch'
+      if (signal === 'SIGSTOP') stoppedPids.add(pid)
+      if (signal === 'SIGKILL') {
+        killedPids.add(pid)
+        if (markerDir !== undefined) {
+          try { writeFileSync(join(markerDir, `exited-${String(pid)}.flag`), '1', 'utf8') } catch { /* ignore */ }
+        }
+      }
+      return 'ok'
+    },
+    scanTokenHolders: async () => ({ complete: true, holders: [] }),
+    probeSentinelEof: async () => true,
+    probeFlockFree: async () => true,
+    ...overrides,
+  }
+
+  return { ops, recordedSignals, observedExpectedTokens }
+}
+
+/**
+ * Create a disposable fake sealed `<dir>/FakeOctopus.app` directory layout with a programmable
+ * Node-backed `octopus-assist-helper` script speaking fd 3 (control-in) and fd 4 (status-out),
+ * plus a real canonical private temporary fixture document file under `dir`.
+ */
+async function createFakeSealedBundle(dir: string, helperNodeScript: string): Promise<{
+  readonly nodePath: string
+  readonly helperPath: string
+  readonly appRoot: string
+  readonly fixtureDocPath: string
+}> {
+  const appRoot = join(dir, 'FakeOctopus.app')
+  const nodePath = join(appRoot, 'Contents/Resources/resources/node')
+  const helperPath = join(appRoot, 'Contents/Helpers/octopus-assist-helper')
+  const fixtureDocPath = join(dir, 'fixture-doc.txt')
+  const libDir = join(
+    appRoot,
+    'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib',
+  )
+  const assistDir = join(appRoot, 'Contents/Resources/resources/assist')
+  await mkdir(join(appRoot, 'Contents/Resources/resources'), { recursive: true })
+  await mkdir(join(appRoot, 'Contents/Helpers'), { recursive: true })
+  await mkdir(libDir, { recursive: true })
+  await mkdir(assistDir, { recursive: true })
+
+  await writeFile(fixtureDocPath, 'fixture document\n', 'utf8')
+  await writeFile(nodePath, '#!/bin/sh\nexit 0\n', 'utf8')
+  await chmod(nodePath, 0o755)
+  await writeFile(join(libDir, 'assist-supervisor.js'), '// fake sealed supervisor\n', 'utf8')
+  await writeFile(join(libDir, 'assist-worker.js'), '// fake sealed worker\n', 'utf8')
+
+  const wrappedScript = `
+import { appendFileSync as __appendFileSync, closeSync, writeFileSync } from 'node:fs'
+import { join as __join } from 'node:path'
+const __exitedPath = __join(${JSON.stringify(dir)}, 'exited-' + String(process.pid) + '.flag')
+const __controlLogPath = __join(${JSON.stringify(dir)}, 'control-received.jsonl')
+const __recordControl = (line) => { try { __appendFileSync(__controlLogPath, line + '\\n', 'utf8') } catch {} }
+const __clearMarker = () => { try { writeFileSync(__exitedPath, '1', 'utf8') } catch {} }
+const __cleanExit = (code) => {
+  try { closeSync(6) } catch {}
+  setTimeout(() => { __clearMarker(); process.exit(code) }, 15)
+}
+process.on('exit', __clearMarker)
+process.on('SIGTERM', () => { __cleanExit(0) })
+${helperNodeScript}
+`
+  const scriptPath = join(dir, 'fake-helper-entry.mjs')
+  await writeFile(scriptPath, wrappedScript, 'utf8')
+  await writeFile(
+    helperPath,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
+    'utf8',
+  )
+  await chmod(helperPath, 0o755)
+
+  return { nodePath, helperPath, appRoot, fixtureDocPath }
+}
+
+function makeHostOps(
+  sealedNodePath: string,
+  dshHome: string,
+  appData: string,
+  overrides: Partial<DesktopAssistHostOps> = {},
+): DesktopAssistHostOps {
+  return {
+    execPath: () => sealedNodePath,
+    env: () => ({ OCTOPUS_APP_DATA: appData }),
+    dshHome: () => dshHome,
+    platform: () => 'darwin',
+    arch: () => 'arm64',
+    teardownOps: makeSimulatedTeardownOps(dshHome).ops,
+    verifyCarrierAncestry: () => true,
+    sealedPolicy: makeEnabledPolicy(),
+    ...overrides,
+  }
+}
+
+describe('deriveSealedAppBundlePaths and createDarwinTeardownPlatformOps safety guards', () => {
+  it('derives sealed paths only from a valid <App>.app/Contents/Resources/resources/node path', () => {
+    expect(deriveSealedAppBundlePaths('/usr/local/bin/node')).toBeUndefined()
+    expect(deriveSealedAppBundlePaths('/Applications/NotAnApp/Contents/Resources/resources/node')).toBeUndefined()
+    const valid = deriveSealedAppBundlePaths('/Applications/Octopus.app/Contents/Resources/resources/node')
+    expect(valid).toBeDefined()
+    expect(valid!.appRoot).toBe('/Applications/Octopus.app')
+    expect(valid!.helperPath).toBe('/Applications/Octopus.app/Contents/Helpers/octopus-assist-helper')
+    expect(valid!.supervisorEntry).toContain('assist-supervisor.js')
+    expect(valid!.workerEntry).toContain('assist-worker.js')
+  })
+
+  it('refuses signalling Host PID/0/-1/1 and rejects invalid PID/PGID inputs without invoking process.kill', async () => {
+    const dir = await makeTempDir('assist-darwin-guards-')
+    const lockPath = lockFilePath(dir)
+    const defaultOps = createDarwinTeardownPlatformOps({ canonicalLockPath: lockPath })
+
+    // Fail-closed sentinel EOF default when unbound; true only when explicitly bound.
+    expect(await defaultOps.probeSentinelEof()).toBe(false)
+    const boundOps = createDarwinTeardownPlatformOps({
+      canonicalLockPath: lockPath,
+      sentinelProbe: async () => true,
+    })
+    expect(await boundOps.probeSentinelEof()).toBe(true)
+
+    // Hard safety guards refuse signalling self or special PIDs/PGIDs BEFORE reaching process.kill.
+    expect(defaultOps.signalProcess(process.pid, 'SIGTERM')).toBe('esrch')
+    expect(defaultOps.signalProcess(0, 'SIGTERM')).toBe('esrch')
+    expect(defaultOps.signalProcess(-1, 'SIGTERM')).toBe('esrch')
+    expect(defaultOps.signalProcess(1, 'SIGTERM')).toBe('esrch')
+
+    // Invalid PGID/PID probes fail closed before reaching process.kill or ps.
+    expect(defaultOps.probeProcessGroupAlive(0)).toBe(false)
+    expect(defaultOps.probeProcessGroupAlive(1)).toBe(false)
+    expect(defaultOps.probeProcessGroupAlive(1.5)).toBe(false)
+    expect(defaultOps.waitpidNoHang(0)).toBe('echild')
+    expect(defaultOps.waitpidNoHang(-1)).toBe('echild')
+    expect(defaultOps.inspectProcess(0)).toBeUndefined()
+    expect(defaultOps.inspectProcess(-1)).toBeUndefined()
+
+    // probeFlockFree operates strictly on our private temp lock file.
+    expect(await defaultOps.probeFlockFree(lockPath)).toBe(true)
+    const held = await acquireDesktopLease(lockPath)
+    cleanups.push(() => held.release())
+    expect(await defaultOps.probeFlockFree(lockPath)).toBe(false)
+    await held.release()
+    expect(await defaultOps.probeFlockFree(lockPath)).toBe(true)
+
+    // Self-PGID lookup ran through the deterministic stub (cached after first call); unexpected ps/lsof calls are refused pre-spawn.
+    expect(childGuard.selfPgidQueries.length).toBeGreaterThanOrEqual(1)
+    expect(() => spawnSync('/bin/ps', ['-axo', 'pid,pgid'])).toThrow(/unexpected spawnSync\(\/bin\/ps/)
+    expect(() => spawnSync('/usr/sbin/lsof', ['-F', 'pni'])).toThrow(/unexpected spawnSync\(\/usr\/sbin\/lsof/)
+    expect(childGuard.rejectedSpawnSyncCalls).toHaveLength(2)
+    expect(processKillSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('DesktopAssistService readiness, history, reconciliation, and refusal paths', () => {
+  it('evaluates inspectCarrierReadiness blockers, AX channel fallback disposal, reconcilePendingRun, and reconcileActionOutcome', async () => {
+    const dir = await makeTempDir('assist-readiness-')
+    const appData = join(dir, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const bundle = await createFakeSealedBundle(dir, 'process.exit(0)\n')
+
+    // 1. Unsupported platform + unsealed runtime + missing OCTOPUS_APP_DATA -> all blockers reported.
+    const badEnvSvc = new DesktopAssistService({}, [], {
+      execPath: () => '/usr/bin/node',
+      env: () => ({}),
+      dshHome: () => dir,
+      platform: () => 'linux',
+      arch: () => 'x64',
+      teardownOps: makeSimulatedTeardownOps().ops,
+      verifyCarrierAncestry: () => false,
+    })
+    const rBad = badEnvSvc.inspectCarrierReadiness()
+    expect(rBad.platformSupported).toBe(false)
+    expect(rBad.sealedBundleDetected).toBe(false)
+    expect(rBad.canonicalAppDataDir).toBeUndefined()
+    expect(rBad.canLaunchGuide).toBe(false)
+    expect(rBad.canLaunchEdit).toBe(false)
+    expect(rBad.blockers.length).toBeGreaterThanOrEqual(4)
+
+    // reconcilePendingRun without OCTOPUS_APP_DATA returns confirmed: false.
+    expect(await badEnvSvc.reconcilePendingRun()).toMatchObject({
+      confirmed: false,
+      reason: expect.stringContaining('OCTOPUS_APP_DATA') as string,
+    })
+
+    // 2. Sealed runtime with unverified carrier ancestry reports ancestry blocker and never invokes AX probe.
+    const axProbeSpy = vi.fn(() => undefined)
+    const unverifiedSvc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      verifyCarrierAncestry: () => false,
+      resolveAxCarrierLiveness: axProbeSpy,
+    }))
+    const rUnver = unverifiedSvc.inspectCarrierReadiness()
+    expect(rUnver.carrierAncestryVerified).toBe(false)
+    expect(rUnver.blockers.some(b => b.includes('ancestry'))).toBe(true)
+    expect(axProbeSpy).not.toHaveBeenCalled()
+
+    // 3. Verified ancestry with resolveAxCarrierLiveness returning a live channel disposes the probe channel.
+    const probedChannel = createFakeShellChannel()
+    const readySvc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      resolveAxCarrierLiveness: () => probedChannel,
+      teardownOps: DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
+    }))
+    const rReady = readySvc.inspectCarrierReadiness()
+    expect(rReady.platformSupported).toBe(true)
+    expect(rReady.sealedBundleDetected).toBe(true)
+    expect(rReady.carrierAncestryVerified).toBe(true)
+    expect(rReady.shellLivenessChannelAttached).toBe(true)
+    expect(rReady.canLaunchGuide).toBe(true)
+    expect(rReady.canLaunchEdit).toBe(true)
+    expect(rReady.blockers).toEqual([])
+    expect(probedChannel.disposedCount()).toBe(1)
+
+    // reconcilePendingRun with DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER reads absent file in temp appData with zero signals.
+    expect(await readySvc.reconcilePendingRun()).toMatchObject({ confirmed: true, removedRecord: false })
+    expect(processKillSpy).not.toHaveBeenCalled()
+
+    // reconcileActionOutcome delegates directly to reconcileAssistActionOutcome.
+    const reconciled = readySvc.reconcileActionOutcome(
+      {
+        actionId: 'act-1',
+        sessionId: 'sess-1',
+        toolCallId: 'call-1',
+        phase: 'verified',
+        fieldLabel: 'Title',
+        windowRef: 'win-1',
+        controlRef: 'ctrl-1',
+        sanitizedEvidence: 'matched',
+        createdAtMs: 900,
+        updatedAtMs: 1000,
+      },
+      'succeeded',
+      true,
+      true,
+    )
+    expect(reconciled.effectivePhase).toBe('verified')
+    expect(reconciled.label).toBe('Edit verified')
+  })
+
+  it('mounts startup reconciliation and non-blocking cold history prepareOperation on AgentPresetRegistry', async () => {
+    const dir = await makeTempDir('assist-mount-reconcile-')
+    const appData = join(dir, 'app-data')
+    await mkdir(join(appData, 'assist-runs'), { recursive: true })
+    // Seed a corrupt active-teardown.json so startupReconcile executes on mount using our simulated adapter.
+    await writeFile(activeTeardownPath(appData), '{corrupt', 'utf8')
+
+    // Seed one confirmed task in desktop-assist-actions.sqlite so prepareOperation indexes it.
+    const dbPath = join(dir, 'desktop-assist-actions.sqlite')
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    cleanups.push(async () => { writer.close() })
+    writer.recordTaskStart({
+      sessionId: 'sess-cold-1',
+      createdAtMs: 1000,
+      appDisplayName: 'Notes',
+      mode: 'guide',
+      teardownConfirmed: true,
+    })
+    writer.close()
+
+    const ctx = await createPresetContext()
+    const svc = new DesktopAssistService({}, [], {
+      execPath: () => process.execPath,
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => dir,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeSimulatedTeardownOps().ops,
+      verifyCarrierAncestry: () => false,
+    })
+    ctx.provide('desktopAssist', svc)
+    svc.mountOnContext(ctx)
+
+    const policy = ctx.agentPresets.readOnlyHistoryPolicyFor(DESKTOP_ASSIST_PRESET_ID)
+    expect(typeof policy?.prepareOperation).toBe('function')
+    const evaluator = await policy!.prepareOperation!(new AbortController().signal)
+    const hdr: SessionHeader = {
+      version: 4,
+      id: SessionId('sess-cold-1'),
+      createdAt: 1000,
+      isSeeded: false,
+      agentPreset: DESKTOP_ASSIST_PRESET_ID,
+    }
+    expect(evaluator.evaluateHeader(hdr)).toMatchObject({ visible: true, readOnly: true })
+    expect(policy!.evaluateHeader(hdr)).toMatchObject({ visible: true, readOnly: true })
+
+    const overview = await svc.readColdHistoryOverview({
+      hasAssistSessionTraces: true,
+      existingSessionLogIds: new Set(['sess-cold-1']),
+    })
+    expect(overview.status).toBe('ok')
+    if (overview.status === 'ok') {
+      expect(overview.tasks).toHaveLength(1)
+    }
+  })
+
+  it('returns exact refusal codes for every pre-flight failure in launchTask', async () => {
+    const dir = await makeTempDir('assist-refusals-')
+    const appData = join(dir, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const bundle = await createFakeSealedBundle(dir, 'process.exit(0)\n')
+
+    // 1. UNSUPPORTED_PLATFORM
+    const wrongPlat = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      platform: () => 'linux',
+    }))
+    expect(await wrongPlat.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({ ok: false, code: 'UNSUPPORTED_PLATFORM' })
+
+    // 2. POLICY_DISABLED (guide and edit)
+    const guideOff = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      sealedPolicy: resolveAssistPolicyConfig({ guideEnabled: false }),
+    }))
+    expect(await guideOff.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'guide' }))).toMatchObject({ ok: false, code: 'POLICY_DISABLED' })
+
+    const editOff = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      sealedPolicy: resolveAssistPolicyConfig({ guideEnabled: true, editEnabled: false }),
+    }))
+    expect(await editOff.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { mode: 'edit' }))).toMatchObject({ ok: false, code: 'POLICY_DISABLED' })
+
+    // 3. UNSEALED_RUNTIME
+    const unsealed = new DesktopAssistService({}, [], makeHostOps('/usr/bin/node', dir, appData))
+    expect(await unsealed.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({ ok: false, code: 'UNSEALED_RUNTIME' })
+
+    // 4. MISSING_APP_DATA
+    const noAppData = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      env: () => ({}),
+    }))
+    expect(await noAppData.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({ ok: false, code: 'MISSING_APP_DATA' })
+
+    // 5. CARRIER_ANCESTRY_UNVERIFIED
+    const badAncestry = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      verifyCarrierAncestry: () => false,
+    }))
+    expect(await badAncestry.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({ ok: false, code: 'CARRIER_ANCESTRY_UNVERIFIED' })
+
+    // 6. CARRIER_SHELL_LIVENESS_UNAVAILABLE
+    const noShell = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      resolveAxCarrierLiveness: () => undefined,
+    }))
+    expect(await noShell.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({ ok: false, code: 'CARRIER_SHELL_LIVENESS_UNAVAILABLE' })
+
+    // 6b. INVALID_DOCUMENT_SCOPE (omitted, empty, and non-canonical bare filename must all refuse fail-closed).
+    const scopedCheckSvc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      shellLivenessChannel: createFakeShellChannel(),
+    }))
+    expect(await scopedCheckSvc.launchTask(makeLaunchRequest(undefined))).toMatchObject({
+      ok: false,
+      code: 'INVALID_DOCUMENT_SCOPE',
+    })
+    expect(await scopedCheckSvc.launchTask(makeLaunchRequest(undefined, { allowedDocuments: [] }))).toMatchObject({
+      ok: false,
+      code: 'INVALID_DOCUMENT_SCOPE',
+    })
+    expect(await scopedCheckSvc.launchTask(makeLaunchRequest(undefined, { allowedDocuments: ['relative-doc.txt'] }))).toMatchObject({
+      ok: false,
+      code: 'INVALID_DOCUMENT_SCOPE',
+    })
+
+    // 7. Unapproved routes fail loud at service construction (sealed policy ceiling enforcement).
+    expect(() => new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      sealedPolicy: { ...makeEnabledPolicy(), approvedRoutes: [] },
+    }))).toThrow(/approvedRoutes must contain at least one admitted route/)
+
+    // 8. PRIOR_RUN_RECONCILIATION_BLOCKED (corrupt active-teardown.json)
+    await mkdir(join(appData, 'assist-runs'), { recursive: true })
+    await writeFile(activeTeardownPath(appData), '{corrupt', 'utf8')
+    const blocked = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      shellLivenessChannel: createFakeShellChannel(),
+    }))
+    expect(await blocked.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({
+      ok: false,
+      code: 'PRIOR_RUN_RECONCILIATION_BLOCKED',
+    })
+    await rm(activeTeardownPath(appData))
+
+    // 9. Lease contention -> LAUNCH_FAILED
+    const heldLock = await acquireDesktopLease(lockFilePath(appData))
+    cleanups.push(() => heldLock.release())
+    expect(await blocked.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('shared desktop lease') as string,
+    })
+    await heldLock.release()
+
+    // 10. Disposed service refuses launch immediately.
+    const ctx = await createPresetContext()
+    const disposedSvc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      shellLivenessChannel: createFakeShellChannel(),
+    }))
+    disposedSvc.mountOnContext(ctx)
+    await ctx.fiber.dispose()
+    expect(await disposedSvc.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('disposed') as string,
+    })
+  })
+})
+
+describe('DesktopAssistService full launchTask lifecycle, handshake, watchdog, and disposal races', () => {
+  const interactiveHelperScript = `
+import { createReadStream, createWriteStream } from 'node:fs'
+import { createInterface } from 'node:readline'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+ctrl.on('end', () => { __cleanExit(0) })
+ctrl.on('close', () => { __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'happy'
+    if (mode === 'bad-pgid') {
+      emit({ type: 'helper_published', helperPid: 1, helperPgid: 1 })
+      return
+    }
+    if (mode === 'error-event') {
+      emit({ type: 'error', reason: 'simulated-helper-error' })
+      __clearMarker()
+      process.exit(4)
+    }
+    if (mode === 'error-no-reason') {
+      emit({ type: 'error' })
+      __clearMarker()
+      process.exit(4)
+    }
+    if (mode === 'early-exit') {
+      __clearMarker()
+      process.exit(7)
+    }
+    if (mode === 'silent-timeout') {
+      return
+    }
+    status.write('   \\nnot-json\\n[]\\n')
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    if (mode === 'handshake-minimal') {
+      emit({ type: 'handshake_ready' })
+    } else if (mode === 'happy' || mode === 'close-channel' || mode === 'watchdog-timeout' || mode === 'late-pong') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, sessionId: 'sess-live-1' })
+    }
+  } else if (msg.type === 'shell_pong') {
+    // Recorded above in control-received.jsonl so the test verifies real receipt.
+  } else if (msg.type === 'stop') {
+    __cleanExit(0)
+  }
+})
+`
+
+  it('completes full launchTask lifecycle with legacy locks, shell_pong forwarding, handshakeReady, concurrent launch refusal, and idempotent stop', async () => {
+    const dir = await makeTempDir('assist-live-happy-')
+    const appData = join(dir, 'app-data')
+    const legacyLock = join(dir, 'legacy', 'agent-desktop.lock')
+    const controlLogPath = join(dir, 'control-received.jsonl')
+    await mkdir(appData, { recursive: true })
+    const bundle = await createFakeSealedBundle(dir, interactiveHelperScript)
+    const shell = createFakeShellChannel()
+    const sim = makeSimulatedTeardownOps(dir)
+
+    /* Seed the durable worker task row matching handshake_ready's sessionId (mirroring real worker Start). */
+    const writer = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+    writer.recordTaskStart({
+      sessionId: 'sess-live-1',
+      createdAtMs: Date.now(),
+      appDisplayName: 'Fake Fixture',
+      mode: 'edit',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 500001, startTimeMs: 1000, bundleId: 'dev.octopus.two-window' },
+    })
+    writer.close()
+
+    const svc = new DesktopAssistService({}, [legacyLock], makeHostOps(bundle.nodePath, dir, appData, {
+      shellLivenessChannel: shell,
+      teardownOps: sim.ops,
+    }))
+
+    const outcome = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, {
+      mode: 'edit',
+      taskText: 'happy',
+      preferTextOnly: true,
+      locale: 'en',
+      expectedTeamId: 'TEAM123456',
+    }))
+    expect(outcome.ok).toBe(true)
+    if (!outcome.ok) return
+    cleanups.push(async () => {
+      await outcome.stop()
+      await outcome.exited
+    })
+
+    expect(outcome.helperPid).toBe(SYNTHETIC_HELPER_PID)
+    expect(outcome.helperPgid).toBe(SYNTHETIC_HELPER_PID)
+    expect(childGuard.selfPgidQueries.length).toBeGreaterThanOrEqual(1)
+
+    // Second concurrent launch is rejected with TASK_ALREADY_ACTIVE.
+    expect(await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath))).toMatchObject({
+      ok: false,
+      code: 'TASK_ALREADY_ACTIVE',
+    })
+
+    // Fresh shell pong is forwarded to the live peer and must actually arrive on control fd 3.
+    shell.emitPong()
+    await expect.poll(async () => {
+      try {
+        return await readFile(controlLogPath, 'utf8')
+      } catch {
+        return ''
+      }
+    }, { timeout: 2000 }).toContain('"type":"shell_pong"')
+
+    const hs = await outcome.handshakeReady
+    expect(hs).toEqual({
+      ok: true,
+      workerPid: SYNTHETIC_WORKER_PID,
+      sessionId: 'sess-live-1',
+    })
+
+    // Idempotent stop returns the same confirmed TeardownResult and releases locks with zero real OS signals.
+    const [stop1, stop2] = await Promise.all([outcome.stop(), outcome.stop()])
+    expect(stop1.confirmed).toBe(true)
+    expect(stop2).toBe(stop1)
+    expect(await outcome.exited).toBe(0)
+
+    const receivedTypes = (await readFile(controlLogPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(line => (JSON.parse(line) as { readonly type?: string }).type)
+    expect(receivedTypes).toContain('launch')
+    expect(receivedTypes).toContain('shell_pong')
+    expect(receivedTypes).toContain('stop')
+
+    // No signal may ever be attempted against synthetic helper identity (it is not alive in our simulated table).
+    expect(sim.recordedSignals.some(s => Math.abs(s.target) === SYNTHETIC_HELPER_PID)).toBe(false)
+    expect(sim.observedExpectedTokens.some(
+      entry => entry.expectedToken !== undefined
+        && entry.expectedToken.tokenDev.length > 0
+        && entry.expectedToken.tokenInode.length > 0,
+    )).toBe(true)
+    expect(childGuard.rejectedSpawnSyncCalls).toEqual([])
+    expect(processKillSpy).not.toHaveBeenCalled()
+
+    // Both canonical and legacy locks are released after confirmed stop.
+    const checkCanonical = await acquireDesktopLease(lockFilePath(appData))
+    cleanups.push(() => checkCanonical.release())
+    const checkLegacy = await acquireDesktopLease(legacyLock)
+    cleanups.push(() => checkLegacy.release())
+  })
+
+  it('stops active run on shell channel close, late pong past upstream budget, and host watchdog expiry', async () => {
+    const dir = await makeTempDir('assist-live-triggers-')
+    const appData = join(dir, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const bundle = await createFakeSealedBundle(dir, interactiveHelperScript)
+
+    /* Seed durable worker task row matching handshake_ready's sessionId so owner SQLite teardown confirmation commits. */
+    const writer = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+    writer.recordTaskStart({
+      sessionId: 'sess-live-1',
+      createdAtMs: Date.now(),
+      appDisplayName: 'Fake Fixture',
+      mode: 'guide',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 500001, startTimeMs: 1000, bundleId: 'dev.octopus.two-window' },
+    })
+    writer.close()
+
+    // 1. Shell channel close triggers stop.
+    const shellClose = createFakeShellChannel()
+    const svc1 = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      shellLivenessChannel: shellClose,
+    }))
+    const out1 = await svc1.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'close-channel' }))
+    expect(out1.ok).toBe(true)
+    if (out1.ok) {
+      cleanups.push(async () => { await out1.stop(); await out1.exited })
+      await out1.handshakeReady
+      shellClose.emitClosed()
+      expect(await out1.exited).toBe(0)
+      expect((await out1.stop()).confirmed).toBe(true)
+    }
+
+    // 2. Late pong arriving after upstream budget triggers stop.
+    let clock = 1000
+    const shellLate = createFakeShellChannel()
+    const svc2 = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      shellLivenessChannel: shellLate,
+      teardownOps: makeSimulatedTeardownOps(dir, { nowMs: () => clock }).ops,
+      sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 200, helperHeartbeatMissLimit: 2 }),
+    }))
+    const out2 = await svc2.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'late-pong' }))
+    expect(out2.ok).toBe(true)
+    if (out2.ok) {
+      cleanups.push(async () => { await out2.stop(); await out2.exited })
+      await out2.handshakeReady
+      clock += 500
+      shellLate.emitPong()
+      expect(await out2.exited).toBe(0)
+      expect((await out2.stop()).confirmed).toBe(true)
+    }
+
+    // 3. Host watchdog timer triggers stop when no shell pong arrives within budget.
+    const shellHang = createFakeShellChannel()
+    const svc3 = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      shellLivenessChannel: shellHang,
+      sealedPolicy: makeEnabledPolicy({ helperHeartbeatMs: 50, helperHeartbeatMissLimit: 2 }),
+    }))
+    const out3 = await svc3.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'watchdog-timeout' }))
+    expect(out3.ok).toBe(true)
+    if (out3.ok) {
+      cleanups.push(async () => { await out3.stop(); await out3.exited })
+      await out3.handshakeReady
+      expect(await out3.exited).toBe(0)
+      expect((await out3.stop()).confirmed).toBe(true)
+    }
+  })
+
+  it('handles helper_published identity failure, error event, early exit, handshake timeout, PGID failure, and publication errors', async () => {
+    const dir = await makeTempDir('assist-live-failures-')
+    const appData = join(dir, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const bundle = await createFakeSealedBundle(dir, interactiveHelperScript)
+
+    const makeSvc = (overrides: Partial<DesktopAssistHostOps> = {}) => new DesktopAssistService(
+      {},
+      [],
+      makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        ...overrides,
+      }),
+    )
+
+    // 1. Invalid helper_published identity (pid=1, pgid=1).
+    expect(await makeSvc().launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'bad-pgid' }))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('Invalid helper_published identity') as string,
+    })
+
+    // 2. Helper reports error event (with and without explicit reason string).
+    expect(await makeSvc().launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'error-event' }))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: 'simulated-helper-error',
+    })
+    expect(await makeSvc().launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'error-no-reason' }))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: 'supervisor reported launch error',
+    })
+
+    // 2b. Minimal handshake_ready with imageAssistEnabled: true and own AX shell channel disposes channel on stop.
+    const ownAx = createFakeShellChannel()
+    const svcOwnAx = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+      resolveAxCarrierLiveness: () => ownAx,
+      sealedPolicy: makeEnabledPolicy({ imageAssistEnabled: true }),
+    }))
+    const outOwnAx = await svcOwnAx.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'handshake-minimal' }))
+    expect(outOwnAx.ok).toBe(true)
+    if (outOwnAx.ok) {
+      cleanups.push(async () => { await outOwnAx.stop(); await outOwnAx.exited })
+      expect(await outOwnAx.handshakeReady).toEqual({ ok: true })
+      expect((await outOwnAx.stop()).confirmed).toBe(true)
+      expect(await outOwnAx.exited).toBe(0)
+      expect(ownAx.disposedCount()).toBe(1)
+    }
+
+    // 3. Helper exits early with code 7 before publishing.
+    expect(await makeSvc().launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'early-exit' }))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('exited with code 7') as string,
+    })
+
+    // 4. Helper never publishes within helperHandshakeTimeoutMs.
+    expect(await makeSvc({
+      sealedPolicy: makeEnabledPolicy({ helperHandshakeTimeoutMs: 80 }),
+    }).launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'silent-timeout' }))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('did not publish verified helper') as string,
+    })
+
+    // 5. Supervisor fails to establish isolated subordinate PGID (inspectProcess returns undefined).
+    expect(await makeSvc({
+      teardownOps: makeSimulatedTeardownOps(dir, { inspectProcess: () => undefined }).ops,
+    }).launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'happy' }))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('isolated subordinate PGID') as string,
+    })
+
+    // 6. Unexpected error during pending-spawn publication cleans up token and lock cleanly.
+    expect(await makeSvc({
+      teardownOps: makeSimulatedTeardownOps(dir, {
+        writeTempAndFsync: async () => { throw new Error('simulated disk full') },
+      }).ops,
+    }).launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'happy' }))).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('simulated disk full') as string,
+    })
+    // Lock must be released after cleanupPartial!
+    const verifyFree = await acquireDesktopLease(lockFilePath(appData))
+    cleanups.push(() => verifyFree.release())
+  })
+
+  it('cancels and joins cleanup cleanly when plugin disposes during in-flight launch or active run', async () => {
+    const dir = await makeTempDir('assist-dispose-races-')
+    const appData1 = join(dir, 'app-data-1')
+    const appData2 = join(dir, 'app-data-2')
+    const appData3 = join(dir, 'app-data-3')
+    await mkdir(appData1, { recursive: true })
+    await mkdir(appData2, { recursive: true })
+    await mkdir(appData3, { recursive: true })
+    const bundle = await createFakeSealedBundle(dir, interactiveHelperScript)
+
+    // 1. Dispose during prior-run reconciliation (first await).
+    const ctx1 = await createPresetContext()
+    let releaseReconcile!: () => void
+    const reconcileGate = new Promise<void>((r) => { releaseReconcile = r })
+    let enteredReconcile!: () => void
+    const atReconcile = new Promise<void>((r) => { enteredReconcile = r })
+    const svc1 = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData1, {
+      shellLivenessChannel: createFakeShellChannel(),
+      teardownOps: makeSimulatedTeardownOps(dir, {
+        readFileUtf8: async () => {
+          enteredReconcile()
+          await reconcileGate
+          return undefined
+        },
+      }).ops,
+    }))
+    svc1.mountOnContext(ctx1)
+    const p1 = svc1.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'happy' }))
+    await atReconcile
+    const dispose1 = ctx1.fiber.dispose()
+    releaseReconcile()
+    await dispose1
+    expect(await p1).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('disposed') as string,
+    })
+
+    // 2. Dispose while awaiting helper handshake publication.
+    const ctx2 = await createPresetContext()
+    let supSpawnedResolve!: () => void
+    const supSpawnedDone = new Promise<void>((r) => { supSpawnedResolve = r })
+    const svc2 = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData2, {
+      shellLivenessChannel: createFakeShellChannel(),
+      sealedPolicy: makeEnabledPolicy({ helperHandshakeTimeoutMs: 3000 }),
+      teardownOps: makeSimulatedTeardownOps(dir, {
+        fsyncDirectory: async (d) => {
+          await posixFsTeardownOps.fsyncDirectory(d)
+          const cur = await posixFsTeardownOps.readFileUtf8(activeTeardownPath(appData2))
+          if (cur?.includes('"phase": "supervisor-spawned"')) {
+            supSpawnedResolve()
+          }
+        },
+      }).ops,
+    }))
+    svc2.mountOnContext(ctx2)
+    const p2 = svc2.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'silent-timeout' }))
+    await supSpawnedDone
+    await new Promise((r) => { setTimeout(r, 20) })
+    await ctx2.fiber.dispose()
+    expect(await p2).toMatchObject({
+      ok: false,
+      code: 'LAUNCH_FAILED',
+      reason: expect.stringContaining('disposed') as string,
+    })
+
+    // 3. Dispose while an active run is live stops the run and releases the lock.
+    const ctx3 = await createPresetContext()
+    const svc3 = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData3, {
+      shellLivenessChannel: createFakeShellChannel(),
+    }))
+    svc3.mountOnContext(ctx3)
+    const out3 = await svc3.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'happy' }))
+    expect(out3.ok).toBe(true)
+    if (out3.ok) {
+      cleanups.push(async () => { await out3.stop(); await out3.exited })
+      await out3.handshakeReady
+      await ctx3.fiber.dispose()
+      expect(await out3.exited).toBe(0)
+    }
+
+    // 4. Dispose right after pending-spawn publication, right after supervisor-spawned, and right after helper-published.
+    for (const targetPhase of ['pending-spawn', 'supervisor-spawned', 'helper-published'] as const) {
+      const phaseAppData = join(dir, `app-data-${targetPhase}`)
+      await mkdir(phaseAppData, { recursive: true })
+      const ctxPhase = await createPresetContext()
+      let triggerDispose!: () => void
+      const phaseHit = new Promise<void>((r) => { triggerDispose = r })
+      let releaseWrite!: () => void
+      const writeGate = new Promise<void>((r) => { releaseWrite = r })
+      let triggered = false
+      const svcPhase = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, phaseAppData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        teardownOps: makeSimulatedTeardownOps(dir, {
+          fsyncDirectory: async (d) => {
+            await posixFsTeardownOps.fsyncDirectory(d)
+            const cur = await posixFsTeardownOps.readFileUtf8(activeTeardownPath(phaseAppData))
+            if (!triggered && cur?.includes(`"phase": "${targetPhase}"`)) {
+              triggered = true
+              triggerDispose()
+              await writeGate
+            }
+          },
+        }).ops,
+      }))
+      svcPhase.mountOnContext(ctxPhase)
+      const launchP = svcPhase.launchTask(makeLaunchRequest(bundle.fixtureDocPath, { taskText: 'handshake-minimal' }))
+      await phaseHit
+      const dispP = ctxPhase.fiber.dispose()
+      releaseWrite()
+      await dispP
+      expect(await launchP).toMatchObject({
+        ok: false,
+        code: 'LAUNCH_FAILED',
+        reason: expect.stringContaining('disposed') as string,
+      })
+    }
+
+    const freeAfterDispose = await acquireDesktopLease(lockFilePath(appData3))
+    cleanups.push(() => freeAfterDispose.release())
+  })
+})
