@@ -12,7 +12,7 @@
  * zero real `ps`, `lsof`, `stat`, `codesign`, helper binaries, or OS signals ever execute.
  */
 import type { ChildProcess, SpawnOptions, SpawnSyncOptions, SpawnSyncReturns } from 'node:child_process'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -168,6 +168,12 @@ function makeSealedPaths(rootDir: string): SealedAssistBundlePaths {
   return derived
 }
 
+async function ensureExecutableHelper(sealed: SealedAssistBundlePaths): Promise<void> {
+  await mkdir(join(sealed.appRoot, 'Contents/Helpers'), { recursive: true })
+  await writeFile(sealed.helperPath, '#!/bin/sh\nexit 0\n', 'utf8')
+  await chmod(sealed.helperPath, 0o755)
+}
+
 function makeInertTeardownOps(overrides: Partial<TeardownPlatformOps> = {}): TeardownPlatformOps {
   return {
     ...posixFsTeardownOps,
@@ -234,6 +240,7 @@ describe('Target f215a338b4 per-call v4 evidence, read-only history policy, and 
     await mkdir(nestedDir, { recursive: true })
     await mkdir(appData, { recursive: true })
     const sealed = makeSealedPaths(base)
+    await ensureExecutableHelper(sealed)
 
     const sid = SessionId('sess-v4-evidence')
     const orphanSid = SessionId('sess-v4-orphan')
@@ -519,6 +526,7 @@ describe('Target f215a338b4 strict Recovery ABI, TERM->KILL confirmed exit, leas
     await writeFile(join(base, 'real', 'fixtureA.txt'), 'outside')
     await symlink(realSub, join(scopeDir, 'jump'))
     const sealed = makeSealedPaths(base)
+    await ensureExecutableHelper(sealed)
 
     const sid = SessionId('sess-rec-check')
     const dbPath = join(home, 'desktop-assist-actions.sqlite')

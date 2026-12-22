@@ -19,7 +19,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, unlink } from 'node:fs/promises'
 import { connect, createServer, type Socket } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -312,14 +312,19 @@ export interface RecoveryHelperChildHandle {
   readonly exitCode: number | null
   readonly signalCode: NodeJS.Signals | null
   readonly stdout: {
+    readonly readableEnded?: boolean
     on(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+    on(event: 'error', listener: (err: Error) => void): unknown
     once(event: 'end' | 'close', listener: () => void): unknown
     destroy(): unknown
   } | null
-  readonly stderr: { on(event: 'data', listener: () => void): unknown } | null
+  readonly stderr: {
+    on(event: 'data', listener: () => void): unknown
+    on(event: 'error', listener: (err: Error) => void): unknown
+  } | null
   kill(signal?: NodeJS.Signals | number): boolean
+  on(event: 'error', listener: (err: Error) => void): unknown
   once(event: 'spawn', listener: () => void): unknown
-  once(event: 'error', listener: (err: Error) => void): unknown
   once(event: 'exit' | 'close', listener: (code: number | null) => void): unknown
 }
 
@@ -1422,7 +1427,13 @@ export class DesktopAssistService {
     if (resolveCanonicalAssistAppDataDirectory(this.ops.env()) === undefined) {
       return false
     }
-    return this.ops.verifyCarrierAncestry(sealed, 'internal-adhoc', undefined)
+    if (!this.ops.verifyCarrierAncestry(sealed, 'internal-adhoc', undefined)) {
+      return false
+    }
+    if (this.ops.runRecoveryHelper === undefined && !isExecutableRegularFile(sealed.helperPath)) {
+      return false
+    }
+    return true
   }
 
   /**
@@ -1661,6 +1672,9 @@ export class DesktopAssistService {
     }
     const signingMode: AssistSigningVerificationMode = 'internal-adhoc'
     if (!this.ops.verifyCarrierAncestry(sealed, signingMode, undefined)) {
+      return { status: 'unavailable' }
+    }
+    if (this.ops.runRecoveryHelper === undefined && !isExecutableRegularFile(sealed.helperPath)) {
       return { status: 'unavailable' }
     }
 
@@ -2222,6 +2236,11 @@ export class DesktopAssistService {
     let recordPublished = false
     let recordPath = activeTeardownPath(canonicalAppDataDir)
     let currentRecord: ActiveTeardownRecord | undefined
+    let recordPublishChain: Promise<void> = Promise.resolve()
+    let pendingBoundSessionId: string | undefined
+    let activeSessionId: string | undefined
+    let startConfirmedSeen = false
+    let handshakeAccepted = false
     let child: ChildProcess | undefined
     let disposePong: (() => void) | undefined
     let disposeClosed: (() => void) | undefined
@@ -2244,32 +2263,76 @@ export class DesktopAssistService {
       if (sentinel !== undefined) {
         sentinel.closeWrite()
       }
-      if (child !== undefined && child.exitCode === null && child.pid !== undefined && child.pid !== process.pid) {
-        try { child.kill('SIGKILL') } catch { /* already exited */ }
+      if (
+        child !== undefined
+        && child.exitCode === null
+        && child.signalCode === null
+        && child.pid !== undefined
+        && child.pid !== process.pid
+      ) {
+        const dyingChild = child
+        const waitChildExit = new Promise<void>((resolveWait) => {
+          const t = setTimeout(() => { resolveWait() }, 250)
+          t.unref()
+          dyingChild.once('exit', () => { clearTimeout(t); resolveWait() })
+          dyingChild.once('close', () => { clearTimeout(t); resolveWait() })
+        })
+        try { dyingChild.kill('SIGKILL') } catch { /* already exited */ }
+        await waitChildExit
       }
+      /* Give the kernel/Node socketpair reader one tick to observe EOF from the closed child sentinel fd. */
+      if (sentinel !== undefined && !sentinel.isEof()) {
+        await new Promise<void>((r) => { setTimeout(r, 20) })
+      }
+      /* Serialize any queued active-teardown.json writes BEFORE partial teardown! */
+      await recordPublishChain
+      let allowLeaseRelease = true
       if (recordPublished && currentRecord !== undefined) {
         const opsToUse = runTeardownOps ?? this.ops.teardownOps
         const combinedBudgetMs = (this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit)
           + this.policy.helperShutdownGraceMs
+        const recordForPartial: ActiveTeardownRecord = {
+          ...currentRecord,
+          ...(pendingBoundSessionId === undefined ? {} : { boundSessionId: pendingBoundSessionId }),
+          ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+        }
+        const proofState = { published: false }
         try {
-          await teardownLiveAssistRun(
+          const partialResult = await teardownLiveAssistRun(
             recordPath,
-            currentRecord,
+            recordForPartial,
             {
               deadlineMs: opsToUse.nowMs() + combinedBudgetMs,
               shutdownGraceMs: this.policy.helperShutdownGraceMs,
             },
             opsToUse,
+            {
+              onBeforeRemoveRecord: async (rec) => {
+                /* Use the EXACT same bound-owner proof handoff as live stop() and cold reconcilePendingRun()!
+                   If handoff fails, teardownLiveAssistRun retains active-teardown.json fail-closed. */
+                proofState.published = await this.publishBoundTeardownProofBeforeUnlink(rec, canonicalAppDataDir, {
+                  isLiveRun: true,
+                  liveRunStarted: handshakeAccepted || startConfirmedSeen,
+                })
+              },
+            },
           )
+          if (partialResult.confirmed && (proofState.published || activeSessionId !== undefined)) {
+            const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
+            if (!dbFlush.allCommitted) {
+              this.schedulePendingConfirmationRetry()
+            }
+          }
+          allowLeaseRelease = partialResult.confirmed || partialResult.removedRecord
         } catch {
-          // Best-effort cleanup on launch failure/cancellation.
+          allowLeaseRelease = false
         }
       } else if (createdTokenPath !== undefined) {
         /* Unlink unpublished token file so setup exceptions leave zero stray tokens on disk! */
         try { await unlink(createdTokenPath) } catch { /* absent */ }
       }
       sentinel?.closeRead()
-      if (leaseSet !== undefined) {
+      if (leaseSet !== undefined && allowLeaseRelease) {
         const ls = leaseSet
         leaseSet = undefined
         try { await ls.release() } catch { /* ignore */ }
@@ -2297,6 +2360,7 @@ export class DesktopAssistService {
       const runId = `assist_${randomUUID()}`
       const runTicketId = randomUUID()
       const boundSessionId = `sess_${runTicketId}`
+      pendingBoundSessionId = boundSessionId
       recordPath = activeTeardownPath(canonicalAppDataDir)
       const tokenPath = launchTokenPath(canonicalAppDataDir, runId)
       /* Keep Unix socket path short (< 32 bytes) in /tmp independent of HOME / Application Support length (macOS SUN_LEN=104). */
@@ -2474,7 +2538,6 @@ export class DesktopAssistService {
 
       /* Serialize all subsequent active-teardown.json updates (helper-published + sessionId enrichment)
          so concurrent handshake_ready and helper_published events can never drop sessionId on disk! */
-      let recordPublishChain: Promise<void> = Promise.resolve()
       const enqueueRecordPublish = (
         mutate: (latest: ActiveTeardownRecord) => ActiveTeardownRecord,
       ): Promise<void> => {
@@ -2526,16 +2589,14 @@ export class DesktopAssistService {
         resolveHandshakeReady(v)
       }
 
-      let activeSessionId: string | undefined
-      let startConfirmedSeen = false
       let nativeStopSeen = false
       let lastNativeMonotonicNs = -1
       let lastNativeRevocationSeq = -1
       let lastNativeEventKey: string | undefined
       let handshakeSeen = false
-      let handshakeAccepted = false
       let handshakeFailedError: string | undefined
       let linkageViolatedError: string | undefined
+      let terminalResultReceived = false
       let terminalResultSettled = false
       let terminalResult: DesktopAssistTerminalResult | undefined
       let resolveTerminalResult!: (res: DesktopAssistTerminalResult | undefined) => void
@@ -2763,10 +2824,11 @@ export class DesktopAssistService {
               })
             } else if (ev.type === 'worker_result') {
               if (linkageViolatedError !== undefined) return
-              if (terminalResultSettled) {
+              if (terminalResultReceived || terminalResultSettled) {
                 abortOnLinkageViolation('SESSION_LINKAGE_CONFLICT', 'duplicate worker_result event received')
                 return
               }
+              terminalResultReceived = true
               if (!handshakeSeen) {
                 abortOnLinkageViolation('UNEXPECTED_PRE_HANDSHAKE_RESULT', 'worker_result arrived before handshake_ready')
                 return
@@ -3389,8 +3451,9 @@ export function runRecoveryHelperProcess(
     let spawnSucceeded = false
     let exited = false
     let exitCode = -1
+    let stdoutEnded = false
     let stdoutClosed = false
-    let childClosed = false
+    let streamErrored = false
     let stdout = ''
     let stdoutBytes = 0
     let stdoutOverflow = false
@@ -3414,6 +3477,7 @@ export function runRecoveryHelperProcess(
       spawnSucceeded = true
     }
     if (child.stdout === null) {
+      stdoutEnded = true
       stdoutClosed = true
     }
 
@@ -3442,10 +3506,10 @@ export function runRecoveryHelperProcess(
     }
 
     const checkComplete = (): void => {
-      if (!exited) return
-      if (stdoutClosed || childClosed) {
-        finish(timedOutOrAborted ? -1 : exitCode, stdout, true, stdoutOverflow || timedOutOrAborted)
-      }
+      if (!exited || !stdoutClosed) return
+      const prematureOrErrored = !stdoutEnded || streamErrored
+      const rejected = stdoutOverflow || timedOutOrAborted || prematureOrErrored
+      finish(rejected ? -1 : exitCode, stdout, true, rejected)
     }
 
     const terminateAndAwaitExit = (): void => {
@@ -3454,7 +3518,7 @@ export function runRecoveryHelperProcess(
         exited = true
         exitCode = child.exitCode ?? -1
         resolveLateExit()
-        if (!stdoutClosed && !childClosed) {
+        if (!stdoutClosed) {
           try { child.stdout?.destroy() } catch { /* ignore */ }
           stdoutClosed = true
         }
@@ -3494,6 +3558,11 @@ export function runRecoveryHelperProcess(
     child.once('spawn', () => {
       spawnSucceeded = true
     })
+    child.stdout?.on('error', () => {
+      streamErrored = true
+      stdoutClosed = true
+      checkComplete()
+    })
     child.stdout?.on('data', (chunk: Buffer | string) => {
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       stdoutBytes += buf.byteLength
@@ -3506,21 +3575,27 @@ export function runRecoveryHelperProcess(
       }
     })
     child.stdout?.once('end', () => {
+      stdoutEnded = true
       stdoutClosed = true
       checkComplete()
     })
     child.stdout?.once('close', () => {
+      if (child.stdout?.readableEnded === true) {
+        stdoutEnded = true
+      }
       stdoutClosed = true
       checkComplete()
     })
+    child.stderr?.on('error', () => { /* handle stderr errors without throwing unhandled */ })
     child.stderr?.on('data', () => { /* drain stderr so child never blocks on pipe buffer */ })
-    child.once('error', () => {
+    /* Keep error listener attached through final join so repeated async errors on live handles never throw! */
+    child.on('error', () => {
       /* ONLY a pre-spawn error (never created a PID) confirms no live child exists!
          Any post-spawn error (kill/stdio/request failure) MUST NOT claim exited=true! */
       if (!spawnSucceeded && child.pid === undefined) {
         exited = true
+        stdoutEnded = true
         stdoutClosed = true
-        childClosed = true
         resolveLateExit()
         finish(-1, stdout, true, false)
         return
@@ -3531,7 +3606,7 @@ export function runRecoveryHelperProcess(
       exited = true
       if (code !== null) exitCode = code
       resolveLateExit()
-      if (timedOutOrAborted && !stdoutClosed && !childClosed) {
+      if (timedOutOrAborted && !stdoutClosed) {
         try { child.stdout?.destroy() } catch { /* ignore */ }
         stdoutClosed = true
       }
@@ -3540,12 +3615,24 @@ export function runRecoveryHelperProcess(
     child.once('close', (code) => {
       exited = true
       if (code !== null) exitCode = code
-      stdoutClosed = true
-      childClosed = true
+      if (child.stdout?.readableEnded === true) {
+        stdoutEnded = true
+        stdoutClosed = true
+      }
       resolveLateExit()
       checkComplete()
     })
   })
+}
+
+function isExecutableRegularFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false
+    accessSync(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function defaultRunRecoveryHelper(

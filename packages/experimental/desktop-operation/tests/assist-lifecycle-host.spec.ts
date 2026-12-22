@@ -1524,4 +1524,185 @@ rl.on('line', (line) => {
       }
     }
   })
+
+  it('preserves bound teardown proof in cleanupPartial on phase-3 disposal/write-rejection (live or exited) and aborts synchronous burst worker_result duplicates (audit40)', async () => {
+    const partialHelperScript = `
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedTask = (dshHome, sessionId) => {
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify({
+        schemaRevision: 3,
+        sessionId,
+        createdAtMs: Date.now(),
+        appDisplayName: 'Partial Cleanup Fixture',
+        mode: 'edit',
+        teardownConfirmed: false,
+      }),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+ctrl.on('end', () => { __cleanExit(0) })
+ctrl.on('close', () => { __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'exit-4-before-ready'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const ownSid = 'sess_' + ticketId
+    seedTask(msg.helperConfig?.dshHome || '', ownSid)
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    if (mode === 'exit-4-before-ready') {
+      setTimeout(() => {
+        __clearMarker()
+        process.exit(4)
+      }, 15)
+    } else if (mode === 'burst-results') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'first' })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'failed', verifiedEdits: 0, summary: 'second' })
+    }
+  } else if (msg.type === 'stop') {
+    __cleanExit(0)
+  }
+})
+`
+    /* 1. Dispose during phase-3 helper-published write (both while child is live AND after child exits 4):
+       cleanupPartial MUST run bound-owner proof handoff, confirming ONLY bound own row and leaving other-session false! */
+    for (const scenario of ['dispose-live', 'dispose-exited', 'reject-write-exited'] as const) {
+      const dir = await makeTempDir(`assist-partial-${scenario}-`)
+      const appData = join(dir, 'app-data')
+      await mkdir(appData, { recursive: true })
+      const dbPath = join(dir, 'desktop-assist-actions.sqlite')
+      const w = await AssistActionsWriter.open(dbPath, 100)
+      w.recordTaskStart({
+        sessionId: 'other-session',
+        createdAtMs: 1000,
+        appDisplayName: 'Unrelated Foreign Task',
+        mode: 'edit',
+        teardownConfirmed: false,
+      })
+      w.close()
+
+      const bundle = await createFakeSealedBundle(dir, partialHelperScript)
+      const ctx = await createPresetContext()
+      let releaseGate!: () => void
+      const writeGate = new Promise<void>((r) => { releaseGate = r })
+      let hitPhase3!: () => void
+      const atPhase3 = new Promise<void>((r) => { hitPhase3 = r })
+      let phase3Seen = false
+
+      const svc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: createFakeShellChannel(),
+        teardownOps: makeSimulatedTeardownOps(dir, {
+          writeTempAndFsync: async (tempPath, content) => {
+            if (!phase3Seen && content.includes('"phase": "helper-published"')) {
+              phase3Seen = true
+              if (scenario === 'reject-write-exited') {
+                throw new Error('simulated phase-3 publish write failure')
+              }
+              hitPhase3()
+              await writeGate
+            }
+            await posixFsTeardownOps.writeTempAndFsync(tempPath, content)
+          },
+        }).ops,
+      }))
+      svc.mountOnContext(ctx)
+
+      const launchP = svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, {
+        mode: 'edit',
+        taskText: scenario === 'dispose-live' ? 'stay-live' : 'exit-4-before-ready',
+      }))
+
+      if (scenario !== 'reject-write-exited') {
+        await atPhase3
+        if (scenario === 'dispose-exited') {
+          await new Promise(r => setTimeout(r, 40))
+        }
+        const disposeP = ctx.fiber.dispose()
+        releaseGate()
+        await disposeP
+      }
+
+      const outcome = await launchP
+      expect(outcome.ok, scenario).toBe(false)
+
+      const overview = await svc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+      expect(overview.status, scenario).toBe('ok')
+      if (overview.status === 'ok') {
+        const foreign = overview.tasks.find(t => t.sessionId === 'other-session')
+        const own = overview.tasks.find(t => t.sessionId !== 'other-session')
+        expect(foreign?.teardownConfirmed, `${scenario}: foreign row stays false`).toBe(false)
+        expect(own?.teardownConfirmed, `${scenario}: bound own row MUST confirm via cleanupPartial`).toBe(true)
+      }
+    }
+
+    /* 2. Synchronous burst of duplicate worker_result lines while handshake persistence is pending MUST abort both! */
+    const burstDir = await makeTempDir('assist-burst-results-')
+    const burstAppData = join(burstDir, 'app-data')
+    await mkdir(burstAppData, { recursive: true })
+    const wBurst = await AssistActionsWriter.open(join(burstDir, 'desktop-assist-actions.sqlite'), 100)
+    wBurst.recordTaskStart({
+      sessionId: 'other-session',
+      createdAtMs: 1000,
+      appDisplayName: 'Unrelated Foreign Task',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    wBurst.close()
+    const burstBundle = await createFakeSealedBundle(burstDir, partialHelperScript)
+    const forwardedResults: string[] = []
+    const burstSvc = new DesktopAssistService({}, [], makeHostOps(burstBundle.nodePath, burstDir, burstAppData, {
+      shellLivenessChannel: createFakeShellChannel(),
+      teardownOps: makeSimulatedTeardownOps(burstDir).ops,
+    }))
+    const burstOut = await burstSvc.launchTask(makeLaunchRequest(burstBundle.fixtureDocPath, {
+      mode: 'edit',
+      taskText: 'burst-results',
+      onEvent: (ev) => {
+        if (ev.type === 'worker_result') forwardedResults.push(ev.sessionId)
+      },
+    }))
+    expect(burstOut.ok).toBe(true)
+    if (burstOut.ok) {
+      const burstRes = await burstOut.result
+      expect(burstRes?.outcome).toBe('failed')
+      expect(forwardedResults).toEqual([])
+      expect((await burstOut.stop()).confirmed).toBe(true)
+      await burstOut.exited
+    }
+    const burstOverview = await burstSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(burstOverview.status).toBe('ok')
+    if (burstOverview.status === 'ok') {
+      expect(burstOverview.tasks.find(t => t.sessionId === 'other-session')?.teardownConfirmed).toBe(false)
+      expect(burstOverview.tasks.find(t => t.sessionId !== 'other-session')?.teardownConfirmed).toBe(true)
+    }
+  })
 })

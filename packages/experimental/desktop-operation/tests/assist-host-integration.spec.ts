@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { closeSync, openSync } from 'node:fs'
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -2221,7 +2221,52 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(overRes.exited).toBe(true)
     expect(overRes.overflow).toBe(true)
 
-    /* 6. Delayed stdout close after exit hits shared deadline -> exited=true (lease releasable) & overflow=true (output rejected). */
+    /* 6. Premature stdout close (silent destroy before end), stdout read error (zero unhandled error),
+       and repeated async child errors (no throw) MUST reject incomplete output cleanly! */
+    const silentPremature = createInertChild()
+    const silentPrematureP = runRecoveryHelperProcess(sealed, [], [], 500, undefined, () => silentPremature.child)
+    silentPremature.stdout.write(`${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`)
+    silentPremature.finishExit(0)
+    silentPremature.stdout.destroy()
+    const silentPrematureRes = await silentPrematureP
+    expect(silentPrematureRes.exited).toBe(true)
+    expect(silentPrematureRes.overflow).toBe(true)
+
+    const errStreamChild = createInertChild()
+    const errStreamP = runRecoveryHelperProcess(sealed, [], [], 500, undefined, () => errStreamChild.child)
+    errStreamChild.stdout.write(`${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`)
+    errStreamChild.finishExit(0)
+    errStreamChild.stdout.destroy(new Error('simulated EIO read error'))
+    const errStreamRes = await errStreamP
+    expect(errStreamRes.exited).toBe(true)
+    expect(errStreamRes.overflow).toBe(true)
+
+    const repeatErrChild = createInertChild({
+      onKill: (sig, h) => {
+        if (sig === 'SIGTERM') {
+          h.emit('error', new Error('first synthetic async error'))
+          h.emit('error', new Error('second synthetic async error'))
+        }
+      },
+    })
+    const repeatErrAc = new AbortController()
+    const repeatErrP = runRecoveryHelperProcess(sealed, [], [], 500, repeatErrAc.signal, () => repeatErrChild.child)
+    repeatErrAc.abort()
+    const repeatErrRes = await repeatErrP
+    expect(repeatErrRes.exited).toBe(false)
+    expect(repeatErrChild.signals).toEqual(['SIGTERM', 'SIGKILL'])
+
+    const cleanEndChild = createInertChild()
+    const cleanEndP = runRecoveryHelperProcess(sealed, [], [], 500, undefined, () => cleanEndChild.child)
+    cleanEndChild.stdout.write(`${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`)
+    cleanEndChild.stdout.end()
+    cleanEndChild.finishExit(0)
+    const cleanEndRes = await cleanEndP
+    expect(cleanEndRes.exited).toBe(true)
+    expect(cleanEndRes.overflow).toBe(false)
+    expect(cleanEndRes.exitCode).toBe(0)
+
+    /* 7. Delayed stdout close after exit hits shared deadline -> exited=true (lease releasable) & overflow=true (output rejected). */
     const hungOutChild = createInertChild()
     const hungOutPromise = runRecoveryHelperProcess(sealed, [], [], 60, undefined, () => hungOutChild.child)
     hungOutChild.stdout.write(`${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`)
@@ -2481,5 +2526,117 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(disposeCloses).toBe(0)
     expect(disposeCase.stdin.listenerCount('end')).toBe(0)
     expect(disposeCase.stdin.listenerCount('close')).toBe(0)
+  })
+
+  it('requires locally available executable production helper before reporting selected or orphan recoveryEligible (round2 finding 2)', async () => {
+    const root = await makeTempDir()
+    const home = join(root, 'home')
+    const appData = join(root, 'app-data')
+    const sessionsDir = join(home, 'sessions', '_no-cwd')
+    const appRoot = join(root, 'OctopusAvail.app')
+    const nodePath = join(appRoot, 'Contents/Resources/resources/node')
+    const helperPath = join(appRoot, 'Contents/Helpers/octopus-assist-helper')
+    await mkdir(appData, { recursive: true })
+    await mkdir(sessionsDir, { recursive: true })
+    await mkdir(join(appRoot, 'Contents/Resources/resources'), { recursive: true })
+    await writeFile(nodePath, '#!/bin/sh\nexit 0\n', 'utf8')
+
+    const presentSid = SessionId('sess-avail-present-1')
+    const orphanSid = SessionId('sess-avail-orphan-1')
+    await writeFile(
+      join(sessionsDir, `${presentSid}.jsonl`),
+      `${JSON.stringify({ version: 4, id: presentSid, createdAt: 1000, isSeeded: false, agentPreset: DESKTOP_ASSIST_PRESET_ID })}\n`,
+    )
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    for (const sid of [presentSid, orphanSid]) {
+      writer.recordTaskStart({
+        sessionId: sid,
+        createdAtMs: 1000,
+        appDisplayName: `Avail ${sid}`,
+        mode: 'edit',
+        teardownConfirmed: false,
+        targetAppInstance: { pid: 4444, startTimeMs: 123456, bundleId: 'dev.octopus.two-window' },
+      })
+      writer.persistPrepared({
+        actionId: `act-${sid}`,
+        sessionId: sid,
+        toolCallId: `tc-${sid}`,
+        fieldLabel: 'Amount',
+        windowRef: 'win_0_r1',
+        controlRef: 'ctrl_1',
+        documentId: 'file:///tmp/fixtureA',
+        controlIdentifier: 'amount-field',
+        sanitizedEvidence: 'prep',
+        createdAtMs: 1001,
+        updatedAtMs: 1001,
+      })
+      writer.markTaskTeardownConfirmed(sid)
+    }
+    writer.close()
+
+    /* Production path (no runRecoveryHelper override) with verified ancestry! */
+    const prodSvc = new DesktopAssistService({}, [], {
+      execPath: () => nodePath,
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeFakeTeardownOps(),
+      verifyCarrierAncestry: () => true,
+    })
+
+    /* 1. Missing helper -> BOTH selected and orphan return recoveryEligible: false, runRecoveryCheck returns unavailable! */
+    const missingSel = await prodSvc.readRecoveryActions({ kind: 'session', sessionId: presentSid })
+    const missingOrph = await prodSvc.readRecoveryActions({ kind: 'orphaned' })
+    expect(missingSel.status === 'ok' && missingSel.actions[0]?.recoveryEligible).toBe(false)
+    expect(missingOrph.status === 'ok' && missingOrph.actions[0]?.recoveryEligible).toBe(false)
+    expect(await prodSvc.runRecoveryCheck({ sessionId: presentSid, actionId: `act-${presentSid}` }))
+      .toEqual({ status: 'unavailable' })
+
+    /* 2. Directory at helperPath -> recoveryEligible: false on both! */
+    await mkdir(helperPath, { recursive: true })
+    const dirSel = await prodSvc.readRecoveryActions({ kind: 'session', sessionId: presentSid })
+    const dirOrph = await prodSvc.readRecoveryActions({ kind: 'orphaned' })
+    expect(dirSel.status === 'ok' && dirSel.actions[0]?.recoveryEligible).toBe(false)
+    expect(dirOrph.status === 'ok' && dirOrph.actions[0]?.recoveryEligible).toBe(false)
+    await rm(helperPath, { recursive: true, force: true })
+
+    /* 3. Non-executable regular file (0o644) -> recoveryEligible: false on both and runRecoveryCheck unavailable! */
+    await writeFile(helperPath, '#!/bin/sh\nexit 0\n', { mode: 0o644 })
+    const nonExecSel = await prodSvc.readRecoveryActions({ kind: 'session', sessionId: presentSid })
+    const nonExecOrph = await prodSvc.readRecoveryActions({ kind: 'orphaned' })
+    expect(nonExecSel.status === 'ok' && nonExecSel.actions[0]?.recoveryEligible).toBe(false)
+    expect(nonExecOrph.status === 'ok' && nonExecOrph.actions[0]?.recoveryEligible).toBe(false)
+    expect(await prodSvc.runRecoveryCheck({ sessionId: presentSid, actionId: `act-${presentSid}` }))
+      .toEqual({ status: 'unavailable' })
+
+    /* 4. Executable regular file (0o755) -> recoveryEligible: true on BOTH selected and orphaned! */
+    await chmod(helperPath, 0o755)
+    const execSel = await prodSvc.readRecoveryActions({ kind: 'session', sessionId: presentSid })
+    const execOrph = await prodSvc.readRecoveryActions({ kind: 'orphaned' })
+    expect(execSel.status === 'ok' && execSel.actions[0]?.recoveryEligible).toBe(true)
+    expect(execOrph.status === 'ok' && execOrph.actions[0]?.recoveryEligible).toBe(true)
+
+    /* 5. Injected test runner remains possible without an on-disk helper binary! */
+    await rm(helperPath, { force: true })
+    const injectedSvc = new DesktopAssistService({}, [], {
+      execPath: () => nodePath,
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeFakeTeardownOps(),
+      verifyCarrierAncestry: () => true,
+      runRecoveryHelper: async () => ({
+        exitCode: 0,
+        stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: true })}\n`,
+        exited: true,
+      }),
+    })
+    const injSel = await injectedSvc.readRecoveryActions({ kind: 'session', sessionId: presentSid })
+    expect(injSel.status === 'ok' && injSel.actions[0]?.recoveryEligible).toBe(true)
+    expect(await injectedSvc.runRecoveryCheck({ sessionId: presentSid, actionId: `act-${presentSid}` }))
+      .toEqual({ status: 'checked', empty: true })
   })
 })
