@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { closeSync, openSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { PassThrough } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
@@ -22,12 +24,16 @@ import {
 } from '../src/assist-config.ts'
 import { AssistActionsWriter } from '../src/assist-actions-store.ts'
 import {
+  createDarwinAxCarrierLivenessChannel,
   createDarwinTeardownPlatformOps,
   deriveSealedAppBundlePaths,
   DesktopAssistService,
   parseLsofDescriptorOutput,
+  runRecoveryHelperProcess,
   type CarrierShellLivenessChannel,
   type DesktopAssistHostOps,
+  type LivenessProbeChildHandle,
+  type RecoveryHelperChildHandle,
 } from '../src/assist-host.ts'
 import {
   canonicalizeDocumentScopeIdentity,
@@ -46,6 +52,7 @@ import {
   publishActiveTeardownRecord,
   publishPendingTeardownConfirmation,
   reconcileReplacementTeardown,
+  type ProcessIdentityProbe,
   type TeardownPlatformOps,
 } from '../src/assist-teardown.ts'
 
@@ -1985,5 +1992,459 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     expect(await verifiedSvc.runRecoveryCheck({ sessionId: orphanSid, actionId: `act-${orphanSid}` })).toEqual({ status: 'unavailable' })
     /* Valid present assist session still passes when unrelated file is corrupt, while corrupt stem itself fails closed. */
     expect((await verifiedSvc.readRecoveryActions({ kind: 'session', sessionId: validSid })).status).toBe('ok')
+  })
+
+  it('rejects conflicting bound/reported durable records, retains unavailable bound-only cold proofs, and allows provably pre-Start cleanup', async () => {
+    const home = await makeTempDir()
+    const appData = join(home, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+    const recPath = activeTeardownPath(appData)
+    const tokenPath = launchTokenPath(appData, 'run-cold-link')
+    const baseRecord = {
+      schemaVersion: 1 as const,
+      runId: 'run-cold-link',
+      phase: 'helper-published' as const,
+      createdAtMs: Date.now(),
+      canonicalLockPath: join(appData, 'agent-desktop.lock'),
+      legacyLockPaths: [],
+      tokenPath,
+      tokenDev: '1',
+      tokenInode: '2',
+      supervisorPid: 9401,
+      supervisorPgid: 9401,
+      supervisorStartTime: 'Mon Dec 22 00:00:00 2026',
+      supervisorPath: '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      helperPid: 9402,
+      helperPgid: 9402,
+      helperStartTime: 'Mon Dec 22 00:00:00 2026',
+      helperPath: '/Applications/octopus_DSH.app/Contents/Helpers/octopus-assist-helper',
+    }
+
+    /* 1. parseActiveTeardownRecord MUST reject conflicting boundSessionId vs sessionId, while preserving legacy sessionId-only! */
+    expect(parseActiveTeardownRecord(JSON.stringify({
+      ...baseRecord,
+      boundSessionId: 'sess-own-1',
+      sessionId: 'sess-foreign-2',
+    }))).toBeUndefined()
+    expect(parseActiveTeardownRecord(JSON.stringify({
+      ...baseRecord,
+      sessionId: 'sess-legacy-1',
+    }))?.sessionId).toBe('sess-legacy-1')
+
+    const quietOps: TeardownPlatformOps = {
+      ...posixFsTeardownOps,
+      nowMs: () => Date.now(),
+      sleep: () => Promise.resolve(),
+      inspectProcess: () => undefined,
+      probeProcessGroupAlive: () => false,
+      signalProcess: () => 'esrch',
+      waitpidNoHang: () => 'exited',
+      scanTokenHolders: async () => ({ complete: true, holders: [] }),
+      probeSentinelEof: async () => true,
+      probeFlockFree: async () => true,
+    }
+    const makeSvc = () => new DesktopAssistService({}, [], {
+      execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: quietOps,
+      verifyCarrierAncestry: () => false,
+    })
+
+    /* 2. bound-missing-traces: helper-published with boundSessionId (not marked startConfirmed:false) + missing DB fails closed! */
+    await publishActiveTeardownRecord(recPath, { ...baseRecord, boundSessionId: 'sess-own-cold' }, posixFsTeardownOps)
+    expect((await makeSvc().reconcilePendingRun()).confirmed).toBe(false)
+    expect(await posixFsTeardownOps.readFileUtf8(recPath)).toBeDefined()
+
+    /* 3. bound-missing-extra: DB exists with ONLY unrelated row -> still fails closed and retains record! */
+    const w1 = await AssistActionsWriter.open(dbPath, 100)
+    w1.recordTaskStart({
+      sessionId: 'sess-unrelated-cold',
+      createdAtMs: 1000,
+      appDisplayName: 'Unrelated',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    w1.close()
+    expect((await makeSvc().reconcilePendingRun()).confirmed).toBe(false)
+    expect(await posixFsTeardownOps.readFileUtf8(recPath)).toBeDefined()
+
+    /* 4. Restore own row -> reconcilePendingRun recovers and confirms ONLY sess-own-cold! */
+    const w2 = await AssistActionsWriter.open(dbPath, 100)
+    w2.recordTaskStart({
+      sessionId: 'sess-own-cold',
+      createdAtMs: 1000,
+      appDisplayName: 'Own Cold',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    w2.close()
+    expect((await makeSvc().reconcilePendingRun()).confirmed).toBe(true)
+    const snap = await makeSvc().readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(snap.status).toBe('ok')
+    if (snap.status === 'ok') {
+      expect(snap.tasks.find(t => t.sessionId === 'sess-own-cold')?.teardownConfirmed).toBe(true)
+      expect(snap.tasks.find(t => t.sessionId === 'sess-unrelated-cold')?.teardownConfirmed).toBe(false)
+    }
+
+    /* 5. Provably pre-Start crash (startConfirmed: false, no row, no trace) recovers cleanly without lockout! */
+    await publishActiveTeardownRecord(recPath, {
+      ...baseRecord,
+      runId: 'run-pre-start-empty',
+      boundSessionId: 'sess-never-started',
+      startConfirmed: false,
+    }, posixFsTeardownOps)
+    expect((await makeSvc().reconcilePendingRun()).confirmed).toBe(true)
+  })
+
+  it('guards recovery child runner against pre-abort, post-spawn errors, overflow, delayed stdout close, and retains lease ownership until late exit', async () => {
+    const sealed = deriveSealedAppBundlePaths('/Applications/octopus_DSH.app/Contents/Resources/resources/node')
+    expect(sealed).toBeDefined()
+    if (sealed === undefined) return
+
+    class InertChild extends EventEmitter implements RecoveryHelperChildHandle {
+      readonly stdout = new PassThrough()
+      readonly stderr = new PassThrough()
+      readonly signals: string[] = []
+      pid: number | undefined
+      exitCode: number | null = null
+      signalCode: NodeJS.Signals | null = null
+      private readonly onKillCb: ((sig: string, handle: InertChild) => void) | undefined
+
+      constructor(opts?: {
+        readonly pid?: number | undefined
+        readonly onKill?: (sig: string, handle: InertChild) => void
+      }) {
+        super()
+        this.pid = opts && 'pid' in opts ? opts.pid : 98001
+        this.onKillCb = opts?.onKill
+      }
+
+      kill(sig?: NodeJS.Signals | number): boolean {
+        const name = String(sig ?? 'SIGTERM')
+        this.signals.push(name)
+        this.onKillCb?.(name, this)
+        return true
+      }
+
+      finishExit(code: number | null, sig: NodeJS.Signals | null = null): void {
+        this.exitCode = code
+        this.signalCode = sig
+        this.emit('exit', code, sig)
+      }
+
+      finishClose(code: number | null): void {
+        this.exitCode = code
+        this.stdout.end()
+        this.emit('close', code, null)
+      }
+    }
+
+    const createInertChild = (opts?: {
+      readonly pid?: number | undefined
+      readonly onKill?: (sig: string, handle: InertChild) => void
+    }) => {
+      const child = new InertChild(opts)
+      return {
+        child,
+        stdout: child.stdout,
+        signals: child.signals,
+        finishExit: (code: number | null, sig?: NodeJS.Signals | null) => { child.finishExit(code, sig) },
+        finishClose: (code: number | null) => { child.finishClose(code) },
+      }
+    }
+
+    /* 1. Pre-aborted AbortSignal returns cleanly with zero ReferenceError and never spawns! */
+    const preCtrl = new AbortController()
+    preCtrl.abort()
+    let preSpawned = false
+    const preRes = await runRecoveryHelperProcess(sealed, [], [], 200, preCtrl.signal, () => {
+      preSpawned = true
+      return createInertChild().child
+    })
+    expect(preSpawned).toBe(false)
+    expect(preRes).toMatchObject({ exited: true, exitCode: -1, overflow: false })
+
+    /* 2. Delayed exit after SIGTERM waits for actual exit rather than resolving prematurely. */
+    const delayChild = createInertChild({
+      onKill: (sig, h) => {
+        if (sig === 'SIGTERM') {
+          setTimeout(() => { h.finishExit(null, 'SIGTERM') }, 35)
+        }
+      },
+    })
+    const delayCtrl = new AbortController()
+    const delayPromise = runRecoveryHelperProcess(sealed, [], [], 500, delayCtrl.signal, () => delayChild.child)
+    delayCtrl.abort()
+    const delayRes = await delayPromise
+    expect(delayRes.exited).toBe(true)
+    expect(delayChild.signals).toEqual(['SIGTERM'])
+
+    /* 3. Post-spawn child error with null exitCode/signalCode MUST NOT claim exited=true! */
+    const errChild = createInertChild({
+      onKill: (sig, h) => {
+        if (sig === 'SIGTERM') {
+          h.emit('error', new Error('simulated kill error'))
+        }
+      },
+    })
+    const errCtrl = new AbortController()
+    const errPromise = runRecoveryHelperProcess(sealed, [], [], 500, errCtrl.signal, () => errChild.child)
+    errCtrl.abort()
+    const errRes = await errPromise
+    expect(errRes.exited).toBe(false)
+    expect(errChild.signals).toEqual(['SIGTERM', 'SIGKILL'])
+    expect(errRes.lateExit).toBeDefined()
+
+    /* 4. Late malformed chunk emitted AFTER exit and BEFORE stdout close is captured (never ignored)! */
+    const lateOutChild = createInertChild()
+    const lateOutPromise = runRecoveryHelperProcess(sealed, [], [], 500, undefined, () => lateOutChild.child)
+    lateOutChild.stdout.write(`${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`)
+    lateOutChild.finishExit(0)
+    setTimeout(() => {
+      lateOutChild.stdout.write('trailing-garbage\n')
+      lateOutChild.stdout.end()
+    }, 15)
+    const lateOutRes = await lateOutPromise
+    expect(lateOutRes.exited).toBe(true)
+    expect(lateOutRes.stdout).toContain('trailing-garbage')
+
+    /* 5. Stdout overflow (> 32 KiB padding before valid JSON) explicitly sets overflow=true! */
+    const overChild = createInertChild()
+    const overPromise = runRecoveryHelperProcess(sealed, [], [], 500, undefined, () => overChild.child)
+    overChild.stdout.write(`${' '.repeat(33_000)}${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`)
+    overChild.finishClose(0)
+    const overRes = await overPromise
+    expect(overRes.exited).toBe(true)
+    expect(overRes.overflow).toBe(true)
+
+    /* 6. Delayed stdout close after exit hits shared deadline -> exited=true (lease releasable) & overflow=true (output rejected). */
+    const hungOutChild = createInertChild()
+    const hungOutPromise = runRecoveryHelperProcess(sealed, [], [], 60, undefined, () => hungOutChild.child)
+    hungOutChild.stdout.write(`${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`)
+    hungOutChild.finishExit(0)
+    const hungOutRes = await hungOutPromise
+    expect(hungOutRes.exited).toBe(true)
+    expect(hungOutRes.overflow).toBe(true)
+
+    /* 7. Host runRecoveryCheck retains lease ownership while unresolved child is live and releases ONLY on lateExit! */
+    const home = await makeTempDir()
+    const appData = join(home, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+    const sid = SessionId('sess-rec-retain-1')
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    writer.recordTaskStart({
+      sessionId: sid,
+      createdAtMs: 1000,
+      appDisplayName: 'Retain Ownership Fixture',
+      mode: 'edit',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 4444, startTimeMs: 123456, bundleId: 'dev.octopus.two-window' },
+    })
+    writer.persistPrepared({
+      actionId: 'act-retain-1',
+      sessionId: sid,
+      toolCallId: 'tc-retain-1',
+      fieldLabel: 'Notes',
+      windowRef: 'win_0_r1',
+      controlRef: 'ctrl_1',
+      documentId: 'file:///tmp/fixtureA',
+      controlIdentifier: 'notes-field',
+      sanitizedEvidence: 'prep',
+      createdAtMs: 1001,
+      updatedAtMs: 1001,
+    })
+    writer.markTaskTeardownConfirmed(sid)
+    writer.close()
+
+    let resolveLate!: () => void
+    const lateExitPromise = new Promise<void>((r) => { resolveLate = r })
+    let retryCount = 0
+    let runnerMode: 'hang' | 'overflow' | 'ok' = 'hang'
+    const svc = new DesktopAssistService({}, [], {
+      execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeFakeTeardownOps(),
+      verifyCarrierAncestry: () => true,
+      runRecoveryHelper: async () => {
+        if (runnerMode === 'hang') {
+          return {
+            exitCode: -1,
+            stdout: '',
+            exited: false,
+            overflow: true,
+            lateExit: lateExitPromise,
+            retryKill: () => { retryCount += 1 },
+          }
+        }
+        if (runnerMode === 'overflow') {
+          return {
+            exitCode: 0,
+            stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`,
+            exited: true,
+            overflow: true,
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: false })}\n`,
+          exited: true,
+          overflow: false,
+        }
+      },
+    })
+
+    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
+    /* Overlapping recovery check MUST be refused while unresolved child still owns the lease! */
+    runnerMode = 'ok'
+    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
+    /* Once lateExit resolves, lease is released and subsequent overflow/positive checks behave cleanly! */
+    resolveLate()
+    await new Promise(r => setTimeout(r, 20))
+    expect(retryCount).toBeGreaterThanOrEqual(0)
+    runnerMode = 'overflow'
+    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'unavailable' })
+    runnerMode = 'ok'
+    expect(await svc.runRecoveryCheck({ sessionId: sid, actionId: 'act-retain-1' })).toEqual({ status: 'checked', empty: false })
+  })
+
+  it('cleans up both stdin listeners symmetrically before callbacks across end, close, failed reinspection, and pending-probe disposal', async () => {
+    const sealed = deriveSealedAppBundlePaths('/Applications/octopus_DSH.app/Contents/Resources/resources/node')
+    expect(sealed).toBeDefined()
+    if (sealed === undefined) return
+
+    class MockProbeChild extends EventEmitter implements LivenessProbeChildHandle {
+      readonly stdout = new PassThrough()
+      readonly kills: string[] = []
+      exitCode: number | null = null
+      signalCode: NodeJS.Signals | null = null
+
+      kill(sig?: NodeJS.Signals | number): boolean {
+        this.kills.push(String(sig ?? 'SIGTERM'))
+        this.signalCode = 'SIGKILL'
+        return true
+      }
+
+      emitExit(code: number): void {
+        this.exitCode = code
+        this.emit('exit', code, null)
+      }
+    }
+
+    const makeMockProbeChild = () => {
+      const child = new MockProbeChild()
+      return {
+        child,
+        stdout: child.stdout,
+        kills: child.kills,
+        emitExit: (code: number) => { child.emitExit(code) },
+      }
+    }
+
+    const createChannel = (opts?: {
+      readonly stdin?: EventEmitter
+      readonly spawnProbe?: () => LivenessProbeChildHandle
+      readonly inspectAncestor?: () => ProcessIdentityProbe | undefined
+      readonly heartbeatMs?: number
+    }) => {
+      const stdin = opts?.stdin ?? new EventEmitter()
+      const ch = createDarwinAxCarrierLivenessChannel(sealed, 'internal-adhoc', undefined, opts?.heartbeatMs ?? 200, {
+        findAncestor: () => ({ pid: 7777, startTime: 'Mon Dec 22 00:00:00 2026' }),
+        helperExists: () => true,
+        runInitialProbe: () => ({ status: 0, stdout: JSON.stringify({ ok: true, pid: 7777 }) }),
+        spawnProbe: () => (opts?.spawnProbe ? opts.spawnProbe() : makeMockProbeChild().child),
+        inspectAncestor: () => (opts?.inspectAncestor
+          ? opts.inspectAncestor()
+          : {
+            alive: true,
+            pid: 7777,
+            pgid: 7777,
+            startTime: 'Mon Dec 22 00:00:00 2026',
+            executablePath: sealed.tauriExecutablePath,
+            codeSignValid: true,
+          }),
+        stdin,
+      })
+      return { ch, stdin }
+    }
+
+    /* 1. stdin 'end' removes BOTH 'end' and 'close' listeners BEFORE close callback runs and fires exactly once! */
+    const endCase = createChannel()
+    expect(endCase.ch).toBeDefined()
+    expect(endCase.stdin.listenerCount('end')).toBe(1)
+    expect(endCase.stdin.listenerCount('close')).toBe(1)
+    let endCloses = 0
+    let listenersDuringEndCb = -1
+    endCase.ch?.onShellClosed(() => {
+      endCloses += 1
+      listenersDuringEndCb = endCase.stdin.listenerCount('end') + endCase.stdin.listenerCount('close')
+    })
+    endCase.stdin.emit('end')
+    endCase.stdin.emit('close')
+    endCase.ch?.dispose?.()
+    expect(endCloses).toBe(1)
+    expect(listenersDuringEndCb).toBe(0)
+    expect(endCase.stdin.listenerCount('end')).toBe(0)
+    expect(endCase.stdin.listenerCount('close')).toBe(0)
+
+    /* 2. stdin 'close' removes BOTH 'end' and 'close' listeners BEFORE close callback runs and fires exactly once! */
+    const closeCase = createChannel()
+    let closeCloses = 0
+    let listenersDuringCloseCb = -1
+    closeCase.ch?.onShellClosed(() => {
+      closeCloses += 1
+      listenersDuringCloseCb = closeCase.stdin.listenerCount('end') + closeCase.stdin.listenerCount('close')
+    })
+    closeCase.stdin.emit('close')
+    closeCase.stdin.emit('end')
+    closeCase.ch?.dispose?.()
+    expect(closeCloses).toBe(1)
+    expect(listenersDuringCloseCb).toBe(0)
+    expect(closeCase.stdin.listenerCount('end')).toBe(0)
+    expect(closeCase.stdin.listenerCount('close')).toBe(0)
+
+    /* 3. Failed reinspection after probe exit removes BOTH listeners BEFORE close callback and fires once! */
+    const reinspectProbe = makeMockProbeChild()
+    const reinspectCase = createChannel({
+      heartbeatMs: 100,
+      spawnProbe: () => reinspectProbe.child,
+      inspectAncestor: () => undefined,
+    })
+    let reinspectCloses = 0
+    let listenersDuringReinspectCb = -1
+    reinspectCase.ch?.onShellClosed(() => {
+      reinspectCloses += 1
+      listenersDuringReinspectCb = reinspectCase.stdin.listenerCount('end') + reinspectCase.stdin.listenerCount('close')
+    })
+    await new Promise(r => setTimeout(r, 130))
+    reinspectProbe.emitExit(1)
+    reinspectCase.ch?.dispose?.()
+    expect(reinspectCloses).toBe(1)
+    expect(listenersDuringReinspectCb).toBe(0)
+    expect(reinspectCase.stdin.listenerCount('end')).toBe(0)
+    expect(reinspectCase.stdin.listenerCount('close')).toBe(0)
+
+    /* 4. dispose() with pending probe kills pending probe, removes BOTH listeners, fires 0 close events, and ignores late exit! */
+    const pendingProbe = makeMockProbeChild()
+    const disposeCase = createChannel({
+      heartbeatMs: 100,
+      spawnProbe: () => pendingProbe.child,
+    })
+    let disposeCloses = 0
+    disposeCase.ch?.onShellClosed(() => { disposeCloses += 1 })
+    await new Promise(r => setTimeout(r, 130))
+    disposeCase.ch?.dispose?.()
+    pendingProbe.emitExit(1)
+    expect(pendingProbe.kills).toEqual(['SIGKILL'])
+    expect(disposeCloses).toBe(0)
+    expect(disposeCase.stdin.listenerCount('end')).toBe(0)
+    expect(disposeCase.stdin.listenerCount('close')).toBe(0)
   })
 })

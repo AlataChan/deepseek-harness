@@ -202,6 +202,9 @@ function callOp(obj) {
 const ticket = recvJson()
 const expectedDigest = createHash('sha256').update(secret.toString('hex')).digest('hex')
 if (ticket.channelAuthDigest !== expectedDigest) process.exit(22)
+const expectedSessionId = 'sess_' + ticket.ticketId
+const readyAck = callOp({ op: 'worker_ready', ticketId: ticket.ticketId, sessionId: expectedSessionId })
+if (!readyAck.ok) process.exit(23)
 
 /* 1. In guide mode, propose_edit MUST be refused! */
 const guideEdit = callOp({ op: 'propose_edit', expectedRevocationSeq: 1, controlIdentifier: 'x', expectedPrevSha256: 'abc', newValue: 'v' })
@@ -214,7 +217,7 @@ const obsWhilePaused = callOp({ op: 'observe_app' })
 const resumed = callOp({ op: 'resume' })
 const workerResult = callOp({
   op: 'worker_result',
-  sessionId: 'sess_helper_test',
+  sessionId: expectedSessionId,
   outcome: 'completed',
   verifiedEdits: 0,
   summary: 'Guide checks complete.',

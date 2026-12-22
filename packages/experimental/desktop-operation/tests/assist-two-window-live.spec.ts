@@ -139,6 +139,9 @@ function callOp(obj) {
 const ticket = recvJson()
 const expectedDigest = createHash('sha256').update(secret.toString('hex')).digest('hex')
 if (ticket.channelAuthDigest !== expectedDigest) process.exit(22)
+const expectedSessionId = 'sess_' + ticket.ticketId
+const readyAck = callOp({ op: 'worker_ready', ticketId: ticket.ticketId, sessionId: expectedSessionId })
+if (!readyAck.ok) process.exit(23)
 
 const obs = callOp({ op: 'observe_app' })
 const findControlWithDoc = (obsObj, identifier) => {
@@ -186,7 +189,7 @@ const edit2 = contactHit2 ? callOp({
 
 const resultAck = callOp({
   op: 'worker_result',
-  sessionId: 'sess_two_window_live',
+  sessionId: expectedSessionId,
   outcome: edit1.ok && edit2.ok ? 'completed' : 'error',
   verifiedEdits: (edit1.ok ? 1 : 0) + (edit2.ok ? 1 : 0),
   summary: 'Department and contact filled in. Form not submitted.',

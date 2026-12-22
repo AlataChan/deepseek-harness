@@ -1832,6 +1832,7 @@ func runServe(configPath: String) {
   let initialTxSeq = txSeq
   let initialRxSeq = rxSeq
   let ticketIdVal = ticketId
+  let expectedSessionIdVal = "sess_\(ticketId)"
   let workerPidVal = workerPid
 
   /* 9. Helper-owned state machine: mode, one-use observation permits, pause/stop latches, independent upstream & worker deadlines! */
@@ -2000,14 +2001,42 @@ func runServe(configPath: String) {
 
       switch op {
       case "worker_ready":
+        if workerReadyEmitted {
+          controlState.requestStop(clean: false)
+          respObj = ["ok": false, "error": "duplicate_worker_ready"]
+          break
+        }
+        guard let reportedSid = reqObj["sessionId"] as? String, reportedSid == expectedSessionIdVal else {
+          workerReadyEmitted = true
+          emitJSON([
+            "event": "worker_init_failed",
+            "workerPid": workerPidVal,
+            "code": "SESSION_LINKAGE_MISMATCH",
+            "error": "worker_ready sessionId does not match issued launch ticket",
+          ])
+          controlState.requestStop(clean: false)
+          respObj = ["ok": false, "error": "session_id_mismatch"]
+          break
+        }
+        if let reportedTicket = reqObj["ticketId"] as? String, reportedTicket != ticketIdVal {
+          workerReadyEmitted = true
+          emitJSON([
+            "event": "worker_init_failed",
+            "workerPid": workerPidVal,
+            "code": "SESSION_LINKAGE_MISMATCH",
+            "error": "worker_ready ticketId does not match issued launch ticket",
+          ])
+          controlState.requestStop(clean: false)
+          respObj = ["ok": false, "error": "ticket_id_mismatch"]
+          break
+        }
         workerReadyEmitted = true
         workerDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
-        let sid = (reqObj["sessionId"] as? String) ?? "sess_\(ticketIdVal)"
         emitJSON([
           "event": "handshake_ready",
           "workerPid": workerPidVal,
           "ticketId": ticketIdVal,
-          "sessionId": sid,
+          "sessionId": expectedSessionIdVal,
         ])
         respObj = ["ok": true]
       case "worker_setup_error":
@@ -2027,7 +2056,13 @@ func runServe(configPath: String) {
           respObj = ["ok": false, "error": "revoked_by_stop"]
           break
         }
-        let sid = (reqObj["sessionId"] as? String) ?? "sess_\(ticketIdVal)"
+        guard workerReadyEmitted,
+              let reportedResultSid = reqObj["sessionId"] as? String,
+              reportedResultSid == expectedSessionIdVal else {
+          controlState.requestStop(clean: false)
+          respObj = ["ok": false, "error": "session_id_mismatch"]
+          break
+        }
         let outcomeStr = (reqObj["outcome"] as? String) ?? "completed"
         let summaryStr = (reqObj["summary"] as? String) ?? ""
         let errStr = (reqObj["error"] as? String) ?? ""
@@ -2039,7 +2074,7 @@ func runServe(configPath: String) {
         }
         var resultEvent: [String: Any] = [
           "event": "worker_result",
-          "sessionId": sid,
+          "sessionId": expectedSessionIdVal,
           "outcome": outcomeStr,
           "verifiedEdits": verifiedEditsNum,
           "summary": String(summaryStr.prefix(400)),

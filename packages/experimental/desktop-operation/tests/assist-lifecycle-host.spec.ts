@@ -718,8 +718,10 @@ describe('DesktopAssistService readiness, history, reconciliation, and refusal p
 
 describe('DesktopAssistService full launchTask lifecycle, handshake, watchdog, and disposal races', () => {
   const interactiveHelperScript = `
-import { createReadStream, createWriteStream } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
 
 const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
 const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
@@ -727,6 +729,30 @@ const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
 const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
 const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
 const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedBoundTaskRow = (dshHome, sessionId, mode) => {
+  if (!dshHome) return
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    const rec = {
+      schemaRevision: 3,
+      sessionId,
+      createdAtMs: Date.now(),
+      appDisplayName: 'Fake Fixture',
+      mode: mode === 'edit' ? 'edit' : 'guide',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 500001, startTimeMs: 1000, bundleId: 'dev.octopus.two-window' },
+    }
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify(rec),
+    )
+  } finally {
+    db.close()
+  }
+}
 
 ctrl.on('end', () => { __cleanExit(0) })
 ctrl.on('close', () => { __cleanExit(0) })
@@ -737,6 +763,8 @@ rl.on('line', (line) => {
   const msg = JSON.parse(line)
   if (msg.type === 'launch') {
     const mode = msg.helperConfig?.taskText || 'happy'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const boundSessionId = 'sess_' + ticketId
     if (mode === 'bad-pgid') {
       emit({ type: 'helper_published', helperPid: 1, helperPgid: 1 })
       return
@@ -766,12 +794,19 @@ rl.on('line', (line) => {
       helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
     })
     if (mode === 'handshake-minimal') {
-      emit({ type: 'handshake_ready' })
+      seedBoundTaskRow(msg.helperConfig?.dshHome, boundSessionId, msg.helperConfig?.mode)
+      emit({ type: 'handshake_ready', ticketId, sessionId: boundSessionId })
     } else if (mode === 'happy' || mode === 'close-channel' || mode === 'watchdog-timeout' || mode === 'late-pong') {
-      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, sessionId: 'sess-live-1' })
+      seedBoundTaskRow(msg.helperConfig?.dshHome, boundSessionId, msg.helperConfig?.mode)
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: boundSessionId })
     }
   } else if (msg.type === 'shell_pong') {
     // Recorded above in control-received.jsonl so the test verifies real receipt.
+  } else if (msg.type === 'shell_pong' && globalThis.__dupAfterSettle) {
+    const { ticketId, ownSid } = globalThis.__dupAfterSettle
+    globalThis.__dupAfterSettle = undefined
+    emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: 'other-session' })
+    emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'stale' })
   } else if (msg.type === 'stop') {
     __cleanExit(0)
   }
@@ -788,16 +823,8 @@ rl.on('line', (line) => {
     const shell = createFakeShellChannel()
     const sim = makeSimulatedTeardownOps(dir)
 
-    /* Seed the durable worker task row matching handshake_ready's sessionId (mirroring real worker Start). */
+    /* Initialize SQLite store so fake helper seeds the exact ticket-derived boundSessionId row (mirroring real worker Start). */
     const writer = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
-    writer.recordTaskStart({
-      sessionId: 'sess-live-1',
-      createdAtMs: Date.now(),
-      appDisplayName: 'Fake Fixture',
-      mode: 'edit',
-      teardownConfirmed: false,
-      targetAppInstance: { pid: 500001, startTimeMs: 1000, bundleId: 'dev.octopus.two-window' },
-    })
     writer.close()
 
     const svc = new DesktopAssistService({}, [legacyLock], makeHostOps(bundle.nodePath, dir, appData, {
@@ -840,11 +867,9 @@ rl.on('line', (line) => {
     }, { timeout: 2000 }).toContain('"type":"shell_pong"')
 
     const hs = await outcome.handshakeReady
-    expect(hs).toEqual({
-      ok: true,
-      workerPid: SYNTHETIC_WORKER_PID,
-      sessionId: 'sess-live-1',
-    })
+    expect(hs.ok).toBe(true)
+    expect(hs.workerPid).toBe(SYNTHETIC_WORKER_PID)
+    expect(hs.sessionId).toMatch(/^sess_[0-9a-f-]+$/i)
 
     // Idempotent stop returns the same confirmed TeardownResult and releases locks with zero real OS signals.
     const [stop1, stop2] = await Promise.all([outcome.stop(), outcome.stop()])
@@ -883,16 +908,8 @@ rl.on('line', (line) => {
     await mkdir(appData, { recursive: true })
     const bundle = await createFakeSealedBundle(dir, interactiveHelperScript)
 
-    /* Seed durable worker task row matching handshake_ready's sessionId so owner SQLite teardown confirmation commits. */
+    /* Initialize SQLite store so fake helper seeds the exact ticket-derived boundSessionId row for each launch. */
     const writer = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
-    writer.recordTaskStart({
-      sessionId: 'sess-live-1',
-      createdAtMs: Date.now(),
-      appDisplayName: 'Fake Fixture',
-      mode: 'guide',
-      teardownConfirmed: false,
-      targetAppInstance: { pid: 500001, startTimeMs: 1000, bundleId: 'dev.octopus.two-window' },
-    })
     writer.close()
 
     // 1. Shell channel close triggers stop.
@@ -979,7 +996,9 @@ rl.on('line', (line) => {
       reason: 'supervisor reported launch error',
     })
 
-    // 2b. Minimal handshake_ready with imageAssistEnabled: true and own AX shell channel disposes channel on stop.
+    // 2b. Minimal valid handshake_ready (no workerPid) with imageAssistEnabled and own AX channel disposes channel on stop.
+    const writerMin = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+    writerMin.close()
     const ownAx = createFakeShellChannel()
     const svcOwnAx = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
       resolveAxCarrierLiveness: () => ownAx,
@@ -989,7 +1008,9 @@ rl.on('line', (line) => {
     expect(outOwnAx.ok).toBe(true)
     if (outOwnAx.ok) {
       cleanups.push(async () => { await outOwnAx.stop(); await outOwnAx.exited })
-      expect(await outOwnAx.handshakeReady).toEqual({ ok: true })
+      const minHs = await outOwnAx.handshakeReady
+      expect(minHs.ok).toBe(true)
+      expect(minHs.sessionId).toMatch(/^sess_[0-9a-f-]+$/i)
       expect((await outOwnAx.stop()).confirmed).toBe(true)
       expect(await outOwnAx.exited).toBe(0)
       expect(ownAx.disposedCount()).toBe(1)
@@ -1102,6 +1123,8 @@ rl.on('line', (line) => {
     })
 
     // 3. Dispose while an active run is live stops the run and releases the lock.
+    const writer3 = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
+    writer3.close()
     const ctx3 = await createPresetContext()
     const svc3 = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData3, {
       shellLivenessChannel: createFakeShellChannel(),
@@ -1155,5 +1178,193 @@ rl.on('line', (line) => {
 
     const freeAfterDispose = await acquireDesktopLease(lockFilePath(appData3))
     cleanups.push(() => freeAfterDispose.release())
+  })
+
+  it('enforces immutable ticket/session linkage across all handshake, duplicate, terminal, and pre-handshake stop cases without confirming foreign tasks', async () => {
+    const linkageHelperScript = `
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const SYNTHETIC_HELPER_PID = ${String(SYNTHETIC_HELPER_PID)}
+const SYNTHETIC_WORKER_PID = ${String(SYNTHETIC_WORKER_PID)}
+const ctrl = createReadStream('', { fd: 3, encoding: 'utf8', autoClose: true })
+const status = createWriteStream('', { fd: 4, encoding: 'utf8', autoClose: true })
+const emit = (obj) => { status.write(JSON.stringify(obj) + '\\n') }
+const rl = createInterface({ input: ctrl, crlfDelay: Infinity })
+
+const seedTask = (dshHome, sessionId) => {
+  const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+  if (!existsSync(dbPath)) return
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT OR REPLACE INTO "u_desktop_assist_actions_tasks" (key, value) VALUES (?, ?)').run(
+      sessionId,
+      JSON.stringify({
+        schemaRevision: 3,
+        sessionId,
+        createdAtMs: Date.now(),
+        appDisplayName: 'Linkage Fixture',
+        mode: 'edit',
+        teardownConfirmed: false,
+      }),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+ctrl.on('end', () => { __cleanExit(0) })
+ctrl.on('close', () => { __cleanExit(0) })
+
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  __recordControl(line)
+  const msg = JSON.parse(line)
+  if (msg.type === 'launch') {
+    const mode = msg.helperConfig?.taskText || 'correct'
+    const ticketId = msg.helperConfig?.ticketId || ''
+    const ownSid = 'sess_' + ticketId
+    const dshHome = msg.helperConfig?.dshHome || ''
+    seedTask(dshHome, ownSid)
+    emit({
+      type: 'helper_published',
+      helperPid: SYNTHETIC_HELPER_PID,
+      helperPgid: SYNTHETIC_HELPER_PID,
+      helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
+    })
+    if (mode === 'correct') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'ok' })
+    } else if (mode === 'wrong') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: 'other-session' })
+    } else if (mode === 'omitted') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId })
+    } else if (mode === 'empty') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: '' })
+    } else if (mode === 'bad-ticket') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId: 'wrong-ticket', sessionId: ownSid })
+    } else if (mode === 'duplicate-immediate') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: 'other-session' })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'stale' })
+    } else if (mode === 'duplicate-after-settle') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      globalThis.__dupAfterSettle = { ticketId, ownSid }
+    } else if (mode === 'wrong-result') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'worker_result', sessionId: 'other-session', outcome: 'completed', verifiedEdits: 1, summary: 'foreign' })
+    } else if (mode === 'no-result-id') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'worker_result', outcome: 'completed', verifiedEdits: 1, summary: 'missing-id' })
+    } else if (mode === 'early') {
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'too-early' })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+    } else if (mode === 'none') {
+      // Intentionally emit neither handshake_ready nor worker_result; stop() must still confirm ownSid!
+    }
+  } else if (msg.type === 'shell_pong' && globalThis.__dupAfterSettle) {
+    const { ticketId, ownSid } = globalThis.__dupAfterSettle
+    globalThis.__dupAfterSettle = undefined
+    emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: 'other-session' })
+    emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'stale' })
+  } else if (msg.type === 'stop') {
+    __cleanExit(0)
+  }
+})
+`
+    const modes = [
+      'correct',
+      'wrong',
+      'omitted',
+      'empty',
+      'bad-ticket',
+      'duplicate-immediate',
+      'duplicate-after-settle',
+      'wrong-result',
+      'no-result-id',
+      'early',
+      'none',
+    ] as const
+
+    for (const mode of modes) {
+      const dir = await makeTempDir(`assist-link-${mode}-`)
+      const appData = join(dir, 'app-data')
+      await mkdir(appData, { recursive: true })
+      const dbPath = join(dir, 'desktop-assist-actions.sqlite')
+      const writer = await AssistActionsWriter.open(dbPath, 100)
+      writer.recordTaskStart({
+        sessionId: 'other-session',
+        createdAtMs: 1000,
+        appDisplayName: 'Unrelated Foreign Task',
+        mode: 'edit',
+        teardownConfirmed: false,
+      })
+      writer.close()
+
+      const bundle = await createFakeSealedBundle(dir, linkageHelperScript)
+      const shell = createFakeShellChannel()
+      const forwardedResultSids: string[] = []
+      const svc = new DesktopAssistService({}, [], makeHostOps(bundle.nodePath, dir, appData, {
+        shellLivenessChannel: shell,
+        teardownOps: makeSimulatedTeardownOps(dir).ops,
+      }))
+
+      const out = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, {
+        mode: 'edit',
+        taskText: mode,
+        onEvent: (ev) => {
+          if (ev.type === 'worker_result') {
+            forwardedResultSids.push(ev.sessionId)
+          }
+        },
+      }))
+      expect(out.ok, `mode=${mode}`).toBe(true)
+      if (!out.ok) continue
+
+      if (mode === 'none') {
+        const stopRes = await out.stop()
+        expect(stopRes.confirmed, `mode=${mode}`).toBe(true)
+        await out.exited
+      } else {
+        const hs = await out.handshakeReady
+        if (mode === 'duplicate-after-settle') {
+          expect(hs.ok).toBe(true)
+          shell.emitPong()
+        }
+        const res = await out.result
+        const stopRes = await out.stop()
+        expect(stopRes.confirmed, `mode=${mode}`).toBe(true)
+        await out.exited
+
+        if (mode === 'correct') {
+          expect(hs.ok).toBe(true)
+          expect(res?.outcome).toBe('completed')
+          expect(forwardedResultSids).toEqual([hs.sessionId])
+        } else if (mode === 'duplicate-after-settle') {
+          expect(hs.ok, `mode=${mode}`).toBe(true)
+          expect(res?.outcome, `mode=${mode}`).toBe('failed')
+          expect(forwardedResultSids, `mode=${mode}`).toEqual([])
+        } else if (mode === 'duplicate-immediate' || mode === 'wrong-result' || mode === 'no-result-id') {
+          expect(res?.outcome, `mode=${mode}`).toBe('failed')
+          expect(forwardedResultSids, `mode=${mode}`).toEqual([])
+        } else {
+          expect(hs.ok, `mode=${mode}`).toBe(false)
+          expect(res?.outcome, `mode=${mode}`).toBe('failed')
+          expect(forwardedResultSids, `mode=${mode}`).toEqual([])
+        }
+      }
+
+      /* Verify SQLite: ONLY own bound session is confirmed; unrelated foreign task stays strictly false! */
+      const overview = await svc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+      expect(overview.status, `mode=${mode}`).toBe('ok')
+      if (overview.status === 'ok') {
+        const foreign = overview.tasks.find(t => t.sessionId === 'other-session')
+        const own = overview.tasks.find(t => t.sessionId !== 'other-session')
+        expect(foreign?.teardownConfirmed, `mode=${mode}: foreign row must never confirm`).toBe(false)
+        expect(own?.teardownConfirmed, `mode=${mode}: bound own row must confirm`).toBe(true)
+      }
+    }
   })
 })

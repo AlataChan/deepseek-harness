@@ -33,6 +33,7 @@ export interface ActiveTeardownRecord {
   readonly helperPath?: string
   readonly boundSessionId?: string
   readonly sessionId?: string
+  readonly startConfirmed?: boolean
 }
 
 /** Durable owner-side proof that physical teardown succeeded and SQLite confirmation is pending. */
@@ -285,6 +286,13 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
   if (rec.boundSessionId !== undefined && !isNonEmptyStr(rec.boundSessionId)) {
     return undefined
   }
+  if (rec.boundSessionId !== undefined && rec.sessionId !== undefined && rec.boundSessionId !== rec.sessionId) {
+    /* Conflicting pre-bound and reported session identities fail closed on disk read. */
+    return undefined
+  }
+  if (rec.startConfirmed !== undefined && typeof rec.startConfirmed !== 'boolean') {
+    return undefined
+  }
 
   /* Enforce phase-specific mandatory identity fields. */
   if (rec.phase === 'supervisor-spawned' || rec.phase === 'helper-published') {
@@ -305,6 +313,7 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
     runId: rec.runId,
     ...(isNonEmptyStr(rec.boundSessionId) ? { boundSessionId: rec.boundSessionId } : {}),
     ...(isNonEmptyStr(rec.sessionId) ? { sessionId: rec.sessionId } : {}),
+    ...(typeof rec.startConfirmed === 'boolean' ? { startConfirmed: rec.startConfirmed } : {}),
     phase: rec.phase,
     createdAtMs: rec.createdAtMs,
     canonicalLockPath: rec.canonicalLockPath,

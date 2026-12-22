@@ -276,6 +276,60 @@ export type DesktopAssistRecoveryCheckResult =
   | { readonly status: 'checked'; readonly empty: boolean }
   | { readonly status: 'cancelled' | 'manual-inspection' | 'unavailable' }
 
+/** Outcome returned by the bounded local recovery helper subprocess runner. */
+export interface RecoveryHelperRunResult {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly exited?: boolean
+  readonly overflow?: boolean
+  readonly lateExit?: Promise<void>
+  readonly retryKill?: () => void
+}
+
+/** Minimal structural child handle used by {@link createDarwinAxCarrierLivenessChannel} probes. */
+export interface LivenessProbeChildHandle {
+  readonly exitCode: number | null
+  readonly signalCode: NodeJS.Signals | null
+  readonly stdout: { on(event: 'data', listener: (chunk: Buffer) => void): unknown } | null
+  kill(signal?: NodeJS.Signals | number): boolean
+  once(event: 'exit', listener: (code: number | null) => void): unknown
+  once(event: 'error', listener: (err: Error) => void): unknown
+}
+
+/** Minimal structural child handle used by {@link runRecoveryHelperProcess}. */
+export interface RecoveryHelperChildHandle {
+  readonly pid?: number | undefined
+  readonly exitCode: number | null
+  readonly signalCode: NodeJS.Signals | null
+  readonly stdout: {
+    on(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+    once(event: 'end' | 'close', listener: () => void): unknown
+    destroy(): unknown
+  } | null
+  readonly stderr: { on(event: 'data', listener: () => void): unknown } | null
+  kill(signal?: NodeJS.Signals | number): boolean
+  once(event: 'spawn', listener: () => void): unknown
+  once(event: 'error', listener: (err: Error) => void): unknown
+  once(event: 'exit' | 'close', listener: (code: number | null) => void): unknown
+}
+
+/** Injectable OS/stdio seams for controlled unit testing of {@link createDarwinAxCarrierLivenessChannel}. */
+export interface DarwinAxLivenessDeps {
+  readonly findAncestor?: () => { readonly pid: number; readonly startTime: string } | undefined
+  readonly helperExists?: (path: string) => boolean
+  readonly runInitialProbe?: (
+    helperPath: string,
+    args: readonly string[],
+    timeoutMs: number,
+  ) => { readonly status: number | null; readonly stdout: string }
+  readonly spawnProbe?: (helperPath: string, args: readonly string[]) => LivenessProbeChildHandle
+  readonly inspectAncestor?: (pid: number) => ProcessIdentityProbe | undefined
+  readonly stdin?: {
+    once(event: 'end' | 'close', listener: () => void): unknown
+    off(event: 'end' | 'close', listener: () => void): unknown
+  }
+}
+
 /** Injectable seams for deterministic testing while defaulting to real macOS/POSIX OS probes. */
 export interface DesktopAssistHostOps {
   readonly execPath: () => string
@@ -299,7 +353,7 @@ export interface DesktopAssistHostOps {
     leaseFds: readonly number[],
     timeoutMs: number,
     signal?: AbortSignal,
-  ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly exited?: boolean }>
+  ) => Promise<RecoveryHelperRunResult>
   /** Test-only immutable sealed policy ceiling override (production `index.ts` NEVER sets this). */
   readonly sealedPolicy?: DesktopAssistPolicyConfig
 }
@@ -913,6 +967,7 @@ export function verifyDarwinCarrierAncestry(
  * @param signingMode - signature verification policy.
  * @param expectedTeamId - expected Apple Team ID for public builds.
  * @param heartbeatMs - liveness round-trip budget in milliseconds.
+ * @param deps - optional injectable OS/stdio seams for deterministic tests without OS probes.
  * @returns authenticated {@link CarrierShellLivenessChannel} or `undefined`.
  */
 export function createDarwinAxCarrierLivenessChannel(
@@ -920,16 +975,18 @@ export function createDarwinAxCarrierLivenessChannel(
   signingMode: AssistSigningVerificationMode,
   expectedTeamId: string | undefined,
   heartbeatMs: number,
+  deps?: DarwinAxLivenessDeps,
 ): CarrierShellLivenessChannel | undefined {
-  const ancestor = findVerifiedDarwinTauriAncestor(paths, signingMode, expectedTeamId)
-  if (ancestor === undefined || !existsSync(paths.helperPath)) return undefined
+  const findAncestor = deps?.findAncestor ?? (() => findVerifiedDarwinTauriAncestor(paths, signingMode, expectedTeamId))
+  const helperExists = deps?.helperExists ?? existsSync
+  const ancestor = findAncestor()
+  if (ancestor === undefined || !helperExists(paths.helperPath)) return undefined
 
+  const initialProbeArgs = ['--probe-ancestor-ax-liveness', '--pid', String(ancestor.pid), '--timeout-ms', String(heartbeatMs)]
   /* Require one synchronous live AX round-trip BEFORE admitting this channel! */
-  const initialProbe = spawnSync(
-    paths.helperPath,
-    ['--probe-ancestor-ax-liveness', '--pid', String(ancestor.pid), '--timeout-ms', String(heartbeatMs)],
-    { encoding: 'utf8', timeout: heartbeatMs + 500 },
-  )
+  const initialProbe = deps?.runInitialProbe !== undefined
+    ? deps.runInitialProbe(paths.helperPath, initialProbeArgs, heartbeatMs + 500)
+    : spawnSync(paths.helperPath, initialProbeArgs, { encoding: 'utf8', timeout: heartbeatMs + 500 })
   if (initialProbe.status !== 0) return undefined
   try {
     const parsed = JSON.parse(initialProbe.stdout.trim()) as Record<string, unknown>
@@ -938,11 +995,17 @@ export function createDarwinAxCarrierLivenessChannel(
     return undefined
   }
 
+  const spawnProbe = deps?.spawnProbe ?? ((helperPath: string, args: readonly string[]) => (
+    spawn(helperPath, [...args], { stdio: ['ignore', 'pipe', 'ignore'] })
+  ))
+  const inspectAncestor = deps?.inspectAncestor ?? inspectProcessDarwin
+  const stdinSource = deps?.stdin ?? process.stdin
+
   const pongListeners = new Set<() => void>()
   const closeListeners = new Set<() => void>()
   let disposed = false
   let probing = false
-  let activeProbeChild: ChildProcess | undefined
+  let activeProbeChild: LivenessProbeChildHandle | undefined
   let activeProbeTimer: ReturnType<typeof setTimeout> | undefined
 
   const stopActiveProbe = (): void => {
@@ -957,25 +1020,37 @@ export function createDarwinAxCarrierLivenessChannel(
     }
   }
 
+  const onStdinClosed = (): void => { emitClose() }
+
+  /* Consolidated idempotent cleanup executed BEFORE callbacks on ALL exit paths (end, close,
+     reinspection failure, and dispose) so process.stdin listeners and probe timers never leak! */
+  const cleanup = (): void => {
+    clearInterval(timer)
+    stopActiveProbe()
+    stdinSource.off('end', onStdinClosed)
+    stdinSource.off('close', onStdinClosed)
+    pongListeners.clear()
+    closeListeners.clear()
+  }
+
   const emitClose = (): void => {
     if (disposed) return
     disposed = true
-    clearInterval(timer)
-    stopActiveProbe()
-    for (const cb of closeListeners) cb()
+    const callbacks = [...closeListeners]
+    cleanup()
+    for (const cb of callbacks) cb()
   }
 
   const runProbe = (): void => {
     if (disposed || probing) return
     probing = true
-    const proc = spawn(
+    const proc = spawnProbe(
       paths.helperPath,
       ['--probe-ancestor-ax-liveness', '--pid', String(ancestor.pid), '--timeout-ms', String(heartbeatMs)],
-      { stdio: ['ignore', 'pipe', 'ignore'] },
     )
     activeProbeChild = proc
     let out = ''
-    proc.stdout.on('data', (chunk: Buffer) => {
+    proc.stdout?.on('data', (chunk: Buffer) => {
       if (out.length < 8_192) out += chunk.toString('utf8')
     })
     const parentDeadlineMs = Math.max(200, heartbeatMs + 250)
@@ -999,14 +1074,14 @@ export function createDarwinAxCarrierLivenessChannel(
         try {
           const parsed = JSON.parse(out.trim()) as Record<string, unknown>
           if (parsed.ok === true && parsed.pid === ancestor.pid) {
-            for (const cb of pongListeners) cb()
+            for (const cb of [...pongListeners]) cb()
             return
           }
         } catch {
           // Malformed probe output does not refresh liveness.
         }
       }
-      if (inspectProcessDarwin(ancestor.pid)?.startTime !== ancestor.startTime) {
+      if (inspectAncestor(ancestor.pid)?.startTime !== ancestor.startTime) {
         emitClose()
       }
     })
@@ -1017,9 +1092,8 @@ export function createDarwinAxCarrierLivenessChannel(
 
   const timer = setInterval(runProbe, Math.max(100, Math.floor(heartbeatMs / 2)))
   timer.unref()
-  const onStdinClosed = (): void => { emitClose() }
-  process.stdin.once('end', onStdinClosed)
-  process.stdin.once('close', onStdinClosed)
+  stdinSource.once('end', onStdinClosed)
+  stdinSource.once('close', onStdinClosed)
 
   return {
     carrierKind: 'tauri-ax-probe',
@@ -1034,12 +1108,7 @@ export function createDarwinAxCarrierLivenessChannel(
     dispose(): void {
       if (disposed) return
       disposed = true
-      clearInterval(timer)
-      stopActiveProbe()
-      process.stdin.off('end', onStdinClosed)
-      process.stdin.off('close', onStdinClosed)
-      pongListeners.clear()
-      closeListeners.clear()
+      cleanup()
     },
   }
 }
@@ -1121,6 +1190,11 @@ export class DesktopAssistService {
   private inFlightLaunch: {
     readonly cancel: () => void
     readonly settled: Promise<void>
+  } | undefined
+  private unresolvedRecovery: {
+    readonly leaseSet: DesktopLeaseSet
+    readonly retryKill?: () => void
+    readonly retryTimer?: ReturnType<typeof setInterval>
   } | undefined
   private startupReconcile: Promise<void> | undefined
   private pendingRetryTimer: ReturnType<typeof setTimeout> | undefined
@@ -1206,6 +1280,12 @@ export class DesktopAssistService {
       if (this.pendingRetryTimer !== undefined) {
         clearTimeout(this.pendingRetryTimer)
         this.pendingRetryTimer = undefined
+      }
+      if (this.unresolvedRecovery !== undefined) {
+        if (this.unresolvedRecovery.retryTimer !== undefined) {
+          clearInterval(this.unresolvedRecovery.retryTimer)
+        }
+        try { this.unresolvedRecovery.retryKill?.() } catch { /* best-effort */ }
       }
       this.historyChangeListeners.clear()
       disposeGuard()
@@ -1497,7 +1577,12 @@ export class DesktopAssistService {
     signal?: AbortSignal,
   ): Promise<DesktopAssistRecoveryCheckResult> {
     if (signal?.aborted) return { status: 'cancelled' }
-    if (this.disposed || this.activeRun !== undefined || this.inFlightLaunch !== undefined) {
+    if (
+      this.disposed
+      || this.activeRun !== undefined
+      || this.inFlightLaunch !== undefined
+      || this.unresolvedRecovery !== undefined
+    ) {
       return { status: 'unavailable' }
     }
     if (this.ops.platform() !== 'darwin' || this.ops.arch() !== 'arm64') {
@@ -1584,6 +1669,7 @@ export class DesktopAssistService {
     }
 
     let helperConfirmedExited = false
+    let retainedUnresolved = false
     try {
       if (signal?.aborted) {
         helperConfirmedExited = true
@@ -1614,23 +1700,65 @@ export class DesktopAssistService {
       const res = await runner(sealed, helperArgs, leaseSet.fds, timeoutMs, signal)
       helperConfirmedExited = res.exited !== false
       if (!helperConfirmedExited) {
+        retainedUnresolved = true
+        this.retainUnresolvedRecoveryOwnership(leaseSet, res.lateExit, res.retryKill)
         return { status: 'unavailable' }
       }
       if (signal?.aborted) return { status: 'cancelled' }
-      return parseSanitizedRecoveryHelperOutput(res.exitCode, res.stdout, helperConfirmedExited)
+      return parseSanitizedRecoveryHelperOutput(res.exitCode, res.stdout, helperConfirmedExited, res.overflow === true)
     } catch {
       helperConfirmedExited = false
+      retainedUnresolved = true
+      this.retainUnresolvedRecoveryOwnership(leaseSet, undefined, undefined)
       return { status: 'unavailable' }
     } finally {
       /* Release Host lease descriptors ONLY once the recovery helper has confirmed exit! */
-      if (helperConfirmedExited) {
+      if (helperConfirmedExited && !retainedUnresolved) {
         await leaseSet.release()
       }
     }
   }
 
+  private retainUnresolvedRecoveryOwnership(
+    leaseSet: DesktopLeaseSet,
+    lateExit: Promise<void> | undefined,
+    retryKill: (() => void) | undefined,
+  ): void {
+    let retries = 0
+    const retryTimer = retryKill === undefined
+      ? undefined
+      : setInterval(() => {
+        retries += 1
+        try { retryKill() } catch { /* ignore */ }
+        if (retries >= 20 || this.disposed) {
+          clearInterval(retryTimer)
+        }
+      }, 250)
+    retryTimer?.unref()
+    const entry = {
+      leaseSet,
+      ...(retryKill === undefined ? {} : { retryKill }),
+      ...(retryTimer === undefined ? {} : { retryTimer }),
+    }
+    this.unresolvedRecovery = entry
+    if (lateExit !== undefined) {
+      void lateExit.then(async () => {
+        if (retryTimer !== undefined) clearInterval(retryTimer)
+        try { await leaseSet.release() } catch { /* ignore */ }
+        if (this.unresolvedRecovery === entry) {
+          this.unresolvedRecovery = undefined
+        }
+      })
+    }
+  }
+
   private async isRecoveryCurrentlyBlocked(): Promise<boolean> {
-    if (this.disposed || this.activeRun !== undefined || this.inFlightLaunch !== undefined) {
+    if (
+      this.disposed
+      || this.activeRun !== undefined
+      || this.inFlightLaunch !== undefined
+      || this.unresolvedRecovery !== undefined
+    ) {
       return true
     }
     const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
@@ -1657,6 +1785,131 @@ export class DesktopAssistService {
   }
 
   /**
+   * Unified bound-owner teardown proof publication used identically by BOTH live `stop()`
+   * and cold `reconcilePendingRun()` BEFORE unlinking `active-teardown.json`.
+   * Enforces exact single-session binding, rejects conflicting `boundSessionId`/`sessionId`
+   * records fail-closed, never bulk-confirms unrelated rows, and distinguishes provably empty
+   * pre-Start runs from unavailable proof of a started task.
+   */
+  private async publishBoundTeardownProofBeforeUnlink(
+    record: ActiveTeardownRecord,
+    canonicalAppData: string,
+    context: { readonly isLiveRun: boolean; readonly liveRunStarted?: boolean },
+  ): Promise<boolean> {
+    /* Phase 1 (`pending-spawn`) never spawned any child process; genuinely pre-start. */
+    if (record.phase === 'pending-spawn') {
+      return false
+    }
+    if (
+      record.boundSessionId !== undefined
+      && record.sessionId !== undefined
+      && record.boundSessionId !== record.sessionId
+    ) {
+      throw new Error(
+        `conflicting active-teardown session linkage for '${record.runId}': bound='${record.boundSessionId}', reported='${record.sessionId}'`,
+      )
+    }
+    /* Confirmed session or started task: publish exact pending confirmation for THAT single bound session! */
+    if (record.sessionId !== undefined || record.startConfirmed === true) {
+      const targetSid = record.boundSessionId ?? record.sessionId
+      if (targetSid === undefined) {
+        throw new Error(`started active-teardown record '${record.runId}' lacks bound session identity; retaining fail-closed`)
+      }
+      await publishPendingTeardownConfirmation(canonicalAppData, {
+        schemaVersion: 1,
+        runId: record.runId,
+        sessionId: targetSid,
+        physicalTeardownConfirmedAtMs: Date.now(),
+      })
+      return true
+    }
+
+    const dshHome = this.ops.dshHome()
+    const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+    const sessionsDir = join(dshHome, 'sessions')
+
+    /* Legacy post-spawn record with NEITHER sessionId NOR boundSessionId: NEVER bulk-confirm! */
+    if (record.boundSessionId === undefined) {
+      const sessionScan = await scanExistingSessionLogsReadOnly(sessionsDir)
+      if (!sessionScan.ok || sessionScan.hasUnreadableLogs) {
+        throw new Error('unable to inspect sessions directory while reconciling incomplete active-teardown record')
+      }
+      const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+        busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+        hasAssistSessionTraces: sessionScan.hasAssistLogs,
+      })
+      if (snap.status === 'empty-first-use' && !sessionScan.hasAssistLogs) {
+        return false
+      }
+      throw new Error(
+        `incomplete post-spawn active-teardown record '${record.runId}' lacks session linkage while assistance store/traces exist; retaining record fail-closed`,
+      )
+    }
+
+    const boundSid = record.boundSessionId
+    if (context.isLiveRun && context.liveRunStarted === true) {
+      await publishPendingTeardownConfirmation(canonicalAppData, {
+        schemaVersion: 1,
+        runId: record.runId,
+        sessionId: boundSid,
+        physicalTeardownConfirmedAtMs: Date.now(),
+      })
+      return true
+    }
+
+    const sessionScan = await scanExistingSessionLogsReadOnly(sessionsDir)
+    if (!sessionScan.ok || sessionScan.hasUnreadableLogs) {
+      throw new Error('unable to inspect sessions directory while reconciling bound active-teardown record')
+    }
+    const hasBoundTrace = sessionScan.allPresentIds.has(boundSid)
+    const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+      busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+      hasAssistSessionTraces: hasBoundTrace || sessionScan.hasAssistLogs,
+    })
+    if (snap.status === 'unavailable') {
+      throw new Error(
+        `desktop_assist_actions unavailable while recovering bound session '${boundSid}' (${snap.detail})`,
+      )
+    }
+    if (snap.status === 'ok') {
+      const ownTask = snap.tasks.find(t => t.sessionId === boundSid)
+      if (ownTask !== undefined) {
+        if (!ownTask.teardownConfirmed) {
+          await publishPendingTeardownConfirmation(canonicalAppData, {
+            schemaVersion: 1,
+            runId: record.runId,
+            sessionId: boundSid,
+            physicalTeardownConfirmedAtMs: Date.now(),
+          })
+          return true
+        }
+        return false
+      }
+      if (hasBoundTrace) {
+        throw new Error(`task row for bound session '${boundSid}' is missing despite v4 session trace`)
+      }
+      /* Provably pre-Start empty run (supervisor-spawned, explicitly startConfirmed=false, or live pre-Start stop). */
+      if (record.phase === 'supervisor-spawned' || record.startConfirmed === false || context.isLiveRun) {
+        return false
+      }
+      throw new Error(
+        `incomplete helper-published record '${record.runId}' for bound session '${boundSid}' lacks confirmation row; retaining fail-closed`,
+      )
+    }
+
+    /* snap.status === 'empty-first-use' (DB file absent). */
+    if (hasBoundTrace) {
+      throw new Error(`desktop_assist_actions missing despite v4 session trace for '${boundSid}'`)
+    }
+    if (record.phase === 'supervisor-spawned' || record.startConfirmed === false || context.isLiveRun) {
+      return false
+    }
+    throw new Error(
+      `desktop_assist_actions missing while reconciling helper-published record '${record.runId}' for bound session '${boundSid}'; retaining fail-closed`,
+    )
+  }
+
+  /**
    * Reconcile any surviving `active-teardown.json` before permitting a new assistance launch.
    * @returns {@link TeardownResult} from bounded replacement reconciliation.
    */
@@ -1680,77 +1933,13 @@ export class DesktopAssistService {
       })
       : this.ops.teardownOps
     const recordPath = activeTeardownPath(canonicalAppData)
-    const dshHome = this.ops.dshHome()
-    const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
-    const sessionsDir = join(dshHome, 'sessions')
     const physResult = await reconcileReplacementTeardown(
       recordPath,
       this.policy.replacementReconcileAttemptMs,
       opsToUse,
       {
         onBeforeRemoveRecord: async (record) => {
-          /* Phase 1 (`pending-spawn`) never spawned any child process; genuinely pre-start. */
-          if (record.phase === 'pending-spawn') {
-            return
-          }
-          /* Confirmed started session: publish exact pending confirmation for THAT sessionId ONLY. */
-          if (record.sessionId !== undefined) {
-            await publishPendingTeardownConfirmation(canonicalAppData, {
-              schemaVersion: 1,
-              runId: record.runId,
-              sessionId: record.sessionId,
-              physicalTeardownConfirmedAtMs: Date.now(),
-            })
-            return
-          }
-          /* Post-spawn record without confirmed sessionId: NEVER bulk-confirm all unconfirmed rows!
-             Use ONLY the exact run-bound sessionId (if present) and real v4 Assist session traces. */
-          const sessionScan = await scanExistingSessionLogsReadOnly(sessionsDir)
-          if (!sessionScan.ok) {
-            throw new Error('unable to inspect sessions directory while reconciling incomplete active-teardown record')
-          }
-          if (record.boundSessionId === undefined) {
-            const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
-              busyTimeoutMs: this.policy.actionBusyTimeoutMs,
-              hasAssistSessionTraces: sessionScan.hasAssistLogs,
-            })
-            if (snap.status === 'empty-first-use' && !sessionScan.hasAssistLogs) {
-              return
-            }
-            throw new Error(
-              `incomplete post-spawn active-teardown record '${record.runId}' lacks session linkage while assistance store/traces exist; retaining record fail-closed`,
-            )
-          }
-          const boundSid = record.boundSessionId
-          const hasBoundTrace = sessionScan.ids.has(boundSid)
-          const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
-            busyTimeoutMs: this.policy.actionBusyTimeoutMs,
-            hasAssistSessionTraces: hasBoundTrace || sessionScan.hasAssistLogs,
-          })
-          if (snap.status === 'unavailable') {
-            throw new Error(
-              `desktop_assist_actions unavailable while recovering bound session '${boundSid}' (${snap.detail})`,
-            )
-          }
-          if (snap.status === 'empty-first-use') {
-            if (hasBoundTrace) {
-              throw new Error(`desktop_assist_actions missing despite v4 session trace for '${boundSid}'`)
-            }
-            return
-          }
-          const ownTask = snap.tasks.find(t => t.sessionId === boundSid)
-          if (ownTask !== undefined && !ownTask.teardownConfirmed) {
-            await publishPendingTeardownConfirmation(canonicalAppData, {
-              schemaVersion: 1,
-              runId: record.runId,
-              sessionId: boundSid,
-              physicalTeardownConfirmedAtMs: Date.now(),
-            })
-            return
-          }
-          if (ownTask === undefined && hasBoundTrace) {
-            throw new Error(`task row for bound session '${boundSid}' is missing despite v4 session trace`)
-          }
+          await this.publishBoundTeardownProofBeforeUnlink(record, canonicalAppData, { isLiveRun: false })
         },
       },
     )
@@ -1859,8 +2048,8 @@ export class DesktopAssistService {
     if (request.mode === 'edit' && !this.policy.editEnabled) {
       return { ok: false, code: 'POLICY_DISABLED', reason: 'Do it for me assistance mode is disabled by default-off sealed policy' }
     }
-    if (this.activeRun !== undefined || this.inFlightLaunch !== undefined) {
-      return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'Another assistance run or launch is already active' }
+    if (this.activeRun !== undefined || this.inFlightLaunch !== undefined || this.unresolvedRecovery !== undefined) {
+      return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'Another assistance run, launch, or unresolved recovery is already active' }
     }
 
     const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
@@ -2272,12 +2461,45 @@ export class DesktopAssistService {
       }
 
       let activeSessionId: string | undefined
+      let handshakeSeen = false
+      let handshakeAccepted = false
       let handshakeFailedError: string | undefined
+      let linkageViolatedError: string | undefined
+      let terminalResultSettled = false
       let terminalResult: DesktopAssistTerminalResult | undefined
       let resolveTerminalResult!: (res: DesktopAssistTerminalResult | undefined) => void
       const resultPromise = new Promise<DesktopAssistTerminalResult | undefined>((res) => {
         resolveTerminalResult = res
       })
+      const settleTerminalResult = (res: DesktopAssistTerminalResult | undefined): void => {
+        if (terminalResultSettled) return
+        terminalResultSettled = true
+        terminalResult = res
+        resolveTerminalResult(res)
+      }
+      const abortOnLinkageViolation = (code: string, detail: string): void => {
+        if (linkageViolatedError === undefined) {
+          linkageViolatedError = detail
+        }
+        if (handshakeFailedError === undefined) {
+          handshakeFailedError = detail
+        }
+        sendControl({ type: 'stop' })
+        if (controlStream && 'end' in controlStream) controlStream.end()
+        hostStopRef.current?.()
+        settleHandshakeReady({
+          ok: false,
+          code,
+          error: detail,
+        })
+        settleTerminalResult({
+          sessionId: boundSessionId,
+          outcome: 'failed',
+          verifiedEdits: 0,
+          summary: '',
+          error: detail,
+        })
+      }
 
       /* 5. Wait for verified `helper_published` on status-fd within helperHandshakeTimeoutMs BEFORE admitting launch! */
       const helperPublishedPromise = new Promise<
@@ -2319,55 +2541,56 @@ export class DesktopAssistService {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
               }
             } else if (ev.type === 'handshake_ready') {
+              if (linkageViolatedError !== undefined) return
+              if (handshakeSeen) {
+                /* Duplicate or conflicting handshake_ready MUST NEVER alter activeSessionId or active-teardown.json! */
+                abortOnLinkageViolation(
+                  'SESSION_LINKAGE_CONFLICT',
+                  'duplicate or conflicting handshake_ready event received after initial handshake',
+                )
+                return
+              }
+              handshakeSeen = true
               const rawWorkerPid = typeof ev.workerPid === 'number' ? ev.workerPid : undefined
-              if (typeof ev.sessionId === 'string' && ev.sessionId.trim().length > 0) {
-                const sid = ev.sessionId
-                activeSessionId = sid
-                /* Durably persist sessionId to active-teardown.json BEFORE acknowledging handshake_ready!
-                   If publication fails, abort the run fail-closed and report SESSION_ID_PUBLISH_FAILED. */
-                void enqueueRecordPublish(latest => ({
-                  ...latest,
-                  sessionId: sid,
-                })).then(() => {
-                  settleHandshakeReady({
-                    ok: true,
-                    ...(rawWorkerPid === undefined ? {} : { workerPid: rawWorkerPid }),
-                    sessionId: sid,
-                  })
-                }, (pubErr: unknown) => {
-                  const errMsg = pubErr instanceof Error ? pubErr.message : String(pubErr)
-                  handshakeFailedError = `failed to durably associate sessionId '${sid}' in active-teardown.json: ${errMsg}`
-                  sendControl({ type: 'stop' })
-                  if (controlStream && 'end' in controlStream) controlStream.end()
-                  hostStopRef.current?.()
-                  settleHandshakeReady({
-                    ok: false,
-                    code: 'SESSION_ID_PUBLISH_FAILED',
-                    error: handshakeFailedError,
-                  })
-                  const failedResult: DesktopAssistTerminalResult = {
-                    sessionId: sid,
-                    outcome: 'failed',
-                    verifiedEdits: 0,
-                    summary: '',
-                    error: handshakeFailedError,
-                  }
-                  terminalResult = failedResult
-                  resolveTerminalResult(failedResult)
-                })
-              } else {
+              const reportedTicketId = typeof ev.ticketId === 'string' ? ev.ticketId : undefined
+              const reportedSessionId = typeof ev.sessionId === 'string' ? ev.sessionId : undefined
+              if (reportedTicketId !== runTicketId || reportedSessionId !== boundSessionId) {
+                abortOnLinkageViolation(
+                  'SESSION_LINKAGE_MISMATCH',
+                  `handshake_ready ticket/session mismatch: expected bound session '${boundSessionId}' and matching ticket`,
+                )
+                return
+              }
+              activeSessionId = boundSessionId
+              /* Durably persist exact pre-bound sessionId + startConfirmed to active-teardown.json BEFORE acknowledging handshake_ready! */
+              void enqueueRecordPublish(latest => ({
+                ...latest,
+                startConfirmed: true,
+                sessionId: boundSessionId,
+              })).then(() => {
+                if (linkageViolatedError !== undefined) return
+                handshakeAccepted = true
                 settleHandshakeReady({
                   ok: true,
                   ...(rawWorkerPid === undefined ? {} : { workerPid: rawWorkerPid }),
+                  sessionId: boundSessionId,
                 })
-              }
+              }, (pubErr: unknown) => {
+                const errMsg = pubErr instanceof Error ? pubErr.message : String(pubErr)
+                abortOnLinkageViolation(
+                  'SESSION_ID_PUBLISH_FAILED',
+                  `failed to durably associate sessionId '${boundSessionId}' in active-teardown.json: ${errMsg}`,
+                )
+              })
             } else if (ev.type === 'step_guidance') {
+              if (linkageViolatedError !== undefined) return
               request.onEvent?.({
                 type: 'step_guidance',
                 label: typeof ev.label === 'string' ? ev.label : '',
                 instruction: typeof ev.instruction === 'string' ? ev.instruction : '',
               })
             } else if (ev.type === 'edit_outcome') {
+              if (linkageViolatedError !== undefined) return
               request.onEvent?.({
                 type: 'edit_outcome',
                 ok: ev.ok === true,
@@ -2377,38 +2600,53 @@ export class DesktopAssistService {
                 detail: typeof ev.detail === 'string' ? ev.detail : '',
               })
             } else if (ev.type === 'worker_result') {
+              if (linkageViolatedError !== undefined) return
+              if (terminalResultSettled) {
+                abortOnLinkageViolation('SESSION_LINKAGE_CONFLICT', 'duplicate worker_result event received')
+                return
+              }
+              if (!handshakeSeen) {
+                abortOnLinkageViolation('UNEXPECTED_PRE_HANDSHAKE_RESULT', 'worker_result arrived before handshake_ready')
+                return
+              }
+              const reportedResultSessionId = typeof ev.sessionId === 'string' ? ev.sessionId : undefined
+              if (reportedResultSessionId !== boundSessionId) {
+                abortOnLinkageViolation(
+                  'SESSION_LINKAGE_MISMATCH',
+                  `worker_result sessionId missing or mismatched (expected '${boundSessionId}')`,
+                )
+                return
+              }
               const rawWr: DesktopAssistTerminalResult = {
-                ...(typeof ev.sessionId === 'string' ? { sessionId: ev.sessionId } : {}),
+                sessionId: boundSessionId,
                 outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
                 verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
                 summary: typeof ev.summary === 'string' ? ev.summary : '',
                 ...(typeof ev.error === 'string' && ev.error.length > 0 ? { error: ev.error } : {}),
               }
-              /* Never let a rapid terminal worker_result mask a failed or pending sessionId publication! */
+              /* Never let a rapid terminal worker_result mask a failed publication or conflicting duplicate handshake! */
               void handshakeReady.then((hs) => {
-                if (!hs.ok || handshakeFailedError !== undefined) {
-                  const errText = handshakeFailedError ?? hs.error ?? 'handshake failed'
-                  const failedWr: DesktopAssistTerminalResult = {
-                    ...(rawWr.sessionId === undefined ? {} : { sessionId: rawWr.sessionId }),
+                if (!hs.ok || !handshakeAccepted || handshakeFailedError !== undefined || linkageViolatedError !== undefined) {
+                  const errText = linkageViolatedError ?? handshakeFailedError ?? hs.error ?? 'handshake failed'
+                  settleTerminalResult({
+                    sessionId: boundSessionId,
                     outcome: 'failed',
                     verifiedEdits: 0,
                     summary: '',
                     error: errText,
-                  }
-                  terminalResult = failedWr
-                  resolveTerminalResult(failedWr)
+                  })
                   return
                 }
-                terminalResult = rawWr
+                if (terminalResultSettled) return
+                settleTerminalResult(rawWr)
                 request.onEvent?.({
                   type: 'worker_result',
-                  sessionId: rawWr.sessionId ?? activeSessionId ?? '',
+                  sessionId: boundSessionId,
                   outcome: rawWr.outcome,
                   verifiedEdits: rawWr.verifiedEdits,
                   summary: rawWr.summary,
                   ...(rawWr.error === undefined ? {} : { error: rawWr.error }),
                 })
-                resolveTerminalResult(rawWr)
               })
             } else if (ev.type === 'error') {
               const errMsg = typeof ev.reason === 'string' ? ev.reason : 'supervisor reported launch error'
@@ -2427,7 +2665,7 @@ export class DesktopAssistService {
           const msg = `Supervisor exited with code ${String(code)} before helper handshake completed`
           finishPub({ ok: false, reason: msg })
           settleHandshakeReady({ ok: false, error: msg })
-          resolveTerminalResult(terminalResult)
+          settleTerminalResult(terminalResult)
         })
       })
 
@@ -2531,7 +2769,7 @@ export class DesktopAssistService {
         }
       }
 
-      /* 6. Publish phase 3 (`helper-published`) through the serialized queue, preserving any early sessionId! */
+      /* 6. Publish phase 3 (`helper-published`) through the serialized queue, stamping explicit pre-Start state. */
       const helperProbe = runTeardownOps.inspectProcess(pubOutcome.helperPid)
       const helperStartTime = helperProbe?.startTime ?? String(Date.now())
       const helperPath = helperProbe?.executablePath ?? pubOutcome.helperPath
@@ -2542,6 +2780,7 @@ export class DesktopAssistService {
         helperPgid: pubOutcome.helperPgid,
         helperStartTime,
         helperPath,
+        startConfirmed: latest.startConfirmed === true || activeSessionId !== undefined,
         ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
       }))
       const helperPublishedRecord = currentRecord
@@ -2578,10 +2817,12 @@ export class DesktopAssistService {
           await recordPublishChain
           const recordForTeardown: ActiveTeardownRecord = {
             ...(currentRecord ?? helperPublishedRecord),
+            boundSessionId,
             ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
           }
           const combinedBudgetMs = (this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit)
             + this.policy.helperShutdownGraceMs
+          const proofState = { published: false }
           const result = await teardownLiveAssistRun(
             recordPath,
             recordForTeardown,
@@ -2592,24 +2833,18 @@ export class DesktopAssistService {
             activeTeardownOps,
             {
               onBeforeRemoveRecord: async (rec) => {
-                /* Durably publish owner proof BEFORE active-teardown.json is unlinked so a crash
-                   between removal and SQLite commit can NEVER lose confirmation proof! */
-                const sid = rec.sessionId ?? activeSessionId
-                if (sid !== undefined) {
-                  await publishPendingTeardownConfirmation(canonicalAppDataDir, {
-                    schemaVersion: 1,
-                    runId: rec.runId,
-                    sessionId: sid,
-                    physicalTeardownConfirmedAtMs: Date.now(),
-                  })
-                }
+                /* Unified bound-owner proof logic matching cold reconcilePendingRun()! */
+                proofState.published = await this.publishBoundTeardownProofBeforeUnlink(rec, canonicalAppDataDir, {
+                  isLiveRun: true,
+                  liveRunStarted: handshakeAccepted,
+                })
               },
             },
           )
           activeSentinel.closeRead()
           let finalResult: TeardownResult = result
           if (result.confirmed) {
-            if ((recordForTeardown.sessionId ?? activeSessionId) !== undefined) {
+            if (proofState.published || activeSessionId !== undefined) {
               const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
               if (!dbFlush.allCommitted) {
                 this.schedulePendingConfirmationRetry()
@@ -2951,77 +3186,221 @@ async function readSessionToolEvidenceReadOnly(
   return result
 }
 
+const RECOVERY_HELPER_MAX_STDOUT_BYTES = 32_768
+
+/**
+ * Run one bounded local recovery helper subprocess, awaiting BOTH process exit AND stdout close
+ * within a single shared deadline, rejecting stdout overflow explicitly (never truncating and
+ * accepting), never treating post-spawn request/kill errors as process exit, and exposing
+ * `lateExit` + `retryKill` when a live child fails to exit within the hard join window.
+ * @param sealed - sealed `.app` bundle paths.
+ * @param args - recovery helper CLI arguments.
+ * @param leaseFds - inherited desktop lease file descriptors.
+ * @param timeoutMs - shared overall timeout budget in milliseconds.
+ * @param signal - optional caller abort signal.
+ * @param spawnProcess - optional spawn override for controlled inert-child unit testing.
+ * @returns structured {@link RecoveryHelperRunResult}.
+ */
+export function runRecoveryHelperProcess(
+  sealed: SealedAssistBundlePaths,
+  args: readonly string[],
+  leaseFds: readonly number[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+  spawnProcess: (
+    command: string,
+    spawnArgs: readonly string[],
+    options: { readonly stdio: readonly ('ignore' | 'pipe' | number)[]; readonly env: NodeJS.ProcessEnv },
+  ) => RecoveryHelperChildHandle = (cmd, spawnArgs, opts) => spawn(cmd, [...spawnArgs], { stdio: [...opts.stdio], env: opts.env }),
+): Promise<RecoveryHelperRunResult> {
+  if (signal?.aborted) {
+    return Promise.resolve({ exitCode: -1, stdout: '', exited: true, overflow: false })
+  }
+  return new Promise((resolveRun) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let killGraceTimer: ReturnType<typeof setTimeout> | undefined
+    let hardJoinTimer: ReturnType<typeof setTimeout> | undefined
+    let terminateStarted = false
+    let spawnSucceeded = false
+    let exited = false
+    let exitCode = -1
+    let stdoutClosed = false
+    let childClosed = false
+    let stdout = ''
+    let stdoutBytes = 0
+    let stdoutOverflow = false
+    let timedOutOrAborted = false
+    let resolveLateExit!: () => void
+    const lateExit = new Promise<void>((r) => { resolveLateExit = r })
+
+    let child: RecoveryHelperChildHandle
+    try {
+      child = spawnProcess(sealed.helperPath, args, {
+        stdio: ['ignore', 'pipe', 'pipe', ...leaseFds],
+        env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+      })
+    } catch {
+      resolveLateExit()
+      resolveRun({ exitCode: -1, stdout: '', exited: true, overflow: false })
+      return
+    }
+
+    if (child.pid !== undefined) {
+      spawnSucceeded = true
+    }
+    if (child.stdout === null) {
+      stdoutClosed = true
+    }
+
+    const retryKill = (): void => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      try { child.kill('SIGKILL') } catch { /* ignore; child exit state checked separately */ }
+    }
+
+    const finish = (code: number, out: string, isExited: boolean, overflow: boolean): void => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (killGraceTimer !== undefined) clearTimeout(killGraceTimer)
+      if (hardJoinTimer !== undefined) clearTimeout(hardJoinTimer)
+      signal?.removeEventListener('abort', onAbort)
+      resolveRun({
+        exitCode: code,
+        stdout: out,
+        exited: isExited,
+        overflow,
+        ...(isExited ? {} : { lateExit, retryKill }),
+      })
+    }
+
+    const checkComplete = (): void => {
+      if (!exited) return
+      if (stdoutClosed || childClosed) {
+        finish(timedOutOrAborted ? -1 : exitCode, stdout, true, stdoutOverflow || timedOutOrAborted)
+      }
+    }
+
+    const terminateAndAwaitExit = (): void => {
+      timedOutOrAborted = true
+      if (child.exitCode !== null || child.signalCode !== null) {
+        exited = true
+        exitCode = child.exitCode ?? -1
+        resolveLateExit()
+        if (!stdoutClosed && !childClosed) {
+          try { child.stdout?.destroy() } catch { /* ignore */ }
+          stdoutClosed = true
+        }
+        finish(-1, stdout, true, true)
+        return
+      }
+      if (terminateStarted) return
+      terminateStarted = true
+      try { child.kill('SIGTERM') } catch { /* do not assume exited when kill throws */ }
+      killGraceTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL') } catch { /* do not assume exited when kill throws */ }
+        }
+      }, 250)
+      killGraceTimer.unref()
+      /* Never claim exited=true unless child actually emits exit/close within bounded join window! */
+      hardJoinTimer = setTimeout(() => {
+        const actuallyExited = exited || child.exitCode !== null || child.signalCode !== null
+        if (actuallyExited) {
+          resolveLateExit()
+        }
+        finish(-1, stdout, actuallyExited, true)
+      }, 1_500)
+      hardJoinTimer.unref()
+    }
+
+    const onAbort = (): void => {
+      terminateAndAwaitExit()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    timer = setTimeout(() => {
+      terminateAndAwaitExit()
+    }, Math.max(10, timeoutMs))
+    timer.unref()
+
+    child.once('spawn', () => {
+      spawnSucceeded = true
+    })
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      stdoutBytes += buf.byteLength
+      if (stdoutBytes > RECOVERY_HELPER_MAX_STDOUT_BYTES) {
+        stdoutOverflow = true
+        return
+      }
+      if (!stdoutOverflow) {
+        stdout += buf.toString('utf8')
+      }
+    })
+    child.stdout?.once('end', () => {
+      stdoutClosed = true
+      checkComplete()
+    })
+    child.stdout?.once('close', () => {
+      stdoutClosed = true
+      checkComplete()
+    })
+    child.stderr?.on('data', () => { /* drain stderr so child never blocks on pipe buffer */ })
+    child.once('error', () => {
+      /* ONLY a pre-spawn error (never created a PID) confirms no live child exists!
+         Any post-spawn error (kill/stdio/request failure) MUST NOT claim exited=true! */
+      if (!spawnSucceeded && child.pid === undefined) {
+        exited = true
+        stdoutClosed = true
+        childClosed = true
+        resolveLateExit()
+        finish(-1, stdout, true, false)
+        return
+      }
+      terminateAndAwaitExit()
+    })
+    child.once('exit', (code) => {
+      exited = true
+      if (code !== null) exitCode = code
+      resolveLateExit()
+      if (timedOutOrAborted && !stdoutClosed && !childClosed) {
+        try { child.stdout?.destroy() } catch { /* ignore */ }
+        stdoutClosed = true
+      }
+      checkComplete()
+    })
+    child.once('close', (code) => {
+      exited = true
+      if (code !== null) exitCode = code
+      stdoutClosed = true
+      childClosed = true
+      resolveLateExit()
+      checkComplete()
+    })
+  })
+}
+
 function defaultRunRecoveryHelper(
   sealed: SealedAssistBundlePaths,
   args: readonly string[],
   leaseFds: readonly number[],
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<{ readonly exitCode: number; readonly stdout: string; readonly exited: boolean }> {
-  return new Promise((resolveRun) => {
-    let settled = false
-    let killGraceTimer: ReturnType<typeof setTimeout> | undefined
-    let hardJoinTimer: ReturnType<typeof setTimeout> | undefined
-    const finish = (exitCode: number, stdout: string, exited: boolean): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      if (killGraceTimer !== undefined) clearTimeout(killGraceTimer)
-      if (hardJoinTimer !== undefined) clearTimeout(hardJoinTimer)
-      signal?.removeEventListener('abort', onAbort)
-      resolveRun({ exitCode, stdout, exited })
-    }
-    if (signal?.aborted) {
-      finish(-1, '', true)
-      return
-    }
-    const child = spawn(sealed.helperPath, [...args], {
-      stdio: ['ignore', 'pipe', 'pipe', ...leaseFds],
-      env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
-    })
-    let stdout = ''
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdout.length < 32_768) stdout += chunk.toString('utf8')
-    })
-    child.stderr?.on('data', () => { /* drain stderr so child never blocks on pipe buffer */ })
-    const terminateAndAwaitExit = (): void => {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        finish(child.exitCode ?? -1, stdout, true)
-        return
-      }
-      try { child.kill('SIGTERM') } catch { /* exited */ }
-      killGraceTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try { child.kill('SIGKILL') } catch { /* exited */ }
-        }
-      }, 250)
-      killGraceTimer.unref()
-      /* Never claim exited=true unless child actually emits exit/close within bounded join window! */
-      hardJoinTimer = setTimeout(() => {
-        const actuallyExited = child.exitCode !== null || child.signalCode !== null
-        finish(child.exitCode ?? -1, stdout, actuallyExited)
-      }, 1_500)
-      hardJoinTimer.unref()
-    }
-    const onAbort = (): void => {
-      terminateAndAwaitExit()
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    const timer = setTimeout(() => {
-      terminateAndAwaitExit()
-    }, Math.max(500, timeoutMs))
-    timer.unref()
-    child.once('error', () => { finish(-1, stdout, true) })
-    child.once('exit', (code) => { finish(code ?? -1, stdout, true) })
-  })
+): Promise<RecoveryHelperRunResult> {
+  return runRecoveryHelperProcess(sealed, args, leaseFds, timeoutMs, signal)
 }
 
 function parseSanitizedRecoveryHelperOutput(
   exitCode: number,
   rawStdout: string,
   exited: boolean,
+  overflow: boolean = false,
 ): DesktopAssistRecoveryCheckResult {
-  if (!exited || exitCode !== 0) {
+  if (!exited || overflow || exitCode !== 0) {
     return { status: 'unavailable' }
   }
   const lines = rawStdout.trim().split('\n').map(l => l.trim()).filter(l => l.length > 0)
