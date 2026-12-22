@@ -127,7 +127,11 @@ export function performWorkerChannelHandshake(
     throw new Error(`desktop-assist-worker: expected JSON launch ticket frame (got type ${String(decoded.frameType)})`)
   }
   const bodyBuf = readExactFd(socketFd, decoded.payloadLength)
-  const parsed = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>
+  const rawParsed: unknown = JSON.parse(bodyBuf.toString('utf8'))
+  if (typeof rawParsed !== 'object' || rawParsed === null || Array.isArray(rawParsed)) {
+    throw new Error('desktop-assist-worker: launch ticket payload must be a JSON object')
+  }
+  const parsed = rawParsed as Record<string, unknown>
   if (parsed.type !== 'launch_ticket' || parsed.channelAuthDigest !== authDigest) {
     throw new Error('desktop-assist-worker: launch ticket channelAuthDigest mismatch')
   }
@@ -308,7 +312,11 @@ export function createAsyncSocketHelperBridge(
         /* Consume helper heartbeat_ack without disturbing any in-flight JSON RPC, failing closed on stop/unhealthy/paused! */
         try {
           if (payload.length > 0) {
-            const ack = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+            const parsedAck: unknown = JSON.parse(payload.toString('utf8'))
+            if (typeof parsedAck !== 'object' || parsedAck === null || Array.isArray(parsedAck)) {
+              throw new Error('non-object heartbeat_ack')
+            }
+            const ack = parsedAck as Record<string, unknown>
             if (ack.stopFlag === true) {
               handleClose('desktop-assist-worker: helper heartbeat_ack signaled stopFlag')
               sock.destroy()
@@ -367,7 +375,10 @@ export function createAsyncSocketHelperBridge(
   sock.on('close', () => { handleClose('desktop-assist-worker: helper socket closed') })
   sock.on('error', (err) => { handleClose(`desktop-assist-worker: helper socket error: ${err.message}`) })
 
-  const requestJson = (req: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> => {
+  const requestJson = (
+    req: Record<string, unknown> & { readonly op: string },
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown>> => {
     if (closed) {
       return Promise.reject(new Error('desktop-assist-worker: helper channel is closed'))
     }
@@ -388,14 +399,11 @@ export function createAsyncSocketHelperBridge(
       pending = entry
       if (timeoutMs !== undefined) {
         timer = setTimeout(() => {
-          if (pending === entry) {
-            pending = undefined
-            closed = true
-            stopHeartbeat()
-            sock.destroy()
-            const opName = typeof req.op === 'string' ? req.op : 'unknown'
-            finishReject(new Error(`desktop-assist-worker: helper op '${opName}' timed out after ${String(timeoutMs)} ms`))
-          }
+          pending = undefined
+          closed = true
+          stopHeartbeat()
+          sock.destroy()
+          finishReject(new Error(`desktop-assist-worker: helper op '${req.op}' timed out after ${String(timeoutMs)} ms`))
         }, Math.max(50, timeoutMs))
         timer.unref()
       }
@@ -722,6 +730,19 @@ export async function runSealedAssistWorkerSession(options: {
       current?: (request: Parameters<ReturnType<DesktopAssistRuntime['createPreDispatchGuard']>>[0]) => void
     } = {}
     const flushSessionRef: { current?: () => Promise<void> } = {}
+    const flushDurableSessionLog = async (stage: 'dispatch' | 'observe_app' | 'edit'): Promise<void> => {
+      if (flushSessionRef.current === undefined) return
+      try {
+        await flushSessionRef.current()
+      } catch (flushErr: unknown) {
+        activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+        const detail = flushErr instanceof Error ? flushErr.message : String(flushErr)
+        if (stage === 'dispatch') {
+          throw new LlmError(`desktop-assist: durable session persistence flush failed before dispatch: ${detail}`, 'ABORTED')
+        }
+        throw new Error(`desktop-assist: durable session persistence flush failed before ${stage}: ${detail}`)
+      }
+    }
 
     const llm = new DeepSeekAdapter({
       options: () => resolveAdapterOptions({
@@ -734,17 +755,7 @@ export async function runSealedAssistWorkerSession(options: {
       inlineImagesOnly: true,
       beforeDispatch: async (req) => {
         /* Durable flush checkpoint BEFORE every model HTTP attempt (blocks second edit when history cannot persist!). */
-        if (flushSessionRef.current !== undefined) {
-          try {
-            await flushSessionRef.current()
-          } catch (flushErr: unknown) {
-            activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-            throw new LlmError(
-              `desktop-assist: durable session persistence flush failed before dispatch: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`,
-              'ABORTED',
-            )
-          }
-        }
+        await flushDurableSessionLog('dispatch')
         if (guardRef.current === undefined) {
           throw new LlmError('desktop-assist: dispatch attempted before Agent setup committed grant', 'ABORTED')
         }
@@ -787,16 +798,7 @@ export async function runSealedAssistWorkerSession(options: {
           },
           async execute(_args, exec): Promise<JsonValue> {
             /* Flush durable session log BEFORE allowing another observation (blocks post-failure reads!). */
-            if (flushSessionRef.current !== undefined) {
-              try {
-                await flushSessionRef.current()
-              } catch (flushErr: unknown) {
-                activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-                throw new Error(
-                  `desktop-assist: durable session persistence flush failed before observe_app: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`,
-                )
-              }
-            }
+            await flushDurableSessionLog('observe_app')
             const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
             const res = await activeRuntime.executeObserveApp(callerId)
             return JSON.parse(JSON.stringify(res)) as JsonValue
@@ -844,16 +846,7 @@ export async function runSealedAssistWorkerSession(options: {
             },
             async execute(args, exec): Promise<JsonValue> {
               /* Flush prior finalized events BEFORE authorizing another edit (covers multi-call turns!). */
-              if (flushSessionRef.current !== undefined) {
-                try {
-                  await flushSessionRef.current()
-                } catch (flushErr: unknown) {
-                  activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-                  throw new Error(
-                    `desktop-assist: durable session persistence flush failed before edit: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`,
-                  )
-                }
-              }
+              await flushDurableSessionLog('edit')
               const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
               const editRes = await activeRuntime.executeProposeEdit(callerId, {
                 toolCallId: String(exec.callId),
@@ -934,75 +927,91 @@ export async function runSealedAssistWorkerSession(options: {
         }
       }
     }, { global: true })
-    try {
-      const obs = await activeRuntime.executeObserveApp(owningAgentId)
-      observedWindows = obs.windows?.length ?? 0
-      const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}`
-      const authorizedUserTexts = new Set<string>([initialUserMessageText])
-      let nextUserMessageText: string | undefined = initialUserMessageText
+    const waitWhilePaused = (): Promise<'resumed' | 'terminated'> =>
+      new Promise<'resumed' | 'terminated'>((resolveWait) => {
+        const deadline = setTimeout(() => {
+          activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+          resolveWait('terminated')
+        }, options.policy.pausedLeaseTimeoutMs)
+        deadline.unref()
+        const poll = setInterval(() => {
+          const st = activeRuntime.getState()
+          if (st === 'active') {
+            clearInterval(poll)
+            clearTimeout(deadline)
+            resolveWait('resumed')
+          } else if (st !== 'paused') {
+            clearInterval(poll)
+            clearTimeout(deadline)
+            resolveWait('terminated')
+          }
+        }, 15)
+        poll.unref()
+      })
 
-      /* Run active turns; if native Take over pauses the task (even with an immediate Resume
-         while HTTP is still aborting!), keep the session alive, observe fresh state, and resume
-         with exact authorized logged observations across coalesced user messages! */
-      while (nextUserMessageText !== undefined) {
-        const turnGrantGeneration = activeRuntime.getGrantGeneration()
-        guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
-          expectedApiKey: cred.apiKey,
-          expectedSystemPrompt: systemPrompt,
-          expectedTaskText: options.ticket.taskText,
-          authorizedUserTexts,
-        })
-        const currentSignal = activeRuntime.getRevocationSignal()
-        if (currentSignal !== boundAbortSignal) {
-          boundAbortSignal.removeEventListener('abort', onRevoke)
-          boundAbortSignal = currentSignal
-          boundAbortSignal.addEventListener('abort', onRevoke, { once: true })
+    try {
+      const authorizedUserTexts = new Set<string>()
+      let nextUserMessageText: string | undefined
+      let lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
+
+      const obs = await activeRuntime.executeObserveApp(owningAgentId)
+      if (obs.status === 'observed') {
+        const initialWindows = obs.windows ?? []
+        observedWindows = initialWindows.length
+        const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(initialWindows)}`
+        authorizedUserTexts.add(initialUserMessageText)
+        nextUserMessageText = initialUserMessageText
+      }
+
+      /* Run active turns; if native Take over pauses the task (even during observation or
+         with an immediate Resume while HTTP is still aborting), keep the session alive,
+         wait for native Resume or pausedLeaseTimeoutMs expiry, observe fresh state, and
+         continue with exact authorized logged observations across coalesced user messages. */
+      while (true) {
+        if (nextUserMessageText !== undefined) {
+          lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
+          guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
+            expectedApiKey: cred.apiKey,
+            expectedSystemPrompt: systemPrompt,
+            expectedTaskText: options.ticket.taskText,
+            authorizedUserTexts,
+          })
+          const currentSignal = activeRuntime.getRevocationSignal()
+          if (currentSignal !== boundAbortSignal) {
+            boundAbortSignal.removeEventListener('abort', onRevoke)
+            boundAbortSignal = currentSignal
+            boundAbortSignal.addEventListener('abort', onRevoke, { once: true })
+          }
+          const idlePromise = waitForAgentIdle(ctx, handle.agent)
+          handle.agent.followup(createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: nextUserMessageText }],
+          }))
+          nextUserMessageText = undefined
+          await idlePromise
         }
 
-        const idlePromise = waitForAgentIdle(ctx, handle.agent)
-        handle.agent.followup(createUserMessage({
-          source: { kind: 'user' },
-          content: [{ type: 'text', text: nextUserMessageText }],
-        }))
-        nextUserMessageText = undefined
-        await idlePromise
-
         if (activeRuntime.getState() === 'paused') {
-          /* Wait up to pausedLeaseTimeoutMs for native Resume or termination (never auto-resume!). */
-          await new Promise<'resumed' | 'terminated'>((resolveWait) => {
-            const deadline = setTimeout(() => {
-              activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-              resolveWait('terminated')
-            }, options.policy.pausedLeaseTimeoutMs)
-            deadline.unref()
-            const poll = setInterval(() => {
-              const st = activeRuntime.getState()
-              if (st === 'active') {
-                clearInterval(poll)
-                clearTimeout(deadline)
-                resolveWait('resumed')
-              } else if (st !== 'paused') {
-                clearInterval(poll)
-                clearTimeout(deadline)
-                resolveWait('terminated')
-              }
-            }, 15)
-            poll.unref()
-          })
+          await waitWhilePaused()
         }
 
         /* Handle BOTH delayed Resume (after waiting in 'paused') AND immediate Resume that
            already advanced grantGeneration back to 'active' before idlePromise settled! */
-        if (activeRuntime.getState() === 'active' && activeRuntime.getGrantGeneration() !== turnGrantGeneration) {
+        if (activeRuntime.getState() === 'active' && activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration) {
+          lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
           const resumedObs = await activeRuntime.executeObserveApp(owningAgentId)
           if (resumedObs.status === 'observed') {
-            observedWindows = resumedObs.windows?.length ?? observedWindows
-            const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedObs.windows ?? [])}`
+            const resumedWindows = resumedObs.windows ?? []
+            observedWindows = resumedWindows.length
+            const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedWindows)}`
             authorizedUserTexts.add(resumedText)
             nextUserMessageText = resumedText
             continue
           }
-          if (activeRuntime.getState() === 'paused') {
+          if (
+            activeRuntime.getState() === 'paused'
+            || (activeRuntime.getState() === 'active' && activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration)
+          ) {
             continue
           }
         }
@@ -1027,17 +1036,17 @@ export async function runSealedAssistWorkerSession(options: {
     }
 
     const runtimeState = activeRuntime.getState()
+    const alreadyRevokedBeforeFinish = runtimeState === 'terminated' || runtimeState === 'stopping'
     let outcome: 'completed' | 'aborted' | 'error' | 'paused' | 'unresolved' = runtimeState === 'unresolved'
       ? 'unresolved'
       : runtimeState === 'paused'
         ? 'paused'
-        : turnEndKind ?? 'error'
+        : turnEndKind ?? (alreadyRevokedBeforeFinish ? 'aborted' : 'error')
     let resultError = turnEndError
 
     /* Revoke live task grant BEFORE delivering terminal result & requesting Stop ACK.
        Deliver sanitized worker_result WHILE helper peer is still listening (BEFORE Stop!),
        unless helper already initiated revocation/shutdown. Keep physical teardown separate! */
-    const alreadyRevokedBeforeFinish = runtimeState === 'terminated' || runtimeState === 'stopping'
     activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
     if (!alreadyRevokedBeforeFinish && options.onBeforeStop !== undefined) {
       try {
@@ -1091,302 +1100,361 @@ function invokedAsAssistWorker(argv: readonly string[]): boolean {
   return name === 'assist-worker.js' || name === 'assist-worker.ts'
 }
 
-if (invokedAsAssistWorker(process.argv)) {
-  const socketFd = Number(process.env.OCTOPUS_ASSIST_SOCKET_FD)
-  const secretFd = Number(process.env.OCTOPUS_ASSIST_SECRET_FD)
-  if (!Number.isInteger(socketFd) || socketFd < 3 || !Number.isInteger(secretFd) || secretFd < 3) {
-    process.stderr.write('desktop-assist-worker: private supervised child requires inherited socket and secret FDs\n')
-    process.exit(2)
+/** Injectable process-edge dependencies for {@link executeAssistWorkerCli}. */
+export interface AssistWorkerCliRuntimeOps {
+  /** Process environment map carrying inherited FD numbers and `DSH_HOME`. */
+  readonly env: Readonly<Record<string, string | undefined>>
+  /** Executable path used to locate the sealed `.app` policy manifest. */
+  readonly execPath: string
+  /** Write terminal JSON output to stdout. */
+  writeStdout(chunk: string): void
+  /** Write diagnostic failure output to stderr. */
+  writeStderr(chunk: string): void
+  /** Execute the READY-before-secret channel handshake on inherited descriptors. */
+  performHandshake: typeof performWorkerChannelHandshake
+  /** Construct the asynchronous helper socket bridge. */
+  createBridge: typeof createAsyncSocketHelperBridge
+  /** Run the sealed Cordis worker session. */
+  runSession: typeof runSealedAssistWorkerSession
+  /** Load the sealed `.app` policy ceiling from `manifest.json`. */
+  loadSealedPolicy: typeof loadSealedAssistPolicy
+}
+
+function defaultAssistWorkerCliOps(): AssistWorkerCliRuntimeOps {
+  return {
+    env: process.env,
+    execPath: process.execPath,
+    writeStdout(chunk: string): void {
+      process.stdout.write(chunk)
+    },
+    writeStderr(chunk: string): void {
+      process.stderr.write(chunk)
+    },
+    performHandshake: performWorkerChannelHandshake,
+    createBridge: createAsyncSocketHelperBridge,
+    runSession: runSealedAssistWorkerSession,
+    loadSealedPolicy: loadSealedAssistPolicy,
   }
-  void (async () => {
-    try {
-      const { sequencer, ticketPayload } = performWorkerChannelHandshake(socketFd, secretFd)
-      const dshHome = process.env.DSH_HOME
-      if (!dshHome || dshHome.trim().length === 0) {
-        throw new Error('desktop-assist-worker: DSH_HOME is required (refusing fallback observation without sealed home)')
-      }
-      const ticketId = requireNonEmptyField(ticketPayload, 'ticketId')
-      const endpointUrl = requireNonEmptyField(ticketPayload, 'endpointUrl')
-      const providerId = requireNonEmptyField(ticketPayload, 'providerId')
-      const modelId = requireNonEmptyField(ticketPayload, 'modelId')
-      const adapterId = requireNonEmptyField(ticketPayload, 'adapterId')
-      const credentialRef = requireNonEmptyField(ticketPayload, 'credentialRef')
-      const routeDigest = requireNonEmptyField(ticketPayload, 'routeDigest')
-      const taskText = requireNonEmptyField(ticketPayload, 'taskText')
-      const taskTextDigest = requireNonEmptyField(ticketPayload, 'taskTextDigest')
-      const channelAuthDigest = requireNonEmptyField(ticketPayload, 'channelAuthDigest')
-      const issuedAtMs = ticketPayload.issuedAtMs
-      if (typeof issuedAtMs !== 'number' || !Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
-        throw new Error('desktop-assist-worker: launch ticket missing valid numeric issuedAtMs')
-      }
-      const targetStartTimeMs = typeof ticketPayload.targetStartTimeMs === 'number'
-        && Number.isFinite(ticketPayload.targetStartTimeMs)
-        && ticketPayload.targetStartTimeMs > 0
-        ? ticketPayload.targetStartTimeMs
-        : undefined
-      const targetBundleId = typeof ticketPayload.targetBundleId === 'string' ? ticketPayload.targetBundleId : ''
-      const targetSigningTeam = typeof ticketPayload.targetSigningTeam === 'string' ? ticketPayload.targetSigningTeam : ''
-      const targetVersion = typeof ticketPayload.targetVersion === 'string' ? ticketPayload.targetVersion : ''
-      const mode = ticketPayload.mode === 'edit' ? 'edit' : 'guide'
-      const imagePolicy = ticketPayload.imagePolicy === 'masked' ? 'masked' : 'text-only'
+}
 
-      if (providerId !== ASSIST_APPROVED_PROVIDER_ID) {
-        throw new Error(`desktop-assist-worker: unapproved ticket providerId '${providerId}'`)
-      }
-      if (modelId !== ASSIST_APPROVED_MODEL_ID) {
-        throw new Error(`desktop-assist-worker: unapproved ticket modelId '${modelId}'`)
-      }
-      if (adapterId !== ASSIST_APPROVED_ADAPTER_ID) {
-        throw new Error(`desktop-assist-worker: unapproved ticket adapterId '${adapterId}'`)
-      }
-      if (credentialRef !== ASSIST_APPROVED_CREDENTIAL_REF) {
-        throw new Error(`desktop-assist-worker: unapproved ticket credentialRef '${credentialRef}'`)
-      }
-      if (mode === 'edit' && (
-        targetBundleId.length === 0
-        || targetSigningTeam.length === 0
-        || targetVersion.length === 0
-        || targetStartTimeMs === undefined
-      )) {
-        throw new Error('desktop-assist-worker: edit launch ticket missing verified targetBundleId/targetSigningTeam/targetVersion/targetStartTimeMs')
-      }
-
-      const ticketHeartbeatMs = typeof ticketPayload.heartbeatMs === 'number' && Number.isInteger(ticketPayload.heartbeatMs) && ticketPayload.heartbeatMs > 0
-        ? ticketPayload.heartbeatMs
-        : undefined
-      const ticketHeartbeatMissLimit = typeof ticketPayload.heartbeatMissLimit === 'number' && Number.isInteger(ticketPayload.heartbeatMissLimit) && ticketPayload.heartbeatMissLimit > 0
-        ? ticketPayload.heartbeatMissLimit
-        : undefined
-      const ticketShutdownGraceMs = typeof ticketPayload.shutdownGraceMs === 'number' && Number.isInteger(ticketPayload.shutdownGraceMs) && ticketPayload.shutdownGraceMs > 0
-        ? ticketPayload.shutdownGraceMs
-        : undefined
-
-      const requestedPolicy: Partial<DesktopAssistPolicyConfig> = {
-        guideEnabled: true,
-        editEnabled: mode === 'edit',
-        imageAssistEnabled: imagePolicy === 'masked',
-        ...(ticketHeartbeatMs === undefined ? {} : { helperHeartbeatMs: ticketHeartbeatMs }),
-        ...(ticketHeartbeatMissLimit === undefined ? {} : { helperHeartbeatMissLimit: ticketHeartbeatMissLimit }),
-        ...(ticketShutdownGraceMs === undefined ? {} : { helperShutdownGraceMs: ticketShutdownGraceMs }),
-        ...(mode === 'edit' ? {
-          editAllowlist: [{
-            bundleId: targetBundleId,
-            signingTeam: targetSigningTeam,
-            minVersion: targetVersion,
-            maxVersion: targetVersion,
-            controlRole: 'AXTextField',
-          }],
-        } : {}),
-        approvedRoutes: [{
-          providerId: ASSIST_APPROVED_PROVIDER_ID,
-          modelId: ASSIST_APPROVED_MODEL_ID,
-          endpointUrl,
-          adapterId: ASSIST_APPROVED_ADAPTER_ID,
-          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
-          allowLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
-        }],
-      }
-      /* Parse narrowed editAllowlist from authenticated launch_ticket and strictly intersect
-         with the worker's sealed manifest ceiling (NEVER widen excluded identifiers or versions!). */
-      const compareDotted = (a: string, b: string): number => {
-        const pa = a.split('.').map(n => Number.parseInt(n, 10) || 0)
-        const pb = b.split('.').map(n => Number.parseInt(n, 10) || 0)
-        const len = Math.max(pa.length, pb.length)
-        for (let i = 0; i < len; i += 1) {
-          const d = (pa[i] ?? 0) - (pb[i] ?? 0)
-          if (d !== 0) return d
-        }
-        return 0
-      }
-      interface ParsedAllowlistRule {
-        readonly bundleId: string
-        readonly signingTeam: string
-        readonly minVersion: string
-        readonly maxVersion: string
-        readonly controlRole: 'AXTextField' | 'AXTextArea'
-        readonly controlIdentifier?: string
-      }
-      const parseTicketAllowlist = (raw: unknown): ParsedAllowlistRule[] | undefined => {
-        if (!Array.isArray(raw)) return undefined
-        const out: ParsedAllowlistRule[] = []
-        for (const item of raw) {
-          if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
-          const r = item as Record<string, unknown>
-          const role = r.controlRole === 'AXTextArea' ? 'AXTextArea' : (r.controlRole === 'AXTextField' ? 'AXTextField' : undefined)
-          if (typeof r.bundleId !== 'string' || typeof r.signingTeam !== 'string'
-            || typeof r.minVersion !== 'string' || typeof r.maxVersion !== 'string' || role === undefined) {
-            continue
-          }
-          out.push({
-            bundleId: r.bundleId,
-            signingTeam: r.signingTeam,
-            minVersion: r.minVersion,
-            maxVersion: r.maxVersion,
-            controlRole: role,
-            ...(typeof r.controlIdentifier === 'string' && r.controlIdentifier.length > 0
-              ? { controlIdentifier: r.controlIdentifier }
-              : {}),
-          })
-        }
-        return out
-      }
-      const ticketAllowlist = parseTicketAllowlist(ticketPayload.editAllowlist)
-      const execNorm = process.execPath
-      const sealedSuffix = '/Contents/Resources/resources/node'
-      let policy: DesktopAssistPolicyConfig
-      if (execNorm.endsWith(sealedSuffix)) {
-        const sealedCeiling = loadSealedAssistPolicy(
-          join(execNorm.slice(0, -sealedSuffix.length), 'Contents/Resources/resources/assist/manifest.json'),
-        )
-        const candidateRules: readonly ParsedAllowlistRule[] = ticketAllowlist !== undefined
-          ? ticketAllowlist
-          : sealedCeiling.editAllowlist
-        /* Intersect candidate rules against sealed ceiling (every rule MUST be covered by a sealed entry!)
-           AND filter to the verified target bundle/team/version! */
-        const narrowedAllowlist = mode === 'edit'
-          ? candidateRules.filter((rule) => {
-            if (rule.bundleId !== targetBundleId
-              || rule.signingTeam !== targetSigningTeam
-              || compareDotted(targetVersion, rule.minVersion) < 0
-              || compareDotted(targetVersion, rule.maxVersion) > 0) {
-              return false
-            }
-            return sealedCeiling.editAllowlist.some(sealed =>
-              sealed.bundleId === rule.bundleId
-              && sealed.signingTeam === rule.signingTeam
-              && sealed.controlRole === rule.controlRole
-              && compareDotted(rule.minVersion, sealed.minVersion) >= 0
-              && compareDotted(rule.maxVersion, sealed.maxVersion) <= 0
-              && (sealed.controlIdentifier === undefined || sealed.controlIdentifier === rule.controlIdentifier),
-            )
-          })
-          : []
-        policy = intersectAssistPolicyWithSealedCeiling(sealedCeiling, {
-          ...requestedPolicy,
-          ...(mode === 'edit' ? { editAllowlist: narrowedAllowlist } : {}),
-        })
-      } else {
-        policy = resolveAssistPolicyConfig({
-          ...requestedPolicy,
-          ...(mode === 'edit' && ticketAllowlist !== undefined ? { editAllowlist: ticketAllowlist } : {}),
-        })
-      }
-
-      let liveRuntime: DesktopAssistRuntime | undefined
-      const bridge = createAsyncSocketHelperBridge(
-        socketFd,
-        sequencer,
-        () => {
-          liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
-        },
-        {
-          mode,
-          heartbeatIntervalMs: Math.max(20, Math.floor(policy.helperHeartbeatMs / 2)),
-          onControlEvent: (action, revSeq) => {
-            if (liveRuntime === undefined) return
-            try {
-              if (action === 'takeover') {
-                liveRuntime.revokeAndPause(revSeq)
-                return
-              }
-              const minSeq = liveRuntime.getLastObservedRevocationSeq()
-              if (revSeq === undefined || revSeq < minSeq) return
-              if (action === 'next') {
-                liveRuntime.grantNativeNext()
-              } else {
-                liveRuntime.resumeFromNative(revSeq)
-              }
-            } catch {
-              /* Ignore out-of-state control event if runtime already transitioned to stopping/terminated. */
-            }
-          },
-        },
-      )
-      const sessionId = `sess_${ticketId}`
-      const classifySetupError = (err: unknown): string => {
-        const msg = err instanceof Error ? err.message : String(err)
-        if (msg.includes('.credentials.yaml') || msg.includes('credential')) return 'missing-credential'
-        if (msg.includes('.anonymous-user-id') || msg.includes('UUID')) return 'missing-anonymous-id'
-        if (msg.includes('route') || msg.includes('endpoint')) return 'route-unapproved'
-        if (msg.includes('disabled by sealed policy')) return 'policy-disabled'
-        if (msg.includes('version')) return 'version-excluded'
-        return 'worker-init-failed'
-      }
-      const initState = { ready: false }
-      try {
-        const result = await runSealedAssistWorkerSession({
-          dshHome,
-          sessionId,
-          agentId: `agent_${ticketId}`,
-          policy,
-          deferTeardownConfirmationToOwner: true,
-          ticket: {
-            ticketId,
-            issuedAtMs,
-            taskText,
-            taskTextDigest,
-            targetPid: Number(ticketPayload.targetPid ?? 0),
-            ...(targetStartTimeMs !== undefined ? { targetStartTimeMs } : {}),
-            ...(Array.isArray(ticketPayload.allowedDocuments)
-              ? {
-                allowedDocuments: ticketPayload.allowedDocuments.filter(
-                  (d): d is string => typeof d === 'string' && d.trim().length > 0,
-                ),
-              }
-              : {}),
-            targetBundleId,
-            targetSigningTeam,
-            targetVersion,
-            appDisplayName: typeof ticketPayload.appName === 'string' ? ticketPayload.appName : '',
-            mode,
-            imagePolicy,
-            route: {
-              providerId,
-              modelId,
-              canonicalEndpointUrl: endpointUrl,
-              adapterId,
-              credentialRef,
-              isLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
-              routeDigest,
-            },
-            observerHealthy: ticketPayload.observerHealthy === true,
-            channelAuthDigest,
-          },
-          helper: bridge,
-          onRuntimeReady: (rt) => {
-            liveRuntime = rt
-          },
-          onWorkerInitialized: async (sid) => {
-            initState.ready = true
-            await bridge.notifyWorkerReady(sid, Math.min(policy.helperHandshakeTimeoutMs, 1_500))
-          },
-          onBeforeStop: async (termRes) => {
-            if (bridge.isClosed()) return
-            await bridge.notifyWorkerResult(termRes, Math.min(policy.helperShutdownGraceMs, 1_500))
-          },
-          onBeforeConfirmTeardown: async () => {
-            if (bridge.isClosed()) return
-            const minSeq = liveRuntime?.getLastObservedRevocationSeq() ?? 0
-            await bridge.sendStopAndAwaitAck(policy.helperShutdownGraceMs, minSeq)
-          },
-        })
-        process.stdout.write(`${JSON.stringify({ sessionId, ...result })}\n`)
-        bridge.close()
-        process.exit(result.ok ? 0 : 1)
-      } catch (sessionErr: unknown) {
-        if (!initState.ready) {
-          const detail = sessionErr instanceof Error ? sessionErr.message : String(sessionErr)
-          try {
-            await bridge.notifyWorkerSetupError(classifySetupError(sessionErr), detail)
-          } catch { /* helper socket closed */ }
-        }
-        throw sessionErr
-      } finally {
-        bridge.close()
-      }
-    } catch (error: unknown) {
-      process.stderr.write(`desktop-assist-worker: ${error instanceof Error ? error.message : String(error)}\n`)
-      process.exit(1)
+/**
+ * Execute the private supervised assistance worker lifecycle: validate inherited socket
+ * and secret descriptors, perform the authenticated channel handshake, parse and narrow
+ * the launch ticket against the sealed `.app` ceiling when applicable, wire asynchronous
+ * helper control/revocation events, run the sealed session, deliver terminal results and
+ * Stop ACK, and return the process exit code (`0`, `1`, or `2`).
+ * @param overrides - optional process-edge overrides for deterministic in-process verification.
+ * @returns process exit code (`0` on completed task, `2` on missing inherited FDs, `1` on failure).
+ */
+export async function executeAssistWorkerCli(
+  overrides?: Partial<AssistWorkerCliRuntimeOps>,
+): Promise<number> {
+  const ops: AssistWorkerCliRuntimeOps = {
+    ...defaultAssistWorkerCliOps(),
+    ...overrides,
+  }
+  const socketFd = Number(ops.env.OCTOPUS_ASSIST_SOCKET_FD)
+  const secretFd = Number(ops.env.OCTOPUS_ASSIST_SECRET_FD)
+  if (!Number.isInteger(socketFd) || socketFd < 3 || !Number.isInteger(secretFd) || secretFd < 3) {
+    ops.writeStderr('desktop-assist-worker: private supervised child requires inherited socket and secret FDs\n')
+    return 2
+  }
+  try {
+    const { sequencer, ticketPayload } = ops.performHandshake(socketFd, secretFd)
+    const dshHome = ops.env.DSH_HOME
+    if (!dshHome || dshHome.trim().length === 0) {
+      throw new Error('desktop-assist-worker: DSH_HOME is required (refusing fallback observation without sealed home)')
     }
-  })()
+    const ticketId = requireNonEmptyField(ticketPayload, 'ticketId')
+    const endpointUrl = requireNonEmptyField(ticketPayload, 'endpointUrl')
+    const providerId = requireNonEmptyField(ticketPayload, 'providerId')
+    const modelId = requireNonEmptyField(ticketPayload, 'modelId')
+    const adapterId = requireNonEmptyField(ticketPayload, 'adapterId')
+    const credentialRef = requireNonEmptyField(ticketPayload, 'credentialRef')
+    const routeDigest = requireNonEmptyField(ticketPayload, 'routeDigest')
+    const taskText = requireNonEmptyField(ticketPayload, 'taskText')
+    const taskTextDigest = requireNonEmptyField(ticketPayload, 'taskTextDigest')
+    const channelAuthDigest = requireNonEmptyField(ticketPayload, 'channelAuthDigest')
+    const issuedAtMs = ticketPayload.issuedAtMs
+    if (typeof issuedAtMs !== 'number' || !Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
+      throw new Error('desktop-assist-worker: launch ticket missing valid numeric issuedAtMs')
+    }
+    const targetStartTimeMs = typeof ticketPayload.targetStartTimeMs === 'number'
+      && Number.isFinite(ticketPayload.targetStartTimeMs)
+      && ticketPayload.targetStartTimeMs > 0
+      ? ticketPayload.targetStartTimeMs
+      : undefined
+    const targetBundleId = typeof ticketPayload.targetBundleId === 'string' ? ticketPayload.targetBundleId : ''
+    const targetSigningTeam = typeof ticketPayload.targetSigningTeam === 'string' ? ticketPayload.targetSigningTeam : ''
+    const targetVersion = typeof ticketPayload.targetVersion === 'string' ? ticketPayload.targetVersion : ''
+    const mode = ticketPayload.mode === 'edit' ? 'edit' : 'guide'
+    const imagePolicy = ticketPayload.imagePolicy === 'masked' ? 'masked' : 'text-only'
+
+    if (providerId !== ASSIST_APPROVED_PROVIDER_ID) {
+      throw new Error(`desktop-assist-worker: unapproved ticket providerId '${providerId}'`)
+    }
+    if (modelId !== ASSIST_APPROVED_MODEL_ID) {
+      throw new Error(`desktop-assist-worker: unapproved ticket modelId '${modelId}'`)
+    }
+    if (adapterId !== ASSIST_APPROVED_ADAPTER_ID) {
+      throw new Error(`desktop-assist-worker: unapproved ticket adapterId '${adapterId}'`)
+    }
+    if (credentialRef !== ASSIST_APPROVED_CREDENTIAL_REF) {
+      throw new Error(`desktop-assist-worker: unapproved ticket credentialRef '${credentialRef}'`)
+    }
+    if (mode === 'edit' && (
+      targetBundleId.length === 0
+      || targetSigningTeam.length === 0
+      || targetVersion.length === 0
+      || targetStartTimeMs === undefined
+    )) {
+      throw new Error('desktop-assist-worker: edit launch ticket missing verified targetBundleId/targetSigningTeam/targetVersion/targetStartTimeMs')
+    }
+
+    const ticketHeartbeatMs = typeof ticketPayload.heartbeatMs === 'number' && Number.isInteger(ticketPayload.heartbeatMs) && ticketPayload.heartbeatMs > 0
+      ? ticketPayload.heartbeatMs
+      : undefined
+    const ticketHeartbeatMissLimit = typeof ticketPayload.heartbeatMissLimit === 'number' && Number.isInteger(ticketPayload.heartbeatMissLimit) && ticketPayload.heartbeatMissLimit > 0
+      ? ticketPayload.heartbeatMissLimit
+      : undefined
+    const ticketShutdownGraceMs = typeof ticketPayload.shutdownGraceMs === 'number' && Number.isInteger(ticketPayload.shutdownGraceMs) && ticketPayload.shutdownGraceMs > 0
+      ? ticketPayload.shutdownGraceMs
+      : undefined
+
+    const requestedPolicy: Partial<DesktopAssistPolicyConfig> = {
+      guideEnabled: true,
+      editEnabled: mode === 'edit',
+      imageAssistEnabled: imagePolicy === 'masked',
+      ...(ticketHeartbeatMs === undefined ? {} : { helperHeartbeatMs: ticketHeartbeatMs }),
+      ...(ticketHeartbeatMissLimit === undefined ? {} : { helperHeartbeatMissLimit: ticketHeartbeatMissLimit }),
+      ...(ticketShutdownGraceMs === undefined ? {} : { helperShutdownGraceMs: ticketShutdownGraceMs }),
+      ...(mode === 'edit' ? {
+        editAllowlist: [{
+          bundleId: targetBundleId,
+          signingTeam: targetSigningTeam,
+          minVersion: targetVersion,
+          maxVersion: targetVersion,
+          controlRole: 'AXTextField',
+        }],
+      } : {}),
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
+      }],
+    }
+    /* Parse narrowed editAllowlist from authenticated launch_ticket and strictly intersect
+       with the worker's sealed manifest ceiling (NEVER widen excluded identifiers or versions!). */
+    const compareDotted = (a: string, b: string): number => {
+      const pa = a.split('.').map(n => Number.parseInt(n, 10) || 0)
+      const pb = b.split('.').map(n => Number.parseInt(n, 10) || 0)
+      const len = Math.max(pa.length, pb.length)
+      for (let i = 0; i < len; i += 1) {
+        const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+        if (d !== 0) return d
+      }
+      return 0
+    }
+    interface ParsedAllowlistRule {
+      readonly bundleId: string
+      readonly signingTeam: string
+      readonly minVersion: string
+      readonly maxVersion: string
+      readonly controlRole: 'AXTextField' | 'AXTextArea'
+      readonly controlIdentifier?: string
+    }
+    const parseTicketAllowlist = (raw: unknown): ParsedAllowlistRule[] | undefined => {
+      if (!Array.isArray(raw)) return undefined
+      const out: ParsedAllowlistRule[] = []
+      for (const item of raw) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+        const r = item as Record<string, unknown>
+        const role = r.controlRole === 'AXTextArea' ? 'AXTextArea' : (r.controlRole === 'AXTextField' ? 'AXTextField' : undefined)
+        if (typeof r.bundleId !== 'string' || typeof r.signingTeam !== 'string'
+          || typeof r.minVersion !== 'string' || typeof r.maxVersion !== 'string' || role === undefined) {
+          continue
+        }
+        out.push({
+          bundleId: r.bundleId,
+          signingTeam: r.signingTeam,
+          minVersion: r.minVersion,
+          maxVersion: r.maxVersion,
+          controlRole: role,
+          ...(typeof r.controlIdentifier === 'string' && r.controlIdentifier.length > 0
+            ? { controlIdentifier: r.controlIdentifier }
+            : {}),
+        })
+      }
+      return out
+    }
+    const ticketAllowlist = parseTicketAllowlist(ticketPayload.editAllowlist)
+    const execNorm = ops.execPath
+    const sealedSuffix = '/Contents/Resources/resources/node'
+    let policy: DesktopAssistPolicyConfig
+    if (execNorm.endsWith(sealedSuffix)) {
+      const sealedCeiling = ops.loadSealedPolicy(
+        join(execNorm.slice(0, -sealedSuffix.length), 'Contents/Resources/resources/assist/manifest.json'),
+      )
+      const candidateRules: readonly ParsedAllowlistRule[] = ticketAllowlist !== undefined
+        ? ticketAllowlist
+        : sealedCeiling.editAllowlist
+      /* Intersect candidate rules against sealed ceiling (every rule MUST be covered by a sealed entry!)
+         AND filter to the verified target bundle/team/version! */
+      const narrowedAllowlist = mode === 'edit'
+        ? candidateRules.filter((rule) => {
+          if (rule.bundleId !== targetBundleId
+            || rule.signingTeam !== targetSigningTeam
+            || compareDotted(targetVersion, rule.minVersion) < 0
+            || compareDotted(targetVersion, rule.maxVersion) > 0) {
+            return false
+          }
+          return sealedCeiling.editAllowlist.some(sealed =>
+            sealed.bundleId === rule.bundleId
+            && sealed.signingTeam === rule.signingTeam
+            && sealed.controlRole === rule.controlRole
+            && compareDotted(rule.minVersion, sealed.minVersion) >= 0
+            && compareDotted(rule.maxVersion, sealed.maxVersion) <= 0
+            && (sealed.controlIdentifier === undefined || sealed.controlIdentifier === rule.controlIdentifier),
+          )
+        })
+        : []
+      policy = intersectAssistPolicyWithSealedCeiling(sealedCeiling, {
+        ...requestedPolicy,
+        ...(mode === 'edit' ? { editAllowlist: narrowedAllowlist } : {}),
+      })
+    } else {
+      policy = resolveAssistPolicyConfig({
+        ...requestedPolicy,
+        ...(mode === 'edit' && ticketAllowlist !== undefined ? { editAllowlist: ticketAllowlist } : {}),
+      })
+    }
+
+    let liveRuntime: DesktopAssistRuntime | undefined
+    const bridge = ops.createBridge(
+      socketFd,
+      sequencer,
+      () => {
+        liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
+      },
+      {
+        mode,
+        heartbeatIntervalMs: Math.max(20, Math.floor(policy.helperHeartbeatMs / 2)),
+        onControlEvent: (action, revSeq) => {
+          if (liveRuntime === undefined) return
+          try {
+            if (action === 'takeover') {
+              liveRuntime.revokeAndPause(revSeq)
+              return
+            }
+            const minSeq = liveRuntime.getLastObservedRevocationSeq()
+            if (revSeq === undefined || revSeq < minSeq) return
+            if (action === 'next') {
+              liveRuntime.grantNativeNext()
+            } else {
+              liveRuntime.resumeFromNative(revSeq)
+            }
+          } catch {
+            /* Ignore out-of-state control event if runtime already transitioned to stopping/terminated. */
+          }
+        },
+      },
+    )
+    const sessionId = `sess_${ticketId}`
+    const classifySetupError = (err: unknown): string => {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('.credentials.yaml') || msg.includes('credential')) return 'missing-credential'
+      if (msg.includes('.anonymous-user-id') || msg.includes('UUID')) return 'missing-anonymous-id'
+      if (msg.includes('route') || msg.includes('endpoint')) return 'route-unapproved'
+      if (msg.includes('disabled by sealed policy')) return 'policy-disabled'
+      if (msg.includes('version')) return 'version-excluded'
+      return 'worker-init-failed'
+    }
+    const initState = { ready: false }
+    try {
+      const result = await ops.runSession({
+        dshHome,
+        sessionId,
+        agentId: `agent_${ticketId}`,
+        policy,
+        deferTeardownConfirmationToOwner: true,
+        ticket: {
+          ticketId,
+          issuedAtMs,
+          taskText,
+          taskTextDigest,
+          targetPid: Number(ticketPayload.targetPid ?? 0),
+          ...(targetStartTimeMs !== undefined ? { targetStartTimeMs } : {}),
+          ...(Array.isArray(ticketPayload.allowedDocuments)
+            ? {
+              allowedDocuments: ticketPayload.allowedDocuments.filter(
+                (d): d is string => typeof d === 'string' && d.trim().length > 0,
+              ),
+            }
+            : {}),
+          targetBundleId,
+          targetSigningTeam,
+          targetVersion,
+          appDisplayName: typeof ticketPayload.appName === 'string' ? ticketPayload.appName : '',
+          mode,
+          imagePolicy,
+          route: {
+            providerId,
+            modelId,
+            canonicalEndpointUrl: endpointUrl,
+            adapterId,
+            credentialRef,
+            isLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
+            routeDigest,
+          },
+          observerHealthy: ticketPayload.observerHealthy === true,
+          channelAuthDigest,
+        },
+        helper: bridge,
+        onRuntimeReady: (rt) => {
+          liveRuntime = rt
+          if (bridge.isClosed()) {
+            rt.revokeAndTerminate({ markTeardownConfirmed: false })
+          }
+        },
+        onWorkerInitialized: async (sid) => {
+          initState.ready = true
+          await bridge.notifyWorkerReady(sid, Math.min(policy.helperHandshakeTimeoutMs, 1_500))
+        },
+        onBeforeStop: async (termRes) => {
+          if (bridge.isClosed()) return
+          await bridge.notifyWorkerResult(termRes, Math.min(policy.helperShutdownGraceMs, 1_500))
+        },
+        onBeforeConfirmTeardown: async () => {
+          if (bridge.isClosed()) return
+          const minSeq = liveRuntime?.getLastObservedRevocationSeq() ?? 0
+          await bridge.sendStopAndAwaitAck(policy.helperShutdownGraceMs, minSeq)
+        },
+      })
+      ops.writeStdout(`${JSON.stringify({ sessionId, ...result })}\n`)
+      bridge.close()
+      return result.ok ? 0 : 1
+    } catch (sessionErr: unknown) {
+      if (!initState.ready) {
+        const detail = sessionErr instanceof Error ? sessionErr.message : String(sessionErr)
+        try {
+          await bridge.notifyWorkerSetupError(classifySetupError(sessionErr), detail)
+        } catch { /* helper socket closed */ }
+      }
+      throw sessionErr
+    } finally {
+      bridge.close()
+    }
+  } catch (error: unknown) {
+    ops.writeStderr(`desktop-assist-worker: ${error instanceof Error ? error.message : String(error)}\n`)
+    return 1
+  }
+}
+
+if (invokedAsAssistWorker(process.argv)) {
+  void executeAssistWorkerCli().then((code) => {
+    process.exit(code)
+  })
 }
