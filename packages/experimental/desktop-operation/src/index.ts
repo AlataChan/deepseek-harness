@@ -17,14 +17,20 @@ import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveBackend, type BackendSpec } from './assets.ts'
-import type { DesktopAssistPolicyConfig } from './assist-config.ts'
+import {
+  ASSIST_READINESS_DIAGNOSTIC_PROFILE,
+  DEFAULT_ASSIST_POLICY_CONFIG,
+  loadSealedDiagnosticProfile,
+  type DesktopAssistPolicyConfig,
+} from './assist-config.ts'
 import {
   createDarwinAxCarrierLivenessChannel,
   DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
+  deriveSealedAppBundlePaths,
   DesktopAssistService,
   verifyDarwinCarrierAncestry,
 } from './assist-host.ts'
-import { mountReadinessQualificationHook } from './assist-qualification.ts'
+import { mountReadinessQualificationHook } from './assist-qualification-runtime.ts'
 import { acquireDesktopLeaseSet, DesktopLeaseBusyError } from './lease.ts'
 import { assertNeverBackend, type DesktopOperationBackend } from './platform.ts'
 import {
@@ -168,39 +174,61 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   ctx.effect(() => unregister, 'desktop-operation.definition')
 
-  /* Mount plugin-owned DesktopAssistService (default-off): enforces immutable sealed policy ceiling
-     (writable profile config can only narrow, never widen), registers reserved preset admission guard,
-     non-blocking per-operation cold history policy, startup reconciliation, and fail-closed carrier launch. */
+  const sharedHostOps = {
+    execPath: () => process.execPath,
+    env: () => process.env,
+    dshHome: () => dshHomePath(),
+    platform: () => process.platform,
+    arch: () => process.arch,
+    teardownOps: DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
+    verifyCarrierAncestry: verifyDarwinCarrierAncestry,
+    resolveAxCarrierLiveness: createDarwinAxCarrierLivenessChannel,
+  }
+  const sealedPaths = deriveSealedAppBundlePaths(process.execPath)
+  const isReadinessDiagnosticBuild = loadSealedDiagnosticProfile(sealedPaths?.manifestPath) === ASSIST_READINESS_DIAGNOSTIC_PROFILE
+
+  /* Public ctx.desktopAssist stays strictly default-off on readiness diagnostic builds too so ordinary
+     14-case checks pass on both artifacts and ordinary launchTask never widens to readiness authority. */
   const assistService = new DesktopAssistService(
     config.assist ?? {},
     spec.legacyOverrideLockPaths,
-    {
-      execPath: () => process.execPath,
-      env: () => process.env,
-      dshHome: () => dshHomePath(),
-      platform: () => process.platform,
-      arch: () => process.arch,
-      teardownOps: DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
-      verifyCarrierAncestry: verifyDarwinCarrierAncestry,
-      resolveAxCarrierLiveness: createDarwinAxCarrierLivenessChannel,
-    },
+    isReadinessDiagnosticBuild
+      ? { ...sharedHostOps, sealedPolicy: DEFAULT_ASSIST_POLICY_CONFIG }
+      : sharedHostOps,
   )
   ctx.provide('desktopAssist', assistService)
   assistService.mountOnContext(ctx)
-  /* Complete no-op on ordinary production builds; registers /assist-p0-qualify ONLY when sealed .app
-     manifest.json carries sealedDiagnosticProfile='p0-two-window-fixture-v1' and bounded readiness policy. */
-  mountReadinessQualificationHook(ctx, assistService, { execPath: process.execPath })
+
+  /* Complete no-op on ordinary production builds; on readiness diagnostic builds, isolate readiness
+     authority in a private fixture-pinned service exposed ONLY via /assist-p0-qualify. */
+  if (isReadinessDiagnosticBuild) {
+    const privateReadinessService = new DesktopAssistService(
+      {},
+      spec.legacyOverrideLockPaths,
+      sharedHostOps,
+    )
+    mountReadinessQualificationHook(ctx, privateReadinessService, {
+      execPath: process.execPath,
+      dshHome: () => dshHomePath(),
+    })
+  }
 }
 
-export { DesktopAssistService } from './assist-host.ts'
 export {
+  createDarwinAxCarrierLivenessChannel,
+  DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
+  DesktopAssistService,
+  verifyDarwinCarrierAncestry,
+} from './assist-host.ts'
+export {
+  createPinnedReadinessHostService,
   createReadinessDiagnosticSealedPolicy,
+  decodeQualificationControlHostEvent,
   DesktopAssistQualificationController,
   evaluateQualificationEvidence,
   isSealedReadinessDiagnosticPolicy,
   MAX_QUALIFICATION_DELAYED_AX_MS,
   MIN_DELAYED_SETTER_TRIALS,
-  mountReadinessQualificationHook,
   parseFixtureEventLog,
   parseQualificationScenarioId,
   parseWorkerSessionJsonl,
@@ -211,12 +239,29 @@ export {
   QUALIFICATION_FIXTURE_VERSION,
   QUALIFICATION_SCENARIO_IDS,
   QUALIFICATION_SCENARIO_SPECS,
+  REQUIRED_INITIAL_FIXTURE_DOCUMENTS,
   REQUIRED_TCC_PERMUTATIONS,
   verifyDisposableFixtureProcess,
 } from './assist-qualification.ts'
+export {
+  ASSIST_QUALIFY_COMMAND_DEFINITION_ID,
+  createDarwinQualificationRuntimeOps,
+  createDefaultQualificationOsEdge,
+  createReadinessQualificationController,
+  inspectSealedBuildIdentity,
+  mountReadinessQualificationHook,
+  parseDisposableFixtureStateJson,
+  parseQualificationDisplayTopologyJson,
+  SEALED_FIXTURE_APP_REL_PATH,
+  SEALED_FIXTURE_EXE_REL_PATH,
+  SEALED_FIXTURE_PLIST_REL_PATH,
+  verifySealedFixtureApp,
+} from './assist-qualification-runtime.ts'
 export type {
+  DecodedQualificationControlHostEvent,
   DelayedSetterMatrixObservation,
   DisposableFixtureProcessProbe,
+  DisposableFixtureStateSnapshot,
   DualDisplayIsolationObservation,
   FixtureEventRecord,
   NativeBarTransitionObservation,
@@ -224,7 +269,7 @@ export type {
   ParsedFixtureEventLog,
   ParsedWorkerSessionLog,
   QualificationBuildIdentity,
-  QualificationCommandRegistry,
+  QualificationControlAction,
   QualificationControllerOptions,
   QualificationDisplayInfo,
   QualificationEvidenceBundle,
@@ -235,11 +280,17 @@ export type {
   QualificationScenarioId,
   QualificationScenarioResult,
   QualificationScenarioSpec,
-  ReadinessHookContext,
   TauriShellStallObservation,
   TccPermutationId,
   TccPermutationObservation,
+  WindowDisplayBinding,
 } from './assist-qualification.ts'
+export type {
+  QualificationOsEdge,
+  QualificationOwnedChildProcess,
+  QualificationSyncExecResult,
+  VerifiedSealedFixtureArtifact,
+} from './assist-qualification-runtime.ts'
 export type {
   AssistLaunchRefusalCode,
   CarrierShellLivenessChannel,

@@ -24,6 +24,10 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const NATIVE_ASSIST_DIR = join(REPO_ROOT, 'packages/experimental/desktop-operation/native-assist')
+const TWO_WINDOW_FIXTURE_SWIFT = join(
+  REPO_ROOT,
+  'packages/experimental/desktop-operation/tests/p0/two-window-fixture.swift',
+)
 
 /**
  * Validate `locales/en.json` and `locales/zh.json` key parity, non-empty values,
@@ -234,6 +238,60 @@ export function buildAssistHelper(outDir, extraManifestFiles = [], resourcesOutD
       'locales/en.json': sha256File(join(localesOut, 'en.json')),
       'locales/zh.json': sha256File(join(localesOut, 'zh.json')),
     }
+    let fixtureAppPath
+    if (options.readinessDiagnosticSealedPolicy === true) {
+      if (!existsSync(TWO_WINDOW_FIXTURE_SWIFT)) {
+        throw new Error(`Missing disposable two-window fixture source: ${TWO_WINDOW_FIXTURE_SWIFT}`)
+      }
+      const fixtureOutDir = join(resourcesOutDir, 'fixture')
+      mkdirSync(fixtureOutDir, { recursive: true })
+      const stagedFixtureSwift = join(fixtureOutDir, 'two-window-fixture.swift')
+      cpSync(TWO_WINDOW_FIXTURE_SWIFT, stagedFixtureSwift)
+      manifestFiles['fixture/two-window-fixture.swift'] = sha256File(stagedFixtureSwift)
+
+      const appName = 'OctopusTwoWindowFixture'
+      const bundleId = 'dev.octopus.assist.two-window-fixture'
+      const appDir = join(fixtureOutDir, `${appName}.app`)
+      const macosDir = join(appDir, 'Contents/MacOS')
+      mkdirSync(macosDir, { recursive: true })
+      const exePath = join(macosDir, appName)
+      runTool(
+        'swiftc',
+        ['-O', '-target', 'arm64-apple-macosx13.0', TWO_WINDOW_FIXTURE_SWIFT, '-o', exePath],
+        'swiftc OctopusTwoWindowFixture',
+      )
+      runTool('/bin/chmod', ['755', exePath], 'chmod OctopusTwoWindowFixture')
+      const plistPath = join(appDir, 'Contents/Info.plist')
+      writeFileSync(
+        plistPath,
+        [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+          '<plist version="1.0"><dict>',
+          `  <key>CFBundleExecutable</key><string>${appName}</string>`,
+          `  <key>CFBundleIdentifier</key><string>${bundleId}</string>`,
+          `  <key>CFBundleName</key><string>${appName}</string>`,
+          '  <key>CFBundlePackageType</key><string>APPL</string>',
+          '  <key>CFBundleShortVersionString</key><string>1.0</string>',
+          '  <key>CFBundleVersion</key><string>1.0</string>',
+          '</dict></plist>',
+          '',
+        ].join('\n'),
+      )
+      runTool(
+        '/usr/bin/codesign',
+        ['--force', '--sign', '-', '--timestamp=none', appDir],
+        'codesign OctopusTwoWindowFixture.app',
+      )
+      runTool(
+        '/usr/bin/codesign',
+        ['--verify', '--strict', appDir],
+        'verify OctopusTwoWindowFixture.app',
+      )
+      manifestFiles['fixture/OctopusTwoWindowFixture.app/Contents/Info.plist'] = sha256File(plistPath)
+      manifestFiles['fixture/OctopusTwoWindowFixture.app/Contents/MacOS/OctopusTwoWindowFixture'] = sha256File(exePath)
+      fixtureAppPath = appDir
+    }
     for (const extra of extraManifestFiles) {
       if (!existsSync(extra.absPath)) {
         throw new Error(`Missing manifest input file: ${extra.absPath}`)
@@ -262,6 +320,7 @@ export function buildAssistHelper(outDir, extraManifestFiles = [], resourcesOutD
       i18nKeyCount: i18nCheck.keyCount,
       allowTestHarness: options.allowTestHarness === true,
       readinessDiagnosticSealedPolicy: options.readinessDiagnosticSealedPolicy === true,
+      ...(fixtureAppPath === undefined ? {} : { fixtureAppPath }),
       unsignedHelperSha256: sha256File(helperOut),
       unsignedDiagnosticSha256: sha256File(diagOut),
     }

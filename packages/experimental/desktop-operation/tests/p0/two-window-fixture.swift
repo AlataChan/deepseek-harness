@@ -175,7 +175,7 @@ final class InstrumentedTextField: NSTextField {
   }
 }
 
-final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
+final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
   let args: TwoWindowArgs
   var formWindow: NSWindow!
   var contactWindow: NSWindow!
@@ -190,6 +190,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
   var manualEditCounter = 0
   var conditionalRefusedCounter = 0
   var secureReadCounter = 0
+  var focusGainedCount = 0
   var lastAppliedReflectedNote = "Reflected-Prior-Secret-991"
 
   init(args: TwoWindowArgs) {
@@ -215,6 +216,45 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
     }
   }
 
+  func currentDocumentUrls() -> [String] {
+    var docs: [String] = []
+    if let u = formWindow?.representedURL?.absoluteString { docs.append(u) }
+    if let u = contactWindow?.representedURL?.absoluteString { docs.append(u) }
+    if let u = extraWindow?.representedURL?.absoluteString { docs.append(u) }
+    return docs
+  }
+
+  func displayIdForWindow(_ window: NSWindow?) -> String {
+    guard let screen = window?.screen,
+          let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+    else { return "" }
+    return String(num.uint32Value)
+  }
+
+  func currentWindowDisplays() -> [[String: String]] {
+    var result: [[String: String]] = []
+    if let w = formWindow {
+      result.append(["windowTitle": w.title, "displayId": displayIdForWindow(w)])
+    }
+    if let w = contactWindow {
+      result.append(["windowTitle": w.title, "displayId": displayIdForWindow(w)])
+    }
+    if let w = extraWindow {
+      result.append(["windowTitle": w.title, "displayId": displayIdForWindow(w)])
+    }
+    return result
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    focusGainedCount += 1
+    appendEvent(["type": "fixture_focus_gained", "focusGainedCount": focusGainedCount])
+    writeState()
+  }
+
+  func windowDidChangeScreen(_ notification: Notification) {
+    writeState()
+  }
+
   func writeState() {
     guard !args.stateFilePath.isEmpty else { return }
     let payload: [String: Any] = [
@@ -225,8 +265,11 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
       "manualEditCounter": manualEditCounter,
       "conditionalRefusedCounter": conditionalRefusedCounter,
       "secureReadCounter": secureReadCounter,
+      "focusGainedCount": focusGainedCount,
       "reflectedLabel": reflectedStatusLabel?.stringValue ?? "",
       "windowCount": extraWindow == nil ? 2 : 3,
+      "documents": currentDocumentUrls(),
+      "windowDisplays": currentWindowDisplays(),
       "deptIncarnation": deptField?.incarnation ?? 1,
       "contactIncarnation": contactField?.incarnation ?? 1,
     ]
@@ -390,11 +433,13 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
     submitBtn.setAccessibilityIdentifier("fixture-submit-button")
     formView.addSubview(submitBtn)
 
+    formWindow.delegate = self
     formWindow.contentView = formView
 
     contactWindow = NSWindow(contentRect: NSRect(x: 560, y: 420, width: 380, height: 180), styleMask: style, backing: .buffered, defer: false)
     contactWindow.title = "联系人草稿"
     contactWindow.representedURL = URL(fileURLWithPath: "/tmp/octopus-fixture/contact.draft")
+    contactWindow.delegate = self
     let contactView = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 180))
 
     let contactLabel = NSTextField(labelWithString: "联系人")
@@ -430,7 +475,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
     formWindow.makeFirstResponder(nil)
     contactWindow.makeFirstResponder(nil)
 
-    appendEvent(["type": "fixture_ready", "windows": 2])
+    appendEvent(["type": "fixture_ready", "windows": 2, "documents": currentDocumentUrls()])
     writeState()
     print("READY \(ProcessInfo.processInfo.processIdentifier)")
     fflush(stdout)

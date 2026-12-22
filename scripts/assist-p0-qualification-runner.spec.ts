@@ -9,8 +9,11 @@ import {
   launchOwnedDisposableTwoWindowFixture,
   parseAssistVerifyCliArgs,
   parseDisplayTopologyJson,
+  QUALIFICATION_FIXTURE_APP_NAME,
   QUALIFICATION_FIXTURE_BUNDLE_ID,
+  QUALIFICATION_FIXTURE_DOCUMENTS,
   QUALIFICATION_SCENARIO_IDS,
+  type OwnedFixtureChildLike,
 } from './assist-p0-qualification-runner.mjs'
 import { buildAssistHelper, createReadinessManifestMetadata } from './build-assist-helper.mjs'
 import {
@@ -19,6 +22,48 @@ import {
 } from './verify-desktop-operation-macos-installed.mjs'
 
 const VALID_CDHASH = '0123456789abcdef0123456789abcdef01234567'
+
+function makeOwnedChild(
+  pid: number,
+  onKill?: (sig: string) => void,
+): {
+  readonly child: OwnedFixtureChildLike
+  readonly stdout: EventEmitter
+  readonly emitter: EventEmitter
+  readonly setExitCode: (code: number) => void
+} {
+  const emitter = new EventEmitter()
+  const stdout = new EventEmitter()
+  const stderr = new EventEmitter()
+  const state: { exitCode: number | null; signalCode: string | null } = {
+    exitCode: null,
+    signalCode: null,
+  }
+  const once: OwnedFixtureChildLike['once'] = (
+    event: 'error' | 'exit',
+    listener: ((err: Error) => void) | ((code: number | null, signal: string | null) => void),
+  ) => emitter.once(event, listener)
+  const child: OwnedFixtureChildLike = {
+    pid,
+    stdout,
+    stderr,
+    get exitCode() { return state.exitCode },
+    get signalCode() { return state.signalCode },
+    once,
+    kill(sig = 'SIGTERM') {
+      state.signalCode = sig
+      onKill?.(sig)
+      queueMicrotask(() => { emitter.emit('exit', null, sig) })
+      return true
+    },
+  }
+  return {
+    child,
+    stdout,
+    emitter,
+    setExitCode: (code: number) => { state.exitCode = code },
+  }
+}
 
 describe('Octopus P0 operator qualification runner & readiness manifest inputs', () => {
   const scratchDirs: string[] = []
@@ -36,6 +81,10 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
   })
 
   it('parses CLI flags strictly and rejects unknown, mock, or incompatible options', () => {
+    const firstScenarioId = QUALIFICATION_SCENARIO_IDS[0]
+    expect(firstScenarioId).toBeDefined()
+    if (firstScenarioId === undefined) throw new Error('expected at least one scenario ID')
+
     expect(parseAssistVerifyCliArgs(['/tmp/octopus_DSH.app'])).toEqual({
       mode: 'cua',
       appTarget: '/tmp/octopus_DSH.app',
@@ -69,7 +118,7 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
 
     expect(() => parseAssistVerifyCliArgs(['--assist-smoke', '--assist-only', '/tmp/a.app'])).toThrow(/Incompatible flags/)
     expect(() => parseAssistVerifyCliArgs(['--assist-only', '--assist-qualify', '/tmp/a.app'])).toThrow(/Incompatible flags/)
-    expect(() => parseAssistVerifyCliArgs(['--assist-only', '--scenario', QUALIFICATION_SCENARIO_IDS[0], '/tmp/a.app'])).toThrow(/only valid with --assist-qualify/)
+    expect(() => parseAssistVerifyCliArgs(['--assist-only', '--scenario', firstScenarioId, '/tmp/a.app'])).toThrow(/only valid with --assist-qualify/)
     expect(() => parseAssistVerifyCliArgs(['--assist-qualify', '--scenario', 'fake', '/tmp/a.app'])).toThrow(/Invalid --scenario/)
     expect(() => parseAssistVerifyCliArgs(['--assist-qualify', '--mock-pass', '/tmp/a.app'])).toThrow(/Unknown or unsupported option/)
     expect(() => parseAssistVerifyCliArgs(['--assist-qualify', '--events-file', '/tmp/e.jsonl', '/tmp/a.app'])).toThrow(/Unknown or unsupported option/)
@@ -164,7 +213,6 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
       probeDisplays: () => [{ displayId: '1', width: 2560, height: 1440 }],
     }
 
-    /* Unattended --assist-only returns all 6 skipped and references actual fixture events (NOT conditional_write_applied). */
     const unattended = await evaluateInteractiveAssistScenarios({ ...baseCtx, operatorQualification: false })
     expect(unattended).toHaveLength(6)
     expect(unattended.every(r => r.status === 'skipped' && r.required)).toBe(true)
@@ -172,7 +220,6 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
     expect(unattended[5]?.detail).toContain('manual_user_edit')
     expect(JSON.stringify(unattended)).not.toContain('conditional_write_applied')
 
-    /* --assist-qualify with --allow-test-harness build MUST fail closed! */
     const harnessBuild = await evaluateInteractiveAssistScenarios({
       ...baseCtx,
       operatorQualification: true,
@@ -188,7 +235,6 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
     })
     expect(harnessBuild.every(r => r.status === 'failed')).toBe(true)
 
-    /* --assist-qualify without interactive TTY MUST skip (never manufacture pass). */
     const nonTty = await evaluateInteractiveAssistScenarios({
       ...baseCtx,
       operatorQualification: true,
@@ -204,7 +250,6 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
     })
     expect(nonTty.every(r => r.status === 'skipped')).toBe(true)
 
-    /* --assist-qualify against ordinary default-off production manifest MUST skip cleanly. */
     const prodDefaultOff = await evaluateInteractiveAssistScenarios({
       ...baseCtx,
       operatorQualification: true,
@@ -220,7 +265,6 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
     })
     expect(prodDefaultOff.every(r => r.status === 'skipped' && r.detail.includes('default-off production manifest'))).toBe(true)
 
-    /* --assist-qualify with readiness manifest delegates to injected controller cleanly. */
     const runController = vi.fn(async ({ scenarioIds }: { scenarioIds: readonly string[] }) =>
       scenarioIds.map(id => ({ id, required: true as const, status: 'passed' as const, detail: 'verified' })),
     )
@@ -250,17 +294,28 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
     ])
   })
 
-  it('bounds disposable fixture args and always joins/reaps its owned child handle without raw process.kill', async () => {
+  it('bounds fixture args, parses segmented READY matching child.pid, verifies codesign/lipo/state, and always reaps', async () => {
     await expect(launchOwnedDisposableTwoWindowFixture({ delayedAxMs: -1 })).rejects.toThrow(/Invalid delayedAxMs/)
     await expect(launchOwnedDisposableTwoWindowFixture({ delayedAxMs: 5001 })).rejects.toThrow(/Invalid delayedAxMs/)
 
-    const spawnSyncMock = vi.fn((cmd: string, args: readonly string[]) => {
+    const makeSpawnSyncMock = (teamLine = 'TeamIdentifier=not set') => vi.fn((cmd: string, args: readonly string[]) => {
       if (cmd === 'swiftc') {
         const outIdx = args.indexOf('-o')
-        if (outIdx >= 0 && args[outIdx + 1]) {
-          writeFileSync(args[outIdx + 1], '#!/bin/sh\n')
+        const outPath = outIdx >= 0 ? args[outIdx + 1] : undefined
+        if (outPath !== undefined) {
+          writeFileSync(outPath, '#!/bin/sh\n')
         }
         return { status: 0, stdout: '', stderr: '' }
+      }
+      if (cmd === '/usr/bin/lipo') {
+        return { status: 0, stdout: 'arm64\n', stderr: '' }
+      }
+      if (cmd === '/usr/bin/codesign' && args.includes('--display')) {
+        return {
+          status: 0,
+          stdout: '',
+          stderr: `Identifier=${QUALIFICATION_FIXTURE_BUNDLE_ID}\n${teamLine}\n`,
+        }
       }
       if (cmd === '/bin/ps') {
         return { status: 0, stdout: 'Mon Dec 22 11:00:00 2026\n', stderr: '' }
@@ -268,34 +323,48 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
       return { status: 0, stdout: '', stderr: '' }
     })
 
+    /* 1. Segmented READY chunks ("READY 32" + "10\n") match child.pid=3210; real codesign team & live state.json populated. */
     const signalsSent: string[] = []
     let capturedArgs: readonly string[] = []
-    const spawnMock = vi.fn((_exe: string, args: readonly string[]) => {
+    const spawnSegmented = vi.fn((_exe: string, args: readonly string[]) => {
       capturedArgs = args
-      const child = Object.assign(new EventEmitter(), {
-        stdout: new EventEmitter(),
-        stderr: new EventEmitter(),
-        exitCode: null as number | null,
-        signalCode: null as string | null,
-        kill(sig: string) {
-          signalsSent.push(sig)
-          child.signalCode = sig
-          queueMicrotask(() => child.emit('exit', null, sig))
-          return true
-        },
+      const stateIdx = args.indexOf('--state-file')
+      const statePath = stateIdx >= 0 ? args[stateIdx + 1] : undefined
+      if (statePath !== undefined) {
+        writeFileSync(statePath, JSON.stringify({
+          pid: 3210,
+          secureReadCounter: 0,
+          deptValue: '',
+          contactValue: '',
+          documents: [...QUALIFICATION_FIXTURE_DOCUMENTS],
+        }))
+      }
+      const handle = makeOwnedChild(3210, (sig) => { signalsSent.push(sig) })
+      queueMicrotask(() => {
+        handle.stdout.emit('data', Buffer.from('READY 32'))
+        handle.stdout.emit('data', Buffer.from('10\n'))
       })
-      queueMicrotask(() => child.stdout.emit('data', Buffer.from('READY 4444\n')))
-      return child
+      return handle.child
     })
 
     const handle = await launchOwnedDisposableTwoWindowFixture({
       delayedAxMs: 150,
-      spawnSyncFn: spawnSyncMock,
-      spawnFn: spawnMock,
+      spawnSyncFn: makeSpawnSyncMock('TeamIdentifier=not set'),
+      spawnFn: spawnSegmented,
     })
-    expect(handle.pid).toBe(4444)
+    expect(handle.pid).toBe(3210)
+    expect(handle.probe.arch).toBe('arm64')
     expect(handle.probe.bundleId).toBe(QUALIFICATION_FIXTURE_BUNDLE_ID)
+    expect(handle.probe.signingTeam).toBe('adhoc')
     expect(handle.probe.codeSignValid).toBe(true)
+    expect(handle.probe.documents).toEqual([...QUALIFICATION_FIXTURE_DOCUMENTS])
+    expect(await handle.readState()).toEqual({
+      pid: 3210,
+      secureReadCounter: 0,
+      deptValue: '',
+      contactValue: '',
+      documents: [...QUALIFICATION_FIXTURE_DOCUMENTS],
+    })
     expect(capturedArgs).toContain('--delayed-ax-ms')
     expect(capturedArgs).toContain('150')
 
@@ -304,29 +373,56 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
     expect(signalsSent).toEqual(['SIGTERM'])
     expect(existsSync(eventDir)).toBe(false)
 
-    /* Failure during early fixture exit still cleans up scratch cleanly. */
+    /* 2. Mismatched READY PID (child.pid=3210 vs "READY 8765\n") fails closed and kills child! */
+    const mismatchKills: string[] = []
+    await expect(
+      launchOwnedDisposableTwoWindowFixture({
+        spawnSyncFn: makeSpawnSyncMock(),
+        spawnFn: () => {
+          const mismatch = makeOwnedChild(3210, (sig) => { mismatchKills.push(sig) })
+          queueMicrotask(() => { mismatch.stdout.emit('data', Buffer.from('READY 8765\n')) })
+          return mismatch.child
+        },
+      }),
+    ).rejects.toThrow(/READY PID 8765 does not match child\.pid 3210/)
+    expect(mismatchKills).toEqual(['SIGKILL'])
+
+    /* 3. Pre-built fixtureAppPath + missing state.json returns undefined (NEVER 0) and empty documents. */
+    const prebuiltRoot = mkdtempSync(join(tmpdir(), 'octopus-prebuilt-fixture-'))
+    scratchDirs.push(prebuiltRoot)
+    const prebuiltApp = join(prebuiltRoot, `${QUALIFICATION_FIXTURE_APP_NAME}.app`)
+    mkdirSync(join(prebuiltApp, 'Contents/MacOS'), { recursive: true })
+    const prebuiltHandle = await launchOwnedDisposableTwoWindowFixture({
+      fixtureAppPath: prebuiltApp,
+      spawnSyncFn: makeSpawnSyncMock('TeamIdentifier=TEAM999999'),
+      spawnFn: () => {
+        const owned = makeOwnedChild(4444)
+        queueMicrotask(() => { owned.stdout.emit('data', Buffer.from('READY 4444\n')) })
+        return owned.child
+      },
+    })
+    expect(prebuiltHandle.probe.signingTeam).toBe('TEAM999999')
+    expect(prebuiltHandle.probe.documents).toEqual([])
+    expect(await prebuiltHandle.readState()).toBeUndefined()
+    await prebuiltHandle.terminateAndJoin(100)
+
+    /* 4. Failure during early fixture exit still cleans up scratch cleanly. */
     const failingSpawn = vi.fn(() => {
-      const child = Object.assign(new EventEmitter(), {
-        stdout: new EventEmitter(),
-        stderr: new EventEmitter(),
-        exitCode: null as number | null,
-        signalCode: null as string | null,
-        kill: vi.fn(),
-      })
+      const owned = makeOwnedChild(5555)
       queueMicrotask(() => {
-        child.exitCode = 2
-        child.emit('exit', 2, null)
+        owned.setExitCode(2)
+        owned.emitter.emit('exit', 2, null)
       })
-      return child
+      return owned.child
     })
     await expect(
       launchOwnedDisposableTwoWindowFixture({
-        spawnSyncFn: spawnSyncMock,
+        spawnSyncFn: makeSpawnSyncMock(),
         spawnFn: failingSpawn,
       }),
     ).rejects.toThrow(/exited early/)
 
-    /* Verify standalone CLI default path against missing harness fails closed cleanly. */
+    /* 5. Verify standalone CLI default path against missing harness fails closed cleanly. */
     const emptyApp = mkdtempSync(join(tmpdir(), 'octopus-empty-app-'))
     scratchDirs.push(emptyApp)
     mkdirSync(join(emptyApp, 'Contents'), { recursive: true })
@@ -350,5 +446,66 @@ describe('Octopus P0 operator qualification runner & readiness manifest inputs',
       }),
     })
     expect(missingHarness.every(r => r.status === 'failed' && r.detail.includes('missing sealed desktop-operation library'))).toBe(true)
+
+    /* 6. Verify default --assist-qualify loads installed library and invokes createReadinessQualificationController. */
+    const wiredApp = mkdtempSync(join(tmpdir(), 'octopus-wired-app-'))
+    scratchDirs.push(wiredApp)
+    const wiredPkgLib = join(
+      wiredApp,
+      'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib',
+    )
+    mkdirSync(wiredPkgLib, { recursive: true })
+    writeFileSync(
+      join(wiredPkgLib, 'index.js'),
+      [
+        'export const DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER = { marker: true }',
+        'export const verifyDarwinCarrierAncestry = () => true',
+        'export const createDarwinAxCarrierLivenessChannel = () => undefined',
+        'export class DesktopAssistService {',
+        '  constructor(_cfg, _legacy, ops) { this.ops = ops }',
+        '}',
+        'export function createReadinessQualificationController(service, opts) {',
+        '  return {',
+        '    async runScenario(id) {',
+        '      return {',
+        '        id,',
+        '        required: true,',
+        '        status: "skipped",',
+        '        detail: `wired:${String(service.ops.verifyCarrierAncestry === verifyDarwinCarrierAncestry)}:${opts.signingMode}`,',
+        '      }',
+        '    },',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    )
+    const wiredRes = await evaluateInteractiveAssistScenarios({
+      app: wiredApp,
+      helperBin: join(wiredApp, 'Contents/Helpers/octopus-assist-helper'),
+      manifestPath: join(wiredApp, 'Contents/Resources/resources/assist/manifest.json'),
+      harnessNm: join(wiredApp, 'Contents/Resources/resources/harness/node_modules'),
+      signingMode: 'internal-adhoc',
+      scenarioId: 'line266-human-origin-native-start-and-two-window-edit',
+      probe: { ok: true, permissions: { accessibility: true, inputMonitoring: true, screenRecording: true } },
+      operatorQualification: true,
+      isInteractiveTty: true,
+      probeDisplays: () => [],
+      inspectBuild: () => ({
+        appVersion: '0.2.1',
+        signingMode: 'internal-adhoc',
+        helperCdHash: VALID_CDHASH,
+        allowTestHarness: false,
+        manifestVerified: true,
+        readinessProfilePresent: true,
+      }),
+    })
+    expect(wiredRes).toEqual([
+      {
+        id: 'line266-human-origin-native-start-and-two-window-edit',
+        required: true,
+        status: 'skipped',
+        detail: 'wired:true:internal-adhoc',
+      },
+    ])
   })
 })

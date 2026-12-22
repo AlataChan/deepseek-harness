@@ -1774,7 +1774,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         ...(cli.scenarioId === undefined ? {} : { scenarioId: cli.scenarioId }),
         fixtureSigningTeam: cli.fixtureSigningTeam,
       })
-      process.stdout.write(`macos-installed-assist-qualify: ${JSON.stringify(qualifySummary)}\n`)
+      if (cli.scenarioId === undefined) {
+        /* Full 20-case operator qualification emits the canonical gate prefix consumed by verify-desktop-macos-gates. */
+        process.stdout.write(`macos-installed-assist: ${JSON.stringify(qualifySummary)}\n`)
+      } else {
+        /* Single-scenario diagnostic runs use a distinct prefix and explicit flag so they can never pass full qualification. */
+        process.stdout.write(`macos-installed-assist-scenario: ${JSON.stringify({ ...qualifySummary, fullQualificationEligible: false })}\n`)
+      }
       if (!qualifySummary.ok) process.exit(1)
     } else {
       const summary = await verifyInstalledMacosDesktopOperation(cli.appTarget)

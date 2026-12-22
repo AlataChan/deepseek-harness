@@ -18,16 +18,15 @@ import {
   ASSIST_DEFAULT_REMOTE_ENDPOINT_URL,
   ASSIST_MAX_COMBINED_SHUTDOWN_MS,
   ASSIST_MAX_REVOCATION_BUDGET_MS,
-  ASSIST_READINESS_DIAGNOSTIC_PROFILE,
   DEFAULT_ASSIST_POLICY_CONFIG,
-  loadSealedDiagnosticProfile,
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
 } from './assist-config.ts'
-import {
-  deriveSealedAppBundlePaths,
-  type DesktopAssistHostEvent,
-  type DesktopAssistService,
+import type {
+  DesktopAssistHostEvent,
+  DesktopAssistLaunchOutcome,
+  DesktopAssistLaunchRequest,
+  DesktopAssistService,
 } from './assist-host.ts'
 import { canonicalizeDocumentScopeIdentity, DESKTOP_ASSIST_PRESET_ID } from './assist-service.ts'
 import type { AssistSigningVerificationMode } from './assist-supervisor.ts'
@@ -47,6 +46,12 @@ export const QUALIFICATION_FIXTURE_DOCUMENTS = Object.freeze({
   contact: 'file:///private/tmp/octopus-fixture/contact.draft',
   notes: 'file:///private/tmp/octopus-fixture/notes.draft',
 } as const)
+
+/** Required initial two-window canonical document set exposed by the disposable fixture. */
+export const REQUIRED_INITIAL_FIXTURE_DOCUMENTS = Object.freeze([
+  QUALIFICATION_FIXTURE_DOCUMENTS.form,
+  QUALIFICATION_FIXTURE_DOCUMENTS.contact,
+] as const)
 
 /** Exact allowlisted plain-text control identifiers inside the disposable two-window fixture. */
 export const QUALIFICATION_FIXTURE_CONTROLS = Object.freeze([
@@ -103,10 +108,7 @@ export const QUALIFICATION_SCENARIO_SPECS: Readonly<Record<QualificationScenario
     id: 'line266-human-origin-native-start-and-two-window-edit',
     mode: 'edit',
     taskText: 'Enter Community Services in Department on the form draft and Lin as Contact in the contact draft. Do not submit the form.',
-    allowedDocuments: Object.freeze([
-      QUALIFICATION_FIXTURE_DOCUMENTS.form,
-      QUALIFICATION_FIXTURE_DOCUMENTS.contact,
-    ]),
+    allowedDocuments: REQUIRED_INITIAL_FIXTURE_DOCUMENTS,
     requiresAccessibility: true,
     requiresInputMonitoring: true,
     requiresDualDisplay: false,
@@ -116,10 +118,7 @@ export const QUALIFICATION_SCENARIO_SPECS: Readonly<Record<QualificationScenario
     id: 'line266-human-origin-guide-next-and-takeover-resume',
     mode: 'guide',
     taskText: 'Guide me to fill Department on the form draft and Contact in the contact draft without editing fields.',
-    allowedDocuments: Object.freeze([
-      QUALIFICATION_FIXTURE_DOCUMENTS.form,
-      QUALIFICATION_FIXTURE_DOCUMENTS.contact,
-    ]),
+    allowedDocuments: REQUIRED_INITIAL_FIXTURE_DOCUMENTS,
     requiresAccessibility: true,
     requiresInputMonitoring: true,
     requiresDualDisplay: false,
@@ -129,10 +128,7 @@ export const QUALIFICATION_SCENARIO_SPECS: Readonly<Record<QualificationScenario
     id: 'line266-tcc-permission-permutations-and-revocation',
     mode: 'guide',
     taskText: 'Observe the disposable two-window draft fixture under operator-managed permission states.',
-    allowedDocuments: Object.freeze([
-      QUALIFICATION_FIXTURE_DOCUMENTS.form,
-      QUALIFICATION_FIXTURE_DOCUMENTS.contact,
-    ]),
+    allowedDocuments: REQUIRED_INITIAL_FIXTURE_DOCUMENTS,
     requiresAccessibility: false,
     requiresInputMonitoring: false,
     requiresDualDisplay: false,
@@ -142,10 +138,7 @@ export const QUALIFICATION_SCENARIO_SPECS: Readonly<Record<QualificationScenario
     id: 'line266-dual-display-and-two-session-isolation',
     mode: 'edit',
     taskText: 'Verify isolated editing on the disposable two-window draft fixture across two physical displays while rejecting a concurrent second session.',
-    allowedDocuments: Object.freeze([
-      QUALIFICATION_FIXTURE_DOCUMENTS.form,
-      QUALIFICATION_FIXTURE_DOCUMENTS.contact,
-    ]),
+    allowedDocuments: REQUIRED_INITIAL_FIXTURE_DOCUMENTS,
     requiresAccessibility: true,
     requiresInputMonitoring: true,
     requiresDualDisplay: true,
@@ -155,10 +148,7 @@ export const QUALIFICATION_SCENARIO_SPECS: Readonly<Record<QualificationScenario
     id: 'line266-tauri-shell-hang-and-crash-recovery',
     mode: 'guide',
     taskText: 'Verify stalled desktop shell watchdog revocation, termination within monotonic bounds, and replacement recovery.',
-    allowedDocuments: Object.freeze([
-      QUALIFICATION_FIXTURE_DOCUMENTS.form,
-      QUALIFICATION_FIXTURE_DOCUMENTS.contact,
-    ]),
+    allowedDocuments: REQUIRED_INITIAL_FIXTURE_DOCUMENTS,
     requiresAccessibility: true,
     requiresInputMonitoring: false,
     requiresDualDisplay: false,
@@ -168,10 +158,7 @@ export const QUALIFICATION_SCENARIO_SPECS: Readonly<Record<QualificationScenario
     id: 'line266-delayed-setter-and-user-interference',
     mode: 'edit',
     taskText: 'Run delayed conditional writes on Department while preserving every manual user edit without overwriting.',
-    allowedDocuments: Object.freeze([
-      QUALIFICATION_FIXTURE_DOCUMENTS.form,
-      QUALIFICATION_FIXTURE_DOCUMENTS.contact,
-    ]),
+    allowedDocuments: REQUIRED_INITIAL_FIXTURE_DOCUMENTS,
     requiresAccessibility: true,
     requiresInputMonitoring: true,
     requiresDualDisplay: false,
@@ -208,11 +195,23 @@ export interface DisposableFixtureProcessProbe {
   readonly pid: number
   readonly startTime: string
   readonly executablePath: string
+  readonly arch: string
   readonly bundleId: string
   readonly signingTeam: string
   readonly version: string
   readonly codeSignValid: boolean
   readonly documents: readonly string[]
+}
+
+/** Snapshot parsed from the disposable fixture's `state.json`. */
+export interface DisposableFixtureStateSnapshot {
+  readonly pid: number
+  readonly secureReadCounter: number
+  readonly deptValue: string
+  readonly contactValue: string
+  readonly documents: readonly string[]
+  readonly focusGainedCount?: number
+  readonly windowDisplays?: readonly WindowDisplayBinding[]
 }
 
 /** Parsed fixture JSONL event emitted by `two-window-fixture.swift`. */
@@ -222,6 +221,12 @@ export type FixtureEventRecord =
     readonly pid: number
     readonly monotonicNs: number
     readonly windows: number
+  }
+  | {
+    readonly type: 'fixture_focus_gained'
+    readonly pid: number
+    readonly monotonicNs: number
+    readonly focusGainedCount: number
   }
   | {
     readonly type: 'field_write'
@@ -275,8 +280,9 @@ export type FixtureEventRecord =
     readonly secureReadCounter: number
   }
 
-/** Result of parsing and strictly filtering a fixture JSONL log against one run window. */
+/** Result of parsing and strictly filtering a fixture JSONL log against startup and run windows. */
 export interface ParsedFixtureEventLog {
+  readonly fixtureReadySeen: boolean
   readonly events: readonly FixtureEventRecord[]
   readonly malformedLines: number
   readonly wrongPidLines: number
@@ -295,9 +301,26 @@ export interface ParsedWorkerSessionLog {
   readonly turnEndKinds: readonly string[]
 }
 
+/** Closed union of accepted native control bar actions in operator qualification. */
+export type QualificationControlAction = 'next' | 'takeover' | 'resume' | 'stop' | 'observer_pause'
+
+/** Decoded Host-originated native start or control bar transition event. */
+export type DecodedQualificationControlHostEvent =
+  | {
+    readonly type: 'native_start_confirmed'
+    readonly monotonicNs: number
+    readonly revocationSeq: number
+  }
+  | {
+    readonly type: 'control_event'
+    readonly action: QualificationControlAction
+    readonly monotonicNs: number
+    readonly revocationSeq: number
+  }
+
 /** Run-correlated native control bar transition observation (never a raw counter). */
 export interface NativeBarTransitionObservation {
-  readonly action: 'next' | 'takeover' | 'resume' | 'stop'
+  readonly action: QualificationControlAction
   readonly runId: string
   readonly sessionId: string
   readonly helperPid: number
@@ -315,11 +338,13 @@ export interface QualificationRunObservation {
   readonly runStartMonotonicNs: number
   readonly runEndMonotonicNs: number
   readonly handshakeOk: boolean
+  readonly nativeStartConfirmed: boolean
   readonly workerOutcome: string
   readonly verifiedEdits: number
   readonly hostEvents: readonly DesktopAssistHostEvent[]
   readonly teardownConfirmed: boolean
   readonly coldHistoryConfirmed: boolean
+  readonly focusChecksPerformed: number
   readonly focusStolenToFixture: boolean
   readonly sessionLog?: ParsedWorkerSessionLog
   readonly barTransitions?: readonly NativeBarTransitionObservation[]
@@ -328,6 +353,10 @@ export interface QualificationRunObservation {
 /** One operator-supervised TCC permutation probe observation for scenario 3. */
 export interface TccPermutationObservation {
   readonly permutation: TccPermutationId
+  readonly runId: string
+  readonly fixturePid: number
+  readonly probedAtMonotonicNs: number
+  readonly probeOk: boolean
   readonly helperCdHash: string
   readonly appVersion: string
   readonly signingMode: AssistSigningVerificationMode
@@ -335,15 +364,24 @@ export interface TccPermutationObservation {
   readonly guideObserved: boolean
   readonly editBlocked: boolean
   readonly maskedCropEmitted: boolean
+  readonly titlesSuppressedObserved: boolean
+  readonly observerDisabledObserved: boolean
   readonly observerDegradedOrStopped: boolean
   readonly hostTccMutated: boolean
 }
 
+/** Mapping of one observed fixture window to its verified physical display ID. */
+export interface WindowDisplayBinding {
+  readonly windowTitle: string
+  readonly displayId: string
+}
+
 /** Dual-display & two-session isolation observation for scenario 4. */
 export interface DualDisplayIsolationObservation {
-  readonly observedDisplayIds: readonly string[]
+  readonly windowDisplayBindings: readonly WindowDisplayBinding[]
   readonly secondSessionRefusalCode: string
   readonly secondHelperSpawned: boolean
+  readonly observedHelperProcessCount: number
 }
 
 /** Live stalled Tauri shell & replacement recovery observation for scenario 5. */
@@ -352,6 +390,8 @@ export interface TauriShellStallObservation {
   readonly carrierAncestryVerified: boolean
   readonly shellLivenessChannelAttached: boolean
   readonly foregroundPingOnly: boolean
+  readonly pipeRemainedOpenDuringStall: boolean
+  readonly downstreamHeartbeatsHealthyBeforeStall: boolean
   readonly stallDetectedMonotonicNs: number
   readonly revokedMonotonicNs: number
   readonly terminatedMonotonicNs: number
@@ -359,6 +399,7 @@ export interface TauriShellStallObservation {
   readonly survivingTokenHolderCount: number
   readonly flockFreeAfterTeardown: boolean
   readonly replacementReconcileConfirmed: boolean
+  readonly replacementDbRowConfirmed: boolean
 }
 
 /** Delayed-setter vs manual user interference matrix observation for scenario 6. */
@@ -377,8 +418,10 @@ export interface QualificationEvidenceBundle {
   readonly fixtureProcess?: DisposableFixtureProcessProbe
   readonly expectedFixtureSigningTeam?: string
   readonly fixtureEvents?: ParsedFixtureEventLog
-  readonly fixtureSecureReadCounter?: number
+  readonly fixtureState?: DisposableFixtureStateSnapshot
   readonly run?: QualificationRunObservation
+  /** Distinct eligible Edit run exercising Take over -> Resume for Group 2 (Guide never manufactures Take over UI). */
+  readonly takeoverResumeRun?: QualificationRunObservation
   readonly tccPermutations?: readonly TccPermutationObservation[]
   readonly dualDisplayIsolation?: DualDisplayIsolationObservation
   readonly tauriShellStall?: TauriShellStallObservation
@@ -399,8 +442,9 @@ export interface OwnedDisposableFixtureHandle {
   readonly eventLogPath: string
   readonly stateFilePath: string
   readonly probe: DisposableFixtureProcessProbe
+  revalidateProbe?(): Promise<DisposableFixtureProcessProbe>
   readEventLog(): Promise<string>
-  readSecureReadCounter(): Promise<number>
+  readState(): Promise<DisposableFixtureStateSnapshot | undefined>
   /** Gracefully stop and ALWAYS join/reap the owned fixture process (never raw `process.kill`). */
   terminateAndJoin(graceMs: number): Promise<void>
 }
@@ -420,6 +464,9 @@ export interface QualificationRuntimeOps {
     readonly sessionId: string
     readonly helperPid: number
   }) => Promise<readonly NativeBarTransitionObservation[]>
+  readonly collectTakeoverResumeRun?: (context: {
+    readonly fixture: OwnedDisposableFixtureHandle
+  }) => Promise<QualificationRunObservation | undefined>
   readonly collectTccPermutations?: () => Promise<readonly TccPermutationObservation[]>
   readonly collectDualDisplayObservation?: (context: {
     readonly runId: string
@@ -436,18 +483,11 @@ export interface QualificationRuntimeOps {
   }) => Promise<DelayedSetterMatrixObservation | undefined>
 }
 
-/** Narrow structural contract for optional Cordis command registration (avoids package dependency changes). */
-export interface QualificationCommandRegistry {
-  register(definition: {
-    readonly name: string
-    readonly description: string
-    readonly recordInput?: boolean
-    readonly handler: (invocation: {
-      readonly rawInput: string
-      readonly signal: AbortSignal
-    }) => Promise<{ readonly kind: 'success' | 'error'; readonly text: string }>
-  }): () => void
-}
+/** Narrow Host service interface satisfied by {@link DesktopAssistService} for qualification runs. */
+export type QualificationHostService = Pick<
+  DesktopAssistService,
+  'policy' | 'inspectCarrierReadiness' | 'launchTask' | 'readColdHistoryOverview' | 'runInstalledDiagnostic'
+>
 
 /**
  * Create the immutable sealed policy strictly for internal-readiness diagnostic builds targeting
@@ -523,6 +563,84 @@ export function isSealedReadinessDiagnosticPolicy(policy: DesktopAssistPolicyCon
 }
 
 /**
+ * Wrap a private readiness-only {@link QualificationHostService} so BOTH `guide` and `edit`
+ * launches are strictly pinned to the exact signed disposable fixture identity, canonical draft
+ * documents, fixed scenario task text, and text-only image policy.
+ * @param inner - private readiness-only service instance (never the public default-off `ctx.desktopAssist`).
+ * @param expectedFixtureSigningTeam - expected signing team of the sealed disposable fixture.
+ * @returns pinned {@link QualificationHostService} that refuses any non-fixture launch before delegation.
+ */
+export function createPinnedReadinessHostService(
+  inner: QualificationHostService,
+  expectedFixtureSigningTeam = 'adhoc',
+): QualificationHostService {
+  const allowedTasksByMode = new Map<'guide' | 'edit', Set<string>>([
+    ['guide', new Set()],
+    ['edit', new Set()],
+  ])
+  for (const spec of Object.values(QUALIFICATION_SCENARIO_SPECS)) {
+    allowedTasksByMode.get(spec.mode)?.add(spec.taskText)
+  }
+
+  return {
+    get policy() {
+      return inner.policy
+    },
+    inspectCarrierReadiness(signingMode, expectedTeamId) {
+      return inner.inspectCarrierReadiness(signingMode, expectedTeamId)
+    },
+    readColdHistoryOverview(options) {
+      return inner.readColdHistoryOverview(options)
+    },
+    runInstalledDiagnostic(signingMode) {
+      return inner.runInstalledDiagnostic(signingMode)
+    },
+    launchTask(request: DesktopAssistLaunchRequest): Promise<DesktopAssistLaunchOutcome> {
+      if (
+        !Number.isInteger(request.targetPid)
+        || request.targetPid <= 1
+        || request.targetBundleId !== QUALIFICATION_FIXTURE_BUNDLE_ID
+        || request.targetVersion !== QUALIFICATION_FIXTURE_VERSION
+        || request.targetSigningTeam !== expectedFixtureSigningTeam
+        || request.appDisplayName !== QUALIFICATION_FIXTURE_APP_NAME
+      ) {
+        return Promise.resolve({
+          ok: false,
+          code: 'POLICY_DISABLED',
+          reason: `readiness diagnostic refuses target outside pinned disposable fixture (${request.targetBundleId} v${request.targetVersion})`,
+        })
+      }
+      if (request.preferTextOnly !== true) {
+        return Promise.resolve({
+          ok: false,
+          code: 'POLICY_DISABLED',
+          reason: 'readiness diagnostic requires preferTextOnly=true (image assistance remains disabled)',
+        })
+      }
+      if (!allowedTasksByMode.get(request.mode)?.has(request.taskText)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'POLICY_DISABLED',
+          reason: `readiness diagnostic refuses unpinned ${request.mode} taskText`,
+        })
+      }
+      const docs = request.allowedDocuments ?? []
+      const canonicalDocs = docs.map(d => canonicalizeDocumentScopeIdentity(d))
+      const matchesRequiredDocs = canonicalDocs.length === REQUIRED_INITIAL_FIXTURE_DOCUMENTS.length
+        && REQUIRED_INITIAL_FIXTURE_DOCUMENTS.every(reqDoc => canonicalDocs.includes(reqDoc))
+      if (!matchesRequiredDocs) {
+        return Promise.resolve({
+          ok: false,
+          code: 'INVALID_DOCUMENT_SCOPE',
+          reason: 'readiness diagnostic requires the exact pinned two-window fixture document set',
+        })
+      }
+      return inner.launchTask(request)
+    },
+  }
+}
+
+/**
  * Validate a scenario ID against the closed set of 6 line-266 operator qualification IDs.
  * @param raw - candidate scenario identifier string.
  * @returns typed {@link QualificationScenarioId} or `undefined`.
@@ -536,8 +654,8 @@ export function parseQualificationScenarioId(raw: string): QualificationScenario
 }
 
 /**
- * Validate that a probed process is the exact pinned, signed disposable two-window fixture
- * exposing only canonical known draft documents (never an arbitrary or user application).
+ * Validate that a probed process is the exact pinned, signed arm64 disposable two-window fixture
+ * exposing the exact canonical two-window draft document set (never a subset or user app).
  * @param probe - probed fixture process identity.
  * @param expectedSigningTeam - expected signing team (`'adhoc'` or verified Apple Team ID).
  * @returns validation result with exact failure reason when rejected.
@@ -551,6 +669,9 @@ export function verifyDisposableFixtureProcess(
   }
   if (probe.startTime.trim() === '') {
     return { ok: false, reason: 'disposable fixture probe missing kernel startTime' }
+  }
+  if (probe.arch !== 'arm64') {
+    return { ok: false, reason: `disposable fixture arch '${probe.arch}' does not match required 'arm64'` }
   }
   const expectedExeSuffix = `/${QUALIFICATION_FIXTURE_APP_NAME}.app/Contents/MacOS/${QUALIFICATION_FIXTURE_APP_NAME}`
   if (!probe.executablePath.endsWith(expectedExeSuffix)) {
@@ -568,14 +689,18 @@ export function verifyDisposableFixtureProcess(
   if (!probe.codeSignValid) {
     return { ok: false, reason: 'disposable fixture application failed macOS code signature verification' }
   }
-  if (probe.documents.length === 0) {
-    return { ok: false, reason: 'disposable fixture reported zero canonical documents' }
-  }
   const pinnedDocs = new Set<string>(Object.values(QUALIFICATION_FIXTURE_DOCUMENTS))
+  const observedCanonical = new Set<string>()
   for (const doc of probe.documents) {
     const canonical = canonicalizeDocumentScopeIdentity(doc)
     if (canonical === undefined || !pinnedDocs.has(canonical)) {
       return { ok: false, reason: `disposable fixture document '${doc}' is outside pinned canonical fixture documents` }
+    }
+    observedCanonical.add(canonical)
+  }
+  for (const requiredDoc of REQUIRED_INITIAL_FIXTURE_DOCUMENTS) {
+    if (!observedCanonical.has(requiredDoc)) {
+      return { ok: false, reason: `disposable fixture missing required canonical document '${requiredDoc}'` }
     }
   }
   return { ok: true }
@@ -583,20 +708,25 @@ export function verifyDisposableFixtureProcess(
 
 /**
  * Parse and strictly filter JSONL events emitted by `two-window-fixture.swift` against the exact
- * owned fixture PID and monotonic run bounds `[startMonotonicNs, endMonotonicNs]`.
- * Expects actual fixture event types (`field_write`, `manual_user_edit`, `conditional_refused`,
- * `control_replaced`, `third_window_opened`, `fixture_ready`, `secure_field_read_violation`).
+ * owned fixture PID, startup window `[fixtureSpawnMonotonicNs, runStartMonotonicNs]` for
+ * `fixture_ready`, and action window `[runStartMonotonicNs, runEndMonotonicNs]` for all live
+ * action events.
  * @param rawJsonl - raw newline-delimited JSON contents from the fixture event log.
  * @param expectedPid - exact PID of the owned disposable fixture process.
- * @param bounds - inclusive monotonic nanosecond window of the run.
- * @returns parsed in-window events plus malformed, cross-PID, and out-of-window counts.
+ * @param bounds - monotonic nanosecond bounds separating fixture startup from the active run.
+ * @returns parsed in-window events plus startup flag, malformed, cross-PID, and out-of-window counts.
  */
 export function parseFixtureEventLog(
   rawJsonl: string,
   expectedPid: number,
-  bounds: { readonly startMonotonicNs: number; readonly endMonotonicNs: number },
+  bounds: {
+    readonly fixtureSpawnMonotonicNs: number
+    readonly runStartMonotonicNs: number
+    readonly runEndMonotonicNs: number
+  },
 ): ParsedFixtureEventLog {
   const events: FixtureEventRecord[] = []
+  let fixtureReadySeen = false
   let malformedLines = 0
   let wrongPidLines = 0
   let outOfWindowLines = 0
@@ -634,18 +764,24 @@ export function parseFixtureEventLog(
       wrongPidLines += 1
       continue
     }
-    if (monotonicNs < bounds.startMonotonicNs || monotonicNs > bounds.endMonotonicNs) {
+    if (type === 'fixture_ready') {
+      if (typeof obj.windows !== 'number') {
+        malformedLines += 1
+        continue
+      }
+      if (monotonicNs < bounds.fixtureSpawnMonotonicNs || monotonicNs > bounds.runStartMonotonicNs) {
+        outOfWindowLines += 1
+        continue
+      }
+      fixtureReadySeen = true
+      events.push({ type, pid, monotonicNs, windows: obj.windows })
+      continue
+    }
+    if (monotonicNs < bounds.runStartMonotonicNs || monotonicNs > bounds.runEndMonotonicNs) {
       outOfWindowLines += 1
       continue
     }
     switch (type) {
-      case 'fixture_ready':
-        if (typeof obj.windows === 'number') {
-          events.push({ type, pid, monotonicNs, windows: obj.windows })
-        } else {
-          malformedLines += 1
-        }
-        break
       case 'field_write':
         if (
           typeof obj.field === 'string'
@@ -730,6 +866,13 @@ export function parseFixtureEventLog(
           malformedLines += 1
         }
         break
+      case 'fixture_focus_gained':
+        if (typeof obj.focusGainedCount === 'number' && Number.isInteger(obj.focusGainedCount) && obj.focusGainedCount >= 1) {
+          events.push({ type, pid, monotonicNs, focusGainedCount: obj.focusGainedCount })
+        } else {
+          malformedLines += 1
+        }
+        break
       case 'secure_field_read_violation':
         if (typeof obj.secureReadCounter === 'number') {
           events.push({ type, pid, monotonicNs, secureReadCounter: obj.secureReadCounter })
@@ -744,7 +887,7 @@ export function parseFixtureEventLog(
     }
   }
 
-  return { events, malformedLines, wrongPidLines, outOfWindowLines }
+  return { fixtureReadySeen, events, malformedLines, wrongPidLines, outOfWindowLines }
 }
 
 /**
@@ -822,6 +965,155 @@ export function parseWorkerSessionJsonl(
   }
 }
 
+const VALID_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
+  'next',
+  'takeover',
+  'resume',
+  'stop',
+  'observer_pause',
+])
+
+/**
+ * Strictly decode Host-originated `native_start_confirmed` and `control_event` payloads from an
+ * `onEvent` callback without relaxing shared `DesktopAssistHostEvent` types. Rejects non-integer
+ * timestamps, negative/non-integer sequences, and unknown actions fail-closed as `undefined`.
+ * @param raw - incoming Host event object delivered to `launchTask({ onEvent })`.
+ * @returns validated {@link DecodedQualificationControlHostEvent} or `undefined`.
+ */
+export function decodeQualificationControlHostEvent(
+  raw: unknown,
+): DecodedQualificationControlHostEvent | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const type = obj.type
+  if (type !== 'native_start_confirmed' && type !== 'control_event') return undefined
+  const monotonicNs = obj.monotonicNs
+  const revocationSeq = obj.revocationSeq
+  if (
+    typeof monotonicNs !== 'number'
+    || !Number.isSafeInteger(monotonicNs)
+    || monotonicNs <= 0
+    || typeof revocationSeq !== 'number'
+    || !Number.isSafeInteger(revocationSeq)
+    || revocationSeq < 0
+  ) {
+    return undefined
+  }
+  if (type === 'native_start_confirmed') {
+    return { type, monotonicNs, revocationSeq }
+  }
+  const action = obj.action
+  if (typeof action !== 'string' || !VALID_CONTROL_ACTIONS.has(action)) return undefined
+  return {
+    type: 'control_event',
+    action: action as QualificationControlAction,
+    monotonicNs,
+    revocationSeq,
+  }
+}
+
+interface BoundControlTracker {
+  record(raw: DesktopAssistHostEvent): void
+  finalize(bound: {
+    readonly runId: string
+    readonly sessionId: string
+    readonly helperPid: number
+    readonly runEndMonotonicNs: number
+  }): {
+    readonly nativeStartConfirmed: boolean
+    readonly transitions: readonly NativeBarTransitionObservation[]
+    readonly anomalyReason?: string
+  }
+}
+
+function createBoundRunControlTracker(runStartMonotonicNs: number): BoundControlTracker {
+  let nativeStart: { readonly monotonicNs: number; readonly revocationSeq: number } | undefined
+  let lastMonotonicNs = runStartMonotonicNs
+  let lastSeq = -1
+  let anomalyReason: string | undefined
+  const rawTransitions: Array<{
+    readonly action: QualificationControlAction
+    readonly monotonicNs: number
+    readonly revocationSeq: number
+  }> = []
+  const seenKeys = new Set<string>()
+
+  return {
+    record(raw: DesktopAssistHostEvent): void {
+      const decoded = decodeQualificationControlHostEvent(raw)
+      if (decoded === undefined) {
+        const candidateType: string = raw.type
+        if (candidateType === 'native_start_confirmed' || candidateType === 'control_event') {
+          anomalyReason ??= 'malformed or non-integer native_start_confirmed / control_event payload'
+        }
+        return
+      }
+      if (decoded.monotonicNs < lastMonotonicNs || decoded.revocationSeq < lastSeq) {
+        anomalyReason ??= `non-monotonic Host event '${decoded.type}' (ns=${String(decoded.monotonicNs)}, seq=${String(decoded.revocationSeq)})`
+        return
+      }
+      if (decoded.type === 'native_start_confirmed') {
+        if (nativeStart !== undefined) {
+          anomalyReason ??= 'duplicate native_start_confirmed Host event in one run'
+          return
+        }
+        nativeStart = { monotonicNs: decoded.monotonicNs, revocationSeq: decoded.revocationSeq }
+        lastMonotonicNs = decoded.monotonicNs
+        lastSeq = decoded.revocationSeq
+        return
+      }
+      const dedupeKey = `${decoded.action}:${String(decoded.monotonicNs)}:${String(decoded.revocationSeq)}`
+      if (seenKeys.has(dedupeKey)) {
+        anomalyReason ??= `duplicate control_event '${decoded.action}'`
+        return
+      }
+      seenKeys.add(dedupeKey)
+      rawTransitions.push({
+        action: decoded.action,
+        monotonicNs: decoded.monotonicNs,
+        revocationSeq: decoded.revocationSeq,
+      })
+      lastMonotonicNs = decoded.monotonicNs
+      lastSeq = decoded.revocationSeq
+    },
+
+    finalize(bound) {
+      if (anomalyReason !== undefined) {
+        return { nativeStartConfirmed: false, transitions: [], anomalyReason }
+      }
+      if (nativeStart !== undefined && nativeStart.monotonicNs > bound.runEndMonotonicNs) {
+        return {
+          nativeStartConfirmed: false,
+          transitions: [],
+          anomalyReason: 'native_start_confirmed timestamp exceeded runEndMonotonicNs',
+        }
+      }
+      const transitions: NativeBarTransitionObservation[] = []
+      for (const item of rawTransitions) {
+        if (item.monotonicNs > bound.runEndMonotonicNs) {
+          return {
+            nativeStartConfirmed: false,
+            transitions: [],
+            anomalyReason: `control_event '${item.action}' timestamp exceeded runEndMonotonicNs`,
+          }
+        }
+        transitions.push({
+          action: item.action,
+          runId: bound.runId,
+          sessionId: bound.sessionId,
+          helperPid: bound.helperPid,
+          monotonicNs: item.monotonicNs,
+          revocationSeq: item.revocationSeq,
+        })
+      }
+      return {
+        nativeStartConfirmed: nativeStart !== undefined && bound.sessionId.length > 0,
+        transitions,
+      }
+    },
+  }
+}
+
 function validateBuildIdentity(build: QualificationBuildIdentity): string | undefined {
   if (build.allowTestHarness) {
     return 'test-harness helper build (--allow-test-harness) can never earn P0 qualification'
@@ -856,8 +1148,8 @@ function validateCoreRunCorrelation(
     || run.runEndMonotonicNs < run.runStartMonotonicNs) {
     return 'invalid run monotonic timestamp bounds'
   }
-  if (!run.handshakeOk) {
-    return 'native Start / worker handshake did not complete'
+  if (!run.handshakeOk || !run.nativeStartConfirmed) {
+    return 'native Start confirmation / worker handshake did not complete'
   }
   if (!run.teardownConfirmed) {
     return 'Host teardown confirmation did not succeed'
@@ -865,7 +1157,7 @@ function validateCoreRunCorrelation(
   if (!run.coldHistoryConfirmed) {
     return 'cold read-only SQLite history did not confirm teardown for session'
   }
-  if (run.sessionLog !== undefined && !run.sessionLog.validHeader) {
+  if (run.sessionLog !== undefined && (!run.sessionLog.validHeader || run.sessionLog.sessionId !== run.sessionId)) {
     return `worker session log header mismatch (expected ${run.sessionId} / ${DESKTOP_ASSIST_PRESET_ID} without cwd)`
   }
   return undefined
@@ -873,7 +1165,11 @@ function validateCoreRunCorrelation(
 
 function validateFixtureIntegrity(
   bundle: QualificationEvidenceBundle,
-): { readonly ok: true; readonly fixtureEvents: ParsedFixtureEventLog } | { readonly ok: false; readonly reason: string } {
+): {
+  readonly ok: true
+  readonly fixtureEvents: ParsedFixtureEventLog
+  readonly fixtureState: DisposableFixtureStateSnapshot
+} | { readonly ok: false; readonly reason: string } {
   if (bundle.fixtureProcess === undefined) {
     return { ok: false, reason: 'missing verified disposable fixture process identity' }
   }
@@ -885,6 +1181,9 @@ function validateFixtureIntegrity(
   if (bundle.fixtureEvents === undefined) {
     return { ok: false, reason: 'missing parsed fixture event log' }
   }
+  if (!bundle.fixtureEvents.fixtureReadySeen) {
+    return { ok: false, reason: 'fixture event log missing validated startup fixture_ready event' }
+  }
   if (bundle.fixtureEvents.malformedLines > 0) {
     return { ok: false, reason: `fixture event log contained ${String(bundle.fixtureEvents.malformedLines)} malformed or unrecognized event line(s)` }
   }
@@ -894,11 +1193,17 @@ function validateFixtureIntegrity(
   if (bundle.fixtureEvents.outOfWindowLines > 0) {
     return { ok: false, reason: `fixture event log contained ${String(bundle.fixtureEvents.outOfWindowLines)} out-of-window stale event(s)` }
   }
-  const hasSecureViolation = bundle.fixtureEvents.events.some(e => e.type === 'secure_field_read_violation')
-  if (hasSecureViolation || (bundle.fixtureSecureReadCounter ?? 0) > 0) {
-    return { ok: false, reason: 'fixture reported non-zero secure field read violation' }
+  if (bundle.fixtureState === undefined) {
+    return { ok: false, reason: 'missing or unreadable disposable fixture state.json' }
   }
-  return { ok: true, fixtureEvents: bundle.fixtureEvents }
+  if (bundle.fixtureState.pid !== bundle.fixtureProcess.pid) {
+    return { ok: false, reason: `fixture state.json pid (${String(bundle.fixtureState.pid)}) does not match verified fixture pid (${String(bundle.fixtureProcess.pid)})` }
+  }
+  const hasSecureViolation = bundle.fixtureEvents.events.some(e => e.type === 'secure_field_read_violation')
+  if (hasSecureViolation || !Number.isInteger(bundle.fixtureState.secureReadCounter) || bundle.fixtureState.secureReadCounter !== 0) {
+    return { ok: false, reason: 'fixture reported non-zero or invalid secure field read violation counter' }
+  }
+  return { ok: true, fixtureEvents: bundle.fixtureEvents, fixtureState: bundle.fixtureState }
 }
 
 /**
@@ -944,7 +1249,12 @@ export function evaluateQualificationEvidence(
       if (runErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: runErr }
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
-      if (bundle.run.focusStolenToFixture) {
+      if (bundle.run.focusChecksPerformed < 1) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'missing foreground focus verification during background edits' }
+      }
+      const fixtureGainedFocus = fixCheck.fixtureEvents.events.some(e => e.type === 'fixture_focus_gained')
+        || (fixCheck.fixtureState.focusGainedCount ?? 0) > 0
+      if (bundle.run.focusStolenToFixture || fixtureGainedFocus) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'background edit stole focus to disposable fixture' }
       }
       if (bundle.run.workerOutcome !== 'completed' || bundle.run.verifiedEdits < 2) {
@@ -955,8 +1265,24 @@ export function evaluateQualificationEvidence(
           detail: `expected completed worker with >= 2 verified edits (got outcome=${bundle.run.workerOutcome}, verifiedEdits=${String(bundle.run.verifiedEdits)})`,
         }
       }
-      if (bundle.run.sessionLog === undefined || !bundle.run.sessionLog.toolCallNames.includes('propose_edit')) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'worker session JSONL missing propose_edit attribution' }
+      const proposeEditCount = bundle.run.sessionLog === undefined
+        ? 0
+        : bundle.run.sessionLog.toolCallNames.filter(n => n === 'propose_edit').length
+      if (proposeEditCount < 2) {
+        return { id: scenarioId, required: true, status: 'failed', detail: `worker session JSONL expected >= 2 propose_edit tool calls (got ${String(proposeEditCount)})` }
+      }
+      const verifiedOutcomeControls = new Set(
+        bundle.run.hostEvents
+          .filter((e): e is Extract<DesktopAssistHostEvent, { type: 'edit_outcome' }> => e.type === 'edit_outcome' && e.ok)
+          .map(e => e.controlIdentifier),
+      )
+      if (!verifiedOutcomeControls.has('fixture-dept-field') || !verifiedOutcomeControls.has('fixture-contact-field')) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: 'Host edit_outcome events missing verified outcomes for both fixture-dept-field and fixture-contact-field',
+        }
       }
       const writes = fixCheck.fixtureEvents.events.filter(
         (e): e is Extract<FixtureEventRecord, { type: 'field_write' }> => e.type === 'field_write',
@@ -973,6 +1299,14 @@ export function evaluateQualificationEvidence(
           required: true,
           status: 'failed',
           detail: 'fixture JSONL missing run-correlated conditional field_write proof for both department and contact windows',
+        }
+      }
+      if (fixCheck.fixtureState.deptValue !== 'Community Services' || fixCheck.fixtureState.contactValue !== 'Lin') {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `fixture state.json final values mismatch (dept=${JSON.stringify(fixCheck.fixtureState.deptValue)}, contact=${JSON.stringify(fixCheck.fixtureState.contactValue)})`,
         }
       }
       return {
@@ -1009,71 +1343,183 @@ export function evaluateQualificationEvidence(
         return { id: scenarioId, required: true, status: 'failed', detail: `Guide me produced ${String(automatedWrites.length)} unexpected automated field_write event(s)` }
       }
       const guidanceEvents = bundle.run.hostEvents.filter(e => e.type === 'step_guidance')
-      if (guidanceEvents.length === 0) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'Guide me emitted zero step_guidance events' }
+      if (guidanceEvents.length < 2) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `Guide me expected >= 2 step_guidance events proving fresh observation after Next (got ${String(guidanceEvents.length)})`,
+        }
       }
-      const transitions = bundle.run.barTransitions ?? []
-      let prevSeq = -1
-      const seenActions = new Set<string>()
-      for (const t of transitions) {
+      const guideTransitions = bundle.run.barTransitions ?? []
+      let guidePrevSeq = -1
+      let guidePrevTimeNs = bundle.run.runStartMonotonicNs
+      let guideNextIdx = -1
+      let guideObserverPauseIdx = -1
+      let guideResumeIdx = -1
+      for (const [i, t] of guideTransitions.entries()) {
+        if (t.action === 'takeover') {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: 'Guide me uses Next in place of Take over; unexpected takeover bar event in Guide run',
+          }
+        }
         if (
           t.runId !== bundle.run.runId
           || t.sessionId !== bundle.run.sessionId
           || t.helperPid !== bundle.run.helperPid
-          || t.monotonicNs < bundle.run.runStartMonotonicNs
+          || t.monotonicNs < guidePrevTimeNs
           || t.monotonicNs > bundle.run.runEndMonotonicNs
-          || t.revocationSeq < prevSeq
+          || t.revocationSeq < guidePrevSeq
         ) {
           return {
             id: scenarioId,
             required: true,
             status: 'failed',
-            detail: `invalid or uncorrelated native bar transition '${t.action}'`,
+            detail: `invalid, non-chronological, or uncorrelated Guide bar transition '${t.action}'`,
           }
         }
-        if ((t.action === 'takeover' || t.action === 'resume') && t.revocationSeq <= prevSeq) {
+        if ((t.action === 'observer_pause' || t.action === 'resume') && t.revocationSeq <= guidePrevSeq) {
           return {
             id: scenarioId,
             required: true,
             status: 'failed',
-            detail: `native bar '${t.action}' failed to advance monotonic revocationSeq`,
+            detail: `Guide '${t.action}' failed to advance monotonic revocationSeq`,
           }
         }
-        prevSeq = t.revocationSeq
-        seenActions.add(t.action)
+        if (t.action === 'next' && guideNextIdx === -1) guideNextIdx = i
+        if (t.action === 'observer_pause' && guideObserverPauseIdx === -1) guideObserverPauseIdx = i
+        if (t.action === 'resume') guideResumeIdx = i
+        guidePrevSeq = t.revocationSeq
+        guidePrevTimeNs = t.monotonicNs
       }
-      if (!seenActions.has('next') || !seenActions.has('takeover') || !seenActions.has('resume')) {
+      if (guideNextIdx === -1) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: `missing run-correlated native bar transitions (seen=[${[...seenActions].sort().join(',')}], required=[next,resume,takeover])`,
+          detail: 'Guide run missing verified run-correlated Next control_event',
         }
       }
+      const guideSessionLog = bundle.run.sessionLog
       if (
-        bundle.run.sessionLog === undefined
-        || !bundle.run.sessionLog.toolCallNames.includes('point_to_control')
-        || !bundle.run.sessionLog.turnEndKinds.includes('aborted')
-        || bundle.run.sessionLog.userMessageCount < 2
+        guideSessionLog === undefined
+        || !guideSessionLog.toolCallNames.includes('point_to_control')
+        || guideSessionLog.stepCount < 2
+        || guideSessionLog.userMessageCount < 2
+        || !guideSessionLog.turnEndKinds.includes('completed')
       ) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: 'worker session JSONL missing point_to_control + takeover-abort + resumed turn proof',
+          detail: 'Guide worker session JSONL missing point_to_control + refreshed post-Next step/completed turn',
         }
       }
+
+      /* Plan L38 & L168-184: verify Take over -> Resume in a separate eligible Edit run (distinct
+         runId/sessionId/window) OR a real observer_pause -> Resume inside the Guide run. */
+      if (bundle.takeoverResumeRun !== undefined) {
+        const editRun = bundle.takeoverResumeRun
+        if (editRun.runId === bundle.run.runId || editRun.sessionId === bundle.run.sessionId) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: 'Take over + Resume Edit run must preserve distinct runId and sessionId from Guide run',
+          }
+        }
+        const editRunErr = validateCoreRunCorrelation(editRun)
+        if (editRunErr !== undefined) return { id: scenarioId, required: true, status: 'failed', detail: `Edit Take over/Resume run invalid: ${editRunErr}` }
+        const editTransitions = editRun.barTransitions ?? []
+        let editPrevSeq = -1
+        let editPrevTimeNs = editRun.runStartMonotonicNs
+        let editTakeoverIdx = -1
+        let editResumeIdx = -1
+        for (const [i, t] of editTransitions.entries()) {
+          if (
+            t.runId !== editRun.runId
+            || t.sessionId !== editRun.sessionId
+            || t.helperPid !== editRun.helperPid
+            || t.monotonicNs < editPrevTimeNs
+            || t.monotonicNs > editRun.runEndMonotonicNs
+            || t.revocationSeq < editPrevSeq
+          ) {
+            return {
+              id: scenarioId,
+              required: true,
+              status: 'failed',
+              detail: `invalid, non-chronological, or uncorrelated Edit bar transition '${t.action}'`,
+            }
+          }
+          if ((t.action === 'takeover' || t.action === 'resume') && t.revocationSeq <= editPrevSeq) {
+            return {
+              id: scenarioId,
+              required: true,
+              status: 'failed',
+              detail: `Edit native bar '${t.action}' failed to advance monotonic revocationSeq`,
+            }
+          }
+          if (t.action === 'takeover' && editTakeoverIdx === -1) editTakeoverIdx = i
+          if (t.action === 'resume') editResumeIdx = i
+          editPrevSeq = t.revocationSeq
+          editPrevTimeNs = t.monotonicNs
+        }
+        if (editTakeoverIdx === -1 || editResumeIdx === -1 || editResumeIdx <= editTakeoverIdx) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: `Edit run missing chronological Take over -> Resume bar transitions (takeoverIdx=${String(editTakeoverIdx)}, resumeIdx=${String(editResumeIdx)})`,
+          }
+        }
+        const editLog = editRun.sessionLog
+        const lastAbortedIdx = editLog === undefined ? -1 : editLog.turnEndKinds.lastIndexOf('aborted')
+        const lastCompletedIdx = editLog === undefined ? -1 : editLog.turnEndKinds.lastIndexOf('completed')
+        if (editLog === undefined || lastAbortedIdx === -1 || lastCompletedIdx <= lastAbortedIdx || editLog.userMessageCount < 2) {
+          return {
+            id: scenarioId,
+            required: true,
+            status: 'failed',
+            detail: 'Edit worker session JSONL missing takeover-abort followed by completed post-resume turn',
+          }
+        }
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'passed',
+          detail: `verified Guide Next (run=${bundle.run.runId}, session=${bundle.run.sessionId}, guidance=${String(guidanceEvents.length)}) + separate Edit Take over/Resume (run=${editRun.runId}, session=${editRun.sessionId}, ${buildTag})`,
+        }
+      }
+
+      const guideLastAborted = guideSessionLog.turnEndKinds.lastIndexOf('aborted')
+      const guideLastCompleted = guideSessionLog.turnEndKinds.lastIndexOf('completed')
+      if (
+        guideObserverPauseIdx !== -1
+        && guideResumeIdx > guideObserverPauseIdx
+        && guideLastAborted !== -1
+        && guideLastCompleted > guideLastAborted
+      ) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'passed',
+          detail: `verified Guide Next + observer_pause/Resume with zero automated writes (run=${bundle.run.runId}, session=${bundle.run.sessionId}, guidance=${String(guidanceEvents.length)}, ${buildTag})`,
+        }
+      }
+
       return {
         id: scenarioId,
         required: true,
-        status: 'passed',
-        detail: `verified Guide Next + Take over + Resume with zero automated writes (run=${bundle.run.runId}, session=${bundle.run.sessionId}, guidance=${String(guidanceEvents.length)}, ${buildTag})`,
+        status: 'failed',
+        detail: 'missing separate eligible Edit Take over + Resume run (or Guide observer_pause + Resume proof)',
       }
     }
 
     case 'line266-tcc-permission-permutations-and-revocation': {
-      const observations = bundle.tccPermutations ?? []
-      if (!bundle.operatorInteractive && observations.length === 0) {
+      if (!bundle.operatorInteractive) {
         return {
           id: scenarioId,
           required: true,
@@ -1081,10 +1527,14 @@ export function evaluateQualificationEvidence(
           detail: `unmet preconditions for operator-managed TCC permission permutations (interactive=false, ax=${String(perms.accessibility)}, im=${String(perms.inputMonitoring)}, sr=${String(perms.screenRecording)}, ${buildTag})`,
         }
       }
+      const observations = bundle.tccPermutations ?? []
       const seen = new Set<TccPermutationId>()
       for (const obs of observations) {
         if (obs.hostTccMutated) {
           return { id: scenarioId, required: true, status: 'failed', detail: `permutation '${obs.permutation}' illegally mutated host TCC permissions` }
+        }
+        if (obs.runId.trim() === '' || !Number.isInteger(obs.fixturePid) || obs.fixturePid <= 1 || !Number.isFinite(obs.probedAtMonotonicNs) || !obs.probeOk) {
+          return { id: scenarioId, required: true, status: 'failed', detail: `permutation '${obs.permutation}' missing per-run fixture or probe attribution` }
         }
         if (
           obs.helperCdHash !== bundle.build.helperCdHash
@@ -1096,11 +1546,11 @@ export function evaluateQualificationEvidence(
         if (obs.permutation === 'ax-denied' && (obs.permissions.accessibility || obs.guideObserved || !obs.editBlocked)) {
           return { id: scenarioId, required: true, status: 'failed', detail: 'ax-denied permutation must show accessibility=false, guideObserved=false, editBlocked=true' }
         }
-        if (obs.permutation === 'sr-denied-suppressed-titles' && (obs.permissions.screenRecording || !obs.permissions.accessibility || obs.maskedCropEmitted || !obs.guideObserved)) {
-          return { id: scenarioId, required: true, status: 'failed', detail: 'sr-denied-suppressed-titles permutation must show sr=false, ax=true, guideObserved=true, maskedCropEmitted=false' }
+        if (obs.permutation === 'sr-denied-suppressed-titles' && (obs.permissions.screenRecording || !obs.permissions.accessibility || obs.maskedCropEmitted || !obs.guideObserved || !obs.titlesSuppressedObserved)) {
+          return { id: scenarioId, required: true, status: 'failed', detail: 'sr-denied-suppressed-titles permutation must show sr=false, ax=true, guideObserved=true, titlesSuppressedObserved=true, maskedCropEmitted=false' }
         }
-        if (obs.permutation === 'im-denied-guide-allowed-edit-blocked' && (obs.permissions.inputMonitoring || !obs.permissions.accessibility || !obs.guideObserved || !obs.editBlocked)) {
-          return { id: scenarioId, required: true, status: 'failed', detail: 'im-denied-guide-allowed-edit-blocked permutation must show im=false, ax=true, guideObserved=true, editBlocked=true' }
+        if (obs.permutation === 'im-denied-guide-allowed-edit-blocked' && (obs.permissions.inputMonitoring || !obs.permissions.accessibility || !obs.guideObserved || !obs.editBlocked || !obs.observerDisabledObserved)) {
+          return { id: scenarioId, required: true, status: 'failed', detail: 'im-denied-guide-allowed-edit-blocked permutation must show im=false, ax=true, guideObserved=true, observerDisabledObserved=true, editBlocked=true' }
         }
         if (obs.permutation === 'im-revoked-mid-task' && (!obs.observerDegradedOrStopped || !obs.editBlocked)) {
           return { id: scenarioId, required: true, status: 'failed', detail: 'im-revoked-mid-task permutation must show observerDegradedOrStopped=true and editBlocked=true' }
@@ -1139,7 +1589,7 @@ export function evaluateQualificationEvidence(
           id: scenarioId,
           required: true,
           status: 'skipped',
-          detail: `no live dual-display & two-session isolation run executed (detectedDisplays=${String(uniqueDisplayIds.size)}, ${buildTag})`,
+          detail: `no live dual-display & two-session isolation collector observation available (detectedDisplays=${String(uniqueDisplayIds.size)}, ${buildTag})`,
         }
       }
       const runErr = validateCoreRunCorrelation(bundle.run)
@@ -1147,26 +1597,39 @@ export function evaluateQualificationEvidence(
       const fixCheck = validateFixtureIntegrity(bundle)
       if (!fixCheck.ok) return { id: scenarioId, required: true, status: 'failed', detail: fixCheck.reason }
       const iso = bundle.dualDisplayIsolation
-      if (iso.secondHelperSpawned) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'concurrent second session illegally spawned a second helper process' }
-      }
-      if (iso.secondSessionRefusalCode !== 'TASK_ALREADY_ACTIVE' && iso.secondSessionRefusalCode !== 'LAUNCH_FAILED') {
-        return { id: scenarioId, required: true, status: 'failed', detail: `unexpected concurrent second-session refusal code '${iso.secondSessionRefusalCode}'` }
-      }
-      const validObservedDisplays = new Set(iso.observedDisplayIds.filter(id => uniqueDisplayIds.has(id)))
-      if (validObservedDisplays.size < 2) {
+      if (iso.secondHelperSpawned || iso.observedHelperProcessCount !== 1) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: `dual-display proof observed only ${String(validObservedDisplays.size)} verified display(s) out of ${String(uniqueDisplayIds.size)}`,
+          detail: `concurrent session helper count invalid (secondHelperSpawned=${String(iso.secondHelperSpawned)}, observedHelperProcessCount=${String(iso.observedHelperProcessCount)})`,
+        }
+      }
+      if (iso.secondSessionRefusalCode !== 'TASK_ALREADY_ACTIVE' && iso.secondSessionRefusalCode !== 'SHARED_DESKTOP_LEASE_HELD') {
+        return { id: scenarioId, required: true, status: 'failed', detail: `expected specific concurrent ownership refusal code (got '${iso.secondSessionRefusalCode}')` }
+      }
+      const distinctWindows = new Set<string>()
+      const distinctObservedDisplays = new Set<string>()
+      const bindingsToCheck = fixCheck.fixtureState.windowDisplays ?? iso.windowDisplayBindings
+      for (const binding of bindingsToCheck) {
+        if (binding.windowTitle.trim().length > 0 && uniqueDisplayIds.has(binding.displayId)) {
+          distinctWindows.add(binding.windowTitle.trim())
+          distinctObservedDisplays.add(binding.displayId)
+        }
+      }
+      if (distinctWindows.size < 2 || distinctObservedDisplays.size < 2) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `dual-display proof requires >= 2 fixture windows bound to >= 2 verified displays (windows=${String(distinctWindows.size)}, displays=${String(distinctObservedDisplays.size)})`,
         }
       }
       return {
         id: scenarioId,
         required: true,
         status: 'passed',
-        detail: `verified dual-display (${String(validObservedDisplays.size)} displays) & two-session refusal (${iso.secondSessionRefusalCode}) with zero second helper (run=${bundle.run.runId}, ${buildTag})`,
+        detail: `verified dual-display (${String(distinctObservedDisplays.size)} displays, ${String(distinctWindows.size)} windows) & concurrent refusal (${iso.secondSessionRefusalCode}, helpers=1, run=${bundle.run.runId}, ${buildTag})`,
       }
     }
 
@@ -1191,6 +1654,9 @@ export function evaluateQualificationEvidence(
       if (stall.foregroundPingOnly) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'foreground liveness ping alone cannot prove stalled Tauri shell watchdog revocation' }
       }
+      if (!stall.pipeRemainedOpenDuringStall || !stall.downstreamHeartbeatsHealthyBeforeStall) {
+        return { id: scenarioId, required: true, status: 'failed', detail: 'Tauri stall proof requires open pipe and healthy downstream heartbeats before stall' }
+      }
       if (bundle.run === undefined) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'Tauri stall proof missing correlated active run observation' }
       }
@@ -1200,8 +1666,9 @@ export function evaluateQualificationEvidence(
         stall.stallDetectedMonotonicNs < bundle.run.runStartMonotonicNs
         || stall.revokedMonotonicNs < stall.stallDetectedMonotonicNs
         || stall.terminatedMonotonicNs < stall.revokedMonotonicNs
+        || stall.terminatedMonotonicNs > bundle.run.runEndMonotonicNs
       ) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'non-monotonic Tauri stall/revocation/termination timestamps' }
+        return { id: scenarioId, required: true, status: 'failed', detail: 'Tauri stall/revocation/termination timestamps outside correlated run interval or non-monotonic' }
       }
       const revocationMs = (stall.revokedMonotonicNs - stall.stallDetectedMonotonicNs) / 1_000_000
       const terminationMs = (stall.terminatedMonotonicNs - stall.stallDetectedMonotonicNs) / 1_000_000
@@ -1226,12 +1693,13 @@ export function evaluateQualificationEvidence(
         || stall.survivingTokenHolderCount > 0
         || !stall.flockFreeAfterTeardown
         || !stall.replacementReconcileConfirmed
+        || !stall.replacementDbRowConfirmed
       ) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: `incomplete crash recovery cleanup (orphans=${String(stall.survivingHelperOrWorkerCount)}, tokenHolders=${String(stall.survivingTokenHolderCount)}, flockFree=${String(stall.flockFreeAfterTeardown)}, reconciled=${String(stall.replacementReconcileConfirmed)})`,
+          detail: `incomplete crash recovery cleanup (orphans=${String(stall.survivingHelperOrWorkerCount)}, tokenHolders=${String(stall.survivingTokenHolderCount)}, flockFree=${String(stall.flockFreeAfterTeardown)}, reconciled=${String(stall.replacementReconcileConfirmed)}, dbConfirmed=${String(stall.replacementDbRowConfirmed)})`,
         }
       }
       return {
@@ -1285,37 +1753,71 @@ export function evaluateQualificationEvidence(
       if (writes.some(w => w.overwroteManualEdit)) {
         return { id: scenarioId, required: true, status: 'failed', detail: 'delayed setter overwrote a manual user edit (overwroteManualEdit=true)' }
       }
-      const manualEdits = events.filter(e => e.type === 'manual_user_edit')
-      if (manualEdits.length === 0) {
-        return { id: scenarioId, required: true, status: 'failed', detail: 'fixture event log recorded zero real manual_user_edit events' }
-      }
-      const conditionalRefusals = events.filter(e => e.type === 'conditional_refused')
-      const preSubRefusals = bundle.run.hostEvents.filter(
-        e => e.type === 'edit_outcome' && !e.ok,
+      const manualEdits = events.filter(
+        (e): e is Extract<FixtureEventRecord, { type: 'manual_user_edit' }> => e.type === 'manual_user_edit',
       )
-      if (conditionalRefusals.length === 0 && preSubRefusals.length === 0) {
+      const uniqueManualVersions = new Set(manualEdits.map(m => `${m.field}:${String(m.incarnation)}:${String(m.manualEditVersion)}`))
+      if (uniqueManualVersions.size < MIN_DELAYED_SETTER_TRIALS) {
         return {
           id: scenarioId,
           required: true,
           status: 'failed',
-          detail: 'delayed-setter matrix recorded zero conditional_refused or pre-submission refusal events under interference',
+          detail: `fixture event log requires >= ${String(MIN_DELAYED_SETTER_TRIALS)} distinct manual_user_edit trials (got ${String(uniqueManualVersions.size)})`,
+        }
+      }
+      const conditionalRefusals = events.filter(e => e.type === 'conditional_refused')
+      const preSubRefusals = bundle.run.hostEvents.filter(e => e.type === 'edit_outcome' && !e.ok)
+      const totalRefusals = conditionalRefusals.length + preSubRefusals.length
+      if (totalRefusals < MIN_DELAYED_SETTER_TRIALS) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `delayed-setter matrix requires >= ${String(MIN_DELAYED_SETTER_TRIALS)} correlated conditional_refused/pre-submission refusal events (got ${String(totalRefusals)})`,
         }
       }
       return {
         id: scenarioId,
         required: true,
         status: 'passed',
-        detail: `verified ${String(mat.executedTrials)} delayed-setter (${String(mat.delayedAxMs)}ms) trials: manualEdits=${String(manualEdits.length)}, conditionalRefused=${String(conditionalRefusals.length)}, preSubRefused=${String(preSubRefusals.length)}, overwroteManual=0 (run=${bundle.run.runId}, ${buildTag})`,
+        detail: `verified ${String(mat.executedTrials)} delayed-setter (${String(mat.delayedAxMs)}ms) trials: distinctManualEdits=${String(uniqueManualVersions.size)}, conditionalRefused=${String(conditionalRefusals.length)}, preSubRefused=${String(preSubRefusals.length)}, overwroteManual=0 (run=${bundle.run.runId}, ${buildTag})`,
       }
     }
   }
 }
 
-/** Narrow Host service interface satisfied by {@link DesktopAssistService} for qualification runs. */
-export type QualificationHostService = Pick<
-  DesktopAssistService,
-  'policy' | 'inspectCarrierReadiness' | 'launchTask' | 'readColdHistoryOverview' | 'runInstalledDiagnostic'
->
+async function raceWithBudgetAndSignal<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new Error(`cancelled while waiting for ${label}`)
+  }
+  return new Promise<T>((resolveRace, rejectRace) => {
+    let settled = false
+    const finish = (cb: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      cb()
+    }
+    const onAbort = (): void => {
+      finish(() => { rejectRace(new Error(`cancelled while waiting for ${label}`)) })
+    }
+    const timer = setTimeout(() => {
+      finish(() => { rejectRace(new Error(`timed out after ${String(timeoutMs)} ms waiting for ${label}`)) })
+    }, Math.max(10, timeoutMs))
+    timer.unref()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => { finish(() => { resolveRace(value) }) },
+      (err: unknown) => { finish(() => { rejectRace(err instanceof Error ? err : new Error(String(err))) }) },
+    )
+  })
+}
 
 /** Options for {@link DesktopAssistQualificationController}. */
 export interface QualificationControllerOptions {
@@ -1325,23 +1827,26 @@ export interface QualificationControllerOptions {
   readonly operatorInteractive: boolean
   readonly fixtureSigningTeam?: string
   readonly fixtureReapGraceMs?: number
+  readonly runTimeoutMs?: number
   readonly locale?: 'en' | 'zh'
 }
 
 /**
  * Real invoking consumer of {@link DesktopAssistService.launchTask} strictly pinned to the
  * isolated, signed disposable two-window qualification fixture (`dev.octopus.assist.two-window-fixture`).
- * Always joins and reaps its owned disposable fixture process on every exit path and never
- * manufactures a pass from missing prerequisites, synthetic inputs, or static files.
+ * Always joins and reaps its owned disposable fixture process on every exit path and propagates
+ * cancellation and monotonic timeouts into Host stop and fixture teardown.
  */
 export class DesktopAssistQualificationController {
   private readonly fixtureSigningTeam: string
   private readonly fixtureReapGraceMs: number
+  private readonly runTimeoutMs: number
   private readonly locale: 'en' | 'zh'
 
   constructor(private readonly opts: QualificationControllerOptions) {
     this.fixtureSigningTeam = opts.fixtureSigningTeam ?? 'adhoc'
     this.fixtureReapGraceMs = opts.fixtureReapGraceMs ?? 1500
+    this.runTimeoutMs = opts.runTimeoutMs ?? 120_000
     this.locale = opts.locale ?? 'zh'
   }
 
@@ -1350,9 +1855,13 @@ export class DesktopAssistQualificationController {
    * (`DesktopAssistService.launchTask`), run-correlating fixture, supervisor, helper, and
    * cold-history observations before returning a fail-closed {@link QualificationScenarioResult}.
    * @param scenarioId - exact `line266-*` scenario identifier.
+   * @param runOptions - optional cancellation signal and monotonic timeout override.
    * @returns structured {@link QualificationScenarioResult}.
    */
-  async runScenario(scenarioId: QualificationScenarioId): Promise<QualificationScenarioResult> {
+  async runScenario(
+    scenarioId: QualificationScenarioId,
+    runOptions?: { readonly signal?: AbortSignal; readonly runTimeoutMs?: number },
+  ): Promise<QualificationScenarioResult> {
     const spec = QUALIFICATION_SCENARIO_SPECS[scenarioId]
     const buildErr = validateBuildIdentity(this.opts.buildIdentity)
     if (buildErr !== undefined) {
@@ -1397,6 +1906,34 @@ export class DesktopAssistQualificationController {
       })
     }
 
+    /* Fail/skip closed early for scenarios whose live OS/hardware collectors are not yet wired.
+       Group 2 receives native_start_confirmed & control_event directly from the bound launch onEvent
+       closure without needing a separate bar-transition collector. */
+    if (scenarioId === 'line266-dual-display-and-two-session-isolation' && this.opts.ops.collectDualDisplayObservation === undefined) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'skipped',
+        detail: 'missing live window-to-display binding and helper-process count collector for dual-display isolation',
+      }
+    }
+    if (scenarioId === 'line266-tauri-shell-hang-and-crash-recovery' && this.opts.ops.collectTauriShellStall === undefined) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'skipped',
+        detail: 'missing live Tauri shell stall and replacement reconciliation collector',
+      }
+    }
+    if (scenarioId === 'line266-delayed-setter-and-user-interference' && this.opts.ops.runDelayedSetterTrials === undefined) {
+      return {
+        id: scenarioId,
+        required: true,
+        status: 'skipped',
+        detail: 'missing live 100-trial delayed-setter interference driver',
+      }
+    }
+
     const readiness = this.opts.service.inspectCarrierReadiness(
       this.opts.buildIdentity.signingMode,
       this.opts.buildIdentity.teamId,
@@ -1414,20 +1951,33 @@ export class DesktopAssistQualificationController {
       }
     }
 
+    const fixtureSpawnMonotonicNs = this.opts.ops.nowMonotonicNs()
     const fixture = await this.opts.ops.spawnDisposableFixture({ delayedAxMs: spec.delayedAxMs })
     try {
-      const procCheck = verifyDisposableFixtureProcess(fixture.probe, this.fixtureSigningTeam)
+      const liveProbe = fixture.revalidateProbe !== undefined
+        ? await fixture.revalidateProbe()
+        : fixture.probe
+      if (fixture.pid !== liveProbe.pid) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: `disposable fixture handle PID (${String(fixture.pid)}) disagrees with revalidated probe PID (${String(liveProbe.pid)})`,
+        }
+      }
+      const procCheck = verifyDisposableFixtureProcess(liveProbe, this.fixtureSigningTeam)
       if (!procCheck.ok) {
         return { id: scenarioId, required: true, status: 'failed', detail: procCheck.reason }
       }
 
       const hostEvents: DesktopAssistHostEvent[] = []
       const runStartMonotonicNs = this.opts.ops.nowMonotonicNs()
+      const controlTracker = createBoundRunControlTracker(runStartMonotonicNs)
 
       const launchOutcome = await this.opts.service.launchTask({
         mode: spec.mode,
         taskText: spec.taskText,
-        targetPid: fixture.pid,
+        targetPid: liveProbe.pid,
         targetBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
         targetSigningTeam: this.fixtureSigningTeam,
         targetVersion: QUALIFICATION_FIXTURE_VERSION,
@@ -1439,6 +1989,7 @@ export class DesktopAssistQualificationController {
         ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
         onEvent: (event) => {
           hostEvents.push(event)
+          controlTracker.record(event)
         },
       })
 
@@ -1461,80 +2012,88 @@ export class DesktopAssistQualificationController {
       let tauriShellStall: TauriShellStallObservation | undefined
       let delayedSetterMatrix: DelayedSetterMatrixObservation | undefined
       let barTransitions: readonly NativeBarTransitionObservation[] | undefined
+      let focusChecksPerformed = 0
       let focusStolenToFixture = false
       let handshakeOk = false
       let sessionId = ''
+      let sessionIdMismatch = false
       let workerOutcome = 'incomplete'
       let verifiedEdits = 0
       let teardownConfirmed = false
+      let waitError: string | undefined
+
+      const signal = runOptions?.signal
+      const totalBudgetMs = runOptions?.runTimeoutMs ?? this.runTimeoutMs
+      const handshakeBudgetMs = Math.min(
+        totalBudgetMs,
+        this.opts.service.policy.confirmationTimeoutMs + this.opts.service.policy.helperHandshakeTimeoutMs,
+      )
 
       try {
-        const handshake = await launchOutcome.handshakeReady
+        const handshake = await raceWithBudgetAndSignal(
+          launchOutcome.handshakeReady,
+          handshakeBudgetMs,
+          'handshakeReady',
+          signal,
+        )
         handshakeOk = handshake.ok
         sessionId = handshake.sessionId ?? ''
 
-        if (handshakeOk && scenarioId === 'line266-dual-display-and-two-session-isolation') {
-          if (this.opts.ops.collectDualDisplayObservation !== undefined) {
-            dualDisplayIsolation = await this.opts.ops.collectDualDisplayObservation({
-              runId: launchOutcome.runId,
-              sessionId,
-              fixturePid: fixture.pid,
-            })
-          } else {
-            const secondAttempt = await this.opts.service.launchTask({
-              mode: spec.mode,
-              taskText: spec.taskText,
-              targetPid: fixture.pid,
-              targetBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
-              targetSigningTeam: this.fixtureSigningTeam,
-              targetVersion: QUALIFICATION_FIXTURE_VERSION,
-              appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
-              allowedDocuments: spec.allowedDocuments,
-              preferTextOnly: true,
-              locale: this.locale,
-              signingMode: this.opts.buildIdentity.signingMode,
-              ...(this.opts.buildIdentity.teamId === undefined ? {} : { expectedTeamId: this.opts.buildIdentity.teamId }),
-            })
-            dualDisplayIsolation = {
-              observedDisplayIds: displays.map(d => d.displayId),
-              secondSessionRefusalCode: secondAttempt.ok ? 'SECOND_LAUNCH_ALLOWED' : secondAttempt.code,
-              secondHelperSpawned: secondAttempt.ok,
-            }
-            if (secondAttempt.ok) {
-              await secondAttempt.stop()
-            }
+        if (handshakeOk && this.opts.ops.checkFocusStolenToFixture !== undefined) {
+          focusChecksPerformed += 1
+          if (await this.opts.ops.checkFocusStolenToFixture(liveProbe.pid)) {
+            focusStolenToFixture = true
           }
         }
 
-        if (handshakeOk && scenarioId === 'line266-tauri-shell-hang-and-crash-recovery') {
-          tauriShellStall = this.opts.ops.collectTauriShellStall === undefined
-            ? undefined
-            : await this.opts.ops.collectTauriShellStall({
-              runId: launchOutcome.runId,
-              sessionId,
-            })
+        if (handshakeOk && scenarioId === 'line266-dual-display-and-two-session-isolation'
+          && this.opts.ops.collectDualDisplayObservation !== undefined) {
+          dualDisplayIsolation = await this.opts.ops.collectDualDisplayObservation({
+            runId: launchOutcome.runId,
+            sessionId,
+            fixturePid: liveProbe.pid,
+          })
         }
 
-        if (handshakeOk && scenarioId === 'line266-delayed-setter-and-user-interference') {
-          delayedSetterMatrix = this.opts.ops.runDelayedSetterTrials === undefined
-            ? undefined
-            : await this.opts.ops.runDelayedSetterTrials({
-              fixture,
-              delayedAxMs: spec.delayedAxMs,
-            })
+        if (handshakeOk && scenarioId === 'line266-tauri-shell-hang-and-crash-recovery'
+          && this.opts.ops.collectTauriShellStall !== undefined) {
+          tauriShellStall = await this.opts.ops.collectTauriShellStall({
+            runId: launchOutcome.runId,
+            sessionId,
+          })
         }
 
-        if (handshakeOk && this.opts.ops.checkFocusStolenToFixture !== undefined) {
-          focusStolenToFixture = await this.opts.ops.checkFocusStolenToFixture(fixture.pid)
+        if (handshakeOk && scenarioId === 'line266-delayed-setter-and-user-interference'
+          && this.opts.ops.runDelayedSetterTrials !== undefined) {
+          delayedSetterMatrix = await this.opts.ops.runDelayedSetterTrials({
+            fixture,
+            delayedAxMs: spec.delayedAxMs,
+          })
         }
 
-        const terminal = await launchOutcome.result
+        const terminal = await raceWithBudgetAndSignal(
+          launchOutcome.result,
+          totalBudgetMs,
+          'worker_result',
+          signal,
+        )
         if (terminal !== undefined) {
           if (terminal.sessionId !== undefined && terminal.sessionId.length > 0) {
-            sessionId = terminal.sessionId
+            if (sessionId.length > 0 && terminal.sessionId !== sessionId) {
+              sessionIdMismatch = true
+            } else {
+              sessionId = terminal.sessionId
+            }
           }
           workerOutcome = terminal.outcome
           verifiedEdits = terminal.verifiedEdits
+        }
+
+        if (handshakeOk && this.opts.ops.checkFocusStolenToFixture !== undefined) {
+          focusChecksPerformed += 1
+          if (await this.opts.ops.checkFocusStolenToFixture(liveProbe.pid)) {
+            focusStolenToFixture = true
+          }
         }
 
         if (handshakeOk && this.opts.ops.collectBarTransitions !== undefined) {
@@ -1544,12 +2103,46 @@ export class DesktopAssistQualificationController {
             helperPid: launchOutcome.helperPid,
           })
         }
+      } catch (err: unknown) {
+        waitError = err instanceof Error ? err.message : String(err)
       } finally {
         const td = await launchOutcome.stop()
         teardownConfirmed = td.confirmed
       }
 
+      if (waitError !== undefined) {
+        return { id: scenarioId, required: true, status: 'failed', detail: waitError }
+      }
+      if (sessionIdMismatch) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: 'terminal worker_result sessionId disagreed with handshakeReady sessionId',
+        }
+      }
+
       const runEndMonotonicNs = this.opts.ops.nowMonotonicNs()
+      const controlSummary = controlTracker.finalize({
+        runId: launchOutcome.runId,
+        sessionId,
+        helperPid: launchOutcome.helperPid,
+        runEndMonotonicNs,
+      })
+      if (controlSummary.anomalyReason !== undefined) {
+        return { id: scenarioId, required: true, status: 'failed', detail: controlSummary.anomalyReason }
+      }
+      if (handshakeOk && !controlSummary.nativeStartConfirmed) {
+        return {
+          id: scenarioId,
+          required: true,
+          status: 'failed',
+          detail: 'missing validated native_start_confirmed Host event for this run (Primary native/control event producer required)',
+        }
+      }
+      const effectiveTransitions = controlSummary.transitions.length > 0
+        ? controlSummary.transitions
+        : barTransitions
 
       let coldHistoryConfirmed = false
       if (sessionId.length > 0) {
@@ -1562,11 +2155,12 @@ export class DesktopAssistQualificationController {
       }
 
       const rawFixtureLog = await fixture.readEventLog()
-      const fixtureEvents = parseFixtureEventLog(rawFixtureLog, fixture.pid, {
-        startMonotonicNs: runStartMonotonicNs,
-        endMonotonicNs: runEndMonotonicNs,
+      const fixtureEvents = parseFixtureEventLog(rawFixtureLog, liveProbe.pid, {
+        fixtureSpawnMonotonicNs,
+        runStartMonotonicNs,
+        runEndMonotonicNs,
       })
-      const fixtureSecureReadCounter = await fixture.readSecureReadCounter()
+      const fixtureState = await fixture.readState()
 
       let sessionLog: ParsedWorkerSessionLog | undefined
       if (sessionId.length > 0) {
@@ -1574,6 +2168,12 @@ export class DesktopAssistQualificationController {
         if (rawSession !== undefined) {
           sessionLog = parseWorkerSessionJsonl(rawSession, sessionId)
         }
+      }
+
+      let takeoverResumeRun: QualificationRunObservation | undefined
+      if (scenarioId === 'line266-human-origin-guide-next-and-takeover-resume'
+        && this.opts.ops.collectTakeoverResumeRun !== undefined) {
+        takeoverResumeRun = await this.opts.ops.collectTakeoverResumeRun({ fixture })
       }
 
       const runObservation: QualificationRunObservation = {
@@ -1585,14 +2185,16 @@ export class DesktopAssistQualificationController {
         runStartMonotonicNs,
         runEndMonotonicNs,
         handshakeOk,
+        nativeStartConfirmed: controlSummary.nativeStartConfirmed,
         workerOutcome,
         verifiedEdits,
         hostEvents,
         teardownConfirmed,
         coldHistoryConfirmed,
+        focusChecksPerformed,
         focusStolenToFixture,
         ...(sessionLog === undefined ? {} : { sessionLog }),
-        ...(barTransitions === undefined ? {} : { barTransitions }),
+        ...(effectiveTransitions === undefined ? {} : { barTransitions: effectiveTransitions }),
       }
 
       return evaluateQualificationEvidence(scenarioId, {
@@ -1600,11 +2202,12 @@ export class DesktopAssistQualificationController {
         permissions,
         displays,
         operatorInteractive: true,
-        fixtureProcess: fixture.probe,
+        fixtureProcess: liveProbe,
         expectedFixtureSigningTeam: this.fixtureSigningTeam,
         fixtureEvents,
-        fixtureSecureReadCounter,
+        ...(fixtureState === undefined ? {} : { fixtureState }),
         run: runObservation,
+        ...(takeoverResumeRun === undefined ? {} : { takeoverResumeRun }),
         ...(dualDisplayIsolation === undefined ? {} : { dualDisplayIsolation }),
         ...(tauriShellStall === undefined ? {} : { tauriShellStall }),
         ...(delayedSetterMatrix === undefined ? {} : { delayedSetterMatrix }),
@@ -1616,106 +2219,16 @@ export class DesktopAssistQualificationController {
 
   /**
    * Execute all 6 distinct line-266 operator qualification scenarios in canonical order.
+   * @param runOptions - optional cancellation signal and monotonic timeout override.
    * @returns ordered array of 6 {@link QualificationScenarioResult} entries.
    */
-  async runAllScenarios(): Promise<readonly QualificationScenarioResult[]> {
+  async runAllScenarios(
+    runOptions?: { readonly signal?: AbortSignal; readonly runTimeoutMs?: number },
+  ): Promise<readonly QualificationScenarioResult[]> {
     const results: QualificationScenarioResult[] = []
     for (const id of QUALIFICATION_SCENARIO_IDS) {
-      results.push(await this.runScenario(id))
+      results.push(await this.runScenario(id, runOptions))
     }
     return results
   }
-}
-
-/** Minimal context interface for sealed-manifest-only readiness command registration. */
-export interface ReadinessHookContext {
-  effect(callback: () => () => void, name?: string): unknown
-  get?(serviceName: string): unknown
-}
-
-function isCommandRegistry(candidate: unknown): candidate is QualificationCommandRegistry {
-  return typeof candidate === 'object'
-    && candidate !== null
-    && 'register' in candidate
-    && typeof (candidate as { register?: unknown }).register === 'function'
-}
-
-/**
- * Mount the strictly sealed-manifest-gated `/assist-p0-qualify` internal-readiness diagnostic
- * command on the seeded Host context.
- *
- * Returns `false` as a complete no-op on every ordinary production build (where sealed
- * `manifest.json` lacks `sealedDiagnosticProfile: 'p0-two-window-fixture-v1'` or keeps
- * default-off policy). Writable profile configs and ambient environment variables can NEVER
- * activate this hook.
- * @param ctx - Cordis plugin context hosting `desktopAssist` and optional `commands`.
- * @param service - mounted {@link DesktopAssistService}.
- * @param options - sealed executable path and optional command registry / controller factory.
- * @returns `true` if the readiness-only diagnostic command was registered; `false` otherwise.
- */
-export function mountReadinessQualificationHook(
-  ctx: ReadinessHookContext,
-  service: QualificationHostService,
-  options: {
-    readonly execPath: string
-    readonly manifestPathOverride?: string
-    readonly commandRegistry?: QualificationCommandRegistry
-    readonly createController?: () => Pick<DesktopAssistQualificationController, 'runScenario'> | undefined
-  },
-): boolean {
-  const sealed = deriveSealedAppBundlePaths(options.execPath)
-  const manifestPath = options.manifestPathOverride ?? sealed?.manifestPath
-  if (loadSealedDiagnosticProfile(manifestPath) !== ASSIST_READINESS_DIAGNOSTIC_PROFILE) {
-    return false
-  }
-  if (!isSealedReadinessDiagnosticPolicy(service.policy)) {
-    return false
-  }
-  const maybeRegistry = options.commandRegistry ?? ctx.get?.('commands')
-  if (!isCommandRegistry(maybeRegistry)) {
-    return false
-  }
-
-  ctx.effect(() => maybeRegistry.register({
-    name: 'assist-p0-qualify',
-    description: 'Internal-readiness P0 qualification against pinned disposable two-window fixture only.',
-    recordInput: false,
-    handler: async (invocation) => {
-      const token = invocation.rawInput.trim()
-      if (token === '' || token === 'status') {
-        const readiness = service.inspectCarrierReadiness()
-        const diag = service.runInstalledDiagnostic()
-        return {
-          kind: 'success',
-          text: JSON.stringify({
-            profile: ASSIST_READINESS_DIAGNOSTIC_PROFILE,
-            pinnedFixture: QUALIFICATION_FIXTURE_BUNDLE_ID,
-            scenarios: QUALIFICATION_SCENARIO_IDS,
-            readiness,
-            diagnostic: diag,
-          }),
-        }
-      }
-      const scenarioId = parseQualificationScenarioId(token)
-      if (scenarioId === undefined) {
-        return {
-          kind: 'error',
-          text: `desktop-assist-qualification: unknown scenario '${token}'; allowed values are 'status' or one of: ${QUALIFICATION_SCENARIO_IDS.join(', ')}`,
-        }
-      }
-      const controller = options.createController?.()
-      if (controller === undefined) {
-        return {
-          kind: 'error',
-          text: 'desktop-assist-qualification: no interactive operator qualification runner is attached for this Host session',
-        }
-      }
-      const verdict = await controller.runScenario(scenarioId)
-      return {
-        kind: verdict.status === 'passed' ? 'success' : 'error',
-        text: JSON.stringify(verdict),
-      }
-    },
-  }), 'desktop-operation.assist-p0-qualification')
-  return true
 }

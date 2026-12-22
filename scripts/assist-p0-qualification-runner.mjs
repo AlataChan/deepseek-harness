@@ -257,14 +257,58 @@ export function inspectInstalledBuildIdentity(input) {
   }
 }
 
+function parseCodesignFixtureIdentity(output) {
+  let bundleId = ''
+  let signingTeam = ''
+  const idMatch = /^Identifier=(.+)$/m.exec(output)
+  if (idMatch) bundleId = idMatch[1].trim()
+  const teamMatch = /^TeamIdentifier=(.+)$/m.exec(output)
+  if (teamMatch) {
+    const raw = teamMatch[1].trim()
+    signingTeam = raw === 'not set' ? 'adhoc' : raw
+  }
+  return { bundleId, signingTeam }
+}
+
+function parseFixtureStateSnapshot(raw) {
+  try {
+    const parsed = JSON.parse(raw)
+    if (
+      typeof parsed !== 'object'
+      || parsed === null
+      || typeof parsed.pid !== 'number'
+      || typeof parsed.secureReadCounter !== 'number'
+      || typeof parsed.deptValue !== 'string'
+      || typeof parsed.contactValue !== 'string'
+      || !Array.isArray(parsed.documents)
+      || !parsed.documents.every(d => typeof d === 'string')
+    ) {
+      return undefined
+    }
+    return {
+      pid: parsed.pid,
+      secureReadCounter: parsed.secureReadCounter,
+      deptValue: parsed.deptValue,
+      contactValue: parsed.contactValue,
+      documents: parsed.documents,
+    }
+  } catch (_parseErr) {
+    /* Missing or malformed fixture state.json fails closed as undefined. */
+    return undefined
+  }
+}
+
 /**
- * Compile and ad-hoc sign the isolated disposable `OctopusTwoWindowFixture.app` inside a private
- * scratch directory and spawn it with strictly bounded safe arguments (never arbitrary args).
- * Returns an owned handle whose `terminateAndJoin` ALWAYS joins/reaps the child process without
- * raw `process.kill(pid)` or process-group signals.
+ * Spawn the isolated, signed arm64 disposable `OctopusTwoWindowFixture.app` (preferring an
+ * explicit sealed `fixtureAppPath` when provided, otherwise compiling and ad-hoc signing inside
+ * a private scratch directory) with strictly bounded safe arguments (never arbitrary args).
+ * Parses complete newline-terminated `READY <pid>` lines matching `child.pid`, verifies real
+ * `lipo -archs` (`arm64`) and `codesign --display` identity (never trusting caller-supplied team
+ * strings), and returns an owned handle whose `terminateAndJoin` ALWAYS joins/reaps the child
+ * process without raw `process.kill(pid)` or process-group signals.
  * @param {{
  *   delayedAxMs?: number
- *   fixtureSigningTeam?: string
+ *   fixtureAppPath?: string
  *   spawnFn?: typeof spawn
  *   spawnSyncFn?: typeof spawnSync
  * }} [options]
@@ -289,45 +333,71 @@ export async function launchOwnedDisposableTwoWindowFixture(options = {}) {
   }
 
   try {
-    const compiledBin = join(scratch, QUALIFICATION_FIXTURE_APP_NAME)
-    const compileRes = runSync('swiftc', ['-O', TWO_WINDOW_FIXTURE_SWIFT, '-o', compiledBin], {
-      encoding: 'utf8',
-      timeout: 60_000,
-    })
-    if (compileRes.status !== 0) {
-      throw new Error(`swiftc failed for two-window-fixture.swift: ${compileRes.stderr || compileRes.stdout}`)
+    let appDir
+    let exePath
+    if (options.fixtureAppPath !== undefined) {
+      appDir = options.fixtureAppPath
+      exePath = join(appDir, 'Contents/MacOS', QUALIFICATION_FIXTURE_APP_NAME)
+    } else {
+      const compiledBin = join(scratch, QUALIFICATION_FIXTURE_APP_NAME)
+      const compileRes = runSync('swiftc', ['-O', TWO_WINDOW_FIXTURE_SWIFT, '-o', compiledBin], {
+        encoding: 'utf8',
+        timeout: 60_000,
+      })
+      if (compileRes.status !== 0) {
+        throw new Error(`swiftc failed for two-window-fixture.swift: ${compileRes.stderr || compileRes.stdout}`)
+      }
+
+      appDir = join(scratch, `${QUALIFICATION_FIXTURE_APP_NAME}.app`)
+      const macosDir = join(appDir, 'Contents/MacOS')
+      mkdirSync(macosDir, { recursive: true })
+      exePath = join(macosDir, QUALIFICATION_FIXTURE_APP_NAME)
+      cpSync(compiledBin, exePath)
+      runSync('chmod', ['755', exePath], { encoding: 'utf8' })
+      writeFileSync(
+        join(appDir, 'Contents/Info.plist'),
+        [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+          '<plist version="1.0"><dict>',
+          `  <key>CFBundleExecutable</key><string>${QUALIFICATION_FIXTURE_APP_NAME}</string>`,
+          `  <key>CFBundleIdentifier</key><string>${QUALIFICATION_FIXTURE_BUNDLE_ID}</string>`,
+          `  <key>CFBundleName</key><string>${QUALIFICATION_FIXTURE_APP_NAME}</string>`,
+          '  <key>CFBundlePackageType</key><string>APPL</string>',
+          `  <key>CFBundleShortVersionString</key><string>${QUALIFICATION_FIXTURE_VERSION}</string>`,
+          `  <key>CFBundleVersion</key><string>${QUALIFICATION_FIXTURE_VERSION}</string>`,
+          '</dict></plist>',
+          '',
+        ].join('\n'),
+      )
+
+      const signRes = runSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', appDir], {
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+      if (signRes.status !== 0) {
+        throw new Error(`codesign failed for disposable fixture: ${signRes.stderr || signRes.stdout}`)
+      }
     }
 
-    const appDir = join(scratch, `${QUALIFICATION_FIXTURE_APP_NAME}.app`)
-    const macosDir = join(appDir, 'Contents/MacOS')
-    mkdirSync(macosDir, { recursive: true })
-    const exePath = join(macosDir, QUALIFICATION_FIXTURE_APP_NAME)
-    cpSync(compiledBin, exePath)
-    runSync('chmod', ['755', exePath], { encoding: 'utf8' })
-    writeFileSync(
-      join(appDir, 'Contents/Info.plist'),
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-        '<plist version="1.0"><dict>',
-        `  <key>CFBundleExecutable</key><string>${QUALIFICATION_FIXTURE_APP_NAME}</string>`,
-        `  <key>CFBundleIdentifier</key><string>${QUALIFICATION_FIXTURE_BUNDLE_ID}</string>`,
-        `  <key>CFBundleName</key><string>${QUALIFICATION_FIXTURE_APP_NAME}</string>`,
-        '  <key>CFBundlePackageType</key><string>APPL</string>',
-        `  <key>CFBundleShortVersionString</key><string>${QUALIFICATION_FIXTURE_VERSION}</string>`,
-        `  <key>CFBundleVersion</key><string>${QUALIFICATION_FIXTURE_VERSION}</string>`,
-        '</dict></plist>',
-        '',
-      ].join('\n'),
-    )
-
-    const signRes = runSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', appDir], {
+    const lipoRes = runSync('/usr/bin/lipo', ['-archs', exePath], {
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: 5_000,
     })
-    if (signRes.status !== 0) {
-      throw new Error(`codesign failed for disposable fixture: ${signRes.stderr || signRes.stdout}`)
-    }
+    const archTokens = lipoRes.status === 0 ? (lipoRes.stdout ?? '').trim().split(/\s+/).filter(Boolean) : []
+    const arch = archTokens.length === 1 && archTokens[0] === 'arm64' ? 'arm64' : (archTokens.join(',') || 'unknown')
+
+    const verifySignRes = runSync('/usr/bin/codesign', ['--verify', '--strict', appDir], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    })
+    const displaySignRes = runSync('/usr/bin/codesign', ['--display', '--verbose=4', appDir], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    })
+    const parsedCs = displaySignRes.status === 0
+      ? parseCodesignFixtureIdentity(`${displaySignRes.stdout ?? ''}\n${displaySignRes.stderr ?? ''}`)
+      : { bundleId: '', signingTeam: '' }
 
     const eventLogPath = join(scratch, 'events.jsonl')
     const stateFilePath = join(scratch, 'state.json')
@@ -347,23 +417,41 @@ export async function launchOwnedDisposableTwoWindowFixture(options = {}) {
 
     const readyPid = await new Promise((resolveReady, rejectReady) => {
       let buf = ''
-      const timer = setTimeout(() => rejectReady(new Error('disposable two-window fixture READY timeout')), 10_000)
-      child.stdout?.on('data', (chunk) => {
-        buf += chunk.toString('utf8')
-        const m = /READY (\d+)/.exec(buf)
-        if (m) {
-          clearTimeout(timer)
-          resolveReady(Number(m[1]))
-        }
-      })
-      child.once('error', (err) => {
+      let settled = false
+      const finishOk = (pid) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveReady(pid)
+      }
+      const finishErr = (err) => {
+        if (settled) return
+        settled = true
         clearTimeout(timer)
         rejectReady(err)
+      }
+      const timer = setTimeout(() => finishErr(new Error('disposable two-window fixture READY timeout')), 10_000)
+      child.stdout?.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        let nl = buf.indexOf('\n')
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).replace(/\r$/, '')
+          buf = buf.slice(nl + 1)
+          const m = /^READY (\d+)$/.exec(line)
+          if (m) {
+            const parsedPid = Number(m[1])
+            if (typeof child.pid === 'number' && parsedPid !== child.pid) {
+              finishErr(new Error(`disposable fixture READY PID ${String(parsedPid)} does not match child.pid ${String(child.pid)}`))
+              return
+            }
+            finishOk(parsedPid)
+            return
+          }
+          nl = buf.indexOf('\n')
+        }
       })
-      child.once('exit', (code) => {
-        clearTimeout(timer)
-        rejectReady(new Error(`disposable two-window fixture exited early (${String(code)})`))
-      })
+      child.once('error', (err) => finishErr(err))
+      child.once('exit', (code) => finishErr(new Error(`disposable two-window fixture exited early (${String(code)})`)))
     })
 
     const psRes = runSync('/bin/ps', ['-o', 'lstart=', '-p', String(readyPid)], {
@@ -372,10 +460,15 @@ export async function launchOwnedDisposableTwoWindowFixture(options = {}) {
     })
     const startTime = psRes.status === 0 ? (psRes.stdout ?? '').trim() : ''
 
-    const verifySignRes = runSync('/usr/bin/codesign', ['--verify', '--strict', appDir], {
-      encoding: 'utf8',
-      timeout: 5_000,
-    })
+    const readState = () => {
+      if (!existsSync(stateFilePath)) return undefined
+      try {
+        return parseFixtureStateSnapshot(readFileSync(stateFilePath, 'utf8'))
+      } catch (_readErr) {
+        return undefined
+      }
+    }
+    const initialState = readState()
 
     return {
       pid: readyPid,
@@ -385,23 +478,18 @@ export async function launchOwnedDisposableTwoWindowFixture(options = {}) {
         pid: readyPid,
         startTime,
         executablePath: exePath,
-        bundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
-        signingTeam: options.fixtureSigningTeam ?? 'adhoc',
+        arch,
+        bundleId: parsedCs.bundleId,
+        signingTeam: parsedCs.signingTeam,
         version: QUALIFICATION_FIXTURE_VERSION,
         codeSignValid: verifySignRes.status === 0,
-        documents: [...QUALIFICATION_FIXTURE_DOCUMENTS],
+        documents: initialState === undefined ? [] : [...initialState.documents],
       },
       async readEventLog() {
         return existsSync(eventLogPath) ? readFileSync(eventLogPath, 'utf8') : ''
       },
-      async readSecureReadCounter() {
-        if (!existsSync(stateFilePath)) return 0
-        try {
-          const parsed = JSON.parse(readFileSync(stateFilePath, 'utf8'))
-          return typeof parsed?.secureReadCounter === 'number' ? parsed.secureReadCounter : 0
-        } catch (_stateErr) {
-          return 0
-        }
+      async readState() {
+        return readState()
       },
       async terminateAndJoin(graceMs = 1500) {
         try {
@@ -583,9 +671,11 @@ export async function evaluateInteractiveAssistScenarios(context) {
     })
   }
 
-  /* Default live controller path: verify seeded Host carrier ancestry inside the installed harness.
-     Standalone terminal execution lacks signed Tauri parent ancestry and MUST fail closed cleanly
-     rather than bypassing CARRIER_ANCESTRY_UNVERIFIED. */
+  /* Default live controller path: instantiate the installed .app's REAL DesktopAssistService
+     with real Darwin carrier ancestry + AX liveness + teardown ops and wire directly to
+     createReadinessQualificationController. Standalone terminals without signed Tauri parent
+     ancestry still fail closed / skip with CARRIER_ANCESTRY_UNVERIFIED rather than bypassing
+     ancestry, while Tauri-parented processes execute the full live fixture + Host pipeline. */
   const desktopOpEntry = join(
     context.harnessNm,
     '@deepseek-ai/dsh-experimental-desktop-operation/lib/index.js',
@@ -599,38 +689,42 @@ export async function evaluateInteractiveAssistScenarios(context) {
     }))
   }
   const desktopOp = await import(pathToFileURL(desktopOpEntry).href)
+  const sealedNodePath = join(context.app, 'Contents/Resources/resources/node')
+  const dshHome = () => process.env.DSH_HOME && process.env.DSH_HOME.startsWith('/')
+    ? process.env.DSH_HOME
+    : join(process.env.HOME ?? tmpdir(), '.dsh')
   const service = new desktopOp.DesktopAssistService(
     {},
     [],
     {
-      execPath: () => join(context.app, 'Contents/Resources/resources/node'),
+      execPath: () => sealedNodePath,
       env: () => process.env,
-      dshHome: () => join(process.env.HOME ?? tmpdir(), '.dsh'),
+      dshHome,
       platform: () => process.platform,
       arch: () => process.arch,
-      teardownOps: {
-        nowMs: () => Date.now(),
-        statPath: async () => undefined,
-        readFileUtf8: async () => undefined,
-        writeFileAtomicAndFsync: async () => {},
-        unlinkPath: async () => {},
-        inspectProcess: () => undefined,
-        isPgidAlive: () => false,
-        signalProcess: () => false,
-        signalPgid: () => false,
-        waitStopped: async () => false,
-        probeTokenHolders: async () => ({ complete: false, holders: [] }),
-        probeSentinelEof: async () => false,
-        probeFlockFree: async () => false,
-      },
-      verifyCarrierAncestry: () => false,
+      teardownOps: desktopOp.DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
+      verifyCarrierAncestry: desktopOp.verifyDarwinCarrierAncestry,
+      resolveAxCarrierLiveness: desktopOp.createDarwinAxCarrierLivenessChannel,
     },
   )
-  const readiness = service.inspectCarrierReadiness(buildIdentity.signingMode, buildIdentity.teamId)
-  return targetIds.map(id => ({
-    id,
-    required: true,
-    status: 'skipped',
-    detail: `standalone CLI process lacks signed Tauri parent ancestry (${readiness.blockers.join('; ')}); launch the readiness-built ${buildIdentity.appVersion} app directly and run /assist-p0-qualify ${id} inside the Tauri-parented Host so real carrier ancestry, native Start confirmation, and floating NativeControlBarView stay enforced`,
-  }))
+  const controller = desktopOp.createReadinessQualificationController(service, {
+    execPath: sealedNodePath,
+    dshHome,
+    signingMode: buildIdentity.signingMode,
+    ...(buildIdentity.teamId === undefined ? {} : { expectedTeamId: buildIdentity.teamId }),
+    fixtureSigningTeam: context.fixtureSigningTeam ?? 'adhoc',
+  })
+  if (controller === undefined) {
+    return targetIds.map(id => ({
+      id,
+      required: true,
+      status: 'failed',
+      detail: `installed .app at ${context.app} did not resolve a sealed readiness controller`,
+    }))
+  }
+  const results = []
+  for (const id of targetIds) {
+    results.push(await controller.runScenario(id))
+  }
+  return results
 }

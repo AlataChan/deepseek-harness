@@ -41,12 +41,22 @@ export interface SyncProcessResultLike {
 }
 
 export interface OwnedFixtureChildLike {
+  readonly pid?: number | undefined
   readonly stdout: NodeJS.EventEmitter | null
   readonly stderr: NodeJS.EventEmitter | null
   readonly exitCode: number | null
   readonly signalCode: string | null
-  once(event: string, listener: (...args: never[]) => void): unknown
+  once(event: 'error', listener: (err: Error) => void): unknown
+  once(event: 'exit', listener: (code: number | null, signal: string | null) => void): unknown
   kill(signal?: string): boolean
+}
+
+export interface OwnedFixtureStateSnapshot {
+  readonly pid: number
+  readonly secureReadCounter: number
+  readonly deptValue: string
+  readonly contactValue: string
+  readonly documents: readonly string[]
 }
 
 export interface OwnedFixtureHandle {
@@ -57,6 +67,7 @@ export interface OwnedFixtureHandle {
     readonly pid: number
     readonly startTime: string
     readonly executablePath: string
+    readonly arch: string
     readonly bundleId: string
     readonly signingTeam: string
     readonly version: string
@@ -64,7 +75,7 @@ export interface OwnedFixtureHandle {
     readonly documents: readonly string[]
   }
   readEventLog(): Promise<string>
-  readSecureReadCounter(): Promise<number>
+  readState(): Promise<OwnedFixtureStateSnapshot | undefined>
   terminateAndJoin(graceMs?: number): Promise<void>
 }
 
@@ -88,7 +99,7 @@ export function inspectInstalledBuildIdentity(input: {
 
 export function launchOwnedDisposableTwoWindowFixture(options?: {
   readonly delayedAxMs?: number
-  readonly fixtureSigningTeam?: string
+  readonly fixtureAppPath?: string
   readonly spawnSyncFn?: (cmd: string, args: readonly string[], opts: Record<string, unknown>) => SyncProcessResultLike
   readonly spawnFn?: (exe: string, args: readonly string[], opts: Record<string, unknown>) => OwnedFixtureChildLike
 }): Promise<OwnedFixtureHandle>

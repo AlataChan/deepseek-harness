@@ -41,6 +41,7 @@ export function buildAssistHelper(
   readonly diagnosticPath: string
   readonly manifestPath: string
   readonly localesDir: string
+  readonly fixtureAppPath?: string
   readonly i18nKeyCount: number
   readonly allowTestHarness: boolean
   readonly readinessDiagnosticSealedPolicy: boolean

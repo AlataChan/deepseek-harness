@@ -10,7 +10,7 @@
 
 操作者在执行实机验收前必须手工准备并管理全部前置条件；自动化脚本绝不修改 macOS TCC 系统权限、绝不使用生产凭据签名，也绝不伪造人工输入：
 
-1. Apple Silicon macOS 主机上安装内部就绪诊断 `.app` 包，其 `Contents/Resources/resources/assist/manifest.json` 必须通过 `node scripts/build-assist-helper.mjs --readiness-diagnostic-sealed-policy`（禁止附带 `--allow-test-harness`）生成并完成外层签名，使 `octopus-assist-helper --verify-seal` 返回 `ok: true`、`manifestOk: true` 且 `allowTestHarness: false`。
+1. Apple Silicon macOS 主机上安装内部就绪诊断 `.app` 包，其 `Contents/Resources/resources/assist/manifest.json` 必须通过 `node scripts/build-assist-helper.mjs --readiness-diagnostic-sealed-policy`（禁止附带 `--allow-test-harness`）密封预编译 arm64 `fixture/OctopusTwoWindowFixture.app`（含 `Info.plist` 与已编译并 ad-hoc 签名的 `Contents/MacOS/OctopusTwoWindowFixture` 可执行文件 SHA-256）及 `fixture/two-window-fixture.swift` 源码摘要，并完成外层签名，使 `octopus-assist-helper --verify-seal` 返回 `ok: true`、`manifestOk: true` 且 `allowTestHarness: false`。即便在就绪构建中，公开的 `ctx.desktopAssist` 仍保持默认关闭，仅私有 `/assist-p0-qualify` 入口可针对密封夹具运行。
 2. 在 `$DSH_HOME/.credentials.yaml` 中以文件来源配置受管 `DEEPSEEK_API_KEY`，并在 `$DSH_HOME/.anonymous-user-id` 中保留有效 UUID。
 3. 由操作者在 macOS 系统设置中按场景手工授予已签名 `.app` 所需权限：观察与编辑需要辅助功能，帮我做与观察器接管检测需要输入监控，验证非隐藏窗口标题或截图裁剪时才需要屏幕录制。
 4. 执行 `line266-dual-display-and-two-session-isolation` 时，主机必须连接至少两块由 `system_profiler SPDisplaysDataType -json` 探测到的物理显示器。
@@ -31,7 +31,7 @@ node scripts/verify-desktop-operation-macos-installed.mjs --assist-smoke /path/t
 node scripts/verify-desktop-operation-macos-installed.mjs --assist-only /path/to/octopus_DSH.app
 ```
 
-显式启用人工监督验收入口（需要交互式 TTY 与密封就绪 manifest；独立终端因缺少已签名 Tauri 父进程血统会诚实报告 `CARRIER_ANCESTRY_UNVERIFIED` 而绝不绕过血统校验）：
+显式启用人工监督验收入口（需要交互式 TTY 与密封就绪 manifest；全量 20 项运行输出 `macos-installed-assist:` JSON，单场景 `--scenario <id>` 输出 `macos-installed-assist-scenario:` 且标记 `fullQualificationEligible: false`；独立终端因缺少已签名 Tauri 父进程血统会诚实报告 `CARRIER_ANCESTRY_UNVERIFIED` 而绝不绕过血统校验）：
 
 ```sh
 node scripts/verify-desktop-operation-macos-installed.mjs --assist-qualify /path/to/octopus_DSH.app
@@ -46,7 +46,7 @@ node scripts/verify-desktop-operation-macos-installed.mjs --assist-qualify /path
 | 场景 ID | 人工操作与夹具取证要求 |
 | --- | --- |
 | `line266-human-origin-native-start-and-two-window-edit` | 保持其他应用位于前台，使用真实物理输入点击原生开始。夹具 JSONL 在单调时间窗内记录针对 `department`（`Community Services`）和 `contact`（`Lin`）的条件 `field_write`（`ax-cas-set` 或 `ax-delayed-cas-set`），`overwroteManualEdit: false`，零次 `secure_field_read_violation`，零次焦点抢占，且 `verifiedEdits >= 2`。 |
-| `line266-human-origin-guide-next-and-takeover-resume` | 在教我做模式下点击原生开始，随后在 `NativeControlBarView` 上以真实物理输入触发下一步、接管与继续。需观测到至少一条 `step_guidance` 事件、单调递增 `revocationSeq` 的控制条转换、工作进程 JSONL 中包含 `point_to_control` 与接管中断后再继续的轮次，且自动化 `field_write` 次数为零。 |
+| `line266-human-origin-guide-next-and-takeover-resume` | 在教我做模式下（界面以“下一步”替代“接管”），以真实物理输入点击原生开始与下一步，产生刷新后的多条 `step_guidance`、`point_to_control` 且自动化 `field_write` 为零。另在独立且具备不同 `runId`/`sessionId` 的合规帮我做诊断会话中验证物理接管与继续（或在教我做模式下验证真实 `observer_pause` 与继续），由单调 `native_start_confirmed`/`control_event` 宿主事件及中断后再完成的工作进程轮次共同取证。 |
 | `line266-tcc-permission-permutations-and-revocation` | 针对同一已签名构建 `CDHash` 手工完成全部四种权限组合（`ax-denied`、`sr-denied-suppressed-titles`、`im-denied-guide-allowed-edit-blocked`、`im-revoked-mid-task`），全程零自动权限修改。组合不全时保持 `skipped`，出现矛盾结果时闭环返回 `failed`。 |
 | `line266-dual-display-and-two-session-isolation` | 将两个夹具窗口分布于至少两块已探测物理显示器上，确认会话 1 完成 `handshakeReady`，并验证并发的第二个启动请求闭环拒绝（`TASK_ALREADY_ACTIVE` 或 `LAUNCH_FAILED`）且零个第二个辅助进程被拉起。 |
 | `line266-tauri-shell-hang-and-crash-recovery` | 在任务运行期间令已签名 Tauri 外壳在管道保持打开状态下卡死，记录单调时钟证明撤销耗时不超过 3000 ms、强制终止耗时不超过 4500 ms、无残留辅助进程/工作进程/令牌持有者、`flock` 已释放且替换宿主 SQLite 对账确认。仅靠前台活性探针一律闭环失败。 |

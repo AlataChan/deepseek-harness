@@ -13,6 +13,7 @@
     "src/assist-masked-attachments.ts",
     "src/assist-protocol.ts",
     "src/assist-qualification.ts",
+    "src/assist-qualification-runtime.ts",
     "src/assist-service.ts",
     "src/assist-supervisor.ts",
     "src/assist-teardown.ts",
@@ -45,6 +46,9 @@
     },
     {
       "path": "../../preset/agent-preset-registry"
+    },
+    {
+      "path": "../../interaction/commands"
     },
     {
       "path": "../../util/home-paths"
