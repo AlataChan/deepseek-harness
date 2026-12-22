@@ -523,8 +523,11 @@ export async function teardownLiveAssistRun(
     }
   }
 
-  /* Final verification barrier: both PGIDs retired/ESRCH, complete zero-holder scan, sentinelReadFd EOF, AND within budget. */
-  const supStillAlive = isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)
+  /* Final verification barrier: child waitpid exited/echild, PGIDs retired/ESRCH,
+     complete zero-holder scan, sentinelReadFd EOF, AND within budget. */
+  const supWaitState = record.supervisorPid !== undefined ? ops.waitpidNoHang(record.supervisorPid) : 'echild'
+  const supChildStillRunning = supWaitState === 'running' || supWaitState === 'stopped'
+  const supStillAlive = supChildStillRunning || isPgidAliveAndActive(record.supervisorPgid, retiredPgids, ops)
   const helperStillAlive = isPgidAliveAndActive(record.helperPgid, retiredPgids, ops)
   const finalScan = await ops.scanTokenHolders(record.tokenPath, record.tokenDev, record.tokenInode)
   const ambiguous = finalScan.holders.some(h => !h.verifiedAssistBinary || !h.holdsLeaseFd)
@@ -718,6 +721,9 @@ export async function reconcileReplacementTeardown(
 
     if (scan.complete && scan.holders.length === 0 && pgidsClear && locksClean) {
       const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
+      if (ops.nowMs() > deadlineMs) {
+        break
+      }
       if (!removed) {
         return {
           confirmed: false,

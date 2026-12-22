@@ -115,13 +115,14 @@ func verifyManifest(manifestPath: String, baseDir: URL, requireJsClosure: Bool =
   if requireJsClosure {
     let harnessSup = "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-supervisor.js"
     let harnessWrk = "../harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js"
-    let hasSup = manifest.files[harnessSup] != nil || manifest.files["assist-supervisor.js"] != nil
-    let hasWrk = manifest.files[harnessWrk] != nil || manifest.files["assist-worker.js"] != nil
+    let inAppResources = baseDir.standardizedFileURL.path.hasSuffix("/Contents/Resources/resources/assist")
+    let hasSup = manifest.files[harnessSup] != nil || (!inAppResources && manifest.files["assist-supervisor.js"] != nil)
+    let hasWrk = manifest.files[harnessWrk] != nil || (!inAppResources && manifest.files["assist-worker.js"] != nil)
     if !hasSup {
-      return (false, "manifest missing required sealed entry: assist-supervisor.js", nil)
+      return (false, "manifest missing required sealed entry: \(harnessSup)", nil)
     }
     if !hasWrk {
-      return (false, "manifest missing required sealed entry: assist-worker.js", nil)
+      return (false, "manifest missing required sealed entry: \(harnessWrk)", nil)
     }
   }
   let resourcesRoot = baseDir.deletingLastPathComponent().standardizedFileURL.path
@@ -601,10 +602,10 @@ func runServe(configPath: String) {
   let resolvedLocalesDir: String
   if !bundleRoot.isEmpty {
     resolvedNodePath = "\(bundleRoot)/Contents/Resources/resources/node"
-    resolvedWorkerEntry = "\(bundleRoot)/Contents/Resources/resources/assist/assist-worker.js"
+    resolvedWorkerEntry = "\(bundleRoot)/Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-worker.js"
     resolvedManifestPath = "\(bundleRoot)/Contents/Resources/resources/assist/manifest.json"
     resolvedLocalesDir = "\(bundleRoot)/Contents/Resources/resources/assist/locales"
-    if cfg.nodePath != resolvedNodePath || cfg.manifestPath != resolvedManifestPath {
+    if cfg.nodePath != resolvedNodePath || cfg.manifestPath != resolvedManifestPath || cfg.workerEntry != resolvedWorkerEntry {
       emitJSON(["ok": false, "phase": "seal", "error": "caller paths do not match sealed .app bundle root"])
       exit(3)
     }
@@ -1063,6 +1064,7 @@ func runServe(configPath: String) {
           let requireHealthy = true
           #endif
           var detailBuf = [CChar](repeating: 0, count: 256)
+          let editOwnershipDeadlineNs = min(upstreamDeadlineNs, workerDeadlineNs)
           let editRes = assist_execute_background_edit(
             cfg.targetPid,
             cid,
@@ -1073,6 +1075,7 @@ func runServe(configPath: String) {
             prevSha,
             newVal,
             expectedRev,
+            editOwnershipDeadlineNs,
             requireHealthy,
             cfg.inputQuietMs,
             cfg.axMessagingTimeoutMs,

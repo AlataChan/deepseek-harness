@@ -252,6 +252,7 @@ async function sessionLogExportResponse(
       descendantsValue === 'true',
       compressionLevel,
       request.signal,
+      header => isExportHeaderAdmitted(ctx, header),
     ),
     {
       headers: {

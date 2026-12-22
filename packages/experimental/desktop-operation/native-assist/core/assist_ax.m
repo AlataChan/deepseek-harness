@@ -890,6 +890,7 @@ AssistEditOutcome assist_execute_background_edit(
   const char *expected_prev_sha256,
   const char *new_value,
   uint64_t expected_revocation_seq,
+  uint64_t ownership_deadline_ns,
   bool require_observer_healthy,
   int32_t input_quiet_ms,
   int32_t ax_timeout_ms,
@@ -905,8 +906,12 @@ AssistEditOutcome assist_execute_background_edit(
 
   AssistEditOutcome outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
   @autoreleasepool {
-    if (is_revoked(expected_revocation_seq)) {
-      snprintf(out_detail, out_detail_len, "revoked or paused before submission");
+    if (is_revoked(expected_revocation_seq)
+        || (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns)) {
+      if (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns) {
+        assist_observer_trigger_ownership_loss();
+      }
+      snprintf(out_detail, out_detail_len, "revoked, paused, or ownership deadline expired before submission");
       outcome = ASSIST_EDIT_REFUSED_REVOKED;
       goto cleanup;
     }
@@ -1008,16 +1013,24 @@ AssistEditOutcome assist_execute_background_edit(
       goto cleanup;
     }
 
-    if (is_revoked(expected_revocation_seq) || (require_observer_healthy && !atomic_load(&g_tap_healthy))) {
+    if (is_revoked(expected_revocation_seq)
+        || (require_observer_healthy && !atomic_load(&g_tap_healthy))
+        || (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns)) {
+      if (ownership_deadline_ns > 0 && assist_monotonic_ns() >= ownership_deadline_ns) {
+        assist_observer_trigger_ownership_loss();
+      }
       CFRelease(control);
       CFRelease(app);
-      snprintf(out_detail, out_detail_len, "revoked at atomic submission point");
+      snprintf(out_detail, out_detail_len, "revoked or ownership deadline expired at atomic submission point");
       outcome = ASSIST_EDIT_REFUSED_REVOKED;
       goto cleanup;
     }
 
-    /* Absolute monotonic deadline covering submission + readback! */
-    uint64_t deadline_ns = assist_monotonic_ns() + (uint64_t)(readback_timeout_ms > 0 ? readback_timeout_ms : 2000) * 1000000ULL;
+    /* Absolute monotonic deadline covering submission + readback, clamped by ownership_deadline_ns! */
+    uint64_t readback_deadline_ns = assist_monotonic_ns() + (uint64_t)(readback_timeout_ms > 0 ? readback_timeout_ms : 2000) * 1000000ULL;
+    uint64_t deadline_ns = (ownership_deadline_ns > 0 && ownership_deadline_ns < readback_deadline_ns)
+      ? ownership_deadline_ns
+      : readback_deadline_ns;
 
     /* Atomic submission point: single non-activating AXUIElementSetAttributeValue call. */
     NSString *requested = [NSString stringWithUTF8String:new_value];

@@ -525,11 +525,22 @@ export async function verifyInstalledMacosDesktopAssist(appTarget) {
     }
   }
 
-  assert(existsSync(helperBin), `Missing installed helper at ${helperBin}`)
-  assert(existsSync(diagBin), `Missing installed diagnostic fixture at ${diagBin}`)
-  assert(existsSync(manifestPath), `Missing installed sealed manifest at ${manifestPath}`)
-  assert(existsSync(supervisorJs), `Missing installed assist-supervisor.js at ${supervisorJs}`)
-  assert(existsSync(workerJs), `Missing installed assist-worker.js at ${workerJs}`)
+  const missingPayload = [helperBin, diagBin, manifestPath, supervisorJs, workerJs].filter(p => !existsSync(p))
+  if (missingPayload.length > 0) {
+    recordCase('payload-presence', true, 'failed', `missing installed assist payload files: ${missingPayload.join(', ')}`)
+    const executed = cases.length
+    return {
+      ok: false,
+      executed,
+      passed: 0,
+      failed: 1,
+      skipped: 0,
+      requiredSkipped: 0,
+      permissions: null,
+      cases,
+      blockers,
+    }
+  }
 
   /* 1. Helper seal, production-build check (allowTestHarness === false), & complete JS+locale manifest check. */
   const sealRes = spawnSync(
@@ -551,10 +562,10 @@ export async function verifyInstalledMacosDesktopAssist(appTarget) {
     sealOk ? 'production helper verified with complete JS+locale manifest' : `seal failed: ${sealRes.stdout}\n${sealRes.stderr}`,
   )
 
-  /* 2. Real ESM import resolution of both sealed entries under bundled Node + direct invocation exit 2. */
+  /* 2. Real ESM import resolution of both sealed entries under bundled Node (neutral argv[1]) + direct invocation exit 2. */
   const importRes = spawnSync(
     nodeBin,
-    ['-e', 'await import(process.argv[1]); await import(process.argv[2]);', supervisorJs, workerJs],
+    ['-e', 'await import(process.argv[2]); await import(process.argv[3]);', '--', 'verify-import', supervisorJs, workerJs],
     { encoding: 'utf8', env: {} },
   )
   recordCase(
@@ -590,24 +601,38 @@ export async function verifyInstalledMacosDesktopAssist(appTarget) {
     maskOk ? 'built-in mask transforms verified' : `mask self-test failed: ${maskRes.stdout}`,
   )
 
-  /* 4. Diagnostic attribution suite — MUST verify JSON executed > 0 && failed === 0! */
+  /* 4. Diagnostic attribution suite — MUST verify JSON ok === true, executed > 0, passed === executed, and failed === 0! */
   const diagRes = spawnSync(diagBin, [], { encoding: 'utf8', env: {} })
   let diagOk = false
   let diagDetail = `diagnostic exit ${String(diagRes.status)}: ${diagRes.stdout}`
   if (diagRes.status === 0) {
     try {
       const parsed = JSON.parse(diagRes.stdout)
-      diagOk = parsed.ok === true && Number(parsed.executed) > 0 && Number(parsed.failed) === 0
-      diagDetail = `executed=${String(parsed.executed)} failed=${String(parsed.failed)}`
+      diagOk = parsed.ok === true
+        && Number(parsed.executed) > 0
+        && Number(parsed.passed) === Number(parsed.executed)
+        && Number(parsed.failed) === 0
+      diagDetail = `executed=${String(parsed.executed)} passed=${String(parsed.passed)} failed=${String(parsed.failed)}`
     } catch { /* invalid JSON */ }
   }
   recordCase('diagnostic-attribution-suite', true, diagOk ? 'passed' : 'failed', diagDetail)
 
-  /* 5. Non-prompting OS permission probe. */
+  /* 5. Non-prompting OS permission probe — MUST verify probe.ok === true! */
   const probeRes = spawnSync(helperBin, ['--probe', '--pid', String(process.pid)], { encoding: 'utf8', env: {} })
-  assert.equal(probeRes.status, 0, `Installed helper --probe failed: ${probeRes.stderr}`)
-  const probe = JSON.parse(probeRes.stdout)
-  recordCase('permission-probe', true, 'passed', JSON.stringify(probe.permissions ?? {}))
+  let probe = { ok: false, permissions: {} }
+  let probeOk = false
+  if (probeRes.status === 0) {
+    try {
+      probe = JSON.parse(probeRes.stdout)
+      probeOk = probe.ok === true
+    } catch { /* invalid JSON */ }
+  }
+  recordCase(
+    'permission-probe',
+    true,
+    probeOk ? 'passed' : 'failed',
+    probeOk ? JSON.stringify(probe.permissions ?? {}) : `probe failed: ${probeRes.stdout}\n${probeRes.stderr}`,
+  )
 
   /* 6. Required Plan Line 266 interactive / live installed P0 scenarios — NEVER faked or silently passed! */
   const hasAx = probe.permissions?.accessibility === true

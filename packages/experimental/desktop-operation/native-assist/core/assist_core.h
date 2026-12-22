@@ -222,6 +222,7 @@ AssistEditOutcome assist_execute_background_edit(
   const char *expected_prev_sha256,
   const char *new_value,
   uint64_t expected_revocation_seq,
+  uint64_t ownership_deadline_ns,
   bool require_observer_healthy,
   int32_t input_quiet_ms,
   int32_t ax_timeout_ms,

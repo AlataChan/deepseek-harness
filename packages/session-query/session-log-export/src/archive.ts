@@ -344,12 +344,29 @@ export function sessionLogZipFilename(sessionId: string): string {
  * @param signal - optional cancellation forwarded to lineage, persistence, and attachment reads.
  * @returns the export entries in zip order.
  */
+/** Header admission callback evaluated on each descendant session before export or attachment collection. */
+export type SessionLogExportHeaderAdmitter = (
+  header: { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string },
+) => boolean
+
+function parseStoredLogHeader(content: string): { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string } | undefined {
+  const firstLine = content.split('\n', 1)[0] ?? ''
+  try {
+    const parsed: unknown = JSON.parse(firstLine)
+    if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) return undefined
+    return parsed as { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string }
+  } catch {
+    return undefined
+  }
+}
+
 export async function* sessionLogZipEntries(
   deps: SessionLogExportReady,
   rootContent: string,
   sessionId: SessionId,
   includeDescendants: boolean,
   signal?: AbortSignal,
+  admitHeader?: SessionLogExportHeaderAdmitter,
 ): AsyncGenerator<SessionLogZipEntry> {
   const media = new Map<string, ImageAttachmentRef>()
   const files = new Map<string, FileAttachmentRef>()
@@ -370,11 +387,20 @@ export async function* sessionLogZipEntries(
         const id = node.session.header.id
         if (seen.has(id)) continue
         seen.add(id)
+        if (admitHeader !== undefined && !admitHeader(node.session.header)) {
+          continue
+        }
         await flushLiveSessionLog(deps, id, signal)
         const content = await readSessionLogText(deps.sessionPersistence, id, signal)
         signal?.throwIfAborted()
         if (content === undefined) {
           throw new Error(`subagent "${id}" has no stored log`)
+        }
+        if (admitHeader !== undefined) {
+          const storedHeader = parseStoredLogHeader(content)
+          if (storedHeader === undefined || !admitHeader(storedHeader)) {
+            continue
+          }
         }
         rememberAttachments(content)
         yield {
@@ -549,6 +575,7 @@ export function streamSessionLogZip(
   includeDescendants: boolean,
   compressionLevel: SessionLogCompressionLevel,
   signal: AbortSignal,
+  admitHeader?: SessionLogExportHeaderAdmitter,
 ): ReadableStream<Uint8Array> {
   const consumerAbort = new AbortController()
   const producerSignal = AbortSignal.any([signal, consumerAbort.signal])
@@ -579,7 +606,7 @@ export function streamSessionLogZip(
       zip = archive
       void (async () => {
         try {
-          for await (const entry of sessionLogZipEntries(deps, rootContent, sessionId, includeDescendants, producerSignal)) {
+          for await (const entry of sessionLogZipEntries(deps, rootContent, sessionId, includeDescendants, producerSignal, admitHeader)) {
             const deflate = new ZipDeflate(entry.path, { level: compressionLevel })
             archive.add(deflate)
             if ('content' in entry) {

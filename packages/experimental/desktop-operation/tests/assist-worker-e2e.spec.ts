@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Context } from '@deepseek-ai/cordis'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
 import { SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import {
@@ -633,6 +635,29 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     expect(finalSnap.status).toBe('ok')
     if (finalSnap.status === 'ok') {
       expect(finalSnap.tasks.find(t => t.sessionId === 'sess-multiturn-1')?.teardownConfirmed).toBe(true)
+    }
+
+    /* Prove the real JsonlSessionPersistence log exists under _no-cwd/ and is readable by standard DSH APIs! */
+    const readerCtx = new Context()
+    await readerCtx.plugin(JsonlSessionPersistence, { root: join(home, 'sessions') })
+    try {
+      const listed = await readerCtx.sessionPersistence.list()
+      expect(listed.some(entry => entry.header.id === 'sess-multiturn-1')).toBe(true)
+      const handle = await readerCtx.sessionPersistence.open(SessionId('sess-multiturn-1'), 'read')
+      try {
+        expect(handle.header.agentPreset).toBe(DESKTOP_ASSIST_PRESET_ID)
+        expect(handle.header.cwd).toBeUndefined()
+        const { events } = await handle.read()
+        expect(events.some(e => e.type === 'turn/start')).toBe(true)
+        expect(events.some(e => e.type === 'tool/call')).toBe(true)
+        expect(events.some(e => e.type === 'tool/result')).toBe(true)
+        expect(events.some(e => e.type === 'assistant/message')).toBe(true)
+        expect(events.some(e => e.type === 'turn/end')).toBe(true)
+      } finally {
+        await handle.close()
+      }
+    } finally {
+      await readerCtx.fiber.dispose()
     }
 
     /* Verify callHelperJson refuses heartbeat and shutdown frames cleanly without parsing them as JSON replies. */

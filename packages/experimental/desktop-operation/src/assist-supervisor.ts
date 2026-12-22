@@ -196,22 +196,24 @@ export class ChainLivenessWatchdog {
     this.timer.unref?.()
   }
 
-  /** Evaluate deadlines immediately; invokes revocation and schedules cancelable forced kill on overrun. */
+  /** Evaluate deadlines immediately with scheduling jitter reserve; invokes revocation and schedules cancelable forced kill on overrun. */
   evaluate(): void {
+    const jitterMarginMs = 20
     if (this.revoked) {
       if (!this.terminated && this.ops.isChildExited()) {
         this.markChildExited()
       } else if (!this.terminated && !this.forceKillIssued && this.report !== undefined) {
         const totalBudgetEnd = this.report.lastVerifiedEndToEndMs + this.revocationBudgetMs + this.shutdownGraceMs
-        if (this.ops.nowMs() >= totalBudgetEnd) {
+        if (this.ops.nowMs() >= totalBudgetEnd - jitterMarginMs) {
           this.issueForceKill()
         }
       }
       return
     }
     const now = this.ops.nowMs()
-    const shellExpired = now - this.lastShellVerifiedMs >= this.revocationBudgetMs
-    const downstreamExpired = now - this.lastDownstreamVerifiedMs >= this.revocationBudgetMs
+    const cutoffMs = Math.max(1, this.revocationBudgetMs - jitterMarginMs)
+    const shellExpired = now - this.lastShellVerifiedMs >= cutoffMs
+    const downstreamExpired = now - this.lastDownstreamVerifiedMs >= cutoffMs
     if (shellExpired && downstreamExpired) {
       const oldest = Math.min(this.lastShellVerifiedMs, this.lastDownstreamVerifiedMs)
       this.triggerLoss(this.lastShellVerifiedMs <= this.lastDownstreamVerifiedMs ? 'shell-hang' : 'downstream-heartbeat-miss', oldest)
@@ -226,10 +228,11 @@ export class ChainLivenessWatchdog {
     }
   }
 
-  /** Immediately revoke on known pipe loss or explicit Stop. */
+  /** Immediately revoke on known pipe loss or explicit Stop while preserving the oldest verified baseline. */
   triggerImmediate(reason: 'shell-pipe-closed' | 'explicit-stop'): void {
     if (this.revoked) return
-    this.triggerLoss(reason, this.ops.nowMs())
+    const oldest = Math.min(this.lastShellVerifiedMs, this.lastDownstreamVerifiedMs)
+    this.triggerLoss(reason, oldest)
   }
 
   /** Mark target exited ONLY once actual child and process-group absence is confirmed. */
@@ -440,10 +443,10 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
       watchdog.triggerImmediate('explicit-stop')
       await exited
       const waitEnd = ops.nowMs() + policy.helperShutdownGraceMs
-      while (helperPgid > 0 && ops.isProcessGroupAlive(helperPgid) && ops.nowMs() < waitEnd) {
+      while (probeGroupActive() && ops.nowMs() < waitEnd) {
         await new Promise((r) => { setTimeout(r, 15) })
       }
-      if (helperPgid > 0 && ops.isProcessGroupAlive(helperPgid)) {
+      if (probeGroupActive()) {
         ops.killTarget(-helperPgid, 'SIGKILL')
       }
       watchdog.markChildExited()

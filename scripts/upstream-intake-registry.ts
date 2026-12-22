@@ -603,6 +603,7 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/api/session-controller/src/list.ts', klass: 'A', reason: 'Applies registered read-only cold history policy to session listing and search without promoting or exposing inconsistent cwd-less or unconfirmed desktop-assist records.' },
   { path: 'packages/api/session-controller/src/history.ts', klass: 'A', reason: 'Serves frozen cold read-only snapshots for reserved desktop-assist sessions with readOnly header flag and immediate close without live Agent promotion.' },
   { path: 'packages/api/session-controller/src/commands.ts', klass: 'A', reason: 'Rejects forking and cancelling reserved read-only desktop-assist sessions before any side effect.' },
+  { path: 'packages/session-query/session-log-export/src/archive.ts', klass: 'A', reason: 'Applies per-descendant header admission before collecting attachments or emitting subagent logs into ZIP archives so hidden desktop-assist children never leak.' },
   { path: 'packages/session-query/session-log-export/src/index.ts', klass: 'A', reason: 'Applies shared read-only cold history admission to GET/HEAD ZIP and Markdown export routes so unconfirmed desktop-assist transcripts stay hidden.' },
 ]
 

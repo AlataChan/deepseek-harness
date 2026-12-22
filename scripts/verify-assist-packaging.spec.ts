@@ -120,6 +120,22 @@ describe('Octopus desktop assistance packaging, outer-seal signing identity, and
     expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/exactly octopus-assist-helper/)
     rmSync(extraHelper)
 
+    /* Negative control 2b: a duplicate copy of octopus-assist-helper anywhere else inside .app MUST fail! */
+    const dupDir = join(resDir, 'profile-plugins/dup')
+    mkdirSync(dupDir, { recursive: true })
+    const dupHelper = join(dupDir, 'octopus-assist-helper')
+    cpSync(join(helpersDir, 'octopus-assist-helper'), dupHelper)
+    expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/Duplicate assist helper/)
+    rmSync(dupDir, { recursive: true, force: true })
+
+    /* Verify neutral argv[1] ESM import check works on the sealed harness-lib paths. */
+    const importCheck = spawnSync(
+      nodeCopy,
+      ['-e', 'await import(process.argv[2]); await import(process.argv[3]);', '--', 'verify-import', supPath, wrkPath],
+      { encoding: 'utf8', env: {} },
+    )
+    expect(importCheck.status, importCheck.stderr).toBe(0)
+
     /* Negative control 3: replacing bundled Node with a signed diagnostic binary MUST fail! */
     cpSync(join(helpersDir, 'octopus-assist-diagnostic-fixture'), nodeCopy)
     expect(() => verifyAssistHelperAfterSeal(app, 'internal')).toThrow(/failed identity version check/)

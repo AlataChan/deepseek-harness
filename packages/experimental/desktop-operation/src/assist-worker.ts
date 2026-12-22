@@ -3,28 +3,29 @@
  * directly from `.app` resources by the signed Octopus native helper.
  * Performs READY-before-peer-check handshake, reads the one-time secret from the
  * inherited pipe (clearing secret buffers immediately), verifies the launch ticket,
- * mounts the closed assistance runtime (`DesktopAssistRuntime`), worker-exclusive
- * `AssistActionsWriter`, file-only managed credentials, read-only `.anonymous-user-id`,
- * and `DeepSeekAdapter` (`inlineImagesOnly: true` + `beforeDispatch` + revocation-linked
- * `AbortSignal`) with a real multi-turn fixed-tool execution loop and durable read-only
- * session transcript persistence, without loading user profile layers or writable
- * `$DSH_HOME/profiles/desktop` copies.
+ * mounts a closed Cordis composition (`LlmRuntime`, `SessionStore`, `SessionProjectionRegistry`,
+ * `SystemPrompt`, `ToolRuntime`, `AgentRegistry`, `JsonlSessionPersistence`, `AgentLoop`)
+ * with ONLY the strict `DeepSeekAdapter` (`inlineImagesOnly: true`, `beforeDispatch`,
+ * `assertDispatchSync`), mode-scoped fixed tools (`observe_app`, `point_to_control`,
+ * and `propose_edit` in edit mode), worker-exclusive `AssistActionsWriter`, file-only
+ * managed credentials, and read-only `.anonymous-user-id` — without loading user profile
+ * layers, extensions, ambient env, or writable `$DSH_HOME/profiles/desktop` copies.
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-worker
  */
 
-import { appendFileSync, closeSync, mkdirSync, readSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, readSync, writeSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import LlmRuntime, { createUserMessage, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
-import {
-  createAssistantMessage,
-  createToolResultMessage,
-  createUserMessage,
-  type ContentBlock,
-  type Message,
-  type ToolCallBlock,
-  type ToolSchema,
-} from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
   ASSIST_APPROVED_ADAPTER_ID,
   ASSIST_APPROVED_CREDENTIAL_REF,
@@ -55,8 +56,6 @@ import {
   type HelperEditExecutionResult,
   type HelperWindowRecord,
 } from './assist-service.ts'
-
-const MAX_ASSIST_WORKER_TURNS = 12
 
 function readExactFd(fd: number, byteLength: number): Buffer {
   const buf = Buffer.alloc(byteLength)
@@ -235,16 +234,29 @@ export function createSocketHelperBridge(
         newValue: input.newValue,
         expectedRevocationSeq: input.expectedRevocationSeq,
       }, onShutdown)
-      const code = typeof resp.outcome === 'number' ? resp.outcome : 0
+      const rawOutcome = resp.outcome
+      const validOutcome = typeof rawOutcome === 'number'
+        && Number.isInteger(rawOutcome)
+        && rawOutcome >= 0
+        && rawOutcome <= 9
+      const contradictoryVerified = rawOutcome === 5 && resp.ok !== true
+      if (!validOutcome || contradictoryVerified) {
+        return {
+          outcome: 'ax-error',
+          detail: typeof resp.detail === 'string' && resp.detail.length > 0
+            ? resp.detail
+            : 'malformed or contradictory helper edit reply',
+        }
+      }
       return {
-        outcome: mapNativeEditOutcome(code),
+        outcome: mapNativeEditOutcome(rawOutcome),
         detail: typeof resp.detail === 'string' ? resp.detail : '',
       }
     },
   }
 }
 
-/** Build the closed mode-scoped tool declarations for desktop assistance. */
+/** Build the closed mode-scoped tool schemas for desktop assistance. */
 export function buildAssistToolSchemas(mode: 'guide' | 'edit'): ToolSchema[] {
   const base: ToolSchema[] = [
     {
@@ -284,63 +296,33 @@ export function buildAssistToolSchemas(mode: 'guide' | 'edit'): ToolSchema[] {
   return base
 }
 
-/** Append one validated event line to the durable cold read-only session log. */
-class AssistSessionLogWriter {
-  private readonly logPath: string
-  private nextSeq = 0
-
-  constructor(dshHome: string, sessionId: string) {
-    const dir = join(dshHome, 'sessions', sessionId)
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    this.logPath = join(dir, `session.v${String(SESSION_FORMAT_VERSION)}.jsonl`)
-    const header = {
-      version: SESSION_FORMAT_VERSION,
-      id: sessionId,
-      createdAt: Date.now(),
-      isSeeded: false,
-      agentPreset: DESKTOP_ASSIST_PRESET_ID,
-      delegationDepth: 0,
-    }
-    writeFileSync(this.logPath, `${JSON.stringify(header)}\n`, { encoding: 'utf8', mode: 0o600 })
-  }
-
-  appendMessage(message: Message): void {
-    const seq = this.nextSeq
-    this.nextSeq += 1
-    const event = {
-      seq,
-      timestamp: Date.now(),
-      type: 'message',
-      message,
-    }
-    appendFileSync(this.logPath, `${JSON.stringify(event)}\n`, 'utf8')
-  }
-}
-
-function parseJsonObjectArg(raw: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(raw)
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('tool arguments must be a JSON object')
-  }
-  return parsed as Record<string, unknown>
+function waitForAgentIdle(ctx: Context, agent: Agent): Promise<void> {
+  return new Promise((resolve) => {
+    const dispose = ctx.on('agent/status', ({ agent: subject, status }) => {
+      if (subject === agent && status === 'idle') {
+        dispose()
+        resolve()
+      }
+    })
+  })
 }
 
 /**
- * Execute one sealed assistance worker session wired end-to-end through:
- * - {@link AssistActionsWriter} (`desktop_assist_actions` SQLite)
- * - {@link loadAssistManagedCredential} (strictly `$DSH_HOME/.credentials.yaml` version 1 refs)
- * - {@link readAssistAnonymousUserId} (strictly read-only `$DSH_HOME/.anonymous-user-id`)
- * - {@link DesktopAssistRuntime} (launch-ticket consumption, observation, serialized verified edits, revocation-linked `AbortSignal`)
- * - {@link DeepSeekAdapter} (`inlineImagesOnly: true`, `beforeDispatch`, fixed mode-scoped tool schemas, multi-turn tool loop)
- * - Durable cold read-only session transcript (`agentPreset: 'desktop-assist'`)
+ * Execute one sealed assistance worker session wired end-to-end through a real closed
+ * Cordis composition (`LlmRuntime`, `SessionStore`, `SessionProjectionRegistry`,
+ * `SystemPrompt`, `ToolRuntime`, `AgentRegistry`, `JsonlSessionPersistence`, `AgentLoop`)
+ * plus {@link AssistActionsWriter}, {@link loadAssistManagedCredential},
+ * {@link readAssistAnonymousUserId}, {@link DesktopAssistRuntime}, and strict
+ * {@link DeepSeekAdapter}.
  */
 export async function runSealedAssistWorkerSession(options: {
   readonly dshHome: string
   readonly sessionId: string
-  readonly agentId: string
+  readonly agentId?: string
   readonly policy: DesktopAssistPolicyConfig
   readonly ticket: AssistLaunchTicket
   readonly helper: AssistHelperBridge
+  readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
   readonly onBeforeConfirmTeardown?: () => Promise<void> | void
 }): Promise<{
   readonly text: string
@@ -350,26 +332,35 @@ export async function runSealedAssistWorkerSession(options: {
 }> {
   const dbPath = join(options.dshHome, 'desktop-assist-actions.sqlite')
   const writer = await AssistActionsWriter.open(dbPath, options.policy.actionBusyTimeoutMs)
+  const ctx = new Context()
   let runtime: DesktopAssistRuntime | undefined
+  let verifiedEdits = 0
+  let turns = 0
+
   try {
     const cred = await loadAssistManagedCredential(options.dshHome, options.ticket.route.credentialRef)
     const anonId = readAssistAnonymousUserId(options.dshHome)
     runtime = new DesktopAssistRuntime(options.policy, options.helper, writer)
-    const commitHandle = runtime.consumeTicketForAgentSetup(options.ticket, options.agentId, options.sessionId)
-    commitHandle.commit()
+    const activeRuntime = runtime
+    options.onRuntimeReady?.(activeRuntime)
 
-    const sessionLog = new AssistSessionLogWriter(options.dshHome, options.sessionId)
-    const obs = await runtime.executeObserveApp(options.agentId)
-    const observedWindows = obs.windows?.length ?? 0
+    /* Closed Cordis composition: NO user profiles, NO extensions, NO ambient env! */
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(options.dshHome, 'sessions') })
+    await ctx.plugin(AgentLoop, { agents: [] })
 
     const endpoint = options.ticket.route.canonicalEndpointUrl
     const baseURL = endpoint.endsWith('/v1/messages') ? endpoint.slice(0, -'/v1/messages'.length) : endpoint
     const systemPrompt = 'Sealed Octopus Desktop Assistance worker. Use only admitted desktop-assist tools.'
-    const guard = runtime.createPreDispatchGuard(anonId, {
-      expectedApiKey: cred.apiKey,
-      expectedSystemPrompt: systemPrompt,
-      expectedTaskText: options.ticket.taskText,
-    })
+    const guardRef: {
+      current?: (request: Parameters<ReturnType<DesktopAssistRuntime['createPreDispatchGuard']>>[0]) => void
+    } = {}
+
     const llm = new DeepSeekAdapter({
       options: () => resolveAdapterOptions({
         baseURL,
@@ -379,119 +370,155 @@ export async function runSealedAssistWorkerSession(options: {
       resolveUserId: () => anonId,
       prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
       inlineImagesOnly: true,
-      beforeDispatch: guard,
+      beforeDispatch: (req) => {
+        if (guardRef.current === undefined) {
+          throw new Error('desktop-assist: dispatch attempted before Agent setup committed grant')
+        }
+        guardRef.current(req)
+      },
       assertDispatchSync: () => {
-        if (runtime?.getRevocationSignal().aborted) {
+        if (activeRuntime.getRevocationSignal().aborted) {
           throw new Error('desktop-assist: revoked synchronously before dispatch')
         }
       },
     })
+    ctx.llm.registerAdapter([ASSIST_APPROVED_PROVIDER_ID], llm)
 
-    const tools = buildAssistToolSchemas(options.ticket.mode)
-    const initialUserMsg = createUserMessage({
-      source: { kind: 'user' },
-      content: [{ type: 'text', text: `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}` }],
-    })
-    const messages: Message[] = [initialUserMsg]
-    sessionLog.appendMessage(initialUserMsg)
+    const sessionId = SessionId(options.sessionId)
+    const owningAgentId = String(sessionId)
 
-    let finalText = ''
-    let verifiedEdits = 0
-    let turns = 0
-
-    while (turns < MAX_ASSIST_WORKER_TURNS && !runtime.getRevocationSignal().aborted) {
-      turns += 1
-      const assistantBlocks: ContentBlock[] = []
-      const textParts: string[] = []
-      const toolCalls: ToolCallBlock[] = []
-
-      for await (const chunk of llm.stream({
+    const handle = await ctx.agents.create({
+      sessionId,
+      meta: { agentPreset: DESKTOP_ASSIST_PRESET_ID },
+      agentOptions: {
         provider: options.ticket.route.providerId,
         model: options.ticket.route.modelId,
-        sessionId: SessionId(options.sessionId),
-        signal: runtime.getRevocationSignal(),
-        system: systemPrompt,
-        tools,
-        messages,
-      })) {
-        if (chunk.type === 'text-delta') {
-          textParts.push(chunk.text)
-        } else if (chunk.type === 'block-end') {
-          assistantBlocks.push(chunk.block)
-          if (chunk.block.type === 'tool-call') {
-            toolCalls.push(chunk.block)
-          }
-        }
-      }
-
-      if (assistantBlocks.length === 0 && textParts.length > 0) {
-        assistantBlocks.push({ type: 'text', text: textParts.join('') })
-      }
-      if (textParts.length > 0) {
-        finalText = textParts.join('')
-      }
-      const assistantMsg = createAssistantMessage({
-        content: assistantBlocks,
-        source: {
-          provider: options.ticket.route.providerId,
-          model: options.ticket.route.modelId,
-        },
-      })
-      messages.push(assistantMsg)
-      sessionLog.appendMessage(assistantMsg)
-
-      if (toolCalls.length === 0) {
-        break
-      }
-
-      for (const call of toolCalls) {
-        if (runtime.getRevocationSignal().aborted) break
-        let resultPayload: unknown
-        let isError = false
-        try {
-          const args = call.arguments.trim().length > 0 ? parseJsonObjectArg(call.arguments) : {}
-          if (call.name === DESKTOP_ASSIST_TOOL_NAMES.observe) {
-            resultPayload = await runtime.executeObserveApp(options.agentId)
-          } else if (call.name === DESKTOP_ASSIST_TOOL_NAMES.point) {
-            resultPayload = await runtime.executePointToControl(options.agentId, {
-              controlRef: String(args.controlRef ?? ''),
-              instruction: String(args.instruction ?? ''),
-            })
-          } else if (call.name === DESKTOP_ASSIST_TOOL_NAMES.edit) {
-            const editRes = await runtime.executeProposeEdit(options.agentId, {
-              toolCallId: String(call.id),
-              controlRef: String(args.controlRef ?? ''),
-              requestedValue: String(args.requestedValue ?? ''),
-              signal: runtime.getRevocationSignal(),
-            })
-            if (editRes.status === 'verified') {
-              verifiedEdits += 1
-            }
-            resultPayload = editRes
-          } else {
-            isError = true
-            resultPayload = { error: `tool "${call.name}" is not admitted in desktop-assist mode` }
-          }
-        } catch (toolError: unknown) {
-          isError = true
-          resultPayload = { error: toolError instanceof Error ? toolError.message : String(toolError) }
-        }
-        const toolMsg = createToolResultMessage({
-          callId: call.id,
-          content: [{ type: 'text', text: JSON.stringify(resultPayload) }],
-          isError,
+      },
+      setup: (agentCtx) => {
+        agentCtx.systemPrompt.section({
+          name: 'desktop-assist-system',
+          order: 0,
+          complete: true,
+          interpolate: false,
+          text: systemPrompt,
         })
-        messages.push(toolMsg)
-        sessionLog.appendMessage(toolMsg)
+
+        agentCtx.tools.register(defineTool({
+          name: DESKTOP_ASSIST_TOOL_NAMES.observe,
+          description: 'Observe sanitized UI structure and opaque control references across related windows of the granted app.',
+          parameters: {},
+          output: {
+            schema: { type: 'json' },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          },
+          async execute(_args, exec): Promise<JsonValue> {
+            const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
+            const res = await activeRuntime.executeObserveApp(callerId)
+            return JSON.parse(JSON.stringify(res)) as JsonValue
+          },
+        }))
+
+        agentCtx.tools.register(defineTool({
+          name: DESKTOP_ASSIST_TOOL_NAMES.point,
+          description: 'Point to a control by opaque controlRef to guide the user.',
+          parameters: {
+            controlRef: { type: 'string', required: true },
+            instruction: { type: 'string', required: true },
+          },
+          output: {
+            schema: { type: 'json' },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          },
+          async execute(args, exec): Promise<JsonValue> {
+            const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
+            const res = await activeRuntime.executePointToControl(callerId, {
+              controlRef: args.controlRef,
+              instruction: args.instruction,
+            })
+            return JSON.parse(JSON.stringify(res)) as JsonValue
+          },
+        }))
+
+        if (options.ticket.mode === 'edit') {
+          agentCtx.tools.register(defineTool({
+            name: DESKTOP_ASSIST_TOOL_NAMES.edit,
+            description: 'Submit one serialized background edit to an allowlisted non-focused text field by opaque controlRef.',
+            parameters: {
+              controlRef: { type: 'string', required: true },
+              requestedValue: { type: 'string', required: true },
+            },
+            output: {
+              schema: { type: 'json' },
+              render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+            },
+            async execute(args, exec): Promise<JsonValue> {
+              const callerId = exec.agent === undefined ? undefined : String(exec.agent.id)
+              const editRes = await activeRuntime.executeProposeEdit(callerId, {
+                toolCallId: String(exec.callId),
+                controlRef: args.controlRef,
+                requestedValue: args.requestedValue,
+                signal: exec.signal,
+              })
+              if (editRes.status === 'verified') {
+                verifiedEdits += 1
+              }
+              return JSON.parse(JSON.stringify(editRes)) as JsonValue
+            },
+          }))
+        }
+
+        return activeRuntime.consumeTicketForAgentSetup(options.ticket, owningAgentId, options.sessionId)
+      },
+    })
+
+    guardRef.current = activeRuntime.createPreDispatchGuard(anonId, {
+      expectedApiKey: cred.apiKey,
+      expectedSystemPrompt: systemPrompt,
+      expectedTaskText: options.ticket.taskText,
+    })
+
+    const onRevoke = (): void => {
+      handle.agent.cancel({ kind: 'user' })
+    }
+    activeRuntime.getRevocationSignal().addEventListener('abort', onRevoke, { once: true })
+
+    let finalText = ''
+    let observedWindows = 0
+    try {
+      const obs = await activeRuntime.executeObserveApp(owningAgentId)
+      observedWindows = obs.windows?.length ?? 0
+
+      const idlePromise = waitForAgentIdle(ctx, handle.agent)
+      handle.agent.followup(createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}` }],
+      }))
+      await idlePromise
+
+      const events = handle.agent.session.snapshotEvents()
+      for (const ev of events) {
+        if (ev.type === 'step/start') turns += 1
+        if (ev.type === 'assistant/message') {
+          const textParts: string[] = []
+          for (const blk of ev.data.message.content) {
+            if (blk.type === 'text') textParts.push(blk.text)
+          }
+          if (textParts.length > 0) finalText = textParts.join('')
+        }
       }
+    } finally {
+      activeRuntime.getRevocationSignal().removeEventListener('abort', onRevoke)
+      await handle.dispose()
+      await ctx.fiber.dispose()
     }
 
     /* Revoke grant BEFORE requesting Stop ACK, but defer teardownConfirmed until AFTER Stop ACK! */
-    runtime.revokeAndTerminate({ markTeardownConfirmed: false })
+    activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
     await options.onBeforeConfirmTeardown?.()
-    runtime.confirmTeardown()
+    activeRuntime.confirmTeardown()
     return { text: finalText, observedWindows, verifiedEdits, turns }
   } catch (error: unknown) {
+    try { await ctx.fiber.dispose() } catch { /* ignore secondary disposal error */ }
     runtime?.revokeAndTerminate({ markTeardownConfirmed: false })
     throw error
   } finally {
@@ -538,9 +565,10 @@ if (invokedAsAssistWorker(process.argv)) {
       const taskText = requireNonEmptyField(ticketPayload, 'taskText')
       const taskTextDigest = requireNonEmptyField(ticketPayload, 'taskTextDigest')
       const channelAuthDigest = requireNonEmptyField(ticketPayload, 'channelAuthDigest')
-      const issuedAtMs = typeof ticketPayload.issuedAtMs === 'number' && Number.isFinite(ticketPayload.issuedAtMs)
-        ? ticketPayload.issuedAtMs
-        : Date.now()
+      const issuedAtMs = ticketPayload.issuedAtMs
+      if (typeof issuedAtMs !== 'number' || !Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
+        throw new Error('desktop-assist-worker: launch ticket missing valid numeric issuedAtMs')
+      }
       const targetStartTimeMs = typeof ticketPayload.targetStartTimeMs === 'number'
         && Number.isFinite(ticketPayload.targetStartTimeMs)
         && ticketPayload.targetStartTimeMs > 0
@@ -564,8 +592,13 @@ if (invokedAsAssistWorker(process.argv)) {
       if (credentialRef !== ASSIST_APPROVED_CREDENTIAL_REF) {
         throw new Error(`desktop-assist-worker: unapproved ticket credentialRef '${credentialRef}'`)
       }
-      if (mode === 'edit' && (targetBundleId.length === 0 || targetSigningTeam.length === 0 || targetVersion.length === 0)) {
-        throw new Error('desktop-assist-worker: edit launch ticket missing verified targetBundleId/targetSigningTeam/targetVersion')
+      if (mode === 'edit' && (
+        targetBundleId.length === 0
+        || targetSigningTeam.length === 0
+        || targetVersion.length === 0
+        || targetStartTimeMs === undefined
+      )) {
+        throw new Error('desktop-assist-worker: edit launch ticket missing verified targetBundleId/targetSigningTeam/targetVersion/targetStartTimeMs')
       }
 
       const policy = resolveAssistPolicyConfig({
@@ -591,7 +624,10 @@ if (invokedAsAssistWorker(process.argv)) {
         }],
       })
 
-      const bridge = createSocketHelperBridge(socketFd, sequencer)
+      let liveRuntime: DesktopAssistRuntime | undefined
+      const bridge = createSocketHelperBridge(socketFd, sequencer, () => {
+        liveRuntime?.revokeAndTerminate({ markTeardownConfirmed: false })
+      })
       const sessionId = `sess_${ticketId}`
       const result = await runSealedAssistWorkerSession({
         dshHome,
@@ -624,8 +660,14 @@ if (invokedAsAssistWorker(process.argv)) {
           channelAuthDigest,
         },
         helper: bridge,
+        onRuntimeReady: (rt) => {
+          liveRuntime = rt
+        },
         onBeforeConfirmTeardown: () => {
-          callHelperJson(socketFd, sequencer, { op: 'stop' })
+          const ack = callHelperJson(socketFd, sequencer, { op: 'stop' })
+          if (ack.ok !== true || typeof ack.revocationSeq !== 'number') {
+            throw new Error(`desktop-assist-worker: helper Stop ACK rejected or malformed: ${JSON.stringify(ack)}`)
+          }
         },
       })
       process.stdout.write(`${JSON.stringify({ ok: true, sessionId, ...result })}\n`)

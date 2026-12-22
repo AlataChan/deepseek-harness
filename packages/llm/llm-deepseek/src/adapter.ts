@@ -162,9 +162,9 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             attempt,
           })
           if (hookResult !== undefined && typeof (hookResult as PromiseLike<void>).then === 'function') {
-            if (inlineOnly && this.dependencies.assertDispatchSync === undefined && options.signal === undefined) {
+            if (inlineOnly && this.dependencies.assertDispatchSync === undefined) {
               throw new LlmError(
-                'DeepSeek Messages strict inline mode requires assertDispatchSync or a revocation-linked AbortSignal when beforeDispatch is async',
+                'DeepSeek Messages strict inline mode requires assertDispatchSync when beforeDispatch is async',
                 'INVALID_REQUEST',
               )
             }

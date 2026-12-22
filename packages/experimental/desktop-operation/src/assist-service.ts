@@ -354,6 +354,7 @@ export class DesktopAssistRuntime {
   private readonly windowRevisions = new Map<number, number>()
   private readonly controlBindings = new Map<string, LocalControlBinding>()
   private readonly loggedAttachments = new Set<string>()
+  private readonly loggedImageBase64s = new Set<string>()
   private readonly nowMs: () => number
   private revocationController = new AbortController()
 
@@ -675,6 +676,10 @@ export class DesktopAssistRuntime {
       return { status: 'observed', windows: sanitizedWindows }
     } finally {
       this.inFlightToolCall = false
+      if (this.pendingTeardownConfirmation && this.owningSessionId !== undefined) {
+        this.pendingTeardownConfirmation = false
+        this.writer.markTaskTeardownConfirmed(this.owningSessionId)
+      }
     }
   }
 
@@ -683,21 +688,29 @@ export class DesktopAssistRuntime {
     callerAgentId: string | undefined,
     input: { readonly controlRef: string; readonly instruction: string },
   ): Promise<{ readonly ok: boolean; readonly fallbackToText: boolean; readonly detail: string }> {
-    this.assertToolCaller(callerAgentId)
+    const { generation } = this.assertToolCaller(callerAgentId)
     const binding = this.controlBindings.get(input.controlRef)
     if (binding === undefined) {
       return { ok: false, fallbackToText: true, detail: 'stale or unknown controlRef' }
     }
     this.inFlightToolCall = true
     try {
-      return await this.helper.pointToControl({
+      const result = await this.helper.pointToControl({
         windowIndex: binding.windowIndex,
         controlIdentifier: binding.identifier,
         controlTitle: binding.staticLabel,
         label: input.instruction,
       })
+      if (this.grantGeneration !== generation || this.state !== 'active') {
+        return { ok: false, fallbackToText: true, detail: 'revoked during point_to_control' }
+      }
+      return result
     } finally {
       this.inFlightToolCall = false
+      if (this.pendingTeardownConfirmation && this.owningSessionId !== undefined) {
+        this.pendingTeardownConfirmation = false
+        this.writer.markTaskTeardownConfirmed(this.owningSessionId)
+      }
     }
   }
 
@@ -772,7 +785,22 @@ export class DesktopAssistRuntime {
         })
         preparedCommitted = true
       } catch {
-        /* Prepared INSERT failed BEFORE helper was ever called -> guaranteed not-submitted, zero recovery! */
+        /* Re-read disk: a late deadline-exceeded INSERT may have committed! */
+        const lateRow = this.writer.getAction(actionId)
+        if (lateRow !== undefined) {
+          const finalizedLate = this.tryPersistFinalPhase(actionId, 'not-submitted', 'late prepared commit cancelled before helper submission')
+          if (!finalizedLate) {
+            if (this.state !== 'terminated') this.transition('unresolved')
+            return this.formatEditResult(
+              actionId,
+              'unknown',
+              'Result unknown. Check the field',
+              binding.staticLabel || binding.identifier,
+              binding.windowRef,
+              false,
+            )
+          }
+        }
         return this.formatEditResult(
           actionId,
           'not-submitted',
@@ -816,8 +844,8 @@ export class DesktopAssistRuntime {
             false,
           )
         }
-        /* Sticky termination: late refusal after Stop MUST NEVER flip terminated back to active! */
-        if (this.state !== 'terminated') {
+        /* Sticky termination & pause: late refusal after Stop or Take over MUST NEVER flip paused/terminated back to active! */
+        if (this.state !== 'terminated' && this.state !== 'paused' && this.grantGeneration === generation) {
           if (nativeResult.outcome === 'refused-focused' || nativeResult.outcome === 'refused-revoked') {
             this.revokeAndPause()
           } else {
@@ -992,6 +1020,7 @@ export class DesktopAssistRuntime {
     try {
       await input.logReference(attachmentId)
       this.loggedAttachments.add(attachmentId)
+      this.loggedImageBase64s.add(input.pngBytes.toString('base64'))
       return { stored: true, attachmentId }
     } catch {
       await this.attachments.deleteAttachment(attachmentId)
@@ -1104,13 +1133,15 @@ export class DesktopAssistRuntime {
 
       /* Verify image blocks against active imagePolicy (zero images in text-only mode; only logged masked bytes in masked mode). */
       const allowImages = this.activeTicket.imagePolicy === 'masked' && this.policy.imageAssistEnabled
+      const effectiveAllowedImages = authorized?.allowedImageBase64s ?? this.loggedImageBase64s
+      const expectedTask = authorized?.expectedTaskText ?? this.activeTicket.taskText
       const messages = Array.isArray(body.messages) ? body.messages : []
-      let sawExpectedTask = authorized?.expectedTaskText === undefined
+      let sawExpectedTask = expectedTask.length === 0
       const inspectContentBlock = (blk: unknown): void => {
         if (typeof blk !== 'object' || blk === null) return
         const b = blk as Record<string, unknown>
-        if (b.type === 'text' && typeof b.text === 'string' && authorized?.expectedTaskText !== undefined) {
-          if (b.text.includes(authorized.expectedTaskText)) sawExpectedTask = true
+        if (b.type === 'text' && typeof b.text === 'string' && expectedTask.length > 0) {
+          if (b.text.includes(expectedTask)) sawExpectedTask = true
         }
         if (b.type === 'image') {
           if (!allowImages) {
@@ -1120,7 +1151,7 @@ export class DesktopAssistRuntime {
           if (src?.type !== 'base64' || typeof src.data !== 'string') {
             throw new LlmError('desktop-assist: blocked non-base64 image source', 'INVALID_REQUEST')
           }
-          if (authorized?.allowedImageBase64s !== undefined && !authorized.allowedImageBase64s.has(src.data)) {
+          if (!effectiveAllowedImages.has(src.data)) {
             throw new LlmError('desktop-assist: blocked unlogged or unauthorized image bytes', 'INVALID_REQUEST')
           }
         }

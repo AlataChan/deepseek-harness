@@ -195,7 +195,7 @@ export function reconcileAssistActionOutcome(
   const actionHasIdentity = isNonEmptyString(action.documentId)
     && !action.documentId.startsWith('win:')
     && isNonEmptyString(action.controlIdentifier)
-  const identityOk = hasValidatedTargetIdentity ?? actionHasIdentity
+  const identityOk = (hasValidatedTargetIdentity ?? true) && actionHasIdentity
   return {
     actionId: action.actionId,
     durablePhase: action.phase,
@@ -526,6 +526,17 @@ export class AssistActionsWriter {
           throw new Error(
             `desktop-assist: action '${actionId}' already finalized in terminal phase '${existing.phase}' (cannot transition to '${phase}')`,
           )
+        }
+        const taskRow = this.db.prepare(
+          `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
+        ).get(existing.sessionId) as { value: string } | undefined
+        if (taskRow !== undefined) {
+          const parsedTask: unknown = JSON.parse(taskRow.value)
+          if (isValidAssistTaskRecord(existing.sessionId, parsedTask) && parsedTask.teardownConfirmed) {
+            throw new Error(
+              `desktop-assist: cannot finalize action '${actionId}' after task '${existing.sessionId}' teardownConfirmed`,
+            )
+          }
         }
         if (!Number.isFinite(updatedAtMs) || updatedAtMs < existing.createdAtMs) {
           throw new Error(`desktop-assist: invalid updatedAtMs (${String(updatedAtMs)}) for action '${actionId}'`)

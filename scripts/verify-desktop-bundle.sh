@@ -1188,6 +1188,10 @@ if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]];
     [[ "$HELPER_COUNT" == "2" ]] \
       && ok "Contents/Helpers contains exact expected count (2 Mach-O binaries)" \
       || bad "Contents/Helpers must contain exactly 2 binaries (found $HELPER_COUNT)"
+    APP_WIDE_ASSIST_COUNT="$(find "$APP" \( -name 'octopus-assist-helper' -o -name 'octopus-assist-diagnostic-fixture' \) | wc -l | tr -d ' ')"
+    [[ "$APP_WIDE_ASSIST_COUNT" == "2" ]] \
+      && ok "Zero duplicate octopus-assist-helper or diagnostic binaries anywhere in .app tree" \
+      || bad "Unexpected duplicate assist binaries in .app tree (found $APP_WIDE_ASSIST_COUNT, expected 2)"
   else
     bad "Missing Contents/Helpers directory for arm64 assistance payload"
   fi
@@ -1203,7 +1207,7 @@ if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]];
     && ok "@deepseek-ai/dsh-storage-sqlite and @deepseek-ai/dsh-llm-deepseek present in harness/node_modules closure" \
     || bad "Missing @deepseek-ai/dsh-storage-sqlite or @deepseek-ai/dsh-llm-deepseek in harness/node_modules"
   if [[ -f "$ASSIST_SUP_JS" && -f "$ASSIST_WRK_JS" ]]; then
-    if "$RES/node" -e "await import(process.argv[1]); await import(process.argv[2]);" "$ASSIST_SUP_JS" "$ASSIST_WRK_JS" >/dev/null 2>&1; then
+    if "$RES/node" -e 'await import(process.argv[2]); await import(process.argv[3]);' -- verify-import "$ASSIST_SUP_JS" "$ASSIST_WRK_JS" >/dev/null 2>&1; then
       ok "Bundled Node resolves real ESM imports of assist-supervisor.js and assist-worker.js from harness closure"
     else
       bad "Bundled Node failed to import assist-supervisor.js or assist-worker.js from harness closure"
@@ -1226,8 +1230,8 @@ if [[ "$TARGET_BUNDLE_ARCH" == "arm64" && "$CUA_MODE" != "excluded-baseline" ]];
   fi
   if [[ -x "$ASSIST_DIAG" ]]; then
     DIAG_JSON="$("$ASSIST_DIAG" 2>/dev/null || true)"
-    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.executed > 0 && d.failed === 0 ? 0 : 1)' "$DIAG_JSON" 2>/dev/null; then
-      ok "octopus-assist-diagnostic-fixture default suite passed with executed > 0 and failed === 0"
+    if "$RES/node" -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.executed > 0 && d.passed === d.executed && d.failed === 0 ? 0 : 1)' "$DIAG_JSON" 2>/dev/null; then
+      ok "octopus-assist-diagnostic-fixture default suite passed with executed > 0, passed === executed, and failed === 0"
     else
       bad "octopus-assist-diagnostic-fixture default suite failed or reported zero executed cases"
     fi

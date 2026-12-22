@@ -128,6 +128,24 @@ export function verifyAssistHelperAfterSeal(
     throw new Error(`Contents/Helpers must contain exactly octopus-assist-helper and octopus-assist-diagnostic-fixture (got [${helperEntries.join(', ')}])`)
   }
 
+  /* Reject duplicate copies of assist helper or diagnostic fixture anywhere inside the entire .app tree! */
+  const foundHelpers: string[] = []
+  const scanForDuplicates = (dir: string): void => {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name)
+      const st = lstatSync(full)
+      if (st.isDirectory()) {
+        scanForDuplicates(full)
+      } else if (name === 'octopus-assist-helper' || name === 'octopus-assist-diagnostic-fixture') {
+        foundHelpers.push(full)
+      }
+    }
+  }
+  scanForDuplicates(app)
+  if (foundHelpers.length !== 2) {
+    throw new Error(`Duplicate assist helper/diagnostic binary found inside .app tree: [${foundHelpers.join(', ')}]`)
+  }
+
   const helperPath = join(helpersDir, 'octopus-assist-helper')
   const diagnosticPath = join(helpersDir, 'octopus-assist-diagnostic-fixture')
   const nodePath = join(app, 'Contents/Resources/resources/node')
