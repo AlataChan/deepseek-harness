@@ -1,0 +1,32 @@
+{
+  "initial": [
+    {
+      "name": "observe_app",
+      "description": "Observe sanitized UI structure and opaque control references across related windows of the granted app.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "point_to_control",
+      "description": "Point to a control by opaque controlRef to guide the user.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "controlRef": {
+            "type": "string"
+          },
+          "instruction": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "controlRef",
+          "instruction"
+        ]
+      }
+    }
+  ],
+  "changes": []
+}

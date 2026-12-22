@@ -1,0 +1,7 @@
+version: 1
+scenario: refusal-and-interruption
+profile: headless
+composition: desktop-assist-edit
+recording: authored
+header:
+  class: desktop-assist-edit

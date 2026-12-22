@@ -1,0 +1,8 @@
+version: 1
+scenario: guide-me
+profile: headless
+composition: desktop-assist-guide
+recording: authored
+header:
+  class: desktop-assist-guide
+  pin: true

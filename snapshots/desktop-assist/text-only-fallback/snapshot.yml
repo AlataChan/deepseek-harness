@@ -1,0 +1,7 @@
+version: 1
+scenario: text-only-fallback
+profile: headless
+composition: desktop-assist-guide
+recording: authored
+header:
+  class: desktop-assist-guide

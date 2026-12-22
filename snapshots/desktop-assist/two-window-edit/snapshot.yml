@@ -1,0 +1,9 @@
+version: 1
+scenario: two-window-edit
+profile: headless
+composition: desktop-assist-edit
+recording: authored
+header:
+  class: desktop-assist-edit
+  pin: true
+  systemPromptSource: guide-me

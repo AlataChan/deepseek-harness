@@ -1,0 +1,821 @@
+/**
+ * Keyless recorded-session replay suite for Octopus Desktop Assistance.
+ * Every scenario executes the real restricted Cordis composition (`runSealedAssistWorkerSession`)
+ * against a local loopback HTTP SSE model server driven from committed `session.v4.jsonl` fixtures
+ * and deterministic temporary local helper fixtures — zero real credentials, zero real OS grants,
+ * and zero hardcoded substitute implementations.
+ * @module snapshots/desktop-assist/desktop-assist.snapshot
+ */
+
+import { createHash } from 'node:crypto'
+import { readFile, readdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+import { prepareSessionSnapshotFixtureForComparison } from '@deepseek-ai/dsh-llm-replay'
+import {
+  fixtureContext,
+  formatSystemPromptSnapshot,
+  formatToolSchemasSnapshot,
+  normalizeSessionSnapshots,
+  normalizedSystemPrompts,
+  normalizedToolSchemas,
+  parseSnapshotManifest,
+  redactSessionSnapshotIds,
+  scrubSessionSnapshot,
+  sessionFixtureName,
+  sessionFixtureNames,
+  sessionHeaderVersion,
+} from '@deepseek-ai/dsh-session-snapshot'
+import {
+  ASSIST_APPROVED_MODEL_ID,
+} from '../../packages/experimental/desktop-operation/src/assist-config.ts'
+import {
+  reconcileAssistActionOutcome,
+} from '../../packages/experimental/desktop-operation/src/assist-actions-store.ts'
+import {
+  DESKTOP_ASSIST_PRESET_ID,
+  type AssistHelperBridge,
+  type DesktopAssistRuntime,
+} from '../../packages/experimental/desktop-operation/src/assist-service.ts'
+import {
+  createTurnsFromCommittedSession,
+  extractLiveControlRefs,
+  extractRecordedTaskText,
+  REPLAY_ANONYMOUS_USER_ID,
+  REPLAY_MANAGED_API_KEY,
+  runDesktopAssistReplayScenario,
+  type DesktopAssistReplayRun,
+  type RecordedModelTurn,
+} from './replay-harness.ts'
+
+const suiteRoot = fileURLToPath(new URL('./', import.meta.url))
+const mode = process.env.DSH_SNAPSHOT ?? 'replay'
+
+if (!['replay', 'refresh', 'record'].includes(mode)) {
+  throw new Error(`Unknown desktop-assist snapshot mode: ${mode}`)
+}
+
+const RAW_SECRET_DEPT = 'SECRET-RAW-DEPT-VALUE-DO-NOT-LEAK'
+const RAW_SECRET_CONTACT = 'SECRET-RAW-CONTACT-VALUE-DO-NOT-LEAK'
+
+function sseMessage(
+  turnId: number,
+  blocks: readonly (
+    | { readonly type: 'text'; readonly text: string }
+    | { readonly type: 'tool_use'; readonly name: string; readonly input: Record<string, unknown> }
+  )[],
+  outputTokens = 18,
+): RecordedModelTurn {
+  const events: Array<Record<string, unknown>> = [
+    {
+      type: 'message_start',
+      message: {
+        id: `msg_script_${String(turnId)}`,
+        model: ASSIST_APPROVED_MODEL_ID,
+        usage: { input_tokens: 120, output_tokens: 1 },
+      },
+    },
+  ]
+  let hasTool = false
+  blocks.forEach((block, index) => {
+    if (block.type === 'text') {
+      events.push({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } })
+      events.push({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: block.text } })
+      events.push({ type: 'content_block_stop', index })
+    } else {
+      hasTool = true
+      events.push({
+        type: 'content_block_start',
+        index,
+        content_block: {
+          type: 'tool_use',
+          id: `toolu_script_${String(turnId)}_${String(index + 1)}`,
+          name: block.name,
+          input: {},
+        },
+      })
+      events.push({
+        type: 'content_block_delta',
+        index,
+        delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) },
+      })
+      events.push({ type: 'content_block_stop', index })
+    }
+  })
+  events.push({
+    type: 'message_delta',
+    delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn' },
+    usage: { output_tokens: outputTokens },
+  })
+  events.push({ type: 'message_stop' })
+  return { kind: 'sse', events }
+}
+
+function assertStrictWireInvariants(run: DesktopAssistReplayRun, sessionId: string, expectTextOnly: boolean): void {
+  expect(run.capturedRequests.length).toBeGreaterThan(0)
+  for (const req of run.capturedRequests) {
+    expect(req.method).toBe('POST')
+    expect(req.url).toBe('/anthropic/v1/messages')
+    expect(req.headers['content-type']).toBe('application/json')
+    expect(req.headers.accept).toBe('text/event-stream')
+    expect(req.headers['anthropic-version']).toBe('2023-06-01')
+    expect(req.headers['x-api-key']).toBe(REPLAY_MANAGED_API_KEY)
+    expect(req.headers['x-deepseek-harness-user-id']).toBe(REPLAY_ANONYMOUS_USER_ID)
+    expect(req.headers['x-deepseek-harness-session-id']).toBe(sessionId)
+    expect(req.headers['anthropic-beta']).toBeUndefined()
+    expect(req.headers['x-deepseek-harness-compact']).toBeUndefined()
+    expect(req.body).not.toContain('"file_id"')
+    expect(req.body).not.toContain(RAW_SECRET_DEPT)
+    expect(req.body).not.toContain(RAW_SECRET_CONTACT)
+    if (expectTextOnly) {
+      expect(req.body).not.toContain('"type":"image"')
+    }
+  }
+  expect(run.rawSessionLog).not.toContain(RAW_SECRET_DEPT)
+  expect(run.rawSessionLog).not.toContain(RAW_SECRET_CONTACT)
+  expect(run.rawSessionLog).not.toContain(REPLAY_MANAGED_API_KEY)
+}
+
+async function verifyOrRefreshSnapshot(options: {
+  readonly scenarioName: string
+  readonly headerPinScenario: string
+  readonly run: DesktopAssistReplayRun
+}): Promise<void> {
+  const dir = join(suiteRoot, options.scenarioName)
+  const pinDir = join(suiteRoot, options.headerPinScenario)
+  const manifest = parseSnapshotManifest(await readFile(join(dir, 'snapshot.yml'), 'utf8'))
+  const pinManifest = parseSnapshotManifest(await readFile(join(pinDir, 'snapshot.yml'), 'utf8'))
+  const promptDir = join(suiteRoot, pinManifest.header?.systemPromptSource ?? options.headerPinScenario)
+  const schemaDir = join(suiteRoot, pinManifest.header?.toolSchemasSource ?? options.headerPinScenario)
+  expect(manifest.scenario).toBe(options.scenarioName)
+  expect(manifest.profile).toBe('headless')
+
+  const context = fixtureContext(options.run.stabilizedSessionLog)
+  const prompts = normalizedSystemPrompts(options.run.stabilizedSessionLog, context)
+  const schemas = normalizedToolSchemas(options.run.stabilizedSessionLog, context)
+  expect(prompts.length).toBe(1)
+  expect(schemas.length).toBe(1)
+  const promptSnapshot = formatSystemPromptSnapshot(prompts[0]!)
+  const schemaSnapshot = formatToolSchemasSnapshot(schemas[0]!)
+
+  if (mode === 'refresh') {
+    const prepared = scrubSessionSnapshot(prepareSessionSnapshotFixtureForComparison(options.run.stabilizedSessionLog))
+    const redacted = redactSessionSnapshotIds([prepared])[0]
+    if (redacted === undefined) {
+      throw new Error(`desktop-assist snapshot: failed to redact ${options.scenarioName}`)
+    }
+    const version = sessionHeaderVersion(options.run.stabilizedSessionLog, 'desktop-assist writer')
+    await writeFile(join(dir, sessionFixtureName(0, version)), redacted)
+    if (manifest.header?.pin === true) {
+      if (manifest.header.systemPromptSource === undefined) {
+        await writeFile(join(dir, 'system-prompt.expected.md'), promptSnapshot)
+      }
+      if (manifest.header.toolSchemasSource === undefined) {
+        await writeFile(join(dir, 'tool-schemas.expected.json'), schemaSnapshot)
+      }
+    }
+  }
+
+  const selected = sessionFixtureNames(await readdir(dir))
+  expect(selected).toHaveLength(1)
+  const fixture = await readFile(join(dir, selected[0]!), 'utf8')
+  expect(
+    normalizeSessionSnapshots([options.run.stabilizedSessionLog], context, { nativeWriterOutput: true }),
+  ).toEqual(
+    normalizeSessionSnapshots([fixture], fixtureContext(fixture), { nativeWriterOutput: true }),
+  )
+  expect(promptSnapshot).toBe(await readFile(join(promptDir, 'system-prompt.expected.md'), 'utf8'))
+  expect(schemaSnapshot).toBe(await readFile(join(schemaDir, 'tool-schemas.expected.json'), 'utf8'))
+}
+
+async function resolveReplayInputs(
+  scenarioName: string,
+  defaultTask: string,
+  refreshTurnProvider: (turnIndex: number, liveRequestBody: string) => RecordedModelTurn,
+): Promise<{
+  readonly taskText: string
+  readonly turnProvider: (turnIndex: number, liveRequestBody: string) => RecordedModelTurn
+}> {
+  if (mode === 'refresh') {
+    return { taskText: defaultTask, turnProvider: refreshTurnProvider }
+  }
+  const dir = join(suiteRoot, scenarioName)
+  const selected = sessionFixtureNames(await readdir(dir))
+  expect(selected, `${scenarioName}: missing committed session fixture`).toHaveLength(1)
+  const fixture = await readFile(join(dir, selected[0]!), 'utf8')
+  return {
+    taskText: extractRecordedTaskText(fixture),
+    turnProvider: createTurnsFromCommittedSession(fixture),
+  }
+}
+
+describe.skipIf(mode === 'record')('desktop-assist keyless recorded-session replay', () => {
+  it('replays Guide me single-Start flow with point_to_control, native Next, zero edits, and read-only reopen', async () => {
+    const scenarioName = 'guide-me'
+    let runtime: DesktopAssistRuntime | undefined
+    let observeCount = 0
+    let pointedCount = 0
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Where do I enter my department in the registration form?',
+      (turnIndex, body) => {
+        const refs = extractLiveControlRefs(body)
+        if (turnIndex === 0) {
+          return sseMessage(1, [{
+            type: 'tool_use',
+            name: 'point_to_control',
+            input: { controlRef: refs[0] ?? 'ctrl_missing', instruction: 'Type your department here' },
+          }])
+        }
+        if (turnIndex === 1) {
+          return sseMessage(2, [{
+            type: 'tool_use',
+            name: 'observe_app',
+            input: {},
+          }])
+        }
+        return sseMessage(3, [{
+          type: 'text',
+          text: 'Department field is filled. Review the registration form before submitting.',
+        }])
+      },
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        observeCount += 1
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: '报名表草稿',
+            document: 'form.draft',
+            controls: [{
+              windowIndex: 0,
+              role: 'AXTextField',
+              identifier: 'fixture-dept-field',
+              staticLabel: '部门',
+              enabled: true,
+              focused: false,
+              editable: true,
+              isEmpty: observeCount === 1,
+              localValueSha256: createHash('sha256').update(observeCount === 1 ? '' : RAW_SECRET_DEPT, 'utf8').digest('hex'),
+            }],
+          }],
+        }
+      },
+      async pointToControl() {
+        pointedCount += 1
+        /* Simulate user pressing native Next on the helper bar after filling the highlighted field. */
+        runtime?.grantNativeNext()
+        return { ok: true, fallbackToText: false, detail: 'arrow highlight drawn on Department field' }
+      },
+      async proposeEdit() {
+        throw new Error('proposeEdit must never be invoked in Guide me mode')
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-guide-me',
+      taskText,
+      appDisplayName: 'Training Fixture',
+      mode: 'guide',
+      imagePolicy: 'text-only',
+      helper,
+      turnProvider,
+      onRuntimeReady: (rt) => { runtime = rt },
+      checkReadOnlyBeforeConfirm: true,
+    })
+
+    expect(run.result.ok).toBe(true)
+    expect(run.result.outcome).toBe('completed')
+    expect(run.result.verifiedEdits).toBe(0)
+    expect(observeCount).toBe(2)
+    expect(pointedCount).toBe(1)
+    assertStrictWireInvariants(run, 'sess-replay-guide-me', true)
+
+    /* Read-only history stays hidden before teardown confirmation and becomes visible read-only afterward. */
+    expect(run.reopenBeforeConfirm?.policyResult.visible).toBe(false)
+    expect(run.reopenAfterConfirm.header.cwd).toBeUndefined()
+    expect(run.reopenAfterConfirm.header.agentPreset).toBe(DESKTOP_ASSIST_PRESET_ID)
+    expect(run.reopenAfterConfirm.policyResult).toEqual({
+      visible: true,
+      readOnly: true,
+      displayTitle: 'Training Fixture',
+    })
+    expect(run.reopenAfterConfirm.sqliteSnapshot.status).toBe('ok')
+    if (run.reopenAfterConfirm.sqliteSnapshot.status === 'ok') {
+      expect(run.reopenAfterConfirm.sqliteSnapshot.tasks).toHaveLength(1)
+      expect(run.reopenAfterConfirm.sqliteSnapshot.tasks[0]?.mode).toBe('guide')
+      expect(run.reopenAfterConfirm.sqliteSnapshot.actions).toHaveLength(0)
+    }
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'guide-me', run })
+  })
+
+  it('replays Do it for me single-Start two-window background edits with auto-continue and read-only reopen', async () => {
+    const scenarioName = 'two-window-edit'
+    let deptValue = RAW_SECRET_DEPT
+    let contactValue = RAW_SECRET_CONTACT
+    const appliedEdits: Array<{ windowIndex: number; controlIdentifier: string; newValue: string }> = []
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Enter Community Services on the form and Lin as the contact in the other window.',
+      (turnIndex, body) => {
+        const refs = extractLiveControlRefs(body)
+        if (turnIndex === 0) {
+          return sseMessage(1, [{
+            type: 'tool_use',
+            name: 'propose_edit',
+            input: { controlRef: refs[0] ?? 'ctrl_missing', requestedValue: 'Community Services' },
+          }])
+        }
+        if (turnIndex === 1) {
+          return sseMessage(2, [{
+            type: 'tool_use',
+            name: 'observe_app',
+            input: {},
+          }])
+        }
+        if (turnIndex === 2) {
+          return sseMessage(3, [{
+            type: 'tool_use',
+            name: 'propose_edit',
+            input: { controlRef: refs[3] ?? 'ctrl_missing', requestedValue: 'Lin' },
+          }])
+        }
+        return sseMessage(4, [{
+          type: 'text',
+          text: 'Department and contact filled in. Form not submitted.',
+        }])
+      },
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [
+            {
+              windowIndex: 0,
+              title: '报名表草稿',
+              document: 'form.draft',
+              controls: [{
+                windowIndex: 0,
+                role: 'AXTextField',
+                identifier: 'fixture-dept-field',
+                staticLabel: '部门',
+                enabled: true,
+                focused: false,
+                editable: true,
+                isEmpty: deptValue === RAW_SECRET_DEPT,
+                localValueSha256: createHash('sha256').update(deptValue, 'utf8').digest('hex'),
+              }],
+            },
+            {
+              windowIndex: 1,
+              title: '联系人草稿',
+              document: 'contact.draft',
+              controls: [{
+                windowIndex: 1,
+                role: 'AXTextField',
+                identifier: 'fixture-contact-field',
+                staticLabel: '联系人',
+                enabled: true,
+                focused: false,
+                editable: true,
+                isEmpty: contactValue === RAW_SECRET_CONTACT,
+                localValueSha256: createHash('sha256').update(contactValue, 'utf8').digest('hex'),
+              }],
+            },
+          ],
+        }
+      },
+      async pointToControl() {
+        return { ok: true, fallbackToText: false, detail: 'highlighted' }
+      },
+      async proposeEdit(input) {
+        appliedEdits.push({
+          windowIndex: input.windowIndex,
+          controlIdentifier: input.controlIdentifier,
+          newValue: input.newValue,
+        })
+        if (input.windowIndex === 0) deptValue = input.newValue
+        if (input.windowIndex === 1) contactValue = input.newValue
+        return { outcome: 'verified', detail: 'readback matched without focus change' }
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-two-window-edit',
+      taskText,
+      appDisplayName: 'Training Fixture',
+      mode: 'edit',
+      imagePolicy: 'text-only',
+      helper,
+      turnProvider,
+      checkReadOnlyBeforeConfirm: true,
+    })
+
+    expect(run.result.ok).toBe(true)
+    expect(run.result.outcome).toBe('completed')
+    expect(run.result.verifiedEdits).toBe(2)
+    expect(run.result.text).toBe('Department and contact filled in. Form not submitted.')
+    expect(appliedEdits).toEqual([
+      { windowIndex: 0, controlIdentifier: 'fixture-dept-field', newValue: 'Community Services' },
+      { windowIndex: 1, controlIdentifier: 'fixture-contact-field', newValue: 'Lin' },
+    ])
+    assertStrictWireInvariants(run, 'sess-replay-two-window-edit', true)
+
+    expect(run.reopenBeforeConfirm?.policyResult.visible).toBe(false)
+    expect(run.reopenAfterConfirm.header.cwd).toBeUndefined()
+    expect(run.reopenAfterConfirm.policyResult).toEqual({
+      visible: true,
+      readOnly: true,
+      displayTitle: 'Training Fixture',
+    })
+    expect(run.reopenAfterConfirm.sqliteSnapshot.status).toBe('ok')
+    if (run.reopenAfterConfirm.sqliteSnapshot.status === 'ok') {
+      expect(run.reopenAfterConfirm.sqliteSnapshot.actions).toHaveLength(2)
+      expect(run.reopenAfterConfirm.sqliteSnapshot.actions.every(a => a.phase === 'verified')).toBe(true)
+    }
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'two-window-edit', run })
+  })
+
+  it('replays focused-field refusal, takeover pause, stale Resume rejection, valid native Resume, and stale controlRef refusal', async () => {
+    const scenarioName = 'refusal-and-interruption'
+    let runtime: DesktopAssistRuntime | undefined
+    let currentRevSeq = 1
+    let staleResumeRejected = false
+    let editAttempts = 0
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Fill Department with Community Services if unfocused.',
+      (turnIndex, body) => {
+        const refs = extractLiveControlRefs(body)
+        if (turnIndex === 0) {
+          /* First attempt hits a focused field -> refused-focused -> pauses runtime. */
+          return sseMessage(1, [{
+            type: 'tool_use',
+            name: 'propose_edit',
+            input: { controlRef: refs[0] ?? 'ctrl_missing', requestedValue: 'Community Services' },
+          }])
+        }
+        if (turnIndex === 1) {
+          /* After valid native Resume, attempt an intentionally stale ref first to prove rejection. */
+          return sseMessage(2, [{
+            type: 'tool_use',
+            name: 'propose_edit',
+            input: { controlRef: 'ctrl_stale_ref', requestedValue: 'Should Be Declined' },
+          }])
+        }
+        return sseMessage(3, [{
+          type: 'text',
+          text: 'Manual edit preserved. Task completed without overwriting your input.',
+        }])
+      },
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: currentRevSeq,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: '报名表草稿',
+            document: 'form.draft',
+            controls: [{
+              windowIndex: 0,
+              role: 'AXTextField',
+              identifier: 'fixture-dept-field',
+              staticLabel: '部门',
+              enabled: true,
+              focused: currentRevSeq === 1,
+              editable: true,
+              isEmpty: currentRevSeq === 1,
+              localValueSha256: createHash('sha256').update(currentRevSeq === 1 ? '' : 'User Manual Entry', 'utf8').digest('hex'),
+            }],
+          }],
+        }
+      },
+      async pointToControl() {
+        return { ok: true, fallbackToText: true, detail: 'text' }
+      },
+      async proposeEdit() {
+        editAttempts += 1
+        /* Schedule native Resume after focused refusal pauses the task; first verify stale seq is rejected. */
+        currentRevSeq = 2
+        setTimeout(() => {
+          if (runtime === undefined) return
+          try {
+            runtime.resumeFromNative(0)
+          } catch {
+            staleResumeRejected = true
+          }
+          runtime.resumeFromNative(2)
+        }, 25)
+        return { outcome: 'refused-focused', detail: 'target control has keyboard focus' }
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-refusal-interruption',
+      taskText,
+      appDisplayName: 'Training Fixture',
+      mode: 'edit',
+      imagePolicy: 'text-only',
+      helper,
+      turnProvider,
+      onRuntimeReady: (rt) => { runtime = rt },
+    })
+
+    expect(run.result.ok).toBe(true)
+    expect(run.result.outcome).toBe('completed')
+    expect(run.result.verifiedEdits).toBe(0)
+    expect(editAttempts).toBe(1)
+    expect(staleResumeRejected).toBe(true)
+    assertStrictWireInvariants(run, 'sess-replay-refusal-interruption', true)
+    expect(run.rawSessionLog).toContain('Finish editing this field, then select Resume')
+    expect(run.rawSessionLog).toContain('Edit declined')
+
+    expect(run.reopenAfterConfirm.sqliteSnapshot.status).toBe('ok')
+    if (run.reopenAfterConfirm.sqliteSnapshot.status === 'ok') {
+      expect(run.reopenAfterConfirm.sqliteSnapshot.actions).toHaveLength(1)
+      const action = run.reopenAfterConfirm.sqliteSnapshot.actions[0]!
+      expect(action.phase).toBe('not-submitted')
+      expect(reconcileAssistActionOutcome(action, 'succeeded', true, true)).toMatchObject({
+        label: 'Edit not submitted',
+        recoveryEligible: false,
+      })
+    }
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'two-window-edit', run })
+  })
+
+  it('replays revoked-after-submission unknown outcome, unconfirmed teardown hiding history, and recovery eligibility', async () => {
+    const scenarioName = 'missing-ack-and-unknown'
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Enter Community Services in Department.',
+      (turnIndex, body) => {
+        const refs = extractLiveControlRefs(body)
+        if (turnIndex === 0) {
+          return sseMessage(1, [{
+            type: 'tool_use',
+            name: 'propose_edit',
+            input: { controlRef: refs[0] ?? 'ctrl_missing', requestedValue: 'Community Services' },
+          }])
+        }
+        return sseMessage(2, [{
+          type: 'text',
+          text: 'The edit outcome is unknown because interruption arrived after submission. Please check the field.',
+        }])
+      },
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: '报名表草稿',
+            document: 'form.draft',
+            controls: [{
+              windowIndex: 0,
+              role: 'AXTextField',
+              identifier: 'fixture-dept-field',
+              staticLabel: '部门',
+              enabled: true,
+              focused: false,
+              editable: true,
+              isEmpty: true,
+              localValueSha256: createHash('sha256').update('', 'utf8').digest('hex'),
+            }],
+          }],
+        }
+      },
+      async pointToControl() {
+        return { ok: true, fallbackToText: true, detail: 'text' }
+      },
+      async proposeEdit() {
+        return { outcome: 'revoked-after-submission', detail: 'takeover arrived after AX setter submission' }
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-missing-ack-unknown',
+      taskText,
+      appDisplayName: 'Training Fixture',
+      mode: 'edit',
+      imagePolicy: 'text-only',
+      helper,
+      turnProvider,
+    })
+
+    /* Unresolved outcome keeps ok=false and omits confirmTeardown -> history stays hidden until confirmed! */
+    expect(run.result.ok).toBe(false)
+    expect(run.result.outcome).toBe('unresolved')
+    expect(run.result.verifiedEdits).toBe(0)
+    assertStrictWireInvariants(run, 'sess-replay-missing-ack-unknown', true)
+    expect(run.rawSessionLog).toContain('Result unknown. Check the field')
+
+    expect(run.reopenAfterConfirm.header.cwd).toBeUndefined()
+    expect(run.reopenAfterConfirm.policyResult.visible).toBe(false)
+    expect(run.reopenAfterConfirm.sqliteSnapshot.status).toBe('ok')
+    if (run.reopenAfterConfirm.sqliteSnapshot.status === 'ok') {
+      expect(run.reopenAfterConfirm.sqliteSnapshot.tasks[0]?.teardownConfirmed).toBe(false)
+      expect(run.reopenAfterConfirm.sqliteSnapshot.actions).toHaveLength(1)
+      const action = run.reopenAfterConfirm.sqliteSnapshot.actions[0]!
+      expect(action.phase).toBe('possibly-submitted')
+      expect(reconcileAssistActionOutcome(action, 'succeeded', false, true)).toMatchObject({
+        label: 'Result unknown. Check the field',
+        recoveryEligible: false,
+      })
+      expect(reconcileAssistActionOutcome(action, 'succeeded', true, true)).toMatchObject({
+        label: 'Result unknown. Check the field',
+        recoveryEligible: true,
+      })
+    }
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'two-window-edit', run })
+  })
+
+  it('replays text-only fallback when highlight space is too tight and image assistance is withheld', async () => {
+    const scenarioName = 'text-only-fallback'
+    let runtime: DesktopAssistRuntime | undefined
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Show me how to create a pivot table in the spreadsheet toolbar.',
+      (turnIndex, body) => {
+        const refs = extractLiveControlRefs(body)
+        if (turnIndex === 0) {
+          return sseMessage(1, [{
+            type: 'tool_use',
+            name: 'point_to_control',
+            input: { controlRef: refs[0] ?? 'ctrl_missing', instruction: 'Select Insert -> PivotTable' },
+          }])
+        }
+        return sseMessage(2, [{
+          type: 'text',
+          text: 'Space is too tight for an overlay arrow. Open the Insert tab in the workbook window and choose PivotTable.',
+        }])
+      },
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: '预算表.xlsx',
+            document: 'budget.xlsx',
+            controls: [{
+              windowIndex: 0,
+              role: 'AXButton',
+              identifier: 'ribbon-insert-tab',
+              staticLabel: 'Insert',
+              enabled: true,
+              focused: false,
+              editable: false,
+              isEmpty: false,
+            }],
+          }],
+        }
+      },
+      async pointToControl() {
+        return { ok: true, fallbackToText: true, detail: 'insufficient margin for arrow placement; text fallback' }
+      },
+      async proposeEdit() {
+        throw new Error('proposeEdit forbidden in guide text-only fallback')
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-text-only-fallback',
+      taskText,
+      appDisplayName: 'Spreadsheet Fixture',
+      mode: 'guide',
+      imagePolicy: 'text-only',
+      policyOverrides: { imageAssistEnabled: true },
+      helper,
+      turnProvider,
+      onRuntimeReady: (rt) => { runtime = rt },
+    })
+
+    expect(run.result.ok).toBe(true)
+    expect(run.result.outcome).toBe('completed')
+    assertStrictWireInvariants(run, 'sess-replay-text-only-fallback', true)
+
+    /* Verify masked image attachment is refused under text-only task policy even when sealed policy allows images. */
+    expect(runtime).toBeDefined()
+    const attachAttempt = await runtime!.attachMaskedView({
+      observationId: 'obs_text_only',
+      pngBytes: Buffer.from([137, 80, 78, 71]),
+      width: 10,
+      height: 10,
+      maskedVerified: true,
+      expectedGeneration: runtime!.getGrantGeneration(),
+      logReference: async () => {},
+    })
+    expect(attachAttempt.stored).toBe(false)
+    expect(attachAttempt.reason).toBe('text-only mode')
+    expect(run.reopenAfterConfirm.policyResult).toEqual({
+      visible: true,
+      readOnly: true,
+      displayTitle: 'Spreadsheet Fixture',
+    })
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'guide-me', run })
+  })
+
+  it('replays context-limit termination cleanly with zero retries or auxiliary title inference', async () => {
+    const scenarioName = 'context-limit-end'
+
+    const { taskText, turnProvider } = await resolveReplayInputs(
+      scenarioName,
+      'Review all fields across the long registration form.',
+      () => ({
+        kind: 'http-error',
+        status: 400,
+        body: {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'prompt is too long: maximum context length exceeded',
+          },
+        },
+      }),
+    )
+
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: '长表单草稿',
+            document: 'long-form.draft',
+            controls: [{
+              windowIndex: 0,
+              role: 'AXTextField',
+              identifier: 'fixture-dept-field',
+              staticLabel: '部门',
+              enabled: true,
+              focused: false,
+              editable: true,
+              isEmpty: true,
+            }],
+          }],
+        }
+      },
+      async pointToControl() {
+        return { ok: true, fallbackToText: true, detail: 'text' }
+      },
+      async proposeEdit() {
+        throw new Error('proposeEdit forbidden in guide mode')
+      },
+    }
+
+    const run = await runDesktopAssistReplayScenario({
+      sessionId: 'sess-replay-context-limit-end',
+      taskText,
+      appDisplayName: 'Training Fixture',
+      mode: 'guide',
+      imagePolicy: 'text-only',
+      helper,
+      turnProvider,
+    })
+
+    expect(run.result.ok).toBe(false)
+    expect(run.result.outcome).toBe('error')
+    expect(run.result.error).toMatch(/context length/i)
+    /* Exactly 1 HTTP attempt — zero retries and zero auxiliary title-generation calls! */
+    expect(run.capturedRequests).toHaveLength(1)
+    assertStrictWireInvariants(run, 'sess-replay-context-limit-end', true)
+    expect(run.reopenAfterConfirm.header.cwd).toBeUndefined()
+    expect(run.reopenAfterConfirm.policyResult.visible).toBe(false)
+
+    await verifyOrRefreshSnapshot({ scenarioName, headerPinScenario: 'guide-me', run })
+  })
+})
