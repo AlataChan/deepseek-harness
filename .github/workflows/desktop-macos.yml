@@ -77,7 +77,7 @@ jobs:
       - name: Verify desktop release decisions and native unsigned refusal
         shell: pwsh
         run: |
-          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts scripts/sign-desktop-macos.spec.ts scripts/prepare-cua-driver-macos.spec.ts scripts/verify-desktop-operation-prepared-cua.spec.ts scripts/verify-desktop-macos-gates.spec.ts --maxWorkers=2
+          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts scripts/desktop-signing-readiness.spec.ts scripts/desktop-macos-preparation.spec.ts scripts/desktop-publication-workflow.spec.ts scripts/sign-desktop-macos.spec.ts scripts/prepare-cua-driver-macos.spec.ts scripts/verify-desktop-operation-prepared-cua.spec.ts scripts/verify-macos-installer-delta.spec.ts scripts/verify-desktop-macos-gates.spec.ts --maxWorkers=2
           if ($LASTEXITCODE -ne 0) { throw "Desktop release controls failed" }
       - name: Build workspace libraries and clients
         run: pnpm run build
@@ -102,7 +102,45 @@ jobs:
             echo "CUA_DRIVER_ARCHIVE=$cua_archive" >> "$GITHUB_ENV"
           fi
       - name: Assemble and verify application before importing credentials
-        run: bash scripts/build-dmg.sh --arch "$DSH_BUILD_ARCH" --prepare-only
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ "$DSH_BUILD_ARCH" == "arm64" && "$DSH_DESKTOP_CUA_MODE" != "excluded-baseline" ]]; then
+            baseline_root="$RUNNER_TEMP/installer-baseline"
+            baseline_app="$baseline_root/app/octopus_DSH.app"
+            baseline_dir="$baseline_root/dmg"
+            cand_meta="$RUNNER_TEMP/installer-candidate/candidate.delta-meta.json"
+            rm -rf "$baseline_root" "$RUNNER_TEMP/installer-candidate"
+            mkdir -p "$(dirname "$baseline_app")" "$baseline_dir" "$(dirname "$cand_meta")"
+            chmod 700 "$baseline_root" "$baseline_dir" "$RUNNER_TEMP/installer-candidate"
+            ditto "apps/desktop/src-tauri/target/release/bundle/macos/octopus_DSH.app" "$baseline_app"
+            echo "DSH_BASELINE_APP=$baseline_app" >> "$GITHUB_ENV"
+            echo "DSH_BASELINE_ARTIFACT_DIR=$baseline_dir" >> "$GITHUB_ENV"
+            echo "DSH_CANDIDATE_DELTA_META=$cand_meta" >> "$GITHUB_ENV"
+            bash scripts/build-dmg.sh \
+              --arch "$DSH_BUILD_ARCH" \
+              --cua-mode excluded-baseline \
+              --app-bundle "$baseline_app" \
+              --artifact-dir "$baseline_dir" \
+              --prepare-only
+            bash scripts/build-dmg.sh \
+              --arch "$DSH_BUILD_ARCH" \
+              --cua-mode "$DSH_DESKTOP_CUA_MODE" \
+              --prepare-only
+          elif [[ "$DSH_DESKTOP_CUA_MODE" == "excluded-baseline" ]]; then
+            baseline_dir="$RUNNER_TEMP/installer-baseline/dmg"
+            rm -rf "$RUNNER_TEMP/installer-baseline"
+            mkdir -p "$baseline_dir"
+            chmod 700 "$RUNNER_TEMP/installer-baseline" "$baseline_dir"
+            echo "DSH_BASELINE_ARTIFACT_DIR=$baseline_dir" >> "$GITHUB_ENV"
+            bash scripts/build-dmg.sh \
+              --arch "$DSH_BUILD_ARCH" \
+              --cua-mode excluded-baseline \
+              --artifact-dir "$baseline_dir" \
+              --prepare-only
+          else
+            bash scripts/build-dmg.sh --arch "$DSH_BUILD_ARCH" --cua-mode "$DSH_DESKTOP_CUA_MODE" --prepare-only
+          fi
       - name: Import public Developer ID and notary credentials
         if: inputs.build_mode == 'public'
         env:
@@ -133,7 +171,33 @@ jobs:
       - name: Check public signing prerequisites
         run: node --import tsx/esm scripts/verify-desktop-release.ts preflight "$DSH_DESKTOP_BUILD_MODE" "macos-$DSH_BUILD_ARCH"
       - name: Assemble DMG with freshly frozen sidecar
-        run: bash scripts/build-dmg.sh --arch "$DSH_BUILD_ARCH" --sign-prepared
+        run: |
+          set -eu
+          if [[ "$DSH_BUILD_ARCH" == "arm64" && "$DSH_DESKTOP_CUA_MODE" != "excluded-baseline" ]]; then
+            [[ -n "${DSH_BASELINE_APP:-}" && -n "${DSH_BASELINE_ARTIFACT_DIR:-}" && -n "${DSH_CANDIDATE_DELTA_META:-}" ]] \
+              || { printf 'Missing prepared excluded-baseline paths for installer size delta gate\n' >&2; exit 1; }
+            bash scripts/build-dmg.sh \
+              --arch "$DSH_BUILD_ARCH" \
+              --cua-mode excluded-baseline \
+              --app-bundle "$DSH_BASELINE_APP" \
+              --artifact-dir "$DSH_BASELINE_ARTIFACT_DIR" \
+              --sign-prepared
+            bash scripts/build-dmg.sh \
+              --arch "$DSH_BUILD_ARCH" \
+              --cua-mode "$DSH_DESKTOP_CUA_MODE" \
+              --delta-meta-out "$DSH_CANDIDATE_DELTA_META" \
+              --sign-prepared
+          elif [[ "$DSH_DESKTOP_CUA_MODE" == "excluded-baseline" ]]; then
+            [[ -n "${DSH_BASELINE_ARTIFACT_DIR:-}" ]] \
+              || { printf 'Missing private DSH_BASELINE_ARTIFACT_DIR for excluded-baseline\n' >&2; exit 1; }
+            bash scripts/build-dmg.sh \
+              --arch "$DSH_BUILD_ARCH" \
+              --cua-mode excluded-baseline \
+              --artifact-dir "$DSH_BASELINE_ARTIFACT_DIR" \
+              --sign-prepared
+          else
+            bash scripts/build-dmg.sh --arch "$DSH_BUILD_ARCH" --cua-mode "$DSH_DESKTOP_CUA_MODE" --sign-prepared
+          fi
       - name: Remove public macOS signing keychain
         if: always() && inputs.build_mode == 'public'
         run: |
@@ -142,6 +206,49 @@ jobs:
       - name: Verify mounted desktop bundle
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          team_args=()
+          if [[ "$DSH_DESKTOP_BUILD_MODE" == "public" ]]; then
+            [[ -n "${DSH_MAC_TEAM_ID:-}" ]] || { printf 'Mounted public verification requires DSH_MAC_TEAM_ID\n' >&2; exit 1; }
+            team_args=(--team-id "$DSH_MAC_TEAM_ID")
+          fi
+          if [[ "$DSH_DESKTOP_CUA_MODE" == "excluded-baseline" ]]; then
+            dist_dmgs=(dist/*.dmg dist/*.dmg.release.json)
+            [[ ${#dist_dmgs[@]} == 0 ]] || { printf 'excluded-baseline must never write product DMGs or manifests into dist/\n' >&2; exit 1; }
+            baseline_images=("$DSH_BASELINE_ARTIFACT_DIR"/*-excluded-baseline-*.dmg)
+            [[ ${#baseline_images[@]} == 1 ]] || { printf 'Expected exactly 1 private excluded-baseline DMG, found %s\n' "${#baseline_images[@]}" >&2; exit 1; }
+            mountpoint="$(mktemp -d)"
+            installed="$RUNNER_TEMP/installed-baseline-check"
+            cleanup_baseline() {
+              local status=$?
+              if mount | grep -Fq " on $mountpoint "; then
+                if ! hdiutil detach "$mountpoint"; then status=1; fi
+              fi
+              rm -rf "$mountpoint" "$installed" "$RUNNER_TEMP/installer-baseline"
+              return "$status"
+            }
+            trap cleanup_baseline EXIT
+            hdiutil verify "${baseline_images[0]}"
+            hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "${baseline_images[0]}"
+            bash scripts/verify-desktop-bundle.sh \
+              --phase mounted \
+              --mode "$DSH_DESKTOP_BUILD_MODE" \
+              ${team_args[@]+"${team_args[@]}"} \
+              --cua-mode excluded-baseline \
+              "$mountpoint/octopus_DSH.app"
+            mkdir -p "$installed"
+            ditto "$mountpoint/octopus_DSH.app" "$installed/octopus_DSH.app"
+            if [[ "$DSH_DESKTOP_BUILD_MODE" == "internal" ]]; then
+              xattr -cr "$installed/octopus_DSH.app"
+            fi
+            node --import tsx/esm scripts/verify-desktop-macos-gates.ts verify-installed \
+              "$installed/octopus_DSH.app" \
+              --arch "$DSH_BUILD_ARCH" \
+              --mode "$DSH_DESKTOP_BUILD_MODE" \
+              ${team_args[@]+"${team_args[@]}"} \
+              --cua-mode excluded-baseline
+            exit 0
+          fi
           images=(dist/*.dmg)
           manifests=(dist/*.dmg.release.json)
           [[ ${#images[@]} == 1 ]] || { printf 'Expected exactly 1 DMG in dist/, found %s\n' "${#images[@]}" >&2; exit 1; }
@@ -161,11 +268,6 @@ jobs:
           trap cleanup EXIT
           hdiutil verify "${images[0]}"
           hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "${images[0]}"
-          team_args=()
-          if [[ "$DSH_DESKTOP_BUILD_MODE" == "public" ]]; then
-            [[ -n "${DSH_MAC_TEAM_ID:-}" ]] || { printf 'Mounted public verification requires DSH_MAC_TEAM_ID\n' >&2; exit 1; }
-            team_args=(--team-id "$DSH_MAC_TEAM_ID")
-          fi
           node --import tsx/esm scripts/verify-desktop-macos-gates.ts verify-mounted-manifest \
             "${manifests[0]}" "${images[0]}" "$mountpoint/octopus_DSH.app" \
             --mode "$DSH_DESKTOP_BUILD_MODE" \
@@ -198,7 +300,62 @@ jobs:
             --cua-mode "$DSH_DESKTOP_CUA_MODE" \
             ${cua_prep_args[@]+"${cua_prep_args[@]}"} \
             ${qualify_args[@]+"${qualify_args[@]}"}
+      - name: Verify compressed installer size delta against excluded-baseline
+        if: inputs.architecture != 'x64' && inputs.cua_mode != 'excluded-baseline'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          [[ "$DSH_BUILD_ARCH" == "arm64" && "$DSH_DESKTOP_CUA_MODE" != "excluded-baseline" ]] || exit 0
+          [[ -n "${DSH_BASELINE_ARTIFACT_DIR:-}" && -n "${DSH_CANDIDATE_DELTA_META:-}" ]] \
+            || { printf 'Missing private excluded-baseline artifact dir or candidate delta metadata\n' >&2; exit 1; }
+          images=(dist/*.dmg)
+          manifests=(dist/*.dmg.release.json)
+          baseline_images=("$DSH_BASELINE_ARTIFACT_DIR"/*-excluded-baseline-*.dmg)
+          [[ ${#images[@]} == 1 ]] || { printf 'Expected exactly 1 candidate DMG in dist/, found %s\n' "${#images[@]}" >&2; exit 1; }
+          [[ ${#manifests[@]} == 1 ]] || { printf 'Expected exactly 1 candidate manifest in dist/, found %s\n' "${#manifests[@]}" >&2; exit 1; }
+          [[ ${#baseline_images[@]} == 1 ]] || { printf 'Expected exactly 1 private excluded-baseline DMG, found %s\n' "${#baseline_images[@]}" >&2; exit 1; }
+          cand_mount="$(mktemp -d)"
+          base_mount="$(mktemp -d)"
+          cleanup_delta() {
+            local status=$?
+            for mp in "$cand_mount" "$base_mount"; do
+              if mount | grep -Fq " on $mp "; then
+                if ! hdiutil detach "$mp"; then status=1; fi
+              fi
+              rm -rf "$mp"
+            done
+            rm -rf "$RUNNER_TEMP/installer-baseline" "$RUNNER_TEMP/installer-candidate"
+            return "$status"
+          }
+          trap cleanup_delta EXIT
+          hdiutil verify "${baseline_images[0]}"
+          hdiutil attach -readonly -nobrowse -mountpoint "$base_mount" "${baseline_images[0]}"
+          hdiutil attach -readonly -nobrowse -mountpoint "$cand_mount" "${images[0]}"
+          team_args=()
+          if [[ "$DSH_DESKTOP_BUILD_MODE" == "public" ]]; then
+            [[ -n "${DSH_MAC_TEAM_ID:-}" ]] || { printf 'Mounted public verification requires DSH_MAC_TEAM_ID\n' >&2; exit 1; }
+            team_args=(--team-id "$DSH_MAC_TEAM_ID")
+          fi
+          bash scripts/verify-desktop-bundle.sh \
+            --phase mounted \
+            --mode "$DSH_DESKTOP_BUILD_MODE" \
+            ${team_args[@]+"${team_args[@]}"} \
+            --cua-mode excluded-baseline \
+            "$base_mount/octopus_DSH.app"
+          node --import tsx/esm scripts/verify-macos-installer-delta.ts verify-delta \
+            --candidate-dmg "${images[0]}" \
+            --candidate-manifest "${manifests[0]}" \
+            --candidate-app "$cand_mount/octopus_DSH.app" \
+            --candidate-meta "$DSH_CANDIDATE_DELTA_META" \
+            --baseline-dmg "${baseline_images[0]}" \
+            --baseline-proof "${baseline_images[0]}.baseline-proof.json" \
+            --baseline-app "$base_mount/octopus_DSH.app" \
+            --cua-mode "$DSH_DESKTOP_CUA_MODE" \
+            --arch "$DSH_BUILD_ARCH" \
+            --mode "$DSH_DESKTOP_BUILD_MODE" \
+            --max-delta-bytes 15000000
       - name: Upload the disk image
+        if: inputs.cua_mode != 'excluded-baseline'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.DSH_BUILD_ARTIFACT_NAME }}

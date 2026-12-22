@@ -916,6 +916,7 @@ describe('off-by-one 15 MB installer size delta limit and macOS workflow control
     const prebuildTests = steps.find(s => s.run?.includes('scripts/verify-desktop-macos-gates.spec.ts'))
     expect(prebuildTests?.run).toContain('scripts/prepare-cua-driver-macos.spec.ts')
     expect(prebuildTests?.run).toContain('scripts/verify-desktop-operation-prepared-cua.spec.ts')
+    expect(prebuildTests?.run).toContain('scripts/verify-macos-installer-delta.spec.ts')
 
     const fetchStep = steps.find(s => s.name === 'Fetch pinned desktop-operation archives')
     expect(fetchStep?.run).toContain('download-prep')

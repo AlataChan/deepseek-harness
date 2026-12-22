@@ -16,7 +16,7 @@
 #
 # Prerequisites: built Tauri app, pnpm, node, create-dmg (brew install create-dmg)
 # Public mode requires preparation/readiness before credential import; signing never runs bundled code.
-# Usage: bash scripts/build-dmg.sh [--arch arm64|x64] [--cua-mode bundled|download-prep|excluded-baseline] [--prepare-only|--sign-prepared] [--assist-operator-readiness]
+# Usage: bash scripts/build-dmg.sh [--arch arm64|x64] [--cua-mode bundled|download-prep|excluded-baseline] [--prepare-only|--sign-prepared] [--assist-operator-readiness] [--app-bundle <path>] [--artifact-dir <path>] [--delta-meta-out <path>]
 
 set -euo pipefail
 
@@ -28,6 +28,12 @@ PHASE_SET=0
 CUA_MODE="${DSH_DESKTOP_CUA_MODE:-bundled}"
 CUA_MODE_SET=0
 ASSIST_OPERATOR_READINESS=0
+APP_BUNDLE_ARG=""
+APP_BUNDLE_SET=0
+ARTIFACT_DIR_ARG=""
+ARTIFACT_DIR_SET=0
+DELTA_META_OUT=""
+DELTA_META_SET=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch)
@@ -45,6 +51,15 @@ while [[ $# -gt 0 ]]; do
     --assist-operator-readiness)
       [[ "$ASSIST_OPERATOR_READINESS" == 0 ]] || { printf 'Duplicate --assist-operator-readiness flag\n' >&2; exit 1; }
       ASSIST_OPERATOR_READINESS=1; shift ;;
+    --app-bundle)
+      [[ "$APP_BUNDLE_SET" == 0 ]] || { printf 'Duplicate --app-bundle argument\n' >&2; exit 1; }
+      APP_BUNDLE_ARG="${2:?Missing --app-bundle value}"; APP_BUNDLE_SET=1; shift 2 ;;
+    --artifact-dir)
+      [[ "$ARTIFACT_DIR_SET" == 0 ]] || { printf 'Duplicate --artifact-dir argument\n' >&2; exit 1; }
+      ARTIFACT_DIR_ARG="${2:?Missing --artifact-dir value}"; ARTIFACT_DIR_SET=1; shift 2 ;;
+    --delta-meta-out)
+      [[ "$DELTA_META_SET" == 0 ]] || { printf 'Duplicate --delta-meta-out argument\n' >&2; exit 1; }
+      DELTA_META_OUT="${2:?Missing --delta-meta-out value}"; DELTA_META_SET=1; shift 2 ;;
     arm64|x64)
       [[ "$ARCH_SET" == 0 ]] || { printf 'Duplicate or conflicting architecture argument\n' >&2; exit 1; }
       ARCH="$1"; ARCH_SET=1; shift ;;
@@ -59,7 +74,7 @@ done
 
 NODE_VERSION="24.14.0"
 APP_NAME="octopus_DSH"
-APP_BUNDLE="$REPO_ROOT/apps/desktop/src-tauri/target/release/bundle/macos/${APP_NAME}.app"
+APP_BUNDLE="${APP_BUNDLE_ARG:-$REPO_ROOT/apps/desktop/src-tauri/target/release/bundle/macos/${APP_NAME}.app}"
 BUILD_MODE="${DSH_DESKTOP_BUILD_MODE:-internal}"
 if [[ "$BUILD_MODE" == public && "$PHASE" == complete ]]; then
   printf 'Public builds require --prepare-only before importing credentials, then --sign-prepared.\n' >&2
@@ -80,10 +95,29 @@ if [[ "$ASSIST_OPERATOR_READINESS" == 1 ]]; then
     exit 1
   fi
 fi
-ARTIFACT_DIR="${DSH_DESKTOP_ARTIFACT_DIR:-$REPO_ROOT/dist}"
+if [[ "$CUA_MODE" == excluded-baseline ]]; then
+  ARTIFACT_DIR="${ARTIFACT_DIR_ARG:-${DSH_DESKTOP_BASELINE_ARTIFACT_DIR:-$REPO_ROOT/dist-baseline}}"
+  node -e '
+    const { resolve, relative, isAbsolute } = require("node:path");
+    const dist = resolve(process.argv[1]);
+    const out = resolve(process.argv[2]);
+    const rel = relative(dist, out);
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+      console.error("Refusing to write excluded-baseline DMG inside product dist directory: " + out);
+      process.exit(1);
+    }
+  ' "$REPO_ROOT/dist" "$ARTIFACT_DIR"
+else
+  ARTIFACT_DIR="${ARTIFACT_DIR_ARG:-${DSH_DESKTOP_ARTIFACT_DIR:-$REPO_ROOT/dist}}"
+fi
 RELEASE_VERSION="$(node -p "require('$REPO_ROOT/apps/cli/package.json').version")"
-DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}.dmg"
-if [[ "$BUILD_MODE" == public ]]; then DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}-${RELEASE_VERSION}-macos-${ARCH}.dmg"; fi
+if [[ "$CUA_MODE" == excluded-baseline ]]; then
+  DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}-excluded-baseline-${BUILD_MODE}-macos-${ARCH}.dmg"
+elif [[ "$BUILD_MODE" == public ]]; then
+  DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}-${RELEASE_VERSION}-macos-${ARCH}.dmg"
+else
+  DMG_OUTPUT="$ARTIFACT_DIR/${APP_NAME}.dmg"
+fi
 node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-release.ts" config-preflight "$BUILD_MODE" "macos-$ARCH"
 if [[ "$PHASE" == sign ]] && [[ -d "$APP_BUNDLE" || -e "${APP_BUNDLE}.operator-readiness.json" || -L "${APP_BUNDLE}.operator-readiness.json" ]]; then
   node --import tsx/esm "$REPO_ROOT/scripts/verify-desktop-macos-gates.ts" verify-no-operator-readiness-residue "$APP_BUNDLE" \
@@ -469,11 +503,10 @@ ok "Bundle signature verified ($BUILD_MODE)"
 
 info "Creating DMG..."
 mkdir -p "$(dirname "$DMG_OUTPUT")"
-rm -f "$DMG_OUTPUT"
+rm -f "$DMG_OUTPUT" "${DMG_OUTPUT}.release.json" "${DMG_OUTPUT}.baseline-proof.json"
 
-STAGE="$REPO_ROOT/dist/.cache/dmg-root"
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/dsh-dmg-root.XXXXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
 node "$REPO_ROOT/scripts/stage-desktop-dmg.mjs" "$BUILD_MODE" "$APP_BUNDLE" "$STAGE"
 DMG_HELPER_ARGS=()
 if [[ "$BUILD_MODE" == internal ]]; then
@@ -481,6 +514,8 @@ if [[ "$BUILD_MODE" == internal ]]; then
   DMG_HELPER_ARGS=(--icon "安装并打开.command" 560 180)
 fi
 
+DMG_GENERATOR="hdiutil-udzo"
+DMG_COMPRESSION="UDZO"
 if command -v create-dmg &>/dev/null; then
   create-dmg \
     --volname "$APP_NAME" \
@@ -494,6 +529,7 @@ if command -v create-dmg &>/dev/null; then
     "$STAGE" || true
   # create-dmg exits 2 when signing is skipped; the DMG is still usable
   if [[ -f "$DMG_OUTPUT" ]]; then
+    DMG_GENERATOR="create-dmg"
     ok "DMG created at $DMG_OUTPUT"
   else
     hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_OUTPUT"
@@ -505,6 +541,26 @@ else
 fi
 
 echo ""
+CARGO_TAURI_BIN="$REPO_ROOT/apps/desktop/src-tauri/target/release/dsh-desktop"
+if [[ "$CUA_MODE" == excluded-baseline ]]; then
+  if [[ "$BUILD_MODE" == public ]]; then
+    /usr/bin/codesign --force --sign "$DSH_MAC_SIGNING_IDENTITY" --timestamp "$DMG_OUTPUT"
+  fi
+  BASELINE_PROOF_OUT="${DELTA_META_OUT:-${DMG_OUTPUT}.baseline-proof.json}"
+  node --import tsx/esm "$REPO_ROOT/scripts/verify-macos-installer-delta.ts" record-baseline-proof \
+    --dmg "$DMG_OUTPUT" \
+    --app "$APP_BUNDLE" \
+    --tauri-bin "$CARGO_TAURI_BIN" \
+    --arch "$ARCH" \
+    --mode "$BUILD_MODE" \
+    --dmg-generator "$DMG_GENERATOR" \
+    --compression "$DMG_COMPRESSION" \
+    --out "$BASELINE_PROOF_OUT" \
+    || fail "Failed to record private excluded-baseline proof"
+  ok "Private excluded-baseline DMG ready (non-distributable, never notarized or uploaded): $DMG_OUTPUT"
+  exit 0
+fi
+
 if [[ "$BUILD_MODE" == public ]]; then
   /usr/bin/codesign --force --sign "$DSH_MAC_SIGNING_IDENTITY" --timestamp "$DMG_OUTPUT"
   xcrun notarytool submit "$DMG_OUTPUT" --keychain-profile "$DSH_NOTARY_PROFILE" --wait
@@ -512,6 +568,19 @@ if [[ "$BUILD_MODE" == public ]]; then
   xcrun stapler validate "$DMG_OUTPUT"
 fi
 node --import tsx/esm "$REPO_ROOT/scripts/desktop-release-cli.ts" manifest "$DMG_OUTPUT" "$RESOURCES" "macos-$ARCH" "$BUILD_MODE" "$DMG_OUTPUT.release.json" "$APP_BUNDLE"
+if [[ -n "$DELTA_META_OUT" ]]; then
+  node --import tsx/esm "$REPO_ROOT/scripts/verify-macos-installer-delta.ts" record-candidate-meta \
+    --dmg "$DMG_OUTPUT" \
+    --app "$APP_BUNDLE" \
+    --tauri-bin "$CARGO_TAURI_BIN" \
+    --cua-mode "$CUA_MODE" \
+    --arch "$ARCH" \
+    --mode "$BUILD_MODE" \
+    --dmg-generator "$DMG_GENERATOR" \
+    --compression "$DMG_COMPRESSION" \
+    --out "$DELTA_META_OUT" \
+    || fail "Failed to record candidate installer delta metadata"
+fi
 ok "Done! Distribute: $DMG_OUTPUT"
 echo ""
 echo "  微信发出后请附带这段话："
