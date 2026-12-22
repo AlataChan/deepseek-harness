@@ -19,7 +19,8 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveBackend, type BackendSpec } from './assets.ts'
 import type { DesktopAssistPolicyConfig } from './assist-config.ts'
 import {
-  createDarwinTeardownPlatformOps,
+  createDarwinAxCarrierLivenessChannel,
+  DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
   DesktopAssistService,
   verifyDarwinCarrierAncestry,
 } from './assist-host.ts'
@@ -166,8 +167,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   ctx.effect(() => unregister, 'desktop-operation.definition')
 
-  /* Mount plugin-owned DesktopAssistService (default-off): registers reserved preset admission guard,
-     live read-only cold history policy, cold history/recovery consumers, and fail-closed carrier launch controller. */
+  /* Mount plugin-owned DesktopAssistService (default-off): enforces immutable sealed policy ceiling
+     (writable profile config can only narrow, never widen), registers reserved preset admission guard,
+     non-blocking per-operation cold history policy, startup reconciliation, and fail-closed carrier launch. */
   const assistService = new DesktopAssistService(
     config.assist ?? {},
     spec.legacyOverrideLockPaths,
@@ -177,8 +179,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       dshHome: () => dshHomePath(),
       platform: () => process.platform,
       arch: () => process.arch,
-      teardownOps: createDarwinTeardownPlatformOps(),
+      teardownOps: DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER,
       verifyCarrierAncestry: verifyDarwinCarrierAncestry,
+      resolveAxCarrierLiveness: createDarwinAxCarrierLivenessChannel,
     },
   )
   ctx.provide('desktopAssist', assistService)

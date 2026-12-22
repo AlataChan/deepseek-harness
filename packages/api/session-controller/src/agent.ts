@@ -424,7 +424,7 @@ export class ApiSessionAgentController {
 
   private isReservedReadOnlyPreset(preset: string | undefined): boolean {
     return preset === 'desktop-assist'
-      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(preset) !== undefined
+      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(preset) !== undefined
   }
 
   private liveAgent(sessionId: SessionId): ApiSessionAgentResult | undefined {

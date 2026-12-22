@@ -9,12 +9,14 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { createReadStream } from 'node:fs'
+import { closeSync, createReadStream, createWriteStream } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   ASSIST_MAX_COMBINED_SHUTDOWN_MS,
   ASSIST_MAX_REVOCATION_BUDGET_MS,
+  intersectAssistPolicyWithSealedCeiling,
+  loadSealedAssistPolicy,
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
 } from './assist-config.ts'
@@ -331,6 +333,7 @@ export class ChainLivenessWatchdog {
 export interface SupervisedAssistLaunchOptions {
   readonly helperPath: string
   readonly helperArgs: readonly string[]
+  readonly helperConfig?: Record<string, unknown>
   readonly signingMode: AssistSigningVerificationMode
   readonly expectedTeamId?: string
   readonly policy: DesktopAssistPolicyConfig
@@ -338,12 +341,21 @@ export interface SupervisedAssistLaunchOptions {
   readonly ops?: AssistSupervisorRuntimeOps
 }
 
+function queryOwnPgid(): number {
+  if (process.platform === 'win32') return process.pid
+  const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
+  const parsed = Number(out.stdout.trim())
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
+}
+
 /**
  * Verify policy (`guideEnabled === true`) and helper signature under `signingMode`, then launch
- * the helper inside its own subordinate POSIX process group (`helperPgid === helperPid`),
- * automatically starting the shared monotonic liveness watchdog.
- * @param options - launch options, signing policy, and inherited lock/sentinel/token descriptors.
- * @returns running handle with watchdog, child PID/PGID, and clean stop control.
+ * the helper WITHOUT `detached`/`setsid` (helper establishes its own subordinate `helperPgid === helperPid`
+ * via `setpgid(0, 0)` on startup, preserving parent chain and Apple responsible-code attribution),
+ * writing `helperConfig` as line 1 on stdin and starting the shared monotonic liveness watchdog.
+ * Group signals (`-helperPgid`) are armed ONLY once a distinct `helperPgid !== supervisorPgid` is confirmed.
+ * @param options - launch options, signing policy, optional helper config, and inherited FDs.
+ * @returns running handle with watchdog, child PID/PGID, control writers, and bounded stop control.
  */
 export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOptions): {
   readonly child: ChildProcess
@@ -351,6 +363,9 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   readonly helperPgid: number
   readonly watchdog: ChainLivenessWatchdog
   readonly exited: Promise<number>
+  confirmSubordinatePgid(pgid: number): boolean
+  sendShellPong(): void
+  sendStop(): void
   stop(): Promise<void>
 } {
   const ops = options.ops ?? darwinAssistSupervisorOps
@@ -364,16 +379,17 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     throw new Error(`desktop-assist: refusing to launch unverified helper: ${sigCheck.error ?? 'signature invalid'}`)
   }
 
+  const ownPgid = queryOwnPgid()
   const stdio: Array<'pipe' | 'ignore' | number> = ['pipe', 'pipe', 'pipe']
   for (const fd of options.inheritedFds ?? []) {
     stdio.push(fd)
   }
 
-  /* `detached: true` on POSIX invokes setsid/setpgid so helper owns its own subordinate process group
-     (helperPgid === helperPid) and NEVER shares the parent supervisor's PGID. */
+  /* NEVER use `detached: true` (`setsid`): helper establishes `setpgid(0, 0)` on startup while
+     preserving the parent session and Apple responsible-code attribution chain. */
   const child = spawn(options.helperPath, [...options.helperArgs], {
     stdio,
-    detached: process.platform !== 'win32',
+    detached: false,
     env: {
       PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
       HOME: process.env.HOME ?? '',
@@ -381,23 +397,37 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     },
   })
 
+  if (options.helperConfig !== undefined && child.stdin !== null && !child.stdin.destroyed) {
+    child.stdin.on('error', () => { /* ignore EPIPE if helper exits before reading */ })
+    child.stdin.write(`${JSON.stringify(options.helperConfig)}\n`)
+  }
+
   const helperPid = child.pid ?? -1
   const helperPgid = helperPid
+  let pgidIsolated = false
   let childExited = false
   let retiredPgid = false
-  const exited = new Promise<number>((resolve) => {
+  const exited = new Promise<number>((resolveExit) => {
     child.once('error', () => {
       childExited = true
-      resolve(1)
+      resolveExit(1)
     })
     child.once('exit', (code) => {
       childExited = true
-      resolve(code ?? 1)
+      resolveExit(code ?? 1)
     })
   })
 
+  const confirmSubordinatePgid = (pgid: number): boolean => {
+    if (!Number.isInteger(pgid) || pgid <= 1 || pgid !== helperPid || pgid === ownPgid) {
+      return false
+    }
+    pgidIsolated = true
+    return true
+  }
+
   const probeGroupActive = (): boolean => {
-    if (helperPgid <= 0 || retiredPgid) return false
+    if (!pgidIsolated || helperPgid <= 1 || helperPgid === ownPgid || retiredPgid) return false
     const alive = ops.isProcessGroupAlive(helperPgid)
     if (!alive) retiredPgid = true
     return alive
@@ -405,21 +435,25 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
 
   const isGroupAndChildGone = (): boolean => childExited && !probeGroupActive()
 
+  const signalHelperOrGroup = (sig: NodeJS.Signals): void => {
+    if (probeGroupActive()) {
+      ops.killTarget(-helperPgid, sig)
+    } else if (!childExited && helperPid > 1 && helperPid !== process.pid) {
+      ops.killTarget(helperPid, sig)
+    }
+  }
+
   const watchdog = new ChainLivenessWatchdog(policy, {
     nowMs: ops.nowMs,
     onRevoke: () => {
-      if (probeGroupActive()) {
-        ops.killTarget(-helperPgid, 'SIGTERM')
-      } else if (!childExited && helperPid > 0) {
-        ops.killTarget(helperPid, 'SIGTERM')
+      if (child.stdin !== null && !child.stdin.destroyed) {
+        try { child.stdin.write('{"type":"stop"}\n') } catch { /* ignore */ }
+        try { child.stdin.end() } catch { /* ignore */ }
       }
+      signalHelperOrGroup('SIGTERM')
     },
     onForceKill: () => {
-      if (probeGroupActive()) {
-        ops.killTarget(-helperPgid, 'SIGKILL')
-      } else if (!childExited && helperPid > 0) {
-        ops.killTarget(helperPid, 'SIGKILL')
-      }
+      signalHelperOrGroup('SIGKILL')
     },
     isChildExited: isGroupAndChildGone,
   })
@@ -428,8 +462,7 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
   void exited.then(() => {
     if (isGroupAndChildGone()) {
       watchdog.markChildExited()
-    } else if (helperPgid > 0) {
-      /* Wait for any remaining group descendants to clear on next watchdog ticks. */
+    } else if (pgidIsolated && helperPgid > 1) {
       watchdog.evaluate()
     }
   })
@@ -440,10 +473,33 @@ export function launchSupervisedAssistHelper(options: SupervisedAssistLaunchOpti
     helperPgid,
     watchdog,
     exited,
+    confirmSubordinatePgid,
+    sendShellPong(): void {
+      if (child.stdin !== null && !child.stdin.destroyed) {
+        try { child.stdin.write('{"type":"shell_pong"}\n') } catch { /* ignore */ }
+      }
+    },
+    sendStop(): void {
+      if (child.stdin !== null && !child.stdin.destroyed) {
+        try { child.stdin.write('{"type":"stop"}\n') } catch { /* ignore */ }
+        try { child.stdin.end() } catch { /* ignore */ }
+      }
+    },
     async stop(): Promise<void> {
       watchdog.triggerImmediate('explicit-stop')
-      await exited
-      const waitEnd = ops.nowMs() + policy.helperShutdownGraceMs
+      const boundedExitWait = new Promise<void>((resolveWait) => {
+        const timer = setTimeout(() => {
+          signalHelperOrGroup('SIGKILL')
+          resolveWait()
+        }, policy.helperShutdownGraceMs + 150)
+        timer.unref?.()
+        void exited.then(() => {
+          clearTimeout(timer)
+          resolveWait()
+        })
+      })
+      await boundedExitWait
+      const waitEnd = ops.nowMs() + Math.min(policy.helperShutdownGraceMs, 500)
       while (probeGroupActive() && ops.nowMs() < waitEnd) {
         await new Promise((r) => { setTimeout(r, 15) })
       }
@@ -459,6 +515,7 @@ interface SupervisedControlLaunchMessage {
   readonly type: 'launch'
   readonly helperPath: string
   readonly helperArgs: readonly string[]
+  readonly helperConfig?: Record<string, unknown>
   readonly signingMode: AssistSigningVerificationMode
   readonly expectedTeamId?: string
   readonly canonicalAppDataDir: string
@@ -485,16 +542,51 @@ function parseSupervisedControlLaunchMessage(msg: Record<string, unknown>): Supe
   const policy = typeof msg.policy === 'object' && msg.policy !== null && !Array.isArray(msg.policy)
     ? msg.policy as Partial<DesktopAssistPolicyConfig>
     : {}
+  const helperConfig = typeof msg.helperConfig === 'object' && msg.helperConfig !== null && !Array.isArray(msg.helperConfig)
+    ? msg.helperConfig as Record<string, unknown>
+    : undefined
   return {
     type: 'launch',
     helperPath: msg.helperPath,
     helperArgs: msg.helperArgs as readonly string[],
+    ...(helperConfig === undefined ? {} : { helperConfig }),
     signingMode: msg.signingMode,
     ...(typeof msg.expectedTeamId === 'string' ? { expectedTeamId: msg.expectedTeamId } : {}),
     canonicalAppDataDir: msg.canonicalAppDataDir,
     legacyLockPaths,
     policy,
   }
+}
+
+function deriveSealedAppRootFromExec(execPath: string): string | undefined {
+  const normalized = resolve(execPath)
+  const suffix = '/Contents/Resources/resources/node'
+  if (!normalized.endsWith(suffix)) return undefined
+  const appRoot = normalized.slice(0, -suffix.length)
+  return appRoot.endsWith('.app') ? appRoot : undefined
+}
+
+function parseOptionalFdFlag(argv: readonly string[], flag: string): number | undefined {
+  const idx = argv.indexOf(flag)
+  if (idx === -1) return undefined
+  const parsed = Number(argv[idx + 1])
+  if (!Number.isInteger(parsed) || parsed < 3) {
+    throw new Error(`desktop-assist: invalid descriptor for ${flag}`)
+  }
+  return parsed
+}
+
+function parseRepeatedFdFlag(argv: readonly string[], flag: string): number[] {
+  const fds: number[] = []
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] !== flag) continue
+    const parsed = Number(argv[i + 1])
+    if (!Number.isInteger(parsed) || parsed < 3) {
+      throw new Error(`desktop-assist: invalid descriptor for ${flag}`)
+    }
+    fds.push(parsed)
+  }
+  return fds
 }
 
 /**
@@ -504,14 +596,6 @@ function parseSupervisedControlLaunchMessage(msg: Record<string, unknown>): Supe
  * @param argv - CLI arguments after the script path.
  * @returns process exit code (`0` clean exit, `2` untrusted direct invocation or busy lock, `1` error).
  */
-function deriveSealedAppRootFromExec(execPath: string): string | undefined {
-  const normalized = resolve(execPath)
-  const suffix = '/Contents/Resources/resources/node'
-  if (!normalized.endsWith(suffix)) return undefined
-  const appRoot = normalized.slice(0, -suffix.length)
-  return appRoot.endsWith('.app') ? appRoot : undefined
-}
-
 export async function executeAssistSupervisorCli(argv: readonly string[]): Promise<number> {
   const fdFlagIdx = argv.indexOf('--supervised-control-fd')
   const rawFd = fdFlagIdx === -1 ? undefined : argv[fdFlagIdx + 1]
@@ -520,24 +604,49 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
     process.stderr.write('desktop-assist: assist-supervisor is a private supervised child entrypoint\n')
     return 2
   }
-  const extraInheritedFds: number[] = []
-  for (const flag of ['--token-fd', '--sentinel-write-fd']) {
-    const idx = argv.indexOf(flag)
-    if (idx !== -1) {
-      const parsedFd = Number(argv[idx + 1])
-      if (!Number.isInteger(parsedFd) || parsedFd < 3) {
-        process.stderr.write(`desktop-assist: invalid descriptor for ${flag}\n`)
-        return 2
-      }
-      extraInheritedFds.push(parsedFd)
-    }
+
+  let statusFd: number | undefined
+  let inheritedLeaseFd: number | undefined
+  let inheritedLegacyLockFds: number[] = []
+  let tokenFd: number | undefined
+  let sentinelWriteFd: number | undefined
+  try {
+    statusFd = parseOptionalFdFlag(argv, '--status-fd')
+    inheritedLeaseFd = parseOptionalFdFlag(argv, '--lease-fd')
+    inheritedLegacyLockFds = parseRepeatedFdFlag(argv, '--legacy-lock-fd')
+    tokenFd = parseOptionalFdFlag(argv, '--token-fd')
+    sentinelWriteFd = parseOptionalFdFlag(argv, '--sentinel-write-fd')
+  } catch (error: unknown) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    return 2
   }
 
   const stream = createReadStream('', { fd: controlFd, encoding: 'utf8', autoClose: true })
+  const statusStream = statusFd === undefined ? undefined : createWriteStream('', { fd: statusFd, encoding: 'utf8', autoClose: true })
+  statusStream?.on('error', () => { /* ignore EPIPE if Host already closed status pipe */ })
+  const emitStatus = (payload: Record<string, unknown>): void => {
+    if (statusStream !== undefined && !statusStream.destroyed) {
+      statusStream.write(`${JSON.stringify(payload)}\n`)
+    }
+  }
   const rl = createInterface({ input: stream, crlfDelay: Infinity })
 
   let launched: ReturnType<typeof launchSupervisedAssistHelper> | undefined
   let leaseSet: Awaited<ReturnType<typeof acquireDesktopLeaseSet>> | undefined
+  let handshakeTimer: ReturnType<typeof setTimeout> | undefined
+  let closedTokenFd = false
+  let closedSentinelFd = false
+
+  const closeInheritedTransientFds = (): void => {
+    if (!closedTokenFd && tokenFd !== undefined) {
+      closedTokenFd = true
+      try { closeSync(tokenFd) } catch { /* already closed */ }
+    }
+    if (!closedSentinelFd && sentinelWriteFd !== undefined) {
+      closedSentinelFd = true
+      try { closeSync(sentinelWriteFd) } catch { /* already closed */ }
+    }
+  }
 
   try {
     const canonicalRoot = resolveCanonicalAssistAppDataDirectory(process.env)
@@ -566,24 +675,135 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
         if (teardownCheck.status === 'invalid') {
           throw new Error(`desktop-assist: refusing launch while active-teardown.json is corrupt (${teardownCheck.detail})`)
         }
-        const policy = resolveAssistPolicyConfig(launchMsg.policy)
+        /* Independently enforce sealed policy ceiling when running inside sealed .app (never widen!). */
+        const policy = sealedAppRoot !== undefined
+          ? intersectAssistPolicyWithSealedCeiling(
+            loadSealedAssistPolicy(join(sealedAppRoot, 'Contents/Resources/resources/assist/manifest.json')),
+            launchMsg.policy,
+          )
+          : resolveAssistPolicyConfig(launchMsg.policy)
+
         const canonicalLock = lockFilePath(canonicalRoot)
-        leaseSet = await acquireDesktopLeaseSet(canonicalLock, launchMsg.legacyLockPaths ?? [])
+        let lockFds: number[]
+        if (inheritedLeaseFd !== undefined) {
+          lockFds = [inheritedLeaseFd, ...inheritedLegacyLockFds]
+        } else {
+          leaseSet = await acquireDesktopLeaseSet(canonicalLock, launchMsg.legacyLockPaths ?? [])
+          lockFds = [...leaseSet.fds]
+        }
+
+        /* Map inherited FDs cleanly to deterministic child descriptor numbers starting at fd 3! */
+        const childInheritedFds: number[] = [...lockFds]
+        const childLeaseFd = 3
+        const childLegacyLockFds: number[] = []
+        for (let idx = 1; idx < lockFds.length; idx += 1) {
+          childLegacyLockFds.push(3 + idx)
+        }
+        let childTokenFd: number | undefined
+        if (tokenFd !== undefined) {
+          childTokenFd = 3 + childInheritedFds.length
+          childInheritedFds.push(tokenFd)
+        }
+        let childSentinelFd: number | undefined
+        if (sentinelWriteFd !== undefined) {
+          childSentinelFd = 3 + childInheritedFds.length
+          childInheritedFds.push(sentinelWriteFd)
+        }
+
+        const effectiveHelperConfig: Record<string, unknown> | undefined = launchMsg.helperConfig === undefined
+          ? undefined
+          : {
+            ...launchMsg.helperConfig,
+            canonicalLockPath: canonicalLock,
+            canonicalAppDataDir: canonicalRoot,
+            leaseFd: childLeaseFd,
+            ...(childLegacyLockFds.length > 0 ? { legacyLockFds: childLegacyLockFds } : {}),
+            ...(childTokenFd !== undefined ? { tokenFd: childTokenFd } : {}),
+            ...(childSentinelFd !== undefined ? { sentinelWriteFd: childSentinelFd } : {}),
+            supervisorControlPipe: true,
+          }
+
         launched = launchSupervisedAssistHelper({
           helperPath: launchMsg.helperPath,
           helperArgs: launchMsg.helperArgs,
+          ...(effectiveHelperConfig === undefined ? {} : { helperConfig: effectiveHelperConfig }),
           signingMode: launchMsg.signingMode,
           ...(launchMsg.expectedTeamId === undefined ? {} : { expectedTeamId: launchMsg.expectedTeamId }),
           policy,
-          inheritedFds: [...leaseSet.fds, ...extraInheritedFds],
+          inheritedFds: childInheritedFds,
         })
-        void launched.exited.then(() => {
+        /* Immediately close supervisor's own copies of tokenFd and sentinelWriteFd after helper spawn! */
+        closeInheritedTransientFds()
+
+        const currentLaunch = launched
+        let helperPublished = false
+        handshakeTimer = setTimeout(() => {
+          if (!helperPublished) {
+            emitStatus({ type: 'error', reason: 'helper failed to report helper_started within helperHandshakeTimeoutMs' })
+            void currentLaunch.stop().then(() => rl.close())
+          }
+        }, policy.helperHandshakeTimeoutMs)
+        handshakeTimer.unref?.()
+
+        if (currentLaunch.child.stdout !== null) {
+          const helperRl = createInterface({ input: currentLaunch.child.stdout, crlfDelay: Infinity })
+          helperRl.on('line', (helperLine) => {
+            if (helperLine.trim() === '') return
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(helperLine)
+            } catch {
+              return
+            }
+            if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+            const ev = parsed as Record<string, unknown>
+            if (ev.event === 'helper_started' && !helperPublished) {
+              const pgid = typeof ev.pgid === 'number' ? ev.pgid : -1
+              if (currentLaunch.confirmSubordinatePgid(pgid)) {
+                helperPublished = true
+                if (handshakeTimer !== undefined) {
+                  clearTimeout(handshakeTimer)
+                  handshakeTimer = undefined
+                }
+                emitStatus({
+                  type: 'helper_published',
+                  helperPid: currentLaunch.helperPid,
+                  helperPgid: pgid,
+                  helperStartSec: ev.startSec,
+                  helperStartUsec: ev.startUsec,
+                  helperPath: ev.path,
+                })
+              } else {
+                emitStatus({ type: 'error', reason: `helper reported invalid subordinate PGID (${String(pgid)})` })
+                void currentLaunch.stop().then(() => rl.close())
+              }
+            } else if (ev.event === 'handshake_ready') {
+              emitStatus({
+                type: 'handshake_ready',
+                workerPid: ev.workerPid,
+                ticketId: ev.ticketId,
+                sessionId: ev.sessionId,
+              })
+            } else if (ev.event === 'heartbeat') {
+              currentLaunch.watchdog.recordDownstreamHeartbeat()
+            }
+          })
+        }
+
+        void currentLaunch.exited.then(() => {
           childExitedEarly = true
+          if (handshakeTimer !== undefined) {
+            clearTimeout(handshakeTimer)
+            handshakeTimer = undefined
+          }
           rl.close()
         })
       } else if (msg.type === 'shell_pong' && launched !== undefined) {
-        launched.watchdog.recordShellPong()
+        if (launched.watchdog.recordShellPong()) {
+          launched.sendShellPong()
+        }
       } else if (msg.type === 'stop' && launched !== undefined) {
+        launched.sendStop()
         await launched.stop()
         break
       }
@@ -599,18 +819,29 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
     return 2
   } catch (error: unknown) {
     if (error instanceof DesktopLeaseBusyError) {
+      emitStatus({ type: 'error', reason: error.message })
       process.stderr.write(`${error.message}\n`)
       return 2
     }
-    process.stderr.write(`desktop-assist: ${error instanceof Error ? error.message : String(error)}\n`)
+    const detail = error instanceof Error ? error.message : String(error)
+    emitStatus({ type: 'error', reason: detail })
+    process.stderr.write(`desktop-assist: ${detail}\n`)
     return 1
   } finally {
+    if (handshakeTimer !== undefined) {
+      clearTimeout(handshakeTimer)
+      handshakeTimer = undefined
+    }
+    closeInheritedTransientFds()
     if (launched !== undefined) {
       try { await launched.stop() } catch { /* best-effort teardown before releasing locks */ }
       launched.watchdog.dispose()
     }
     if (leaseSet !== undefined) {
       await leaseSet.release()
+    }
+    if (statusStream !== undefined && !statusStream.destroyed) {
+      statusStream.end()
     }
   }
 }

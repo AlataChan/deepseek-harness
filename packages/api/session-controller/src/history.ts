@@ -257,10 +257,13 @@ export class SessionHistoryController {
         signal,
         projectionMode: withProjections || address.kind === 'subagent' ? 'all' : 'none',
       })
-      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(observation.header.agentPreset)
+      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(observation.header.agentPreset)
       let isReadOnly = false
       if (policy !== undefined) {
-        const decision = policy.evaluateHeader(observation.header)
+        const evaluator = policy.prepareOperation !== undefined
+          ? await policy.prepareOperation(signal)
+          : policy
+        const decision = evaluator.evaluateHeader(observation.header)
         if (!decision.visible) {
           observation[Symbol.dispose]()
           rejectNotFound(address)

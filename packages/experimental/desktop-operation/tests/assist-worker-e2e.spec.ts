@@ -739,4 +739,122 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       .toThrow(/shutdown frame/)
     expect(shutdownNotified).toBe(true)
   })
+
+  it('blocks second model request and second edit immediately when session JSONL persistence flush fails after edit 1 (logloss12)', async () => {
+    const home = await makeTempDir()
+    await writeFile(
+      join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-logloss-key\n`,
+    )
+    await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
+
+    let httpCalls = 0
+    const httpServer = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        httpCalls += 1
+        res.setHeader('content-type', 'text/event-stream')
+        const sendEvents = (events: Array<Record<string, unknown>>) => {
+          res.end(events.map(e => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
+        }
+        sendEvents([
+          { type: 'message_start', message: { id: `msg_ll_${String(httpCalls)}`, model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `toolu_ll_${String(httpCalls)}`, name: 'propose_edit', input: {} } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_0_0_r1', requestedValue: `Val-${String(httpCalls)}` }) } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+          { type: 'message_stop' },
+        ])
+      })
+    })
+    await new Promise<void>(r => httpServer.listen(0, '127.0.0.1', () => r()))
+    cleanups.push(() => new Promise<void>(r => httpServer.close(() => r())))
+    const port = (httpServer.address() as { port: number }).port
+    const endpointUrl = `http://127.0.0.1:${String(port)}/anthropic/v1/messages`
+
+    const policy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      editEnabled: true,
+      editAllowlist: [{
+        bundleId: 'dev.octopus.two-window',
+        signingTeam: 'adhoc',
+        minVersion: '1.0',
+        maxVersion: '2.0',
+        controlRole: 'AXTextField',
+      }],
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const { route } = deriveVerifiedRoute(policy, {})
+
+    let editCalls = 0
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [{
+            windowIndex: 0,
+            title: 'Case A',
+            document: 'doc-a',
+            isMain: true,
+            controls: [{
+              role: 'AXTextField',
+              identifier: 'departmentField',
+              title: 'Department',
+              focused: false,
+              editable: true,
+              valueSha256: createHash('sha256').update('', 'utf8').digest('hex'),
+              valueLength: 0,
+            }],
+          }],
+        }
+      },
+      async pointToControl() { return { ok: true, fallbackToText: true, detail: 'text' } },
+      async proposeEdit() {
+        editCalls += 1
+        if (editCalls === 1) {
+          /* Sabotage sessions storage immediately after edit 1 so durable JSONL flush MUST fail before any 2nd request/edit! */
+          await rm(join(home, 'sessions'), { recursive: true, force: true })
+          await writeFile(join(home, 'sessions'), 'not-a-directory')
+        }
+        return { outcome: 'verified', detail: 'ok' }
+      },
+    }
+
+    const res = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-logloss12',
+      policy,
+      ticket: {
+        ticketId: 'ticket-logloss12',
+        issuedAtMs: Date.now(),
+        taskText: 'Fill Department and Contact',
+        taskTextDigest: createHash('sha256').update('Fill Department and Contact', 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.two-window',
+        targetSigningTeam: 'adhoc',
+        targetVersion: '1.0',
+        appDisplayName: 'Two Window Fixture',
+        mode: 'edit',
+        imagePolicy: 'text-only',
+        route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper,
+    })
+
+    expect(res.ok).toBe(false)
+    expect(httpCalls).toBe(1)
+    expect(editCalls).toBe(1)
+  })
 })

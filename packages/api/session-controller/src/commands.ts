@@ -245,7 +245,7 @@ export class SessionCommandController {
     }
     using source = observed
     if (source.header.agentPreset === 'desktop-assist'
-      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(source.header.agentPreset) !== undefined) {
+      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(source.header.agentPreset) !== undefined) {
       throw new RemoteError('session/fork-unavailable', `session "${request.sessionId}" is read-only and cannot be forked`, {
         sessionId: request.sessionId,
       })
@@ -545,7 +545,7 @@ export class SessionCommandController {
       )
     }
     if (agent.session.header.agentPreset === 'desktop-assist'
-      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(agent.session.header.agentPreset) !== undefined) {
+      || this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(agent.session.header.agentPreset) !== undefined) {
       throw new RemoteError('session/agent-busy', `session "${request.sessionId}" is read-only desktop assistance history`, {
         reason: 'read-only desktop assistance history',
       })

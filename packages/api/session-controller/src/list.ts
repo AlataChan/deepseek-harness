@@ -24,6 +24,16 @@ const SEARCH_PROVIDER_CALL_LIMIT = 100
 const SESSION_SEARCH_QUERY_MAX_CHARS = 500
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
 
+interface ReadOnlyHistoryDecision {
+  readonly visible: boolean
+  readonly readOnly: true
+  readonly displayTitle?: string
+}
+
+interface PreparedReadOnlyHistoryEvaluator {
+  evaluateHeader(header: SessionHeader): ReadOnlyHistoryDecision
+}
+
 const sessionListMetadataSchema: z.ZodType<SessionListMetadata> = z.object({
   blank: z.boolean(),
   lastPromptAt: z.number().nullable(),
@@ -166,7 +176,11 @@ export class ApiSessionList {
     const records = await this.ctx.sessionQuery.listSessions(signal)
     signal?.throwIfAborted()
     const items: SessionSummary[] = []
-    const cold: SessionHeader[] = []
+    const cold: Array<{
+      readonly header: SessionHeader
+      readonly readOnlyEval: { readonly visible: boolean; readonly readOnly: true; readonly displayTitle?: string } | undefined
+    }> = []
+    const preparedPolicies = new Map<string, PreparedReadOnlyHistoryEvaluator | null>()
     let yieldDeadline = performance.now() + this.workSliceMs
     for (const record of records) {
       signal?.throwIfAborted()
@@ -174,13 +188,13 @@ export class ApiSessionList {
       if (live !== undefined) {
         items.push(this.summaryFor(live))
       } else {
-        const readOnlyEval = this.evaluateReadOnlyHistory(record.header)
+        const readOnlyEval = await this.evaluateReadOnlyHistoryPrepared(record.header, preparedPolicies, signal)
         if (readOnlyEval !== undefined) {
           if (readOnlyEval.visible) {
-            cold.push(record.header)
+            cold.push({ header: record.header, readOnlyEval })
           }
         } else if (record.header.agentPreset !== 'desktop-assist' && record.header.cwd !== undefined) {
-          cold.push(record.header)
+          cold.push({ header: record.header, readOnlyEval: undefined })
         }
       }
       if (performance.now() >= yieldDeadline) {
@@ -189,9 +203,9 @@ export class ApiSessionList {
         yieldDeadline = performance.now() + this.workSliceMs
       }
     }
-    for (const header of cold) {
+    for (const entry of cold) {
       signal?.throwIfAborted()
-      items.push(this.summarizeCold(header))
+      items.push(this.summarizeCold(entry.header, entry.readOnlyEval))
       if (performance.now() >= yieldDeadline) {
         await scheduler.yield()
         signal?.throwIfAborted()
@@ -203,20 +217,35 @@ export class ApiSessionList {
     return items
   }
 
-  private evaluateReadOnlyHistory(header: SessionHeader): {
-    readonly visible: boolean
-    readonly readOnly: true
-    readonly displayTitle?: string
-  } | undefined {
-    const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor(header.agentPreset)
-    return policy?.evaluateHeader(header)
+  private async evaluateReadOnlyHistoryPrepared(
+    header: SessionHeader,
+    cache: Map<string, PreparedReadOnlyHistoryEvaluator | null>,
+    signal?: AbortSignal,
+  ): Promise<ReadOnlyHistoryDecision | undefined> {
+    const preset = header.agentPreset
+    if (preset === undefined) return undefined
+    let evaluator = cache.get(preset)
+    if (evaluator === undefined) {
+      const policy = this.ctx.get('agentPresets')?.readOnlyHistoryPolicyFor?.(preset)
+      if (policy === undefined) {
+        cache.set(preset, null)
+        return undefined
+      }
+      evaluator = policy.prepareOperation !== undefined
+        ? await policy.prepareOperation(signal)
+        : policy
+      cache.set(preset, evaluator)
+    }
+    return evaluator === null ? undefined : evaluator.evaluateHeader(header)
   }
 
-  private summarizeCold(header: SessionHeader): SessionSummary {
+  private summarizeCold(
+    header: SessionHeader,
+    readOnlyEval?: { readonly visible: boolean; readonly readOnly: true; readonly displayTitle?: string },
+  ): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
     const hidden = this.isHiddenSession(header.id)
-    const readOnlyEval = this.evaluateReadOnlyHistory(header)
     return {
       sessionId: header.id,
       updatedAt: updatedAt(header, metadata),
@@ -257,14 +286,18 @@ export class ApiSessionList {
     try {
       const visible = await provider.listSessions(signal)
       signal.throwIfAborted()
-      const visibleIds = new Set(visible
-        .filter((record) => {
-          if (this.isHiddenSession(record.header.id)) return false
-          const readOnlyEval = this.evaluateReadOnlyHistory(record.header)
-          if (readOnlyEval !== undefined) return readOnlyEval.visible
-          return record.header.agentPreset !== 'desktop-assist' && record.header.cwd !== undefined
-        })
-        .map(record => record.header.id))
+      const preparedPolicies = new Map<string, PreparedReadOnlyHistoryEvaluator | null>()
+      const visibleIds = new Set<SessionId>()
+      for (const record of visible) {
+        signal.throwIfAborted()
+        if (this.isHiddenSession(record.header.id)) continue
+        const readOnlyEval = await this.evaluateReadOnlyHistoryPrepared(record.header, preparedPolicies, signal)
+        if (readOnlyEval !== undefined) {
+          if (readOnlyEval.visible) visibleIds.add(record.header.id)
+        } else if (record.header.agentPreset !== 'desktop-assist' && record.header.cwd !== undefined) {
+          visibleIds.add(record.header.id)
+        }
+      }
       if (visibleIds.size === 0) return { items: [], hasMore: false }
       const authorized: SessionSearchItem[] = []
       const acceptedIds = new Set<SessionId>()

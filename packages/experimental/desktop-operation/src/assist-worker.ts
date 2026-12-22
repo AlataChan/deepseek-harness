@@ -14,12 +14,13 @@
  */
 
 import { closeSync, readSync, writeSync } from 'node:fs'
+import { readdir, stat } from 'node:fs/promises'
 import { Socket } from 'node:net'
 import { basename, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime, { createUserMessage, type ToolSchema } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createUserMessage, LlmError, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -32,6 +33,8 @@ import {
   ASSIST_APPROVED_CREDENTIAL_REF,
   ASSIST_APPROVED_MODEL_ID,
   ASSIST_APPROVED_PROVIDER_ID,
+  intersectAssistPolicyWithSealedCeiling,
+  loadSealedAssistPolicy,
   resolveAssistPolicyConfig,
   type DesktopAssistPolicyConfig,
 } from './assist-config.ts'
@@ -607,19 +610,20 @@ export async function runSealedAssistWorkerSession(options: {
             await flushSessionRef.current()
           } catch (flushErr: unknown) {
             activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
-            throw new Error(
+            throw new LlmError(
               `desktop-assist: durable session persistence flush failed before dispatch: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`,
+              'ABORTED',
             )
           }
         }
         if (guardRef.current === undefined) {
-          throw new Error('desktop-assist: dispatch attempted before Agent setup committed grant')
+          throw new LlmError('desktop-assist: dispatch attempted before Agent setup committed grant', 'ABORTED')
         }
         guardRef.current(req)
       },
       assertDispatchSync: () => {
         if (activeRuntime.getRevocationSignal().aborted) {
-          throw new Error('desktop-assist: revoked synchronously before dispatch')
+          throw new LlmError('desktop-assist: revoked synchronously before dispatch', 'ABORTED')
         }
       },
     })
@@ -735,8 +739,18 @@ export async function runSealedAssistWorkerSession(options: {
       expectedTaskText: options.ticket.taskText,
     })
 
+    const sessionFolder = join(options.dshHome, 'sessions', '_no-cwd', encodeURIComponent(options.sessionId))
     flushSessionRef.current = async () => {
       await ctx.sessions.flush(handle.agent.session)
+      const entries = await readdir(sessionFolder)
+      const logFile = entries.find(e => e.endsWith('.jsonl') || e.endsWith('.jsonl.zstd'))
+      if (logFile === undefined) {
+        throw new Error('session JSONL artifact is missing on disk after flush')
+      }
+      const info = await stat(join(sessionFolder, logFile))
+      if (!info.isFile() || info.size === 0) {
+        throw new Error('session JSONL artifact is empty on disk after flush')
+      }
     }
 
     const onRevoke = (): void => {
@@ -758,7 +772,12 @@ export async function runSealedAssistWorkerSession(options: {
         content: [{ type: 'text', text: `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows ?? [])}` }],
       }))
       await idlePromise
-      await ctx.sessions.flush(handle.agent.session)
+      try {
+        await ctx.sessions.flush(handle.agent.session)
+      } catch (flushErr: unknown) {
+        turnEndKind = 'error'
+        turnEndError = `durable session flush failed: ${flushErr instanceof Error ? flushErr.message : String(flushErr)}`
+      }
 
       const events = handle.agent.session.snapshotEvents()
       for (const ev of events) {
@@ -770,7 +789,7 @@ export async function runSealedAssistWorkerSession(options: {
           }
           if (textParts.length > 0) finalText = textParts.join('')
         }
-        if (ev.type === 'turn/end') {
+        if (ev.type === 'turn/end' && turnEndKind === undefined) {
           const reason = ev.data.reason
           if (reason.kind === 'completed') {
             turnEndKind = 'completed'
@@ -786,8 +805,8 @@ export async function runSealedAssistWorkerSession(options: {
       }
     } finally {
       activeRuntime.getRevocationSignal().removeEventListener('abort', onRevoke)
-      await handle.dispose()
-      await ctx.fiber.dispose()
+      try { await handle.dispose() } catch { /* ignore persistence errors on teardown */ }
+      try { await ctx.fiber.dispose() } catch { /* ignore persistence errors on teardown */ }
     }
 
     const runtimeState = activeRuntime.getState()
@@ -897,7 +916,7 @@ if (invokedAsAssistWorker(process.argv)) {
         throw new Error('desktop-assist-worker: edit launch ticket missing verified targetBundleId/targetSigningTeam/targetVersion/targetStartTimeMs')
       }
 
-      const policy = resolveAssistPolicyConfig({
+      const requestedPolicy: Partial<DesktopAssistPolicyConfig> = {
         guideEnabled: true,
         editEnabled: mode === 'edit',
         imageAssistEnabled: imagePolicy === 'masked',
@@ -918,7 +937,16 @@ if (invokedAsAssistWorker(process.argv)) {
           credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
           allowLoopbackHttp: endpointUrl.startsWith('http://127.0.0.1:'),
         }],
-      })
+      }
+      /* When executing inside a sealed `.app`, independently intersect against sealed manifest ceiling! */
+      const execNorm = process.execPath
+      const sealedSuffix = '/Contents/Resources/resources/node'
+      const policy = execNorm.endsWith(sealedSuffix)
+        ? intersectAssistPolicyWithSealedCeiling(
+          loadSealedAssistPolicy(join(execNorm.slice(0, -sealedSuffix.length), 'Contents/Resources/resources/assist/manifest.json')),
+          requestedPolicy,
+        )
+        : resolveAssistPolicyConfig(requestedPolicy)
 
       let liveRuntime: DesktopAssistRuntime | undefined
       const bridge = createAsyncSocketHelperBridge(

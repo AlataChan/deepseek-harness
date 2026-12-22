@@ -129,21 +129,33 @@ function connectionOf(ctx: Context): SessionLogConnection {
  * @param request - authenticated Fetch request with a required `sessionId` query.
  * @returns the Markdown response, or a sanitized status for invalid, missing, or unavailable reads.
  */
-function isExportHeaderAdmitted(
+async function prepareExportHeaderAdmitter(
   ctx: Context,
-  header: { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string },
-): boolean {
+  signal?: AbortSignal,
+): Promise<(header: { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string }) => boolean> {
   const presets = ctx.get('agentPresets') as {
-    readOnlyHistoryPolicyFor?: (preset: string | undefined) => { evaluateHeader: (h: unknown) => { visible: boolean } } | undefined
+    readOnlyHistoryPolicyFor?: (preset: string | undefined) => {
+      evaluateHeader: (h: unknown) => { visible: boolean }
+      prepareOperation?: (s?: AbortSignal) => Promise<{ evaluateHeader: (h: unknown) => { visible: boolean } }>
+    } | undefined
   } | undefined
-  const policy = presets?.readOnlyHistoryPolicyFor?.(header.agentPreset)
-  if (policy !== undefined) {
-    return policy.evaluateHeader(header).visible
+  const preparedAssist = presets?.readOnlyHistoryPolicyFor?.('desktop-assist')
+  const assistEvaluator = preparedAssist === undefined
+    ? undefined
+    : preparedAssist.prepareOperation !== undefined
+      ? await preparedAssist.prepareOperation(signal)
+      : preparedAssist
+
+  return (header) => {
+    if (header.agentPreset === 'desktop-assist') {
+      return assistEvaluator === undefined ? false : assistEvaluator.evaluateHeader(header).visible
+    }
+    const policy = presets?.readOnlyHistoryPolicyFor?.(header.agentPreset)
+    if (policy !== undefined) {
+      return policy.evaluateHeader(header).visible
+    }
+    return true
   }
-  if (header.agentPreset === 'desktop-assist') {
-    return false
-  }
-  return true
 }
 
 async function sessionMarkdownResponse(ctx: Context, request: Request): Promise<Response> {
@@ -162,7 +174,8 @@ async function sessionMarkdownResponse(ctx: Context, request: Request): Promise<
     request.signal.throwIfAborted()
     const snapshot = await sessionQuery.readSession(sessionId)
     request.signal.throwIfAborted()
-    if (!isExportHeaderAdmitted(ctx, snapshot.session)) {
+    const admitHeader = await prepareExportHeaderAdmitter(ctx, request.signal)
+    if (!admitHeader(snapshot.session)) {
       return new Response('session not found', { status: 404 })
     }
     return new Response(formatSessionMarkdown(snapshot.events), {
@@ -231,6 +244,7 @@ async function sessionLogExportResponse(
   if (rootContent === undefined) {
     return new Response('session not found', { status: 404 })
   }
+  const admitHeader = await prepareExportHeaderAdmitter(ctx, request.signal)
   const firstLine = rootContent.split('\n', 1)[0] ?? ''
   try {
     const parsed: unknown = JSON.parse(firstLine)
@@ -238,7 +252,7 @@ async function sessionLogExportResponse(
       return new Response('session not found', { status: 404 })
     }
     const header = parsed as { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string }
-    if (!isExportHeaderAdmitted(ctx, header)) {
+    if (!admitHeader(header)) {
       return new Response('session not found', { status: 404 })
     }
   } catch {
@@ -252,7 +266,7 @@ async function sessionLogExportResponse(
       descendantsValue === 'true',
       compressionLevel,
       request.signal,
-      header => isExportHeaderAdmitted(ctx, header),
+      admitHeader,
     ),
     {
       headers: {

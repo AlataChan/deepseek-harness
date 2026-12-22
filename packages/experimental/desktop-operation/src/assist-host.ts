@@ -1,36 +1,45 @@
 /**
  * Plugin-owned `DesktopAssistService` mounted on Cordis `ctx` by `@deepseek-ai/dsh-experimental-desktop-operation`.
  * Owns:
+ * - Sealed policy ceiling enforcement (`loadSealedAssistPolicy` + `intersectAssistPolicyWithSealedCeiling`) so
+ *   writable user profiles can never widen default-off modes, allowlists, or model routes.
  * - Reserved preset admission guard (`desktop-assist`) registered via `ctx.effect()`.
- * - Live read-only cold history policy registered on `ctx.agentPresets` backed by synchronous
- *   read-only SQLite snapshots (`readAssistActionsSnapshotSync`) with zero DDL/mutation.
- * - Cold read-only history & standalone recovery consumers for Companion (`readColdHistoryOverview`).
- * - Startup & pre-launch `active-teardown.json` reconciliation via real macOS/POSIX OS probes.
- * - Sealed `.app` bundle path derivation, carrier ancestry verification, and fail-closed
- *   refusal when authentic upstream Tauri shell liveness cannot be established (never trusting
- *   caller-supplied paths, arbitrary env, or forged pongs).
- * - Full supervised launch -> 3-phase durable `active-teardown.json` publication -> authentic
- *   `shell_pong` forwarding -> live-owner teardown & cleanup on Stop, hang, or plugin disposal.
+ * - Live read-only cold history policy registered on `ctx.agentPresets` with non-blocking per-operation
+ *   asynchronous snapshot indexing (`prepareOperation`) plus zero-DDL synchronous fallback.
+ * - Automatic bounded startup `active-teardown.json` reconciliation via real macOS/POSIX OS probes.
+ * - Sealed `.app` bundle path derivation, carrier ancestry verification, and direct bounded AXUIElement
+ *   ancestor liveness probing (`--probe-ancestor-ax-liveness`), failing closed whenever genuine OS/shell
+ *   liveness cannot be established (never forging `shell_pong`).
+ * - Host-owned canonical+legacy `flock` lease set, real Unix socketpair sentinel (`sentinelReadFd`/`sentinelWriteFd`),
+ *   exclusive token file (`tokenFd`), `--setpgid-exec` isolated supervisor PGID (no `detached`/`setsid`),
+ *   3-phase durable `active-teardown.json` publication (`pending-spawn` -> `supervisor-spawned` -> `helper-published`),
+ *   duplex verified handshake acknowledgment before returning launch success, and cancellable/joined disposal.
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-host
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { mkdir, unlink } from 'node:fs/promises'
+import { connect, createServer, type Socket } from 'node:net'
+import { dirname, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import type { Context } from '@deepseek-ai/cordis'
-import { acquireDesktopLeaseSet } from './lease.ts'
+import { acquireDesktopLeaseSet, type DesktopLeaseSet } from './lease.ts'
 import {
   deriveVerifiedRoute,
-  resolveAssistPolicyConfig,
+  intersectAssistPolicyWithSealedCeiling,
+  loadSealedAssistPolicy,
   type DesktopAssistPolicyConfig,
   type VerifiedAssistRoute,
 } from './assist-config.ts'
 import {
   readAssistActionsSnapshot,
+  readAssistActionsSnapshotNonBlocking,
   readAssistActionsSnapshotSync,
   reconcileAssistActionOutcome,
   type AssistActionRecord,
+  type AssistTaskRecord,
   type CompanionAssistSnapshot,
   type ReconciledActionPresentation,
 } from './assist-actions-store.ts'
@@ -110,11 +119,13 @@ export function deriveSealedAppBundlePaths(execPath: string = process.execPath):
 /** Authentic upstream Tauri shell liveness subscription provided ONLY by a verified carrier. */
 export interface CarrierShellLivenessChannel {
   /** Verified carrier identifier (never caller-supplied arbitrary text). */
-  readonly carrierKind: 'tauri-shell-ipc'
+  readonly carrierKind: 'tauri-shell-ipc' | 'tauri-ax-probe'
   /** Subscribe to verified upstream shell liveness pongs; returns disposer. */
   onVerifiedShellPong(listener: () => void): () => void
   /** Subscribe to upstream shell pipe closure/hang; returns disposer. */
   onShellClosed(listener: () => void): () => void
+  /** Optional disposal hook for background probe timers. */
+  dispose?(): void
 }
 
 /** Structured refusal code when assistance launch cannot proceed safely. */
@@ -158,6 +169,14 @@ export interface DesktopAssistCarrierReadiness {
   readonly blockers: readonly string[]
 }
 
+/** Result of the worker READY + secret + launch-ticket handshake. */
+export interface DesktopAssistHandshakeResult {
+  readonly ok: boolean
+  readonly workerPid?: number
+  readonly sessionId?: string
+  readonly error?: string
+}
+
 /** Outcome of one {@link DesktopAssistService.launchTask} attempt. */
 export type DesktopAssistLaunchOutcome =
   | {
@@ -170,6 +189,9 @@ export type DesktopAssistLaunchOutcome =
     readonly runId: string
     readonly route: VerifiedAssistRoute
     readonly supervisorPid: number
+    readonly helperPid: number
+    readonly helperPgid: number
+    readonly handshakeReady: Promise<DesktopAssistHandshakeResult>
     readonly stop: () => Promise<TeardownResult>
     readonly exited: Promise<number>
   }
@@ -184,9 +206,30 @@ export interface DesktopAssistHostOps {
   readonly teardownOps: TeardownPlatformOps
   readonly verifyCarrierAncestry: (paths: SealedAssistBundlePaths, signingMode: AssistSigningVerificationMode, teamId?: string) => boolean
   readonly shellLivenessChannel?: CarrierShellLivenessChannel
+  readonly resolveAxCarrierLiveness?: (
+    paths: SealedAssistBundlePaths,
+    signingMode: AssistSigningVerificationMode,
+    expectedTeamId: string | undefined,
+    heartbeatMs: number,
+  ) => CarrierShellLivenessChannel | undefined
+  /** Test-only immutable sealed policy ceiling override (production `index.ts` NEVER sets this). */
+  readonly sealedPolicy?: DesktopAssistPolicyConfig
 }
 
-function inspectProcessDarwin(pid: number): ProcessIdentityProbe | undefined {
+function queryHostPgid(): number {
+  if (process.platform === 'win32') return process.pid
+  const out = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' })
+  const parsed = Number(out.stdout.trim())
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : process.pid
+}
+
+function inspectProcessDarwin(
+  pid: number,
+  options?: {
+    readonly canonicalLockPath?: string
+    readonly tokenInode?: string
+  },
+): ProcessIdentityProbe | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined
   const ps = spawnSync('/bin/ps', ['-o', 'pid=,pgid=,lstart=,comm=', '-p', String(pid)], { encoding: 'utf8' })
   if (ps.status !== 0 || ps.stdout.trim().length === 0) return undefined
@@ -197,6 +240,13 @@ function inspectProcessDarwin(pid: number): ProcessIdentityProbe | undefined {
   const startTime = match[3] ?? ''
   const executablePath = (match[4] ?? '').trim()
   const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', executablePath], { encoding: 'utf8' })
+  let holdsLeaseFd: boolean | undefined
+  let holdsTokenFd: boolean | undefined
+  if (options?.canonicalLockPath !== undefined || options?.tokenInode !== undefined) {
+    const fdCheck = inspectPidOpenDescriptorsDarwin(pid, options.canonicalLockPath, options.tokenInode)
+    if (options.canonicalLockPath !== undefined) holdsLeaseFd = fdCheck.holdsLeaseFd
+    if (options.tokenInode !== undefined) holdsTokenFd = fdCheck.holdsTokenFd
+  }
   return {
     alive: true,
     pid,
@@ -204,15 +254,98 @@ function inspectProcessDarwin(pid: number): ProcessIdentityProbe | undefined {
     startTime,
     executablePath,
     codeSignValid: cs.status === 0,
+    ...(holdsLeaseFd === undefined ? {} : { holdsLeaseFd }),
+    ...(holdsTokenFd === undefined ? {} : { holdsTokenFd }),
   }
 }
 
-/** Build default real macOS/POSIX OS probes for durable teardown and replacement reconciliation. */
-export function createDarwinTeardownPlatformOps(sentinelProbe?: () => Promise<boolean>): TeardownPlatformOps {
+function inspectPidOpenDescriptorsDarwin(
+  pid: number,
+  canonicalLockPath?: string,
+  tokenInode?: string,
+): { readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean } {
+  let lockIno: string | undefined
+  if (canonicalLockPath !== undefined && existsSync(canonicalLockPath)) {
+    const st = spawnSync('/usr/bin/stat', ['-f', '%i', canonicalLockPath], { encoding: 'utf8' })
+    if (st.status === 0 && st.stdout.trim().length > 0) {
+      lockIno = st.stdout.trim()
+    }
+  }
+  const lsof = spawnSync('/usr/sbin/lsof', ['-F', 'fni', '-p', String(pid)], { encoding: 'utf8' })
+  if (lsof.error !== undefined || (lsof.status !== 0 && lsof.stdout.trim() === '')) {
+    return { holdsLeaseFd: false, holdsTokenFd: false }
+  }
+  let holdsLeaseFd = false
+  let holdsTokenFd = false
+  let curIno = ''
+  for (const line of lsof.stdout.split('\n')) {
+    if (line.startsWith('i')) {
+      curIno = line.slice(1).trim()
+      if (tokenInode !== undefined && curIno === tokenInode) {
+        holdsTokenFd = true
+      }
+      if (lockIno !== undefined && curIno === lockIno) {
+        holdsLeaseFd = true
+      }
+    } else if (line.startsWith('n')) {
+      const pathVal = line.slice(1).trim()
+      if (canonicalLockPath !== undefined && pathVal === resolve(canonicalLockPath)) {
+        holdsLeaseFd = true
+      }
+    }
+  }
+  return { holdsLeaseFd, holdsTokenFd }
+}
+
+function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: string): boolean {
+  const normalized = resolve(executablePath)
+  const expectedHelper = sealedAppRoot === undefined
+    ? undefined
+    : resolve(join(sealedAppRoot, 'Contents/Helpers/octopus-assist-helper'))
+  const expectedNode = sealedAppRoot === undefined
+    ? undefined
+    : resolve(join(sealedAppRoot, 'Contents/Resources/resources/node'))
+
+  const matchesHelper = expectedHelper !== undefined
+    ? normalized === expectedHelper
+    : normalized.endsWith('/Contents/Helpers/octopus-assist-helper')
+  const matchesNode = expectedNode !== undefined
+    ? normalized === expectedNode
+    : normalized.endsWith('/Contents/Resources/resources/node')
+
+  if (!matchesHelper && !matchesNode) return false
+
+  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', normalized], { encoding: 'utf8' })
+  if (cs.status !== 0) return false
+  if (matchesHelper) {
+    const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', normalized], { encoding: 'utf8' })
+    return disp.status === 0 && /^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(disp.stderr)
+  }
+  return true
+}
+
+/**
+ * Build real macOS/POSIX OS probes for durable teardown and replacement reconciliation:
+ * - Never signals the Host's own PID or PGID (`-hostPgid`).
+ * - Distinguishes `stopped` (`T*`), `exited` (`Z*`), `echild`, and `running` via `ps -o stat=`.
+ * - Never defaults `probeSentinelEof` to `true` (fail-closed `false` when unbound).
+ * - Matches `tokenDev`/`tokenInode` (including unlinked `ENOENT` fallback via same-UID `lsof`),
+ *   verifies genuine `holdsLeaseFd` against `canonicalLockPath`, and verifies `verifiedAssistBinary`
+ *   strictly against sealed `.app` assist executables.
+ */
+export function createDarwinTeardownPlatformOps(options?: {
+  readonly sentinelProbe?: () => Promise<boolean>
+  readonly canonicalLockPath?: string
+  readonly sealedAppRoot?: string
+}): TeardownPlatformOps {
+  const hostPgid = queryHostPgid()
+  const canonicalLockPath = options?.canonicalLockPath
+  const sealedAppRoot = options?.sealedAppRoot
+
   return {
     ...posixFsTeardownOps,
     probeProcessGroupAlive(pgid: number): boolean {
-      if (!Number.isInteger(pgid) || pgid <= 0) return false
+      if (!Number.isInteger(pgid) || pgid <= 1 || pgid === hostPgid) return false
       try {
         process.kill(-pgid, 0)
         return true
@@ -220,17 +353,27 @@ export function createDarwinTeardownPlatformOps(sentinelProbe?: () => Promise<bo
         return false
       }
     },
-    inspectProcess: inspectProcessDarwin,
+    inspectProcess: (pid: number) => inspectProcessDarwin(pid, {
+      ...(canonicalLockPath === undefined ? {} : { canonicalLockPath }),
+    }),
     waitpidNoHang(pid: number): 'running' | 'stopped' | 'exited' | 'echild' {
       if (!Number.isInteger(pid) || pid <= 0) return 'echild'
-      try {
-        process.kill(pid, 0)
-        return 'running'
-      } catch {
-        return 'echild'
-      }
+      const ps = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' })
+      if (ps.status !== 0) return 'echild'
+      const state = ps.stdout.trim()
+      if (state.length === 0) return 'echild'
+      if (state.startsWith('Z')) return 'exited'
+      if (state.startsWith('T')) return 'stopped'
+      return 'running'
     },
     signalProcess(pidOrNegPgid: number, signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL'): 'ok' | 'esrch' {
+      /* HARD SAFETY GUARD: NEVER signal the calling Host process or its own process group! */
+      if (pidOrNegPgid === process.pid || pidOrNegPgid === -hostPgid || (pidOrNegPgid < 0 && -pidOrNegPgid === hostPgid)) {
+        return 'esrch'
+      }
+      if (pidOrNegPgid === 0 || pidOrNegPgid === -1 || pidOrNegPgid === 1) {
+        return 'esrch'
+      }
       try {
         process.kill(pidOrNegPgid, signal)
         return 'ok'
@@ -238,40 +381,80 @@ export function createDarwinTeardownPlatformOps(sentinelProbe?: () => Promise<bo
         return 'esrch'
       }
     },
-    async scanTokenHolders(tokenPath: string): Promise<{
+    async scanTokenHolders(tokenPath: string, tokenDev: string, tokenInode: string): Promise<{
       readonly complete: boolean
       readonly holders: readonly TokenHolderProbe[]
     }> {
-      const res = spawnSync('/usr/sbin/lsof', ['-F', 'pg', '--', tokenPath], { encoding: 'utf8' })
-      if (res.error !== undefined) {
-        return { complete: false, holders: [] }
-      }
-      if (res.status !== 0 && res.stdout.trim() === '') {
-        /* lsof returns exit 1 when zero processes hold the file. */
-        return { complete: true, holders: [] }
-      }
-      const holders: TokenHolderProbe[] = []
-      let curPid = 0
-      for (const line of res.stdout.split('\n')) {
-        if (line.startsWith('p')) {
-          curPid = Number(line.slice(1))
-          const info = inspectProcessDarwin(curPid)
-          if (info !== undefined) {
-            holders.push({
-              pid: info.pid,
-              pgid: info.pgid,
-              startTime: info.startTime,
-              executablePath: info.executablePath,
-              verifiedAssistBinary: info.codeSignValid,
-              holdsLeaseFd: true,
-            })
+      const currentStat = await posixFsTeardownOps.statPath(tokenPath)
+      const pathMatchesIdentity = currentStat !== undefined
+        && currentStat.dev === tokenDev
+        && currentStat.ino === tokenInode
+
+      const matchedPids = new Set<number>()
+      if (pathMatchesIdentity) {
+        const res = spawnSync('/usr/sbin/lsof', ['-F', 'pni', '--', tokenPath], { encoding: 'utf8' })
+        if (res.error !== undefined) {
+          return { complete: false, holders: [] }
+        }
+        if (res.status !== 0 && res.stdout.trim() === '') {
+          /* lsof exits 1 with empty stdout when no process holds an existing file; non-empty fatal stderr fails closed. */
+          const stderrTrim = res.stderr.trim()
+          if (stderrTrim.length > 0 && !stderrTrim.includes('WARNING:')) {
+            return { complete: false, holders: [] }
+          }
+          return { complete: true, holders: [] }
+        }
+        let curPid = 0
+        for (const line of res.stdout.split('\n')) {
+          if (line.startsWith('p')) {
+            curPid = Number(line.slice(1))
+          } else if (line.startsWith('i') && curPid > 0) {
+            if (line.slice(1).trim() === tokenInode) {
+              matchedPids.add(curPid)
+            }
           }
         }
+      } else {
+        /* Unlinked (`ENOENT`) or replaced token path: scan same-UID open vnodes by exact `tokenInode`! */
+        const uid = typeof process.getuid === 'function' ? process.getuid() : -1
+        if (uid < 0) return { complete: false, holders: [] }
+        const res = spawnSync('/usr/sbin/lsof', ['-F', 'pni', '-u', String(uid)], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+        if (res.error !== undefined || (res.status !== 0 && res.stdout.trim() === '')) {
+          return { complete: false, holders: [] }
+        }
+        let curPid = 0
+        for (const line of res.stdout.split('\n')) {
+          if (line.startsWith('p')) {
+            curPid = Number(line.slice(1))
+          } else if (line.startsWith('i') && curPid > 0) {
+            if (line.slice(1).trim() === tokenInode) {
+              matchedPids.add(curPid)
+            }
+          }
+        }
+      }
+
+      const holders: TokenHolderProbe[] = []
+      for (const curPid of matchedPids) {
+        const info = inspectProcessDarwin(curPid, {
+          ...(canonicalLockPath === undefined ? {} : { canonicalLockPath }),
+          tokenInode,
+        })
+        if (info === undefined) continue
+        holders.push({
+          pid: info.pid,
+          pgid: info.pgid,
+          startTime: info.startTime,
+          executablePath: info.executablePath,
+          verifiedAssistBinary: isVerifiedAssistBinaryDarwin(info.executablePath, sealedAppRoot),
+          holdsLeaseFd: info.holdsLeaseFd === true,
+        })
       }
       return { complete: true, holders }
     },
     async probeSentinelEof(): Promise<boolean> {
-      return sentinelProbe ? sentinelProbe() : true
+      /* Fail closed: never claim sentinel EOF unless bound to an actual live sentinel pipe! */
+      return options?.sentinelProbe ? options.sentinelProbe() : false
     },
     async probeFlockFree(lockPath: string): Promise<boolean> {
       try {
@@ -285,36 +468,211 @@ export function createDarwinTeardownPlatformOps(sentinelProbe?: () => Promise<bo
   }
 }
 
-/** Verify that the running process descends from `<App>.app/Contents/MacOS/dsh-desktop` with valid codesign. */
-export function verifyDarwinCarrierAncestry(
+/** Locate and verify the exact signed `<App>.app/Contents/MacOS/dsh-desktop` ancestor process. */
+export function findVerifiedDarwinTauriAncestor(
   paths: SealedAssistBundlePaths,
   signingMode: AssistSigningVerificationMode,
   expectedTeamId?: string,
-): boolean {
+): ProcessIdentityProbe | undefined {
   let pid = process.ppid
   for (let depth = 0; depth < 8 && pid > 1; depth += 1) {
     const info = inspectProcessDarwin(pid)
     if (info === undefined) break
     if (resolve(info.executablePath) === resolve(paths.tauriExecutablePath)) {
-      if (!info.codeSignValid) return false
+      if (!info.codeSignValid) return undefined
       if (signingMode === 'public-developer-id' && expectedTeamId) {
         const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', info.executablePath], { encoding: 'utf8' })
-        return disp.status === 0 && disp.stderr.split('\n').includes(`TeamIdentifier=${expectedTeamId}`)
+        if (disp.status !== 0 || !disp.stderr.split('\n').includes(`TeamIdentifier=${expectedTeamId}`)) {
+          return undefined
+        }
       }
-      return true
+      return info
     }
     const ppidOut = spawnSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' })
     const nextPid = Number(ppidOut.stdout.trim())
     if (!Number.isInteger(nextPid) || nextPid <= 1 || nextPid === pid) break
     pid = nextPid
   }
-  return false
+  return undefined
+}
+
+/** Verify that the running process descends from `<App>.app/Contents/MacOS/dsh-desktop` with valid codesign. */
+export function verifyDarwinCarrierAncestry(
+  paths: SealedAssistBundlePaths,
+  signingMode: AssistSigningVerificationMode,
+  expectedTeamId?: string,
+): boolean {
+  return findVerifiedDarwinTauriAncestor(paths, signingMode, expectedTeamId) !== undefined
 }
 
 /**
- * Plugin-owned Host service coordinating desktop-assist preset reservation, cold read-only
- * history inspection, startup crash reconciliation, carrier verification, and fail-closed
- * supervised launches.
+ * Create a real production Darwin carrier liveness channel backed by the helper's non-content-bearing
+ * bounded AXUIElement probe (`--probe-ancestor-ax-liveness`) against the exact signed Tauri ancestor.
+ * Fails closed (`undefined`) when ancestry is unverified, Accessibility permission is absent, or
+ * the ancestor does not respond within `heartbeatMs`. Never forges `shell_pong`.
+ */
+export function createDarwinAxCarrierLivenessChannel(
+  paths: SealedAssistBundlePaths,
+  signingMode: AssistSigningVerificationMode,
+  expectedTeamId: string | undefined,
+  heartbeatMs: number,
+): CarrierShellLivenessChannel | undefined {
+  const ancestor = findVerifiedDarwinTauriAncestor(paths, signingMode, expectedTeamId)
+  if (ancestor === undefined || !existsSync(paths.helperPath)) return undefined
+
+  /* Require one synchronous live AX round-trip BEFORE admitting this channel! */
+  const initialProbe = spawnSync(
+    paths.helperPath,
+    ['--probe-ancestor-ax-liveness', '--pid', String(ancestor.pid), '--timeout-ms', String(heartbeatMs)],
+    { encoding: 'utf8', timeout: heartbeatMs + 500 },
+  )
+  if (initialProbe.status !== 0) return undefined
+  try {
+    const parsed = JSON.parse(initialProbe.stdout.trim()) as Record<string, unknown>
+    if (parsed.ok !== true || parsed.pid !== ancestor.pid) return undefined
+  } catch {
+    return undefined
+  }
+
+  const pongListeners = new Set<() => void>()
+  const closeListeners = new Set<() => void>()
+  let disposed = false
+  let probing = false
+
+  const emitClose = (): void => {
+    if (disposed) return
+    disposed = true
+    clearInterval(timer)
+    for (const cb of closeListeners) cb()
+  }
+
+  const runProbe = (): void => {
+    if (disposed || probing) return
+    probing = true
+    const proc = spawn(
+      paths.helperPath,
+      ['--probe-ancestor-ax-liveness', '--pid', String(ancestor.pid), '--timeout-ms', String(heartbeatMs)],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    )
+    let out = ''
+    proc.stdout?.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
+    proc.once('exit', (code) => {
+      probing = false
+      if (disposed) return
+      if (code === 0) {
+        try {
+          const parsed = JSON.parse(out.trim()) as Record<string, unknown>
+          if (parsed.ok === true && parsed.pid === ancestor.pid) {
+            for (const cb of pongListeners) cb()
+            return
+          }
+        } catch {
+          // Malformed probe output does not refresh liveness.
+        }
+      }
+      if (inspectProcessDarwin(ancestor.pid)?.startTime !== ancestor.startTime) {
+        emitClose()
+      }
+    })
+    proc.once('error', () => {
+      probing = false
+    })
+  }
+
+  const timer = setInterval(runProbe, Math.max(100, Math.floor(heartbeatMs / 2)))
+  timer.unref?.()
+  const onStdinClosed = (): void => { emitClose() }
+  process.stdin.once('end', onStdinClosed)
+  process.stdin.once('close', onStdinClosed)
+
+  return {
+    carrierKind: 'tauri-ax-probe',
+    onVerifiedShellPong(listener: () => void): () => void {
+      pongListeners.add(listener)
+      return () => { pongListeners.delete(listener) }
+    },
+    onShellClosed(listener: () => void): () => void {
+      closeListeners.add(listener)
+      return () => { closeListeners.delete(listener) }
+    },
+    dispose(): void {
+      if (disposed) return
+      disposed = true
+      clearInterval(timer)
+      process.stdin.off('end', onStdinClosed)
+      process.stdin.off('close', onStdinClosed)
+      pongListeners.clear()
+      closeListeners.clear()
+    },
+  }
+}
+
+interface SentinelSocketPair {
+  readonly writeSocket: Socket
+  isEof(): boolean
+  closeWrite(): void
+  closeRead(): void
+}
+
+async function createSentinelSocketPair(sockPath: string): Promise<SentinelSocketPair> {
+  await mkdir(dirname(sockPath), { recursive: true, mode: 0o700 })
+  try { await unlink(sockPath) } catch { /* absent */ }
+
+  return new Promise<SentinelSocketPair>((resolvePair, rejectPair) => {
+    let readSocket: Socket | undefined
+    let writeSocket: Socket | undefined
+    let eof = false
+    let settled = false
+
+    const server = createServer((accepted) => {
+      readSocket = accepted
+      readSocket.on('end', () => { eof = true })
+      readSocket.on('close', () => { eof = true })
+      readSocket.on('error', () => { eof = true })
+      readSocket.resume()
+      tryFinish()
+    })
+
+    const fail = (err: Error): void => {
+      if (settled) return
+      settled = true
+      server.close()
+      readSocket?.destroy()
+      writeSocket?.destroy()
+      void unlink(sockPath).catch(() => {})
+      rejectPair(err)
+    }
+
+    const tryFinish = (): void => {
+      if (settled || readSocket === undefined || writeSocket === undefined) return
+      settled = true
+      server.close()
+      void unlink(sockPath).catch(() => {})
+      const rSock = readSocket
+      const wSock = writeSocket
+      resolvePair({
+        writeSocket: wSock,
+        isEof: () => eof,
+        closeWrite: () => { if (!wSock.destroyed) wSock.destroy() },
+        closeRead: () => { if (!rSock.destroyed) rSock.destroy() },
+      })
+    }
+
+    server.once('error', fail)
+    server.listen(sockPath, () => {
+      const client = connect(sockPath, () => {
+        writeSocket = client
+        tryFinish()
+      })
+      client.once('error', fail)
+    })
+  })
+}
+
+/**
+ * Plugin-owned Host service coordinating desktop-assist sealed policy enforcement, preset reservation,
+ * non-blocking cold read-only history inspection, automatic startup crash reconciliation, carrier
+ * verification, and fail-closed supervised launches with joined disposal.
  */
 export class DesktopAssistService {
   readonly policy: DesktopAssistPolicyConfig
@@ -322,6 +680,11 @@ export class DesktopAssistService {
     readonly runId: string
     readonly stop: () => Promise<TeardownResult>
   } | undefined
+  private inFlightLaunch: {
+    readonly cancel: () => void
+    readonly settled: Promise<void>
+  } | undefined
+  private startupReconcile: Promise<void> | undefined
   private disposed = false
 
   constructor(
@@ -329,12 +692,15 @@ export class DesktopAssistService {
     private readonly legacyLockPaths: readonly string[],
     private readonly ops: DesktopAssistHostOps,
   ) {
-    this.policy = resolveAssistPolicyConfig(policyInput)
+    /* Enforce plan lines 74 & 238: load immutable sealed policy ceiling and accept ONLY narrowing choices. */
+    const sealed = deriveSealedAppBundlePaths(ops.execPath())
+    const sealedCeiling = ops.sealedPolicy ?? loadSealedAssistPolicy(sealed?.manifestPath)
+    this.policy = intersectAssistPolicyWithSealedCeiling(sealedCeiling, policyInput)
   }
 
   /**
-   * Register reserved preset admission guard and live read-only cold history policy on
-   * `ctx.agentPresets` with deterministic `ctx.effect()` teardown.
+   * Register reserved preset admission guard, non-blocking read-only cold history policy on
+   * `ctx.agentPresets`, and automatic bounded startup reconciliation with deterministic `ctx.effect()` teardown.
    * Runs even while `guideEnabled: false` and `editEnabled: false` so cold read-only history
    * remains inspectable and `desktop-assist` can never be activated through generic preset routes.
    */
@@ -353,7 +719,7 @@ export class DesktopAssistService {
       },
     )
 
-    const historyPolicy = createAssistReadOnlyHistoryPolicy((sessionId) => {
+    const syncEvaluator = createAssistReadOnlyHistoryPolicy((sessionId) => {
       const snap = readAssistActionsSnapshotSync(dbPath, {
         busyTimeoutMs: this.policy.actionBusyTimeoutMs,
         hasAssistSessionTraces: true,
@@ -361,15 +727,47 @@ export class DesktopAssistService {
       if (snap.status !== 'ok') return undefined
       return snap.tasks.find(t => t.sessionId === sessionId)
     })
+
+    const historyPolicy = {
+      evaluateHeader: (header: Parameters<typeof syncEvaluator.evaluateHeader>[0]) => syncEvaluator.evaluateHeader(header),
+      prepareOperation: async (signal?: AbortSignal) => {
+        const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+          busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+          hasAssistSessionTraces: true,
+          ...(signal === undefined ? {} : { signal }),
+        })
+        const bySessionId = new Map<string, AssistTaskRecord>()
+        if (snap.status === 'ok') {
+          for (const task of snap.tasks) {
+            bySessionId.set(task.sessionId, task)
+          }
+        }
+        return createAssistReadOnlyHistoryPolicy(sessionId => bySessionId.get(sessionId))
+      },
+    }
     const disposeHistory = ctx.agentPresets.registerReadOnlyHistoryPolicy(
       DESKTOP_ASSIST_PRESET_ID,
       historyPolicy,
     )
 
+    /* Bounded asynchronous startup reconciliation when a surviving active-teardown.json exists from a prior crash. */
+    const canonicalAtMount = resolveCanonicalAssistAppDataDirectory(this.ops.env())
+    if (canonicalAtMount !== undefined && existsSync(activeTeardownPath(canonicalAtMount))) {
+      this.startupReconcile = this.reconcilePendingRun().then(() => undefined, () => undefined)
+    }
+
     ctx.effect(() => async () => {
       this.disposed = true
       disposeGuard()
       disposeHistory()
+      if (this.inFlightLaunch !== undefined) {
+        const inflight = this.inFlightLaunch
+        inflight.cancel()
+        await inflight.settled
+      }
+      if (this.startupReconcile !== undefined) {
+        await this.startupReconcile
+      }
       if (this.activeRun !== undefined) {
         const active = this.activeRun
         this.activeRun = undefined
@@ -414,10 +812,17 @@ export class DesktopAssistService {
         reason: 'OCTOPUS_APP_DATA is unset or non-absolute; cannot reconcile active-teardown.json',
       }
     }
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    const opsToUse = this.ops.teardownOps === DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER
+      ? createDarwinTeardownPlatformOps({
+        canonicalLockPath: lockFilePath(canonicalAppData),
+        ...(sealed === undefined ? {} : { sealedAppRoot: sealed.appRoot }),
+      })
+      : this.ops.teardownOps
     return reconcileReplacementTeardown(
       activeTeardownPath(canonicalAppData),
       this.policy.replacementReconcileAttemptMs,
-      this.ops.teardownOps,
+      opsToUse,
     )
   }
 
@@ -445,10 +850,19 @@ export class DesktopAssistService {
     if (sealed !== undefined && !carrierAncestryVerified) {
       blockers.push('Process ancestry is not verified against signed <App>.app/Contents/MacOS/dsh-desktop')
     }
-    const shellLivenessChannelAttached = this.ops.shellLivenessChannel !== undefined
+
+    let shellLivenessChannelAttached = this.ops.shellLivenessChannel !== undefined
+    if (!shellLivenessChannelAttached && sealed !== undefined && carrierAncestryVerified) {
+      const resolver = this.ops.resolveAxCarrierLiveness ?? createDarwinAxCarrierLivenessChannel
+      const probed = resolver(sealed, signingMode, expectedTeamId, this.policy.helperHeartbeatMs)
+      if (probed !== undefined) {
+        shellLivenessChannelAttached = true
+        probed.dispose?.()
+      }
+    }
     if (!shellLivenessChannelAttached) {
       blockers.push(
-        'No authenticated upstream Tauri shell liveness channel is attached (official shell/Companion does not expose a verified shell_pong channel yet; refusing to forge pongs)',
+        'No authenticated upstream Tauri shell liveness channel is available (direct AX ancestor probe unavailable or refused; refusing to forge shell_pong)',
       )
     }
 
@@ -471,10 +885,12 @@ export class DesktopAssistService {
   }
 
   /**
-   * Attempt one supervised assistance launch using strictly sealed bundle paths, canonical+legacy
-   * lock ownership, 3-phase `active-teardown.json` publication, and authentic upstream shell pongs.
-   * Fails closed on any missing policy enablement, unsealed runtime, unverified carrier ancestry,
-   * missing authentic shell liveness channel, unapproved route, or unreconciled prior run.
+   * Attempt one supervised assistance launch using strictly sealed bundle paths, Host-owned canonical+legacy
+   * `flock` lease set, real Unix socketpair sentinel, exclusive token file, `--setpgid-exec` isolated
+   * supervisor PGID (no `detached`/`setsid`), 3-phase `active-teardown.json` publication, and verified
+   * `helper_published` handshake BEFORE returning `{ ok: true }`.
+   * Reserves an in-flight cancellation slot before the first `await` so plugin disposal at any point
+   * aborts launch cleanly, releases partial resources, and joins teardown before returning.
    */
   async launchTask(request: DesktopAssistLaunchRequest): Promise<DesktopAssistLaunchOutcome> {
     if (this.disposed) {
@@ -493,8 +909,8 @@ export class DesktopAssistService {
     if (request.mode === 'edit' && !this.policy.editEnabled) {
       return { ok: false, code: 'POLICY_DISABLED', reason: 'Do it for me assistance mode is disabled by default-off sealed policy' }
     }
-    if (this.activeRun !== undefined) {
-      return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: `Assistance run '${this.activeRun.runId}' is already active` }
+    if (this.activeRun !== undefined || this.inFlightLaunch !== undefined) {
+      return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'Another assistance run or launch is already active' }
     }
 
     const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
@@ -524,7 +940,14 @@ export class DesktopAssistService {
       }
     }
 
+    const ownShellChannel = this.ops.shellLivenessChannel === undefined
     const shellChannel = this.ops.shellLivenessChannel
+      ?? (this.ops.resolveAxCarrierLiveness ?? createDarwinAxCarrierLivenessChannel)(
+        sealed,
+        signingMode,
+        request.expectedTeamId,
+        this.policy.helperHeartbeatMs,
+      )
     if (shellChannel === undefined) {
       return {
         ok: false,
@@ -542,6 +965,7 @@ export class DesktopAssistService {
       verifiedRoute = derived.route
       effectiveImageAssist = derived.effectiveImageAssist
     } catch (error: unknown) {
+      if (ownShellChannel) shellChannel.dispose?.()
       return {
         ok: false,
         code: 'ROUTE_UNAPPROVED',
@@ -549,192 +973,489 @@ export class DesktopAssistService {
       }
     }
 
-    /* Reconcile any surviving active-teardown.json BEFORE creating a new run! */
-    const prior = await this.reconcilePendingRun()
-    if (!prior.confirmed) {
-      return {
-        ok: false,
-        code: 'PRIOR_RUN_RECONCILIATION_BLOCKED',
-        reason: `Refusing launch until prior run teardown confirms: ${prior.reason}`,
+    /* Reserve synchronous cancellable in-flight launch slot BEFORE the very first await! */
+    let cancelled = false
+    let onCancelCallback: (() => void) | undefined
+    let resolveSettled!: () => void
+    const settledPromise = new Promise<void>((r) => { resolveSettled = r })
+    const inFlight = {
+      cancel: () => {
+        cancelled = true
+        onCancelCallback?.()
+      },
+      settled: settledPromise,
+    }
+    this.inFlightLaunch = inFlight
+
+    let leaseSet: DesktopLeaseSet | undefined
+    let tokenHandle: Awaited<ReturnType<typeof createRunTokenFile>> | undefined
+    let sentinel: SentinelSocketPair | undefined
+    let recordPublished = false
+    let recordPath = activeTeardownPath(canonicalAppDataDir)
+    let currentRecord: ActiveTeardownRecord | undefined
+    let child: ChildProcess | undefined
+    let disposePong: (() => void) | undefined
+    let disposeClosed: (() => void) | undefined
+    let runTeardownOps: TeardownPlatformOps | undefined
+
+    const cleanupPartial = async (): Promise<void> => {
+      disposePong?.()
+      disposeClosed?.()
+      if (ownShellChannel) shellChannel.dispose?.()
+      if (tokenHandle !== undefined) {
+        const th = tokenHandle
+        tokenHandle = undefined
+        try { await th.close() } catch { /* ignore */ }
       }
-    }
-
-    const runId = `assist_${randomUUID()}`
-    const recordPath = activeTeardownPath(canonicalAppDataDir)
-    const tokenPath = launchTokenPath(canonicalAppDataDir, runId)
-    const canonicalLockPath = lockFilePath(canonicalAppDataDir)
-    const tokenHandle = await createRunTokenFile(tokenPath)
-
-    const pendingRecord: ActiveTeardownRecord = {
-      schemaVersion: 1,
-      runId,
-      phase: 'pending-spawn',
-      createdAtMs: Date.now(),
-      canonicalLockPath,
-      legacyLockPaths: [...this.legacyLockPaths],
-      tokenPath,
-      tokenDev: tokenHandle.dev,
-      tokenInode: tokenHandle.ino,
-    }
-
-    try {
-      await publishActiveTeardownRecord(recordPath, pendingRecord, this.ops.teardownOps)
-    } catch (error: unknown) {
-      await tokenHandle.close()
-      return {
-        ok: false,
-        code: 'LAUNCH_FAILED',
-        reason: `Failed to publish pending-spawn active-teardown.json: ${error instanceof Error ? error.message : String(error)}`,
+      if (sentinel !== undefined) {
+        sentinel.closeWrite()
       }
-    }
-
-    /* Spawn sealed assist-supervisor.js with minimal sanitized env and inherited control pipe (fd 3) + token fd (fd 4). */
-    const childEnv: NodeJS.ProcessEnv = {
-      OCTOPUS_APP_DATA: canonicalAppDataDir,
-      DSH_HOME: this.ops.dshHome(),
-      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-    }
-    let child: ChildProcess
-    try {
-      child = spawn(
-        sealed.nodePath,
-        [sealed.supervisorEntry, '--supervised-control-fd', '3', '--token-fd', '4'],
-        {
-          stdio: ['ignore', 'pipe', 'pipe', 'pipe', tokenHandle.fd],
-          env: childEnv,
-        },
-      )
-    } catch (error: unknown) {
-      await tokenHandle.close()
-      await this.reconcilePendingRun()
-      return {
-        ok: false,
-        code: 'LAUNCH_FAILED',
-        reason: `Failed to spawn sealed assist-supervisor.js: ${error instanceof Error ? error.message : String(error)}`,
+      if (child !== undefined && child.exitCode === null && child.pid !== undefined && child.pid !== process.pid) {
+        try { child.kill('SIGKILL') } catch { /* already exited */ }
       }
-    }
-
-    const supervisorPid = child.pid ?? 0
-    const supProbe = this.ops.teardownOps.inspectProcess(supervisorPid)
-    const spawnedRecord: ActiveTeardownRecord = {
-      ...pendingRecord,
-      phase: 'supervisor-spawned',
-      supervisorPid,
-      supervisorPgid: supProbe?.pgid ?? supervisorPid,
-      supervisorStartTime: supProbe?.startTime ?? String(Date.now()),
-      supervisorPath: supProbe?.executablePath ?? sealed.nodePath,
-    }
-    await publishActiveTeardownRecord(recordPath, spawnedRecord, this.ops.teardownOps)
-
-    const controlStream = child.stdio[3]
-    const sendControl = (payload: Record<string, unknown>): void => {
-      if (controlStream && 'write' in controlStream && !controlStream.destroyed) {
-        controlStream.write(`${JSON.stringify(payload)}\n`)
-      }
-    }
-
-    const helperConfig = {
-      signingMode,
-      ...(request.expectedTeamId === undefined ? {} : { expectedTeamId: request.expectedTeamId }),
-      nodePath: sealed.nodePath,
-      workerEntry: sealed.workerEntry,
-      manifestPath: sealed.manifestPath,
-      localesDir: sealed.localesDir,
-      locale: request.locale ?? 'zh',
-      canonicalLockPath,
-      leaseFd: 3,
-      confirmationTimeoutMs: this.policy.confirmationTimeoutMs,
-      handshakeTimeoutMs: this.policy.helperHandshakeTimeoutMs,
-      heartbeatMs: this.policy.helperHeartbeatMs,
-      heartbeatMissLimit: this.policy.helperHeartbeatMissLimit,
-      shutdownGraceMs: this.policy.helperShutdownGraceMs,
-      axMessagingTimeoutMs: this.policy.axMessagingTimeoutMs,
-      readbackTimeoutMs: this.policy.readbackTimeoutMs,
-      inputQuietMs: this.policy.inputQuietMs,
-      maxObservationNodes: this.policy.maxObservationNodes,
-      targetPid: request.targetPid,
-      targetBundleId: request.targetBundleId,
-      targetSigningTeam: request.targetSigningTeam,
-      targetVersion: request.targetVersion,
-      mode: request.mode,
-      taskText: request.taskText,
-      appName: request.appDisplayName,
-      imagePolicy: effectiveImageAssist ? 'masked' : 'text-only',
-      providerId: verifiedRoute.providerId,
-      modelId: verifiedRoute.modelId,
-      endpointUrl: verifiedRoute.canonicalEndpointUrl,
-      adapterId: verifiedRoute.adapterId,
-      credentialRef: verifiedRoute.credentialRef,
-      routeDigest: verifiedRoute.routeDigest,
-      isLoopbackHttp: verifiedRoute.isLoopbackHttp,
-    }
-
-    sendControl({
-      type: 'launch',
-      helperPath: sealed.helperPath,
-      helperArgs: ['--serve', '-'],
-      helperConfig,
-      signingMode,
-      ...(request.expectedTeamId === undefined ? {} : { expectedTeamId: request.expectedTeamId }),
-      canonicalAppDataDir,
-      legacyLockPaths: [...this.legacyLockPaths],
-      policy: this.policy,
-    })
-
-    /* Forward ONLY authentic upstream shell pongs from the verified carrier channel! */
-    const disposePong = shellChannel.onVerifiedShellPong(() => {
-      sendControl({ type: 'shell_pong' })
-    })
-    const disposeClosed = shellChannel.onShellClosed(() => {
-      sendControl({ type: 'stop' })
-      if (controlStream && 'end' in controlStream) controlStream.end()
-    })
-
-    const exited = new Promise<number>((resolveExit) => {
-      child.once('error', () => resolveExit(1))
-      child.once('exit', code => resolveExit(code ?? 1))
-    })
-
-    let teardownPromise: Promise<TeardownResult> | undefined
-    const stop = async (): Promise<TeardownResult> => {
-      if (teardownPromise !== undefined) return teardownPromise
-      teardownPromise = (async () => {
-        disposePong()
-        disposeClosed()
-        sendControl({ type: 'stop' })
-        if (controlStream && 'end' in controlStream) controlStream.end()
-        await tokenHandle.close()
+      if (recordPublished && currentRecord !== undefined) {
+        const opsToUse = runTeardownOps ?? this.ops.teardownOps
         const combinedBudgetMs = (this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit)
           + this.policy.helperShutdownGraceMs
-        const result = await teardownLiveAssistRun(
-          recordPath,
-          spawnedRecord,
-          {
-            deadlineMs: this.ops.teardownOps.nowMs() + combinedBudgetMs,
-            shutdownGraceMs: this.policy.helperShutdownGraceMs,
-          },
-          this.ops.teardownOps,
-        )
-        if (this.activeRun?.runId === runId) {
-          this.activeRun = undefined
+        try {
+          await teardownLiveAssistRun(
+            recordPath,
+            currentRecord,
+            {
+              deadlineMs: opsToUse.nowMs() + combinedBudgetMs,
+              shutdownGraceMs: this.policy.helperShutdownGraceMs,
+            },
+            opsToUse,
+          )
+        } catch {
+          // Best-effort cleanup on launch failure/cancellation.
         }
-        return result
-      })()
-      return teardownPromise
+      }
+      sentinel?.closeRead()
+      if (leaseSet !== undefined) {
+        const ls = leaseSet
+        leaseSet = undefined
+        try { await ls.release() } catch { /* ignore */ }
+      }
     }
 
-    this.activeRun = { runId, stop }
-    void exited.then(() => {
-      void stop()
-    })
+    const isAborted = (): boolean => this.disposed || cancelled
 
-    return {
-      ok: true,
-      runId,
-      route: verifiedRoute,
-      supervisorPid,
-      stop,
-      exited,
+    try {
+      /* 1. Reconcile any surviving active-teardown.json BEFORE creating a new run! */
+      const prior = await this.reconcilePendingRun()
+      if (isAborted()) {
+        await cleanupPartial()
+        return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed during prior-run reconciliation' }
+      }
+      if (!prior.confirmed) {
+        await cleanupPartial()
+        return {
+          ok: false,
+          code: 'PRIOR_RUN_RECONCILIATION_BLOCKED',
+          reason: `Refusing launch until prior run teardown confirms: ${prior.reason}`,
+        }
+      }
+
+      const runId = `assist_${randomUUID()}`
+      recordPath = activeTeardownPath(canonicalAppDataDir)
+      const tokenPath = launchTokenPath(canonicalAppDataDir, runId)
+      const sentinelSockPath = join(canonicalAppDataDir, 'assist-runs', `${runId}.sentinel.sock`)
+      const canonicalLockPath = lockFilePath(canonicalAppDataDir)
+
+      /* 2. Host acquires canonical + legacy override locks BEFORE publishing pending-spawn! */
+      try {
+        leaseSet = await acquireDesktopLeaseSet(canonicalLockPath, this.legacyLockPaths)
+      } catch (error: unknown) {
+        await cleanupPartial()
+        return {
+          ok: false,
+          code: 'LAUNCH_FAILED',
+          reason: `Failed to acquire shared desktop lease set: ${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+      if (isAborted()) {
+        await cleanupPartial()
+        return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed after acquiring lease' }
+      }
+
+      /* 3. Create exclusive token file and real Unix socketpair sentinel! */
+      tokenHandle = await createRunTokenFile(tokenPath)
+      sentinel = await createSentinelSocketPair(sentinelSockPath)
+      if (isAborted()) {
+        await cleanupPartial()
+        return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed before publishing pending-spawn' }
+      }
+
+      const boundSentinel = sentinel
+      runTeardownOps = this.ops.teardownOps === DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER
+        ? createDarwinTeardownPlatformOps({
+          sentinelProbe: async () => boundSentinel.isEof(),
+          canonicalLockPath,
+          sealedAppRoot: sealed.appRoot,
+        })
+        : {
+          ...this.ops.teardownOps,
+          probeSentinelEof: async () => boundSentinel.isEof(),
+        }
+
+      const pendingRecord: ActiveTeardownRecord = {
+        schemaVersion: 1,
+        runId,
+        phase: 'pending-spawn',
+        createdAtMs: Date.now(),
+        canonicalLockPath,
+        legacyLockPaths: [...this.legacyLockPaths],
+        tokenPath,
+        tokenDev: tokenHandle.dev,
+        tokenInode: tokenHandle.ino,
+      }
+      await publishActiveTeardownRecord(recordPath, pendingRecord, runTeardownOps)
+      recordPublished = true
+      currentRecord = pendingRecord
+
+      if (isAborted()) {
+        await cleanupPartial()
+        return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed after publishing pending-spawn' }
+      }
+
+      /* 4. Spawn sealed assist-supervisor.js inside its own subordinate PGID via `--setpgid-exec` (NO detached/setsid!). */
+      const childEnv: NodeJS.ProcessEnv = {
+        OCTOPUS_APP_DATA: canonicalAppDataDir,
+        DSH_HOME: this.ops.dshHome(),
+        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      }
+      // stdio layout: 0=ignore, 1=pipe, 2=pipe, 3=control-in, 4=status-out, 5=tokenFd, 6=sentinelWrite, 7=leaseFd, 8+=legacyFds
+      const stdio: Array<'pipe' | 'ignore' | number | Socket> = [
+        'ignore',
+        'pipe',
+        'pipe',
+        'pipe',
+        'pipe',
+        tokenHandle.fd,
+        sentinel.writeSocket,
+        ...leaseSet.fds,
+      ]
+      const keepFds: number[] = [3, 4, 5, 6]
+      const supervisorArgs: string[] = [
+        sealed.supervisorEntry,
+        '--supervised-control-fd', '3',
+        '--status-fd', '4',
+        '--token-fd', '5',
+        '--sentinel-write-fd', '6',
+        '--lease-fd', '7',
+      ]
+      keepFds.push(7)
+      for (let i = 1; i < leaseSet.fds.length; i += 1) {
+        const legacyFdNum = 7 + i
+        keepFds.push(legacyFdNum)
+        supervisorArgs.push('--legacy-lock-fd', String(legacyFdNum))
+      }
+
+      const setpgidExecArgs: string[] = [
+        '--setpgid-exec',
+        '--signing-mode', signingMode,
+        ...(request.expectedTeamId === undefined ? [] : ['--team-id', request.expectedTeamId]),
+        ...keepFds.flatMap(fd => ['--keep-fd', String(fd)]),
+        '--',
+        sealed.nodePath,
+        ...supervisorArgs,
+      ]
+
+      child = spawn(sealed.helperPath, setpgidExecArgs, {
+        stdio,
+        detached: false,
+        env: childEnv,
+      })
+
+      /* Immediately close Host's own copies of tokenFd and sentinelWriteFd right after spawn! */
+      const thAfterSpawn = tokenHandle
+      tokenHandle = undefined
+      await thAfterSpawn.close()
+      sentinel.closeWrite()
+
+      const supervisorPid = child.pid ?? 0
+      const hostPgid = queryHostPgid()
+      let supProbe = runTeardownOps.inspectProcess(supervisorPid)
+      const waitPgidDeadline = Date.now() + 200
+      while (
+        (supProbe === undefined || supProbe.pgid === hostPgid || supProbe.pgid !== supervisorPid)
+        && Date.now() < waitPgidDeadline
+        && child.exitCode === null
+      ) {
+        await new Promise((r) => { setTimeout(r, 10) })
+        supProbe = runTeardownOps.inspectProcess(supervisorPid)
+      }
+
+      if (supProbe === undefined || supProbe.pgid === hostPgid || supProbe.pgid !== supervisorPid) {
+        await cleanupPartial()
+        return {
+          ok: false,
+          code: 'LAUNCH_FAILED',
+          reason: `Supervisor failed to establish isolated subordinate PGID (pid=${String(supervisorPid)}, pgid=${String(supProbe?.pgid ?? -1)}, hostPgid=${String(hostPgid)})`,
+        }
+      }
+
+      const spawnedRecord: ActiveTeardownRecord = {
+        ...pendingRecord,
+        phase: 'supervisor-spawned',
+        supervisorPid,
+        supervisorPgid: supProbe.pgid,
+        supervisorStartTime: supProbe.startTime,
+        supervisorPath: supProbe.executablePath,
+      }
+      await publishActiveTeardownRecord(recordPath, spawnedRecord, runTeardownOps)
+      currentRecord = spawnedRecord
+
+      if (isAborted()) {
+        await cleanupPartial()
+        return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed after spawning supervisor' }
+      }
+
+      const controlStream = child.stdio[3]
+      const statusStream = child.stdio[4]
+      const sendControl = (payload: Record<string, unknown>): void => {
+        if (controlStream && 'write' in controlStream && !controlStream.destroyed) {
+          controlStream.write(`${JSON.stringify(payload)}\n`)
+        }
+      }
+
+      const spawnedChild = child
+      const verifiedSupPgid = supProbe.pgid
+      const exited = new Promise<number>((resolveExit) => {
+        spawnedChild.once('error', () => resolveExit(1))
+        spawnedChild.once('exit', code => resolveExit(code ?? 1))
+      })
+
+      let resolveHandshakeReady!: (v: DesktopAssistHandshakeResult) => void
+      const handshakeReady = new Promise<DesktopAssistHandshakeResult>((r) => {
+        resolveHandshakeReady = r
+      })
+      let handshakeReadySettled = false
+      const settleHandshakeReady = (v: DesktopAssistHandshakeResult): void => {
+        if (handshakeReadySettled) return
+        handshakeReadySettled = true
+        resolveHandshakeReady(v)
+      }
+
+      /* 5. Wait for verified `helper_published` on status-fd within helperHandshakeTimeoutMs BEFORE admitting launch! */
+      const helperPublishedPromise = new Promise<
+        | { readonly ok: true; readonly helperPid: number; readonly helperPgid: number; readonly helperPath: string }
+        | { readonly ok: false; readonly reason: string }
+      >((resolvePub) => {
+        let settledPub = false
+        const finishPub = (v:
+          | { readonly ok: true; readonly helperPid: number; readonly helperPgid: number; readonly helperPath: string }
+          | { readonly ok: false; readonly reason: string }): void => {
+          if (settledPub) return
+          settledPub = true
+          clearTimeout(pubTimer)
+          resolvePub(v)
+        }
+        onCancelCallback = () => {
+          finishPub({ ok: false, reason: 'DesktopAssistService was disposed while awaiting helper handshake' })
+        }
+        const pubTimer = setTimeout(() => {
+          finishPub({ ok: false, reason: `Supervisor did not publish verified helper within ${String(this.policy.helperHandshakeTimeoutMs)} ms` })
+        }, this.policy.helperHandshakeTimeoutMs)
+        pubTimer.unref?.()
+
+        if (statusStream && 'on' in statusStream) {
+          const statusRl = createInterface({ input: statusStream as NodeJS.ReadableStream, crlfDelay: Infinity })
+          statusRl.on('line', (line) => {
+            if (line.trim() === '') return
+            let parsed: unknown
+            try { parsed = JSON.parse(line) } catch { return }
+            if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+            const ev = parsed as Record<string, unknown>
+            if (ev.type === 'helper_published') {
+              const hp = typeof ev.helperPid === 'number' ? ev.helperPid : -1
+              const hpg = typeof ev.helperPgid === 'number' ? ev.helperPgid : -1
+              const hpath = typeof ev.helperPath === 'string' ? ev.helperPath : sealed.helperPath
+              if (hp > 1 && hpg === hp && hpg !== hostPgid && hpg !== verifiedSupPgid) {
+                finishPub({ ok: true, helperPid: hp, helperPgid: hpg, helperPath: hpath })
+              } else {
+                finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
+              }
+            } else if (ev.type === 'handshake_ready') {
+              settleHandshakeReady({
+                ok: true,
+                ...(typeof ev.workerPid === 'number' ? { workerPid: ev.workerPid } : {}),
+                ...(typeof ev.sessionId === 'string' ? { sessionId: ev.sessionId } : {}),
+              })
+            } else if (ev.type === 'error') {
+              const errMsg = typeof ev.reason === 'string' ? ev.reason : 'supervisor reported launch error'
+              finishPub({ ok: false, reason: errMsg })
+              settleHandshakeReady({ ok: false, error: errMsg })
+            }
+          })
+        }
+
+        void exited.then((code) => {
+          const msg = `Supervisor exited with code ${String(code)} before helper handshake completed`
+          finishPub({ ok: false, reason: msg })
+          settleHandshakeReady({ ok: false, error: msg })
+        })
+      })
+
+      /* Forward ONLY authentic upstream shell pongs from the verified carrier channel! */
+      disposePong = shellChannel.onVerifiedShellPong(() => {
+        sendControl({ type: 'shell_pong' })
+      })
+      disposeClosed = shellChannel.onShellClosed(() => {
+        sendControl({ type: 'stop' })
+        if (controlStream && 'end' in controlStream) controlStream.end()
+      })
+
+      const helperConfig = {
+        signingMode,
+        ...(request.expectedTeamId === undefined ? {} : { expectedTeamId: request.expectedTeamId }),
+        nodePath: sealed.nodePath,
+        workerEntry: sealed.workerEntry,
+        manifestPath: sealed.manifestPath,
+        localesDir: sealed.localesDir,
+        locale: request.locale ?? 'zh',
+        canonicalLockPath,
+        canonicalAppDataDir,
+        dshHome: this.ops.dshHome(),
+        leaseFd: 3,
+        supervisorControlPipe: true,
+        confirmationTimeoutMs: this.policy.confirmationTimeoutMs,
+        handshakeTimeoutMs: this.policy.helperHandshakeTimeoutMs,
+        heartbeatMs: this.policy.helperHeartbeatMs,
+        heartbeatMissLimit: this.policy.helperHeartbeatMissLimit,
+        shutdownGraceMs: this.policy.helperShutdownGraceMs,
+        axMessagingTimeoutMs: this.policy.axMessagingTimeoutMs,
+        readbackTimeoutMs: this.policy.readbackTimeoutMs,
+        inputQuietMs: this.policy.inputQuietMs,
+        maxObservationNodes: this.policy.maxObservationNodes,
+        targetPid: request.targetPid,
+        targetBundleId: request.targetBundleId,
+        targetSigningTeam: request.targetSigningTeam,
+        targetVersion: request.targetVersion,
+        mode: request.mode,
+        taskText: request.taskText,
+        appName: request.appDisplayName,
+        imagePolicy: effectiveImageAssist ? 'masked' : 'text-only',
+        providerId: verifiedRoute.providerId,
+        modelId: verifiedRoute.modelId,
+        endpointUrl: verifiedRoute.canonicalEndpointUrl,
+        adapterId: verifiedRoute.adapterId,
+        credentialRef: verifiedRoute.credentialRef,
+        routeDigest: verifiedRoute.routeDigest,
+        isLoopbackHttp: verifiedRoute.isLoopbackHttp,
+      }
+
+      sendControl({
+        type: 'launch',
+        helperPath: sealed.helperPath,
+        helperArgs: ['--serve', '-'],
+        helperConfig,
+        signingMode,
+        ...(request.expectedTeamId === undefined ? {} : { expectedTeamId: request.expectedTeamId }),
+        canonicalAppDataDir,
+        legacyLockPaths: [...this.legacyLockPaths],
+        policy: this.policy,
+      })
+
+      const pubOutcome = await helperPublishedPromise
+      if (!pubOutcome.ok || isAborted()) {
+        sendControl({ type: 'stop' })
+        if (controlStream && 'end' in controlStream) controlStream.end()
+        await cleanupPartial()
+        return {
+          ok: false,
+          code: 'LAUNCH_FAILED',
+          reason: !pubOutcome.ok ? pubOutcome.reason : 'DesktopAssistService was disposed during helper publication',
+        }
+      }
+
+      /* 6. Publish phase 3 (`helper-published`) to active-teardown.json with fresh helper identity! */
+      const helperProbe = runTeardownOps.inspectProcess(pubOutcome.helperPid)
+      const helperPublishedRecord: ActiveTeardownRecord = {
+        ...spawnedRecord,
+        phase: 'helper-published',
+        helperPid: pubOutcome.helperPid,
+        helperPgid: pubOutcome.helperPgid,
+        helperStartTime: helperProbe?.startTime ?? String(Date.now()),
+        helperPath: helperProbe?.executablePath ?? pubOutcome.helperPath,
+      }
+      await publishActiveTeardownRecord(recordPath, helperPublishedRecord, runTeardownOps)
+      currentRecord = helperPublishedRecord
+
+      if (isAborted()) {
+        sendControl({ type: 'stop' })
+        if (controlStream && 'end' in controlStream) controlStream.end()
+        await cleanupPartial()
+        return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed after helper publication' }
+      }
+
+      const activeLeaseSet = leaseSet
+      leaseSet = undefined
+      const activeSentinel = sentinel
+      sentinel = undefined
+      const activeTeardownOps = runTeardownOps
+      const activeDisposePong = disposePong
+      const activeDisposeClosed = disposeClosed
+      disposePong = undefined
+      disposeClosed = undefined
+
+      let teardownPromise: Promise<TeardownResult> | undefined
+      const stop = async (): Promise<TeardownResult> => {
+        if (teardownPromise !== undefined) return teardownPromise
+        teardownPromise = (async () => {
+          activeDisposePong?.()
+          activeDisposeClosed?.()
+          if (ownShellChannel) shellChannel.dispose?.()
+          sendControl({ type: 'stop' })
+          if (controlStream && 'end' in controlStream) controlStream.end()
+          const combinedBudgetMs = (this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit)
+            + this.policy.helperShutdownGraceMs
+          const result = await teardownLiveAssistRun(
+            recordPath,
+            helperPublishedRecord,
+            {
+              deadlineMs: activeTeardownOps.nowMs() + combinedBudgetMs,
+              shutdownGraceMs: this.policy.helperShutdownGraceMs,
+            },
+            activeTeardownOps,
+          )
+          activeSentinel?.closeRead()
+          if (result.confirmed && activeLeaseSet !== undefined) {
+            await activeLeaseSet.release()
+          }
+          if (this.activeRun?.runId === runId) {
+            this.activeRun = undefined
+          }
+          return result
+        })()
+        return teardownPromise
+      }
+
+      this.activeRun = { runId, stop }
+      void exited.then(() => {
+        void stop()
+      })
+
+      return {
+        ok: true,
+        runId,
+        route: verifiedRoute,
+        supervisorPid,
+        helperPid: pubOutcome.helperPid,
+        helperPgid: pubOutcome.helperPgid,
+        handshakeReady,
+        stop,
+        exited,
+      }
+    } finally {
+      if (this.inFlightLaunch === inFlight) {
+        this.inFlightLaunch = undefined
+      }
+      resolveSettled()
     }
   }
 }
+
+/** Sentinel marker allowing production `index.ts` to bind per-run sentinel + lock + bundle root probes cleanly. */
+export const DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER: TeardownPlatformOps = createDarwinTeardownPlatformOps()

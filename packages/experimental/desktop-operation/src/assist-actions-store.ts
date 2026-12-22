@@ -674,6 +674,42 @@ export async function readAssistActionsSnapshot(
 }
 
 /**
+ * Non-blocking bounded Companion read-only snapshot reader for per-operation history listing/search.
+ * Uses a 1 ms per-attempt SQLite busy timeout paired with asynchronous `setTimeout` backoff so
+ * exclusive writer contention never stalls the Node event loop or Companion heartbeat timers.
+ * @param dbPath - expected `desktop_assist_actions` SQLite file path.
+ * @param options - total retry budget, optional abort signal, and trace flags.
+ * @returns typed {@link CompanionAssistSnapshot}.
+ */
+export async function readAssistActionsSnapshotNonBlocking(
+  dbPath: string,
+  options: {
+    readonly busyTimeoutMs?: number
+    readonly signal?: AbortSignal
+    readonly hasAssistSessionTraces: boolean
+    readonly existingSessionLogIds?: ReadonlySet<string>
+  },
+): Promise<CompanionAssistSnapshot> {
+  const totalBudgetMs = Math.max(1, Math.min(options.busyTimeoutMs ?? 100, 100))
+  const startMs = performance.now()
+  while (true) {
+    options.signal?.throwIfAborted()
+    const snap = await readSqliteUnitSnapshot(dbPath, DESKTOP_ASSIST_ACTIONS_DESCRIPTOR, {
+      busyTimeoutMs: 1,
+    })
+    if (snap.status !== 'unavailable' || snap.reason !== 'busy') {
+      return classifyAssistActionsSnapshot(snap, options)
+    }
+    const elapsed = performance.now() - startMs
+    if (elapsed >= totalBudgetMs) {
+      return classifyAssistActionsSnapshot(snap, options)
+    }
+    const waitMs = Math.min(10, Math.max(1, Math.floor(totalBudgetMs - elapsed)))
+    await new Promise<void>((resolveWait) => { setTimeout(resolveWait, waitMs) })
+  }
+}
+
+/**
  * Synchronous Companion read-only snapshot of `desktop_assist_actions` for synchronous
  * `ReadOnlyHistoryPolicy.evaluateHeader` hooks. Shares the exact fail-closed validation of
  * {@link readAssistActionsSnapshot} and performs zero database creation, DDL, or migrations.

@@ -50,8 +50,8 @@ interface Binding {
   generation: Generation
 }
 
-/** Read-only cold history policy registered for a reserved local preset (e.g. `desktop-assist`). */
-export interface ReadOnlyHistoryPolicy {
+/** Header evaluator snapshot bound to a single listing, search, open, or export operation. */
+export interface ReadOnlyHistoryEvaluator {
   /**
    * Evaluate one persisted session header for read-only visibility and display title.
    * Returning `{ visible: false }` rejects the record even when `header.cwd` is present.
@@ -61,6 +61,17 @@ export interface ReadOnlyHistoryPolicy {
     readonly readOnly: true
     readonly displayTitle?: string
   }
+}
+
+/** Read-only cold history policy registered for a reserved local preset (e.g. `desktop-assist`). */
+export interface ReadOnlyHistoryPolicy extends ReadOnlyHistoryEvaluator {
+  /**
+   * Optional per-operation asynchronous snapshot loader. Multi-row operations (`list`, `search`)
+   * and single-row operations (`open`, `export`) invoke this once per operation so backing stores
+   * can load an indexed snapshot asynchronously without per-header event-loop blocking, while
+   * revalidating fresh on every subsequent operation.
+   */
+  prepareOperation?(signal?: AbortSignal): Promise<ReadOnlyHistoryEvaluator>
 }
 
 /** Reserved unlisted preset IDs denied from generic operations unless an authorized guard admits the caller. */

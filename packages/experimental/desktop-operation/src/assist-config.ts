@@ -5,6 +5,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 
 /** Maximum revocation budget in milliseconds (3 s ceiling). */
 export const ASSIST_MAX_REVOCATION_BUDGET_MS = 3000
@@ -443,5 +444,127 @@ export function deriveVerifiedRoute(
       routeDigest,
     }),
     effectiveImageAssist,
+  })
+}
+
+/**
+ * Load the read-only sealed policy ceiling from `<App>.app/Contents/Resources/resources/assist/manifest.json`
+ * (or return strict default-off {@link DEFAULT_ASSIST_POLICY_CONFIG} when absent or unsealed).
+ * Never reads writable user profile files, `cordis.patch.yml`, or ambient environment variables.
+ * @param manifestPath - optional absolute path to sealed `manifest.json`.
+ * @returns validated immutable sealed policy ceiling.
+ */
+export function loadSealedAssistPolicy(manifestPath?: string): DesktopAssistPolicyConfig {
+  if (manifestPath === undefined || manifestPath.trim() === '') {
+    return DEFAULT_ASSIST_POLICY_CONFIG
+  }
+  try {
+    const raw = readFileSync(manifestPath, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return DEFAULT_ASSIST_POLICY_CONFIG
+    }
+    const obj = parsed as Record<string, unknown>
+    if (typeof obj.sealedPolicy !== 'object' || obj.sealedPolicy === null || Array.isArray(obj.sealedPolicy)) {
+      return DEFAULT_ASSIST_POLICY_CONFIG
+    }
+    return resolveAssistPolicyConfig(obj.sealedPolicy as Partial<DesktopAssistPolicyConfig>)
+  } catch {
+    return DEFAULT_ASSIST_POLICY_CONFIG
+  }
+}
+
+function allowlistEntryKey(entry: EditAllowlistEntry): string {
+  return JSON.stringify([
+    entry.bundleId,
+    entry.signingTeam,
+    entry.minVersion,
+    entry.maxVersion,
+    entry.controlRole,
+    entry.controlIdentifier ?? '',
+  ])
+}
+
+function routeEntryKey(route: ApprovedCatalogRoute): string {
+  const { canonicalUrl, isLoopbackHttp } = canonicalizeAndValidateEndpoint(
+    route.endpointUrl,
+    route.allowLoopbackHttp === true,
+  )
+  return JSON.stringify([
+    route.providerId,
+    route.modelId,
+    canonicalUrl,
+    route.adapterId,
+    route.credentialRef,
+    isLoopbackHttp,
+  ])
+}
+
+/**
+ * Intersect a caller-supplied policy preference (e.g. from writable profile config or Host IPC)
+ * against the immutable sealed policy ceiling. Narrowing is permitted (turning enabled modes off,
+ * selecting a subset of allowlist/routes, or tightening limits); widening is NEVER permitted.
+ * @param sealedCeiling - immutable policy loaded from sealed `.app` or read-only admin policy.
+ * @param requested - optional narrowing preferences from a lower-trust layer.
+ * @returns validated immutable policy guaranteed to be `<= sealedCeiling`.
+ */
+export function intersectAssistPolicyWithSealedCeiling(
+  sealedCeiling: DesktopAssistPolicyConfig,
+  requested: Partial<DesktopAssistPolicyConfig> = {},
+): DesktopAssistPolicyConfig {
+  const guideEnabled = sealedCeiling.guideEnabled && requested.guideEnabled !== false
+  const editEnabled = guideEnabled && sealedCeiling.editEnabled && requested.editEnabled !== false
+  const imageAssistEnabled = guideEnabled && sealedCeiling.imageAssistEnabled && requested.imageAssistEnabled !== false
+
+  const sealedAllowKeys = new Set(sealedCeiling.editAllowlist.map(allowlistEntryKey))
+  const narrowedAllowlist = requested.editAllowlist === undefined
+    ? sealedCeiling.editAllowlist
+    : requested.editAllowlist.filter(entry => sealedAllowKeys.has(allowlistEntryKey(entry)))
+
+  const sealedRouteKeys = new Set(sealedCeiling.approvedRoutes.map(routeEntryKey))
+  const candidateRoutes = requested.approvedRoutes === undefined
+    ? sealedCeiling.approvedRoutes
+    : requested.approvedRoutes.filter((route) => {
+      try {
+        return sealedRouteKeys.has(routeEntryKey(route))
+      } catch {
+        return false
+      }
+    })
+  const effectiveRoutes = candidateRoutes.length > 0 ? candidateRoutes : sealedCeiling.approvedRoutes
+
+  const clampMin = (ceilingVal: number, reqVal: number | undefined): number => {
+    if (reqVal === undefined || !Number.isInteger(reqVal) || reqVal < 1) return ceilingVal
+    return Math.min(ceilingVal, reqVal)
+  }
+
+  const effectiveEditEnabled = editEnabled && narrowedAllowlist.length > 0
+  return resolveAssistPolicyConfig({
+    guideEnabled,
+    editEnabled: effectiveEditEnabled,
+    imageAssistEnabled,
+    editAllowlist: narrowedAllowlist,
+    approvedRoutes: effectiveRoutes,
+    confirmationTimeoutMs: clampMin(sealedCeiling.confirmationTimeoutMs, requested.confirmationTimeoutMs),
+    launchTicketTtlMs: clampMin(sealedCeiling.launchTicketTtlMs, requested.launchTicketTtlMs),
+    pausedLeaseTimeoutMs: clampMin(sealedCeiling.pausedLeaseTimeoutMs, requested.pausedLeaseTimeoutMs),
+    inputQuietMs: Math.max(
+      sealedCeiling.inputQuietMs,
+      typeof requested.inputQuietMs === 'number' && Number.isInteger(requested.inputQuietMs)
+        ? requested.inputQuietMs
+        : sealedCeiling.inputQuietMs,
+    ),
+    axMessagingTimeoutMs: clampMin(sealedCeiling.axMessagingTimeoutMs, requested.axMessagingTimeoutMs),
+    readbackTimeoutMs: clampMin(sealedCeiling.readbackTimeoutMs, requested.readbackTimeoutMs),
+    actionBusyTimeoutMs: clampMin(sealedCeiling.actionBusyTimeoutMs, requested.actionBusyTimeoutMs),
+    helperHandshakeTimeoutMs: clampMin(sealedCeiling.helperHandshakeTimeoutMs, requested.helperHandshakeTimeoutMs),
+    helperHeartbeatMs: clampMin(sealedCeiling.helperHeartbeatMs, requested.helperHeartbeatMs),
+    helperHeartbeatMissLimit: clampMin(sealedCeiling.helperHeartbeatMissLimit, requested.helperHeartbeatMissLimit),
+    helperShutdownGraceMs: clampMin(sealedCeiling.helperShutdownGraceMs, requested.helperShutdownGraceMs),
+    replacementReconcileAttemptMs: clampMin(sealedCeiling.replacementReconcileAttemptMs, requested.replacementReconcileAttemptMs),
+    maxObservationNodes: clampMin(sealedCeiling.maxObservationNodes, requested.maxObservationNodes),
+    maxObservationBytes: clampMin(sealedCeiling.maxObservationBytes, requested.maxObservationBytes),
+    maxCropPixels: clampMin(sealedCeiling.maxCropPixels, requested.maxCropPixels),
+    maxCropBytes: clampMin(sealedCeiling.maxCropBytes, requested.maxCropBytes),
   })
 }
