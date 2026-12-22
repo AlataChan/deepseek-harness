@@ -27,8 +27,11 @@ import { fileURLToPath } from 'node:url'
 import { InstalledCompanionRunner, validateInstalledTarget } from './verify-dsh-context-installed-flows.mjs'
 import {
   PREPARED_OFFLINE_POLICY,
+  assertPreparedCuaHostSupported,
   parsePreparedCuaCliArgs,
   resolvePreparedCuaOptions,
+  terminateOwnedHandlesBounded,
+  trackOwnedHandle,
 } from './verify-desktop-operation-prepared-cua.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -124,6 +127,13 @@ class JsonRpcMcpClient {
   notify(method, params = {}) {
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`)
   }
+
+  close() {
+    this.rl.close()
+    if (this.child.stdin && typeof this.child.stdin.end === 'function') {
+      try { this.child.stdin.end() } catch {}
+    }
+  }
 }
 
 function compileSwiftFixture(swiftFile, outBin) {
@@ -206,6 +216,11 @@ function collectElementTokens(node, out = []) {
 
 export async function verifyInstalledMacosDesktopOperation(appTarget, options = {}) {
   const testHooks = options?.testHooks
+  const isPreparedRequest =
+    options?.cuaAssetDir !== undefined || options?.appDataDir !== undefined || options?.offline !== undefined
+  if (isPreparedRequest) {
+    assertPreparedCuaHostSupported(testHooks?.platform ?? process.platform, testHooks?.arch ?? process.arch)
+  }
   if (!testHooks?.validateTarget) {
     const coldNode = join(resolve(appTarget), 'Contents/Resources/resources/node')
     if (existsSync(coldNode)) {
@@ -231,8 +246,11 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
     assert(existsSync(join(nativeDir, 'skills/cua-driver/SKILL.md')), 'Missing staged cua-driver SKILL.md')
   }
 
-  const scratch = mkdtempSync(join(tmpdir(), 'dsh-cua-macos-installed-'))
+  const scratchParent = testHooks?.scratchParent ?? tmpdir()
+  const scratch = mkdtempSync(join(scratchParent, 'dsh-cua-macos-installed-'))
   const cleanupProcs = []
+  let primaryError
+  let mcpClient
 
   try {
     // ── 1. Prior-install upgrade: unmodified skills/agent-desktop/SKILL.md is deleted ──
@@ -315,6 +333,7 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
       await launchFixtureApp(holderExe, 'focus-holder', focusStateFile, true, cleanupProcs)
       focusPidBefore = getFrontmostPid()
     }
+    for (const handle of cleanupProcs) trackOwnedHandle(handle)
 
     const appData = join(scratch, 'live-appdata')
     mkdirSync(appData, { recursive: true })
@@ -361,8 +380,10 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
             stdio: ['pipe', 'pipe', 'pipe'],
           })
     cleanupProcs.push(sup1)
+    trackOwnedHandle(sup1)
 
     const mcp = new JsonRpcMcpClient(sup1)
+    mcpClient = mcp
     await mcp.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -385,7 +406,7 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
     assert.equal(typeof permStruct.screen_recording, 'boolean')
 
     const runtimeArch = testHooks?.arch ?? process.arch
-    const expectedRosterDescription = runtimeArch !== 'arm64'
+    const expectedRosterDescription = !prepared && runtimeArch !== 'arm64'
       ? '桌面操作（Cua Driver）仅支持搭载 Apple 芯片的 macOS 与 64 位 Windows。'
       : permStruct.accessibility && permStruct.screen_recording
           ? '在这台 Mac 上观察并操作桌面应用。同一时间只有一个桌面操作会话。'
@@ -495,8 +516,13 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
     }
 
     // Close session 1 -> lease must be released and re-acquirable!
-    sup1.kill('SIGTERM')
-    await new Promise(res => sup1.once('exit', res))
+    mcp.close()
+    if (prepared) {
+      await terminateOwnedHandlesBounded([sup1], testHooks?.cleanupTimeoutMs ?? 5_000)
+    } else {
+      sup1.kill('SIGTERM')
+      await new Promise(res => sup1.once('exit', res))
+    }
 
     const sup3Args = [
       supervisorJs,
@@ -532,6 +558,9 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
       leaseReleasedOnClose: sup3Exit === 0,
     }
     if (prepared) {
+      for (const handle of cleanupProcs) trackOwnedHandle(handle)
+      await terminateOwnedHandlesBounded(cleanupProcs, testHooks?.cleanupTimeoutMs ?? 5_000)
+      rmSync(scratch, { recursive: true, force: true })
       return {
         ...baseSummary,
         offline: true,
@@ -543,11 +572,29 @@ export async function verifyInstalledMacosDesktopOperation(appTarget, options = 
       }
     }
     return baseSummary
+  } catch (err) {
+    primaryError = err
+    throw err
   } finally {
-    for (const p of cleanupProcs) {
-      try { p.kill('SIGKILL') } catch {}
+    if (mcpClient) {
+      try { mcpClient.close() } catch {}
     }
-    rmSync(scratch, { recursive: true, force: true })
+    if (prepared) {
+      if (primaryError !== undefined) {
+        try {
+          for (const handle of cleanupProcs) trackOwnedHandle(handle)
+          await terminateOwnedHandlesBounded(cleanupProcs, testHooks?.cleanupTimeoutMs ?? 5_000)
+          if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true })
+        } catch {
+          /* Do not delete scratch while owned handles remain unresolved; preserve primaryError. */
+        }
+      }
+    } else {
+      for (const p of cleanupProcs) {
+        try { p.kill('SIGKILL') } catch {}
+      }
+      rmSync(scratch, { recursive: true, force: true })
+    }
   }
 }
 
@@ -1751,42 +1798,43 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const args = process.argv.slice(2)
   const preparedCli = parsePreparedCuaCliArgs(args)
   if (preparedCli !== null) {
+    assertPreparedCuaHostSupported()
     const summary = await verifyInstalledMacosDesktopOperation(preparedCli.appTarget, {
       cuaAssetDir: preparedCli.cuaAssetDir,
       appDataDir: preparedCli.appDataDir,
       offline: preparedCli.offline,
     })
-    await new Promise(resolveWrite => process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`, resolveWrite))
-    process.exit(0)
-  }
-  const assistOnly = args.includes('--assist-only')
-  const assistSmoke = args.includes('--assist-smoke')
-  const allowedFlags = new Set(['--assist-only', '--assist-smoke'])
-  for (const a of args) {
-    if (a.startsWith('--') && !allowedFlags.has(a)) {
-      console.error(`Unknown or unsupported option: ${a}`)
+    process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`)
+  } else {
+    const assistOnly = args.includes('--assist-only')
+    const assistSmoke = args.includes('--assist-smoke')
+    const allowedFlags = new Set(['--assist-only', '--assist-smoke'])
+    for (const a of args) {
+      if (a.startsWith('--') && !allowedFlags.has(a)) {
+        console.error(`Unknown or unsupported option: ${a}`)
+        process.exit(1)
+      }
+    }
+    if (assistOnly && assistSmoke) {
+      console.error('Incompatible flags: --assist-smoke and --assist-only cannot be combined')
       process.exit(1)
     }
-  }
-  if (assistOnly && assistSmoke) {
-    console.error('Incompatible flags: --assist-smoke and --assist-only cannot be combined')
-    process.exit(1)
-  }
-  const appTarget = args.find(a => !a.startsWith('--'))
-  assert(
-    appTarget,
-    'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-smoke|--assist-only] <path/to/octopus_DSH.app>',
-  )
-  if (assistSmoke) {
-    const smokeSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: true })
-    process.stdout.write(`macos-installed-assist-smoke: ${JSON.stringify(smokeSummary)}\n`)
-    if (!smokeSummary.ok) process.exit(1)
-  } else if (assistOnly) {
-    const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: false })
-    process.stdout.write(`macos-installed-assist: ${JSON.stringify(assistSummary)}\n`)
-    if (!assistSummary.ok) process.exit(1)
-  } else {
-    const summary = await verifyInstalledMacosDesktopOperation(appTarget)
-    process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`)
+    const appTarget = args.find(a => !a.startsWith('--'))
+    assert(
+      appTarget,
+      'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-smoke|--assist-only] <path/to/octopus_DSH.app>',
+    )
+    if (assistSmoke) {
+      const smokeSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: true })
+      process.stdout.write(`macos-installed-assist-smoke: ${JSON.stringify(smokeSummary)}\n`)
+      if (!smokeSummary.ok) process.exit(1)
+    } else if (assistOnly) {
+      const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: false })
+      process.stdout.write(`macos-installed-assist: ${JSON.stringify(assistSummary)}\n`)
+      if (!assistSummary.ok) process.exit(1)
+    } else {
+      const summary = await verifyInstalledMacosDesktopOperation(appTarget)
+      process.stdout.write(`macos-installed-cua OK: ${JSON.stringify(summary)}\n`)
+    }
   }
 }

@@ -340,18 +340,121 @@ function verifyPreparedCodesignSync(binaryPath, runSpawn) {
 }
 
 /**
+ * Verify that the current host OS and CPU architecture support live prepared `cua-driver`
+ * execution (`darwin-arm64` only). Refuses Intel (`x64`) and non-macOS hosts before any
+ * filesystem or process side effects.
+ * @param {string} [platform] - host platform (defaults to `process.platform`).
+ * @param {string} [arch] - host CPU architecture (defaults to `process.arch`).
+ */
+export function assertPreparedCuaHostSupported(platform = process.platform, arch = process.arch) {
+  if (platform !== 'darwin' || arch !== 'arm64') {
+    throw new Error(`Prepared cua-driver live qualification requires darwin-arm64 host (got ${platform}-${arch})`)
+  }
+}
+
+const trackedHandleClosed = new WeakMap()
+
+/**
+ * Mark an owned child/fixture handle so early `'exit'` or `'close'` events are recorded before teardown.
+ * Uses only the owned handle's EventEmitter interface (never raw PIDs or OS signals).
+ * @param {unknown} handle - owned ChildProcess or stub handle.
+ */
+export function trackOwnedHandle(handle) {
+  if (!handle || typeof handle !== 'object' || trackedHandleClosed.has(handle)) return
+  const alreadyClosed =
+    ('exitCode' in handle && handle.exitCode !== null && handle.exitCode !== undefined)
+    || ('signalCode' in handle && handle.signalCode !== null && handle.signalCode !== undefined)
+  trackedHandleClosed.set(handle, alreadyClosed)
+  if (!alreadyClosed && typeof handle.once === 'function') {
+    const markClosed = () => { trackedHandleClosed.set(handle, true) }
+    handle.once('exit', markClosed)
+    handle.once('close', markClosed)
+  }
+}
+
+function isOwnedHandleClosed(handle) {
+  if (!handle || typeof handle !== 'object') return true
+  if (trackedHandleClosed.get(handle) === true) return true
+  if ('exitCode' in handle && handle.exitCode !== null && handle.exitCode !== undefined) return true
+  if ('signalCode' in handle && handle.signalCode !== null && handle.signalCode !== undefined) return true
+  return false
+}
+
+function waitHandleTermination(handle, waitMs) {
+  if (isOwnedHandleClosed(handle)) return Promise.resolve(true)
+  if (typeof handle.once !== 'function') return Promise.resolve(false)
+  return new Promise((resolveDone) => {
+    let settled = false
+    const onDone = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      trackedHandleClosed.set(handle, true)
+      if (typeof handle.removeListener === 'function') {
+        handle.removeListener('exit', onDone)
+        handle.removeListener('close', onDone)
+      }
+      resolveDone(true)
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      if (typeof handle.removeListener === 'function') {
+        handle.removeListener('exit', onDone)
+        handle.removeListener('close', onDone)
+      }
+      resolveDone(isOwnedHandleClosed(handle))
+    }, waitMs)
+    handle.once('exit', onDone)
+    handle.once('close', onDone)
+  })
+}
+
+/**
+ * Terminate all owned fixture/supervisor handles using only their handle `.kill()` methods and
+ * await bounded actual `'exit'`/`'close'` confirmation on every handle before returning.
+ * Never uses raw PIDs or speculative signals; throws if any handle remains unresolved.
+ * @param {readonly unknown[]} handles - owned handles registered during the verification run.
+ * @param {number} [timeoutMs] - total per-handle bounded wait time in milliseconds.
+ */
+export async function terminateOwnedHandlesBounded(handles, timeoutMs = 5_000) {
+  const halfMs = Math.max(10, Math.floor(timeoutMs / 2))
+  const unresolved = []
+  for (let idx = 0; idx < handles.length; idx += 1) {
+    const handle = handles[idx]
+    trackOwnedHandle(handle)
+    if (isOwnedHandleClosed(handle)) continue
+    let termSent = false
+    if (typeof handle.kill === 'function') {
+      try { termSent = handle.kill('SIGTERM') !== false } catch { termSent = false }
+    }
+    if (await waitHandleTermination(handle, halfMs)) continue
+    let killSent = false
+    if (typeof handle.kill === 'function') {
+      try { killSent = handle.kill('SIGKILL') !== false } catch { killSent = false }
+    }
+    if (await waitHandleTermination(handle, halfMs)) continue
+    unresolved.push(`handle[${idx}] (termSent=${String(termSent)}, killSent=${String(killSent)})`)
+  }
+  if (unresolved.length > 0) {
+    throw new Error(
+      `Unresolved owned handle cleanup after ${timeoutMs}ms: ${unresolved.join(', ')}`,
+    )
+  }
+}
+
+/**
  * Revalidate a prepared `darwin-arm64` Cua runtime root strictly against checked-in
  * `packages/experimental/desktop-operation/native/CUA_PIN.json` and Apple Developer ID
  * (`YCK386LBJ7`) BEFORE executing any binary. Never trusts caller-supplied digests or unverified files.
  * @param {string} cuaAssetDir - absolute prepared runtime directory (`<appData>/runtimes/desktop-operation`).
- * @param {{ repoNativeDir?: string, arch?: string, runSpawn?: typeof spawnSync }} [options] - optional overrides for offline tests.
+ * @param {{ repoNativeDir?: string, platform?: string, arch?: string, runSpawn?: typeof spawnSync }} [options] - optional overrides for offline tests.
  * @returns {{ assetDirectory: string, binaryPath: string, binaryBytes: number, binarySha256: string, codesign: { identifier: string, teamId: string, authority: string, cdHash: string, architectures: string[] } }} verified metadata.
  */
 export function revalidatePreparedCuaAssetRoot(cuaAssetDir, options = {}) {
-  const arch = options.arch ?? 'arm64'
-  if (arch !== 'arm64') {
-    throw new Error(`Prepared cua-driver live qualification is supported only on darwin-arm64 (got ${arch})`)
-  }
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  assertPreparedCuaHostSupported(platform, arch)
   const resolvedRoot = assertPhysicalExistingDirectory(cuaAssetDir, 'Prepared Cua asset directory')
   assertCleanPreparedInventory(resolvedRoot)
 
@@ -409,6 +512,10 @@ export function resolvePreparedCuaOptions(appTarget, pluginDir, options = {}) {
   const hasOffline = options.offline !== undefined
   if (!hasAsset && !hasAppData && !hasOffline) return null
 
+  const hostPlatform = options.testHooks?.platform ?? process.platform
+  const hostArch = options.testHooks?.arch ?? process.arch
+  assertPreparedCuaHostSupported(hostPlatform, hostArch)
+
   if (typeof options.cuaAssetDir !== 'string' || options.cuaAssetDir.trim() === '') {
     throw new Error('Prepared Cua mode requires non-empty absolute cuaAssetDir')
   }
@@ -454,7 +561,8 @@ export function resolvePreparedCuaOptions(appTarget, pluginDir, options = {}) {
 
   const revalidated = revalidatePreparedCuaAssetRoot(resolvedAssetDir, {
     ...(options.testHooks?.repoNativeDir === undefined ? {} : { repoNativeDir: options.testHooks.repoNativeDir }),
-    ...(options.testHooks?.arch === undefined ? {} : { arch: options.testHooks.arch }),
+    platform: hostPlatform,
+    arch: hostArch,
     ...(options.testHooks?.runCodesignSpawn === undefined ? {} : { runSpawn: options.testHooks.runCodesignSpawn }),
   })
 

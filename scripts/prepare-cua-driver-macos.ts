@@ -606,7 +606,7 @@ export async function prepareVerifiedCuaDriver(options: {
     await assertRegularFileDigest(join(stageDir, 'skills', 'cua-driver', 'SKILL.md'), pin.skill, 'Staged cua-driver SKILL.md')
     assertCleanStagedInventory(stageDir)
 
-    /* Atomic promotion: never leave partial state; refuse symlinks at target. */
+    /* Atomic promotion with post-promotion rollback: retain backup until destination verification succeeds. */
     let backupDir: string | undefined
     if (existsSync(destDir)) {
       const destStat = lstatSync(destDir)
@@ -616,10 +616,25 @@ export async function prepareVerifiedCuaDriver(options: {
       backupDir = join(runtimesDir, `.cua-prep-backup-${randomBytes(8).toString('hex')}`)
       renameSync(destDir, backupDir)
     }
+    let postVerify: Awaited<ReturnType<typeof verifyPreparedCuaDriverRoot>>
     try {
       renameSync(stageDir, destDir)
       stagePromoted = true
+      /* Post-promotion re-verification on the final promoted asset root BEFORE discarding backup. */
+      postVerify = await verifyPreparedCuaDriverRoot(destDir, options.arch, {
+        repoNativeDir,
+        runSpawn: runner,
+      })
     } catch (error) {
+      if (stagePromoted && existsSync(destDir)) {
+        const rejectedDir = join(runtimesDir, `.cua-prep-rejected-${randomBytes(8).toString('hex')}`)
+        try {
+          renameSync(destDir, rejectedDir)
+          rmSync(rejectedDir, { recursive: true, force: true })
+        } catch {
+          rmSync(destDir, { recursive: true, force: true })
+        }
+      }
       if (backupDir !== undefined && existsSync(backupDir) && !existsSync(destDir)) {
         try { renameSync(backupDir, destDir) } catch { /* retain backup for inspection */ }
       }
@@ -628,12 +643,6 @@ export async function prepareVerifiedCuaDriver(options: {
     if (backupDir !== undefined) {
       rmSync(backupDir, { recursive: true, force: true })
     }
-
-    /* Post-promotion re-verification on the final promoted asset root. */
-    const postVerify = await verifyPreparedCuaDriverRoot(destDir, options.arch, {
-      repoNativeDir,
-      runSpawn: runner,
-    })
 
     return {
       ok: true,

@@ -101,6 +101,14 @@ jobs:
             curl --fail --silent --show-error --location --retry 2 --max-time 300 "$cua_url" -o "$cua_archive"
             echo "CUA_DRIVER_ARCHIVE=$cua_archive" >> "$GITHUB_ENV"
           fi
+      - name: Verify pinned Cua Driver archive staging and Developer ID signature
+        if: inputs.cua_mode != 'excluded-baseline'
+        env:
+          DSH_REQUIRE_REAL_CUA_ARCHIVE_TEST: '1'
+        run: |
+          set -euo pipefail
+          [[ -n "${CUA_DRIVER_ARCHIVE:-}" && -f "$CUA_DRIVER_ARCHIVE" ]] || { printf 'Missing fetched CUA_DRIVER_ARCHIVE\n' >&2; exit 1; }
+          pnpm exec vitest run scripts/prepare-cua-driver-macos.spec.ts scripts/verify-desktop-operation-prepared-cua.spec.ts --maxWorkers=2
       - name: Assemble and verify application before importing credentials
         run: |
           set -euo pipefail

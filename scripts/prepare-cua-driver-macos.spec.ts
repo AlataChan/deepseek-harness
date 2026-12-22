@@ -27,7 +27,8 @@ import {
   type SpawnSyncLike,
 } from './prepare-cua-driver-macos.ts'
 
-const LOCAL_OFFLINE_ARCHIVE = '/Users/apple/orca/workspaces/deepseek-harness/octopus-desktop-assist-p0/dist/.cache/cua-driver/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz'
+const REAL_OFFLINE_ARCHIVE = process.env.CUA_DRIVER_ARCHIVE?.trim() ?? ''
+const REQUIRE_REAL_ARCHIVE_TEST = process.env.DSH_REQUIRE_REAL_CUA_ARCHIVE_TEST === '1'
 
 const tempDirs: string[] = []
 
@@ -397,10 +398,65 @@ describe('prepare-cua-driver-macos offline preparation and verification', () => 
     expect(readdirSync(join(appDataPost, 'runtimes')).filter(n => n.startsWith('.cua-prep-'))).toEqual([])
   })
 
-  it.runIf(process.platform === 'darwin' && existsSync(LOCAL_OFFLINE_ARCHIVE))(
-    'statically stages and runs real macOS codesign Developer ID verification on pinned offline 0.28.0 archive without launching driver',
+  it.each([false, true])('rolls back failed post-promotion verification without losing verified prior runtime or unrelated files (prior=%s)', async (hasPrior) => {
+    const root = makeTempDir('cua-prep-rollback-')
+    const env = makeSyntheticPinEnv(root)
+    const appData = join(root, 'app-data')
+    mkdirSync(join(appData, 'runtimes', 'unrelated-runtime'), { recursive: true })
+    const unrelatedFile = join(appData, 'runtimes', 'unrelated-runtime', 'keep.txt')
+    writeFileSync(unrelatedFile, 'preserve-me\n')
+
+    const promotedBin = join(appData, 'runtimes', 'desktop-operation', 'cua-driver')
+    if (hasPrior) {
+      await prepareVerifiedCuaDriver({
+        appDataDirectory: appData,
+        arch: 'x64',
+        archivePath: env.archivePath,
+        repoNativeDir: env.repoNativeDir,
+        runSpawn: env.mockSpawn,
+      })
+      expect(readFileSync(promotedBin).equals(env.x64Bytes)).toBe(true)
+    }
+
+    /* Fail codesign ONLY on the promoted destination path after staging checks already passed. */
+    const failPostPromotionSpawn: SpawnSyncLike = (cmd, args, opts) => {
+      if (cmd === '/usr/bin/codesign' && args[args.length - 1] === promotedBin && args.includes('--strict')) {
+        return { status: 1, stdout: '', stderr: 'post promotion destination refusal' }
+      }
+      return env.mockSpawn(cmd, args, opts)
+    }
+
+    await expect(prepareVerifiedCuaDriver({
+      appDataDirectory: appData,
+      arch: 'arm64',
+      archivePath: env.archivePath,
+      repoNativeDir: env.repoNativeDir,
+      runSpawn: failPostPromotionSpawn,
+    })).rejects.toThrow(/post promotion destination refusal/)
+
+    expect(readFileSync(unrelatedFile, 'utf8')).toBe('preserve-me\n')
+    expect(readdirSync(join(appData, 'runtimes')).filter(n => n.startsWith('.cua-prep-'))).toEqual([])
+    if (hasPrior) {
+      expect(existsSync(promotedBin)).toBe(true)
+      expect(readFileSync(promotedBin).equals(env.x64Bytes)).toBe(true)
+    } else {
+      expect(existsSync(join(appData, 'runtimes', 'desktop-operation'))).toBe(false)
+    }
+  })
+
+  const realArchiveIt = REQUIRE_REAL_ARCHIVE_TEST
+    ? it
+    : it.runIf(process.platform === 'darwin' && REAL_OFFLINE_ARCHIVE !== '' && existsSync(REAL_OFFLINE_ARCHIVE))
+
+  realArchiveIt(
+    'statically stages and runs real macOS codesign Developer ID verification on pinned CUA_DRIVER_ARCHIVE without launching driver',
     async () => {
-      const archiveShaBefore = sha256Buf(readFileSync(LOCAL_OFFLINE_ARCHIVE))
+      expect(process.platform).toBe('darwin')
+      expect(
+        REAL_OFFLINE_ARCHIVE !== '' && existsSync(REAL_OFFLINE_ARCHIVE),
+        'DSH_REQUIRE_REAL_CUA_ARCHIVE_TEST=1 requires an existing CUA_DRIVER_ARCHIVE path',
+      ).toBe(true)
+      const archiveShaBefore = sha256Buf(readFileSync(REAL_OFFLINE_ARCHIVE))
       const root = makeTempDir('cua-prep-real-static-')
 
       /* Verify real arm64 preparation against checked-in CUA_PIN.json and real /usr/bin/codesign (YCK386LBJ7). */
@@ -408,7 +464,7 @@ describe('prepare-cua-driver-macos offline preparation and verification', () => 
       const armRes = await prepareVerifiedCuaDriver({
         appDataDirectory: appDataArm,
         arch: 'arm64',
-        archivePath: LOCAL_OFFLINE_ARCHIVE,
+        archivePath: REAL_OFFLINE_ARCHIVE,
       })
       expect(armRes.ok).toBe(true)
       expect(armRes.target).toBe('darwin-arm64')
@@ -427,7 +483,7 @@ describe('prepare-cua-driver-macos offline preparation and verification', () => 
       const x64Res = await prepareVerifiedCuaDriver({
         appDataDirectory: appDataX64,
         arch: 'x64',
-        archivePath: LOCAL_OFFLINE_ARCHIVE,
+        archivePath: REAL_OFFLINE_ARCHIVE,
       })
       expect(x64Res.ok).toBe(true)
       expect(x64Res.target).toBe('darwin-x64')
@@ -444,8 +500,8 @@ describe('prepare-cua-driver-macos offline preparation and verification', () => 
       expect(() => verifyCuaDriverCodesign(armRes.binaryPath, 'arm64')).toThrow(/Apple anchor|must not be ad-hoc/)
       await expect(verifyPreparedCuaDriverRoot(armRes.assetRoot, 'arm64')).rejects.toThrow(/mismatch/)
 
-      /* Confirm read-only local offline archive was never mutated. */
-      expect(sha256Buf(readFileSync(LOCAL_OFFLINE_ARCHIVE))).toBe(archiveShaBefore)
+      /* Confirm read-only offline archive was never mutated. */
+      expect(sha256Buf(readFileSync(REAL_OFFLINE_ARCHIVE))).toBe(archiveShaBefore)
       expect(dirname(armRes.assetRoot)).toBe(join(appDataArm, 'runtimes'))
       chmodSync(armRes.binaryPath, 0o700)
     },

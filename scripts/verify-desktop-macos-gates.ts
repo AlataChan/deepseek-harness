@@ -1510,7 +1510,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [flowsPath, appTarget, seedScript, pluginName] = process.argv.slice(1)
+const [flowsPath, appTarget, seedScript, pluginName] = process.argv.slice(2)
 const { InstalledCompanionRunner, validateInstalledTarget } = await import(pathToFileURL(flowsPath).href)
 const bundle = validateInstalledTarget(appTarget)
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-download-prep-offline-'))
@@ -1553,7 +1553,7 @@ try {
 `
   const res = spawnSync(
     process.execPath,
-    ['--input-type=module', '-e', probeScript, flowsScript, appTarget, SEED_PLUGIN_SCRIPT, PLUGIN_NAME],
+    ['--input-type=module', '-e', probeScript, 'download-prep-offline-probe', flowsScript, appTarget, SEED_PLUGIN_SCRIPT, PLUGIN_NAME],
     { encoding: 'utf8', timeout: 90_000 },
   )
   if (res.error !== undefined || res.signal || res.status !== 0) {

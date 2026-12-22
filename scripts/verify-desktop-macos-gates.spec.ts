@@ -920,6 +920,17 @@ describe('off-by-one 15 MB installer size delta limit and macOS workflow control
 
     const fetchStep = steps.find(s => s.name === 'Fetch pinned desktop-operation archives')
     expect(fetchStep?.run).toContain('download-prep')
+
+    const postFetchArchiveIdx = steps.findIndex(s => s.name === 'Verify pinned Cua Driver archive staging and Developer ID signature')
+    const fetchIdx = steps.findIndex(s => s.name === 'Fetch pinned desktop-operation archives')
+    expect(postFetchArchiveIdx).toBeGreaterThan(fetchIdx)
+    expect(postFetchArchiveIdx).toBeLessThan(imported)
+    expect(steps[postFetchArchiveIdx]?.run).toContain('scripts/prepare-cua-driver-macos.spec.ts')
+    expect(steps[postFetchArchiveIdx]?.run).toContain('scripts/verify-desktop-operation-prepared-cua.spec.ts')
+
+    /* Inherited startup side-effect guard: verifyDownloadPrepOfflineStartup must pass a neutral argv[1] sentinel, not flowsScript. */
+    const gatesSrc = readFileSync(join(REPO_ROOT, 'scripts/verify-desktop-macos-gates.ts'), 'utf8')
+    expect(gatesSrc).toContain("'--input-type=module', '-e', probeScript, 'download-prep-offline-probe', flowsScript")
   })
 
   it.skipIf(process.platform === 'win32')('exercises verify-desktop-bundle.sh signature and assist/baseline shell branches with controlled fixture commands', () => {

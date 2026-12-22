@@ -46,10 +46,17 @@ export function readMachOArchitecturesMjs(filePath: string): string[]
 
 export function parsePreparedCuaCliArgs(argv: readonly string[]): PreparedCuaCliArgs | null
 
+export function assertPreparedCuaHostSupported(platform?: string, arch?: string): void
+
+export function trackOwnedHandle(handle: unknown): void
+
+export function terminateOwnedHandlesBounded(handles: readonly unknown[], timeoutMs?: number): Promise<void>
+
 export function revalidatePreparedCuaAssetRoot(
   cuaAssetDir: string,
   options?: {
     readonly repoNativeDir?: string
+    readonly platform?: string
     readonly arch?: string
     readonly runSpawn?: PreparedCodesignSpawnLike
   },
@@ -64,6 +71,7 @@ export function resolvePreparedCuaOptions(
     readonly offline?: boolean
     readonly testHooks?: {
       readonly repoNativeDir?: string
+      readonly platform?: string
       readonly arch?: string
       readonly runCodesignSpawn?: PreparedCodesignSpawnLike
     }

@@ -3,7 +3,10 @@ import type { PassThrough } from 'node:stream'
 import type { PreparedCodesignSpawnLike } from './verify-desktop-operation-prepared-cua.mjs'
 
 export interface InstalledDesktopOperationTestHooks {
+  readonly platform?: string
   readonly arch?: string
+  readonly cleanupTimeoutMs?: number
+  readonly scratchParent?: string
   readonly repoNativeDir?: string
   readonly runCodesignSpawn?: PreparedCodesignSpawnLike
   readonly validateTarget?: (appTarget: string) => {

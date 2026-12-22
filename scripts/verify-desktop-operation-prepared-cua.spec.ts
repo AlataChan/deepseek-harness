@@ -34,16 +34,19 @@ import {
   CUA_UPSTREAM_AUTHORITY,
   CUA_UPSTREAM_IDENTIFIER,
   CUA_UPSTREAM_TEAM_ID,
+  assertPreparedCuaHostSupported,
   parsePreparedCuaCliArgs,
   revalidatePreparedCuaAssetRoot,
   resolvePreparedCuaOptions,
+  terminateOwnedHandlesBounded,
   type PreparedCodesignSpawnLike,
 } from './verify-desktop-operation-prepared-cua.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const INSTALLED_SCRIPT = join(REPO_ROOT, 'scripts/verify-desktop-operation-macos-installed.mjs')
 const PLUGIN_NAME = '@deepseek-ai/dsh-experimental-desktop-operation'
-const LOCAL_OFFLINE_ARCHIVE = '/Users/apple/orca/workspaces/deepseek-harness/octopus-desktop-assist-p0/dist/.cache/cua-driver/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz'
+const REAL_OFFLINE_ARCHIVE = process.env.CUA_DRIVER_ARCHIVE?.trim() ?? ''
+const REQUIRE_REAL_ARCHIVE_TEST = process.env.DSH_REQUIRE_REAL_CUA_ARCHIVE_TEST === '1'
 
 const tempDirs: string[] = []
 
@@ -277,11 +280,21 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
       cuaAssetDir: fx.assetDir,
       appDataDir: fx.appDataDir,
       offline: true,
-      testHooks: { repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
+      testHooks: { platform: 'darwin', arch: 'arm64', repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
     })
     expect(resolved?.assetDirectory).toBe(fx.assetDir)
     expect(resolved?.binaryPath).toBe(join(fx.assetDir, 'cua-driver'))
     expect(resolved?.revalidated.binarySha256).toBe(fx.arm64Sha256)
+
+    /* Unsupported host platform/arch MUST fail BEFORE any filesystem/bundle checks. */
+    expect(() => { assertPreparedCuaHostSupported('darwin', 'x64') }).toThrow(/requires darwin-arm64 host/)
+    expect(() => { assertPreparedCuaHostSupported('linux', 'arm64') }).toThrow(/requires darwin-arm64 host/)
+    expect(() => resolvePreparedCuaOptions(fx.appDir, fx.pluginDir, {
+      cuaAssetDir: fx.assetDir,
+      appDataDir: fx.appDataDir,
+      offline: true,
+      testHooks: { platform: 'darwin', arch: 'x64', repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
+    })).toThrow(/requires darwin-arm64 host/)
 
     /* Wrong subpath under appDataDir MUST fail. */
     const wrongSub = join(fx.appDataDir, 'other')
@@ -290,7 +303,7 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
       cuaAssetDir: wrongSub,
       appDataDir: fx.appDataDir,
       offline: true,
-      testHooks: { repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
+      testHooks: { platform: 'darwin', arch: 'arm64', repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
     })).toThrow(/must equal <appDataDir>\/runtimes\/desktop-operation/)
 
     /* offline: false MUST fail. */
@@ -298,7 +311,7 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
       cuaAssetDir: fx.assetDir,
       appDataDir: fx.appDataDir,
       offline: false,
-      testHooks: { repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
+      testHooks: { platform: 'darwin', arch: 'arm64', repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
     })).toThrow(/requires offline: true/)
 
     /* Symlinked appDataDir MUST fail. */
@@ -308,7 +321,7 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
       cuaAssetDir: join(linkedAppData, 'runtimes', 'desktop-operation'),
       appDataDir: linkedAppData,
       offline: true,
-      testHooks: { repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
+      testHooks: { platform: 'darwin', arch: 'arm64', repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
     })).toThrow(/physical directory, not a symlink/)
 
     /* Bundled cua-driver inside download-prep app MUST fail. */
@@ -318,7 +331,7 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
       cuaAssetDir: fx.assetDir,
       appDataDir: fx.appDataDir,
       offline: true,
-      testHooks: { repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
+      testHooks: { platform: 'darwin', arch: 'arm64', repoNativeDir: fx.repoNativeDir, runCodesignSpawn: fx.mockCodesign },
     })).toThrow(/must not contain bundled cua-driver/)
     rmSync(bundledCua)
 
@@ -326,6 +339,8 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
     const staleFile = join(fx.assetDir, 'unverified.tmp')
     writeFileSync(staleFile, 'stale')
     expect(() => revalidatePreparedCuaAssetRoot(fx.assetDir, {
+      platform: 'darwin',
+      arch: 'arm64',
       repoNativeDir: fx.repoNativeDir,
       runSpawn: fx.mockCodesign,
     })).toThrow(/Unexpected or stale unverified file/)
@@ -340,16 +355,19 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
       return res
     }
     expect(() => revalidatePreparedCuaAssetRoot(fx.assetDir, {
+      platform: 'darwin',
+      arch: 'arm64',
       repoNativeDir: fx.repoNativeDir,
       runSpawn: adhocCodesign,
     })).toThrow(/must not be ad-hoc signed/)
 
     /* darwin-x64 live runtime qualification MUST be refused. */
     expect(() => revalidatePreparedCuaAssetRoot(fx.assetDir, {
-      repoNativeDir: fx.repoNativeDir,
+      platform: 'darwin',
       arch: 'x64',
+      repoNativeDir: fx.repoNativeDir,
       runSpawn: fx.mockCodesign,
-    })).toThrow(/supported only on darwin-arm64/)
+    })).toThrow(/requires darwin-arm64 host/)
   })
 
   it('exercises full installed prepared-Cua handoff with inert stubs, proving offline launch, assetDirectory patch, non-echo, and cleanup', async () => {
@@ -365,12 +383,35 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
     let observedScratch = ''
     const deniedDesc = '桌面操作缺少系统权限：请在「系统设置 → 隐私与安全性」中开启「辅助功能」与「屏幕录制」（授予「屏幕录制」后需重启应用）。本应用不会更改系统权限。'
 
-    const makeHooks = (overrides: { toolCount?: number; contentionStatus?: number; leaseExit?: number } = {}) => {
+    const scratchParent = join(root, 'owned-scratch-parent')
+    mkdirSync(scratchParent, { recursive: true })
+
+    const makeFixtureHandle = (refuseClose: boolean) => {
+      const h = new EventEmitter() as EventEmitter & { kill: (sig?: string) => boolean }
+      h.kill = () => {
+        if (refuseClose) return false
+        queueMicrotask(() => { h.emit('exit', 0) })
+        return true
+      }
+      return h
+    }
+
+    const makeHooks = (overrides: {
+      toolCount?: number
+      contentionStatus?: number
+      leaseExit?: number
+      platform?: string
+      arch?: string
+      refuseFixtureClose?: boolean
+    } = {}) => {
       const fakeSup = createFakeMcpSupervisor(overrides.toolCount ?? 56)
       return {
         fakeSup,
         testHooks: {
-          arch: 'arm64',
+          platform: overrides.platform ?? 'darwin',
+          arch: overrides.arch ?? 'arm64',
+          cleanupTimeoutMs: 60,
+          scratchParent,
           repoNativeDir: fx.repoNativeDir,
           runCodesignSpawn: fx.mockCodesign,
           validateTarget: () => ({
@@ -399,8 +440,10 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
             }),
             stop: async () => {},
           }),
-          launchFixtures: async (scratch: string) => {
+          launchFixtures: async (scratch: string, cleanupProcs: unknown[]) => {
             observedScratch = scratch
+            cleanupProcs.push(makeFixtureHandle(overrides.refuseFixtureClose === true))
+            cleanupProcs.push(makeFixtureHandle(overrides.refuseFixtureClose === true))
             return {
               controlsApp: { pid: 1 },
               controlsStateFile: join(scratch, 'controls-state.json'),
@@ -487,17 +530,74 @@ describe('prepared Cua CLI parsing, plain Node compatibility, and path/signature
       offline: true,
       testHooks: makeHooks({ leaseExit: 1 }).testHooks,
     })).rejects.toThrow(/Post-close lease re-acquisition failed/)
+
+    /* Finding #3: unsupported host (darwin-x64 / linux-arm64) MUST refuse BEFORE any side effects or fixture launch! */
+    let sideEffectCalls = 0
+    for (const badHost of [{ platform: 'darwin', arch: 'x64' }, { platform: 'linux', arch: 'arm64' }]) {
+      sideEffectCalls = 0
+      await expect(verifyInstalledMacosDesktopOperation(fx.appDir, {
+        cuaAssetDir: fx.assetDir,
+        appDataDir: fx.appDataDir,
+        offline: true,
+        testHooks: {
+          ...makeHooks(badHost).testHooks,
+          validateTarget: () => {
+            sideEffectCalls += 1
+            throw new Error('must not run validateTarget on unsupported host')
+          },
+        },
+      })).rejects.toThrow(/requires darwin-arm64 host/)
+      expect(sideEffectCalls).toBe(0)
+    }
+
+    /* Direct plain-Node CLI with simulated process.arch='x64' MUST refuse before any effects. */
+    const simX64 = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `Object.defineProperty(process, 'arch', { value: 'x64' });
+process.argv = [process.execPath, ${JSON.stringify(INSTALLED_SCRIPT)}, '--cua-asset-dir', ${JSON.stringify(fx.assetDir)}, '--app-data-dir', ${JSON.stringify(fx.appDataDir)}, '--offline', ${JSON.stringify(fx.appDir)}];
+await import(${JSON.stringify(INSTALLED_SCRIPT)});`,
+      ],
+      { encoding: 'utf8' },
+    )
+    expect(simX64.status).not.toBe(0)
+    expect(simX64.stderr).toContain('requires darwin-arm64 host')
+
+    /* Finding #4: unresolved fixture handles returning false on kill and never exiting MUST fail before success or scratch removal! */
+    const stuckRun = makeHooks({ refuseFixtureClose: true })
+    await expect(verifyInstalledMacosDesktopOperation(fx.appDir, {
+      cuaAssetDir: fx.assetDir,
+      appDataDir: fx.appDataDir,
+      offline: true,
+      testHooks: stuckRun.testHooks,
+    })).rejects.toThrow(/Unresolved owned handle cleanup/)
+    expect(existsSync(observedScratch)).toBe(true)
+
+    /* Direct bounded terminator rejects unresolved stub handle and accepts clean exit handle. */
+    await expect(terminateOwnedHandlesBounded([makeFixtureHandle(true)], 40)).rejects.toThrow(/Unresolved owned handle cleanup/)
+    await expect(terminateOwnedHandlesBounded([makeFixtureHandle(false)], 100)).resolves.toBeUndefined()
   })
 
-  it.runIf(process.platform === 'darwin' && existsSync(LOCAL_OFFLINE_ARCHIVE))(
+  const realArchiveIt = REQUIRE_REAL_ARCHIVE_TEST
+    ? it
+    : it.runIf(process.platform === 'darwin' && REAL_OFFLINE_ARCHIVE !== '' && existsSync(REAL_OFFLINE_ARCHIVE))
+
+  realArchiveIt(
     'revalidates real pinned 0.28.0 darwin-arm64 asset root under plain Node and rejects ad-hoc re-sign without executing driver',
     async () => {
+      expect(process.platform).toBe('darwin')
+      expect(
+        REAL_OFFLINE_ARCHIVE !== '' && existsSync(REAL_OFFLINE_ARCHIVE),
+        'DSH_REQUIRE_REAL_CUA_ARCHIVE_TEST=1 requires an existing CUA_DRIVER_ARCHIVE path',
+      ).toBe(true)
       const root = makeTempDir('prepared-cua-real-reval-')
       const appDataDir = join(root, 'app-data')
       const prepared = await prepareVerifiedCuaDriver({
         appDataDirectory: appDataDir,
         arch: 'arm64',
-        archivePath: LOCAL_OFFLINE_ARCHIVE,
+        archivePath: REAL_OFFLINE_ARCHIVE,
       })
 
       /* Run plain Node directly against revalidatePreparedCuaAssetRoot (zero tsx, zero driver launch). */
@@ -513,17 +613,23 @@ process.stdout.write(JSON.stringify(res));`,
         ],
         { encoding: 'utf8' },
       )
-      expect(plainCheck.status, plainCheck.stderr).toBe(0)
-      const parsed = JSON.parse(plainCheck.stdout) as { binarySha256: string; codesign: { teamId: string } }
-      expect(parsed.binarySha256).toBe(prepared.binarySha256)
-      expect(parsed.codesign.teamId).toBe(CUA_UPSTREAM_TEAM_ID)
+      if (process.arch === 'arm64') {
+        expect(plainCheck.status, plainCheck.stderr).toBe(0)
+        const parsed = JSON.parse(plainCheck.stdout) as { binarySha256: string; codesign: { teamId: string } }
+        expect(parsed.binarySha256).toBe(prepared.binarySha256)
+        expect(parsed.codesign.teamId).toBe(CUA_UPSTREAM_TEAM_ID)
 
-      /* Re-signing the scratch copy with ad-hoc signature MUST fail plain Node revalidation. */
-      const resign = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', prepared.binaryPath], {
-        encoding: 'utf8',
-      })
-      expect(resign.status, resign.stderr).toBe(0)
-      expect(() => revalidatePreparedCuaAssetRoot(prepared.assetRoot)).toThrow(/mismatch|Apple anchor|ad-hoc/)
+        /* Re-signing the scratch copy with ad-hoc signature MUST fail plain Node revalidation. */
+        const resign = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', prepared.binaryPath], {
+          encoding: 'utf8',
+        })
+        expect(resign.status, resign.stderr).toBe(0)
+        expect(() => revalidatePreparedCuaAssetRoot(prepared.assetRoot)).toThrow(/mismatch|Apple anchor|ad-hoc/)
+      } else {
+        /* On Intel macOS runners, default host revalidation MUST refuse non-arm64 host cleanly. */
+        expect(plainCheck.status).not.toBe(0)
+        expect(plainCheck.stderr).toContain('requires darwin-arm64 host')
+      }
     },
     30_000,
   )
