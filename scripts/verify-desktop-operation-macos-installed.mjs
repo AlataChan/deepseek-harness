@@ -852,7 +852,7 @@ const { SessionId } = await importPkg('@deepseek-ai/dsh-session')
 const { default: JsonlSessionPersistence } = await importPkg('@deepseek-ai/dsh-session-persistence-jsonl')
 const workerMod = await import(pathToFileURL(workerJs).href)
 
-writeFileSync(join(home, '.credentials.yaml'), 'version: 1\\nrefs:\\n  deepseek-official-api-key: installed-e2e-key\\n')
+writeFileSync(join(home, '.credentials.yaml'), 'version: 1\\nrefs:\\n  DEEPSEEK_API_KEY: installed-e2e-key\\n', { mode: 0o600 })
 writeFileSync(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\\n')
 
 let turn = 0
@@ -897,7 +897,7 @@ const routeDigest = createHash('sha256').update(JSON.stringify([
   'deepseek-flash',
   endpoint,
   'llm-deepseek',
-  'deepseek-official-api-key',
+  'DEEPSEEK_API_KEY',
 ]), 'utf8').digest('hex')
 const taskText = 'Fill DeptA in Window 1'
 const taskTextDigest = createHash('sha256').update(taskText, 'utf8').digest('hex')
@@ -968,7 +968,7 @@ const result = await workerMod.runSealedAssistWorkerSession({
       modelId: 'deepseek-flash',
       endpointUrl: endpoint,
       adapterId: 'llm-deepseek',
-      credentialRef: 'deepseek-official-api-key',
+      credentialRef: 'DEEPSEEK_API_KEY',
       allowLoopbackHttp: true,
     }],
   },
@@ -990,7 +990,7 @@ const result = await workerMod.runSealedAssistWorkerSession({
       modelId: 'deepseek-flash',
       canonicalEndpointUrl: endpoint,
       adapterId: 'llm-deepseek',
-      credentialRef: 'deepseek-official-api-key',
+      credentialRef: 'DEEPSEEK_API_KEY',
       isLoopbackHttp: true,
       routeDigest,
     },

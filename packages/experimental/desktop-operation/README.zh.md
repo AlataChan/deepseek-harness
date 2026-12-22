@@ -29,7 +29,7 @@ kind: "package-bundle"
 
 两个后端共用同一把以规范路径 `<OCTOPUS_APP_DATA>/agent-desktop.lock` 为根的排他桌面租约（POSIX 上为 `flock`，Windows 上为排他命名管道加 Win32 Job 启动器文件锁）；当 `appDataDirectory` 覆盖 `OCTOPUS_APP_DATA` 时，监督进程会同时获取并向子进程继承规范锁与旧覆盖锁描述符，以维持混合版本互斥。在 `agent-desktop` 后端下，监督进程从 stdio fd 3 起传递锁描述符，并把 `AGENT_DESKTOP_HOME` 设为 `<appDataDirectory>/agent-desktop`。在 `cua-driver` 后端下，监督进程在 macOS 上拉起 `cua-driver mcp --direct`，或在 Windows 上通过 `desktop-operation-win32-launcher.exe`（启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、禁止脱离 Job 并携带 `CREATE_NO_WINDOW`）托管 `cua-driver.exe mcp`，同时关闭 Cua 遥测并把 `CUA_DRIVER_RS_HOME` 设为 `<appDataDirectory>/cua-driver`。第二个监督进程在拉起子进程前以退出码 2 结束，并写出 `desktop-operation: shared desktop lease is held`。适配器不修改 `HOME`。
 
-在 Apple 芯片 macOS 上，本包还包含默认关闭的 Octopus 桌面协助 P0 组件：原生 `octopus-assist-helper`（`Contents/Helpers/`）、诊断夹具（`octopus-assist-diagnostic-fixture`）、私有 `assist-supervisor.js` 与 `assist-worker.js` 入口、仅由工作进程独占写入的 `desktop_assist_actions` SQLite 存储（`v1 -> v2 -> v3` 单调迁移，Companion 只读快照），以及严格内联 DeepSeek 分发路径（`deepseek-official/deepseek-flash`，禁用 Files API 与图像句柄文本）。封装策略默认保持关闭（`guideEnabled`、`editEnabled`、`imageAssistEnabled` 均为 `false`，且 `editAllowlist` 为空）。
+在 Apple 芯片 macOS 上，本包还包含默认关闭的 Octopus 桌面协助 P0 组件：原生 `octopus-assist-helper`（`Contents/Helpers/`）、诊断夹具（`octopus-assist-diagnostic-fixture`）、私有 `assist-supervisor.js` 与 `assist-worker.js` 入口、仅由工作进程独占写入的 `desktop_assist_actions` SQLite 存储（`v1 -> v2 -> v3` 单调迁移，Companion 只读快照）、不激活 Agent 即可查阅已完成 `desktop-assist` 任务的只读冷历史准入，以及严格内联 DeepSeek 分发路径（`deepseek-official/deepseek-flash`，禁用 Files API 与图像句柄文本）。封装策略默认保持关闭（`guideEnabled`、`editEnabled`、`imageAssistEnabled` 均为 `false`，且 `editAllowlist` 为空）。
 
 固定的 `agent-desktop`（`PIN.json`）与独立 `cua-driver`（`CUA_PIN.json`）产物、许可证和技能均离线放入已播种插件的 `native/` 目录。`scripts/build-dmg.sh` 和 `scripts/build-exe.mjs` 核对归档 SHA-256 摘要，写入单架构二进制，在 codesign 之前运行 `verify-agent-desktop-digest.ts --unsigned` 与 `verify-cua-driver-digest.ts --unsigned`，并通过 `verify-desktop-cua-hygiene.mjs` 拒绝 `cua-perception` 及任何 AGPL 包。本包不会在运行时下载发行包，也不在进程内依赖 `@trycua/cua-driver`。 随包提供的[组件许可声明](native/CUA_COMPONENT_NOTICES)列出固定版本的 Rust 依赖和 MPL-2.0 组件对应版本的源码地址。
 
@@ -60,9 +60,7 @@ kind: "package-bundle"
 
 #### 模型看到什么
 
-选中 `desktop-operation` 的 Agent 会得到当前后端的 MCP 目录——`agent-desktop` 下为从 `desktop_snapshot` 到 `desktop_trace_export` 的 67 个工具，`cua-driver` 下在 macOS 上为 56 个工具、在 Windows 上为 57 个工具（额外包含 `debug_window_info`，共有 `check_permissions`、`list_windows`、`get_window_state`、`find_elements`、顺序执行的 `click` / `set_value` / `type_text`、`verify_state`、`screenshot` 及坐标兜底工具）——以及配套技能。另一个仍在运行的 Agent 拿不到这些工具。工具结果是服务器自己的信封。权限拒绝、Windows 提权窗口（`UIPI`）拦截以及失效句柄（`STALE_REF` 或失效 `element_token`）由本包分类，不自动重试。本包不新增会话事件，也不在核心循环上挂监听。
-
-独立于上述目录，默认关闭的封装桌面协助工作进程保留预设 `desktop-assist`（不列入名册且禁止经通用入口激活），在 `guide` 模式下仅暴露 `observe_app` 与 `point_to_control`，在 `edit` 模式下额外暴露 `propose_edit`；Companion 仅通过只读冷历史策略查阅已完成任务，不激活 Agent。
+选中 `desktop-operation` 的 Agent 会得到当前后端的 MCP 目录——`agent-desktop` 下为从 `desktop_snapshot` 到 `desktop_trace_export` 的 67 个工具，`cua-driver` 下在 macOS 上为 56 个工具、在 Windows 上为 57 个工具（额外包含 `debug_window_info`，共有 `check_permissions`、`list_windows`、`get_window_state`、`find_elements`、顺序执行的 `click` / `set_value` / `type_text`、`verify_state`、`screenshot` 及坐标兜底工具）——以及配套技能；独立于上述目录，默认关闭的封装桌面协助工作进程保留未入名册的预设 `desktop-assist`，在 `guide` 模式下仅暴露 `observe_app` 与 `point_to_control`，在 `edit` 模式下额外暴露 `propose_edit`。另一个仍在运行的 Agent 拿不到这些工具。工具结果是服务器自己的信封。权限拒绝、Windows 提权窗口（`UIPI`）拦截以及失效句柄（`STALE_REF` 或失效 `element_token`）由本包分类，不自动重试。本包不新增会话事件，也不在核心循环上挂监听。
 
 #### Token 影响
 

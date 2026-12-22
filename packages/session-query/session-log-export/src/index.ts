@@ -6,15 +6,16 @@ import Schema from '@deepseek-ai/schemastery'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type {} from '@deepseek-ai/dsh-attachment'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   DEFAULT_SESSION_LOG_COMPRESSION_LEVEL,
   flushLiveSessionLog,
-  readSessionLogText,
+  readSessionLogWithHeader,
   sessionLogExportDeps,
   sessionLogZipFilename,
   streamSessionLogZip,
   type SessionLogCompressionLevel,
+  type SessionLogExportHeaderAdmitter,
   type SessionLogExportReady,
 } from './archive.ts'
 import { formatSessionMarkdown } from './markdown.ts'
@@ -132,11 +133,11 @@ function connectionOf(ctx: Context): SessionLogConnection {
 async function prepareExportHeaderAdmitter(
   ctx: Context,
   signal?: AbortSignal,
-): Promise<(header: { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string }) => boolean> {
+): Promise<SessionLogExportHeaderAdmitter> {
   const presets = ctx.get('agentPresets') as {
     readOnlyHistoryPolicyFor?: (preset: string | undefined) => {
-      evaluateHeader: (h: unknown) => { visible: boolean }
-      prepareOperation?: (s?: AbortSignal) => Promise<{ evaluateHeader: (h: unknown) => { visible: boolean } }>
+      evaluateHeader: (h: SessionHeader) => { visible: boolean }
+      prepareOperation?: (s?: AbortSignal) => Promise<{ evaluateHeader: (h: SessionHeader) => { visible: boolean } }>
     } | undefined
   } | undefined
   const preparedAssist = presets?.readOnlyHistoryPolicyFor?.('desktop-assist')
@@ -146,7 +147,7 @@ async function prepareExportHeaderAdmitter(
       ? await preparedAssist.prepareOperation(signal)
       : preparedAssist
 
-  return (header) => {
+  return (header: SessionHeader) => {
     if (header.agentPreset === 'desktop-assist') {
       return assistEvaluator === undefined ? false : assistEvaluator.evaluateHeader(header).visible
     }
@@ -228,10 +229,10 @@ async function sessionLogExportResponse(
     attachments: deps.attachments,
     sessions: deps.sessions,
   }
-  let rootContent: string | undefined
+  let rootStored: { readonly header: SessionHeader; readonly content: string } | undefined
   try {
     await flushLiveSessionLog(deps, sessionId, request.signal)
-    rootContent = await readSessionLogText(deps.sessionPersistence, sessionId, request.signal)
+    rootStored = await readSessionLogWithHeader(deps.sessionPersistence, sessionId, request.signal)
     request.signal.throwIfAborted()
   } catch (error: unknown) {
     request.signal.throwIfAborted()
@@ -241,27 +242,17 @@ async function sessionLogExportResponse(
     // browser error bar.
     return new Response('session log export failed to read the stored log', { status: 500 })
   }
-  if (rootContent === undefined) {
+  if (rootStored === undefined || String(rootStored.header.id) !== String(sessionId)) {
     return new Response('session not found', { status: 404 })
   }
   const admitHeader = await prepareExportHeaderAdmitter(ctx, request.signal)
-  const firstLine = rootContent.split('\n', 1)[0] ?? ''
-  try {
-    const parsed: unknown = JSON.parse(firstLine)
-    if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) {
-      return new Response('session not found', { status: 404 })
-    }
-    const header = parsed as { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string }
-    if (!admitHeader(header)) {
-      return new Response('session not found', { status: 404 })
-    }
-  } catch {
+  if (!admitHeader(rootStored.header)) {
     return new Response('session not found', { status: 404 })
   }
   const response = new Response(
     streamSessionLogZip(
       ready,
-      rootContent,
+      rootStored.content,
       sessionId,
       descendantsValue === 'true',
       compressionLevel,

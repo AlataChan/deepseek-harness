@@ -127,6 +127,7 @@ async function harness(options: {
         ? Promise.reject(notFound('commerce'))
         : Promise.resolve({ id: id ?? 'standard', trust: 'system', path: `/presets/${id ?? 'standard'}/agent.cordis.yml` }),
       mount: async () => ({ id: 'standard' }),
+      readOnlyHistoryPolicyFor: () => undefined,
       admitSelect: () => () => {},
       select(agent: Agent, next: string) {
         if (rosterMode === 'missing-preset' && next === 'commerce') return Promise.reject(notFound('commerce'))

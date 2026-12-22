@@ -225,11 +225,17 @@ export class AgentPresetRegistry extends TypertRemoteService {
     }))
   }
 
+  private isHiddenPreset(record: Definition): boolean {
+    return record.config.listed === false
+      || BUILT_IN_RESERVED_PRESETS.has(record.config.id)
+      || this.reservedPresetGuards.has(record.config.id)
+  }
+
   /** Read every declared preset, including activation failures.
    * @returns Display metadata and loading diagnostics.
    */
   async list(): Promise<AgentPreset[]> {
-    const rows = await Promise.all([...this.definitions.values()].filter(record => record.config.listed !== false).map(async (record) => {
+    const rows = await Promise.all([...this.definitions.values()].filter(record => !this.isHiddenPreset(record)).map(async (record) => {
       const broken = await this.diagnostic(record)
       return {
         id: record.config.id,
@@ -508,7 +514,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
    * @returns Current declaration metadata and activation states.
    */
   compositionInventory(): Promise<AgentPresetComposition[]> {
-    return Promise.all([...this.definitions.values()].filter(record => record.config.listed !== false).map(async (record) => {
+    return Promise.all([...this.definitions.values()].filter(record => !this.isHiddenPreset(record)).map(async (record) => {
       const { id, name, description } = record.config
       const broken = await this.diagnostic(record)
       const read = definitionComposition(record.config.plugins, () => { throw new Error('Inactive definition') })

@@ -145,11 +145,20 @@ export function serializeSessionLog(
  * @param signal - optional cancellation forwarded to the open and read.
  * @returns the serialized JSONL text, or `undefined` when the session does not exist.
  */
-export async function readSessionLogText(
+/**
+ * Read one persisted Session log through a single persistence read handle,
+ * returning both the complete stored {@link SessionHeader} and its canonical
+ * serialized JSONL text.
+ * @param persistence - session persistence service.
+ * @param id - session identifier to read.
+ * @param signal - optional cancellation signal.
+ * @returns stored header and serialized JSONL text, or `undefined` when absent.
+ */
+export async function readSessionLogWithHeader(
   persistence: SessionPersistence,
   id: SessionId,
   signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<{ readonly header: SessionHeader; readonly content: string } | undefined> {
   const options = signal === undefined ? {} : { signal }
   let handle: SessionHandle
   try {
@@ -162,10 +171,29 @@ export async function readSessionLogText(
   }
   try {
     const { events } = await handle.read(0, undefined, options)
-    return serializeSessionLog(handle.header, events)
+    return {
+      header: handle.header,
+      content: serializeSessionLog(handle.header, events),
+    }
   } finally {
     await handle.close()
   }
+}
+
+/**
+ * Read one persisted Session log and return its canonical serialized JSONL text.
+ * @param persistence - session persistence service.
+ * @param id - session identifier to read.
+ * @param signal - optional cancellation signal.
+ * @returns canonical serialized JSONL text, or `undefined` when absent.
+ */
+export async function readSessionLogText(
+  persistence: SessionPersistence,
+  id: SessionId,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const stored = await readSessionLogWithHeader(persistence, id, signal)
+  return stored?.content
 }
 
 /** Zip extension for each accepted raster media type. */
@@ -345,25 +373,7 @@ export function sessionLogZipFilename(sessionId: string): string {
  * @returns the export entries in zip order.
  */
 /** Header admission callback evaluated on each descendant session before export or attachment collection. */
-export type SessionLogExportHeaderAdmitter = (
-  header: { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string },
-) => boolean
-
-function parseStoredLogHeader(content: string): { readonly id: unknown; readonly agentPreset?: string; readonly cwd?: string } | undefined {
-  const firstLine = content.split('\n', 1)[0] ?? ''
-  try {
-    const parsed: unknown = JSON.parse(firstLine)
-    if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) return undefined
-    const rec = parsed as Record<string, unknown>
-    return {
-      id: rec.id,
-      ...(typeof rec.agentPreset === 'string' ? { agentPreset: rec.agentPreset } : {}),
-      ...(typeof rec.cwd === 'string' ? { cwd: rec.cwd } : {}),
-    }
-  } catch {
-    return undefined
-  }
-}
+export type SessionLogExportHeaderAdmitter = (header: SessionHeader) => boolean
 
 /**
  * Produce the complete ordered ZIP entries for a session log and its optional
@@ -407,21 +417,21 @@ export async function* sessionLogZipEntries(
           continue
         }
         await flushLiveSessionLog(deps, id, signal)
-        const content = await readSessionLogText(deps.sessionPersistence, id, signal)
+        const stored = await readSessionLogWithHeader(deps.sessionPersistence, id, signal)
         signal?.throwIfAborted()
-        if (content === undefined) {
+        if (stored === undefined) {
           throw new Error(`subagent "${id}" has no stored log`)
         }
-        if (admitHeader !== undefined) {
-          const storedHeader = parseStoredLogHeader(content)
-          if (storedHeader === undefined || !admitHeader(storedHeader)) {
-            continue
-          }
+        if (String(stored.header.id) !== String(id)) {
+          continue
         }
-        rememberAttachments(content)
+        if (admitHeader !== undefined && !admitHeader(stored.header)) {
+          continue
+        }
+        rememberAttachments(stored.content)
         yield {
           path: `subagents/${safeSessionIdSegment(id)}/${SESSION_LOG_FILENAME}`,
-          content,
+          content: stored.content,
         }
         yield* collect(node.descendants)
       }

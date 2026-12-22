@@ -23,7 +23,7 @@ export const ASSIST_APPROVED_MODEL_ID = 'deepseek-flash'
 export const ASSIST_APPROVED_ADAPTER_ID = 'llm-deepseek'
 
 /** Admitted credential reference identifier for P0 and P1. */
-export const ASSIST_APPROVED_CREDENTIAL_REF = 'deepseek-official-api-key'
+export const ASSIST_APPROVED_CREDENTIAL_REF = 'DEEPSEEK_API_KEY'
 
 /** Canonical default remote endpoint URL for `deepseek-official`. */
 export const ASSIST_DEFAULT_REMOTE_ENDPOINT_URL = 'https://api.deepseek.com/anthropic/v1/messages'

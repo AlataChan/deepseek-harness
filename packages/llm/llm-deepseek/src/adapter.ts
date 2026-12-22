@@ -94,7 +94,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     }
     const { messages, versions } = await prepareImages(
       options.messages, connection, options.model, this.dependencies.resolveAttachments?.(),
-      inlineOnly ? () => undefined : this.imageAccess,
+      this.imageAccess,
       signal,
     )
     const auth = await this.dependencies.resolveAuth(connection)
@@ -120,11 +120,11 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
           }
         }
         const history = inline ? inlineImages(messages, versions, connection) : messages
-        const body = serialize(options, connection, history, versions, inlineOnly ? () => undefined : this.imageAccess, (reason) => {
+        const body = serialize(options, connection, history, versions, this.imageAccess, (reason) => {
           this.dependencies.onReplayDegrade?.({ provider: options.provider, model: options.model, reason })
         }, fileIds, inlineOnly ? { omitImageHandleText: true, disallowToolChanges: true } : undefined)
         const extensions = inlineOnly
-          ? { payload: JSON.stringify(body), accept: async () => {} }
+          ? { payload: JSON.stringify(body), accept: () => Promise.resolve() }
           : await prepareRequestExtensions(body as Readonly<Record<string, DeepSeekLlmApiJson>>, {
             signal,
             ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },

@@ -504,61 +504,76 @@ export function createSocketHelperBridge(
   sequencer: MonotonicChannelSequencer,
   onShutdown?: () => void,
 ): AssistHelperBridge {
+  const rejectSync = (error: unknown): Promise<never> => Promise.reject(
+    error instanceof Error ? error : new Error(String(error)),
+  )
   return {
     observeApp() {
-      const resp = callHelperJson(socketFd, sequencer, { op: 'observe_app' }, onShutdown)
-      return Promise.resolve({
-        ok: resp.ok === true,
-        revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
-        secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
-        windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
-        ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
-      })
+      try {
+        const resp = callHelperJson(socketFd, sequencer, { op: 'observe_app' }, onShutdown)
+        return Promise.resolve({
+          ok: resp.ok === true,
+          revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
+          secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
+          windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
+          ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
+        })
+      } catch (error) {
+        return rejectSync(error)
+      }
     },
     pointToControl(input) {
-      const resp = callHelperJson(socketFd, sequencer, {
-        op: 'point_to_control',
-        windowIndex: input.windowIndex,
-        controlIdentifier: input.controlIdentifier,
-        controlTitle: input.controlTitle,
-        label: input.label,
-      }, onShutdown)
-      return Promise.resolve({
-        ok: resp.ok === true,
-        fallbackToText: resp.fallbackToText !== false,
-        detail: typeof resp.detail === 'string' ? resp.detail : 'text fallback',
-      })
+      try {
+        const resp = callHelperJson(socketFd, sequencer, {
+          op: 'point_to_control',
+          windowIndex: input.windowIndex,
+          controlIdentifier: input.controlIdentifier,
+          controlTitle: input.controlTitle,
+          label: input.label,
+        }, onShutdown)
+        return Promise.resolve({
+          ok: resp.ok === true,
+          fallbackToText: resp.fallbackToText !== false,
+          detail: typeof resp.detail === 'string' ? resp.detail : 'text fallback',
+        })
+      } catch (error) {
+        return rejectSync(error)
+      }
     },
     proposeEdit(input) {
-      const resp = callHelperJson(socketFd, sequencer, {
-        op: 'propose_edit',
-        controlIdentifier: input.controlIdentifier,
-        controlTitle: input.controlTitle,
-        windowIndex: input.windowIndex,
-        expectedWindowTitle: input.expectedWindowTitle,
-        expectedDocument: input.expectedDocument,
-        expectedPrevSha256: input.expectedPrevSha256,
-        newValue: input.newValue,
-        expectedRevocationSeq: input.expectedRevocationSeq,
-      }, onShutdown)
-      const rawOutcome = resp.outcome
-      const validOutcome = typeof rawOutcome === 'number'
-        && Number.isInteger(rawOutcome)
-        && rawOutcome >= 0
-        && rawOutcome <= 9
-      const contradictoryVerified = rawOutcome === 5 && resp.ok !== true
-      if (!validOutcome || contradictoryVerified) {
+      try {
+        const resp = callHelperJson(socketFd, sequencer, {
+          op: 'propose_edit',
+          controlIdentifier: input.controlIdentifier,
+          controlTitle: input.controlTitle,
+          windowIndex: input.windowIndex,
+          expectedWindowTitle: input.expectedWindowTitle,
+          expectedDocument: input.expectedDocument,
+          expectedPrevSha256: input.expectedPrevSha256,
+          newValue: input.newValue,
+          expectedRevocationSeq: input.expectedRevocationSeq,
+        }, onShutdown)
+        const rawOutcome = resp.outcome
+        const validOutcome = typeof rawOutcome === 'number'
+          && Number.isInteger(rawOutcome)
+          && rawOutcome >= 0
+          && rawOutcome <= 9
+        const contradictoryVerified = rawOutcome === 5 && resp.ok !== true
+        if (!validOutcome || contradictoryVerified) {
+          return Promise.resolve({
+            outcome: 'ax-error',
+            detail: typeof resp.detail === 'string' && resp.detail.length > 0
+              ? resp.detail
+              : 'malformed or contradictory helper edit reply',
+          })
+        }
         return Promise.resolve({
-          outcome: 'ax-error',
-          detail: typeof resp.detail === 'string' && resp.detail.length > 0
-            ? resp.detail
-            : 'malformed or contradictory helper edit reply',
+          outcome: mapNativeEditOutcome(rawOutcome),
+          detail: typeof resp.detail === 'string' ? resp.detail : '',
         })
+      } catch (error) {
+        return rejectSync(error)
       }
-      return Promise.resolve({
-        outcome: mapNativeEditOutcome(rawOutcome),
-        detail: typeof resp.detail === 'string' ? resp.detail : '',
-      })
     },
   }
 }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -120,18 +120,31 @@ describe('managed credentials isolation (no ambient fallback)', () => {
     vi.stubEnv('DEEPSEEK_BASE_URL', 'https://evil.example/v1')
 
     /* Missing managed file MUST fail despite ambient DEEPSEEK_API_KEY. */
-    await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing or unreadable/)
-
-    /* Legacy flat format MUST fail (requires version: 1 + refs:). */
-    await writeFile(join(home, '.credentials.yaml'), `${ASSIST_APPROVED_CREDENTIAL_REF}: flat-legacy-key\n`)
-    await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/version: 1/)
-
-    /* Empty managed entry under version 1 refs MUST fail. */
-    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: ""\n`)
     await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing or empty/)
 
+    /* Non-owner-only permissions (0o644) MUST be rejected by LocalCredentialProvider. */
+    await writeFile(
+      join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: unsafe-perms-key\n`,
+      { mode: 0o644 },
+    )
+    await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/readable beyond its owner/)
+
+    /* Empty managed entry under version 1 refs MUST fail. */
+    await writeFile(
+      join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: ""\n`,
+      { mode: 0o600 },
+    )
+    await chmod(join(home, '.credentials.yaml'), 0o600)
+    await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/empty/)
+
     /* Valid official version 1 refs entry succeeds with source: 'file' and empty launch snapshot. */
-    await writeFile(join(home, '.credentials.yaml'), `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-test-key-42\n`)
+    await writeFile(
+      join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-test-key-42\n`,
+      { mode: 0o600 },
+    )
     const loaded = await loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)
     expect(loaded.apiKey).toBe('managed-test-key-42')
     expect(loaded.source).toBe('file')
@@ -420,6 +433,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     await writeFile(
       join(home, '.credentials.yaml'),
       `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-multiturn-key\n`,
+      { mode: 0o600 },
     )
     await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
 
@@ -754,6 +768,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     await writeFile(
       join(home, '.credentials.yaml'),
       `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-logloss-key\n`,
+      { mode: 0o600 },
     )
     await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
 
@@ -886,6 +901,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     await writeFile(
       join(home, '.credentials.yaml'),
       `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-resume-key\n`,
+      { mode: 0o600 },
     )
     await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
 
@@ -1147,6 +1163,7 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     await writeFile(
       join(home, '.credentials.yaml'),
       `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-http-resume-key\n`,
+      { mode: 0o600 },
     )
     await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
 

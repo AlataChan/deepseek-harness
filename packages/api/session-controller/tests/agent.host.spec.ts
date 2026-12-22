@@ -493,6 +493,7 @@ describe('ApiSession create or adoption', () => {
       presetOf: (session: Parameters<typeof presetProjection.stateOf>[0]) => presetProjection.stateOf(session),
       resolve: (id?: string) => Promise.resolve({ id: id ?? 'minimal' }),
       mount: () => Promise.resolve(),
+      readOnlyHistoryPolicyFor: () => undefined,
     } as never)
     const resumed = {
       id: meta.id,
@@ -530,6 +531,7 @@ describe('ApiSession create or adoption', () => {
         return Promise.resolve({ id: 'standard' })
       },
       mount: () => Promise.resolve(),
+      readOnlyHistoryPolicyFor: () => undefined,
     } as never)
     await expect(child.agents.resolveAgent(childMeta.id)).resolves.toMatchObject({
       error: { code: 'session/agent-busy' },

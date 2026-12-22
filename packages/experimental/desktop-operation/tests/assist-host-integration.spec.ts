@@ -27,7 +27,9 @@ import {
   type CarrierShellLivenessChannel,
   type DesktopAssistHostOps,
 } from '../src/assist-host.ts'
-import { DESKTOP_ASSIST_PRESET_ID } from '../src/assist-service.ts'
+import { DESKTOP_ASSIST_PRESET_ID, loadAssistManagedCredential } from '../src/assist-service.ts'
+import { createSocketHelperBridge } from '../src/assist-worker.ts'
+import { MonotonicChannelSequencer } from '../src/assist-protocol.ts'
 import {
   activeTeardownPath,
   createRunTokenFile,
@@ -707,5 +709,99 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       expect(second.reason).not.toContain('already in progress')
       expect(second.reason).not.toContain('EINVAL')
     }
+  })
+
+  it('bounds async lsof scans without blocking the event loop and fails closed on timeout, error, truncation, or fatal stderr', async () => {
+    const dir = await makeTempDir()
+    const tokenPath = launchTokenPath(dir, 'tok-bounded')
+    const token = await createRunTokenFile(tokenPath)
+    await token.close()
+
+    /* 1. Slow async scan must not block timers, and timeout must return complete: false. */
+    const calls: string[][] = []
+    let timerFired = false
+    const slowOps = createDarwinTeardownPlatformOps({
+      lsofTimeoutMs: 80,
+      runLsof: async (args) => {
+        calls.push([...args])
+        await new Promise(r => setTimeout(r, 40))
+        return { ok: false, timedOut: true, truncated: false, status: null, stdout: '', stderr: '' }
+      },
+    })
+    const t = setTimeout(() => { timerFired = true }, 10)
+    const timedOutRes = await slowOps.scanTokenHolders(tokenPath, token.dev, token.ino)
+    clearTimeout(t)
+    expect(timerFired).toBe(true)
+    expect(timedOutRes).toEqual({ complete: false, holders: [] })
+    expect(calls[0]).toEqual(['-n', '-P', '-l', '-F', 'pni', '--', tokenPath])
+
+    /* 2. Truncated output, fatal stderr, and non-1 error exit codes fail closed (never prove zero holders). */
+    for (const badResult of [
+      { ok: true, timedOut: false, truncated: true, status: 0, stdout: '', stderr: '' },
+      { ok: true, timedOut: false, truncated: false, status: 1, stdout: '', stderr: 'lsof: WARNING: ignored\nlsof: status error on token' },
+      { ok: true, timedOut: false, truncated: false, status: 2, stdout: '', stderr: '' },
+      { ok: false, timedOut: false, truncated: false, status: null, stdout: '', stderr: 'ENOENT' },
+    ]) {
+      const badOps = createDarwinTeardownPlatformOps({
+        runLsof: async () => badResult,
+      })
+      expect(await badOps.scanTokenHolders(tokenPath, token.dev, token.ino)).toEqual({
+        complete: false,
+        holders: [],
+      })
+    }
+
+    /* 3. Unlinked token fallback uses -n -P -l -F pni -u <uid> and fails closed on non-zero exit. */
+    const unlinkedCalls: string[][] = []
+    const unlinkedOps = createDarwinTeardownPlatformOps({
+      runLsof: async (args) => {
+        unlinkedCalls.push([...args])
+        return { ok: true, timedOut: false, truncated: false, status: 1, stdout: 'p123\ni999\n', stderr: '' }
+      },
+    })
+    expect(await unlinkedOps.scanTokenHolders(join(dir, 'missing.token'), '0', '999')).toEqual({
+      complete: false,
+      holders: [],
+    })
+    expect(unlinkedCalls[0]?.slice(0, 6)).toEqual(['-n', '-P', '-l', '-F', 'pni', '-u'])
+  })
+
+  it('resolves DEEPSEEK_API_KEY solely via LocalCredentialProvider (watch: false, empty launch env) and rejects env-only or missing keys', async () => {
+    const home = await makeTempDir()
+    vi.stubEnv('DEEPSEEK_API_KEY', 'ambient-env-should-be-ignored')
+    await writeFile(join(home, '.env'), 'DEEPSEEK_API_KEY=dotenv-should-be-ignored\n', { mode: 0o600 })
+    await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF))
+      .rejects.toThrow(/missing or empty|ENOENT|DEEPSEEK_API_KEY/i)
+
+    const credPath = join(home, '.credentials.yaml')
+    await writeFile(credPath, 'version: 1\nrefs:\n  DEEPSEEK_API_KEY: "   "\n', { mode: 0o600 })
+    await expect(loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)).rejects.toThrow(/missing or empty|DEEPSEEK_API_KEY/i)
+
+    await writeFile(credPath, 'version: 1\nrefs:\n  DEEPSEEK_API_KEY: synthetic-file-key-001\n', { mode: 0o600 })
+    const resolved = await loadAssistManagedCredential(home, ASSIST_APPROVED_CREDENTIAL_REF)
+    expect(resolved.apiKey).toBe('synthetic-file-key-001')
+    expect(resolved.source).toBe('file')
+  })
+
+  it('returns rejected promises instead of synchronous throws on a closed createSocketHelperBridge descriptor', async () => {
+    const bridge = createSocketHelperBridge(-1, new MonotonicChannelSequencer(1))
+    const p1 = bridge.observeApp()
+    const p2 = bridge.pointToControl({ windowIndex: 0, controlIdentifier: 'f1', controlTitle: 'F1', label: 'Fill' })
+    const p3 = bridge.proposeEdit({
+      controlIdentifier: 'f1',
+      controlTitle: 'F1',
+      windowIndex: 0,
+      expectedWindowTitle: 'W1',
+      expectedDocument: 'file:///tmp/a.txt',
+      expectedPrevSha256: '0'.repeat(64),
+      newValue: 'abc',
+      expectedRevocationSeq: 1,
+    })
+    expect(p1).toBeInstanceOf(Promise)
+    expect(p2).toBeInstanceOf(Promise)
+    expect(p3).toBeInstanceOf(Promise)
+    await expect(p1).rejects.toThrow()
+    await expect(p2).rejects.toThrow()
+    await expect(p3).rejects.toThrow()
   })
 })

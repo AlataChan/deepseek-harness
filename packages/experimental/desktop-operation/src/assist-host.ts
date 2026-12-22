@@ -300,22 +300,37 @@ function inspectPidOpenDescriptorsDarwin(
   pid: number,
   canonicalLockPath?: string,
   tokenInode?: string,
+  timeoutMs = 1_000,
 ): { readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean } {
   let lockIno: string | undefined
   if (canonicalLockPath !== undefined && existsSync(canonicalLockPath)) {
-    const st = spawnSync('/usr/bin/stat', ['-f', '%i', canonicalLockPath], { encoding: 'utf8' })
+    const st = spawnSync('/usr/bin/stat', ['-f', '%i', canonicalLockPath], { encoding: 'utf8', timeout: timeoutMs })
     if (st.status === 0 && st.stdout.trim().length > 0) {
       lockIno = st.stdout.trim()
     }
   }
-  const lsof = spawnSync('/usr/sbin/lsof', ['-F', 'fni', '-p', String(pid)], { encoding: 'utf8' })
+  const lsof = spawnSync('/usr/sbin/lsof', ['-n', '-P', '-l', '-F', 'fni', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: Math.max(50, timeoutMs),
+    maxBuffer: 4 * 1024 * 1024,
+  })
   if (lsof.error !== undefined || (lsof.status !== 0 && lsof.stdout.trim() === '')) {
     return { holdsLeaseFd: false, holdsTokenFd: false }
   }
+  return parseLsofDescriptorOutput(lsof.stdout, canonicalLockPath, lockIno, tokenInode)
+}
+
+function parseLsofDescriptorOutput(
+  stdout: string,
+  canonicalLockPath?: string,
+  lockIno?: string,
+  tokenInode?: string,
+): { readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean } {
   let holdsLeaseFd = false
   let holdsTokenFd = false
   let curIno = ''
-  for (const line of lsof.stdout.split('\n')) {
+  const resolvedLockPath = canonicalLockPath === undefined ? undefined : resolve(canonicalLockPath)
+  for (const line of stdout.split('\n')) {
     if (line.startsWith('i')) {
       curIno = line.slice(1).trim()
       if (tokenInode !== undefined && curIno === tokenInode) {
@@ -326,12 +341,22 @@ function inspectPidOpenDescriptorsDarwin(
       }
     } else if (line.startsWith('n')) {
       const pathVal = line.slice(1).trim()
-      if (canonicalLockPath !== undefined && pathVal === resolve(canonicalLockPath)) {
+      if (resolvedLockPath !== undefined && pathVal === resolvedLockPath) {
         holdsLeaseFd = true
       }
     }
   }
   return { holdsLeaseFd, holdsTokenFd }
+}
+
+function lsofStderrHasFatalError(stderr: string): boolean {
+  for (const rawLine of stderr.split('\n')) {
+    const line = rawLine.trim()
+    if (line.length === 0) continue
+    if (line.startsWith('lsof: WARNING:')) continue
+    return true
+  }
+  return false
 }
 
 function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: string): boolean {
@@ -366,16 +391,26 @@ function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: st
  * - Never signals the Host's own PID or PGID (`-hostPgid`).
  * - Distinguishes `stopped` (`T*`), `exited` (`Z*`), `echild`, and `running` via `ps -o stat=`.
  * - Never defaults `probeSentinelEof` to `true` (fail-closed `false` when unbound).
- * - Matches `tokenDev`/`tokenInode` (including unlinked `ENOENT` fallback via same-UID `lsof`),
- *   verifies genuine `holdsLeaseFd` against `canonicalLockPath`, and verifies `verifiedAssistBinary`
- *   strictly against sealed `.app` assist executables.
- * @param options - optional sentinel probe, canonical lock path, and sealed `.app` root.
+ * - Matches `tokenDev`/`tokenInode` (including unlinked `ENOENT` fallback via bounded non-blocking
+ *   `lsof -n -P -l` without DNS/port/login lookups), verifies genuine `holdsLeaseFd` against
+ *   `canonicalLockPath`, and verifies `verifiedAssistBinary` strictly against sealed `.app` assist executables.
+ * @param options - optional sentinel probe, canonical lock path, sealed `.app` root, and bounded lsof runner/timeout.
  * @returns Darwin {@link TeardownPlatformOps} implementation.
  */
 export function createDarwinTeardownPlatformOps(options?: {
   readonly sentinelProbe?: () => Promise<boolean>
   readonly canonicalLockPath?: string
   readonly sealedAppRoot?: string
+  readonly lsofTimeoutMs?: number
+  readonly runLsof?: (args: readonly string[], timeoutMs: number) => Promise<{
+    readonly ok: boolean
+    readonly timedOut: boolean
+    readonly truncated?: boolean
+    readonly status: number | null
+    readonly stdout: string
+    readonly stderr: string
+  }>
+  readonly inspectProcess?: (pid: number) => ProcessIdentityProbe | undefined
 }): TeardownPlatformOps {
   let cachedHostPgid: number | undefined
   const getHostPgid = (): number => {
@@ -384,6 +419,63 @@ export function createDarwinTeardownPlatformOps(options?: {
   }
   const canonicalLockPath = options?.canonicalLockPath
   const sealedAppRoot = options?.sealedAppRoot
+  const lsofTimeoutMs = options?.lsofTimeoutMs ?? 1_000
+  const maxStdoutChars = 16 * 1024 * 1024
+  const runLsof = options?.runLsof ?? ((args: readonly string[], timeoutMs: number) => new Promise<{
+    readonly ok: boolean
+    readonly timedOut: boolean
+    readonly truncated: boolean
+    readonly status: number | null
+    readonly stdout: string
+    readonly stderr: string
+  }>((resolveLsof) => {
+    const proc = spawn('/usr/sbin/lsof', [...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    let truncated = false
+    let settled = false
+    const finish = (res: {
+      readonly ok: boolean
+      readonly timedOut: boolean
+      readonly truncated: boolean
+      readonly status: number | null
+      readonly stdout: string
+      readonly stderr: string
+    }): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveLsof(res)
+    }
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGKILL') } catch { /* exited */ }
+      proc.stdout.destroy()
+      proc.stderr.destroy()
+      finish({ ok: false, timedOut: true, truncated, status: null, stdout, stderr })
+    }, Math.max(50, timeoutMs))
+    timer.unref()
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (stdout.length < maxStdoutChars) {
+        stdout += chunk.toString('utf8')
+        if (stdout.length >= maxStdoutChars) {
+          truncated = true
+        }
+      } else {
+        truncated = true
+      }
+    })
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 256 * 1024) stderr += chunk.toString('utf8')
+    })
+    proc.once('error', (err) => {
+      finish({ ok: false, timedOut: false, truncated, status: null, stdout, stderr: err.message })
+    })
+    proc.once('close', (code) => {
+      finish({ ok: true, timedOut: false, truncated, status: code, stdout, stderr })
+    })
+  }))
 
   return {
     ...posixFsTeardownOps,
@@ -437,17 +529,20 @@ export function createDarwinTeardownPlatformOps(options?: {
 
       const matchedPids = new Set<number>()
       if (pathMatchesIdentity) {
-        const res = spawnSync('/usr/sbin/lsof', ['-F', 'pni', '--', tokenPath], { encoding: 'utf8' })
-        if (res.error !== undefined) {
+        /* Always pass -n -P -l so lsof NEVER blocks on reverse DNS, port names, or UID login lookups! */
+        const res = await runLsof(['-n', '-P', '-l', '-F', 'pni', '--', tokenPath], lsofTimeoutMs)
+        if (!res.ok || res.timedOut || res.truncated === true || res.status === null) {
           return { complete: false, holders: [] }
         }
-        if (res.status !== 0 && res.stdout.trim() === '') {
-          /* lsof exits 1 with empty stdout when no process holds an existing file; non-empty fatal stderr fails closed. */
-          const stderrTrim = res.stderr.trim()
-          if (stderrTrim.length > 0 && !stderrTrim.includes('WARNING:')) {
-            return { complete: false, holders: [] }
+        if (lsofStderrHasFatalError(res.stderr)) {
+          return { complete: false, holders: [] }
+        }
+        if (res.status !== 0) {
+          /* lsof exits 1 with empty stdout when no process holds an existing file; any other status fails closed. */
+          if (res.status === 1 && res.stdout.trim() === '') {
+            return { complete: true, holders: [] }
           }
-          return { complete: true, holders: [] }
+          return { complete: false, holders: [] }
         }
         let curPid = 0
         for (const line of res.stdout.split('\n')) {
@@ -460,11 +555,11 @@ export function createDarwinTeardownPlatformOps(options?: {
           }
         }
       } else {
-        /* Unlinked (`ENOENT`) or replaced token path: scan same-UID open vnodes by exact `tokenInode`! */
+        /* Unlinked (`ENOENT`) or replaced token path: bounded non-blocking same-UID scan with -n -P -l! */
         const uid = typeof process.getuid === 'function' ? process.getuid() : -1
         if (uid < 0) return { complete: false, holders: [] }
-        const res = spawnSync('/usr/sbin/lsof', ['-F', 'pni', '-u', String(uid)], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
-        if (res.error !== undefined || (res.status !== 0 && res.stdout.trim() === '')) {
+        const res = await runLsof(['-n', '-P', '-l', '-F', 'pni', '-u', String(uid)], lsofTimeoutMs)
+        if (!res.ok || res.timedOut || res.truncated === true || res.status !== 0 || lsofStderrHasFatalError(res.stderr)) {
           return { complete: false, holders: [] }
         }
         let curPid = 0
@@ -479,20 +574,30 @@ export function createDarwinTeardownPlatformOps(options?: {
         }
       }
 
+      const lockStat = canonicalLockPath === undefined ? undefined : await posixFsTeardownOps.statPath(canonicalLockPath)
       const holders: TokenHolderProbe[] = []
       for (const curPid of matchedPids) {
-        const info = inspectProcessDarwin(curPid, {
-          ...(canonicalLockPath === undefined ? {} : { canonicalLockPath }),
-          tokenInode,
-        })
+        const info = options?.inspectProcess
+          ? options.inspectProcess(curPid)
+          : inspectProcessDarwin(curPid)
         if (info === undefined) continue
+        let holdsLeaseFd = info.holdsLeaseFd === true
+        if (options?.inspectProcess === undefined && canonicalLockPath !== undefined) {
+          const fdRes = await runLsof(['-n', '-P', '-l', '-F', 'fni', '-p', String(curPid)], lsofTimeoutMs)
+          if (!fdRes.ok || fdRes.timedOut || fdRes.truncated === true) {
+            return { complete: false, holders: [] }
+          }
+          holdsLeaseFd = parseLsofDescriptorOutput(fdRes.stdout, canonicalLockPath, lockStat?.ino, tokenInode).holdsLeaseFd
+        }
         holders.push({
           pid: info.pid,
           pgid: info.pgid,
           startTime: info.startTime,
           executablePath: info.executablePath,
-          verifiedAssistBinary: isVerifiedAssistBinaryDarwin(info.executablePath, sealedAppRoot),
-          holdsLeaseFd: info.holdsLeaseFd === true,
+          verifiedAssistBinary: options?.inspectProcess !== undefined
+            ? info.codeSignValid
+            : isVerifiedAssistBinaryDarwin(info.executablePath, sealedAppRoot),
+          holdsLeaseFd,
         })
       }
       return { complete: true, holders }

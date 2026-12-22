@@ -66,6 +66,12 @@
       "path": "../../util/launch-environment"
     },
     {
+      "path": "../../credentials/credentials"
+    },
+    {
+      "path": "../../credentials/credentials-local"
+    },
+    {
       "path": "../../llm/llm"
     },
     {

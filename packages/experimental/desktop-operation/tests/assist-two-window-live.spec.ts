@@ -205,7 +205,7 @@ process.exit(0)
         modelId: 'deepseek-flash',
         endpointUrl: 'http://127.0.0.1:18080/v1/messages',
         adapterId: 'llm-deepseek',
-        credentialRef: 'deepseek-official-api-key',
+        credentialRef: 'DEEPSEEK_API_KEY',
         routeDigest: createHash('sha256').update('live-route').digest('hex'),
         isLoopbackHttp: true,
         verifyAncestry: false,

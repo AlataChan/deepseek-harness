@@ -54,7 +54,7 @@ kind: "package-reference"
 
 ### 可观察行为
 
-缺失的目录与数据库文件会以仅所有者可访问的权限创建（`0o700`／`0o600`）；已有数据库保持其既有模式。单元戳既不是描述符版本、也不在列出的 `compatibleVersions` 中时，拒绝 `version-mismatch`。列出的旧戳可以打开并保持原样：之后的写入不会改写 `units.version` 或已有行。`PRAGMA user_version` 不是当前物理布局的数据库会直接拒绝——不做迁移。失败携带稳定的 `StorageError` 代码，写入操作完成后即已持久化。只读快照读取器（`readSqliteUnitSnapshot` 与 `readSqliteUnitSnapshotNonBlocking`）以 `readOnly: true` 打开已有数据库且不执行任何 DDL 或 WAL 副作用，并将缺失文件与繁忙、损坏或版本不匹配的数据库明确区分。
+缺失的目录与数据库文件会以仅所有者可访问的权限创建（`0o700`／`0o600`）；已有数据库保持其既有模式。单元戳既不是描述符版本、也不在列出的 `compatibleVersions` 中时，拒绝 `version-mismatch`。列出的旧戳可以打开并保持原样：之后的写入不会改写 `units.version` 或已有行。`PRAGMA user_version` 不是当前物理布局的数据库会直接拒绝——不做迁移。失败携带稳定的 `StorageError` 代码，写入操作完成后即已持久化。只读快照读取器（`readSqliteUnitSnapshot` 与 `readSqliteUnitSnapshotSync`）通过 `node:sqlite` 以 `readOnly: true` 打开已有数据库并执行零 DDL、零结构写入的只读 SQL（打开 WAL 模式数据库时仍可能在磁盘上生成 `-wal`／`-shm` 伴随文件），将缺失文件与繁忙、损坏或版本不匹配的数据库明确区分，并把有界重试调度交由调用层处理。
 
 -----
 
@@ -84,7 +84,7 @@ kind: "package-reference"
 | [`src/index.ts`](src/index.ts) | 插件入口：后端注册、`path`／`journalMode` 配置、单元表 |
 | [`src/schema.ts`](src/schema.ts) | 打开顺序、物理布局版本、元数据表、记录表命名 |
 | [`src/unit.ts`](src/unit.ts) | 一个已打开单元：预处理语句、JSON 值解析、关闭 |
-| [`src/snapshot.ts`](src/snapshot.ts) | 零 DDL 只读单元快照（同步与有界非阻塞重试） |
+| [`src/snapshot.ts`](src/snapshot.ts) | 零 DDL 只读单元快照（`readSqliteUnitSnapshot` 与 `readSqliteUnitSnapshotSync`） |
 
 </details>
 

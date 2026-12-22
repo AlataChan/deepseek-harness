@@ -103,6 +103,7 @@ async function harness(options: {
       path: `/presets/${id ?? 'standard'}/agent.cordis.yml`,
     }),
     mount: async () => ({ id: 'standard' }),
+    readOnlyHistoryPolicyFor: () => undefined,
     admitSelect(hook: (agent: Agent, next: string) => void | Promise<void>) {
       hooks.add(hook)
       return () => { hooks.delete(hook) }

@@ -411,3 +411,23 @@ it('reports every process-global service published by a preset', async () => {
   await declare(ctx, { id: 'leaks', plugins: [{ name: 'cordis:leaks' }] })
   expect((await ctx.agentPresets.resolve('leaks')).broken).toContain('presetAlpha, presetZulu')
 })
+
+it('hides built-in reserved and guard-protected presets from roster listing and inventory even without listed: false', async () => {
+  const ctx = await setup()
+  await declare(ctx, contribution('standard'))
+  await declare(ctx, contribution('desktop-assist'))
+  await declare(ctx, contribution('guarded-custom'))
+  const disposeGuard = ctx.agentPresets.registerReservedPresetGuard('guarded-custom', () => {
+    throw new Error('reserved custom guard')
+  })
+  try {
+    expect((await ctx.agentPresets.list()).map(p => p.id)).toEqual(['standard'])
+    expect((await ctx.agentPresets.remoteExportList()).presets.map(p => p.id)).toEqual(['standard'])
+    expect((await ctx.agentPresets.compositionInventory()).map(p => p.id)).toEqual(['standard'])
+    await expect(ctx.agentPresets.resolve('desktop-assist')).rejects.toThrow('reserved')
+    await expect(ctx.agentPresets.resolve('guarded-custom')).rejects.toThrow('reserved custom guard')
+  } finally {
+    disposeGuard()
+  }
+  expect((await ctx.agentPresets.list()).map(p => p.id)).toEqual(['guarded-custom', 'standard'])
+})

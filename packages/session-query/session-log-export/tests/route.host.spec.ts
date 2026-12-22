@@ -104,4 +104,119 @@ describe('Session log export Fetch route', () => {
       expect(() => Config({ compressionLevel } as never)).toThrow()
     }
   })
+
+  it('rejects stale-lineage reserved desktop-assist descendants and reads zero hidden attachments in parent ZIPs', async () => {
+    for (const variant of ['parentSession', 'origin', 'isSeeded', 'idMismatch'] as const) {
+      const ctx = new Context()
+      ctx.provide('commands', { register: () => () => {} } as never)
+      const rootHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: sid('parent-1'),
+        createdAt: 1,
+        isSeeded: false,
+        cwd: '/workspace',
+        delegationDepth: 0,
+      }
+      const queryChildHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: sid('child-assist-1'),
+        createdAt: 2,
+        isSeeded: false,
+        cwd: '/workspace',
+        parentSession: sid('parent-1'),
+        origin: 'subagent',
+        delegationDepth: 1,
+      }
+      const storedChildHeader: SessionHeader = {
+        version: SESSION_FORMAT_VERSION,
+        id: variant === 'idMismatch' ? sid('child-other') : sid('child-assist-1'),
+        createdAt: 2,
+        isSeeded: variant === 'isSeeded',
+        agentPreset: 'desktop-assist',
+        ...(variant === 'parentSession' ? { parentSession: sid('parent-1') } : {}),
+        ...(variant === 'origin' ? { origin: 'subagent' as const } : {}),
+        delegationDepth: 0,
+      }
+      const childImageEvent = {
+        seq: 0,
+        time: 3,
+        type: 'user/message',
+        data: {
+          content: [{
+            type: 'image',
+            attachment: {
+              attachmentId: 'sha256:hidden-assist-image',
+              mediaType: 'image/png',
+              bytes: 4,
+              width: 1,
+              height: 1,
+            },
+          }],
+        },
+      }
+      let imageReads = 0
+      const assistPolicy = {
+        evaluateHeader: (header: SessionHeader) => ({
+          visible: header.agentPreset === 'desktop-assist'
+            && header.cwd === undefined
+            && !header.isSeeded
+            && header.parentSession === undefined
+            && header.origin === undefined
+            && String(header.id) === 'child-assist-1',
+          readOnly: true,
+        }),
+      }
+      ctx.provide('agentPresets', {
+        readOnlyHistoryPolicyFor: (preset: string | undefined) => (preset === 'desktop-assist' ? assistPolicy : undefined),
+      } as never)
+      ctx.provide('sessionQuery', {
+        traceSession: async () => ({
+          descendants: [{ session: { header: queryChildHeader }, descendants: [] }],
+        }),
+      } as never)
+      ctx.provide('sessionPersistence', {
+        open: async (id: SessionId) => {
+          const isRoot = String(id) === 'parent-1'
+          const header = isRoot ? rootHeader : storedChildHeader
+          return {
+            id: header.id,
+            header,
+            access: 'read',
+            read: async () => ({
+              eventState: 'detached',
+              events: isRoot ? [] : [childImageEvent],
+            }),
+            close: async () => {},
+          } as never
+        },
+      } as never)
+      ctx.provide('attachments', {
+        readImage: async () => {
+          imageReads += 1
+          return { data: new Uint8Array([1, 2, 3, 4]) }
+        },
+      } as never)
+
+      const connection = new HostConnectionService(ctx, [], {} as BrowserAuth)
+      const fiber = ctx.plugin({ inject: [...inject], apply })
+      await fiber
+      try {
+        const shared = connection.createSharedFetchHandler('/api')
+        const direct = await shared.fetch(new Request(
+          `http://host${SESSION_LOG_EXPORT_PATH}?sessionId=child-assist-1`,
+        ))
+        expect(direct.status).toBe(404)
+
+        const parentZip = await shared.fetch(new Request(
+          `http://host${SESSION_LOG_EXPORT_PATH}?sessionId=parent-1&includeDescendants=true`,
+        ))
+        expect(parentZip.status).toBe(200)
+        const files = unzipSync(new Uint8Array(await parentZip.arrayBuffer()))
+        expect(Object.keys(files)).toEqual([SESSION_LOG_FILENAME])
+        expect(imageReads).toBe(0)
+      } finally {
+        await fiber.dispose()
+      }
+    }
+  })
 })

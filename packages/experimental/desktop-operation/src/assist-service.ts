@@ -9,10 +9,11 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { load as loadYaml } from 'js-yaml'
+import { Context } from '@deepseek-ai/cordis'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
+import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import LocalCredentialProvider from '@deepseek-ai/dsh-credentials-local'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import type { ReadOnlyHistoryPolicy } from '@deepseek-ai/dsh-agent-preset-registry'
 import { LlmError } from '@deepseek-ai/dsh-llm'
@@ -257,50 +258,30 @@ export async function loadAssistManagedCredential(
   readonly launchEnvKey: string
   readonly launchEnvSnapshot: ReturnType<typeof createLaunchEnvironmentSnapshot>
 }> {
+  const ref = credentialRef(approvedCredentialRef)
   const launchEnvSnapshot = createLaunchEnvironmentSnapshot([])
   const credFile = join(dshHome, '.credentials.yaml')
-  let raw: string
+  const ctx = new Context()
+  ctx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, launchEnvSnapshot)
   try {
-    raw = await readFile(credFile, 'utf8')
-  } catch (error: unknown) {
-    throw new Error(
-      `desktop-assist: managed credential file '${credFile}' is missing or unreadable (no ambient fallback): ${String(error)}`,
-    )
-  }
-
-  let parsed: unknown
-  try {
-    parsed = loadYaml(raw)
-  } catch (error: unknown) {
-    throw new Error(`desktop-assist: failed to parse managed credential YAML: ${String(error)}`)
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('desktop-assist: managed credential file must be a YAML mapping')
-  }
-  const record = parsed as Record<string, unknown>
-  /* Require the official credentials-local version 1 layout (`version: 1` + `refs:`). */
-  if (record.version !== 1) {
-    throw new Error(
-      `desktop-assist: managed credential file must declare version: 1 with refs: (got ${String(record.version)})`,
-    )
-  }
-  if (typeof record.refs !== 'object' || record.refs === null || Array.isArray(record.refs)) {
-    throw new Error('desktop-assist: managed credential file missing refs: mapping')
-  }
-  const refs = record.refs as Record<string, unknown>
-  const entry = refs[approvedCredentialRef]
-  const keyValue = typeof entry === 'string' ? entry.trim() : ''
-  if (keyValue === '') {
-    throw new Error(
-      `desktop-assist: approved credentialRef '${approvedCredentialRef}' is missing or empty in managed refs: (source: 'file' required)`,
-    )
-  }
-
-  return {
-    apiKey: keyValue,
-    source: 'file',
-    launchEnvKey: DSH_LAUNCH_ENVIRONMENT_KEY,
-    launchEnvSnapshot,
+    await ctx.plugin(LocalCredentialProvider, {
+      path: credFile,
+      watch: false,
+    })
+    const resolved = await ctx.credentials.resolve(ref)
+    if (resolved === undefined || resolved.source !== 'file' || resolved.value.trim() === '') {
+      throw new Error(
+        `desktop-assist: approved credentialRef '${approvedCredentialRef}' is missing or empty in managed '${credFile}' (source: 'file' required)`,
+      )
+    }
+    return {
+      apiKey: resolved.value.trim(),
+      source: 'file',
+      launchEnvKey: DSH_LAUNCH_ENVIRONMENT_KEY,
+      launchEnvSnapshot,
+    }
+  } finally {
+    await ctx.fiber.dispose()
   }
 }
 
