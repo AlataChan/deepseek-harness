@@ -483,8 +483,10 @@ export class DesktopAssistRuntime {
   private readonly loggedAttachments = new Set<string>()
   private readonly loggedImageBase64s = new Set<string>()
   private readonly authorizedImages = new Map<string, AuthorizedMaskedImageRecord>()
+  private readonly durableLoggedImages = new Map<string, AuthorizedMaskedImageRecord>()
   private readonly loggedImageVariants = new Set<string>()
   private readonly orphanAttachmentIds = new Set<string>()
+  private observedGrantGeneration: number | undefined
   private committedInlineImageCount = 0
   private committedInlineBase64Bytes = 0
   private readonly nowMs: () => number
@@ -908,10 +910,17 @@ export class DesktopAssistRuntime {
         throw new Error(`desktop-assist: observation summary exceeds maxObservationBytes (${String(serializedBytes)})`)
       }
 
+      const isStillActive = (): boolean =>
+        this.state === 'active'
+        && this.grantGeneration === generation
+        && !this.revocationController.signal.aborted
+      const verifiedZeroSecureReads = Number.isSafeInteger(raw.secureReadsAttempted)
+        && raw.secureReadsAttempted === 0
       let pendingMaskedView: PendingMaskedViewPublication | undefined
       const candidate = raw.maskedView
       if (
         candidate !== undefined
+        && verifiedZeroSecureReads
         && ticket.imagePolicy === 'masked'
         && this.policy.imageAssistEnabled
         && this.attachments?.publishVerifiedMaskedPng !== undefined
@@ -924,10 +933,6 @@ export class DesktopAssistRuntime {
         const pngBytes = matchedWin === undefined
           ? undefined
           : parseStrictPngBase64(candidate.pngBase64, candidate.width, candidate.height, this.policy.maxCropBytes)
-        const isStillActive = (): boolean =>
-          this.state === 'active'
-          && this.grantGeneration === generation
-          && !this.revocationController.signal.aborted
         if (matchedWin !== undefined && pngBytes !== undefined && isStillActive()) {
           const pub = await this.attachments.publishVerifiedMaskedPng({
             sessionId: this.owningSessionId,
@@ -945,10 +950,6 @@ export class DesktopAssistRuntime {
             isStillActive,
           })
           if (pub.status === 'committed') {
-            if (!isStillActive()) {
-              this.orphanAttachmentIds.add(String(pub.ref.attachmentId))
-              return { status: 'waiting' }
-            }
             pendingMaskedView = {
               ref: pub.ref,
               normalizedBase64: pub.normalizedBase64,
@@ -960,6 +961,17 @@ export class DesktopAssistRuntime {
           }
         }
       }
+
+      /* Revalidate generation, active state, and abort signal after EVERY async observation/publication outcome
+         (including normalization rejections or missing images) so stale text or controls never leak across Take over / Resume! */
+      if (!isStillActive()) {
+        if (pendingMaskedView !== undefined && !this.durableLoggedImages.has(String(pendingMaskedView.ref.attachmentId))) {
+          this.orphanAttachmentIds.add(String(pendingMaskedView.ref.attachmentId))
+        }
+        this.controlBindings.clear()
+        return { status: 'waiting' }
+      }
+      this.observedGrantGeneration = generation
 
       return {
         status: 'observed',
@@ -1249,6 +1261,65 @@ export class DesktopAssistRuntime {
   }
 
   /**
+   * Record one verified masked-view occurrence that has been durably appended and flushed to
+   * the session log. Decoupled from live dispatch authority so Pause/Cancel after durable
+   * logging never strand valid history or create false orphans, while charging every logged
+   * occurrence (including duplicate content IDs) against inline request budgets.
+   * @param pending - committed masked-view publication whose reference is now durable on disk.
+   */
+  recordDurableLoggedMaskedView(pending: PendingMaskedViewPublication): void {
+    const id = String(pending.ref.attachmentId)
+    const record: AuthorizedMaskedImageRecord = {
+      ref: pending.ref,
+      base64: pending.normalizedBase64,
+      windowRef: pending.windowRef,
+      targetRevision: pending.targetRevision,
+      revocationSeq: pending.revocationSeq,
+    }
+    this.durableLoggedImages.set(id, record)
+    this.orphanAttachmentIds.delete(id)
+    this.loggedAttachments.add(id)
+    this.committedInlineImageCount += 1
+    this.committedInlineBase64Bytes += pending.normalizedBase64.length
+  }
+
+  /**
+   * Authorize a durably session-logged masked attachment for the CURRENT active grant,
+   * requiring an active masked-image grant whose current generation has completed a valid
+   * fresh observation (so compatible retained history reauthorizes ONLY after valid Resume +
+   * fresh observation, never under a paused, revoked, or unobserved grant).
+   * @param ref - durable attachment reference requested by `DeepSeekAdapter`.
+   * @returns matching authorized record, or `undefined` when refused.
+   */
+  authorizeLoggedImageForActiveDispatch(ref: ImageAttachmentRef): AuthorizedMaskedImageRecord | undefined {
+    if (
+      this.activeTicket === undefined
+      || this.activeTicket.imagePolicy !== 'masked'
+      || !this.policy.imageAssistEnabled
+      || this.state !== 'active'
+      || this.revocationController.signal.aborted
+      || this.observedGrantGeneration !== this.grantGeneration
+    ) {
+      return undefined
+    }
+    const id = String(ref.attachmentId)
+    const entry = this.durableLoggedImages.get(id)
+    if (
+      entry === undefined
+      || entry.ref.mediaType !== ref.mediaType
+      || entry.ref.width !== ref.width
+      || entry.ref.height !== ref.height
+      || entry.ref.bytes !== ref.bytes
+    ) {
+      return undefined
+    }
+    this.authorizedImages.set(id, entry)
+    this.loggedImageBase64s.add(entry.base64)
+    this.loggedImageVariants.add(`${entry.ref.mediaType}:${entry.base64}`)
+    return entry
+  }
+
+  /**
    * Authorize a committed masked attachment ONLY AFTER its {@link ImageAttachmentRef} has been
    * appended to the session log and durably flushed to disk under the same active grant.
    * Records the ID privately as an orphan (never deleting shared content-addressed objects) if
@@ -1266,31 +1337,31 @@ export class DesktopAssistRuntime {
       || this.grantGeneration !== pending.generation
       || this.revocationController.signal.aborted
     ) {
-      this.orphanAttachmentIds.add(id)
+      if (!this.durableLoggedImages.has(id)) {
+        this.orphanAttachmentIds.add(id)
+      }
       return false
     }
-    this.authorizedImages.set(id, {
-      ref: pending.ref,
-      base64: pending.normalizedBase64,
-      windowRef: pending.windowRef,
-      targetRevision: pending.targetRevision,
-      revocationSeq: pending.revocationSeq,
-    })
-    this.loggedAttachments.add(id)
-    this.loggedImageBase64s.add(pending.normalizedBase64)
-    this.loggedImageVariants.add(`${pending.ref.mediaType}:${pending.normalizedBase64}`)
-    this.committedInlineImageCount += 1
-    this.committedInlineBase64Bytes += pending.normalizedBase64.length
+    this.recordDurableLoggedMaskedView(pending)
+    const entry = this.durableLoggedImages.get(id)
+    if (entry !== undefined) {
+      this.authorizedImages.set(id, entry)
+      this.loggedImageBase64s.add(entry.base64)
+      this.loggedImageVariants.add(`${entry.ref.mediaType}:${entry.base64}`)
+    }
     return true
   }
 
   /**
    * Privately record an attachment ID that was committed to the content-addressed store but
    * could not be durably logged before revocation or flush failure (without deleting shared objects).
+   * Never records an ID already durably logged in this session.
    * @param attachmentId - content-addressed attachment ID.
    */
   recordOrphanMaskedView(attachmentId: string): void {
-    this.orphanAttachmentIds.add(attachmentId)
+    if (!this.durableLoggedImages.has(attachmentId)) {
+      this.orphanAttachmentIds.add(attachmentId)
+    }
   }
 
   /**

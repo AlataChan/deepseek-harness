@@ -344,10 +344,10 @@ export function createScopedAssistAttachmentStore(
 
 /** Narrow runtime hooks used by {@link createAssistSessionImageCoordinator}. */
 export interface AssistImageCoordinatorRuntime {
-  /** Look up an already-authorized session-logged image reference. */
-  getAuthorizedImage(ref: ImageAttachmentRef): AuthorizedMaskedImageRecord | undefined
-  /** Confirm a pending masked view after durable session-log flush. */
-  confirmLoggedMaskedView(pending: PendingMaskedViewPublication): boolean
+  /** Record one durably flushed masked-view occurrence (charging occurrence-level inline budgets). */
+  recordDurableLoggedMaskedView(pending: PendingMaskedViewPublication): void
+  /** Authorize a durably logged image reference for the current active observed grant. */
+  authorizeLoggedImageForActiveDispatch(ref: ImageAttachmentRef): AuthorizedMaskedImageRecord | undefined
   /** Record an unlogged committed attachment ID as an orphan without deleting shared objects. */
   recordOrphanMaskedView(attachmentId: string): void
 }
@@ -356,11 +356,13 @@ export interface AssistImageCoordinatorRuntime {
 export interface AssistSessionImageCoordinator {
   /** Scoped read-only store passed to `DeepSeekAdapter.resolveAttachments`. */
   readonly store: AttachmentStore
-  /** Stage a committed masked-view publication awaiting session-event logging and flush. */
+  /** Stage one committed masked-view occurrence awaiting session-event logging and durable flush. */
   stagePending(pending: PendingMaskedViewPublication): void
-  /** Mark an attachment ID as appended to a session `user/message` or `tool/result` event. */
+  /** Mark one logged attachment occurrence as appended to a session `user/message` or `tool/result` event. */
   markLoggedAttachment(attachmentId: string): void
-  /** Record all unconfirmed pending attachments as orphans and clear staged state. */
+  /** Promote all appended logged occurrences to durable history after a verified session flush. */
+  markFlushedLoggedOccurrences(): void
+  /** Record all unconfirmed, unlogged pending attachments as orphans and clear staged state. */
   recordRemainingOrphans(): void
   /** Dispose the private scoped Cordis fiber. */
   dispose(): Promise<void>
@@ -368,11 +370,11 @@ export interface AssistSessionImageCoordinator {
 
 /**
  * Create the per-session masked-view coordinator binding committed masked crops to
- * `session/event` logging, durable session flush, and runtime authorization before
- * `DeepSeekAdapter` serializes any inline image bytes.
+ * occurrence-level `session/event` logging, durable session flush, and decoupled active-grant
+ * reauthorization before `DeepSeekAdapter` serializes any inline image bytes.
  * @param innerStore - mounted {@link LocalAttachmentStore} for this worker home.
  * @param runtime - active desktop-assist runtime authorization hooks.
- * @param flushBeforeDispatch - durable session-log flush barrier executed before confirming pending views.
+ * @param flushBeforeDispatch - durable session-log flush barrier executed before authorizing dispatch.
  * @returns session-scoped masked-view coordinator.
  */
 export function createAssistSessionImageCoordinator(
@@ -380,46 +382,43 @@ export function createAssistSessionImageCoordinator(
   runtime: AssistImageCoordinatorRuntime,
   flushBeforeDispatch: () => Promise<void>,
 ): AssistSessionImageCoordinator {
-  const pendingMaskedViews = new Map<string, PendingMaskedViewPublication>()
-  const loggedSessionEventAttachmentIds = new Set<string>()
+  const stagedOccurrences: PendingMaskedViewPublication[] = []
+  const loggedUnflushedOccurrences: PendingMaskedViewPublication[] = []
+  const flushedLoggedAttachmentIds = new Set<string>()
   const scoped = createScopedAssistAttachmentStore(innerStore, async (ref, signal) => {
-    const existing = runtime.getAuthorizedImage(ref)
-    if (existing !== undefined) {
-      return { ref: existing.ref, base64: existing.base64 }
-    }
-    const id = String(ref.attachmentId)
-    const pending = pendingMaskedViews.get(id)
-    if (
-      pending === undefined
-      || !loggedSessionEventAttachmentIds.has(id)
-      || pending.ref.mediaType !== ref.mediaType
-      || pending.ref.width !== ref.width
-      || pending.ref.height !== ref.height
-      || pending.ref.bytes !== ref.bytes
-    ) {
-      return undefined
-    }
     await flushBeforeDispatch()
     signal?.throwIfAborted()
-    pendingMaskedViews.delete(id)
-    if (!runtime.confirmLoggedMaskedView(pending)) {
+    const authorized = runtime.authorizeLoggedImageForActiveDispatch(ref)
+    if (authorized === undefined) {
       return undefined
     }
-    return { ref: pending.ref, base64: pending.normalizedBase64 }
+    return { ref: authorized.ref, base64: authorized.base64 }
   })
   return {
     store: scoped.store,
     stagePending(pending) {
-      pendingMaskedViews.set(String(pending.ref.attachmentId), pending)
+      stagedOccurrences.push(pending)
     },
     markLoggedAttachment(attachmentId) {
-      loggedSessionEventAttachmentIds.add(attachmentId)
+      const idx = stagedOccurrences.findIndex(item => String(item.ref.attachmentId) === attachmentId)
+      const matched = idx >= 0 ? stagedOccurrences.splice(idx, 1)[0] : undefined
+      if (matched !== undefined) {
+        loggedUnflushedOccurrences.push(matched)
+      }
+    },
+    markFlushedLoggedOccurrences() {
+      for (const occ of loggedUnflushedOccurrences.splice(0)) {
+        runtime.recordDurableLoggedMaskedView(occ)
+        flushedLoggedAttachmentIds.add(String(occ.ref.attachmentId))
+      }
     },
     recordRemainingOrphans() {
-      for (const id of pendingMaskedViews.keys()) {
-        runtime.recordOrphanMaskedView(id)
+      for (const occ of [...stagedOccurrences.splice(0), ...loggedUnflushedOccurrences.splice(0)]) {
+        const id = String(occ.ref.attachmentId)
+        if (!flushedLoggedAttachmentIds.has(id)) {
+          runtime.recordOrphanMaskedView(id)
+        }
       }
-      pendingMaskedViews.clear()
     },
     dispose() {
       return scoped.dispose()

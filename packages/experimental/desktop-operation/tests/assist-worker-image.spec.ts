@@ -62,7 +62,8 @@ import {
 } from '../src/assist-service.ts'
 
 const fsFault = vi.hoisted(() => ({
-  failFlushReaddirOnce: false,
+  failFlushReaddir: false,
+  onFlushReaddir: undefined as (() => void) | undefined,
 }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -70,9 +71,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     readdir: (async (...args: Parameters<typeof actual.readdir>) => {
-      if (fsFault.failFlushReaddirOnce && typeof args[0] === 'string' && args[0].includes('_no-cwd')) {
-        fsFault.failFlushReaddirOnce = false
-        throw new Error('simulated flush persistence verification error')
+      if (typeof args[0] === 'string' && args[0].includes('_no-cwd')) {
+        fsFault.onFlushReaddir?.()
+        if (fsFault.failFlushReaddir) {
+          throw new Error('simulated flush persistence verification error')
+        }
       }
       return actual.readdir(...args)
     }) as typeof actual.readdir,
@@ -132,7 +135,8 @@ let exitSpy: MockInstance | undefined
 let killSpy: MockInstance | undefined
 
 beforeEach(() => {
-  fsFault.failFlushReaddirOnce = false
+  fsFault.failFlushReaddir = false
+  fsFault.onFlushReaddir = undefined
   exitSpy = vi.spyOn(process, 'exit').mockImplementation((code) => {
     throw new Error(`guard: unexpected process.exit(${String(code)})`)
   })
@@ -1220,49 +1224,70 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
           ...committed.ref,
           width: committed.ref.width + 1,
         })).toBeUndefined()
-        /* Direct coordinator refusal paths: unlogged ref, metadata mismatch, post-flush revocation, and orphan recording. */
-        let allowConfirm = false
+        /* Direct coordinator refusal & occurrence-accounting paths: unlogged ref, flushed dedup, and orphan recording. */
+        let allowAuthorize = false
+        let durableCount = 0
         const recordedOrphans: string[] = []
         const coord = createAssistSessionImageCoordinator(
           store,
           {
-            getAuthorizedImage: () => undefined,
-            confirmLoggedMaskedView: () => allowConfirm,
+            recordDurableLoggedMaskedView: () => { durableCount += 1 },
+            authorizeLoggedImageForActiveDispatch: ref => (
+              allowAuthorize && ref.attachmentId === committed.ref.attachmentId
+                ? {
+                  ref: committed.ref,
+                  base64: committed.normalizedBase64,
+                  windowRef: 'win_0_r1',
+                  targetRevision: 1,
+                  revocationSeq: 1,
+                }
+                : undefined
+            ),
             recordOrphanMaskedView: (id) => { recordedOrphans.push(id) },
           },
           async () => {},
         )
         try {
-          /* Unstaged ref rejected. */
+          /* Unstaged / unauthorized ref rejected. */
           await expect(coord.store.readImage(committed.ref)).rejects.toThrow(/unauthorized or unlogged/i)
-          coord.stagePending({
-            ref: committed.ref,
-            normalizedBase64: committed.normalizedBase64,
-            windowRef: 'win_0_r1',
-            targetRevision: 1,
-            revocationSeq: 1,
-            generation: 1,
-          })
-          /* Staged but NOT marked logged via session/event -> rejected. */
-          await expect(coord.store.readImage(committed.ref)).rejects.toThrow(/unauthorized or unlogged/i)
+          /* Unstaged markLoggedAttachment is a safe no-op. */
           coord.markLoggedAttachment(String(committed.ref.attachmentId))
-          /* Mismatched metadata -> rejected. */
-          await expect(coord.store.readImage({ ...committed.ref, height: committed.ref.height + 1 }))
-            .rejects.toThrow(/unauthorized or unlogged/i)
-          /* Logged & flushed, but runtime confirmLoggedMaskedView returns false (revoked during flush) -> rejected. */
-          await expect(coord.store.readImage(committed.ref)).rejects.toThrow(/unauthorized or unlogged/i)
-          /* Remaining staged pending views are recorded as orphans on teardown. */
-          allowConfirm = true
-          coord.stagePending({
+          /* Two duplicate staged occurrences -> both flushed -> durableCount === 2 and zero false orphans. */
+          const pendingOcc = {
             ref: committed.ref,
             normalizedBase64: committed.normalizedBase64,
             windowRef: 'win_0_r1',
             targetRevision: 1,
             revocationSeq: 1,
             generation: 1,
-          })
+          }
+          coord.stagePending(pendingOcc)
+          coord.stagePending(pendingOcc)
+          coord.markLoggedAttachment(String(committed.ref.attachmentId))
+          coord.markLoggedAttachment(String(committed.ref.attachmentId))
+          coord.markFlushedLoggedOccurrences()
+          expect(durableCount).toBe(2)
+          /* A 3rd staged duplicate of an already-flushed ID is NOT falsely reported as an orphan. */
+          coord.stagePending(pendingOcc)
           coord.recordRemainingOrphans()
-          expect(recordedOrphans).toEqual([String(committed.ref.attachmentId)])
+          expect(recordedOrphans).toEqual([])
+          /* A distinct unlogged staged ID IS reported as an orphan on teardown. */
+          if (committedPng.status === 'committed') {
+            coord.stagePending({
+              ref: committedPng.ref,
+              normalizedBase64: committedPng.normalizedBase64,
+              windowRef: 'win_0_r2',
+              targetRevision: 2,
+              revocationSeq: 1,
+              generation: 1,
+            })
+            coord.recordRemainingOrphans()
+            expect(recordedOrphans).toEqual([String(committedPng.ref.attachmentId)])
+          }
+          /* Authorized lookup serves bytes cleanly. */
+          allowAuthorize = true
+          const authorizedRead = await coord.store.readImage(committed.ref)
+          expect(Buffer.from(authorizedRead.data).toString('base64')).toBe(committed.normalizedBase64)
         } finally {
           await coord.dispose()
         }
@@ -1350,7 +1375,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
       },
       helper: {
         async observeApp() {
-          fsFault.failFlushReaddirOnce = true
+          fsFault.failFlushReaddir = true
           return {
             ok: true,
             revocationSeq: 1,
@@ -1370,6 +1395,7 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
       },
       onRuntimeReady: (r) => { rtFlushFail = r },
     })
+    fsFault.failFlushReaddir = false
     expect(resFlushFail.ok).toBe(false)
     expect(server.capturedBodies).toHaveLength(0)
     const orphanIds = rtFlushFail?.getOrphanAttachmentIds() ?? []
@@ -1600,4 +1626,586 @@ describe('dormant restricted masked-view attachments end-to-end', () => {
     expect(extractInlineImages(resumeServer.capturedBodies[1] ?? '')).toHaveLength(2)
     expect(rtResumeImg?.getOrphanAttachmentIds()).toEqual([])
   })
+
+  it('prevents stale text logging after takeover/resume during async normalization, reauthorizes logged images across pause-after-log/tool-pause/cancel-after-log, counts duplicate occurrences, and requires explicit integer 0 secureReadsAttempted (Audit50 items 1, 3, 4, 5)', async () => {
+    const home = await makeTempHome()
+
+    /* --- Audit50 Item 1: Takeover + coalesced/delayed Resume or Stop during async image normalization
+           MUST discard STALE observation text & controls and require FRESH observation before logging/HTTP! --- */
+    for (const timing of ['coalesced', 'delayed', 'stop'] as const) {
+      let rtItem1: DesktopAssistRuntime | undefined
+      let obsCalls = 0
+      const srv1 = await startMockServer(() => textEvents(`Fresh ${timing} completed.`))
+      const pol1 = resolveAssistPolicyConfig({
+        guideEnabled: true,
+        imageAssistEnabled: true,
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          endpointUrl: srv1.endpointUrl,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          allowLoopbackHttp: true,
+        }],
+      })
+      const taskText1 = `Audit50 item1 ${timing}`
+      const res1 = await runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `sess-a50-item1-${timing}`,
+        policy: pol1,
+        ticket: {
+          ticketId: `t-a50-item1-${timing}`,
+          issuedAtMs: Date.now(),
+          taskText: taskText1,
+          taskTextDigest: createHash('sha256').update(taskText1, 'utf8').digest('hex'),
+          targetPid: 4242,
+          targetStartTimeMs: 1000,
+          targetBundleId: 'dev.octopus.fixture',
+          targetSigningTeam: 'TEAM123',
+          targetVersion: '1.0',
+          appDisplayName: 'Fixture',
+          mode: 'guide',
+          imagePolicy: 'masked',
+          route: deriveVerifiedRoute(pol1, {}).route,
+          observerHealthy: true,
+          channelAuthDigest: 'digest',
+        },
+        helper: {
+          async observeApp() {
+            obsCalls += 1
+            if (obsCalls === 1) {
+              /* Trigger revocation during async sharp/normalization of this observation! */
+              setTimeout(() => {
+                if (timing === 'stop') {
+                  rtItem1?.revokeAndTerminate({ markTeardownConfirmed: false })
+                } else {
+                  rtItem1?.revokeAndPause(2, true)
+                  if (timing === 'coalesced') {
+                    rtItem1?.resumeFromNative(3)
+                  } else {
+                    setTimeout(() => { rtItem1?.resumeFromNative(3) }, 35)
+                  }
+                }
+              }, 0)
+              return {
+                ok: true,
+                revocationSeq: 1,
+                secureReadsAttempted: 0,
+                windows: [{
+                  windowIndex: 0,
+                  title: 'STALE_WINDOW',
+                  document: 'file:///tmp/stale.txt',
+                  controls: [{
+                    windowIndex: 0,
+                    role: 'AXButton',
+                    identifier: 'stale-btn',
+                    staticLabel: 'STALE_LABEL_MUST_NOT_LEAK',
+                    enabled: true,
+                    focused: false,
+                    editable: false,
+                    isEmpty: false,
+                  }],
+                }],
+                maskedView: {
+                  windowIndex: 0,
+                  revocationSeq: 1,
+                  width: 32,
+                  height: 32,
+                  pngBase64: SYNTHETIC_PNG_32X32_1BIT_B64,
+                },
+              }
+            }
+            return {
+              ok: true,
+              revocationSeq: 3,
+              secureReadsAttempted: 0,
+              windows: [{
+                windowIndex: 0,
+                title: 'FRESH_WINDOW',
+                document: 'file:///tmp/fresh.txt',
+                controls: [{
+                  windowIndex: 0,
+                  role: 'AXButton',
+                  identifier: 'fresh-btn',
+                  staticLabel: 'FRESH_LABEL_ONLY',
+                  enabled: true,
+                  focused: false,
+                  editable: false,
+                  isEmpty: false,
+                }],
+              }],
+              maskedView: {
+                windowIndex: 0,
+                revocationSeq: 3,
+                width: 1,
+                height: 1,
+                pngBase64: SYNTHETIC_PNG_1X1_B64,
+              },
+            }
+          },
+          async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+          async proposeEdit() { throw new Error('unexpected edit') },
+        },
+        onRuntimeReady: (r) => { rtItem1 = r },
+      })
+      if (timing === 'stop') {
+        expect(res1.ok, timing).toBe(false)
+        expect(srv1.capturedBodies, timing).toHaveLength(0)
+      } else {
+        expect(res1.ok, timing).toBe(true)
+        expect(obsCalls, timing).toBe(2)
+        expect(srv1.capturedBodies, timing).toHaveLength(1)
+        expect(srv1.capturedBodies[0], timing).toContain('FRESH_LABEL_ONLY')
+        expect(srv1.capturedBodies[0], timing).not.toContain('STALE_LABEL_MUST_NOT_LEAK')
+        expect(extractInlineImages(srv1.capturedBodies[0] ?? ''), timing).toHaveLength(1)
+      }
+      /* Verify STALE text was NEVER even appended to the durable session log! */
+      const checkCtx1 = new Context()
+      await checkCtx1.plugin(JsonlSessionPersistence, { root: join(home, 'sessions') })
+      try {
+        const h1 = await checkCtx1.sessionPersistence.open(SessionId(`sess-a50-item1-${timing}`), 'read')
+        try {
+          const loaded1 = await h1.read()
+          expect(JSON.stringify(loaded1.events), timing).not.toContain('STALE_LABEL_MUST_NOT_LEAK')
+        } finally {
+          await h1.close()
+        }
+      } finally {
+        await checkCtx1.fiber.dispose()
+      }
+    }
+
+    /* --- Audit50 Item 3: Pause right after durable image log (initial user/message AND tool/result)
+           reauthorizes compatible logged history cleanly on Resume + fresh observation with zero false orphans;
+           cancel-after-log retains image with zero false orphans. --- */
+    for (const pauseMode of ['pause-after-log', 'tool-pause', 'cancel-after-log'] as const) {
+      let rtItem3: DesktopAssistRuntime | undefined
+      let obs3 = 0
+      let triggeredPause3 = false
+      const srv3 = await startMockServer((body, idx) => {
+        if (pauseMode === 'tool-pause' && idx === 1) {
+          const ref = /\bctrl_[0-9a-f]{12}\b/.exec(body)?.[0] ?? 'ctrl_missing'
+          return toolUseEvents('point_to_control', { controlRef: ref, instruction: 'Step 1' }, 'toolu_a50_p1')
+        }
+        if (pauseMode === 'tool-pause' && idx === 2) {
+          return toolUseEvents('observe_app', {}, 'toolu_a50_obs2')
+        }
+        return textEvents(`Completed ${pauseMode}`)
+      })
+      const pol3 = resolveAssistPolicyConfig({
+        guideEnabled: true,
+        imageAssistEnabled: true,
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          endpointUrl: srv3.endpointUrl,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          allowLoopbackHttp: true,
+        }],
+      })
+      const taskText3 = `Audit50 item3 ${pauseMode}`
+      const res3 = await runSealedAssistWorkerSession({
+        dshHome: home,
+        sessionId: `sess-a50-item3-${pauseMode}`,
+        policy: pol3,
+        ticket: {
+          ticketId: `t-a50-item3-${pauseMode}`,
+          issuedAtMs: Date.now(),
+          taskText: taskText3,
+          taskTextDigest: createHash('sha256').update(taskText3, 'utf8').digest('hex'),
+          targetPid: 4242,
+          targetStartTimeMs: 1000,
+          targetBundleId: 'dev.octopus.fixture',
+          targetSigningTeam: 'TEAM123',
+          targetVersion: '1.0',
+          appDisplayName: 'Fixture',
+          mode: 'guide',
+          imagePolicy: 'masked',
+          route: deriveVerifiedRoute(pol3, {}).route,
+          observerHealthy: true,
+          channelAuthDigest: 'digest',
+        },
+        helper: {
+          async observeApp() {
+            obs3 += 1
+            const revSeq = obs3 === 1 ? 1 : (obs3 === 2 && pauseMode === 'tool-pause' ? 1 : 3)
+            return {
+              ok: true,
+              revocationSeq: revSeq,
+              secureReadsAttempted: 0,
+              windows: [{
+                windowIndex: 0,
+                title: `Win ${String(obs3)}`,
+                document: 'file:///tmp/item3.txt',
+                controls: [{
+                  windowIndex: 0,
+                  role: 'AXButton',
+                  identifier: `btn-${String(obs3)}`,
+                  staticLabel: `Btn ${String(obs3)}`,
+                  enabled: true,
+                  focused: false,
+                  editable: false,
+                  isEmpty: false,
+                }],
+              }],
+              maskedView: {
+                windowIndex: 0,
+                revocationSeq: revSeq,
+                width: obs3 % 2 === 1 ? 1 : 2,
+                height: obs3 % 2 === 1 ? 1 : 2,
+                pngBase64: obs3 % 2 === 1 ? SYNTHETIC_PNG_1X1_B64 : SYNTHETIC_PNG_2X2_B64,
+              },
+            }
+          },
+          async pointToControl() {
+            rtItem3?.grantNativeNext()
+            return { ok: true, fallbackToText: false, detail: 'pointed' }
+          },
+          async proposeEdit() { throw new Error('unexpected edit') },
+        },
+        onRuntimeReady: (r) => {
+          rtItem3 = r
+          const origAuth = r.authorizeLoggedImageForActiveDispatch.bind(r)
+          r.authorizeLoggedImageForActiveDispatch = (ref) => {
+            if (!triggeredPause3 && (pauseMode !== 'tool-pause' || obs3 === 2)) {
+              triggeredPause3 = true
+              if (pauseMode === 'cancel-after-log') {
+                r.revokeAndTerminate({ markTeardownConfirmed: false })
+              } else {
+                r.revokeAndPause(2, true)
+                setTimeout(() => { r.resumeFromNative(3) }, 20)
+              }
+            }
+            return origAuth(ref)
+          }
+        },
+      })
+      if (pauseMode === 'cancel-after-log') {
+        expect(res3.ok, pauseMode).toBe(false)
+        expect(srv3.capturedBodies, pauseMode).toHaveLength(0)
+        expect(rtItem3?.getOrphanAttachmentIds(), pauseMode).toEqual([])
+      } else {
+        expect(res3.ok, pauseMode).toBe(true)
+        expect(res3.outcome, pauseMode).toBe('completed')
+        expect(rtItem3?.getOrphanAttachmentIds(), pauseMode).toEqual([])
+        const lastBody = srv3.capturedBodies.at(-1) ?? ''
+        expect(extractInlineImages(lastBody).length, pauseMode).toBe(pauseMode === 'tool-pause' ? 3 : 2)
+      }
+    }
+
+    /* --- Audit50 Item 4: Duplicate identical crops charge EVERY occurrence against inline budgets
+           and produce ZERO false orphans! --- */
+    let rtDup: DesktopAssistRuntime | undefined
+    let obsDup = 0
+    const srvDup = await startMockServer((body, idx) => {
+      if (idx === 1) {
+        const ref = /\bctrl_[0-9a-f]{12}\b/.exec(body)?.[0] ?? 'ctrl_missing'
+        return toolUseEvents('point_to_control', { controlRef: ref, instruction: 'Dup step 1' }, 'toolu_dup_p1')
+      }
+      if (idx === 2) return toolUseEvents('observe_app', {}, 'toolu_dup_obs2')
+      return textEvents('Duplicate crops completed.')
+    })
+    const polDup = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      imageAssistEnabled: true,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: srvDup.endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const taskDup = 'Audit50 item4 duplicate identical crops'
+    const resDup = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-a50-item4-dup',
+      policy: polDup,
+      ticket: {
+        ticketId: 't-a50-item4-dup',
+        issuedAtMs: Date.now(),
+        taskText: taskDup,
+        taskTextDigest: createHash('sha256').update(taskDup, 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.fixture',
+        targetSigningTeam: 'TEAM123',
+        targetVersion: '1.0',
+        appDisplayName: 'Fixture',
+        mode: 'guide',
+        imagePolicy: 'masked',
+        route: deriveVerifiedRoute(polDup, {}).route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper: {
+        async observeApp() {
+          obsDup += 1
+          return {
+            ok: true,
+            revocationSeq: 1,
+            secureReadsAttempted: 0,
+            windows: [{
+              windowIndex: 0,
+              title: 'Same Window',
+              document: 'file:///tmp/dup.txt',
+              controls: [{
+                windowIndex: 0,
+                role: 'AXButton',
+                identifier: 'same-btn',
+                staticLabel: 'Same',
+                enabled: true,
+                focused: false,
+                editable: false,
+                isEmpty: false,
+              }],
+            }],
+            maskedView: {
+              windowIndex: 0,
+              revocationSeq: 1,
+              width: 1,
+              height: 1,
+              pngBase64: SYNTHETIC_PNG_1X1_B64,
+            },
+          }
+        },
+        async pointToControl() {
+          rtDup?.grantNativeNext()
+          return { ok: true, fallbackToText: false, detail: 'pointed' }
+        },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rtDup = r },
+    })
+    expect(resDup.ok).toBe(true)
+    expect(obsDup).toBe(2)
+    expect(rtDup?.getOrphanAttachmentIds()).toEqual([])
+    expect(extractInlineImages(srvDup.capturedBodies[2] ?? '')).toHaveLength(2)
+
+    /* Verify port budget refusal after two identical occurrences exhaust tight count/byte ceilings! */
+    const homeDupPort = await makeTempHome()
+    const dupCtx = new Context()
+    await dupCtx.plugin(LocalAttachmentStore, { dshHome: homeDupPort })
+    const dupWriter = await AssistActionsWriter.open(join(homeDupPort, 'dup-budget.sqlite'), 100)
+    try {
+      if (!(dupCtx.attachments instanceof LocalAttachmentStore)) throw new Error('expected LocalAttachmentStore')
+      const dupPort = createLocalAssistAttachmentPort(
+        dupCtx.attachments,
+        { id: ASSIST_APPROVED_MODEL_ID, inputModalities: ['text', 'image'] as const, maxTokens: 4096 },
+        { maxImagesPerRequest: 2, maxInlineRequestImageBytes: 140 }, // 1x1 webp b64 is 60 chars -> 2*60=120 fits, 3rd=180 overflows!
+      )
+      const dupRt = new DesktopAssistRuntime(polDup, {
+        async observeApp() {
+          return {
+            ok: true,
+            revocationSeq: 1,
+            secureReadsAttempted: 0,
+            windows: [{ windowIndex: 0, title: 'W', document: 'file:///tmp/d.txt', controls: [] }],
+            maskedView: { windowIndex: 0, revocationSeq: 1, width: 1, height: 1, pngBase64: SYNTHETIC_PNG_1X1_B64 },
+          }
+        },
+        async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+        async proposeEdit() { return { outcome: 'refused-revoked', detail: '' } },
+      }, dupWriter, dupPort)
+      dupRt.consumeTicketForAgentSetup({
+        ticketId: 't-dup-budget',
+        issuedAtMs: Date.now(),
+        taskText: taskDup,
+        taskTextDigest: createHash('sha256').update(taskDup, 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.fixture',
+        targetSigningTeam: 'TEAM123',
+        targetVersion: '1.0',
+        appDisplayName: 'Fixture',
+        mode: 'guide',
+        imagePolicy: 'masked',
+        route: deriveVerifiedRoute(polDup, {}).route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      }, 'agent-dup', 'sess-dup').commit()
+      const o1 = await dupRt.executeObserveApp('agent-dup')
+      expect(o1.status === 'observed' && o1.pendingMaskedView !== undefined).toBe(true)
+      if (o1.status === 'observed' && o1.pendingMaskedView !== undefined) {
+        dupRt.recordDurableLoggedMaskedView(o1.pendingMaskedView)
+      }
+      dupRt.grantNativeNext()
+      const o2 = await dupRt.executeObserveApp('agent-dup')
+      expect(o2.status === 'observed' && o2.pendingMaskedView !== undefined).toBe(true)
+      if (o2.status === 'observed' && o2.pendingMaskedView !== undefined) {
+        dupRt.recordDurableLoggedMaskedView(o2.pendingMaskedView)
+      }
+      /* 3rd occurrence MUST be refused by occurrence-level budget -> falls back cleanly to text-only! */
+      dupRt.grantNativeNext()
+      const o3 = await dupRt.executeObserveApp('agent-dup')
+      expect(o3.status).toBe('observed')
+      if (o3.status === 'observed') {
+        expect(o3.pendingMaskedView).toBeUndefined()
+      }
+      /* Unobserved Resume MUST refuse reauthorization until a fresh observation completes under the new grant! */
+      if (o1.status === 'observed' && o1.pendingMaskedView !== undefined) {
+        dupRt.revokeAndPause(2, true)
+        dupRt.resumeFromNative(3)
+        expect(dupRt.authorizeLoggedImageForActiveDispatch(o1.pendingMaskedView.ref)).toBeUndefined()
+      }
+    } finally {
+      dupWriter.close()
+      await dupCtx.fiber.dispose()
+    }
+
+    /* --- Audit50 Item 5: Missing, string, negative, or fractional secureReadsAttempted MUST refuse
+           image publication (zero files/images), while revoked ok=false replies without the field still pause! --- */
+    const srv5 = await startMockServer(() => textEvents('Text-only after unverified secureReadsAttempted.'))
+    for (const badSecure of [undefined, '1', -1, -0.5] as const) {
+      const home5 = await makeTempHome()
+      const { fd, helperEnd } = createVirtualSocketPair()
+      const workerSeq = new MonotonicChannelSequencer(2n, 1n)
+      const helperSeq = new MonotonicChannelSequencer(1n, 2n)
+      let rx: Buffer = Buffer.alloc(0)
+      helperEnd.on('data', (chunk: Buffer) => {
+        rx = Buffer.concat([rx, chunk])
+        while (rx.length >= ASSIST_FRAME_HEADER_SIZE) {
+          const len = rx.readUInt32BE(14)
+          if (rx.length < ASSIST_FRAME_HEADER_SIZE + len) return
+          const meta = helperSeq.acceptHeader(rx.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+          const body = rx.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + len)
+          rx = rx.subarray(ASSIST_FRAME_HEADER_SIZE + len)
+          if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) continue
+          const msg = JSON.parse(body.toString('utf8')) as Record<string, unknown>
+          const reply = (obj: Record<string, unknown>): void => {
+            helperEnd.write(helperSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(obj), 'utf8')))
+          }
+          if (msg.op === 'worker_ready' || msg.op === 'worker_result') reply({ ok: true })
+          else if (msg.op === 'observe_app') {
+            reply({
+              ok: true,
+              revocationSeq: 1,
+              ...(badSecure === undefined ? {} : { secureReadsAttempted: badSecure }),
+              windows: [{ windowIndex: 0, title: 'W', document: 'file:///tmp/sec.txt', controls: [] }],
+              maskedView: { windowIndex: 0, revocationSeq: 1, width: 1, height: 1, pngBase64: SYNTHETIC_PNG_1X1_B64 },
+            })
+          } else if (msg.op === 'stop') reply({ ok: true, revocationSeq: 2 })
+        }
+      })
+      const sealedPol5 = resolveAssistPolicyConfig({
+        guideEnabled: true,
+        imageAssistEnabled: true,
+        approvedRoutes: [{
+          providerId: ASSIST_APPROVED_PROVIDER_ID,
+          modelId: ASSIST_APPROVED_MODEL_ID,
+          endpointUrl: srv5.endpointUrl,
+          adapterId: ASSIST_APPROVED_ADAPTER_ID,
+          credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+          allowLoopbackHttp: true,
+        }],
+      })
+      const code5 = await executeAssistWorkerCli({
+        env: { OCTOPUS_ASSIST_SOCKET_FD: String(fd), OCTOPUS_ASSIST_SECRET_FD: '4', DSH_HOME: home5 },
+        execPath: `${home5}/Fixture.app/Contents/Resources/resources/node`,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        performHandshake: () => ({
+          sequencer: workerSeq,
+          ticketPayload: {
+            type: 'launch_ticket',
+            ticketId: `t-sec-${String(badSecure)}`,
+            sessionId: `sess-sec-${String(badSecure)}`,
+            issuedAtMs: Date.now(),
+            mode: 'guide',
+            imagePolicy: 'masked',
+            taskText: 'Check secureReadsAttempted gate',
+            taskTextDigest: createHash('sha256').update('Check secureReadsAttempted gate', 'utf8').digest('hex'),
+            targetPid: 4242,
+            targetStartTimeMs: 1_700_000_000_000,
+            targetBundleId: 'dev.octopus.fixture',
+            targetSigningTeam: 'TEAM123',
+            targetVersion: '1.0',
+            appName: 'Fixture',
+            observerHealthy: true,
+            endpointUrl: srv5.endpointUrl,
+            providerId: ASSIST_APPROVED_PROVIDER_ID,
+            modelId: ASSIST_APPROVED_MODEL_ID,
+            adapterId: ASSIST_APPROVED_ADAPTER_ID,
+            credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+            routeDigest: deriveVerifiedRoute(sealedPol5, {}).route.routeDigest,
+            channelAuthDigest: 'sec-digest',
+          },
+        }),
+        loadSealedPolicy: () => sealedPol5,
+      })
+      expect(code5, String(badSecure)).toBe(0)
+      expect(extractInlineImages(srv5.capturedBodies.at(-1) ?? ''), String(badSecure)).toEqual([])
+      const files5 = await readdir(home5, { recursive: true })
+      expect(files5.filter(f => f.includes('attachments')), String(badSecure)).toEqual([])
+    }
+
+    /* Deterministic regression: Stop arriving during the pre-resume durable flush aborts cleanly without invoking observeApp! */
+    let rtStopFlush: DesktopAssistRuntime | undefined
+    let stopFlushObs = 0
+    let resumeFlushes = 0
+    const srvStopFlush = await startMockServer(() => {
+      rtStopFlush?.revokeAndPause(2, true)
+      setTimeout(() => {
+        fsFault.onFlushReaddir = () => {
+          resumeFlushes += 1
+          if (resumeFlushes === 1) {
+            fsFault.onFlushReaddir = undefined
+            rtStopFlush?.revokeAndTerminate({ markTeardownConfirmed: false })
+          }
+        }
+        rtStopFlush?.resumeFromNative(3)
+      }, 15)
+      return new Promise((resolveTurn) => {
+        setTimeout(() => { resolveTurn(textEvents('Aborted during pre-resume flush')) }, 60)
+      })
+    })
+    const polStopFlush = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: srvStopFlush.endpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const resStopFlush = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-stop-during-resume-flush',
+      policy: polStopFlush,
+      ticket: {
+        ticketId: 't-stop-resume-flush',
+        issuedAtMs: Date.now(),
+        taskText: 'Check stop during pre-resume flush',
+        taskTextDigest: createHash('sha256').update('Check stop during pre-resume flush', 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.fixture',
+        targetSigningTeam: 'TEAM123',
+        targetVersion: '1.0',
+        appDisplayName: 'Fixture',
+        mode: 'guide',
+        imagePolicy: 'text-only',
+        route: deriveVerifiedRoute(polStopFlush, { preferTextOnly: true }).route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper: {
+        async observeApp() {
+          stopFlushObs += 1
+          return { ok: true, revocationSeq: 1, secureReadsAttempted: 0, windows: [] }
+        },
+        async pointToControl() { return { ok: true, fallbackToText: true, detail: '' } },
+        async proposeEdit() { throw new Error('unexpected edit') },
+      },
+      onRuntimeReady: (r) => { rtStopFlush = r },
+    })
+    fsFault.onFlushReaddir = undefined
+    expect(resStopFlush.ok).toBe(false)
+    expect(resStopFlush.outcome).toBe('aborted')
+    expect(stopFlushObs).toBe(1)
+  }, 20_000)
 })

@@ -444,7 +444,7 @@ export function createAsyncSocketHelperBridge(
       return {
         ok: resp.ok === true,
         revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
-        secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
+        secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : Number.NaN,
         windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
         ...(maskedView === undefined ? {} : { maskedView }),
         ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
@@ -580,7 +580,7 @@ export function createSocketHelperBridge(
         return Promise.resolve({
           ok: resp.ok === true,
           revocationSeq: typeof resp.revocationSeq === 'number' ? resp.revocationSeq : 0,
-          secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : 0,
+          secureReadsAttempted: typeof resp.secureReadsAttempted === 'number' ? resp.secureReadsAttempted : Number.NaN,
           windows: Array.isArray(resp.windows) ? resp.windows as readonly HelperWindowRecord[] : [],
           ...(maskedView === undefined ? {} : { maskedView }),
           ...(typeof resp.error === 'string' ? { error: resp.error } : {}),
@@ -868,7 +868,7 @@ export async function runSealedAssistWorkerSession(options: {
                 sig.removeEventListener('abort', resolveRevoked)
                 if (
                   !raw.ok
-                  && raw.secureReadsAttempted === 0
+                  && !(raw.secureReadsAttempted > 0)
                   && isCorrelatedObservationRevocation(raw.error)
                   && Number.isInteger(raw.revocationSeq)
                   && raw.revocationSeq >= activeRuntime.getLastObservedRevocationSeq()
@@ -958,6 +958,7 @@ export async function runSealedAssistWorkerSession(options: {
     const flushDurableSessionLog = async (stage: 'dispatch' | 'observe_app' | 'edit'): Promise<void> => {
       try {
         await flushSession()
+        activeImageCoordinator?.markFlushedLoggedOccurrences()
       } catch (flushErr: unknown) {
         activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
         const detail = errorDetail(flushErr)
@@ -1015,15 +1016,21 @@ export async function runSealedAssistWorkerSession(options: {
           async execute(_args, exec): Promise<JsonValue> {
             /* Flush durable session log BEFORE allowing another observation (blocks post-failure reads!). */
             await flushDurableSessionLog('observe_app')
+            const toolObsGen = activeRuntime.getGrantGeneration()
             const res = await activeRuntime.executeObserveApp(exec.agent?.id)
-            if (res.status === 'observed' && res.pendingMaskedView !== undefined) {
-              activeImageCoordinator?.stagePending(res.pendingMaskedView)
-              pendingToolRenderRef = res.pendingMaskedView.ref
+            if (
+              res.status === 'observed'
+              && activeRuntime.getState() === 'active'
+              && activeRuntime.getGrantGeneration() === toolObsGen
+              && !activeRuntime.getRevocationSignal().aborted
+            ) {
+              if (res.pendingMaskedView !== undefined) {
+                activeImageCoordinator?.stagePending(res.pendingMaskedView)
+                pendingToolRenderRef = res.pendingMaskedView.ref
+              }
+              return JSON.parse(JSON.stringify({ status: res.status, windows: res.windows })) as JsonValue
             }
-            const sanitizedResult = res.status === 'observed'
-              ? { status: res.status, windows: res.windows }
-              : { status: res.status }
-            return JSON.parse(JSON.stringify(sanitizedResult)) as JsonValue
+            return JSON.parse(JSON.stringify({ status: 'waiting' })) as JsonValue
           },
         }))
 
@@ -1204,8 +1211,15 @@ export async function runSealedAssistWorkerSession(options: {
 
       if (activeRuntime.getState() === 'active') {
         syncAbortSignal()
+        const initialObsGen = activeRuntime.getGrantGeneration()
+        lastTurnGrantGeneration = initialObsGen
         const obs = await activeRuntime.executeObserveApp(owningAgentId)
-        if (obs.status === 'observed') {
+        if (
+          obs.status === 'observed'
+          && activeRuntime.getState() === 'active'
+          && activeRuntime.getGrantGeneration() === initialObsGen
+          && !activeRuntime.getRevocationSignal().aborted
+        ) {
           observedWindows = obs.windows.length
           const initialUserMessageText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(obs.windows)}`
           authorizedUserTexts.add(initialUserMessageText)
@@ -1253,9 +1267,17 @@ export async function runSealedAssistWorkerSession(options: {
            already advanced grantGeneration back to 'active' before idlePromise settled! */
         if (activeRuntime.getState() === 'active' && activeRuntime.getGrantGeneration() !== lastTurnGrantGeneration) {
           syncAbortSignal()
-          lastTurnGrantGeneration = activeRuntime.getGrantGeneration()
+          await flushDurableSessionLog('observe_app')
+          if (activeRuntime.getState() !== 'active') continue
+          const resumedObsGen = activeRuntime.getGrantGeneration()
+          lastTurnGrantGeneration = resumedObsGen
           const resumedObs = await activeRuntime.executeObserveApp(owningAgentId)
-          if (resumedObs.status === 'observed') {
+          if (
+            resumedObs.status === 'observed'
+            && activeRuntime.getState() === 'active'
+            && activeRuntime.getGrantGeneration() === resumedObsGen
+            && !activeRuntime.getRevocationSignal().aborted
+          ) {
             observedWindows = resumedObs.windows.length
             const resumedText = `${options.ticket.taskText}\n\nObservation:\n${JSON.stringify(resumedObs.windows)}`
             authorizedUserTexts.add(resumedText)
@@ -1276,7 +1298,8 @@ export async function runSealedAssistWorkerSession(options: {
         break
       }
       try {
-        await ctx.sessions.flush(handle.agent.session)
+        await flushSession()
+        activeImageCoordinator?.markFlushedLoggedOccurrences()
       } catch (flushErr: unknown) {
         turnEndKind = 'error'
         turnEndError = `durable session flush failed: ${errorDetail(flushErr)}`

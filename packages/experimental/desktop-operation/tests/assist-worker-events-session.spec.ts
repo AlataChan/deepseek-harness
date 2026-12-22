@@ -375,7 +375,7 @@ describe('assist-worker synchronous and asynchronous bridge edge cases', () => {
     expect(await emptyObsBridge.observeApp(1)).toEqual({
       ok: false,
       revocationSeq: 0,
-      secureReadsAttempted: 0,
+      secureReadsAttempted: Number.NaN,
       windows: [],
     })
 
@@ -486,11 +486,11 @@ describe('assist-worker synchronous and asynchronous bridge edge cases', () => {
     reply(ASSIST_FRAME_TYPE_HEARTBEAT, Buffer.from(JSON.stringify({ stopFlag: false, tapHealthy: true }), 'utf8'))
     reply(ASSIST_FRAME_TYPE_HEARTBEAT, Buffer.from(JSON.stringify({ pausedFlag: true, revocationSeq: 'bad' }), 'utf8'))
 
-    /* observeApp with missing fields -> defaults. */
+    /* observeApp with missing fields -> defaults (never fabricating integer 0 for secureReadsAttempted). */
     const obsP = bridge1.observeApp(1)
     await nextReq()
     reply(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({ ok: false }), 'utf8'))
-    expect(await obsP).toEqual({ ok: false, revocationSeq: 0, secureReadsAttempted: 0, windows: [] })
+    expect(await obsP).toEqual({ ok: false, revocationSeq: 0, secureReadsAttempted: Number.NaN, windows: [] })
     expect(controls).toEqual([{ action: 'takeover' }])
 
     /* pointToControl with missing detail -> default 'text fallback'. */
