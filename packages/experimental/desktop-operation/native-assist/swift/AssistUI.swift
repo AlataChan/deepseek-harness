@@ -100,6 +100,7 @@ final class NativeControlBarModel: ObservableObject {
   let mode: String
   let imagePolicy: String
   @Published var isPaused: Bool = false
+  @Published var isWorkerReady: Bool = false
   @Published var progressText: String
 
   init(i18n: SealedI18n, appName: String, mode: String, imagePolicy: String, progressText: String) {
@@ -115,6 +116,17 @@ final class NativeControlBarModel: ObservableObject {
       return i18n.text("bar.resume")
     }
     return mode == "edit" ? i18n.text("bar.takeOver") : i18n.text("bar.next")
+  }
+
+  var isPrimaryEnabled: Bool {
+    if isPaused {
+      return isWorkerReady
+    }
+    return mode == "edit" ? true : isWorkerReady
+  }
+
+  func markWorkerReady() {
+    isWorkerReady = true
   }
 
   func applyPausedState(_ paused: Bool) {
@@ -144,6 +156,7 @@ struct NativeControlBarView: View {
       }
       Spacer()
       Button(model.primaryButtonLabel, action: onPrimary)
+        .disabled(!model.isPrimaryEnabled)
       Button(model.i18n.text("bar.stop"), action: onStop)
     }
     .padding(10)

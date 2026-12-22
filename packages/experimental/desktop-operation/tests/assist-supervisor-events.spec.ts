@@ -1177,6 +1177,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
 
     fakeChild.emitLine({ event: 'helper_started', pgid: 61001, startSec: 1700000000, startUsec: 12345, path: '/virtual/helper' })
     fakeChild.emitLine({ event: 'helper_started', pgid: 61001 })
+    fakeChild.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
     fakeChild.emitLine({ event: 'handshake_ready', workerPid: 61002, ticketId: 't-1', sessionId: 's-1' })
     fakeChild.emitLine({ event: 'handshake_ready', workerPid: 61002, ticketId: 't-1', sessionId: 's-1' })
 
@@ -1216,6 +1217,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
         helperStartUsec: 12345,
         helperPath: '/virtual/helper',
       },
+      { type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
       { type: 'handshake_ready', workerPid: 61002, ticketId: 't-1', sessionId: 's-1' },
       { type: 'step_guidance', label: 'Save', instruction: 'Click Save' },
       { type: 'step_guidance', label: '', instruction: '' },
@@ -1238,6 +1240,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     })
     await vi.waitFor(() => { expect(hDef.child).toBeDefined() })
     hDef.child!.emitLine({ event: 'helper_started', pgid: 61009, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+    hDef.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
     hDef.child!.emitLine({ event: 'handshake_ready', workerPid: 61010, ticketId: 't-2', sessionId: 's-2' })
     hDef.child!.emitLine({ event: 'worker_result', error: '' })
     hDef.setGroupAlive(false)
@@ -1508,6 +1511,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       })
       await vi.advanceTimersByTimeAsync(5)
       hReadyLate.child!.emitLine({ event: 'helper_started', pgid: 62013, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+      hReadyLate.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       if (kind === 'shell-expired') {
         hReadyLate.advanceNow(300)
       } else {
@@ -1518,7 +1522,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       }
       hReadyLate.child!.emitLine(ready)
       hReadyLate.child!.emitLine(result)
-      expect(hReadyLate.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'error'])
+      expect(hReadyLate.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'native_start_confirmed', 'error'])
       hReadyLate.setGroupAlive(false)
       hReadyLate.child!.emitExit(0)
       await vi.advanceTimersByTimeAsync(20)
@@ -1536,13 +1540,14 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       hDownLate.sendControl(launchPayload)
       await vi.advanceTimersByTimeAsync(5)
       hDownLate.child!.emitLine({ event: 'helper_started', pgid: 62014, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+      hDownLate.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       hDownLate.child!.emitLine(ready)
       hDownLate.advanceNow(150)
       hDownLate.sendControl({ type: 'shell_pong' })
       await vi.advanceTimersByTimeAsync(2)
       hDownLate.advanceNow(150)
       hDownLate.child!.emitLine(lateEv)
-      expect(hDownLate.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'handshake_ready', 'error'])
+      expect(hDownLate.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'native_start_confirmed', 'handshake_ready', 'error'])
       hDownLate.setGroupAlive(false)
       hDownLate.child!.emitExit(0)
       await vi.advanceTimersByTimeAsync(20)
@@ -1555,11 +1560,12 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     hPostRes.sendControl(launchPayload)
     await vi.advanceTimersByTimeAsync(5)
     hPostRes.child!.emitLine({ event: 'helper_started', pgid: 62015, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+    hPostRes.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
     hPostRes.child!.emitLine(ready)
     hPostRes.child!.emitLine(result)
     hPostRes.advanceNow(310)
     await vi.advanceTimersByTimeAsync(800)
-    expect(hPostRes.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'handshake_ready', 'worker_result'])
+    expect(hPostRes.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'native_start_confirmed', 'handshake_ready', 'worker_result'])
     expect(hPostRes.leaseReleased).toBe(false)
     expect(hPostRes.signals.filter(s => s.sig === 'SIGKILL')).toHaveLength(1)
     hPostRes.setGroupAlive(false)
@@ -1591,6 +1597,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
         await vi.advanceTimersByTimeAsync(375)
       }
       if (consentMode === 'heartbeat-first') hConsent.child!.emitLine({ event: 'heartbeat' })
+      hConsent.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       hConsent.child!.emitLine(ready)
       expect(hConsent.parsedStatus().some(e => e.type === 'handshake_ready')).toBe(consentMode !== 'lost-shell')
       hConsent.setGroupAlive(false)
@@ -1656,6 +1663,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
         c.emitLine({ event: 'helper_started', pgid: 62020, startSec: 1, startUsec: 2, path: '/virtual/helper' })
       }
       if (pMode === 'pong-in-time' || pMode.endsWith('-downstream')) {
+        c.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
         c.emitLine(ready)
       }
       if (pMode === 'pong-before-handshake') await sendPongAt(149)
@@ -1689,6 +1697,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       await vi.advanceTimersByTimeAsync(5)
       const c = hFaultExit.child!
       c.emitLine({ event: 'helper_started', pgid: 62021, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+      c.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       c.emitLine(ready)
       if (fMode === 'fault-after-result') c.emitLine(result)
       c.emitError(Object.assign(new Error('synthetic EIO'), { code: 'EIO' }))
@@ -1700,12 +1709,12 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       expect(hFaultExit.leaseReleased).toBe(true)
       if (fMode === 'fault-clean-exit') {
         expect(rc).toBe(1)
-        expect(hFaultExit.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'handshake_ready', 'error'])
+        expect(hFaultExit.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'native_start_confirmed', 'handshake_ready', 'error'])
       } else if (fMode === 'fault-nonzero-exit') {
         expect(rc).toBe(2)
       } else {
         expect(rc).toBe(0)
-        expect(hFaultExit.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'handshake_ready', 'worker_result'])
+        expect(hFaultExit.parsedStatus().map(e => e.type)).toEqual(['helper_published', 'native_start_confirmed', 'handshake_ready', 'worker_result'])
       }
     }
   })
@@ -1737,6 +1746,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       await vi.waitFor(() => { expect(h.child).toBeDefined() })
       const c = h.child!
       c.emitLine(started)
+      c.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       if (mode === 'on-time' || mode === 'late-downstream') c.emitLine(ready)
       if (mode === 'late-ready') {
         delaySync(318)
@@ -1955,7 +1965,8 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
       }),
     }
 
-    /* 1. Positive relay + ceiling-enforced maxCropPixels/maxCropBytes propagation. */
+    /* 1a. Positive guide-mode relay (including pre-ready observer_pause -> handshake_ready -> resume -> next -> stop)
+       + ceiling-enforced maxCropPixels/maxCropBytes propagation! */
     const hOk = createCliHarness({ childPid: 64100 })
     const pOk = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], hOk.io)
     hOk.sendControl(baseLaunch)
@@ -1965,26 +1976,55 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     expect(sentConfig.maxCropBytes).toBe(100_000)
 
     hOk.child!.emitLine({ event: 'helper_started', pgid: 64100, startSec: 1, startUsec: 2, path: '/virtual/helper' })
-    /* Exercise zero/cross-length 9->10, adjacent ns around 2^53 (104.25d), 105d+1ns, and max uint64! */
+    /* Exercise cross-length 9->10, pre-ready observer_pause, adjacent ns around 2^53 (104.25d), 105d+1ns, and max uint64! */
     hOk.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '9', revocationSeq: 1, extraSecret: 'drop-me' })
+    hOk.child!.emitLine({ event: 'control_event', action: 'observer_pause', monotonicNs: '10', revocationSeq: 2 })
     hOk.child!.emitLine({ event: 'handshake_ready', workerPid: 64101, ticketId: 't-1', sessionId: 'sess_t-1' })
-    hOk.child!.emitLine({ event: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 1, path: '/drop' })
-    hOk.child!.emitLine({ event: 'control_event', action: 'takeover', monotonicNs: '9007199254740992', revocationSeq: 2 })
-    hOk.child!.emitLine({ event: 'control_event', action: 'resume', monotonicNs: '9007199254740993', revocationSeq: 2 })
-    hOk.child!.emitLine({ event: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 3 })
-    hOk.child!.emitLine({ event: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 4 })
-    hOk.child!.emitLine({ event: 'worker_result', sessionId: 'sess_t-1', outcome: 'stopped', verifiedEdits: 0, summary: 'done' })
+    hOk.child!.emitLine({ event: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 })
+    hOk.child!.emitLine({ event: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3, path: '/drop' })
+    hOk.child!.emitLine({ event: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 })
+    hOk.child!.emitLine({ event: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 })
+    hOk.setGroupAlive(false)
     hOk.child!.emitExit(0)
     await vi.advanceTimersByTimeAsync(20)
     expect(await pOk).toBe(0)
 
     const statuses = hOk.parsedStatus()
     expect(statuses).toContainEqual({ type: 'native_start_confirmed', monotonicNs: '9', revocationSeq: 1 })
-    expect(statuses).toContainEqual({ type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 1 })
-    expect(statuses).toContainEqual({ type: 'control_event', action: 'takeover', monotonicNs: '9007199254740992', revocationSeq: 2 })
-    expect(statuses).toContainEqual({ type: 'control_event', action: 'resume', monotonicNs: '9007199254740993', revocationSeq: 2 })
-    expect(statuses).toContainEqual({ type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 3 })
-    expect(statuses).toContainEqual({ type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 4 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'observer_pause', monotonicNs: '10', revocationSeq: 2 })
+    expect(statuses).toContainEqual({ type: 'handshake_ready', workerPid: 64101, ticketId: 't-1', sessionId: 'sess_t-1' })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 })
+    expect(statuses).toContainEqual({ type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 })
+
+    /* 1b. Positive edit-mode relay (including pre-ready takeover -> handshake_ready -> resume -> takeover -> stop)
+       plus revocation independence from expired grant watchdog! */
+    const editLaunch = {
+      ...baseLaunch,
+      helperConfig: { ...baseLaunch.helperConfig, mode: 'edit' },
+    }
+    const hEdit = createCliHarness({ childPid: 64102 })
+    const pEdit = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], hEdit.io)
+    hEdit.sendControl(editLaunch)
+    await vi.advanceTimersByTimeAsync(10)
+    hEdit.child!.emitLine({ event: 'helper_started', pgid: 64102, startSec: 1, startUsec: 2, path: '/virtual/helper' })
+    hEdit.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+    hEdit.child!.emitLine({ event: 'control_event', action: 'takeover', monotonicNs: '200', revocationSeq: 1 })
+    hEdit.child!.emitLine({ event: 'handshake_ready', workerPid: 64103, ticketId: 't-e', sessionId: 'sess_t-e' })
+    hEdit.child!.emitLine({ event: 'control_event', action: 'resume', monotonicNs: '300', revocationSeq: 2 })
+    hEdit.child!.emitLine({ event: 'control_event', action: 'takeover', monotonicNs: '400', revocationSeq: 3 })
+    hEdit.child!.emitLine({ event: 'control_event', action: 'stop', monotonicNs: '500', revocationSeq: 4 })
+    hEdit.setGroupAlive(false)
+    hEdit.child!.emitExit(0)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(await pEdit).toBe(0)
+    expect(hEdit.parsedStatus().filter(s => s.type === 'control_event')).toEqual([
+      { type: 'control_event', action: 'takeover', monotonicNs: '200', revocationSeq: 1 },
+      { type: 'control_event', action: 'resume', monotonicNs: '300', revocationSeq: 2 },
+      { type: 'control_event', action: 'takeover', monotonicNs: '400', revocationSeq: 3 },
+      { type: 'control_event', action: 'stop', monotonicNs: '500', revocationSeq: 4 },
+    ])
 
     /* Canonical zero '0' is also accepted losslessly. */
     const hZero = createCliHarness({ childPid: 64105 })
@@ -1995,15 +2035,16 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
     hZero.child!.emitLine({ event: 'native_start_confirmed', monotonicNs: '0', revocationSeq: 0 })
     hZero.child!.emitLine({ event: 'handshake_ready', workerPid: 64106, ticketId: 't-0', sessionId: 'sess_t-0' })
     hZero.child!.emitLine({ event: 'control_event', action: 'stop', monotonicNs: '0', revocationSeq: 1 })
-    hZero.child!.emitLine({ event: 'worker_result', sessionId: 'sess_t-0', outcome: 'stopped', verifiedEdits: 0, summary: 'zero' })
+    hZero.setGroupAlive(false)
     hZero.child!.emitExit(0)
     await vi.advanceTimersByTimeAsync(20)
     expect(await pZero).toBe(0)
     expect(hZero.parsedStatus()).toContainEqual({ type: 'native_start_confirmed', monotonicNs: '0', revocationSeq: 0 })
 
-    /* 2. Negative supervisor checks: duplicate start, adjacent >2^53 regression, malformed uint64 forms, bad action, and post-stop! */
+    /* 2. Negative supervisor checks: lifecycle, state/mode guards, dedup, malformed uint64, and post-stop! */
     const negCases: Array<{
       readonly name: string
+      readonly launch?: typeof baseLaunch
       readonly lines: readonly Record<string, unknown>[]
       readonly expectedReason: string
     }> = [
@@ -2017,6 +2058,106 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
         expectedReason: 'invalid or duplicate native_start_confirmed',
       },
       {
+        name: 'handshake-without-start',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+        ],
+        expectedReason: 'before native_start_confirmed',
+      },
+      {
+        name: 'handshake-after-stop',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'control_event', action: 'stop', monotonicNs: '150', revocationSeq: 1 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+        ],
+        expectedReason: 'after stop',
+      },
+      {
+        name: 'pre-ready-next',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'control_event', action: 'next', monotonicNs: '110', revocationSeq: 0 },
+        ],
+        expectedReason: 'control_event (next) in invalid state',
+      },
+      {
+        name: 'pre-ready-resume',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'control_event', action: 'observer_pause', monotonicNs: '110', revocationSeq: 1 },
+          { event: 'control_event', action: 'resume', monotonicNs: '120', revocationSeq: 2 },
+        ],
+        expectedReason: 'control_event (resume) in invalid state',
+      },
+      {
+        name: 'resume-without-pause',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'resume', monotonicNs: '120', revocationSeq: 1 },
+        ],
+        expectedReason: 'control_event (resume) in invalid state',
+      },
+      {
+        name: 'next-in-edit-mode',
+        launch: editLaunch,
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'next', monotonicNs: '120', revocationSeq: 0 },
+        ],
+        expectedReason: 'control_event (next) in invalid state',
+      },
+      {
+        name: 'takeover-in-guide-mode',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'takeover', monotonicNs: '120', revocationSeq: 1 },
+        ],
+        expectedReason: 'control_event (takeover) in invalid state',
+      },
+      {
+        name: 'next-while-paused',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'observer_pause', monotonicNs: '120', revocationSeq: 1 },
+          { event: 'control_event', action: 'next', monotonicNs: '130', revocationSeq: 1 },
+        ],
+        expectedReason: 'control_event (next) in invalid state',
+      },
+      {
+        name: 'exact-consecutive-next-replay',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
+          { event: 'control_event', action: 'next', monotonicNs: '120', revocationSeq: 0 },
+          { event: 'control_event', action: 'next', monotonicNs: '120', revocationSeq: 0 },
+        ],
+        expectedReason: 'invalid, duplicate, or non-monotonic sequence metadata',
+      },
+      {
+        name: 'duplicate-observer-pause-while-paused',
+        lines: [
+          { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+          { event: 'control_event', action: 'observer_pause', monotonicNs: '110', revocationSeq: 1 },
+          { event: 'control_event', action: 'observer_pause', monotonicNs: '120', revocationSeq: 2 },
+        ],
+        expectedReason: 'duplicate control_event (observer_pause)',
+      },
+      {
         name: 'regressing-adjacent-above-2^53',
         lines: [
           { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
@@ -2024,7 +2165,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
           { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
           { event: 'control_event', action: 'next', monotonicNs: '9007199254740992', revocationSeq: 1 },
         ],
-        expectedReason: 'invalid or non-monotonic sequence metadata',
+        expectedReason: 'invalid, duplicate, or non-monotonic sequence metadata',
       },
       {
         name: 'leading-zero',
@@ -2078,6 +2219,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
         name: 'bad-action',
         lines: [
           { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
           { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
           { event: 'control_event', action: 'invalid_action', monotonicNs: '200', revocationSeq: 1 },
         ],
@@ -2087,6 +2229,7 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
         name: 'post-stop-control',
         lines: [
           { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
           { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
           { event: 'control_event', action: 'stop', monotonicNs: '200', revocationSeq: 2 },
           { event: 'control_event', action: 'resume', monotonicNs: '210', revocationSeq: 2 },
@@ -2097,17 +2240,18 @@ describe('executeAssistSupervisorCli protocol stages, fail-closed revocation, an
         name: 'malformed-stop-still-terminates',
         lines: [
           { event: 'helper_started', pgid: 64110, startSec: 1, startUsec: 2, path: '/virtual/helper' },
+          { event: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
           { event: 'handshake_ready', workerPid: 64111, ticketId: 't-1', sessionId: 'sess_t-1' },
           { event: 'control_event', action: 'stop', monotonicNs: '00', revocationSeq: 2 },
         ],
-        expectedReason: 'invalid or non-monotonic sequence metadata',
+        expectedReason: 'invalid, duplicate, or non-monotonic sequence metadata',
       },
     ]
 
     for (const tc of negCases) {
       const hNeg = createCliHarness({ childPid: 64110 })
       const pNeg = executeAssistSupervisorCli(['--supervised-control-fd', '3', '--status-fd', '4'], hNeg.io)
-      hNeg.sendControl(baseLaunch)
+      hNeg.sendControl(tc.launch ?? baseLaunch)
       await vi.advanceTimersByTimeAsync(10)
       for (const line of tc.lines) {
         hNeg.child!.emitLine(line)

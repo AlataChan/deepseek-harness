@@ -121,18 +121,38 @@ private func allowlistRulesMatchControl(
   return false
 }
 
+/// Single source-of-truth native transition record captured once at the instant of acceptance or
+/// revocation and delivered in exact transition order to both Host stdout and worker IPC.
+struct RecordedControlTransition {
+  let hostEvent: String
+  let hostAction: String?
+  let workerAction: String?
+  let monotonicNs: UInt64
+  let revocationSeq: UInt64
+  let pausedSnapshot: Bool
+}
+
 /// Thread-safe control & wakeup coordinator shared across AppKit UI, supervisor stdin monitor,
 /// AX ancestor liveness monitor, and worker IPC loop without data races.
 final class AssistControlState: @unchecked Sendable {
   private let lock = NSLock()
+  private let hostEmitLock = NSLock()
   private var _running = true
   private var _cleanStopRequested = false
+  private var _startConfirmed = false
+  private var _workerReady = false
+  private var _hostStopQueued = false
+  private var _hostStopEmitted = false
   private var _observationPermitAvailable = true
   private var _hasObservedAtLeastOnce = false
   private var _paused = false
   private var _livenessMonitorActive = false
   private var _upstreamDeadlineNs: UInt64
-  private var _pendingEvents: [String] = []
+  private var _lastHostMonotonicNs: UInt64 = 0
+  private var _lastHostRevocationSeq: UInt64 = 0
+  private var _hasHostEvent = false
+  private var _pendingWorkerEvents: [RecordedControlTransition] = []
+  private var _pendingHostEvents: [RecordedControlTransition] = []
   let wakeReadFd: Int32
   private let wakeWriteFd: Int32
 
@@ -237,70 +257,242 @@ final class AssistControlState: @unchecked Sendable {
     lock.unlock()
   }
 
-  /// Handle native bar primary button click:
-  /// - Rejects any click after Stop (`!_running || cur.stop_flag`).
-  /// - Guide mode (not paused): `Next` grants one fresh observation permit WITHOUT pausing!
-  /// - Edit mode (not paused): `Take over` pauses and revokes permits until explicit `Resume`.
-  /// - Either mode (paused): requires `visiblePaused == true` so a stale `Next`/`Take over` label
-  ///   can NEVER accidentally grant `Resume` before the UI reflects the paused state.
+  private func appendHostEventLocked(
+    event: String,
+    action: String?,
+    workerAction: String?,
+    rawMonotonicNs: UInt64,
+    rawRevocationSeq: UInt64,
+    pausedSnapshot: Bool
+  ) -> RecordedControlTransition {
+    let orderedNs = _hasHostEvent ? max(rawMonotonicNs, _lastHostMonotonicNs) : rawMonotonicNs
+    let orderedSeq = _hasHostEvent ? max(rawRevocationSeq, _lastHostRevocationSeq) : rawRevocationSeq
+    _lastHostMonotonicNs = orderedNs
+    _lastHostRevocationSeq = orderedSeq
+    _hasHostEvent = true
+    let rec = RecordedControlTransition(
+      hostEvent: event,
+      hostAction: action,
+      workerAction: workerAction,
+      monotonicNs: orderedNs,
+      revocationSeq: orderedSeq,
+      pausedSnapshot: pausedSnapshot
+    )
+    if !_hostStopQueued {
+      _pendingHostEvents.append(rec)
+      if action == "stop" {
+        _hostStopQueued = true
+      }
+    }
+    return rec
+  }
+
+  private func recordObserverPauseLocked(_ snap: AssistObserverSnapshot) {
+    _paused = true
+    _observationPermitAvailable = false
+    let sourceNs = snap.last_target_input_ns > 0 ? snap.last_target_input_ns : assist_monotonic_ns()
+    let rec = appendHostEventLocked(
+      event: "control_event",
+      action: "observer_pause",
+      workerAction: "takeover",
+      rawMonotonicNs: sourceNs,
+      rawRevocationSeq: snap.revocation_seq,
+      pausedSnapshot: true
+    )
+    _pendingWorkerEvents.append(rec)
+  }
+
+  /// Record native Start acceptance once using the exact timestamp and sequence captured at acceptance.
+  /// Returns `false` if already stopped (e.g. local cancellation during modal), emitting nothing.
+  func recordStartConfirmed(monotonicNs: UInt64, revocationSeq: UInt64) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard _running && !_startConfirmed && !_hostStopQueued else { return false }
+    _startConfirmed = true
+    _ = appendHostEventLocked(
+      event: "native_start_confirmed",
+      action: nil,
+      workerAction: nil,
+      rawMonotonicNs: monotonicNs,
+      rawRevocationSeq: revocationSeq,
+      pausedSnapshot: _paused
+    )
+    return true
+  }
+
+  var isWorkerReady: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _workerReady
+  }
+
+  /// Handle native bar primary button click atomically:
+  /// - Rejects any click after Stop (`!_running || cur.stop_flag || cur.ownership_lost_flag`).
+  /// - Synchronizes any newly observed C-level observer pause FIRST so stale active-label clicks
+  ///   never swallow a real observer pause.
+  /// - Preserves local `Take over` (edit) even during initialization (`!_workerReady`), while
+  ///   inhibiting advancing grants (`Next` and `Resume`) until `worker_ready` settles.
+  /// - Executes C-level takeover/resume inside `lock` so concurrent IPC flushes can never emit
+  ///   both `observer_pause` and `takeover` for one click.
   /// Returns `(pausedAfter: Bool, action: String)`.
   func handlePrimaryBarClick(mode: String, visiblePaused: Bool) -> (pausedAfter: Bool, action: String) {
+    lock.lock()
     var cur = AssistObserverSnapshot()
     assist_observer_snapshot(&cur)
-    lock.lock()
     if !_running || cur.stop_flag || cur.ownership_lost_flag {
+      if _running {
+        let stopNs = assist_monotonic_ns()
+        _observationPermitAvailable = false
+        if !cur.ownership_lost_flag { _cleanStopRequested = true }
+        _running = false
+        if _startConfirmed {
+          let rec = appendHostEventLocked(
+            event: "control_event",
+            action: "stop",
+            workerAction: "stop",
+            rawMonotonicNs: stopNs,
+            rawRevocationSeq: cur.revocation_seq,
+            pausedSnapshot: _paused
+          )
+          _pendingWorkerEvents.append(rec)
+        } else {
+          _hostStopQueued = true
+          _pendingWorkerEvents.append(RecordedControlTransition(
+            hostEvent: "control_event",
+            hostAction: "stop",
+            workerAction: "stop",
+            monotonicNs: stopNs,
+            revocationSeq: cur.revocation_seq,
+            pausedSnapshot: _paused
+          ))
+        }
+      }
       let outPaused = _paused
       lock.unlock()
+      signalWake()
       return (outPaused, "rejected_stopped")
     }
-    let currentlyPaused = _paused || cur.paused_flag
-    if currentlyPaused {
+    var recordedObserverPause = false
+    if cur.paused_flag && !_paused {
+      recordObserverPauseLocked(cur)
+      recordedObserverPause = true
+    }
+    if _paused {
       if !visiblePaused {
-        _paused = true
-        _observationPermitAvailable = false
         lock.unlock()
+        if recordedObserverPause { signalWake() }
         return (true, "stale_label_rejected")
       }
-      lock.unlock()
+      if !_workerReady {
+        lock.unlock()
+        if recordedObserverPause { signalWake() }
+        return (true, "rejected_not_ready")
+      }
       let resumed = assist_observer_resume()
-      lock.lock()
       if resumed {
+        let resumeNs = assist_monotonic_ns()
+        var afterSnap = AssistObserverSnapshot()
+        assist_observer_snapshot(&afterSnap)
         _paused = false
         _observationPermitAvailable = true
-        _pendingEvents.append("resume")
+        let rec = appendHostEventLocked(
+          event: "control_event",
+          action: "resume",
+          workerAction: "resume",
+          rawMonotonicNs: resumeNs,
+          rawRevocationSeq: afterSnap.revocation_seq,
+          pausedSnapshot: false
+        )
+        _pendingWorkerEvents.append(rec)
+        lock.unlock()
+        signalWake()
+        return (false, "resume")
       }
       let outPaused = _paused
       lock.unlock()
-      if resumed { signalWake() }
-      return (outPaused, resumed ? "resume" : "noop")
+      return (outPaused, "noop")
     }
     if mode == "guide" {
+      if !_workerReady {
+        lock.unlock()
+        return (false, "rejected_not_ready")
+      }
+      let nextNs = assist_monotonic_ns()
       _observationPermitAvailable = true
-      _pendingEvents.append("next")
+      let rec = appendHostEventLocked(
+        event: "control_event",
+        action: "next",
+        workerAction: "next",
+        rawMonotonicNs: nextNs,
+        rawRevocationSeq: cur.revocation_seq,
+        pausedSnapshot: false
+      )
+      _pendingWorkerEvents.append(rec)
       lock.unlock()
       signalWake()
       return (false, "next")
     }
-    lock.unlock()
     assist_observer_trigger_takeover()
-    lock.lock()
+    let takeoverNs = assist_monotonic_ns()
+    var afterSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&afterSnap)
     _paused = true
     _observationPermitAvailable = false
-    _pendingEvents.append("takeover")
+    let rec = appendHostEventLocked(
+      event: "control_event",
+      action: "takeover",
+      workerAction: "takeover",
+      rawMonotonicNs: takeoverNs,
+      rawRevocationSeq: afterSnap.revocation_seq,
+      pausedSnapshot: true
+    )
+    _pendingWorkerEvents.append(rec)
     lock.unlock()
     signalWake()
     return (true, "takeover")
   }
 
-  /// Record an observer-driven pause (e.g. CGEventTap user input) once, notifying worker if newly paused.
-  func syncObserverPausedIfNeeded(_ observerPaused: Bool) -> Bool {
-    guard observerPaused else { return false }
+  /// Record an observer-driven pause or emergency stop from a C snapshot once, preserving source time.
+  @discardableResult
+  func syncObserverStateFromSnapshot(_ obsSnap: AssistObserverSnapshot) -> Bool {
     lock.lock()
-    let newlyPaused = !_paused
-    if newlyPaused {
-      _paused = true
+    guard _running else {
+      lock.unlock()
+      return false
+    }
+    if obsSnap.stop_flag || obsSnap.ownership_lost_flag {
+      let stopNs = assist_monotonic_ns()
       _observationPermitAvailable = false
-      _pendingEvents.append("takeover")
+      if !obsSnap.ownership_lost_flag { _cleanStopRequested = true }
+      _running = false
+      if _startConfirmed {
+        let rec = appendHostEventLocked(
+          event: "control_event",
+          action: "stop",
+          workerAction: "stop",
+          rawMonotonicNs: stopNs,
+          rawRevocationSeq: obsSnap.revocation_seq,
+          pausedSnapshot: _paused
+        )
+        _pendingWorkerEvents.append(rec)
+      } else {
+        _hostStopQueued = true
+        _pendingWorkerEvents.append(RecordedControlTransition(
+          hostEvent: "control_event",
+          hostAction: "stop",
+          workerAction: "stop",
+          monotonicNs: stopNs,
+          revocationSeq: obsSnap.revocation_seq,
+          pausedSnapshot: _paused
+        ))
+      }
+      lock.unlock()
+      signalWake()
+      return false
+    }
+    let newlyPaused = obsSnap.paused_flag && !_paused
+    if newlyPaused {
+      recordObserverPauseLocked(obsSnap)
     }
     lock.unlock()
     if newlyPaused { signalWake() }
@@ -309,6 +501,7 @@ final class AssistControlState: @unchecked Sendable {
 
   func markPausedFromWorkerOrObserver() {
     lock.lock()
+    assist_observer_trigger_takeover()
     _paused = true
     _observationPermitAvailable = false
     lock.unlock()
@@ -322,29 +515,121 @@ final class AssistControlState: @unchecked Sendable {
   }
 
   @discardableResult
-  func requestStop(clean: Bool) -> Bool {
+  func requestStop(clean: Bool, emitToHost: Bool = false) -> Bool {
+    /* Trigger C-level revocation immediately without waiting on locks or diagnostic I/O! */
     if clean {
       assist_observer_trigger_stop()
     } else {
       assist_observer_trigger_ownership_loss()
     }
+    let stopNs = assist_monotonic_ns()
+    var stopSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&stopSnap)
     lock.lock()
     let newlyStopped = _running
     _observationPermitAvailable = false
     if clean { _cleanStopRequested = true }
     _running = false
-    _pendingEvents.append("stop")
+    if newlyStopped {
+      if emitToHost && _startConfirmed {
+        let rec = appendHostEventLocked(
+          event: "control_event",
+          action: "stop",
+          workerAction: "stop",
+          rawMonotonicNs: stopNs,
+          rawRevocationSeq: stopSnap.revocation_seq,
+          pausedSnapshot: _paused
+        )
+        _pendingWorkerEvents.append(rec)
+      } else {
+        _hostStopQueued = true
+        _pendingWorkerEvents.append(RecordedControlTransition(
+          hostEvent: "control_event",
+          hostAction: "stop",
+          workerAction: "stop",
+          monotonicNs: stopNs,
+          revocationSeq: stopSnap.revocation_seq,
+          pausedSnapshot: _paused
+        ))
+      }
+    }
     lock.unlock()
     signalWake()
     return newlyStopped
   }
 
-  func drainControlEvents() -> [String] {
+  func drainWorkerControlEvents() -> [RecordedControlTransition] {
     lock.lock()
-    let copy = _pendingEvents
-    _pendingEvents.removeAll(keepingCapacity: true)
+    let copy = _pendingWorkerEvents
+    _pendingWorkerEvents.removeAll(keepingCapacity: true)
     lock.unlock()
     return copy
+  }
+
+  private func flushHostEventsHoldingEmitLock(_ sink: ([String: Any]) -> Void) {
+    while true {
+      lock.lock()
+      if _pendingHostEvents.isEmpty || _hostStopEmitted {
+        if _hostStopEmitted {
+          _pendingHostEvents.removeAll(keepingCapacity: false)
+        }
+        lock.unlock()
+        return
+      }
+      let batch = _pendingHostEvents
+      _pendingHostEvents.removeAll(keepingCapacity: true)
+      lock.unlock()
+      for ev in batch {
+        if ev.hostEvent == "native_start_confirmed" {
+          sink([
+            "event": "native_start_confirmed",
+            "monotonicNs": String(ev.monotonicNs),
+            "revocationSeq": ev.revocationSeq,
+          ])
+        } else if let action = ev.hostAction {
+          sink([
+            "event": "control_event",
+            "action": action,
+            "monotonicNs": String(ev.monotonicNs),
+            "revocationSeq": ev.revocationSeq,
+          ])
+          if action == "stop" {
+            lock.lock()
+            _hostStopEmitted = true
+            _pendingHostEvents.removeAll(keepingCapacity: false)
+            lock.unlock()
+            return
+          }
+        }
+      }
+    }
+  }
+
+  /// Flush all recorded Host stdout events in strict transition order; never emits after Stop.
+  func flushHostEvents(_ sink: ([String: Any]) -> Void) {
+    hostEmitLock.lock()
+    defer { hostEmitLock.unlock() }
+    flushHostEventsHoldingEmitLock(sink)
+  }
+
+  /// Flush pending pre-ready Host events and atomically emit `handshake_ready` only when Start
+  /// succeeded and no terminal Stop has been queued or emitted.
+  func emitHandshakeReadyIfRunning(
+    _ sink: ([String: Any]) -> Void,
+    payload: () -> [String: Any]
+  ) -> Bool {
+    hostEmitLock.lock()
+    defer { hostEmitLock.unlock() }
+    flushHostEventsHoldingEmitLock(sink)
+    lock.lock()
+    let canEmit = _running && _startConfirmed && !_workerReady && !_hostStopEmitted && !_hostStopQueued
+    if canEmit {
+      _workerReady = true
+    }
+    lock.unlock()
+    guard canEmit else { return false }
+    sink(payload())
+    return true
   }
 }
 
@@ -992,9 +1277,11 @@ func presentNativeConfirmationModal(
   i18n: SealedI18n,
   payload: ConfirmPayload,
   timeoutMs: Int32
-) -> (accepted: Bool, forceTextOnly: Bool) {
+) -> (accepted: Bool, forceTextOnly: Bool, acceptedAtNs: UInt64, revocationSeq: UInt64) {
   var accepted = false
   var forceTextOnly = false
+  var acceptedAtNs: UInt64 = 0
+  var acceptedRevocationSeq: UInt64 = 0
 
   let app = NSApplication.shared
   app.setActivationPolicy(.accessory)
@@ -1029,6 +1316,11 @@ func presentNativeConfirmationModal(
         /* Reject AX-without-CGEvent activation of Start! */
         return
       }
+      /* Capture exact Start transition instant and sequence immediately upon acceptance! */
+      var startSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&startSnap)
+      acceptedAtNs = assist_monotonic_ns()
+      acceptedRevocationSeq = startSnap.revocation_seq
       accepted = true
       forceTextOnly = textOnly
       NSApp.stopModal(withCode: .OK)
@@ -1052,7 +1344,7 @@ func presentNativeConfirmationModal(
   _ = NSApp.runModal(for: panel)
   timer.invalidate()
   panel.orderOut(nil)
-  return (accepted, forceTextOnly)
+  return (accepted, forceTextOnly, acceptedAtNs, acceptedRevocationSeq)
 }
 
 /// Construct the non-activating native control bar panel wired directly to native Stop / Next / Take over / Resume controls.
@@ -1543,6 +1835,14 @@ func runServe(configPath: String) {
     if testAttr.forceTextOnly == true {
       effectiveImagePolicy = "text-only"
     }
+    var testStartSnap = AssistObserverSnapshot()
+    assist_observer_snapshot(&testStartSnap)
+    let testStartNs = assist_monotonic_ns()
+    guard controlState.recordStartConfirmed(monotonicNs: testStartNs, revocationSeq: testStartSnap.revocation_seq) else {
+      emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped by supervisor before worker spawn"])
+      exit(6)
+    }
+    controlState.flushHostEvents(emitJSON)
   } else {
     /* Even in test-harness builds, omitting testConfirmAttribution runs real timed modal confirmation! */
     let modalRes = MainActor.assumeIsolated {
@@ -1559,13 +1859,11 @@ func runServe(configPath: String) {
     if modalRes.forceTextOnly {
       effectiveImagePolicy = "text-only"
     }
-    var startSnap = AssistObserverSnapshot()
-    assist_observer_snapshot(&startSnap)
-    emitJSON([
-      "event": "native_start_confirmed",
-      "monotonicNs": String(assist_monotonic_ns()),
-      "revocationSeq": startSnap.revocation_seq,
-    ])
+    guard controlState.recordStartConfirmed(monotonicNs: modalRes.acceptedAtNs, revocationSeq: modalRes.revocationSeq) else {
+      emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped by supervisor before worker spawn"])
+      exit(6)
+    }
+    controlState.flushHostEvents(emitJSON)
   }
   #else
   let modalRes = MainActor.assumeIsolated {
@@ -1582,13 +1880,11 @@ func runServe(configPath: String) {
   if modalRes.forceTextOnly {
     effectiveImagePolicy = "text-only"
   }
-  var startSnap = AssistObserverSnapshot()
-  assist_observer_snapshot(&startSnap)
-  emitJSON([
-    "event": "native_start_confirmed",
-    "monotonicNs": String(assist_monotonic_ns()),
-    "revocationSeq": startSnap.revocation_seq,
-  ])
+  guard controlState.recordStartConfirmed(monotonicNs: modalRes.acceptedAtNs, revocationSeq: modalRes.revocationSeq) else {
+    emitJSON(["ok": false, "phase": "cancelled-before-spawn", "error": "stopped by supervisor before worker spawn"])
+    exit(6)
+  }
+  controlState.flushHostEvents(emitJSON)
   #endif
 
   /* Reject spawn if supervisor already cancelled during Start confirmation! */
@@ -1867,7 +2163,7 @@ func runServe(configPath: String) {
   let cfgInputQuietMs = cfg.inputQuietMs
   let cfgReadbackTimeoutMs = cfg.readbackTimeoutMs
 
-  let makeIpcLoop: (@escaping @Sendable (Bool) -> Void, @escaping @Sendable (String) -> Void) -> @Sendable () -> Void = { onObserverPaused, onStatusText in
+  let makeIpcLoop: (@escaping @Sendable (Bool) -> Void, @escaping @Sendable (String) -> Void, @escaping @Sendable () -> Void) -> @Sendable () -> Void = { onObserverPaused, onStatusText, onWorkerReady in
     return {
     var localTxSeq = initialTxSeq
     var localRxSeq = initialRxSeq
@@ -1879,29 +2175,23 @@ func runServe(configPath: String) {
     func flushPendingControlEvents() -> Bool {
       var obsSnap = AssistObserverSnapshot()
       assist_observer_snapshot(&obsSnap)
-      if controlState.syncObserverPausedIfNeeded(obsSnap.paused_flag) {
-        emitJSON([
-          "event": "control_event",
-          "action": "observer_pause",
-          "monotonicNs": String(assist_monotonic_ns()),
-          "revocationSeq": obsSnap.revocation_seq,
-        ])
+      if controlState.syncObserverStateFromSnapshot(obsSnap) {
         onObserverPaused(true)
       }
-      let events = controlState.drainControlEvents()
+      controlState.flushHostEvents(emitJSON)
+      let events = controlState.drainWorkerControlEvents()
       for ev in events {
-        if ev == "stop" || !controlState.isRunning {
+        guard let workerAction = ev.workerAction else { continue }
+        if workerAction == "stop" || !controlState.isRunning {
           _ = assist_send_frame(helperSockVal, localTxSeq, FRAME_TYPE_SHUTDOWN, nil, 0, min(150, heartbeatMsVal))
           localTxSeq += 1
           return false
         }
-        var snap = AssistObserverSnapshot()
-        assist_observer_snapshot(&snap)
         let evObj: [String: Any] = [
           "type": "control_event",
-          "action": ev,
-          "revocationSeq": snap.revocation_seq,
-          "paused": snap.paused_flag,
+          "action": workerAction,
+          "revocationSeq": ev.revocationSeq,
+          "paused": ev.pausedSnapshot,
         ]
         if let d = try? JSONSerialization.data(withJSONObject: evObj) {
           let sent = d.withUnsafeBytes { p in
@@ -2024,6 +2314,12 @@ func runServe(configPath: String) {
 
       switch op {
       case "worker_ready":
+        if snap.stop_flag || snap.ownership_lost_flag || !controlState.isRunning {
+          _ = controlState.syncObserverStateFromSnapshot(snap)
+          controlState.flushHostEvents(emitJSON)
+          respObj = ["ok": false, "error": "revoked_by_stop"]
+          break
+        }
         if workerReadyEmitted {
           controlState.requestStop(clean: false)
           respObj = ["ok": false, "error": "duplicate_worker_ready"]
@@ -2053,14 +2349,24 @@ func runServe(configPath: String) {
           respObj = ["ok": false, "error": "ticket_id_mismatch"]
           break
         }
+        if controlState.syncObserverStateFromSnapshot(snap) {
+          onObserverPaused(true)
+        }
+        let emittedReady = controlState.emitHandshakeReadyIfRunning(emitJSON) {
+          [
+            "event": "handshake_ready",
+            "workerPid": workerPidVal,
+            "ticketId": ticketIdVal,
+            "sessionId": expectedSessionIdVal,
+          ]
+        }
+        guard emittedReady else {
+          respObj = ["ok": false, "error": "revoked_by_stop"]
+          break
+        }
         workerReadyEmitted = true
         workerDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
-        emitJSON([
-          "event": "handshake_ready",
-          "workerPid": workerPidVal,
-          "ticketId": ticketIdVal,
-          "sessionId": expectedSessionIdVal,
-        ])
+        onWorkerReady()
         respObj = ["ok": true]
       case "worker_setup_error":
         workerReadyEmitted = true
@@ -2285,7 +2591,6 @@ func runServe(configPath: String) {
           respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedRevocationSeq"]
         }
       case "takeover":
-        assist_observer_trigger_takeover()
         controlState.markPausedFromWorkerOrObserver()
         var postSnap = AssistObserverSnapshot()
         assist_observer_snapshot(&postSnap)
@@ -2356,29 +2661,11 @@ func runServe(configPath: String) {
           }
           let outcome = controlState.handlePrimaryBarClick(mode: cfgMode, visiblePaused: visiblePaused)
           barModel.applyPausedState(outcome.pausedAfter)
-          if outcome.action == "next" || outcome.action == "takeover" || outcome.action == "resume" {
-            var barSnap = AssistObserverSnapshot()
-            assist_observer_snapshot(&barSnap)
-            emitJSON([
-              "event": "control_event",
-              "action": outcome.action,
-              "monotonicNs": String(assist_monotonic_ns()),
-              "revocationSeq": barSnap.revocation_seq,
-            ])
-          }
+          controlState.flushHostEvents(emitJSON)
         },
         onStopAction: {
-          let newlyStopped = controlState.requestStop(clean: true)
-          if newlyStopped {
-            var stopSnap = AssistObserverSnapshot()
-            assist_observer_snapshot(&stopSnap)
-            emitJSON([
-              "event": "control_event",
-              "action": "stop",
-              "monotonicNs": String(assist_monotonic_ns()),
-              "revocationSeq": stopSnap.revocation_seq,
-            ])
-          }
+          _ = controlState.requestStop(clean: true, emitToHost: true)
+          controlState.flushHostEvents(emitJSON)
         }
       )
       barPanel.orderFront(nil)
@@ -2396,6 +2683,13 @@ func runServe(configPath: String) {
               if !barModel.isPaused {
                 barModel.progressText = statusText
               }
+            }
+          }
+        },
+        {
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+              barModel.markWorkerReady()
             }
           }
         }
@@ -2424,10 +2718,11 @@ func runServe(configPath: String) {
       app.run()
     }
   } else {
-    let runIpcLoop = makeIpcLoop({ _ in }, { _ in })
+    let runIpcLoop = makeIpcLoop({ _ in }, { _ in }, { })
     runIpcLoop()
   }
 
+  controlState.flushHostEvents(emitJSON)
   controlState.setLivenessMonitorActive(false)
   assist_observer_stop()
   var capturedWorkerExit: Int32? = nil

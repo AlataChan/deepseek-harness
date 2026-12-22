@@ -2778,7 +2778,10 @@ export class DesktopAssistService {
 
       const CANONICAL_UINT64_DECIMAL_RE = /^(0|[1-9][0-9]{0,19})$/
       const MAX_UINT64 = 18_446_744_073_709_551_615n
+      let helperPublishedSeen = false
       let nativeStopSeen = false
+      let nativePaused = false
+      let supervisorErrorSeen = false
       let lastNativeMonotonicNs = -1n
       let lastNativeRevocationSeq = -1
       let lastNativeEventKey: string | undefined
@@ -2878,6 +2881,17 @@ export class DesktopAssistService {
         }, this.policy.helperHandshakeTimeoutMs)
         pubTimer.unref()
 
+        const isStatusTerminal = (): boolean => (
+          linkageViolatedError !== undefined
+          || supervisorErrorSeen
+          || terminalResultReceived
+          || terminalResultSettled
+        )
+        const rejectStatusViolation = (code: string, detail: string): void => {
+          finishPub({ ok: false, reason: detail })
+          abortOnLinkageViolation(code, detail)
+        }
+
         if (statusStream && 'on' in statusStream) {
           const statusRl = createInterface({ input: statusStream as NodeJS.ReadableStream, crlfDelay: Infinity })
           statusRl.on('line', (line) => {
@@ -2887,18 +2901,26 @@ export class DesktopAssistService {
             if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
             const ev = parsed as Record<string, unknown>
             if (ev.type === 'helper_published') {
+              if (helperPublishedSeen || isStatusTerminal()) return
               const hp = typeof ev.helperPid === 'number' ? ev.helperPid : -1
               const hpg = typeof ev.helperPgid === 'number' ? ev.helperPgid : -1
               const hpath = typeof ev.helperPath === 'string' ? ev.helperPath : sealed.helperPath
               if (hp > 1 && hpg === hp && hpg !== hostPgid && hpg !== verifiedSupPgid) {
+                helperPublishedSeen = true
                 finishPub({ ok: true, helperPid: hp, helperPgid: hpg, helperPath: hpath })
               } else {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
               }
             } else if (ev.type === 'native_start_confirmed') {
-              if (linkageViolatedError !== undefined) return
-              if (startConfirmedSeen || handshakeSeen || nativeStopSeen) {
-                abortOnLinkageViolation(
+              if (isStatusTerminal()) {
+                rejectStatusViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  'native_start_confirmed arrived after terminal error or result',
+                )
+                return
+              }
+              if (!helperPublishedSeen || startConfirmedSeen || handshakeSeen || nativeStopSeen) {
+                rejectStatusViolation(
                   'NATIVE_EVENT_PROTOCOL_VIOLATION',
                   'duplicate or out-of-order native_start_confirmed event',
                 )
@@ -2906,7 +2928,7 @@ export class DesktopAssistService {
               }
               const coords = validateNativeSequence(ev.monotonicNs, ev.revocationSeq, 'native_start_confirmed')
               if (coords === undefined) {
-                abortOnLinkageViolation(
+                rejectStatusViolation(
                   'NATIVE_EVENT_PROTOCOL_VIOLATION',
                   'invalid or non-monotonic native_start_confirmed sequence metadata',
                 )
@@ -2923,25 +2945,71 @@ export class DesktopAssistService {
                 revocationSeq: coords.revocationSeq,
               })
             } else if (ev.type === 'control_event') {
-              if (linkageViolatedError !== undefined) return
+              if (isStatusTerminal()) {
+                rejectStatusViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  'control_event arrived after terminal error or result',
+                )
+                return
+              }
               const action = ev.action
               if (!isControlAction(action)) {
-                abortOnLinkageViolation(
+                rejectStatusViolation(
                   'NATIVE_EVENT_PROTOCOL_VIOLATION',
                   'unsupported control_event action from helper',
                 )
                 return
               }
-              if (nativeStopSeen || (!handshakeSeen && action !== 'stop')) {
-                abortOnLinkageViolation(
+              if (!helperPublishedSeen || nativeStopSeen) {
+                rejectStatusViolation(
                   'NATIVE_EVENT_PROTOCOL_VIOLATION',
                   `out-of-order control_event (${action})`,
                 )
                 return
               }
+              if (action !== 'stop' && !startConfirmedSeen) {
+                rejectStatusViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  `control_event (${action}) arrived before native_start_confirmed`,
+                )
+                return
+              }
+              if (action === 'next') {
+                if (!handshakeSeen || request.mode !== 'guide' || nativePaused) {
+                  rejectStatusViolation(
+                    'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                    `invalid control_event (next) for mode=${request.mode}, ready=${String(handshakeSeen)}, paused=${String(nativePaused)}`,
+                  )
+                  return
+                }
+              } else if (action === 'takeover') {
+                if (request.mode !== 'edit' || nativePaused) {
+                  rejectStatusViolation(
+                    'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                    `invalid control_event (takeover) for mode=${request.mode}, paused=${String(nativePaused)}`,
+                  )
+                  return
+                }
+              } else if (action === 'observer_pause') {
+                if (nativePaused) {
+                  rejectStatusViolation(
+                    'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                    'duplicate control_event (observer_pause) while already paused',
+                  )
+                  return
+                }
+              } else if (action === 'resume') {
+                if (!handshakeSeen || !nativePaused) {
+                  rejectStatusViolation(
+                    'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                    `invalid control_event (resume) for ready=${String(handshakeSeen)}, paused=${String(nativePaused)}`,
+                  )
+                  return
+                }
+              }
               const coords = validateNativeSequence(ev.monotonicNs, ev.revocationSeq, `control_event:${action}`)
               if (coords === undefined) {
-                abortOnLinkageViolation(
+                rejectStatusViolation(
                   'NATIVE_EVENT_PROTOCOL_VIOLATION',
                   `invalid, duplicate, or non-monotonic control_event (${action}) sequence metadata`,
                 )
@@ -2949,6 +3017,10 @@ export class DesktopAssistService {
               }
               if (action === 'stop') {
                 nativeStopSeen = true
+              } else if (action === 'takeover' || action === 'observer_pause') {
+                nativePaused = true
+              } else if (action === 'resume') {
+                nativePaused = false
               }
               request.onEvent?.({
                 type: 'control_event',
@@ -2957,7 +3029,16 @@ export class DesktopAssistService {
                 revocationSeq: coords.revocationSeq,
               })
             } else if (ev.type === 'handshake_ready') {
-              if (linkageViolatedError !== undefined) return
+              if (isStatusTerminal()) return
+              if (!helperPublishedSeen || !startConfirmedSeen || nativeStopSeen) {
+                rejectStatusViolation(
+                  'NATIVE_EVENT_PROTOCOL_VIOLATION',
+                  nativeStopSeen
+                    ? 'handshake_ready arrived after native stop'
+                    : 'handshake_ready arrived before helper_published and native_start_confirmed',
+                )
+                return
+              }
               if (handshakeSeen) {
                 /* Duplicate or conflicting handshake_ready MUST NEVER alter activeSessionId or active-teardown.json! */
                 abortOnLinkageViolation(
@@ -2984,7 +3065,7 @@ export class DesktopAssistService {
                 startConfirmed: true,
                 sessionId: boundSessionId,
               })).then(() => {
-                if (linkageViolatedError !== undefined) return
+                if (linkageViolatedError !== undefined || supervisorErrorSeen) return
                 handshakeAccepted = true
                 settleHandshakeReady({
                   ok: true,
@@ -2999,14 +3080,14 @@ export class DesktopAssistService {
                 )
               })
             } else if (ev.type === 'step_guidance') {
-              if (linkageViolatedError !== undefined) return
+              if (isStatusTerminal() || !helperPublishedSeen || !handshakeSeen || nativeStopSeen) return
               request.onEvent?.({
                 type: 'step_guidance',
                 label: typeof ev.label === 'string' ? ev.label : '',
                 instruction: typeof ev.instruction === 'string' ? ev.instruction : '',
               })
             } else if (ev.type === 'edit_outcome') {
-              if (linkageViolatedError !== undefined) return
+              if (isStatusTerminal() || !helperPublishedSeen || !handshakeSeen || nativeStopSeen) return
               request.onEvent?.({
                 type: 'edit_outcome',
                 ok: ev.ok === true,
@@ -3016,9 +3097,13 @@ export class DesktopAssistService {
                 detail: typeof ev.detail === 'string' ? ev.detail : '',
               })
             } else if (ev.type === 'worker_result') {
-              if (linkageViolatedError !== undefined) return
+              if (linkageViolatedError !== undefined || supervisorErrorSeen) return
               if (terminalResultReceived || terminalResultSettled) {
                 abortOnLinkageViolation('SESSION_LINKAGE_CONFLICT', 'duplicate worker_result event received')
+                return
+              }
+              if (nativeStopSeen) {
+                abortOnLinkageViolation('NATIVE_EVENT_PROTOCOL_VIOLATION', 'worker_result arrived after native stop')
                 return
               }
               terminalResultReceived = true
@@ -3066,12 +3151,20 @@ export class DesktopAssistService {
                 })
               })
             } else if (ev.type === 'error') {
+              supervisorErrorSeen = true
               const errMsg = typeof ev.reason === 'string' ? ev.reason : 'supervisor reported launch error'
               const errCode = typeof ev.code === 'string' ? ev.code : undefined
               finishPub({ ok: false, reason: errMsg })
               settleHandshakeReady({
                 ok: false,
                 ...(errCode === undefined ? {} : { code: errCode }),
+                error: errMsg,
+              })
+              settleTerminalResult({
+                sessionId: boundSessionId,
+                outcome: 'failed',
+                verifiedEdits: 0,
+                summary: '',
                 error: errMsg,
               })
             }

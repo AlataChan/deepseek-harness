@@ -1148,14 +1148,25 @@ export async function executeAssistSupervisorCli(
         if (currentLaunch.child.stdout !== null) {
           const CANONICAL_UINT64_DECIMAL_RE = /^(0|[1-9][0-9]{0,19})$/
           const MAX_UINT64 = 18_446_744_073_709_551_615n
+          const launchMode: 'guide' | 'edit' | undefined = effectiveHelperConfig?.mode === 'edit'
+            ? 'edit'
+            : (effectiveHelperConfig?.mode === 'guide' ? 'guide' : undefined)
           let startConfirmedEmitted = false
           let nativeStopEmitted = false
+          let paused = false
           let lastNativeMonotonicNs = -1n
           let lastNativeRevocationSeq = -1
+          let lastNativeEventKey: string | undefined
           const isValidNativeEventCoords = (
             rawMonotonic: unknown,
             rawRevocation: unknown,
-          ): { readonly monotonicNs: string; readonly monotonicBig: bigint; readonly revocationSeq: number } | undefined => {
+            dedupKey: string,
+          ): {
+            readonly monotonicNs: string
+            readonly monotonicBig: bigint
+            readonly revocationSeq: number
+            readonly compositeKey: string
+          } | undefined => {
             if (typeof rawMonotonic !== 'string' || !CANONICAL_UINT64_DECIMAL_RE.test(rawMonotonic)) {
               return undefined
             }
@@ -1169,7 +1180,11 @@ export async function executeAssistSupervisorCli(
             if (monotonicBig < lastNativeMonotonicNs || rawRevocation < lastNativeRevocationSeq) {
               return undefined
             }
-            return { monotonicNs: rawMonotonic, monotonicBig, revocationSeq: rawRevocation }
+            const compositeKey = `${dedupKey}:${rawMonotonic}:${String(rawRevocation)}`
+            if (compositeKey === lastNativeEventKey) {
+              return undefined
+            }
+            return { monotonicNs: rawMonotonic, monotonicBig, revocationSeq: rawRevocation, compositeKey }
           }
           const isAllowedControlAction = (
             value: unknown,
@@ -1232,7 +1247,7 @@ export async function executeAssistSupervisorCli(
                 return
               }
               if (!currentLaunch.watchdog.verifyLiveAtIngress() || !checkStageDeadline(currentLaunch)) return
-              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq)
+              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq, 'native_start_confirmed')
               if (coords === undefined) {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
@@ -1243,6 +1258,7 @@ export async function executeAssistSupervisorCli(
               startConfirmedEmitted = true
               lastNativeMonotonicNs = coords.monotonicBig
               lastNativeRevocationSeq = coords.revocationSeq
+              lastNativeEventKey = coords.compositeKey
               emitStatus({
                 type: 'native_start_confirmed',
                 monotonicNs: coords.monotonicNs,
@@ -1258,7 +1274,7 @@ export async function executeAssistSupervisorCli(
                 return
               }
               const isRevocation = action === 'stop' || action === 'takeover' || action === 'observer_pause'
-              if (stage === 'starting' || stage === 'completed' || (stage === 'consent' && action !== 'stop')) {
+              if (stage === 'starting' || stage === 'completed') {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
                   reason: `helper emitted control_event (${action}) outside valid lifecycle stage`,
@@ -1272,20 +1288,66 @@ export async function executeAssistSupervisorCli(
                 })
                 return
               }
+              if (action !== 'stop' && !startConfirmedEmitted) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: `helper emitted control_event (${action}) before native_start_confirmed`,
+                })
+                return
+              }
+              if (action === 'next') {
+                if (stage !== 'ready' || launchMode !== 'guide' || paused) {
+                  initiateTerminalStop(currentLaunch, {
+                    type: 'error',
+                    reason: `helper emitted control_event (next) in invalid state (stage=${stage}, mode=${String(launchMode)}, paused=${String(paused)})`,
+                  })
+                  return
+                }
+              } else if (action === 'takeover') {
+                if (launchMode !== 'edit' || paused) {
+                  initiateTerminalStop(currentLaunch, {
+                    type: 'error',
+                    reason: `helper emitted control_event (takeover) in invalid state (mode=${String(launchMode)}, paused=${String(paused)})`,
+                  })
+                  return
+                }
+              } else if (action === 'observer_pause') {
+                if (paused) {
+                  initiateTerminalStop(currentLaunch, {
+                    type: 'error',
+                    reason: 'helper emitted duplicate control_event (observer_pause) while already paused',
+                  })
+                  return
+                }
+              } else if (action === 'resume') {
+                if (stage !== 'ready' || !paused) {
+                  initiateTerminalStop(currentLaunch, {
+                    type: 'error',
+                    reason: `helper emitted control_event (resume) in invalid state (stage=${stage}, paused=${String(paused)})`,
+                  })
+                  return
+                }
+              }
               if (!isRevocation && !currentLaunch.watchdog.verifyLiveAtIngress()) return
-              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq)
+              const coords = isValidNativeEventCoords(ev.monotonicNs, ev.revocationSeq, `control_event:${action}`)
               if (coords === undefined) {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
-                  reason: `helper emitted control_event (${action}) with invalid or non-monotonic sequence metadata`,
+                  reason: `helper emitted control_event (${action}) with invalid, duplicate, or non-monotonic sequence metadata`,
                 })
                 return
               }
               if (action === 'stop') {
                 nativeStopEmitted = true
+                clearConsentTimer()
+              } else if (action === 'takeover' || action === 'observer_pause') {
+                paused = true
+              } else if (action === 'resume') {
+                paused = false
               }
               lastNativeMonotonicNs = coords.monotonicBig
               lastNativeRevocationSeq = coords.revocationSeq
+              lastNativeEventKey = coords.compositeKey
               emitStatus({
                 type: 'control_event',
                 action,
@@ -1297,6 +1359,20 @@ export async function executeAssistSupervisorCli(
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',
                   reason: 'helper emitted handshake_ready before helper_started',
+                })
+                return
+              }
+              if (nativeStopEmitted) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: 'helper emitted handshake_ready after stop',
+                })
+                return
+              }
+              if (!startConfirmedEmitted) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: 'helper emitted handshake_ready before native_start_confirmed',
                 })
                 return
               }
@@ -1318,6 +1394,13 @@ export async function executeAssistSupervisorCli(
                 reason: typeof ev.error === 'string' ? ev.error : 'worker initialization failed',
               })
             } else if (ev.event === 'step_guidance' || ev.event === 'edit_outcome' || ev.event === 'worker_result') {
+              if (nativeStopEmitted) {
+                initiateTerminalStop(currentLaunch, {
+                  type: 'error',
+                  reason: `helper emitted ${ev.event} after stop`,
+                })
+                return
+              }
               if (stage !== 'ready') {
                 initiateTerminalStop(currentLaunch, {
                   type: 'error',

@@ -795,9 +795,11 @@ rl.on('line', (line) => {
     })
     if (mode === 'handshake-minimal') {
       seedBoundTaskRow(msg.helperConfig?.dshHome, boundSessionId, msg.helperConfig?.mode)
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       emit({ type: 'handshake_ready', ticketId, sessionId: boundSessionId })
     } else if (mode === 'happy' || mode === 'close-channel' || mode === 'watchdog-timeout' || mode === 'late-pong') {
       seedBoundTaskRow(msg.helperConfig?.dshHome, boundSessionId, msg.helperConfig?.mode)
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: boundSessionId })
     }
   } else if (msg.type === 'shell_pong') {
@@ -1234,6 +1236,9 @@ rl.on('line', (line) => {
       helperPgid: SYNTHETIC_HELPER_PID,
       helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
     })
+    if (mode !== 'none') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+    }
     if (mode === 'correct') {
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'ok' })
@@ -1411,40 +1416,81 @@ rl.on('line', (line) => {
   __recordControl(line)
   const msg = JSON.parse(line)
   if (msg.type === 'launch') {
-    const mode = msg.helperConfig?.taskText || 'happy-events'
+    const mode = msg.helperConfig?.taskText || 'happy-guide'
     const ticketId = msg.helperConfig?.ticketId || ''
     const ownSid = 'sess_' + ticketId
     seedTask(msg.helperConfig?.dshHome || '', ownSid)
+    if (mode === 'start-before-pub') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '10', revocationSeq: 0 })
+      return
+    }
     emit({
       type: 'helper_published',
       helperPid: SYNTHETIC_HELPER_PID,
       helperPgid: SYNTHETIC_HELPER_PID,
       helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
     })
-    if (mode === 'happy-events') {
-      /* Exercise cross-length 9->10, adjacent ns around 2^53 (104.25d), 105d+1ns, and max uint64 without Number rounding! */
+    if (mode === 'happy-guide') {
+      /* Guide trace: pre-ready observer_pause -> handshake_ready -> resume -> next -> observer_pause -> stop! */
       emit({ type: 'native_start_confirmed', monotonicNs: '9', revocationSeq: 1, path: '/secret/strip', windowId: 99 })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '10', revocationSeq: 2 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
-      emit({ type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 1, coordinates: [1, 2] })
-      emit({ type: 'control_event', action: 'takeover', monotonicNs: '9007199254740992', revocationSeq: 2 })
-      emit({ type: 'control_event', action: 'resume', monotonicNs: '9007199254740993', revocationSeq: 2 })
-      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 3 })
-      emit({ type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 4 })
-      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'stopped', verifiedEdits: 0, summary: 'stopped' })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3, coordinates: [1, 2] })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 })
+    } else if (mode === 'happy-edit') {
+      /* Edit trace: pre-ready takeover -> handshake_ready -> resume -> takeover -> stop! */
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
+      emit({ type: 'control_event', action: 'takeover', monotonicNs: '200', revocationSeq: 1 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: '300', revocationSeq: 2 })
+      emit({ type: 'control_event', action: 'takeover', monotonicNs: '400', revocationSeq: 3 })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: '500', revocationSeq: 4 })
     } else if (mode === 'dup-start') {
       emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 1 })
       emit({ type: 'native_start_confirmed', monotonicNs: '1100', revocationSeq: 1 })
+    } else if (mode === 'handshake-no-start') {
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+    } else if (mode === 'handshake-after-stop') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
+      emit({ type: 'control_event', action: 'stop', monotonicNs: '1100', revocationSeq: 1 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
     } else if (mode === 'regress-seq') {
       /* Adjacent 1 ns regression above 2^53 (9007199254740993 -> 9007199254740992) MUST be caught by exact BigInt! */
       emit({ type: 'native_start_confirmed', monotonicNs: '9007199254740993', revocationSeq: 2 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'control_event', action: 'next', monotonicNs: '9007199254740992', revocationSeq: 2 })
     } else if (mode === 'bad-action') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'control_event', action: 'bogus', monotonicNs: '1100', revocationSeq: 1 })
     } else if (mode === 'pre-hs-next') {
-      emit({ type: 'control_event', action: 'next', monotonicNs: '1100', revocationSeq: 1 })
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '1100', revocationSeq: 0 })
+    } else if (mode === 'resume-without-pause') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'resume', monotonicNs: '1100', revocationSeq: 1 })
+    } else if (mode === 'next-in-edit') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '1100', revocationSeq: 0 })
+    } else if (mode === 'next-while-paused') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'control_event', action: 'observer_pause', monotonicNs: '1100', revocationSeq: 1 })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '1200', revocationSeq: 1 })
+    } else if (mode === 'next-after-result') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
+      emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
+      emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 0, summary: 'done' })
+      emit({ type: 'control_event', action: 'next', monotonicNs: '1200', revocationSeq: 0 })
+    } else if (mode === 'start-after-error') {
+      emit({ type: 'error', reason: 'simulated supervisor error' })
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
     } else if (mode === 'post-stop-resume') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'control_event', action: 'stop', monotonicNs: '1100', revocationSeq: 2 })
       emit({ type: 'control_event', action: 'resume', monotonicNs: '1200', revocationSeq: 2 })
@@ -1455,6 +1501,7 @@ rl.on('line', (line) => {
     } else if (mode === 'malformed-overflow') {
       emit({ type: 'native_start_confirmed', monotonicNs: '18446744073709551616', revocationSeq: 1 })
     } else if (mode === 'malformed-stop-revokes') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '1000', revocationSeq: 0 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'control_event', action: 'stop', monotonicNs: '+10', revocationSeq: 2 })
     }
@@ -1463,8 +1510,9 @@ rl.on('line', (line) => {
   }
 })
 `
-    /* 1. Positive path: maxCropPixels/maxCropBytes forwarded from sealed policy & sanitized events relayed in order. */
-    const dir = await makeTempDir('assist-native-ev-ok-')
+    /* 1a. Positive guide-mode path (including pre-ready observer_pause -> handshake_ready -> resume -> next -> stop)
+       + maxCropPixels/maxCropBytes forwarded from sealed policy & sanitized events relayed in order. */
+    const dir = await makeTempDir('assist-native-ev-guide-')
     const appData = join(dir, 'app-data')
     await mkdir(appData, { recursive: true })
     const writer = await AssistActionsWriter.open(join(dir, 'desktop-assist-actions.sqlite'), 100)
@@ -1481,14 +1529,14 @@ rl.on('line', (line) => {
       }),
     )
     const out = await svc.launchTask(makeLaunchRequest(bundle.fixtureDocPath, {
-      mode: 'edit',
-      taskText: 'happy-events',
+      mode: 'guide',
+      taskText: 'happy-guide',
       onEvent: (ev) => { receivedEvents.push({ ...ev }) },
     }))
     expect(out.ok).toBe(true)
     if (out.ok) {
       expect((await out.handshakeReady).ok).toBe(true)
-      expect((await out.result)?.outcome).toBe('stopped')
+      await expect.poll(() => receivedEvents.length, { timeout: 2_000 }).toBe(6)
       expect((await out.stop()).confirmed).toBe(true)
       await out.exited
     }
@@ -1501,47 +1549,97 @@ rl.on('line', (line) => {
     expect(cfg?.maxCropPixels).toBe(262_144)
     expect(cfg?.maxCropBytes).toBe(131_072)
     /* Sanitized events carry ONLY canonical uint64 decimal strings & typed metadata (no leaked path/windowId/coordinates!). */
-    expect(receivedEvents.slice(0, 6)).toEqual([
+    expect(receivedEvents).toEqual([
       { type: 'native_start_confirmed', monotonicNs: '9', revocationSeq: 1 },
-      { type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 1 },
-      { type: 'control_event', action: 'takeover', monotonicNs: '9007199254740992', revocationSeq: 2 },
-      { type: 'control_event', action: 'resume', monotonicNs: '9007199254740993', revocationSeq: 2 },
-      { type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 3 },
-      { type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 4 },
+      { type: 'control_event', action: 'observer_pause', monotonicNs: '10', revocationSeq: 2 },
+      { type: 'control_event', action: 'resume', monotonicNs: '9007199254740992', revocationSeq: 3 },
+      { type: 'control_event', action: 'next', monotonicNs: '9007199254740993', revocationSeq: 3 },
+      { type: 'control_event', action: 'observer_pause', monotonicNs: '9072000000000001', revocationSeq: 4 },
+      { type: 'control_event', action: 'stop', monotonicNs: '18446744073709551615', revocationSeq: 5 },
     ])
 
-    /* 2. Negative sequence/protocol/malformed uint64 violation paths MUST abort fail-closed! */
-    for (const badMode of [
-      'dup-start',
-      'regress-seq',
-      'bad-action',
-      'pre-hs-next',
-      'post-stop-resume',
-      'malformed-leading-zero',
-      'malformed-number-type',
-      'malformed-overflow',
-      'malformed-stop-revokes',
-    ] as const) {
-      const badDir = await makeTempDir(`assist-native-ev-${badMode}-`)
+    /* 1b. Positive edit-mode path (pre-ready takeover -> handshake_ready -> resume -> takeover -> stop). */
+    const editDir = await makeTempDir('assist-native-ev-edit-')
+    const editAppData = join(editDir, 'app-data')
+    await mkdir(editAppData, { recursive: true })
+    const wEdit = await AssistActionsWriter.open(join(editDir, 'desktop-assist-actions.sqlite'), 100)
+    wEdit.close()
+    const editBundle = await createFakeSealedBundle(editDir, nativeEventsHelperScript)
+    const editEvents: Array<Record<string, unknown>> = []
+    const editSvc = new DesktopAssistService({}, [], makeHostOps(editBundle.nodePath, editDir, editAppData, {
+      shellLivenessChannel: createFakeShellChannel(),
+      teardownOps: makeSimulatedTeardownOps(editDir).ops,
+    }))
+    const editOut = await editSvc.launchTask(makeLaunchRequest(editBundle.fixtureDocPath, {
+      mode: 'edit',
+      taskText: 'happy-edit',
+      onEvent: (ev) => { editEvents.push({ ...ev }) },
+    }))
+    expect(editOut.ok).toBe(true)
+    if (editOut.ok) {
+      expect((await editOut.handshakeReady).ok).toBe(true)
+      await expect.poll(() => editEvents.length, { timeout: 2_000 }).toBe(5)
+      expect((await editOut.stop()).confirmed).toBe(true)
+      await editOut.exited
+    }
+    expect(editEvents).toEqual([
+      { type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 },
+      { type: 'control_event', action: 'takeover', monotonicNs: '200', revocationSeq: 1 },
+      { type: 'control_event', action: 'resume', monotonicNs: '300', revocationSeq: 2 },
+      { type: 'control_event', action: 'takeover', monotonicNs: '400', revocationSeq: 3 },
+      { type: 'control_event', action: 'stop', monotonicNs: '500', revocationSeq: 4 },
+    ])
+
+    /* 2. Negative sequence/lifecycle/state/mode/malformed uint64 violation paths MUST abort fail-closed and never emit invalid events! */
+    const badCases: Array<{ readonly taskText: string; readonly mode: 'guide' | 'edit'; readonly expectLaunchFail?: boolean; readonly forbidEvent?: string }> = [
+      { taskText: 'start-before-pub', mode: 'guide', expectLaunchFail: true, forbidEvent: 'native_start_confirmed' },
+      { taskText: 'dup-start', mode: 'guide' },
+      { taskText: 'handshake-no-start', mode: 'guide' },
+      { taskText: 'handshake-after-stop', mode: 'guide' },
+      { taskText: 'regress-seq', mode: 'guide' },
+      { taskText: 'bad-action', mode: 'guide' },
+      { taskText: 'pre-hs-next', mode: 'guide', forbidEvent: 'control_event' },
+      { taskText: 'resume-without-pause', mode: 'guide', forbidEvent: 'control_event' },
+      { taskText: 'next-in-edit', mode: 'edit', forbidEvent: 'control_event' },
+      { taskText: 'next-while-paused', mode: 'guide' },
+      { taskText: 'next-after-result', mode: 'guide', forbidEvent: 'control_event' },
+      { taskText: 'start-after-error', mode: 'guide', forbidEvent: 'native_start_confirmed' },
+      { taskText: 'post-stop-resume', mode: 'guide' },
+      { taskText: 'malformed-leading-zero', mode: 'guide' },
+      { taskText: 'malformed-number-type', mode: 'guide' },
+      { taskText: 'malformed-overflow', mode: 'guide' },
+      { taskText: 'malformed-stop-revokes', mode: 'guide' },
+    ]
+    for (const bc of badCases) {
+      const badDir = await makeTempDir(`assist-native-ev-${bc.taskText}-`)
       const badAppData = join(badDir, 'app-data')
       await mkdir(badAppData, { recursive: true })
       const wBad = await AssistActionsWriter.open(join(badDir, 'desktop-assist-actions.sqlite'), 100)
       wBad.close()
       const badBundle = await createFakeSealedBundle(badDir, nativeEventsHelperScript)
+      const badEvents: Array<Record<string, unknown>> = []
       const badSvc = new DesktopAssistService({}, [], makeHostOps(badBundle.nodePath, badDir, badAppData, {
         shellLivenessChannel: createFakeShellChannel(),
         teardownOps: makeSimulatedTeardownOps(badDir).ops,
       }))
       const badOut = await badSvc.launchTask(makeLaunchRequest(badBundle.fixtureDocPath, {
-        mode: 'edit',
-        taskText: badMode,
+        mode: bc.mode,
+        taskText: bc.taskText,
+        onEvent: (ev) => { badEvents.push({ ...ev }) },
       }))
-      expect(badOut.ok, `badMode=${badMode}`).toBe(true)
-      if (badOut.ok) {
-        const res = await badOut.result
-        expect(res?.outcome, `badMode=${badMode}`).toBe('failed')
-        expect((await badOut.stop()).confirmed, `badMode=${badMode}`).toBe(true)
-        await badOut.exited
+      if (bc.expectLaunchFail) {
+        expect(badOut.ok, `badMode=${bc.taskText}`).toBe(false)
+      } else {
+        expect(badOut.ok, `badMode=${bc.taskText}`).toBe(true)
+        if (badOut.ok) {
+          const res = await badOut.result
+          expect(res?.outcome, `badMode=${bc.taskText}`).toBe('failed')
+          expect((await badOut.stop()).confirmed, `badMode=${bc.taskText}`).toBe(true)
+          await badOut.exited
+        }
+      }
+      if (bc.forbidEvent !== undefined) {
+        expect(badEvents.some(e => e.type === bc.forbidEvent), `badMode=${bc.taskText}`).toBe(false)
       }
     }
   }, 20_000)
@@ -1605,6 +1703,7 @@ rl.on('line', (line) => {
         process.exit(4)
       }, 15)
     } else if (mode === 'burst-results') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 1, summary: 'first' })
       emit({ type: 'worker_result', sessionId: ownSid, outcome: 'failed', verifiedEdits: 0, summary: 'second' })
@@ -1787,6 +1886,7 @@ rl.on('line', (line) => {
       helperPath: '/Applications/Fake.app/Contents/Helpers/octopus-assist-helper',
     })
     if (mode === 'ok') {
+      emit({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
       emit({ type: 'handshake_ready', workerPid: SYNTHETIC_WORKER_PID, ticketId, sessionId: ownSid })
       emit({ type: 'worker_result', sessionId: ownSid, outcome: 'completed', verifiedEdits: 0, summary: 'ok' })
     } else if (mode === 'fail-proof') {

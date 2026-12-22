@@ -207,9 +207,10 @@ static CGEventRef event_tap_callback(
     CGEventFlags flags = CGEventGetFlags(event);
     bool has_combo = (flags & kCGEventFlagMaskControl) && (flags & kCGEventFlagMaskAlternate) && (flags & kCGEventFlagMaskCommand);
     if (keycode == 53 && has_combo) {
+      uint64_t now = assist_monotonic_ns();
       atomic_store(&g_stop_flag, true);
       atomic_fetch_add(&g_revocation_seq, 1);
-      atomic_store(&g_last_revocation_latency_ns, assist_monotonic_ns() - event_start_ns);
+      atomic_store(&g_last_revocation_latency_ns, now - event_start_ns);
       return event;
     }
   }
@@ -244,8 +245,8 @@ static CGEventRef event_tap_callback(
   if (decision == ASSIST_INPUT_TARGET_INTERFERENCE) {
     uint64_t now = assist_monotonic_ns();
     atomic_store(&g_last_target_input_ns, now);
-    atomic_store(&g_paused_flag, true);
     atomic_fetch_add(&g_revocation_seq, 1);
+    atomic_store(&g_paused_flag, true);
     atomic_store(&g_last_revocation_latency_ns, now - event_start_ns);
   }
 
@@ -382,10 +383,10 @@ void assist_observer_trigger_ownership_loss(void) {
 
 void assist_observer_snapshot(AssistObserverSnapshot *out_snapshot) {
   if (out_snapshot == NULL) return;
-  out_snapshot->revocation_seq = atomic_load(&g_revocation_seq);
   out_snapshot->stop_flag = atomic_load(&g_stop_flag);
   out_snapshot->paused_flag = atomic_load(&g_paused_flag);
   out_snapshot->ownership_lost_flag = atomic_load(&g_ownership_lost_flag);
+  out_snapshot->revocation_seq = atomic_load(&g_revocation_seq);
   out_snapshot->tap_healthy = atomic_load(&g_tap_healthy);
   out_snapshot->last_target_input_ns = atomic_load(&g_last_target_input_ns);
   out_snapshot->last_revocation_latency_ns = atomic_load(&g_last_revocation_latency_ns);
