@@ -39,6 +39,7 @@ import {
   type DesktopAssistPolicyConfig,
 } from './assist-config.ts'
 import { AssistActionsWriter } from './assist-actions-store.ts'
+export { AssistActionsWriter } from './assist-actions-store.ts'
 import {
   ASSIST_FRAME_HEADER_SIZE,
   ASSIST_FRAME_TYPE_HEARTBEAT,

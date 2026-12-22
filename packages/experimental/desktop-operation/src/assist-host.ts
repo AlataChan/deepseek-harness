@@ -20,11 +20,12 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, unlink } from 'node:fs/promises'
+import { mkdir, readdir, readFile, unlink } from 'node:fs/promises'
 import { connect, createServer, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Context } from '@deepseek-ai/cordis'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { acquireDesktopLeaseSet, type DesktopLeaseSet } from './lease.ts'
 import {
   deriveVerifiedRoute,
@@ -236,6 +237,45 @@ export type DesktopAssistLaunchOutcome =
     readonly exited: Promise<number>
   }
 
+/** Request to read reconciled desktop assistance actions for one session or orphaned unresolved rows. */
+export type DesktopAssistRecoveryActionsRequest =
+  | { readonly kind: 'session'; readonly sessionId: SessionId }
+  | { readonly kind: 'orphaned' }
+
+/** Client-localizable reconciled outcome classification for one desktop assistance action. */
+export type DesktopAssistRecoveryActionOutcome =
+  | 'verified'
+  | 'verified-cancelled'
+  | 'verified-unavailable'
+  | 'not-submitted'
+  | 'rejected'
+  | 'unresolved'
+
+/** Sanitized read-only summary for one reconciled desktop assistance action (zero raw values, paths, or target identity). */
+export interface DesktopAssistRecoveryActionSummary {
+  readonly sessionId: SessionId
+  readonly actionId: string
+  readonly fieldLabel: string
+  readonly outcome: DesktopAssistRecoveryActionOutcome
+  readonly recoveryEligible: boolean
+}
+
+/** Result of {@link DesktopAssistService.readRecoveryActions}. */
+export type DesktopAssistRecoveryActionsResult =
+  | { readonly status: 'unavailable' }
+  | { readonly status: 'ok'; readonly actions: readonly DesktopAssistRecoveryActionSummary[] }
+
+/** Request to execute one local post-termination recovery field check (target identity comes solely from SQLite). */
+export interface DesktopAssistRecoveryCheckRequest {
+  readonly sessionId: SessionId
+  readonly actionId: string
+}
+
+/** Sanitized outcome of {@link DesktopAssistService.runRecoveryCheck} describing only current field emptiness. */
+export type DesktopAssistRecoveryCheckResult =
+  | { readonly status: 'checked'; readonly empty: boolean }
+  | { readonly status: 'cancelled' | 'manual-inspection' | 'unavailable' }
+
 /** Injectable seams for deterministic testing while defaulting to real macOS/POSIX OS probes. */
 export interface DesktopAssistHostOps {
   readonly execPath: () => string
@@ -252,6 +292,14 @@ export interface DesktopAssistHostOps {
     expectedTeamId: string | undefined,
     heartbeatMs: number,
   ) => CarrierShellLivenessChannel | undefined
+  /** Optional seam for unit-testing recovery helper invocation without launching GUI windows. */
+  readonly runRecoveryHelper?: (
+    paths: SealedAssistBundlePaths,
+    args: readonly string[],
+    leaseFds: readonly number[],
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ) => Promise<{ readonly exitCode: number; readonly stdout: string }>
   /** Test-only immutable sealed policy ceiling override (production `index.ts` NEVER sets this). */
   readonly sealedPolicy?: DesktopAssistPolicyConfig
 }
@@ -344,12 +392,12 @@ function inspectPidOpenDescriptorsDarwin(
   let lockDev: string | undefined
   let lockIno: string | undefined
   if (canonicalLockPath !== undefined && existsSync(canonicalLockPath)) {
-    const st = spawnSync('/usr/bin/stat', ['-f', '%d %i', canonicalLockPath], { encoding: 'utf8', timeout: timeoutMs })
+    const st = spawnSync('/usr/bin/stat', ['-f', '%d %i', canonicalLockPath], { encoding: 'utf8', timeout: Math.max(50, timeoutMs) })
     if (st.status === 0 && st.stdout.trim().length > 0) {
       const parts = st.stdout.trim().split(/\s+/)
-      if (parts.length === 2) {
-        lockDev = parts[0]
-        lockIno = parts[1]
+      if (parts.length === 2 && parts[0] !== undefined && parts[1] !== undefined) {
+        lockDev = normalizeLsofDevice(parts[0])
+        lockIno = parts[1].trim()
       }
     }
   }
@@ -361,38 +409,52 @@ function inspectPidOpenDescriptorsDarwin(
   if (lsof.error !== undefined || lsof.status !== 0 || lsofStderrHasFatalError(lsof.stderr)) {
     return { ok: false, holdsLeaseFd: false, holdsTokenFd: false }
   }
-  const parsed = parseLsofDescriptorOutput(lsof.stdout, canonicalLockPath, lockDev, lockIno, tokenDev, tokenInode)
+  const parsed = parseLsofDescriptorOutput(lsof.stdout, lockDev, lockIno, tokenDev, tokenInode)
+  if (parsed.inconclusive) {
+    return { ok: false, holdsLeaseFd: false, holdsTokenFd: false }
+  }
   return { ok: true, holdsLeaseFd: parsed.holdsLeaseFd, holdsTokenFd: parsed.holdsTokenFd }
 }
 
-function parseLsofDescriptorOutput(
+/**
+ * Parse `lsof -F fDni` descriptor lines for one PID, requiring exact `(device, inode)` matches
+ * for both the canonical desktop lease file (never falling back to filename matching) and the
+ * per-run token file. Marks `inconclusive` whenever an inode-matched entry has a missing or
+ * malformed device field.
+ * @param stdout - raw `lsof -F fDni` output.
+ * @param lockDev - decimal canonical lease device number.
+ * @param lockIno - decimal canonical lease inode number.
+ * @param tokenDev - decimal per-run token device number.
+ * @param tokenInode - decimal per-run token inode number.
+ * @returns parsed lease/token descriptor ownership flags and conclusiveness bit.
+ */
+export function parseLsofDescriptorOutput(
   stdout: string,
-  canonicalLockPath?: string,
   lockDev?: string,
   lockIno?: string,
   tokenDev?: string,
   tokenInode?: string,
-): { readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean } {
+): { readonly holdsLeaseFd: boolean; readonly holdsTokenFd: boolean; readonly inconclusive: boolean } {
   let holdsLeaseFd = false
   let holdsTokenFd = false
+  let inconclusive = false
   let curDev: string | undefined
+  let curDevMalformed = false
   let curIno: string | undefined
-  let curName: string | undefined
-  const resolvedLockPath = canonicalLockPath === undefined ? undefined : resolve(canonicalLockPath)
 
   const flushFd = (): void => {
     if (tokenInode !== undefined && curIno === tokenInode) {
-      if (tokenDev === undefined || (curDev !== undefined && curDev === tokenDev)) {
+      if (curDevMalformed || curDev === undefined || tokenDev === undefined) {
+        inconclusive = true
+      } else if (curDev === tokenDev) {
         holdsTokenFd = true
       }
     }
+    /* Strict canonical lease identity: require BOTH exact device and exact inode (NEVER filename fallback!). */
     if (lockIno !== undefined && curIno === lockIno) {
-      if (lockDev === undefined || (curDev !== undefined && curDev === lockDev)) {
-        holdsLeaseFd = true
-      }
-    }
-    if (resolvedLockPath !== undefined && curName === resolvedLockPath) {
-      if (lockDev === undefined || curDev === undefined || curDev === lockDev) {
+      if (curDevMalformed || curDev === undefined || lockDev === undefined) {
+        inconclusive = true
+      } else if (curDev === lockDev) {
         holdsLeaseFd = true
       }
     }
@@ -402,54 +464,87 @@ function parseLsofDescriptorOutput(
     if (line.startsWith('f')) {
       flushFd()
       curDev = undefined
+      curDevMalformed = false
       curIno = undefined
-      curName = undefined
     } else if (line.startsWith('D')) {
-      curDev = normalizeLsofDevice(line.slice(1))
+      const normalized = normalizeLsofDevice(line.slice(1))
+      if (normalized === undefined) {
+        curDevMalformed = true
+        curDev = undefined
+      } else {
+        curDev = normalized
+      }
     } else if (line.startsWith('i')) {
       curIno = line.slice(1).trim()
-    } else if (line.startsWith('n')) {
-      curName = line.slice(1).trim()
     }
   }
   flushFd()
-  return { holdsLeaseFd, holdsTokenFd }
+  return { holdsLeaseFd, holdsTokenFd, inconclusive }
 }
 
 function parseLsofMatchedPids(
   stdout: string,
   tokenDev: string,
   tokenInode: string,
-): Set<number> {
+  options?: { readonly pathSpecific?: boolean },
+): { readonly pids: Set<number>; readonly inconclusive: boolean } {
+  const pathSpecific = options?.pathSpecific === true
   const matchedPids = new Set<number>()
+  let inconclusive = false
   let curPid = 0
   let curDev: string | undefined
+  let curDevMalformed = false
   let curIno: string | undefined
 
   const flushEntry = (): void => {
-    if (curPid > 0 && curIno === tokenInode && curDev === tokenDev) {
-      matchedPids.add(curPid)
+    if (curPid <= 0) return
+    if (curIno === tokenInode) {
+      if (curDevMalformed || curDev === undefined) {
+        /* Missing or malformed device on an inode-matched descriptor MUST fail closed! */
+        inconclusive = true
+      } else if (curDev === tokenDev) {
+        matchedPids.add(curPid)
+      } else if (pathSpecific) {
+        /* Path-specific lsof after stat matched reported a conflicting device -> fail closed! */
+        inconclusive = true
+      }
+    } else if (pathSpecific && (curDevMalformed || curIno !== undefined || curDev !== undefined)) {
+      /* Path-specific lsof returned a descriptor whose inode/device did not match the stat-verified path! */
+      inconclusive = true
     }
   }
 
   for (const line of stdout.split('\n')) {
     if (line.startsWith('p')) {
       flushEntry()
-      curPid = Number(line.slice(1))
+      const parsedPid = Number(line.slice(1).trim())
+      curPid = Number.isInteger(parsedPid) && parsedPid > 0 ? parsedPid : 0
+      if (pathSpecific && curPid === 0) inconclusive = true
       curDev = undefined
+      curDevMalformed = false
       curIno = undefined
     } else if (line.startsWith('f')) {
       flushEntry()
       curDev = undefined
+      curDevMalformed = false
       curIno = undefined
     } else if (line.startsWith('D')) {
-      curDev = normalizeLsofDevice(line.slice(1))
+      const normalized = normalizeLsofDevice(line.slice(1))
+      if (normalized === undefined) {
+        curDevMalformed = true
+        curDev = undefined
+      } else {
+        curDev = normalized
+      }
     } else if (line.startsWith('i')) {
       curIno = line.slice(1).trim()
     }
   }
   flushEntry()
-  return matchedPids
+  if (pathSpecific && stdout.trim().length > 0 && matchedPids.size === 0) {
+    inconclusive = true
+  }
+  return { pids: matchedPids, inconclusive }
 }
 
 function lsofStderrHasFatalError(stderr: string): boolean {
@@ -462,7 +557,7 @@ function lsofStderrHasFatalError(stderr: string): boolean {
   return false
 }
 
-function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: string): boolean {
+function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: string, timeoutMs = 1_000): boolean {
   const normalized = resolve(executablePath)
   const expectedHelper = sealedAppRoot === undefined
     ? undefined
@@ -480,11 +575,12 @@ function isVerifiedAssistBinaryDarwin(executablePath: string, sealedAppRoot?: st
 
   if (!matchesHelper && !matchesNode) return false
 
-  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', normalized], { encoding: 'utf8' })
-  if (cs.status !== 0) return false
+  const bounded = Math.max(50, timeoutMs)
+  const cs = spawnSync('/usr/bin/codesign', ['--verify', '--strict', normalized], { encoding: 'utf8', timeout: bounded })
+  if (cs.error !== undefined || cs.status !== 0) return false
   if (matchesHelper) {
-    const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', normalized], { encoding: 'utf8' })
-    return disp.status === 0 && /^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(disp.stderr)
+    const disp = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', normalized], { encoding: 'utf8', timeout: bounded })
+    return disp.error === undefined && disp.status === 0 && /^Identifier=com\.octopus\.dsh\.assist-helper$/m.test(disp.stderr)
   }
   return true
 }
@@ -605,7 +701,10 @@ export function createDarwinTeardownPlatformOps(options?: {
         }),
     waitpidNoHang(pid: number): 'running' | 'stopped' | 'exited' | 'echild' {
       if (!Number.isInteger(pid) || pid <= 0) return 'echild'
-      const ps = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' })
+      const ps = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: Math.max(50, lsofTimeoutMs),
+      })
       if (ps.error !== undefined || ps.status !== 0 || typeof ps.stdout !== 'string') return 'echild'
       const state = ps.stdout.trim()
       if (state.length === 0) return 'echild'
@@ -655,7 +754,11 @@ export function createDarwinTeardownPlatformOps(options?: {
           }
           return { complete: false, holders: [] }
         }
-        matchedPids = parseLsofMatchedPids(res.stdout, tokenDev, tokenInode)
+        const parsed = parseLsofMatchedPids(res.stdout, tokenDev, tokenInode, { pathSpecific: true })
+        if (parsed.inconclusive) {
+          return { complete: false, holders: [] }
+        }
+        matchedPids = parsed.pids
       } else {
         /* Unlinked (`ENOENT`) or replaced token path: bounded non-blocking same-UID scan with exact (dev, ino)! */
         const uid = typeof process.getuid === 'function' ? process.getuid() : -1
@@ -664,7 +767,11 @@ export function createDarwinTeardownPlatformOps(options?: {
         if (!res.ok || res.timedOut || res.truncated === true || res.status !== 0 || lsofStderrHasFatalError(res.stderr)) {
           return { complete: false, holders: [] }
         }
-        matchedPids = parseLsofMatchedPids(res.stdout, tokenDev, tokenInode)
+        const parsed = parseLsofMatchedPids(res.stdout, tokenDev, tokenInode, { pathSpecific: false })
+        if (parsed.inconclusive) {
+          return { complete: false, holders: [] }
+        }
+        matchedPids = parsed.pids
       }
 
       const lockStat = canonicalLockPath === undefined ? undefined : await posixFsTeardownOps.statPath(canonicalLockPath)
@@ -685,17 +792,16 @@ export function createDarwinTeardownPlatformOps(options?: {
           }
           const fdParsed = parseLsofDescriptorOutput(
             fdRes.stdout,
-            canonicalLockPath,
             lockStat?.dev,
             lockStat?.ino,
             tokenDev,
             tokenInode,
           )
-          if (!fdParsed.holdsTokenFd) {
-            /* Token holder vanished or changed mid-scan: fail closed so a fresh complete scan confirms absence! */
+          if (fdParsed.inconclusive || !fdParsed.holdsTokenFd) {
+            /* Incomplete/malformed descriptor or vanished token holder: fail closed for a fresh complete scan! */
             return { complete: false, holders: [] }
           }
-          holdsLeaseFd = fdParsed.holdsLeaseFd
+          holdsLeaseFd = lockStat !== undefined && fdParsed.holdsLeaseFd
         }
         holders.push({
           pid: info.pid,
@@ -704,7 +810,7 @@ export function createDarwinTeardownPlatformOps(options?: {
           executablePath: info.executablePath,
           verifiedAssistBinary: options?.inspectProcess !== undefined
             ? info.codeSignValid
-            : isVerifiedAssistBinaryDarwin(info.executablePath, sealedAppRoot),
+            : isVerifiedAssistBinaryDarwin(info.executablePath, sealedAppRoot, lsofTimeoutMs),
           holdsLeaseFd,
         })
       }
@@ -1075,10 +1181,14 @@ export class DesktopAssistService {
 
   /**
    * Drain durable owner-side `pending-confirmations/*.json` proofs into SQLite with bounded
-   * non-blocking retries. Retains proof on disk whenever SQLite remains busy so history is
-   * never permanently hidden and never prematurely marked confirmed.
+   * non-blocking retries. Retains every proof on disk whenever the database is missing, the task
+   * row is absent, SQLite is busy, or an update does not durably commit so history is never
+   * permanently hidden and never prematurely marked confirmed.
    */
-  private async flushPendingDbConfirmations(maxWaitMs: number): Promise<{
+  private async flushPendingDbConfirmations(
+    maxWaitMs: number,
+    signal?: AbortSignal,
+  ): Promise<{
     readonly allCommitted: boolean
     readonly pendingCount: number
     readonly lastError?: string
@@ -1097,16 +1207,19 @@ export class DesktopAssistService {
     let lastError: string | undefined
 
     while (remaining.length > 0) {
+      if (signal?.aborted) break
       const nextRemaining: typeof remaining = []
       for (const item of remaining) {
         if (!existsSync(dbPath)) {
-          await removePendingTeardownConfirmation(item.path)
+          lastError = `desktop-assist-actions.sqlite is missing while confirming task '${item.record.sessionId}'; retaining pending confirmation proof`
+          nextRemaining.push(item)
           continue
         }
         try {
-          const ownerWriter = await AssistActionsWriter.open(dbPath, Math.min(50, this.policy.actionBusyTimeoutMs))
+          const busyCap = Math.min(50, this.policy.actionBusyTimeoutMs)
+          const ownerWriter = await AssistActionsWriter.open(dbPath, busyCap)
           try {
-            ownerWriter.markTaskTeardownConfirmed(item.record.sessionId)
+            ownerWriter.markTaskTeardownConfirmed(item.record.sessionId, busyCap, { requireExistingRow: true })
           } finally {
             ownerWriter.close()
           }
@@ -1117,7 +1230,7 @@ export class DesktopAssistService {
         }
       }
       remaining = nextRemaining
-      if (remaining.length === 0 || Date.now() >= deadlineMs) break
+      if (remaining.length === 0 || Date.now() >= deadlineMs || signal?.aborted) break
       await new Promise(r => setTimeout(r, 25))
     }
 
@@ -1126,6 +1239,225 @@ export class DesktopAssistService {
       pendingCount: remaining.length,
       ...(lastError === undefined ? {} : { lastError }),
     }
+  }
+
+  /**
+   * Read reconciled desktop assistance actions for one session or all orphaned unresolved rows
+   * without activating any Session, Agent, or controller (plan lines 205-216 and 228).
+   * Returns only client-localizable outcome codes and sanitized static labels; never returns raw
+   * field values, hashes, filesystem paths, target process identity, or credentials.
+   * @param request - session-scoped or orphaned recovery query.
+   * @param signal - optional caller cancellation signal.
+   * @returns reconciled sanitized action summaries or `{ status: 'unavailable' }`.
+   */
+  async readRecoveryActions(
+    request: DesktopAssistRecoveryActionsRequest,
+    signal?: AbortSignal,
+  ): Promise<DesktopAssistRecoveryActionsResult> {
+    if (signal?.aborted) return { status: 'unavailable' }
+    await this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2), signal)
+    if (signal?.aborted) return { status: 'unavailable' }
+
+    const dshHome = this.ops.dshHome()
+    const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
+    const sessionsDir = join(dshHome, 'sessions')
+    const sessionScan = await scanExistingSessionLogsReadOnly(sessionsDir)
+    if (signal?.aborted) return { status: 'unavailable' }
+
+    if (request.kind === 'orphaned' && !sessionScan.ok) {
+      return { status: 'unavailable' }
+    }
+
+    const hasTraces = sessionScan.ok
+      ? (request.kind === 'session'
+        ? sessionScan.ids.has(request.sessionId) || sessionScan.hasAssistLogs
+        : sessionScan.hasAssistLogs)
+      : true
+
+    const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+      busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+      hasAssistSessionTraces: hasTraces,
+      ...(signal === undefined ? {} : { signal }),
+      ...(sessionScan.ok ? { existingSessionLogIds: sessionScan.ids } : {}),
+    })
+    if (snap.status === 'unavailable') {
+      return { status: 'unavailable' }
+    }
+    if (snap.status === 'empty-first-use') {
+      return { status: 'ok', actions: [] }
+    }
+
+    const recoveryBlocked = await this.isRecoveryCurrentlyBlocked()
+    const taskBySession = new Map<string, AssistTaskRecord>()
+    for (const task of snap.tasks) {
+      taskBySession.set(task.sessionId, task)
+    }
+
+    if (request.kind === 'orphaned') {
+      const orphaned: DesktopAssistRecoveryActionSummary[] = snap.standaloneRecoveryActions.map(action => ({
+        sessionId: SessionId(action.sessionId),
+        actionId: action.actionId,
+        fieldLabel: sanitizeRecoveryFieldLabel(action.fieldLabel),
+        outcome: 'unresolved',
+        recoveryEligible: !recoveryBlocked
+          && action.documentId !== undefined
+          && canonicalizeDocumentScopeIdentity(action.documentId) !== undefined
+          && action.controlIdentifier !== undefined
+          && action.controlIdentifier.trim().length > 0,
+      }))
+      return { status: 'ok', actions: orphaned }
+    }
+
+    const task = taskBySession.get(request.sessionId)
+    if (task === undefined) {
+      return { status: 'unavailable' }
+    }
+    const sessionFile = sessionScan.ok ? sessionScan.filesById.get(request.sessionId) : undefined
+    const evidenceByToolCall = sessionFile === undefined
+      ? new Map<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>()
+      : await readSessionToolEvidenceReadOnly(sessionFile)
+    const hasValidatedTargetIdentity = task.targetAppInstance !== undefined
+
+    const matchingActions = snap.actions.filter(a => a.sessionId === request.sessionId)
+    const summaries: DesktopAssistRecoveryActionSummary[] = matchingActions.map((action) => {
+      const evidence = evidenceByToolCall.get(action.toolCallId) ?? 'missing-or-unknown'
+      const presented = reconcileAssistActionOutcome(action, evidence, task.teardownConfirmed, hasValidatedTargetIdentity)
+      const outcome = mapPresentationLabelToOutcome(presented.label)
+      const validCanonDoc = action.documentId !== undefined
+        && canonicalizeDocumentScopeIdentity(action.documentId) !== undefined
+      return {
+        sessionId: SessionId(action.sessionId),
+        actionId: action.actionId,
+        fieldLabel: sanitizeRecoveryFieldLabel(action.fieldLabel),
+        outcome,
+        recoveryEligible: presented.recoveryEligible && !recoveryBlocked && validCanonDoc,
+      }
+    })
+    return { status: 'ok', actions: summaries }
+  }
+
+  /**
+   * Run one local post-termination field recovery check after fresh native human confirmation
+   * (`ASSIST_CONTROL_RECOVERY`) and one-use desktop lease acquisition (plan line 228).
+   * Target process, document, and control identity are revalidated strictly from durable SQLite
+   * state; caller parameters never supply PIDs, paths, or control identifiers, and the return
+   * value never exposes raw field contents, hashes, paths, target identity, or credentials.
+   * @param request - owning `sessionId` and unresolved `actionId`.
+   * @param signal - optional caller cancellation signal (immediately kills helper and releases lease).
+   * @returns sanitized local field state (`checked`, `cancelled`, `manual-inspection`, or `unavailable`).
+   */
+  async runRecoveryCheck(
+    request: DesktopAssistRecoveryCheckRequest,
+    signal?: AbortSignal,
+  ): Promise<DesktopAssistRecoveryCheckResult> {
+    if (signal?.aborted) return { status: 'cancelled' }
+    if (this.disposed || this.activeRun !== undefined || this.inFlightLaunch !== undefined) {
+      return { status: 'unavailable' }
+    }
+    if (this.ops.platform() !== 'darwin' || this.ops.arch() !== 'arm64') {
+      return { status: 'unavailable' }
+    }
+    const sealed = deriveSealedAppBundlePaths(this.ops.execPath())
+    const canonicalAppDataDir = resolveCanonicalAssistAppDataDirectory(this.ops.env())
+    if (sealed === undefined || canonicalAppDataDir === undefined) {
+      return { status: 'unavailable' }
+    }
+    const signingMode: AssistSigningVerificationMode = 'internal-adhoc'
+    if (!this.ops.verifyCarrierAncestry(sealed, signingMode, undefined)) {
+      return { status: 'unavailable' }
+    }
+
+    const prior = await this.reconcilePendingRun()
+    if (signal?.aborted) return { status: 'cancelled' }
+    if (!prior.confirmed) {
+      return { status: 'unavailable' }
+    }
+
+    const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
+    const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
+      busyTimeoutMs: this.policy.actionBusyTimeoutMs,
+      hasAssistSessionTraces: true,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (signal?.aborted) return { status: 'cancelled' }
+    if (snap.status !== 'ok') {
+      return { status: 'unavailable' }
+    }
+
+    const task = snap.tasks.find(t => t.sessionId === request.sessionId)
+    const action = snap.actions.find(a => a.actionId === request.actionId && a.sessionId === request.sessionId)
+    if (task === undefined || action === undefined || !task.teardownConfirmed) {
+      return { status: 'unavailable' }
+    }
+    const isUnresolved = action.phase === 'prepared'
+      || action.phase === 'possibly-submitted'
+      || action.phase === 'unknown'
+    if (!isUnresolved) {
+      return { status: 'unavailable' }
+    }
+
+    const target = task.targetAppInstance
+    const canonDoc = action.documentId === undefined
+      ? undefined
+      : canonicalizeDocumentScopeIdentity(action.documentId)
+    const controlId = action.controlIdentifier?.trim() ?? ''
+    if (target === undefined || canonDoc === undefined || controlId.length === 0) {
+      return { status: 'manual-inspection' }
+    }
+
+    const windowIndexMatch = /^win_(\d+)/.exec(action.windowRef)
+    const windowIndex = windowIndexMatch !== null ? Number(windowIndexMatch[1]) : 0
+
+    const canonicalLockPath = lockFilePath(canonicalAppDataDir)
+    let leaseSet: DesktopLeaseSet | undefined
+    try {
+      leaseSet = await acquireDesktopLeaseSet(canonicalLockPath, this.legacyLockPaths)
+    } catch {
+      return { status: 'unavailable' }
+    }
+
+    try {
+      if (signal?.aborted) return { status: 'cancelled' }
+      const helperArgs: string[] = [
+        '--recovery-check',
+        '--signing-mode', signingMode,
+        '--locales-dir', sealed.localesDir,
+        '--locale', 'zh',
+        '--action-id', action.actionId,
+        '--field-label', sanitizeRecoveryFieldLabel(action.fieldLabel),
+        '--confirmation-timeout-ms', String(this.policy.confirmationTimeoutMs),
+        '--pid', String(target.pid),
+        '--target-start-time-ms', String(target.startTimeMs),
+        '--target-bundle-id', target.bundleId,
+        '--control-id', controlId,
+        '--window-index', String(windowIndex),
+        '--document', canonDoc,
+        '--ax-timeout-ms', String(this.policy.axMessagingTimeoutMs),
+        '--lock-path', canonicalLockPath,
+        '--lease-fd', '3',
+        '--confirmed-terminated',
+        '--require-native-confirm',
+      ]
+      const timeoutMs = this.policy.confirmationTimeoutMs + this.policy.axMessagingTimeoutMs + 2_000
+      const runner = this.ops.runRecoveryHelper ?? defaultRunRecoveryHelper
+      const res = await runner(sealed, helperArgs, leaseSet.fds, timeoutMs, signal)
+      if (signal?.aborted) return { status: 'cancelled' }
+      return parseSanitizedRecoveryHelperOutput(res.stdout)
+    } catch {
+      return signal?.aborted ? { status: 'cancelled' } : { status: 'unavailable' }
+    } finally {
+      await leaseSet.release()
+    }
+  }
+
+  private async isRecoveryCurrentlyBlocked(): Promise<boolean> {
+    if (this.disposed || this.activeRun !== undefined || this.inFlightLaunch !== undefined) {
+      return true
+    }
+    const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
+    if (canonicalAppData === undefined) return false
+    const recordRes = await readActiveTeardownRecord(activeTeardownPath(canonicalAppData), posixFsTeardownOps)
+    return recordRes.status !== 'absent'
   }
 
   /**
@@ -1169,22 +1501,25 @@ export class DesktopAssistService {
       })
       : this.ops.teardownOps
     const recordPath = activeTeardownPath(canonicalAppData)
-    const priorBeforeReconcile = await readActiveTeardownRecord(recordPath, opsToUse)
     const physResult = await reconcileReplacementTeardown(
       recordPath,
       this.policy.replacementReconcileAttemptMs,
       opsToUse,
+      {
+        onBeforeRemoveRecord: async (record) => {
+          if (record.sessionId !== undefined) {
+            await publishPendingTeardownConfirmation(canonicalAppData, {
+              schemaVersion: 1,
+              runId: record.runId,
+              sessionId: record.sessionId,
+              physicalTeardownConfirmedAtMs: Date.now(),
+            })
+          }
+        },
+      },
     )
     if (!physResult.confirmed) {
       return physResult
-    }
-    if (priorBeforeReconcile.status === 'ok' && priorBeforeReconcile.record.sessionId !== undefined) {
-      await publishPendingTeardownConfirmation(canonicalAppData, {
-        schemaVersion: 1,
-        runId: priorBeforeReconcile.record.runId,
-        sessionId: priorBeforeReconcile.record.sessionId,
-        physicalTeardownConfirmedAtMs: Date.now(),
-      })
     }
     const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
     if (!dbFlush.allCommitted) {
@@ -1642,6 +1977,22 @@ export class DesktopAssistService {
       await publishActiveTeardownRecord(recordPath, spawnedRecord, runTeardownOps)
       currentRecord = spawnedRecord
 
+      /* Serialize all subsequent active-teardown.json updates (helper-published + sessionId enrichment)
+         so concurrent handshake_ready and helper_published events can never drop sessionId on disk! */
+      let recordPublishChain: Promise<void> = Promise.resolve()
+      const enqueueRecordPublish = (
+        mutate: (latest: ActiveTeardownRecord) => ActiveTeardownRecord,
+      ): Promise<void> => {
+        const nextTask = recordPublishChain.then(async () => {
+          if (currentRecord === undefined || runTeardownOps === undefined) return
+          const updated = mutate(currentRecord)
+          await publishActiveTeardownRecord(recordPath, updated, runTeardownOps)
+          currentRecord = updated
+        })
+        recordPublishChain = nextTask.catch(() => { /* keep chain usable for later teardown */ })
+        return nextTask
+      }
+
       if (isAborted()) {
         await cleanupPartial()
         return { ok: false, code: 'LAUNCH_FAILED', reason: 'DesktopAssistService was disposed after spawning supervisor' }
@@ -1727,18 +2078,15 @@ export class DesktopAssistService {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
               }
             } else if (ev.type === 'handshake_ready') {
-              if (typeof ev.sessionId === 'string') {
-                activeSessionId = ev.sessionId
-                if (currentRecord !== undefined && runTeardownOps !== undefined) {
-                  const updatedRecord: ActiveTeardownRecord = {
-                    ...currentRecord,
-                    sessionId: ev.sessionId,
-                  }
-                  currentRecord = updatedRecord
-                  void publishActiveTeardownRecord(recordPath, updatedRecord, runTeardownOps).catch(() => {
-                    /* Best-effort sessionId enrichment; physical record already durable. */
-                  })
-                }
+              if (typeof ev.sessionId === 'string' && ev.sessionId.trim().length > 0) {
+                const sid = ev.sessionId
+                activeSessionId = sid
+                void enqueueRecordPublish(latest => ({
+                  ...latest,
+                  sessionId: sid,
+                })).catch(() => {
+                  /* Best-effort sessionId enrichment; physical record already durable. */
+                })
               }
               settleHandshakeReady({
                 ok: true,
@@ -1898,18 +2246,20 @@ export class DesktopAssistService {
         }
       }
 
-      /* 6. Publish phase 3 (`helper-published`) to active-teardown.json with fresh helper identity! */
+      /* 6. Publish phase 3 (`helper-published`) through the serialized queue, preserving any early sessionId! */
       const helperProbe = runTeardownOps.inspectProcess(pubOutcome.helperPid)
-      const helperPublishedRecord: ActiveTeardownRecord = {
-        ...spawnedRecord,
+      const helperStartTime = helperProbe?.startTime ?? String(Date.now())
+      const helperPath = helperProbe?.executablePath ?? pubOutcome.helperPath
+      await enqueueRecordPublish(latest => ({
+        ...latest,
         phase: 'helper-published',
         helperPid: pubOutcome.helperPid,
         helperPgid: pubOutcome.helperPgid,
-        helperStartTime: helperProbe?.startTime ?? String(Date.now()),
-        helperPath: helperProbe?.executablePath ?? pubOutcome.helperPath,
-      }
-      await publishActiveTeardownRecord(recordPath, helperPublishedRecord, runTeardownOps)
-      currentRecord = helperPublishedRecord
+        helperStartTime,
+        helperPath,
+        ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+      }))
+      const helperPublishedRecord = currentRecord
 
       if (isAborted()) {
         sendControl({ type: 'stop' })
@@ -1940,29 +2290,41 @@ export class DesktopAssistService {
           if (ownShellChannel) shellChannel.dispose?.()
           sendControl({ type: 'stop' })
           if (controlStream && 'end' in controlStream) controlStream.end()
+          await recordPublishChain
+          const recordForTeardown: ActiveTeardownRecord = {
+            ...(currentRecord ?? helperPublishedRecord),
+            ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+          }
           const combinedBudgetMs = (this.policy.helperHeartbeatMs * this.policy.helperHeartbeatMissLimit)
             + this.policy.helperShutdownGraceMs
           const result = await teardownLiveAssistRun(
             recordPath,
-            helperPublishedRecord,
+            recordForTeardown,
             {
               deadlineMs: activeTeardownOps.nowMs() + combinedBudgetMs,
               shutdownGraceMs: this.policy.helperShutdownGraceMs,
             },
             activeTeardownOps,
+            {
+              onBeforeRemoveRecord: async (rec) => {
+                /* Durably publish owner proof BEFORE active-teardown.json is unlinked so a crash
+                   between removal and SQLite commit can NEVER lose confirmation proof! */
+                const sid = rec.sessionId ?? activeSessionId
+                if (sid !== undefined) {
+                  await publishPendingTeardownConfirmation(canonicalAppDataDir, {
+                    schemaVersion: 1,
+                    runId: rec.runId,
+                    sessionId: sid,
+                    physicalTeardownConfirmedAtMs: Date.now(),
+                  })
+                }
+              },
+            },
           )
           activeSentinel.closeRead()
           let finalResult: TeardownResult = result
           if (result.confirmed) {
-            /* Persist durable owner proof of completed physical teardown BEFORE attempting SQLite write,
-               so SQLite contention or crash recovery NEVER permanently hides history and NEVER skips confirmation! */
-            if (activeSessionId !== undefined) {
-              await publishPendingTeardownConfirmation(canonicalAppDataDir, {
-                schemaVersion: 1,
-                runId,
-                sessionId: activeSessionId,
-                physicalTeardownConfirmedAtMs: Date.now(),
-              })
+            if ((recordForTeardown.sessionId ?? activeSessionId) !== undefined) {
               const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
               if (!dbFlush.allCommitted) {
                 finalResult = {
@@ -2054,3 +2416,184 @@ export class DesktopAssistService {
 
 /** Sentinel marker allowing production `index.ts` to bind per-run sentinel + lock + bundle root probes cleanly. */
 export const DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER: TeardownPlatformOps = createDarwinTeardownPlatformOps()
+
+function sanitizeRecoveryFieldLabel(raw: string): string {
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 80)
+  return cleaned.length > 0 ? cleaned : 'Field'
+}
+
+function mapPresentationLabelToOutcome(
+  label: ReconciledActionPresentation['label'],
+): DesktopAssistRecoveryActionOutcome {
+  switch (label) {
+    case 'Edit verified':
+      return 'verified'
+    case 'Edit verified, task cancelled':
+      return 'verified-cancelled'
+    case 'Edit verified, original session result unavailable':
+      return 'verified-unavailable'
+    case 'Edit not submitted':
+      return 'not-submitted'
+    case 'Edit declined':
+      return 'rejected'
+    case 'Result unknown. Check the field':
+      return 'unresolved'
+  }
+}
+
+async function scanExistingSessionLogsReadOnly(sessionsDir: string): Promise<{
+  readonly ok: boolean
+  readonly ids: ReadonlySet<string>
+  readonly filesById: ReadonlyMap<string, string>
+  readonly hasAssistLogs: boolean
+}> {
+  const ids = new Set<string>()
+  const filesById = new Map<string, string>()
+  let hasAssistLogs = false
+
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 3) return
+    const entries = await readdir(dir, { withFileTypes: true })
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await walk(fullPath, depth + 1)
+      } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        const raw = await readFile(fullPath, 'utf8')
+        const firstNl = raw.indexOf('\n')
+        const firstLine = (firstNl === -1 ? raw : raw.slice(0, firstNl)).trim()
+        if (firstLine.length === 0) continue
+        try {
+          const parsed = JSON.parse(firstLine) as Record<string, unknown>
+          const id = typeof parsed.id === 'string' && parsed.id.trim().length > 0 ? parsed.id : undefined
+          if (id !== undefined) {
+            ids.add(id)
+            filesById.set(id, fullPath)
+            if (parsed.agentPreset === DESKTOP_ASSIST_PRESET_ID) {
+              hasAssistLogs = true
+            }
+          }
+        } catch {
+          /* Ignore unreadable header lines when scanning unrelated session files. */
+        }
+      }
+    }
+  }
+
+  try {
+    await walk(sessionsDir, 0)
+    return { ok: true, ids, filesById, hasAssistLogs }
+  } catch (error: unknown) {
+    const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : undefined
+    if (code === 'ENOENT') {
+      return { ok: true, ids, filesById, hasAssistLogs: false }
+    }
+    return { ok: false, ids, filesById, hasAssistLogs: false }
+  }
+}
+
+async function readSessionToolEvidenceReadOnly(
+  jsonlPath: string,
+): Promise<ReadonlyMap<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>> {
+  const result = new Map<string, 'succeeded' | 'aborted' | 'missing-or-unknown'>()
+  try {
+    const raw = await readFile(jsonlPath, 'utf8')
+    const lines = raw.split('\n')
+    for (let i = 1; i < lines.length; i += 1) {
+      const line = lines[i]?.trim() ?? ''
+      if (line.length === 0) continue
+      let parsed: unknown
+      try { parsed = JSON.parse(line) } catch { continue }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+      const ev = parsed as Record<string, unknown>
+      if (ev.type !== 'tool/result' || typeof ev.data !== 'object' || ev.data === null) continue
+      const data = ev.data as Record<string, unknown>
+      const callId = typeof data.callId === 'string'
+        ? data.callId
+        : typeof data.toolCallId === 'string'
+          ? data.toolCallId
+          : undefined
+      if (callId === undefined || callId.length === 0) continue
+      const status = typeof data.status === 'string' ? data.status : undefined
+      if (status === 'aborted' || status === 'cancelled' || data.aborted === true) {
+        result.set(callId, 'aborted')
+      } else if (data.isError === true || status === 'error') {
+        result.set(callId, 'missing-or-unknown')
+      } else {
+        result.set(callId, 'succeeded')
+      }
+    }
+  } catch {
+    /* Missing or unreadable session log falls back to missing-or-unknown per action. */
+  }
+  return result
+}
+
+function defaultRunRecoveryHelper(
+  sealed: SealedAssistBundlePaths,
+  args: readonly string[],
+  leaseFds: readonly number[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ readonly exitCode: number; readonly stdout: string }> {
+  return new Promise((resolveRun) => {
+    let settled = false
+    const finish = (exitCode: number, stdout: string): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolveRun({ exitCode, stdout })
+    }
+    const child = spawn(sealed.helperPath, [...args], {
+      stdio: ['ignore', 'pipe', 'pipe', ...leaseFds],
+      env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+    })
+    let stdout = ''
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 32_768) stdout += chunk.toString('utf8')
+    })
+    const onAbort = (): void => {
+      try { child.kill('SIGKILL') } catch { /* exited */ }
+      finish(-1, '')
+    }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* exited */ }
+      finish(-1, stdout)
+    }, Math.max(500, timeoutMs))
+    timer.unref()
+    child.once('error', () => { finish(-1, stdout) })
+    child.once('exit', (code) => { finish(code ?? -1, stdout) })
+  })
+}
+
+function parseSanitizedRecoveryHelperOutput(rawStdout: string): DesktopAssistRecoveryCheckResult {
+  const lines = rawStdout.trim().split('\n').filter(l => l.trim().length > 0)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]
+    if (line === undefined) continue
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>
+      if (parsed.status === 'checked' && typeof parsed.empty === 'boolean') {
+        return { status: 'checked', empty: parsed.empty }
+      }
+      if (parsed.status === 'cancelled') {
+        return { status: 'cancelled' }
+      }
+      if (parsed.status === 'manual-inspection') {
+        return { status: 'manual-inspection' }
+      }
+      if (parsed.status === 'unavailable') {
+        return { status: 'unavailable' }
+      }
+    } catch {
+      continue
+    }
+  }
+  return { status: 'unavailable' }
+}

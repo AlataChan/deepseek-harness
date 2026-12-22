@@ -77,36 +77,52 @@ export interface AssistLaunchTicket {
 }
 
 /**
- * Canonicalize an unambiguous document identity (`file://` URL or absolute path) to a
- * standardized `file://` URL. Rejects empty strings, bare basenames, window titles, and relative paths.
+ * Canonicalize an unambiguous local document identity (`file://` URL with empty/localhost authority
+ * or absolute POSIX path) to a standardized `file://` URL. Preserves leading/trailing whitespace
+ * in path bytes so distinct filenames (`fixtureA` vs `fixtureA `) never collide, and rejects empty
+ * strings, NUL bytes, remote `file://` hosts, query/fragment/credential components, bare basenames,
+ * window titles, and relative paths.
  * @param raw - candidate document identifier from AX or launch scope.
  * @returns canonical `file://` URI string, or `undefined` when ambiguous or invalid.
  */
 export function canonicalizeDocumentScopeIdentity(raw: string): string | undefined {
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) return undefined
+  if (raw.length === 0 || raw.includes('\0')) return undefined
   let fsPath: string
-  if (trimmed.startsWith('file://')) {
+  if (raw.startsWith('file://')) {
+    /* Reject unencoded leading/trailing ASCII whitespace or control chars before WHATWG URL parsing strips them. */
+    if (raw.charCodeAt(0) <= 0x20 || raw.charCodeAt(raw.length - 1) <= 0x20) return undefined
     try {
-      const parsed = new URL(trimmed)
+      const parsed = new URL(raw)
       if (parsed.protocol !== 'file:') return undefined
+      if (parsed.search !== '' || parsed.hash !== '' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '') {
+        return undefined
+      }
+      if (parsed.hostname !== '' && parsed.hostname.toLowerCase() !== 'localhost') {
+        /* Reject remote file:// authority (e.g. file://remote-host/tmp/a). */
+        return undefined
+      }
       fsPath = fileURLToPath(parsed)
     } catch {
       return undefined
     }
-  } else if (trimmed.startsWith('/')) {
-    fsPath = trimmed
+    if (fsPath.length === 0 || fsPath.includes('\0')) return undefined
+  } else if (raw.startsWith('/')) {
+    fsPath = raw
   } else {
     /* Bare basename, window title, or non-file scheme is never a unique document identity. */
     return undefined
   }
-  const normalized = posix.normalize(fsPath)
+  let normalized = posix.normalize(fsPath)
   if (!normalized.startsWith('/')) return undefined
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1)
+  }
   let canonicalPath = normalized
   try {
     canonicalPath = realpathSync(normalized)
   } catch {
-    if (normalized.startsWith('/tmp/') || normalized.startsWith('/var/')) {
+    if (normalized.startsWith('/tmp/') || normalized === '/tmp'
+      || normalized.startsWith('/var/') || normalized === '/var') {
       canonicalPath = `/private${normalized}`
     }
   }
@@ -734,7 +750,7 @@ export class DesktopAssistRuntime {
             controlRef,
             windowRef,
             windowTitle: win.title,
-            documentId: win.document.trim(),
+            documentId: canonicalizeDocumentScopeIdentity(win.document) ?? win.document,
             windowIndex: win.windowIndex,
             targetRevision: nextRev,
             role: ctrl.role,

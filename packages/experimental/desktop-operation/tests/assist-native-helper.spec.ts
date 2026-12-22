@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
-import { acquireDesktopLease } from '../src/lease.ts'
+import { acquireDesktopLease, acquireDesktopLeaseSet } from '../src/lease.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
 const BUILD_SCRIPT = join(REPO_ROOT, 'scripts/build-assist-helper.mjs')
@@ -576,4 +576,140 @@ print(String(data: outData, encoding: .utf8)!)
       await rm(probeDir, { recursive: true, force: true })
     }
   }, 60_000)
+
+  it('rejects trailing-whitespace document collisions and remote file:// authorities in native assist_ax.m and gates --recovery-check native confirmation', async () => {
+    if (process.platform !== 'darwin' || process.arch !== 'arm64') return
+    const probeDir = await mkdtemp(join(tmpdir(), 'octopus-ax-docscope-probe-'))
+    try {
+      /* 1. Compile native Obj-C probe directly against assist_ax.m canonicalize_document_identity & document_matches_scope. */
+      const axSourcePath = join(REPO_ROOT, 'packages/experimental/desktop-operation/native-assist/core/assist_ax.m')
+      const axSrc = await readFile(axSourcePath, 'utf8')
+      const startIdx = axSrc.indexOf('static NSString *normalize_posix_abs_path')
+      const endIdx = axSrc.indexOf('static bool control_matches_allowlist_rules')
+      expect(startIdx).toBeGreaterThan(-1)
+      expect(endIdx).toBeGreaterThan(startIdx)
+      const docScopeImpl = axSrc.slice(startIdx, endIdx)
+
+      const probeObjC = join(probeDir, 'docscope_probe.m')
+      const probeBin = join(probeDir, 'docscope_probe')
+      await writeFile(
+        probeObjC,
+        `#import <Foundation/Foundation.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+${docScopeImpl}
+
+int main(void) {
+  @autoreleasepool {
+    const char *allowed[] = { "/tmp/fixtureA" };
+    bool exactMatch = document_matches_scope(@"/tmp/fixtureA", allowed, 1);
+    bool localhostMatch = document_matches_scope(@"file://localhost/tmp/fixtureA", allowed, 1);
+    bool trailingSpaceMatch = document_matches_scope(@"/tmp/fixtureA ", allowed, 1);
+    bool encodedTrailingSpaceMatch = document_matches_scope(@"file:///tmp/fixtureA%20", allowed, 1);
+    bool remoteHostMatch = document_matches_scope(@"file://other-host/tmp/fixtureA", allowed, 1);
+    bool queryMatch = document_matches_scope(@"file:///tmp/fixtureA?x=1", allowed, 1);
+    bool unencodedSpaceUrlMatch = document_matches_scope(@"file:///tmp/fixtureA ", allowed, 1);
+    printf("{\\"exact\\":%s,\\"localhost\\":%s,\\"trailingSpace\\":%s,\\"encodedTrailingSpace\\":%s,\\"remoteHost\\":%s,\\"query\\":%s,\\"unencodedSpaceUrl\\":%s}\\n",
+      exactMatch ? "true" : "false",
+      localhostMatch ? "true" : "false",
+      trailingSpaceMatch ? "true" : "false",
+      encodedTrailingSpaceMatch ? "true" : "false",
+      remoteHostMatch ? "true" : "false",
+      queryMatch ? "true" : "false",
+      unencodedSpaceUrlMatch ? "true" : "false");
+  }
+  return 0;
+}
+`,
+      )
+      const comp = spawnSync('clang', ['-fobjc-arc', '-framework', 'Foundation', probeObjC, '-o', probeBin], {
+        encoding: 'utf8',
+        timeout: 30_000,
+      })
+      expect(comp.status, comp.stderr).toBe(0)
+      const run = spawnSync(probeBin, [], { encoding: 'utf8', timeout: 10_000 })
+      expect(run.status, run.stderr).toBe(0)
+      const docParsed = JSON.parse(run.stdout.trim()) as Record<string, boolean>
+      expect(docParsed).toEqual({
+        exact: true,
+        localhost: true,
+        trailingSpace: false,
+        encodedTrailingSpace: false,
+        remoteHost: false,
+        query: false,
+        unencodedSpaceUrl: false,
+      })
+
+      /* 2. Test compiled test-harness helper --recovery-check --require-native-confirm attribution & target instance revalidation. */
+      const lockPath = join(probeDir, 'agent-desktop.lock')
+      const lease = await acquireDesktopLeaseSet(lockPath, [])
+      try {
+        /* Synthetic attribution (f41 != 0) MUST cancel without touching AX! */
+        const synthRes = await new Promise<{ code: number; stdout: string }>((res) => {
+          const child = spawn(helperBin, [
+            '--recovery-check',
+            '--signing-mode', 'internal-adhoc',
+            '--locales-dir', localesDir,
+            '--locale', 'zh',
+            '--action-id', 'act-test-1',
+            '--field-label', '部门',
+            '--pid', String(process.pid),
+            '--control-id', 'dept-field',
+            '--window-index', '0',
+            '--document', 'file:///private/tmp/fixtureA',
+            '--lock-path', lockPath,
+            '--lease-fd', '3',
+            '--confirmed-terminated',
+            '--require-native-confirm',
+            '--test-recovery-attribution', JSON.stringify({
+              f41: 9999,
+              f87: 0,
+              f42: 0,
+              f45: 0,
+              isAxWithoutCgEvent: false,
+              controlKind: 'recovery',
+            }),
+          ], { stdio: ['ignore', 'pipe', 'pipe', ...lease.fds] })
+          let stdout = ''
+          child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })
+          child.once('exit', (code) => { res({ code: code ?? -1, stdout }) })
+        })
+        expect(synthRes.code).toBe(0)
+        expect(JSON.parse(synthRes.stdout.trim())).toMatchObject({ status: 'cancelled' })
+
+        /* Mismatched targetStartTimeMs MUST fail closed to manual-inspection before confirmation! */
+        const staleInstRes = await new Promise<{ code: number; stdout: string }>((res) => {
+          const child = spawn(helperBin, [
+            '--recovery-check',
+            '--signing-mode', 'internal-adhoc',
+            '--locales-dir', localesDir,
+            '--locale', 'zh',
+            '--action-id', 'act-test-1',
+            '--field-label', '部门',
+            '--pid', String(process.pid),
+            '--target-start-time-ms', '1000',
+            '--control-id', 'dept-field',
+            '--window-index', '0',
+            '--document', 'file:///private/tmp/fixtureA',
+            '--lock-path', lockPath,
+            '--lease-fd', '3',
+            '--confirmed-terminated',
+            '--require-native-confirm',
+          ], { stdio: ['ignore', 'pipe', 'pipe', ...lease.fds] })
+          let stdout = ''
+          child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8') })
+          child.once('exit', (code) => { res({ code: code ?? -1, stdout }) })
+        })
+        expect(staleInstRes.code).toBe(0)
+        expect(JSON.parse(staleInstRes.stdout.trim())).toMatchObject({ status: 'manual-inspection' })
+      } finally {
+        await lease.release()
+      }
+    } finally {
+      await rm(probeDir, { recursive: true, force: true })
+    }
+  }, 120_000)
 })

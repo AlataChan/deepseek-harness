@@ -196,6 +196,12 @@ export type {
   DesktopAssistHostOps,
   DesktopAssistLaunchOutcome,
   DesktopAssistLaunchRequest,
+  DesktopAssistRecoveryActionOutcome,
+  DesktopAssistRecoveryActionsRequest,
+  DesktopAssistRecoveryActionsResult,
+  DesktopAssistRecoveryActionSummary,
+  DesktopAssistRecoveryCheckRequest,
+  DesktopAssistRecoveryCheckResult,
   SealedAssistBundlePaths,
 } from './assist-host.ts'
 

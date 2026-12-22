@@ -495,25 +495,84 @@ export async function verifyInstalledMacosDesktopOperation(appTarget) {
   }
 }
 
+/** Exact 14 deterministic noninteractive case IDs enforced by `--assist-smoke`. */
+export const NONINTERACTIVE_ASSIST_CASE_IDS = Object.freeze([
+  'seal-and-production-manifest',
+  'sealed-harness-esm-import',
+  'untrusted-direct-entry-refusal',
+  'capture-mask-geometry-selftest',
+  'diagnostic-attribution-suite',
+  'permission-probe',
+  'app-wide-single-helper-closure',
+  'seeded-host-default-off-and-cold-history',
+  'seeded-offline-companion-roster',
+  'single-home-companion-worker-cold-restart',
+  'sealed-cordis-worker-e2e-and-jsonl-readback',
+  'supervisor-corrupt-teardown-refusal',
+  'supervisor-untrusted-helper-path-refusal',
+  'setpgid-exec-negative-fd-and-path-refusal',
+])
+
+/** Exact 6 interactive/hardware line-266 case IDs added by full `--assist-only`. */
+export const INTERACTIVE_ASSIST_CASE_IDS = Object.freeze([
+  'line266-human-origin-native-start-and-two-window-edit',
+  'line266-human-origin-guide-next-and-takeover-resume',
+  'line266-tcc-permission-permutations-and-revocation',
+  'line266-dual-display-and-two-session-isolation',
+  'line266-tauri-shell-hang-and-crash-recovery',
+  'line266-delayed-setter-and-user-interference',
+])
+
+/**
+ * Resolve trusted CI build/signing mode strictly from process environment (`DSH_DESKTOP_BUILD_MODE`
+ * and `DSH_MAC_TEAM_ID`), never from mounted `.app` metadata.
+ */
+export function resolveAssistVerificationSigningConfig(env = process.env) {
+  const rawMode = (env.DSH_DESKTOP_BUILD_MODE ?? '').trim()
+  const buildMode = rawMode === '' ? 'internal' : rawMode
+  if (buildMode !== 'internal' && buildMode !== 'public') {
+    throw new Error(`Unsupported DSH_DESKTOP_BUILD_MODE=${JSON.stringify(rawMode)} (expected "internal" or "public")`)
+  }
+  if (buildMode === 'public') {
+    const teamId = (env.DSH_MAC_TEAM_ID ?? '').trim()
+    if (teamId === '') {
+      throw new Error('DSH_DESKTOP_BUILD_MODE=public requires non-empty DSH_MAC_TEAM_ID')
+    }
+    return { buildMode, signingMode: 'public-developer-id', teamId }
+  }
+  return { buildMode: 'internal', signingMode: 'internal-adhoc', teamId: undefined }
+}
+
 /**
  * Installed macOS `.app` P0 verifier for Octopus Desktop Assistance.
- * Runs helper seal, manifest, mask-alignment, diagnostic, supervisor direct-refusal, and
- * permission-gated live checks; reports exact executed, skipped, and requiredSkipped counts
- * and fails closed whenever any required scenario skips or fails.
+ * - `options.smokeOnly === true` (`--assist-smoke`): executes ONLY the exact 14 noninteractive checks.
+ * - `options.smokeOnly !== true` (`--assist-only`): executes all 20 checks (14 noninteractive + 6 line-266).
+ * Reports exact `executed`, `passed`, `failed`, `skipped`, `requiredSkipped`, and `cases` without
+ * duplicate or missing IDs, and fails closed whenever any required scenario fails or skips.
  */
 export async function verifyInstalledMacosDesktopAssist(appTarget, options = {}) {
+  const smokeOnly = options.smokeOnly === true
+  const signingCfg = options.signingConfig ?? resolveAssistVerificationSigningConfig(process.env)
+  const { signingMode, teamId } = signingCfg
+  const teamArgs = teamId === undefined ? [] : ['--team-id', teamId]
+  const expectedIds = smokeOnly
+    ? NONINTERACTIVE_ASSIST_CASE_IDS
+    : [...NONINTERACTIVE_ASSIST_CASE_IDS, ...INTERACTIVE_ASSIST_CASE_IDS]
+
   const app = existsSync(appTarget) ? realpathSync(appTarget) : resolve(appTarget)
   const helperBin = join(app, 'Contents/Helpers/octopus-assist-helper')
   const diagBin = join(app, 'Contents/Helpers/octopus-assist-diagnostic-fixture')
   const assistRes = join(app, 'Contents/Resources/resources/assist')
   const manifestPath = join(assistRes, 'manifest.json')
   const nodeBin = join(app, 'Contents/Resources/resources/node')
-  const harnessAssistLib = join(
+  const harnessAssistPkg = join(
     app,
-    'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation/lib',
+    'Contents/Resources/resources/harness/node_modules/@deepseek-ai/dsh-experimental-desktop-operation',
   )
+  const harnessAssistLib = join(harnessAssistPkg, 'lib')
   const supervisorJs = join(harnessAssistLib, 'assist-supervisor.js')
   const workerJs = join(harnessAssistLib, 'assist-worker.js')
+  const hasBundledCuaDriver = existsSync(join(harnessAssistPkg, 'native/cua-driver'))
 
   const cases = []
   const blockers = []
@@ -545,7 +604,7 @@ export async function verifyInstalledMacosDesktopAssist(appTarget, options = {})
   /* 1. Helper seal, production-build check (allowTestHarness === false), & complete JS+locale manifest check. */
   const sealRes = spawnSync(
     helperBin,
-    ['--verify-seal', '--signing-mode', 'internal-adhoc', '--require-js-closure', '--manifest', manifestPath],
+    ['--verify-seal', '--signing-mode', signingMode, ...teamArgs, '--require-js-closure', '--manifest', manifestPath],
     { encoding: 'utf8', env: {} },
   )
   let sealOk = false
@@ -740,9 +799,15 @@ assert.equal(typeof policy.prepareOperation, 'function', 'non-blocking prepareOp
 const emptyEval = await policy.prepareOperation()
 assert.equal(emptyEval.evaluateHeader({ version: 4, id: SessionId('s-none'), createdAt: 1, isSeeded: false, agentPreset: 'desktop-assist' }).visible, false)
 
-const diagRes = ctx.desktopAssist.runInstalledDiagnostic('internal-adhoc')
+const diagRes = ctx.desktopAssist.runInstalledDiagnostic(process.argv[5] || 'internal-adhoc')
 assert.equal(diagRes.ok, true, 'seeded Host runInstalledDiagnostic must pass: ' + JSON.stringify(diagRes))
 assert.ok(diagRes.diagnostic && diagRes.diagnostic.executed > 0 && diagRes.diagnostic.failed === 0)
+
+const orphanedRec = await ctx.desktopAssist.readRecoveryActions({ kind: 'orphaned' })
+assert.equal(orphanedRec.status, 'ok', 'clean first-use readRecoveryActions(orphaned) must return ok')
+assert.equal(orphanedRec.actions.length, 0, 'clean first-use readRecoveryActions(orphaned) must be empty')
+const unavailRec = await ctx.desktopAssist.runRecoveryCheck({ sessionId: SessionId('s-none'), actionId: 'act-none' })
+assert.equal(unavailRec.status, 'unavailable', 'runRecoveryCheck without carrier ancestry must fail closed as unavailable')
 
 const refusal = await ctx.desktopAssist.launchTask({
   mode: 'guide',
@@ -769,7 +834,7 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
     )
     const seededRes = spawnSync(
       nodeBin,
-      [seededScript, harnessNm, seededHostHome, seededAppData],
+      [seededScript, harnessNm, seededHostHome, seededAppData, signingMode],
       {
         encoding: 'utf8',
         timeout: 20_000,
@@ -809,7 +874,18 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
       )
       writeFileSync(join(sharedDshHome, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
 
-      const offlineRunner = installDesktopOperationIntoProfile(offlineBundle, sharedHome, 'cua-driver')
+      const isReservedPresetRefusal = (err) => {
+        const text = typeof err === 'object' && err !== null
+          ? JSON.stringify(err)
+          : String(err ?? '')
+        if (/404|not-found|arguments-invalid|invalid arguments|unknown method/i.test(text)) {
+          return false
+        }
+        return /reserved|desktop-assist/i.test(text)
+      }
+
+      const offlineBackend = hasBundledCuaDriver ? 'cua-driver' : 'agent-desktop'
+      const offlineRunner = installDesktopOperationIntoProfile(offlineBundle, sharedHome, offlineBackend)
       try {
         await offlineRunner.start({ offline: true, timeout: 30_000 })
         const roster = await offlineRunner.call('agentPresets/list', {})
@@ -818,11 +894,15 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
         const hasLegacy = presets.some(p => p.id === 'desktop-operation' && p.isDefault !== true)
         const hasStandard = presets.some(p => p.id === 'standard')
         const hasAssist = presets.some(p => p.id === 'desktop-assist')
-        let reservedResolveRefused = false
+        let reservedCreateRefused = false
+        let reservedCreateErr = ''
         try {
-          await offlineRunner.call('agentPresets/resolve', { id: 'desktop-assist' })
-        } catch {
-          reservedResolveRefused = true
+          await offlineRunner.call('session/create', {
+            request: { cwd: join(sharedHome, 'workspace'), agentPreset: 'desktop-assist' },
+          })
+        } catch (err) {
+          reservedCreateErr = typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err)
+          reservedCreateRefused = isReservedPresetRefusal(err)
         }
         const logs = typeof offlineRunner.stderr === 'string' ? offlineRunner.stderr : ''
         const hasImportErr = /failed to import|TypeError:/i.test(logs)
@@ -831,11 +911,11 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
           && hasLegacy
           && hasStandard
           && !hasAssist
-          && reservedResolveRefused
+          && reservedCreateRefused
           && !hasImportErr
         seededOfflineDetail = seededOfflineOk
-          ? 'seeded offline Companion loaded DEEPSEEK_API_KEY cleanly, kept standard as sole default, listed desktop-operation, hid & refused desktop-assist'
-          : `offline Companion roster mismatch: defaultIds=${JSON.stringify(defaultIds)} hasLegacy=${String(hasLegacy)} hasAssist=${String(hasAssist)} refused=${String(reservedResolveRefused)} importErr=${String(hasImportErr)}`
+          ? 'seeded offline Companion loaded DEEPSEEK_API_KEY cleanly, kept standard as sole default, listed desktop-operation, hid desktop-assist, and refused typed session/create(desktop-assist) with policy error'
+          : `offline Companion roster mismatch: defaultIds=${JSON.stringify(defaultIds)} hasLegacy=${String(hasLegacy)} hasAssist=${String(hasAssist)} refused=${String(reservedCreateRefused)} err=${reservedCreateErr} importErr=${String(hasImportErr)}`
       } finally {
         await offlineRunner.stop()
       }
@@ -854,10 +934,8 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const workerJs = process.argv[2]
-const hostStoreJs = process.argv[3]
-const home = process.argv[4]
+const home = process.argv[3]
 const workerMod = await import(pathToFileURL(workerJs).href)
-const storeMod = await import(pathToFileURL(hostStoreJs).href)
 
 let turn = 0
 const srv = createServer((reqHttp, res) => {
@@ -1006,9 +1084,9 @@ const result = await workerMod.runSealedAssistWorkerSession({
 srv.close()
 assert.equal(result.ok, true, 'single-home worker failed: ' + String(result.error ?? ''))
 assert.equal(result.verifiedEdits, 1)
-const ownerWriter = await storeMod.AssistActionsWriter.open(join(home, 'desktop-assist-actions.sqlite'), 100)
+const ownerWriter = await workerMod.AssistActionsWriter.open(join(home, 'desktop-assist-actions.sqlite'), 100)
 try {
-  ownerWriter.markTaskTeardownConfirmed('sess-single-home-1')
+  ownerWriter.markTaskTeardownConfirmed('sess-single-home-1', 100, { requireExistingRow: true })
 } finally {
   ownerWriter.close()
 }
@@ -1017,35 +1095,48 @@ process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
       )
       const sharedWorkerRes = spawnSync(
         nodeBin,
-        [
-          sharedWorkerScript,
-          workerJs,
-          join(harnessNm, '@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-actions-store.js'),
-          sharedDshHome,
-        ],
+        [sharedWorkerScript, workerJs, sharedDshHome],
         { encoding: 'utf8', timeout: 20_000, env: { DSH_HOME: sharedDshHome, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } },
       )
-      const sharedWorkerOk = sharedWorkerRes.status === 0 && JSON.parse(sharedWorkerRes.stdout.trim()).ok === true
+      let sharedWorkerOk = false
+      if (sharedWorkerRes.status === 0) {
+        try {
+          sharedWorkerOk = JSON.parse(sharedWorkerRes.stdout.trim()).ok === true
+        } catch { /* invalid JSON */ }
+      }
       if (!sharedWorkerOk) {
         singleHomeOk = false
-        singleHomeDetail = `single-home worker failed: ${sharedWorkerRes.stderr || sharedWorkerRes.stdout}`
+        singleHomeDetail = `single-home worker failed (status=${String(sharedWorkerRes.status)}): ${sharedWorkerRes.stderr || sharedWorkerRes.stdout}`
       } else {
         const reopenRunner = new InstalledCompanionRunner(offlineBundle, sharedHome, join(sharedHome, 'workspace'))
         try {
           await reopenRunner.start({ offline: true, timeout: 30_000 })
-          const page = await reopenRunner.call('session/page', { sessionId: 'sess-single-home-1' })
-          const pageEvents = Array.isArray(page?.events) ? page.events : []
-          const readOnlyHeader = page?.header?.readOnly === true || page?.readOnly === true
+          const listed = await reopenRunner.call('session/list', { request: {} })
+          const listItems = Array.isArray(listed?.items) ? listed.items : []
+          const assistSummary = listItems.find(item => item.sessionId === 'sess-single-home-1')
+          const readOnlyHeader = assistSummary?.readOnly === true && assistSummary?.agentAvailable === false
+          const page = await reopenRunner.call('session/page', {
+            request: {
+              address: { kind: 'session', sessionId: 'sess-single-home-1' },
+              throughSeq: 1000,
+              maxMessages: 50,
+            },
+          })
+          const pageRecords = Array.isArray(page?.records) ? page.records : []
           let genericCreateRefused = false
+          let genericCreateErr = ''
           try {
-            await reopenRunner.call('session/create', { cwd: join(sharedHome, 'workspace'), agentPreset: 'desktop-assist' })
-          } catch {
-            genericCreateRefused = true
+            await reopenRunner.call('session/create', {
+              request: { cwd: join(sharedHome, 'workspace'), agentPreset: 'desktop-assist' },
+            })
+          } catch (err) {
+            genericCreateErr = typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err)
+            genericCreateRefused = isReservedPresetRefusal(err)
           }
-          singleHomeOk = pageEvents.length > 0 && readOnlyHeader && genericCreateRefused
+          singleHomeOk = pageRecords.length > 0 && readOnlyHeader && genericCreateRefused
           singleHomeDetail = singleHomeOk
-            ? `single synthetic home reopened cold read-only history (${String(pageEvents.length)} events) across Companion -> worker -> restart with DEEPSEEK_API_KEY`
-            : `single-home cold reopen mismatch: events=${String(pageEvents.length)} readOnly=${String(readOnlyHeader)} createRefused=${String(genericCreateRefused)}`
+            ? `single synthetic home reopened cold read-only history (${String(pageRecords.length)} records, readOnly=true, agentAvailable=false) across Companion -> worker -> restart with DEEPSEEK_API_KEY and refused typed session/create`
+            : `single-home cold reopen mismatch: records=${String(pageRecords.length)} readOnly=${String(readOnlyHeader)} createRefused=${String(genericCreateRefused)} err=${genericCreateErr}`
         } finally {
           await reopenRunner.stop()
         }
@@ -1370,12 +1461,12 @@ process.stdout.write(JSON.stringify({
     /* 10. Real --setpgid-exec PGID isolation check inside installed .app (no detached/setsid, rejects invalid FD & bad path)! */
     const setpgidRes = spawnSync(
       helperBin,
-      ['--setpgid-exec', '--signing-mode', 'internal-adhoc', '--keep-fd', '9001', '--', nodeBin, supervisorJs],
+      ['--setpgid-exec', '--signing-mode', signingMode, ...teamArgs, '--keep-fd', '9001', '--', nodeBin, supervisorJs],
       { encoding: 'utf8', timeout: 10_000 },
     )
     const setpgidBadPathRes = spawnSync(
       helperBin,
-      ['--setpgid-exec', '--signing-mode', 'internal-adhoc', '--', '/bin/sh', '-c', 'echo bad'],
+      ['--setpgid-exec', '--signing-mode', signingMode, ...teamArgs, '--', '/bin/sh', '-c', 'echo bad'],
       { encoding: 'utf8', timeout: 10_000 },
     )
     const setpgidOk = setpgidRes.status === 6 && setpgidBadPathRes.status === 6
@@ -1391,130 +1482,97 @@ process.stdout.write(JSON.stringify({
     rmSync(scratchRoot, { recursive: true, force: true })
   }
 
-  /* 11. Granular line-266 human-origin / OS-TCC / multi-display / Tauri-hang / delayed-setter scenarios.
-         NEVER faked or satisfied by a user PASS flag or synthetic Start!
-         Each scenario has an executable opt-in branch gated on its genuine hardware/permission/operator
-         prerequisites and selectively skips fail-closed when those prerequisites are absent (exit 1). */
-  const hasAx = probe.permissions?.accessibility === true
-  const hasIm = probe.permissions?.inputMonitoring === true
-  const hasSr = probe.permissions?.screenRecording === true
-  const interactiveFixture = options.interactiveFixture === true
-  const fixtureApp = options.fixtureApp
-  const hasInteractiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY)
+  /* 11. In full `--assist-only` mode, evaluate the 6 line-266 interactive/hardware cases fail-closed.
+         In `--assist-smoke` mode (`smokeOnly === true`), stop after the exact 14 noninteractive checks.
+         NEVER sends raw PID signals, NEVER accepts a synthetic PASS flag, and NEVER credits unattributed
+         external fixture output or a liveness ping alone as termination or interactive qualification evidence. */
+  if (!smokeOnly) {
+    const hasAx = probe.permissions?.accessibility === true
+    const hasIm = probe.permissions?.inputMonitoring === true
+    const hasSr = probe.permissions?.screenRecording === true
 
-  /* 11a. Genuine human-origin native Start + two-window edit on disposable fixture. */
-  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm && hasInteractiveTty) {
-    const liveTemp = mkdtempSync(join(tmpdir(), 'octopus-live-fixture-'))
-    const eventLog = join(liveTemp, 'fixture-events.jsonl')
-    const stateFile = join(liveTemp, 'fixture-state.json')
-    const fixProc = spawn(fixtureApp, ['--event-log', eventLog, '--state-file', stateFile], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { HOME: liveTemp, TMPDIR: liveTemp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
-    })
-    try {
-      await new Promise(r => setTimeout(r, 800))
-      const axLive = spawnSync(
-        helperBin,
-        ['--probe-ancestor-ax-liveness', '--pid', String(fixProc.pid), '--timeout-ms', '500'],
-        { encoding: 'utf8', timeout: 5_000 },
-      )
-      const axAliveOk = axLive.status === 0 && JSON.parse(axLive.stdout.trim()).ok === true
-      if (!axAliveOk) {
-        recordCase(
-          'line266-human-origin-native-start-and-two-window-edit',
-          true,
-          'failed',
-          `disposable fixture AX liveness check failed (pid=${String(fixProc.pid)})`,
-        )
-      } else {
-        /* Observe live fixture state file after human operator interaction; never accept a synthetic PASS flag! */
-        const stateRaw = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : null
-        const twoEditsObserved = stateRaw !== null
-          && typeof stateRaw.writeCounter === 'number' && stateRaw.writeCounter >= 2
-          && stateRaw.secureReadCounter === 0
-          && typeof stateRaw.deptValue === 'string' && stateRaw.deptValue.length > 0
-          && typeof stateRaw.contactValue === 'string' && stateRaw.contactValue.length > 0
-        recordCase(
-          'line266-human-origin-native-start-and-two-window-edit',
-          true,
-          twoEditsObserved ? 'passed' : 'skipped',
-          twoEditsObserved
-            ? `verified 2+ live fixture edits with 0 secure reads (pid=${String(fixProc.pid)})`
-            : `disposable fixture AX liveness=${String(axAliveOk)} (pid=${String(fixProc.pid)}); genuine human Start click + two-window edit outcome not yet observed in fixture log`,
-        )
+    const probeDisplayCount = () => {
+      const res = spawnSync('/usr/sbin/system_profiler', ['SPDisplaysDataType', '-json'], {
+        encoding: 'utf8',
+        timeout: 5_000,
+      })
+      if (res.status !== 0) return 1
+      try {
+        const parsed = JSON.parse(res.stdout)
+        const gpus = Array.isArray(parsed?.SPDisplaysDataType) ? parsed.SPDisplaysDataType : []
+        let count = 0
+        for (const gpu of gpus) {
+          if (Array.isArray(gpu?.spdisplays_ndrvs)) count += gpu.spdisplays_ndrvs.length
+        }
+        return count > 0 ? count : 1
+      } catch {
+        return 1
       }
-    } finally {
-      fixProc.kill('SIGTERM')
-      rmSync(liveTemp, { recursive: true, force: true })
     }
-  } else {
+
+    const detectedDisplays = probeDisplayCount()
+    const tauriBin = join(app, 'Contents/MacOS/dsh-desktop')
+
+    /* 11a. Genuine human-origin native Start + two-window edit on a signed disposable fixture. */
     recordCase(
       'line266-human-origin-native-start-and-two-window-edit',
       true,
       'skipped',
-      hasAx && hasIm
-        ? 'requires interactive TTY + explicit --interactive-fixture --fixture-app <path> with genuine human Start click (unattended run skips fail-closed)'
-        : `missing installed OS permissions (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)})`,
+      `requires interactive operator session launching seeded Host + native Start confirmation + signed disposable two-window fixture with run-correlated conditional_write evidence (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`,
     )
-  }
 
-  /* 11b. Human-origin Guide Next + Take over + Resume on floating NativeControlBarView. */
-  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm && hasInteractiveTty) {
+    /* 11b. Human-origin Guide Next + Take over + Resume on floating NativeControlBarView. */
     recordCase(
       'line266-human-origin-guide-next-and-takeover-resume',
       true,
       'skipped',
-      'requires interactive human Next / Take over / Resume clicks on floating NativeControlBarView with verified event log outcome',
+      `requires interactive operator session verifying live human-origin Next / Take over / Resume clicks on floating NativeControlBarView correlated to active run events (ax=${String(hasAx)}, im=${String(hasIm)})`,
     )
-  } else {
+
+    /* 11c. TCC permission permutations & mid-task revocation (never mutates developer host TCC). */
     recordCase(
-      'line266-human-origin-guide-next-and-takeover-resume',
+      'line266-tcc-permission-permutations-and-revocation',
       true,
       'skipped',
-      `requires interactive TTY + live human-origin Next / Take over / Resume clicks on floating NativeControlBarView (ax=${String(hasAx)}, im=${String(hasIm)})`,
+      `requires isolated macOS VM/harness testing TCC permission permutations and mid-task revocation without mutating host TCC (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`,
     )
-  }
 
-  /* 11c. TCC permission permutations & mid-task revocation (never mutates user TCC automatically). */
-  recordCase(
-    'line266-tcc-permission-permutations-and-revocation',
-    true,
-    'skipped',
-    `requires isolated macOS VM/harness TCC toggle & mid-task revocation checks without mutating host TCC (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`,
-  )
+    /* 11d. Dual-display & two-session isolation check. */
+    recordCase(
+      'line266-dual-display-and-two-session-isolation',
+      true,
+      'skipped',
+      `requires >= 2 physical displays + isolated dual-session verification host (detectedDisplays=${String(detectedDisplays)}, ax=${String(hasAx)}, im=${String(hasIm)})`,
+    )
 
-  /* 11d. Dual-display & two-session isolation check. */
-  recordCase(
-    'line266-dual-display-and-two-session-isolation',
-    true,
-    'skipped',
-    'requires physical multi-display & dual-session isolated macOS verification host',
-  )
+    /* 11e. Live Tauri shell hang & replacement Companion recovery. */
+    recordCase(
+      'line266-tauri-shell-hang-and-crash-recovery',
+      true,
+      'skipped',
+      `requires isolated live Tauri desktop shell process hang + verified watchdog teardown & replacement Companion SQLite recovery (ax=${String(hasAx)}, tauriPresent=${String(existsSync(tauriBin))})`,
+    )
 
-  /* 11e. Live Tauri shell hang (SIGSTOP) & replacement Companion recovery. */
-  recordCase(
-    'line266-tauri-shell-hang-and-crash-recovery',
-    true,
-    'skipped',
-    'requires isolated live Tauri desktop shell process SIGSTOP hang & replacement Companion startup recovery',
-  )
-
-  /* 11f. 100-trial live delayed-setter & user-interference matrix on disposable fixture. */
-  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm && hasInteractiveTty) {
+    /* 11f. 100-trial live delayed-setter & user-interference matrix on signed disposable fixture. */
     recordCase(
       'line266-delayed-setter-and-user-interference',
       true,
       'skipped',
-      'requires interactive 100-trial live interruption/delayed-setter run against disposable fixture asserting zero manual overwrites from event log',
-    )
-  } else {
-    recordCase(
-      'line266-delayed-setter-and-user-interference',
-      true,
-      'skipped',
-      `requires interactive TTY + 100-trial live interruption/delayed-setter matrix against disposable fixture (ax=${String(hasAx)}, im=${String(hasIm)})`,
+      `requires interactive 100-trial live delayed-setter & user-interference run against signed disposable fixture with run-correlated conditional_refused/manual-overwrite assertions (ax=${String(hasAx)}, im=${String(hasIm)})`,
     )
   }
+
+  const seenIds = new Set()
+  const duplicateIds = []
+  for (const c of cases) {
+    if (seenIds.has(c.id)) duplicateIds.push(c.id)
+    seenIds.add(c.id)
+  }
+  const missingIds = expectedIds.filter(id => !seenIds.has(id))
+  const unexpectedIds = [...seenIds].filter(id => !expectedIds.includes(id))
+  if (duplicateIds.length > 0) blockers.push(`duplicate case IDs: ${duplicateIds.join(', ')}`)
+  if (missingIds.length > 0) blockers.push(`missing expected case IDs: ${missingIds.join(', ')}`)
+  if (unexpectedIds.length > 0) blockers.push(`unexpected case IDs: ${unexpectedIds.join(', ')}`)
 
   const executed = cases.filter(c => c.status === 'passed' || c.status === 'failed').length
   const passed = cases.filter(c => c.status === 'passed').length
@@ -1522,8 +1580,15 @@ process.stdout.write(JSON.stringify({
   const skipped = cases.filter(c => c.status === 'skipped').length
   const requiredSkipped = cases.filter(c => c.required && c.status === 'skipped').length
 
+  const exactSuiteComplete = duplicateIds.length === 0
+    && missingIds.length === 0
+    && unexpectedIds.length === 0
+    && cases.length === expectedIds.length
+    && executed === expectedIds.length
+    && passed === expectedIds.length
+
   return {
-    ok: failed === 0 && requiredSkipped === 0,
+    ok: failed === 0 && skipped === 0 && requiredSkipped === 0 && exactSuiteComplete,
     executed,
     passed,
     failed,
@@ -1538,16 +1603,29 @@ process.stdout.write(JSON.stringify({
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2)
   const assistOnly = args.includes('--assist-only')
-  const interactiveFixture = args.includes('--interactive-fixture')
-  const fixtureIdx = args.indexOf('--fixture-app')
-  const fixtureApp = fixtureIdx !== -1 ? args[fixtureIdx + 1] : undefined
-  const appTarget = args.find((a, idx) => !a.startsWith('--') && (fixtureIdx === -1 || idx !== fixtureIdx + 1))
-  assert(appTarget, 'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-only] [--interactive-fixture --fixture-app <path>] <path/to/octopus_DSH.app>')
-  if (assistOnly) {
-    const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget, {
-      interactiveFixture,
-      ...(fixtureApp === undefined ? {} : { fixtureApp }),
-    })
+  const assistSmoke = args.includes('--assist-smoke')
+  const allowedFlags = new Set(['--assist-only', '--assist-smoke'])
+  for (const a of args) {
+    if (a.startsWith('--') && !allowedFlags.has(a)) {
+      console.error(`Unknown or unsupported option: ${a}`)
+      process.exit(1)
+    }
+  }
+  if (assistOnly && assistSmoke) {
+    console.error('Incompatible flags: --assist-smoke and --assist-only cannot be combined')
+    process.exit(1)
+  }
+  const appTarget = args.find(a => !a.startsWith('--'))
+  assert(
+    appTarget,
+    'Usage: node scripts/verify-desktop-operation-macos-installed.mjs [--assist-smoke|--assist-only] <path/to/octopus_DSH.app>',
+  )
+  if (assistSmoke) {
+    const smokeSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: true })
+    process.stdout.write(`macos-installed-assist-smoke: ${JSON.stringify(smokeSummary)}\n`)
+    if (!smokeSummary.ok) process.exit(1)
+  } else if (assistOnly) {
+    const assistSummary = await verifyInstalledMacosDesktopAssist(appTarget, { smokeOnly: false })
     process.stdout.write(`macos-installed-assist: ${JSON.stringify(assistSummary)}\n`)
     if (!assistSummary.ok) process.exit(1)
   } else {

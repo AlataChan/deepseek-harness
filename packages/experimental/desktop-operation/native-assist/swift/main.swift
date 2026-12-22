@@ -588,31 +588,123 @@ func runSelfTestCaptureMask() {
   ])
 }
 
+@MainActor
+func presentNativeRecoveryConfirmationModal(
+  i18n: SealedI18n,
+  actionId: String,
+  fieldLabel: String,
+  timeoutMs: Int32
+) -> Bool {
+  var confirmed = false
+  let app = NSApplication.shared
+  app.setActivationPolicy(.accessory)
+
+  let panel = NSWindow(
+    contentRect: NSRect(x: 0, y: 0, width: 420, height: 220),
+    styleMask: [.titled, .closable],
+    backing: .buffered,
+    defer: false
+  )
+  panel.title = i18n.text("recovery.title")
+  panel.level = .floating
+  panel.center()
+
+  let view = NativeRecoveryConfirmView(
+    i18n: i18n,
+    actionId: actionId,
+    fieldLabel: fieldLabel,
+    onConfirm: {
+      if let ev = NSApp.currentEvent?.cgEvent {
+        let f41 = ev.getIntegerValueField(.eventSourceUnixProcessID)
+        let f87 = ev.getIntegerValueField(CGEventField(rawValue: 87)!)
+        let f42 = ev.getIntegerValueField(.eventSourceUserData)
+        let f45 = ev.getIntegerValueField(.eventTargetUnixProcessID)
+        let dec = assist_classify_input_event(
+          Int64(ev.type.rawValue), f41, f87, f42, f45, false, nil, ASSIST_CONTROL_RECOVERY, 0, -1, -1
+        )
+        if dec != ASSIST_INPUT_GRANT_ACCEPTED {
+          return
+        }
+      } else {
+        /* Reject AX-without-CGEvent activation of Recovery confirmation! */
+        return
+      }
+      confirmed = true
+      NSApp.stopModal(withCode: .OK)
+    },
+    onCancel: {
+      confirmed = false
+      NSApp.stopModal(withCode: .cancel)
+    }
+  )
+
+  panel.contentView = NSHostingView(rootView: view)
+  let boundedTimeout = Double(max(100, timeoutMs)) / 1000.0
+  let timer = Timer.scheduledTimer(withTimeInterval: boundedTimeout, repeats: false) { _ in
+    MainActor.assumeIsolated {
+      confirmed = false
+      NSApp.stopModal(withCode: .abort)
+    }
+  }
+  panel.makeKeyAndOrderFront(nil)
+  NSApp.activate(ignoringOtherApps: true)
+  _ = NSApp.runModal(for: panel)
+  timer.invalidate()
+  panel.orderOut(nil)
+  return confirmed
+}
+
 func runRecoveryCheck(args: [String]) {
   var pid: Int32 = 0
+  var targetStartTimeMs: Int64 = 0
+  var targetBundleId = ""
   var controlId = ""
   var controlTitle = ""
   var windowIndex: Int32 = 0
   var windowTitle = ""
   var documentId = ""
   var axTimeout: Int32 = 1000
+  var confirmationTimeoutMs: Int32 = 60_000
   var lockPath = ""
   var leaseFd: Int32 = -1
+  var localesDir = ""
+  var locale = "zh"
+  var actionId = ""
+  var fieldLabel = ""
+  var signingModeRaw = "internal-adhoc"
+  var expectedTeamId: String? = nil
   var confirmedTerminated = false
+  var requireNativeConfirm = false
+  #if OCTOPUS_ALLOW_TEST_HARNESS
+  var testAttributionJson: String? = nil
+  #endif
 
   var i = 0
   while i < args.count {
     switch args[i] {
     case "--pid": i += 1; if i < args.count { pid = Int32(args[i]) ?? 0 }
+    case "--target-start-time-ms": i += 1; if i < args.count { targetStartTimeMs = Int64(args[i]) ?? 0 }
+    case "--target-bundle-id": i += 1; if i < args.count { targetBundleId = args[i] }
     case "--control-id": i += 1; if i < args.count { controlId = args[i] }
     case "--control-title": i += 1; if i < args.count { controlTitle = args[i] }
     case "--window-index": i += 1; if i < args.count { windowIndex = Int32(args[i]) ?? 0 }
     case "--window-title": i += 1; if i < args.count { windowTitle = args[i] }
     case "--document": i += 1; if i < args.count { documentId = args[i] }
     case "--ax-timeout-ms": i += 1; if i < args.count { axTimeout = Int32(args[i]) ?? 1000 }
+    case "--confirmation-timeout-ms": i += 1; if i < args.count { confirmationTimeoutMs = Int32(args[i]) ?? 60_000 }
     case "--lock-path": i += 1; if i < args.count { lockPath = args[i] }
     case "--lease-fd": i += 1; if i < args.count { leaseFd = Int32(args[i]) ?? -1 }
+    case "--locales-dir": i += 1; if i < args.count { localesDir = args[i] }
+    case "--locale": i += 1; if i < args.count { locale = args[i] }
+    case "--action-id": i += 1; if i < args.count { actionId = args[i] }
+    case "--field-label": i += 1; if i < args.count { fieldLabel = args[i] }
+    case "--signing-mode": i += 1; if i < args.count { signingModeRaw = args[i] }
+    case "--team-id": i += 1; if i < args.count { expectedTeamId = args[i] }
     case "--confirmed-terminated": confirmedTerminated = true
+    case "--require-native-confirm": requireNativeConfirm = true
+    #if OCTOPUS_ALLOW_TEST_HARNESS
+    case "--test-recovery-attribution": i += 1; if i < args.count { testAttributionJson = args[i] }
+    #endif
     default: break
     }
     i += 1
@@ -620,22 +712,120 @@ func runRecoveryCheck(args: [String]) {
 
   /* Mandatory lock, identity, and termination preconditions for local recovery checks (plan line 228). */
   guard confirmedTerminated else {
-    emitJSON(["ok": false, "error": "recovery check requires confirmed original task termination (--confirmed-terminated)"])
+    emitJSON(["ok": false, "status": "unavailable", "error": "recovery check requires confirmed original task termination (--confirmed-terminated)"])
     exit(1)
   }
   guard !lockPath.isEmpty, leaseFd >= 0 else {
-    emitJSON(["ok": false, "error": "recovery check requires mandatory canonical --lock-path and --lease-fd"])
+    emitJSON(["ok": false, "status": "unavailable", "error": "recovery check requires mandatory canonical --lock-path and --lease-fd"])
     exit(2)
   }
-  guard !controlId.isEmpty else {
-    emitJSON(["ok": false, "error": "recovery check requires exact --control-id"])
+  guard pid > 1, !controlId.isEmpty, !documentId.isEmpty else {
+    emitJSON(["ok": false, "status": "manual-inspection", "error": "recovery check requires validated pid, canonical document, and control-id"])
     exit(1)
   }
 
   var errBuf = [CChar](repeating: 0, count: 256)
   if !assist_verify_lock_fd(leaseFd, lockPath, &errBuf, errBuf.count) {
-    emitJSON(["ok": false, "error": String(cString: errBuf)])
+    emitJSON(["ok": false, "status": "unavailable", "error": String(cString: errBuf)])
     exit(2)
+  }
+
+  if requireNativeConfirm {
+    guard let sm = parseSigningModeStrict(signingModeRaw) else {
+      emitJSON(["ok": false, "status": "unavailable", "error": "invalid signing mode"])
+      exit(1)
+    }
+    var selfCs = AssistCodeSignInfo()
+    if !assist_verify_codesign_pid(getpid(), sm, expectedTeamId, &selfCs) {
+      emitJSON(["ok": false, "status": "unavailable", "error": "helper code signature verification failed"])
+      exit(1)
+    }
+  }
+
+  /* Revalidate live original application instance (PID + startTimeMs + bundleIdentifier) BEFORE confirmation! */
+  func verifyOriginalAppInstance() -> Bool {
+    var procInfo = AssistProcessInfo()
+    guard assist_get_process_info(pid, &procInfo) else { return false }
+    if targetStartTimeMs > 0 {
+      let actualStartMs = Int64(procInfo.start_sec) * 1000 + Int64(procInfo.start_usec / 1000)
+      if abs(actualStartMs - targetStartTimeMs) > 2000 {
+        return false
+      }
+    }
+    if !targetBundleId.isEmpty {
+      guard let running = NSRunningApplication(processIdentifier: pid),
+            running.bundleIdentifier == targetBundleId else {
+        return false
+      }
+    }
+    return true
+  }
+
+  if (targetStartTimeMs > 0 || !targetBundleId.isEmpty) && !verifyOriginalAppInstance() {
+    emitJSON(["ok": false, "status": "manual-inspection", "detail": "original target app instance is no longer running"])
+    exit(0)
+  }
+
+  if requireNativeConfirm {
+    guard !actionId.isEmpty, !fieldLabel.isEmpty else {
+      emitJSON(["ok": false, "status": "unavailable", "error": "native recovery confirmation requires actionId and sanitized fieldLabel"])
+      exit(1)
+    }
+    #if OCTOPUS_ALLOW_TEST_HARNESS
+    if let attrStr = testAttributionJson,
+       let attrData = attrStr.data(using: .utf8),
+       let attr = try? JSONDecoder().decode(TestAttribution.self, from: attrData) {
+      let dec = assist_classify_input_event(
+        1, attr.f41, attr.f87, attr.f42, attr.f45, attr.isAxWithoutCgEvent, nil, parseControlKind(attr.controlKind), 0, -1, -1
+      )
+      if dec != ASSIST_INPUT_GRANT_ACCEPTED {
+        emitJSON(["ok": false, "status": "cancelled", "detail": "recovery confirmation rejected synthetic or non-human attribution"])
+        exit(0)
+      }
+    } else {
+      guard !localesDir.isEmpty,
+            let i18n = try? SealedI18n(localeRaw: locale, localesDirectory: URL(fileURLWithPath: localesDir), expectedSha256: nil) else {
+        emitJSON(["ok": false, "status": "unavailable", "error": "failed to load sealed recovery locales"])
+        exit(1)
+      }
+      let accepted = MainActor.assumeIsolated {
+        presentNativeRecoveryConfirmationModal(
+          i18n: i18n,
+          actionId: actionId,
+          fieldLabel: fieldLabel,
+          timeoutMs: confirmationTimeoutMs
+        )
+      }
+      if !accepted {
+        emitJSON(["ok": false, "status": "cancelled", "detail": "user cancelled or timed out local recovery confirmation"])
+        exit(0)
+      }
+    }
+    #else
+    guard !localesDir.isEmpty,
+          let i18n = try? SealedI18n(localeRaw: locale, localesDirectory: URL(fileURLWithPath: localesDir), expectedSha256: nil) else {
+      emitJSON(["ok": false, "status": "unavailable", "error": "failed to load sealed recovery locales"])
+      exit(1)
+    }
+    let accepted = MainActor.assumeIsolated {
+      presentNativeRecoveryConfirmationModal(
+        i18n: i18n,
+        actionId: actionId,
+        fieldLabel: fieldLabel,
+        timeoutMs: confirmationTimeoutMs
+      )
+    }
+    if !accepted {
+      emitJSON(["ok": false, "status": "cancelled", "detail": "user cancelled or timed out local recovery confirmation"])
+      exit(0)
+    }
+    #endif
+  }
+
+  /* Re-check original target app instance right after confirmation to prevent TOCTOU PID reuse! */
+  if (targetStartTimeMs > 0 || !targetBundleId.isEmpty) && !verifyOriginalAppInstance() {
+    emitJSON(["ok": false, "status": "manual-inspection", "detail": "original target app instance changed during confirmation"])
+    exit(0)
   }
 
   var isEmpty = false
@@ -648,9 +838,20 @@ func runRecoveryCheck(args: [String]) {
     axTimeout,
     &isEmpty, &shaBuf, shaBuf.count, &detailBuf, detailBuf.count
   )
+  if requireNativeConfirm {
+    /* Sanitized local recovery result ONLY: never emit raw field value or hashes to Host/remote! */
+    if ok {
+      emitJSON(["ok": true, "status": "checked", "empty": isEmpty])
+    } else {
+      emitJSON(["ok": false, "status": "manual-inspection", "detail": String(cString: detailBuf)])
+    }
+    exit(0)
+  }
   emitJSON([
     "ok": ok,
+    "status": ok ? "checked" : "manual-inspection",
     "isEmpty": isEmpty,
+    "empty": isEmpty,
     "valueSha256": String(cString: shaBuf),
     "detail": String(cString: detailBuf),
   ])

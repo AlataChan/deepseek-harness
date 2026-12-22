@@ -717,37 +717,78 @@ static bool register_observed_control(
   return true;
 }
 
-/* Canonicalize an unambiguous document identity (file:// URL or absolute path).
-   Rejects empty strings, bare basenames, window titles, and relative paths. */
+/* Normalize an absolute POSIX path without stripping leading or trailing whitespace.
+   Resolves `.` and `..` segments and collapses redundant slashes while preserving exact
+   literal filename bytes (so `/tmp/fixtureA` and `/tmp/fixtureA ` remain strictly distinct). */
+static NSString *normalize_posix_abs_path(NSString *fsPath) {
+  if (fsPath == nil || fsPath.length == 0 || ![fsPath hasPrefix:@"/"]) return nil;
+  NSArray<NSString *> *parts = [fsPath componentsSeparatedByString:@"/"];
+  NSMutableArray<NSString *> *stack = [NSMutableArray arrayWithCapacity:parts.count];
+  for (NSString *seg in parts) {
+    if (seg.length == 0 || [seg isEqualToString:@"."]) continue;
+    if ([seg isEqualToString:@".."]) {
+      if (stack.count > 0) [stack removeLastObject];
+      continue;
+    }
+    [stack addObject:seg];
+  }
+  if (stack.count == 0) return @"/";
+  return [@"/" stringByAppendingString:[stack componentsJoinedByString:@"/"]];
+}
+
+/* Canonicalize an unambiguous local document identity (`file://` URL with empty/localhost
+   authority or absolute POSIX path). Never trims leading/trailing whitespace so distinct
+   paths such as `fixtureA` and `fixtureA ` never collide. Rejects empty strings, embedded
+   NUL bytes, remote `file://` hosts, query/fragment/credential components, bare basenames,
+   window titles, and relative paths. */
 static NSString *canonicalize_document_identity(NSString *raw) {
-  if (raw == nil) return nil;
-  NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-  if (trimmed.length == 0) return nil;
+  if (raw == nil || raw.length == 0) return nil;
+  if ([raw rangeOfString:@"\0"].location != NSNotFound) return nil;
+
   NSString *fsPath = nil;
-  if ([trimmed hasPrefix:@"file://"]) {
-    NSURL *u = [NSURL URLWithString:trimmed];
-    if (u == nil || !u.isFileURL || u.path.length == 0) return nil;
-    fsPath = u.path;
-  } else if ([trimmed hasPrefix:@"/"]) {
-    fsPath = trimmed;
+  if ([raw hasPrefix:@"file://"]) {
+    /* Reject unencoded leading/trailing ASCII whitespace or control chars in file:// URIs. */
+    unichar firstCh = [raw characterAtIndex:0];
+    unichar lastCh = [raw characterAtIndex:raw.length - 1];
+    if (firstCh <= 0x20 || lastCh <= 0x20) return nil;
+    NSURLComponents *comps = [NSURLComponents componentsWithString:raw];
+    if (comps == nil || ![comps.scheme.lowercaseString isEqualToString:@"file"]) return nil;
+    if (comps.query != nil || comps.fragment != nil || comps.user != nil
+        || comps.password != nil || comps.port != nil) {
+      return nil;
+    }
+    NSString *host = comps.host;
+    if (host != nil && host.length > 0 && ![host.lowercaseString isEqualToString:@"localhost"]) {
+      /* Remote authority (e.g. file://remote-host/tmp/a) is NEVER a local document identity! */
+      return nil;
+    }
+    NSString *decodedPath = comps.path;
+    if (decodedPath == nil || decodedPath.length == 0 || ![decodedPath hasPrefix:@"/"]) return nil;
+    if ([decodedPath rangeOfString:@"\0"].location != NSNotFound) return nil;
+    fsPath = decodedPath;
+  } else if ([raw hasPrefix:@"/"]) {
+    fsPath = raw;
   } else {
     /* Bare basename, title, or non-file scheme is NEVER a unique document identity! */
     return nil;
   }
-  NSString *standardized = [fsPath stringByStandardizingPath];
-  if (standardized.length == 0 || ![standardized hasPrefix:@"/"]) return nil;
+
+  NSString *standardized = normalize_posix_abs_path(fsPath);
+  if (standardized == nil || standardized.length == 0 || ![standardized hasPrefix:@"/"]) return nil;
   char resolved[PATH_MAX];
-  if (realpath(standardized.UTF8String, resolved) != NULL) {
+  const char *utf8Path = standardized.UTF8String;
+  if (utf8Path == NULL) return nil;
+  if (realpath(utf8Path, resolved) != NULL) {
     standardized = [NSString stringWithUTF8String:resolved];
   } else {
     /* Canonicalize macOS /tmp -> /private/tmp prefix even when a virtual/nonexistent path is tested. */
-    if ([standardized hasPrefix:@"/tmp/"]) {
+    if ([standardized hasPrefix:@"/tmp/"] || [standardized isEqualToString:@"/tmp"]) {
       standardized = [@"/private" stringByAppendingString:standardized];
-    } else if ([standardized hasPrefix:@"/var/"]) {
+    } else if ([standardized hasPrefix:@"/var/"] || [standardized isEqualToString:@"/var"]) {
       standardized = [@"/private" stringByAppendingString:standardized];
     }
   }
-  NSURL *canonUrl = [NSURL fileURLWithPath:standardized];
+  NSURL *canonUrl = [NSURL fileURLWithPath:standardized isDirectory:NO];
   return canonUrl.absoluteString;
 }
 

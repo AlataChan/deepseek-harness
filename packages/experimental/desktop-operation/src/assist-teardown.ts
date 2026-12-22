@@ -278,6 +278,9 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
   if (!Array.isArray(rec.legacyLockPaths) || !rec.legacyLockPaths.every(item => typeof item === 'string')) {
     return undefined
   }
+  if (rec.sessionId !== undefined && !isNonEmptyStr(rec.sessionId)) {
+    return undefined
+  }
 
   /* Enforce phase-specific mandatory identity fields. */
   if (rec.phase === 'supervisor-spawned' || rec.phase === 'helper-published') {
@@ -296,6 +299,7 @@ export function parseActiveTeardownRecord(raw: string | undefined): ActiveTeardo
   return {
     schemaVersion: 1,
     runId: rec.runId,
+    ...(isNonEmptyStr(rec.sessionId) ? { sessionId: rec.sessionId } : {}),
     phase: rec.phase,
     createdAtMs: rec.createdAtMs,
     canonicalLockPath: rec.canonicalLockPath,
@@ -394,17 +398,25 @@ async function removeRunIdMatchedArtifacts(
   }
 }
 
+/** Optional durability handoff hook executed after physical teardown confirms and before `active-teardown.json` is unlinked. */
+export interface TeardownHandoffOptions {
+  /** Durable proof callback (e.g. writing `pending-confirmations/<runId>.json`) that must succeed before record removal. */
+  readonly onBeforeRemoveRecord?: (record: ActiveTeardownRecord) => Promise<void>
+}
+
 /**
  * Execute live-owner teardown for an active assistance run within one shared monotonic deadline.
  * Validates fresh process + PGID identity immediately before every `SIGSTOP`, `SIGTERM`, and
  * delayed `SIGKILL`, retires each PGID permanently once observed absent (`ESRCH`), requires
  * confirmed stopped/exited supervisor state before descendant reconciliation, never signals
- * ambiguous same-UID `tokenFd` readers or incomplete scans, and enforces the monotonic deadline
- * after every blocking scan before `runId`-matched cleanup.
+ * ambiguous same-UID `tokenFd` readers or incomplete scans, runs any durable handoff callback
+ * BEFORE removing `active-teardown.json`, and enforces the monotonic deadline after every
+ * blocking scan before `runId`-matched cleanup.
  * @param recordPath - path to `active-teardown.json`.
  * @param record - active run teardown record.
  * @param budget - shared monotonic deadline and grace timing.
  * @param ops - injectable OS and filesystem probes.
+ * @param options - optional pre-removal durability handoff hook.
  * @returns structured {@link TeardownResult}.
  */
 export async function teardownLiveAssistRun(
@@ -412,6 +424,7 @@ export async function teardownLiveAssistRun(
   record: ActiveTeardownRecord,
   budget: { readonly deadlineMs: number; readonly shutdownGraceMs: number },
   ops: TeardownPlatformOps,
+  options?: TeardownHandoffOptions,
 ): Promise<TeardownResult> {
   if (parseActiveTeardownRecord(JSON.stringify(record)) === undefined) {
     return {
@@ -438,7 +451,9 @@ export async function teardownLiveAssistRun(
     requireRecoveryFds: boolean,
   ): boolean => {
     if (expectedPgid !== undefined && retiredPgids.has(expectedPgid)) return false
+    if (ops.nowMs() > budget.deadlineMs) return false
     const probe = ops.inspectProcess(targetPid, { tokenDev: record.tokenDev, tokenInode: record.tokenInode })
+    if (ops.nowMs() > budget.deadlineMs) return false
     if (!matchesExpectedIdentity(probe, expectedPgid, expectedStartTime, expectedPath, requireRecoveryFds)) {
       return false
     }
@@ -585,6 +600,31 @@ export async function teardownLiveAssistRun(
     }
   }
 
+  if (options?.onBeforeRemoveRecord !== undefined) {
+    try {
+      await options.onBeforeRemoveRecord(record)
+    } catch (error: unknown) {
+      return {
+        confirmed: false,
+        removedRecord: false,
+        unpublishedQuiescent,
+        ambiguousHoldersDetected: false,
+        signalsSent,
+        reason: `durable teardown handoff failed before removing active-teardown.json: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    if (ops.nowMs() > budget.deadlineMs) {
+      return {
+        confirmed: false,
+        removedRecord: false,
+        unpublishedQuiescent,
+        ambiguousHoldersDetected: false,
+        signalsSent,
+        reason: 'live teardown exceeded monotonic deadline during durable handoff',
+      }
+    }
+  }
+
   const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
   if (!removed) {
     return {
@@ -611,17 +651,20 @@ export async function teardownLiveAssistRun(
  * Replacement Companion startup reconciliation when `active-teardown.json` survives a crash or 5 s exit.
  * Distinguishes genuinely absent records from malformed/unreadable records (failing closed on any invalid
  * record), retires PGIDs permanently on first `ESRCH`, refuses to signal during incomplete scans or PGID
- * mismatches, enforces one monotonic deadline across every blocking scan, and removes `active-teardown.json`
- * ONLY when `runId` still matches and cleanup succeeds.
+ * mismatches, enforces one monotonic deadline across every blocking scan, runs any durable handoff
+ * callback BEFORE removing `active-teardown.json`, and removes `active-teardown.json` ONLY when `runId`
+ * still matches and cleanup succeeds.
  * @param recordPath - path to `active-teardown.json`.
  * @param attemptBudgetMs - bounded duration per reconciliation attempt (`replacementReconcileAttemptMs`).
  * @param ops - injectable OS and filesystem probes.
+ * @param options - optional pre-removal durability handoff hook.
  * @returns structured {@link TeardownResult}.
  */
 export async function reconcileReplacementTeardown(
   recordPath: string,
   attemptBudgetMs: number,
   ops: TeardownPlatformOps,
+  options?: TeardownHandoffOptions,
 ): Promise<TeardownResult> {
   const deadlineMs = ops.nowMs() + attemptBudgetMs
   const readRes = await readActiveTeardownRecord(recordPath, ops)
@@ -684,14 +727,17 @@ export async function reconcileReplacementTeardown(
     }
 
     for (const holder of scan.holders) {
+      if (ops.nowMs() > deadlineMs) break
       if (retiredPgids.has(holder.pgid)) continue
       const probe = ops.inspectProcess(holder.pid, { tokenDev: record.tokenDev, tokenInode: record.tokenInode })
+      if (ops.nowMs() > deadlineMs) break
       if (matchesExpectedIdentity(probe, holder.pgid, holder.startTime, holder.executablePath, true)) {
         const rc = ops.signalProcess(-holder.pgid, 'SIGKILL')
         if (rc === 'ok') signalsSent.push({ target: -holder.pgid, signal: 'SIGKILL' })
         else retiredPgids.add(holder.pgid)
       }
     }
+    if (ops.nowMs() > deadlineMs) break
 
     const checkAndKillPgid = (
       pid: number | undefined,
@@ -699,15 +745,19 @@ export async function reconcileReplacementTeardown(
       startTime: string | undefined,
       exePath: string | undefined,
     ): boolean => {
+      if (ops.nowMs() > deadlineMs) return true
       if (!isPgidAliveAndActive(pgid, retiredPgids, ops)) return false
+      if (ops.nowMs() > deadlineMs) return true
       if (pid !== undefined && pgid !== undefined) {
         const probe = ops.inspectProcess(pid, { tokenDev: record.tokenDev, tokenInode: record.tokenInode })
+        if (ops.nowMs() > deadlineMs) return true
         if (matchesExpectedIdentity(probe, pgid, startTime, exePath, true)) {
           const rc = ops.signalProcess(-pgid, 'SIGKILL')
           if (rc === 'ok') signalsSent.push({ target: -pgid, signal: 'SIGKILL' })
           else retiredPgids.add(pgid)
         }
       }
+      if (ops.nowMs() > deadlineMs) return true
       return isPgidAliveAndActive(pgid, retiredPgids, ops)
     }
 
@@ -717,12 +767,14 @@ export async function reconcileReplacementTeardown(
       record.supervisorStartTime,
       record.supervisorPath,
     )
+    if (ops.nowMs() > deadlineMs) break
     const helperAlive = checkAndKillPgid(
       record.helperPid,
       record.helperPgid,
       record.helperStartTime,
       record.helperPath,
     )
+    if (ops.nowMs() > deadlineMs) break
 
     const allLocks = [record.canonicalLockPath, ...record.legacyLockPaths]
     let locksClean = true
@@ -744,6 +796,23 @@ export async function reconcileReplacementTeardown(
       : !supAlive && !helperAlive
 
     if (scan.holders.length === 0 && pgidsClear && locksClean) {
+      if (options?.onBeforeRemoveRecord !== undefined) {
+        try {
+          await options.onBeforeRemoveRecord(record)
+        } catch (error: unknown) {
+          return {
+            confirmed: false,
+            removedRecord: false,
+            unpublishedQuiescent: false,
+            ambiguousHoldersDetected: false,
+            signalsSent,
+            reason: `durable teardown handoff failed before removing active-teardown.json: ${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
+        if (ops.nowMs() > deadlineMs) {
+          break
+        }
+      }
       const removed = await removeRunIdMatchedArtifacts(recordPath, record.runId, record.tokenPath, ops)
       if (ops.nowMs() > deadlineMs) {
         break

@@ -150,3 +150,42 @@ struct NativeControlBarView: View {
     .frame(minWidth: 360)
   }
 }
+
+/// Native SwiftUI modal requiring explicit local human confirmation before one-use post-termination
+/// field recovery inspection (plan line 228). Displays ONLY sanitized actionId and static fieldLabel.
+struct NativeRecoveryConfirmView: View {
+  let i18n: SealedI18n
+  let actionId: String
+  let fieldLabel: String
+  let onConfirm: () -> Void
+  let onCancel: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(i18n.text("recovery.title"))
+        .font(.headline)
+      Text(i18n.text("recovery.subtitle"))
+        .font(.caption)
+        .foregroundColor(.secondary)
+
+      VStack(alignment: .leading, spacing: 4) {
+        Text(i18n.text("recovery.actionIdLabel")).font(.caption).foregroundColor(.secondary)
+        Text(actionId).font(.body.monospaced())
+      }
+
+      VStack(alignment: .leading, spacing: 4) {
+        Text(i18n.text("recovery.fieldLabel")).font(.caption).foregroundColor(.secondary)
+        Text(fieldLabel).font(.body)
+      }
+
+      HStack {
+        Spacer()
+        Button(i18n.text("recovery.cancelButton"), action: onCancel)
+        Button(i18n.text("recovery.confirmButton"), action: onConfirm)
+          .keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(16)
+    .frame(width: 420)
+  }
+}

@@ -301,7 +301,7 @@ process.exit(0)
       ], { encoding: 'utf8' })
       expect(badRec.status).not.toBe(0)
 
-      /* Run post-termination local --recovery-check under lease.fd with exact window title (zero model calls!). */
+      /* Run post-termination local --recovery-check under lease.fd with exact window title and canonical document (zero model calls!). */
       const recCheck = await new Promise<{ code: number; stdout: string }>((res) => {
         const child = spawn(helperBin, [
           '--recovery-check',
@@ -309,6 +309,7 @@ process.exit(0)
           '--control-id', 'fixture-dept-field',
           '--window-index', String(deptWinIdx),
           '--window-title', '报名表草稿',
+          '--document', 'file:///tmp/octopus-fixture/form.draft',
           '--lock-path', lockPath,
           '--lease-fd', '3',
           '--confirmed-terminated',

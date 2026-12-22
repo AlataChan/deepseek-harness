@@ -25,6 +25,7 @@ import {
   createDarwinTeardownPlatformOps,
   deriveSealedAppBundlePaths,
   DesktopAssistService,
+  parseLsofDescriptorOutput,
   type CarrierShellLivenessChannel,
   type DesktopAssistHostOps,
 } from '../src/assist-host.ts'
@@ -40,6 +41,7 @@ import {
   createRunTokenFile,
   launchTokenPath,
   listPendingTeardownConfirmations,
+  parseActiveTeardownRecord,
   posixFsTeardownOps,
   publishActiveTeardownRecord,
   publishPendingTeardownConfirmation,
@@ -301,11 +303,11 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
 
     /* 6. Empty, omitted, bare-basename, and window-title document scopes MUST fail closed! */
     const cleanScopeSvc = new DesktopAssistService({}, [], makeOps({ shellLivenessChannel: fakeChannel, sealedPolicy: enabledPolicy }))
+    const { allowedDocuments: _omittedAllowedDocuments, ...baseReqWithoutDocs } = baseReq
     for (const badDocs of [undefined, [], ['fixtureA'], ['报名表草稿'], ['relative/doc.txt']]) {
-      expect(await cleanScopeSvc.launchTask({
-        ...baseReq,
-        ...(badDocs === undefined ? { allowedDocuments: undefined } : { allowedDocuments: badDocs }),
-      })).toMatchObject({
+      expect(await cleanScopeSvc.launchTask(
+        badDocs === undefined ? baseReqWithoutDocs : { ...baseReqWithoutDocs, allowedDocuments: badDocs },
+      )).toMatchObject({
         ok: false,
         code: 'INVALID_DOCUMENT_SCOPE',
       })
@@ -1023,6 +1025,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       platform: () => 'darwin',
       arch: () => 'arm64',
       teardownOps: makeFakeTeardownOps(),
+      verifyCarrierAncestry: () => false,
     })
 
     /* 1. While locked, reconcilePendingRun MUST fail closed (confirmed=false), retain durable proof, and NOT prematurely confirm! */
@@ -1048,5 +1051,494 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       expect(row?.teardownConfirmed).toBe(true)
       expect(row?.appDisplayName).toBe('Busy Recovery Fixture')
     }
+  })
+
+  it('preserves trailing whitespace in canonical document identity and rejects remote file:// authorities and queries', () => {
+    const plain = canonicalizeDocumentScopeIdentity('/tmp/fixtureA')
+    const trailingSpace = canonicalizeDocumentScopeIdentity('/tmp/fixtureA ')
+    expect(plain).toBe('file:///private/tmp/fixtureA')
+    expect(trailingSpace).toBe('file:///private/tmp/fixtureA%20')
+    expect(plain).not.toBe(trailingSpace)
+
+    /* Localhost authority is equivalent to local file://, while remote authority MUST be rejected. */
+    expect(canonicalizeDocumentScopeIdentity('file://localhost/tmp/fixtureA')).toBe(plain)
+    expect(canonicalizeDocumentScopeIdentity('file://remote.example/tmp/fixtureA')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file://192.168.1.50/tmp/fixtureA')).toBeUndefined()
+
+    /* Unencoded whitespace, query, fragment, credentials, or NUL in file:// URIs MUST fail closed. */
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA ')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity(' file:///tmp/fixtureA')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA?x=1')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA#top')).toBeUndefined()
+    expect(canonicalizeDocumentScopeIdentity('/tmp/fixtureA\0bad')).toBeUndefined()
+  })
+
+  it('round-trips sessionId in parseActiveTeardownRecord and writes pending proof BEFORE unlinking active-teardown.json', async () => {
+    const home = await makeTempDir()
+    const appData = join(home, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    writer.recordTaskStart({
+      sessionId: 'sess-handoff-1',
+      createdAtMs: 2000,
+      appDisplayName: 'Handoff Fixture',
+      mode: 'edit',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 5151, startTimeMs: 2000, bundleId: 'dev.octopus.two-window' },
+    })
+    writer.close()
+
+    const recPath = activeTeardownPath(appData)
+    const tokenPath = launchTokenPath(appData, 'run-handoff-1')
+    const rec = {
+      schemaVersion: 1 as const,
+      runId: 'run-handoff-1',
+      sessionId: 'sess-handoff-1',
+      phase: 'helper-published' as const,
+      createdAtMs: Date.now(),
+      canonicalLockPath: join(appData, 'agent-desktop.lock'),
+      legacyLockPaths: [],
+      tokenPath,
+      tokenDev: '1',
+      tokenInode: '2',
+      supervisorPid: 9101,
+      supervisorPgid: 9101,
+      supervisorStartTime: 'Mon Dec 22 00:00:00 2026',
+      supervisorPath: '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      helperPid: 9102,
+      helperPgid: 9102,
+      helperStartTime: 'Mon Dec 22 00:00:00 2026',
+      helperPath: '/Applications/octopus_DSH.app/Contents/Helpers/octopus-assist-helper',
+    }
+    const decoded = parseActiveTeardownRecord(JSON.stringify(rec))
+    expect(decoded?.sessionId).toBe('sess-handoff-1')
+    expect(parseActiveTeardownRecord(JSON.stringify({ ...rec, sessionId: '   ' }))).toBeUndefined()
+
+    const baseFs = posixFsTeardownOps
+    await publishActiveTeardownRecord(recPath, rec, baseFs)
+
+    /* Verify ordering: pending-confirmations/<runId>.json MUST exist BEFORE active-teardown.json is unlinked! */
+    let pendingExistedBeforeUnlink = false
+    const orderedOps: TeardownPlatformOps = {
+      ...baseFs,
+      nowMs: () => Date.now(),
+      sleep: () => Promise.resolve(),
+      inspectProcess: () => undefined,
+      probeProcessGroupAlive: () => false,
+      signalProcess: () => 'esrch',
+      waitpidNoHang: () => 'exited',
+      scanTokenHolders: async () => ({ complete: true, holders: [] }),
+      probeSentinelEof: async () => true,
+      probeFlockFree: async () => true,
+      unlinkIfExists: async (p: string) => {
+        if (p === recPath) {
+          const pendingNow = await listPendingTeardownConfirmations(appData)
+          pendingExistedBeforeUnlink = pendingNow.some(item => item.record.sessionId === 'sess-handoff-1')
+        }
+        await baseFs.unlinkIfExists(p)
+      },
+    }
+
+    const svc = new DesktopAssistService({}, [], {
+      execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: orderedOps,
+      verifyCarrierAncestry: () => false,
+    })
+
+    const res = await svc.reconcilePendingRun()
+    expect(res.confirmed).toBe(true)
+    expect(pendingExistedBeforeUnlink).toBe(true)
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(0)
+    const snap = await svc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(snap.status).toBe('ok')
+    if (snap.status === 'ok') {
+      expect(snap.tasks.find(t => t.sessionId === 'sess-handoff-1')?.teardownConfirmed).toBe(true)
+    }
+  })
+
+  it('retains pending confirmation proof when DB is missing, task row is absent, or SQLite trigger blocks UPDATE', async () => {
+    const home = await makeTempDir()
+    const appData = join(home, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+
+    await publishPendingTeardownConfirmation(appData, {
+      schemaVersion: 1,
+      runId: 'run-missing-db-1',
+      sessionId: 'sess-missing-db-1',
+      physicalTeardownConfirmedAtMs: Date.now(),
+    })
+
+    const makeProofSvc = (dshHomeDir: string) => new DesktopAssistService({}, [], {
+      execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => dshHomeDir,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeFakeTeardownOps(),
+      verifyCarrierAncestry: () => false,
+    })
+
+    /* 1. Missing SQLite DB MUST retain proof and return confirmed=false. */
+    const missingDbRes = await makeProofSvc(home).reconcilePendingRun()
+    expect(missingDbRes.confirmed).toBe(false)
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(1)
+
+    /* 2. Present DB but missing task row MUST retain proof and return confirmed=false. */
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    writer.close()
+    const missingRowRes = await makeProofSvc(home).reconcilePendingRun()
+    expect(missingRowRes.confirmed).toBe(false)
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(1)
+
+    /* 3. Task row exists, but BEFORE UPDATE RAISE(IGNORE) trigger blocks commit -> MUST retain proof! */
+    const writer2 = await AssistActionsWriter.open(dbPath, 100)
+    writer2.recordTaskStart({
+      sessionId: 'sess-missing-db-1',
+      createdAtMs: 3000,
+      appDisplayName: 'Trigger Fixture',
+      mode: 'edit',
+      teardownConfirmed: false,
+    })
+    writer2.close()
+
+    const rawDb = new DatabaseSync(dbPath)
+    cleanups.push(async () => { try { rawDb.close() } catch { /* closed */ } })
+    rawDb.exec(`
+      CREATE TRIGGER block_teardown_update
+      BEFORE UPDATE ON "u_desktop_assist_actions_tasks"
+      BEGIN
+        SELECT RAISE(IGNORE);
+      END
+    `)
+
+    const triggerRes = await makeProofSvc(home).reconcilePendingRun()
+    expect(triggerRes.confirmed).toBe(false)
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(1)
+
+    /* 4. Drop blocker trigger -> reconcilePendingRun commits durably and cleans up proof. */
+    rawDb.exec('DROP TRIGGER block_teardown_update')
+    rawDb.close()
+
+    const okRes = await makeProofSvc(home).reconcilePendingRun()
+    expect(okRes.confirmed).toBe(true)
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(0)
+  })
+
+  it('implements agreed readRecoveryActions and runRecoveryCheck with strict sanitization, orphaned isolation, and lease enforcement', async () => {
+    const home = await makeTempDir()
+    const appData = join(home, 'app-data')
+    const sessionsDir = join(home, 'sessions', '_no-cwd')
+    await mkdir(appData, { recursive: true })
+    await mkdir(sessionsDir, { recursive: true })
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+
+    /* Seed one present session JSONL with one succeeded and one aborted tool/result, plus one truly orphaned session! */
+    const presentSessionId = SessionId('sess-rec-present-1')
+    const orphanedSessionId = SessionId('sess-rec-orphan-1')
+    await writeFile(
+      join(sessionsDir, `${presentSessionId}.jsonl`),
+      [
+        JSON.stringify({ version: 4, id: presentSessionId, createdAt: 1000, isSeeded: false, agentPreset: DESKTOP_ASSIST_PRESET_ID }),
+        JSON.stringify({ type: 'tool/result', seq: 1, time: 1010, data: { callId: 'tc-ver', status: 'ok' } }),
+        JSON.stringify({ type: 'tool/result', seq: 2, time: 1020, data: { callId: 'tc-cancel', status: 'aborted' } }),
+      ].join('\n') + '\n',
+    )
+
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    writer.recordTaskStart({
+      sessionId: presentSessionId,
+      createdAtMs: 1000,
+      appDisplayName: 'Recovery Fixture',
+      mode: 'edit',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 4444, startTimeMs: 123456, bundleId: 'dev.octopus.two-window' },
+    })
+    writer.persistPrepared({
+      actionId: 'act-ver',
+      sessionId: presentSessionId,
+      toolCallId: 'tc-ver',
+      fieldLabel: 'Department\nLabel',
+      windowRef: 'win_0_r1',
+      controlRef: 'ctrl_1',
+      documentId: 'file:///tmp/fixtureA',
+      controlIdentifier: 'dept-field',
+      sanitizedEvidence: 'prep',
+      createdAtMs: 1001,
+      updatedAtMs: 1001,
+    })
+    writer.persistFinalPhase('act-ver', 'verified', 'ok', 1002)
+
+    writer.persistPrepared({
+      actionId: 'act-cancel',
+      sessionId: presentSessionId,
+      toolCallId: 'tc-cancel',
+      fieldLabel: 'Contact',
+      windowRef: 'win_1_r1',
+      controlRef: 'ctrl_2',
+      documentId: 'file:///tmp/fixtureB',
+      controlIdentifier: 'contact-field',
+      sanitizedEvidence: 'prep',
+      createdAtMs: 1003,
+      updatedAtMs: 1003,
+    })
+    writer.persistFinalPhase('act-cancel', 'verified', 'ok', 1004)
+
+    writer.persistPrepared({
+      actionId: 'act-unresolved',
+      sessionId: presentSessionId,
+      toolCallId: 'tc-unresolved',
+      fieldLabel: 'Notes\tField',
+      windowRef: 'win_1_r2',
+      controlRef: 'ctrl_3',
+      documentId: '/tmp/fixtureB',
+      controlIdentifier: 'notes-field',
+      sanitizedEvidence: 'prep',
+      createdAtMs: 1005,
+      updatedAtMs: 1005,
+    })
+
+    writer.recordTaskStart({
+      sessionId: orphanedSessionId,
+      createdAtMs: 2000,
+      appDisplayName: 'Orphaned Fixture',
+      mode: 'edit',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 5555, startTimeMs: 234567, bundleId: 'dev.octopus.two-window' },
+    })
+    writer.persistPrepared({
+      actionId: 'act-orphan-1',
+      sessionId: orphanedSessionId,
+      toolCallId: 'tc-orphan-1',
+      fieldLabel: 'Orphaned Field',
+      windowRef: 'win_0_r1',
+      controlRef: 'ctrl_9',
+      documentId: 'file:///tmp/orphan.draft',
+      controlIdentifier: 'orphan-field',
+      sanitizedEvidence: 'prep',
+      createdAtMs: 2001,
+      updatedAtMs: 2001,
+    })
+    writer.markTaskTeardownConfirmed(presentSessionId)
+    writer.markTaskTeardownConfirmed(orphanedSessionId)
+    writer.close()
+
+    let capturedHelperArgs: readonly string[] = []
+    let capturedLeaseFdCount = 0
+    const svc = new DesktopAssistService({}, [], {
+      execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeFakeTeardownOps(),
+      verifyCarrierAncestry: () => true,
+      runRecoveryHelper: async (_paths, args, leaseFds) => {
+        capturedHelperArgs = args
+        capturedLeaseFdCount = leaseFds.length
+        return { exitCode: 0, stdout: JSON.stringify({ status: 'checked', empty: false }) + '\n' }
+      },
+    })
+
+    /* 1. Session-scoped readRecoveryActions returns exact sanitized DTOs. */
+    const sessRec = await svc.readRecoveryActions({ kind: 'session', sessionId: presentSessionId })
+    expect(sessRec.status).toBe('ok')
+    if (sessRec.status === 'ok') {
+      expect(sessRec.actions).toEqual([
+        { sessionId: presentSessionId, actionId: 'act-ver', fieldLabel: 'Department Label', outcome: 'verified', recoveryEligible: false },
+        { sessionId: presentSessionId, actionId: 'act-cancel', fieldLabel: 'Contact', outcome: 'verified-cancelled', recoveryEligible: false },
+        { sessionId: presentSessionId, actionId: 'act-unresolved', fieldLabel: 'Notes Field', outcome: 'unresolved', recoveryEligible: true },
+      ])
+    }
+
+    /* 2. Orphaned readRecoveryActions selects ONLY truly missing-log confirmed unresolved rows. */
+    const orphanRec = await svc.readRecoveryActions({ kind: 'orphaned' })
+    expect(orphanRec.status).toBe('ok')
+    if (orphanRec.status === 'ok') {
+      expect(orphanRec.actions).toEqual([
+        { sessionId: orphanedSessionId, actionId: 'act-orphan-1', fieldLabel: 'Orphaned Field', outcome: 'unresolved', recoveryEligible: true },
+      ])
+    }
+
+    /* 3. runRecoveryCheck refuses already-verified action and wrong sessionId membership. */
+    expect(await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-ver' }))
+      .toEqual({ status: 'unavailable' })
+    expect(await svc.runRecoveryCheck({ sessionId: orphanedSessionId, actionId: 'act-unresolved' }))
+      .toEqual({ status: 'unavailable' })
+
+    /* 4. runRecoveryCheck acquires lease, uses SQLite identity, and returns sanitized checked result. */
+    const checkRes = await svc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' })
+    expect(checkRes).toEqual({ status: 'checked', empty: false })
+    expect(capturedLeaseFdCount).toBe(1)
+    expect(capturedHelperArgs).toContain('--recovery-check')
+    expect(capturedHelperArgs).toContain('--require-native-confirm')
+    expect(capturedHelperArgs).toContain('--confirmed-terminated')
+    expect(capturedHelperArgs).toContain('4444')
+    expect(capturedHelperArgs).toContain('notes-field')
+    expect(capturedHelperArgs).toContain('file:///private/tmp/fixtureB')
+
+    /* 5. Unverified carrier ancestry fails closed as unavailable. */
+    const unverifiedSvc = new DesktopAssistService({}, [], {
+      execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeFakeTeardownOps(),
+      verifyCarrierAncestry: () => false,
+    })
+    expect(await unverifiedSvc.runRecoveryCheck({ sessionId: presentSessionId, actionId: 'act-unresolved' }))
+      .toEqual({ status: 'unavailable' })
+  })
+
+  it('fails closed on malformed/conflicting path-specific lsof device, rejects wrong canonical lease inode, and sends zero signals after deadline', async () => {
+    const dir = await makeTempDir()
+    const tokenPath = join(dir, 'run.token')
+    const lockPath = join(dir, 'agent-desktop.lock')
+    const tok = await createRunTokenFile(tokenPath)
+    cleanups.push(async () => { await tok.close() })
+    await writeFile(lockPath, 'lock')
+    const lockStat = await posixFsTeardownOps.statPath(lockPath)
+    expect(lockStat).toBeDefined()
+
+    /* 1. Path-specific lsof with exact inode but missing, malformed, or conflicting device MUST return complete=false! */
+    for (const badStdout of [
+      `p9999\nf5\ni${tok.ino}\nn${tokenPath}\n`,
+      `p9999\nf5\nDnot-hex\ni${tok.ino}\nn${tokenPath}\n`,
+      `p9999\nf5\nD0x999999\ni${tok.ino}\nn${tokenPath}\n`,
+    ]) {
+      const ops = createDarwinTeardownPlatformOps({
+        canonicalLockPath: lockPath,
+        runLsof: async () => ({ ok: true, timedOut: false, status: 0, stdout: badStdout, stderr: '' }),
+      })
+      const scan = await ops.scanTokenHolders(tokenPath, tok.dev, tok.ino)
+      expect(scan.complete).toBe(false)
+      expect(scan.holders).toEqual([])
+    }
+
+    /* 2. Descriptor matching canonical lock path name & device but DIFFERENT inode MUST NOT satisfy holdsLeaseFd! */
+    if (lockStat === undefined) throw new Error('expected lockStat')
+    const badLeaseIno = String(BigInt(lockStat.ino) + 999n)
+    const devHex = `0x${BigInt(lockStat.dev).toString(16)}`
+    const tokDevHex = `0x${BigInt(tok.dev).toString(16)}`
+    const badLeaseStdout = [
+      'f5', `D${tokDevHex}`, `i${tok.ino}`, `n${tokenPath}`,
+      'f7', `D${devHex}`, `i${badLeaseIno}`, `n${lockPath}`,
+    ].join('\n') + '\n'
+    expect(parseLsofDescriptorOutput(badLeaseStdout, lockStat.dev, lockStat.ino, tok.dev, tok.ino)).toEqual({
+      holdsLeaseFd: false,
+      holdsTokenFd: true,
+      inconclusive: false,
+    })
+    const exactLeaseStdout = [
+      'f5', `D${tokDevHex}`, `i${tok.ino}`, `n${tokenPath}`,
+      'f7', `D${devHex}`, `i${lockStat.ino}`, `n${lockPath}`,
+    ].join('\n') + '\n'
+    expect(parseLsofDescriptorOutput(exactLeaseStdout, lockStat.dev, lockStat.ino, tok.dev, tok.ino)).toEqual({
+      holdsLeaseFd: true,
+      holdsTokenFd: true,
+      inconclusive: false,
+    })
+    expect(parseLsofDescriptorOutput(exactLeaseStdout, undefined, lockStat.ino, tok.dev, tok.ino).inconclusive).toBe(true)
+
+    const badLeaseOps = createDarwinTeardownPlatformOps({
+      canonicalLockPath: lockPath,
+      runLsof: async () => ({
+        ok: true,
+        timedOut: false,
+        status: 0,
+        stdout: `p42424\nf5\nD${tokDevHex}\ni${tok.ino}\nn${tokenPath}\n`,
+        stderr: '',
+      }),
+      inspectProcess: pid => ({
+        alive: true,
+        pid,
+        pgid: pid,
+        startTime: 'Mon Dec 22 00:00:00 2026',
+        executablePath: '/Applications/octopus_DSH.app/Contents/Helpers/octopus-assist-helper',
+        codeSignValid: true,
+        holdsLeaseFd: false,
+        holdsTokenFd: true,
+      }),
+    })
+    const scanWithBadLease = await badLeaseOps.scanTokenHolders(tokenPath, tok.dev, tok.ino)
+    expect(scanWithBadLease.complete).toBe(true)
+    expect(scanWithBadLease.holders.length).toBe(1)
+    expect(scanWithBadLease.holders[0]?.holdsLeaseFd).toBe(false)
+
+    /* 3. Replacement reconciliation where clock advances past deadline during inspectProcess MUST issue ZERO signals! */
+    const recPath = activeTeardownPath(dir)
+    const rec = {
+      schemaVersion: 1 as const,
+      runId: 'run-deadline-check',
+      phase: 'helper-published' as const,
+      createdAtMs: 1000,
+      canonicalLockPath: lockPath,
+      legacyLockPaths: [],
+      tokenPath,
+      tokenDev: tok.dev,
+      tokenInode: tok.ino,
+      supervisorPid: 8001,
+      supervisorPgid: 8001,
+      supervisorStartTime: 'Mon Dec 22 00:00:00 2026',
+      supervisorPath: '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      helperPid: 8002,
+      helperPgid: 8002,
+      helperStartTime: 'Mon Dec 22 00:00:00 2026',
+      helperPath: '/Applications/octopus_DSH.app/Contents/Helpers/octopus-assist-helper',
+    }
+    await publishActiveTeardownRecord(recPath, rec, posixFsTeardownOps)
+
+    let virtualNow = 0
+    const recordedSignals: Array<{ target: number; signal: string }> = []
+    const deadlineOps: TeardownPlatformOps = {
+      ...posixFsTeardownOps,
+      nowMs: () => virtualNow,
+      sleep: async (ms: number) => { virtualNow += ms },
+      probeProcessGroupAlive: () => true,
+      waitpidNoHang: () => 'running',
+      scanTokenHolders: async () => ({
+        complete: true,
+        holders: [{
+          pid: 8002,
+          pgid: 8002,
+          startTime: 'Mon Dec 22 00:00:00 2026',
+          executablePath: '/Applications/octopus_DSH.app/Contents/Helpers/octopus-assist-helper',
+          verifiedAssistBinary: true,
+          holdsLeaseFd: true,
+        }],
+      }),
+      inspectProcess: (pid) => {
+        /* Advance simulated clock past the 80 ms budget during fresh inspection! */
+        virtualNow = 100
+        return {
+          alive: true,
+          pid,
+          pgid: pid,
+          startTime: 'Mon Dec 22 00:00:00 2026',
+          executablePath: '/Applications/octopus_DSH.app/Contents/Helpers/octopus-assist-helper',
+          codeSignValid: true,
+          holdsLeaseFd: true,
+          holdsTokenFd: true,
+        }
+      },
+      signalProcess: (target, signal) => {
+        recordedSignals.push({ target, signal })
+        return 'ok'
+      },
+      probeSentinelEof: async () => false,
+      probeFlockFree: async () => false,
+    }
+
+    const deadlineRes = await reconcileReplacementTeardown(recPath, 80, deadlineOps)
+    expect(deadlineRes.confirmed).toBe(false)
+    expect(deadlineRes.removedRecord).toBe(false)
+    expect(recordedSignals).toEqual([])
   })
 })

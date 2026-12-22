@@ -436,17 +436,31 @@ export class AssistActionsWriter {
   /**
    * Mark a task row's teardown confirmed once termination completes.
    * Already-confirmed rows remain idempotent no-ops; a zero-row compare-and-swap update throws so callers can retry.
+   * When `options.requireExistingRow` is true, a missing task row also throws so owner-side pending confirmation
+   * proofs are never deleted before an affirmative durable write succeeds.
    * @param sessionId - reserved desktop-assist session ID.
    * @param deadlineMs - optional bounded transaction retry deadline in ms.
+   * @param options - optional strictness flags (`requireExistingRow`).
    */
-  markTaskTeardownConfirmed(sessionId: string, deadlineMs?: number): void {
+  markTaskTeardownConfirmed(
+    sessionId: string,
+    deadlineMs?: number,
+    options?: { readonly requireExistingRow?: boolean },
+  ): void {
     this.assertOpen()
     this.runBounded(() => {
       this.inImmediateTx(() => {
         const row = this.db.prepare(
           `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
         ).get(sessionId) as { value: string } | undefined
-        if (row === undefined) return
+        if (row === undefined) {
+          if (options?.requireExistingRow === true) {
+            throw new Error(
+              `desktop-assist: task row '${sessionId}' is missing while confirming teardown`,
+            )
+          }
+          return
+        }
         const existing = JSON.parse(row.value) as AssistTaskRecord
         if (existing.teardownConfirmed) return
         const updated: AssistTaskRecord = { ...existing, teardownConfirmed: true }
@@ -456,6 +470,15 @@ export class AssistActionsWriter {
         if (res.changes !== 1) {
           throw new Error(
             `desktop-assist: concurrent modification prevented teardown confirmation of task '${sessionId}'`,
+          )
+        }
+        const verifiedRow = this.db.prepare(
+          `SELECT value FROM "${tasksTableName()}" WHERE key = ?`,
+        ).get(sessionId) as { value: string } | undefined
+        const verifiedParsed = verifiedRow === undefined ? undefined : JSON.parse(verifiedRow.value) as Partial<AssistTaskRecord>
+        if (verifiedParsed?.teardownConfirmed !== true) {
+          throw new Error(
+            `desktop-assist: teardown confirmation update did not persist for task '${sessionId}'`,
           )
         }
       })
