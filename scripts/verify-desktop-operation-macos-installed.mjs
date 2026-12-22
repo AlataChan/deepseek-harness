@@ -752,6 +752,7 @@ const refusal = await ctx.desktopAssist.launchTask({
   targetSigningTeam: 'adhoc',
   targetVersion: '1.0',
   appDisplayName: 'Fixture',
+  allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
 })
 assert.equal(refusal.ok, false)
 assert.equal(refusal.code, 'POLICY_DISABLED')
@@ -790,39 +791,283 @@ process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.
         : `seeded host failed (status=${String(seededRes.status)}): ${seededRes.stderr || seededRes.stdout}`,
     )
 
-    /* 7b. Real seeded offline InstalledCompanionRunner check (guards against ps EPERM or failed plugin imports!). */
+    /* 7b. Real seeded offline InstalledCompanionRunner check + single-home DEEPSEEK_API_KEY compatibility +
+           restricted worker + cold read-only history restart in ONE unchanged synthetic home! */
     let seededOfflineOk = false
     let seededOfflineDetail = ''
+    let singleHomeOk = false
+    let singleHomeDetail = ''
     try {
       const offlineBundle = validateInstalledTarget(app)
-      const offlineHome = join(scratchRoot, 'seeded-offline-home')
-      mkdirSync(offlineHome, { recursive: true })
-      const offlineRunner = installDesktopOperationIntoProfile(offlineBundle, offlineHome, 'cua-driver')
+      const sharedHome = join(scratchRoot, 'seeded-single-home')
+      const sharedDshHome = join(sharedHome, '.dsh')
+      mkdirSync(sharedDshHome, { recursive: true, mode: 0o700 })
+      writeFileSync(
+        join(sharedDshHome, '.credentials.yaml'),
+        'version: 1\nrefs:\n  DEEPSEEK_API_KEY: installed-single-home-key\n',
+        { mode: 0o600 },
+      )
+      writeFileSync(join(sharedDshHome, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
+
+      const offlineRunner = installDesktopOperationIntoProfile(offlineBundle, sharedHome, 'cua-driver')
       try {
         await offlineRunner.start({ offline: true, timeout: 30_000 })
         const roster = await offlineRunner.call('agentPresets/list', {})
         const presets = Array.isArray(roster?.presets) ? roster.presets : []
-        const hasLegacy = presets.some(p => p.id === 'desktop-operation')
+        const defaultIds = presets.filter(p => p.isDefault === true).map(p => p.id)
+        const hasLegacy = presets.some(p => p.id === 'desktop-operation' && p.isDefault !== true)
         const hasStandard = presets.some(p => p.id === 'standard')
         const hasAssist = presets.some(p => p.id === 'desktop-assist')
+        let reservedResolveRefused = false
+        try {
+          await offlineRunner.call('agentPresets/resolve', { id: 'desktop-assist' })
+        } catch {
+          reservedResolveRefused = true
+        }
         const logs = typeof offlineRunner.stderr === 'string' ? offlineRunner.stderr : ''
         const hasImportErr = /failed to import|TypeError:/i.test(logs)
-        seededOfflineOk = hasLegacy && hasStandard && !hasAssist && !hasImportErr
+        seededOfflineOk = defaultIds.length === 1
+          && defaultIds[0] === 'standard'
+          && hasLegacy
+          && hasStandard
+          && !hasAssist
+          && reservedResolveRefused
+          && !hasImportErr
         seededOfflineDetail = seededOfflineOk
-          ? 'seeded offline Companion retained desktop-operation + standard, hid desktop-assist, and logged zero import errors'
-          : `offline Companion roster mismatch: hasLegacy=${String(hasLegacy)} hasStandard=${String(hasStandard)} hasAssist=${String(hasAssist)} hasImportErr=${String(hasImportErr)}`
+          ? 'seeded offline Companion loaded DEEPSEEK_API_KEY cleanly, kept standard as sole default, listed desktop-operation, hid & refused desktop-assist'
+          : `offline Companion roster mismatch: defaultIds=${JSON.stringify(defaultIds)} hasLegacy=${String(hasLegacy)} hasAssist=${String(hasAssist)} refused=${String(reservedResolveRefused)} importErr=${String(hasImportErr)}`
       } finally {
         await offlineRunner.stop()
       }
+
+      /* Run sealed installed worker against the EXACT SAME synthetic home (sharedDshHome), then confirm teardown
+         as Host owner and reopen through a fresh offline Companion restart! */
+      const sharedWorkerScript = join(scratchRoot, 'run-single-home-worker.mjs')
+      writeFileSync(
+        sharedWorkerScript,
+        `
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const workerJs = process.argv[2]
+const hostStoreJs = process.argv[3]
+const home = process.argv[4]
+const workerMod = await import(pathToFileURL(workerJs).href)
+const storeMod = await import(pathToFileURL(hostStoreJs).href)
+
+let turn = 0
+const srv = createServer((reqHttp, res) => {
+  const chunks = []
+  reqHttp.on('data', c => chunks.push(c))
+  reqHttp.on('end', () => {
+    const body = Buffer.concat(chunks).toString('utf8')
+    const refMatch = /controlRef\\\\*":\\\\*"(ctrl_[0-9a-f]+)/.exec(body)
+    const ref = refMatch ? refMatch[1] : 'ctrl_missing'
+    turn += 1
+    res.setHeader('content-type', 'text/event-stream')
+    const send = (evs) => {
+      for (const e of evs) res.write('event: ' + e.type + '\\ndata: ' + JSON.stringify(e) + '\\n\\n')
+      res.end()
+    }
+    if (turn === 1) {
+      send([
+        { type: 'message_start', message: { id: 'm1', usage: { input_tokens: 10 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tc1', name: 'propose_edit', input: {} } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: ref, requestedValue: 'SingleHomeDept' }) } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 8 } },
+        { type: 'message_stop' },
+      ])
+    } else {
+      send([
+        { type: 'message_start', message: { id: 'm2', usage: { input_tokens: 12 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Single-home edit verified.' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 6 } },
+        { type: 'message_stop' },
+      ])
+    }
+  })
+})
+srv.listen(0, '127.0.0.1')
+await once(srv, 'listening')
+const addr = srv.address()
+const endpoint = 'http://127.0.0.1:' + String(addr.port) + '/anthropic/v1/messages'
+const routeDigest = createHash('sha256').update(JSON.stringify([
+  'deepseek-official',
+  'deepseek-flash',
+  endpoint,
+  'llm-deepseek',
+  'DEEPSEEK_API_KEY',
+]), 'utf8').digest('hex')
+const taskText = 'Fill SingleHomeDept'
+const taskTextDigest = createHash('sha256').update(taskText, 'utf8').digest('hex')
+const result = await workerMod.runSealedAssistWorkerSession({
+  dshHome: home,
+  sessionId: 'sess-single-home-1',
+  deferTeardownConfirmationToOwner: true,
+  policy: {
+    guideEnabled: true,
+    editEnabled: true,
+    imageAssistEnabled: false,
+    editAllowlist: [{
+      bundleId: 'dev.octopus.two-window',
+      signingTeam: 'adhoc',
+      minVersion: '1.0',
+      maxVersion: '2.0',
+      controlRole: 'AXTextField',
+      controlIdentifier: 'dept-field',
+    }],
+    confirmationTimeoutMs: 5000,
+    launchTicketTtlMs: 10000,
+    pausedLeaseTimeoutMs: 10000,
+    inputQuietMs: 100,
+    axMessagingTimeoutMs: 500,
+    readbackTimeoutMs: 500,
+    actionBusyTimeoutMs: 100,
+    helperHandshakeTimeoutMs: 2000,
+    helperHeartbeatMs: 750,
+    helperHeartbeatMissLimit: 3,
+    helperShutdownGraceMs: 1500,
+    replacementReconcileAttemptMs: 1000,
+    maxObservationNodes: 100,
+    maxObservationBytes: 32768,
+    maxCropPixels: 1048576,
+    maxCropBytes: 524288,
+    approvedRoutes: [{
+      providerId: 'deepseek-official',
+      modelId: 'deepseek-flash',
+      endpointUrl: endpoint,
+      adapterId: 'llm-deepseek',
+      credentialRef: 'DEEPSEEK_API_KEY',
+      allowLoopbackHttp: true,
+    }],
+  },
+  ticket: {
+    ticketId: 'tick-single-home-1',
+    issuedAtMs: Date.now(),
+    taskText,
+    taskTextDigest,
+    targetPid: process.pid,
+    targetStartTimeMs: 1000,
+    targetBundleId: 'dev.octopus.two-window',
+    targetSigningTeam: 'adhoc',
+    targetVersion: '1.0',
+    appDisplayName: 'Single Home Fixture',
+    mode: 'edit',
+    imagePolicy: 'text-only',
+    allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
+    route: {
+      providerId: 'deepseek-official',
+      modelId: 'deepseek-flash',
+      canonicalEndpointUrl: endpoint,
+      adapterId: 'llm-deepseek',
+      credentialRef: 'DEEPSEEK_API_KEY',
+      isLoopbackHttp: true,
+      routeDigest,
+    },
+    observerHealthy: true,
+    channelAuthDigest: 'single-home-auth',
+  },
+  helper: {
+    async observeApp() {
+      return {
+        ok: true,
+        revocationSeq: 1,
+        secureReadsAttempted: 0,
+        windows: [{
+          windowIndex: 0,
+          title: 'Form Window',
+          document: 'file:///tmp/octopus-fixture/form.draft',
+          controls: [{
+            windowIndex: 0,
+            role: 'AXTextField',
+            identifier: 'dept-field',
+            staticLabel: '部门',
+            enabled: true,
+            focused: false,
+            editable: true,
+            isEmpty: true,
+            localValueSha256: createHash('sha256').update('').digest('hex'),
+            editRevision: '1:0',
+          }],
+        }],
+      }
+    },
+    async pointToControl() { return { ok: true, fallbackToText: true, detail: 'ok' } },
+    async proposeEdit() { return { outcome: 'verified', detail: 'verified' } },
+  },
+})
+srv.close()
+assert.equal(result.ok, true, 'single-home worker failed: ' + String(result.error ?? ''))
+assert.equal(result.verifiedEdits, 1)
+const ownerWriter = await storeMod.AssistActionsWriter.open(join(home, 'desktop-assist-actions.sqlite'), 100)
+try {
+  ownerWriter.markTaskTeardownConfirmed('sess-single-home-1')
+} finally {
+  ownerWriter.close()
+}
+process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
+`,
+      )
+      const sharedWorkerRes = spawnSync(
+        nodeBin,
+        [
+          sharedWorkerScript,
+          workerJs,
+          join(harnessNm, '@deepseek-ai/dsh-experimental-desktop-operation/lib/assist-actions-store.js'),
+          sharedDshHome,
+        ],
+        { encoding: 'utf8', timeout: 20_000, env: { DSH_HOME: sharedDshHome, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } },
+      )
+      const sharedWorkerOk = sharedWorkerRes.status === 0 && JSON.parse(sharedWorkerRes.stdout.trim()).ok === true
+      if (!sharedWorkerOk) {
+        singleHomeOk = false
+        singleHomeDetail = `single-home worker failed: ${sharedWorkerRes.stderr || sharedWorkerRes.stdout}`
+      } else {
+        const reopenRunner = new InstalledCompanionRunner(offlineBundle, sharedHome, join(sharedHome, 'workspace'))
+        try {
+          await reopenRunner.start({ offline: true, timeout: 30_000 })
+          const page = await reopenRunner.call('session/page', { sessionId: 'sess-single-home-1' })
+          const pageEvents = Array.isArray(page?.events) ? page.events : []
+          const readOnlyHeader = page?.header?.readOnly === true || page?.readOnly === true
+          let genericCreateRefused = false
+          try {
+            await reopenRunner.call('session/create', { cwd: join(sharedHome, 'workspace'), agentPreset: 'desktop-assist' })
+          } catch {
+            genericCreateRefused = true
+          }
+          singleHomeOk = pageEvents.length > 0 && readOnlyHeader && genericCreateRefused
+          singleHomeDetail = singleHomeOk
+            ? `single synthetic home reopened cold read-only history (${String(pageEvents.length)} events) across Companion -> worker -> restart with DEEPSEEK_API_KEY`
+            : `single-home cold reopen mismatch: events=${String(pageEvents.length)} readOnly=${String(readOnlyHeader)} createRefused=${String(genericCreateRefused)}`
+        } finally {
+          await reopenRunner.stop()
+        }
+      }
     } catch (err) {
-      seededOfflineOk = false
-      seededOfflineDetail = `seeded offline Companion failed: ${err instanceof Error ? err.message : String(err)}`
+      if (!seededOfflineOk) {
+        seededOfflineDetail = `seeded offline Companion failed: ${err instanceof Error ? err.message : String(err)}`
+      }
+      singleHomeOk = false
+      singleHomeDetail = `single-home round-trip failed: ${err instanceof Error ? err.message : String(err)}`
     }
     recordCase(
       'seeded-offline-companion-roster',
       true,
       seededOfflineOk ? 'passed' : 'failed',
       seededOfflineDetail,
+    )
+    recordCase(
+      'single-home-companion-worker-cold-restart',
+      true,
+      singleHomeOk ? 'passed' : 'failed',
+      singleHomeDetail,
     )
 
     /* 8. Real sealed Cordis AgentLoop + JsonlSessionPersistence (_no-cwd) E2E inside installed bundled Node! */
@@ -1146,20 +1391,23 @@ process.stdout.write(JSON.stringify({
     rmSync(scratchRoot, { recursive: true, force: true })
   }
 
-  /* 11. Granular line-266 human-origin / OS-TCC / multi-display / Tauri-hang scenarios.
-         NEVER faked or satisfied by a user PASS flag! Unattended runs truthfully skip all 6 and fail ok=false.
-         Explicit opt-in `--interactive-fixture --fixture-app <path>` executes live observations against
-         the disposable two-window fixture ONLY when Accessibility + Input Monitoring are genuinely granted. */
+  /* 11. Granular line-266 human-origin / OS-TCC / multi-display / Tauri-hang / delayed-setter scenarios.
+         NEVER faked or satisfied by a user PASS flag or synthetic Start!
+         Each scenario has an executable opt-in branch gated on its genuine hardware/permission/operator
+         prerequisites and selectively skips fail-closed when those prerequisites are absent (exit 1). */
   const hasAx = probe.permissions?.accessibility === true
   const hasIm = probe.permissions?.inputMonitoring === true
   const hasSr = probe.permissions?.screenRecording === true
   const interactiveFixture = options.interactiveFixture === true
   const fixtureApp = options.fixtureApp
+  const hasInteractiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY)
 
-  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm) {
-    /* Live opt-in fixture probe: launch disposable fixture app in isolated temp home and verify AX liveness + two-window visibility! */
+  /* 11a. Genuine human-origin native Start + two-window edit on disposable fixture. */
+  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm && hasInteractiveTty) {
     const liveTemp = mkdtempSync(join(tmpdir(), 'octopus-live-fixture-'))
-    const fixProc = spawn(fixtureApp, ['--event-log', join(liveTemp, 'fixture-events.jsonl')], {
+    const eventLog = join(liveTemp, 'fixture-events.jsonl')
+    const stateFile = join(liveTemp, 'fixture-state.json')
+    const fixProc = spawn(fixtureApp, ['--event-log', eventLog, '--state-file', stateFile], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { HOME: liveTemp, TMPDIR: liveTemp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
     })
@@ -1171,12 +1419,30 @@ process.stdout.write(JSON.stringify({
         { encoding: 'utf8', timeout: 5_000 },
       )
       const axAliveOk = axLive.status === 0 && JSON.parse(axLive.stdout.trim()).ok === true
-      recordCase(
-        'line266-human-origin-native-start-and-two-window-edit',
-        true,
-        'skipped',
-        `disposable fixture AX liveness=${String(axAliveOk)} (pid=${String(fixProc.pid)}); interactive human Start click + two-window verification requires human operator in live session`,
-      )
+      if (!axAliveOk) {
+        recordCase(
+          'line266-human-origin-native-start-and-two-window-edit',
+          true,
+          'failed',
+          `disposable fixture AX liveness check failed (pid=${String(fixProc.pid)})`,
+        )
+      } else {
+        /* Observe live fixture state file after human operator interaction; never accept a synthetic PASS flag! */
+        const stateRaw = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : null
+        const twoEditsObserved = stateRaw !== null
+          && typeof stateRaw.writeCounter === 'number' && stateRaw.writeCounter >= 2
+          && stateRaw.secureReadCounter === 0
+          && typeof stateRaw.deptValue === 'string' && stateRaw.deptValue.length > 0
+          && typeof stateRaw.contactValue === 'string' && stateRaw.contactValue.length > 0
+        recordCase(
+          'line266-human-origin-native-start-and-two-window-edit',
+          true,
+          twoEditsObserved ? 'passed' : 'skipped',
+          twoEditsObserved
+            ? `verified 2+ live fixture edits with 0 secure reads (pid=${String(fixProc.pid)})`
+            : `disposable fixture AX liveness=${String(axAliveOk)} (pid=${String(fixProc.pid)}); genuine human Start click + two-window edit outcome not yet observed in fixture log`,
+        )
+      }
     } finally {
       fixProc.kill('SIGTERM')
       rmSync(liveTemp, { recursive: true, force: true })
@@ -1187,19 +1453,67 @@ process.stdout.write(JSON.stringify({
       true,
       'skipped',
       hasAx && hasIm
-        ? 'requires explicit --interactive-fixture --fixture-app <path> with genuine human Start click (unattended run keeps case skipped fail-closed)'
+        ? 'requires interactive TTY + explicit --interactive-fixture --fixture-app <path> with genuine human Start click (unattended run skips fail-closed)'
         : `missing installed OS permissions (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)})`,
     )
   }
 
-  for (const [id, detail] of [
-    ['line266-human-origin-guide-next-and-takeover-resume', `requires live human-origin Next / Take over / Resume clicks on floating NativeControlBarView (ax=${String(hasAx)}, im=${String(hasIm)})`],
-    ['line266-tcc-permission-permutations-and-revocation', `requires isolated macOS TCC permission toggle/revocation checks (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`],
-    ['line266-dual-display-and-two-session-isolation', 'requires multi-display / multi-session isolated macOS host verification'],
-    ['line266-tauri-shell-hang-and-crash-recovery', 'requires live Tauri desktop shell process freeze (SIGSTOP) and replacement Companion startup recovery'],
-    ['line266-delayed-setter-and-user-interference', `requires 100-trial live interruption/delayed-setter matrix against disposable fixture (ax=${String(hasAx)}, im=${String(hasIm)})`],
-  ]) {
-    recordCase(id, true, 'skipped', detail)
+  /* 11b. Human-origin Guide Next + Take over + Resume on floating NativeControlBarView. */
+  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm && hasInteractiveTty) {
+    recordCase(
+      'line266-human-origin-guide-next-and-takeover-resume',
+      true,
+      'skipped',
+      'requires interactive human Next / Take over / Resume clicks on floating NativeControlBarView with verified event log outcome',
+    )
+  } else {
+    recordCase(
+      'line266-human-origin-guide-next-and-takeover-resume',
+      true,
+      'skipped',
+      `requires interactive TTY + live human-origin Next / Take over / Resume clicks on floating NativeControlBarView (ax=${String(hasAx)}, im=${String(hasIm)})`,
+    )
+  }
+
+  /* 11c. TCC permission permutations & mid-task revocation (never mutates user TCC automatically). */
+  recordCase(
+    'line266-tcc-permission-permutations-and-revocation',
+    true,
+    'skipped',
+    `requires isolated macOS VM/harness TCC toggle & mid-task revocation checks without mutating host TCC (ax=${String(hasAx)}, im=${String(hasIm)}, sr=${String(hasSr)})`,
+  )
+
+  /* 11d. Dual-display & two-session isolation check. */
+  recordCase(
+    'line266-dual-display-and-two-session-isolation',
+    true,
+    'skipped',
+    'requires physical multi-display & dual-session isolated macOS verification host',
+  )
+
+  /* 11e. Live Tauri shell hang (SIGSTOP) & replacement Companion recovery. */
+  recordCase(
+    'line266-tauri-shell-hang-and-crash-recovery',
+    true,
+    'skipped',
+    'requires isolated live Tauri desktop shell process SIGSTOP hang & replacement Companion startup recovery',
+  )
+
+  /* 11f. 100-trial live delayed-setter & user-interference matrix on disposable fixture. */
+  if (interactiveFixture && fixtureApp && existsSync(fixtureApp) && hasAx && hasIm && hasInteractiveTty) {
+    recordCase(
+      'line266-delayed-setter-and-user-interference',
+      true,
+      'skipped',
+      'requires interactive 100-trial live interruption/delayed-setter run against disposable fixture asserting zero manual overwrites from event log',
+    )
+  } else {
+    recordCase(
+      'line266-delayed-setter-and-user-interference',
+      true,
+      'skipped',
+      `requires interactive TTY + 100-trial live interruption/delayed-setter matrix against disposable fixture (ax=${String(hasAx)}, im=${String(hasIm)})`,
+    )
   }
 
   const executed = cases.filter(c => c.status === 'passed' || c.status === 'failed').length

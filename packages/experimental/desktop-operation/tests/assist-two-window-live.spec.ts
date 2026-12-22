@@ -141,38 +141,58 @@ const expectedDigest = createHash('sha256').update(secret.toString('hex')).diges
 if (ticket.channelAuthDigest !== expectedDigest) process.exit(22)
 
 const obs = callOp({ op: 'observe_app' })
-const allControls = (obs.windows || []).flatMap(w => w.controls || [])
-const deptCtrl = allControls.find(c => c.identifier === 'fixture-dept-field')
-const contactCtrl = allControls.find(c => c.identifier === 'fixture-contact-field')
+const findControlWithDoc = (obsObj, identifier) => {
+  for (const w of obsObj.windows || []) {
+    for (const c of w.controls || []) {
+      if (c.identifier === identifier) return { win: w, ctrl: c }
+    }
+  }
+  return undefined
+}
+const deptHit = findControlWithDoc(obs, 'fixture-dept-field')
 
-const edit1 = deptCtrl ? callOp({
+const edit1 = deptHit ? callOp({
   op: 'propose_edit',
+  elementToken: deptHit.ctrl.elementToken || '',
   controlIdentifier: 'fixture-dept-field',
-  controlTitle: deptCtrl.staticLabel || '部门',
-  windowIndex: deptCtrl.windowIndex,
-  expectedWindowTitle: '报名表草稿',
-  expectedPrevSha256: deptCtrl.localValueSha256 || '',
+  controlTitle: deptHit.ctrl.staticLabel || '部门',
+  controlRole: deptHit.ctrl.role || 'AXTextField',
+  windowIndex: deptHit.ctrl.windowIndex,
+  expectedWindowTitle: deptHit.win.title || '报名表草稿',
+  expectedDocument: deptHit.win.document || 'file:///tmp/octopus-fixture/form.draft',
+  expectedPrevSha256: deptHit.ctrl.localValueSha256 || '',
+  expectedEditRevision: deptHit.ctrl.editRevision || '',
   newValue: 'Community Services',
   expectedRevocationSeq: obs.revocationSeq,
 }) : { ok: false, error: 'deptCtrl missing' }
 
 const obs2 = callOp({ op: 'observe_app' })
-const allControls2 = (obs2.windows || []).flatMap(w => w.controls || [])
-const contactCtrl2 = allControls2.find(c => c.identifier === 'fixture-contact-field')
+const contactHit2 = findControlWithDoc(obs2, 'fixture-contact-field')
 
-const edit2 = contactCtrl2 ? callOp({
+const edit2 = contactHit2 ? callOp({
   op: 'propose_edit',
+  elementToken: contactHit2.ctrl.elementToken || '',
   controlIdentifier: 'fixture-contact-field',
-  controlTitle: contactCtrl2.staticLabel || '联系人',
-  windowIndex: contactCtrl2.windowIndex,
-  expectedWindowTitle: '联系人草稿',
-  expectedPrevSha256: contactCtrl2.localValueSha256 || '',
+  controlTitle: contactHit2.ctrl.staticLabel || '联系人',
+  controlRole: contactHit2.ctrl.role || 'AXTextField',
+  windowIndex: contactHit2.ctrl.windowIndex,
+  expectedWindowTitle: contactHit2.win.title || '联系人草稿',
+  expectedDocument: contactHit2.win.document || 'file:///tmp/octopus-fixture/contact.draft',
+  expectedPrevSha256: contactHit2.ctrl.localValueSha256 || '',
+  expectedEditRevision: contactHit2.ctrl.editRevision || '',
   newValue: 'Lin',
   expectedRevocationSeq: obs2.revocationSeq,
 }) : { ok: false, error: 'contactCtrl missing' }
 
-writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ obs, edit1, edit2 }, null, 2))
-callOp({ op: 'stop' })
+const resultAck = callOp({
+  op: 'worker_result',
+  sessionId: 'sess_two_window_live',
+  outcome: edit1.ok && edit2.ok ? 'completed' : 'error',
+  verifiedEdits: (edit1.ok ? 1 : 0) + (edit2.ok ? 1 : 0),
+  summary: 'Department and contact filled in. Form not submitted.',
+})
+const stopRes = callOp({ op: 'stop' })
+writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ obs, edit1, edit2, resultAck, stopRes }, null, 2))
 process.exit(0)
 `)
 
@@ -207,6 +227,10 @@ process.exit(0)
         adapterId: 'llm-deepseek',
         credentialRef: 'DEEPSEEK_API_KEY',
         routeDigest: createHash('sha256').update('live-route').digest('hex'),
+        allowedDocuments: [
+          'file:///tmp/octopus-fixture/form.draft',
+          'file:///tmp/octopus-fixture/contact.draft',
+        ],
         isLoopbackHttp: true,
         verifyAncestry: false,
         testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
@@ -232,6 +256,7 @@ process.exit(0)
         }
         edit1: { ok: boolean; detail: string }
         edit2: { ok: boolean; detail: string }
+        resultAck?: { ok: boolean }
         stopRes?: { ok: boolean }
       }
       const obsRaw = JSON.stringify(workerResult.obs)
@@ -244,9 +269,8 @@ process.exit(0)
 
       expect(workerResult.edit1.ok, workerResult.edit1.detail).toBe(true)
       expect(workerResult.edit2.ok, workerResult.edit2.detail).toBe(true)
-      if (workerResult.stopRes !== undefined) {
-        expect(workerResult.stopRes.ok).toBe(true)
-      }
+      expect(workerResult.resultAck?.ok).toBe(true)
+      expect(workerResult.stopRes?.ok).toBe(true)
 
       /* Verify fixture's own state file + ordered JSONL event log! */
       await new Promise(r => setTimeout(r, 200))

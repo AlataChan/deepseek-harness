@@ -877,6 +877,7 @@ export async function executeAssistSupervisorCli(argv: readonly string[]): Promi
                 outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
                 verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
                 summary: typeof ev.summary === 'string' ? ev.summary : '',
+                ...(typeof ev.error === 'string' && ev.error.length > 0 ? { error: ev.error } : {}),
               })
             } else if (ev.event === 'heartbeat') {
               currentLaunch.watchdog.recordDownstreamHeartbeat()

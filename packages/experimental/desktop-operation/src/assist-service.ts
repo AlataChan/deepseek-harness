@@ -8,8 +8,9 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, realpathSync } from 'node:fs'
+import { join, posix } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
@@ -70,8 +71,46 @@ export interface AssistLaunchTicket {
   readonly mode: 'guide' | 'edit'
   readonly imagePolicy: 'masked' | 'text-only'
   readonly route: VerifiedAssistRoute
+  readonly allowedDocuments?: readonly string[]
   readonly observerHealthy: boolean
   readonly channelAuthDigest: string
+}
+
+/**
+ * Canonicalize an unambiguous document identity (`file://` URL or absolute path) to a
+ * standardized `file://` URL. Rejects empty strings, bare basenames, window titles, and relative paths.
+ * @param raw - candidate document identifier from AX or launch scope.
+ * @returns canonical `file://` URI string, or `undefined` when ambiguous or invalid.
+ */
+export function canonicalizeDocumentScopeIdentity(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  let fsPath: string
+  if (trimmed.startsWith('file://')) {
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol !== 'file:') return undefined
+      fsPath = fileURLToPath(parsed)
+    } catch {
+      return undefined
+    }
+  } else if (trimmed.startsWith('/')) {
+    fsPath = trimmed
+  } else {
+    /* Bare basename, window title, or non-file scheme is never a unique document identity. */
+    return undefined
+  }
+  const normalized = posix.normalize(fsPath)
+  if (!normalized.startsWith('/')) return undefined
+  let canonicalPath = normalized
+  try {
+    canonicalPath = realpathSync(normalized)
+  } catch {
+    if (normalized.startsWith('/tmp/') || normalized.startsWith('/var/')) {
+      canonicalPath = `/private${normalized}`
+    }
+  }
+  return pathToFileURL(canonicalPath).href
 }
 
 /** Sanitized control summary exposed to the model (zero raw field values or coordinates). */
@@ -108,6 +147,7 @@ export interface HelperControlRecord {
   readonly isEmpty: boolean
   readonly localValueSha256?: string
   readonly elementToken?: string
+  readonly editRevision?: string
 }
 
 /** Helper-local window snapshot returned by `observe_app` over the private socket. */
@@ -160,6 +200,7 @@ export interface AssistHelperBridge {
     readonly controlTitle: string
     readonly controlRole?: string
     readonly elementToken?: string
+    readonly expectedEditRevision?: string
     readonly expectedPrevSha256: string
     readonly newValue: string
     readonly expectedRevocationSeq: number
@@ -199,6 +240,7 @@ interface LocalControlBinding {
   readonly staticLabel: string
   readonly localValueSha256: string
   readonly elementToken?: string
+  readonly editRevision?: string
   readonly editable: boolean
 }
 
@@ -660,8 +702,21 @@ export class DesktopAssistRuntime {
       this.helperRevocationSeq = raw.revocationSeq
       this.controlBindings.clear()
 
+      const canonicalAllowedDocs = ticket.allowedDocuments === undefined
+        ? undefined
+        : new Set(
+          ticket.allowedDocuments
+            .map(d => canonicalizeDocumentScopeIdentity(d))
+            .filter((d): d is string => d !== undefined),
+        )
       const sanitizedWindows: SanitizedWindowObservation[] = []
       for (const win of raw.windows) {
+        if (canonicalAllowedDocs !== undefined) {
+          const canonWinDoc = canonicalizeDocumentScopeIdentity(win.document)
+          if (canonWinDoc === undefined || !canonicalAllowedDocs.has(canonWinDoc)) {
+            continue
+          }
+        }
         const prevRev = this.windowRevisions.get(win.windowIndex) ?? 0
         const nextRev = prevRev + 1
         this.windowRevisions.set(win.windowIndex, nextRev)
@@ -687,6 +742,7 @@ export class DesktopAssistRuntime {
             staticLabel: ctrl.staticLabel,
             localValueSha256: ctrl.localValueSha256 ?? '',
             ...(ctrl.elementToken === undefined ? {} : { elementToken: ctrl.elementToken }),
+            ...(ctrl.editRevision === undefined ? {} : { editRevision: ctrl.editRevision }),
             editable: ctrl.editable,
           })
           controls.push({
@@ -883,6 +939,7 @@ export class DesktopAssistRuntime {
         controlTitle: binding.staticLabel,
         controlRole: binding.role,
         ...(binding.elementToken === undefined ? {} : { elementToken: binding.elementToken }),
+        ...(binding.editRevision === undefined ? {} : { expectedEditRevision: binding.editRevision }),
         expectedPrevSha256: binding.localValueSha256,
         newValue: input.requestedValue,
         expectedRevocationSeq: this.helperRevocationSeq,

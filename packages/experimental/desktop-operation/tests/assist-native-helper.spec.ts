@@ -208,13 +208,20 @@ const guideEdit = callOp({ op: 'propose_edit', expectedRevocationSeq: 1, control
 /* 2. First observe_app consumes permit; second observe_app MUST fail with observation_permit_exhausted! */
 const obs1 = callOp({ op: 'observe_app' })
 const obs2 = callOp({ op: 'observe_app' })
-/* 3. Takeover latches pause; resume clears it; stop permanently overrides resume! */
+/* 3. Takeover latches pause; resume clears it; worker_result succeeds BEFORE stop; stop permanently overrides resume! */
 const tk = callOp({ op: 'takeover' })
 const obsWhilePaused = callOp({ op: 'observe_app' })
 const resumed = callOp({ op: 'resume' })
+const workerResult = callOp({
+  op: 'worker_result',
+  sessionId: 'sess_helper_test',
+  outcome: 'completed',
+  verifiedEdits: 0,
+  summary: 'Guide checks complete.',
+})
 const stopped = callOp({ op: 'stop' })
 
-writeFileSync(process.env.TEST_OUT_FILE, JSON.stringify({ guideEdit, obs1, obs2, tk, obsWhilePaused, resumed, stopped }))
+writeFileSync(process.env.TEST_OUT_FILE, JSON.stringify({ guideEdit, obs1, obs2, tk, obsWhilePaused, resumed, workerResult, stopped }))
 process.exit(0)
 `)
 
@@ -248,6 +255,7 @@ process.exit(0)
         adapterId: 'llm-deepseek',
         credentialRef: 'DEEPSEEK_API_KEY',
         routeDigest: createHash('sha256').update('test-route').digest('hex'),
+        allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
         isLoopbackHttp: true,
         verifyAncestry: false,
       }
@@ -324,7 +332,13 @@ process.exit(0)
           testConfirmAttribution: { f41: 0, f87: 9, f42: 0, f45: 0, isAxWithoutCgEvent: false, controlKind: 'start' },
         })
         expect(okServe.code, okServe.stdout + okServe.stderr).toBe(0)
-        expect((JSON.parse(okServe.stdout) as { phase: string }).phase).toBe('terminated')
+        const serveEvents = okServe.stdout
+          .trim()
+          .split('\n')
+          .filter(line => line.trim().length > 0)
+          .map(line => JSON.parse(line) as Record<string, unknown>)
+        expect(serveEvents.some(e => e.event === 'worker_result' && e.summary === 'Guide checks complete.')).toBe(true)
+        expect(serveEvents[serveEvents.length - 1]?.phase).toBe('terminated')
 
         const { readFile } = await import('node:fs/promises')
         const checks = JSON.parse(await readFile(outFile, 'utf8')) as {
@@ -333,6 +347,7 @@ process.exit(0)
           tk: { ok: boolean; paused: boolean }
           obsWhilePaused: { ok: boolean; error: string }
           resumed: { ok: boolean; paused: boolean }
+          workerResult: { ok: boolean }
           stopped: { ok: boolean }
         }
         expect(checks.guideEdit.ok).toBe(false)
@@ -344,6 +359,7 @@ process.exit(0)
         expect(checks.obsWhilePaused.error).toBe('revoked_or_paused')
         expect(checks.resumed.ok).toBe(true)
         expect(checks.resumed.paused).toBe(false)
+        expect(checks.workerResult.ok).toBe(true)
         expect(checks.stopped.ok).toBe(true)
       }
     } finally {
@@ -431,6 +447,133 @@ sys.exit(p.returncode)
       )
       expect(shCheck.status, shCheck.stdout + shCheck.stderr).toBe(2)
       await rm(workDir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  it('proves InstrumentedTextField atomic manualEditVersion CAS rejects 100/100 delayed type-then-clear ABA overwrites', async () => {
+    const swiftSrcPath = join(REPO_ROOT, 'packages/experimental/desktop-operation/tests/p0/two-window-fixture.swift')
+    const { readFile: readFsFile } = await import('node:fs/promises')
+    const fixtureSrc = await readFsFile(swiftSrcPath, 'utf8')
+    const startIdx = fixtureSrc.indexOf('final class InstrumentedTextField:')
+    const endIdx = fixtureSrc.indexOf('final class TwoWindowFixtureDelegate:')
+    expect(startIdx).toBeGreaterThan(0)
+    expect(endIdx).toBeGreaterThan(startIdx)
+    const fieldClassSrc = fixtureSrc.slice(startIdx, endIdx)
+
+    const probeDir = await mkdtemp(join(tmpdir(), 'octopus-cas-aba-probe-'))
+    try {
+      const probeSwift = join(probeDir, 'probe.swift')
+      const probeBin = join(probeDir, 'probe')
+      await writeFile(probeSwift, `
+import Cocoa
+import CryptoKit
+import Foundation
+
+${fieldClassSrc}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+
+func sha256(_ s: String) -> String {
+  SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+var abaApplied = 0
+var abaRefused = 0
+var unchangedApplied = 0
+var missingRevRefused = 0
+
+let group = DispatchGroup()
+var keptFields: [InstrumentedTextField] = []
+for _ in 0..<100 {
+  let field = InstrumentedTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+  keptFields.append(field)
+  field.fieldKey = "dept"
+  field.stringValue = ""
+  field.delayMs = 5
+  let rev = field.accessibilityAttributeValue(InstrumentedTextField.editRevisionAttr) as? String ?? ""
+  let parts = rev.split(separator: ":")
+  let inc = Int(parts[0])!
+  let man = Int(parts[1])!
+  let payloadData = try! JSONSerialization.data(withJSONObject: [
+    "expectedSha256": sha256(""),
+    "expectedIncarnation": inc,
+    "expectedManualEditVersion": man,
+    "newValue": "AssistantOverwrite",
+  ])
+  let payload = String(data: payloadData, encoding: .utf8)!
+  group.enter()
+  field.onWriteEvent = { _, _, _, _, _, _ in abaApplied += 1; group.leave() }
+  field.onConditionalRefused = { _, _, _, _ in abaRefused += 1; group.leave() }
+  field.accessibilitySetValue(payload, forAttribute: InstrumentedTextField.conditionalAttr)
+  /* Simulate user typing and deliberately clearing back to empty string (manualEditVersion 0 -> 1 -> 2)! */
+  field.stringValue = "UserDraft"
+  field.manualEditVersion += 1
+  field.stringValue = ""
+  field.manualEditVersion += 1
+}
+
+/* Unchanged positive control: 10/10 applied. */
+for _ in 0..<10 {
+  let field = InstrumentedTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+  field.fieldKey = "dept"
+  field.stringValue = ""
+  field.delayMs = 0
+  let payloadData = try! JSONSerialization.data(withJSONObject: [
+    "expectedSha256": sha256(""),
+    "expectedIncarnation": field.incarnation,
+    "expectedManualEditVersion": field.manualEditVersion,
+    "newValue": "Community Services",
+  ])
+  let payload = String(data: payloadData, encoding: .utf8)!
+  field.onWriteEvent = { _, _, fin, _, _, _ in if fin == "Community Services" { unchangedApplied += 1 } }
+  field.accessibilitySetValue(payload, forAttribute: InstrumentedTextField.conditionalAttr)
+}
+
+/* Payload missing expectedManualEditVersion MUST be refused. */
+do {
+  let field = InstrumentedTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+  field.fieldKey = "dept"
+  field.stringValue = ""
+  let payloadData = try! JSONSerialization.data(withJSONObject: [
+    "expectedSha256": sha256(""),
+    "newValue": "NoRev",
+  ])
+  let payload = String(data: payloadData, encoding: .utf8)!
+  field.onConditionalRefused = { _, _, _, _ in missingRevRefused += 1 }
+  field.accessibilitySetValue(payload, forAttribute: InstrumentedTextField.conditionalAttr)
+}
+
+let deadline = Date(timeIntervalSinceNow: 5.0)
+while Date() < deadline && (abaApplied + abaRefused) < 100 {
+  RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+}
+
+let out: [String: Any] = [
+  "abaApplied": abaApplied,
+  "abaRefused": abaRefused,
+  "unchangedApplied": unchangedApplied,
+  "missingRevRefused": missingRevRefused,
+]
+let outData = try! JSONSerialization.data(withJSONObject: out)
+print(String(data: outData, encoding: .utf8)!)
+`)
+      const comp = spawnSync('swiftc', ['-O', probeSwift, '-o', probeBin], { encoding: 'utf8', timeout: 60_000 })
+      expect(comp.status, comp.stderr).toBe(0)
+      const run = spawnSync(probeBin, [], { encoding: 'utf8', timeout: 15_000 })
+      expect(run.status, run.stderr).toBe(0)
+      const parsed = JSON.parse(run.stdout.trim()) as {
+        abaApplied: number
+        abaRefused: number
+        unchangedApplied: number
+        missingRevRefused: number
+      }
+      expect(parsed.abaApplied).toBe(0)
+      expect(parsed.abaRefused).toBe(100)
+      expect(parsed.unchangedApplied).toBe(10)
+      expect(parsed.missingRevRefused).toBe(1)
+    } finally {
+      await rm(probeDir, { recursive: true, force: true })
     }
   }, 60_000)
 })

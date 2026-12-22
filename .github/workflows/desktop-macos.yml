@@ -149,6 +149,18 @@ jobs:
           ditto "$mountpoint/octopus_DSH.app" "$installed/octopus_DSH.app"
           xattr -cr "$installed/octopus_DSH.app" || true
           node scripts/verify-desktop-operation-macos-installed.mjs "$installed/octopus_DSH.app"
+          if [[ "$DSH_BUILD_ARCH" == "arm64" ]]; then
+            assist_out="$(node scripts/verify-desktop-operation-macos-installed.mjs --assist-only "$installed/octopus_DSH.app" || true)"
+            printf '%s\n' "$assist_out"
+            node -e '
+              const line = process.argv[1].split("\n").find(l => l.startsWith("macos-installed-assist: "));
+              if (!line) throw new Error("missing macos-installed-assist summary");
+              const s = JSON.parse(line.slice("macos-installed-assist: ".length));
+              if (s.failed !== 0 || s.executed < 14) {
+                throw new Error("noninteractive desktop-assist installed gate failed: " + JSON.stringify(s));
+              }
+            ' "$assist_out"
+          fi
       - name: Upload the disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

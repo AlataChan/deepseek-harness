@@ -52,6 +52,7 @@ final class SpySecureTextField: NSSecureTextField {
 
 final class InstrumentedTextField: NSTextField {
   static let conditionalAttr = NSAccessibility.Attribute(rawValue: "AXOctopusConditionalValue")
+  static let editRevisionAttr = NSAccessibility.Attribute(rawValue: "AXOctopusEditRevision")
   var fieldKey: String = ""
   var incarnation: Int = 1
   var delayMs: Int = 0
@@ -73,12 +74,25 @@ final class InstrumentedTextField: NSTextField {
     if !names.contains(Self.conditionalAttr) {
       names.append(Self.conditionalAttr)
     }
+    if !names.contains(Self.editRevisionAttr) {
+      names.append(Self.editRevisionAttr)
+    }
     return names
+  }
+
+  override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+    if attribute == Self.editRevisionAttr {
+      return "\(incarnation):\(manualEditVersion)"
+    }
+    return super.accessibilityAttributeValue(attribute)
   }
 
   override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
     if attribute == Self.conditionalAttr {
       return true
+    }
+    if attribute == Self.editRevisionAttr {
+      return false
     }
     return super.accessibilityIsAttributeSettable(attribute)
   }
@@ -89,16 +103,25 @@ final class InstrumentedTextField: NSTextField {
             let data = raw.data(using: .utf8),
             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let expectedSha = obj["expectedSha256"] as? String,
+            let expectedIncNum = obj["expectedIncarnation"] as? NSNumber,
+            let expectedManualNum = obj["expectedManualEditVersion"] as? NSNumber,
             let incoming = obj["newValue"] as? String
       else {
+        self.onConditionalRefused?(self.fieldKey, "", self.stringValue, self.incarnation)
         return
       }
+      let expectedInc = expectedIncNum.intValue
+      let expectedManualVer = expectedManualNum.intValue
       let capturedInc = incarnation
       let applyConditionally = { [weak self] (source: String) in
         guard let self = self else { return }
         let liveSha = Self.sha256Hex(self.stringValue)
-        /* Atomic main-thread check: NEVER overwrite manual input or a focused/changed field! */
-        if self.incarnation != capturedInc || self.isCurrentlyFocused() || liveSha != expectedSha {
+        /* Atomic main-thread CAS: guard incarnation, manualEditVersion (ABA type-then-clear), focus, AND value digest! */
+        if self.incarnation != capturedInc
+            || self.incarnation != expectedInc
+            || self.manualEditVersion != expectedManualVer
+            || self.isCurrentlyFocused()
+            || liveSha != expectedSha {
           self.onConditionalRefused?(self.fieldKey, incoming, self.stringValue, self.incarnation)
           return
         }
@@ -230,6 +253,7 @@ final class TwoWindowFixtureDelegate: NSObject, NSApplicationDelegate, NSTextFie
     let style: NSWindow.StyleMask = [.titled, .closable, .resizable]
     let w3 = NSWindow(contentRect: NSRect(x: 340, y: 180, width: 360, height: 150), styleMask: style, backing: .buffered, defer: false)
     w3.title = "补充说明草稿"
+    w3.representedURL = URL(fileURLWithPath: "/tmp/octopus-fixture/notes.draft")
     let v3 = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 150))
     let lbl = NSTextField(labelWithString: "备注")
     lbl.frame = NSRect(x: 20, y: 85, width: 80, height: 22)

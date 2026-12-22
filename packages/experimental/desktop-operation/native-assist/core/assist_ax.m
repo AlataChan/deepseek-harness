@@ -593,16 +593,53 @@ static bool is_supported_interactive_role(NSString *role) {
     || [role isEqualToString:@"AXPopUpButton"];
 }
 
-/* Conditional atomic compare-and-swap AX attribute required for background edits.
-   Ordinary unconditional AXValue setters can overwrite manual input during delayed delivery
-   and are therefore excluded from background editing. */
+/* Conditional atomic compare-and-swap AX attributes required for background edits.
+   Controls MUST prove BOTH settable AXOctopusConditionalValue AND readable monotonic
+   AXOctopusEditRevision ("<incarnation>:<manualEditVersion>") so delayed writes cannot
+   overwrite intervening manual edits even when the user types and clears back to the original value. */
 static CFStringRef const kAssistConditionalValueAttr = CFSTR("AXOctopusConditionalValue");
+static CFStringRef const kAssistEditRevisionAttr = CFSTR("AXOctopusEditRevision");
 
-static bool control_supports_conditional_write(AXUIElementRef element) {
+static bool parse_edit_revision(NSString *rev, int64_t *out_incarnation, int64_t *out_manual_version) {
+  if (rev == nil || rev.length == 0 || rev.length > 48) return false;
+  NSArray<NSString *> *parts = [rev componentsSeparatedByString:@":"];
+  if (parts.count != 2) return false;
+  NSString *incStr = parts[0];
+  NSString *manStr = parts[1];
+  if (incStr.length == 0 || manStr.length == 0) return false;
+  const char *cInc = incStr.UTF8String;
+  const char *cMan = manStr.UTF8String;
+  if (cInc == NULL || cMan == NULL) return false;
+  for (const char *p = cInc; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') return false;
+  }
+  for (const char *p = cMan; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') return false;
+  }
+  if (out_incarnation != NULL) *out_incarnation = strtoll(cInc, NULL, 10);
+  if (out_manual_version != NULL) *out_manual_version = strtoll(cMan, NULL, 10);
+  return true;
+}
+
+static NSString *read_edit_revision(AXUIElementRef element) {
+  if (element == NULL) return nil;
+  AXError err = kAXErrorSuccess;
+  NSString *rev = ax_copy_string_strict(element, kAssistEditRevisionAttr, &err);
+  if (err != kAXErrorSuccess || rev == nil) return nil;
+  if (!parse_edit_revision(rev, NULL, NULL)) return nil;
+  return rev;
+}
+
+static bool control_supports_conditional_write(AXUIElementRef element, NSString **out_revision) {
+  if (out_revision != NULL) *out_revision = nil;
   if (element == NULL) return false;
   Boolean settable = false;
   AXError err = AXUIElementIsAttributeSettable(element, kAssistConditionalValueAttr, &settable);
-  return err == kAXErrorSuccess && settable;
+  if (err != kAXErrorSuccess || !settable) return false;
+  NSString *rev = read_edit_revision(element);
+  if (rev == nil) return false;
+  if (out_revision != NULL) *out_revision = rev;
+  return true;
 }
 
 typedef struct {
@@ -618,6 +655,7 @@ typedef struct {
   char role[64];
   char identifier[128];
   char static_label[256];
+  char edit_revision[64];
   bool supports_conditional_write;
 } AssistObservedControlEntry;
 
@@ -647,6 +685,7 @@ static bool register_observed_control(
   NSString *role,
   NSString *identifier,
   NSString *static_label,
+  NSString *edit_revision,
   bool supports_conditional_write,
   char *out_token,
   size_t out_token_len
@@ -670,6 +709,7 @@ static bool register_observed_control(
   strlcpy(e->role, role ? role.UTF8String : "", sizeof(e->role));
   strlcpy(e->identifier, identifier ? identifier.UTF8String : "", sizeof(e->identifier));
   strlcpy(e->static_label, static_label ? static_label.UTF8String : "", sizeof(e->static_label));
+  strlcpy(e->edit_revision, edit_revision ? edit_revision.UTF8String : "", sizeof(e->edit_revision));
   e->supports_conditional_write = supports_conditional_write;
   g_obs_registry_count++;
   strlcpy(out_token, e->token, out_token_len);
@@ -677,25 +717,54 @@ static bool register_observed_control(
   return true;
 }
 
+/* Canonicalize an unambiguous document identity (file:// URL or absolute path).
+   Rejects empty strings, bare basenames, window titles, and relative paths. */
+static NSString *canonicalize_document_identity(NSString *raw) {
+  if (raw == nil) return nil;
+  NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (trimmed.length == 0) return nil;
+  NSString *fsPath = nil;
+  if ([trimmed hasPrefix:@"file://"]) {
+    NSURL *u = [NSURL URLWithString:trimmed];
+    if (u == nil || !u.isFileURL || u.path.length == 0) return nil;
+    fsPath = u.path;
+  } else if ([trimmed hasPrefix:@"/"]) {
+    fsPath = trimmed;
+  } else {
+    /* Bare basename, title, or non-file scheme is NEVER a unique document identity! */
+    return nil;
+  }
+  NSString *standardized = [fsPath stringByStandardizingPath];
+  if (standardized.length == 0 || ![standardized hasPrefix:@"/"]) return nil;
+  char resolved[PATH_MAX];
+  if (realpath(standardized.UTF8String, resolved) != NULL) {
+    standardized = [NSString stringWithUTF8String:resolved];
+  } else {
+    /* Canonicalize macOS /tmp -> /private/tmp prefix even when a virtual/nonexistent path is tested. */
+    if ([standardized hasPrefix:@"/tmp/"]) {
+      standardized = [@"/private" stringByAppendingString:standardized];
+    } else if ([standardized hasPrefix:@"/var/"]) {
+      standardized = [@"/private" stringByAppendingString:standardized];
+    }
+  }
+  NSURL *canonUrl = [NSURL fileURLWithPath:standardized];
+  return canonUrl.absoluteString;
+}
+
 static bool document_matches_scope(
   NSString *doc,
-  NSString *title,
   const char * const *allowed_documents,
   size_t allowed_documents_count
 ) {
-  if (allowed_documents == NULL || allowed_documents_count == 0) return true;
-  NSString *doc_last = nil;
-  if (doc != nil && doc.length > 0) {
-    NSURL *u = [NSURL URLWithString:doc];
-    doc_last = u != nil ? u.lastPathComponent : doc.lastPathComponent;
-  }
+  /* Fail closed: empty document scope NEVER grants access to any window! */
+  if (allowed_documents == NULL || allowed_documents_count == 0) return false;
+  NSString *canon_doc = canonicalize_document_identity(doc);
+  if (canon_doc == nil) return false;
   for (size_t i = 0; i < allowed_documents_count; i++) {
     if (allowed_documents[i] == NULL || allowed_documents[i][0] == '\0') continue;
     NSString *allowed = [NSString stringWithUTF8String:allowed_documents[i]];
-    if (allowed == nil || allowed.length == 0) continue;
-    if ((doc != nil && [doc isEqualToString:allowed])
-        || (doc_last != nil && [doc_last isEqualToString:allowed])
-        || (title != nil && [title isEqualToString:allowed])) {
+    NSString *canon_allowed = canonicalize_document_identity(allowed);
+    if (canon_allowed != nil && [canon_doc isEqualToString:canon_allowed]) {
       return true;
     }
   }
@@ -789,7 +858,8 @@ static void collect_controls_recursive(
     CGRect frame = ax_copy_frame(element);
     bool editable_role = is_supported_editable_role(role);
     bool rule_eligible = editable_role && control_matches_allowlist_rules(role, identifier, allowed_roles, allowed_identifiers, allowed_rules_count);
-    bool supports_cas = editable_role && control_supports_conditional_write(element);
+    NSString *observed_edit_revision = nil;
+    bool supports_cas = editable_role && control_supports_conditional_write(element, &observed_edit_revision);
     bool editable = editable_role && rule_eligible && supports_cas;
 
     /* Prefer independently trustworthy static label sources: title UI element, or title only for non-editable controls. */
@@ -852,6 +922,7 @@ static void collect_controls_recursive(
             role,
             identifier,
             static_label ?: @"",
+            observed_edit_revision ?: @"",
             supports_cas,
             element_token,
             sizeof(element_token)
@@ -885,6 +956,9 @@ static void collect_controls_recursive(
     }
     if (element_token[0] != '\0') {
       entry[@"elementToken"] = [NSString stringWithUTF8String:element_token];
+    }
+    if (editable && allow_edit_value_reads && observed_edit_revision != nil) {
+      entry[@"editRevision"] = observed_edit_revision;
     }
     [controls addObject:entry];
   }
@@ -994,7 +1068,7 @@ char *assist_collect_app_controls_scoped_json(
         }
         NSString *title = ax_copy_string(win, kAXTitleAttribute) ?: @"";
         NSString *doc = ax_copy_string(win, kAXDocumentAttribute) ?: @"";
-        if (!document_matches_scope(doc, title, allowed_documents, allowed_documents_count)) {
+        if (!document_matches_scope(doc, allowed_documents, allowed_documents_count)) {
           /* Strictly skip out-of-scope windows with ZERO child traversal and ZERO value reads! */
           continue;
         }
@@ -1150,8 +1224,10 @@ static AXUIElementRef resolve_exact_window(
     snprintf(out_err, out_err_len, "window identity/order changed (title mismatch)");
     return NULL;
   }
-  if ((actual_doc.length > 0 || exp_doc.length > 0) && ![actual_doc isEqualToString:exp_doc]) {
-    snprintf(out_err, out_err_len, "window identity/order changed (document mismatch)");
+  NSString *canon_actual_doc = canonicalize_document_identity(actual_doc);
+  NSString *canon_exp_doc = canonicalize_document_identity(exp_doc);
+  if (canon_actual_doc == nil || canon_exp_doc == nil || ![canon_actual_doc isEqualToString:canon_exp_doc]) {
+    snprintf(out_err, out_err_len, "window identity/order changed (canonical document mismatch)");
     return NULL;
   }
   CFRetain(candidate);
@@ -1244,6 +1320,9 @@ AssistEditOutcome assist_execute_background_edit_with_token(
   const char *expected_window_title,
   const char *expected_document,
   const char *expected_prev_sha256,
+  const char *expected_edit_revision,
+  const char * const *allowed_documents,
+  size_t allowed_documents_count,
   const char *new_value,
   uint64_t expected_revocation_seq,
   uint64_t ownership_deadline_ns,
@@ -1331,10 +1410,38 @@ AssistEditOutcome assist_execute_background_edit_with_token(
       goto cleanup;
     }
 
-    if (!reg.supports_conditional_write) {
+    if (!reg.supports_conditional_write || reg.edit_revision[0] == '\0') {
       CFRelease(reg.window_ref);
       CFRelease(reg.control_ref);
-      snprintf(out_detail, out_detail_len, "control lacks provably conditional write support; unconditional AXValue setter excluded");
+      snprintf(out_detail, out_detail_len, "control lacks provably conditional atomic revision support; unconditional AXValue setter excluded");
+      outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+
+    NSString *reg_rev = [NSString stringWithUTF8String:reg.edit_revision];
+    int64_t expected_inc = 0;
+    int64_t expected_manual_ver = 0;
+    if (!parse_edit_revision(reg_rev, &expected_inc, &expected_manual_ver)) {
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "registered control has invalid edit revision");
+      outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+    if (expected_edit_revision != NULL && expected_edit_revision[0] != '\0'
+        && strcmp(reg.edit_revision, expected_edit_revision) != 0) {
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "expected edit revision does not match observed control revision");
+      outcome = ASSIST_EDIT_REFUSED_VALUE_CHANGED;
+      goto cleanup;
+    }
+
+    NSString *reg_doc = [NSString stringWithUTF8String:reg.document];
+    if (!document_matches_scope(reg_doc, allowed_documents, allowed_documents_count)) {
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "target document is outside authenticated canonical allowedDocuments scope");
       outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
       goto cleanup;
     }
@@ -1354,7 +1461,7 @@ AssistEditOutcome assist_execute_background_edit_with_token(
       goto cleanup;
     }
 
-    /* 3. Revalidate EXACT window AX object identity (CFEqual) + title + document + index! */
+    /* 3. Revalidate EXACT window AX object identity (CFEqual) + title + canonical document + allowedDocuments scope! */
     CFArrayRef win_arr = (CFArrayRef)windows_ref;
     AXUIElementRef win = resolve_exact_window(win_arr, window_index, expected_window_title, expected_document, out_detail, out_detail_len);
     CFRelease(windows_ref);
@@ -1365,6 +1472,16 @@ AssistEditOutcome assist_execute_background_edit_with_token(
       CFRelease(reg.window_ref);
       CFRelease(reg.control_ref);
       if (had_win) snprintf(out_detail, out_detail_len, "target window AX object identity changed");
+      outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+    NSString *live_win_doc = ax_copy_string(win, kAXDocumentAttribute) ?: @"";
+    if (!document_matches_scope(live_win_doc, allowed_documents, allowed_documents_count)) {
+      CFRelease(win);
+      CFRelease(app);
+      CFRelease(reg.window_ref);
+      CFRelease(reg.control_ref);
+      snprintf(out_detail, out_detail_len, "live window document is outside canonical allowedDocuments scope");
       outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
       goto cleanup;
     }
@@ -1388,17 +1505,25 @@ AssistEditOutcome assist_execute_background_edit_with_token(
 
     AXUIElementSetMessagingTimeout(control, (float)ax_timeout_ms / 1000.0f);
 
-    /* Re-verify non-secure + live conditional write support at execution time. */
+    /* Re-verify non-secure + live conditional write + unchanged edit revision BEFORE reading value or submitting! */
     NSString *live_role = ax_copy_string(control, kAXRoleAttribute) ?: @"";
     NSString *live_subrole = ax_copy_string(control, kAXSubroleAttribute) ?: @"";
     NSString *live_id = ax_copy_string(control, kAXIdentifierAttribute) ?: @"";
+    NSString *live_rev = nil;
     if (is_secure_control(live_role, live_subrole, live_id)
         || !is_supported_editable_role(live_role)
-        || !control_supports_conditional_write(control)) {
+        || !control_supports_conditional_write(control, &live_rev)) {
       CFRelease(control);
       CFRelease(app);
-      snprintf(out_detail, out_detail_len, "target control no longer qualifies for conditional write");
+      snprintf(out_detail, out_detail_len, "target control no longer qualifies for conditional atomic revision write");
       outcome = ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION;
+      goto cleanup;
+    }
+    if (live_rev == nil || ![live_rev isEqualToString:reg_rev]) {
+      CFRelease(control);
+      CFRelease(app);
+      snprintf(out_detail, out_detail_len, "field manualEditVersion or incarnation changed before submission");
+      outcome = ASSIST_EDIT_REFUSED_VALUE_CHANGED;
       goto cleanup;
     }
 
@@ -1452,11 +1577,15 @@ AssistEditOutcome assist_execute_background_edit_with_token(
       ? ownership_deadline_ns
       : readback_deadline_ns;
 
-    /* Provably conditional atomic compare-and-swap submission (NEVER unconditional kAXValueAttribute!). */
+    /* Provably conditional atomic compare-and-swap submission (NEVER unconditional kAXValueAttribute!).
+       Carries incarnation + manualEditVersion + value digest so delayed delivery refuses ABA type-then-clear manual edits. */
     NSString *requested = [NSString stringWithUTF8String:new_value];
     NSString *expected_sha_str = [NSString stringWithUTF8String:expected_prev_sha256];
     NSData *cas_data = [NSJSONSerialization dataWithJSONObject:@{
       @"expectedSha256": expected_sha_str,
+      @"expectedRevision": reg_rev,
+      @"expectedIncarnation": @(expected_inc),
+      @"expectedManualEditVersion": @(expected_manual_ver),
       @"newValue": requested,
     } options:0 error:nil];
     NSString *cas_payload = cas_data ? [[NSString alloc] initWithData:cas_data encoding:NSUTF8StringEncoding] : nil;
@@ -1499,9 +1628,13 @@ AssistEditOutcome assist_execute_background_edit_with_token(
         break;
       }
       if (rb_err == kAXErrorSuccess && readback != nil && [readback isEqualToString:requested]) {
+        NSString *post_rev = read_edit_revision(control);
         if (is_revoked(expected_revocation_seq)) {
           snprintf(out_detail, out_detail_len, "revoked concurrently with readback");
           outcome = ASSIST_EDIT_REVOKED_AFTER_SUBMISSION;
+        } else if (post_rev == nil || ![post_rev isEqualToString:reg_rev]) {
+          snprintf(out_detail, out_detail_len, "intervening manual edit revision changed during readback");
+          outcome = ASSIST_EDIT_READBACK_MISMATCH;
         } else {
           snprintf(out_detail, out_detail_len, "readback matched requested value");
           outcome = ASSIST_EDIT_VERIFIED;
@@ -1557,6 +1690,9 @@ AssistEditOutcome assist_execute_background_edit(
     expected_window_title,
     expected_document,
     expected_prev_sha256,
+    NULL,
+    NULL,
+    0,
     new_value,
     expected_revocation_seq,
     ownership_deadline_ns,

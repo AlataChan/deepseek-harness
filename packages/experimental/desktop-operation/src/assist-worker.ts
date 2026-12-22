@@ -218,15 +218,17 @@ export function createAsyncSocketHelperBridge(
     readonly heartbeatIntervalMs?: number
   },
 ): AssistHelperBridge & {
-  notifyWorkerReady(sessionId: string): Promise<void>
-  notifyWorkerSetupError(code: string, detail: string): Promise<void>
+  notifyWorkerReady(sessionId: string, timeoutMs?: number): Promise<void>
+  notifyWorkerSetupError(code: string, detail: string, timeoutMs?: number): Promise<void>
   notifyWorkerResult(input: {
     readonly sessionId: string
     readonly outcome: string
     readonly verifiedEdits: number
     readonly summary: string
-  }): Promise<void>
+    readonly error?: string
+  }, timeoutMs?: number): Promise<void>
   sendStopAndAwaitAck(timeoutMs?: number, minRevocationSeq?: number): Promise<Record<string, unknown>>
+  isClosed(): boolean
   close(): void
 } {
   const sock = new Socket({ fd: socketFd, readable: true, writable: true })
@@ -364,7 +366,7 @@ export function createAsyncSocketHelperBridge(
   sock.on('close', () => { handleClose('desktop-assist-worker: helper socket closed') })
   sock.on('error', (err) => { handleClose(`desktop-assist-worker: helper socket error: ${err.message}`) })
 
-  const requestJson = (req: Record<string, unknown>): Promise<Record<string, unknown>> => {
+  const requestJson = (req: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> => {
     if (closed) {
       return Promise.reject(new Error('desktop-assist-worker: helper channel is closed'))
     }
@@ -372,13 +374,36 @@ export function createAsyncSocketHelperBridge(
       return Promise.reject(new Error('desktop-assist-worker: concurrent helper JSON requests are forbidden'))
     }
     return new Promise((resolveReq, rejectReq) => {
-      pending = { resolve: resolveReq, reject: rejectReq }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finishResolve = (obj: Record<string, unknown>): void => {
+        if (timer !== undefined) clearTimeout(timer)
+        resolveReq(obj)
+      }
+      const finishReject = (err: Error): void => {
+        if (timer !== undefined) clearTimeout(timer)
+        rejectReq(err)
+      }
+      const entry = { resolve: finishResolve, reject: finishReject }
+      pending = entry
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          if (pending === entry) {
+            pending = undefined
+            closed = true
+            stopHeartbeat()
+            sock.destroy()
+            const opName = typeof req.op === 'string' ? req.op : 'unknown'
+            finishReject(new Error(`desktop-assist-worker: helper op '${opName}' timed out after ${String(timeoutMs)} ms`))
+          }
+        }, Math.max(50, timeoutMs))
+        timer.unref()
+      }
       try {
         const frame = sequencer.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(req), 'utf8'))
         sock.write(frame)
       } catch (err: unknown) {
-        pending = undefined
-        rejectReq(err instanceof Error ? err : new Error(String(err)))
+        if (pending === entry) pending = undefined
+        finishReject(err instanceof Error ? err : new Error(String(err)))
       }
     })
   }
@@ -414,6 +439,7 @@ export function createAsyncSocketHelperBridge(
       const resp = await requestJson({
         op: 'propose_edit',
         ...(input.elementToken === undefined ? {} : { elementToken: input.elementToken }),
+        ...(input.expectedEditRevision === undefined ? {} : { expectedEditRevision: input.expectedEditRevision }),
         ...(input.controlRole === undefined ? {} : { controlRole: input.controlRole }),
         controlIdentifier: input.controlIdentifier,
         controlTitle: input.controlTitle,
@@ -443,46 +469,37 @@ export function createAsyncSocketHelperBridge(
         detail: typeof resp.detail === 'string' ? resp.detail : '',
       }
     },
-    async notifyWorkerReady(sessionId: string) {
-      await requestJson({ op: 'worker_ready', sessionId })
+    async notifyWorkerReady(sessionId: string, timeoutMs: number = 1500) {
+      await requestJson({ op: 'worker_ready', sessionId }, timeoutMs)
     },
-    async notifyWorkerSetupError(code: string, detail: string) {
-      await requestJson({ op: 'worker_setup_error', code, detail })
+    async notifyWorkerSetupError(code: string, detail: string, timeoutMs: number = 1500) {
+      await requestJson({ op: 'worker_setup_error', code, detail }, timeoutMs)
     },
-    async notifyWorkerResult(input) {
-      await requestJson({
+    async notifyWorkerResult(input, timeoutMs: number = 1500) {
+      const ack = await requestJson({
         op: 'worker_result',
         sessionId: input.sessionId,
         outcome: input.outcome,
         verifiedEdits: input.verifiedEdits,
         summary: input.summary,
-      })
+        ...(input.error === undefined ? {} : { error: input.error }),
+      }, timeoutMs)
+      if (ack.ok !== true) {
+        const errText = typeof ack.error === 'string' ? ack.error : 'unknown'
+        throw new Error(`desktop-assist-worker: helper rejected worker_result (${errText})`)
+      }
     },
     async sendStopAndAwaitAck(timeoutMs: number = 1500, minRevocationSeq: number = 0) {
-      const ackPromise = requestJson({ op: 'stop' })
-      const bounded = new Promise<Record<string, unknown>>((resolveAck, rejectAck) => {
-        const timer = setTimeout(() => {
-          rejectAck(new Error(`desktop-assist-worker: helper Stop ACK timed out after ${String(timeoutMs)} ms`))
-        }, Math.max(50, timeoutMs))
-        timer.unref()
-        void ackPromise.then(
-          (ack) => {
-            clearTimeout(timer)
-            if (ack.ok !== true || typeof ack.revocationSeq !== 'number' || ack.revocationSeq <= minRevocationSeq) {
-              rejectAck(new Error(
-                `desktop-assist-worker: stale or invalid Stop ACK (revocationSeq=${String(ack.revocationSeq)}, expected > ${String(minRevocationSeq)})`,
-              ))
-              return
-            }
-            resolveAck(ack)
-          },
-          (err: unknown) => {
-            clearTimeout(timer)
-            rejectAck(err instanceof Error ? err : new Error(String(err)))
-          },
+      const ack = await requestJson({ op: 'stop' }, timeoutMs)
+      if (ack.ok !== true || typeof ack.revocationSeq !== 'number' || ack.revocationSeq <= minRevocationSeq) {
+        throw new Error(
+          `desktop-assist-worker: stale or invalid Stop ACK (revocationSeq=${String(ack.revocationSeq)}, expected > ${String(minRevocationSeq)})`,
         )
-      })
-      return bounded
+      }
+      return ack
+    },
+    isClosed() {
+      return closed
     },
     close() {
       closed = true
@@ -544,6 +561,8 @@ export function createSocketHelperBridge(
       try {
         const resp = callHelperJson(socketFd, sequencer, {
           op: 'propose_edit',
+          ...(input.elementToken === undefined ? {} : { elementToken: input.elementToken }),
+          ...(input.expectedEditRevision === undefined ? {} : { expectedEditRevision: input.expectedEditRevision }),
           controlIdentifier: input.controlIdentifier,
           controlTitle: input.controlTitle,
           windowIndex: input.windowIndex,
@@ -654,6 +673,13 @@ export async function runSealedAssistWorkerSession(options: {
   readonly deferTeardownConfirmationToOwner?: boolean
   readonly onRuntimeReady?: (runtime: DesktopAssistRuntime) => void
   readonly onWorkerInitialized?: (sessionId: string) => Promise<void> | void
+  readonly onBeforeStop?: (result: {
+    readonly sessionId: string
+    readonly outcome: 'completed' | 'aborted' | 'error' | 'paused' | 'unresolved'
+    readonly verifiedEdits: number
+    readonly summary: string
+    readonly error?: string
+  }) => Promise<void> | void
   readonly onBeforeConfirmTeardown?: () => Promise<void> | void
 }): Promise<{
   readonly ok: boolean
@@ -1000,16 +1026,33 @@ export async function runSealedAssistWorkerSession(options: {
     }
 
     const runtimeState = activeRuntime.getState()
-    const outcome: 'completed' | 'aborted' | 'error' | 'paused' | 'unresolved' = runtimeState === 'unresolved'
+    let outcome: 'completed' | 'aborted' | 'error' | 'paused' | 'unresolved' = runtimeState === 'unresolved'
       ? 'unresolved'
       : runtimeState === 'paused'
         ? 'paused'
         : turnEndKind ?? 'error'
-    const ok = outcome === 'completed'
+    let resultError = turnEndError
 
-    /* Revoke grant BEFORE requesting Stop ACK; when supervised by Host, leave teardownConfirmed=false
-       for the true Host owner to set ONLY after physical process-group teardown confirms! */
+    /* Revoke live task grant BEFORE delivering terminal result & requesting Stop ACK.
+       Deliver sanitized worker_result WHILE helper peer is still listening (BEFORE Stop!),
+       unless helper already initiated revocation/shutdown. Keep physical teardown separate! */
+    const alreadyRevokedBeforeFinish = runtimeState === 'terminated' || runtimeState === 'stopping'
     activeRuntime.revokeAndTerminate({ markTeardownConfirmed: false })
+    if (!alreadyRevokedBeforeFinish && options.onBeforeStop !== undefined) {
+      try {
+        await options.onBeforeStop({
+          sessionId: options.sessionId,
+          outcome,
+          verifiedEdits,
+          summary: finalText,
+          ...(resultError === undefined ? {} : { error: resultError }),
+        })
+      } catch (deliveryErr: unknown) {
+        outcome = 'error'
+        resultError = deliveryErr instanceof Error ? deliveryErr.message : String(deliveryErr)
+      }
+    }
+    const ok = outcome === 'completed'
     await options.onBeforeConfirmTeardown?.()
     if (ok && options.deferTeardownConfirmationToOwner !== true) {
       activeRuntime.confirmTeardown()
@@ -1017,7 +1060,7 @@ export async function runSealedAssistWorkerSession(options: {
     return {
       ok,
       outcome,
-      ...(turnEndError === undefined ? {} : { error: turnEndError }),
+      ...(resultError === undefined ? {} : { error: resultError }),
       text: finalText,
       observedWindows,
       verifiedEdits,
@@ -1283,6 +1326,13 @@ if (invokedAsAssistWorker(process.argv)) {
             taskTextDigest,
             targetPid: Number(ticketPayload.targetPid ?? 0),
             ...(targetStartTimeMs !== undefined ? { targetStartTimeMs } : {}),
+            ...(Array.isArray(ticketPayload.allowedDocuments)
+              ? {
+                allowedDocuments: ticketPayload.allowedDocuments.filter(
+                  (d): d is string => typeof d === 'string' && d.trim().length > 0,
+                ),
+              }
+              : {}),
             targetBundleId,
             targetSigningTeam,
             targetVersion,
@@ -1307,21 +1357,18 @@ if (invokedAsAssistWorker(process.argv)) {
           },
           onWorkerInitialized: async (sid) => {
             initState.ready = true
-            await bridge.notifyWorkerReady(sid)
+            await bridge.notifyWorkerReady(sid, Math.min(policy.helperHandshakeTimeoutMs, 1_500))
+          },
+          onBeforeStop: async (termRes) => {
+            if (bridge.isClosed()) return
+            await bridge.notifyWorkerResult(termRes, Math.min(policy.helperShutdownGraceMs, 1_500))
           },
           onBeforeConfirmTeardown: async () => {
+            if (bridge.isClosed()) return
             const minSeq = liveRuntime?.getLastObservedRevocationSeq() ?? 0
             await bridge.sendStopAndAwaitAck(policy.helperShutdownGraceMs, minSeq)
           },
         })
-        try {
-          await bridge.notifyWorkerResult({
-            sessionId,
-            outcome: result.outcome,
-            verifiedEdits: result.verifiedEdits,
-            summary: result.text,
-          })
-        } catch { /* helper may already be closing after Stop ACK */ }
         process.stdout.write(`${JSON.stringify({ sessionId, ...result })}\n`)
         bridge.close()
         process.exit(result.ok ? 0 : 1)

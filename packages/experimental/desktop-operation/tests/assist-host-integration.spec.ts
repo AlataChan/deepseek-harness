@@ -27,14 +27,20 @@ import {
   type CarrierShellLivenessChannel,
   type DesktopAssistHostOps,
 } from '../src/assist-host.ts'
-import { DESKTOP_ASSIST_PRESET_ID, loadAssistManagedCredential } from '../src/assist-service.ts'
+import {
+  canonicalizeDocumentScopeIdentity,
+  DESKTOP_ASSIST_PRESET_ID,
+  loadAssistManagedCredential,
+} from '../src/assist-service.ts'
 import { createSocketHelperBridge } from '../src/assist-worker.ts'
 import { MonotonicChannelSequencer } from '../src/assist-protocol.ts'
 import {
   activeTeardownPath,
   createRunTokenFile,
   launchTokenPath,
+  listPendingTeardownConfirmations,
   posixFsTeardownOps,
+  publishPendingTeardownConfirmation,
   type TeardownPlatformOps,
 } from '../src/assist-teardown.ts'
 
@@ -227,6 +233,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       targetSigningTeam: 'adhoc',
       targetVersion: '1.0',
       appDisplayName: 'Two Window Fixture',
+      allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
     }
     const enabledPolicy = resolveAssistPolicyConfig({
       guideEnabled: true,
@@ -288,6 +295,21 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       ok: false,
       code: 'PRIOR_RUN_RECONCILIATION_BLOCKED',
     })
+
+    /* 6. Empty, omitted, bare-basename, and window-title document scopes MUST fail closed! */
+    const cleanScopeSvc = new DesktopAssistService({}, [], makeOps({ shellLivenessChannel: fakeChannel, sealedPolicy: enabledPolicy }))
+    for (const badDocs of [undefined, [], ['fixtureA'], ['报名表草稿'], ['relative/doc.txt']]) {
+      expect(await cleanScopeSvc.launchTask({
+        ...baseReq,
+        ...(badDocs === undefined ? { allowedDocuments: undefined } : { allowedDocuments: badDocs }),
+      })).toMatchObject({
+        ok: false,
+        code: 'INVALID_DOCUMENT_SCOPE',
+      })
+    }
+    expect(canonicalizeDocumentScopeIdentity('file:///different/fixtureA'))
+      .not.toBe(canonicalizeDocumentScopeIdentity('file:///tmp/fixtureA'))
+    expect(canonicalizeDocumentScopeIdentity('fixtureA')).toBeUndefined()
   })
 
   it('prevents writable profile overrides from widening sealed policy and permits narrowing only', async () => {
@@ -429,6 +451,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       targetSigningTeam: 'adhoc',
       targetVersion: '1.0',
       appDisplayName: 'Two Window Fixture',
+      allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
     })
 
     /* Start disposal while launchTask is suspended on its first await; disposal must wait until launch settles! */
@@ -686,6 +709,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       targetSigningTeam: 'adhoc',
       targetVersion: '1.0',
       appDisplayName: 'Two Window Fixture',
+      allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
     })
     expect(first.ok).toBe(false)
     if (!first.ok) {
@@ -702,6 +726,7 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
       targetSigningTeam: 'adhoc',
       targetVersion: '1.0',
       appDisplayName: 'Two Window Fixture',
+      allowedDocuments: ['file:///tmp/octopus-fixture/form.draft'],
     })
     expect(second.ok).toBe(false)
     if (!second.ok) {
@@ -803,5 +828,69 @@ describe('DesktopAssistService plugin-owned host lifecycle, preset guard, cold h
     await expect(p1).rejects.toThrow()
     await expect(p2).rejects.toThrow()
     await expect(p3).rejects.toThrow()
+  })
+
+  it('retains durable owner proof across SQLite BEGIN IMMEDIATE contention and recovers visible history after lock release and restart', async () => {
+    const home = await makeTempDir()
+    const appData = join(home, 'app-data')
+    await mkdir(appData, { recursive: true })
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+
+    const writer = await AssistActionsWriter.open(dbPath, 100)
+    writer.recordTaskStart({
+      sessionId: 'sess-busy-recover-1',
+      createdAtMs: 1000,
+      appDisplayName: 'Busy Recovery Fixture',
+      mode: 'edit',
+      teardownConfirmed: false,
+      targetAppInstance: { pid: 4242, startTimeMs: 1000, bundleId: 'dev.octopus.two-window' },
+    })
+    writer.close()
+
+    /* Publish owner proof of completed physical teardown (simulating stop() finishing physical teardown). */
+    await publishPendingTeardownConfirmation(appData, {
+      schemaVersion: 1,
+      runId: 'run-busy-1',
+      sessionId: 'sess-busy-recover-1',
+      physicalTeardownConfirmedAtMs: Date.now(),
+    })
+
+    /* Hold a private SQLite BEGIN IMMEDIATE lock while reconciling. */
+    const locker = new DatabaseSync(dbPath)
+    cleanups.push(async () => { try { locker.close() } catch { /* closed */ } })
+    locker.exec('BEGIN IMMEDIATE')
+
+    const makeSvc = () => new DesktopAssistService({}, [], {
+      execPath: () => '/Applications/octopus_DSH.app/Contents/Resources/resources/node',
+      env: () => ({ OCTOPUS_APP_DATA: appData }),
+      dshHome: () => home,
+      platform: () => 'darwin',
+      arch: () => 'arm64',
+      teardownOps: makeFakeTeardownOps(),
+    })
+
+    /* 1. While locked, reconcilePendingRun MUST fail closed (confirmed=false), retain durable proof, and NOT prematurely confirm! */
+    const svc1 = makeSvc()
+    const busyRes = await svc1.reconcilePendingRun()
+    expect(busyRes.confirmed).toBe(false)
+    expect(busyRes.reason).toContain('SQLite')
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(1)
+
+    /* Release the lock and simulate a full Companion Host restart with a fresh DesktopAssistService instance! */
+    locker.exec('COMMIT')
+    locker.close()
+
+    const restartedSvc = makeSvc()
+    const recoveredRes = await restartedSvc.reconcilePendingRun()
+    expect(recoveredRes.confirmed).toBe(true)
+    expect((await listPendingTeardownConfirmations(appData)).length).toBe(0)
+
+    const overview = await restartedSvc.readColdHistoryOverview({ hasAssistSessionTraces: true })
+    expect(overview.status).toBe('ok')
+    if (overview.status === 'ok') {
+      const row = overview.tasks.find(t => t.sessionId === 'sess-busy-recover-1')
+      expect(row?.teardownConfirmed).toBe(true)
+      expect(row?.appDisplayName).toBe('Busy Recovery Fixture')
+    }
   })
 })

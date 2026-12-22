@@ -45,6 +45,7 @@ import {
   type ReconciledActionPresentation,
 } from './assist-actions-store.ts'
 import {
+  canonicalizeDocumentScopeIdentity,
   createAssistReadOnlyHistoryPolicy,
   DESKTOP_ASSIST_PRESET_ID,
 } from './assist-service.ts'
@@ -55,9 +56,13 @@ import {
   activeTeardownPath,
   createRunTokenFile,
   launchTokenPath,
+  listPendingTeardownConfirmations,
   posixFsTeardownOps,
   publishActiveTeardownRecord,
+  publishPendingTeardownConfirmation,
+  readActiveTeardownRecord,
   reconcileReplacementTeardown,
+  removePendingTeardownConfirmation,
   teardownLiveAssistRun,
   type ActiveTeardownRecord,
   type ProcessIdentityProbe,
@@ -137,6 +142,7 @@ export type AssistLaunchRefusalCode =
   | 'MISSING_APP_DATA'
   | 'CARRIER_ANCESTRY_UNVERIFIED'
   | 'CARRIER_SHELL_LIVENESS_UNAVAILABLE'
+  | 'INVALID_DOCUMENT_SCOPE'
   | 'ROUTE_UNAPPROVED'
   | 'PRIOR_RUN_RECONCILIATION_BLOCKED'
   | 'TASK_ALREADY_ACTIVE'
@@ -159,6 +165,7 @@ export type DesktopAssistHostEvent =
     readonly outcome: string
     readonly verifiedEdits: number
     readonly summary: string
+    readonly error?: string
   }
 
 /** Request to launch one supervised desktop assistance task through the sealed bundle. */
@@ -206,6 +213,7 @@ export interface DesktopAssistTerminalResult {
   readonly outcome: string
   readonly verifiedEdits: number
   readonly summary: string
+  readonly error?: string
 }
 
 /** Outcome of one {@link DesktopAssistService.launchTask} attempt. */
@@ -900,6 +908,8 @@ export class DesktopAssistService {
     const historyPolicy = {
       evaluateHeader: (header: Parameters<typeof syncEvaluator.evaluateHeader>[0]) => syncEvaluator.evaluateHeader(header),
       prepareOperation: async (signal?: AbortSignal) => {
+        /* Opportunistically flush any durable owner-confirmed SQLite teardown proofs after contention clears. */
+        await this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2))
         const snap = await readAssistActionsSnapshotNonBlocking(dbPath, {
           busyTimeoutMs: this.policy.actionBusyTimeoutMs,
           hasAssistSessionTraces: true,
@@ -919,9 +929,9 @@ export class DesktopAssistService {
       historyPolicy,
     )
 
-    /* Bounded asynchronous startup reconciliation when a surviving active-teardown.json exists from a prior crash. */
+    /* Bounded asynchronous startup reconciliation when surviving active-teardown.json or pending DB confirmations exist. */
     const canonicalAtMount = resolveCanonicalAssistAppDataDirectory(this.ops.env())
-    if (canonicalAtMount !== undefined && existsSync(activeTeardownPath(canonicalAtMount))) {
+    if (canonicalAtMount !== undefined) {
       this.startupReconcile = this.reconcilePendingRun().then(() => undefined, () => undefined)
     }
 
@@ -954,12 +964,68 @@ export class DesktopAssistService {
     readonly hasAssistSessionTraces?: boolean
     readonly existingSessionLogIds?: ReadonlySet<string>
   }): Promise<CompanionAssistSnapshot> {
+    await this.flushPendingDbConfirmations(Math.min(150, this.policy.actionBusyTimeoutMs * 2))
     const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
     return readAssistActionsSnapshot(dbPath, {
       busyTimeoutMs: this.policy.actionBusyTimeoutMs,
       hasAssistSessionTraces: options?.hasAssistSessionTraces ?? false,
       ...(options?.existingSessionLogIds === undefined ? {} : { existingSessionLogIds: options.existingSessionLogIds }),
     })
+  }
+
+  /**
+   * Drain durable owner-side `pending-confirmations/*.json` proofs into SQLite with bounded
+   * non-blocking retries. Retains proof on disk whenever SQLite remains busy so history is
+   * never permanently hidden and never prematurely marked confirmed.
+   */
+  private async flushPendingDbConfirmations(maxWaitMs: number): Promise<{
+    readonly allCommitted: boolean
+    readonly pendingCount: number
+    readonly lastError?: string
+  }> {
+    const canonicalAppData = resolveCanonicalAssistAppDataDirectory(this.ops.env())
+    if (canonicalAppData === undefined) {
+      return { allCommitted: true, pendingCount: 0 }
+    }
+    const pending = await listPendingTeardownConfirmations(canonicalAppData)
+    if (pending.length === 0) {
+      return { allCommitted: true, pendingCount: 0 }
+    }
+    const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
+    const deadlineMs = Date.now() + Math.max(0, maxWaitMs)
+    let remaining = [...pending]
+    let lastError: string | undefined
+
+    while (remaining.length > 0) {
+      const nextRemaining: typeof remaining = []
+      for (const item of remaining) {
+        if (!existsSync(dbPath)) {
+          await removePendingTeardownConfirmation(item.path)
+          continue
+        }
+        try {
+          const ownerWriter = await AssistActionsWriter.open(dbPath, Math.min(50, this.policy.actionBusyTimeoutMs))
+          try {
+            ownerWriter.markTaskTeardownConfirmed(item.record.sessionId)
+          } finally {
+            ownerWriter.close()
+          }
+          await removePendingTeardownConfirmation(item.path)
+        } catch (error: unknown) {
+          lastError = error instanceof Error ? error.message : String(error)
+          nextRemaining.push(item)
+        }
+      }
+      remaining = nextRemaining
+      if (remaining.length === 0 || Date.now() >= deadlineMs) break
+      await new Promise(r => setTimeout(r, 25))
+    }
+
+    return {
+      allCommitted: remaining.length === 0,
+      pendingCount: remaining.length,
+      ...(lastError === undefined ? {} : { lastError }),
+    }
   }
 
   /**
@@ -1002,11 +1068,33 @@ export class DesktopAssistService {
         ...(sealed === undefined ? {} : { sealedAppRoot: sealed.appRoot }),
       })
       : this.ops.teardownOps
-    return reconcileReplacementTeardown(
-      activeTeardownPath(canonicalAppData),
+    const recordPath = activeTeardownPath(canonicalAppData)
+    const priorBeforeReconcile = await readActiveTeardownRecord(recordPath, opsToUse)
+    const physResult = await reconcileReplacementTeardown(
+      recordPath,
       this.policy.replacementReconcileAttemptMs,
       opsToUse,
     )
+    if (!physResult.confirmed) {
+      return physResult
+    }
+    if (priorBeforeReconcile.status === 'ok' && priorBeforeReconcile.record.sessionId !== undefined) {
+      await publishPendingTeardownConfirmation(canonicalAppData, {
+        schemaVersion: 1,
+        runId: priorBeforeReconcile.record.runId,
+        sessionId: priorBeforeReconcile.record.sessionId,
+        physicalTeardownConfirmedAtMs: Date.now(),
+      })
+    }
+    const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
+    if (!dbFlush.allCommitted) {
+      return {
+        ...physResult,
+        confirmed: false,
+        reason: `physical teardown confirmed, but ${String(dbFlush.pendingCount)} durable SQLite teardown confirmation(s) remain pending (${dbFlush.lastError ?? 'SQLITE_BUSY'})`,
+      }
+    }
+    return physResult
   }
 
   /**
@@ -1144,6 +1232,29 @@ export class DesktopAssistService {
         code: 'CARRIER_SHELL_LIVENESS_UNAVAILABLE',
         reason: 'Refusing launch fail-closed: no authentic upstream Tauri shell liveness channel is available; forging shell_pong is forbidden',
       }
+    }
+
+    const rawAllowedDocs = request.allowedDocuments
+    const canonicalAllowedDocuments: string[] = []
+    if (rawAllowedDocs === undefined || rawAllowedDocs.length === 0) {
+      if (ownShellChannel) shellChannel.dispose?.()
+      return {
+        ok: false,
+        code: 'INVALID_DOCUMENT_SCOPE',
+        reason: 'Refusing launch fail-closed: allowedDocuments must list at least one canonical document URI or absolute path (empty scope never grants all windows)',
+      }
+    }
+    for (const entry of rawAllowedDocs) {
+      const canonical = canonicalizeDocumentScopeIdentity(entry)
+      if (canonical === undefined) {
+        if (ownShellChannel) shellChannel.dispose?.()
+        return {
+          ok: false,
+          code: 'INVALID_DOCUMENT_SCOPE',
+          reason: `Refusing launch fail-closed: allowedDocuments entry '${entry}' is not an unambiguous canonical document URI or absolute path`,
+        }
+      }
+      canonicalAllowedDocuments.push(canonical)
     }
 
     let verifiedRoute: VerifiedAssistRoute
@@ -1516,7 +1627,19 @@ export class DesktopAssistService {
                 finishPub({ ok: false, reason: `Invalid helper_published identity (pid=${String(hp)}, pgid=${String(hpg)})` })
               }
             } else if (ev.type === 'handshake_ready') {
-              if (typeof ev.sessionId === 'string') activeSessionId = ev.sessionId
+              if (typeof ev.sessionId === 'string') {
+                activeSessionId = ev.sessionId
+                if (currentRecord !== undefined && runTeardownOps !== undefined) {
+                  const updatedRecord: ActiveTeardownRecord = {
+                    ...currentRecord,
+                    sessionId: ev.sessionId,
+                  }
+                  currentRecord = updatedRecord
+                  void publishActiveTeardownRecord(recordPath, updatedRecord, runTeardownOps).catch(() => {
+                    /* Best-effort sessionId enrichment; physical record already durable. */
+                  })
+                }
+              }
               settleHandshakeReady({
                 ok: true,
                 ...(typeof ev.workerPid === 'number' ? { workerPid: ev.workerPid } : {}),
@@ -1543,6 +1666,7 @@ export class DesktopAssistService {
                 outcome: typeof ev.outcome === 'string' ? ev.outcome : 'completed',
                 verifiedEdits: typeof ev.verifiedEdits === 'number' ? ev.verifiedEdits : 0,
                 summary: typeof ev.summary === 'string' ? ev.summary : '',
+                ...(typeof ev.error === 'string' && ev.error.length > 0 ? { error: ev.error } : {}),
               }
               terminalResult = wr
               request.onEvent?.({
@@ -1551,6 +1675,7 @@ export class DesktopAssistService {
                 outcome: wr.outcome,
                 verifiedEdits: wr.verifiedEdits,
                 summary: wr.summary,
+                ...(wr.error === undefined ? {} : { error: wr.error }),
               })
               resolveTerminalResult(wr)
             } else if (ev.type === 'error') {
@@ -1646,9 +1771,7 @@ export class DesktopAssistService {
         routeDigest: verifiedRoute.routeDigest,
         isLoopbackHttp: verifiedRoute.isLoopbackHttp,
         editAllowlist: this.policy.editAllowlist,
-        ...(request.allowedDocuments !== undefined && request.allowedDocuments.length > 0
-          ? { allowedDocuments: [...request.allowedDocuments] }
-          : {}),
+        allowedDocuments: canonicalAllowedDocuments,
       }
 
       sendControl({
@@ -1729,27 +1852,32 @@ export class DesktopAssistService {
             activeTeardownOps,
           )
           activeSentinel.closeRead()
+          let finalResult: TeardownResult = result
           if (result.confirmed) {
-            /* True Host owner records teardownConfirmed=true ONLY AFTER physical teardown confirms! */
+            /* Persist durable owner proof of completed physical teardown BEFORE attempting SQLite write,
+               so SQLite contention or crash recovery NEVER permanently hides history and NEVER skips confirmation! */
             if (activeSessionId !== undefined) {
-              try {
-                const dbPath = join(this.ops.dshHome(), 'desktop-assist-actions.sqlite')
-                if (existsSync(dbPath)) {
-                  const ownerWriter = await AssistActionsWriter.open(dbPath, this.policy.actionBusyTimeoutMs)
-                  try {
-                    ownerWriter.markTaskTeardownConfirmed(activeSessionId)
-                  } finally {
-                    ownerWriter.close()
-                  }
+              await publishPendingTeardownConfirmation(canonicalAppDataDir, {
+                schemaVersion: 1,
+                runId,
+                sessionId: activeSessionId,
+                physicalTeardownConfirmedAtMs: Date.now(),
+              })
+              const dbFlush = await this.flushPendingDbConfirmations(Math.max(400, this.policy.actionBusyTimeoutMs * 4))
+              if (!dbFlush.allCommitted) {
+                finalResult = {
+                  ...result,
+                  confirmed: false,
+                  reason: `physical teardown confirmed, but durable SQLite teardown confirmation is pending due to SQLite contention (${dbFlush.lastError ?? 'SQLITE_BUSY'}); retry reconcilePendingRun() after lock release`,
                 }
-              } catch { /* best-effort owner confirmation when DB absent or busy */ }
+              }
             }
             await activeLeaseSet.release()
           }
           if (this.activeRun?.runId === runId) {
             this.activeRun = undefined
           }
-          return result
+          return finalResult
         })()
         return teardownPromise
       }

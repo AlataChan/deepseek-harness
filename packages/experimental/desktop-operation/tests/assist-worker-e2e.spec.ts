@@ -26,12 +26,18 @@ import {
 } from '../src/assist-config.ts'
 import { AssistActionsWriter, readAssistActionsSnapshot } from '../src/assist-actions-store.ts'
 import {
+  ASSIST_FRAME_HEADER_SIZE,
   ASSIST_FRAME_TYPE_HEARTBEAT,
   ASSIST_FRAME_TYPE_JSON,
   ASSIST_FRAME_TYPE_SHUTDOWN,
   MonotonicChannelSequencer,
 } from '../src/assist-protocol.ts'
-import { buildAssistToolSchemas, callHelperJson, runSealedAssistWorkerSession } from '../src/assist-worker.ts'
+import {
+  buildAssistToolSchemas,
+  callHelperJson,
+  createAsyncSocketHelperBridge,
+  runSealedAssistWorkerSession,
+} from '../src/assist-worker.ts'
 import {
   createAssistReadOnlyHistoryPolicy,
   DESKTOP_ASSIST_PRESET_ID,
@@ -1283,5 +1289,103 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
     if (snap.status === 'ok') {
       expect(snap.tasks.find(t => t.sessionId === 'sess-http-pause-resume')?.teardownConfirmed).toBe(false)
     }
+  })
+
+  it('delivers worker_result BEFORE Stop on async socket bridge, bounds unresponsive peers, and lets post-revocation Stop win immediately', async () => {
+    const dir = await makeTempDir()
+    const sockPath = join(dir, 'bridge-order.sock')
+    const { createServer: createNetServer, createConnection } = await import('node:net')
+    const { openSync } = await import('node:fs')
+    const seenOps: string[] = []
+    let mode: 'ack-all' | 'silent' | 'shutdown-race' = 'ack-all'
+    const srv = createNetServer((peer) => {
+      const peerSeq = new MonotonicChannelSequencer(1n, 1n)
+      let buf: Buffer = Buffer.alloc(0)
+      peer.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        while (buf.length >= ASSIST_FRAME_HEADER_SIZE) {
+          const payloadLen = buf.readUInt32BE(14)
+          if (buf.length < ASSIST_FRAME_HEADER_SIZE + payloadLen) return
+          const meta = peerSeq.acceptHeader(buf.subarray(0, ASSIST_FRAME_HEADER_SIZE))
+          const payload = buf.subarray(ASSIST_FRAME_HEADER_SIZE, ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          buf = buf.subarray(ASSIST_FRAME_HEADER_SIZE + payloadLen)
+          if (meta.frameType !== ASSIST_FRAME_TYPE_JSON) continue
+          const req = JSON.parse(payload.toString('utf8')) as { op: string }
+          seenOps.push(req.op)
+          if (mode === 'silent') return
+          if (mode === 'shutdown-race') {
+            peer.write(peerSeq.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.alloc(0)))
+            return
+          }
+          const reply = req.op === 'stop'
+            ? { ok: true, revocationSeq: 2 }
+            : { ok: true }
+          peer.write(peerSeq.encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify(reply), 'utf8')))
+        }
+      })
+    })
+    await new Promise<void>(r => srv.listen(sockPath, r))
+    cleanups.push(() => new Promise<void>(r => srv.close(() => { r() })))
+
+    const runWithRealSocket = async (
+      scenario: 'ack-all' | 'silent' | 'shutdown-race',
+      fn: (bridge: ReturnType<typeof createAsyncSocketHelperBridge>) => Promise<void>,
+    ): Promise<void> => {
+      mode = scenario
+      const client = createConnection(sockPath)
+      await new Promise<void>((res, rej) => {
+        client.once('connect', res)
+        client.once('error', rej)
+      })
+      const handle: unknown = Reflect.get(client, '_handle')
+      const clientFd: unknown = typeof handle === 'object' && handle !== null ? Reflect.get(handle, 'fd') : undefined
+      expect(typeof clientFd === 'number' && clientFd >= 0).toBe(true)
+      const dupFd = openSync(`/dev/fd/${String(clientFd)}`, 'r+')
+      client.destroy()
+      const bridge = createAsyncSocketHelperBridge(dupFd, new MonotonicChannelSequencer(1n, 1n))
+      try {
+        await fn(bridge)
+      } finally {
+        bridge.close()
+      }
+    }
+
+    /* 1. Normal completion delivers worker_result BEFORE stop and receives ACK on both! */
+    seenOps.length = 0
+    await runWithRealSocket('ack-all', async (bridge) => {
+      await bridge.notifyWorkerResult({
+        sessionId: 'sess-order-1',
+        outcome: 'completed',
+        verifiedEdits: 2,
+        summary: 'Done',
+      }, 500)
+      const ack = await bridge.sendStopAndAwaitAck(500, 1)
+      expect(ack.ok).toBe(true)
+    })
+    expect(seenOps).toEqual(['worker_result', 'stop'])
+
+    /* 2. Silent unresponsive peer fails notifyWorkerResult within bounded timeout (never hangs 30s!). */
+    const t0 = performance.now()
+    await runWithRealSocket('silent', async (bridge) => {
+      await expect(bridge.notifyWorkerResult({
+        sessionId: 'sess-silent-1',
+        outcome: 'completed',
+        verifiedEdits: 0,
+        summary: 'Silent peer',
+      }, 120)).rejects.toThrow(/timed out/i)
+    })
+    expect(performance.now() - t0).toBeLessThan(1500)
+
+    /* 3. Post-revocation FRAME_TYPE_SHUTDOWN immediately wins over pending notifyWorkerResult! */
+    const t1 = performance.now()
+    await runWithRealSocket('shutdown-race', async (bridge) => {
+      await expect(bridge.notifyWorkerResult({
+        sessionId: 'sess-stop-wins-1',
+        outcome: 'completed',
+        verifiedEdits: 0,
+        summary: 'Late result',
+      }, 2000)).rejects.toThrow(/shutdown/i)
+    })
+    expect(performance.now() - t1).toBeLessThan(500)
   })
 })

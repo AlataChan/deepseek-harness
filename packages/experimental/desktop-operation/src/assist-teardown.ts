@@ -6,7 +6,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-operation/assist-teardown
  */
 
-import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 /** Publication phases recorded in `<OCTOPUS_APP_DATA>/assist-runs/active-teardown.json`. */
@@ -31,6 +31,15 @@ export interface ActiveTeardownRecord {
   readonly helperPgid?: number
   readonly helperStartTime?: string
   readonly helperPath?: string
+  readonly sessionId?: string
+}
+
+/** Durable owner-side proof that physical teardown succeeded and SQLite confirmation is pending. */
+export interface PendingTeardownConfirmationRecord {
+  readonly schemaVersion: 1
+  readonly runId: string
+  readonly sessionId: string
+  readonly physicalTeardownConfirmedAtMs: number
 }
 
 /** Observed OS identity of a running process for pre-signal validation. */
@@ -798,6 +807,118 @@ export async function createRunTokenFile(tokenPath: string): Promise<{
   } catch (error: unknown) {
     await handle.close()
     throw error
+  }
+}
+
+/**
+ * Compute the canonical `<appData>/assist-runs/pending-confirmations` directory path.
+ * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
+ * @returns absolute pending-confirmations directory path.
+ */
+export function pendingConfirmationsDir(canonicalAppDataDir: string): string {
+  return join(canonicalAppDataDir, 'assist-runs', 'pending-confirmations')
+}
+
+/**
+ * Compute one durable pending teardown confirmation record path for `runId`.
+ * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
+ * @param runId - unique run identifier.
+ * @returns absolute pending confirmation JSON file path.
+ */
+export function pendingConfirmationPath(canonicalAppDataDir: string, runId: string): string {
+  const safeId = runId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  return join(pendingConfirmationsDir(canonicalAppDataDir), `${safeId}.json`)
+}
+
+/**
+ * Durably publish owner proof of completed physical teardown (`write temp` -> `fsync` -> `rename` -> `fsync dir`)
+ * so SQLite contention during `stop()` or crash recovery never permanently hides task history.
+ * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
+ * @param record - owner-confirmed physical teardown record.
+ * @param ops - filesystem publication operations.
+ */
+export async function publishPendingTeardownConfirmation(
+  canonicalAppDataDir: string,
+  record: PendingTeardownConfirmationRecord,
+  ops: Pick<TeardownPlatformOps, 'mkdir' | 'writeTempAndFsync' | 'renameAtomic' | 'fsyncDirectory'> = posixFsTeardownOps,
+): Promise<void> {
+  const target = pendingConfirmationPath(canonicalAppDataDir, record.runId)
+  const dir = dirname(target)
+  await ops.mkdir(dir)
+  const tmp = `${target}.${String(process.pid)}.${String(Date.now())}.tmp`
+  await ops.writeTempAndFsync(tmp, `${JSON.stringify(record, null, 2)}\n`)
+  await ops.renameAtomic(tmp, target)
+  await ops.fsyncDirectory(dir)
+}
+
+/**
+ * List all durable owner-confirmed pending SQLite teardown confirmations on disk.
+ * @param canonicalAppDataDir - canonical `$OCTOPUS_APP_DATA` directory.
+ * @returns array of parsed pending confirmation records with their file paths.
+ */
+export async function listPendingTeardownConfirmations(
+  canonicalAppDataDir: string,
+): Promise<readonly { readonly path: string; readonly record: PendingTeardownConfirmationRecord }[]> {
+  const dir = pendingConfirmationsDir(canonicalAppDataDir)
+  let names: string[]
+  try {
+    names = await readdir(dir)
+  } catch (error: unknown) {
+    if (isEnoent(error)) return []
+    throw error
+  }
+  const out: Array<{ readonly path: string; readonly record: PendingTeardownConfirmationRecord }> = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const filePath = join(dir, name)
+    let raw: string
+    try {
+      raw = await readFile(filePath, 'utf8')
+    } catch (error: unknown) {
+      if (isEnoent(error)) continue
+      throw error
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+      const obj = parsed as Record<string, unknown>
+      if (
+        obj.schemaVersion === 1
+        && typeof obj.runId === 'string' && obj.runId.length > 0
+        && typeof obj.sessionId === 'string' && obj.sessionId.length > 0
+        && typeof obj.physicalTeardownConfirmedAtMs === 'number'
+      ) {
+        out.push({
+          path: filePath,
+          record: {
+            schemaVersion: 1,
+            runId: obj.runId,
+            sessionId: obj.sessionId,
+            physicalTeardownConfirmedAtMs: obj.physicalTeardownConfirmedAtMs,
+          },
+        })
+      }
+    } catch {
+      /* Ignore unreadable/partial temporary files. */
+    }
+  }
+  return out
+}
+
+/**
+ * Remove one committed pending teardown confirmation record and fsync its parent directory.
+ * @param filePath - absolute path returned by {@link listPendingTeardownConfirmations}.
+ * @param ops - filesystem operations.
+ */
+export async function removePendingTeardownConfirmation(
+  filePath: string,
+  ops: Pick<TeardownPlatformOps, 'unlinkIfExists' | 'fsyncDirectory'> = posixFsTeardownOps,
+): Promise<void> {
+  await ops.unlinkIfExists(filePath)
+  try {
+    await ops.fsyncDirectory(dirname(filePath))
+  } catch (error: unknown) {
+    if (!isEnoent(error)) throw error
   }
 }
 

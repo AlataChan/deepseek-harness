@@ -1716,20 +1716,32 @@ func runServe(configPath: String) {
         ])
         respObj = ["ok": true]
       case "worker_result":
+        if snap.stop_flag || snap.ownership_lost_flag || !controlState.isRunning {
+          /* Post-revocation Stop ALWAYS takes precedence over late terminal results! */
+          respObj = ["ok": false, "error": "revoked_by_stop"]
+          break
+        }
         let sid = (reqObj["sessionId"] as? String) ?? "sess_\(ticketIdVal)"
         let outcomeStr = (reqObj["outcome"] as? String) ?? "completed"
         let summaryStr = (reqObj["summary"] as? String) ?? ""
+        let errStr = (reqObj["error"] as? String) ?? ""
         let verifiedEditsNum = (reqObj["verifiedEdits"] as? Int) ?? 0
         if !summaryStr.isEmpty {
           onStatusText(String(summaryStr.prefix(120)))
+        } else if !errStr.isEmpty {
+          onStatusText(String(errStr.prefix(120)))
         }
-        emitJSON([
+        var resultEvent: [String: Any] = [
           "event": "worker_result",
           "sessionId": sid,
           "outcome": outcomeStr,
           "verifiedEdits": verifiedEditsNum,
           "summary": String(summaryStr.prefix(400)),
-        ])
+        ]
+        if !errStr.isEmpty {
+          resultEvent["error"] = String(errStr.prefix(300))
+        }
+        emitJSON(resultEvent)
         respObj = ["ok": true]
       case "observe_app":
         if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
@@ -1826,10 +1838,11 @@ func runServe(configPath: String) {
           let winTitle = reqObj["expectedWindowTitle"] as? String ?? ""
           let docId = reqObj["expectedDocument"] as? String ?? ""
           let prevSha = reqObj["expectedPrevSha256"] as? String ?? ""
+          let editRev = reqObj["expectedEditRevision"] as? String ?? ""
           let newVal = reqObj["newValue"] as? String ?? ""
           let expectedRev = expectedRevNum.uint64Value
-          if winTitle.isEmpty && docId.isEmpty {
-            respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedWindowTitle or expectedDocument"]
+          if docId.isEmpty {
+            respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing canonical expectedDocument"]
           } else if !cfgEditAllowlist.isEmpty && !allowlistRulesMatchControl(
             cfgEditAllowlist,
             bundleId: cfgTargetBundleId,
@@ -1853,25 +1866,35 @@ func runServe(configPath: String) {
             #endif
             var detailBuf = [CChar](repeating: 0, count: 256)
             let editOwnershipDeadlineNs = min(controlState.readUpstreamDeadlineNs(), workerDeadlineNs)
-            let editRes = assist_execute_background_edit_with_token(
-              cfgTargetPid,
-              elemToken.isEmpty ? nil : elemToken,
-              cid,
-              ctitle,
-              winIdx,
-              winTitle,
-              docId,
-              prevSha,
-              newVal,
-              expectedRev,
-              editOwnershipDeadlineNs,
-              requireHealthy,
-              cfgInputQuietMs,
-              cfgAxTimeoutMs,
-              cfgReadbackTimeoutMs,
-              &detailBuf,
-              detailBuf.count
-            )
+            let editDocCStrings: [UnsafeMutablePointer<CChar>?] = cfgAllowedDocuments.map { strdup($0) }
+            defer {
+              for p in editDocCStrings { if let p = p { free(p) } }
+            }
+            let editConstDocs: [UnsafePointer<CChar>?] = editDocCStrings.map { $0.map { UnsafePointer($0) } }
+            let editRes = editConstDocs.withUnsafeBufferPointer { docsBuf in
+              assist_execute_background_edit_with_token(
+                cfgTargetPid,
+                elemToken.isEmpty ? nil : elemToken,
+                cid,
+                ctitle,
+                winIdx,
+                winTitle,
+                docId,
+                prevSha,
+                editRev.isEmpty ? nil : editRev,
+                docsBuf.baseAddress,
+                editConstDocs.count,
+                newVal,
+                expectedRev,
+                editOwnershipDeadlineNs,
+                requireHealthy,
+                cfgInputQuietMs,
+                cfgAxTimeoutMs,
+                cfgReadbackTimeoutMs,
+                &detailBuf,
+                detailBuf.count
+              )
+            }
             let detailStr = String(cString: detailBuf)
             if editRes == ASSIST_EDIT_VERIFIED {
               controlState.grantSingleObservationPermit()
