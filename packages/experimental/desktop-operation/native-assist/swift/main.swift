@@ -36,6 +36,10 @@ struct LaunchConfig: Codable {
   let inputQuietMs: Int32
   let maxObservationNodes: Int32
   let targetPid: Int32
+  let targetBundleId: String?
+  let targetSigningTeam: String?
+  let targetVersion: String?
+  let targetStartTimeMs: Int64?
   let mode: String // "guide" | "edit"
   let taskText: String
   let appName: String
@@ -433,6 +437,39 @@ func presentNativeConfirmationModal(
   return (accepted, forceTextOnly)
 }
 
+/// Construct the non-activating native control bar panel wired directly to native Stop / Take over / Resume controls.
+func makeNativeControlBarPanel(
+  i18n: SealedI18n,
+  appName: String,
+  mode: String,
+  imagePolicy: String,
+  progressText: String,
+  onPrimaryAction: @escaping () -> Void,
+  onStopAction: @escaping () -> Void
+) -> NSPanel {
+  let panel = NSPanel(
+    contentRect: NSRect(x: 0, y: 0, width: 380, height: 64),
+    styleMask: [.nonactivatingPanel, .titled, .utilityWindow, .hudWindow],
+    backing: .buffered,
+    defer: false
+  )
+  panel.level = .floating
+  panel.isFloatingPanel = true
+  panel.hidesOnDeactivate = false
+  panel.becomesKeyOnlyIfNeeded = true
+  let view = NativeControlBarView(
+    i18n: i18n,
+    appName: appName,
+    mode: mode,
+    imagePolicy: imagePolicy,
+    progressText: progressText,
+    onPrimary: onPrimaryAction,
+    onStop: onStopAction
+  )
+  panel.contentView = NSHostingView(rootView: view)
+  return panel
+}
+
 func terminateWorkerChecked(
   workerPid: Int32,
   expectedStartSec: UInt64,
@@ -816,13 +853,25 @@ func runServe(configPath: String) {
   /* 8. Issue one-use launch ticket over authenticated sequenced channel. */
   let ticketId = UUID().uuidString
   let taskDigest = SHA256.hash(data: Data(cfg.taskText.utf8)).map { String(format: "%02x", $0) }.joined()
+  var resolvedTargetStartTimeMs = cfg.targetStartTimeMs ?? 0
+  if resolvedTargetStartTimeMs <= 0 {
+    var targetInfo = AssistProcessInfo()
+    if assist_get_process_info(cfg.targetPid, &targetInfo) {
+      resolvedTargetStartTimeMs = Int64(targetInfo.start_sec) * 1000 + Int64(targetInfo.start_usec / 1000)
+    }
+  }
   let ticketPayload: [String: Any] = [
     "type": "launch_ticket",
     "ticketId": ticketId,
+    "issuedAtMs": Int64(Date().timeIntervalSince1970 * 1000.0),
     "channelAuthDigest": SHA256.hash(data: Data(secretHex.utf8)).map { String(format: "%02x", $0) }.joined(),
     "taskText": cfg.taskText,
     "taskTextDigest": taskDigest,
     "targetPid": cfg.targetPid,
+    "targetStartTimeMs": resolvedTargetStartTimeMs,
+    "targetBundleId": cfg.targetBundleId ?? "",
+    "targetSigningTeam": cfg.targetSigningTeam ?? "",
+    "targetVersion": cfg.targetVersion ?? "",
     "appName": cfg.appName,
     "mode": cfg.mode,
     "imagePolicy": effectiveImagePolicy,
@@ -858,19 +907,23 @@ func runServe(configPath: String) {
     }
   }
 
-  /* 9. Helper-owned state machine: mode, one-use observation permits, pause/stop latches, single monotonic deadline! */
+  /* 9. Helper-owned state machine: mode, one-use observation permits, pause/stop latches, independent upstream & worker deadlines! */
   let heartbeatBudgetNs = UInt64(max(100, cfg.heartbeatMs * cfg.heartbeatMissLimit)) * 1_000_000
-  var upstreamDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+  let upstreamDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+  var workerDeadlineNs = upstreamDeadlineNs
   var observationPermitAvailable = true
+  var hasObservedAtLeastOnce = false
   var running = true
+  var cleanStopRequested = false
 
   while running {
     let nowNs = assist_monotonic_ns()
-    if nowNs >= upstreamDeadlineNs {
+    let effectiveDeadlineNs = min(upstreamDeadlineNs, workerDeadlineNs)
+    if nowNs >= effectiveDeadlineNs {
       assist_observer_trigger_ownership_loss()
       break
     }
-    let remainingMs = Int32(max(1, min(Int64(cfg.heartbeatMs * cfg.heartbeatMissLimit), Int64((upstreamDeadlineNs - nowNs) / 1_000_000))))
+    let remainingMs = Int32(max(1, min(Int64(cfg.heartbeatMs * cfg.heartbeatMissLimit), Int64((effectiveDeadlineNs - nowNs) / 1_000_000))))
 
     var frameType: UInt16 = 0
     var payloadPtr: UnsafeMutablePointer<UInt8>? = nil
@@ -885,12 +938,18 @@ func runServe(configPath: String) {
 
     if frameType == FRAME_TYPE_SHUTDOWN {
       assist_observer_trigger_stop()
+      cleanStopRequested = true
       running = false
       break
     }
     if frameType == FRAME_TYPE_HEARTBEAT {
-      /* Verified heartbeat frame refreshes the single monotonic upstream deadline. */
-      upstreamDeadlineNs = assist_monotonic_ns() + heartbeatBudgetNs
+      /* Worker-only heartbeat refreshes worker liveness, NEVER the upstream ownership deadline! */
+      let hbNow = assist_monotonic_ns()
+      if hbNow >= upstreamDeadlineNs {
+        assist_observer_trigger_ownership_loss()
+        break
+      }
+      workerDeadlineNs = hbNow + heartbeatBudgetNs
       var snap = AssistObserverSnapshot()
       assist_observer_snapshot(&snap)
       let hbResp: [String: Any] = [
@@ -901,8 +960,14 @@ func runServe(configPath: String) {
         "tapHealthy": snap.tap_healthy,
       ]
       if let d = try? JSONSerialization.data(withJSONObject: hbResp) {
+        let hbSendNow = assist_monotonic_ns()
+        if hbSendNow >= upstreamDeadlineNs {
+          assist_observer_trigger_ownership_loss()
+          break
+        }
+        let hbSendMs = Int32(max(1, min(Int64(cfg.heartbeatMs), Int64((upstreamDeadlineNs - hbSendNow) / 1_000_000))))
         _ = d.withUnsafeBytes { p in
-          assist_send_frame(helperSock, txSeq, FRAME_TYPE_HEARTBEAT, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), cfg.heartbeatMs)
+          assist_send_frame(helperSock, txSeq, FRAME_TYPE_HEARTBEAT, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), hbSendMs)
         }
         txSeq += 1
       }
@@ -927,73 +992,93 @@ func runServe(configPath: String) {
     switch op {
     case "observe_app":
       if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
-        respObj = ["ok": false, "error": "revoked_or_paused", "revocationSeq": snap.revocation_seq]
+        respObj = ["ok": false, "error": "revoked_or_paused", "revocationSeq": snap.revocation_seq, "windows": []]
       } else if !observationPermitAvailable {
-        respObj = ["ok": false, "error": "observation_permit_exhausted", "revocationSeq": snap.revocation_seq]
+        respObj = ["ok": false, "error": "observation_permit_exhausted", "revocationSeq": snap.revocation_seq, "windows": []]
       } else {
         observationPermitAvailable = false
         var secureReads: UInt64 = 0
         if let cjson = assist_collect_app_controls_json(cfg.targetPid, cfg.axMessagingTimeoutMs, cfg.maxObservationNodes, &secureReads) {
           let s = String(cString: cjson)
           assist_free_buffer(cjson)
-          if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-            var postSnap = AssistObserverSnapshot()
-            assist_observer_snapshot(&postSnap)
+          var postSnap = AssistObserverSnapshot()
+          assist_observer_snapshot(&postSnap)
+          if postSnap.stop_flag || postSnap.ownership_lost_flag || postSnap.paused_flag {
+            /* Discard any AX data collected concurrently with Stop/pause/ownership loss! */
+            respObj = ["ok": false, "error": "revoked_during_observation", "revocationSeq": postSnap.revocation_seq, "windows": []]
+          } else if let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
             respObj = parsed
             respObj["revocationSeq"] = postSnap.revocation_seq
             respObj["secureReadsAttempted"] = secureReads
+            if parsed["ok"] as? Bool == true {
+              hasObservedAtLeastOnce = true
+            }
           }
         }
+      }
+    case "point_to_control":
+      if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
+        respObj = ["ok": false, "fallbackToText": true, "detail": "revoked or paused"]
+      } else if !hasObservedAtLeastOnce {
+        respObj = ["ok": false, "fallbackToText": true, "detail": "cannot point_to_control before observation"]
+      } else {
+        respObj = ["ok": true, "fallbackToText": true, "detail": "text guidance fallback"]
       }
     case "propose_edit":
       if cfg.mode != "edit" {
         respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "propose_edit forbidden in guide mode"]
+      } else if !hasObservedAtLeastOnce {
+        respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "cannot propose_edit before observation"]
       } else if snap.stop_flag || snap.ownership_lost_flag || snap.paused_flag {
         respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_REVOKED.rawValue, "detail": "revoked or paused"]
       } else if let expectedRevNum = reqObj["expectedRevocationSeq"] as? NSNumber {
         let cid = reqObj["controlIdentifier"] as? String ?? ""
         let ctitle = reqObj["controlTitle"] as? String ?? ""
         let winIdx = Int32(reqObj["windowIndex"] as? Int ?? 0)
-        let winTitle = reqObj["expectedWindowTitle"] as? String
-        let docId = reqObj["expectedDocument"] as? String
+        let winTitle = reqObj["expectedWindowTitle"] as? String ?? ""
+        let docId = reqObj["expectedDocument"] as? String ?? ""
         let prevSha = reqObj["expectedPrevSha256"] as? String ?? ""
         let newVal = reqObj["newValue"] as? String ?? ""
         let expectedRev = expectedRevNum.uint64Value
-        /* Require healthy observer in production; in test harness honor explicit observer check unless tap unavailable in headless host. */
-        #if OCTOPUS_ALLOW_TEST_HARNESS
-        let requireHealthy = (reqObj["requireObserverHealthy"] as? Bool) ?? tapStarted
-        #else
-        let requireHealthy = true
-        #endif
-        var detailBuf = [CChar](repeating: 0, count: 256)
-        let editRes = assist_execute_background_edit(
-          cfg.targetPid,
-          cid,
-          ctitle,
-          winIdx,
-          winTitle,
-          docId,
-          prevSha,
-          newVal,
-          expectedRev,
-          requireHealthy,
-          cfg.inputQuietMs,
-          cfg.axMessagingTimeoutMs,
-          cfg.readbackTimeoutMs,
-          &detailBuf,
-          detailBuf.count
-        )
-        if editRes == ASSIST_EDIT_VERIFIED {
-          /* Auto-continue: re-issue exactly one fresh observation permit after verified edit. */
-          observationPermitAvailable = true
-        } else if editRes == ASSIST_EDIT_REFUSED_FOCUSED || editRes == ASSIST_EDIT_REFUSED_REVOKED {
-          assist_observer_trigger_takeover()
+        if winTitle.isEmpty && docId.isEmpty {
+          respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedWindowTitle or expectedDocument"]
+        } else {
+          /* Require healthy observer in production; in test harness honor explicit observer check unless tap unavailable in headless host. */
+          #if OCTOPUS_ALLOW_TEST_HARNESS
+          let requireHealthy = (reqObj["requireObserverHealthy"] as? Bool) ?? tapStarted
+          #else
+          let requireHealthy = true
+          #endif
+          var detailBuf = [CChar](repeating: 0, count: 256)
+          let editRes = assist_execute_background_edit(
+            cfg.targetPid,
+            cid,
+            ctitle,
+            winIdx,
+            winTitle,
+            docId,
+            prevSha,
+            newVal,
+            expectedRev,
+            requireHealthy,
+            cfg.inputQuietMs,
+            cfg.axMessagingTimeoutMs,
+            cfg.readbackTimeoutMs,
+            &detailBuf,
+            detailBuf.count
+          )
+          if editRes == ASSIST_EDIT_VERIFIED {
+            /* Auto-continue: re-issue exactly one fresh observation permit after verified edit. */
+            observationPermitAvailable = true
+          } else if editRes == ASSIST_EDIT_REFUSED_FOCUSED || editRes == ASSIST_EDIT_REFUSED_REVOKED {
+            assist_observer_trigger_takeover()
+          }
+          respObj = [
+            "ok": editRes == ASSIST_EDIT_VERIFIED,
+            "outcome": editRes.rawValue,
+            "detail": String(cString: detailBuf),
+          ]
         }
-        respObj = [
-          "ok": editRes == ASSIST_EDIT_VERIFIED,
-          "outcome": editRes.rawValue,
-          "detail": String(cString: detailBuf),
-        ]
       } else {
         /* NEVER default a missing expectedRevocationSeq to current sequence! */
         respObj = ["ok": false, "outcome": ASSIST_EDIT_REFUSED_BEFORE_SUBMISSION.rawValue, "detail": "missing expectedRevocationSeq"]
@@ -1005,6 +1090,7 @@ func runServe(configPath: String) {
       assist_observer_snapshot(&postSnap)
       respObj = ["ok": true, "paused": true, "revocationSeq": postSnap.revocation_seq, "latencyNs": postSnap.last_revocation_latency_ns]
     case "resume":
+      #if OCTOPUS_ALLOW_TEST_HARNESS
       let resumed = assist_observer_resume()
       if resumed {
         observationPermitAvailable = true
@@ -1012,19 +1098,32 @@ func runServe(configPath: String) {
       var postSnap = AssistObserverSnapshot()
       assist_observer_snapshot(&postSnap)
       respObj = ["ok": resumed, "paused": postSnap.paused_flag, "revocationSeq": postSnap.revocation_seq]
+      #else
+      /* Production helper forbids worker-issued resume: only native control bar input may advance pause! */
+      var postSnap = AssistObserverSnapshot()
+      assist_observer_snapshot(&postSnap)
+      respObj = ["ok": false, "error": "worker_resume_forbidden", "paused": postSnap.paused_flag, "revocationSeq": postSnap.revocation_seq]
+      #endif
     case "stop":
       assist_observer_trigger_stop()
       observationPermitAvailable = false
       var postSnap = AssistObserverSnapshot()
       assist_observer_snapshot(&postSnap)
       respObj = ["ok": true, "revocationSeq": postSnap.revocation_seq, "latencyNs": postSnap.last_revocation_latency_ns]
+      cleanStopRequested = true
       running = false
     default:
       respObj = ["ok": false, "error": "unsupported op: \(op)"]
     }
 
     if let d = try? JSONSerialization.data(withJSONObject: respObj) {
-      let sendBudgetMs = Int32(max(1, min(Int64(cfg.heartbeatMs * cfg.heartbeatMissLimit), Int64((upstreamDeadlineNs - assist_monotonic_ns()) / 1_000_000))))
+      let sendNowNs = assist_monotonic_ns()
+      let sendDeadlineNs = min(upstreamDeadlineNs, workerDeadlineNs)
+      if sendNowNs >= sendDeadlineNs {
+        assist_observer_trigger_ownership_loss()
+        break
+      }
+      let sendBudgetMs = Int32(max(1, min(Int64(cfg.heartbeatMs * cfg.heartbeatMissLimit), Int64((sendDeadlineNs - sendNowNs) / 1_000_000))))
       let sent = d.withUnsafeBytes { p in
         assist_send_frame(helperSock, txSeq, FRAME_TYPE_JSON, p.bindMemory(to: UInt8.self).baseAddress, UInt32(d.count), sendBudgetMs)
       }
@@ -1034,6 +1133,16 @@ func runServe(configPath: String) {
   }
 
   assist_observer_stop()
+  if cleanStopRequested {
+    /* Allow worker to consume Stop ACK, confirm teardown, and exit cleanly within a brief grace window. */
+    let exitWaitDeadline = assist_monotonic_ns() + UInt64(min(Int64(cfg.shutdownGraceMs), 250)) * 1_000_000
+    var st: Int32 = 0
+    while assist_monotonic_ns() < exitWaitDeadline {
+      let w = waitpid(workerPid, &st, WNOHANG)
+      if w == workerPid || (w == -1 && errno == ECHILD) { break }
+      usleep(5_000)
+    }
+  }
   close(helperSock)
   let workerConfirmedDead = terminateWorkerChecked(
     workerPid: workerPid,

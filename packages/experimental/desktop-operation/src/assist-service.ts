@@ -150,6 +150,8 @@ export interface AssistHelperBridge {
   proposeEdit(input: {
     readonly targetPid: number
     readonly windowIndex: number
+    readonly expectedWindowTitle: string
+    readonly expectedDocument: string
     readonly controlIdentifier: string
     readonly controlTitle: string
     readonly expectedPrevSha256: string
@@ -182,6 +184,7 @@ export interface AssistAttachmentPort {
 interface LocalControlBinding {
   readonly controlRef: string
   readonly windowRef: string
+  readonly windowTitle: string
   readonly documentId: string
   readonly windowIndex: number
   readonly targetRevision: number
@@ -511,9 +514,20 @@ export class DesktopAssistRuntime {
     this.issueObservationPermit()
   }
 
-  /** Terminate the task immediately on Stop, bar closure, emergency shortcut, or ownership loss. */
-  revokeAndTerminate(): void {
-    if (this.state === 'terminated') return
+  /**
+   * Terminate the task immediately on Stop, bar closure, emergency shortcut, or ownership loss.
+   * When `markTeardownConfirmed` is `false`, teardown confirmation is deferred until {@link confirmTeardown}
+   * is called AFTER the helper Stop ACK and child shutdown complete.
+   */
+  revokeAndTerminate(options?: { readonly markTeardownConfirmed?: boolean }): void {
+    const shouldMark = options?.markTeardownConfirmed ?? true
+    if (this.state === 'terminated') {
+      if (shouldMark && !this.inFlightToolCall && this.owningSessionId !== undefined) {
+        this.pendingTeardownConfirmation = false
+        this.writer.markTaskTeardownConfirmed(this.owningSessionId)
+      }
+      return
+    }
     this.grantGeneration += 1
     this.observationPermitUsed = true
     this.controlBindings.clear()
@@ -521,10 +535,28 @@ export class DesktopAssistRuntime {
     if (!this.revocationController.signal.aborted) {
       this.revocationController.abort(new LlmError('desktop-assist: grant revoked and terminated', 'ABORTED'))
     }
+    if (!shouldMark) {
+      return
+    }
     if (this.inFlightToolCall) {
       /* Defer teardownConfirmed until in-flight helper execution settles! */
       this.pendingTeardownConfirmation = true
     } else if (this.owningSessionId !== undefined) {
+      this.writer.markTaskTeardownConfirmed(this.owningSessionId)
+    }
+  }
+
+  /** Persist `teardownConfirmed = true` ONLY after helper Stop ACK and cleanup complete. */
+  confirmTeardown(): void {
+    if (this.state !== 'terminated') {
+      this.revokeAndTerminate({ markTeardownConfirmed: false })
+    }
+    if (this.inFlightToolCall) {
+      this.pendingTeardownConfirmation = true
+      return
+    }
+    if (this.owningSessionId !== undefined) {
+      this.pendingTeardownConfirmation = false
       this.writer.markTaskTeardownConfirmed(this.owningSessionId)
     }
   }
@@ -603,6 +635,7 @@ export class DesktopAssistRuntime {
           this.controlBindings.set(controlRef, {
             controlRef,
             windowRef,
+            windowTitle: win.title,
             documentId: win.document.trim(),
             windowIndex: win.windowIndex,
             targetRevision: nextRev,
@@ -756,6 +789,8 @@ export class DesktopAssistRuntime {
       const nativeResult = await this.helper.proposeEdit({
         targetPid: ticket.targetPid,
         windowIndex: binding.windowIndex,
+        expectedWindowTitle: binding.windowTitle,
+        expectedDocument: binding.documentId,
         controlIdentifier: binding.identifier,
         controlTitle: binding.staticLabel,
         expectedPrevSha256: binding.localValueSha256,

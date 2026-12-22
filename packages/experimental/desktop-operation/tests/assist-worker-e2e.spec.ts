@@ -22,7 +22,14 @@ import {
   deriveVerifiedRoute,
   resolveAssistPolicyConfig,
 } from '../src/assist-config.ts'
-import { AssistActionsWriter } from '../src/assist-actions-store.ts'
+import { AssistActionsWriter, readAssistActionsSnapshot } from '../src/assist-actions-store.ts'
+import {
+  ASSIST_FRAME_TYPE_HEARTBEAT,
+  ASSIST_FRAME_TYPE_JSON,
+  ASSIST_FRAME_TYPE_SHUTDOWN,
+  MonotonicChannelSequencer,
+} from '../src/assist-protocol.ts'
+import { callHelperJson, runSealedAssistWorkerSession } from '../src/assist-worker.ts'
 import {
   createAssistReadOnlyHistoryPolicy,
   DESKTOP_ASSIST_PRESET_ID,
@@ -403,5 +410,255 @@ describe('DesktopAssistRuntime end-to-end two-window flow, cancellation, masked 
       })) { /* consume */ }
     }).rejects.toThrow(/blocked dispatch/)
     expect(receivedRequests.length).toBe(1)
+  })
+
+  it('executes multi-turn DeepSeekAdapter tool loop across two windows with expectedWindowTitle/Document and defers teardownConfirmed until after Stop ACK', async () => {
+    const home = await makeTempDir()
+    await writeFile(
+      join(home, '.credentials.yaml'),
+      `version: 1\nrefs:\n  ${ASSIST_APPROVED_CREDENTIAL_REF}: managed-multiturn-key\n`,
+    )
+    await writeFile(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\n')
+
+    const seenToolNamesPerTurn: string[][] = []
+    let turnNum = 0
+    const httpServer = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c as Buffer))
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          tools?: Array<{ name: string }>
+          messages?: Array<{ role: string; content: unknown }>
+        }
+        seenToolNamesPerTurn.push((parsed.tools ?? []).map(t => t.name))
+        turnNum += 1
+        res.setHeader('content-type', 'text/event-stream')
+
+        const sendEvents = (events: Array<Record<string, unknown>>) => {
+          res.end(events.map(e => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
+        }
+
+        if (turnNum === 1) {
+          /* Turn 1: emit propose_edit for Window 0 (ctrl_0_0_r1). */
+          sendEvents([
+            { type: 'message_start', message: { id: 'msg_t1', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'propose_edit', input: {} } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_0_0_r1', requestedValue: 'Community Services' }) } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+            { type: 'message_stop' },
+          ])
+        } else if (turnNum === 2) {
+          /* Turn 2: call observe_app to refresh permits & control refs after verified Window 0 edit. */
+          sendEvents([
+            { type: 'message_start', message: { id: 'msg_t2', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_2', name: 'observe_app', input: {} } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+            { type: 'message_stop' },
+          ])
+        } else if (turnNum === 3) {
+          /* Turn 3: emit propose_edit for Window 1 (ctrl_1_0_r2). */
+          sendEvents([
+            { type: 'message_start', message: { id: 'msg_t3', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_3', name: 'propose_edit', input: {} } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_1_0_r2', requestedValue: 'Lin' }) } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+            { type: 'message_stop' },
+          ])
+        } else {
+          /* Turn 4: final assistant answer with no tool calls. */
+          sendEvents([
+            { type: 'message_start', message: { id: 'msg_t4', model: ASSIST_APPROVED_MODEL_ID, usage: { input_tokens: 10, output_tokens: 1 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Both fields updated and verified.' } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } },
+            { type: 'message_stop' },
+          ])
+        }
+      })
+    })
+    httpServer.listen(0, '127.0.0.1')
+    await once(httpServer, 'listening')
+    cleanups.push(() => new Promise<void>((resolve) => { httpServer.close(() => resolve()) }))
+    const addr = httpServer.address()
+    if (addr === null || typeof addr === 'string') throw new Error('missing port')
+    const canonicalEndpointUrl = `http://127.0.0.1:${String(addr.port)}/anthropic/v1/messages`
+
+    const receivedEdits: Array<{
+      windowIndex: number
+      expectedWindowTitle: string
+      expectedDocument: string
+      controlIdentifier: string
+      newValue: string
+    }> = []
+    const helper: AssistHelperBridge = {
+      async observeApp() {
+        return {
+          ok: true,
+          revocationSeq: 1,
+          secureReadsAttempted: 0,
+          windows: [
+            {
+              windowIndex: 0,
+              title: '报名表草稿',
+              document: 'form.draft',
+              controls: [{
+                windowIndex: 0,
+                role: 'AXTextField',
+                identifier: 'fixture-dept-field',
+                staticLabel: '部门',
+                enabled: true,
+                focused: false,
+                editable: true,
+                isEmpty: true,
+                localValueSha256: createHash('sha256').update('').digest('hex'),
+              }],
+            },
+            {
+              windowIndex: 1,
+              title: '联系人草稿',
+              document: 'contact.draft',
+              controls: [{
+                windowIndex: 1,
+                role: 'AXTextField',
+                identifier: 'fixture-contact-field',
+                staticLabel: '联系人',
+                enabled: true,
+                focused: false,
+                editable: true,
+                isEmpty: true,
+                localValueSha256: createHash('sha256').update('').digest('hex'),
+              }],
+            },
+          ],
+        }
+      },
+      async pointToControl() {
+        return { ok: true, fallbackToText: true, detail: 'text fallback' }
+      },
+      async proposeEdit(input) {
+        receivedEdits.push({
+          windowIndex: input.windowIndex,
+          expectedWindowTitle: input.expectedWindowTitle,
+          expectedDocument: input.expectedDocument,
+          controlIdentifier: input.controlIdentifier,
+          newValue: input.newValue,
+        })
+        return { outcome: 'verified', detail: 'readback matched' }
+      },
+    }
+
+    const policy = resolveAssistPolicyConfig({
+      guideEnabled: true,
+      editEnabled: true,
+      editAllowlist: [{
+        bundleId: 'dev.octopus.two-window',
+        signingTeam: 'adhoc',
+        minVersion: '1.0',
+        maxVersion: '2.0',
+        controlRole: 'AXTextField',
+      }],
+      approvedRoutes: [{
+        providerId: ASSIST_APPROVED_PROVIDER_ID,
+        modelId: ASSIST_APPROVED_MODEL_ID,
+        endpointUrl: canonicalEndpointUrl,
+        adapterId: ASSIST_APPROVED_ADAPTER_ID,
+        credentialRef: ASSIST_APPROVED_CREDENTIAL_REF,
+        allowLoopbackHttp: true,
+      }],
+    })
+    const { route } = deriveVerifiedRoute(policy, {})
+    const taskText = 'Fill both fixture fields'
+    const dbPath = join(home, 'desktop-assist-actions.sqlite')
+    let teardownConfirmedBeforeStopAck: boolean | undefined
+
+    const res = await runSealedAssistWorkerSession({
+      dshHome: home,
+      sessionId: 'sess-multiturn-1',
+      agentId: 'agent-multiturn-1',
+      policy,
+      ticket: {
+        ticketId: 'ticket-mt-1',
+        issuedAtMs: Date.now(),
+        taskText,
+        taskTextDigest: createHash('sha256').update(taskText, 'utf8').digest('hex'),
+        targetPid: 4242,
+        targetStartTimeMs: 1000,
+        targetBundleId: 'dev.octopus.two-window',
+        targetSigningTeam: 'adhoc',
+        targetVersion: '1.0',
+        appDisplayName: 'Two Window Fixture',
+        mode: 'edit',
+        imagePolicy: 'text-only',
+        route,
+        observerHealthy: true,
+        channelAuthDigest: 'digest',
+      },
+      helper,
+      onBeforeConfirmTeardown: async () => {
+        /* While awaiting helper Stop ACK, teardownConfirmed MUST still be false on disk! */
+        const snap = await readAssistActionsSnapshot(dbPath, { hasAssistSessionTraces: true })
+        teardownConfirmedBeforeStopAck = snap.status === 'ok'
+          ? snap.tasks.find(t => t.sessionId === 'sess-multiturn-1')?.teardownConfirmed
+          : undefined
+      },
+    })
+
+    expect(res.text).toBe('Both fields updated and verified.')
+    expect(res.verifiedEdits).toBe(2)
+    expect(res.turns).toBe(4)
+    expect(seenToolNamesPerTurn[0]).toEqual(['observe_app', 'point_to_control', 'propose_edit'])
+    expect(receivedEdits).toEqual([
+      {
+        windowIndex: 0,
+        expectedWindowTitle: '报名表草稿',
+        expectedDocument: 'form.draft',
+        controlIdentifier: 'fixture-dept-field',
+        newValue: 'Community Services',
+      },
+      {
+        windowIndex: 1,
+        expectedWindowTitle: '联系人草稿',
+        expectedDocument: 'contact.draft',
+        controlIdentifier: 'fixture-contact-field',
+        newValue: 'Lin',
+      },
+    ])
+    expect(teardownConfirmedBeforeStopAck).toBe(false)
+    const finalSnap = await readAssistActionsSnapshot(dbPath, { hasAssistSessionTraces: true })
+    expect(finalSnap.status).toBe('ok')
+    if (finalSnap.status === 'ok') {
+      expect(finalSnap.tasks.find(t => t.sessionId === 'sess-multiturn-1')?.teardownConfirmed).toBe(true)
+    }
+
+    /* Verify callHelperJson refuses heartbeat and shutdown frames cleanly without parsing them as JSON replies. */
+    const { open } = await import('node:fs/promises')
+    const reqLen = new MonotonicChannelSequencer(2n, 1n)
+      .encodeNext(ASSIST_FRAME_TYPE_JSON, Buffer.from(JSON.stringify({ op: 'observe_app' }), 'utf8')).length
+
+    const hbFile = join(home, 'hb-frame.bin')
+    const seqHelper = new MonotonicChannelSequencer(1n, 1n)
+    const hbFrame = seqHelper.encodeNext(ASSIST_FRAME_TYPE_HEARTBEAT, Buffer.from('{"ok":true,"windows":[]}'))
+    await writeFile(hbFile, Buffer.concat([Buffer.alloc(reqLen), hbFrame]))
+    const hbHandle = await open(hbFile, 'r+')
+    cleanups.push(() => hbHandle.close())
+    const workerSeq = new MonotonicChannelSequencer(2n, 1n)
+    expect(() => callHelperJson(hbHandle.fd, workerSeq, { op: 'observe_app' })).toThrow(/heartbeat frame/)
+
+    const sdFile = join(home, 'sd-frame.bin')
+    const seqHelper2 = new MonotonicChannelSequencer(1n, 1n)
+    const sdFrame = seqHelper2.encodeNext(ASSIST_FRAME_TYPE_SHUTDOWN, Buffer.from('{"ok":true,"windows":[]}'))
+    await writeFile(sdFile, Buffer.concat([Buffer.alloc(reqLen), sdFrame]))
+    const sdHandle = await open(sdFile, 'r+')
+    cleanups.push(() => sdHandle.close())
+    let shutdownNotified = false
+    const workerSeq2 = new MonotonicChannelSequencer(2n, 1n)
+    expect(() => callHelperJson(sdHandle.fd, workerSeq2, { op: 'observe_app' }, () => { shutdownNotified = true }))
+      .toThrow(/shutdown frame/)
+    expect(shutdownNotified).toBe(true)
   })
 })

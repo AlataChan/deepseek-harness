@@ -363,8 +363,8 @@ void assist_observer_trigger_takeover(void) {
 }
 
 bool assist_observer_resume(void) {
-  /* Termination permanently overrides pause: cannot resume after Stop or ownership loss. */
-  if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag)) {
+  /* Termination permanently overrides pause: cannot resume after Stop, ownership loss, or when not paused. */
+  if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || !atomic_load(&g_paused_flag)) {
     return false;
   }
   atomic_store(&g_paused_flag, false);
@@ -600,12 +600,16 @@ static void collect_controls_recursive(
     return;
   }
 
+  if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+    return;
+  }
   if (is_supported_interactive_role(role)) {
     bool enabled = ax_copy_bool(element, kAXEnabledAttribute, true);
     bool focused = ax_copy_bool(element, kAXFocusedAttribute, false);
     CGRect frame = ax_copy_frame(element);
+    bool editable = is_supported_editable_role(role);
 
-    /* Prefer independently trustworthy static label sources: title UI element or explicit title/description. */
+    /* Prefer independently trustworthy static label sources: title UI element, or title only for non-editable controls. */
     NSString *static_label = nil;
     CFTypeRef title_ui_ref = NULL;
     if (AXUIElementCopyAttributeValue(element, kAXTitleUIElementAttribute, &title_ui_ref) == kAXErrorSuccess && title_ui_ref != NULL) {
@@ -620,16 +624,18 @@ static void collect_controls_recursive(
       }
       CFRelease(title_ui_ref);
     }
-    if (static_label == nil || static_label.length == 0) {
+    if (!editable && (static_label == nil || static_label.length == 0)) {
       static_label = ax_copy_string(element, kAXTitleAttribute);
     }
-    /* Never fall back to untrusted kAXDescriptionAttribute (may carry dynamic/historical user data). */
+    /* Never fall back to untrusted kAXDescriptionAttribute or editable kAXTitleAttribute (may carry dynamic/historical user data). */
 
-    bool editable = is_supported_editable_role(role);
     bool is_empty = true;
     char value_sha[65] = {0};
 
     if (editable) {
+      if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+        return;
+      }
       /* Read value ONLY locally on non-secure editable controls; verify role is still non-secure. */
       if (is_secure_control(role, subrole, identifier)) {
         if (out_secure_reads_attempted != NULL) (*out_secure_reads_attempted)++;
@@ -684,6 +690,9 @@ static void collect_controls_recursive(
       CFArrayRef arr = (CFArrayRef)children_ref;
       CFIndex cnt = CFArrayGetCount(arr);
       for (CFIndex i = 0; i < cnt && (int)controls.count < max_nodes; i++) {
+        if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+          break;
+        }
         AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
         collect_controls_recursive(child, window_index, depth + 1, max_nodes, controls, mask_rects, out_secure_reads_attempted);
       }
@@ -700,6 +709,13 @@ char *assist_collect_app_controls_json(
 ) {
   if (out_secure_reads_attempted != NULL) *out_secure_reads_attempted = 0;
   @autoreleasepool {
+    if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+      return json_object_to_cstr(@{
+        @"ok": @NO,
+        @"error": @"revoked_during_observation",
+        @"windows": @[],
+      });
+    }
     if (target_pid <= 0 || !AXIsProcessTrusted()) {
       return json_object_to_cstr(@{
         @"ok": @NO,
@@ -719,6 +735,9 @@ char *assist_collect_app_controls_json(
       CFArrayRef win_arr = (CFArrayRef)windows_ref;
       CFIndex win_count = CFArrayGetCount(win_arr);
       for (CFIndex w = 0; w < win_count; w++) {
+        if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+          break;
+        }
         AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(win_arr, w);
         /* Classification-first window filter: exclude non-standard, minimized, or hidden windows BEFORE traversing children. */
         NSString *win_subrole = ax_copy_string(win, kAXSubroleAttribute) ?: @"";
@@ -738,6 +757,9 @@ char *assist_collect_app_controls_json(
         NSMutableArray *controls = [NSMutableArray array];
         NSMutableArray *mask_rects = [NSMutableArray array];
         collect_controls_recursive(win, (int)w, 0, max_nodes, controls, mask_rects, out_secure_reads_attempted);
+        if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+          break;
+        }
         [windows_out addObject:@{
           @"windowIndex": @(w),
           @"title": title,
@@ -756,6 +778,13 @@ char *assist_collect_app_controls_json(
     }
 
     CFRelease(app);
+    if (atomic_load(&g_stop_flag) || atomic_load(&g_ownership_lost_flag) || atomic_load(&g_paused_flag)) {
+      return json_object_to_cstr(@{
+        @"ok": @NO,
+        @"error": @"revoked_during_observation",
+        @"windows": @[],
+      });
+    }
     uint64_t measured_secure_reads = out_secure_reads_attempted != NULL ? *out_secure_reads_attempted : 0;
     return json_object_to_cstr(@{
       @"ok": (err == kAXErrorSuccess) ? @YES : @NO,
@@ -824,14 +853,20 @@ static AXUIElementRef resolve_exact_window(
   NSString *exp_title = expected_window_title ? [NSString stringWithUTF8String:expected_window_title] : @"";
   NSString *exp_doc = expected_document ? [NSString stringWithUTF8String:expected_document] : @"";
 
-  if (exp_title.length > 0 || exp_doc.length > 0) {
-    NSString *actual_title = ax_copy_string(candidate, kAXTitleAttribute) ?: @"";
-    NSString *actual_doc = ax_copy_string(candidate, kAXDocumentAttribute) ?: @"";
-    if ((exp_title.length > 0 && ![actual_title isEqualToString:exp_title])
-        || (exp_doc.length > 0 && ![actual_doc isEqualToString:exp_doc])) {
-      snprintf(out_err, out_err_len, "window identity/order changed (title or document mismatch)");
-      return NULL;
-    }
+  if (exp_title.length == 0 && exp_doc.length == 0) {
+    snprintf(out_err, out_err_len, "missing expected window title or document identity");
+    return NULL;
+  }
+
+  NSString *actual_title = ax_copy_string(candidate, kAXTitleAttribute) ?: @"";
+  NSString *actual_doc = ax_copy_string(candidate, kAXDocumentAttribute) ?: @"";
+  if (exp_title.length > 0 && ![actual_title isEqualToString:exp_title]) {
+    snprintf(out_err, out_err_len, "window identity/order changed (title mismatch)");
+    return NULL;
+  }
+  if ((actual_doc.length > 0 || exp_doc.length > 0) && ![actual_doc isEqualToString:exp_doc]) {
+    snprintf(out_err, out_err_len, "window identity/order changed (document mismatch)");
+    return NULL;
   }
   CFRetain(candidate);
   return candidate;

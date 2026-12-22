@@ -173,13 +173,28 @@ export const posixFsTeardownOps: Pick<
  * @param record - complete teardown record to publish.
  * @param ops - injectable filesystem ops.
  */
+const PHASE_ORDER: Readonly<Record<ActiveTeardownPhase, number>> = {
+  'pending-spawn': 0,
+  'supervisor-spawned': 1,
+  'helper-published': 2,
+}
+
 export async function publishActiveTeardownRecord(
   targetPath: string,
   record: ActiveTeardownRecord,
-  ops: Pick<TeardownPlatformOps, 'mkdir' | 'writeTempAndFsync' | 'renameAtomic' | 'fsyncDirectory' | 'unlinkIfExists'>,
+  ops: Pick<TeardownPlatformOps, 'mkdir' | 'writeTempAndFsync' | 'renameAtomic' | 'fsyncDirectory' | 'unlinkIfExists'>
+    & Partial<Pick<TeardownPlatformOps, 'readFileUtf8'>>,
 ): Promise<void> {
   if (parseActiveTeardownRecord(JSON.stringify(record)) === undefined) {
     throw new Error(`desktop-assist: refusing to publish incomplete active-teardown record for phase '${record.phase}'`)
+  }
+  if (ops.readFileUtf8 !== undefined) {
+    const existing = parseActiveTeardownRecord(await ops.readFileUtf8(targetPath))
+    if (existing !== undefined && existing.runId === record.runId && PHASE_ORDER[record.phase] < PHASE_ORDER[existing.phase]) {
+      throw new Error(
+        `desktop-assist: refusing forward-phase regression on active-teardown record ('${existing.phase}' -> '${record.phase}')`,
+      )
+    }
   }
   const dir = dirname(targetPath)
   await ops.mkdir(dir)
@@ -581,7 +596,18 @@ export async function reconcileReplacementTeardown(
   attemptBudgetMs: number,
   ops: TeardownPlatformOps,
 ): Promise<TeardownResult> {
+  const deadlineMs = ops.nowMs() + attemptBudgetMs
   const readRes = await readActiveTeardownRecord(recordPath, ops)
+  if (ops.nowMs() > deadlineMs) {
+    return {
+      confirmed: false,
+      removedRecord: false,
+      unpublishedQuiescent: false,
+      ambiguousHoldersDetected: false,
+      signalsSent: [],
+      reason: 'replacement reconciliation timed out during initial record read; keeping admission blocked fail-closed',
+    }
+  }
   if (readRes.status === 'absent') {
     return {
       confirmed: true,
@@ -606,7 +632,6 @@ export async function reconcileReplacementTeardown(
   const record = readRes.record
   const signalsSent: Array<{ readonly target: number; readonly signal: 'SIGSTOP' | 'SIGTERM' | 'SIGKILL' }> = []
   const retiredPgids = new Set<number>()
-  const deadlineMs = ops.nowMs() + attemptBudgetMs
 
   while (ops.nowMs() <= deadlineMs) {
     const scan = await ops.scanTokenHolders(record.tokenPath, record.tokenDev, record.tokenInode)
