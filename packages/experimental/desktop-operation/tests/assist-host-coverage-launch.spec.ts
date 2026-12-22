@@ -68,6 +68,7 @@ interface FakeSupervisorChild {
   emitExit(code: number | null): void
   emitError(err: Error): void
   waitForLaunchMessage(): Promise<Record<string, unknown>>
+  waitForControlMessage(predicate: (msg: Record<string, unknown>) => boolean): Promise<Record<string, unknown>>
 }
 
 interface FakeSentinelSocket extends EventEmitter {
@@ -110,6 +111,10 @@ vi.mock('node:child_process', async (importOriginal) => {
     const statusStream = new PassThrough()
     const killSignals: string[] = []
     const receivedControlLines: Record<string, unknown>[] = []
+    const controlWaiters: Array<{
+      readonly predicate: (msg: Record<string, unknown>) => boolean
+      readonly resolve: (msg: Record<string, unknown>) => void
+    }> = []
     let launchResolve: ((msg: Record<string, unknown>) => void) | undefined
     const launchPromise = new Promise<Record<string, unknown>>((resolve) => {
       launchResolve = resolve
@@ -128,6 +133,13 @@ vi.mock('node:child_process', async (importOriginal) => {
             const r = launchResolve
             launchResolve = undefined
             r(parsed)
+          }
+          for (let i = controlWaiters.length - 1; i >= 0; i -= 1) {
+            const waiter = controlWaiters[i]!
+            if (waiter.predicate(parsed)) {
+              controlWaiters.splice(i, 1)
+              waiter.resolve(parsed)
+            }
           }
         }
         idx = buf.indexOf('\n')
@@ -182,6 +194,13 @@ vi.mock('node:child_process', async (importOriginal) => {
       },
       waitForLaunchMessage(): Promise<Record<string, unknown>> {
         return launchPromise
+      },
+      waitForControlMessage(predicate: (msg: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> {
+        const existing = receivedControlLines.find(predicate)
+        if (existing !== undefined) return Promise.resolve(existing)
+        return new Promise<Record<string, unknown>>((resolve) => {
+          controlWaiters.push({ predicate, resolve })
+        })
       },
     }
   }
@@ -510,6 +529,7 @@ function makeInMemoryTeardownOps(
 
   const ops: TeardownPlatformOps = {
     ...posixFsTeardownOps,
+    fsyncDirectory: async () => undefined,
     nowMs: () => clockMs,
     sleep: async (ms: number) => { clockMs += ms },
     inspectProcess: (pid: number): ProcessIdentityProbe | undefined => {
@@ -610,6 +630,16 @@ function makeService(
     verifyCarrierAncestry: () => true,
     ...opsOverrides,
   })
+}
+
+function getLastSupervisorChild(helperPath: string): FakeSupervisorChild {
+  for (let i = mockState.spawnCalls.length - 1; i >= 0; i -= 1) {
+    const call = mockState.spawnCalls[i]!
+    if (call.command === helperPath) {
+      return call.child
+    }
+  }
+  throw new Error(`No supervisor spawn recorded for ${helperPath}`)
 }
 
 async function readActiveRecordJson(appDataDir: string): Promise<ActiveTeardownRecord> {
@@ -937,13 +967,16 @@ describe('DesktopAssistService.launchTask sentinel, channel ownership, and setup
 
     // 4. DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER binds boundSentinel.isEof() and flips true on readSocket error
     mockState.onSocketPairConnected = undefined
+    const ctx4 = await createPresetContext()
     const darwinSentinelService = makeService(fixture, DEFAULT_DARWIN_TEARDOWN_SENTINEL_MARKER, {}, {
       shellLivenessChannel: shellChannel,
     })
+    darwinSentinelService.mountOnContext(ctx4)
     // Trigger spawn error immediately after pending-spawn so cleanupPartial runs teardownLiveAssistRun on pending-spawn
     mockState.spawnHandler = (cmd, _args, _opts, child) => {
       if (cmd === '/usr/sbin/lsof') {
-        queueMicrotask(() => { child.emitExit(0) })
+        // Real POSIX lsof returns exit code 1 with empty stdout/stderr when no process holds the token
+        queueMicrotask(() => { child.emitExit(1) })
         return
       }
       // Emit readSocket 'error' so `readSocket.on('error', () => { eof = true })` fires before cleanup probes sentinel
@@ -957,6 +990,7 @@ describe('DesktopAssistService.launchTask sentinel, channel ownership, and setup
       expect(res4.code).toBe('LAUNCH_FAILED')
       expect(res4.reason).toContain('Failed to spawn supervised helper: simulated helper ENOENT')
     }
+    await ctx4.fiber.dispose()
   })
 
   it('handles missing supervisor PID without spawn error, post-spawn child error, and unexpected outer launch throw', async () => {
@@ -991,7 +1025,7 @@ describe('DesktopAssistService.launchTask sentinel, channel ownership, and setup
     const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc))
     expect(launched.ok).toBe(true)
     if (!launched.ok) return
-    const activeChild = mockState.spawnCalls.at(-1)!.child
+    const activeChild = getLastSupervisorChild(fixture.sealedHelperPath)
     activeChild.emitError(new Error('simulated post-spawn pipe error'))
     expect(await launched.exited).toBe(1)
     const stopped = await launched.stop()
@@ -1022,9 +1056,9 @@ describe('DesktopAssistService.launchTask sentinel, channel ownership, and setup
   })
 })
 
-describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol matrix', () => {
-  it('relays native_start_confirmed, all 5 control_event actions, step_guidance, edit_outcome, and worker_result, then flags duplicate worker_result', async () => {
-    const baseDir = await makeTempDir('assist-relay-happy-')
+describe('DesktopAssistService.launchTask native uint64 event & relay protocol matrix', () => {
+  it('relays guide-mode Start, control transitions, step_guidance, and worker_result, then rejects duplicate worker_result', async () => {
+    const baseDir = await makeTempDir('assist-relay-guide-')
     const fixture = await createSealedFixture(baseDir)
     const td = makeInMemoryTeardownOps(fixture.sealedNodePath, fixture.sealedHelperPath)
     // Exercise helperProbe === undefined fallback (`helperStartTime` / `helperPath`)
@@ -1049,6 +1083,7 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     }
 
     const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc, {
+      mode: 'guide',
       onEvent: (ev) => { events.push(ev) },
     }))
     expect(launched.ok).toBe(true)
@@ -1059,7 +1094,7 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     expect(helperCfg.maxCropBytes).toBe(65_536)
     const ticketId = String(helperCfg.ticketId)
     const boundSessionId = `sess_${ticketId}`
-    const child = mockState.spawnCalls.at(-1)!.child
+    const child = getLastSupervisorChild(fixture.sealedHelperPath)
 
     // Blank / non-JSON / non-object / unknown-type lines are silently ignored
     child.emitRawStatusLine('')
@@ -1068,8 +1103,8 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     child.emitRawStatusLine('[1,2]')
     child.emitStatus({ type: 'unknown_future_event', detail: 'ignored' })
 
-    // 1. native_start_confirmed persists startConfirmed: true and relays event
-    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 100, revocationSeq: 0 })
+    // 1. native_start_confirmed precedes handshake_ready, persists startConfirmed: true, and relays uint64 string monotonicNs
+    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '100', revocationSeq: 0 })
     // 2. handshake_ready binds sessionId + startConfirmed
     child.emitStatus({
       type: 'handshake_ready',
@@ -1083,16 +1118,113 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     expect(recOnDisk.startConfirmed).toBe(true)
     expect(recOnDisk.sessionId).toBe(boundSessionId)
 
-    // 3. All 5 control_event actions in valid monotonic sequence
-    child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: 110, revocationSeq: 0 })
-    child.emitStatus({ type: 'control_event', action: 'takeover', monotonicNs: 120, revocationSeq: 1 })
-    child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: 130, revocationSeq: 1 })
-    child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: 140, revocationSeq: 2 })
-    child.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: 150, revocationSeq: 3 })
-
-    // 4. step_guidance & edit_outcome with full and defaulted/missing optional fields
+    // 3. Realistic guide-mode transitions: active -> step_guidance -> next -> observer_pause -> resume -> worker_result
     child.emitStatus({ type: 'step_guidance', label: 'Step 1', instruction: 'Click Save' })
     child.emitStatus({ type: 'step_guidance', label: 123, instruction: null })
+    child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '110', revocationSeq: 0 })
+    child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '120', revocationSeq: 1 })
+    child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '130', revocationSeq: 1 })
+
+    // 4. worker_result with explicit error string (arrives before any stop)
+    child.emitStatus({
+      type: 'worker_result',
+      sessionId: boundSessionId,
+      outcome: 'partial',
+      verifiedEdits: 0,
+      summary: 'guide completed with warning',
+      error: 'trailing warning',
+    })
+    const terminal = await launched.result
+    expect(terminal).toEqual({
+      sessionId: boundSessionId,
+      outcome: 'partial',
+      verifiedEdits: 0,
+      summary: 'guide completed with warning',
+      error: 'trailing warning',
+    })
+
+    // Mark helper exited before duplicate worker_result triggers abortOnLinkageViolation -> stop()
+    td.markProcessDead(SYNTH_HELPER_PID)
+    // 5. Duplicate worker_result triggers SESSION_LINKAGE_CONFLICT, ignores/rejects subsequent events
+    const stopAfterDup = child.waitForControlMessage(m => m.type === 'stop')
+    child.emitStatus({
+      type: 'worker_result',
+      sessionId: boundSessionId,
+      outcome: 'completed',
+      verifiedEdits: 0,
+      summary: 'duplicate',
+    })
+    await stopAfterDup
+    // Events emitted after terminal/linkage violation are rejected or dropped without forwarding
+    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '999', revocationSeq: 9 })
+    child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '999', revocationSeq: 9 })
+    child.emitStatus({ type: 'step_guidance', label: 'dropped', instruction: 'dropped' })
+    child.emitStatus({ type: 'edit_outcome', ok: true, controlIdentifier: 'dropped', detail: 'dropped' })
+    child.emitStatus({ type: 'worker_result', sessionId: boundSessionId, outcome: 'dropped' })
+    child.emitStatus({ type: 'helper_published', helperPid: SYNTH_HELPER_PID, helperPgid: SYNTH_HELPER_PID })
+
+    const stopRes = await launched.stop()
+    // SQLite DB is absent while bound session has pending confirmation -> returns confirmed: false and schedules retry
+    expect(stopRes.confirmed).toBe(false)
+    expect(stopRes.reason).toContain('durable SQLite teardown confirmation is pending')
+
+    expect(events.map(e => e.type)).toEqual([
+      'native_start_confirmed',
+      'step_guidance',
+      'step_guidance',
+      'control_event',
+      'control_event',
+      'control_event',
+      'worker_result',
+    ])
+    const actions = events
+      .filter((e): e is Extract<DesktopAssistHostEvent, { type: 'control_event' }> => e.type === 'control_event')
+      .map(e => e.action)
+    expect(actions).toEqual(['next', 'observer_pause', 'resume'])
+  })
+
+  it('relays edit-mode Start, edit_outcome, takeover/resume/observer_pause with >2^53 uint64 monotonicNs, and worker_result', async () => {
+    const baseDir = await makeTempDir('assist-relay-edit-')
+    const fixture = await createSealedFixture(baseDir)
+    const td = makeInMemoryTeardownOps(fixture.sealedNodePath, fixture.sealedHelperPath)
+    const shellChannel = createFakeShellChannel()
+    const service = makeService(fixture, td.ops, {}, { shellLivenessChannel: shellChannel })
+
+    const events: DesktopAssistHostEvent[] = []
+    let launchMsg: Record<string, unknown> | undefined
+    mockState.spawnHandler = (_cmd, _args, _opts, child) => {
+      void child.waitForLaunchMessage().then((msg) => {
+        launchMsg = msg
+        child.emitStatus({
+          type: 'helper_published',
+          helperPid: SYNTH_HELPER_PID,
+          helperPgid: SYNTH_HELPER_PID,
+          helperPath: fixture.sealedHelperPath,
+        })
+      })
+    }
+
+    const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc, {
+      mode: 'edit',
+      onEvent: (ev) => { events.push(ev) },
+    }))
+    expect(launched.ok).toBe(true)
+    if (!launched.ok) return
+
+    const ticketId = String((launchMsg!.helperConfig as Record<string, unknown>).ticketId)
+    const boundSessionId = `sess_${ticketId}`
+    const child = getLastSupervisorChild(fixture.sealedHelperPath)
+
+    // Exact canonical uint64 timestamps > Number.MAX_SAFE_INTEGER (104.25-day uptime precision) up to MAX_UINT64
+    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '9007199254740993', revocationSeq: 0 })
+    child.emitStatus({
+      type: 'handshake_ready',
+      ticketId,
+      sessionId: boundSessionId,
+      workerPid: SYNTH_WORKER_PID,
+    })
+    expect((await launched.handshakeReady).ok).toBe(true)
+
     child.emitStatus({
       type: 'edit_outcome',
       ok: true,
@@ -1102,64 +1234,46 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
       detail: 'updated',
     })
     child.emitStatus({ type: 'edit_outcome', ok: false })
-
-    // 5. worker_result with explicit error string
-    child.emitStatus({
-      type: 'worker_result',
-      sessionId: boundSessionId,
-      outcome: 'partial',
-      verifiedEdits: 1,
-      summary: 'one edit done',
-      error: 'trailing warning',
-    })
-    const terminal = await launched.result
-    expect(terminal).toEqual({
-      sessionId: boundSessionId,
-      outcome: 'partial',
-      verifiedEdits: 1,
-      summary: 'one edit done',
-      error: 'trailing warning',
-    })
-
-    // 6. Duplicate worker_result triggers SESSION_LINKAGE_CONFLICT, ignores subsequent events
+    child.emitStatus({ type: 'control_event', action: 'takeover', monotonicNs: '9007199254740999', revocationSeq: 1 })
+    child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '9007199254741010', revocationSeq: 1 })
+    child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '18446744073709551615', revocationSeq: 2 })
     child.emitStatus({
       type: 'worker_result',
       sessionId: boundSessionId,
       outcome: 'completed',
-      verifiedEdits: 2,
-      summary: 'duplicate',
+      verifiedEdits: 1,
+      summary: 'edit verified',
     })
-    // Events emitted after linkageViolatedError are silently dropped
-    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 999, revocationSeq: 9 })
-    child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: 999, revocationSeq: 9 })
-    child.emitStatus({ type: 'step_guidance', label: 'dropped', instruction: 'dropped' })
-    child.emitStatus({ type: 'edit_outcome', ok: true, controlIdentifier: 'dropped', detail: 'dropped' })
-    child.emitStatus({ type: 'worker_result', sessionId: boundSessionId, outcome: 'dropped' })
 
-    // Mark helper exited before stop() since helperProbe was intentionally absent during helper_published fallback test
-    td.markProcessDead(SYNTH_HELPER_PID)
-    const stopRes = await launched.stop()
-    // SQLite DB is absent while bound session has pending confirmation -> returns confirmed: false and schedules retry
-    expect(stopRes.confirmed).toBe(false)
-    expect(stopRes.reason).toContain('durable SQLite teardown confirmation is pending')
-
-    expect(events.map(e => e.type)).toEqual([
-      'native_start_confirmed',
-      'control_event',
-      'control_event',
-      'control_event',
-      'control_event',
-      'control_event',
-      'step_guidance',
-      'step_guidance',
-      'edit_outcome',
-      'edit_outcome',
-      'worker_result',
+    expect(await launched.result).toEqual({
+      sessionId: boundSessionId,
+      outcome: 'completed',
+      verifiedEdits: 1,
+      summary: 'edit verified',
+    })
+    expect(events).toEqual([
+      { type: 'native_start_confirmed', monotonicNs: '9007199254740993', revocationSeq: 0 },
+      {
+        type: 'edit_outcome',
+        ok: true,
+        outcome: 'verified',
+        outcomeCode: 0,
+        controlIdentifier: 'field-name',
+        detail: 'updated',
+      },
+      { type: 'edit_outcome', ok: false, controlIdentifier: '', detail: '' },
+      { type: 'control_event', action: 'takeover', monotonicNs: '9007199254740999', revocationSeq: 1 },
+      { type: 'control_event', action: 'resume', monotonicNs: '9007199254741010', revocationSeq: 1 },
+      { type: 'control_event', action: 'observer_pause', monotonicNs: '18446744073709551615', revocationSeq: 2 },
+      {
+        type: 'worker_result',
+        sessionId: boundSessionId,
+        outcome: 'completed',
+        verifiedEdits: 1,
+        summary: 'edit verified',
+      },
     ])
-    const actions = events
-      .filter((e): e is Extract<DesktopAssistHostEvent, { type: 'control_event' }> => e.type === 'control_event')
-      .map(e => e.action)
-    expect(actions).toEqual(['next', 'takeover', 'resume', 'observer_pause', 'stop'])
+    await launched.stop()
   })
 
   it('permits pre-handshake native_start_confirmed + control_event(stop) and publishes live-started teardown proof', async () => {
@@ -1169,6 +1283,8 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     const shellChannel = createFakeShellChannel()
     const service = makeService(fixture, td.ops, {}, { shellLivenessChannel: shellChannel })
     const events: DesktopAssistHostEvent[] = []
+    let resolveStopEvent!: () => void
+    const stopEventSeen = new Promise<void>((r) => { resolveStopEvent = r })
 
     mockState.spawnHandler = (_cmd, _args, _opts, child) => {
       void child.waitForLaunchMessage().then(() => {
@@ -1182,101 +1298,107 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     }
 
     const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc, {
-      onEvent: (ev) => { events.push(ev) },
+      onEvent: (ev) => {
+        events.push(ev)
+        if (ev.type === 'control_event' && ev.action === 'stop') {
+          resolveStopEvent()
+        }
+      },
     }))
     expect(launched.ok).toBe(true)
     if (!launched.ok) return
 
-    const child = mockState.spawnCalls.at(-1)!.child
-    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 50, revocationSeq: 0 })
-    child.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: 60, revocationSeq: 1 })
-    // Wait a tick for status readline to process before stopping
-    await new Promise(r => setTimeout(r, 10))
+    const child = getLastSupervisorChild(fixture.sealedHelperPath)
+    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '50', revocationSeq: 0 })
+    child.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: '60', revocationSeq: 1 })
+    await stopEventSeen
 
     // stop() while startConfirmedSeen === true (no handshake_ready yet): publishes pending proof for boundSessionId
     const stopRes = await launched.stop()
     expect(stopRes.confirmed).toBe(false)
     expect(stopRes.reason).toContain('durable SQLite teardown confirmation is pending')
     expect(events).toEqual([
-      { type: 'native_start_confirmed', monotonicNs: 50, revocationSeq: 0 },
-      { type: 'control_event', action: 'stop', monotonicNs: 60, revocationSeq: 1 },
+      { type: 'native_start_confirmed', monotonicNs: '50', revocationSeq: 0 },
+      { type: 'control_event', action: 'stop', monotonicNs: '60', revocationSeq: 1 },
     ])
   })
 
-  it('rejects every invalid, out-of-order, non-monotonic, and duplicate native_start_confirmed / control_event sequence', async () => {
+  it('rejects malformed, non-canonical, overflow, duplicate, and regressive uint64/revocation sequence metadata', async () => {
     const cases: ReadonlyArray<{
       readonly name: string
+      readonly mode?: 'guide' | 'edit'
       readonly emit: (child: FakeSupervisorChild, ticketId: string, boundSid: string) => void
       readonly expectedErrorSubstr: string
     }> = [
       {
-        name: 'negative monotonicNs on native_start_confirmed',
-        emit: (child) => { child.emitStatus({ type: 'native_start_confirmed', monotonicNs: -1, revocationSeq: 0 }) },
+        name: 'negative string monotonicNs on native_start_confirmed',
+        emit: (child) => { child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '-1', revocationSeq: 0 }) },
+        expectedErrorSubstr: 'invalid or non-monotonic native_start_confirmed',
+      },
+      {
+        name: 'numeric (non-string) monotonicNs on native_start_confirmed',
+        emit: (child) => { child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 10, revocationSeq: 0 }) },
+        expectedErrorSubstr: 'invalid or non-monotonic native_start_confirmed',
+      },
+      {
+        name: 'leading-zero non-canonical monotonicNs on native_start_confirmed',
+        emit: (child) => { child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '01', revocationSeq: 0 }) },
+        expectedErrorSubstr: 'invalid or non-monotonic native_start_confirmed',
+      },
+      {
+        name: 'uint64 overflow monotonicNs on native_start_confirmed',
+        emit: (child) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '18446744073709551616', revocationSeq: 0 })
+        },
         expectedErrorSubstr: 'invalid or non-monotonic native_start_confirmed',
       },
       {
         name: 'non-integer revocationSeq on native_start_confirmed',
-        emit: (child) => { child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 10, revocationSeq: 1.5 }) },
+        emit: (child) => { child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '10', revocationSeq: 1.5 }) },
         expectedErrorSubstr: 'invalid or non-monotonic native_start_confirmed',
       },
       {
         name: 'duplicate native_start_confirmed',
         emit: (child) => {
-          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 10, revocationSeq: 0 })
-          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 20, revocationSeq: 0 })
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '10', revocationSeq: 0 })
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '20', revocationSeq: 0 })
         },
         expectedErrorSubstr: 'duplicate or out-of-order native_start_confirmed',
       },
       {
-        name: 'unsupported control_event action',
-        emit: (child) => { child.emitStatus({ type: 'control_event', action: 'bogus', monotonicNs: 10, revocationSeq: 0 }) },
-        expectedErrorSubstr: 'unsupported control_event action',
-      },
-      {
-        name: 'pre-handshake non-stop control_event',
-        emit: (child) => { child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: 10, revocationSeq: 0 }) },
-        expectedErrorSubstr: 'out-of-order control_event (next)',
-      },
-      {
-        name: 'post-stop control_event',
-        emit: (child, ticketId, boundSid) => {
-          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
-          child.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: 10, revocationSeq: 0 })
-          child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: 20, revocationSeq: 1 })
-        },
-        expectedErrorSubstr: 'out-of-order control_event (resume)',
-      },
-      {
         name: 'duplicate compositeKey control_event',
         emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
           child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
-          child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: 10, revocationSeq: 0 })
-          child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: 10, revocationSeq: 0 })
+          child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 0 })
+          child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 0 })
         },
         expectedErrorSubstr: 'invalid, duplicate, or non-monotonic control_event (next)',
       },
       {
         name: 'monotonicNs regression on control_event',
         emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
           child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
-          child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: 50, revocationSeq: 1 })
-          child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: 40, revocationSeq: 1 })
+          child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '50', revocationSeq: 1 })
+          child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '40', revocationSeq: 1 })
         },
         expectedErrorSubstr: 'invalid, duplicate, or non-monotonic control_event (resume)',
       },
       {
         name: 'revocationSeq regression on control_event',
         emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
           child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
-          child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: 50, revocationSeq: 2 })
-          child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: 60, revocationSeq: 1 })
+          child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '50', revocationSeq: 2 })
+          child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '60', revocationSeq: 1 })
         },
         expectedErrorSubstr: 'invalid, duplicate, or non-monotonic control_event (resume)',
       },
     ]
 
     for (const tc of cases) {
-      const baseDir = await makeTempDir('assist-proto-neg-')
+      const baseDir = await makeTempDir('assist-proto-seq-')
       const fixture = await createSealedFixture(baseDir)
       const td = makeInMemoryTeardownOps(fixture.sealedNodePath, fixture.sealedHelperPath)
       const shellChannel = createFakeShellChannel()
@@ -1294,13 +1416,152 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
         })
       }
 
-      const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc))
+      const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc, {
+        ...(tc.mode === undefined ? {} : { mode: tc.mode }),
+      }))
       expect(launched.ok, tc.name).toBe(true)
       if (!launched.ok) continue
 
       const ticketId = String((launchMsg!.helperConfig as Record<string, unknown>).ticketId)
       const boundSid = `sess_${ticketId}`
-      const child = mockState.spawnCalls.at(-1)!.child
+      const child = getLastSupervisorChild(fixture.sealedHelperPath)
+      tc.emit(child, ticketId, boundSid)
+
+      const terminal = await launched.result
+      expect(terminal?.outcome, tc.name).toBe('failed')
+      expect(terminal?.error, tc.name).toContain(tc.expectedErrorSubstr)
+      await launched.stop()
+    }
+  })
+
+  it('enforces mode, Start-before-ready, paused-state, and post-stop relay transition invariants', async () => {
+    const cases: ReadonlyArray<{
+      readonly name: string
+      readonly mode: 'guide' | 'edit'
+      readonly emit: (child: FakeSupervisorChild, ticketId: string, boundSid: string) => void
+      readonly expectedErrorSubstr: string
+    }> = [
+      {
+        name: 'unsupported control_event action',
+        mode: 'guide',
+        emit: (child) => { child.emitStatus({ type: 'control_event', action: 'bogus', monotonicNs: '10', revocationSeq: 0 }) },
+        expectedErrorSubstr: 'unsupported control_event action',
+      },
+      {
+        name: 'non-stop control_event before native_start_confirmed',
+        mode: 'guide',
+        emit: (child) => { child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 0 }) },
+        expectedErrorSubstr: 'control_event (next) arrived before native_start_confirmed',
+      },
+      {
+        name: 'handshake_ready before native_start_confirmed',
+        mode: 'guide',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+        },
+        expectedErrorSubstr: 'handshake_ready arrived before helper_published and native_start_confirmed',
+      },
+      {
+        name: 'handshake_ready after native stop',
+        mode: 'guide',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
+          child.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: '10', revocationSeq: 1 })
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+        },
+        expectedErrorSubstr: 'handshake_ready arrived after native stop',
+      },
+      {
+        name: 'next control_event in edit mode',
+        mode: 'edit',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+          child.emitStatus({ type: 'control_event', action: 'next', monotonicNs: '10', revocationSeq: 0 })
+        },
+        expectedErrorSubstr: 'invalid control_event (next) for mode=edit',
+      },
+      {
+        name: 'takeover control_event in guide mode',
+        mode: 'guide',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+          child.emitStatus({ type: 'control_event', action: 'takeover', monotonicNs: '10', revocationSeq: 1 })
+        },
+        expectedErrorSubstr: 'invalid control_event (takeover) for mode=guide',
+      },
+      {
+        name: 'duplicate observer_pause while already paused',
+        mode: 'guide',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+          child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '10', revocationSeq: 1 })
+          child.emitStatus({ type: 'control_event', action: 'observer_pause', monotonicNs: '20', revocationSeq: 2 })
+        },
+        expectedErrorSubstr: 'duplicate control_event (observer_pause) while already paused',
+      },
+      {
+        name: 'resume control_event while not paused',
+        mode: 'guide',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+          child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '10', revocationSeq: 0 })
+        },
+        expectedErrorSubstr: 'invalid control_event (resume) for ready=true, paused=false',
+      },
+      {
+        name: 'post-stop control_event',
+        mode: 'guide',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+          child.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: '10', revocationSeq: 1 })
+          child.emitStatus({ type: 'control_event', action: 'resume', monotonicNs: '20', revocationSeq: 2 })
+        },
+        expectedErrorSubstr: 'out-of-order control_event (resume)',
+      },
+      {
+        name: 'worker_result after native stop',
+        mode: 'edit',
+        emit: (child, ticketId, boundSid) => {
+          child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '5', revocationSeq: 0 })
+          child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
+          child.emitStatus({ type: 'control_event', action: 'stop', monotonicNs: '10', revocationSeq: 1 })
+          child.emitStatus({ type: 'worker_result', sessionId: boundSid, outcome: 'completed' })
+        },
+        expectedErrorSubstr: 'worker_result arrived after native stop',
+      },
+    ]
+
+    for (const tc of cases) {
+      const baseDir = await makeTempDir('assist-proto-mode-')
+      const fixture = await createSealedFixture(baseDir)
+      const td = makeInMemoryTeardownOps(fixture.sealedNodePath, fixture.sealedHelperPath)
+      const shellChannel = createFakeShellChannel()
+      const service = makeService(fixture, td.ops, {}, { shellLivenessChannel: shellChannel })
+      let launchMsg: Record<string, unknown> | undefined
+      mockState.spawnHandler = (_cmd, _args, _opts, child) => {
+        void child.waitForLaunchMessage().then((msg) => {
+          launchMsg = msg
+          child.emitStatus({
+            type: 'helper_published',
+            helperPid: SYNTH_HELPER_PID,
+            helperPgid: SYNTH_HELPER_PID,
+            helperPath: fixture.sealedHelperPath,
+          })
+        })
+      }
+
+      const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc, { mode: tc.mode }))
+      expect(launched.ok, tc.name).toBe(true)
+      if (!launched.ok) continue
+
+      const ticketId = String((launchMsg!.helperConfig as Record<string, unknown>).ticketId)
+      const boundSid = `sess_${ticketId}`
+      const child = getLastSupervisorChild(fixture.sealedHelperPath)
       tc.emit(child, ticketId, boundSid)
 
       const terminal = await launched.result
@@ -1318,8 +1579,8 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
       const td = makeInMemoryTeardownOps(fixture.sealedNodePath, fixture.sealedHelperPath, {
         writeTempAndFsync: async (path, content) => {
           writeCount += 1
-          // Writes 1=pending-spawn, 2=supervisor-spawned, 3=helper-published, 4=handshake_ready sessionId
-          if (writeCount === 4) {
+          // Writes 1=pending-spawn, 2=supervisor-spawned, 3=helper-published, 4=native_start_confirmed, 5=handshake_ready sessionId
+          if (writeCount === 5) {
             throw throwValue
           }
           await posixFsTeardownOps.writeTempAndFsync(path, content)
@@ -1346,9 +1607,10 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
 
       const ticketId = String((launchMsg!.helperConfig as Record<string, unknown>).ticketId)
       const boundSid = `sess_${ticketId}`
-      const child = mockState.spawnCalls.at(-1)!.child
+      const child = getLastSupervisorChild(fixture.sealedHelperPath)
 
-      // Emit handshake_ready AND an immediate rapid worker_result before enqueueRecordPublish settles!
+      // Emit native_start_confirmed, handshake_ready, AND rapid worker_result before handshake publish settles
+      child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '10', revocationSeq: 0 })
       child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
       child.emitStatus({ type: 'worker_result', sessionId: boundSid })
 
@@ -1389,7 +1651,8 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     if (!launched.ok) return
     const ticketId = String((launchMsg!.helperConfig as Record<string, unknown>).ticketId)
     const boundSid = `sess_${ticketId}`
-    const child = mockState.spawnCalls.at(-1)!.child
+    const child = getLastSupervisorChild(fixture.sealedHelperPath)
+    child.emitStatus({ type: 'native_start_confirmed', monotonicNs: '10', revocationSeq: 0 })
     child.emitStatus({ type: 'handshake_ready', ticketId, sessionId: boundSid })
     await launched.handshakeReady
     child.emitStatus({ type: 'worker_result', sessionId: boundSid })
@@ -1460,7 +1723,9 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     const badTicketLaunch = await svc5.launchTask(makeLaunchRequest(fixture5.allowedDoc))
     expect(badTicketLaunch.ok).toBe(true)
     if (badTicketLaunch.ok) {
-      mockState.spawnCalls.at(-1)!.child.emitStatus({ type: 'handshake_ready', ticketId: 12345 })
+      const c5 = getLastSupervisorChild(fixture5.sealedHelperPath)
+      c5.emitStatus({ type: 'native_start_confirmed', monotonicNs: '10', revocationSeq: 0 })
+      c5.emitStatus({ type: 'handshake_ready', ticketId: 12345 })
       const hsBad = await badTicketLaunch.handshakeReady
       expect(hsBad.ok).toBe(false)
       expect(hsBad.code).toBe('SESSION_LINKAGE_MISMATCH')
@@ -1468,7 +1733,8 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     }
   })
 
-  it('enforces exact watchdog cutoff at upstreamBudgetMs - 20 and stops immediately on shellClosed or late pong', async () => {
+  it('enforces exact watchdog cutoff at upstreamBudgetMs - 20, rejects late pong at +upstreamBudgetMs, and stops immediately on shellClosed', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     const baseDir = await makeTempDir('assist-watchdog-')
     const fixture = await createSealedFixture(baseDir)
     // helperHeartbeatMs=200, helperHeartbeatMissLimit=3 => upstreamBudgetMs=600, cutoff=580
@@ -1493,41 +1759,64 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     const launched = await service.launchTask(makeLaunchRequest(fixture.allowedDoc))
     expect(launched.ok).toBe(true)
     if (!launched.ok) return
-    const child = mockState.spawnCalls.at(-1)!.child
+    const child = getLastSupervisorChild(fixture.sealedHelperPath)
 
-    // Valid pong refreshes lastVerifiedShellPongMs
+    // 1. Valid pong at +100ms refreshes lastVerifiedShellPongMs and forwards shell_pong
     td.advanceNowMs(100)
+    const pongSeen = child.waitForControlMessage(m => m.type === 'shell_pong')
     shellChannel.emitPong()
-    await new Promise(r => setTimeout(r, 35))
-    expect(child.receivedControlLines.some(m => m.type === 'shell_pong')).toBe(true)
+    await pongSeen
+    await vi.advanceTimersByTimeAsync(25)
     expect(child.receivedControlLines.some(m => m.type === 'stop')).toBe(false)
 
-    // Advance to 579ms (1ms below cutoff 580ms) -> watchdog must NOT fire yet
+    // Advance to +579ms (1ms below cutoff 580ms) and tick watchdog -> must NOT fire yet
     td.advanceNowMs(579)
-    await new Promise(r => setTimeout(r, 40))
+    await vi.advanceTimersByTimeAsync(25)
     expect(child.receivedControlLines.some(m => m.type === 'stop')).toBe(false)
 
-    // Advance 1ms to exact cutoff 580ms -> watchdog fires within 25ms interval, sends stop, ends controlStream
+    // Advance 1ms to exact cutoff +580ms and tick watchdog -> fires stop immediately
+    const stopFromWatchdog = child.waitForControlMessage(m => m.type === 'stop')
     td.advanceNowMs(1)
-    await new Promise(r => setTimeout(r, 50))
-    expect(child.receivedControlLines.some(m => m.type === 'stop')).toBe(true)
+    await vi.advanceTimersByTimeAsync(25)
+    await stopFromWatchdog
     const stopRes = await launched.stop()
     expect(stopRes.confirmed).toBe(true)
 
-    // Second run: shellClosed immediately sends stop and ends controlStream
+    // 2. Late pong at +600ms (upstreamBudgetMs) BEFORE next watchdog interval: must NOT forward shell_pong, must trigger immediate stop
+    const baseDirLate = await makeTempDir('assist-late-pong-')
+    const fixtureLate = await createSealedFixture(baseDirLate)
+    const tdLate = makeInMemoryTeardownOps(fixtureLate.sealedNodePath, fixtureLate.sealedHelperPath)
+    const shellChannelLate = createFakeShellChannel()
+    const svcLate = makeService(fixtureLate, tdLate.ops, {
+      helperHeartbeatMs: 200,
+      helperHeartbeatMissLimit: 3,
+    }, { shellLivenessChannel: shellChannelLate })
+    const launchedLate = await svcLate.launchTask(makeLaunchRequest(fixtureLate.allowedDoc))
+    expect(launchedLate.ok).toBe(true)
+    if (!launchedLate.ok) return
+    const childLate = getLastSupervisorChild(fixtureLate.sealedHelperPath)
+    // Do NOT tick setInterval; advance clock directly to +600ms and emit late pong so onVerifiedShellPong's own budget check runs!
+    const stopFromLatePong = childLate.waitForControlMessage(m => m.type === 'stop')
+    tdLate.advanceNowMs(600)
+    shellChannelLate.emitPong()
+    await stopFromLatePong
+    expect(childLate.receivedControlLines.some(m => m.type === 'shell_pong')).toBe(false)
+    expect((await launchedLate.stop()).confirmed).toBe(true)
+
+    // 3. shellClosed immediately sends stop and ends controlStream
     const td2 = makeInMemoryTeardownOps(fixture.sealedNodePath, fixture.sealedHelperPath)
     const shellChannel2 = createFakeShellChannel()
     const service2 = makeService(fixture, td2.ops, {}, { shellLivenessChannel: shellChannel2 })
     const launched2 = await service2.launchTask(makeLaunchRequest(fixture.allowedDoc))
     expect(launched2.ok).toBe(true)
     if (!launched2.ok) return
-    const child2 = mockState.spawnCalls.at(-1)!.child
+    const child2 = getLastSupervisorChild(fixture.sealedHelperPath)
+    const stopFromClosed = child2.waitForControlMessage(m => m.type === 'stop')
     shellChannel2.emitClosed()
-    await new Promise(r => setTimeout(r, 20))
-    expect(child2.receivedControlLines.some(m => m.type === 'stop')).toBe(true)
+    await stopFromClosed
     expect((await launched2.stop()).confirmed).toBe(true)
 
-    // Third run: watchdog fires BEFORE helper_published arrives (clearing hostWatchdogTimer while in-flight)
+    // 4. Watchdog fires BEFORE helper_published arrives (clearing hostWatchdogTimer while in-flight)
     const baseDir3 = await makeTempDir('assist-wd-prepub-')
     const fixture3 = await createSealedFixture(baseDir3)
     const td3 = makeInMemoryTeardownOps(fixture3.sealedNodePath, fixture3.sealedHelperPath)
@@ -1535,21 +1824,20 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
     const service3 = makeService(fixture3, td3.ops, {
       helperHeartbeatMs: 200,
       helperHeartbeatMissLimit: 3,
-      helperHandshakeTimeoutMs: 250,
+      helperHandshakeTimeoutMs: 120,
     }, { shellLivenessChannel: shellChannel3 })
     mockState.spawnHandler = (_cmd, _args, _opts, c) => {
-      void c.waitForLaunchMessage().then(() => {
-        // Jump synthetic clock past cutoff (580ms) while helper_published has not arrived yet
+      void c.waitForLaunchMessage().then(async () => {
         td3.advanceNowMs(600)
+        await vi.advanceTimersByTimeAsync(25)
       })
     }
     const prePubRes = await service3.launchTask(makeLaunchRequest(fixture3.allowedDoc))
     expect(prePubRes.ok).toBe(false)
-    expect(mockState.spawnCalls.at(-1)!.child.receivedControlLines.some(m => m.type === 'stop')).toBe(true)
+    expect(getLastSupervisorChild(fixture3.sealedHelperPath).receivedControlLines.some(m => m.type === 'stop')).toBe(true)
 
-    // Fourth run: native_start_confirmed fails record publish (record keeps startConfirmed=false),
-    // then stop() still publishes live-started proof via context.isLiveRun && context.liveRunStarted,
-    // and also cover stop() when physical teardown does NOT confirm (result.confirmed === false)
+    // 5. native_start_confirmed fails record publish (record keeps startConfirmed=false),
+    // then stop() still publishes live-started proof via context.isLiveRun && context.liveRunStarted
     const baseDir4 = await makeTempDir('assist-live-started-')
     const fixture4 = await createSealedFixture(baseDir4)
     let writeIdx = 0
@@ -1572,16 +1860,26 @@ describe('DesktopAssistService.launchTask a07f4ddc native event & relay protocol
         })
       })
     }
-    const launched4 = await svc4.launchTask(makeLaunchRequest(fixture4.allowedDoc))
+    let resolveStartEv!: () => void
+    const startEvSeen = new Promise<void>((r) => { resolveStartEv = r })
+    const launched4 = await svc4.launchTask(makeLaunchRequest(fixture4.allowedDoc, {
+      onEvent: (ev) => {
+        if (ev.type === 'native_start_confirmed') resolveStartEv()
+      },
+    }))
     expect(launched4.ok).toBe(true)
     if (!launched4.ok) return
-    mockState.spawnCalls.at(-1)!.child.emitStatus({ type: 'native_start_confirmed', monotonicNs: 10, revocationSeq: 0 })
-    await new Promise(r => setTimeout(r, 15))
+    getLastSupervisorChild(fixture4.sealedHelperPath).emitStatus({
+      type: 'native_start_confirmed',
+      monotonicNs: '10',
+      revocationSeq: 0,
+    })
+    await startEvSeen
     const stop4 = await launched4.stop()
     expect(stop4.confirmed).toBe(false)
     expect(stop4.reason).toContain('durable SQLite teardown confirmation is pending')
 
-    // Fifth run: stop() when physical teardown fails (incomplete token holder scan -> result.confirmed === false)
+    // 6. stop() when physical teardown fails (incomplete token holder scan -> result.confirmed === false)
     const baseDir5 = await makeTempDir('assist-stop-unconf-')
     const fixture5 = await createSealedFixture(baseDir5)
     const td5 = makeInMemoryTeardownOps(fixture5.sealedNodePath, fixture5.sealedHelperPath, {

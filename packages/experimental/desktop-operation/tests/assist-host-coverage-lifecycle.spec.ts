@@ -13,6 +13,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
@@ -40,6 +41,8 @@ import {
   type ActiveTeardownRecord,
   type TeardownPlatformOps,
 } from '../src/assist-teardown.ts'
+import { acquireDesktopLease } from '../src/lease.ts'
+import { lockFilePath } from '../src/state-directory.ts'
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
@@ -134,15 +137,102 @@ async function createEnvFixture(baseDir: string): Promise<{
   readonly dbPath: string
   readonly sessionsDir: string
   readonly sealedNodePath: string
+  readonly docPath: string
+  readonly docUri: string
+  readonly workDir: string
 }> {
   const appDataDir = join(baseDir, 'app-data')
   const dshHome = join(baseDir, 'dsh-home')
   const sessionsDir = join(dshHome, 'sessions')
   const dbPath = join(dshHome, 'desktop-assist-actions.sqlite')
   const sealedNodePath = join(baseDir, 'FakeOctopus.app/Contents/Resources/resources/node')
+  const docPath = join(baseDir, 'doc.txt')
+  const workDir = join(baseDir, 'work')
   await mkdir(appDataDir, { recursive: true })
   await mkdir(sessionsDir, { recursive: true })
-  return { appDataDir, dshHome, dbPath, sessionsDir, sealedNodePath }
+  await writeFile(docPath, 'synthetic private document\n', 'utf8')
+  return {
+    appDataDir,
+    dshHome,
+    dbPath,
+    sessionsDir,
+    sealedNodePath,
+    docPath,
+    docUri: pathToFileURL(docPath).href,
+    workDir,
+  }
+}
+
+function createCountedRecoveryRunner(
+  reply: { readonly exitCode: number; readonly stdout: string; readonly exited?: boolean; readonly overflow?: boolean } = {
+    exitCode: 0,
+    stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: true })}\n`,
+    exited: true,
+    overflow: false,
+  },
+): {
+  readonly runRecoveryHelper: NonNullable<DesktopAssistHostOps['runRecoveryHelper']>
+  readonly calls: () => number
+} {
+  let count = 0
+  return {
+    runRecoveryHelper: async () => {
+      count += 1
+      return reply
+    },
+    calls: () => count,
+  }
+}
+
+async function waitForLeaseReleased(lockPath: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    try {
+      const lease = await acquireDesktopLease(lockPath)
+      await lease.release()
+      return
+    } catch {
+      await new Promise<void>((r) => { setImmediate(r) })
+    }
+  }
+  throw new Error(`lease at ${lockPath} did not release within bounded attempts`)
+}
+
+function createFakeRecoveryChild(options: {
+  readonly pid?: number | undefined
+  readonly getExitCode?: () => number | null
+  readonly exitCode?: number | null
+  readonly signalCode?: NodeJS.Signals | null
+  readonly stdout?: PassThrough | null
+  readonly stderr?: PassThrough | null
+  readonly onKill?: (sig: NodeJS.Signals | number | undefined) => boolean
+} = {}): {
+  readonly handle: RecoveryHelperChildHandle
+  readonly ee: EventEmitter
+  readonly stdout: PassThrough | null
+  readonly stderr: PassThrough | null
+} {
+  const ee = new EventEmitter()
+  const stdout = options.stdout === undefined ? new PassThrough() : options.stdout
+  const stderr = options.stderr === undefined ? null : options.stderr
+  const handle: RecoveryHelperChildHandle = {
+    pid: options.pid,
+    get exitCode() {
+      return options.getExitCode !== undefined ? options.getExitCode() : (options.exitCode ?? null)
+    },
+    signalCode: options.signalCode ?? null,
+    stdout,
+    stderr,
+    kill: sig => (options.onKill !== undefined ? options.onKill(sig) : true),
+    on(event, listener) {
+      ee.on(event, listener)
+      return ee
+    },
+    once(event, listener) {
+      ee.once(event, listener)
+      return ee
+    },
+  }
+  return { handle, ee, stdout, stderr }
 }
 
 function makeService(
@@ -256,7 +346,7 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
       sessionId: 'sess_mount_1',
       actionId: 'act_m1',
       teardownConfirmed: true,
-      documentId: 'file:///tmp/doc.txt',
+      documentId: fixture.docUri,
       controlIdentifier: 'ctrl-title',
     })
     const evalOk = await policyReg!.prepareOperation!(ac1.signal)
@@ -266,13 +356,18 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
 
     // 2. Mount when startupReconcile rejects unexpectedly (handled via `.then(..., () => undefined)`)
     const ctx2 = await createPresetContext()
+    let resolveReadAttempt!: () => void
+    const readAttempted = new Promise<void>((r) => { resolveReadAttempt = r })
     const svc2 = makeService(fixture, {
       teardownOps: makeQuiescentTeardownOps({
-        readFileUtf8: async () => { throw new Error('simulated startup read failure') },
+        readFileUtf8: async () => {
+          resolveReadAttempt()
+          throw new Error('simulated startup read failure')
+        },
       }),
     })
     svc2.mountOnContext(ctx2)
-    await new Promise(r => setTimeout(r, 15))
+    await readAttempted
     await ctx2.fiber.dispose()
   })
 
@@ -302,24 +397,30 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
     const r2 = await service.reconcilePendingRun()
     expect(r2.confirmed).toBe(false)
 
-    // Create DB WITHOUT the task row so next retry hits SQLite `requireExistingRow` catch branch and reschedules
+    // Create DB WITHOUT the task row -> reconcilePendingRun hits SQLite `requireExistingRow` catch branch deterministically
     const writer = await AssistActionsWriter.open(fixture.dbPath, 50)
     writer.close()
 
-    // Subscribe two onHistoryChanged listeners (one throws, one counts) + one unsubscribed listener
+    // Subscribe two onHistoryChanged listeners (one throws, one resolves observable promise) + one unsubscribed listener
     let notified = 0
     let unsubscribedCalls = 0
+    let resolveNotified!: () => void
+    const notifiedDone = new Promise<void>((r) => { resolveNotified = r })
     service.onHistoryChanged(() => { throw new Error('subscriber failure must be isolated') })
-    service.onHistoryChanged(() => { notified += 1 })
+    service.onHistoryChanged(() => {
+      notified += 1
+      resolveNotified()
+    })
     const disposeUnsub = service.onHistoryChanged(() => { unsubscribedCalls += 1 })
     disposeUnsub()
 
-    // Let one retry tick fire (~160ms) while row is still missing -> reschedules without notifying
-    await new Promise(r => setTimeout(r, 220))
+    const r3 = await service.reconcilePendingRun()
+    expect(r3.confirmed).toBe(false)
+    expect(r3.reason).toContain('is missing while confirming teardown')
     expect(notified).toBe(0)
     expect((await listPendingTeardownConfirmations(fixture.appDataDir)).length).toBe(1)
 
-    // Now insert the task row; the rescheduled retry commits confirmation and notifies surviving listener
+    // Now insert the task row; the scheduled background retry commits confirmation and resolves notifiedDone
     const writer2 = await AssistActionsWriter.open(fixture.dbPath, 50)
     try {
       writer2.recordTaskStart({
@@ -333,11 +434,7 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
       writer2.close()
     }
 
-    // Wait for scheduled retry to flush and commit
-    const waitDeadline = Date.now() + 1_500
-    while (notified === 0 && Date.now() < waitDeadline) {
-      await new Promise(r => setTimeout(r, 30))
-    }
+    await notifiedDone
     expect(notified).toBe(1)
     expect(unsubscribedCalls).toBe(0)
     expect((await listPendingTeardownConfirmations(fixture.appDataDir)).length).toBe(0)
@@ -345,7 +442,7 @@ describe('DesktopAssistService mountOnContext, onHistoryChanged, and pending con
 })
 
 describe('DesktopAssistService recovery actions, capability gates, check validation, and unresolved ownership retention', () => {
-  it('enforces platform, arch, sealed execPath, and OCTOPUS_APP_DATA gates in isLocalRecoveryCapabilityAvailable', async () => {
+  it('proves positive recovery eligibility first, then enforces platform, arch, sealed execPath, appData, ancestry, and missing-helper gates', async () => {
     const baseDir = await makeTempDir('assist-cap-')
     const fixture = await createEnvFixture(baseDir)
     const sid = 'sess_cap_1'
@@ -353,16 +450,30 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
       sessionId: sid,
       actionId: 'act_cap_1',
       teardownConfirmed: true,
-      documentId: 'file:///tmp/doc.txt',
+      documentId: fixture.docUri,
       controlIdentifier: 'ctrl-1',
       phase: 'possibly-submitted',
     })
 
+    // 1. Positive control: all gates satisfied with inert counted runner -> recoveryEligible MUST be true
+    const counted = createCountedRecoveryRunner()
+    const eligibleSvc = makeService(fixture, { runRecoveryHelper: counted.runRecoveryHelper })
+    const positiveRes = await eligibleSvc.readRecoveryActions({ kind: 'session', sessionId: SessionId(sid) })
+    expect(positiveRes.status).toBe('ok')
+    if (positiveRes.status === 'ok') {
+      expect(positiveRes.actions.length).toBe(1)
+      expect(positiveRes.actions[0]!.recoveryEligible).toBe(true)
+    }
+    expect(counted.calls()).toBe(0)
+
+    // 2. Negative variants each flip recoveryEligible to false (never invoking runner)
     const variants: ReadonlyArray<{ readonly name: string; readonly ops: Partial<DesktopAssistHostOps> }> = [
-      { name: 'non-darwin', ops: { platform: () => 'linux' } },
-      { name: 'non-arm64', ops: { arch: () => 'x64' } },
-      { name: 'unsealed execPath', ops: { execPath: () => '/usr/local/bin/node' } },
-      { name: 'missing OCTOPUS_APP_DATA', ops: { env: () => ({}) } },
+      { name: 'non-darwin', ops: { platform: () => 'linux', runRecoveryHelper: counted.runRecoveryHelper } },
+      { name: 'non-arm64', ops: { arch: () => 'x64', runRecoveryHelper: counted.runRecoveryHelper } },
+      { name: 'unsealed execPath', ops: { execPath: () => '/usr/local/bin/node', runRecoveryHelper: counted.runRecoveryHelper } },
+      { name: 'missing OCTOPUS_APP_DATA', ops: { env: () => ({}), runRecoveryHelper: counted.runRecoveryHelper } },
+      { name: 'unverified carrier ancestry', ops: { verifyCarrierAncestry: () => false, runRecoveryHelper: counted.runRecoveryHelper } },
+      { name: 'absent executable helper without injected runner', ops: {} },
     ]
     for (const v of variants) {
       const svc = makeService(fixture, v.ops)
@@ -373,24 +484,31 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
         expect(res.actions[0]!.recoveryEligible, v.name).toBe(false)
       }
     }
+    expect(counted.calls()).toBe(0)
   })
 
-  it('covers readRecoveryActions and runRecoveryCheck abort, missing/unconfirmed task, header policy, and field validation paths', async () => {
+  it('covers readRecoveryActions and runRecoveryCheck eligibility, field validation, header policy, mid-abort hook, and valid invocation', async () => {
     const baseDir = await makeTempDir('assist-rec-paths-')
     const fixture = await createEnvFixture(baseDir)
-    const service = makeService(fixture)
+    const counted = createCountedRecoveryRunner({
+      exitCode: 0,
+      stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: true })}\n`,
+      exited: true,
+      overflow: false,
+    })
+    const service = makeService(fixture, { runRecoveryHelper: counted.runRecoveryHelper })
 
     // Pre-aborted signal on readRecoveryActions
     const preAborted = new AbortController()
     preAborted.abort()
     expect(await service.readRecoveryActions({ kind: 'orphaned' }, preAborted.signal)).toEqual({ status: 'unavailable' })
 
-    // Seed unconfirmed task and confirmed tasks (missing doc, empty controlId, valid)
+    // Seed unconfirmed task and confirmed tasks (missing doc, missing controlId, valid) using private fixture.docUri
     await seedRecoveryAction(fixture.dbPath, {
       sessionId: 'sess_unconf',
       actionId: 'act_unconf',
       teardownConfirmed: false,
-      documentId: 'file:///tmp/doc.txt',
+      documentId: fixture.docUri,
       controlIdentifier: 'ctrl-1',
     })
     await seedRecoveryAction(fixture.dbPath, {
@@ -403,16 +521,24 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
       sessionId: 'sess_noctrl',
       actionId: 'act_noctrl',
       teardownConfirmed: true,
-      documentId: 'file:///tmp/doc.txt',
+      documentId: fixture.docUri,
     })
     await seedRecoveryAction(fixture.dbPath, {
       sessionId: 'sess_valid',
       actionId: 'act_valid',
       teardownConfirmed: true,
-      documentId: 'file:///tmp/doc.txt',
+      documentId: fixture.docUri,
       controlIdentifier: 'ctrl-ok',
       phase: 'possibly-submitted',
     })
+
+    // Establish positive eligibility first on valid session without session file on disk (`sessionFile === undefined` fallback)
+    const acLive = new AbortController()
+    const noFileRes = await service.readRecoveryActions({ kind: 'session', sessionId: SessionId('sess_valid') }, acLive.signal)
+    expect(noFileRes.status).toBe('ok')
+    if (noFileRes.status === 'ok') {
+      expect(noFileRes.actions[0]!.recoveryEligible).toBe(true)
+    }
 
     // Unconfirmed & missing task on readRecoveryActions / runRecoveryCheck
     expect(await service.readRecoveryActions({ kind: 'session', sessionId: SessionId('sess_unconf') })).toEqual({
@@ -428,7 +554,7 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
       status: 'unavailable',
     })
 
-    // Missing documentId / missing controlIdentifier on runRecoveryCheck -> manual-inspection
+    // Missing documentId / missing controlIdentifier on eligible service -> manual-inspection (helper never invoked)
     expect(await service.runRecoveryCheck({ sessionId: SessionId('sess_nodoc'), actionId: 'act_nodoc' })).toEqual({
       status: 'manual-inspection',
     })
@@ -436,12 +562,7 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
       status: 'manual-inspection',
     })
 
-    // Valid session without session file on disk (`sessionFile === undefined` fallback) + non-aborted signal forwarded
-    const acLive = new AbortController()
-    const noFileRes = await service.readRecoveryActions({ kind: 'session', sessionId: SessionId('sess_valid') }, acLive.signal)
-    expect(noFileRes.status).toBe('ok')
-
-    // Valid session WITH a present header rejected by read-only history policy (e.g. non-assist preset) -> unavailable
+    // Valid session WITH a present header rejected by read-only history policy (non-assist preset) -> unavailable
     await writeFile(
       join(fixture.sessionsDir, 'sess_valid.jsonl'),
       `${JSON.stringify({
@@ -456,8 +577,9 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
     expect(await service.runRecoveryCheck({ sessionId: SessionId('sess_valid'), actionId: 'act_valid' })).toEqual({
       status: 'unavailable',
     })
+    expect(counted.calls()).toBe(0)
 
-    // Replace with valid desktop-assist header -> policy passes and runRecoveryCheck invokes helper
+    // Replace with valid desktop-assist header -> policy passes and invokes counted runRecoveryHelper once
     await writeFile(
       join(fixture.sessionsDir, 'sess_valid.jsonl'),
       `${JSON.stringify({
@@ -469,18 +591,11 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
       })}\n`,
       'utf8',
     )
-    const checkedSvc = makeService(fixture, {
-      runRecoveryHelper: async () => ({
-        exitCode: 0,
-        stdout: `${JSON.stringify({ ok: true, status: 'checked', empty: true })}\n`,
-        exited: true,
-        overflow: false,
-      }),
-    })
-    expect(await checkedSvc.runRecoveryCheck({ sessionId: SessionId('sess_valid'), actionId: 'act_valid' })).toEqual({
+    expect(await service.runRecoveryCheck({ sessionId: SessionId('sess_valid'), actionId: 'act_valid' })).toEqual({
       status: 'checked',
       empty: true,
     })
+    expect(counted.calls()).toBe(1)
 
     // Missing header for target session + unreadable sibling log -> both readRecoveryActions and runRecoveryCheck fail closed
     await writeFile(join(fixture.sessionsDir, 'corrupt-other.jsonl'), 'not-json\n', 'utf8')
@@ -490,12 +605,17 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
     expect(await service.runRecoveryCheck({ sessionId: SessionId('sess_nodoc'), actionId: 'act_nodoc' })).toEqual({
       status: 'unavailable',
     })
+    expect(counted.calls()).toBe(1)
 
-    // Abort mid-call during reconcilePendingRun inside runRecoveryCheck -> returns { status: 'cancelled' }
+    // Abort mid-call during reconcilePendingRun on eligible service -> abort hook fires, returns cancelled, 0 helper calls
     const acMid = new AbortController()
+    let abortHookFired = false
+    const midCounted = createCountedRecoveryRunner()
     const svcMidAbort = makeService(fixture, {
+      runRecoveryHelper: midCounted.runRecoveryHelper,
       teardownOps: makeQuiescentTeardownOps({
         readFileUtf8: async (p) => {
+          abortHookFired = true
           acMid.abort()
           return posixFsTeardownOps.readFileUtf8(p)
         },
@@ -504,17 +624,20 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
     expect(await svcMidAbort.runRecoveryCheck({ sessionId: SessionId('sess_valid'), actionId: 'act_valid' }, acMid.signal)).toEqual({
       status: 'cancelled',
     })
+    expect(abortHookFired).toBe(true)
+    expect(midCounted.calls()).toBe(0)
   })
 
   it('retains unresolved recovery ownership across 20 retryKill ticks, releases on lateExit, and cleans up on ctx dispose', async () => {
     vi.useFakeTimers()
     const baseDir = await makeTempDir('assist-unres-')
     const fixture = await createEnvFixture(baseDir)
+    const canonicalLock = lockFilePath(fixture.appDataDir)
     await seedRecoveryAction(fixture.dbPath, {
       sessionId: 'sess_unres',
       actionId: 'act_unres',
       teardownConfirmed: true,
-      documentId: 'file:///tmp/doc.txt',
+      documentId: fixture.docUri,
       controlIdentifier: 'ctrl-unres',
       phase: 'possibly-submitted',
     })
@@ -567,10 +690,10 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
     await vi.advanceTimersByTimeAsync(6_250)
     expect(retryKillCalls).toBe(20)
 
-    // Resolving lateExit releases lease (real async fs close) and clears unresolvedRecovery
+    // Resolving lateExit releases lease asynchronously; observe actual lock release before re-invoking recovery
     vi.useRealTimers()
     resolveLateExit()
-    await new Promise(r => setTimeout(r, 30))
+    await waitForLeaseReleased(canonicalLock)
 
     const res2 = await service.runRecoveryCheck({ sessionId: SessionId('sess_unres'), actionId: 'act_unres' })
     expect(res2).toEqual({ status: 'checked', empty: false })
@@ -599,9 +722,9 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
     })
     await ctx.fiber.dispose()
     expect(disposeKillCalls).toBeGreaterThanOrEqual(1)
-    // Release lease handle cleanly so no FileHandle is collected by GC
+    // Release lease handle cleanly and verify lock is actually released (no FileHandle left for GC)
     resolveDisposeLateExit()
-    await new Promise(r => setTimeout(r, 15))
+    await waitForLeaseReleased(canonicalLock)
 
     // 3. Unresolved recovery WITHOUT retryKill (retryTimer === undefined) cleans up cleanly on lateExit and dispose
     const ctxNoRetry = await createPresetContext()
@@ -622,7 +745,7 @@ describe('DesktopAssistService recovery actions, capability gates, check validat
     })
     await ctxNoRetry.fiber.dispose()
     resolveNoRetryLate()
-    await new Promise(r => setTimeout(r, 15))
+    await waitForLeaseReleased(canonicalLock)
   })
 })
 
@@ -948,7 +1071,7 @@ describe('readFirstLineBounded, parseSessionHeaderForPolicy, and scanExistingSes
       sessionId: 'sess_rich',
       actionId: 'act_rich',
       teardownConfirmed: true,
-      documentId: 'file:///tmp/doc.txt',
+      documentId: fixture.docUri,
       controlIdentifier: 'ctrl-r',
       phase: 'possibly-submitted',
     })
@@ -980,7 +1103,7 @@ describe('readFirstLineBounded, parseSessionHeaderForPolicy, and scanExistingSes
         id: 'sess_str',
         createdAt: 1_700_000_000_000,
         isSeeded: false,
-        cwd: '/tmp/work',
+        cwd: fixture.workDir,
         parentSession: 'sess_parent',
         agentPreset: DESKTOP_ASSIST_PRESET_ID,
       }),
@@ -1069,55 +1192,33 @@ describe('runRecoveryHelperProcess non-audit40 edge paths (inert in-memory child
 
     // 3. child.stdout === null completes cleanly on exit
     const r3 = await runRecoveryHelperProcess(sealed, ['--recovery-check'], [], 500, undefined, () => {
-      const ee = new EventEmitter()
-      const handle: RecoveryHelperChildHandle = {
-        pid: 2_000_005_001,
-        exitCode: null,
-        signalCode: null,
-        stdout: null,
-        stderr: null,
-        kill: () => true,
-        once(event, listener) {
-          ee.once(event, listener)
-          return ee
-        },
-      }
-      queueMicrotask(() => { ee.emit('exit', 0) })
-      return handle
+      const child = createFakeRecoveryChild({ pid: 2_000_005_001, stdout: null })
+      queueMicrotask(() => { child.ee.emit('exit', 0) })
+      return child.handle
     })
     expect(r3).toEqual({ exitCode: 0, stdout: '', exited: true, overflow: false })
 
     // 4. child.once('spawn'), string stdout chunk, >32KiB overflow, then post-spawn error triggers terminateAndAwaitExit
     const r4 = await runRecoveryHelperProcess(sealed, ['--recovery-check'], [], 500, undefined, () => {
-      const ee = new EventEmitter()
-      const stdout = new PassThrough()
-      const stderr = new PassThrough()
-      const handle: RecoveryHelperChildHandle = {
+      const child = createFakeRecoveryChild({
         pid: undefined,
-        exitCode: null,
-        signalCode: null,
-        stdout,
-        stderr,
-        kill: () => {
+        stderr: new PassThrough(),
+        onKill: () => {
           queueMicrotask(() => {
-            stdout.end()
-            ee.emit('exit', 1)
+            child.stdout!.end()
+            child.ee.emit('exit', 1)
           })
           return true
         },
-        once(event, listener) {
-          ee.once(event, listener)
-          return ee
-        },
-      }
-      queueMicrotask(() => {
-        ee.emit('spawn')
-        stdout.emit('data', 'small-string-chunk')
-        stdout.emit('data', 'x'.repeat(33 * 1024))
-        stdout.emit('data', 'ignored-after-overflow')
-        ee.emit('error', new Error('simulated post-spawn stream error'))
       })
-      return handle
+      queueMicrotask(() => {
+        child.ee.emit('spawn')
+        child.stdout!.emit('data', 'small-string-chunk')
+        child.stdout!.emit('data', 'x'.repeat(33 * 1024))
+        child.stdout!.emit('data', 'ignored-after-overflow')
+        child.ee.emit('error', new Error('simulated post-spawn stream error'))
+      })
+      return child.handle
     })
     expect(r4.exited).toBe(true)
     expect(r4.overflow).toBe(true)
@@ -1125,24 +1226,19 @@ describe('runRecoveryHelperProcess non-audit40 edge paths (inert in-memory child
 
     // 5. terminateAndAwaitExit when child.signalCode !== null (exitCode === null) & stdout already closed
     const ac5 = new AbortController()
+    let r5StdoutEnded!: () => void
+    const r5Ended = new Promise<void>((r) => { r5StdoutEnded = r })
     const r5Promise = runRecoveryHelperProcess(sealed, ['--recovery-check'], [], 5_000, ac5.signal, () => {
-      const ee = new EventEmitter()
-      const stdout = new PassThrough()
-      stdout.end()
-      return {
+      const child = createFakeRecoveryChild({
         pid: 2_000_005_002,
         exitCode: null,
         signalCode: 'SIGKILL',
-        stdout,
-        stderr: null,
-        kill: () => true,
-        once(event, listener) {
-          ee.once(event, listener)
-          return ee
-        },
-      }
+      })
+      child.stdout!.once('end', () => { r5StdoutEnded() })
+      queueMicrotask(() => { child.stdout!.end() })
+      return child.handle
     })
-    await new Promise(r => setTimeout(r, 10))
+    await r5Ended
     ac5.abort()
     const r5 = await r5Promise
     expect(r5).toEqual({ exitCode: -1, stdout: '', exited: true, overflow: true })
@@ -1151,94 +1247,66 @@ describe('runRecoveryHelperProcess non-audit40 edge paths (inert in-memory child
     const ac5b = new AbortController()
     let stdoutDestroyed = false
     const r5bPromise = runRecoveryHelperProcess(sealed, ['--recovery-check'], [], 5_000, ac5b.signal, () => {
-      const ee = new EventEmitter()
       const stdout = new PassThrough()
       const origDestroy = stdout.destroy.bind(stdout)
       stdout.destroy = (...args) => {
         stdoutDestroyed = true
         return origDestroy(...args)
       }
-      return {
-        pid: 2_000_005_004,
-        exitCode: 0,
-        signalCode: null,
-        stdout,
-        stderr: null,
-        kill: () => true,
-        once(event, listener) {
-          ee.once(event, listener)
-          return ee
-        },
-      }
+      return createFakeRecoveryChild({ pid: 2_000_005_004, exitCode: 0, stdout }).handle
     })
     ac5b.abort()
     const r5b = await r5bPromise
     expect(stdoutDestroyed).toBe(true)
     expect(r5b).toEqual({ exitCode: -1, stdout: '', exited: true, overflow: true })
 
-    // 6. hardJoinTimer firing after child.exitCode transitions to non-null, plus duplicate terminateAndAwaitExit & retryKill no-op
+    // 6. hardJoinTimer firing after child.exitCode transitions to non-null, plus repeated post-spawn error (persistent child.on('error'))
     vi.useFakeTimers()
     let mutableExitCode: number | null = null
     let r6ErrorEmitter: EventEmitter | undefined
     const r6Promise = runRecoveryHelperProcess(sealed, ['--recovery-check'], [], 50, undefined, () => {
-      const ee = new EventEmitter()
-      r6ErrorEmitter = ee
-      const stdout = new PassThrough()
-      return {
+      const child = createFakeRecoveryChild({
         pid: 2_000_005_003,
-        get exitCode() { return mutableExitCode },
-        signalCode: null,
-        stdout,
-        stderr: null,
-        kill: (sig) => {
+        getExitCode: () => mutableExitCode,
+        onKill: (sig) => {
           if (sig === 'SIGKILL') {
             mutableExitCode = 137
           }
           return true
         },
-        once(event, listener) {
-          ee.once(event, listener)
-          return ee
-        },
-      }
+      })
+      r6ErrorEmitter = child.ee
+      return child.handle
     })
-    // Trigger timeout (50ms) then post-spawn error while terminateStarted is already true (`if (terminateStarted) return`)
+    // Trigger timeout (50ms) then repeated post-spawn errors while terminateStarted is already true (must not throw unhandled)
     await vi.advanceTimersByTimeAsync(60)
-    r6ErrorEmitter!.emit('error', new Error('duplicate post-terminate error'))
+    r6ErrorEmitter!.emit('error', new Error('duplicate post-terminate error 1'))
+    r6ErrorEmitter!.emit('error', new Error('duplicate post-terminate error 2'))
     await vi.advanceTimersByTimeAsync(1_800)
     const r6 = await r6Promise
     expect(r6).toEqual({ exitCode: -1, stdout: '', exited: true, overflow: true })
 
-    // 7. stdout ends BEFORE child exits (`if (!exited) return`), plus killGraceTimer skips SIGKILL if exited, plus retryKill no-op
+    // 7. stdout ends BEFORE child exits (`if (!exited) return`), plus retryKill no-op once exitCode becomes non-null
     let r7ExitCode: number | null = null
     const r7Kills: string[] = []
     const ac7 = new AbortController()
     const r7Promise = runRecoveryHelperProcess(sealed, ['--recovery-check'], [], 5_000, ac7.signal, () => {
-      const ee = new EventEmitter()
-      const stdout = new PassThrough()
-      queueMicrotask(() => {
-        // stdout closes BEFORE exit -> hits checkComplete() `if (!exited) return`
-        stdout.end()
-      })
-      return {
+      const child = createFakeRecoveryChild({
         pid: 2_000_005_005,
-        get exitCode() { return r7ExitCode },
-        signalCode: null,
-        stdout,
-        stderr: null,
-        kill: (sig) => {
+        getExitCode: () => r7ExitCode,
+        onKill: (sig) => {
           r7Kills.push(String(sig ?? 'SIGTERM'))
           return true
         },
-        once(event, listener) {
-          ee.once(event, listener)
-          return ee
-        },
-      }
+      })
+      queueMicrotask(() => {
+        // stdout closes BEFORE exit -> hits checkComplete() `if (!exited || !stdoutClosed) return`
+        child.stdout!.end()
+      })
+      return child.handle
     })
     await vi.advanceTimersByTimeAsync(10)
     ac7.abort()
-    // After SIGTERM, let hardJoinTimer finish with exited=false so we get retryKill, then set exitCode=0 and call retryKill()
     await vi.advanceTimersByTimeAsync(1_600)
     const r7 = await r7Promise
     expect(r7.exited).toBe(false)
@@ -1252,24 +1320,16 @@ describe('runRecoveryHelperProcess non-audit40 edge paths (inert in-memory child
     const r8Kills: string[] = []
     const ac8 = new AbortController()
     const r8Promise = runRecoveryHelperProcess(sealed, ['--recovery-check'], [], 5_000, ac8.signal, () => {
-      const ee = new EventEmitter()
-      const stdout = new PassThrough()
-      return {
+      const child = createFakeRecoveryChild({
         pid: 2_000_005_006,
-        get exitCode() { return r8ExitCode },
-        signalCode: null,
-        stdout,
-        stderr: null,
-        kill: (sig) => {
+        getExitCode: () => r8ExitCode,
+        onKill: (sig) => {
           r8Kills.push(String(sig ?? 'SIGTERM'))
           r8ExitCode = 0
           return true
         },
-        once(event, listener) {
-          ee.once(event, listener)
-          return ee
-        },
-      }
+      })
+      return child.handle
     })
     ac8.abort()
     await vi.advanceTimersByTimeAsync(1_600)
