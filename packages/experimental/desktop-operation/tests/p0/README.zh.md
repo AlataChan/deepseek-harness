@@ -37,7 +37,7 @@ node scripts/verify-desktop-operation-macos-installed.mjs --assist-only /path/to
 node scripts/verify-desktop-operation-macos-installed.mjs --assist-qualify /path/to/octopus_DSH.app
 ```
 
-在运行中的 Tauri 启动内部就绪 `.app`（其密封 `manifest.json` 包含 `sealedDiagnosticProfile: "p0-two-window-fixture-v1"`）内，执行就绪专用宿主命令 `/assist-p0-qualify status` 或 `/assist-p0-qualify <scenario-id>`，通过正常已装入宿主调用 `DesktopAssistService.launchTask`，经由既有已签名监督器、已签名辅助进程、真实原生 SwiftUI 开始确认框、悬浮 `NativeControlBarView` 与密封工作进程完成实机验收。
+在运行中的 Tauri 启动内部就绪 `.app`（其密封 `manifest.json` 包含 `sealedDiagnosticProfile: "p0-two-window-fixture-v1"`）内，执行就绪专用宿主命令 `/assist-p0-qualify status`、`/assist-p0-qualify summary` 或 `/assist-p0-qualify <scenario-id>`，通过正常已装入宿主调用 `DesktopAssistService.launchTask`，经由既有已签名监督器、已签名辅助进程、真实原生 SwiftUI 开始确认框、悬浮 `NativeControlBarView` 与密封工作进程完成实机验收。内存态 `summary` 汇总同一构建下全部六项场景的已执行、通过、失败与必选跳过计数，并始终保持 `releaseQualificationEligible: false`。
 
 ## 各场景取证要求
 
@@ -47,7 +47,7 @@ node scripts/verify-desktop-operation-macos-installed.mjs --assist-qualify /path
 | --- | --- |
 | `line266-human-origin-native-start-and-two-window-edit` | 保持其他应用位于前台，使用真实物理输入点击原生开始。夹具 JSONL 在单调时间窗内记录针对 `department`（`Community Services`）和 `contact`（`Lin`）的条件 `field_write`（`ax-cas-set` 或 `ax-delayed-cas-set`），`overwroteManualEdit: false`，零次 `secure_field_read_violation`，零次焦点抢占，且 `verifiedEdits >= 2`。 |
 | `line266-human-origin-guide-next-and-takeover-resume` | 在教我做模式下（界面以“下一步”替代“接管”），以真实物理输入点击原生开始与下一步，产生刷新后的多条 `step_guidance`、`point_to_control` 且自动化 `field_write` 为零。另在独立且具备不同 `runId`/`sessionId` 的合规帮我做诊断会话中验证物理接管与继续（或在教我做模式下验证真实 `observer_pause` 与继续），由单调 `native_start_confirmed`/`control_event` 宿主事件及中断后再完成的工作进程轮次共同取证。 |
-| `line266-tcc-permission-permutations-and-revocation` | 针对同一已签名构建 `CDHash` 手工完成全部四种权限组合（`ax-denied`、`sr-denied-suppressed-titles`、`im-denied-guide-allowed-edit-blocked`、`im-revoked-mid-task`），全程零自动权限修改。组合不全时保持 `skipped`，出现矛盾结果时闭环返回 `failed`。 |
-| `line266-dual-display-and-two-session-isolation` | 将两个夹具窗口分布于至少两块已探测物理显示器上，确认会话 1 完成 `handshakeReady`，并验证并发的第二个启动请求闭环拒绝（`TASK_ALREADY_ACTIVE` 或 `LAUNCH_FAILED`）且零个第二个辅助进程被拉起。 |
-| `line266-tauri-shell-hang-and-crash-recovery` | 在任务运行期间令已签名 Tauri 外壳在管道保持打开状态下卡死，记录单调时钟证明撤销耗时不超过 3000 ms、强制终止耗时不超过 4500 ms、无残留辅助进程/工作进程/令牌持有者、`flock` 已释放且替换宿主 SQLite 对账确认。仅靠前台活性探针一律闭环失败。 |
-| `line266-delayed-setter-and-user-interference` | 以受限 `--delayed-ax-ms`（150 ms）启动夹具并执行至少 100 轮与人工输入交错的试验。夹具 JSONL 必须包含时间窗内的 `manual_user_edit` 事件与 `conditional_refused` 或提交前拒绝事件，零次 `overwroteManualEdit: true`，零次 `secure_field_read_violation`，且人工最终值完整保留。 |
+| `line266-tcc-permission-permutations-and-revocation` | 在同一已签名构建 `CDHash` 下手工切换 macOS 系统设置并重复执行 `/assist-p0-qualify line266-tcc-permission-permutations-and-revocation`，覆盖全部四种权限组合（`ax-denied`、`sr-denied-suppressed-titles`、`im-denied-guide-allowed-edit-blocked`、`im-revoked-mid-task`），全程零自动权限修改。每种组合都必须具备独立的 `runId` 与单调探测时间戳（`im-revoked-mid-task` 要求运行前已授权且运行后已撤销输入监控）；组合不全时保持 `skipped`，出现矛盾结果时闭环返回 `failed`。 |
+| `line266-dual-display-and-two-session-isolation` | 启动前先将两个夹具窗口分别放置到至少两块已探测物理显示器上（若两窗口仍在同一显示器，运行器会返回带摆放指引的 `skipped`），确认会话 1 完成 `handshakeReady`，校验实时 `state.json` 与采集器的窗口-显示器绑定完全一致，并验证并发的第二个启动请求闭环拒绝（`TASK_ALREADY_ACTIVE` 或 `SHARED_DESKTOP_LEASE_HELD`）、零个第二个辅助进程被拉起且定向存活辅助进程数为 `1`。 |
+| `line266-tauri-shell-hang-and-crash-recovery` | 在任务运行期间由人工令隔离的已签名 Tauri 测试宿主在管道保持打开状态下卡死（绝不从自动化脚本发送信号），记录严格递增的单调宿主时间戳（`stallDetected < revoked < terminated`），证明撤销耗时不超过 3000 ms、强制终止耗时不超过 4500 ms、无残留辅助进程/工作进程/令牌持有者、`flock` 已释放且替换宿主 SQLite 对账命中同一 `sessionId`。仅靠前台活性探针一律闭环失败；缺少卡死遥测时诚实返回 `skipped`。 |
+| `line266-delayed-setter-and-user-interference` | 以受限 `--delayed-ax-ms`（150 ms）启动夹具，由操作者显式多次执行 `/assist-p0-qualify line266-delayed-setter-and-user-interference` 并穿插真实人工输入（运行器绝不自动循环模型调用）。累计唯一的 `(runId, fixturePid, field, incarnation, manualEditVersion)` 试验必须达到至少 100 组匹配的拒绝记录且保留的人工最终值完全一致，零次 `overwroteManualEdit: true`，零次 `secure_field_read_violation`。 |

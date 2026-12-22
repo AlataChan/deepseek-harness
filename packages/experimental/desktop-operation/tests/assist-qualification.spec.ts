@@ -12,8 +12,10 @@ import {
 import { DesktopAssistService, type DesktopAssistHostEvent, type DesktopAssistHostOps } from '../src/assist-host.ts'
 import {
   createPinnedReadinessHostService,
+  createQualificationSessionAccumulator,
   createReadinessDiagnosticSealedPolicy,
   decodeQualificationControlHostEvent,
+  decodeQualificationTelemetryHostEvent,
   DesktopAssistQualificationController,
   evaluateQualificationEvidence,
   isSealedReadinessDiagnosticPolicy,
@@ -30,6 +32,7 @@ import {
   QUALIFICATION_SCENARIO_SPECS,
   REQUIRED_TCC_PERMUTATIONS,
   verifyDisposableFixtureProcess,
+  type DelayedSetterTrialRecord,
   type DisposableFixtureProcessProbe,
   type DisposableFixtureStateSnapshot,
   type OwnedDisposableFixtureHandle,
@@ -1545,15 +1548,25 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     expect(terminateSpy).toHaveBeenCalledTimes(1)
 
     /* Run all 6 scenarios via runAllScenarios with real Host events & separate Edit Take over/Resume! */
+    let allClock = 2_000_000_000
     const allOps: QualificationRuntimeOps = {
-      nowMonotonicNs: () => 2_000_000_000,
+      nowMonotonicNs: () => {
+        allClock += 1_000_000
+        return allClock
+      },
       probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
       probeDisplays: async () => makeDisplays(2),
-      spawnDisposableFixture: async ({ delayedAxMs }) => makeOwnedFixture(
-        delayedAxMs > 0
-          ? make100TrialInterferenceJsonl(4321, MIN_DELAYED_SETTER_TRIALS, true).replaceAll('900000000', '2000000000').replace(/"monotonicNs":\d+/g, '"monotonicNs":2000000000')
-          : JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 }),
-      ),
+      spawnDisposableFixture: async ({ delayedAxMs }) => {
+        const readyNs = allClock
+        return makeOwnedFixture(
+          delayedAxMs > 0
+            ? make100TrialInterferenceJsonl(4321, MIN_DELAYED_SETTER_TRIALS, true)
+              .replace(/"monotonicNs":900000000/g, `"monotonicNs":${String(readyNs)}`)
+              .replace(/"monotonicNs":(\d+)/g, (_m, v: string) =>
+                v === String(readyNs) ? `"monotonicNs":${v}` : `"monotonicNs":${String(allClock + 2_000_000)}`)
+            : JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: readyNs, windows: 2 }),
+        )
+      },
       readSessionJsonl: async sid => [
         JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
         JSON.stringify({ type: 'user/message', data: {} }),
@@ -1602,9 +1615,9 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         foregroundPingOnly: false,
         pipeRemainedOpenDuringStall: true,
         downstreamHeartbeatsHealthyBeforeStall: true,
-        stallDetectedMonotonicNs: 2_000_000_000,
-        revokedMonotonicNs: 2_000_000_000,
-        terminatedMonotonicNs: 2_000_000_000,
+        stallDetectedMonotonicNs: allClock + 1_000,
+        revokedMonotonicNs: allClock + 2_000,
+        terminatedMonotonicNs: allClock + 3_000,
         survivingHelperOrWorkerCount: 0,
         survivingTokenHolderCount: 0,
         flockFreeAfterTeardown: true,
@@ -1617,9 +1630,16 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         preservedManualValuesMatch: true,
       }),
     }
-    eventClock.overrideNs = 2_000_000_000
+    eventClock.overrideNs = undefined
+    const prevLaunch = fakeService.launchTask
     const allCtrl = new DesktopAssistQualificationController({
-      service: fakeService,
+      service: {
+        ...fakeService,
+        launchTask: async (req) => {
+          eventClock.overrideNs = allClock + 500_000
+          return prevLaunch(req)
+        },
+      },
       buildIdentity: makeBuild({ signingMode: 'public-developer-id', teamId: 'TEAM123456' }),
       ops: allOps,
       operatorInteractive: true,
@@ -1675,6 +1695,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       buildIdentity: makeBuild(),
       ops: {
         ...omitKey(allOps, 'collectTakeoverResumeRun'),
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 }),
+        ),
         readSessionJsonl: async sid => [
           JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
           JSON.stringify({ type: 'user/message', data: {} }),
@@ -1779,6 +1803,10 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       buildIdentity: makeBuild(),
       ops: {
         ...omitKey(allOps, 'collectTakeoverResumeRun'),
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 }),
+        ),
         readSessionJsonl: async sid => [
           JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
           JSON.stringify({ type: 'user/message', data: {} }),
@@ -1911,24 +1939,27 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         .runScenario('line266-human-origin-native-start-and-two-window-edit')).detail,
     ).toContain('post-terminal')
 
-    /* Missing collectors for scenarios 4/5/6 skip cleanly BEFORE spawning fixture (never fabricating booleans!). */
-    const spawnNever = vi.fn(async () => makeOwnedFixture(''))
-    const noCollectorCtrl = new DesktopAssistQualificationController({
+    /* Production collectors for scenarios 4/5/6 run without injected seams and truthfully skip when placement/stall/trials are unmet. */
+    eventClock.overrideNs = 2_000_000_000
+    const spawnProductionSpy = vi.fn(async () => makeOwnedFixture(
+      JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 }),
+    ))
+    const productionSkipCtrl = new DesktopAssistQualificationController({
       service: fakeService,
       buildIdentity: makeBuild(),
       ops: {
         nowMonotonicNs: () => 2_000_000_000,
         probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
         probeDisplays: async () => makeDisplays(2),
-        spawnDisposableFixture: spawnNever,
+        spawnDisposableFixture: spawnProductionSpy,
         readSessionJsonl: async () => undefined,
       },
       operatorInteractive: true,
     })
-    expect((await noCollectorCtrl.runScenario('line266-dual-display-and-two-session-isolation')).status).toBe('skipped')
-    expect((await noCollectorCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('skipped')
-    expect((await noCollectorCtrl.runScenario('line266-delayed-setter-and-user-interference')).status).toBe('skipped')
-    expect(spawnNever).not.toHaveBeenCalled()
+    expect((await productionSkipCtrl.runScenario('line266-dual-display-and-two-session-isolation')).status).toBe('skipped')
+    expect((await productionSkipCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('skipped')
+    expect((await productionSkipCtrl.runScenario('line266-delayed-setter-and-user-interference')).status).toBe('skipped')
+    expect(spawnProductionSpy).toHaveBeenCalledTimes(3)
 
     /* Audit35 replay 3 & 4: pre-abort causes ZERO probes/spawn/launch; changed birth startTime blocks launchTask;
        stalled launch settles within one monotonic budget + stops late resolution + reaps fixture; READY throw -> named failed result! */
@@ -2469,6 +2500,7 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
       buildIdentity: makeBuild(),
       ops: {
         ...allOps,
+        nowMonotonicNs: () => 2_000_000_000,
         collectTakeoverResumeRun: async () => { throw new Error('tr collect boom') },
         spawnDisposableFixture: async () => ({
           ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 })),
@@ -2525,7 +2557,13 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         }),
       },
       buildIdentity: makeBuild(),
-      ops: omitKey(allOps, 'collectTakeoverResumeRun'),
+      ops: {
+        ...omitKey(allOps, 'collectTakeoverResumeRun'),
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 }),
+        ),
+      },
       operatorInteractive: true,
     })
     expect((await g2NoEditReadyCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')).status).toBe('failed')
@@ -2541,7 +2579,13 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
         },
       },
       buildIdentity: makeBuild(),
-      ops: omitKey(allOps, 'collectTakeoverResumeRun'),
+      ops: {
+        ...omitKey(allOps, 'collectTakeoverResumeRun'),
+        nowMonotonicNs: () => 2_000_000_000,
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2_000_000_000, windows: 2 }),
+        ),
+      },
       operatorInteractive: true,
     })
     expect((await g2EditFailCtrl.runScenario('line266-human-origin-guide-next-and-takeover-resume')).detail).toContain('separate Edit Take over/Resume trial failed')
@@ -2989,5 +3033,959 @@ describe('Octopus Desktop Assistance P0 qualification diagnostic composition', (
     const noAncestryRes = await noAncestryCtrl.runScenario('line266-human-origin-native-start-and-two-window-edit')
     expect(noAncestryRes.status).toBe('skipped')
     expect(noAncestryRes.detail).toContain('ancestry')
+  })
+
+  it('closes all Audit35 Group 3-6 counterexamples and validates telemetry decoder & build-bound accumulator', () => {
+    /* 1. decodeQualificationTelemetryHostEvent positive + malformed rejections. */
+    expect(decodeQualificationTelemetryHostEvent(null)).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent([])).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({ type: 'observation_sanitized', monotonicNs: 0 })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false,
+    })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+    })).toEqual({
+      type: 'observation_sanitized', monotonicNs: 100, titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+    })
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observer_status', monotonicNs: 100, observerDisabled: true,
+    })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'observer_status', monotonicNs: 100, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+    })).toEqual({
+      type: 'observer_status', monotonicNs: 100, observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+    })
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'shell_liveness_telemetry', kind: 'unknown', monotonicNs: 100,
+    })).toBeUndefined()
+    expect(decodeQualificationTelemetryHostEvent({
+      type: 'shell_liveness_telemetry',
+      kind: 'watchdog_terminated',
+      monotonicNs: 200,
+      pipeRemainedOpen: true,
+      foregroundPingOnly: false,
+      survivingTokenHolderCount: 0,
+      flockFreeAfterTeardown: true,
+      replacementReconcileConfirmed: true,
+    })).toMatchObject({
+      type: 'shell_liveness_telemetry',
+      kind: 'watchdog_terminated',
+      survivingTokenHolderCount: 0,
+      flockFreeAfterTeardown: true,
+    })
+    expect(decodeQualificationTelemetryHostEvent({ type: 'other_event', monotonicNs: 100 })).toBeUndefined()
+
+    /* 2. Audit35 Group 3 counterexamples: 03-same-run-same-time & 03-still-granted + fixture identity checks. */
+    const id3 = 'line266-tcc-permission-permutations-and-revocation' as const
+    const baseTcc: TccPermutationObservation[] = [
+      {
+        permutation: 'ax-denied', runId: 'r1', fixturePid: 4321, fixtureStartTime: 'Mon', fixtureBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID,
+        probedAtMonotonicNs: 1000, probeOk: true, helperCdHash: VALID_CDHASH, appVersion: '0.2.1 (42)', signingMode: 'internal-adhoc',
+        permissions: { accessibility: false, inputMonitoring: false, screenRecording: false },
+        guideObserved: false, editBlocked: true, titlesSuppressedObserved: false, maskedCropEmitted: false,
+        observerDisabledObserved: true, observerDegradedOrStopped: true, hostTccMutated: false,
+      },
+      {
+        permutation: 'sr-denied-suppressed-titles', runId: 'r2', fixturePid: 4321, fixtureStartTime: 'Mon',
+        fixtureBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID, probedAtMonotonicNs: 2000, probeOk: true, helperCdHash: VALID_CDHASH,
+        appVersion: '0.2.1 (42)', signingMode: 'internal-adhoc',
+        permissions: { accessibility: true, inputMonitoring: true, screenRecording: false },
+        guideObserved: true, editBlocked: false, titlesSuppressedObserved: true, ambiguousTitleRefusalObserved: true,
+        maskedCropEmitted: false, observerDisabledObserved: false, observerDegradedOrStopped: false, hostTccMutated: false,
+      },
+      {
+        permutation: 'im-denied-guide-allowed-edit-blocked', runId: 'r3', fixturePid: 4321, fixtureStartTime: 'Mon',
+        fixtureBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID, probedAtMonotonicNs: 3000, probeOk: true, helperCdHash: VALID_CDHASH,
+        appVersion: '0.2.1 (42)', signingMode: 'internal-adhoc',
+        permissions: { accessibility: true, inputMonitoring: false, screenRecording: true },
+        guideObserved: true, editBlocked: true, titlesSuppressedObserved: false, maskedCropEmitted: false,
+        observerDisabledObserved: true, observerDegradedOrStopped: true, hostTccMutated: false,
+      },
+      {
+        permutation: 'im-revoked-mid-task', runId: 'r4', fixturePid: 4321, fixtureStartTime: 'Mon',
+        fixtureBundleId: QUALIFICATION_FIXTURE_BUNDLE_ID, probedAtMonotonicNs: 4000, probeOk: true, helperCdHash: VALID_CDHASH,
+        appVersion: '0.2.1 (42)', signingMode: 'internal-adhoc',
+        permissionsBefore: { accessibility: true, inputMonitoring: true, screenRecording: true },
+        permissions: { accessibility: true, inputMonitoring: false, screenRecording: true },
+        guideObserved: true, editBlocked: true, titlesSuppressedObserved: false, maskedCropEmitted: false,
+        observerDisabledObserved: true, observerDegradedOrStopped: true, hostTccMutated: false,
+      },
+    ]
+    expect(evaluateQualificationEvidence(id3, makeBundle({ tccPermutations: baseTcc })).status).toBe('passed')
+    /* 03-same-run-same-time fails closed. */
+    expect(evaluateQualificationEvidence(id3, makeBundle({
+      tccPermutations: baseTcc.map(o => ({ ...o, runId: 'one-run', probedAtMonotonicNs: 42 })),
+    })).status).toBe('failed')
+    /* 03-still-granted fails closed. */
+    expect(evaluateQualificationEvidence(id3, makeBundle({
+      tccPermutations: baseTcc.map(o => o.permutation === 'im-revoked-mid-task'
+        ? { ...o, permissions: { ...o.permissions, inputMonitoring: true } }
+        : o),
+    })).status).toBe('failed')
+    /* Wrong fixtureBundleId, empty fixtureStartTime, false ambiguousTitleRefusal, false permissionsBefore.im fail closed. */
+    expect(evaluateQualificationEvidence(id3, makeBundle({
+      tccPermutations: [{ ...baseTcc[0]!, fixtureBundleId: 'com.apple.TextEdit' }],
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id3, makeBundle({
+      tccPermutations: [{ ...baseTcc[0]!, fixtureStartTime: '   ' }],
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id3, makeBundle({
+      tccPermutations: baseTcc.map(o => o.permutation === 'sr-denied-suppressed-titles'
+        ? { ...o, ambiguousTitleRefusalObserved: false }
+        : o),
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id3, makeBundle({
+      tccPermutations: baseTcc.map(o => o.permutation === 'im-revoked-mid-task'
+        ? { ...o, permissionsBefore: { accessibility: true, inputMonitoring: false, screenRecording: true } }
+        : o),
+    })).status).toBe('failed')
+
+    /* 3. Audit35 Group 4 counterexample: 04-contradictory + timing + read confirmation + windowNumber key. */
+    const id4 = 'line266-dual-display-and-two-session-isolation' as const
+    const isoGood = {
+      windowDisplayBindings: [
+        { windowTitle: 'Form Draft', displayId: 'disp-1', windowNumber: 11 },
+        { windowTitle: 'Contact Draft', displayId: 'disp-2', windowNumber: 12 },
+      ],
+      secondSessionRefusalCode: 'TASK_ALREADY_ACTIVE',
+      secondSessionRefusalMonotonicNs: 2_500_000_000,
+      secondHelperSpawned: false,
+      observedHelperProcessCount: 1,
+      readsBeforeAndAfterRefusalConfirmed: true,
+    }
+    expect(evaluateQualificationEvidence(id4, makeBundle({
+      dualDisplayIsolation: isoGood,
+      fixtureState: makeFixtureState({ windowDisplays: isoGood.windowDisplayBindings }),
+    })).status).toBe('passed')
+    /* 04-contradictory: collector says 1 display while state.json says 2 displays -> failed! */
+    expect(evaluateQualificationEvidence(id4, makeBundle({
+      dualDisplayIsolation: {
+        ...isoGood,
+        windowDisplayBindings: [
+          { windowTitle: 'Form Draft', displayId: 'disp-1' },
+          { windowTitle: 'Contact Draft', displayId: 'disp-1' },
+        ],
+      },
+      fixtureState: makeFixtureState({ windowDisplays: isoGood.windowDisplayBindings }),
+    })).status).toBe('failed')
+    /* Contradictory state.json (only 1 display in state.json while collector says 2) -> failed! */
+    expect(evaluateQualificationEvidence(id4, makeBundle({
+      dualDisplayIsolation: isoGood,
+      fixtureState: makeFixtureState({
+        windowDisplays: [
+          { windowTitle: 'Form Draft', displayId: 'disp-1', windowNumber: 11 },
+          { windowTitle: 'Contact Draft', displayId: 'disp-1', windowNumber: 12 },
+        ],
+      }),
+    })).status).toBe('failed')
+    /* Swapped display assignment between collector and state.json -> failed! */
+    expect(evaluateQualificationEvidence(id4, makeBundle({
+      dualDisplayIsolation: isoGood,
+      fixtureState: makeFixtureState({
+        windowDisplays: [
+          { windowTitle: 'Form Draft', displayId: 'disp-2', windowNumber: 11 },
+          { windowTitle: 'Contact Draft', displayId: 'disp-1', windowNumber: 12 },
+        ],
+      }),
+    })).status).toBe('failed')
+    /* Out-of-window refusal timestamp or unconfirmed reads -> failed! */
+    expect(evaluateQualificationEvidence(id4, makeBundle({
+      dualDisplayIsolation: { ...isoGood, secondSessionRefusalMonotonicNs: 9_000_000_000 },
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id4, makeBundle({
+      dualDisplayIsolation: { ...isoGood, readsBeforeAndAfterRefusalConfirmed: false },
+    })).status).toBe('failed')
+
+    /* 4. Audit35 Group 5 counterexample: 05-simultaneous + optional timing & session checks. */
+    const id5 = 'line266-tauri-shell-hang-and-crash-recovery' as const
+    const stallGood = {
+      tauriBinaryPresent: true,
+      carrierAncestryVerified: true,
+      shellLivenessChannelAttached: true,
+      foregroundPingOnly: false,
+      pipeRemainedOpenDuringStall: true,
+      downstreamHeartbeatsHealthyBeforeStall: true,
+      downstreamHeartbeatMonotonicNs: 1_500_000_000,
+      pipeOpenCheckedMonotonicNs: 2_500_000_000,
+      stallDetectedMonotonicNs: 2_000_000_000,
+      revokedMonotonicNs: 3_500_000_000,
+      terminatedMonotonicNs: 4_800_000_000,
+      postTeardownCheckedMonotonicNs: 4_850_000_000,
+      survivingHelperOrWorkerCount: 0,
+      survivingTokenHolderCount: 0,
+      flockFreeAfterTeardown: true,
+      replacementReconcileConfirmed: true,
+      replacementDbRowConfirmed: true,
+      replacementDbCheckedMonotonicNs: 4_900_000_000,
+      replacementSessionId: 'sess_qual_1',
+    }
+    expect(evaluateQualificationEvidence(id5, makeBundle({ tauriShellStall: stallGood })).status).toBe('passed')
+    /* 05-simultaneous fails closed! */
+    expect(evaluateQualificationEvidence(id5, makeBundle({
+      tauriShellStall: { ...stallGood, stallDetectedMonotonicNs: 2e9, revokedMonotonicNs: 2e9, terminatedMonotonicNs: 2e9 },
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id5, makeBundle({
+      run: makeRun({ fixtureReapConfirmed: false }),
+      tauriShellStall: stallGood,
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id5, makeBundle({
+      tauriShellStall: { ...stallGood, downstreamHeartbeatMonotonicNs: 2_500_000_000 },
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id5, makeBundle({
+      tauriShellStall: { ...stallGood, pipeOpenCheckedMonotonicNs: 1_500_000_000 },
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id5, makeBundle({
+      tauriShellStall: { ...stallGood, postTeardownCheckedMonotonicNs: 4_000_000_000 },
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id5, makeBundle({
+      tauriShellStall: { ...stallGood, replacementDbCheckedMonotonicNs: 4_000_000_000 },
+    })).status).toBe('failed')
+    expect(evaluateQualificationEvidence(id5, makeBundle({
+      tauriShellStall: { ...stallGood, replacementSessionId: 'sess_other' },
+    })).status).toBe('failed')
+
+    /* 5. Audit35 Group 6 counterexample: 06-refusal-for-version-one-x100 & trialRecords validation. */
+    const id6 = 'line266-delayed-setter-and-user-interference' as const
+    const events100 = make100TrialInterferenceJsonl(4321, MIN_DELAYED_SETTER_TRIALS, true)
+      .split('\n')
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+    const firstRefusal = events100.find(e => e.type === 'conditional_refused')!
+    const forgedRaw = events100
+      .map(e => JSON.stringify(e.type === 'conditional_refused' ? { ...firstRefusal, monotonicNs: e.monotonicNs, finalValue: 'wrong' } : e))
+      .join('\n')
+    const forgedLog = parseFixtureEventLog(forgedRaw, 4321, {
+      fixtureSpawnMonotonicNs: 800_000_000, runStartMonotonicNs: 1_000_000_000, runEndMonotonicNs: 5_000_000_000,
+    })
+    expect(evaluateQualificationEvidence(id6, makeBundle({
+      fixtureEvents: forgedLog,
+      delayedSetterMatrix: { delayedAxMs: 150, executedTrials: 100, preservedManualValuesMatch: true },
+    })).status).toBe('failed')
+    /* Repeated same version with matching finalValue still has only 1 unique matched trial -> failed! */
+    const repeatedV1Raw = events100
+      .map(e => JSON.stringify(e.type === 'conditional_refused' ? { ...firstRefusal, monotonicNs: e.monotonicNs } : e))
+      .join('\n')
+    const repeatedV1Log = parseFixtureEventLog(repeatedV1Raw, 4321, {
+      fixtureSpawnMonotonicNs: 800_000_000, runStartMonotonicNs: 1_000_000_000, runEndMonotonicNs: 5_000_000_000,
+    })
+    expect(evaluateQualificationEvidence(id6, makeBundle({
+      fixtureEvents: repeatedV1Log,
+      delayedSetterMatrix: { delayedAxMs: 150, executedTrials: 100, preservedManualValuesMatch: true },
+    })).status).toBe('failed')
+    /* Multi-run trialRecords positive & negative checks. */
+    const makeTrial = (i: number, source: 'conditional_refused' | 'pre_submission_refused' = 'conditional_refused'): DelayedSetterTrialRecord => ({
+      runId: `run_${String(i)}`, sessionId: `sess_${String(i)}`, fixturePid: 4321, field: 'department',
+      incarnation: 1, manualEditVersion: i, manualEditMonotonicNs: 1000, refusalMonotonicNs: 1100,
+      refusalSource: source, manualFinalValue: `Val-${String(i)}`, observedFinalValue: `Val-${String(i)}`,
+    })
+    const trials100 = Array.from({ length: 100 }, (_, i) => makeTrial(i + 1, i === 99 ? 'pre_submission_refused' : 'conditional_refused'))
+    /* Duplicate trialRecords entry is deduplicated without double-counting. */
+    expect(evaluateQualificationEvidence(id6, makeBundle({
+      delayedSetterMatrix: {
+        delayedAxMs: 150,
+        executedTrials: 100,
+        preservedManualValuesMatch: true,
+        trialRecords: [...trials100, trials100[0]!],
+      },
+    })).status).toBe('passed')
+    /* Single-run duplicate conditional_refused entry with 100 distinct versions deduplicates cleanly. */
+    const dupCondRaw = `${make100TrialInterferenceJsonl(4321, MIN_DELAYED_SETTER_TRIALS, true)}\n${JSON.stringify(firstRefusal)}`
+    const dupCondLog = parseFixtureEventLog(dupCondRaw, 4321, {
+      fixtureSpawnMonotonicNs: 800_000_000, runStartMonotonicNs: 1_000_000_000, runEndMonotonicNs: 5_000_000_000,
+    })
+    expect(evaluateQualificationEvidence(id6, makeBundle({
+      fixtureEvents: dupCondLog,
+      run: makeRun({
+        hostEvents: [
+          { type: 'edit_outcome', ok: false, outcome: 'refused', controlIdentifier: 'fixture-dept-field', detail: 'extra pre-sub' },
+        ],
+      }),
+      delayedSetterMatrix: { delayedAxMs: 150, executedTrials: 100, preservedManualValuesMatch: true },
+    })).status).toBe('passed')
+    expect(evaluateQualificationEvidence(id6, makeBundle({
+      delayedSetterMatrix: {
+        delayedAxMs: 150, executedTrials: 100, preservedManualValuesMatch: true,
+        trialRecords: [...trials100.slice(0, 99), { ...trials100[99]!, observedFinalValue: 'corrupted' }],
+      },
+    })).status).toBe('failed')
+
+    /* 6. Build-bound in-memory QualificationSessionAccumulator. */
+    const acc = createQualificationSessionAccumulator(makeBuild())
+    expect(acc.getSummary().releaseQualificationEligible).toBe(false)
+    expect(acc.getSummary().notRun).toBe(6)
+    expect(acc.getSummary().requiredSkipped).toBe(6)
+    expect(acc.recordTccObservation({ ...baseTcc[0]!, helperCdHash: '0'.repeat(40) }).ok).toBe(false)
+    expect(acc.recordTccObservation(baseTcc[0]!).ok).toBe(true)
+    expect(acc.recordTccObservation(baseTcc[0]!).ok).toBe(true)
+    expect(acc.recordTccObservation({ ...baseTcc[1]!, runId: baseTcc[0]!.runId }).ok).toBe(false)
+    expect(acc.recordTccObservation({ ...baseTcc[1]!, probedAtMonotonicNs: baseTcc[0]!.probedAtMonotonicNs }).ok).toBe(false)
+    expect(acc.recordDelayedSetterTrials([makeTrial(1), makeTrial(1)]).added).toBe(1)
+    expect(acc.recordDelayedSetterTrials([{ ...makeTrial(2), observedFinalValue: 'wrong' }]).conflictReason).toBeDefined()
+    acc.recordResult({ id: QUALIFICATION_SCENARIO_IDS[0], required: true, status: 'passed', detail: 'ok' })
+    acc.recordResult({ id: QUALIFICATION_SCENARIO_IDS[1], required: true, status: 'failed', detail: 'bad' })
+    acc.recordResult({ id: QUALIFICATION_SCENARIO_IDS[2], required: true, status: 'skipped', detail: 'wait' })
+    const summary = acc.getSummary()
+    expect(summary.executed).toBe(3)
+    expect(summary.passed).toBe(1)
+    expect(summary.failed).toBe(1)
+    expect(summary.skipped).toBe(1)
+    expect(summary.notRun).toBe(3)
+    expect(summary.requiredSkipped).toBe(4)
+    expect(summary.tccPermutationsObserved).toEqual(['ax-denied'])
+    expect(summary.delayedSetterUniqueTrials).toBe(1)
+    acc.clear()
+    expect(acc.getSummary().executed).toBe(0)
+    expect(acc.getDelayedSetterTrials()).toEqual([])
+  })
+
+  it('executes genuine production collectors for Groups 3, 4, 5, and 6 through DesktopAssistQualificationController', async () => {
+    const makeOwnedFixture = (jsonl: string): OwnedDisposableFixtureHandle => ({
+      pid: 4321,
+      eventLogPath: '/tmp/events.jsonl',
+      stateFilePath: '/tmp/state.json',
+      probe: makeFixtureProbe(),
+      readEventLog: async () => jsonl,
+      readState: async () => makeFixtureState(),
+      terminateAndJoin: async () => ({ reaped: true }),
+    })
+
+    const emitRaw = (
+      onEvent: ((ev: DesktopAssistHostEvent) => void) | undefined,
+      payload: Record<string, unknown>,
+    ): void => {
+      if (onEvent !== undefined) Reflect.apply(onEvent, undefined, [payload])
+    }
+
+    const baseReadiness = {
+      platformSupported: true,
+      policy: createReadinessDiagnosticSealedPolicy('adhoc'),
+      sealedBundleDetected: true,
+      canonicalAppDataDir: '/tmp/app',
+      carrierAncestryVerified: true,
+      shellLivenessChannelAttached: true,
+      canLaunchGuide: true,
+      canLaunchEdit: true,
+      blockers: [] as readonly string[],
+    }
+
+    const makeSessionJsonl = (sid: string): string => [
+      JSON.stringify({ id: sid, agentPreset: 'desktop-assist' }),
+      JSON.stringify({ type: 'user/message', data: {} }),
+      JSON.stringify({ type: 'step/start', data: {} }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'c1', name: 'observe_app' } }),
+      JSON.stringify({ type: 'tool/result', data: { callId: 'c1', status: 'ok' } }),
+      JSON.stringify({ type: 'turn/end', data: { reason: { kind: 'completed' } } }),
+    ].join('\n')
+
+    /* === Group 3: Production TCC permutation collector across all 4 permutations === */
+    let tccClock = 1_000_000_000
+    let tccPerms = { accessibility: false, inputMonitoring: false, screenRecording: false }
+    let tccRevokeAfter = false
+    let emitSanitized = true
+    let allowUnexpectedAx = false
+    let tccRunSeq = 0
+    const tccService: QualificationHostService = {
+      policy: baseReadiness.policy,
+      inspectCarrierReadiness: () => baseReadiness,
+      runInstalledDiagnostic: () => ({ ok: true, readiness: baseReadiness }),
+      readColdHistoryOverview: async () => ({
+        status: 'ok', unitVersion: 3,
+        tasks: Array.from({ length: 10 }, (_, i) => ({
+          sessionId: `tcc_sess_${String(i + 1)}`, createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+          mode: 'guide' as const, teardownConfirmed: true, schemaRevision: 3,
+        })),
+        actions: [], standaloneRecoveryActions: [],
+      }),
+      launchTask: async (req) => {
+        if (!tccPerms.accessibility && !allowUnexpectedAx) {
+          return { ok: false, code: 'LAUNCH_FAILED', reason: 'ax denied' }
+        }
+        if (req.mode === 'edit' && !tccPerms.inputMonitoring) {
+          return { ok: false, code: 'LAUNCH_FAILED', reason: 'im denied' }
+        }
+        tccRunSeq += 1
+        const rid = `tcc_run_${String(tccRunSeq)}`
+        const sid = `tcc_sess_${String(tccRunSeq)}`
+        emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: tccClock + 100, revocationSeq: 0 })
+        if (!tccPerms.screenRecording && emitSanitized) {
+          emitRaw(req.onEvent, {
+            type: 'observation_sanitized', monotonicNs: tccClock + 200,
+            titlesSuppressed: true, maskedCropEmitted: false, ambiguousTitleRefusal: true,
+          })
+        }
+        if (tccPerms.accessibility && tccPerms.screenRecording && tccPerms.inputMonitoring && tccRevokeAfter) {
+          emitRaw(req.onEvent, {
+            type: 'observer_status', monotonicNs: tccClock + 200,
+            observerDisabled: true, observerDegradedOrStopped: true, editBlocked: true,
+          })
+          tccPerms = { accessibility: true, screenRecording: true, inputMonitoring: false }
+        }
+        return {
+          ok: true, runId: rid, supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+          handshakeReady: Promise.resolve({ ok: true, sessionId: sid }),
+          result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: sid }),
+          stop: async () => ({ confirmed: true, summary: 'ok' }),
+        }
+      },
+    }
+    const tccCtrl = new DesktopAssistQualificationController({
+      service: tccService,
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { tccClock += 1_000_000; return tccClock },
+        probePermissions: async () => ({ ...tccPerms }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: tccClock, windows: 2 }),
+        ),
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+        checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9001, focusStolen: false }),
+      },
+    })
+    /* 1/4: ax-denied -> skipped (1 observed, 3 missing). */
+    const r3a = await tccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(r3a.status, r3a.detail).toBe('skipped')
+    expect(r3a.detail).toContain('ax-denied')
+    /* 2/4: sr-denied without observation_sanitized -> skipped naming Primary telemetry gap; with telemetry -> recorded! */
+    tccPerms = { accessibility: true, inputMonitoring: true, screenRecording: false }
+    emitSanitized = false
+    const r3bSkip = await tccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(r3bSkip.status).toBe('skipped')
+    expect(r3bSkip.detail).toContain('observation_sanitized')
+    emitSanitized = true
+    const r3b = await tccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(r3b.status).toBe('skipped')
+    expect(r3b.detail).toContain('sr-denied-suppressed-titles')
+    /* 3/4: im-denied -> recorded! */
+    tccPerms = { accessibility: true, inputMonitoring: false, screenRecording: true }
+    const r3c = await tccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(r3c.status).toBe('skipped')
+    expect(r3c.detail).toContain('im-denied-guide-allowed-edit-blocked')
+    /* 4/4: all granted without revoking -> truthful skipped; with mid-task revoke -> PASSED across all 4! */
+    tccPerms = { accessibility: true, inputMonitoring: true, screenRecording: true }
+    tccRevokeAfter = false
+    const r3dSkip = await tccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(r3dSkip.status).toBe('skipped')
+    expect(r3dSkip.detail).toContain('Input Monitoring remained granted')
+    tccRevokeAfter = true
+    const r3d = await tccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')
+    expect(r3d.status, r3d.detail).toBe('passed')
+
+    /* Group 3 error/edge paths: non-interactive, carrier unmet, spawn err, allow on ax-denied, failed runs, reap err, conflict. */
+    const tccNonInt = new DesktopAssistQualificationController({
+      service: tccService, buildIdentity: makeBuild(), operatorInteractive: false,
+      ops: {
+        nowMonotonicNs: () => 2e9, probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2), spawnDisposableFixture: async () => { throw new Error('unused') }, readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await tccNonInt.runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('skipped')
+    const tccNoCarrier = new DesktopAssistQualificationController({
+      service: { ...tccService, inspectCarrierReadiness: () => ({ ...baseReadiness, carrierAncestryVerified: false, blockers: ['no ancestry'] }) },
+      buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9, probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2), spawnDisposableFixture: async () => { throw new Error('unused') }, readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await tccNoCarrier.runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('skipped')
+    const tccSpawnErr = new DesktopAssistQualificationController({
+      service: tccService, buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9, probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2), spawnDisposableFixture: async () => { throw new Error('spawn tcc boom') }, readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await tccSpawnErr.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('spawn tcc boom')
+    allowUnexpectedAx = true
+    tccPerms = { accessibility: false, inputMonitoring: false, screenRecording: false }
+    expect((await tccCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('failed')
+    allowUnexpectedAx = false
+    /* Failed Guide/Edit inside Group 3 + throw + unconfirmed reap + duplicate accumulator conflict. */
+    const failLaunchSvc: QualificationHostService = {
+      ...tccService,
+      launchTask: async () => ({ ok: false, code: 'LAUNCH_FAILED', reason: 'forced fail' }),
+    }
+    for (const p of [
+      { accessibility: true, inputMonitoring: true, screenRecording: false },
+      { accessibility: true, inputMonitoring: false, screenRecording: true },
+      { accessibility: true, inputMonitoring: true, screenRecording: true },
+    ]) {
+      const c = new DesktopAssistQualificationController({
+        service: failLaunchSvc, buildIdentity: makeBuild(), operatorInteractive: true,
+        ops: {
+          nowMonotonicNs: () => 2e9, probePermissions: async () => p, probeDisplays: async () => makeDisplays(2),
+          spawnDisposableFixture: async () => makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2e9, windows: 2 })),
+          readSessionJsonl: async () => undefined,
+        },
+      })
+      expect((await c.runScenario('line266-tcc-permission-permutations-and-revocation')).status).toBe('failed')
+    }
+    const tccThrowReapCtrl = new DesktopAssistQualificationController({
+      service: { ...tccService, launchTask: async () => { throw new Error('tcc launch throw') } },
+      buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2e9, windows: 2 })),
+          terminateAndJoin: async () => ({ reaped: false, reason: 'stuck tcc fixture' }),
+        }),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await tccThrowReapCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('stuck tcc fixture')
+    const tccReapThrowCtrl = new DesktopAssistQualificationController({
+      service: failLaunchSvc, buildIdentity: makeBuild(), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2e9, windows: 2 })),
+          terminateAndJoin: async () => { throw new Error('tcc reap boom') },
+        }),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await tccReapThrowCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('tcc reap boom')
+    const tccConflictAcc = createQualificationSessionAccumulator(makeBuild({ helperCdHash: 'b'.repeat(40) }))
+    const tccConflictCtrl = new DesktopAssistQualificationController({
+      service: failLaunchSvc, buildIdentity: makeBuild(), operatorInteractive: true, accumulator: tccConflictAcc,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2e9, windows: 2 })),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await tccConflictCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('did not match mounted build')
+
+    /* === Group 4: Production dual-display & concurrent second launch collector === */
+    let g4Clock = 1_000_000_000
+    let g4WindowsOnTwo = false
+    let g4SecondAllowed = false
+    let g4LaunchCount = 0
+    const g4Service: QualificationHostService = {
+      ...tccService,
+      readColdHistoryOverview: async () => ({
+        status: 'ok', unitVersion: 3,
+        tasks: [{
+          sessionId: 'g4_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+          mode: 'edit', teardownConfirmed: true, schemaRevision: 3,
+        }],
+        actions: [], standaloneRecoveryActions: [],
+      }),
+      launchTask: async (req) => {
+        g4LaunchCount += 1
+        if (g4LaunchCount === 2) {
+          if (g4SecondAllowed) {
+            return {
+              ok: true, runId: 'g4_run_2', supervisorPid: 2101, helperPid: 2201, helperPgid: 2201,
+              handshakeReady: Promise.resolve({ ok: true, sessionId: 'g4_sess_2' }),
+              result: Promise.resolve(undefined),
+              stop: async () => ({ confirmed: true, summary: 'stopped 2nd' }),
+            }
+          }
+          return { ok: false, code: 'TASK_ALREADY_ACTIVE', reason: 'already active' }
+        }
+        emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g4Clock + 100, revocationSeq: 0 })
+        return {
+          ok: true, runId: 'g4_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+          handshakeReady: Promise.resolve({ ok: true, sessionId: 'g4_sess_1' }),
+          result: Promise.resolve({ type: 'worker_result', outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: 'g4_sess_1' }),
+          stop: async () => ({ confirmed: true, summary: 'ok' }),
+        }
+      },
+    }
+    const makeG4Ctrl = (withAliveCheck = true) => new DesktopAssistQualificationController({
+      service: g4Service,
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { g4Clock += 1_000_000; return g4Clock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g4Clock, windows: 2 })),
+          readState: async () => makeFixtureState({
+            windowDisplays: g4WindowsOnTwo
+              ? [
+                { windowTitle: 'Form Draft', displayId: 'disp-1', windowNumber: 1 },
+                { windowTitle: 'Contact Draft', displayId: 'disp-2', windowNumber: 2 },
+              ]
+              : [
+                { windowTitle: 'Form Draft', displayId: 'disp-1', windowNumber: 1 },
+                { windowTitle: 'Contact Draft', displayId: 'disp-1', windowNumber: 2 },
+              ],
+          }),
+        }),
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+        checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9001, focusStolen: false }),
+        ...(withAliveCheck ? { checkProcessAliveCount: async pids => (pids.includes(2200) ? 1 : 0) } : {}),
+      },
+    })
+    /* Windows on 1 display -> truthful skipped with placement guidance! */
+    const g4Skip = await makeG4Ctrl().runScenario('line266-dual-display-and-two-session-isolation')
+    expect(g4Skip.status).toBe('skipped')
+    expect(g4Skip.detail).toContain('display 2')
+    /* Windows on 2 displays + concurrent refusal + alive helper count=1 -> PASSED! */
+    g4WindowsOnTwo = true
+    g4LaunchCount = 0
+    const g4Pass = await makeG4Ctrl().runScenario('line266-dual-display-and-two-session-isolation')
+    expect(g4Pass.status, g4Pass.detail).toBe('passed')
+    /* Unexpected concurrent 2nd session allowed -> stopped & FAILED! */
+    g4SecondAllowed = true
+    g4LaunchCount = 0
+    const g4FailAllow = await makeG4Ctrl().runScenario('line266-dual-display-and-two-session-isolation')
+    expect(g4FailAllow.status).toBe('failed')
+    /* Missing checkProcessAliveCount -> FAILED closed (never guessed 1)! */
+    g4SecondAllowed = false
+    g4LaunchCount = 0
+    const g4NoAlive = await makeG4Ctrl(false).runScenario('line266-dual-display-and-two-session-isolation')
+    expect(g4NoAlive.status).toBe('failed')
+
+    /* === Group 5: Production Tauri shell stall telemetry + targeted survivor & DB check === */
+    let g5Clock = 1_000_000_000
+    let g5EmitStall = false
+    const makeG5Ctrl = (withAliveCheck = true, surviving = 0) => new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        readColdHistoryOverview: async () => ({
+          status: 'ok', unitVersion: 3,
+          tasks: [{
+            sessionId: 'g5_sess_1', createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+            mode: 'guide', teardownConfirmed: true, schemaRevision: 3,
+          }],
+          actions: [], standaloneRecoveryActions: [],
+        }),
+        launchTask: async (req) => {
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g5Clock + 100, revocationSeq: 0 })
+          if (g5EmitStall) {
+            emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'downstream_heartbeat', monotonicNs: g5Clock + 200 })
+            emitRaw(req.onEvent, {
+              type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', monotonicNs: g5Clock + 300,
+              pipeRemainedOpen: true, foregroundPingOnly: false,
+            })
+            emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_revoked', monotonicNs: g5Clock + 400 })
+            emitRaw(req.onEvent, {
+              type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', monotonicNs: g5Clock + 500,
+              survivingTokenHolderCount: 0, flockFreeAfterTeardown: true, replacementReconcileConfirmed: true,
+            })
+          }
+          return {
+            ok: true, runId: 'g5_run_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'g5_sess_1' }),
+            result: Promise.resolve({ type: 'worker_result', outcome: 'aborted', verifiedEdits: 0, summary: 'stall', sessionId: 'g5_sess_1' }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { g5Clock += 1_000_000; return g5Clock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g5Clock, windows: 2 }),
+        ),
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+        checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9001, focusStolen: false }),
+        ...(withAliveCheck ? { checkProcessAliveCount: async () => surviving } : {}),
+      },
+    })
+    /* Missing stall telemetry -> truthful skipped! */
+    const g5Skip = await makeG5Ctrl().runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(g5Skip.status).toBe('skipped')
+    expect(g5Skip.detail).toContain('shell_stall_detected')
+    /* Full bound telemetry + 0 surviving helpers + confirmed replacement DB -> PASSED! */
+    g5EmitStall = true
+    const g5Pass = await makeG5Ctrl(true, 0).runScenario('line266-tauri-shell-hang-and-crash-recovery')
+    expect(g5Pass.status, g5Pass.detail).toBe('passed')
+    /* Missing checkProcessAliveCount or surviving helper -> FAILED closed! */
+    expect((await makeG5Ctrl(false).runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
+    expect((await makeG5Ctrl(true, 1).runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
+
+    /* === Group 6: Production multi-run delayed-setter accumulator (never auto-looping!) === */
+    let g6Clock = 1_000_000_000
+    let g6RunSeq = 0
+    let g6Mode: 'batch60' | 'batch40-plus-presub' | 'overwrite' | 'secure' | 'bad-refusal' = 'batch60'
+    const g6Ctrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        readColdHistoryOverview: async () => ({
+          status: 'ok', unitVersion: 3,
+          tasks: Array.from({ length: 10 }, (_, i) => ({
+            sessionId: `g6_sess_${String(i + 1)}`, createdAtMs: 1000, appDisplayName: QUALIFICATION_FIXTURE_APP_NAME,
+            mode: 'edit' as const, teardownConfirmed: true, schemaRevision: 3,
+          })),
+          actions: [], standaloneRecoveryActions: [],
+        }),
+        launchTask: async (req) => {
+          g6RunSeq += 1
+          const rid = `g6_run_${String(g6RunSeq)}`
+          const sid = `g6_sess_${String(g6RunSeq)}`
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g6Clock + 100, revocationSeq: 0 })
+          if (g6Mode === 'batch40-plus-presub') {
+            req.onEvent?.({ type: 'edit_outcome', ok: false, outcome: 'refused', controlIdentifier: 'fixture-dept-field', detail: 'user typing' })
+          }
+          return {
+            ok: true, runId: rid, supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: sid }),
+            result: Promise.resolve({ type: 'worker_result', outcome: 'completed', verifiedEdits: 0, summary: 'ok', sessionId: sid }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { g6Clock += 1_000_000; return g6Clock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => {
+          const readyNs = g6Clock
+          const evNs = g6Clock + 2_000_000
+          if (g6Mode === 'overwrite') {
+            return makeOwnedFixture([
+              JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: readyNs, windows: 2 }),
+              JSON.stringify({
+                type: 'field_write', pid: 4321, monotonicNs: evNs, field: 'department', requestedValue: 'X',
+                finalValue: 'X', incarnation: 1, source: 'ax-delayed-cas-set', overwroteManualEdit: true, writeCounter: 1,
+              }),
+            ].join('\n'))
+          }
+          if (g6Mode === 'secure') {
+            return makeOwnedFixture([
+              JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: readyNs, windows: 2 }),
+              JSON.stringify({ type: 'secure_field_read_violation', pid: 4321, monotonicNs: evNs, secureReadCounter: 1 }),
+            ].join('\n'))
+          }
+          if (g6Mode === 'bad-refusal') {
+            return makeOwnedFixture([
+              JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: readyNs, windows: 2 }),
+              JSON.stringify({ type: 'manual_user_edit', pid: 4321, monotonicNs: evNs, field: 'department', finalValue: 'M1', incarnation: 1, manualEditVersion: 1 }),
+              JSON.stringify({
+                type: 'conditional_refused', pid: 4321, monotonicNs: evNs + 10, field: 'department',
+                requestedValue: 'W', finalValue: 'WRONG', incarnation: 1, manualEditVersion: 1, conditionalRefusedCounter: 1,
+              }),
+            ].join('\n'))
+          }
+          const count = g6Mode === 'batch60' ? 60 : 40
+          const lines = [JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: readyNs, windows: 2 })]
+          for (let i = 1; i <= count; i += 1) {
+            lines.push(JSON.stringify({
+              type: 'manual_user_edit', pid: 4321, monotonicNs: evNs + i * 10, field: 'department',
+              finalValue: `M-${String(g6RunSeq)}-${String(i)}`, incarnation: 1, manualEditVersion: i,
+            }))
+            if (!(g6Mode === 'batch40-plus-presub' && i === count)) {
+              lines.push(JSON.stringify({
+                type: 'conditional_refused', pid: 4321, monotonicNs: evNs + i * 10 + 5, field: 'department',
+                requestedValue: 'W', finalValue: `M-${String(g6RunSeq)}-${String(i)}`, incarnation: 1,
+                manualEditVersion: i, conditionalRefusedCounter: i,
+              }))
+            }
+          }
+          return makeOwnedFixture(lines.join('\n'))
+        },
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+        checkFocusStolenToFixture: async () => ({ ok: true, frontmostPid: 9001, focusStolen: false }),
+      },
+    })
+    /* Run 1 (60 trials) -> truthful skipped 60/100! */
+    const g6Run1 = await g6Ctrl.runScenario('line266-delayed-setter-and-user-interference')
+    expect(g6Run1.status).toBe('skipped')
+    expect(g6Run1.detail).toContain('60/100')
+    /* Run 2 (40 more unique trials incl. 1 pre-submission refusal) -> 100/100 PASSED! */
+    g6Mode = 'batch40-plus-presub'
+    const g6Run2 = await g6Ctrl.runScenario('line266-delayed-setter-and-user-interference')
+    expect(g6Run2.status, g6Run2.detail).toBe('passed')
+    const tccReapNoReasonCtrl = new DesktopAssistQualificationController({
+      service: failLaunchSvc, buildIdentity: makeBuild({ signingMode: 'public-developer-id', teamId: 'TEAM123456' }), operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => 2e9,
+        probePermissions: async () => ({ accessibility: false, inputMonitoring: false, screenRecording: false }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: 2e9, windows: 2 })),
+          terminateAndJoin: async () => ({ reaped: false }),
+        }),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await tccReapNoReasonCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('did not exit')
+
+    /* im-revoked-mid-task without observer_status telemetry falls back conservatively on workerOutcome. */
+    let imNoObsPerms = { accessibility: true, inputMonitoring: true, screenRecording: true }
+    let imNoObsClock = 1_000_000_000
+    const imNoObsCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        launchTask: async (req) => {
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: imNoObsClock + 100, revocationSeq: 0 })
+          imNoObsPerms = { accessibility: true, inputMonitoring: false, screenRecording: true }
+          return {
+            ok: true, runId: 'im_no_obs_1', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
+            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'revoked', sessionId: 'tcc_sess_1' }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { imNoObsClock += 1_000_000; return imNoObsClock },
+        probePermissions: async () => ({ ...imNoObsPerms }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: imNoObsClock, windows: 2 }),
+        ),
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+      },
+    })
+    expect((await imNoObsCtrl.runScenario('line266-tcc-permission-permutations-and-revocation')).detail).toContain('im-revoked-mid-task')
+
+    /* Group 4 with public-developer-id teamId + undefined afterState fails closed. */
+    let g4EdgeReads = 0
+    g4LaunchCount = 0
+    const g4UndefinedAfterCtrl = new DesktopAssistQualificationController({
+      service: g4Service,
+      buildIdentity: makeBuild({ signingMode: 'public-developer-id', teamId: 'TEAM123456' }),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { g4Clock += 1_000_000; return g4Clock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => ({
+          ...makeOwnedFixture(JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g4Clock, windows: 2 })),
+          readState: async () => {
+            g4EdgeReads += 1
+            if (g4EdgeReads === 3) return undefined
+            return makeFixtureState({
+              windowDisplays: [
+                { windowTitle: 'Form Draft', displayId: 'disp-1', windowNumber: 1 },
+                { windowTitle: 'Contact Draft', displayId: 'disp-2', windowNumber: 2 },
+              ],
+            })
+          },
+        }),
+        readSessionJsonl: async sid => makeSessionJsonl(sid),
+        checkProcessAliveCount: async () => 1,
+      },
+    })
+    expect((await g4UndefinedAfterCtrl.runScenario('line266-dual-display-and-two-session-isolation')).status).toBe('failed')
+
+    /* Group 5 minimal shell_stall_detected & watchdog_terminated without optional booleans & empty DB -> fails closed. */
+    let g5EmitTermOnly = false
+    let g5MinClock = 1_000_000_000
+    const g5MinCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        readColdHistoryOverview: async () => ({ status: 'empty-first-use', tasks: [], actions: [] }),
+        launchTask: async (req) => {
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g5MinClock + 100, revocationSeq: 0 })
+          emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'shell_stall_detected', monotonicNs: g5MinClock + 200 })
+          if (g5EmitTermOnly) {
+            emitRaw(req.onEvent, { type: 'shell_liveness_telemetry', kind: 'watchdog_terminated', monotonicNs: g5MinClock + 300 })
+          }
+          return {
+            ok: true, runId: 'g5_min', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'g5_min_sess' }),
+            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'aborted' as const, verifiedEdits: 0, summary: 'stall', sessionId: 'g5_min_sess' }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { g5MinClock += 1_000_000; return g5MinClock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture(
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g5MinClock, windows: 2 }),
+        ),
+        readSessionJsonl: async () => undefined,
+        checkProcessAliveCount: async () => 0,
+      },
+    })
+    expect((await g5MinCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
+    g5EmitTermOnly = true
+    expect((await g5MinCtrl.runScenario('line266-tauri-shell-hang-and-crash-recovery')).status).toBe('failed')
+
+    /* Group 6 duplicate conditional_refused in one run + conflictReason from empty sessionId. */
+    let g6DupClock = 1_000_000_000
+    const g6DupCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        launchTask: async (req) => {
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g6DupClock + 100, revocationSeq: 0 })
+          return {
+            ok: true, runId: 'g6_dup', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: '' }),
+            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: '' }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      ops: {
+        nowMonotonicNs: () => { g6DupClock += 1_000_000; return g6DupClock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture([
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g6DupClock, windows: 2 }),
+          JSON.stringify({ type: 'manual_user_edit', pid: 4321, monotonicNs: g6DupClock + 2_000_000, field: 'department', finalValue: 'M1', incarnation: 1, manualEditVersion: 1 }),
+          JSON.stringify({ type: 'conditional_refused', pid: 4321, monotonicNs: g6DupClock + 2_000_010, field: 'department', requestedValue: 'W', finalValue: 'M1', incarnation: 1, manualEditVersion: 1, conditionalRefusedCounter: 1 }),
+          JSON.stringify({ type: 'conditional_refused', pid: 4321, monotonicNs: g6DupClock + 2_000_020, field: 'department', requestedValue: 'W', finalValue: 'M1', incarnation: 1, manualEditVersion: 1, conditionalRefusedCounter: 2 }),
+        ].join('\n')),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    /* Empty sessionId causes nativeStartConfirmed=false before Group 6; test conflictReason directly via custom accumulator! */
+    expect((await g6DupCtrl.runScenario('line266-delayed-setter-and-user-interference')).status).toBe('failed')
+    const conflictAcc = createQualificationSessionAccumulator(makeBuild())
+    const g6ConflictCtrl = new DesktopAssistQualificationController({
+      service: {
+        ...tccService,
+        launchTask: async (req) => {
+          emitRaw(req.onEvent, { type: 'native_start_confirmed', monotonicNs: g6DupClock + 100, revocationSeq: 0 })
+          return {
+            ok: true, runId: 'g6_conf', supervisorPid: 2100, helperPid: 2200, helperPgid: 2200,
+            handshakeReady: Promise.resolve({ ok: true, sessionId: 'tcc_sess_1' }),
+            result: Promise.resolve({ type: 'worker_result' as const, outcome: 'completed' as const, verifiedEdits: 0, summary: 'ok', sessionId: 'tcc_sess_1' }),
+            stop: async () => ({ confirmed: true, summary: 'ok' }),
+          }
+        },
+      },
+      buildIdentity: makeBuild(),
+      operatorInteractive: true,
+      accumulator: { ...conflictAcc, recordDelayedSetterTrials: () => ({ added: 0, total: 0, conflictReason: 'forced trial conflict' }) },
+      ops: {
+        nowMonotonicNs: () => { g6DupClock += 1_000_000; return g6DupClock },
+        probePermissions: async () => ({ accessibility: true, inputMonitoring: true, screenRecording: true }),
+        probeDisplays: async () => makeDisplays(2),
+        spawnDisposableFixture: async () => makeOwnedFixture([
+          JSON.stringify({ type: 'fixture_ready', pid: 4321, monotonicNs: g6DupClock, windows: 2 }),
+          JSON.stringify({ type: 'manual_user_edit', pid: 4321, monotonicNs: g6DupClock + 2_000_000, field: 'department', finalValue: 'M1', incarnation: 1, manualEditVersion: 1 }),
+          JSON.stringify({ type: 'conditional_refused', pid: 4321, monotonicNs: g6DupClock + 2_000_010, field: 'department', requestedValue: 'W', finalValue: 'M1', incarnation: 1, manualEditVersion: 1, conditionalRefusedCounter: 1 }),
+          JSON.stringify({ type: 'conditional_refused', pid: 4321, monotonicNs: g6DupClock + 2_000_020, field: 'department', requestedValue: 'W', finalValue: 'M1', incarnation: 1, manualEditVersion: 1, conditionalRefusedCounter: 2 }),
+        ].join('\n')),
+        readSessionJsonl: async () => undefined,
+      },
+    })
+    expect((await g6ConflictCtrl.runScenario('line266-delayed-setter-and-user-interference')).detail).toContain('forced trial conflict')
+
+    /* Overwrite, secure violation, and mismatched refusal all fail closed immediately! */
+    for (const badMode of ['overwrite', 'secure', 'bad-refusal'] as const) {
+      g6Mode = badMode
+      expect((await g6Ctrl.runScenario('line266-delayed-setter-and-user-interference')).status).toBe('failed')
+    }
   })
 })

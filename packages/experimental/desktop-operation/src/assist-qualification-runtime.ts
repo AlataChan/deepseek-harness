@@ -24,6 +24,7 @@ import { ASSIST_READINESS_DIAGNOSTIC_PROFILE, loadSealedDiagnosticProfile } from
 import { deriveSealedAppBundlePaths, type SealedAssistBundlePaths } from './assist-host.ts'
 import {
   createPinnedReadinessHostService,
+  createQualificationSessionAccumulator,
   DesktopAssistQualificationController,
   isSealedReadinessDiagnosticPolicy,
   MAX_QUALIFICATION_DELAYED_AX_MS,
@@ -41,6 +42,7 @@ import {
   type QualificationHostService,
   type QualificationPermissionProbe,
   type QualificationRuntimeOps,
+  type QualificationSessionAccumulator,
 } from './assist-qualification.ts'
 import type { AssistSigningVerificationMode } from './assist-supervisor.ts'
 
@@ -780,6 +782,21 @@ export function createDarwinQualificationRuntimeOps(
         focusStolen: frontmostPid === fixturePid,
       })
     },
+
+    checkProcessAliveCount(pids: readonly number[]): Promise<number> {
+      const uniquePids = new Set(pids.filter(p => Number.isInteger(p) && p > 1))
+      let alive = 0
+      for (const pid of uniquePids) {
+        const res = os.spawnSync('/bin/ps', ['-o', 'pid=', '-p', String(pid)], {
+          encoding: 'utf8',
+          timeout: 3_000,
+        })
+        if (res.status === 0 && Number(res.stdout.trim()) === pid) {
+          alive += 1
+        }
+      }
+      return Promise.resolve(alive)
+    },
   }
 }
 
@@ -793,6 +810,7 @@ function buildControllerForSealed(
     readonly fixtureSigningTeam?: string
     readonly locale?: 'en' | 'zh'
     readonly osEdge?: Partial<QualificationOsEdge>
+    readonly accumulator?: QualificationSessionAccumulator
   },
 ): DesktopAssistQualificationController {
   const signingMode = options.signingMode ?? 'internal-adhoc'
@@ -809,6 +827,7 @@ function buildControllerForSealed(
     ops,
     operatorInteractive: true,
     fixtureSigningTeam: expectedTeam,
+    ...(options.accumulator === undefined ? {} : { accumulator: options.accumulator }),
     ...(options.locale === undefined ? {} : { locale: options.locale }),
   })
 }
@@ -876,11 +895,19 @@ export function mountReadinessQualificationHook(
   }
 
   const signingMode = options.signingMode ?? 'internal-adhoc'
+  const sessionBuildIdentity = inspectSealedBuildIdentity(
+    sealed,
+    signingMode,
+    options.expectedTeamId,
+    options.osEdge,
+  )
+  const accumulator = createQualificationSessionAccumulator(sessionBuildIdentity)
   const disposeAc = new AbortController()
   const activeRuns = new Set<Promise<unknown>>()
   ctx.effect(() => async () => {
     disposeAc.abort()
     await Promise.allSettled([...activeRuns])
+    accumulator.clear()
   }, 'desktop-operation.assist-p0-qualification-lifecycle')
 
   ctx.inject(['commands'], (commandCtx) => {
@@ -888,7 +915,7 @@ export function mountReadinessQualificationHook(
       definitionId: ASSIST_QUALIFY_COMMAND_DEFINITION_ID,
       name: 'assist-p0-qualify',
       description: 'Internal-readiness P0 qualification against pinned disposable two-window fixture only.',
-      input: { hint: 'status | <line266-scenario-id>' },
+      input: { hint: 'status | summary | <line266-scenario-id>' },
       recordInput: false,
       handler: async (invocation): Promise<CommandResult> => {
         const combinedSignal = AbortSignal.any([invocation.signal, disposeAc.signal])
@@ -899,6 +926,12 @@ export function mountReadinessQualificationHook(
           }
         }
         const token = invocation.rawInput.trim()
+        if (token === 'summary') {
+          return {
+            kind: 'success',
+            text: JSON.stringify(accumulator.getSummary()),
+          }
+        }
         if (token === '' || token === 'status') {
           const readiness = readinessService.inspectCarrierReadiness(signingMode, options.expectedTeamId)
           const buildIdentity = inspectSealedBuildIdentity(
@@ -917,6 +950,7 @@ export function mountReadinessQualificationHook(
               buildIdentity,
               readiness,
               diagnostic: diag,
+              summary: accumulator.getSummary(),
             }),
           }
         }
@@ -924,10 +958,10 @@ export function mountReadinessQualificationHook(
         if (scenarioId === undefined) {
           return {
             kind: 'error',
-            text: `desktop-assist-qualification: unknown scenario '${token}'; allowed values are 'status' or one of: ${QUALIFICATION_SCENARIO_IDS.join(', ')}`,
+            text: `desktop-assist-qualification: unknown scenario '${token}'; allowed values are 'status', 'summary', or one of: ${QUALIFICATION_SCENARIO_IDS.join(', ')}`,
           }
         }
-        const controller = buildControllerForSealed(sealed, readinessService, options)
+        const controller = buildControllerForSealed(sealed, readinessService, { ...options, accumulator })
         const runPromise = controller.runScenario(scenarioId, { signal: combinedSignal })
         activeRuns.add(runPromise)
         try {

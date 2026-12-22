@@ -452,16 +452,30 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
       signal: signal ?? new AbortController().signal,
     })
 
-    /* 1. Status subcommand returns real inspected build identity, readiness, and diagnostic counts. */
+    /* 1. Status & summary subcommands return real inspected build identity, readiness, and in-memory aggregate counts. */
     const statusRes = await invoke('status')
     expect(statusRes.kind).toBe('success')
     const statusJson = JSON.parse(statusRes.text ?? '{}') as {
       readonly profile?: string
       readonly buildIdentity?: { readonly appVersion?: string; readonly helperCdHash?: string }
+      readonly summary?: { readonly releaseQualificationEligible?: boolean; readonly notRun?: number }
     }
     expect(statusJson.profile).toBe(ASSIST_READINESS_DIAGNOSTIC_PROFILE)
     expect(statusJson.buildIdentity?.appVersion).toBe('0.2.1 (77)')
     expect(statusJson.buildIdentity?.helperCdHash).toBe(VALID_CDHASH)
+    expect(statusJson.summary?.releaseQualificationEligible).toBe(false)
+    expect(statusJson.summary?.notRun).toBe(6)
+
+    const summaryResBefore = await invoke('summary')
+    expect(summaryResBefore.kind).toBe('success')
+    const summaryBefore = JSON.parse(summaryResBefore.text ?? '{}') as {
+      readonly executed?: number
+      readonly requiredSkipped?: number
+      readonly releaseQualificationEligible?: boolean
+    }
+    expect(summaryBefore.executed).toBe(0)
+    expect(summaryBefore.requiredSkipped).toBe(6)
+    expect(summaryBefore.releaseQualificationEligible).toBe(false)
 
     /* 2. Arbitrary/unknown target fails closed. */
     const badRes = await invoke('com.apple.TextEdit')
@@ -1267,6 +1281,24 @@ describe('Octopus Desktop Assistance P0 real Host command & concrete Darwin qual
     const defaultEdge = createDefaultQualificationOsEdge()
     expect(defaultEdge.pid()).toBe(process.pid)
     expect(defaultEdge.nowMonotonicNs()).toBeGreaterThan(0)
+
+    /* Targeted checkProcessAliveCount uses `/bin/ps -o pid= -p <pid>` only on owned valid PIDs. */
+    const psAliveCalls: string[][] = []
+    const aliveOps = createDarwinQualificationRuntimeOps(sealed, {
+      dshHome: () => dshHome,
+      osEdge: makeFakeEdge({
+        spawnSync: (cmd, args) => {
+          psAliveCalls.push([cmd, ...args])
+          if (cmd === '/bin/ps' && args[3] === '2200') return { status: 0, stdout: '  2200\n', stderr: '' }
+          return { status: 1, stdout: '', stderr: '' }
+        },
+      }),
+    })
+    expect(await aliveOps.checkProcessAliveCount!([2200, 2200, 2201, 1, -5])).toBe(1)
+    expect(psAliveCalls).toEqual([
+      ['/bin/ps', '-o', 'pid=', '-p', '2200'],
+      ['/bin/ps', '-o', 'pid=', '-p', '2201'],
+    ])
     const tmpEdgeDir = defaultEdge.mkdtempSync(join(defaultEdge.tmpdir(), 'assist-edge-default-'))
     const f1 = join(tmpEdgeDir, 'a.txt')
     writeFileSync(f1, 'ok')

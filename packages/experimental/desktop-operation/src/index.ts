@@ -222,8 +222,10 @@ export {
 } from './assist-host.ts'
 export {
   createPinnedReadinessHostService,
+  createQualificationSessionAccumulator,
   createReadinessDiagnosticSealedPolicy,
   decodeQualificationControlHostEvent,
+  decodeQualificationTelemetryHostEvent,
   DesktopAssistQualificationController,
   evaluateQualificationEvidence,
   isSealedReadinessDiagnosticPolicy,
@@ -259,7 +261,9 @@ export {
 } from './assist-qualification-runtime.ts'
 export type {
   DecodedQualificationControlHostEvent,
+  DecodedQualificationTelemetryHostEvent,
   DelayedSetterMatrixObservation,
+  DelayedSetterTrialRecord,
   DisposableFixtureProcessProbe,
   DisposableFixtureStateSnapshot,
   DualDisplayIsolationObservation,
@@ -269,6 +273,7 @@ export type {
   OwnedDisposableFixtureReapResult,
   ParsedFixtureEventLog,
   ParsedWorkerSessionLog,
+  QualificationAggregateSummary,
   QualificationBuildIdentity,
   QualificationControlAction,
   QualificationControllerOptions,
@@ -282,6 +287,7 @@ export type {
   QualificationScenarioId,
   QualificationScenarioResult,
   QualificationScenarioSpec,
+  QualificationSessionAccumulator,
   TauriShellStallObservation,
   TccPermutationId,
   TccPermutationObservation,
