@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -634,42 +634,447 @@ export async function verifyInstalledMacosDesktopAssist(appTarget) {
     probeOk ? JSON.stringify(probe.permissions ?? {}) : `probe failed: ${probeRes.stdout}\n${probeRes.stderr}`,
   )
 
-  /* 6. Required Plan Line 266 interactive / live installed P0 scenarios — NEVER faked or silently passed! */
+  /* 6. App-wide duplicate helper check (must be exact 2 binaries, only inside Contents/Helpers/). */
+  const foundAssistBins = []
+  const walkApp = (dir) => {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry)
+      const st = lstatSync(full)
+      if (st.isDirectory()) walkApp(full)
+      else if (entry === 'octopus-assist-helper' || entry === 'octopus-assist-diagnostic-fixture') {
+        foundAssistBins.push(full)
+      }
+    }
+  }
+  walkApp(app)
+  recordCase(
+    'app-wide-single-helper-closure',
+    true,
+    foundAssistBins.length === 2 ? 'passed' : 'failed',
+    foundAssistBins.length === 2
+      ? 'exact 2 native assist binaries located solely in Contents/Helpers/'
+      : `found ${String(foundAssistBins.length)} assist binaries: ${foundAssistBins.join(', ')}`,
+  )
+
+  /* 7. Noninteractive seeded Host, default-off policy, reserved preset guard, live cold history, and fail-closed carrier refusal
+        executed inside the installed .app's own bundled Node against its sealed harness/node_modules closure! */
+  const harnessNm = join(app, 'Contents/Resources/resources/harness/node_modules')
+  const scratchRoot = mkdtempSync(join(tmpdir(), 'octopus-installed-assist-'))
+  try {
+    const seededHostHome = join(scratchRoot, 'seeded-home')
+    const seededAppData = join(scratchRoot, 'seeded-app-data')
+    mkdirSync(seededHostHome, { recursive: true, mode: 0o700 })
+    mkdirSync(seededAppData, { recursive: true, mode: 0o700 })
+    const seededScript = join(scratchRoot, 'run-seeded-host.mjs')
+    writeFileSync(
+      seededScript,
+      `
+import assert from 'node:assert/strict'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+
+const harnessNm = process.argv[2]
+const home = process.argv[3]
+const appData = process.argv[4]
+const req = createRequire(join(harnessNm, '_anchor.cjs'))
+const importPkg = (name) => import(pathToFileURL(req.resolve(name)).href)
+
+const { Context } = await importPkg('@deepseek-ai/cordis')
+const { default: Loader } = await importPkg('@deepseek-ai/cordis-plugin-loader')
+const { default: AgentRegistry } = await importPkg('@deepseek-ai/dsh-agent')
+const { default: AgentPresetRegistry } = await importPkg('@deepseek-ai/dsh-agent-preset-registry')
+const { SessionId } = await importPkg('@deepseek-ai/dsh-session')
+const { default: SessionProjectionRegistry } = await importPkg('@deepseek-ai/dsh-session-projection')
+const desktopOp = await import(pathToFileURL(join(harnessNm, '@deepseek-ai/dsh-experimental-desktop-operation/lib/index.js')).href)
+
+const ctx = new Context()
+ctx.baseUrl = pathToFileURL(join(harnessNm, '_anchor.mjs')).href
+await ctx.plugin(Loader)
+await ctx.plugin(SessionProjectionRegistry)
+await ctx.plugin(AgentRegistry)
+await ctx.plugin(AgentPresetRegistry, { default: 'standard' })
+const fiber = ctx.plugin({
+  name: 'desktop-operation',
+  inject: ['agentPresets'],
+  apply: desktopOp.apply,
+}, desktopOp.Config({
+  appDataDirectory: appData,
+  assetDirectory: join(home, 'missing-assets'),
+  statusTimeoutMs: 500,
+}))
+await fiber
+
+const roster = await ctx.agentPresets.list()
+assert.equal(roster.some(r => r.id === 'desktop-operation'), true, 'legacy desktop-operation preset must stay listed')
+assert.equal(roster.some(r => r.id === 'desktop-assist'), false, 'desktop-assist must stay unlisted')
+assert.equal(ctx.desktopAssist.policy.guideEnabled, false, 'guideEnabled must default off')
+assert.equal(ctx.desktopAssist.policy.editEnabled, false, 'editEnabled must default off')
+assert.equal(ctx.desktopAssist.policy.imageAssistEnabled, false, 'imageAssistEnabled must default off')
+
+let reservedRejected = false
+try { await ctx.agentPresets.resolve('desktop-assist') } catch { reservedRejected = true }
+assert.equal(reservedRejected, true, 'generic resolve(desktop-assist) must fail')
+
+const emptyOverview = await ctx.desktopAssist.readColdHistoryOverview()
+assert.equal(emptyOverview.status, 'empty-first-use', 'clean first use must report empty-first-use without creating DB')
+
+const policy = ctx.agentPresets.readOnlyHistoryPolicyFor('desktop-assist')
+assert.ok(policy, 'readOnlyHistoryPolicyFor(desktop-assist) must be registered')
+assert.equal(policy.evaluateHeader({ version: 4, id: SessionId('s-none'), createdAt: 1, isSeeded: false, agentPreset: 'desktop-assist' }).visible, false)
+
+const refusal = await ctx.desktopAssist.launchTask({
+  mode: 'guide',
+  taskText: 'Check fields',
+  targetPid: process.pid,
+  targetBundleId: 'dev.octopus.two-window',
+  targetSigningTeam: 'adhoc',
+  targetVersion: '1.0',
+  appDisplayName: 'Fixture',
+})
+assert.equal(refusal.ok, false)
+assert.equal(refusal.code, 'POLICY_DISABLED')
+
+const readiness = ctx.desktopAssist.inspectCarrierReadiness()
+assert.equal(readiness.sealedBundleDetected, true, 'installed bundled Node must detect sealed .app bundle')
+assert.equal(readiness.shellLivenessChannelAttached, false, 'must fail closed without authentic Tauri shell liveness')
+
+await fiber.dispose()
+assert.equal(ctx.agentPresets.readOnlyHistoryPolicyFor('desktop-assist'), undefined, 'disposal must unregister policy')
+await ctx.fiber.dispose()
+process.stdout.write(JSON.stringify({ ok: true, sealedBundleDetected: readiness.sealedBundleDetected }) + '\\n')
+`,
+    )
+    const seededRes = spawnSync(
+      nodeBin,
+      [seededScript, harnessNm, seededHostHome, seededAppData],
+      {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: { DSH_HOME: seededHostHome, OCTOPUS_APP_DATA: seededAppData, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+      },
+    )
+    let seededOk = false
+    if (seededRes.status === 0) {
+      try {
+        seededOk = JSON.parse(seededRes.stdout.trim()).ok === true
+      } catch { /* invalid JSON */ }
+    }
+    recordCase(
+      'seeded-host-default-off-and-cold-history',
+      true,
+      seededOk ? 'passed' : 'failed',
+      seededOk
+        ? 'installed plugin mounted default-off DesktopAssistService, reserved guard, live cold history, and fail-closed carrier checks'
+        : `seeded host failed (status=${String(seededRes.status)}): ${seededRes.stderr || seededRes.stdout}`,
+    )
+
+    /* 8. Real sealed Cordis AgentLoop + JsonlSessionPersistence (_no-cwd) E2E inside installed bundled Node! */
+    const workerHome = join(scratchRoot, 'worker-home')
+    mkdirSync(workerHome, { recursive: true, mode: 0o700 })
+    const workerE2eScript = join(scratchRoot, 'run-installed-worker-e2e.mjs')
+    writeFileSync(
+      workerE2eScript,
+      `
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+
+const harnessNm = process.argv[2]
+const workerJs = process.argv[3]
+const home = process.argv[4]
+const req = createRequire(join(harnessNm, '_anchor.cjs'))
+const importPkg = (name) => import(pathToFileURL(req.resolve(name)).href)
+
+const { Context } = await importPkg('@deepseek-ai/cordis')
+const { SessionId } = await importPkg('@deepseek-ai/dsh-session')
+const { default: JsonlSessionPersistence } = await importPkg('@deepseek-ai/dsh-session-persistence-jsonl')
+const workerMod = await import(pathToFileURL(workerJs).href)
+
+writeFileSync(join(home, '.credentials.yaml'), 'version: 1\\nrefs:\\n  deepseek-official-api-key: installed-e2e-key\\n')
+writeFileSync(join(home, '.anonymous-user-id'), '12345678-1234-4123-8123-123456789abc\\n')
+
+let turn = 0
+const srv = createServer((reqHttp, res) => {
+  const chunks = []
+  reqHttp.on('data', c => chunks.push(c))
+  reqHttp.on('end', () => {
+    turn += 1
+    res.setHeader('content-type', 'text/event-stream')
+    const send = (evts) => res.end(evts.map(e => 'event: ' + e.type + '\\ndata: ' + JSON.stringify(e) + '\\n\\n').join(''))
+    if (turn === 1) {
+      send([
+        { type: 'message_start', message: { id: 'm1', model: 'deepseek-flash', usage: { input_tokens: 10, output_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu1', name: 'propose_edit', input: {} } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ controlRef: 'ctrl_0_0_r1', requestedValue: 'DeptA' }) } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+        { type: 'message_stop' },
+      ])
+    } else {
+      send([
+        { type: 'message_start', message: { id: 'm2', model: 'deepseek-flash', usage: { input_tokens: 10, output_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Installed worker edit verified.' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } },
+        { type: 'message_stop' },
+      ])
+    }
+  })
+})
+srv.listen(0, '127.0.0.1')
+await once(srv, 'listening')
+const port = srv.address().port
+const endpoint = 'http://127.0.0.1:' + String(port) + '/anthropic/v1/messages'
+const routeDigest = createHash('sha256').update(JSON.stringify({
+  providerId: 'deepseek-official',
+  modelId: 'deepseek-flash',
+  canonicalEndpointUrl: endpoint,
+  adapterId: 'llm-deepseek',
+  credentialRef: 'deepseek-official-api-key',
+  isLoopbackHttp: true,
+})).digest('hex')
+const taskText = 'Fill DeptA in Window 1'
+const taskTextDigest = createHash('sha256').update(taskText, 'utf8').digest('hex')
+
+const helper = {
+  async observeApp() {
+    return {
+      ok: true,
+      revocationSeq: 1,
+      secureReadsAttempted: 0,
+      windows: [{
+        windowIndex: 0,
+        title: '报名表草稿',
+        document: 'form.draft',
+        controls: [{
+          windowIndex: 0,
+          role: 'AXTextField',
+          identifier: 'fixture-dept-field',
+          staticLabel: '部门',
+          enabled: true,
+          focused: false,
+          editable: true,
+          isEmpty: true,
+          localValueSha256: createHash('sha256').update('').digest('hex'),
+        }],
+      }],
+    }
+  },
+  async pointToControl() { return { ok: true, fallbackToText: true, detail: 'text' } },
+  async proposeEdit(input) {
+    assert.equal(input.expectedWindowTitle, '报名表草稿')
+    assert.equal(input.expectedDocument, 'form.draft')
+    return { outcome: 'verified', detail: 'matched' }
+  },
+}
+
+const result = await workerMod.runSealedAssistWorkerSession({
+  dshHome: home,
+  sessionId: 'sess-installed-1',
+  policy: {
+    guideEnabled: true,
+    editEnabled: true,
+    imageAssistEnabled: false,
+    launchTicketTtlMs: 30000,
+    confirmationTimeoutMs: 60000,
+    helperHandshakeTimeoutMs: 2500,
+    helperHeartbeatMs: 750,
+    helperHeartbeatMissLimit: 3,
+    helperShutdownGraceMs: 1500,
+    axMessagingTimeoutMs: 1000,
+    readbackTimeoutMs: 2000,
+    inputQuietMs: 1000,
+    maxObservationNodes: 150,
+    maxObservationBytes: 24576,
+    maxCropPixels: 1048576,
+    maxCropBytes: 1048576,
+    actionBusyTimeoutMs: 100,
+    replacementReconcileAttemptMs: 1000,
+    editAllowlist: [{
+      bundleId: 'dev.octopus.two-window',
+      signingTeam: 'adhoc',
+      minVersion: '1.0',
+      maxVersion: '2.0',
+      controlRole: 'AXTextField',
+    }],
+    approvedRoutes: [{
+      providerId: 'deepseek-official',
+      modelId: 'deepseek-flash',
+      endpointUrl: endpoint,
+      adapterId: 'llm-deepseek',
+      credentialRef: 'deepseek-official-api-key',
+      allowLoopbackHttp: true,
+    }],
+  },
+  ticket: {
+    ticketId: 't-inst-1',
+    issuedAtMs: Date.now(),
+    taskText,
+    taskTextDigest,
+    targetPid: 4242,
+    targetStartTimeMs: 1000,
+    targetBundleId: 'dev.octopus.two-window',
+    targetSigningTeam: 'adhoc',
+    targetVersion: '1.0',
+    appDisplayName: 'Two Window Fixture',
+    mode: 'edit',
+    imagePolicy: 'text-only',
+    route: {
+      providerId: 'deepseek-official',
+      modelId: 'deepseek-flash',
+      canonicalEndpointUrl: endpoint,
+      adapterId: 'llm-deepseek',
+      credentialRef: 'deepseek-official-api-key',
+      isLoopbackHttp: true,
+      routeDigest,
+    },
+    observerHealthy: true,
+    channelAuthDigest: 'digest',
+  },
+  helper,
+})
+srv.close()
+assert.equal(result.verifiedEdits, 1)
+assert.equal(result.text, 'Installed worker edit verified.')
+
+const readerCtx = new Context()
+await readerCtx.plugin(JsonlSessionPersistence, { root: join(home, 'sessions') })
+const listed = await readerCtx.sessionPersistence.list()
+assert.equal(listed.some(e => e.header.id === 'sess-installed-1'), true)
+const h = await readerCtx.sessionPersistence.open(SessionId('sess-installed-1'), 'read')
+const { events } = await h.read()
+assert.equal(h.header.agentPreset, 'desktop-assist')
+assert.equal(h.header.cwd, undefined)
+assert.equal(events.some(e => e.type === 'tool/result'), true)
+await h.close()
+await readerCtx.fiber.dispose()
+process.stdout.write(JSON.stringify({ ok: true, verifiedEdits: result.verifiedEdits, eventCount: events.length }) + '\\n')
+`,
+    )
+    const wrkE2eRes = spawnSync(
+      nodeBin,
+      [workerE2eScript, harnessNm, workerJs, workerHome],
+      {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: { DSH_HOME: workerHome, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+      },
+    )
+    let wrkE2eOk = false
+    if (wrkE2eRes.status === 0) {
+      try {
+        wrkE2eOk = JSON.parse(wrkE2eRes.stdout.trim()).ok === true
+      } catch { /* invalid JSON */ }
+    }
+    recordCase(
+      'sealed-cordis-worker-e2e-and-jsonl-readback',
+      true,
+      wrkE2eOk ? 'passed' : 'failed',
+      wrkE2eOk
+        ? 'installed bundled Node ran real Cordis AgentLoop edit + verified _no-cwd JsonlSessionPersistence readback'
+        : `installed worker E2E failed (status=${String(wrkE2eRes.status)}): ${wrkE2eRes.stderr || wrkE2eRes.stdout}`,
+    )
+
+    /* 9. Real supervisor CLI enforcement in installed bundled Node (corrupt active-teardown.json & helper path mismatch refused)! */
+    const supAppData = join(scratchRoot, 'sup-app-data')
+    mkdirSync(join(supAppData, 'assist-runs'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(supAppData, 'assist-runs/active-teardown.json'), '{corrupt-json')
+    const supDriver = join(scratchRoot, 'run-sup-neg.mjs')
+    writeFileSync(
+      supDriver,
+      `
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+
+const nodeBin = process.argv[2]
+const supJs = process.argv[3]
+const helperBin = process.argv[4]
+const appData = process.argv[5]
+
+const runLaunch = async (payload) => {
+  const child = spawn(nodeBin, [supJs, '--supervised-control-fd', '3'], {
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    env: { OCTOPUS_APP_DATA: appData, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+  })
+  let stderr = ''
+  child.stderr.on('data', d => { stderr += d.toString('utf8') })
+  child.stdio[3].end(JSON.stringify(payload) + '\\n')
+  const [code] = await once(child, 'exit')
+  return { code, stderr }
+}
+
+const corruptRes = await runLaunch({
+  type: 'launch',
+  helperPath: helperBin,
+  helperArgs: ['--probe'],
+  signingMode: 'internal-adhoc',
+  canonicalAppDataDir: appData,
+  policy: { guideEnabled: true },
+})
+assert.equal(corruptRes.code, 1, 'corrupt active-teardown.json must refuse launch with exit 1: ' + corruptRes.stderr)
+
+const mismatchRes = await runLaunch({
+  type: 'launch',
+  helperPath: '/tmp/untrusted-helper',
+  helperArgs: ['--probe'],
+  signingMode: 'internal-adhoc',
+  canonicalAppDataDir: appData,
+  policy: { guideEnabled: true },
+})
+assert.equal(mismatchRes.code, 1, 'mismatched helperPath outside .app must refuse launch with exit 1: ' + mismatchRes.stderr)
+process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
+`,
+    )
+    const supNegRes = spawnSync(
+      nodeBin,
+      [supDriver, nodeBin, supervisorJs, helperBin, supAppData],
+      { encoding: 'utf8', timeout: 15_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } },
+    )
+    let supNegOk = false
+    if (supNegRes.status === 0) {
+      try {
+        supNegOk = JSON.parse(supNegRes.stdout.trim()).ok === true
+      } catch { /* invalid JSON */ }
+    }
+    recordCase(
+      'supervisor-corrupt-teardown-and-path-refusal',
+      true,
+      supNegOk ? 'passed' : 'failed',
+      supNegOk
+        ? 'installed assist-supervisor.js rejected corrupt active-teardown.json and untrusted helperPath with exit 1'
+        : `installed supervisor negative checks failed (status=${String(supNegRes.status)}): ${supNegRes.stderr || supNegRes.stdout}`,
+    )
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true })
+  }
+
+  /* 10. Genuine human-origin / OS-TCC / full Tauri carrier scenarios — NEVER faked or bypassed by a PASS flag! */
   const hasAx = probe.permissions?.accessibility === true
   const hasIm = probe.permissions?.inputMonitoring === true
   const hasSr = probe.permissions?.screenRecording === true
 
   recordCase(
-    'line266-native-start-and-control-bar',
-    true,
-    'skipped',
-    'interactive native Start modal (silence, close, text-only toggle) and floating control bar Stop/Take-over/Resume require isolated interactive GUI desktop session',
-  )
-  recordCase(
-    'line266-two-window-live-sequential-edits',
+    'line266-human-origin-start-bar-and-two-window-fixture',
     true,
     'skipped',
     hasAx && hasIm
-      ? 'live two-window installed Companion+Agent+Helper run not yet executed in headless verifier'
-      : `unavailable OS permissions (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)})`,
+      ? 'requires interactive human-origin Start modal & floating NativeControlBarView session against disposable two-window fixture (synthetic Start forbidden)'
+      : `missing installed OS permissions (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)})`,
   )
   recordCase(
-    'line266-permission-revocation-matrix',
+    'line266-tcc-revocation-and-tauri-shell-liveness-hang',
     true,
     'skipped',
-    `installed permission revocation matrix (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)}) requires isolated TCC environment`,
-  )
-  recordCase(
-    'line266-hung-shell-and-crash-reconciliation',
-    true,
-    'skipped',
-    'installed Companion hung-shell and replacement crash reconciliation requires full installed Tauri+Companion run',
-  )
-  recordCase(
-    'line266-profile-isolation-and-cold-history',
-    true,
-    'skipped',
-    'installed seeded-app writable-profile isolation and cold read-only history inspection require full installed Companion session',
+    `requires isolated TCC permission revocation toggles and an authenticated upstream Tauri shell liveness channel (accessibility=${String(hasAx)}, inputMonitoring=${String(hasIm)}, screenRecording=${String(hasSr)})`,
   )
 
   const executed = cases.filter(c => c.status === 'passed' || c.status === 'failed').length
