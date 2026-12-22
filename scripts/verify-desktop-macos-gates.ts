@@ -24,7 +24,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { payloadDigest, validateReleaseManifest, type DesktopReleaseManifest } from './desktop-release-manifest.ts'
 import { verifyDesktopBundleSignatures } from './sign-desktop-macos.ts'
@@ -328,13 +328,14 @@ export function resolveMacosVerificationContext(input: {
 
   if (operatorReadiness) {
     rejectConflictingOperatorEnv(env)
-    if (!explicitPhase) {
-      throw new Error('Operator-readiness verification requires explicit --phase prepare (never implicit default)')
+    const explicitOpPhase = input.phase?.trim() || ''
+    if (!explicitOpPhase) {
+      throw new Error('Operator-readiness verification requires explicit --phase prepare (environment-only phase is not accepted)')
     }
-    const opPhase = parsePhase(explicitPhase)
-    const explicitOpMode = input.mode?.trim() || env.DSH_DESKTOP_VERIFY_MODE?.trim() || ''
+    const opPhase = parsePhase(explicitOpPhase)
+    const explicitOpMode = input.mode?.trim() || ''
     if (!explicitOpMode) {
-      throw new Error('Operator-readiness verification requires explicit --mode internal')
+      throw new Error('Operator-readiness verification requires explicit --mode internal (environment-only mode is not accepted)')
     }
     const opMode = parseBuildMode(explicitOpMode)
     if (opPhase !== 'prepare' || opMode !== 'internal') {
@@ -343,10 +344,17 @@ export function resolveMacosVerificationContext(input: {
     if (input.teamId?.trim()) {
       throw new Error('Operator-readiness verification forbids a public Developer ID Team ID')
     }
-    const opCuaRaw = input.cuaMode?.trim() || env.DSH_DESKTOP_CUA_MODE?.trim() || 'bundled'
-    const opCuaMode = parseCuaMode(opCuaRaw)
+    const explicitOpCua = input.cuaMode?.trim() || ''
+    if (!explicitOpCua) {
+      throw new Error('Operator-readiness verification requires explicit --cua-mode bundled|download-prep (environment-only Cua mode is not accepted)')
+    }
+    const opCuaMode = parseCuaMode(explicitOpCua)
     if (opCuaMode === 'excluded-baseline') {
       throw new Error('Operator-readiness verification requires an assistance-bearing payload (bundled or download-prep), never excluded-baseline')
+    }
+    const envCuaMode = env.DSH_DESKTOP_CUA_MODE?.trim() || ''
+    if (envCuaMode && envCuaMode !== opCuaMode) {
+      throw new Error(`Operator-readiness verification conflicts with DSH_DESKTOP_CUA_MODE=${envCuaMode} (expected ${opCuaMode})`)
     }
     return {
       phase: 'prepare',
@@ -710,13 +718,35 @@ function assertCuaModePayloadMatches(root: string, cuaMode: 'bundled' | 'downloa
   }
 }
 
+function resolveSafeOperatorReceiptPath(app: string): { readonly root: string; readonly receiptPath: string } {
+  const root = resolve(app)
+  const parentDir = dirname(root)
+  const appName = basename(root)
+  if (!appName || appName === '.' || appName === '..') {
+    throw new Error(`Invalid operator-readiness application path: ${app}`)
+  }
+  const parentStat = lstatSync(parentDir)
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new Error(`Operator-readiness parent directory must be a physical directory, not a symlink: ${parentDir}`)
+  }
+  const appStat = lstatSync(root)
+  if (appStat.isSymbolicLink() || !appStat.isDirectory()) {
+    throw new Error(`Operator-readiness application bundle must be a physical directory, not a symlink: ${root}`)
+  }
+  const receiptPath = join(parentDir, `${appName}.operator-readiness.json`)
+  if (dirname(receiptPath) !== parentDir || basename(receiptPath) !== `${appName}.operator-readiness.json`) {
+    throw new Error(`Refusing unexpected operator-readiness receipt path: ${receiptPath}`)
+  }
+  return { root, receiptPath }
+}
+
 /**
  * Verify a local internal `arm64` operator-readiness `.app` bundle: validates explicit local
- * `prepare` + `internal` context, exact pinned readiness `manifest.json` policy and all 7 sealed
- * file SHA-256 digests (including the compiled ad-hoc signed `OctopusTwoWindowFixture` binary),
- * enforces exact single-slice `arm64` Mach-O architecture, exact `Info.plist`, matching Cua mode
- * payload, strict ad-hoc `codesign` signatures on both fixture `.app` and fixture executable
- * (rejecting any non-adhoc Team ID), and rejects any promotable `.prepared.json` seal.
+ * `prepare` + `internal` context (no hidden defaults or env-only fallback), exact pinned readiness
+ * `manifest.json` policy and all 7 sealed file SHA-256 digests (including the compiled ad-hoc signed
+ * `OctopusTwoWindowFixture` binary), enforces exact single-slice `arm64` Mach-O architecture, exact
+ * `Info.plist`, matching Cua mode payload, strict ad-hoc `codesign` signatures on both fixture `.app`
+ * and fixture executable (rejecting any non-adhoc Team ID), and rejects any promotable `.prepared.json` seal.
  * @param app - path to assembled local operator-readiness `.app` bundle.
  * @param options - explicit phase/mode/arch/cuaMode context, env, and optional injectable spawn runner.
  * @returns verified operator-readiness identity facts.
@@ -724,22 +754,22 @@ function assertCuaModePayloadMatches(root: string, cuaMode: 'bundled' | 'downloa
 export function verifyOperatorReadinessBundle(
   app: string,
   options: {
-    readonly phase?: string
-    readonly mode?: string
-    readonly arch?: MacosArch
-    readonly cuaMode?: MacosCuaMode
+    readonly phase: MacosVerifyPhase
+    readonly mode: MacosBuildMode
+    readonly arch: MacosArch
+    readonly cuaMode: MacosCuaMode
     readonly env?: NodeJS.ProcessEnv
     readonly runSpawn?: SpawnSyncLike
-  } = {},
+  },
 ): OperatorReadinessVerification {
   const ctx = resolveMacosVerificationContext({
-    phase: options.phase ?? 'prepare',
-    mode: options.mode ?? 'internal',
-    ...(options.cuaMode === undefined ? {} : { cuaMode: options.cuaMode }),
+    phase: options.phase,
+    mode: options.mode,
+    cuaMode: options.cuaMode,
     operatorReadiness: true,
     ...(options.env === undefined ? {} : { env: options.env }),
   })
-  const arch = options.arch ?? 'arm64'
+  const arch = parseArch(options.arch)
   const cuaMode = ctx.cuaMode
   if (arch !== 'arm64') {
     throw new Error(`Operator-readiness bundle verification requires arm64 (got ${arch})`)
@@ -752,7 +782,8 @@ export function verifyOperatorReadinessBundle(
   if (!existsSync(root)) {
     throw new Error(`Operator-readiness application bundle not found: ${root}`)
   }
-  const preparedSealPath = `${root}.prepared.json`
+  const { root: verifiedRoot } = resolveSafeOperatorReceiptPath(root)
+  const preparedSealPath = `${verifiedRoot}.prepared.json`
   try {
     lstatSync(preparedSealPath)
     throw new Error(`Operator-readiness bundle must not carry a promotable preparation seal: ${preparedSealPath}`)
@@ -760,7 +791,7 @@ export function verifyOperatorReadinessBundle(
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
   }
 
-  assertCuaModePayloadMatches(root, cuaMode, arch)
+  assertCuaModePayloadMatches(verifiedRoot, cuaMode, arch)
 
   const rootReal = realpathSync(root)
   const assistDir = join(root, 'Contents/Resources/resources/assist')
@@ -932,8 +963,21 @@ function writePrivateRegularFileAtomically(targetPath: string, content: string):
   }
 }
 
+function invalidatePriorRegularReceipt(receiptPath: string): void {
+  try {
+    const existing = lstatSync(receiptPath)
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(`Refusing to invalidate or overwrite non-regular or symlinked operator-readiness receipt: ${receiptPath}`)
+    }
+    unlinkSync(receiptPath)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+  }
+}
+
 /**
- * Verify a local internal `arm64` operator-readiness `.app` bundle, run the real 14-case
+ * Invalidate any prior regular private receipt for an allowed fresh direct record attempt,
+ * verify the local internal `arm64` operator-readiness `.app` bundle, run the real 14-case
  * unattended `--assist-smoke` gate once (never trusting injected JSON or static metadata alone),
  * and atomically write a fresh private (`0o600`), hash-bound, non-distributable receipt to
  * `<app>.operator-readiness.json`. Never writes `<app>.prepared.json` and never reports physical P0 qualification.
@@ -944,8 +988,8 @@ function writePrivateRegularFileAtomically(targetPath: string, content: string):
 export function recordOperatorReadinessReceipt(
   app: string,
   options: {
-    readonly phase?: string
-    readonly mode?: string
+    readonly phase: MacosVerifyPhase
+    readonly mode: MacosBuildMode
     readonly arch: MacosArch
     readonly cuaMode: MacosCuaMode
     readonly env?: NodeJS.ProcessEnv
@@ -955,17 +999,32 @@ export function recordOperatorReadinessReceipt(
     readonly runSmokeSpawn?: SpawnSyncLike
   },
 ): { readonly receiptPath: string; readonly receipt: OperatorReadinessReceipt } {
-  if (options.arch !== 'arm64') {
-    throw new Error(`Operator-readiness receipt requires arm64 (got ${options.arch})`)
+  /* Validate explicit allowed context BEFORE touching any existing receipt on disk. */
+  const ctx = resolveMacosVerificationContext({
+    phase: options.phase,
+    mode: options.mode,
+    cuaMode: options.cuaMode,
+    operatorReadiness: true,
+    ...(options.env === undefined ? {} : { env: options.env }),
+  })
+  const arch = parseArch(options.arch)
+  if (arch !== 'arm64') {
+    throw new Error(`Operator-readiness receipt requires arm64 (got ${arch})`)
   }
-  if (options.cuaMode === 'excluded-baseline') {
+  if (ctx.cuaMode === 'excluded-baseline') {
     throw new Error('Operator-readiness receipt is forbidden in excluded-baseline mode')
   }
-  const verified = verifyOperatorReadinessBundle(app, {
-    ...(options.phase === undefined ? {} : { phase: options.phase }),
-    ...(options.mode === undefined ? {} : { mode: options.mode }),
-    arch: options.arch,
-    cuaMode: options.cuaMode,
+
+  /* Safely validate physical parent + app directory and invalidate any prior regular receipt
+     so a failed rerun (bundle check or smoke) can never verify using stale evidence. */
+  const { root, receiptPath } = resolveSafeOperatorReceiptPath(app)
+  invalidatePriorRegularReceipt(receiptPath)
+
+  const verified = verifyOperatorReadinessBundle(root, {
+    phase: ctx.phase,
+    mode: ctx.mode,
+    arch,
+    cuaMode: ctx.cuaMode,
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.runSpawn === undefined ? {} : { runSpawn: options.runSpawn }),
   })
@@ -1005,38 +1064,38 @@ export function recordOperatorReadinessReceipt(
     assistSmokeCaseCount: smokeSummary.passed,
     assistSmokeCaseIds: [...smokeSummary.caseIds],
   }
-  const receiptPath = `${verified.appPath}.operator-readiness.json`
   writePrivateRegularFileAtomically(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`)
   return { receiptPath, receipt }
 }
 
 /**
- * Re-verify a persisted `<app>.operator-readiness.json` receipt against independent expected
- * context, regular-file and owner-only (`0o600`) file permissions, live bundle bytes, manifest
- * SHA-256, exact arm64 fixture executable digest, and fixture code signatures, failing closed on any drift.
+ * Re-verify a persisted `<app>.operator-readiness.json` receipt against independent explicit
+ * context (no hidden defaults or env-only fallback), regular-file and owner-only (`0o600`) file
+ * permissions, live bundle bytes, manifest SHA-256, exact arm64 fixture executable digest, and
+ * fixture code signatures, failing closed on any drift.
  * @param app - path to operator-readiness `.app` bundle.
- * @param options - explicit expected Cua mode, phase/mode/arch context, and optional injectable spawn runner.
+ * @param options - explicit phase/mode/arch/expectedCuaMode context and optional injectable spawn runner.
  * @returns verified receipt object.
  */
 export function verifyOperatorReadinessReceipt(
   app: string,
   options: {
+    readonly phase: MacosVerifyPhase
+    readonly mode: MacosBuildMode
+    readonly arch: MacosArch
     readonly expectedCuaMode: MacosCuaMode
-    readonly phase?: string
-    readonly mode?: string
-    readonly arch?: MacosArch
     readonly env?: NodeJS.ProcessEnv
     readonly runSpawn?: SpawnSyncLike
   },
 ): OperatorReadinessReceipt {
   const ctx = resolveMacosVerificationContext({
-    phase: options.phase ?? 'prepare',
-    mode: options.mode ?? 'internal',
+    phase: options.phase,
+    mode: options.mode,
     cuaMode: options.expectedCuaMode,
     operatorReadiness: true,
     ...(options.env === undefined ? {} : { env: options.env }),
   })
-  const arch = options.arch ?? 'arm64'
+  const arch = parseArch(options.arch)
   if (arch !== 'arm64') {
     throw new Error(`Operator-readiness receipt verification requires arm64 (got ${arch})`)
   }
@@ -1044,8 +1103,7 @@ export function verifyOperatorReadinessReceipt(
     throw new Error('Operator-readiness receipt verification is forbidden in excluded-baseline mode')
   }
 
-  const root = resolve(app)
-  const receiptPath = `${root}.operator-readiness.json`
+  const { root, receiptPath } = resolveSafeOperatorReceiptPath(app)
   const st = lstatSync(receiptPath)
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error(`Operator-readiness receipt must be a regular non-symlink file: ${receiptPath}`)
@@ -1785,8 +1843,8 @@ async function runCli(argv: readonly string[]): Promise<void> {
     const parsed = parseStrictCliArgs(rest, new Set(['--phase', '--mode', '--arch', '--cua-mode']), emptySet)
     const [app] = parsed.positionals
     if (!app || parsed.positionals.length !== 1) throw new Error(usage)
-    const phase = requireFlag(parsed, '--phase', usage)
-    const mode = requireFlag(parsed, '--mode', usage)
+    const phase = parsePhase(requireFlag(parsed, '--phase', usage))
+    const mode = parseBuildMode(requireFlag(parsed, '--mode', usage))
     const arch = parseArch(requireFlag(parsed, '--arch', usage))
     const cuaMode = parseCuaMode(requireFlag(parsed, '--cua-mode', usage))
     const verified = verifyOperatorReadinessBundle(app, { phase, mode, arch, cuaMode })
@@ -1799,8 +1857,8 @@ async function runCli(argv: readonly string[]): Promise<void> {
     const parsed = parseStrictCliArgs(rest, new Set(['--phase', '--mode', '--arch', '--cua-mode']), emptySet)
     const [app] = parsed.positionals
     if (!app || parsed.positionals.length !== 1) throw new Error(usage)
-    const phase = requireFlag(parsed, '--phase', usage)
-    const mode = requireFlag(parsed, '--mode', usage)
+    const phase = parsePhase(requireFlag(parsed, '--phase', usage))
+    const mode = parseBuildMode(requireFlag(parsed, '--mode', usage))
     const arch = parseArch(requireFlag(parsed, '--arch', usage))
     const cuaMode = parseCuaMode(requireFlag(parsed, '--cua-mode', usage))
     const recorded = recordOperatorReadinessReceipt(app, { phase, mode, arch, cuaMode })
@@ -1813,8 +1871,8 @@ async function runCli(argv: readonly string[]): Promise<void> {
     const parsed = parseStrictCliArgs(rest, new Set(['--phase', '--mode', '--arch', '--cua-mode']), emptySet)
     const [app] = parsed.positionals
     if (!app || parsed.positionals.length !== 1) throw new Error(usage)
-    const phase = requireFlag(parsed, '--phase', usage)
-    const mode = requireFlag(parsed, '--mode', usage)
+    const phase = parsePhase(requireFlag(parsed, '--phase', usage))
+    const mode = parseBuildMode(requireFlag(parsed, '--mode', usage))
     const arch = parseArch(requireFlag(parsed, '--arch', usage))
     const cuaMode = parseCuaMode(requireFlag(parsed, '--cua-mode', usage))
     const verified = verifyOperatorReadinessReceipt(app, { phase, mode, arch, expectedCuaMode: cuaMode })

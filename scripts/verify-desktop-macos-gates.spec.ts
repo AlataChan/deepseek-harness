@@ -925,16 +925,43 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
       env: {},
     }).operatorReadiness).toBe(true)
 
-    /* Audit31 finding 3: omitted phase or mode MUST fail (never default to prepare). */
+    /* Audit31/audit34: omitted phase, mode, or cuaMode MUST fail even when set in env! */
     expect(() => resolveMacosVerificationContext({
       operatorReadiness: true,
-      env: {},
+      env: { DSH_DESKTOP_VERIFY_PHASE: 'prepare', DSH_DESKTOP_VERIFY_MODE: 'internal', DSH_DESKTOP_CUA_MODE: 'bundled' },
     })).toThrow(/explicit --phase prepare/)
     expect(() => resolveMacosVerificationContext({
       phase: 'prepare',
       operatorReadiness: true,
-      env: {},
+      env: { DSH_DESKTOP_VERIFY_MODE: 'internal', DSH_DESKTOP_CUA_MODE: 'bundled' },
     })).toThrow(/explicit --mode internal/)
+    expect(() => resolveMacosVerificationContext({
+      phase: 'prepare',
+      mode: 'internal',
+      operatorReadiness: true,
+      env: { DSH_DESKTOP_CUA_MODE: 'bundled' },
+    })).toThrow(/explicit --cua-mode/)
+    expect(() => resolveMacosVerificationContext({
+      phase: 'prepare',
+      mode: 'internal',
+      cuaMode: 'bundled',
+      operatorReadiness: true,
+      env: { DSH_DESKTOP_CUA_MODE: 'download-prep' },
+    })).toThrow(/conflicts with DSH_DESKTOP_CUA_MODE=download-prep/)
+
+    /* Ordinary non-operator CI resolution remains completely unchanged under CI/GITHUB_ACTIONS. */
+    expect(resolveMacosVerificationContext({
+      phase: 'prepare',
+      mode: 'internal',
+      cuaMode: 'bundled',
+      env: { CI: 'true', GITHUB_ACTIONS: 'true', DSH_DESKTOP_BUILD_MODE: 'public' },
+    })).toEqual({
+      phase: 'prepare',
+      mode: 'internal',
+      cuaMode: 'bundled',
+      assistSigningMode: 'internal-adhoc',
+      operatorReadiness: false,
+    })
 
     /* Conflicting release/public/CI/arch env vars MUST fail even with explicit prepare/internal. */
     for (const badEnv of [
@@ -993,7 +1020,9 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
     const cleanEnv = { PATH: process.env.PATH, HOME: cliRoot }
     for (const [args, extraEnv] of [
       [['resolve-context', '--assist-operator-readiness'], {}],
-      [['resolve-context', '--assist-operator-readiness', '--phase', 'prepare', '--mode', 'internal'], { DSH_DESKTOP_BUILD_MODE: 'public' }],
+      [['resolve-context', '--assist-operator-readiness'], { DSH_DESKTOP_VERIFY_PHASE: 'prepare', DSH_DESKTOP_VERIFY_MODE: 'internal', DSH_DESKTOP_CUA_MODE: 'bundled' }],
+      [['resolve-context', '--assist-operator-readiness', '--phase', 'prepare', '--mode', 'internal'], { DSH_DESKTOP_CUA_MODE: 'bundled' }],
+      [['resolve-context', '--assist-operator-readiness', '--phase', 'prepare', '--mode', 'internal', '--cua-mode', 'bundled'], { DSH_DESKTOP_BUILD_MODE: 'public' }],
       [['verify-operator-readiness-bundle', cliApp, '--phase', 'mounted', '--mode', 'public'], {}],
       [['verify-operator-readiness-bundle', cliApp, '--phase', 'prepare', '--phase', 'mounted', '--mode', 'internal', '--arch', 'arm64', '--cua-mode', 'bundled'], {}],
       [['record-operator-readiness', cliApp, '--phase', 'mounted', '--mode', 'public'], { DSH_DESKTOP_BUILD_MODE: 'public', DSH_BUILD_ARCH: 'x64' }],
@@ -1221,10 +1250,118 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
       expect(statSync(receiptPath).mode & 0o777).toBe(0o600)
     }
 
-    /* Audit31 finding 5: symlinked receipt MUST fail both verify and record! */
+    /* Audit34 standalone caveat 1: success followed by failed rerun on exact SAME bytes MUST
+       invalidate prior regular receipt so verifyOperatorReadinessReceipt cannot pass on old evidence,
+       while preserving unrelated sibling files. */
+    const unrelatedFile = join(root, 'unrelated-sibling.txt')
+    writeFileSync(unrelatedFile, 'keep-me\n')
+    expect(() => recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: () => ({ status: 1, stdout: `${ASSIST_SMOKE_SUMMARY_PREFIX}${JSON.stringify(makeGreenSummary('smoke'))}\n`, stderr: 'rerun failed' }),
+    })).toThrow(/nonzero status 1/)
+    expect(existsSync(receiptPath)).toBe(false)
+    expect(readFileSync(unrelatedFile, 'utf8')).toBe('keep-me\n')
+    expect(() => verifyOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      expectedCuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+    })).toThrow(/ENOENT/)
+
+    /* Re-record cleanly, then prove disallowed/invalid rerun context leaves existing receipt intact! */
+    recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })
+    expect(existsSync(receiptPath)).toBe(true)
+    expect(() => recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'mounted',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })).toThrow(/internal prepare-only/)
+    expect(existsSync(receiptPath)).toBe(true)
+    expect(() => recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: { CI: 'true' },
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })).toThrow(/strictly local/)
+    expect(existsSync(receiptPath)).toBe(true)
+
+    /* Ordinary .prepared.json seal is preserved if direct record fails on promotable bundle. */
+    rmSync(receiptPath)
+    const ordinarySeal = `${fixture.app}.prepared.json`
+    writeFileSync(ordinarySeal, '{"schemaVersion":2}\n', { mode: 0o600 })
+    expect(() => recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })).toThrow(/promotable preparation seal/)
+    expect(readFileSync(ordinarySeal, 'utf8')).toBe('{"schemaVersion":2}\n')
+    rmSync(ordinarySeal)
+
+    /* Non-regular directory at receipt path MUST be refused without deleting it. */
+    mkdirSync(receiptPath)
+    expect(() => recordOperatorReadinessReceipt(fixture.app, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })).toThrow(/non-regular or symlinked/)
+    expect(statSync(receiptPath).isDirectory()).toBe(true)
+    rmSync(receiptPath, { recursive: true, force: true })
+
+    /* Symlinked parent directory MUST be refused without following or modifying targets. */
+    const linkedParent = join(makeTempDir('symlink-parent-'), 'parent-link')
+    symlinkSync(root, linkedParent)
+    const appViaLinkedParent = join(linkedParent, 'octopus_DSH.app')
+    expect(() => recordOperatorReadinessReceipt(appViaLinkedParent, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      cuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+      runSmokeSpawn: greenSmokeRunner,
+    })).toThrow(/physical directory, not a symlink/)
+    expect(() => verifyOperatorReadinessReceipt(appViaLinkedParent, {
+      phase: 'prepare',
+      mode: 'internal',
+      arch: 'arm64',
+      expectedCuaMode: 'bundled',
+      env: {},
+      runSpawn: validCodesign,
+    })).toThrow(/physical directory, not a symlink/)
+
+    /* Audit31 finding 5: symlinked receipt MUST fail both verify and record without unlinking link or target! */
     const realTarget = join(root, 'outside-receipt.json')
     writeFileSync(realTarget, JSON.stringify(receipt), { mode: 0o600 })
-    rmSync(receiptPath)
     symlinkSync(realTarget, receiptPath)
     expect(() => verifyOperatorReadinessReceipt(fixture.app, {
       phase: 'prepare',
@@ -1243,6 +1380,8 @@ describe('local internal operator-readiness opt-in, fixture policy validation, a
       runSpawn: validCodesign,
       runSmokeSpawn: greenSmokeRunner,
     })).toThrow(/symlinked operator-readiness receipt/)
+    expect(existsSync(receiptPath)).toBe(true)
+    expect(readFileSync(realTarget, 'utf8')).toBe(JSON.stringify(receipt))
     rmSync(receiptPath)
   })
 
