@@ -89,6 +89,26 @@ export interface DeepSeekRequestAuth {
   onRequestError?: (error: unknown) => Promise<unknown>
 }
 
+/** Exact serialized HTTP attempt inspected immediately before dispatch (including retries). */
+export interface DeepSeekPreDispatchRequest {
+  /** Target POST URL (`<messagesApiRoot>/messages`). */
+  readonly url: string
+  /** HTTP method (always `'POST'`). */
+  readonly method: 'POST'
+  /** Complete final HTTP header map sent on the wire. */
+  readonly headers: Readonly<Record<string, string>>
+  /** Complete final serialized JSON payload string sent on the wire. */
+  readonly payload: string
+  /** Provider identifier for the call. */
+  readonly provider: string
+  /** Model identifier for the call. */
+  readonly model: string
+  /** Optional owning session identifier. */
+  readonly sessionId?: string
+  /** 1-based attempt number for this request (increments on internal retry). */
+  readonly attempt: number
+}
+
 /** Constructor options for {@link DeepSeekAdapter}: the operation-local resolution hooks the plugin owns. */
 export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOptions = DeepSeekConnectionOptions> {
   /** Report unusable native Messages replay metadata without exposing content or signatures. */
@@ -113,6 +133,18 @@ export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOpt
   resolveFiles?: () => DeepSeekFileStore
   /** Prepare the official API's plugin-contributed top-level fields for one exact wire request. */
   prepareExtensions: (request: DeepSeekLlmApiExtensionRequest) => Promise<PreparedDeepSeekLlmApiExtensions>
+  /**
+   * When true, bypass DeepSeek Files API uploads completely, serialize images strictly as
+   * inline base64 within inline size bounds without image handle text or local paths, and
+   * reject historical `tool_addition`/`tool_removal` blocks. Standard sessions leave this false/unset.
+   */
+  inlineImagesOnly?: boolean
+  /**
+   * Optional pre-dispatch authorization hook invoked after image preparation, message serialization,
+   * extension preparation, and header assembly, immediately before every HTTP `fetch` attempt
+   * (including internal retries). Throwing cancels dispatch locally before any network traffic.
+   */
+  beforeDispatch?: (request: DeepSeekPreDispatchRequest) => void | Promise<void>
 }
 
 

@@ -38,6 +38,14 @@ function assistant(message: Message, model: string, onReplayDegrade?: (reason: s
   })
 }
 
+/** Serialization mode overrides for strict inline-only sessions. */
+export interface SerializeImageMode {
+  /** Omit `requestImageHandleText` (and any local path / handle text) beside inline images. */
+  readonly omitImageHandleText?: boolean
+  /** Reject `tool-addition` and `tool-removal` blocks so `anthropic-beta` tool changes cannot fire. */
+  readonly disallowToolChanges?: boolean
+}
+
 /** Serialize one complete request using already prepared image bytes.
  * User and tool-result content omits reasoning and tool-call blocks.
  * Empty user messages are skipped; empty tool results retain their call ids.
@@ -51,6 +59,7 @@ function assistant(message: Message, model: string, onReplayDegrade?: (reason: s
  * @param access - execution-world paths for image descriptions.
  * @param onReplayDegrade - diagnostic for discarded native replay metadata.
  * @param fileIds - resolved Files references; omission selects inline image bytes.
+ * @param mode - optional strict inline-only controls.
  * @returns the Messages API JSON body.
  */
 export function serialize(
@@ -58,6 +67,7 @@ export function serialize(
   images: ReadonlyMap<ImageAttachmentRef['attachmentId'], RequestImageAttachment>, access: ImageAttachmentAccessResolver,
   onReplayDegrade?: (reason: string) => void,
   fileIds?: ReadonlyMap<ImageAttachmentRef['attachmentId'], DeepSeekFileId>,
+  mode?: SerializeImageMode,
 ): WireRequest {
   const model = connection.models.find(entry => entry.id === options.model)
   const inHistory = model?.systemPromptUpdate === 'in-history'
@@ -69,11 +79,15 @@ export function serialize(
     if (version === undefined) throw new LlmError('DeepSeek Messages request image is missing', 'INVALID_REQUEST')
     const fileId = fileIds?.get(block.attachment.attachmentId)
     if (fileIds !== undefined && fileId === undefined) throw new LlmError('DeepSeek Messages request file id is missing', 'INVALID_REQUEST')
+    const imageBlock: WireInput = fileId === undefined
+      ? { type: 'image', source: { type: 'base64', media_type: version.mediaType, data: Buffer.from(version.data).toString('base64') } }
+      : { type: 'image', source: { type: 'file', file_id: fileId } }
+    if (mode?.omitImageHandleText === true) {
+      return [imageBlock]
+    }
     return [
       { type: 'text', text: requestImageHandleText(block.attachment, version, access(block.attachment)) },
-      fileId === undefined
-        ? { type: 'image', source: { type: 'base64', media_type: version.mediaType, data: Buffer.from(version.data).toString('base64') } }
-        : { type: 'image', source: { type: 'file', file_id: fileId } },
+      imageBlock,
     ]
   })
   const messages: WireMessage[] = []
@@ -91,8 +105,12 @@ export function serialize(
       const content = message.content.flatMap((block): WireBlock[] => {
         switch (block.type) {
           case 'text': return block.text.length === 0 ? [] : [{ type: 'text', text: block.text }]
-          case 'tool-addition': return [{ type: 'tool_addition', tool: { type: 'tool_reference', name: block.toolName } }]
-          case 'tool-removal': return [{ type: 'tool_removal', tool: { type: 'tool_reference', name: block.toolName } }]
+          case 'tool-addition':
+            if (mode?.disallowToolChanges === true) return unsupported('tool-addition in fixed-tool strict mode')
+            return [{ type: 'tool_addition', tool: { type: 'tool_reference', name: block.toolName } }]
+          case 'tool-removal':
+            if (mode?.disallowToolChanges === true) return unsupported('tool-removal in fixed-tool strict mode')
+            return [{ type: 'tool_removal', tool: { type: 'tool_reference', name: block.toolName } }]
           default: return unsupported(`developer content ${block.type}`)
         }
       })

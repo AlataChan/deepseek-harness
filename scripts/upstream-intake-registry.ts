@@ -594,6 +594,11 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/llm/llm-deepseek-api-key/src/index.ts', klass: 'A', reason: 'Wraps host DeepSeek API-key resolution inside runAsModelProviderAuth so private and collaborative project sessions authenticate model requests without triggering personal-connector taint or blocking.' },
   { path: 'packages/llm/llm-pi-ai/src/auth.ts', klass: 'A', reason: 'Wraps registered host model-provider credential resolution inside runAsModelProviderAuth while preserving active task-scope credential gating for tools and personal connectors.' },
   { path: 'packages/web/web-search-deepseek/src/index.ts', klass: 'A', reason: 'Wraps default host DEEPSEEK_API_KEY resolution inside runAsModelProviderAuth while keeping custom non-default apiKeyEnv references subject to active task-scope credential gating.' },
+  { path: 'packages/storage/storage-sqlite/src/index.ts', klass: 'A', reason: 'Exports typed read-only SQLite snapshot reader for cross-process desktop assistance history without DDL or database creation.' },
+  { path: 'packages/llm/llm-deepseek/src/adapter.ts', klass: 'A', reason: 'Adds optional strict inline-only image mode and pre-dispatch authorization hook immediately before every HTTP attempt for Octopus desktop assistance while leaving standard sessions unchanged.' },
+  { path: 'packages/llm/llm-deepseek/src/index.ts', klass: 'A', reason: 'Re-exports DeepSeekPreDispatchRequest for the optional pre-dispatch authorization hook.' },
+  { path: 'packages/llm/llm-deepseek/src/serialize.ts', klass: 'A', reason: 'Supports optional omission of image-handle text and rejection of tool-change blocks in fixed-tool strict inline mode.' },
+  { path: 'packages/llm/llm-deepseek/src/types.ts', klass: 'A', reason: 'Declares optional inlineImagesOnly and beforeDispatch options on DeepSeekAdapterOptions.' },
 ]
 
 /**

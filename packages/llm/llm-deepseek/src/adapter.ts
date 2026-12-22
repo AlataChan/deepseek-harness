@@ -76,8 +76,14 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     options: GenerateOptions, connection: C, signal: AbortSignal, activity: () => void,
   ): AsyncGenerator<StreamChunk> {
     signal.throwIfAborted()
+    const inlineOnly = this.dependencies.inlineImagesOnly === true
+    if (inlineOnly && options.messages.some(m => m.content.some(b => b.type === 'image-offloaded'))) {
+      throw new LlmError('DeepSeek Messages strict inline mode rejects offloaded image placeholders', 'UNSUPPORTED_CONTENT')
+    }
     const { messages, versions } = await prepareImages(
-      options.messages, connection, options.model, this.dependencies.resolveAttachments?.(), this.imageAccess, signal,
+      options.messages, connection, options.model, this.dependencies.resolveAttachments?.(),
+      inlineOnly ? () => undefined : this.imageAccess,
+      signal,
     )
     const auth = await this.dependencies.resolveAuth(connection)
     try {
@@ -85,9 +91,11 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         baseURL: connection.baseURL, headers: auth.headers,
       },
       connection.filePolicy, connection.filesApiTimeoutMs, signal, activity)
-      let inline = false
+      let inline = inlineOnly
+      let attempt = 0
       while (true) {
         signal.throwIfAborted()
+        attempt += 1
         files.beginAttempt()
         let fileIds: Awaited<ReturnType<typeof prepareFileIds>> | undefined
         if (!inline) {
@@ -100,9 +108,9 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
           }
         }
         const history = inline ? inlineImages(messages, versions, connection) : messages
-        const body = serialize(options, connection, history, versions, this.imageAccess, (reason) => {
+        const body = serialize(options, connection, history, versions, inlineOnly ? () => undefined : this.imageAccess, (reason) => {
           this.dependencies.onReplayDegrade?.({ provider: options.provider, model: options.model, reason })
-        }, fileIds)
+        }, fileIds, inlineOnly ? { omitImageHandleText: true, disallowToolChanges: true } : undefined)
         const extensions = await prepareRequestExtensions(body as Readonly<Record<string, DeepSeekLlmApiJson>>, {
           signal,
           ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
@@ -117,18 +125,33 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             ? [MESSAGES_TOOL_CHANGES_BETA]
             : [],
         ]
-        const response = await fetch(`${messagesApiRoot(connection.baseURL)}/messages`, {
+        const url = `${messagesApiRoot(connection.baseURL)}/messages`
+        const headers: Record<string, string> = {
+          ...attributionHeaders(),
+          'content-type': 'application/json', 'accept': 'text/event-stream',
+          ...auth.headers,
+          'anthropic-version': '2023-06-01',
+          ...betas.length === 0 ? {} : { 'anthropic-beta': betas.join(',') },
+          'x-deepseek-harness-user-id': this.dependencies.resolveUserId(),
+          ...options.sessionId === undefined ? {} : { 'x-deepseek-harness-session-id': String(options.sessionId) },
+          ...options.purpose === 'compaction' ? { 'x-deepseek-harness-compact': '1' } : {},
+        }
+        if (this.dependencies.beforeDispatch !== undefined) {
+          await this.dependencies.beforeDispatch({
+            url,
+            method: 'POST',
+            headers,
+            payload: extensions.payload,
+            provider: options.provider,
+            model: options.model,
+            ...(options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) }),
+            attempt,
+          })
+          signal.throwIfAborted()
+        }
+        const response = await fetch(url, {
           method: 'POST', signal, body: extensions.payload, redirect: 'error',
-          headers: {
-            ...attributionHeaders(),
-            'content-type': 'application/json', 'accept': 'text/event-stream',
-            ...auth.headers,
-            'anthropic-version': '2023-06-01',
-            ...betas.length === 0 ? {} : { 'anthropic-beta': betas.join(',') },
-            'x-deepseek-harness-user-id': this.dependencies.resolveUserId(),
-            ...options.sessionId === undefined ? {} : { 'x-deepseek-harness-session-id': String(options.sessionId) },
-            ...options.purpose === 'compaction' ? { 'x-deepseek-harness-compact': '1' } : {},
-          },
+          headers,
         })
         if (!response.ok) {
           const text = await response.text()

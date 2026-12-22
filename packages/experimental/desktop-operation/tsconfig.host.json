@@ -7,6 +7,7 @@
   },
   "files": [
     "src/assets.ts",
+    "src/assist-actions-store.ts",
     "src/assist-config.ts",
     "src/assist-protocol.ts",
     "src/assist-supervisor.ts",
@@ -51,6 +52,12 @@
     },
     {
       "path": "../../subprocess/subprocess"
+    },
+    {
+      "path": "../../storage/storage"
+    },
+    {
+      "path": "../../storage/storage-sqlite"
     }
   ]
 }
